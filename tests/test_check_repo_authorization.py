@@ -139,7 +139,7 @@ def test_doh_never_calls_create_default_context(check, call):
 # Each test below failed before scripts/check_repo.py check_tool_trust: no tool folder held cacert.pem, and nothing read
 # a tool folder for a check turned off.
 
-TOOL_FOLDERS = ("agent-scan", "browser-signin", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin", "smugglex", "wcvs")
+TOOL_FOLDERS = ("agent-scan", "browser-signin", "canary", "ffuf", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin", "smugglex", "wcvs")
 
 
 @pytest.fixture

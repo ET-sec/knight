@@ -350,6 +350,7 @@ jobs:
           tests/injection/test_required_checks.py
           tests/live/test_api_map_live.py
           tests/live/test_ghidra_memory_live.py
+          tests/live/test_ffuf_live.py
           tests/live/test_isolation_live.py
           tests/live/test_m3b_retest.py
           tests/live/test_m5_exit.py
@@ -511,6 +512,7 @@ jobs:
           tests/test_sqlmap.py
           tests/test_wcvs.py
           tests/test_deception.py
+          tests/test_ffuf.py
           tests/test_upgrade.py
           tests/test_parse_stealth.py
           tests/test_stealth.py
@@ -2133,8 +2135,8 @@ jobs:
           sudo grep "listening on" "$dir/tcpdump.log"
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
       # The live modules this job took: the guard's live counts from lab-2 and ZAP's callback scan from lab-4; and the static API
-      # map's own. The staging lab's live test of smugglex and the Web Cache Vulnerability Scanner went on to lab-7.
-      - name: Live tests against the bundled lab, the callback scan, guard count and static API map tests
+      # map's own and ffuf's. The staging lab's live test of smugglex and the Web Cache Vulnerability Scanner went on to lab-7.
+      - name: Live tests against the bundled lab, the callback scan, guard count, static API map and ffuf tests
         env:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
@@ -2147,6 +2149,7 @@ jobs:
           tests/live/test_nuclei_live.py
           tests/live/test_zap_oast_live.py
           tests/live/test_api_map_live.py
+          tests/live/test_ffuf_live.py
           tests/live/test_m5_agents_live.py
           --durations=15
           -o faulthandler_timeout=900

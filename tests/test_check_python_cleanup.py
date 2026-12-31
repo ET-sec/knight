@@ -260,7 +260,7 @@ def at(check_repo, folder):
     return folder if folder.startswith("lab/") else check_repo.layout.place(folder)
 
 
-PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "browser", "browser-signin", "canary", "confirm", "crawler", "egress", "garak", "graphql-cop", "lab/accounts", "lab/agents",
+PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "browser", "browser-signin", "canary", "confirm", "crawler", "egress", "ffuf", "garak", "graphql-cop", "lab/accounts", "lab/agents",
                  "lab/apishop", "lab/assistant", "lab/botcheck", "lab/counter", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "lab/staging",
                  "mcp-call",
                  "mcpfuzz", "nuclei", "oast", "osint", "param-finder", "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "sqlmap", "stealth", "wcvs")
@@ -310,6 +310,8 @@ BEFORE = {
     # The two images that hold the https pipe (containers/smugglex/tlspipe.py).
     "smugglex": BUNDLE_CHECK,
     "wcvs": BUNDLE_CHECK,
+    # ffuf installs nothing with pip; its cleanup RUN checks the bundle first.
+    "ffuf": BUNDLE_CHECK,
     # The browser image is built on Playwright's Ubuntu image, whose own pip installs.
     "browser": BROWSER_INSTALL,
     # The signed-in browser's image checks the bundle first, then runs the browser image's steps.
@@ -381,11 +383,11 @@ BETWEEN = {
              '&& rm /opt/knight/knight_suffix.py '
              '&& rm /opt/knight/knight_brief.py && ',
 }
-COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "graphql-cop", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder", "proxy", "pyrit",
+COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "ffuf", "garak", "graphql-cop", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder", "proxy", "pyrit",
             "re-identify", "replay", "signin", "smugglex", "sqlmap", "wcvs"}
-# The flags each image's cleanup RUN carries before its command: every RUN of graphql-cop, nuclei, smugglex, sqlmap and wcvs but the one download
+# The flags each image's cleanup RUN carries before its command: every RUN of graphql-cop, nuclei, smugglex, sqlmap, wcvs and ffuf but the one download
 # runs with --network=none, its cleanup's included.
-FLAGS = {"graphql-cop": "--network=none ", "nuclei": "--network=none ", "smugglex": "--network=none ", "sqlmap": "--network=none ", "wcvs": "--network=none "}
+FLAGS = {"graphql-cop": "--network=none ", "nuclei": "--network=none ", "smugglex": "--network=none ", "sqlmap": "--network=none ", "wcvs": "--network=none ", "ffuf": "--network=none "}
 
 
 @pytest.mark.parametrize("folder", PYTHON_IMAGES)

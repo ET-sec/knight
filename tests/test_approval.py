@@ -1170,7 +1170,9 @@ def test_every_path_a_profile_takes_is_shown_to_the_person_who_signs():
             continue
         inputs = inputs_for(lane, tool, prof)
         shown = cli._signed_shown({"lane": lane, "tool": tool, "profile": prof, "inputs": inputs})
-        assert shown == "".join(f"  {name} {inputs[name]}" for name in sorted(names)), file.name
+        # A path with a default is shown as the call will ask it, though the call leaves it out.
+        asked = profile.load(lane, tool, catalog_profile=prof or None).values(inputs)
+        assert shown == "".join(f"  {name} {asked[name]}" for name in sorted(names)), file.name
         found |= {f"{file.stem}:{name}" for name in names}
-    assert found >= {"param-finder.guess:page", "signin.seed:object", "signin.swap:object", "signin.upgrade:socket"}
+    assert found >= {"ffuf.dir:base", "ffuf.params:page", "param-finder.guess:page", "signin.seed:object", "signin.swap:object", "signin.upgrade:socket"}
     assert cli._signed_shown(ZAP_CALL) == "" and cli._signed_shown(None) == "" and cli._signed_shown(BROWSE_CALL) == f"  steps {BROWSE_WORD}"

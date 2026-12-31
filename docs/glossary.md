@@ -165,3 +165,5 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | LIEF | Library to Instrument Executable Formats, the library the re-identify image reads binaries with |
 | ELF | Executable and Linkable Format, the binary format of Linux and most Unix systems |
 | PE | Portable Executable, the binary format of Windows |
+| FUZZ | The word ffuf replaces, in the address it is given, by each word of a list in turn |
+| EXT | The mark `%EXT%` in a word of a list, which ffuf replaces by each file extension it is given |

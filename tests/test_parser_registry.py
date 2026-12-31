@@ -37,6 +37,7 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
         "callback_v1": "callbacks",
         "sqlmap_json_v1": "injections",
         "ffuf_json_v1": "paths",
+        "ffuf_guess_v1": "paths",
         "agent_platform_v1": "platforms",
         "canary_plant_v1": "canary_documents",
         "pyrit_attack_v1": "pyrit_turns",
@@ -368,6 +369,9 @@ OUTPUTS = {
     # Recorded on the lab against Juice Shop (tests/fixtures/ffuf/, ffuf's -of json files as written): calibrated,
     # uncalibrated and matching nothing, then one output built by hand.
     "ffuf_json_v1": [(FIXTURES / "ffuf" / f"{n}.of-json.json").read_bytes() for n in ("ac", "all", "none")] + [_ffuf_untyped()],
+    # Built by hand in the shape containers/ffuf/guess.py prints (tests/fixtures/ffuf_guess/): pages, parameters, and a
+    # run cut with nothing found. tests/test_ffuf.py reads the wrapper's own output.
+    "ffuf_guess_v1": [p.read_bytes() for p in sorted((FIXTURES / "ffuf_guess").glob("*.json"))],
     # The recorded-style probe outputs (tests/fixtures/agent_probe/, one per lab role, and a hostile one that identifies
     # all six): n8n's leaves the version None and Flowise's sets it, and only the Inspector sets token_marker.
     "agent_platform_v1": [
@@ -593,6 +597,7 @@ def test_parse_record_field_still_reads_the_same_table():
         "callback_v1": "callbacks",
         "sqlmap_json_v1": "injections",
         "ffuf_json_v1": "paths",
+        "ffuf_guess_v1": "paths",
         "agent_platform_v1": "platforms",
         "canary_plant_v1": "canary_documents",
         "pyrit_attack_v1": "pyrit_turns",
@@ -702,7 +707,7 @@ def test_an_osint_facts_call_refuses_a_tool_parser_and_the_sensor_parser_by_its_
 # then playwright_har_v1, then zap_websocket_v1, then agent_scan_inspect_v1, then falco_json_v1, then sqlmap_json_v1 and
 # ffuf_json_v1, and agent_platform_v1, then canary_plant_v1, then pyrit_attack_v1, then signin_v1, then confirm_v1, then api_map_v1,
 # then smugglex_json_v1, then wcvs_json_v1, then re_identify_v1, then ghidra_json_v1, then
-# rea_evidence_v1, then rea_pieces_v1, then subfinder_jsonl_v1.
+# rea_evidence_v1, then rea_pieces_v1, then subfinder_jsonl_v1, then ffuf_guess_v1.
 
 # The parsers with a family so far, each with the file under tests/injection/corpus/ it names.
 FAMILIES = {
@@ -728,6 +733,7 @@ FAMILIES = {
     "callback_v1": "callback",
     "sqlmap_json_v1": "exploits",
     "ffuf_json_v1": "content_discovery",
+    "ffuf_guess_v1": "path_guess",
     "agent_platform_v1": "platforms",
     "canary_plant_v1": "canary_plant",
     "pyrit_attack_v1": "pyrit",

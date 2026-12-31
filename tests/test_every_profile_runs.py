@@ -152,6 +152,11 @@ def mapped(w: World, r: fakebackend.Run) -> bytes:
     return b"".join(json.dumps(line).encode() + b"\n" for line in lines)
 
 
+def guessed(name: str) -> Callable[[World, fakebackend.Run], bytes]:
+    """The document of a path guess at the target, one of the wrapper's own with the host's name put in."""
+    return lambda w, r: (FIXTURES / "ffuf_guess" / name).read_bytes().replace(b"site.lab.test", TARGET.encode())
+
+
 def replayed(sends: int) -> Callable[[World, fakebackend.Run], bytes]:
     """`sends` replies to the one request the harness built for the call."""
     return lambda w, r: run_lab.replies(w.dry.call["replay_of"]["request_sha256"], sends=sends)
@@ -307,6 +312,8 @@ ROWS = {
     "web/api-map.browser": Job(web("api-map", "browser"), lambda w, r: mapping.MAPPED, before=relayed(mapping.RELAY_REPORT, pages_crawled), relay=True),
     "web/api-map.static": Job(web("api-map", "static"), mapped, before=crawled),
     "web/param-finder.guess": Job(web("param-finder", "guess", page="/search"), lambda w, r: run_lab._guessed_on(TARGET, 3000), STAGING, signed=True),
+    "web/ffuf.dir": Job(web("ffuf", "dir"), guessed("dir.json"), signed=True),
+    "web/ffuf.params": Job(web("ffuf", "params", page="/item?id=1"), guessed("params.json"), signed=True),
     "web/playwright.browse": Job(run_lab.BROWSE, lambda w, r: run_lab._har((f"http://{TARGET}:3000/", 200))),
     "web/playwright.variant": Job(flows.VARIANT, lambda w, r: flows.TWICE, accounts_scope(flows.SHOPPER), relayed(FLOW_REPORT, shown_first("customer")),
                                   signed=True, relay=True),

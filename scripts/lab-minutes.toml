@@ -151,6 +151,9 @@ install_seconds = 630.32
 "tests/live/test_zap_oast_live.py" = 236.706
 # A projection: a crawl of up to 50 pages, the mapper's image build and one map. The first run's measured number replaces it.
 "tests/live/test_api_map_live.py" = 150.0
+# A projection (the images a call on knight-net needs, then four calls of up to about 2000 requests at 50 a second), replaced with
+# the measured number after its first run.
+"tests/live/test_ffuf_live.py" = 240.0
 
 # The seventh lab job. Its set-up is a projection, lab-6's own, replaced with the measured number after its first run.
 [lab-7]

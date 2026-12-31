@@ -312,8 +312,8 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     # ai/pyrit/red_teaming, ai/pyrit/crescendo, ai/pyrit/pair and ai/pyrit/suggest,
     # ai/garak/harmful-content, web/zap/api (with no hash until a call names its definition),
     # web/smugglex/scan and web/web-cache-vulnerability-scanner/scan,
-    # web/param-finder/guess (the same part, with no hash until a call names its page) and web/confirm/bearer (refused
-    # by the gate while its tool is proposed) as the exploit class profiles
+    # web/param-finder/guess (the same part, with no hash until a call names its page), web/ffuf/dir, web/ffuf/params and
+    # web/confirm/bearer (refused by the gate while its tool is proposed) as the exploit class profiles
     # with a file, and say no capture class
     # profile has one. web/zap/active is signed-only, so docs/scope.md's standing-entry example names nuclei's
     # kev-verify with a placeholder hash and no standing entry there names web/zap/active; docs/architecture.md's names
@@ -325,7 +325,8 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
         "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/suggest", "ai/garak/harmful-content", "web/zap/api",
         "web/confirm/bearer", "web/replay/race", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/signin/seed",
         "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
-        "web/param-finder/guess"}
+        "web/param-finder/guess",
+        "web/ffuf/dir", "web/ffuf/params"}
     scope_md = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")
     assert "<a placeholder until nuclei kev-verify has a profile file and knight tools list prints its hash>" in scope_md
     example = scope_md.split("\nstanding_approvals:\n", 1)[1].split("```", 1)[0]
@@ -343,7 +344,7 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
               "garak": "garak's", "confirm": "confirm's", "smugglex": "smugglex's",
               "web-cache-vulnerability-scanner": "the Web Cache Vulnerability Scanner's", "signin": "the sign-in tool's",
                   "stealth": "the disguised crawl's", "playwright": "Playwright's",
-                  "param-finder": "the parameter finder's", "sqlmap": "sqlmap's"}
+                  "param-finder": "the parameter finder's", "sqlmap": "sqlmap's", "ffuf": "ffuf's"}
     for name in exploit:
         lane_tool_profile = name.split("/")
         assert owners[lane_tool_profile[1]] in readme and f"`{lane_tool_profile[2]}`" in readme, name
@@ -659,7 +660,7 @@ PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
 # is built on the same Playwright base and cleaned word for word as containers/browser/, so it is probed there too.
 LAB_5_IMAGES = ("browser", "browser-signin", "stealth")
 # The images whose cleanup compiles the standard library first (the lab's ten do not).
-COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "graphql-cop", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder",
+COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "ffuf", "garak", "graphql-cop", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder",
             "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "sqlmap", "wcvs"}
 
 
@@ -689,11 +690,12 @@ def probed(tag: str) -> dict:
 
 def python_image(name: str) -> str:
     """The tag of one of the Python images other than the browsers' (LAB_5_IMAGES), built as it is built for real: the
-    crawler, garak, PyRIT and Snyk Agent Scan as the debut install's images and re-identify, smugglex and wcvs as
-    installed third-party ones (images.ensure), Knight's own by images.ready, and the lab's by the lab's compose file, as the lab job builds
+    crawler, garak, PyRIT and Snyk Agent Scan as the debut install's images and re-identify, smugglex, wcvs and ffuf as
+    installed
+    third-party ones (images.ensure), Knight's own by images.ready, and the lab's by the lab's compose file, as the lab job builds
     them (Q-B), under compose's own tags. The recording relay's image (proxy) is the install's too, as
     run.relay_image readies it (17B; kept-in-step.md's new image row)."""
-    if name in ("agent-scan", "crawler", "garak", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "wcvs"):
+    if name in ("agent-scan", "crawler", "ffuf", "garak", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "wcvs"):
         return images.ensure(name, daemon=daemons.lanes())
     if name in ("agent-probe", "api-map", "broker", "canary", "confirm", "egress", "mcp-call", "mcpfuzz", "oast", "osint", "param-finder", "replay", "signin"):
         return images.ready(name, daemon=daemons.lanes())

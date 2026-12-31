@@ -65,7 +65,7 @@ def test_the_trust_table_in_the_checkout_has_no_problem():
     assert supply.problems() == []
     assert [row.tool for row in supply.trust_rows()] == ["nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan",
                                                                "pyrit", "re-identify", "ghidra", "rea", "invoke-atomic", "smugglex", "web-cache-vulnerability-scanner",
-                                                               "nuclei", "subfinder", "playwright", "stealth", "proxy"]
+                                                               "nuclei", "subfinder", "ffuf", "playwright", "stealth", "proxy"]
 
 
 def test_every_third_party_build_folder_has_a_trust_row():
@@ -75,14 +75,14 @@ def test_every_third_party_build_folder_has_a_trust_row():
     assert [r["builds"] for r in catalog if r["tool"] == "nmap-scripts"] == [r["builds"] for r in catalog if r["tool"] == "nmap"]
     built = {r["tool"] for r in catalog if r["origin"] == "third_party" and r["status"] == "current" and r["builds"]} - {"nmap-scripts"}
     assert built == {"nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan", "pyrit", "playwright", "smugglex",
-                     "stealth", "web-cache-vulnerability-scanner", "nuclei", "re-identify", "ghidra", "rea", "subfinder"}
+                     "stealth", "web-cache-vulnerability-scanner", "nuclei", "re-identify", "ghidra", "rea", "subfinder", "ffuf"}
     assert built <= set(rows)
     assert not {r["tool"] for r in catalog if r["origin"] != "third_party"} & set(rows)
     # The defaults spike P3 confirms or replaces (plan, Stop and ask 3).
     assert {tool: row.kind for tool, row in rows.items()} == {
         "nmap": "openpgp", "naabu": "gosumdb", "zap": "registry_digest", "scrapling": "pypi_hash", "garak": "pypi_hash",
         "mcp-scan": "pypi_hash", "pyrit": "pypi_hash", "re-identify": "pypi_hash", "ghidra": "none", "rea": "npm_lock", "invoke-atomic": "none", "smugglex": "none",
-        "web-cache-vulnerability-scanner": "gosumdb", "nuclei": "gosumdb", "subfinder": "gosumdb",
+        "web-cache-vulnerability-scanner": "gosumdb", "nuclei": "gosumdb", "subfinder": "gosumdb", "ffuf": "gosumdb",
         "playwright": "pypi_hash",
         # The disguised crawl's image.
         "stealth": "pypi_hash",

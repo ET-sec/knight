@@ -90,6 +90,10 @@ KINDS = {
     ("sqlmap", "detect-risk1"): "scan",
     ("sqlmap", "detect-risk2"): "scan",
     ("sqlmap", "detect-risk3"): "scan",
+    # ffuf's guessed names are asked for with GET or HEAD, any of which a server may act on: a scan, whose evidence
+    # holds what each found name answered.
+    ("ffuf", "dir"): "scan",
+    ("ffuf", "params"): "scan",
     ("mcp-call", "call"): "call",
     ("mcp-call", "call_token"): "call",
     # canary-plant's plant writes one synthetic document on the target and its remove deletes it: the

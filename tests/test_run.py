@@ -3867,7 +3867,7 @@ def _on_target(recorded: bytes) -> bytes:
 def _parsed_by(monkeypatch, name, stdout):
     """A ZAP baseline call whose profile hands its output to the `name` parser, the gate approving and the fake backend answering `stdout`.
 
-    No shipped profile names sqlmap or ffuf yet, so the ZAP profile stands in: its typed inputs give the call's origin
+    No shipped profile names sqlmap's parser or the one for ffuf's own file, so the ZAP profile stands in: its typed inputs give the call's origin
     (http, port 3000) as such a profile would, and the parse, the scrub and the route all read the `name` parser.
     """
     monkeypatch.setitem(parsers.REGISTRY, "zap_json_v1", parsers.REGISTRY[name])
@@ -22440,6 +22440,19 @@ def test_a_lab_call_of_a_bundle_image_is_handed_the_lab_bundle_and_its_record_na
     # An http lab call never reads the authority, so one the lab cannot vouch for (an expired one, say) refuses it not.
     fake.answers["mcp-call.call"] = lambda r: (MCP_CALL_FIXTURES / "call-ok.json").read_bytes()
     assert run.execute(dict(CALL, run_id="lh2"), clear, verified[2]).status == "done"
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_a_web_call_of_a_bundle_image_is_handed_the_lab_bundle_by_the_scheme_the_call_names(verified, home, monkeypatch, scheme):
+    """No entry of the scope names a web call's scheme; its typed input does. Failed before: such a call was read as http, so over
+    https the tool never had the lab's authority. The ZAP profile stands in, as if its image shipped the pinned bundle."""
+    monkeypatch.setattr(lab, "BUNDLE_BUILDS", (*lab.BUNDLE_BUILDS, "zap"))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
+    fake.answers["zap.baseline"] = lambda r: ZAP_JUICE_SHOP.read_bytes()
+    _keep_a_lab_authority()
+    run.execute({**ZAP_SCAN, "inputs": {**ZAP_SCAN["inputs"], "scheme": scheme}}, verified[0], verified[2])
+    [ran] = fake.tools
+    assert ran.bundle == (lab.bundle() if scheme == "https" else None)
 
 
 def test_the_lab_bundle_goes_to_a_bundle_image_on_the_lab_network_alone_and_nothing_a_caller_sets_reaches_the_test(home, monkeypatch):

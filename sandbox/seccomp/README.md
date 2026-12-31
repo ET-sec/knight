@@ -8,7 +8,7 @@ Every exploit class profile names one (C3), and so does every profile that takes
 
 Docker's default allows `ptrace`, `process_vm_readv` and `process_vm_writev` with no capability at all on a kernel from 4.8 on, so a container that drops every capability can still make them. They let one process read or write another's memory, which is what a compromised tool would use against the other processes in its container. Removing them is the real cut.
 
-`kcmp` and `perf_event_open` are removed too, as belt and braces. The default allows them only to a container holding `CAP_SYS_PTRACE`, or `CAP_SYS_ADMIN` or `CAP_PERFMON`. Knight starts every tool container with `--cap-drop ALL`, and neither the Zed Attack Proxy (ZAP) active profile, the replay profile, the mcp-call profiles, the canary-plant profiles, the confirm bearer profile, the sign-in seed profile, the PyRIT red_teaming profile, the garak harmful-content profile, the smugglex scan profile nor the Web Cache Vulnerability Scanner (WCVS) scan profile add a capability back, so they are refused already. Removing them keeps them refused if a profile ever adds one of those capabilities. `check_seccomp` holds an exploit class profile, and a profile that takes a finding, to the three and leaves these two to the removal list.
+`kcmp` and `perf_event_open` are removed too, as belt and braces. The default allows them only to a container holding `CAP_SYS_PTRACE`, or `CAP_SYS_ADMIN` or `CAP_PERFMON`. Knight starts every tool container with `--cap-drop ALL`, and neither the Zed Attack Proxy (ZAP) active profile, the replay profile, the mcp-call profiles, the canary-plant profiles, the confirm bearer profile, the sign-in seed profile, the PyRIT red_teaming profile, the garak harmful-content profile, the smugglex scan profile, the Web Cache Vulnerability Scanner (WCVS) scan profile nor the two ffuf profiles add a capability back, so they are refused already. Removing them keeps them refused if a profile ever adds one of those capabilities. `check_seccomp` holds an exploit class profile, and a profile that takes a finding, to the three and leaves these two to the removal list.
 
 ## The files
 
@@ -89,6 +89,10 @@ The Web Cache Vulnerability Scanner image (`containers/wcvs/`, profile `profiles
 ## param-finder
 
 Knight's parameter finder (`containers/param-finder/`, profile `profiles/web/param-finder.guess.yaml`, setting `seccomp: param-finder`) runs under `param-finder.json`, cut by the same five names as `smugglex.json` and `web-cache-vulnerability-scanner.json`. The profile is exploit class, so `check_seccomp` holds `param-finder.remove` to the same three names as any exploit class profile's list and leaves `kcmp` and `perf_event_open` to the removal list. The image runs `containers/param-finder/find.py`, a Python script with the standard library only, as the entrypoint with no shell; it starts no other process and traces, reads and measures none, so it has no use for any of the five.
+
+## ffuf
+
+The ffuf image (`containers/ffuf/`, profiles `profiles/web/ffuf.dir.yaml` and `profiles/web/ffuf.params.yaml`, setting `seccomp: ffuf`) runs under `ffuf.json`, cut by the same five names as `zap-active.json`, `replay.json`, `mcp-call.json`, `canary.json`, `pyrit.json`, `garak-harmful-content.json`, `smugglex.json` and `web-cache-vulnerability-scanner.json`. Both profiles are exploit class, so `check_seccomp` holds `ffuf.remove` to the same three names as any exploit class profile's list and leaves `kcmp` and `perf_event_open` to the removal list. The image runs Knight's wrapper, `containers/ffuf/guess.py`, as the entrypoint with no shell; the wrapper runs its proxy in threads of its own and the ffuf binary with no shell, and ends ffuf by a signal to its process group. Neither traces, reads or measures another process, so they have no use for any of the five.
 
 ## signin
 

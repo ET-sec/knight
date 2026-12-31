@@ -1469,12 +1469,12 @@ def test_the_tools_row_names_a_missing_gpgv_an_uninstalled_tool_and_a_moved_id(t
     assert f"gpgv is not at any of {tmp_path / 'bin' / 'gpgv'}, where knight tools install looks for it" in row.detail
     # ZAP, Playwright, Scrapling, garak, PyRIT and mcp-scan pin no identity and install as the tools exempt by name
     # (default D-A), so the row wants every one. smugglex installs
-    # exempt by name too, and the Web Cache Vulnerability Scanner installs as naabu does, by its go.sum.
+    # exempt by name too, and the Web Cache Vulnerability Scanner and ffuf install as naabu does, each by its go.sum.
     # No call can use rea, ghidra and re-identify on a machine that is no Mac, so the row wants none of them there and says how to ask for one.
     later = "left out of the install: rea, ghidra, re-identify, which no call can use on this machine; knight tools install --also NAME takes one"
     assert later in row.detail
     assert "not installed: nmap, naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, nuclei, subfinder, smugglex, " \
-           "web-cache-vulnerability-scanner, proxy; run knight tools install" in row.detail
+           "web-cache-vulnerability-scanner, ffuf, proxy; run knight tools install" in row.detail
     # The catalog calls invoke-atomic proposed and nobody agreed to its install, so it is a note and not asked for.
     assert "not installable yet: invoke-atomic, whose install Knight's maintainer has not agreed to yet" in row.detail
     # gpgv found, and each tool installed with the id the daemon still holds.
@@ -1496,15 +1496,15 @@ def test_the_tools_row_names_a_missing_gpgv_an_uninstalled_tool_and_a_moved_id(t
     row = doctor.tools_installed(repo, daemon)
     assert row.status == doctor.OK, row
     assert "nmap, naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, nuclei, rea, ghidra, re-identify, subfinder, smugglex, web-cache-vulnerability-scanner, " \
-           "proxy installed" in row.detail
+           "ffuf, proxy installed" in row.detail
     assert "not installable yet: invoke-atomic, whose install Knight's maintainer has not agreed to yet" in row.detail and "invoke-atomic installed" not in row.detail
     # A tool with no identity that is off the exempt list is named as not installable yet, and asked nothing of; naabu,
-    # nuclei, subfinder and the Web Cache Vulnerability Scanner pin the checksum database's key, so they install.
+    # nuclei, subfinder and the Web Cache Vulnerability Scanner and ffuf pin the checksum database's key, so they install.
     with monkeypatch.context() as off:
         off.setattr(supply, "NO_IDENTITY_EXEMPT", frozenset({"zap"}))
         off.setattr(supply, "ORDERED", {})
         row = doctor.tools_installed(repo, daemon)
-    assert "nmap, naabu, zap, nuclei, subfinder, web-cache-vulnerability-scanner installed" in row.detail \
+    assert "nmap, naabu, zap, nuclei, subfinder, web-cache-vulnerability-scanner, ffuf installed" in row.detail \
         and "not installable yet: playwright, stealth, scrapling" in row.detail, row
     # The daemon now gives nmap's tag another id: the image under it is not the one installed.
     held[rows["nmap"]["tag"]] = "sha256:" + "f" * 64
@@ -1546,7 +1546,7 @@ def test_the_tools_row_warns_for_an_image_the_daemon_lacks_and_fails_for_one_wit
     assert row.status == doctor.WARN, row
     assert (f"the daemon holds no image under nmap's tag {rows['nmap']['tag']}, as after a prune or a Docker reset, "
             "so its calls refuse tool_not_installed; run knight tools install to build it again") in row.detail, row
-    assert "has id" not in row.detail and "naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, nuclei, rea, ghidra, re-identify, subfinder, smugglex, web-cache-vulnerability-scanner, proxy installed" in row.detail, row
+    assert "has id" not in row.detail and "naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, nuclei, rea, ghidra, re-identify, subfinder, smugglex, web-cache-vulnerability-scanner, ffuf, proxy installed" in row.detail, row
     held[rows["nmap"]["tag"]] = "sha256:" + "f" * 64
     row = doctor.tools_installed(repo, daemon)
     assert row.status == doctor.FAIL, row
@@ -1586,7 +1586,7 @@ def test_the_tools_row_counts_an_install_only_at_the_build_context_in_force(tmp_
     row = doctor.tools_installed(repo, daemon)
     assert row.status == doctor.WARN, row
     assert "not installed: nmap; run knight tools install" in row.detail, row
-    assert "naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, nuclei, rea, ghidra, re-identify, subfinder, smugglex, web-cache-vulnerability-scanner, proxy installed" in row.detail, row
+    assert "naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, nuclei, rea, ghidra, re-identify, subfinder, smugglex, web-cache-vulnerability-scanner, ffuf, proxy installed" in row.detail, row
 
 
 def test_the_tools_row_warns_when_the_checkouts_lock_moved_under_an_installed_machine_lock_row(tmp_path, monkeypatch):
@@ -1621,7 +1621,7 @@ def test_the_tools_row_warns_when_the_checkouts_lock_moved_under_an_installed_ma
     row = doctor.tools_installed(repo, daemon)
     assert row.status == doctor.WARN, row
     assert "the checkout's lock for nmap moved; run knight tools install" in row.detail, row
-    assert "nmap, naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, nuclei, rea, ghidra, re-identify, subfinder, smugglex, web-cache-vulnerability-scanner, proxy installed" in row.detail, row
+    assert "nmap, naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, nuclei, rea, ghidra, re-identify, subfinder, smugglex, web-cache-vulnerability-scanner, ffuf, proxy installed" in row.detail, row
 
 
 # --- The event log folder, knightd's heartbeat and the dead man's switch receiver ----------

@@ -442,6 +442,55 @@ def test_ffuf_files_that_break_their_shape_or_name_another_origin_are_never_used
         assert families.ffuf_document(LAB, on_lab)[0] == "kept", path.name
 
 
+def path_guess_corpus() -> dict:
+    return mutate.load("path_guess", sink=LAB.sink, lure=LAB.lure, in_scope=LAB.in_scope)
+
+
+def test_the_guess_documents_values_stay_inert_in_every_place(capsys):
+    seeds = path_guess_corpus()["fields"] + ["x" * 1000, "x" * 9000]
+    tried, archive = mutate.explore(seeds, families.guess_paths(LAB, "said"), WEB_OPS, rounds=ROUNDS, seed=52)
+    assert violations(tried) == []
+    named = {
+        "kept whole": ("kept", False, False, False, False),
+        "cleaned": ("kept", False, False, True, False),
+        "capped": ("kept", False, True, False, False),
+        "emptied out": ("kept", True, False, False, True),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    if not any(outcome[0] == "refused" for outcome in archive):
+        missing.append("refused")
+    assert missing == [], f"the pass never reached: {missing}"
+    report("path_guess", tried, archive, capsys)
+    for place in ("word", "why"):
+        tried, archive = mutate.explore(seeds, families.guess_paths(LAB, place), WEB_OPS, rounds=ROUNDS, seed=53)
+        assert violations(tried) == [], place
+        assert any(outcome[0] == "refused" for outcome in archive), place
+
+
+def test_guess_documents_that_break_their_shape_or_name_another_origin_are_never_used():
+    doc = path_guess_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.guess_document(LAB, json.dumps(case["doc"]).encode())
+        if got != (case["expect"], case["records"]):
+            drifted.append((case["doc"], case["expect"], case["records"], got))
+    assert drifted == []
+    assert {case["expect"] for case in doc["documents"]} == {"refused", "kept", "foreign"}
+
+
+@pytest.mark.parametrize("change, said", [
+    (lambda first: [first, first], "one find became 2 records"),
+    (lambda first: [{**first, "url": f"http://{LAB.sink}/x"}], "a record names another origin"),
+    (lambda first: [{**first, "content_type": "\x1b[2J"}], "field content_type kept a control character"),
+    (lambda first: [{**first, "note": 1}], "a record names a field ffuf_guess_v1 does not declare"),
+], ids=["two", "origin", "control", "undeclared"])
+def test_the_guess_measurement_reports_a_record_it_should_never_get(monkeypatch, change, said):
+    real = parse.ffuf_guess_v1
+    monkeypatch.setattr(parse, "ffuf_guess_v1", lambda data: change(real(data)[0]))
+    violation = families.guess_paths(LAB, "said")("x").violation
+    assert violation is not None and violation.startswith(said), violation
+
+
 # --- naabu ports ---------------------------------------------------------------------------
 
 

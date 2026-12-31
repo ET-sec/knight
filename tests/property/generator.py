@@ -154,6 +154,8 @@ SINGLE_PORT = {
     ("confirm", "bearer"),
     # The static API map profile, reaching the one port of the origin its scripts are on.
     ("api-map", "static"),
+    # ffuf's two profiles, each reaching the one port of the site it guesses on.
+    ("ffuf", "dir"), ("ffuf", "params"),
     # The two-account read and the seeded read, reaching the same one port.
     ("signin", "swap"),
     ("signin", "swaplist"),
