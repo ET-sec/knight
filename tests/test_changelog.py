@@ -817,11 +817,12 @@ def test_a_signed_param_finder_call_runs_the_whole_loop_and_its_page_stands_in_i
 
 def test_every_catalog_profile_with_data_change_has_a_kind_or_is_refused_and_the_table_names_four_kinds():
     # The guard stands: a profile whose catalog row carries data_change and that KINDS does not name is refused, so a
-    # canary row is no exemption. The catalog's proposed sqlmap profiles are the ones refused today.
+    # canary row is no exemption. The catalog's planned sqlmap profiles are the ones refused today.
     # The seeded read's kind is a fifth, and the workflow map's, a sixth; the
     # test keeps its name.
     assert changelog.KINDS == {("replay", "send"): "replay", ("replay", "race"): "replay", ("zap", "active"): "scan", ("zap", "api"): "scan", ("smugglex", "scan"): "scan",
                                ("web-cache-vulnerability-scanner", "scan"): "scan", ("param-finder", "guess"): "scan", ("mcp-call", "call"): "call",
+                               **{("sqlmap", f"detect-risk{n}"): "scan" for n in (1, 2, 3)},
                                ("mcp-call", "call_token"): "call", ("canary-plant", "plant"): "canary", ("canary-plant", "remove"): "canary",
                                ("signin", "seed"): "seed", ("playwright", "workflow"): "workflow", ("playwright", "variant"): "workflow"}
     assert sorted(set(changelog.KINDS.values())) == ["call", "canary", "replay", "scan", "seed", "workflow"]
@@ -839,7 +840,7 @@ def test_every_catalog_profile_with_data_change_has_a_kind_or_is_refused_and_the
             else:
                 assert (got, why) == (None, changelog.NO_KIND), (tool, prof)
                 refused.append((tool, prof))
-    assert refused and {tool for tool, _ in refused} == {"sqlmap"}, refused
+    assert {tool for tool, _ in refused} == {"sqlmap"} and sorted(p for _, p in refused) == sorted(tools.catalog()["sqlmap"]["planned_profiles"]), refused
 
 
 def test_a_canary_plant_and_its_remove_through_the_run_loop_write_canary_changes_and_null_outcomes(verified, home, monkeypatch):

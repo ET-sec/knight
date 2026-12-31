@@ -104,7 +104,7 @@ def test_the_shipped_profiles_pass():
     # re-identify's identify, Ghidra's export and REA's static and unpack (M7) are the profiles of lane re, which read a file and
     # name no technique.
     # nmap's look scripts are three scout scans.
-    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 56
+    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 59
 
 
 def test_the_checker_and_the_loader_hold_one_pattern_and_one_cap():
