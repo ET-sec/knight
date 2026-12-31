@@ -4792,7 +4792,8 @@ osint_endpoints := {canonical(h) | some h in object.get(service_row, "hosts", []
 
 # A program of another maker (the catalog's osint map says program: true). It can ask many services, so each call names one,
 # and that service must be a row of the program's own entry, listed in the signed scope with the hash of that very row.
-# The gate works the hash out itself, from the table it judges by, so an update that changes who hears what is asked anew.
+# The gate works the hash out itself, from the table it judges by, so an update that changes who hears what is asked anew. The hash
+# covers what every program asks the service beside its row (service_asked), since a new question tells the service more.
 osint_program if osint_source.program == true
 
 service_row := object.get(osint_source, ["services", input.service], {}) if is_string(input.service)
@@ -4813,13 +4814,24 @@ osint_owner_ok if auth.mode != "letter"
 
 osint_owner_ok if entry_proven(input.subject)
 
-# Exactly one entry names the service, and it holds the hash of the row as it stands.
+# What each program of the catalog asks the service: its own word for it, its questions and the kinds of subject it asks about.
+service_asked := {name: {
+	"asks": object.get(t.osint, ["asks", input.service], null),
+	"forms": object.get(t.osint, ["forms", input.service], null),
+	"subject_kinds": object.get(t.osint, "subject_kinds", null),
+} |
+	some name, t in tools
+	t.osint.program
+	t.osint.services[input.service]
+}
+
+# Exactly one entry names the service, and it holds the hash of the row and of the questions as they stand.
 service_named if {
 	some e in may_hear
 	e.service == input.service
 }
 
-service_signed if [e.row_sha256 | some e in may_hear; e.service == input.service] == [crypto.sha256(json.marshal(service_row))]
+service_signed if [e.row_sha256 | some e in may_hear; e.service == input.service] == [crypto.sha256(json.marshal({"asked_by": service_asked, "row": service_row}))]
 
 # 443, or 80 for a row that says clear text and so was read as clear text by the signer.
 service_port_ok if {
@@ -5233,7 +5245,7 @@ deny contains msg if {
 	service_named
 	service_row != {}
 	not service_signed
-	msg := sprintf("the row of service %q changed since the scope was signed: look at it again with knight osint services and sign the scope again", [input.service])
+	msg := sprintf("the row of service %q, or what a program asks it, changed since the scope was signed: look at it again with knight osint services and sign the scope again", [input.service])
 }
 
 deny contains msg if {

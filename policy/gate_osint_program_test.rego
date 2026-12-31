@@ -1,8 +1,8 @@
 package knight.gate_osint_program_test
 
 # A program of another maker in the osint lane: which outside service may learn the client's name is a list in the signed
-# scope, osint.may_hear. Each entry names one row of the program's own catalog entry and holds the SHA-256 of that row as
-# the signer read it. One call lets the program speak to one service.
+# scope, osint.may_hear. Each entry names one row of the program's own catalog entry and holds the SHA-256 of that row, and of
+# what every program asks the service, as the signer read them. One call lets the program speak to one service.
 
 import rego.v1
 
@@ -40,9 +40,15 @@ finder := {
 # The catalog with the program in it, whose rows are `t`.
 tools(t) := object.union(data.catalog.tools, {"finder": object.union(finder, {"osint": {"services": t}})})
 
-sha(r) := crypto.sha256(json.marshal(r))
+# The hash of a row and of what the programs `asked` ask that service.
+sha(r, asked) := crypto.sha256(json.marshal({"asked_by": asked, "row": r}))
 
-entry(name, r) := {"service": name, "row_sha256": sha(r)}
+# A program whose entry here names no word and no question of its own.
+silent(kind) := {"asks": null, "forms": null, "subject_kinds": [kind]}
+
+entry_of(name, r, asked) := {"service": name, "row_sha256": sha(r, asked)}
+
+entry(name, r) := entry_of(name, r, {"finder": silent("domain")})
 
 # The lab scope in letter mode, with the proof of the owner of the domain the calls ask about.
 hears(list) := object.union(
@@ -94,9 +100,37 @@ test_a_name_under_osint_sources_lets_no_program_ask if {
 }
 
 test_a_row_that_changed_since_it_was_signed_is_refused if {
-	why := `the row of service "ct" changed since the scope was signed: look at it again with knight osint services and sign the scope again`
+	why := `the row of service "ct", or what a program asks it, changed since the scope was signed: look at it again with knight osint services and sign the scope again`
 	every change in [{"hosts": ["api.ct.example.com", "new.example.net"]}, {"terms": "forbidden"}, {"run_by": "Somebody Else"}, {"clear_text": true, "port": 80}, {"hears": "more"}, {"rate": {"requests": 60, "per_seconds": 60}}] {
 		refused(call, all_three, object.union(services, {"ct": object.union(row, change)}), why)
+	}
+}
+
+# The questions stand beside the rows in the program's entry. Failed before its fix: the hash covered the row alone, so an update
+# that asked a listed service something else ran under the old signature.
+test_a_question_that_changed_since_it_was_signed_is_refused if {
+	why := `the row of service "ct", or what a program asks it, changed since the scope was signed: look at it again with knight osint services and sign the scope again`
+	base := object.union(tools(services), {"finder": {"osint": {"asks": {"ct": "ct"}, "forms": {"ct": ["/q?d={domain}&all=1"]}}}})
+	signed := hears([entry_of("ct", row, {"finder": {"asks": "ct", "forms": ["/q?d={domain}&all=1"], "subject_kinds": ["domain"]}})])
+	gate.allow with input as call with data.scope as signed with data.catalog.tools as base with time.now_ns as g.noon
+	every change in [
+		{"finder": {"osint": {"forms": {"ct": ["/q?d={domain}&all=1", "/people?d={domain}"]}}}},
+		{"finder": {"osint": {"asks": {"ct": "other"}}}},
+		{"finder": {"osint": {"subject_kinds": ["domain", "hostname"]}}},
+		{"second": object.union(finder, {"osint": {"services": services, "forms": {"ct": ["/people?d={domain}"]}}})},
+	] {
+		moved := object.union(base, change)
+		not gate.allow with input as call with data.scope as signed with data.catalog.tools as moved with time.now_ns as g.noon
+		why in gate.deny with input as call with data.scope as signed with data.catalog.tools as moved with time.now_ns as g.noon
+	}
+
+	# A program that cannot ask this service, and a question to another one, change nothing here.
+	every change in [
+		{"second": object.union(finder, {"osint": {"services": {"old": clear}, "forms": {"old": ["/x?d={domain}"]}}})},
+		{"finder": {"osint": {"forms": {"old": ["/x?d={domain}"]}}}},
+	] {
+		same := object.union(base, change)
+		gate.allow with input as call with data.scope as signed with data.catalog.tools as same with time.now_ns as g.noon
 	}
 }
 
@@ -183,8 +217,9 @@ test_the_other_modes_and_knights_own_lookups_ask_for_no_such_proof if {
 test_a_service_of_another_programs_entry_is_refused if {
 	# The scope lists it by its right hash, and another program can ask it: this one cannot.
 	t := object.union(tools({"old": clear}), {"other": object.union(finder, {"osint": {"services": {"ct": row}}})})
-	not gate.allow with input as call with data.scope as all_three with data.catalog.tools as t with time.now_ns as g.noon
-	gate.allow with input as object.union(call, {"tool": "other"}) with data.scope as all_three with data.catalog.tools as t with time.now_ns as g.noon
+	s := hears([entry_of("ct", row, {"other": silent("domain")})])
+	not gate.allow with input as call with data.scope as s with data.catalog.tools as t with time.now_ns as g.noon
+	gate.allow with input as object.union(call, {"tool": "other"}) with data.scope as s with data.catalog.tools as t with time.now_ns as g.noon
 }
 
 test_the_destination_is_a_host_of_that_services_own_row if {
