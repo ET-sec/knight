@@ -31,6 +31,7 @@ from unittest import mock
 
 import pytest
 import sealed
+import zappolicies
 from opabin import needs_opa
 
 from knight import audit, cli, daemons, findings, gate, layout, parse, parsers, profile, records, run
@@ -252,6 +253,19 @@ def test_baseline_inputs_are_bounded(inputs, message):
         profile.load("web", "zap", catalog_profile="baseline").argv(inputs, SLOTS)
 
 
+# The families a plain active scan may name beside lab-1, and the end of a command line that leaves ZAP's own threshold and strength.
+FAMILIES = {
+    "look-paths": ("0", "41", "42", "10045", "10095", "20016", "40028", "40029", "40032", "40034", "40035", "40042"),
+    "look-replies": ("10051", "10104", "20012", "40025", "40040", "90027"),
+    "files": ("6", "43", "20017"),
+    "xss": ("40012", "40014", "40016", "40017"),
+    "code": ("40009", "90017", "90019", "90020", "90025", "90035", "90037"),
+    "query": ("40033", "90021"),
+    "known-holes": ("10048", "20018", "40045", "40048"),
+    "requests": ("10058", "20014", "20019", "40003", "40008", "40038", "90024", "90034"),
+    "sql-time": ("40019", "40020", "40021", "40022", "40027", "90039"),
+}
+AS_ZAP = ["--threshold", "DEFAULT", "--strength", "DEFAULT"]
 ACTIVE_INPUTS = {"scheme": "https", "port": 3000, "spider_minutes": 1, "max_depth": 3, "scan_minutes": 4, "policy": "lab-1"}
 
 
@@ -259,14 +273,14 @@ def test_the_active_profile_fills_typed_inputs_and_is_built_from_zap_active():
     prof = profile.load("web", "zap", catalog_profile="active")
     argv = prof.argv(ACTIVE_INPUTS, SLOTS)
     assert argv == ["zap", "--address", "172.18.0.2", "--host", "juice-shop.lab.test", "--port", "3000", "--scheme", "https",
-                    "--spider-minutes", "1", "--max-depth", "3", "--rate", "5", "--scan-minutes", "4", "--policy", "lab-1"]
+                    "--spider-minutes", "1", "--max-depth", "3", "--rate", "5", "--scan-minutes", "4", "--policy", "lab-1", *AS_ZAP]
     assert prof.data["build"] == "zap-active" and prof.data["binary"] == "/opt/knight/active.py"
     assert prof.tool_class == "exploit" and prof.data["catalog_profile"] == "active" and prof.seccomp == "zap-active"
     assert prof.egress_port_input == "port" and prof.egress_port(ACTIVE_INPUTS) == 3000 and prof.egress_port({}) == 80
     assert prof.data["parser"] == "zap_json_v1" and prof.data["capabilities"] == []
     assert prof.tmp_mb == 512 and prof.data["memory"] == "2048m" and prof.data["pids"] == 512
     # The defaults fill a call that names none, and the policy is the one containers/zap-active/active.py knows.
-    assert prof.argv({}, SLOTS)[-4:] == ["--scan-minutes", "5", "--policy", "lab-1"]
+    assert prof.argv({}, SLOTS)[-8:] == ["--scan-minutes", "5", "--policy", "lab-1", *AS_ZAP]
     # The timeout covers the wrapper's own waits at their caps: ZAP's start, the spider and the active scan each with
     # their 30 second grace, the passive backlog and the report.
     wrapper = load_active()
@@ -274,7 +288,8 @@ def test_the_active_profile_fills_typed_inputs_and_is_built_from_zap_active():
     assert prof.timeout_seconds > waits
     inputs = prof.data["inputs"]
     assert inputs["spider_minutes"]["max"] == wrapper.MAX_SPIDER_MINUTES and inputs["scan_minutes"]["max"] == wrapper.MAX_SCAN_MINUTES
-    assert inputs["max_depth"]["max"] == wrapper.MAX_DEPTH and inputs["policy"]["values"] == sorted(wrapper.POLICIES)
+    assert inputs["max_depth"]["max"] == wrapper.MAX_DEPTH and inputs["policy"]["values"] == list(wrapper.POLICIES)
+    assert tuple(inputs["threshold"]["values"]) == wrapper.THRESHOLDS and tuple(inputs["strength"]["values"]) == wrapper.STRENGTHS
 
 
 # --- The active scan's seeds, paths with their query on the call's own origin ---------------------------
@@ -425,7 +440,7 @@ def test_the_callback_policy_runs_the_ssrf_rule_and_the_plain_policy_the_sqli_ru
     # the server-side request forgery rule 40046 alone, so the out-of-band callback the slice is planned around fires.
     # No policy runs both families, and scan() enables exactly POLICIES[policy], so a call runs one family or the other.
     w = load_active()
-    assert w.POLICIES == {"lab-1": ("40018",), "lab-oast-1": ("40046",)}
+    assert w.POLICIES["lab-1"] == ("40018",) and w.POLICIES["lab-oast-1"] == ("40046",)
     assert w.OAST_POLICY == "lab-oast-1" and w.POLICIES[w.OAST_POLICY] == ("40046",)
 
 
@@ -449,11 +464,11 @@ def test_the_callback_policy_is_in_the_profile_enum_and_the_plain_call_argv_is_u
     # The profile's policy enum lists both, in sync with the image's POLICIES (also asserted at the profile test above),
     # so an approval binds the typed policy inside args_sha256. The plain call's argv stays byte for byte what it is.
     prof = profile.load("web", "zap", catalog_profile="active")
-    assert prof.data["inputs"]["policy"]["values"] == ["lab-1", "lab-oast-1"]
+    assert prof.data["inputs"]["policy"]["values"] == ["lab-1", "lab-oast-1", *FAMILIES]
     plain = prof.argv({**ACTIVE_INPUTS, "policy": "lab-1"}, SLOTS)
     assert plain == ["zap", "--address", "172.18.0.2", "--host", "juice-shop.lab.test", "--port", "3000", "--scheme", "https",
-                     "--spider-minutes", "1", "--max-depth", "3", "--rate", "5", "--scan-minutes", "4", "--policy", "lab-1"]
-    assert prof.argv({**ACTIVE_INPUTS, "policy": "lab-oast-1"}, SLOTS)[-1] == "lab-oast-1"
+                     "--spider-minutes", "1", "--max-depth", "3", "--rate", "5", "--scan-minutes", "4", "--policy", "lab-1", *AS_ZAP]
+    assert prof.argv({**ACTIVE_INPUTS, "policy": "lab-oast-1"}, SLOTS)[-5:] == ["lab-oast-1", *AS_ZAP]
 
 
 def test_tmp_size_is_bounded_and_reaches_the_container(monkeypatch):
@@ -881,7 +896,7 @@ READS = {2, 3, 10003, 10009, 10010, 10011, 10015, 10017, 10019, 10020, 10021, 10
 def test_the_baseline_reads_with_56_rules_and_not_the_one_about_zap_itself():
     w = load_wrapper()
     assert len(w.PASSIVE_RULES) == len(READS) == 56
-    assert set(w.PASSIVE_RULES) == READS and w.RULES_ON == 56
+    assert set(w.PASSIVE_RULES) == READS and w.RULES_ON == len(w.PASSIVE_RULES) == 56
     assert w.SKIP_RULES == (10116,) and not set(w.SKIP_RULES) & set(w.PASSIVE_RULES)
     # Rule 10113 sends requests of its own, so no reading scan may hold it.
     assert 10113 not in w.PASSIVE_RULES
@@ -1010,6 +1025,8 @@ class FakeZap:
     """ZAP's API as active.py calls it: each call is kept, and each view answers as a finished scan does. `sends` are the
     readings of ZAP's send counters in order, answered and failed, the last one kept; `ran` each rule's word and requests."""
 
+    keeps = False  # True: the fake keeps the rules, thresholds and strengths it was handed, whichever they are
+
     def __init__(self, rate=5, enabled=("40018",), sends=((0, 0), (9, 0), (49, 0)), ran=("Complete", 40)):
         self.calls = []
         self.sends, self.ran, self.enabled = list(sends), ran, enabled
@@ -1026,6 +1043,13 @@ class FakeZap:
 
     def action(self, component, name, /, **params):
         self.calls.append((component, name, params))
+        # ZAP keeps a policy's rules, their thresholds and their strengths, and lists them so.
+        if (component, name) == ("ascan", "enableScanners") and self.keeps:
+            self.views[("ascan", "scanners")] = {"scanners": [{"id": i, "enabled": "true", "alertThreshold": "DEFAULT", "attackStrength": "DEFAULT"} for i in params["ids"].split(",")]}
+        for action, key, given in (("setScannerAlertThreshold", "alertThreshold", "alertThreshold"), ("setScannerAttackStrength", "attackStrength", "attackStrength")):
+            if (component, name) == ("ascan", action) and self.keeps:
+                [row] = [s for s in self.views[("ascan", "scanners")]["scanners"] if s["id"] == params["id"]]
+                row[key] = params[given]
         return {("context", "newContext"): {"contextId": "1"}, ("spider", "scan"): {"scan": "0"}, ("ascan", "scan"): {"scan": "0"}}.get((component, name), {"Result": "OK"})
 
     def view(self, component, name, /, **params):
@@ -1059,7 +1083,7 @@ def test_the_active_wrapper_scopes_zap_to_one_origin_and_enables_only_the_named_
     assert hosts[1] == "172.18.0.2 juice-shop.lab.test" and len(hosts) == 2
     # One fixed map of policies: lab-1 is the SQL injection rule, lab-oast-1 the callback call's server-side request
     # forgery rule, each one rule family of the pinned ascanrules release.
-    assert w.POLICIES == {"lab-1": ("40018",), "lab-oast-1": ("40046",)}
+    assert w.POLICIES["lab-1"] == ("40018",) and w.POLICIES["lab-oast-1"] == ("40046",)
     with pytest.raises(SystemExit):
         aargs(w, policy="all")
     # Check's own port, max-depth and rate bounds, tested at the wrapper (the profile's
@@ -1097,6 +1121,325 @@ def test_the_active_wrapper_scopes_zap_to_one_origin_and_enables_only_the_named_
     for asked in (10, 11, 50, 10000):
         zap = FakeZap(rate=asked)
         assert w.scan(aargs(w, rate=str(asked)), zap)["rate"] == asked and zap.named("network", "addRateLimitRule")[0]["requestsPerSecond"] == asked
+
+
+# --- the families of attack rules -----------------------------------------------------------------
+
+# The rules of the image's beta add-on that a policy names, written here apart from active.py's list.
+BETA_RULES = {"41", "42", "43", "10051", "10095", "20012", "20014", "20016", "40025", "40033", "40038", "40040", "40046", "90025", "90027", "90039"}
+# The rules of the image's two add-ons that no policy may name, each with what it would do.
+NO_POLICY = {
+    "30001": "a hit is a crash", "30002": "a hit is a crash", "30003": "a hit is a crash", "40044": "a hit is a server out of memory",
+    "7": "the target would fetch a third party's page", "90028": "it opens a way through the target to a third party",
+    "40043": "its callback is a name lookup, which the listener does not take", "40047": "its callback is a name lookup, which the listener does not take",
+    "40031": "it needs a callback policy of its own", "90023": "it needs a callback policy of its own", "90036": "it needs a callback policy of its own",
+    "10107": "it opens a listener", "20015": "it opens a socket outside ZAP's rate rule", "10047": "it needs a second port", "10106": "it needs a second port",
+    "40013": "it needs a sign-in", "40023": "it needs a sign-in",
+}
+
+
+def test_each_family_holds_its_rules_and_no_rule_is_in_two():
+    w = load_active()
+    assert {name: rules for name, rules in w.POLICIES.items() if not name.startswith("lab-")} == FAMILIES
+    every = [rule for rules in w.POLICIES.values() for rule in rules]
+    assert len(every) == len(set(every)) == 54
+    # The pages say how many of them a person can start: all but the callback call's one, whose listener knight lab up --net does not start.
+    startable = [rule for name, rules in w.POLICIES.items() if name != "lab-oast-1" for rule in rules]
+    said = f"A person can start {len(startable)} of the {len(every)} today: 40046 needs"
+    assert all(said in (ROOT / "docs" / page).read_text(encoding="utf-8") for page in ("tools/web.md", "engineering/known-gaps.md"))
+    assert not set(every) & set(NO_POLICY)
+
+
+class KeepingZap(FakeZap):
+    """FakeZap that keeps each scan policy by its name, as ZAP does: what one policy holds is not what another answers."""
+
+    keeps = True
+
+    def __init__(self, *given, **named):
+        super().__init__(*given, **named)
+        self.policies, self.scanned = {}, []
+
+    def action(self, component, name, /, **params):
+        if (component, name) == ("ascan", "scan"):
+            super().action(component, name, **params)
+            self.scanned.append(params["scanPolicyName"])
+            return {"scan": str(len(self.scanned) - 1)}
+        if component == "ascan" and name in ("enableScanners", "setScannerAlertThreshold", "setScannerAttackStrength"):
+            if name != "enableScanners":
+                self.views[("ascan", "scanners")] = self.policies[params["scanPolicyName"]]
+            said = super().action(component, name, **params)
+            self.policies[params["scanPolicyName"]] = self.views[("ascan", "scanners")]
+            return said
+        return super().action(component, name, **params)
+
+    def view(self, component, name, /, **params):
+        said = super().view(component, name, **params)
+        return self.policies[params["scanPolicyName"]] if (component, name) == ("ascan", "scanners") else said
+
+    def answer(self, component, name, params):
+        # ZAP lists the rules of the policy that scan ran with, and no other's.
+        if (component, name) == ("ascan", "scanProgress"):
+            self.enabled = [row["id"] for row in self.policies[self.scanned[int(params["scanId"])]]["scanners"]]
+        return super().answer(component, name, params)
+
+
+@pytest.mark.parametrize(("policy", "asked"), [("look-paths", 3 * (12 + 2)), ("known-holes", 3 * (4 + 1)), ("xss", 3 * 4), ("lab-1", 3)])
+def test_a_policy_whose_root_page_is_scanned_first_has_its_requests_counted_over_both_scans(policy, asked):
+    """Each scan is asked for its own policy's rules: the root page's scan holds fewer, and a count that wanted them all there would
+    say of every such call that nobody knows how much of it was answered."""
+    w = load_active()
+    zap = KeepingZap(ran=("Complete", 3))
+    assert w.scan(aargs(w, policy=policy), zap)["requests"] == {"asked": asked, "unanswered": 0}
+    assert [p["scanId"] for p in zap.named("ascan", "scanProgress")] == [p["scanId"] for p in zap.named("ascan", "messagesIds")] == [str(n) for n in range(len(zap.scanned))]
+
+
+@pytest.mark.parametrize(("root", "rest", "wall", "counted"), [
+    (0, 0, 0, True), (100, 139, 0, True), (100, 140, 0, False), (240, 0, 0, False), (0, 239, 0, True), (0, 240, 0, False), (10, 10, 230, False),
+], ids=["at-once", "inside", "the-rest-took-all-that-was-left", "the-root-page-took-it-all", "one-second-short", "at-the-limit", "the-wall-clock-jumped"])
+def test_a_scan_of_two_parts_has_a_sound_count_only_when_neither_ran_out_of_the_calls_time(monkeypatch, root, rest, wall, counted):
+    # Four minutes are the call's, for the root page and the rest together.
+    w = load_active()
+    clock = SimpleNamespace(now=1000.0, wall=5000.0)
+    monkeypatch.setattr(w, "time", SimpleNamespace(monotonic=lambda: clock.now, time=lambda: clock.wall, sleep=lambda s: None))
+
+    class Slow(KeepingZap):
+        def view(self, component, name, /, **params):
+            if (component, name) == ("ascan", "status"):
+                spent = root if self.scanned[int(params["scanId"])] == "knight-root" else rest
+                clock.now, clock.wall = clock.now + spent, clock.wall + spent + (wall if spent else 0)
+            return super().view(component, name, **params)
+
+    said = w.scan(aargs(w, policy="look-paths"), Slow(ran=("Complete", 3)))
+    assert (said["requests"] is not None) is counted
+
+
+@pytest.mark.parametrize("policy", sorted(FAMILIES))
+def test_a_family_turns_on_its_own_rules_alone_and_reads_them_back(policy):
+    w = load_active()
+    zap = KeepingZap()
+    a = aargs(w, policy=policy)
+    w.check(a)
+    said = w.scan(a, zap)
+    assert said["policy"] == policy and tuple(said["rules"]) == FAMILIES[policy]
+    assert zap.named("ascan", "enableScanners")[0] == {"ids": ",".join(FAMILIES[policy]), "scanPolicyName": "knight"}
+    assert zap.named("ascan", "scan")[-1]["scanPolicyName"] == "knight" and zap.named("ascan", "scan")[0]["method"] == "GET" and zap.named("spider", "setOptionPostForm") == [{"Boolean": "false"}]
+    # ZAP's own threshold and strength stand, but for the one rule that would repeat a page's POST above `LOW`.
+    assert zap.named("ascan", "setScannerAttackStrength") == []
+    assert zap.named("ascan", "setScannerAlertThreshold") == (
+        [{"id": "20012", "alertThreshold": "LOW", "scanPolicyName": "knight"}] if policy == "look-replies" else [])
+
+
+# ZAP hands a rule for a whole site the last folder page its walk met, and three of those rules ask for addresses beside
+# that page, so on a site with folders they never asked at the root (measured on 2026-12-29 in the built active image: the
+# hidden file list went to /files/ and not to /).
+@pytest.mark.parametrize(("policy", "at_root"), [("look-paths", ["40035", "40042"]), ("known-holes", ["40048"]), ("xss", []), ("lab-1", [])])
+def test_the_rules_that_ask_beside_their_page_run_on_the_root_page_first(policy, at_root):
+    w = load_active()
+    zap = KeepingZap()
+    said = w.scan(aargs(w, policy=policy), zap)
+    scans = zap.named("ascan", "scan")
+    whole = {"url": "http://juice-shop.lab.test:3000/", "recurse": "true", "contextId": "1", "scanPolicyName": "knight", "method": "GET"}
+    assert scans == [*([{**whole, "recurse": "false", "scanPolicyName": "knight-root"}] if at_root else []), whole]
+    assert said["root_rules"] == at_root
+    turned_on = {p["scanPolicyName"]: p["ids"].split(",") for p in zap.named("ascan", "enableScanners")}
+    assert turned_on == {"knight": list(w.POLICIES[policy]), **({"knight-root": at_root} if at_root else {})}
+    # Every rule off first in each, and each read back before anything is attacked.
+    assert [p["scanPolicyName"] for p in zap.named("ascan", "disableAllScanners")] == list(turned_on)
+    names = [(c, n) for c, n, _ in zap.calls]
+    assert names.count(("ascan", "scanners")) == len(turned_on)
+    assert max(i for i, n in enumerate(names) if n == ("ascan", "scanners")) < names.index(("ascan", "scan"))
+
+
+def test_the_root_pages_scan_takes_its_time_out_of_the_calls_scan_minutes(monkeypatch):
+    """The rest is kept in seconds: a root page that took two of them leaves a call of one minute its main scan."""
+    w = load_active()
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(w, "time", SimpleNamespace(monotonic=lambda: clock.now, time=lambda: clock.now, sleep=lambda s: None))
+    waits = []
+    real = w.wait_for
+    monkeypatch.setattr(w, "wait_for", lambda zap, component, scan_id, seconds: (waits.append((component, seconds)), real(zap, component, scan_id, seconds))[1])
+
+    class Slow(KeepingZap):
+        spent = 0
+
+        def action(self, component, name, /, **params):
+            if (component, name) == ("ascan", "scan") and params["recurse"] == "false":
+                clock.now += self.spent
+            return super().action(component, name, **params)
+
+    # ZAP counts a scan's length in whole minutes, so it is given the rest rounded up, and the wrapper's own wait holds the seconds.
+    for given, spent, minutes, seconds in (("4", 0, [4, 4], [270, 270]), ("4", 61, [4, 3], [270, 209]), ("4", 200, [4, 1], [270, 70]),
+                                           ("1", 2, [1, 1], [90, 88]), ("1", 59, [1, 1], [90, 31]), ("1", 60, [1], [90]), ("1", 75, [1], [90])):
+        waits.clear()
+        zap = Slow()
+        zap.spent = spent
+        said = w.scan(aargs(w, policy="look-paths", **{"scan-minutes": given}), zap)
+        assert [p["Integer"] for p in zap.named("ascan", "setOptionMaxScanDurationInMins")] == minutes, (given, spent)
+        assert [s for c, s in waits if c == "ascan"] == seconds, (given, spent)
+        # With no second left the rest of the site is not scanned, and the summary says the scan was cut.
+        assert len(zap.named("ascan", "scan")) == len(seconds) and said["scan_stopped_at_limit"] is (len(seconds) == 1)
+
+
+class Clocked(KeepingZap):
+    """KeepingZap whose spider and scans take the seconds given, and which says 100 at the end of each, as ZAP does when its
+    own time limit ends one."""
+
+    def __init__(self, clock, **took):
+        super().__init__()
+        self.clock, self.took = clock, took
+
+    def action(self, component, name, /, **params):
+        if name == "scan":
+            which = "spider" if component == "spider" else "root" if params["scanPolicyName"] == "knight-root" else "attack"
+            self.clock.now += self.took.get(which, 0)
+        return super().action(component, name, **params)
+
+
+# ZAP ends a scan at its own limit, and a spider a whole minute past its own (2 minutes here), and then says 100, so its word
+# alone read as a whole scan: the clock decides too.
+@pytest.mark.parametrize(("policy", "took", "spider_cut", "attack_cut"), [
+    ("lab-1", {}, False, False),
+    ("lab-1", {"attack": 239}, False, False),
+    ("lab-1", {"attack": 240}, False, True),
+    ("lab-1", {"spider": 179}, False, False),
+    ("lab-1", {"spider": 180}, True, False),
+    ("look-paths", {"root": 100, "attack": 139}, False, False),
+    ("look-paths", {"root": 100, "attack": 140}, False, True),
+    ("look-paths", {"root": 240}, False, True),
+])
+def test_an_attack_scan_that_took_its_whole_time_is_cut_though_zap_says_100(monkeypatch, policy, took, spider_cut, attack_cut):
+    w = load_active()
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(w, "time", SimpleNamespace(monotonic=lambda: clock.now, time=lambda: clock.now, sleep=lambda s: None))
+    said = w.scan(aargs(w, policy=policy), Clocked(clock, **took))
+    assert (said["spider_stopped_at_limit"], said["scan_stopped_at_limit"]) == (spider_cut, attack_cut)
+    # One word for both: a scan the report calls cut has no count, and a whole one has.
+    assert (said["requests"] is None) is (spider_cut or attack_cut)
+    assert w.scan_said(said) == {"passive_whole": True, "passive_left": 0, "spider_cut": spider_cut, "attack_cut": attack_cut}
+
+
+def test_an_api_scan_that_ran_out_of_time_says_so(monkeypatch):
+    w = load_active()
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(w, "time", SimpleNamespace(monotonic=lambda: clock.now, time=lambda: clock.now, sleep=lambda s: None))
+    a = api_args(w)
+    requests, counts = w.read_definition(a, io.BytesIO(API_DEF_BYTES))
+    nodes = w.scan_api(a, FakeApiZap(), requests, counts)["nodes"]
+    limit = a.scan_minutes * 60
+
+    class Slow(FakeApiZap):
+        each = 0
+
+        def action(self, component, name, /, **params):
+            if (component, name) == ("ascan", "scan"):
+                clock.now += self.each
+            return super().action(component, name, **params)
+
+    assert nodes >= 2
+    for each, cut in ((0, False), (limit // nodes - 1, False), (limit, True), (-(-limit // (nodes - 1)), True), (limit // nodes, False)):
+        zap = Slow()
+        zap.each = each
+        said = w.scan_api(a, zap, requests, counts)
+        # An api scan runs no spider, so none was cut.
+        assert w.scan_said(said) == {"passive_whole": True, "passive_left": 0, "spider_cut": False, "attack_cut": cut}, each
+
+
+def test_a_passive_queue_never_read_is_not_called_empty_in_an_attack_scans_word():
+    w = load_active()
+    said = {"passive_backlog": -1, "spider_stopped_at_limit": False, "scan_stopped_at_limit": False}
+    assert w.scan_said(said) == {"passive_whole": False, "spider_cut": False, "attack_cut": False}
+    assert w.scan_said({**said, "passive_backlog": 7}) == {"passive_whole": False, "passive_left": 7, "spider_cut": False, "attack_cut": False}
+
+
+def test_the_attack_scans_report_carries_its_word_and_the_parser_hands_it_on(tmp_path, monkeypatch, capsys):
+    w = load_active()
+    rc, _ = run_active(w, tmp_path, monkeypatch, InertZap(), proc_tables(tmp_path))
+    out, err = capsys.readouterr()
+    said = {"passive_whole": True, "passive_left": 0, "spider_cut": False, "attack_cut": False}
+    assert rc == 0 and json.loads(out.splitlines()[0])["knightScan"] == said, err
+    records, summarized = parsers.parse_summarized("zap_json_v1", out.encode())
+    assert records == parsers.parse("zap_json_v1", out.encode()) and summarized == said
+
+    # A report that holds the key already did not come from ZAP as Knight runs it, so the call fails and prints none.
+    class Forged(InertZap):
+        def call(self, *given, **named):
+            return json.dumps({**json.loads(super().call(*given, **named)), "knightScan": {}}).encode()
+
+    (tmp_path / "forged").mkdir()
+    rc, _ = run_active(w, tmp_path / "forged", monkeypatch, Forged(), proc_tables(tmp_path / "forged"))
+    out, err = capsys.readouterr()
+    assert rc == 3 and out == "" and "already holds knightScan" in err
+
+
+def test_the_root_pages_policy_holds_the_calls_threshold_and_strength_and_is_read_back_by_its_own_name():
+    w = load_active()
+    a = aargs(w, policy="look-paths", threshold="HIGH", strength="LOW")
+    zap = KeepingZap()
+    said = w.scan(a, zap)
+    kept = {name: {s["id"]: (s["alertThreshold"], s["attackStrength"]) for s in listed["scanners"]} for name, listed in zap.policies.items()}
+    assert kept == {"knight": {rule: ("HIGH", "LOW") for rule in FAMILIES["look-paths"]}, "knight-root": {rule: ("HIGH", "LOW") for rule in ("40035", "40042")}}
+    assert [p["scanPolicyName"] for p in zap.named("ascan", "scanners")] == ["knight", "knight-root"]
+    # The summary says how sure a rule had to be, so an alert raised at `LOW` is not read as any other.
+    assert (said["threshold"], said["strength"]) == ("HIGH", "LOW")
+
+
+def test_the_threshold_and_the_strength_a_call_names_reach_every_rule_and_are_read_back():
+    w = load_active()
+    a = aargs(w, policy="look-replies", threshold="HIGH", strength="INSANE")
+    zap = KeepingZap()
+    w.scan(a, zap)
+    rows = {s["id"]: (s["alertThreshold"], s["attackStrength"]) for s in zap.views[("ascan", "scanners")]["scanners"]}
+    assert rows == {rule: ("LOW" if rule == "20012" else "HIGH", "INSANE") for rule in FAMILIES["look-replies"]}
+    names = [(c, n) for c, n, _ in zap.calls]
+    assert max(i for i, n in enumerate(names) if n == ("ascan", "setScannerAttackStrength")) < names.index(("ascan", "scanners")) < names.index(("ascan", "scan"))
+
+    # A threshold or a strength ZAP did not keep attacks nothing.
+    class Forgets(KeepingZap):
+        lost = "setScannerAlertThreshold"
+
+        def action(self, component, name, /, **params):
+            if name == self.lost:
+                self.calls.append((component, name, params))
+                return {"Result": "OK"}
+            return super().action(component, name, **params)
+
+    for lost in ("setScannerAlertThreshold", "setScannerAttackStrength"):
+        zap = Forgets()
+        zap.lost = lost
+        with pytest.raises(w.ScanError, match="did not keep the threshold or the strength of .*; nothing was attacked"):
+            w.scan(a, zap)
+        assert zap.named("ascan", "scan") == []
+    for flag, bad in (("threshold", "OFF"), ("strength", "MOST")):
+        with pytest.raises(SystemExit):
+            aargs(w, **{flag: bad})
+
+
+def test_an_api_scan_runs_only_the_families_that_test_a_value():
+    w = load_active()
+    prof = profile.load("web", "zap", catalog_profile="api")
+    assert tuple(prof.data["inputs"]["policy"]["values"]) == w.API_POLICIES == ("lab-1", "files", "xss", "code", "query", "requests", "sql-time")
+    assert prof.data["inputs"]["policy"]["default"] == "lab-1"
+    for policy in w.POLICIES:
+        a = api_args(w, b"{}", policy=policy)
+        if policy in w.API_POLICIES:
+            w.check(a)
+            # Two rules ask for addresses of their own choosing, outside the definition and its base path: an api scan leaves them out.
+            assert w.policy_rules(a) == tuple(rule for rule in FAMILIES.get(policy, w.POLICIES[policy]) if rule not in ("40038", "90034")), policy
+            assert w.policy_rules(aargs(w, policy=policy)) == w.POLICIES[policy]
+        else:
+            with pytest.raises(w.ScanError, match="an api scan runs"):
+                w.check(a)
+
+
+def test_an_api_scan_never_turns_on_the_two_rules_that_leave_the_definition():
+    w = load_active()
+    a = api_args(w, policy="requests")
+    requests, counts = w.read_definition(a, io.BytesIO(API_DEF_BYTES))
+    zap = FakeApiZap()
+    zap.keeps = True
+    said = w.scan_api(a, zap, requests, counts)
+    [turned_on] = zap.named("ascan", "enableScanners")
+    assert turned_on["ids"].split(",") == said["rules"] == ["10058", "20014", "20019", "40003", "40008", "90024"]
 
 
 class StoringZap(FakeZap):
@@ -1192,7 +1535,7 @@ def test_the_active_report_holds_only_the_alerts_of_the_policys_rules(tmp_path, 
     monkeypatch.setattr(w.subprocess, "Popen", lambda *a, **k: Proc())
     monkeypatch.setattr(w, "free_port", lambda: 1)
     monkeypatch.setattr(w, "wait_up", lambda zap, proc: None)
-    monkeypatch.setattr(w, "scan", lambda a, zap: {"kind": "zap_active_summary", "requests": None})
+    monkeypatch.setattr(w, "scan", lambda a, zap: {"kind": "zap_active_summary", "requests": None, "passive_backlog": 0, "spider_stopped_at_limit": False, "scan_stopped_at_limit": False})
     # The oast checks have tests of their own below; this one reads the report alone.
     monkeypatch.setattr(w, "held_inert", lambda zap, oast=None: None)
     monkeypatch.setattr(w, "no_payload", lambda zap, oast=None: None)
@@ -2009,37 +2352,43 @@ def test_the_active_wrappers_reading_of_a_host_is_knights_own(host):
 
 # --- the build-time load check: ZAP has loaded every rule its policies name -----------------
 
-# 47 rules and not 40018: a count above zero, which is not enough.
-FORTY_SEVEN = tuple(str(i) for i in range(40000, 40048) if i != 40018)
+# The 71 rules the image loads (ZAP 2.17.1, 2026-12-29), less 40018: a count above zero, which is not enough.
+SEVENTY = tuple("""
+    0 6 7 41 42 43 10045 10047 10048 10051 10058 10095 10104 10106 10107 20012 20014 20015 20016 20017 20018 20019 30001 30002 30003 40003 40008
+    40009 40012 40013 40014 40016 40017 40019 40020 40021 40022 40023 40025 40027 40028 40029 40031 40032 40033 40034 40035 40038 40040 40042
+    40043 40044 40045 40046 40047 40048 90017 90019 90020 90021 90023 90024 90025 90027 90028 90034 90035 90036 90037 90039
+""".split())
+BETA_LOADED = {"10107", "30003", "40013", "40023", "40031", "40047", "90028"}  # the add-on's rules no policy names, beside BETA_RULES
 
 
 def loaded(ids, enabled="false"):
     """FakeZap listing `ids` as the active rules it has loaded, as ascan/view/scanners answers with no scan policy named."""
     zap = FakeZap()
     zap.views[("ascan", "scanners")] = {"scanners": [{"id": i, "enabled": enabled, "name": f"rule {i}",
-                                                       "quality": "beta" if i == "40046" else "release"} for i in ids]}
+                                                       "quality": "beta" if i in BETA_RULES | BETA_LOADED else "release"} for i in ids]}
     return zap
 
 
 def test_the_load_check_needs_every_rule_of_every_policy_and_not_a_count(monkeypatch):
     w = load_active()
-    assert len(FORTY_SEVEN) == 47 and "40018" not in FORTY_SEVEN
-    zap = loaded(FORTY_SEVEN)
-    with pytest.raises(w.ScanError, match=re.escape("ZAP has loaded 47 active rules, and not 40018 (policy lab-1)")):
+    monkeypatch.setattr(w, "POLICIES", {"lab-1": ("40018",), "lab-oast-1": ("40046",)})
+    assert len(SEVENTY) == 70 and "40018" not in SEVENTY
+    zap = loaded(SEVENTY)
+    with pytest.raises(w.ScanError, match=re.escape("ZAP has loaded 70 active rules, and not 40018 (policy lab-1)")):
         w.rules_loaded(zap)
     # The read is ZAP's whole list of the rules it loaded: no scan policy is named, since a build makes none.
     assert zap.calls == [("ascan", "scanners", {})]
-    # A rule counts as loaded whether or not ZAP's default policy has it on. FORTY_SEVEN already holds the callback
+    # A rule counts as loaded whether or not ZAP's default policy has it on. SEVENTY already holds the callback
     # policy's rule 40046, so with 40018 added every policy's rule is loaded, and the return names both.
-    assert w.rules_loaded(loaded((*FORTY_SEVEN, "40018"))) == ["40018", "40046"]
+    assert w.rules_loaded(loaded((*SEVENTY, "40018"))) == ["40018", "40046"]
     assert w.rules_loaded(loaded(("40018", "40046"), enabled="true")) == ["40018", "40046"]
     # Every rule of every policy, not only the first policy's.
     monkeypatch.setattr(w, "POLICIES", {"lab-1": ("40018",), "lab-2": ("40012", "90019")})
-    with pytest.raises(w.ScanError, match=re.escape("ZAP has loaded 48 active rules, and not 90019 (policy lab-2)")):
-        w.rules_loaded(loaded((*FORTY_SEVEN, "40018")))
+    with pytest.raises(w.ScanError, match=re.escape("ZAP has loaded 70 active rules, and not 90019 (policy lab-2)")):
+        w.rules_loaded(loaded([i for i in (*SEVENTY, "40018") if i != "90019"]))
     with pytest.raises(w.ScanError, match=re.escape("and not 40018 (policy lab-1), 90019 (policy lab-2)")):
-        w.rules_loaded(loaded(FORTY_SEVEN))
-    assert w.rules_loaded(loaded((*FORTY_SEVEN, "40018", "90019"))) == ["40012", "40018", "90019"]
+        w.rules_loaded(loaded([i for i in SEVENTY if i != "90019"]))
+    assert w.rules_loaded(loaded((*SEVENTY, "40018"))) == ["40012", "40018", "90019"]
     # An answer that is not a list of rules with ids refuses.
     for answer in ({"scanners": "40018"}, {"scanners": [{"name": "rule 40018"}]}, {"scanners": ["40018"]}, {}, ["40018"]):
         zap = FakeZap()
@@ -2055,12 +2404,25 @@ def scanners(pairs):
     return zap
 
 
-def test_the_beta_rule_add_on_is_held_to_one_rule_by_the_load_check(monkeypatch):
-    # The active image takes ascanrulesBeta for rule 40046 alone. ZAP tags each loaded rule with its
+def test_the_beta_rules_a_policy_names_are_the_ones_named_on_purpose(monkeypatch):
+    w = load_active()
+    named = {rule for rules in w.POLICIES.values() for rule in rules}
+    assert w.ACTIVE_BETA_RULES == BETA_RULES and w.ACTIVE_BETA_RULES <= named
+    every = [(rule, "beta" if rule in BETA_RULES else "release") for rule in sorted(named)]
+    w.beta_rules_held_to_one(scanners(every))
+    # The insecure method rule of the same add-on contacts a third party through the target, so no policy may name it.
+    monkeypatch.setattr(w, "POLICIES", {**w.POLICIES, "more": ("90028",)})
+    with pytest.raises(w.ScanError, match=re.escape("a policy names beta rule(s) 90028, which ACTIVE_BETA_RULES does not admit")):
+        w.beta_rules_held_to_one(scanners([*every, ("90028", "beta")]))
+
+
+def test_the_beta_rule_add_on_is_held_to_the_named_rules_by_the_load_check(monkeypatch):
+    # ZAP tags each loaded rule with its
     # quality; the load check refuses the build when a policy names a beta rule ACTIVE_BETA_RULES does not admit, and
     # when a rule ACTIVE_BETA_RULES names is not a loaded beta rule.
     w = load_active()
-    assert w.ACTIVE_BETA_RULES == frozenset({"40046"})
+    monkeypatch.setattr(w, "ACTIVE_BETA_RULES", frozenset({"40046"}))
+    monkeypatch.setattr(w, "POLICIES", {"lab-1": ("40018",), "lab-oast-1": ("40046",)})
     # The real shape: 40018 is a release rule, 40046 the one admitted beta rule, both loaded. No gap.
     w.beta_rules_held_to_one(scanners([("40018", "release"), ("40046", "beta")]))
     # A rule ACTIVE_BETA_RULES names that ZAP did not load as beta (a typo, or a rule no longer beta) fails.
@@ -2112,18 +2474,18 @@ def run_self_check(w, folder, monkeypatch, zap, up=None):
 
 def test_the_build_load_check_starts_zap_as_a_scan_does_and_leaves_no_file(tmp_path, monkeypatch, capsys):
     w = load_active()
-    zap = loaded(FORTY_SEVEN)
+    zap = loaded(SEVENTY)
     rc, cmd, work = run_self_check(w, tmp_path / "47", monkeypatch, zap)
     out, err = capsys.readouterr()
-    assert rc == 1 and out == "" and "ZAP has loaded 47 active rules, and not 40018 (policy lab-1)" in err, err
+    assert rc == 1 and out == "" and "ZAP has loaded 70 active rules, and not 40018 (policy lab-1)" in err, err
     assert not work.exists()
     # It reads the list of loaded rules and shuts ZAP down; nothing is scanned and no target is named.
     assert zap.calls == [("ascan", "scanners", {}), ("core", "shutdown", {})]
-    zap = loaded((*FORTY_SEVEN, "40018"))
+    zap = loaded((*SEVENTY, "40018"))
     rc, cmd, work = run_self_check(w, tmp_path / "48", monkeypatch, zap)
     out, err = capsys.readouterr()
-    assert rc == 0 and out == "" and "ZAP has loaded every rule of every policy: 40018" in err, err
-    # The load check reads the rules twice: once for the per-policy coverage, once to hold the beta add-on to its one rule.
+    assert rc == 0 and out == "" and "ZAP has loaded every rule of every policy: 0, 10045, " in err and " 40018, " in err, err
+    # The load check reads the rules twice: once for the per-policy coverage, once to hold the beta add-on to the rules named.
     assert not work.exists() and zap.calls == [("ascan", "scanners", {}), ("ascan", "scanners", {}), ("core", "shutdown", {})]
     # ZAP starts as a scan starts it, oast's settings included: the same line, but for the run's key and folder and
     # Java's performance data file, which the check turns off so that its folder in /tmp is not left in the image.
@@ -2139,7 +2501,7 @@ def test_the_build_load_check_starts_zap_as_a_scan_does_and_leaves_no_file(tmp_p
     def down():
         raise w.ScanError("ZAP's API did not answer in 240 seconds")
 
-    zap = loaded((*FORTY_SEVEN, "40018"))
+    zap = loaded((*SEVENTY, "40018"))
     rc, _, work = run_self_check(w, tmp_path / "down", monkeypatch, zap, up=down)
     out, err = capsys.readouterr()
     assert rc == 1 and out == "" and "ZAP's API did not answer" in err and not work.exists()
@@ -2220,10 +2582,9 @@ def self_check_stub(policies, says, code=0, leaves=None, runs=None):
 @pytest.mark.skipif(sys.platform != "linux", reason=CONTAINER_ONLY)
 def test_the_active_load_check_step_passes_on_its_positive_line_exit_0_and_no_folder_left(tmp_path):
     w = load_active()
-    # The positive line names every rule of every policy, sorted: the SQL injection rule and the callback server-side
-    # request forgery rule.
+    # The positive line names every rule of every policy, sorted as text.
     line = LOADED + ", ".join(sorted({r for rules in w.POLICIES.values() for r in rules}))
-    assert line == LOADED + "40018, 40046"
+    assert line.count(",") == 53 and line.startswith(LOADED + "0, 10045, 10048, ") and " 40018, " in line and " 40046, " in line
     stubs = stub(tmp_path / "knight", "active.py", self_check_stub(w.POLICIES, line))
     ran = run_step(build_step("zap-active", "active.py", "--self-check"), tmp_path, stubs)
     assert ran.returncode == 0, ran.stderr
@@ -2495,7 +2856,7 @@ def load_check_fakes(w, monkeypatch, zap, proc=None, log=b""):
 # the container's own name, read back as ZAP starts.
 def test_the_load_check_hands_zap_a_hosts_file_of_one_line(tmp_path, monkeypatch, capsys):
     w = load_active()
-    seen = load_check_fakes(w, monkeypatch, loaded((*FORTY_SEVEN, "40018")))
+    seen = load_check_fakes(w, monkeypatch, loaded((*SEVENTY, "40018")))
     assert w._load_check(str(tmp_path)) == 0
     [(cmd, hosts)] = seen
     assert f"-Djdk.net.hosts.file={tmp_path / 'hosts'}" in cmd
@@ -2512,11 +2873,11 @@ LONG_LOG = HEAD_MARK + b"." * (5000 - len(HEAD_MARK) - len(TAIL_MARK)) + TAIL_MA
 # scan's own failure path reads its log the same way, and is held to the same.
 def test_a_failed_load_check_or_scan_shows_the_last_2048_bytes_of_zaps_log(tmp_path, monkeypatch, capsys):
     w = load_active()
-    load_check_fakes(w, monkeypatch, loaded(FORTY_SEVEN), log=LONG_LOG)
+    load_check_fakes(w, monkeypatch, loaded(SEVENTY), log=LONG_LOG)
     assert w._load_check(str(tmp_path)) == 1
     err = capsys.readouterr().err
     reason, tail = err.split("\n", 1)
-    assert reason.startswith("zap active: the load check failed: ZAP has loaded 47 active rules, and not 40018"), err
+    assert reason.startswith("zap active: the load check failed: ZAP has loaded 70 active rules, and not 40018"), err
     assert tail.encode() == LONG_LOG[-2048:] and TAIL_MARK in tail.encode() and HEAD_MARK not in err.encode()
 
     w = load_active()
@@ -2560,7 +2921,7 @@ class ScriptedProc:
 # the wait after the kill deleted: on every path ZAP has exited before self_check removes the folder it writes to.
 # The process's exit is scripted and the removal records whether it had exited, so no mutant passes by chance.
 @pytest.mark.parametrize("stops", [True, False], ids=["exits-on-shutdown", "killed-after-the-wait"])
-@pytest.mark.parametrize("ids", [(*FORTY_SEVEN, "40018"), FORTY_SEVEN], ids=["passes", "fails"])
+@pytest.mark.parametrize("ids", [(*SEVENTY, "40018"), SEVENTY], ids=["passes", "fails"])
 def test_zap_has_exited_before_the_load_checks_folder_is_removed(tmp_path, monkeypatch, capsys, stops, ids):
     w = load_active()
     work = tmp_path / "zap-check-x"
@@ -2674,7 +3035,7 @@ def test_a_scan_whose_zap_will_not_stop_after_its_report_exits_0_after_a_bounded
     # The bound and shape are read from _load_check itself, on a ZAP that dies once waited after the
     # kill, so a change to either teardown that the other does not share fails here.
     lc_proc = ScriptedProc(stops=False)
-    load_check_fakes(w, monkeypatch, loaded((*FORTY_SEVEN, "40018")), proc=lc_proc)
+    load_check_fakes(w, monkeypatch, loaded((*SEVENTY, "40018")), proc=lc_proc)
     (tmp_path / "lc").mkdir()
     assert w._load_check(str(tmp_path / "lc")) == 0
     capsys.readouterr()
@@ -3125,17 +3486,26 @@ def test_a126_a_spider_that_took_its_whole_time_is_cut_though_zap_says_100(answe
     {"passive_whole": False, "passive_left": -1, "spider_cut": False},
     {"passive_whole": "no", "spider_cut": False},
     {"passive_whole": False, "spider_cut": False, "note": "x"},
+    {"passive_whole": False, "spider_cut": False, "attack_cut": "yes"},
+    {"passive_whole": False, "spider_cut": False, "attack_cut": None},
     {"spider_cut": False},
     [],
-], ids=["whole-with-left", "not-whole-with-none", "whole-with-no-count", "below-zero", "word", "extra-key", "missing-key", "not-a-mapping"])
+], ids=["whole-with-left", "not-whole-with-none", "whole-with-no-count", "below-zero", "word", "extra-key", "attack-word", "attack-none", "missing-key", "not-a-mapping"])
 def test_a126_a_knight_scan_key_out_of_shape_refuses_the_report(block):
     data = raw({**report(alert()), "knightScan": block})
     with pytest.raises((parse.ParseError, parsers.FieldError)):
         parsers.parse_summarized("zap_json_v1", data)
 
 
+def test_the_parser_itself_refuses_a_word_of_the_scan_it_does_not_know():
+    # The declaration behind it (parsers.SUMMARIES) refuses one too, so the parser's own check is held here by itself.
+    data = raw({**report(alert()), "knightScan": {"passive_whole": False, "spider_cut": False, "attack_cut": True, "note": True}})
+    with pytest.raises(parse.ParseError, match="knightScan is not a mapping"):
+        parse.zap_summarized_v1(data)
+
+
 def test_a126_a_report_with_no_knight_scan_key_gives_an_empty_summary():
-    # zap-active's and an older baseline's report: the alerts as before, and nothing to note.
+    # An older image's report: the alerts as before, and nothing to note.
     data = raw(report(alert()))
     assert parsers.parse_summarized("zap_json_v1", data) == (parsers.parse("zap_json_v1", data), {})
 
@@ -5860,7 +6230,7 @@ def test_an_active_scan_whose_spider_was_cut_has_no_sound_count(monkeypatch, sec
     zap = CountedZap()
     zap.views[("spider", "status")] = {"status": progress}
     summary = w.scan(aargs(w), zap)
-    assert summary["requests"] == pair and summary["spider_stopped_at_limit"] is (progress == "40")
+    assert summary["requests"] == pair and summary["spider_stopped_at_limit"] is (pair is None)
 
 
 class ListedZap(CountedZap):
@@ -6214,6 +6584,69 @@ def test_an_active_scan_says_what_its_target_refused_by_status(tmp_path, monkeyp
     assert counts_module().said_counts_v1(out.encode()) == [{**want, "extraports": None}]
 
 
+class BareZap(KeepingZap, CountedZap):
+    """A scan whose rules ask for addresses of their own or change a header, so no request of theirs carries a value of a page."""
+
+
+def bare_scan(w, policy, statuses, ran=3):
+    held = [{**origin_message(n, status), "id": str(n)} for n, status in enumerate((OK, *statuses), 1)]
+    zap = BareZap(spider=held[:1], scan=held[1:])
+    zap.ran = ("Complete", ran)
+    return w.scan(aargs(w, policy=policy), zap)["requests"]
+
+
+@pytest.mark.parametrize("policy", ["look-paths", "look-replies", "known-holes", "requests"])
+def test_a_filter_that_refuses_every_attack_that_carries_no_value_is_named(policy):
+    # A rule that looks for a file a site forgot asks for its address alone. Its refusals were left out as ZAP's own analyser's
+    # are, so a site whose filter stopped every one read as answered in full.
+    w = load_active()
+    asked = 3 * (len(FAMILIES[policy]) + sum(rule in w.ROOT_RULES for rule in FAMILIES[policy]))
+    kept = bare_scan(w, policy, [REFUSED] * asked)
+    assert kept == {"asked": asked, "unanswered": 0, "refused": {"403": asked}, "blocked": True}
+    # One the target answered is one it did not refuse, and a page that is not there is an answer.
+    assert bare_scan(w, policy, [REFUSED] * (asked - 1) + ["HTTP/1.1 404 Not Found"]) == {"asked": asked, "unanswered": 0, "refused": {"403": asked - 1}, "blocked": False}
+    assert bare_scan(w, policy, ["HTTP/1.1 404 Not Found"] * asked) == {"asked": asked, "unanswered": 0}
+
+
+@pytest.mark.parametrize("policy", ["look-paths", "look-replies", "known-holes", "requests"])
+def test_a_site_that_answered_one_attack_is_never_called_blocked(policy):
+    # ZAP lists a few test requests of its own as the scan's. Refused as well, they stood in the place of the one attack the site
+    # answered, such as a hidden file it gave away, and the scan read as refused throughout.
+    w = load_active()
+    asked = 3 * (len(FAMILIES[policy]) + sum(rule in w.ROOT_RULES for rule in FAMILIES[policy]))
+    assert bare_scan(w, policy, [REFUSED] * (asked - 1 + 3) + [OK]) == {"asked": asked, "unanswered": 0, "refused": {"403": asked - 1}, "blocked": False}
+    # An attack the application failed on was answered too.
+    assert bare_scan(w, policy, [REFUSED] * (asked + 3) + ["HTTP/1.1 500 Internal Server Error"])["blocked"] is False
+    assert bare_scan(w, policy, [REFUSED] * (asked + 3)) == {"asked": asked, "unanswered": 0, "refused": {"403": asked}, "blocked": True}
+
+
+@pytest.mark.parametrize("policy", ["lab-1", "xss", "look-paths", "look-replies", "known-holes", "requests"])
+def test_a_gateway_that_let_one_attack_through_is_never_said_to_have_stopped_them_all(policy):
+    # The same with a gateway's replies: the ones to ZAP's own test requests stood in the place of the attack the site answered, so
+    # every attack read as unanswered.
+    w = load_active()
+    rules = w.POLICIES[policy]
+    asked = 3 * (len(rules) + sum(rule in w.ROOT_RULES for rule in rules))
+    # An attack carries a value, and ZAP's own two test requests carry none.
+    answered, stopped = ({**origin_message(1, status), "requestHeader": f"GET {PROBE_ORIGIN}/a?q=1%27 HTTP/1.1\r\nHost: juice-shop.lab.test\r\n\r\n"} for status in (OK, DOWN))
+    assert w.carries_a_value(answered) and not w.carries_a_value(origin_message(1, DOWN))
+
+    def said(*replies):
+        held = [origin_message(n, status) if isinstance(status, str) else {**status, "id": str(n)} for n, status in enumerate((OK, *replies), 1)]
+        zap = BareZap(spider=held[:1], scan=held[1:])
+        zap.ran = ("Complete", 3)
+        return w.scan(aargs(w, policy=policy), zap)["requests"]
+
+    assert said(*[stopped] * (asked - 1), DOWN, DOWN, answered) == {"asked": asked, "unanswered": asked - 1, "refused": {"503": asked - 1}, "blocked": False}
+    assert said(*[stopped] * asked, DOWN, DOWN) == {"asked": asked, "unanswered": asked, "refused": {"503": asked}, "blocked": True}
+
+
+@pytest.mark.parametrize("policy", ["lab-1", "xss", "code", "query", "files", "sql-time"])
+def test_a_refusal_of_zaps_own_analyser_is_still_none_of_the_rules(policy):
+    # Every rule of these sends its attack in a value, so a request with none is the analyser's.
+    assert bare_scan(load_active(), policy, [REFUSED] * 2 + [OK] * 9) == {"asked": 3 * len(FAMILIES.get(policy, ("40018",))), "unanswered": 0}
+
+
 def test_an_attack_the_application_failed_on_is_no_refusal(tmp_path, monkeypatch, capsys):
     # A 500 to an injection is what a rule looks for. New: it holds the exception the wrapper makes.
     rc, _cmd = run_active(w := load_active(), tmp_path, monkeypatch, CountedZap(scan=(BROKEN,) * 40), proc_tables(tmp_path))
@@ -6461,3 +6894,24 @@ def test_a_baseline_that_lost_a_page_says_nothing_was_alike(monkeypatch):
     zap = stub_zap(w, [sent("/robots.txt"), sent("/")], sent_counts={f"{SEND}.success": "2", f"{SEND}.failure": "1"})
     w.sends(zap)
     assert w.requests_pair(wargs(w), zap, (0, 0), True) == {"asked": 3, "unanswered": 1}
+
+
+def test_the_practice_site_reads_the_report_the_wrapper_prints(tmp_path, monkeypatch, capsys):
+    # The wrapper ends what it prints with its count, so the whole of it is no JSON document. The site runs inside the image alone,
+    # so nothing else shows here that the two agree.
+    w = load_active()
+    spec = importlib.util.spec_from_file_location("zap_policy_target", ROOT / "tests" / "live" / "zap_policy_target.py")
+    site = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(site)
+    rc, _cmd = run_active(w, tmp_path, monkeypatch, CountedZap(), proc_tables(tmp_path))
+    out, err = capsys.readouterr()
+    assert rc == 0 and site.report_of(out.encode())["@programName"] == "ZAP", err
+
+
+def test_the_live_policy_tests_name_every_rule_of_every_plain_policy():
+    """A rule added to a policy with no weak page of its own would never be shown to work, so the two lists are held together."""
+    w = load_active()
+    assert list(zappolicies.WEAK) == [name for name in w.POLICIES if name != w.OAST_POLICY]
+    for policy, pages in zappolicies.WEAK.items():
+        assert set(pages) | (zappolicies.QUIET & set(w.POLICIES[policy])) == set(w.POLICIES[policy]) and not set(pages) & zappolicies.QUIET, policy
+    assert set(zappolicies.BARE) | set(zappolicies.WAITS) <= set(zappolicies.WEAK)

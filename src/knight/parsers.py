@@ -1290,11 +1290,11 @@ SUMMARIES: dict[str, tuple[Callable[[bytes], dict[str, Any]], dict[str, Field]]]
     # A crawl's says why it stopped early, and holds nothing when it did not.
     "scrapling_crawl_v1": (scrapling_crawl_summarized_v1, {"stopped": _words(CRAWL_STOPPED, nullable=False, optional=True)}),
     # A ZAP report's knightScan key: empty for a report with none, else whether the passive scan was whole, its
-    # queue's count when ZAP gave one, and whether the spider was cut, so a scan that was not whole keeps its alerts
+    # queue's count when ZAP gave one, and whether the spider or an attack scan was cut, so a scan that was not whole keeps its alerts
     # and is read as not whole (run.note_summary's zap_scan, report._zap_cut).
     "zap_json_v1": (zap_summarized_v1,
                     {"passive_whole": Field("bool", optional=True), "passive_left": Field("int", optional=True),
-                     "spider_cut": Field("bool", optional=True)}),
+                     "spider_cut": Field("bool", optional=True), "attack_cut": Field("bool", optional=True)}),
     # The disguised crawl's stop, handed on the same way (a Low): its word of parse.STEALTH_STOPPED.
     "stealth_crawl_v1": (stealth_crawl_summarized_v1,
                          {"stopped": BOOL, "reason": _words(STEALTH_STOPPED), "done": INT, "listed": INT}),

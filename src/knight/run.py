@@ -5464,7 +5464,7 @@ def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: 
     A crawl's summary, which holds something only when the crawl stopped early, becomes the record's `crawl_stopped`.
 
     A ZAP report's summary joins the record's `zap_scan` note instead: whether its passive scan was whole, its
-    queue's count, whether its spider was cut. The scan stays done with every alert; the report names it not scanned
+    queue's count, whether its spider or its attack was cut. The scan stays done with every alert; the report names it not scanned
     whole (report._zap_cut)."""
     if summary is not None and parser == "scrapling_crawl_v1":
         extra["crawl_stopped"] = [{"reason": summary["stopped"]}]
