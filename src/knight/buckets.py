@@ -63,9 +63,10 @@ def judged(envs: list[dict[str, Any]], bucket: str) -> dict[str, str]:
     """`exists`, `listing` and `permissions`, each yes, no or not known, and `elsewhere` when the store sent the caller on.
 
     `listing` is no when a stranger cannot list the files. Whether a stranger can read a file whose name it knows was not
-    looked at, and nothing here says so. Two HEADs that speak against each other settle nothing. Nor does a HEAD by itself, whatever it
-    says: it has no word of the store's with it, and something in front of the store can answer so for every name. It counts
-    beside an answer to the question for the list that the store itself gave (_own_word)."""
+    looked at, and nothing here says so. Two HEADs that speak against each other settle nothing. Nor does a HEAD by itself that says
+    a bucket is there, open or closed: it has no word of the store's with it, and something in front of the store can answer so for every name. It counts
+    beside an answer to the question for the list that the store itself gave (_own_word). A HEAD's 404 with nothing asked after it is
+    the answer that no bucket of the name is there."""
     first, rights, last = asked(envs)
     google = bucket.startswith(GOOGLE)
     said = _own_word(rights, google)

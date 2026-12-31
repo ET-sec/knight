@@ -4549,6 +4549,9 @@ def test_every_top_level_field_of_the_schema_is_printed_or_named_as_granting_not
         else:
             assert a != b, field
     assert tuple(defs["osint"]["properties"]) == scope.OSINT_KEYS
+    # Each list of buckets stands on the signing screen under its own name, as Knight's word and not as a key it does not know.
+    shown = scope.summary(SUMMARY_BASE | {"osint": {"excluded_buckets": ["example-files"], "decoy_buckets": ["example-trap"]}})
+    assert "osint excluded_buckets ['example-files'], decoy_buckets ['example-trap']" in shown
     body = defs["scope"]["properties"]
     assert tuple(body["model_policy"]["enum"]) == scope.MODEL_POLICIES and tuple(body["web_daemon"]["enum"]) == scope.WEB_DAEMONS
 
