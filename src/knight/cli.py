@@ -1244,6 +1244,16 @@ def _finder_lines(result: run.Result | osint.Result) -> list[str]:
     return [*lines, f"check that {both}, is the page you meant: a block page or a sign-in form that answers 200 reads the same"]
 
 
+def _kept_lines(result: run.Result | osint.Result) -> list[str]:
+    """The line beneath a finished call of a tool Knight has no reader for: what was kept, and that nothing was read out of it."""
+    records = getattr(result, "kept_output", None)
+    if not records:
+        return []
+    kept = records[0]
+    return [f"its output is sealed as it came, {kept['bytes']} bytes in {kept['lines']} lines{'' if kept['text'] else ', not text'}; Knight has no "
+            "reader for this tool, so it made no finding of it and says nothing of what it holds"]
+
+
 def _cleanup_lines(result: run.Result | osint.Result) -> list[str]:
     """The lines beneath a call's status when its daemon did not confirm its containers were removed: the record's
     `cleanup` text, cleaned through t(), then the two commands that clear what may still run. A call that finished
@@ -1441,7 +1451,7 @@ def _run(args: argparse.Namespace) -> int:
                 print(f"{n:>3}  {'held':<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {HEED_HELD}")
                 continue
             print(f"{n:>3}  {r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {t('; '.join(r.reasons))}")
-            for line in [*_note_lines(r), *_finder_lines(r), *_cleanup_lines(r), *_earlier_left_lines(r, chains)]:
+            for line in [*_note_lines(r), *_finder_lines(r), *_kept_lines(r), *_cleanup_lines(r), *_earlier_left_lines(r, chains)]:
                 print(f"       {line}")
             # A call that ended unstopped on knight-net's daemon: what may still stand there, beneath its row and the
             # cleanup lines above, in their indent. An osint lookup's result has no standing, since it runs no container.
@@ -1502,7 +1512,7 @@ def _run(args: argparse.Namespace) -> int:
         print(f"  - {t(reason)}")
     if gate.down(result.gate_no_answer):
         print(gate.DOWN_LINE)
-    for line in [*_note_lines(result), *_finder_lines(result), *_cleanup_lines(result), *_earlier_left_lines(result)]:
+    for line in [*_note_lines(result), *_finder_lines(result), *_kept_lines(result), *_cleanup_lines(result), *_earlier_left_lines(result)]:
         print(f"  - {line}")
     # A call that ended unstopped on knight-net's daemon: after the cleanup text above, the daemon, and that the daemon
     # takes no further call until it is recreated, in the same list. The status and the exit below are the call's as before.

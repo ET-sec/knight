@@ -59,7 +59,7 @@ statuses, lengths and counts, and a parameter name of 1 to 40 characters of a fi
 list of its own: the parser holds the form, and the run loop holds each name to the list (parse.param_finder_check).
 stealth_crawl_v1's records hold no text a target wrote but a path of the origin in printable ASCII: a status, a title's
 digest and counts, beside the driver's own user agent held to a user agent's shape in printable ASCII, a digest, true
-and a closed word.
+and a closed word. kept_output_v1's record, of a tool Knight has no reader for, holds two counts and true or false.
 
 An OSINT parser returns facts of several kinds and a set of counts, which
 OSINT_FACTS and OSINT_COUNTS declare in the same style, and check_facts holds
@@ -969,6 +969,10 @@ FIELDS["param_finder_v1"] = {
     "unresolved": INT,
 }
 
+# The one record of an output Knight has no reader for (parse.kept_output_v1): its size, its count of lines and whether it is
+# text. No key holds a word of it.
+FIELDS["kept_output_v1"] = {"bytes": INT, "lines": INT, "text": BOOL}
+
 # One record for each page line of the disguised crawl (parse.stealth_crawl_v1): the path of the origin,
 # its status or null, whether it loaded in time, whether the driver gave up its tab, the title's
 # SHA-256 or null, the requests it made and how many of those
@@ -1282,6 +1286,8 @@ _FAMILIES = {
     # The variant's two runs are each read by workflow_v1's own readers, so one corpus holds both.
     "workflow_variant_v1": "workflow",
     "nuclei_jsonl_v1": "nuclei",
+    # It keeps no text, so the hostile texts of the port scan's family, each a whole output, show that.
+    "kept_output_v1": "banners",
 }
 
 # The OSINT parsers, after the tool ones. Each returns facts of several kinds where a tool parser returns records of

@@ -1677,6 +1677,7 @@ def _hostile():
         "workflow_v1": workflow_docs,
         "workflow_variant_v1": variant_docs,
         "nuclei_jsonl_v1": nuclei_docs,
+        "kept_output_v1": [value.encode() for value in fields],
     }
 
 
@@ -1790,11 +1791,12 @@ def test_the_tool_parsers_confined_return_what_they_return_in_process(name, chil
     # a disguised crawl record a path and a user agent in printable ASCII, hashes, counts, true and a closed word,
     # and a workflow record closed words, counts, true or false and a path template in a fixed ASCII set, and a
     # nuclei record a template id and a severity of closed sets, CVE and CWE ids of ASCII shapes, counts and two hashes,
-    # and a parameter finder record a host, a name of a fixed ASCII set, closed words, statuses, lengths and counts.
+    # and a parameter finder record a host, a name of a fixed ASCII set, closed words, statuses, lengths and counts, and the
+    # record of an output with no reader two counts and true or false.
     assert beyond_ascii or name in ("garak_report_v1", "agent_scan_inspect_v1", "mcp_fuzz_v1", "mcp_call_v1", "agent_platform_v1",
                                     "callback_v1", "canary_plant_v1", "pyrit_attack_v1", "invoke_atomic_v1", "signin_v1",
                                     "confirm_v1", "api_map_v1", "swap_v1", "swaplist_v1", "seed_v1", "upgrade_v1", "smugglex_json_v1",
-                                    "wcvs_json_v1", "stealth_crawl_v1", "workflow_v1", "workflow_variant_v1", "nuclei_jsonl_v1", "param_finder_v1"), name
+                                    "wcvs_json_v1", "stealth_crawl_v1", "workflow_v1", "workflow_variant_v1", "nuclei_jsonl_v1", "param_finder_v1", "kept_output_v1"), name
     # Every parse, the refused ones too, ran in a child of its own.
     assert len(children) == parses and [pid for pid in children if pid in (None, os.getpid())] == []
 

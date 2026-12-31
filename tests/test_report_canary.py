@@ -467,6 +467,8 @@ LISTED = {
     "mail_posture_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
     "censys_host_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
     "shodan_host_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
+    "kept_output_v1": ("its record goes to the field kept_output, and holds two counts and a yes or no of an output Knight has no reader for, "
+                       "so no section reads it"),
     "nuclei_jsonl_v1": ("its records go to the field nuclei_matches, which no module under src/knight but parse, parsers and run "
                         "names, so no section reads it"),
     "canary_plant_v1": ("its records go to the field canary_documents, which no module under src/knight but parse, run, verifier and findings "
@@ -539,7 +541,7 @@ def test_every_lane_source_and_parser_has_a_canary_record(made):
             # The modules each such field may be named in, and no other: M6 1.4's atomic_runs is read by none, and
             # declared in parsers.py's corpus families as well, and so is web_checks, of which asked.py reads
             # since knight.report/14 the two proxy counts, and cli.py names the field to print the parameter finder's result under its call, and whether a status is there, and hands the report numbers alone.
-            allowed = {"invoke_atomic_v1": ("parse.py", "parsers.py", "run.py"), "smugglex_json_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py"),
+            allowed = {"invoke_atomic_v1": ("parse.py", "parsers.py", "run.py"), "kept_output_v1": ("cli.py", "parse.py", "parsers.py", "run.py"), "smugglex_json_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py"),
                        "wcvs_json_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py")}.get(parser, ("parse.py", "run.py", "verifier.py", "findings.py", "graph.py"))
             readers = [p.name for p in sorted((ROOT / "src" / "knight").rglob("*.py"))
                        if entry.record_field in p.read_text(encoding="utf-8") and p.name not in allowed]
