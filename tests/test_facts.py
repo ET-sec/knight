@@ -809,3 +809,42 @@ def test_every_real_workflow_sets_permissions_at_its_top():
     assert ".github/workflows/tool-freshness.yml" in files and facts.CI_FILE in files
     for file in files:
         assert facts.yaml.safe_load((REPO / file).read_text(encoding="utf-8")).get("permissions") is not None, file
+
+
+def test_a_pattern_is_passed_over_only_on_a_page_that_lacks_what_every_match_holds():
+    held = facts._always_holds
+    assert held(r"\b(two|three|\d+) fresh Sessions") == " fresh sessions"
+    assert held(r"(?:with|has) the same (\w+) fields") == " the same "
+    assert held(r"\b(\d+)[ -]day cooldown") == "day cooldown"
+    # A part that may be absent, or that has another form, is never relied on.
+    assert held(r"(\d+)(?: days)?") == held(r"(?:one|two) (?:cats|dogs)").strip() == held(r"(\d+)x*") == ""
+    assert held(r"caf\u00e9 (\d+)") == "caf"
+    # A pattern re refuses is left for the scan to run, and to refuse as before.
+    assert held("(") == ""
+    for pattern, page in ((r"(\d+) KiB", "12 kib"), (r"(\d+) sinks", "3 \u017fin\u212as"), (r"(\d+) IN", "4 \u0131n")):
+        assert facts.re.search(pattern, page, facts.re.IGNORECASE)
+        assert facts.FOLDS_TO_ASCII.search(page) or held(pattern) in page.lower()
+
+
+def test_every_pattern_of_the_registry_finds_what_it_found_on_every_page():
+    errors: list[str] = []
+    patterns = [p for fact in facts.load(errors).values() for p in fact.get("untagged", [])]
+    assert errors == [] and patterns
+    for path in facts.prose_files():
+        text = path.read_text(encoding="utf-8")
+        plain = facts.strip_markers(text)[0]
+        if not facts.FOLDS_TO_ASCII.search(plain):
+            for pattern in patterns:
+                if facts._always_holds(pattern) not in plain.lower():
+                    assert not facts.re.search(pattern, plain, facts.re.IGNORECASE | facts.re.MULTILINE), (path, pattern)
+
+
+@pytest.mark.parametrize("text", ["after 10", "after 1,200.5", "after 10\n", "x10", "v1.2.3-rc1", "(10", "ten", "10 ", "", "\n",
+                                  "a\u0663", "\u00e910", "1\n2\n", "10\n\n", "-3", "..4", "a.b.c1"])
+def test_the_value_before_a_marker_is_found_from_where_it_can_begin(text):
+    for before in ("", "one 1 ", "9.", "9\n"):
+        page = before + text + "<!--fact:ttl-->"
+        end = page.index("<!--")
+        for pattern in facts.VALUE_BEFORE.values():
+            whole, near = pattern.search(page, 0, end), pattern.search(page, facts._value_from(page, end), end)
+            assert (whole and whole.span()) == (near and near.span())

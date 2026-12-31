@@ -486,9 +486,11 @@ def test_the_tests_store_keeps_no_error_and_names_every_rule_the_asks_read(tmp_p
         assert refused.value.filename == name
     # Every outside name the asks read, through each function of check_repo.py they call, is a function or class of that file, a
     # builtin, one of three modules' names, or a rule in the key. So a constant of any kind that is none of these is seen.
+    # `_kept` is no rule: it is what a run of the checker as a program keeps, and None in every checker a test loads.
     source = ast.parse((REPO / "scripts/check_repo.py").read_text(encoding="utf-8"))
     functions = {n.name: n for n in source.body if isinstance(n, ast.FunctionDef)}
-    known = {*functions, *(n.name for n in source.body if isinstance(n, ast.ClassDef)), *dir(builtins), "ast", "livemods", "NamedTuple"}
+    known = {*functions, *(n.name for n in source.body if isinstance(n, ast.ClassDef)), *dir(builtins), "ast", "livemods", "NamedTuple", "_kept"}
+    assert check_repo._kept is None
 
     def reads(function):  # less the names it binds itself: _reaches holds a local `docs`, and docs() is another function
         names = [n for n in ast.walk(function) if isinstance(n, ast.Name)]

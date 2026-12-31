@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import ast
 import fnmatch
+import functools
 import json
 import os
 import re
@@ -407,6 +408,35 @@ def strip_markers(text: str) -> tuple[str, list[int]]:
     return "".join(kept), where
 
 
+# The letters outside ASCII that re.IGNORECASE matches with an ASCII one: the long s, the dotless i, the dotted capital I
+# and the Kelvin sign. A page that holds one is read by every pattern.
+FOLDS_TO_ASCII = re.compile("[\u017f\u0131\u0130\u212a]")
+
+
+@functools.lru_cache(maxsize=None)
+def _always_holds(pattern: str) -> str:
+    """The longest run of ASCII characters every match of `pattern` holds, in lower case, or "" when none is sure.
+
+    Only the characters at the top of the pattern count, side by side: one in a group, a choice or a repeat may be absent.
+    They are read from the parser re itself compiles with. It is no public part of Python, so where it is missing or
+    answers another way the pattern is simply run on every page."""
+    try:
+        parts = [(str(op), value) for op, value in re._parser.parse(pattern, re.IGNORECASE | re.MULTILINE)]  # type: ignore[attr-defined]
+        letters = "".join(chr(value) if op == "LITERAL" and value < 128 else "\0" for op, value in parts)
+    except Exception:  # noqa: BLE001 - a pattern it cannot read is compiled, and refused, where it is run
+        return ""
+    return max(letters.split("\0"), key=len).lower()
+
+
+def _value_from(text: str, end: int) -> int:
+    """Where the run of characters a VALUE_BEFORE pattern can match before `end` begins. Each pattern ends at `$`, which
+    also matches before a last new line, so one is stepped over."""
+    at = end - 1 if text[end - 1:end] == "\n" else end
+    while at and (text[at - 1].isalnum() or text[at - 1] in ".,+-"):
+        at -= 1
+    return at
+
+
 def scan(facts: dict, path: Path, errors: list[str], fix: bool, tag: bool) -> str:
     text = path.read_text(encoding="utf-8")
     where = rel(path)
@@ -432,7 +462,7 @@ def scan(facts: dict, path: Path, errors: list[str], fix: bool, tag: bool) -> st
             errors.append(f"{at}: marker {name} sits inside inline code or an HTML tag, where it shows")
             continue
         fact = facts[name]
-        before = VALUE_BEFORE[fact["format"]].search(text, 0, m.start())
+        before = VALUE_BEFORE[fact["format"]].search(text, _value_from(text, m.start()), m.start())
         if not before:
             errors.append(f"{at}: marker {name} has no {fact['format']} right before it")
             continue
@@ -446,8 +476,11 @@ def scan(facts: dict, path: Path, errors: list[str], fix: bool, tag: bool) -> st
     # marker can neither hide a copy nor stop a pattern from matching.
     plain, index = strip_markers(text)
     found: dict[int, set[str]] = {}
+    folded = None if FOLDS_TO_ASCII.search(plain) else plain.lower()
     for name, fact in facts.items():
         for pattern in fact.get("untagged", []):
+            if folded is not None and _always_holds(pattern) not in folded:
+                continue
             for m in re.finditer(pattern, plain, re.IGNORECASE | re.MULTILINE):
                 if m.start(1) < 0 or m.end(1) == m.start(1):
                     continue

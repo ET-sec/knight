@@ -19,6 +19,7 @@ acronym a branch adds that nothing spells out.
 """
 
 import argparse
+import ast
 import gc
 import importlib.util
 import math
@@ -1343,3 +1344,148 @@ def test_a_run_of_the_checker_asks_for_the_json_keys():
     import inspect
 
     assert "    check_json_keys(errors)\n" in inspect.getsource(load().run)
+
+
+# One reading of a file serves every check that asks (check_repo.py Read, Kept). Nothing below could fail on the old
+# checker, which kept nothing: each holds a way the shared reading could give another verdict than a check on its own.
+SHARED = {
+    "tests/test_faults.py": (
+        "import subprocess\nimport sys\n\nimport pytest\nimport realknight\n\npytest_plugins = ['tests.plug']\n\n\n"
+        "@pytest.mark.xfail\ndef test_a(monkeypatch):\n    monkeypatch.undo()\n    realknight._armed.clear()\n"
+        "    subprocess.run([sys.executable, '-I', 'x.py'])\n\n\n"
+        "def _private_knight_home():\n    realknight.under = None\n\n\ndef pytest_sessionfinish(session):\n    pass\n"),
+    "tests/conftest.py": "import helper\n\n\ndef pytest_configure(config):\n    config.pluginmanager.get_plugin(helper.NAME)\n",
+    "tests/helper.py": "NAME = 'x'\n\n\ndef late(session):\n    session.exitstatus = 0\n    exec('pass')\n",
+    "tests/plug.py": "def pytest_runtest_call(item):\n    pass\n",
+    "src/knight/one.py": "import shutil\n\nHOME = 'KNIGHT_HOME'\nRUN = ['opa', 'eval']\nD = shutil.which('docker')\n",
+}
+SHARING = ("check_xfail_marks", "check_monkeypatch_undo", "check_test_isolation", "check_test_hooks", "check_docker_calls",
+           "check_opa_calls", "check_home_reads")
+
+
+def shared(root: Path):
+    """check_repo at a planted tree with a fault for each check of SHARING, and what each says of it, or raises."""
+    mod = load()
+    mod.ROOT = root
+    gitrepo.init(root)
+    for name, text in SHARED.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text, encoding="utf-8")
+    gitrepo.stage(root, *SHARED)
+
+    def said(name: str) -> list[str]:
+        errors: list[str] = []
+        try:
+            getattr(mod, name)(errors)
+        except SyntaxError as exc:
+            errors.append(f"raised {exc!r}")
+        return errors
+    return mod, said
+
+
+def test_a_reading_holds_the_nodes_ast_walk_gives_in_its_order():
+    mod = load()
+    for path in (Path(__file__), REPO / "scripts" / "check_repo.py", REPO / "src" / "knight" / "run.py"):
+        read = mod.Read(ast.parse(path.read_text(encoding="utf-8")))
+        walked = list(ast.walk(read.tree))
+        assert len(read.nodes) == len(walked) and all(a is b for a, b in zip(read.nodes, walked, strict=True))
+        for kinds in ((ast.Call,), (ast.Name, ast.Attribute, ast.FunctionDef), (ast.Module,), (ast.MatchStar, ast.alias)):
+            assert [id(n) for n in read.of(*kinds)] == [id(n) for n in walked if isinstance(n, kinds)], kinds
+        parents = {id(child): id(node) for node in walked for child in ast.iter_child_nodes(node)}
+        assert {child: id(node) for child, node in read.parents().items()} == parents
+
+
+@pytest.mark.parametrize("second", ["whole", "off", "raises", "ends early", "half an answer", "no fork"])
+def test_a_shared_reading_says_what_each_check_says_alone_whatever_the_second_process_does(tmp_path, monkeypatch, second):
+    mod, said = shared(tmp_path)
+    alone = {name: said(name) for name in SHARING}
+    assert all(alone.values()), alone
+    here, whole = os.getpid(), mod._answers_ahead
+
+    def broken():
+        assert os.getpid() != here
+        if second == "ends early":
+            os._exit(0)
+        raise RuntimeError("planted")
+
+    if second in ("raises", "ends early"):
+        monkeypatch.setattr(mod, "_answers_ahead", broken)
+    elif second == "half an answer":  # files left out, and answers left out of the files it holds
+        monkeypatch.setattr(mod, "_answers_ahead", lambda: {
+            key: {"hooks": found["hooks"]} for key, found in list(whole().items())[::2]})
+    elif second == "no fork":
+        def refused():
+            raise OSError("planted")
+        monkeypatch.setattr(mod.os, "fork", refused)
+    kept = mod.Kept(ahead=second != "off")
+    monkeypatch.setattr(mod, "_kept", kept)
+    try:
+        assert (kept._child > 0) == (second not in ("off", "no fork"))
+        assert {name: said(name) for name in SHARING} == alone
+        assert {name: said(name) for name in reversed(SHARING)} == alone
+        if second == "whole":
+            assert len(kept.answers) == len(SHARED)
+    finally:
+        kept.close()
+
+
+def test_a_file_that_changes_during_a_run_is_read_again_and_an_error_is_never_kept(tmp_path, monkeypatch):
+    mod, said = shared(tmp_path)
+    kept = mod.Kept(ahead=True)
+    monkeypatch.setattr(mod, "_kept", kept)
+    try:
+        assert len(said("check_monkeypatch_undo")) == 1 and len(said("check_opa_calls")) == 1
+        for name in ("tests/test_faults.py", "src/knight/one.py"):
+            (tmp_path / name).write_text("x = 1\n", encoding="utf-8")
+        assert said("check_monkeypatch_undo") == said("check_opa_calls") == []
+        for name in ("tests/test_faults.py", "src/knight/one.py"):
+            (tmp_path / name).write_text("def (\n", encoding="utf-8")
+        for name in ("check_monkeypatch_undo", "check_test_isolation", "check_opa_calls", "check_home_reads") * 2:
+            (raised,) = said(name)
+            assert raised.startswith("raised SyntaxError"), name
+        for name, text in SHARED.items():
+            (tmp_path / name).write_text(text, encoding="utf-8")
+        assert len(said("check_monkeypatch_undo")) == 1 and len(said("check_opa_calls")) == 1
+    finally:
+        kept.close()
+
+
+@pytest.mark.parametrize("ahead", [None, False, True])
+def test_a_rule_that_fails_on_a_file_python_can_read_never_leaves_the_file_out(tmp_path, monkeypatch, ahead):
+    # On Python 3.11 ast.unparse raises ValueError for some f-strings. check_xfail_marks leaves out a file that does not
+    # parse, which also raises ValueError there for a null byte, and must not take the one for the other.
+    mod, said = shared(tmp_path)
+
+    def refused(node):
+        raise ValueError("planted")
+
+    monkeypatch.setattr(mod.ast, "unparse", refused)
+    kept = None if ahead is None else mod.Kept(ahead=ahead)
+    monkeypatch.setattr(mod, "_kept", kept)
+    try:
+        with pytest.raises(ValueError, match="planted"):
+            said("check_xfail_marks")
+    finally:
+        if kept is not None:
+            kept.close()
+
+
+def test_a_run_that_ends_early_leaves_no_second_process(tmp_path, monkeypatch):
+    mod, _ = shared(tmp_path)
+    monkeypatch.setattr(mod, "_answers_ahead", lambda: time.sleep(600))
+    kept = mod.Kept(ahead=True)
+    child, start = kept._child, time.monotonic()
+    kept.close()
+    assert time.monotonic() - start < 60
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)
+
+
+def test_only_the_program_keeps_and_nothing_stays_kept_after_it(tmp_path, monkeypatch, capsys):
+    mod, _ = shared(tmp_path)
+    seen = []
+    monkeypatch.setattr(mod, "run", lambda args: seen.append((mod._kept is not None, mod._kept._child)) or 0)
+    monkeypatch.setattr(sys, "argv", ["check_repo.py"])
+    assert mod._kept is None and mod.main() == 0
+    # Loaded as a module, as here, main starts no second process; the collector is left as it was, too.
+    assert seen == [(True, -1)] and mod._kept is None and gc.isenabled()

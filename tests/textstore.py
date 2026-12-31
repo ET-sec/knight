@@ -1,11 +1,12 @@
 """What scripts/check_repo.py learns from a file's text, kept from one ask to the next, for the tests alone.
 
 check_lab_list parses every test module, and check_test_hooks every module under tests/ and src/. The workflow guard asks
-each once a run, so check_repo.py keeps nothing. The tests ask hundreds of times over the whole tree, nearly every file
-unchanged, which took more than half of a unit shard's hour (2026-12-23). `keep` puts a store before the three functions
-that work an answer out from a text alone. Its key is the whole text, the checker's own source and the rules it reads, never
-a path or a time, so a changed file, another checker or a rule a test swaps is asked again. An error is never kept. A
-function a test swaps in a kept checker is not in the key: such a test takes a checker of its own, with no store.
+each once a run, and the checker run as a program keeps its answers only until it ends. The tests ask hundreds of times
+over the whole tree, nearly every file unchanged, which took more than half of a unit shard's hour (2026-12-23). `keep`
+puts a store before the three functions that work an answer out from a text alone. Its key is the whole text, the
+checker's own source and the rules it reads, never a path or a time, so a changed file, another checker or a rule a test
+swaps is asked again. An error is never kept. A function a test swaps in a kept checker is not in the key: such a test
+takes a checker of its own, with no store.
 """
 from __future__ import annotations
 

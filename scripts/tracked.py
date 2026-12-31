@@ -18,6 +18,7 @@ through it.
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 from pathlib import Path, PurePosixPath
 
@@ -52,7 +53,7 @@ def files(root: Path) -> tuple[str, ...]:
     """
     root = _top(Path(root))
     names = {n for n in _git(root, "ls-files", "--cached", "-z").split("\0") if n}
-    return tuple(sorted(n for n in names if (root / n).is_file() and _inside(root, n, names)))
+    return tuple(sorted(n for n in names if _regular(f"{root}/{n}") or ((root / n).is_file() and _inside(root, n, names))))
 
 
 def entries(root: Path) -> tuple[tuple[str, str], ...]:
@@ -80,6 +81,15 @@ def _top(root: Path) -> Path:
         raise TrackedError(f"git ls-files failed in {root}: the repository's top is {top}; "
                            "the repo checks read only files git tracks")
     return root
+
+
+def _regular(path: str) -> bool:
+    """Whether `path` itself is a regular file, asked of the disk once. Every other answer, a link, a name that is gone
+    or one that cannot be read, is left to is_file and _inside: a run lists the files over a hundred times."""
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
 
 
 def _inside(root: Path, name: str, names: set[str]) -> bool:

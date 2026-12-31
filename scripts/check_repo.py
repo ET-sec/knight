@@ -123,19 +123,23 @@ import configparser  # noqa: E402
 import importlib.metadata  # noqa: E402
 import datetime as dt  # noqa: E402
 import fnmatch  # noqa: E402
+import gc  # noqa: E402
 import hashlib  # noqa: E402
 import html  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
+import pickle  # noqa: E402
 import posixpath  # noqa: E402
 import re  # noqa: E402
 import shlex  # noqa: E402
+import signal  # noqa: E402
 import subprocess  # noqa: E402
 import tomllib  # noqa: E402
 import unicodedata  # noqa: E402
+from functools import lru_cache  # noqa: E402
 from collections.abc import Callable, Iterable, Iterator  # noqa: E402
 from pathlib import Path, PurePosixPath  # noqa: E402
-from typing import NamedTuple, TypeVar  # noqa: E402
+from typing import Any, NamedTuple, TypeVar  # noqa: E402
 
 # Run as a program on a Python with no PyYAML, the checker says so in one line on standard output, which the commit
 # hook shows, and ends with exit 1. GuestList has looked for
@@ -4366,6 +4370,168 @@ MARKS = frozenset({"mark", "MARK_GEN"})
 T = TypeVar("T")
 
 
+class Read:
+    """A module's tree and every node in it, in the order ast.walk gives them, walked once for all the rules that ask.
+    No rule changes a tree, so one reading serves them all."""
+
+    def __init__(self, tree: ast.Module) -> None:
+        self.tree = tree
+        self.nodes: list[ast.AST] = [tree]
+        self._places: dict[type, list[int]] = {}
+        self._parents: dict[int, ast.AST] | None = None
+        for place, node in enumerate(self.nodes):  # the list grows as it is read, which is ast.walk's own order
+            self._places.setdefault(node.__class__, []).append(place)
+            for field in node._fields:
+                value = getattr(node, field, None)
+                if isinstance(value, list):
+                    self.nodes.extend([item for item in value if isinstance(item, ast.AST)])
+                elif isinstance(value, ast.AST):
+                    self.nodes.append(value)
+
+    def of(self, *kinds: type) -> list[Any]:
+        """The nodes of these classes, in the order ast.walk gives them. ast.parse makes no node of a subclass."""
+        found = [place for kind in kinds for place in self._places.get(kind, ())]
+        return [self.nodes[place] for place in (sorted(found) if len(kinds) > 1 else found)]
+
+    def parents(self) -> dict[int, ast.AST]:
+        """The node each node sits in, by the id of the node."""
+        if self._parents is None:
+            self._parents = {id(child): node for node in self.nodes for child in ast.iter_child_nodes(node)}
+        return self._parents
+
+
+class Kept:
+    """What one run of the checker as a program has read and worked out, so that no check does the work of another again.
+
+    Five checks read every test file and a dozen every module of src/knight, and parsing and walking the same files again
+    for each took three quarters of a run (2026-12-31). A check still lists and reads its files itself, each time: what is
+    kept is under the file's whole text, never its name or its time, so a file that changes during a run is worked out
+    again. An error is never kept: each check that asks meets it itself.
+
+    With `ahead`, a second process works out the answers for the test files (ASKS) while this one runs the checks before
+    them. It only saves time. Whatever it does not hand over whole, this process works out itself, so it can add no error
+    and hide none."""
+
+    def __init__(self, ahead: bool) -> None:
+        self.answers: dict[bytes, dict[str, Any]] = {}
+        self.code: dict[str, Read] = {}
+        self._child = self._pipe = -1
+        if ahead and hasattr(os, "fork"):
+            self._start()
+
+    def _start(self) -> None:
+        try:
+            out, into = os.pipe()
+        except OSError:
+            return
+        try:
+            child = os.fork()
+        except OSError:
+            os.close(out)
+            os.close(into)
+            return
+        if child == 0:
+            done = 1
+            try:
+                os.close(out)
+                with os.fdopen(into, "wb") as pipe:
+                    pickle.dump(_answers_ahead(), pipe, protocol=pickle.HIGHEST_PROTOCOL)
+                done = 0
+            finally:
+                os._exit(done)  # never the parent's own end: its buffers, its printing and its exit are not this one's
+        os.close(into)
+        self._child, self._pipe = child, out
+
+    def ahead(self) -> None:
+        """Take in what the second process worked out, once, waiting for it to end."""
+        if self._pipe < 0:
+            return
+        with os.fdopen(self._pipe, "rb") as pipe:
+            self._pipe = -1
+            try:
+                self.answers = pickle.load(pipe)
+            except Exception:  # noqa: BLE001 - it ended early, so nothing of it is used and this process does the work
+                self.answers = {}
+
+    def asked(self, ask: str, text: str, filename: str) -> Any:
+        """The answer of `ask` (ASKS) for the module whose whole source is `text`, worked out the first time together with
+        the other answers a run's checks will want, all from one reading."""
+        self.ahead()
+        answers = self.answers.setdefault(_text_key(text), {})
+        if ask not in answers:
+            read = Read(ast.parse(text, filename=filename))
+            answers.update(_answers(read, [other for other in ASKS if other not in (ask, "reach", *answers)]))
+            answers[ask] = ASKS[ask](read)
+        return answers[ask]
+
+    def close(self) -> None:
+        if self._pipe >= 0:
+            os.close(self._pipe)
+        if self._child > 0:
+            os.kill(self._child, signal.SIGKILL)  # not waited for yet, so the number is still its own
+            os.waitpid(self._child, 0)
+        self._child = self._pipe = -1
+
+
+# Set by main for its one run. None for scripts/audit_workflows.py and for a test that calls a check: nothing is kept.
+_kept: Kept | None = None
+
+
+def _code(name: str) -> Read:
+    """The tracked module `name`, read from the working tree now and parsed once a run."""
+    text = (ROOT / name).read_text(encoding="utf-8")
+    if _kept is None:
+        return Read(ast.parse(text, filename=name))
+    if text not in _kept.code:
+        _kept.code[text] = Read(ast.parse(text, filename=name))
+    return _kept.code[text]
+
+
+def _answers(read: Read, asks: Iterable[str]) -> dict[str, Any]:
+    """The answer of each of `asks` (ASKS) that gives one. One that raises is left out, for the check that asks to meet."""
+    found = {}
+    for ask in asks:
+        try:
+            found[ask] = ASKS[ask](read)
+        except Exception:  # noqa: BLE001, S112 - asked again by its own check, which raises it
+            continue
+    return found
+
+
+def _asked(ask: str, text: str, filename: str) -> Any:
+    """The answer of `ask` (ASKS) for the module whose whole source is `text`; `filename` is for the error a text Python
+    cannot parse raises."""
+    return ASKS[ask](Read(ast.parse(text, filename=filename))) if _kept is None else _kept.asked(ask, text, filename)
+
+
+def _text_key(text: str) -> bytes:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+
+
+def _asks_of(name: str) -> list[str]:
+    """The ASKS the checks will have for the tracked Python file `name`. One left out here is only worked out later."""
+    base = name.rsplit("/", 1)[-1]
+    tests, a_test = name.startswith("tests/"), base.startswith("test_")
+    wanted = {"xfails": True, "hooks": tests or name.startswith("src/") or base == "conftest.py", "lab": tests and a_test,
+              "undo": tests, "isolation": tests, "reach": not (tests and a_test)}
+    return [ask for ask in ASKS if wanted[ask]]
+
+
+def _answers_ahead() -> dict[bytes, dict[str, Any]]:
+    """The answers for every tracked Python file that reads and parses, by the hash of its text."""
+    found: dict[bytes, dict[str, Any]] = {}
+    for name in tracked.files(ROOT):
+        if not name.endswith(".py"):
+            continue
+        try:
+            text = (ROOT / name).read_text(encoding="utf-8")
+            read = Read(ast.parse(text, filename=name))
+        except Exception:  # noqa: BLE001, S112 - the check that reads the file meets the error itself
+            continue
+        found.setdefault(_text_key(text), {}).update(_answers(read, _asks_of(name)))
+    return found
+
+
 class HookFacts(NamedTuple):
     """What check_test_hooks reads in the text of every file it scans (`_hook_facts`)."""
 
@@ -4384,22 +4550,32 @@ class ReachFacts(NamedTuple):
 
 
 # What a text says is worked out by the three functions below from the text alone, never from a name, a path or a time, and
-# is given back as tuples with no tree in them. Nothing is kept here from one ask to the next: the guard asks each check
-# once. The tests ask hundreds of times over the whole tree, and tests/textstore.py keeps the three answers for them.
+# is given back as tuples with no tree in them. A run of the checker as a program keeps the answers until it ends (Kept);
+# the guard asks each check once and keeps nothing. The tests ask hundreds of times over the whole tree, and
+# tests/textstore.py keeps the three answers for them. Each names the function that works its answer out, so a test can
+# follow it to every rule that store must know (tests/test_shardcount.py).
 def _holds_lab_marker(text: str, name: str) -> bool:
     """Whether the module whose whole source is `text` holds a lab marker (livemods.live_markers); `name` is for the
     error a text Python cannot parse raises."""
-    return bool(livemods.live_markers(ast.parse(text, filename=name)))
+    return _lab_marker_in(Read(ast.parse(text, filename=name))) if _kept is None else _kept.asked("lab", text, name)
+
+
+def _lab_marker_in(read: Read) -> bool:
+    return bool(livemods.live_markers(read.tree))
 
 
 def _hook_facts(text: str) -> HookFacts:
-    module = ast.parse(text)
+    return _hooks_in(Read(ast.parse(text))) if _kept is None else _kept.asked("hooks", text, "<unknown>")
+
+
+def _hooks_in(read: Read) -> HookFacts:
     names = {*REPORT_HOOKS, LOGREPORT_HOOK}
     plugins: list[str] = []
     specnames: list[int] = []
     defined: list[tuple[int, str, bool]] = []
     ordered = False
-    for node in ast.walk(module):
+    for node in read.of(ast.Assign, ast.AnnAssign, ast.AugAssign, ast.keyword, ast.Attribute, ast.Call, ast.FunctionDef,
+                        ast.AsyncFunctionDef):
         targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(
             node, (ast.AnnAssign, ast.AugAssign)) else []
         value = getattr(node, "value", None) if targets else None
@@ -4414,12 +4590,15 @@ def _hook_facts(text: str) -> HookFacts:
             ordered = True
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
             defined.append((node.lineno, node.name, bool(node.decorator_list)))
-    return HookFacts(tuple(plugins), tuple(_bound_hooks(module)), tuple(specnames), ordered, tuple(defined))
+    return HookFacts(tuple(plugins), tuple(_bound_hooks(read)), tuple(specnames), ordered, tuple(defined))
 
 
 def _reach_facts(text: str) -> ReachFacts:
-    module = ast.parse(text)
-    return ReachFacts(tuple(_imports(module)), tuple(_reaches(module, set())))
+    return _reach_in(Read(ast.parse(text))) if _kept is None else _kept.asked("reach", text, "<unknown>")
+
+
+def _reach_in(read: Read) -> ReachFacts:
+    return ReachFacts(tuple(_imports(read)), tuple(_reaches(read, set())))
 
 
 def _read_as(source: facts.Tree, name: str, read: Callable[[str], T]) -> T:
@@ -4457,11 +4636,11 @@ def _module_files(base: list[str], parts: list[str], known: set[str]) -> set[str
     return want & known
 
 
-def _imports(module: ast.Module) -> list[tuple[int | None, tuple[str, ...]]]:
-    """Each import in `module`: its level, None for an `import x`, and the dotted names it may load. `from x import y`
-    may load the module x.y as well as x."""
+def _imports(read: Read) -> list[tuple[int | None, tuple[str, ...]]]:
+    """Each import in the module `read`: its level, None for an `import x`, and the dotted names it may load. `from x
+    import y` may load the module x.y as well as x."""
     found: list[tuple[int | None, tuple[str, ...]]] = []
-    for node in ast.walk(module):
+    for node in read.of(ast.Import, ast.ImportFrom):
         if isinstance(node, ast.Import):
             found.append((None, tuple(alias.name for alias in node.names)))
         elif isinstance(node, ast.ImportFrom):
@@ -4491,11 +4670,11 @@ def _imported_files(imports: Iterable[tuple[int | None, tuple[str, ...]]], name:
     return found
 
 
-def _docstrings(module: ast.Module) -> set[int]:
-    """The ids of the docstring constants in `module`: text that is never run."""
+def _docstrings(read: Read) -> set[int]:
+    """The ids of the docstring constants in the module `read`: text that is never run."""
     held = set()
-    for node in ast.walk(module):
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+    for node in read.of(ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef):
+        if node.body:
             first = node.body[0]
             if isinstance(first, ast.Expr) and _string(first.value):
                 held.add(id(first.value))
@@ -4545,16 +4724,16 @@ def _call_reach(call: ast.Call, forwarding: bool) -> str | None:
     return None
 
 
-def _reaches(module: ast.Module, held: set[int]) -> list[tuple[int, str]]:
-    """Each line of `module`, outside the lines `held`, that reaches the shard's counter or the run's result, with
-    the first thing found on it: a name, import or string naming the counter's module or the name it is registered
+def _reaches(read: Read, held: set[int]) -> list[tuple[int, str]]:
+    """Each line of the module `read`, outside the lines `held`, that reaches the shard's counter or the run's result,
+    with the first thing found on it: a name, import or string naming the counter's module or the name it is registered
     under; a write, setattr or keyword of a field the exit status is made from; a plugin looked up by a computed name;
     a mark whose name is computed; and eval or exec. A docstring is never run, so it is no reach."""
-    docs = _docstrings(module)
-    forwarded = {id(inner) for scope in ast.walk(module) if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef))
-                 and scope.name == "__setattr__" for inner in ast.walk(scope)}
+    docs = _docstrings(read)
+    forwarded = {id(inner) for scope in read.of(ast.FunctionDef, ast.AsyncFunctionDef)
+                 if scope.name == "__setattr__" for inner in ast.walk(scope)}
     found: dict[int, str] = {}
-    for node in ast.walk(module):
+    for node in read.of(ast.Name, ast.Attribute, ast.alias, ast.Constant, ast.keyword, ast.Call):
         line = getattr(node, "lineno", None)
         if line is None or line in held or line in found:
             continue
@@ -4579,12 +4758,12 @@ def _reaches(module: ast.Module, held: set[int]) -> list[tuple[int, str]]:
     return sorted(found.items())
 
 
-def _bound_hooks(module: ast.Module) -> list[tuple[int, str]]:
-    """Each refused or report hook name `module` binds other than by a def, with its line: an assignment, annotated or
-    not, a loop or with target, or an import, wherever it sits."""
+def _bound_hooks(read: Read) -> list[tuple[int, str]]:
+    """Each refused or report hook name the module `read` binds other than by a def, with its line: an assignment,
+    annotated or not, a loop or with target, or an import, wherever it sits."""
     hooks = {*REPORT_HOOKS, LOGREPORT_HOOK}
     bound = []
-    for node in ast.walk(module):
+    for node in read.of(ast.Name, ast.Import, ast.ImportFrom):
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in hooks:
             bound.append((node.lineno, node.id))
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -4687,9 +4866,9 @@ def check_test_hooks(errors: list[str], tree: facts.Tree | None = None) -> None:
             break
     wired: list[tuple[int, str]] = []
     if WIRED_CONFTEST in tracked:
-        module = ast.parse(source.read(WIRED_CONFTEST), filename=str(source.path(WIRED_CONFTEST)))
-        wired = _reaches(module, {line for node in _wiring_nodes(module)
-                                  for line in range(node.lineno, (node.end_lineno or node.lineno) + 1)})
+        conftest = Read(ast.parse(source.read(WIRED_CONFTEST), filename=str(source.path(WIRED_CONFTEST))))
+        wired = _reaches(conftest, {line for node in _wiring_nodes(conftest.tree)
+                                    for line in range(node.lineno, (node.end_lineno or node.lineno) + 1)})
     for name in sorted(scanned):
         hooks = read[name] if name in read else _read_as(source, name, _hook_facts)
         if name in reached and name != SHARD_COUNTER:
@@ -4730,32 +4909,48 @@ XFAIL_KEYS = frozenset({"use", "reason"})
 XFAIL_TABLE = "xfail"
 
 
-def _xfail_uses(module: ast.Module, path: str) -> list[tuple[int, str, str]]:
-    """Each line of `module` that names an xfail, with what it names and where, as pytest writes a node id: `path`,
-    then each class and function around it, joined by `::`. The first name found on a line stands for the line."""
+def _parses(text: str) -> bool:
+    try:
+        ast.parse(text)
+    except (SyntaxError, ValueError):
+        return False
+    return True
+
+
+def _names_xfail(node: ast.AST) -> bool:
+    if isinstance(node, ast.Attribute):
+        return node.attr in XFAIL_NAMES
+    if isinstance(node, ast.Name):
+        return node.id in XFAIL_NAMES
+    if isinstance(node, ast.alias):
+        return node.name.rsplit(".", 1)[-1] in XFAIL_NAMES
+    return isinstance(node, ast.Call) and any(
+        isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value in XFAIL_NAMES
+        for arg in (*node.args, *(keyword.value for keyword in node.keywords)))
+
+
+def _xfail_uses(read: Read) -> list[tuple[int, str, str]]:
+    """Each line of the module `read` that names an xfail, with what it names and where, as pytest writes a node id after
+    the file's path: each class and function around it, each after `::`. The first name found on a line stands for the
+    line."""
+    if not any(_names_xfail(node) for node in read.of(ast.Attribute, ast.Name, ast.alias, ast.Call)):
+        return []
     found: dict[int, tuple[str, str]] = {}
 
     def visit(node: ast.AST, where: str) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             where = f"{where}::{node.name}"
         what = None
-        if isinstance(node, ast.Attribute) and node.attr in XFAIL_NAMES:
-            what = ast.unparse(node)
-        elif isinstance(node, ast.Name) and node.id in XFAIL_NAMES:
-            what = node.id
-        elif isinstance(node, ast.alias) and node.name.rsplit(".", 1)[-1] in XFAIL_NAMES:
-            what = f"an import of {node.name}"
-        elif isinstance(node, ast.Call) and any(
-                isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value in XFAIL_NAMES
-                for arg in (*node.args, *(keyword.value for keyword in node.keywords))):
-            what = ast.unparse(node)[:80]
+        if _names_xfail(node):
+            what = f"an import of {node.name}" if isinstance(node, ast.alias) else ast.unparse(node)
+            what = what[:80] if isinstance(node, ast.Call) else what
         line = getattr(node, "lineno", None)
         if what is not None and line is not None and line not in found:
             found[line] = (what, where)
         for child in ast.iter_child_nodes(node):
             visit(child, where)
 
-    visit(module, path)
+    visit(read.tree, "")
     return sorted((line, what, where) for line, (what, where) in found.items())
 
 
@@ -4810,10 +5005,17 @@ def check_xfail_marks(errors: list[str], tree: facts.Tree | None = None) -> None
     used: set[str] = set()
     for name in [n for n in names if n.endswith(".py")]:
         try:
-            module = ast.parse(source.read(name), filename=str(source.path(name)))
-        except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+            text = source.read(name)
+        except (OSError, UnicodeDecodeError):
             continue
-        for line, what, where in _xfail_uses(module, name):
+        try:
+            uses = _asked("xfails", text, str(source.path(name)))
+        except (SyntaxError, ValueError):
+            if _parses(text):
+                raise  # the rule failed on a file Python can import, which is no reason to leave the file out
+            continue
+        for line, what, inside in uses:
+            where = name + inside
             used.add(where)
             if where not in allowed:
                 errors.append(f"{name}:{line}: uses {what} in {where}, which {XFAIL_ALLOWED} does not name; an xfail"
@@ -5005,9 +5207,17 @@ def _context_names(node: ast.AST) -> set[str]:
             and item.context_expr.func.attr == "context"}
 
 
-def _undo_lines(module: ast.Module) -> set[int]:
-    lines = set()
-    for scope in [module, *(node for node in ast.walk(module) if isinstance(node, SCOPES))]:
+def _gets_undo(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
+            and len(node.args) > 1 and isinstance(node.args[1], ast.Constant) and node.args[1].value == "undo")
+
+
+def _undo_lines(read: Read) -> set[int]:
+    lines: set[int] = set()
+    if not any(node.attr == "undo" if isinstance(node, ast.Attribute) else _gets_undo(node)
+               for node in read.of(ast.Attribute, ast.Call)):
+        return lines
+    for scope in [read.tree, *read.of(*SCOPES)]:
         own = [node for node in _own_nodes(scope) if not isinstance(node, SCOPES)]
         held: set[tuple[str, int]] = set()
         if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -5030,8 +5240,7 @@ def _undo_lines(module: ast.Module) -> set[int]:
             if isinstance(node, ast.Attribute) and node.attr == "undo" and not (
                     isinstance(node.value, ast.Name) and (node.value.id, id(node)) in held):
                 lines.add(node.lineno)
-            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
-                  and len(node.args) > 1 and isinstance(node.args[1], ast.Constant) and node.args[1].value == "undo"):
+            elif _gets_undo(node):
                 lines.add(node.lineno)
     return lines
 
@@ -5053,12 +5262,12 @@ def check_monkeypatch_undo(errors: list[str], tree: facts.Tree | None = None) ->
     """
     source = tree or facts.Tree(ROOT)
     for name in [n for n in source.names() if n.startswith("tests/") and n.endswith(".py")]:
-        module = ast.parse(source.read(name), filename=str(source.path(name)))
+        undone = _asked("undo", source.read(name), str(source.path(name)))
         errors += [f"{name}:{line}: names undo outside the body of a `with <x>.context() as <name>:` that bound its"
                    " object, and a test's monkeypatch undone that way also undoes tests/conftest.py's private home and"
                    " anchor seams and every fixture's patches; scope the test's own patches in `with"
                    " monkeypatch.context() as m:` or set each back with monkeypatch.setattr"
-                   for line in sorted(_undo_lines(module))]
+                   for line in undone]
 
 
 # tests/conftest.py's fixtures that keep every test off this machine's real Knight state: the tripwire, the seam check,
@@ -5328,24 +5537,34 @@ def _shim_skipped(args: list[ast.expr]) -> str | None:
     return None
 
 
-def _unshimmed_children(module: ast.Module) -> list[tuple[str, int, str]]:
-    """Each subprocess spawn of sys.executable in `module` whose child loads no tests/noanchor shim: the function
+def _unshimmed_children(read: Read) -> list[tuple[str, int, str]]:
+    """Each subprocess spawn of sys.executable in the module `read` whose child loads no tests/noanchor shim: the function
     that starts it, the line and the reason."""
-    aliases = {"subprocess"} | {a.asname for node in ast.walk(module) if isinstance(node, ast.Import)
+    aliases = {"subprocess"} | {a.asname for node in read.of(ast.Import)
                                 for a in node.names if a.name == "subprocess" and a.asname}
-    bare = {a.asname or a.name for node in ast.walk(module) if isinstance(node, ast.ImportFrom)
-            and node.module == "subprocess" for a in node.names if a.name in SPAWNS}
-    executables = {a.asname or a.name for node in ast.walk(module) if isinstance(node, ast.ImportFrom)
-                   and node.module == "sys" for a in node.names if a.name == "executable"}
+    bare = {a.asname or a.name for node in read.of(ast.ImportFrom)
+            if node.module == "subprocess" for a in node.names if a.name in SPAWNS}
+    executables = {a.asname or a.name for node in read.of(ast.ImportFrom)
+                   if node.module == "sys" for a in node.names if a.name == "executable"}
+    # Only a scope that holds a spawn of its own, outside every scope inside it, is read node by node.
+    spawns, spawning = set(), set()
+    for call in read.of(ast.Call):
+        if ((isinstance(call.func, ast.Attribute) and call.func.attr in SPAWNS
+             and isinstance(call.func.value, ast.Name) and call.func.value.id in aliases)
+                or (isinstance(call.func, ast.Name) and call.func.id in bare)):
+            spawns.add(id(call))
+            holder: ast.AST = read.parents()[id(call)]
+            while holder is not read.tree and not isinstance(holder, SCOPES):
+                holder = read.parents()[id(holder)]
+            spawning.add(id(holder))
     found = []
-    for scope in [module, *(node for node in ast.walk(module) if isinstance(node, SCOPES))]:
+    for scope in [read.tree, *read.of(*SCOPES)]:
+        if id(scope) not in spawning:
+            continue
         own = [node for node in _own_nodes(scope) if not isinstance(node, SCOPES)]
         events = _env_events(own)
         for call in own:
-            if not (isinstance(call, ast.Call) and (
-                    (isinstance(call.func, ast.Attribute) and call.func.attr in SPAWNS
-                     and isinstance(call.func.value, ast.Name) and call.func.value.id in aliases)
-                    or (isinstance(call.func, ast.Name) and call.func.id in bare))):
+            if not (isinstance(call, ast.Call) and id(call) in spawns):
                 continue
             started = _python_args(call, events, executables)
             if started is None:
@@ -5403,14 +5622,14 @@ def _argnames(call: ast.Call) -> list[str] | None:
     return None
 
 
-def _replaced_fixtures(module: ast.Module) -> set[tuple[int, str]]:
-    """Each line of `module` that defines, binds, imports, names with `name=` or parametrizes a fixture of
+def _replaced_fixtures(read: Read) -> set[tuple[int, str]]:
+    """Each line of the module `read` that defines, binds, imports, names with `name=` or parametrizes a fixture of
     ISOLATION_FIXTURES, or names a fixture or parameters in a way the check cannot read, with the reason."""
     found = set()
     # pytest.fixture, or a name `from pytest import fixture` binds; a local function named fixture is no fixture call.
-    fixture = {a.asname or a.name for node in ast.walk(module) if isinstance(node, ast.ImportFrom)
-               and node.module == "pytest" for a in node.names if a.name == "fixture"}
-    for node in ast.walk(module):
+    fixture = {a.asname or a.name for node in read.of(ast.ImportFrom)
+               if node.module == "pytest" for a in node.names if a.name == "fixture"}
+    for node in read.of(ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Name, ast.alias, ast.Call):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in ISOLATION_FIXTURES:
             found.add((node.lineno, _replaces(node.name)))
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in ISOLATION_FIXTURES:
@@ -5460,17 +5679,16 @@ def _writes_armed(node: ast.Attribute, parents: dict[int, ast.AST]) -> bool:
                 or (isinstance(parent, tests) and parent.test is node))
 
 
-def _armed_writes(module: ast.Module) -> set[int]:
-    """Each line of `module` that writes realknight._armed, imports it by name or names it in a string."""
-    parents = {id(child): node for node in ast.walk(module) for child in ast.iter_child_nodes(node)}
-    docstrings = {id(node.value) for node in ast.walk(module) if isinstance(node, ast.Expr)}
+def _armed_writes(read: Read) -> set[int]:
+    """Each line of the module `read` that writes realknight._armed, imports it by name or names it in a string."""
+    docstrings = {id(node.value) for node in read.of(ast.Expr)}
     lines = set()
-    for node in ast.walk(module):
+    for node in read.of(ast.alias, ast.Constant, ast.Attribute):
         if isinstance(node, ast.alias) and node.name == "_armed":
             lines.add(node.lineno)
         elif isinstance(node, ast.Constant) and node.value == "_armed" and id(node) not in docstrings:
             lines.add(node.lineno)
-        elif isinstance(node, ast.Attribute) and node.attr == "_armed" and _writes_armed(node, parents):
+        elif isinstance(node, ast.Attribute) and node.attr == "_armed" and _writes_armed(node, read.parents()):
             lines.add(node.lineno)
     return lines
 
@@ -5495,20 +5713,19 @@ def _module_write(target: str) -> str:
             " monkeypatch of an attribute MODULE_WRITERS names may change one")
 
 
-def _module_writes(module: ast.Module) -> list[tuple[int, str | None, str]]:
-    """Each line of `module` that changes a global of GUARD_MODULES or holds one of those modules as a value: the
+def _module_writes(read: Read) -> list[tuple[int, str | None, str]]:
+    """Each line of the module `read` that changes a global of GUARD_MODULES or holds one of those modules as a value: the
     line, the "module.name" when a monkeypatch's setattr sets it there (None for any other form) and the reason. A
     write to _armed by attribute is left to _armed_writes, which refuses it."""
-    modules = {a.asname or a.name: a.name for node in ast.walk(module) if isinstance(node, ast.Import)
+    modules = {a.asname or a.name: a.name for node in read.of(ast.Import)
                for a in node.names if a.name in GUARD_MODULES}
-    parents = {id(child): node for node in ast.walk(module) for child in ast.iter_child_nodes(node)}
     found: list[tuple[int, str | None, str]] = []
     seen: set[int] = set()
 
     def guard(node: ast.AST | None) -> str | None:
         return modules.get(node.id) if isinstance(node, ast.Name) else None
 
-    for node in ast.walk(module):
+    for node in read.of(ast.Call, ast.Attribute, ast.Subscript):
         if isinstance(node, ast.Call) and any(_named(node.func, name) for name in GLOBAL_SETTERS):
             values = [*node.args, *(k.value for k in node.keywords)]
             first = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "target"), None)
@@ -5532,10 +5749,10 @@ def _module_writes(module: ast.Module) -> list[tuple[int, str | None, str]]:
                 base = base.value
             if isinstance(base, ast.Attribute) and base.attr != "_armed" and (name := guard(base.value)):
                 found.append((node.lineno, None, _module_write(f"{name}.{base.attr}")))
-    for node in ast.walk(module):
-        if not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and guard(node)) or id(node) in seen:
+    for node in read.of(ast.Name):
+        if not (isinstance(node.ctx, ast.Load) and guard(node)) or id(node) in seen:
             continue
-        parent = parents.get(id(node))
+        parent = read.parents().get(id(node))
         if isinstance(parent, ast.Attribute) and parent.value is node:
             continue
         if (isinstance(parent, ast.Call) and parent.args and parent.args[0] is node
@@ -5545,6 +5762,31 @@ def _module_writes(module: ast.Module) -> list[tuple[int, str | None, str]]:
                                           " written through it and a write could take the tripwire or the seams away"
                                           " from every test after it; use its attributes by name"))
     return found
+
+
+class Isolation(NamedTuple):
+    """What check_test_isolation reads in the text of a test file, whatever the file's name lets it do."""
+
+    children: tuple[tuple[str, int, str], ...]  # _unshimmed_children
+    fixtures: tuple[tuple[int, str], ...]  # _replaced_fixtures
+    armed: tuple[int, ...]  # _armed_writes
+    globals: tuple[tuple[int, str | None, str], ...]  # _module_writes
+
+
+def _isolation_in(read: Read) -> Isolation:
+    return Isolation(tuple(_unshimmed_children(read)), tuple(sorted(_replaced_fixtures(read))),
+                     tuple(sorted(_armed_writes(read))), tuple(_module_writes(read)))
+
+
+# What the checks of the tests ask of a module's source, each worked out from one reading of it alone (Kept).
+ASKS: dict[str, Callable[[Read], Any]] = {
+    "lab": _lab_marker_in,
+    "hooks": _hooks_in,
+    "reach": _reach_in,
+    "xfails": lambda read: tuple(_xfail_uses(read)),
+    "undo": lambda read: tuple(sorted(_undo_lines(read))),
+    "isolation": _isolation_in,
+}
 
 
 def check_test_isolation(errors: list[str], tree: facts.Tree | None = None) -> None:
@@ -5598,20 +5840,20 @@ def check_test_isolation(errors: list[str], tree: facts.Tree | None = None) -> N
     written: set[tuple[str, str]] = set()
     for name in [n for n in source.names() if n.startswith("tests/") and n.endswith(".py")
                  and n not in ("tests/childenv.py",) and not n.startswith("tests/fixtures/")]:
-        module = ast.parse(source.read(name), filename=str(source.path(name)))
+        said: Isolation = _asked("isolation", source.read(name), str(source.path(name)))
         found: list[tuple[int, str]] = []
-        for function, line, why in _unshimmed_children(module):
+        for function, line, why in said.children:
             if (name, function) in UNSHIMMED_CHILDREN:
                 used.add((name, function))
             else:
                 found.append((line, why))
         if name != "tests/conftest.py":
-            found += sorted(_replaced_fixtures(module))
+            found += said.fixtures
         if name not in ARMED_WRITERS:
             found += [(line, "writes realknight._armed, the tripwire's stack, so a test can run disarmed or drop what"
                              " the tripwire saw; only tests/realknight.py and tests/test_report.py change it")
-                      for line in _armed_writes(module)]
-            for line, key, why in _module_writes(module):
+                      for line in said.armed]
+            for line, key, why in said.globals:
                 if key is not None and (name, key) in MODULE_WRITERS:
                     written.add((name, key))
                 else:
@@ -6445,8 +6687,7 @@ def check_docker_calls(errors: list[str]) -> None:
     for path in [ROOT / n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
         if path.name == "daemons.py":
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for line in sorted({node.lineno for node in ast.walk(tree) if _runs_docker(node)}):
+        for line in sorted({node.lineno for node in _code(rel(path)).of(ast.Call, ast.List, ast.Tuple) if _runs_docker(node)}):
             errors.append(f"{rel(path)}:{line}: runs docker outside src/knight/daemons.py; build the command with a Daemon so the daemon is named (docs/research/06-build-review.md)")
 
 
@@ -6473,8 +6714,7 @@ def check_opa_calls(errors: list[str]) -> None:
     for name in [n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
         if name == OPA_MODULE:
             continue
-        tree = ast.parse((ROOT / name).read_text(encoding="utf-8"), filename=name)
-        for line in sorted({node.lineno for node in ast.walk(tree) if _runs_opa(node)}):
+        for line in sorted({node.lineno for node in _code(name).of(ast.Call, ast.List, ast.Tuple) if _runs_opa(node)}):
             errors.append(f"{name}:{line}: runs the opa binary outside {OPA_MODULE}; build the command with opa.argv so only the installed, checked OPA runs")
 
 
@@ -6542,8 +6782,7 @@ def check_container_logs(errors: list[str]) -> None:
     counts as a start when a later literal is "--rm" or "-d", so a start built that way is read the same way.
     """
     for name in [n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
-        tree = ast.parse((ROOT / name).read_text(encoding="utf-8"), filename=name)
-        for line in sorted({node.lineno for node in ast.walk(tree) if _starts_with_a_log(node)}):
+        for line in sorted({node.lineno for node in _code(name).of(ast.Call) if _starts_with_a_log(node)}):
             errors.append(f"{name}:{line}: starts a container without --log-driver none; Docker would keep its output under the "
                           "daemon's data root, outside the folders records.py writes (docs/research/06-build-review.md)")
 
@@ -6568,8 +6807,7 @@ def check_runsc_network(errors: list[str]) -> None:
     cannot be read, so it fails too.
     """
     for name in [n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
-        tree = ast.parse((ROOT / name).read_text(encoding="utf-8"), filename=name)
-        for line in sorted({node.lineno for node in ast.walk(tree) if _runsc_behind_a_guard(node)}):
+        for line in sorted({node.lineno for node in _code(name).of(ast.Call) if _runsc_behind_a_guard(node)}):
             errors.append(f"{name}:{line}: passes a runtime to container_argv with a network that may not be NONE: a gVisor tool behind a"
                           " guard would be an unguarded tool, so a runtime call passes NONE as its network or computes its runtime"
                           " under a `not guarded` test, with None otherwise (decision 0020, as amended)")
@@ -6624,9 +6862,7 @@ def check_evidence_paths(errors: list[str]) -> None:
     for name in [n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
         if name == RECORDS_MODULE:
             continue
-        path = ROOT / name
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=name)
-        for line in sorted({node.lineno for node in ast.walk(tree) if _names_evidence_folder(node)}):
+        for line in sorted({node.lineno for node in _code(name).of(ast.BinOp, ast.Call) if _names_evidence_folder(node)}):
             errors.append(f"{name}:{line}: names an evidence folder outside {RECORDS_MODULE}; read and write records and evidence "
                           "through records.py so only what the audit chain vouches for is read (docs/research/06-build-review.md)")
 
@@ -6751,8 +6987,7 @@ def check_home_reads(errors: list[str]) -> None:
     for name in [n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
         if name == PATHS_MODULE:
             continue
-        tree = ast.parse((ROOT / name).read_text(encoding="utf-8"), filename=name)
-        lines = {node.lineno for node in ast.walk(tree) if isinstance(node, ast.Constant) and node.value == HOME_VARIABLE}
+        lines = {node.lineno for node in _code(name).of(ast.Constant) if node.value == HOME_VARIABLE}
         for line in sorted(lines):
             errors.append(f"{name}:{line}: reads {HOME_VARIABLE} outside {PATHS_MODULE}; take the Knight home from paths.home so it is resolved in one place")
 
@@ -6761,11 +6996,11 @@ ANCHOR_MODULE = "src/knight/anchor.py"
 ANCHOR_SEAM = ("ENFORCE", "FREE_CLASSES")
 
 
-def _seam_bindings(tree: ast.AST, own: bool) -> list[tuple[int, str]]:
-    """Every place in `tree` that binds ENFORCE or FREE_CLASSES: as an attribute or a namespace key anywhere, through
+def _seam_bindings(read: Read, own: bool) -> list[tuple[int, str]]:
+    """Every place in the module `read` that binds ENFORCE or FREE_CLASSES: as an attribute or a namespace key anywhere, through
     setattr or delattr, and, in the anchor module itself (`own`), as a name or in a `global` statement."""
     found: list[tuple[int, str]] = []
-    for node in ast.walk(tree):
+    for node in read.of(ast.Attribute, ast.Subscript, ast.Call, ast.Name, ast.Global, ast.Nonlocal):
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)) and node.attr in ANCHOR_SEAM:
             found.append((node.lineno, node.attr))
         elif (isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)) and isinstance(node.slice, ast.Constant)
@@ -6792,12 +7027,12 @@ def check_anchor_enforce(errors: list[str]) -> None:
     """
     why = "binds {name} outside its one definition in src/knight/anchor.py; the seam is set there and only the tests turn it off"
     for name in [n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
-        tree = ast.parse((ROOT / name).read_text(encoding="utf-8"), filename=name)
+        read = _code(name)
         own = name == ANCHOR_MODULE
-        found = _seam_bindings(tree, own)
+        found = _seam_bindings(read, own)
         if own:
             first: dict[str, ast.Assign | ast.AnnAssign] = {}
-            for node in tree.body:
+            for node in read.tree.body:
                 target = node.targets[0] if isinstance(node, ast.Assign) and len(node.targets) == 1 else node.target if isinstance(node, ast.AnnAssign) else None
                 if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(target, ast.Name) and target.id in ANCHOR_SEAM:
                     first.setdefault(target.id, node)
@@ -6821,13 +7056,13 @@ QUEUE_CLASS = "knight.queuestore.SqliteQueue"
 KNIGHTD_WRITES = ("knight.audit.append", "knight.audit.halt", "sqlite3.connect", "sqlite3.dbapi2.connect")
 
 
-def _imported_names(tree: ast.AST, own: str) -> dict[str, str]:
+def _imported_names(read: Read, own: str) -> dict[str, str]:
     """What each name a module imports stands for, as a full dotted name: `import knight.audit as a` binds a to
     knight.audit, `from sqlite3 import connect` binds connect to sqlite3.connect. Scope is not followed; a module that
     binds one name two ways is read with the last."""
     package = own.removeprefix("src/").removesuffix(".py").replace("/", ".").rsplit(".", 1)[0]
     names: dict[str, str] = {}
-    for node in ast.walk(tree):
+    for node in read.of(ast.Import, ast.ImportFrom):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.asname:
@@ -6882,12 +7117,12 @@ def check_knightd_writers(errors: list[str]) -> None:
              "every other open is read only")
     found: list[tuple[str, int, str]] = []
     for name in [n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
-        tree = ast.parse((ROOT / name).read_text(encoding="utf-8"), filename=name)
-        names = _imported_names(tree, name)
+        read = _code(name)
+        names = _imported_names(read, name)
         if name == "src/knight/queuestore.py":
             names["SqliteQueue"] = QUEUE_CLASS
         knightd = name.count("/") == 2 and name.rsplit("/", 1)[1] in KNIGHTD_MODULES
-        for node in ast.walk(tree):
+        for node in read.of(ast.ImportFrom, ast.Attribute, ast.Call):
             if knightd and isinstance(node, ast.ImportFrom):
                 for alias in node.names:
                     full = names.get(alias.asname or alias.name, "") if alias.name != "*" else ""
@@ -6965,10 +7200,10 @@ def check_joust_blind(errors: list[str]) -> None:
         if name not in names:
             errors.append(f"{name}: missing or not tracked; check_joust_blind holds it blind to the Joust")
             continue
-        tree = ast.parse((ROOT / name).read_text(encoding="utf-8"), filename=name)
-        imported = _imported_names(tree, name)
-        allowed = _no_fact_items(tree) if name == NO_FACT_MODULE else set()
-        for node in ast.walk(tree):
+        read = _code(name)
+        imported = _imported_names(read, name)
+        allowed = _no_fact_items(read.tree) if name == NO_FACT_MODULE else set()
+        for node in read.of(ast.Import, ast.ImportFrom, ast.Attribute, ast.Constant):
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 found += [(name, node.lineno, blind.format(what=f"imports {full}")) for full in _imports_of(node, name) if _joust(full)]
             elif isinstance(node, ast.Attribute) and _joust(_dotted(node, imported)):
@@ -7079,15 +7314,15 @@ def _scoped_calls(node: ast.AST, scope: tuple[str, ...] = ()) -> Iterator[tuple[
         yield from _scoped_calls(child, inner)
 
 
-def _write_sites(name: str, tree: ast.Module) -> dict[str, tuple[int, str]]:
+def _write_sites(name: str, read: Read) -> dict[str, tuple[int, str]]:
     """Each write site of module `name`, by qualified name or `<module>`, with the line and form of its first write."""
-    names = _imported_names(tree, name)
+    names = _imported_names(read, name)
     own = name.removeprefix("src/").removesuffix(".py").replace("/", ".")
-    for node in tree.body:
+    for node in read.tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             names.setdefault(node.name, f"{own}.{node.name}")
     sites: dict[str, tuple[int, str]] = {}
-    for scope, call in _scoped_calls(tree):
+    for scope, call in _scoped_calls(read.tree):
         if name == PATHS_MODULE and scope[:1] and scope[0] in PATH_PRIMITIVES:
             continue
         form = _data_write(call, names)
@@ -7172,8 +7407,7 @@ def check_data_map(errors: list[str]) -> None:
                 found_errors.append(f"{at}: row {rid} has a site {site!r} that is not a (module, function) pair")
     found: dict[tuple[str, str], tuple[int, str]] = {}
     for name in [n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
-        tree = ast.parse((ROOT / name).read_text(encoding="utf-8"), filename=name)
-        for qual, place in _write_sites(name, tree).items():
+        for qual, place in _write_sites(name, _code(name)).items():
             found[(name, qual)] = place
     for (name, qual), (line, form) in found.items():
         if (name, qual) not in listed:
@@ -7463,11 +7697,17 @@ SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 HOST_PATH = ("/", ".", "~", "$")
 
 
+@lru_cache(maxsize=8)
+def _composed(text: str) -> yaml.Node | None:
+    """The YAML nodes of `text`, which no caller changes. A row of the sensors file asks for a line some twenty times."""
+    return yaml.compose(text, Loader=yaml.SafeLoader)
+
+
 def _node_line(text: str, *path: str | int) -> int:
     """The line of the YAML node at `path` in `text`, a mapping entry by its key's line, or of the deepest part of
     the path that exists; 1 when the text does not compose."""
     try:
-        node = yaml.compose(text, Loader=yaml.SafeLoader)
+        node = _composed(text)
     except yaml.YAMLError:
         return 1
     line = 1
@@ -8356,11 +8596,18 @@ def main() -> int:
     ap.add_argument("--record-long-functions", action="store_true",
                     help=f"write {LONG_FUNCTIONS} as the tree stands, only when changes are merged")
     args = ap.parse_args()
+    global _kept
+    if program := __name__ == "__main__":
+        gc.disable()  # one short run whose trees hold no cycles: looking for some took a third of the parsing
+    _kept = Kept(ahead=program and not args.record_long_functions)
     try:
         return run(args)
     except tracked.TrackedError as exc:
         print("error:", exc)
         return 1
+    finally:
+        _kept.close()
+        _kept = None
 
 
 # Printed when check_src_layout or check_shadowing refuses a file. Both run before anything else a run does, and a
