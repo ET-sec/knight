@@ -108,11 +108,40 @@ def test_a_bucket_at_google_with_no_list_of_its_own_is_no_wrong_region():
     """Failed before: Google answers the question for the list of such a bucket with a 400, and the look at the files was thrown away."""
     said = b"<Error><Code>InvalidArgument</Code><Message>Cannot get legacy ACLs for a bucket that has uniform bucket-level access.</Message></Error>"
     verdict = buckets.judged(envs((HEAD, 200), (ACL, 400), body=said), GOOGLE)
-    assert verdict == {"exists": "yes", "listing": "yes", "permissions": "no", "elsewhere": "no"} and buckets.short(verdict, GOOGLE) is None
+    assert verdict == {"exists": "yes", "listing": "yes", "permissions": "no list", "elsewhere": "no"} and buckets.short(verdict, GOOGLE) is None
     assert buckets.judged(envs((HEAD, 400)), GOOGLE)["elsewhere"] == "yes"
     # Any other 400 says nothing of the bucket. Failed before its fix: it read as a list a stranger cannot read.
     assert buckets.judged(envs((HEAD, 200), (ACL, 400), body=b"<Error><Code>InvalidArgument</Code></Error>"), GOOGLE)["elsewhere"] == "yes"
     assert buckets.judged(envs((HEAD, 200), (ACL, 400), body=said), AMAZON)["elsewhere"] == "yes"
+
+
+@pytest.mark.parametrize("head", [200, 403])
+def test_a_bucket_with_no_list_is_not_told_as_one_that_keeps_a_stranger_from_it(head):
+    """Failed before its fix: Google says so to whoever asks, and the line said that a stranger cannot read who holds which right."""
+    said = b"<Error><Code>InvalidArgument</Code><Message>Cannot get legacy ACLs for a bucket that has uniform bucket-level access.</Message></Error>"
+    verdict = buckets.judged(envs((HEAD, head), (ACL, 400), (HEAD, head), body=said), GOOGLE)
+    line = json.dumps({"bucket": "example-files", "result": False}).encode()
+    got = osint_parse.s3scanner_json_v1(buckets.handed(verdict, None, line), GOOGLE, osint_parse.Redactor(b"k" * 32, "redact"))
+    [fact] = got["facts"]
+    assert (fact["permissions"], fact["everyone"], fact["signed_in"]) == ("no list", None, None) and buckets.short(verdict, GOOGLE, got) is None
+    told = buckets.words(fact)
+    assert "it keeps no permission list; who holds which right stands in its policy, which was not looked at" in told and "a stranger cannot" not in told
+
+
+def test_no_list_is_a_word_for_the_permissions_alone():
+    for key in ("exists", "listing", "elsewhere"):
+        verdict = {"exists": "yes", "listing": "no", "permissions": "no", "elsewhere": "no", key: "no list"}
+        with pytest.raises(osint_parse.ParseError):
+            osint_parse.s3scanner_json_v1(buckets.handed(verdict, None, b""), GOOGLE, osint_parse.Redactor(b"k" * 32, "redact"))
+
+
+def test_a_right_the_store_refused_all_the_same_is_told_with_both_of_its_words():
+    """Failed before its fix: the line said that a stranger cannot list the files and that everyone may, and not which of the two holds."""
+    refused = "that list lets everyone list the files, and the store refused a stranger who asked to"
+    for right, line in (("READ", {"all_users_read": 1}), ("FULL_CONTROL", {"all_users_full_control": 1})):
+        assert refused in buckets.words(parsed(AMAZON, permissions((EVERYONE, right)), **ALWAYS, **line)[0])
+        assert refused not in buckets.words(parsed(AMAZON, permissions((EVERYONE, right)), head=200, **ALWAYS, **line)[0])
+    assert refused not in buckets.words(parsed(AMAZON, permissions((EVERYONE, "WRITE")), **ALWAYS, all_users_write=1)[0])
 
 
 def parsed(subject, listed, value=0, head=403, line=None, **odd):
@@ -203,6 +232,9 @@ NEW_GROUP = "http://acs.amazonaws.com/groups/global/Somebody"
     permissions(more=f"<Grant>{grantee('CanonicalUser', f'<ID>1</ID><URI>{EVERYONE}</URI>')}<Permission>READ</Permission></Grant>"),
     permissions(more=f"<Grant>{grantee('Group', f'<URI>{EVERYONE}</URI><URI>{LOG_WRITERS}</URI>')}<Permission>READ</Permission></Grant>"),
     permissions(more=f"<Grant><Grantee><URI>{EVERYONE}</URI></Grantee><Permission>READ</Permission></Grant>"),
+    # A grantee nobody can name could be a stranger. Failed before its fix: each read as somebody who is none.
+    *(permissions(more=f"<Grant>{grantee(kind, inside)}<Permission>WRITE</Permission></Grant>") for kind, inside in (
+        ("CanonicalUser", ""), ("CanonicalUser", "<ID> </ID>"), ("CanonicalUser", "<DisplayName>lab-owner</DisplayName>"), ("AmazonCustomerByEmail", ""), ("AmazonCustomerByEmail", "<EmailAddress/>"))),
     # Places no right can stand in, and Amazon writes nothing there.
     WHOLE.replace("lab-owner", grant(EVERYONE, "WRITE"), 1), WHOLE.replace("<ID>0f1e2d3c4b5a</ID>", "<ID><b/></ID>"), WHOLE.replace("<Grant>", '<Grant to="everyone">', 1), WHOLE.replace("<AccessControlList>", '<AccessControlList more="yes">'),
     WHOLE.replace("</AccessControlList>", "</AccessControlList><AccessControlList/>"), WHOLE.replace("lab-owner", "x" * (1 << 17)),

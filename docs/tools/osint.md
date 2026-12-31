@@ -110,7 +110,9 @@ S3Scanner looks whether a stranger may look into a cloud storage bucket. Knight 
 |---|---|
 | a stranger can list its files | anyone on the internet can see the names of the files |
 | a stranger cannot list its files | **whether one can read a file by its exact name was not looked at** |
-| a stranger can read who holds which right | with the rights that list gives to everyone, by their group or by Amazon's own id for a caller with no key, and to anyone signed in to that cloud. A bucket's policy is a second way in, which this does not show |
+| a stranger can read who holds which right | with the rights that list gives to everyone, by their group or by Amazon's own id for a caller with no key, and to anyone signed in to that cloud. A bucket's policy is a second way in, which this does not show. A policy or a block on public access can also take back what the list gives: where the store refused to list the files all the same, the line says both |
+| a stranger cannot read who holds which right | the store refused the question for the permission list |
+| it keeps no permission list | at Google alone. Rights stand in the bucket's policy there, which Knight does not look at: a stranger may hold any of them |
 | no bucket of this name answers there | no such bucket at that store |
 | anything else | not known, and the lookup fails. An answer that broke off counts as none, and so does one with no word of the store's in it, open or closed, since something in front of the store can say so for every name. When the store sends the caller on, look whether the entry names the bucket's region |
 

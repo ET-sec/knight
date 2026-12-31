@@ -375,6 +375,7 @@ def subfinder_jsonl_v1(body: bytes, subject: str, red: Redactor, under: list[str
 
 
 BUCKET_ANSWERS = ("yes", "no", "not known")
+NO_LIST = "no list"  # buckets.NO_LIST, said of the permissions alone
 # The rights S3Scanner names for each of the two groups of strangers, and Knight's words for them.
 BUCKET_RIGHTS = {"read": "list its files", "write": "write files", "read_acl": "read the rights", "write_acl": "change the rights", "full_control": "everything"}
 # Amazon's permission list: its own namespace, the attribute that says what kind of grantee stands there, the two groups any stranger
@@ -384,6 +385,7 @@ GROUP_NAMES = {"everyone": "http://acs.amazonaws.com/groups/global/AllUsers", "s
 LOG_WRITERS = "http://acs.amazonaws.com/groups/s3/LogDelivery"
 # Amazon's own name for a caller with no key, where a list names a user and no group (its guide, acl-overview). S3Scanner passes it over.
 NO_KEY_USER = "65a011a29cdf8ec533ec3d1ccaae921c"
+GRANTEE_NAMES = {"CanonicalUser": "ID", "AmazonCustomerByEmail": "EmailAddress"}
 OTHER_GRANTEES = {"CanonicalUser": {"ID", "DisplayName"}, "AmazonCustomerByEmail": {"EmailAddress"}}
 LIST_RIGHTS = {"READ": "read", "WRITE": "write", "READ_ACP": "read_acl", "WRITE_ACP": "write_acl", "FULL_CONTROL": "full_control"}
 MAX_LIST, MAX_GRANTS = 1 << 17, 1_000
@@ -440,6 +442,8 @@ def _granted(listed: Any) -> tuple[dict[str, set[str]], set[str]] | None:
             kind = grantee.attrib[GRANTEE_KIND]
             named = {name: _word(word) for name, word in _held_in(grantee, space, {"URI"} if kind == "Group" else OTHER_GRANTEES[kind], kind=True)}
             if kind != "Group":
+                if not named.get(GRANTEE_NAMES[kind]):  # nobody can tell whom it means
+                    return None
                 if named.get("ID") == NO_KEY_USER:
                     by_user.add(right)
             elif (group := named["URI"]) != LOG_WRITERS:
@@ -463,7 +467,7 @@ def s3scanner_json_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any
     No word of the bucket's owner is in the fact."""
     doc = loads(utf8(body, "bucket answer"), "bucket answer", unique_keys=True)
     verdict = doc.get("verdict") if isinstance(doc, dict) else None
-    if not isinstance(verdict, dict) or set(verdict) != {"exists", "listing", "permissions", "elsewhere"} or not all(v in BUCKET_ANSWERS for v in verdict.values()) or not isinstance(doc.get("printed"), str):
+    if not isinstance(verdict, dict) or set(verdict) != {"exists", "listing", "permissions", "elsewhere"} or not all(v in BUCKET_ANSWERS or k == "permissions" and v == NO_LIST for k, v in verdict.items()) or not isinstance(doc.get("printed"), str):
         raise ParseError("the bucket answer holds no verdict of Knight's")
     name, open_list = subject.partition("/")[2], verdict["permissions"] == "yes"
     groups = {"everyone": "all_users", "signed_in": "auth_users"}
