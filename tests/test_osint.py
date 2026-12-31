@@ -50,7 +50,8 @@ import dockerinfo
 import fakebackend
 import gitrepo
 import sealed
-from knight import audit, cli, commit, credential, daemons, dispatch, doctor, egress, evidence, failure, gate, graph, images, keystore, layout, observe, osint, osint_parse, parse, parsers, paths, profile, reconcile, records, run, scope, services, supply
+import dnsanswer
+from knight import audit, cli, commit, credential, daemons, dispatch, doctor, dnsnames, egress, evidence, failure, gate, graph, images, keystore, layout, observe, osint, osint_parse, parse, parsers, paths, profile, reconcile, records, run, scope, services, supply
 from knight import broker as kbroker
 from test_observe import inflight_writes
 from test_run import UNBUILT, UNBUILT_TEXT, unbuilt_entry
@@ -8983,6 +8984,58 @@ def test_a_bucket_that_was_not_answered_whole_fails_and_says_neither_open_nor_cl
     assert result.status == "failed" and said in result.reasons[0], result.reasons
     [record] = osint.records("lab-001")
     assert said in record["not_whole"] and (record["facts"][0]["listing"], record["facts"][0]["permissions"]) == ("not known", "not known")
+
+
+def lookup_run(road, v4, v6, below=(3, 3), line=None):
+    """A resolver's four answers through the proxy, each a whole one, a reply code, or an HTTP reply as it is, and the wrapper's line."""
+    names = [("www.example.com", v4, v6), (dnsnames.below("www.example.com"), *below)]
+    four = [got if isinstance(got, bytes) and got[:5] == b"HTTP/" else http(200, got if isinstance(got, bytes) else dnsanswer.answer(name, kind, code=got)) for name, *both in names for kind, got in zip(("A", "AAAA"), both, strict=True)]
+    road.egress_report = door(*zip(dnsnames.questions("www.example.com"), four, strict=True), host="cloudflare-dns.com")
+    road.answers["dnsx.name"] = lambda run: (0, json.dumps(line or {"name": "www.example.com", "result": False}).encode() + b"\n", b"")
+
+
+def lookup_scope(signed, **osint_changes):
+    row = osint.tools.catalog()["dnsx"]["osint"]["services"]["cloudflare-dns"]
+    return verified(signed, may_hear=[{"service": "cloudflare-dns", "row_sha256": services.row_sha256(row)}], **osint_changes)
+
+
+def named(**more):
+    return {**asks("cloudflare-dns", tool="dnsx"), "subject_kind": "hostname", "subject": "www.example.com", **more}
+
+
+@needs_opa
+def test_a_name_lookup_runs_to_done_with_the_real_gate_and_the_shipped_profile(signed, road, monkeypatch, capsys):
+    """Everything as it ships but the containers. The name stands under a domain the scope lists; one that does not is refused."""
+    monkeypatch.setattr(osint.gate, "ask", REAL_ASK)
+    monkeypatch.setattr(osint.profile, "load", REAL_LOAD)
+    scope_doc = lookup_scope(signed)
+    whole = dnsanswer.answer("www.example.com", "A", ("www.example.com", "A", "192.0.2.10"))
+    lookup_run(road, whole, 0, line={"name": "www.example.com", "result": True, "a": ["192.0.2.10"], "aaaa": []})
+    outside = look(road, scope_doc, named(subject="www.example.net"))
+    assert outside.status == "refused" and road.runs == []
+    result = look(road, scope_doc, named(run_id="r2"))
+    assert (result.status, result.reasons, result.facts, result.candidates) == ("done", [], 1, 0)
+    (ran,) = road.tools
+    assert ran.argv == ["dnsx", "--name", "www.example.com", "--resolver", "cloudflare", "--proxy", profile.PROXY_URL, "--trust", profile.PROXY_TRUST]
+    assert (ran.egress_spec.host, ran.egress_spec.forms, ran.egress_spec.stops) == ("cloudflare-dns.com", dnsnames.questions("www.example.com"), (403, 429))
+    [fact] = osint.records("lab-001")[0]["facts"]
+    assert (fact["exists"], fact["addresses"], fact["any_below"], fact["candidate"]) == ("yes", ["192.0.2.10"], "no", False)
+    assert cli.main(["osint", "list", "lab-001"]) == 0
+    assert "leads to 192.0.2.10" in capsys.readouterr().out
+
+
+def test_a_name_that_is_not_there_is_done_and_one_whose_answer_was_lost_fails(signed, road):
+    """dnsx prints nothing on both and ends with 0."""
+    lookup_run(road, 3, 3)
+    result = look(road, lookup_scope(signed), named())
+    assert (result.status, result.reasons) == ("done", []) and osint.records("lab-001")[-1]["facts"][0]["exists"] == "no"
+    lookup_run(road, 2, 2)
+    result = look(road, lookup_scope(signed), named(run_id="r2"))
+    assert result.status == "failed" and result.reasons == ["2 of the 4 questions got no answer Knight could go by, so what the name leads to is not known whole"]
+    assert osint.records("lab-001")[-1]["facts"][0]["exists"] == "not known"
+    lookup_run(road, http(429), 3)
+    result = look(road, lookup_scope(signed), named(run_id="r3"))
+    assert result.status == "failed" and "HTTP 429" in result.reasons[0] and result.stopped == 429
 
 
 def test_each_program_says_whether_it_counts_its_own_errors():

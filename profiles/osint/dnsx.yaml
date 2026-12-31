@@ -1,0 +1,39 @@
+# dnsx, a program of another maker that looks up host names. Field reference: docs/tools/osint.md. Design: docs/osint.md and
+# decision 0018.
+#
+# One call asks one public resolver about one name under the signed scope: its IPv4 and IPv6 addresses, and the same of a name
+# below it that nobody set up, which answers only where every name does. Knight's own wrapper in the image
+# (containers/dnsx/resolve.py) is dnsx's only resolver and passes its questions on over https. The egress guard lets out the egress
+# proxy alone, and the proxy the four questions Knight wrote beforehand (src/knight/dnsnames.py), byte for byte, so a name the
+# program made up reaches nobody. What the name leads to is read from what the proxy saw, since dnsx prints nothing for a name
+# that is not there and nothing for one whose answer was lost.
+id: dnsx.name
+tool: dnsx
+lane: osint
+class: recon
+build: dnsx
+binary: /opt/knight/resolve.py
+license: MIT
+upstream: https://github.com/projectdiscovery/dnsx
+attack: [T1590.002]
+mode_input: mode
+inputs:
+  mode: {type: enum, values: [name], default: name}
+argv_by_profile:
+  name: [dnsx, --name, "{subject}", --resolver, "{osint.service}", --proxy, "{proxy.url}", --trust, "{proxy.trust}"]
+forbidden_flags: []
+capabilities: []
+timeout_seconds: 180
+memory: 256m
+pids: 128
+parser: dnsx_json_v1
+evidence: [stdout_json]
+# What `knight plan --estimate` counts (decision 0017): the wrapper asks each of its four questions once.
+estimate:
+  requests_at_least: {name: 4}
+proxy:
+  mode: terminate
+  max_exchanges: 8
+  max_log_bytes: 1048576
+  max_body: 0
+  max_reply: 131072

@@ -2977,8 +2977,8 @@ def test_a_call_whose_hash_differs_from_the_profile_is_refused(verified, home, d
 
 
 def test_a_tool_without_a_profile_is_refused_and_recorded(verified, home, docker):
-    # dnsx is proposed, has no profile file and is not grandfathered, so profile.load is what refuses it.
-    result = run.execute(dict(SCAN, tool="dnsx"), verified[0], verified[2])
+    # testssl is proposed, has no profile file and is not grandfathered, so profile.load is what refuses it.
+    result = run.execute(dict(SCAN, tool="testssl"), verified[0], verified[2])
     assert result.status == "refused"
     assert "no usable profile" in result.reasons[0]
     assert result.record.exists()
@@ -3802,8 +3802,8 @@ def test_every_finished_call_entry_carries_the_profiles_attack_ids(verified, hom
 
 
 def test_a_call_refused_before_its_profile_loads_carries_null_attack_ids(verified, home, docker):
-    # dnsx has no profile file, so the refusal knows no technique and says so with null, never with an empty list.
-    result = run.execute(dict(SCAN, tool="dnsx"), verified[0], verified[2])
+    # testssl has no profile file, so the refusal knows no technique and says so with null, never with an empty list.
+    result = run.execute(dict(SCAN, tool="testssl"), verified[0], verified[2])
     assert result.status == "refused" and "no usable profile" in result.reasons[0]
     entry = audit.read("lab-001")[-1]
     assert entry["kind"] == "call" and "attack_ids" in entry["data"] and entry["data"]["attack_ids"] is None
@@ -3820,7 +3820,7 @@ def test_the_run_record_and_the_chain_entry_carry_the_same_attack_ids(verified, 
     assert record["attack_ids"] == entry["data"]["attack_ids"] == list(profile.load("scout", "nmap").attack)
     # A call refused before its profile is read names no ATT&CK ids and no source address, and its
     # record holds both keys as null, as its chain entry does, so a reader never has to tell a missing key from null.
-    refused = run.execute(dict(SCAN, tool="dnsx"), verified[0], verified[2])
+    refused = run.execute(dict(SCAN, tool="testssl"), verified[0], verified[2])
     assert refused.status == "refused", refused.reasons
     record = json.loads(sealed.text(refused.record))
     entry = audit.read("lab-001")[-1]
@@ -3854,8 +3854,8 @@ def test_a_committed_call_entry_carries_the_guards_source_address(verified, home
 
 
 def test_a_call_refused_before_its_commit_carries_null(verified, home, docker):
-    # dnsx has no profile file, so the call is refused before any guard or commit: no source address exists for it.
-    result = run.execute(dict(SCAN, tool="dnsx"), verified[0], verified[2])
+    # testssl has no profile file, so the call is refused before any guard or commit: no source address exists for it.
+    result = run.execute(dict(SCAN, tool="testssl"), verified[0], verified[2])
     assert result.status == "refused"
     entries = audit.read("lab-001")
     assert not [e for e in entries if e["kind"] == audit.CALL_STARTED] and docker.sources == []
@@ -19637,7 +19637,7 @@ def test_a_call_to_a_profile_with_no_atlas_ids_carries_no_atlas_key(verified, ho
     record, entry = _record_and_entry(result)
     assert "atlas_ids" not in record and "atlas_ids" not in entry
     # Nor does a call refused before its profile is read: it never had a field it never knew.
-    refused = run.execute(dict(SCAN, tool="dnsx"), verified[0], verified[2])
+    refused = run.execute(dict(SCAN, tool="testssl"), verified[0], verified[2])
     assert refused.status == "refused", refused.reasons
     record, entry = _record_and_entry(refused)
     assert "atlas_ids" not in record and "atlas_ids" not in entry

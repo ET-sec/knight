@@ -459,14 +459,6 @@ catalog:
       upstream: https://zeek.org
       last_reviewed: 2026-12-25
       notes: reads one stored recording of the same engagement and target, with no network, and prints the conn, dns, http, ssl and ftp rows Knight parses as typed fields; no user name leaves it, nor a password but one in a web address's path, a tunnel is not opened, an answer stands only with the script's last row counting its rows and the recording's packets, and a recording past what the parser reads ends the run
-    dnsx:
-      lanes: [scout]
-      class: recon
-      status: proposed
-      origin: third_party
-      license: MIT
-      upstream: https://github.com/projectdiscovery/dnsx
-      last_reviewed: 2026-10-13
     subfinder:
       lanes: [osint]
       class: recon
@@ -1030,6 +1022,55 @@ catalog:
             listed: may
             why: ""
             stops: [429]
+    dnsx:
+      lanes: [osint]
+      class: recon
+      status: current
+      origin: third_party
+      wrapper: dnsx/
+      license: MIT
+      upstream: https://github.com/projectdiscovery/dnsx
+      last_reviewed: 2026-12-31
+      osint:
+        subject_kinds: [hostname]
+        program: true
+        asks: {cloudflare-dns: cloudflare, google-dns: google}
+        forms:
+          cloudflare-dns:
+            - "/dns-query?dns={a}"
+            - "/dns-query?dns={aaaa}"
+            - "/dns-query?dns={below_a}"
+            - "/dns-query?dns={below_aaaa}"
+          google-dns:
+            - "/dns-query?dns={a}"
+            - "/dns-query?dns={aaaa}"
+            - "/dns-query?dns={below_a}"
+            - "/dns-query?dns={below_aaaa}"
+        services:
+          cloudflare-dns:
+            run_by: Cloudflare
+            hosts: [cloudflare-dns.com]
+            port: 443
+            clear_text: false
+            hears: the name looked up, a made up name below it and the operator's IP address, and the name's own servers hear both names from the resolver
+            key: "none"
+            rate: {requests: 5, per_seconds: 1}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          google-dns:
+            run_by: Google
+            hosts: [dns.google]
+            port: 443
+            clear_text: false
+            hears: the name looked up, a made up name below it and the operator's IP address, and the name's own servers hear both names from the resolver
+            key: "none"
+            rate: {requests: 5, per_seconds: 1}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
     agent-probe:
       lanes: [scout]
       class: recon

@@ -60,8 +60,8 @@ def test_work_a_signature_could_not_save_still_stops_planning(home, tmp_path, ke
     with pytest.raises(plan.PlanError, match="the gate refuses candidate capture/tshark"):
         plan.preflight(with_candidate(doc, lane="capture", tool="tshark"), verified)
     # A tool the catalog has not cleared.
-    with pytest.raises(plan.PlanError, match="the gate refuses candidate scout/dnsx"):
-        plan.preflight(with_candidate(doc, lane="scout", tool="dnsx"), verified)
+    with pytest.raises(plan.PlanError, match="the gate refuses candidate scout/testssl"):
+        plan.preflight(with_candidate(doc, lane="scout", tool="testssl"), verified)
     # Exploit work against a target the scope does not name.
     with pytest.raises(plan.PlanError, match="the gate refuses candidate infra/stock-exploit"):
         plan.preflight(with_candidate(doc, **stockexploit.CALL, target="other.lab.test"), verified)

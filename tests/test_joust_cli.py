@@ -132,7 +132,7 @@ def test_ingest_writes_one_verdict_per_committed_step_from_a_fixture_file(scoped
 @needs_opa
 def test_show_lists_the_newest_verdict_of_each_step_and_the_steps_not_judged(scoped, home, docker, clock, tmp_path, capsys):  # noqa: F811
     one, two = two_steps(scoped)
-    refused = run.execute(dict(SCAN, tool="dnsx"), scoped[0], scoped[2])
+    refused = run.execute(dict(SCAN, tool="testssl"), scoped[0], scoped[2])
     assert refused.status == "refused"
     assert ingest(scoped, falco(tmp_path, line(inside(one), "Critical"), *edges(one, two))) == 0
     code, out = show(capsys)
@@ -929,7 +929,7 @@ def test_ingest_refuses_in_fixed_words_when_the_parser_sandbox_fails_and_seals_n
 def test_ingest_counts_a_step_with_a_reason_of_its_own_on_its_closing_not_judged_line(scoped, home, docker, clock, tmp_path, capsys):  # noqa: F811
     """A step not judged for a reason of its own is counted on ingest's closing line."""
     one, two = two_steps(scoped)
-    assert run.execute(dict(SCAN, tool="dnsx"), scoped[0], scoped[2]).status == "refused"
+    assert run.execute(dict(SCAN, tool="testssl"), scoped[0], scoped[2]).status == "refused"
     capsys.readouterr()
     assert ingest(scoped, falco(tmp_path, line(inside(one), "Critical"), *edges(one, two))) == 0
     assert "  not judged: 1 (knight joust show lab-001)\n" in capsys.readouterr().out

@@ -18,7 +18,7 @@ import make_seccomp  # noqa: E402
 import pins  # noqa: E402
 
 CONTAINERS = ["agent-probe", "agent-scan", "api-map", "browser", "browser-signin", "caldera-import", "canary", "confirm", "crawler", "directory-paths",
-              "ffuf", "garak", "ghidra", "github-org", "graphql-cop", "grpcurl", "invoke-atomic", "jwt_tool", "kubescape", "mcp-call", "mcpfuzz", "metasploit", "naabu", "nmap", "nuclei", "oast",
+              "dnsx", "ffuf", "garak", "ghidra", "github-org", "graphql-cop", "grpcurl", "invoke-atomic", "jwt_tool", "kubescape", "mcp-call", "mcpfuzz", "metasploit", "naabu", "nmap", "nuclei", "oast",
               "oidcflow", "osint", "param-finder", "pyrit", "re-identify", "rea", "replay", "s3scanner", "signin", "smugglex", "sqlmap", "stealth", "subfinder", "tshark", "wcvs", "zap", "zap-active", "zeek"]
 SANDBOX = ["broker", "egress", "guard", "holder", "proxy", "seccomp", "vm", "wrapper"]
 
@@ -46,7 +46,7 @@ def test_a_profile_names_its_folder_by_the_short_name_and_the_folder_is_there():
 def test_holding_finds_every_build_file_the_pin_check_finds_outside_the_lab():
     # The two lists are made apart: pins.py walks the tracked files at any depth, and holding looks in the two places alone.
     walked = sorted(Path(folder).name for folder, _ in pins.build_files(ROOT) if not folder.startswith("lab/"))
-    assert layout.holding(ROOT) == walked and len(walked) == 49
+    assert layout.holding(ROOT) == walked and len(walked) == 50
     assert layout.strays(ROOT) == [] and layout.strays(ROOT, supply.LOCK) == []
 
 

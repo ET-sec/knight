@@ -1,12 +1,12 @@
 # osint lane
 
-What runs today: the first part built and tested (M3), the `censys` source, the `shodan` source, and [subfinder](#subfinder) and [S3Scanner](#s3scanner), programs of other makers that ask one listed service a call. Beside it, five sources have `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)): `crtsh`, `rdap`, `mail_posture`, `censys` and `shodan`. Each has a profile under [profiles/osint/](../../profiles/osint/), a parser in [src/knight/osint_parse.py](../../src/knight/osint_parse.py), gate rules in [policy/gate.rego](../../policy/gate.rego) with tests, and recorded fixtures. `knight osint run` asks one source about one subject, `knight osint list` shows what was found, and `knight osint queries` shows every query; `knight osint key` keeps the operator's own API key for a source that takes one ([Keys](#keys)). The design, the legal notes and every source considered are in [osint.md](../osint.md) and [decision 0018](../decisions/0018-osint-lane.md); this page covers what runs.
+What runs today: the first part built and tested (M3), the `censys` source, the `shodan` source, and [subfinder](#subfinder), [S3Scanner](#s3scanner) and [dnsx](#dnsx), programs of other makers that ask one listed service a call. Beside it, five sources have `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)): `crtsh`, `rdap`, `mail_posture`, `censys` and `shodan`. Each has a profile under [profiles/osint/](../../profiles/osint/), a parser in [src/knight/osint_parse.py](../../src/knight/osint_parse.py), gate rules in [policy/gate.rego](../../policy/gate.rego) with tests, and recorded fixtures. `knight osint run` asks one source about one subject, `knight osint list` shows what was found, and `knight osint queries` shows every query; `knight osint key` keeps the operator's own API key for a source that takes one ([Keys](#keys)). The design, the legal notes and every source considered are in [osint.md](../osint.md) and [decision 0018](../decisions/0018-osint-lane.md); this page covers what runs.
 
 ## What this lane tests
 
 What an organization exposes before anyone touches it: the host names its certificates were issued for, who registered its domains and address ranges and with which registrar, how its mail is protected, and which services a scan database saw on one of its addresses. Every query goes to a third party about the organization and never to the organization's own systems. It never answers who works there: no subject kind names a person, and person-identifying fields in a reply are tokenized or dropped before anything is written.
 
-Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK) TA0043 Reconnaissance: T1596.003 Search Open Technical Databases: Digital Certificates (`crtsh`), T1596.002 WHOIS (`rdap`), T1596.005 Search Open Technical Databases: Scan Databases (`censys`, `shodan`) and T1590.002 Gather Victim Network Information: Domain Name System (DNS) (`mail_posture`). Nothing here implements T1589 Gather Victim Identity Information.
+Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK) TA0043 Reconnaissance: T1596.003 Search Open Technical Databases: Digital Certificates (`crtsh`), T1596.002 WHOIS (`rdap`), T1596.005 Search Open Technical Databases: Scan Databases (`censys`, `shodan`) and T1590.002 Gather Victim Network Information: Domain Name System (DNS) (`mail_posture`, `dnsx`). Nothing here implements T1589 Gather Victim Identity Information.
 
 ## Running a lookup
 
@@ -14,6 +14,7 @@ Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (AT
 knight osint run --scope engagement.yaml --pub operator.pub --run-id r1 --source crtsh --kind domain --subject example.com
 knight osint run --scope engagement.yaml --pub operator.pub --run-id r2 --source subfinder --service hackertarget --kind domain --subject example.com
 knight osint run --scope engagement.yaml --pub operator.pub --run-id r2 --source s3scanner --service aws-s3-eu-west-1 --kind bucket --subject aws-s3-eu-west-1/example-files
+knight osint run --scope engagement.yaml --pub operator.pub --run-id r2 --source dnsx --service cloudflare-dns --kind hostname --subject www.example.com
 knight osint services
 knight osint list <engagement>
 knight osint queries <engagement>
@@ -123,6 +124,33 @@ An open bucket's permission list names its owner, who can be a person. That id a
 - Whether Google's answer to the last question means "may list the files" has not been seen, so Knight says only that the store answers or refuses a stranger's look.
 - No run of Knight's has asked a real cloud. The live test runs the real program against a stand-in on Knight's own lab network.
 
+### dnsx
+
+dnsx is ProjectDiscovery's program for looking up host names: is the name there today, and where does it lead. Knight builds release 1.3.1 from its source ([containers/dnsx/](../../containers/dnsx/Dockerfile)). It is the step after [subfinder](#subfinder), whose names may be long gone.
+
+**What has to be signed first.** The name, or a domain above it, under `osint.subjects`, and the resolver under `osint.may_hear`: `cloudflare-dns` or `google-dns`. In `letter` mode the owner's proof is needed as for subfinder.
+
+**What it asks.** Four questions, each once, over https: the name's IPv4 and IPv6 addresses, and the same of a made up name below it. When the made up one answers too, every name there answers, and the first answer says little. Knight writes all four before the program starts and its egress proxy lets out these alone, so a name the program made up would reach nobody. The questions ask the resolver not to pass the operator's address on to the name's own servers. Those servers do see both names, from the resolver. For a name the scope lists alone, with no domain above it, the made up one below it is asked all the same.
+
+**What the answer means.** Knight reads it from what its proxy saw. dnsx prints nothing for a name that is not there and nothing for one whose answer was lost, and Knight tells the two apart.
+
+| Knight says | It means |
+|---|---|
+| leads to these addresses | the name answers today. An address outside the scope is told and never becomes a target |
+| is there and leads to no address through another name | an alias whose end is gone. **Look at it:** where the other name can be registered by anyone, so can what stands under yours |
+| no such name today | the resolver says it does not exist |
+| no address stands there today | the resolver names no error and no record. The name may hold others, such as mail, and some zones answer so for every name they do not hold |
+| every name below it answers | a catch-all is set up below the name |
+| not known | an answer was lost or could not be read, and the lookup fails |
+
+**What it cannot do yet.**
+
+- One name a call. A list of names is one call for each.
+- Addresses and aliases alone. dnsx can ask for mail, text and other records; Knight does not let it yet.
+- A catch-all beside the name is not looked for, since a name there could be somebody else's.
+- It files no finding, a dead alias included.
+- No run of Knight's has asked a real resolver through it. The live test runs the real program against a stand-in on Knight's own lab network.
+
 ## Keys
 
 A source whose profile names a `broker` map takes the operator's own API key; `censys` and `shodan` are the ones that do ([decision 0043](../decisions/0043-credential-broker.md)). The key is kept per engagement and source:
@@ -173,7 +201,7 @@ GitHub organization code and secret scanning, a slice of its own: it needs a rep
 ## Safety notes
 
 - The gate reads only the signed scope and the catalog. A call cannot carry its own destination or address: the harness refuses a call that brings either, and fills both itself.
-- `third_party_lookups: offline_only` refuses all five sources, subfinder and S3Scanner, since each asks an outside service. No offline source is built yet.
+- `third_party_lookups: offline_only` refuses all five sources, subfinder, S3Scanner and dnsx, since each asks an outside service. No offline source is built yet.
 - Tests run on recorded fixtures only, and [tests/test_osint.py](../../tests/test_osint.py) blocks every outbound socket and name lookup for its whole module, so continuous integration (CI) never asks crt.sh, a registry, a resolver, Censys or Shodan.
 
 ## Sources

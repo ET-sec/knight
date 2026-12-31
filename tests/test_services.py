@@ -48,7 +48,7 @@ def signed(may_hear):
 
 def test_the_real_table_holds_its_own_rules():
     rows = services.table()
-    assert services.problems(tools.catalog()) == [] and list(services.programs(tools.catalog())) == ["s3scanner", "subfinder"]
+    assert services.problems(tools.catalog()) == [] and list(services.programs(tools.catalog())) == ["dnsx", "s3scanner", "subfinder"]
     assert {name for name, row in rows.items() if row["listed"] == "never"} >= {"hudsonrock", "intelx", "leakix", "rapiddns", "sitedossier"}
     # Nobody's terms are said to allow it unless the day they were read stands beside it.
     assert all(row["terms_seen"] for row in rows.values() if row["terms"] != "not_read")
@@ -397,7 +397,7 @@ def test_the_gate_reads_the_rows_from_the_catalogs_tools_and_from_no_place_of_th
     text = (ROOT / "policy" / "gate.rego").read_text(encoding="utf-8")
     assert gate.CATALOG == "catalog/tools.yaml" and "data.catalog.services" not in text
     known = tools.catalog()
-    assert services.table() == known["subfinder"]["osint"]["services"] | known["s3scanner"]["osint"]["services"]
+    assert services.table() == known["subfinder"]["osint"]["services"] | known["s3scanner"]["osint"]["services"] | known["dnsx"]["osint"]["services"]
 
 
 def test_a_service_knights_own_lookup_asks_bears_that_lookups_name():

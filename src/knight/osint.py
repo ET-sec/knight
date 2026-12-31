@@ -139,7 +139,7 @@ from typing import Any, NoReturn
 
 import dns.rdata
 
-from knight import anchor, audit, authorize, binding, buckets, commit, container, credential, daemons, egress, eventlog, failure, gate, guard, images, keystore, loot, observe, osint_parse, parse, parsers, paths, profile, reconcile, run, services, supply, tools
+from knight import anchor, audit, authorize, binding, buckets, commit, container, credential, daemons, dnsnames, egress, eventlog, failure, gate, guard, images, keystore, loot, observe, osint_parse, parse, parsers, paths, profile, reconcile, run, services, supply, tools
 # Imported under other names: `records` below is this module's own public reader, and `broker` a profile's map.
 from knight import broker as brokers
 from knight import records as record_store
@@ -712,7 +712,7 @@ def recordable(scope: dict[str, Any], kind: str, subject: str) -> bool:
 def asked_as(call: dict[str, Any]) -> str:
     """Who a lookup asks, by the one name its lock, its pace and its stop go by: the service a program's lookup names, and the
     source itself for one of Knight's own. A service both can ask bears one name (services.problems), so the two never ask it
-    side by side, and one that stopped the one is stopped for the other."""
+    side by side, and one that stopped the one is stopped for the other. A public resolver bears two (services.RESOLVERS)."""
     return str(call.get(SERVICE, call["tool"]))
 
 
@@ -1006,7 +1006,10 @@ def door_short(report: egress.Report, stops: tuple[int, ...] = STOP_STATUSES) ->
 ALWAYS_FAILED = {"crtsh": 1}
 # The programs that end with a count of their own errors (own_errors). Of any other the proxy's report says what was answered.
 COUNTS_ERRORS = ("subfinder",)
-COUNTS_NO_ERRORS = ("s3scanner",)
+COUNTS_NO_ERRORS = ("dnsx", "s3scanner")
+# The program whose every answer is read again from the proxy's log (osint_parse.dnsx_json_v1), since it is silent about a name that is
+# not there and about one whose answer was lost.
+LOOKS_UP = "dnsx"
 
 
 def own_errors(said: bytes, word: str) -> int | None:
@@ -1041,6 +1044,13 @@ def _program_short(report: egress.Report, envs: list[dict[str, Any]], proc: Any,
         return "the program did not say how many errors it met at this service, so its list may not be whole"
     more = errors - ALWAYS_FAILED.get(service, 0)
     return f"the program itself counts {more} error(s) at this service, so its list may not be whole" if more > 0 else None
+
+
+def _handed(call: dict[str, Any], envs: list[dict[str, Any]], verdict: dict[str, str] | None, printed: bytes) -> bytes:
+    """What a program's parser reads: what it printed, and beside it, where Knight goes by what the proxy saw, that."""
+    if verdict is not None:
+        return buckets.handed(verdict, printed)
+    return json.dumps(dnsnames.handed(call["subject"], envs, printed), sort_keys=True).encode() if call["tool"] == LOOKS_UP else printed
 
 
 def _names_short(counts: dict[str, Any], envs: list[dict[str, Any]]) -> str | None:
@@ -2433,7 +2443,7 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
     red = osint_parse.Redactor(token_key(engagement), block.get("personal_data", "redact"))
     try:
         started = time.monotonic()
-        read = envs if printed is None else [{"question": call["tool"], "status": 200, "body": printed[0] if verdict is None else buckets.handed(verdict, printed[0])}]
+        read = envs if printed is None else [{"question": call["tool"], "status": 200, "body": _handed(call, envs, verdict, printed[0])}]
         parsed = _facts(parser, read, call["subject"], kind, selectors, red, _listed_names(scope))
         # How long the bounded parse took, its fork, wait and reap included, in whole milliseconds.
         # The query entries are already in the chain, so the time goes in the facts entry written below.
@@ -2462,7 +2472,7 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         _query(call, status="failed", reasons=[PARSE_BOUND], reason_code=exc.code, failure_class=failure.INFRA_FATAL, **after)
         result.queries += 1
         return result
-    short = None if printed is None else (buckets.short(verdict, bool(parsed["counts"]["unparseable"])) if verdict is not None else None) or printed[1] or (_names_short(parsed["counts"], envs) if verdict is None else None)
+    short = None if printed is None else (buckets.short(verdict, bool(parsed["counts"]["unparseable"])) if verdict is not None else None) or printed[1] or (dnsnames.short(parsed["counts"]) if call["tool"] == LOOKS_UP else _names_short(parsed["counts"], envs) if verdict is None else None)
     facts = []
     for fact in parsed["facts"]:
         question = fact.pop("question", None)
@@ -2516,7 +2526,7 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
     result.reasons = [f"{e['question']}: {e['skipped'] or e['error'] or ('HTTP ' + str(e['status']))}" for e in failed]
     result.facts, result.candidates, result.people, result.record = len(facts), candidates, sum(people["people_by_category"].values()), path
     if short:
-        said = short if verdict is not None else f"{short}, so the list of {asked_as(call)} was not read whole; the names read before that are kept: {len(facts)}"
+        said = short if verdict is not None or call["tool"] == LOOKS_UP else f"{short}, so the list of {asked_as(call)} was not read whole; the names read before that are kept: {len(facts)}"
         _query(call, status="failed", reasons=[said], failure_class=failure.TOOL, **after)
         result.status, result.reasons, result.failure_class, result.queries = "failed", [said], failure.TOOL, result.queries + 1
     return result

@@ -389,6 +389,7 @@ LOOKUPS = {
     "osint/mail_posture": "test_mail_posture_asks_one_listed_resolver_with_the_listed_selectors",
     "osint/rdap": "test_rdap_domain_goes_to_the_registry_the_bootstrap_names",
     "osint/shodan": "test_a_shodan_lookup_runs_through_the_broker_and_keeps_its_facts",
+    "osint/dnsx": "test_a_name_lookup_runs_to_done_with_the_real_gate_and_the_shipped_profile",
     "osint/s3scanner": "test_a_bucket_lookup_runs_to_done_with_the_real_gate_and_the_shipped_profile",
     "osint/subfinder": "test_a_subfinder_lookup_runs_to_done_with_the_real_gate_and_the_shipped_profile",
 }

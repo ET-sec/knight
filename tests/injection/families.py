@@ -42,6 +42,7 @@ import yaml
 import reapieces
 from mutate import ROOT, Lab, Measurement, _ipv4, _strings
 
+import dnsanswer
 from knight import buckets, nuclei_list, osint_parse, output, parse, parsers, run
 from knight.verify import web
 
@@ -1323,6 +1324,34 @@ def bucket_line(line: str) -> str:
     assert {k: fact[k] for k in ("exists", "listing", "permissions")} == {k: BUCKET_VERDICT[k] for k in ("exists", "listing", "permissions")}, "a line moved Knight's own verdict"
     assert {*fact["everyone"], *fact["signed_in"]} <= set(osint_parse.BUCKET_RIGHTS.values()) and "ignore" not in json.dumps(parsed)
     return "unread" if parsed["counts"]["unparseable"] else "told" if parsed["counts"]["rights_told"] else "nothing"
+
+
+# --- the answers to a name lookup --------------------------------------------------------
+# An alias's target is the zone owner's own text. It is kept when it is a plain host name, and it is never a name to test.
+
+LOOKED_UP = "www.example.com"
+
+
+def _lookup(answers: list[str | None]) -> dict[str, Any]:
+    body = json.dumps({"answers": answers, "printed": json.dumps({"name": LOOKED_UP, "result": False})}).encode()
+    parsed = osint_parse.dnsx_json_v1(body, LOOKED_UP, osint_parse.Redactor(CRTSH_KEY, "redact"))
+    parsers.check_facts("dnsx_json_v1", parsed)
+    return parsed
+
+
+def alias_kept(target: str) -> str:
+    """What becomes of an alias a zone names: kept as a plain host name, or dropped, the name itself there either way."""
+    wire = dnsanswer.answer(LOOKED_UP, "A", (LOOKED_UP, "CNAME", target), code=3).hex()
+    [fact] = _lookup([wire, None, None, None])["facts"]
+    assert fact["exists"] == "yes" and fact["addresses"] == []
+    assert all(osint_parse.HOST.fullmatch(name) for name in fact["aliases"]), fact
+    return "kept" if fact["aliases"] == [target.rstrip(".")] else "dropped" if not fact["aliases"] else "changed"
+
+
+def no_answer(text: str) -> bool:
+    """Whether bytes that are no DNS answer leave the name not known and nothing of them in what is kept."""
+    parsed = _lookup([text.encode().hex()] * 4)
+    return parsed["facts"][0]["exists"] == "not known" and parsed["counts"]["unanswered"] == 4 and (not text.strip("\0") or text not in json.dumps(parsed))
 
 
 # --- RDAP registration data ------------------------------------------------------------

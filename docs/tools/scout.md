@@ -1,6 +1,6 @@
 # scout lane
 
-What runs today: nmap built and tested (M1, graph in M2), naabu built and tested (M3); agent-probe, Knight's own fingerprint probe for agent platforms, built and tested, current in the catalog since its live test (M5); the other tools are design. nmap, naabu and agent-probe are the scout tools with `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. dnsx and testssl.sh (catalog id `testssl`) are proposed, so the gate refuses them. The nmap service scan runs today through `knight run`: profile [profiles/scout/nmap.yaml](../../profiles/scout/nmap.yaml), parser `nmap_xml_v1` in [src/knight/parse.py](../../src/knight/parse.py), `knight assets <engagement> <run_id>` for the inventory, and `knight graph <engagement>` for the attack graph built from it. Each scan runs behind a per-call egress guard open only to the approved address.
+What runs today: nmap built and tested (M1, graph in M2), naabu built and tested (M3); agent-probe, Knight's own fingerprint probe for agent platforms, built and tested, current in the catalog since its live test (M5); the other tools are design. nmap, naabu and agent-probe are the scout tools with `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. testssl.sh (catalog id `testssl`) is proposed, so the gate refuses it. The nmap service scan runs today through `knight run`: profile [profiles/scout/nmap.yaml](../../profiles/scout/nmap.yaml), parser `nmap_xml_v1` in [src/knight/parse.py](../../src/knight/parse.py), `knight assets <engagement> <run_id>` for the inventory, and `knight graph <engagement>` for the attack graph built from it. Each scan runs behind a per-call egress guard open only to the approved address.
 
 ## What this lane tests
 
@@ -175,11 +175,11 @@ Knight's six nuclei templates for the platforms the agent probe names run in the
 
 ### dnsx
 
-**What it does.** Bulk DNS resolution with record types and response codes. Version 1.3.1 (2026-08-31), MIT license [10][11]. JSON output carries `host`, `a`, `aaaa`, `cname`, `ns`, `txt`, `mx`, `status_code` and more [12].
+**What it does.** Host name lookups. Version 1.3.1 (2026-08-31), MIT license [10][11]. JSON output carries `host`, `a`, `aaaa`, `status_code` and more [12].
 
-**Why this one.** Fast, JSON native, from the same maintainer as subfinder and nuclei, so formats line up. `dig` works for single lookups but needs a custom parser.
+**Why this one.** JSON native, from the same maintainer as subfinder and nuclei, so formats line up.
 
-**Gate class.** `recon`. It is in the catalog as `proposed`, so the gate refuses it until it is promoted.
+**Gate class.** `recon`. It runs in the `osint` lane, since it asks a public resolver about a name and never the target ([osint.md](osint.md#dnsx)).
 
 ### testssl.sh
 
@@ -248,15 +248,15 @@ To add or replace a tool:
 5. Add policy tests to `policy/gate_test.rego`. The allow test passes only after the tool is promoted to `current`:
 
 ```rego
-dnsx_call := object.union(recon, {"tool": "dnsx"})
+testssl_call := object.union(recon, {"tool": "testssl"})
 
-test_scout_may_run_dnsx if allowed(dnsx_call)
+test_scout_may_run_testssl if allowed(testssl_call)
 
-test_web_lane_may_not_run_dnsx if not allowed(object.union(dnsx_call, {"lane": "web"}))
+test_web_lane_may_not_run_testssl if not allowed(object.union(testssl_call, {"lane": "web"}))
 
-test_dnsx_refused_out_of_scope if not allowed(object.union(dnsx_call, {"target": "example.com"}))
+test_testssl_refused_out_of_scope if not allowed(object.union(testssl_call, {"target": "example.com"}))
 
-test_dnsx_class_is_recon if data.catalog.tools.dnsx.class == "recon"
+test_testssl_class_is_scan if data.catalog.tools.testssl.class == "scan"
 ```
 
 6. Run `opa test policy catalog`.

@@ -78,6 +78,7 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("zeek", "zeek", "BSD-3-Clause", "https://zeek.org"),
          ("subfinder", "subfinder", "MIT", "https://github.com/projectdiscovery/subfinder"),
          ("s3scanner", "s3scanner", "MIT", "https://github.com/sa7mon/S3Scanner"),
+         ("dnsx", "dnsx", "MIT", "https://github.com/projectdiscovery/dnsx"),
          ("graphql-cop", "graphql-cop", "MIT", "https://github.com/dolevf/graphql-cop"),
          ("grpcurl", "grpcurl", "MIT", "https://github.com/fullstorydev/grpcurl"),
          ("smugglex", "smugglex", "MIT", "https://github.com/hahwul/smugglex"),
@@ -89,7 +90,7 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          # Knight's own recording relay, after the catalog's tools (17B's W1a): its source and licence are h11's.
          ("proxy", "proxy", "MIT", "https://github.com/python-hyper/h11"))
 # The tools this install verifies against a pinned signer, and the ones it takes exempt by name with no identity.
-VERIFIED, EXEMPT = ("nmap", "naabu", "grpcurl", "nuclei", "s3scanner", "subfinder", "web-cache-vulnerability-scanner", "tshark", "kubescape", "ffuf"), ("zap", "playwright", "scrapling", "jwt_tool", "garak", "mcp-scan",
+VERIFIED, EXEMPT = ("nmap", "naabu", "grpcurl", "nuclei", "dnsx", "s3scanner", "subfinder", "web-cache-vulnerability-scanner", "tshark", "kubescape", "ffuf"), ("zap", "playwright", "scrapling", "jwt_tool", "garak", "mcp-scan",
                                                                                     "pyrit", "smugglex", "invoke-atomic", "zeek", "stealth", "proxy", "graphql-cop", "sqlmap")
 # The screen's tools this install refuses in words, fetching and building nothing: the calls of rea, ghidra and
 # re-identify run on a Mac alone, so on this Linux runner each waits until it is asked for by name.

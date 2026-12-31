@@ -103,6 +103,12 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+  # dnsx is built from source against this module file (containers/dnsx/Dockerfile).
+  - package-ecosystem: gomod
+    directory: /containers/dnsx
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
   # ffuf is built from source against this module file as well (containers/ffuf/Dockerfile).
   - package-ecosystem: gomod
     directory: /containers/ffuf
@@ -148,6 +154,7 @@ updates:
       - /containers/confirm
       - /containers/crawler
       - /containers/directory-paths
+      - /containers/dnsx
       - /sandbox/egress
       - /containers/ffuf
       - /containers/garak

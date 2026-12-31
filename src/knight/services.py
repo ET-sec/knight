@@ -18,6 +18,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from knight import dnsnames
+
 # The repository checker imports this module for `problems`, so nothing beyond the standard library is imported here.
 
 KEYS = frozenset({"run_by", "hosts", "port", "clear_text", "hears", "key", "rate", "terms", "terms_seen", "listed", "why"})
@@ -45,6 +47,8 @@ BUCKET_NAME = re.compile(r"(?!xn--)(?!.*(?:-s3alias|--ol-s3|--x-s3|--table-s3)\Z
 FORM = re.compile(r"(?:HEAD )?/[!-\"$-z|~]*(?:\{(?:number|seen)\}[!-\"$-z|~]*)?")
 FORMS_MAX = 8
 FORM_MAX = 1024
+# The public resolvers a program may ask under a name of their own though a lookup of Knight's own asks them too (_own_hosts).
+RESOLVERS = frozenset({"cloudflare-dns.com", "dns.google"})
 # What a row's run_by says when nobody knows.
 NOT_KNOWN = "not known"
 TEXT = re.compile(r"(?!.*;( |$))[ -%'-;=?-~]{1,300}")
@@ -98,8 +102,11 @@ def problems(known: dict[str, Any]) -> list[str]:
             continue
         if not isinstance(asks, dict) or set(asks) != set(held) or not all(isinstance(word, str) and NAME.fullmatch(word) for word in asks.values()) or len(set(asks.values())) != len(asks):
             out.append(f"catalog: {program} osint asks must give the program's own word for each service of its services, each word once, and for no other")
+        looks_up = lane.get("subject_kinds") == ["hostname"]
         place, longest = (BUCKET, "a" * 63) if lane.get("subject_kinds") == ["bucket"] else (DOMAIN, LONGEST)
-        if not _forms_ok(lane.get("forms"), {name for name, row in held.items() if row.get("listed") == MAY}, place, longest):
+        if looks_up and not (isinstance(lane.get("forms"), dict) and set(lane["forms"]) == {name for name, row in held.items() if row.get("listed") == MAY} and all(f == dnsnames.FORMS for f in lane["forms"].values())):
+            out.append(f"catalog: {program} osint forms must give each resolver a scope may list, and no other, the four questions of a name lookup (src/knight/dnsnames.py FORMS)")
+        if not looks_up and not _forms_ok(lane.get("forms"), {name for name, row in held.items() if row.get("listed") == MAY}, place, longest):
             out.append(f"catalog: {program} osint forms must give each service a scope may list, and no other, 1 to {FORMS_MAX} questions: a path with {place} once and at most one word left open")
         for name, row in sorted(held.items()):
             at = f"catalog: {program} service {name}"
@@ -122,12 +129,14 @@ def problems(known: dict[str, Any]) -> list[str]:
 
 
 def _own_hosts(known: dict[str, Any]) -> dict[str, str]:
-    """Each host one of Knight's own lookups asks (its osint endpoints), with that lookup's name. No two of them name one."""
+    """Each host one of Knight's own lookups asks (its osint endpoints), with that lookup's name. No two of them name one.
+    A resolver of RESOLVERS is left out: it takes far more questions from one address than two lookups side by side ask, so a
+    program may ask one under a name that says who runs it, with a lock, a pace and a stop of its own: a 429 to the one does not stop the other."""
     out: dict[str, str] = {}
     for tool, row in known.items():
         lane = row.get("osint") if isinstance(row, dict) else None
         ends = lane.get("endpoints") if isinstance(lane, dict) and lane.get("program") is not True else None
-        out |= {host.lower(): tool for host in (ends if isinstance(ends, list) else []) if isinstance(host, str)}
+        out |= {host.lower(): tool for host in (ends if isinstance(ends, list) else []) if isinstance(host, str) and host.lower() not in RESOLVERS}
     return out
 
 
@@ -150,7 +159,7 @@ def bucket_of(subject: str) -> tuple[str, str] | None:
 
 
 def questions(program: str, service: str, subject: str, root: Path | None = None, known: dict[str, Any] | None = None) -> tuple[str, ...]:
-    """Every question `program` may ask `service` about `subject`, a domain or a bucket of that service, as the proxy
+    """Every question `program` may ask `service` about `subject`, a domain, a host name or a bucket of that service, as the proxy
     takes them (egress.Spec forms). `known` is the catalog's tools when the caller has read them, so a lookup goes by one read of the catalog."""
     from knight import tools
 
@@ -161,6 +170,11 @@ def questions(program: str, service: str, subject: str, root: Path | None = None
     if bucket is None and (len(subject) > len(LONGEST) or HOST.fullmatch(subject) is None):
         raise ServiceError("that is no domain a question can hold, and no bucket")
     held = programs(tools.catalog(root) if known is None else known).get(program, {}).get("forms", {}).get(service)
+    if held == dnsnames.FORMS and bucket is None:
+        try:
+            return dnsnames.questions(subject)
+        except ValueError as exc:
+            raise ServiceError(str(exc)) from exc
     if not isinstance(held, list) or not all(isinstance(f, str) and place in f for f in held) or not held:
         raise ServiceError(f"the catalog holds no question of {program} to service {service}")
     return tuple(f.replace(place, word) for f in held)

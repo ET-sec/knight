@@ -670,9 +670,9 @@ PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
 LAB_5_IMAGES = ("browser", "browser-signin", "stealth")
 # The ones knight tools install builds, probed by tests/live/test_image_look_live.py in the one job that installs every
 # tool, so that lab-2 builds the images its own tests start and not these for a look inside.
-INSTALLED_IMAGES = ("agent-scan", "crawler", "ffuf", "garak", "graphql-cop", "grpcurl", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "s3scanner", "smugglex", "sqlmap", "wcvs")
+INSTALLED_IMAGES = ("agent-scan", "crawler", "dnsx", "ffuf", "garak", "graphql-cop", "grpcurl", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "s3scanner", "smugglex", "sqlmap", "wcvs")
 # The images whose cleanup compiles the standard library first (the lab's eleven do not).
-COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "caldera-import", "canary", "confirm", "crawler", "directory-paths", "egress", "ffuf", "garak", "github-org", "jwt_tool", "kubescape", "graphql-cop", "grpcurl", "mcp-call", "mcpfuzz", "nuclei", "oast", "oidcflow", "osint", "param-finder",
+COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "caldera-import", "canary", "confirm", "crawler", "directory-paths", "dnsx", "egress", "ffuf", "garak", "github-org", "jwt_tool", "kubescape", "graphql-cop", "grpcurl", "mcp-call", "mcpfuzz", "nuclei", "oast", "oidcflow", "osint", "param-finder",
             "proxy", "pyrit", "re-identify", "replay", "s3scanner", "signin", "smugglex", "sqlmap", "wcvs"}
 
 
