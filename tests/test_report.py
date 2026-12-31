@@ -11803,15 +11803,22 @@ def test_a_cache_deception_check_that_settled_every_path_gets_no_line_in_section
     assert "for 34 made-up paths, each beginning with" in text_of(section(raw, 9).encode())
 
 
+def grpcurl_started(run_id: str, started: int | None) -> None:
+    """One done grpcurl call whose record says how often grpcurl was started, or holds no record at all."""
+    sealed.key(ENGAGEMENT)
+    empty = dict.fromkeys(("reflection", "certificate", "cut", "services", "messages", "name", "state", "methods", "fields"))
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "grpcurl", "profile": "list", "target": SCAN["target"],
+            "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED}
+    rows = [{"target": SCAN["target"], "record": "reflection", **empty, "calls": started}] if started else []
+    run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, run_id.encode()), grpc_api=rows), {})
+
+
 def test_section_7_says_that_the_requests_inside_one_start_of_grpcurl_are_counted_nowhere(home, signed):
     # The rate holds how often grpcurl starts. One start can send requests with no pause, and no record says how many.
     sealed.key(ENGAGEMENT)
     empty = dict.fromkeys(("reflection", "certificate", "cut", "services", "messages", "name", "state", "methods", "fields"))
     for run_id, started in (("r1", 7), ("r2", 1), ("r3", None)):
-        call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "grpcurl", "profile": "list", "target": SCAN["target"],
-                "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED}
-        rows = [{"target": SCAN["target"], "record": "reflection", **empty, "calls": started}] if started else []
-        run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, run_id.encode()), grpc_api=rows), {})
+        grpcurl_started(run_id, started)
     for tier in both_tiers(signed):
         said = [row[0].partition("tool grpcurl, profile list, ")[2] for row in rows_with(tier, 7, "Requests not counted: ")]
         rest = ("each start held to the signed scope's rate. What it sends inside one start is held to no rate and counted nowhere, so the target may have been "

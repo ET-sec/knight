@@ -1394,6 +1394,16 @@ def test_sarif_reads_a_garak_candidate_under_report_6_alone(verified, home, monk
 
 
 
+def test_a_finished_grpcurl_call_is_no_gap_and_says_that_its_requests_are_not_counted(home, signed):
+    # Before, the line's first words stood in no row, so a call that listed everything read as not tested.
+    from test_report import grpcurl_started
+
+    grpcurl_started("r1", 7)
+    (r,) = [r for r in coverage_results(document(signed)) if r["ruleId"] == "knight/coverage/requests_not_counted"]
+    assert (r["kind"], r["level"], bool(r["locations"])) == ("notApplicable", "none", True)
+    assert r["message"]["text"] == sarif().COVERAGE_TEXT["requests_not_counted"]
+
+
 def test_a_target_that_left_checks_unanswered_is_one_open_result_for_each_place(home, signed):
     # Before, SARIF knew neither line's first words, so each would have fallen through to
     # not_tested with no place, and two counts of one place were two results with one fingerprint.

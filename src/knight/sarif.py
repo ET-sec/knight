@@ -143,6 +143,8 @@ COVERAGE: tuple[tuple[str, str, str, bool], ...] = (
     ("Not mapped whole: ", "not_whole", "open", True),
     ("Not crawled whole: ", "not_whole", "open", True),
     ("Not looked at: ", "not_looked_at", "open", True),
+    # A finished grpcurl call: nothing of its test is missing, so it is no gap, and how fast it asked is not on record.
+    ("Requests not counted: ", "requests_not_counted", "notApplicable", True),
     ("Login not known: ", "login_not_known", "open", True),
     ("Skipped by the planner", "planner_skipped", "notApplicable", True),
     ("Adversary profile ", "profile_no_verdict", "open", True),
@@ -171,6 +173,7 @@ COVERAGE_TEXT = {
     "recorded": "A capture recorded this target's traffic, which is no test of it.",
     "not_whole": "A call here is not shown to have tested its target in full; section 7 of the report says why.",
     "not_looked_at": "A target or a port here gave Knight's scans nothing to go on, so no rule looked further; section 7 of the report says which.",
+    "requests_not_counted": "A call finished, and how many requests its tool sent is not on record; section 7 of the report says more.",
     "login_not_known": "An agent platform is there, and whether it asks for credentials is not known.",
     "planner_skipped": "The planner skipped this area.",
     "read_in_part": "A read finished; section 7 of the report says what it did not look at.",
