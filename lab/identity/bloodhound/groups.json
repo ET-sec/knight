@@ -1,0 +1,69 @@
+{
+  "data": [
+    {
+      "ObjectIdentifier": "S-1-5-21-1000000001-2000000002-3000000003-513",
+      "Members": [
+        {
+          "ObjectIdentifier": "S-1-5-21-1000000001-2000000002-3000000003-1101",
+          "ObjectType": "User"
+        },
+        {
+          "ObjectIdentifier": "S-1-5-21-1000000001-2000000002-3000000003-1102",
+          "ObjectType": "User"
+        },
+        {
+          "ObjectIdentifier": "S-1-5-21-1000000001-2000000002-3000000003-1103",
+          "ObjectType": "User"
+        }
+      ],
+      "Aces": [],
+      "IsDeleted": false,
+      "IsACLProtected": false,
+      "Properties": {
+        "name": "domain users@lab.test",
+        "domain": "lab.test",
+        "domainsid": "S-1-5-21-1000000001-2000000002-3000000003"
+      }
+    },
+    {
+      "ObjectIdentifier": "lab.test-S-1-5-32-551",
+      "Members": [
+        {
+          "ObjectIdentifier": "S-1-5-21-1000000001-2000000002-3000000003-1103",
+          "ObjectType": "User"
+        }
+      ],
+      "Aces": [],
+      "IsDeleted": false,
+      "IsACLProtected": false,
+      "Properties": {
+        "name": "backup operators@lab.test",
+        "domain": "lab.test",
+        "domainsid": "S-1-5-21-1000000001-2000000002-3000000003"
+      }
+    },
+    {
+      "ObjectIdentifier": "S-1-5-21-1000000001-2000000002-3000000003-1201",
+      "Members": [
+        {
+          "ObjectIdentifier": "S-1-5-21-1000000001-2000000002-3000000003-1102",
+          "ObjectType": "User"
+        }
+      ],
+      "Aces": [],
+      "IsDeleted": false,
+      "IsACLProtected": false,
+      "Properties": {
+        "name": "helpdesk@lab.test",
+        "domain": "lab.test",
+        "domainsid": "S-1-5-21-1000000001-2000000002-3000000003"
+      }
+    }
+  ],
+  "meta": {
+    "methods": 0,
+    "type": "groups",
+    "count": 3,
+    "version": 5
+  }
+}

@@ -1,0 +1,13 @@
+# The tester's notes for a report of one adversary profile run in the lab (tests/test_report_m6_lab.py). The tester is fictional.
+tester:
+  name: Avery Example
+  organization: Example Testing Ltd
+  qualifications: Ten years of testing what a sensor sees
+  independence: Independent of the people who run the tested systems
+summary: >
+  One small profile of discovery techniques was planned, signed once and run on the lab's own emulation host, and the lab's
+  sensor file was read afterwards. The profile names no threat group.
+findings: {}
+not_tested:
+  - area: The five techniques of the profile with no test in the image
+    reason: The plan names each and makes no call for it.

@@ -35,7 +35,7 @@ SCRIPTS_FOLDER = os.path.dirname(os.path.realpath(__file__))
 REPO_FOLDER = os.path.dirname(SCRIPTS_FOLDER)
 SRC_FOLDER = os.path.join(REPO_FOLDER, "src")
 START_FOLDER = os.path.realpath(os.curdir)
-GUESTS = ("facts", "livemods", "locked_policy", "make_metrics", "make_seccomp", "pins", "tracked")
+GUESTS = ("facts", "livemods", "locked_policy", "make_atomic_json", "make_metrics", "make_seccomp", "pins", "tracked")
 
 
 def kept_on_path(entries: tuple[object, ...]) -> list[str]:
@@ -157,13 +157,14 @@ except ModuleNotFoundError as missing:
 if __name__ != "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from knight.schema import validate  # noqa: E402  the checker and the harness share one validator
-from knight import layout, supply  # noqa: E402  the checker and the harness find a build folder, and read the trust root table, one way
+from knight import emulate_screen, layout, supply  # noqa: E402  the checker and the harness find a build folder, read the trust root table and the screen, one way
 
 SCRIPTS = Path(__file__).resolve().parent
 if __name__ != "__main__" and str(SCRIPTS) not in sys.path:
     sys.path.append(str(SCRIPTS))
 import facts  # noqa: E402
 import livemods  # noqa: E402
+import make_atomic_json  # noqa: E402
 import make_metrics  # noqa: E402
 import make_seccomp  # noqa: E402
 import pins  # noqa: E402
@@ -298,7 +299,7 @@ MILESTONES = frozenset({"M0", "M1", "M2", "M3", "M3b", "M4", "M5", "M6", "M7"})
 
 # The tools the gate allows that had no profile file when the grandfather list was made. knight run refuses each of
 # them until the milestone that builds its lane takes its grandfathered key off. Names leave this set; none joins it.
-GRANDFATHER_CEILING = frozenset({"garak", "pyrit", "mcp-scan", "jwt_tool", "metasploit", "tshark", "zeek"})
+GRANDFATHER_CEILING = frozenset({"garak", "pyrit", "mcp-scan", "metasploit"})
 
 # Decision D9 (policy/gate.rego d9_signed_only): exploit class work in lane web runs only on its own signed approval
 # when the catalog lists data_change or credential_use for it, in the tool's never_auto or the profile's
@@ -309,8 +310,8 @@ GRANDFATHER_CEILING = frozenset({"garak", "pyrit", "mcp-scan", "jwt_tool", "meta
 WEB_EXPLOIT_UNSIGNED: dict[str, str] = {}
 
 
-# Capabilities no profile may add and no tool may be allowed (decision 0007): the raw scan and sensor runners that
-# would need them come in M6, and validation in the harness and the gate check land in slice 3.3. The guard's own
+# Capabilities no profile may add and no tool may be allowed (decision 0007). The one capture container gets
+# NET_RAW from the harness and never from its profile (src/knight/container.py CAPTURE_CAPABILITY). The guard's own
 # `NET_ADMIN` and `NET_RAW` (src/knight/guard.py) are outside this rule. `SETUID` and `SETGID` would let a tool
 # change its user, and so become the credential broker's, whose sockets alone a brokered call's guard lets out (GA-297).
 NEVER_CAPS = frozenset({"NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SETUID", "SETGID"})
@@ -319,28 +320,34 @@ NEVER_CAPS = frozenset({"NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SETUID", "SETGID"}
 # argument slot and no image ENV may name a key (check_key_delivery).
 KEY_RULE = "a key reaches a tool only through its broker or once on its standard input (GA-297)"
 KEY_PLACES = frozenset({"env", "environment", "key_file"})
-# Decision 0043 item 11's stdin key frame is a fallback for a tool that does not speak HTTP. It is allowed on exactly
-# these two profiles of tools that do (the decision's note of 2026-11-23), and check_key_delivery refuses
-# credential_delivery on every other profile of a lane whose tools speak HTTP. The audience file ships since
-# M5-key-route K3 and the call_token file is the key route's call_token half. A third is the sign-in profile, which
-# takes a lab test account's sealed password on its standard input; the swap profile
-# and the seed profile take two, the owner's and the actor's, and the upgrade profile takes one.
+# Decision 0043 item 11's stdin key frame is a fallback for a tool that does not speak HTTP. It is allowed
+# on two profiles of tools that do (the decision's note of 2026-11-23): the audience file and the call_token file. The
+# sign-in profile joins them, which takes a lab test account's sealed password on its standard input; the swap, swaplist
+# and seed profiles take two, the owner's and the actor's, and the upgrade profile takes one.
+# So does the invoke-atomic run profile, which takes a test account's SSH
+# key so, and the caldera-import import profile, which takes a caldera_key account's
+# API key so. jwt_tool's offline profile joins too: it reads the token from its live profile's slot and runs
+# with no network. So do the two github-org profiles, Knight's own reader of a GitHub
+# organization, which take a cloud_token account's token so. check_key_delivery refuses
+# credential_delivery on every other profile of every lane.
 # Knight adds its signed-in workflow map and that map's variant, which take
 # the account's frame and then the call's key.
 # src/knight/toolkey.py PROFILES and src/knight/accounts.py PROFILES together are the same list, held equal by
 # tests/test_profile.py.
-STDIN_KEY_PROFILES = ("profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
+STDIN_KEY_PROFILES = ("profiles/cloud-audit/github-org.repositories.yaml", "profiles/cloud-audit/github-org.settings.yaml",
+                      "profiles/emulate/caldera-import.import.yaml", "profiles/emulate/invoke-atomic.run.yaml",
+                      "profiles/identity/jwt_tool.live.yaml", "profiles/identity/jwt_tool.offline.yaml",
+                      "profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
                       "profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml", "profiles/web/signin.seed.yaml",
                       "profiles/web/signin.swaplist.yaml", "profiles/web/signin.upgrade.yaml", "profiles/web/playwright.workflow.yaml",
                       "profiles/web/playwright.variant.yaml")
-HTTP_LANES = ("ai", "mcp", "osint", "web")
-STDIN_KEY_RULE = ("names credential_delivery, which among the profiles of a tool that speaks HTTP only "
+STDIN_KEY_RULE = ("names credential_delivery, which among all profiles, of every lane, only "
                   f"{' and '.join(STDIN_KEY_PROFILES)} may name (decision 0043, note of 2026-11-23)")
 # An obtained value (src/knight/toolkey.py open_obtained) reaches one profile alone, the confirm
 # profile, on its standard input. A profile takes an obtain slot on standard input when it names the stdin key delivery,
 # by either key profile.py reads it from (credential_delivery or reads_key_once, whatever the value), beside an
 # obtain_ref input. check_key_delivery refuses that on every profile but this one, in any lane, lets this one name the
-# delivery beside the HTTP lanes' STDIN_KEY_PROFILES only while it takes an obtain input, and refuses a pin that names
+# delivery beside STDIN_KEY_PROFILES only while it takes an obtain input, and refuses a pin that names
 # more than one. toolkey.CONFIRM_PROFILE is this file's id, held equal by tests/test_toolkey.py.
 OBTAIN_KEY_PROFILES = ("profiles/web/confirm.bearer.yaml",)
 OBTAIN_KEY_RULE = ("takes an obtain slot on standard input, naming a key delivery beside an obtain_ref input, which only "
@@ -738,6 +745,14 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
         single = t.get("single_port", [])
         if not isinstance(single, list) or not set(single) <= set(t.get("profiles") or {}):
             errors.append(f"catalog: {name} single_port must list profiles the tool's profiles map names")
+        # The families a module check's profile may ask about are a closed set, and every Metasploit profile names its own: the gate's
+        # rule holds a profile the catalog lists here, so one left out would pass it unasked.
+        if "module_families" in t or name == "metasploit":
+            asked = t.get("module_families")
+            if not (isinstance(asked, dict) and asked and set(asked) == set(t.get("profiles") or {}) and all(
+                    isinstance(f, list) and f and all(isinstance(one, str) for one in f) and len(set(f)) == len(f) and set(f) <= set(emulate_screen.MODULE_FAMILIES) for f in asked.values())):
+                errors.append(f"catalog: {name} module_families must map every profile of the tool to a list of the "
+                              f"families of emulate_screen.MODULE_FAMILIES, each once: {', '.join(emulate_screen.MODULE_FAMILIES)}")
         # A staging-only tool says why, and a profiles list under it names only the tool's own profiles, at least one.
         # The gate judges an osint call through osint_checks, which hold no staging rule, so the key on a tool whose
         # lanes are osint only would cover nothing.
@@ -878,7 +893,8 @@ def check_profiles(errors: list[str]) -> None:
 
 
 # A MITRE ATT&CK technique id, T and four digits, or a sub-technique id with a dot and three more, as the shipped
-# profiles spell them (T1046, T1595.002). Profile.attack hands the list to every `call` entry as attack_ids. Both values
+# profiles spell them (T1046, T1595.002). Profile.attack hands the list to every `call` entry as attack_ids, save an
+# emulate call, which takes its test's technique. Both values
 # are src/knight/profile.py's, which validate checks a present list with; the repo-checks job installs none of the packages
 # that module's imports need, so they are written again here, and tests/test_check_repo_attack.py holds the two equal.
 ATTACK_ID = re.compile(r"T[0-9]{4}(\.[0-9]{3})?")
@@ -889,6 +905,13 @@ MAX_ATTACK_IDS = 16
 ATLAS_ID = re.compile(r"AML\.T[0-9]{4}(\.[0-9]{3})?")
 MAX_ATLAS_IDS = 16
 ATLAS_LANES = frozenset({"ai", "mcp"})
+# The profiles that may name no ATT&CK id (check_attack_ids), each of the analyze class: it reads what is there
+# and tries no technique. caldera-import's import reads the client's own Caldera operation,
+# and github-org's two read the settings of the client's own GitHub organization and what protects its
+# repositories' default branches. Named by path, as STDIN_KEY_PROFILES names its profiles, so a later analyze
+# profile is held to the rule until it is named here.
+NO_ATTACK_PROFILES = ("profiles/cloud-audit/github-org.repositories.yaml", "profiles/cloud-audit/github-org.settings.yaml",
+                      "profiles/emulate/caldera-import.import.yaml")
 
 
 def _attack_error(at: str, ids: object) -> str | None:
@@ -924,7 +947,8 @@ def check_attack_ids(errors: list[str]) -> None:
     """Every tracked profile names the technique ids its tool tries, by the lane of the folder it sits in.
 
     A profile outside ATLAS_LANES names them under `attack`: a list of 1 to MAX_ATTACK_IDS strings, each an ATTACK_ID,
-    none twice, and names no `atlas` list. A profile of the ai or mcp lane, whose prompt injection techniques ATT&CK does
+    none twice, and names no `atlas` list; a profile of NO_ATTACK_PROFILES whose class is analyze, which tries no
+    technique, may leave `attack` out. A profile of the ai or mcp lane, whose prompt injection techniques ATT&CK does
     not name, names them under `attack`, under `atlas` (1 to MAX_ATLAS_IDS ATLAS_IDs, none twice) or both.
     A profile of READING_LANES names neither. One error per rule a profile breaks, naming the file.
 
@@ -949,7 +973,9 @@ def check_attack_ids(errors: list[str]) -> None:
             if "atlas" in data:
                 errors.append(f"profiles: {at} names atlas ids, which only an ai or mcp profile may carry; list its MITRE ATT&CK ids under attack")
             if "attack" not in data:
-                errors.append(f"profiles: {at} names no attack ids; list the MITRE ATT&CK technique ids its tool tries under attack")
+                # A named analyze profile reads what was already run and tries no technique, so it may name none.
+                if at not in NO_ATTACK_PROFILES or data.get("class") != "analyze":
+                    errors.append(f"profiles: {at} names no attack ids; list the MITRE ATT&CK technique ids its tool tries under attack")
                 continue
             found = _attack_error(at, data["attack"])
             if found:
@@ -996,8 +1022,8 @@ def check_key_delivery(errors: list[str], tree: facts.Tree | None = None) -> Non
 
     No tracked profile and no catalog tool names env, environment or key_file as a key at any depth, in any case. No
     argument template of a profile holds a slot that names a key, such as {key} or {broker.api_token}, whole or inside
-    a word. No profile of a lane whose tools speak HTTP (HTTP_LANES) names credential_delivery but the profiles of
-    STDIN_KEY_PROFILES, by the lane of its folder or the lane it declares, and the one of OBTAIN_KEY_PROFILES while it
+    a word. No profile of any lane names credential_delivery but the profiles of
+    STDIN_KEY_PROFILES, by its path under profiles/, and the one of OBTAIN_KEY_PROFILES while it
     takes an obtain_ref input. No profile but that one, in any lane, takes an obtain slot on standard input, and the pin
     names one profile. No ENV of a tracked Dockerfile or Containerfile (scripts/pins.py finds them)
     names a key, in either of its forms, so no image config carries one.
@@ -1016,12 +1042,11 @@ def check_key_delivery(errors: list[str], tree: facts.Tree | None = None) -> Non
             errors.append(f"catalog: {at} names {key} at {path}; {KEY_RULE}")
         if not isinstance(data, dict):
             continue
-        lanes = {f.parent.name, str(data.get("lane"))}
         obtains = _takes_obtain_ref(data)
         if any(key in data for key in DELIVERY_KEYS) and obtains and at not in OBTAIN_KEY_PROFILES:
             errors.append(f"catalog: {at} {OBTAIN_KEY_RULE}")
         pinned = at in STDIN_KEY_PROFILES or (at in OBTAIN_KEY_PROFILES and obtains)
-        if "credential_delivery" in data and lanes & set(HTTP_LANES) and not pinned:
+        if "credential_delivery" in data and not pinned:
             errors.append(f"catalog: {at} {STDIN_KEY_RULE}")
         templates = dict(data.get("argv_by_profile") or {})
         if "resolve_argv" in data:
@@ -1496,7 +1521,7 @@ def check_authority_tls(errors: list[str]) -> None:
 # the folder a COPY makes the COPY's mode, so a first COPY --chmod=0444 into /opt/knight leaves it unenterable by the
 # image's user (the in-image pyrit proof of 2026-12-03). A profile that takes a credential
 # (credential_delivery) builds from one of them, so a secret never goes out on a client that cannot check a certificate.
-TOOL_TRUST_FOLDERS = ("agent-scan", "browser-signin", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin", "smugglex", "wcvs")
+TOOL_TRUST_FOLDERS = ("agent-scan", "caldera-import", "browser-signin", "canary", "garak", "github-org", "jwt_tool", "mcp-call", "mcpfuzz", "pyrit", "signin", "smugglex", "wcvs")
 # The folders of those whose upstream signs nothing (config/supply/trust.yaml, kind none): supply._checked_adds has each
 # fetch its tool by an ADD line that names the file's SHA-256, which BuildKit checks and never unpacks. Such a line is
 # taken in a stage before the last, for one plain file name in /tmp (_checked_fetch). What it fetched has one way into
@@ -1509,6 +1534,23 @@ TOOL_TRUST_FOLDERS = ("agent-scan", "browser-signin", "canary", "garak", "mcp-ca
 TOOL_CHECKED_ADD_FOLDERS = ("smugglex",)
 TOOL_CHECKED_ADD_DEST = re.compile(r"/tmp/[A-Za-z0-9][A-Za-z0-9._-]*")
 TOOL_CHECKED_ADD_BASE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}")
+# The image folders whose client speaks SSH to a target and hands it a credential:
+# the peer check there is the host's key, not a certificate. Each folder's entry point (the file named
+# here) must set every one of SSH_TRUST_OPTIONS, so its session trusts the one host key it was given and no other, with
+# this identity alone and no agent or forwarding; and a profile that builds from it must pass {emulate.ssh_host}, the
+# signed scope's host key for the target, in every argument template, so the key it trusts is the one the signer saw.
+SSH_TRUST_FOLDERS = {"invoke-atomic": "run.ps1"}
+SSH_TRUST_OPTIONS = ("StrictHostKeyChecking = 'yes'", "UserKnownHostsFile = $KnownHosts", "GlobalKnownHostsFile = '/dev/null'",
+                     "BatchMode = 'yes'", "IdentitiesOnly = 'yes'", "IdentityAgent = 'none'", "ForwardAgent = 'no'",
+                     "ForwardX11 = 'no'", "ClearAllForwardings = 'yes'", "PasswordAuthentication = 'no'",
+                     "KbdInteractiveAuthentication = 'no'")
+# Every use of the name Ssh in the entry point's code, however it is written ($Ssh, ${Ssh}, $script:Ssh, -Name Ssh), once
+# SSH_WORDS, its two fixed texts that say ssh and name no variable, are taken out; and every -HostName, -SSHConnection
+# or -SSHTransport parameter, short forms included, and every hashtable key of those names, since a splat (@Params)
+# passes one with no dash. The self-test counts by the same three patterns (tests/test_invoke_atomic_folder.py).
+SSH_NAME = re.compile(r"(?i)(?<![a-z0-9])ssh(?![a-z0-9])")
+SSH_WORDS = re.compile(r"ssh-ed25519 |the SSH session could not be opened")
+SSH_HOST_NAME = re.compile(r"(?i)(?<![\w-])-(?:h|ss)[a-z]*|(?<![\w$-])(?:ho|ssh)[a-z]*\W{0,2}\s*=")
 TOOL_BUNDLE = "/opt/knight/cacert.pem"
 TOOL_BUNDLE_COPY = f"COPY cacert.pem {TOOL_BUNDLE}"
 # What turns a certificate check off, by name: a verify mode that checks nothing or not always (the ssl module's two
@@ -1654,6 +1696,69 @@ def _under_opt_knight(path: str | None) -> bool:
     return path is None or path == "/opt/knight" or path.startswith("/opt/knight/")
 
 
+# The refusal of an ADD in a trust folder, which every ADD but the checked one keeps (_trust_adds).
+ADD_REFUSED = "ADD can fetch a file or unpack an archive into the image; a tool folder copies each file by name with COPY"
+
+
+def _docker_path(path: str) -> str:
+    """A path in an image as Docker resolves it: posixpath.normpath once the leading slashes are one, since normpath keeps
+    two and `//opt/knight` is `/opt/knight`."""
+    return posixpath.normpath(re.sub(r"\A/+", "/", path))
+
+
+def _trust_adds(folder: str, instructions: list[DockerLine]) -> tuple[dict[int, list[str]], list[str]]:
+    """The errors of each ADD of a trust folder's Dockerfile, by the number of its line, none for one that
+    passes, and the folder's own errors, each once.
+
+    The check reads an ADD with supply's own reader and writes no pattern of its own, so the two cannot drift apart. An
+    ADD passes only in a folder whose tool.lock supply reads with the signer kind none, the one kind whose build fetches
+    by checked ADD lines, and only when (1) it is of supply.CHECKED_ADD's form and supply._checked_adds finds nothing
+    against that lock in the folder's ADD lines; (2) the file it writes, its destination or, for one that ends in a
+    slash, the address's last part inside it, is outside /opt/knight and named neither cacert.pem nor openssl.cnf; (3) it
+    comes before the bundle's copy line, so the bundle is copied, made read only and checked after every fetched byte is
+    in place; and (4) no RUN line of the folder fetches (supply._fetches) and no line is a parser directive
+    (supply.PARSER_DIRECTIVE), so the ADD lines stay the build's one fetch. Every other ADD keeps the refusal,
+    ADD_REFUSED."""
+    adds = [each for each in instructions if _docker_words(each)[0] == "ADD"]
+    if not adds:
+        return {}, []
+    path, shown = layout.folder(folder, ROOT), layout.place(folder)
+    refused = {each[0]: [f"{shown}/Dockerfile:{each[0]}: {ADD_REFUSED}"] for each in adds}
+    try:
+        entry = supply.read_lock(folder, ROOT)
+    except supply.LockError:
+        return refused, []
+    if entry["signer"].get("kind") != "none":
+        return refused, []
+    faults = supply._checked_adds(path, f"{shown}/{supply.LOCK}", entry) + supply._fetches(path, adds_checked=True)
+    for number, line in enumerate((path / "Dockerfile").read_text(encoding="utf-8").splitlines(), start=1):
+        if supply.PARSER_DIRECTIVE.match(line.strip()):
+            faults.append(f"{shown}/Dockerfile:{number}: a parser directive changes what the build pulls or how its lines "
+                          "are read; a trust folder whose ADD lines fetch takes none")
+    bundle_at = next((each[0] for each in instructions if each[1].strip() == TOOL_BUNDLE_COPY), None)
+    verdicts: dict[int, list[str]] = {}
+    for each in adds:
+        where = f"{shown}/Dockerfile:{each[0]}"
+        match = supply.CHECKED_ADD.fullmatch(each[1].strip())
+        if match is None or faults:
+            verdicts[each[0]] = [f"{where}: {ADD_REFUSED}"]
+            continue
+        dest = match["dest"]
+        written = _docker_path(posixpath.join(dest, match["url"].rsplit("/", 1)[-1]) if dest.endswith("/") else dest)
+        problems = []
+        if _under_opt_knight(written):
+            problems.append(f"{where}: ADD writes {written}, under /opt/knight, where a fetched file could land beside or over "
+                            "the bundle; a trust folder's checked ADD writes outside it")
+        if written.rsplit("/", 1)[-1] in ("cacert.pem", "openssl.cnf"):
+            problems.append(f"{where}: ADD writes {written}, a file named as the bundle or the group order; only the two "
+                            "named copy lines may write one")
+        if bundle_at is None or each[0] > bundle_at:
+            problems.append(f"{where}: ADD comes after the bundle's copy line, or the folder has none; a trust folder "
+                            "fetches every byte before it copies the bundle and checks it")
+        verdicts[each[0]] = problems
+    return verdicts, faults
+
+
 def _checked_fetch(instruction: DockerLine) -> bool:
     """Whether an ADD is the checked fetch of TOOL_CHECKED_ADD_FOLDERS: supply.CHECKED_ADD's form, to one plain file name
     in /tmp."""
@@ -1688,13 +1793,14 @@ def _dockerfile_writes(folder: str, instructions: list[DockerLine]) -> list[str]
     folder or a pattern. A WORKDIR with a variable, or relative to one, cannot be resolved and counts as under
     /opt/knight; FROM starts at / or at the WORKDIR its named stage left. A source from the build context is a file when
     it is a tracked file of the folder; one from another stage or a URL is a file when its last part has an extension.
-    ADD is refused anywhere, since it fetches and unpacks, but for the checked fetch of
+    ADD is refused anywhere, since it fetches and unpacks, but as the checked fetch (_trust_adds),
+    but for the checked fetch of
     TOOL_CHECKED_ADD_FOLDERS in a stage before the last (and what it fetched leaves that stage by one road,
-    _checked_add_ways_out), and a COPY into /opt/knight of a source named
-    cacert.pem or openssl.cnf is refused unless it is one of the two named copy lines, so no other file takes the
-    bundle's or the group order's place."""
+    _checked_add_ways_out), and a COPY into /opt/knight of a source named cacert.pem or openssl.cnf is refused unless it is one of the two named
+    copy lines, so no other file takes the bundle's or the group order's place."""
     tracked_here = {path.relative_to(layout.folder(folder, ROOT)).as_posix() for path in _tool_tree(folder)}
-    errors: list[str] = []
+    verdicts, faults = _trust_adds(folder, instructions)
+    errors: list[str] = list(faults)
     workdir: str | None = "/"
     stages: dict[str, str | None] = {}
     stage = ""
@@ -1708,19 +1814,18 @@ def _dockerfile_writes(folder: str, instructions: list[DockerLine]) -> list[str]
         elif name == "WORKDIR" and args:
             path = " ".join(args)
             workdir = (None if "$" in path or (workdir is None and not path.startswith("/"))
-                       else posixpath.normpath(posixpath.join(workdir or "/", path)))
+                       else _docker_path(posixpath.join(workdir or "/", path)))
         elif name in ("COPY", "ADD", "RUN") and _under_opt_knight(workdir) and (
                 name == "RUN" or (args and not args[-1].startswith("/"))):
             shown = workdir if workdir is not None else "with a path the check cannot resolve"
             errors.append(f"{where}: {name} under WORKDIR {shown} can write beside the bundle by a relative path; set "
                           "WORKDIR outside /opt/knight first")
         if name == "ADD" and not (folder in TOOL_CHECKED_ADD_FOLDERS and at < final and _checked_fetch(instruction)):
-            errors.append(f"{where}: ADD can fetch a file or unpack an archive into the image; a tool folder copies "
-                          "each file by name with COPY")
+            errors.extend(verdicts.get(instruction[0], [f"{where}: {ADD_REFUSED}"]))
         if name in ("COPY", "ADD") and len(args) > 1:
             dest = args[-1]
             resolved = (None if "$" in dest or (workdir is None and not dest.startswith("/"))
-                        else posixpath.normpath(posixpath.join(workdir or "/", dest)))
+                        else _docker_path(posixpath.join(workdir or "/", dest)))
             if _under_opt_knight(resolved):
                 elsewhere = any(flag.startswith("--from=") for flag in flags)
                 for source in args[:-1]:
@@ -2089,6 +2194,69 @@ def _check_group_conf(errors: list[str]) -> None:
             errors.append(f"{folder}/Dockerfile:1: needs OPENSSL_CONF={TOOL_GROUP_CONF} in its ENV")
 
 
+# The adversary profiles: a top-level folder, kept out of profiles/,
+# whose every file every tool profile reader would take for a tool profile.
+ACTORS = "actors"
+
+
+def check_actors(errors: list[str]) -> None:
+    """Every tracked file under actors/ is `<id>.yaml` that knight.actors reads whole in one of its formats, its id its own
+    name, and the folder holds nothing else, so `knight plan --emulate <id>` never meets a file out of its form."""
+    from knight import actors
+
+    for name, mode in tracked.entries(ROOT):
+        if not name.startswith(f"{ACTORS}/"):
+            continue
+        stem = Path(name).name
+        # A link is refused by its mode, before anything follows it: files() leaves a link out.
+        if mode != "100644" or not stem.endswith(".yaml") or "/" in name[len(ACTORS) + 1:]:
+            errors.append(f"{name}: actors/ holds actor files, each a plain <id>.yaml file, and nothing else")
+            continue
+        try:
+            actors.load(stem[:-len(".yaml")], ROOT / ACTORS, formats=actors.FORMATS)
+        except actors.ActorError as exc:
+            errors.append(f"{name}: {exc}")
+
+
+def check_actor_screen(errors: list[str]) -> None:
+    """Every actor file agrees with the emulation technique screen, config/emulate-techniques.yaml, by the one function
+    knight.plan asks before a run (emulate_screen.denial): no step, nor the Atomic test standing in for one, is a
+    technique the table denies, since one such step stops the whole profile; and a technique of the not_run list is one
+    it denies, for the reason the entry gives (emulate_screen.reasons), so a step Knight merely cannot run yet never
+    hides there. A file or a table that cannot be read is named by check_actors and check_emulate_screen."""
+    from knight import actors
+
+    try:
+        screen = _emulate_table([], (ROOT / EMULATE_TABLE).read_text(encoding="utf-8"))
+    except OSError:
+        return
+    if screen is None:
+        return
+    denied_tactics, denied_ids, rows = screen[:3]
+    for name, mode in tracked.entries(ROOT):
+        if not name.startswith(f"{ACTORS}/") or mode != "100644" or not name.endswith(".yaml"):
+            continue
+        try:
+            doc, _digest = actors.load(Path(name).stem, ROOT / ACTORS, formats=actors.FORMATS)
+        except actors.ActorError:
+            continue
+        for n, step in enumerate(doc["steps"], 1):
+            for key in ("technique", "substitute"):
+                technique = step.get(key, "").split("/", 1)[0]
+                if (key == "technique" and step.get("substitute") == actors.START_STATE
+                        and "social_engineering" in emulate_screen.reasons(technique, denied_tactics, rows)):
+                    continue  # an identity takes the mail's place, so nothing of the technique runs, and the step says so
+                if emulate_screen.denial(technique, denied_tactics, denied_ids, rows) is not None:
+                    errors.append(f"{name}: step {n}'s {key} {technique} is a technique {EMULATE_TABLE} denies, so it belongs in not_run")
+        for entry in doc.get("not_run", []):
+            technique, why = entry["technique"], emulate_screen.reasons(entry["technique"], denied_tactics, rows)
+            if emulate_screen.denial(technique, denied_tactics, denied_ids, rows) is None:
+                errors.append(f"{name}: not_run names {technique}, which {EMULATE_TABLE} does not deny: a step Knight cannot run yet"
+                              " belongs under steps, where a plan lists it unknown")
+            elif why and entry["reason"] not in why:
+                errors.append(f"{name}: not_run gives {technique} the reason {entry['reason']}, and the screen denies it for {' and '.join(why)}")
+
+
 def check_tool_trust(errors: list[str]) -> None:
     """Every image folder of TOOL_TRUST_FOLDERS ships the pinned bundle, checks it at build and never turns a
     certificate check off, and every profile that takes a credential builds from one of them.
@@ -2138,9 +2306,77 @@ def check_tool_trust(errors: list[str]) -> None:
         data = yaml.safe_load(text) or {}
         if isinstance(data, dict) and "credential_delivery" in data and data.get("build") not in TOOL_TRUST_FOLDERS:
             line = next((n for n, each in enumerate(text.splitlines(), 1) if re.match(r"build\s*:", each)), 1)
+            if data.get("build") in SSH_TRUST_FOLDERS:
+                _check_ssh_trust(rel(f), line, data, errors)
+                continue
             errors.append(f"{rel(f)}:{line}: takes a credential and builds from {data.get('build')!r}, which is not one "
                           "of TOOL_TRUST_FOLDERS; its client must check the target's certificate against the pinned "
                           "bundle")
+
+
+def _passes_host_key(argv: object) -> bool:
+    """Whether an argument template passes the signed host key as the value of -HostPublic, its one place."""
+    if not isinstance(argv, list):
+        return False
+    return any(argv[n] == "-HostPublic" and argv[n + 1] == "{emulate.ssh_host}" for n in range(len(argv) - 1))
+
+
+def _ssh_options(code: list[str]) -> list[str] | None:
+    """The items of the entry point's one `$Ssh = @{` block, split at `;` and line ends, from its code lines `code`; None
+    when it sets $Ssh other than once, as that block."""
+    opens = [n for n, each in enumerate(code) if re.match(r"\s*\$ssh\s*=", each, re.I)]
+    if len(opens) != 1 or code[opens[0]].strip() != "$Ssh = @{":
+        return None
+    items: list[str] = []
+    for each in code[opens[0] + 1:]:
+        if each.strip() == "}":
+            return items
+        items += [part.strip() for part in each.split(";") if part.strip()]
+    return None
+
+
+def _check_ssh_trust(where: str, line: int, data: dict[str, object], errors: list[str]) -> None:
+    """A credential profile that builds from an SSH_TRUST_FOLDERS folder: every argument template passes the signed host
+    key ({emulate.ssh_host}) as the value of -HostPublic, and the folder's entry point sets each of SSH_TRUST_OPTIONS as
+    an item of its one `$Ssh = @{` block and no other item, opens one session, which passes -Options $Ssh, names Ssh
+    nowhere else, names a host nowhere else and holds no block comment, so text in a comment, a string or a later
+    line counts for nothing. It is a check against drift in a file a
+    person reviews: a name built from parts at run time is past it. The image's selftest.ps1 checks the same at build."""
+    folder = str(data.get("build"))
+    templates = data.get("argv_by_profile")
+    if not isinstance(templates, dict) or not templates or not all(_passes_host_key(argv) for argv in templates.values()):
+        errors.append(f"{where}:{line}: takes a credential over SSH and does not pass {{emulate.ssh_host}}, the signed "
+                      "host key, as -HostPublic in every argument template, so its session could trust a host the signer "
+                      "never saw")
+    name = f"{layout.place(folder)}/{SSH_TRUST_FOLDERS[folder]}"
+    try:
+        entry = (ROOT / name).read_text(encoding="utf-8")
+    except OSError as exc:
+        errors.append(f"{name}: cannot be read: {exc}")
+        return
+    code = [each for each in entry.splitlines() if not each.lstrip().startswith("#")]
+    items = _ssh_options(code)
+    if items is None:
+        errors.append(f"{name}: sets $Ssh other than once, as one `$Ssh = @{{` block, so its session options cannot be read")
+        items = []
+    missing = [option for option in SSH_TRUST_OPTIONS if option not in items]
+    if missing:
+        errors.append(f"{name}: its SSH session does not set {', '.join(missing)}, so it "
+                      "could trust another host key, use another identity or an agent, or forward to the host")
+    errors += [f"{name}: its SSH session sets {item}, which is not one of SSH_TRUST_OPTIONS" for item in items if item not in SSH_TRUST_OPTIONS]
+    shown = SSH_WORDS.sub("", "\n".join(code))
+    if (named := len(SSH_NAME.findall(shown))) != 2:
+        errors.append(f"{name}: names Ssh {named} times where its one block and the session's -Options $Ssh are the two "
+                      "allowed, so the options read may not be the ones the session takes")
+    if (hosts := len(SSH_HOST_NAME.findall(shown))) != 1:
+        errors.append(f"{name}: names a host for a call {hosts} times where its one session's -HostName is allowed, so another call could "
+                      "reach a host with none of the options read")
+    sessions = [each for each in code if "new-pssession" in each.lower()]
+    if len(sessions) != 1 or not re.search(r"-Options \$Ssh(\s|$)", sessions[0]):
+        errors.append(f"{name}: opens {len(sessions)} sessions where one, passing -Options $Ssh, is allowed")
+    if any(re.search(r"\$ssh\s*[.\[]", each, re.I) for each in code) or "<#" in entry:
+        errors.append(f"{name}: changes $Ssh after it is set, or holds a block comment, so the options read are not "
+                      "the ones the session takes")
 
 
 def _unreadable_line(path: Path, error: Exception) -> int:
@@ -2719,6 +2955,304 @@ def check_techniques(errors: list[str], text: str | None = None) -> None:
             errors.append(f"{where}: the {word} paragraph holds a brace; a paragraph is plain text with no slot")
 
 
+def check_atomic_trees(errors: list[str]) -> None:
+    """containers/invoke-atomic/yaml holds what scripts/make_atomic_json.py reads from the image's pinned YAML files and nothing
+    else, so the tree the image answers with is the reviewed file's."""
+    if (ROOT / make_atomic_json.FOLDER).is_dir():
+        errors.extend(make_atomic_json.problems(ROOT))
+
+
+# The emulation technique screen. The gate refuses a call by a denied
+# technique's id alone (policy/gate.rego denied_atomic_techniques); this check holds the allowlist the invoke-atomic
+# image bakes in to a reviewed table, its tactics too, under config/, not catalog/, whose every file the gate loads as
+# policy data.
+EMULATE_TABLE = "config/emulate-techniques.yaml"
+EMULATE_ALLOWLIST = "containers/invoke-atomic/allowlist.yaml"
+EMULATE_TABLE_KEYS = {"format", "denied_tactics", "denied_techniques", "techniques"}
+# The floor of each denied set and the strict reader are knight.emulate_screen's, which knight plan --emulate reads
+# too, so the checker and the plan never read the table two ways.
+EMULATE_DENIED_TACTICS = emulate_screen.DENIED_TACTICS
+EMULATE_DENIED_TECHNIQUES = emulate_screen.DENIED_TECHNIQUES
+EMULATE_ROW_KEYS = {"technique", "guid", "name"}
+EMULATE_DOCKERFILE = "containers/invoke-atomic/Dockerfile"
+EMULATE_FIXTURES = "tests/fixtures/invoke-atomic"
+EMULATE_GATE = "policy/gate.rego"
+# The gate's denied set as the file writes it: technique ids and commas between the braces and nothing else, so an id
+# in a comment never counts as held.
+EMULATE_GATE_SET = re.compile(r'^denied_atomic_techniques := \{\n((?:\s*"T[0-9]{4}(?:\.[0-9]{3})?",?)+)\s*\}$', re.M)
+# The one shape of a line that may name a path under /opt/atomics/: Invoke-AtomicTest loads /opt/atomics/<T>/<T>.yaml by
+# the name it is given and never compares the file's own attack_technique with it, so the file fetched to a technique's
+# place must be the Atomic library's file of that same technique.
+ATOMIC_ADD = re.compile(r"ADD --checksum=sha256:([0-9a-f]{64}) https://raw\.githubusercontent\.com/redcanaryco/"
+                        r"atomic-red-team/[0-9a-f]{40}/atomics/(T[0-9]{4}(?:\.[0-9]{3})?)/\2\.yaml /opt/atomics/\2/\2\.yaml")
+FILE_SHA256 = re.compile(r"[0-9a-f]{64}")
+# What this check cannot see, left for the image itself: a RUN that copies into the folder it
+# names whole, or that builds the path from parts. So containers/invoke-atomic/selftest.ps1 hashes each file under /opt/atomics
+# against its pin and holds the list of them to the allowlist's techniques and no other, and
+# tests/test_check_repo_emulate.py holds its pins equal to config/emulate-techniques.yaml's file_sha256.
+# containers/invoke-atomic/README.md and docs/engineering/known-gaps.md say the same.
+# Every line holding the word atomics in any case is read. A RUN line may name the Atomic
+# folder only whole: each path part that begins with atomics, in any case, must be /opt/atomics followed by neither a
+# path nor a longer name. The shipped build's one RUN sets the folder's modes and names no file in it; the word inside
+# a longer file name (install-atomicsfolder.ps1, which it removes) is no path part.
+ATOMICS_WORD = re.compile(r"atomics", re.IGNORECASE)
+ATOMICS_PART = re.compile(r"(?<![A-Za-z0-9_-])atomics", re.IGNORECASE)
+ATOMICS_WHOLE = re.compile(r"(?<=/opt/)atomics(?![/A-Za-z0-9_.-])")
+TACTIC_ID = re.compile(r"TA[0-9]{4}")
+
+
+_EmulateReader = emulate_screen.Reader
+_emulate_load = emulate_screen.load
+
+
+def _emulate_ids(errors: list[str], key: str, ids: object, pattern: re.Pattern[str], kind: str) -> list[str]:
+    """`ids` checked as a list of `kind` ids, each once; every fault is named against the table."""
+    if not isinstance(ids, list):
+        errors.append(f"{EMULATE_TABLE}: {key} must be a list of {kind} ids")
+        return []
+    good: list[str] = []
+    for i in ids:
+        if not (isinstance(i, str) and pattern.fullmatch(i)):
+            errors.append(f"{EMULATE_TABLE}: {key} holds {i!r}, which is not a {kind} id")
+        elif i in good:
+            errors.append(f"{EMULATE_TABLE}: {key} names {i} twice")
+        else:
+            good.append(i)
+    return good
+
+
+def _emulate_table(errors: list[str], text: str) -> tuple[set[str], set[str], dict[str, list[str]], dict[str, str],
+                                                          dict[str, dict[str, dict[str, str]]]] | None:
+    """The table's denied tactics, denied techniques, each row's tactics, each row's file_sha256 and its reviewed
+    words, or None after naming why it cannot be used."""
+    try:
+        data = _emulate_load(text)
+    except yaml.YAMLError as exc:
+        errors.append(f"{EMULATE_TABLE}: cannot be read: {exc}")
+        return None
+    if (not isinstance(data, dict) or set(data) != EMULATE_TABLE_KEYS or data["format"] != "knight-emulate-screen/1"
+            or not isinstance(data["techniques"], dict)):
+        errors.append(f"{EMULATE_TABLE}: must be a map of format knight-emulate-screen/1, denied_tactics,"
+                      " denied_techniques and techniques, a map of each technique id to its name and tactics")
+        return None
+    start = len(errors)
+    tactics = _emulate_ids(errors, "denied_tactics", data["denied_tactics"], TACTIC_ID, "tactic")
+    techniques = _emulate_ids(errors, "denied_techniques", data["denied_techniques"], ATTACK_ID, "technique")
+    if len(errors) == start:  # the floor is read only off two whole lists, so one bad id is named once
+        for key, floor, held in (("denied_tactics", EMULATE_DENIED_TACTICS, tactics),
+                                 ("denied_techniques", EMULATE_DENIED_TECHNIQUES, techniques)):
+            if missing := [i for i in floor if i not in held]:
+                errors.append(f"{EMULATE_TABLE}: {key} must hold {', '.join(missing)}, which the emulate lane denies"
+                              " by name (docs/tools/emulate.md)")
+    rows: dict[str, list[str]] = {}
+    pins: dict[str, str] = {}
+    reviewed: dict[str, dict[str, dict[str, str]]] = {}
+    for technique, row in data["techniques"].items():
+        if not (isinstance(technique, str) and ATTACK_ID.fullmatch(technique)):
+            errors.append(f"{EMULATE_TABLE}: techniques holds {technique!r}, which is not a technique id")
+            continue
+        if (not emulate_screen.row_ok(row) or not isinstance(row["name"], str)
+                or not row["name"].strip() or not isinstance(row["tactics"], list) or not row["tactics"]
+                or not isinstance(row["file_sha256"], str) or not FILE_SHA256.fullmatch(row["file_sha256"])):
+            errors.append(f"{EMULATE_TABLE}: {technique} must name its tactics and its file: a map of name, its ATT&CK"
+                          " name, tactics, a list of one or more tactic ids, and file_sha256, the SHA-256 of the Atomic"
+                          " file the image holds for it; and, only for a test that holds a watched word, reviewed, a map of"
+                          " its guid to a map of each such word to the reason it may stay")
+            continue
+        rows[technique] = _emulate_ids(errors, f"{technique} tactics", row["tactics"], TACTIC_ID, "tactic")
+        pins[technique] = row["file_sha256"]
+        reviewed[technique] = row.get(emulate_screen.REVIEWED, {})
+    if len(errors) > start:
+        return None
+    return set(tactics), set(techniques), rows, pins, reviewed
+
+
+def _emulate_files(errors: list[str], tests: list[dict[str, str]], pins: dict[str, str],
+                   reviewed: dict[str, dict[str, dict[str, str]]], dockerfile: str, fixtures: Path) -> None:
+    """Each allowlisted technique is bound to the one file the image holds under its name: one ADD fetches the Atomic
+    library's file of that same technique to its place, no other line names a path under /opt/atomics/, the table
+    pins that ADD's SHA-256, a copy of the file sits under tests/fixtures/invoke-atomic/ with those bytes, the file's
+    own attack_technique is the technique, and it holds each allowlisted test of it once. A test that holds a watched
+    word (emulate_screen.WATCHED_WORDS) needs a reason for it in the table's row, and a reason for a word its test does
+    not hold, or for a test the allowlist does not list, is refused too, so none outlives what it was given for."""
+    adds: dict[str, list[str]] = {}
+    for n, line in enumerate(dockerfile.splitlines(), 1):
+        if not ATOMICS_WORD.search(line):
+            continue
+        found = ATOMIC_ADD.fullmatch(line.strip())
+        if found is not None:
+            adds.setdefault(found.group(2), []).append(found.group(1))
+            continue
+        parts = [m.start() for m in ATOMICS_PART.finditer(line)]
+        if line.lstrip().upper().startswith("RUN ") and parts == [m.start() for m in ATOMICS_WHOLE.finditer(line)]:
+            continue
+        errors.append(f"{EMULATE_DOCKERFILE}:{n}: a line naming the Atomic folder, in any spelling, must be one ADD of"
+                      " the Atomic library's atomics/<T>/<T>.yaml to /opt/atomics/<T>/<T>.yaml, the same technique at"
+                      " both ends, or a RUN that names /opt/atomics whole and no path in it, so the file the image runs"
+                      " under a name is that technique's")
+    listed = sorted({t["technique"] for t in tests})
+    for technique in sorted(set(adds) - set(listed)):
+        errors.append(f"{EMULATE_DOCKERFILE}: fetches the Atomic file of {technique}, which {EMULATE_ALLOWLIST} does not"
+                      " name; the image holds the files of the allowlisted techniques and no other")
+    for technique in listed:
+        sums = adds.get(technique, [])
+        if len(sums) != 1:
+            errors.append(f"{EMULATE_DOCKERFILE}: {EMULATE_ALLOWLIST} names {technique}, which {len(sums)} ADD lines"
+                          " fetch; it must be one")
+            continue
+        if pins[technique] != sums[0]:
+            errors.append(f"{EMULATE_TABLE}: {technique} pins file_sha256 {pins[technique]}, and {EMULATE_DOCKERFILE}"
+                          f" fetches {sums[0]}; a new file is a new review of its row")
+            continue
+        where = f"{EMULATE_FIXTURES}/{technique}.yaml"
+        try:
+            body = (fixtures / f"{technique}.yaml").read_bytes()
+        except OSError:
+            errors.append(f"{where}: no copy of the Atomic file the image holds for {technique}, so its technique and"
+                          " tests cannot be read")
+            continue
+        if hashlib.sha256(body).hexdigest() != sums[0]:
+            errors.append(f"{where}: is not the file {EMULATE_DOCKERFILE} pins for {technique} (SHA-256 {sums[0]})")
+            continue
+        # Read by the reader that writes the image's stored tree, so the test checked here is the one that runs: it caps
+        # the file's size, depth and values, and refuses a key repeated in any case.
+        try:
+            doc = make_atomic_json.read(body)
+        except make_atomic_json.AtomicYamlError as exc:
+            errors.append(f"{where}: cannot be read: {exc}")
+            continue
+        held = doc.get("attack_technique")
+        if held != technique:
+            errors.append(f"{where}: is the Atomic file of {held}, not of {technique}, so the image would run another"
+                          " technique's tests under an allowlisted name")
+            continue
+        atomic = doc.get("atomic_tests") if isinstance(doc.get("atomic_tests"), list) else []
+        for test in (t for t in tests if t["technique"] == technique):
+            held_tests = [x for x in atomic if isinstance(x, dict) and x.get("auto_generated_guid") == test["guid"]]
+            alike = [x for x in atomic if isinstance(x, dict) and _guid_digits(x.get("auto_generated_guid")) == _guid_digits(test["guid"])]
+            if len(held_tests) != 1:
+                errors.append(f"{where}: holds the allowlisted test {test['guid']} {len(held_tests)} times; it must hold"
+                              " it once")
+            elif len(alike) != 1:
+                errors.append(f"{where}: holds a second test whose guid is {test['guid']} in another spelling; the image's"
+                              " module compares guids with no regard to case, so it would run that one too, unreviewed")
+            elif broken := _atomic_promise_broken(held_tests[0], test["name"]):
+                errors.append(f"{where}: the allowlisted test {test['guid']} {broken}; {EMULATE_ALLOWLIST} promises every"
+                              " listed test supports linux, needs no elevation, has a cleanup command and has no"
+                              " dependencies")
+            else:
+                words, given = emulate_screen.watched_words(held_tests[0]), reviewed[technique].get(test["guid"], {})
+                if unread := [w for w in words if w not in given]:
+                    errors.append(f"{where}: the allowlisted test {test['guid']} holds {', '.join(unread)} in its command, its"
+                                  f" cleanup or an input's default, and {EMULATE_TABLE} gives no reason under {technique}'s"
+                                  " reviewed; a person reads the test and writes one, or the test leaves the allowlist")
+                if idle := [w for w in given if w not in words]:
+                    errors.append(f"{EMULATE_TABLE}: {technique} gives a reason for {', '.join(idle)} in test {test['guid']},"
+                                  " which does not hold it")
+    for technique, given in sorted(reviewed.items()):
+        if gone := sorted(set(given) - {t["guid"] for t in tests if t["technique"] == technique}):
+            errors.append(f"{EMULATE_TABLE}: {technique} reviews {', '.join(gone)}, which {EMULATE_ALLOWLIST} does not list")
+
+
+def _guid_digits(value: object) -> str:
+    """The hex digits of a test's guid in lower case and nothing else. Invoke-AtomicTest picks its tests with PowerShell's
+    -contains, which reads two spellings that differ in case, or in a character its culture gives no weight, as one."""
+    return re.sub(r"[^0-9a-f]", "", str(value).lower())
+
+
+def _atomic_promise_broken(test: dict[str, object], name: str) -> str | None:
+    """The first of the allowlist header's promises an Atomic test breaks, in words, or None when it keeps them all and
+    its name is the allowlist row's: a test with no cleanup leaves what it made on the host, and one with dependencies
+    would fetch onto it. One with no `command` text, a key in another case among them, was not read for its words."""
+    executor = test.get("executor")
+    platforms = test.get("supported_platforms")
+    cleanup = executor.get("cleanup_command") if isinstance(executor, dict) else None
+    if test.get("name") != name:
+        return f"is named {test.get('name')!r} in its file and {name!r} on the allowlist"
+    if not isinstance(platforms, list) or "linux" not in platforms:
+        return "does not support linux"
+    if not isinstance(executor, dict):
+        return "has no executor"
+    if executor.get("elevation_required") not in (None, False):
+        return "needs elevation"
+    if not isinstance(command := executor.get("command"), str) or not command.strip():
+        return "has no command"
+    if not isinstance(cleanup, str) or not cleanup.strip():
+        return "has no cleanup command"
+    if test.get("dependencies") or test.get("dependency_executor_name"):
+        return "has dependencies"
+    if odd := emulate_screen.odd_key(test):
+        return f"holds the key {odd!r}, which the image reads in any case and this check does not"
+    return None
+
+
+def check_emulate_screen(errors: list[str], allowlist: str | None = None, table: str | None = None,
+                         dockerfile: str | None = None, fixtures: Path | None = None, gate: str | None = None) -> None:
+    """Every test containers/invoke-atomic/allowlist.yaml lists (or `allowlist` in its place) has a reviewed row in
+    config/emulate-techniques.yaml (or `table`), and is in no denied tactic and is no denied technique.
+
+    A technique is denied when the table's denied_techniques names it or, for a sub-technique, its parent; it is in a
+    denied tactic when its row's tactics hold one of denied_tactics. A sub-technique takes no row from its parent, since
+    ATT&CK may place it under other tactics. A malformed table or allowlist is refused whole, before any test is read:
+    the allowlist must be exactly format knight-atomic-allowlist/1 and tests, each row exactly technique, guid and name,
+    as text, and no mapping of either file may hold a key twice in any case (_EmulateReader). Once every test passes,
+    each allowlisted technique is bound to the file the image holds under its name (_emulate_files), with
+    containers/invoke-atomic/Dockerfile (or `dockerfile`) and the copies under tests/fixtures/invoke-atomic/ (or `fixtures`).
+
+    The gate's own denied_atomic_techniques (policy/gate.rego, or `gate`) must be exactly the table's denied_techniques:
+    the gate reads no config file, so it holds a copy, and a copy that lost an id would let that technique run under a
+    signature. Checked here because the unit tests do not run on a pull request.
+    """
+    try:
+        table_text = (ROOT / EMULATE_TABLE).read_text(encoding="utf-8") if table is None else table
+        allow_text = (ROOT / EMULATE_ALLOWLIST).read_text(encoding="utf-8") if allowlist is None else allowlist
+        docker_text = (ROOT / EMULATE_DOCKERFILE).read_text(encoding="utf-8") if dockerfile is None else dockerfile
+        gate_text = (ROOT / EMULATE_GATE).read_text(encoding="utf-8") if gate is None else gate
+    except OSError as exc:
+        errors.append(f"emulate screen: cannot be read: {exc}")
+        return
+    screen = _emulate_table(errors, table_text)
+    if screen is None:
+        return
+    denied_tactics, denied_techniques, rows, pins, reviewed = screen
+    copies = EMULATE_GATE_SET.findall(gate_text)
+    if len(copies) != 1:
+        errors.append(f"{EMULATE_GATE}: must write denied_atomic_techniques once, as technique ids alone, one set the"
+                      f" checker can hold to {EMULATE_TABLE}")
+    elif differ := sorted(denied_techniques ^ set(re.findall(r"T[0-9]{4}(?:\.[0-9]{3})?", copies[0]))):
+        errors.append(f"{EMULATE_GATE}: denied_atomic_techniques and {EMULATE_TABLE} denied_techniques differ on"
+                      f" {', '.join(differ)}; the gate must deny what the reviewed table denies, no less and no more")
+    try:
+        listed = _emulate_load(allow_text)
+    except yaml.YAMLError as exc:
+        errors.append(f"{EMULATE_ALLOWLIST}: cannot be read: {exc}")
+        return
+    tests = listed["tests"] if isinstance(listed, dict) and set(listed) == {"format", "tests"} else None
+    if (not isinstance(tests, list) or listed["format"] != "knight-atomic-allowlist/1"
+            or not all(isinstance(t, dict) and set(t) == EMULATE_ROW_KEYS and all(isinstance(v, str) for v in t.values())
+                       for t in tests)):
+        errors.append(f"{EMULATE_ALLOWLIST}: must be a map of format knight-atomic-allowlist/1 and tests, a list of"
+                      " technique, guid and name rows, for the emulate screen to read")
+        return
+    start = len(errors)
+    for test in tests:
+        technique, guid = test["technique"], test["guid"]
+        parent = technique.split(".", 1)[0]
+        named = f"{EMULATE_ALLOWLIST}: test {guid} ({technique})"
+        if technique in denied_techniques or parent in denied_techniques:
+            errors.append(f"{named} is the denied technique {technique if technique in denied_techniques else parent}; the emulate lane runs no "
+                          + ("social engineering" if parent in emulate_screen.REASONS["social_engineering"] else
+                             "test that clears logs, tampers with the defender, does damage or opens command and control"))
+        elif technique not in rows:
+            errors.append(f"{EMULATE_ALLOWLIST}: test {guid} names {technique}, which has no reviewed row in"
+                          f" {EMULATE_TABLE}, so its tactics are unknown and it is refused")
+        elif denied := [t for t in rows[technique] if t in denied_tactics]:
+            errors.append(f"{named} is in the denied tactic {denied[0]}; the emulate lane runs no command and control,"
+                          " impact or defense impairment test")
+    if len(errors) == start:
+        _emulate_files(errors, tests, pins, reviewed, docker_text, ROOT / EMULATE_FIXTURES if fixtures is None else fixtures)
+
+
 def check_seccomp(errors: list[str]) -> None:
     """Knight's seccomp profiles are Docker's default less a removal list, or plus an add list, and every exploit class
     profile names one.
@@ -2753,10 +3287,11 @@ def check_seccomp(errors: list[str]) -> None:
         if url != SECCOMP_SOURCE.format(commit):
             errors.append(f"{readme_at}: its source {url} is not {SECCOMP_SOURCE.format(commit)}, the default at the commit it records")
     default: bytes | None = None
-    allowed: set[str] = set()
+    rules: dict = {}
     try:
         default = (folder / make_seccomp.DEFAULT).read_bytes()
-        allowed = make_seccomp.allowed(json.loads(default))
+        rules = json.loads(default)
+        make_seccomp.allowed(rules)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         errors.append(f"{default_at}: cannot be read as a seccomp profile: {exc}")
         default = None
@@ -2776,13 +3311,17 @@ def check_seccomp(errors: list[str]) -> None:
         removes[remove.stem] = names
         if not names:
             errors.append(f"{at}: names no syscall")
-        for name in sorted({n for n in names if names.count(n) > 1}):
+        bare = [n.split()[0] for n in names]
+        for name in sorted({n for n in bare if bare.count(n) > 1}):
             errors.append(f"{at}: names {name} more than once")
         if default is None:
             continue
-        for name in names:
-            if name not in allowed:
+        try:
+            for name in filter(None, (make_seccomp.not_allowed(rules, line) for line in names)):
                 errors.append(f"{at}: {name} is not a name {default_at} allows, so removing it changes nothing")
+        except ValueError as exc:
+            errors.append(f"{at}: a name takes whole numbers after it and nothing else: {exc}")
+            continue
         out = remove.with_suffix(".json")
         out_at = out.relative_to(ROOT).as_posix()
         if not out.is_file():
@@ -3210,7 +3749,7 @@ LAB_SHARD_COUNT = "KNIGHT_SHARD_COUNT"
 # Each lab job's recorded minutes, checked by arithmetic on committed numbers (check_lab_minutes), never by a clock.
 LAB_MINUTES = "scripts/lab-minutes.toml"
 LAB_STOP_SECONDS = 2400   # the 40 minute stop line
-LAB_WARN_SECONDS = 2160   # 80 percent of the 45 minute timeout (pipeline-rules row 9)
+LAB_WARN_SECONDS = 2160   # 80 percent of the 45 minute timeout
 
 
 def _lab_live_steps(job: dict) -> list[dict]:
@@ -3243,8 +3782,10 @@ LIVE_RUN_DUMP = re.compile(re.escape("timeout --signal=ABRT --kill-after=60 2520
 # Live modules whose step must print short tracebacks: pytest's long form prints each frame's
 # arguments, and the frames of the lab account test, of the swap test beside it and of the WebSocket test, hold the
 # lab's seeded accounts. The WebSocket test runs in lab-3, whose step prints short tracebacks for it, and
-# the signed-in workflow browser's in lab-5, whose step does the same.
+# the signed-in workflow browser's in lab-5, whose step does the same. The
+# M6 exit test runs in lab-5, and its frames hold the key the lab's emulate host lets in.
 SHORT_TRACEBACK_MODULES = ("tests/live/test_accounts_live.py", "tests/live/test_swap_live.py", "tests/live/test_websocket_live.py",
+                           "tests/live/test_m6_exit.py", "tests/live/test_m6_identity_exit.py",
                            "tests/live/test_workflow_live.py", "tests/live/test_seed_live.py")
 # The live module that runs knight tools install for itself (tests/test_livelab.py INSTALLS_ITSELF). An install builds
 # every debut image again (images.ready with installing set), which may move a tag to another image id, while every
@@ -3904,7 +4445,7 @@ SHARD_ENV = {"PYTHONPATH": "src", "KNIGHT_SEMGREP": "${{ runner.temp }}/semgrep/
 # Each is found in the policy job by its action, its name or, for the one without a name, its run line. The OPA and
 # Python versions are read from the tree judged (shard_setup), so a bump of src/knight/opa.py VERSION or of the Python
 # scripts/requirements.txt is hashed for passes with the matching ci.yml change, and the guard, which judges a pull
-# request with main's copy of this file, needs no change on main first (ruled 2026-11-05, (iii)).
+# request with main's copy of this file, needs no change on main first.
 OPA_CHECK_RUN = (
     'want="$(grep -oE \'"opa_linux_amd64": "[0-9a-f]{64}"\' src/knight/opa.py | cut -d\'"\' -f4)"\n'
     'test "$(printf \'%s\\n\' "$want" | grep -cE \'^[0-9a-f]{64}$\')" -eq 1\n'
@@ -4115,7 +4656,7 @@ AUDIT = "workflow-audit"
 # all of .github, so composite actions there too. A file zizmor cannot parse as a workflow or action is only warned
 # about and skipped with exit 0, so --strict-collection makes it fail the job (CI follow-up, 2026-11-05).
 #
-# No action runs before zizmor (M1, ruled 2026-11-05): an action pinned to an impostor commit runs before the audit
+# No action runs before zizmor (decided 2026-11-05): an action pinned to an impostor commit runs before the audit
 # that would catch it and could put a zizmor of its own on the path. So the job fetches the commit CI runs on with
 # plain git, by its SHA (on pull_request the merge commit under refs/pull/<n>/merge, on the daily or a by-hand run
 # main's head), depth 1, checked out detached; `:?` stops the step when GITHUB_SHA or GITHUB_REPOSITORY is unset or
@@ -4127,7 +4668,7 @@ AUDIT = "workflow-audit"
 # and loses it (docs/security-checklist.md).
 #
 # zizmor reads a copy of .github without .github/workflows/workflow-guard.yml, removed by that exact name, and nothing
-# else (ruled 2026-11-05). zizmor's dangerous-triggers audit reports every pull_request_target workflow, and the guard
+# else. zizmor's dangerous-triggers audit reports every pull_request_target workflow, and the guard
 # is one by design; check_workflow_guard holds that file byte for byte (GUARD_WORKFLOW) in its place and refuses
 # pull_request_target and workflow_run in every other workflow. rm fails the step when the file is gone.
 AUDIT_FETCH = (
@@ -4209,7 +4750,7 @@ def check_workflow_audit(errors: list[str], tree: facts.Tree | None = None) -> N
                       " (scripts/check_repo.py AUDIT_JOB)")
 
 
-# The workflow GitHub runs from main on every pull request (CI from main, F1b, ruled 2026-11-05), held byte for byte.
+# The workflow GitHub runs from main on every pull request (CI from main), held byte for byte.
 # It runs on pull_request_target, so it runs main's copy with main's token, and zizmor's dangerous-triggers audit
 # reports it; the workflow-audit job and the guard's own zizmor run read .github without it. This constant stands in
 # for that audit: every line of the file is here, so a change to it is a change to this constant, in review, and the
@@ -5929,7 +6470,7 @@ def check_test_isolation(errors: list[str], tree: facts.Tree | None = None) -> N
 # A slice id as the plans write it (1.7, 3.7a, 3A), or a milestone id (M3b) whose pull requests one plan holds, and
 # its pull requests (pull request (PR) 2). A number followed by ".digit"
 # is the next slice, as in "pull request 2 and 1.7". A milestone id serves merged_slices entries such as "M3b pull
-# request 1a" (M3b decision D-new 8); STALE_SLICE reads slice ids only, so no doc line is read as a milestone to come.
+# request 1a"; STALE_SLICE reads slice ids only, so no doc line is read as a milestone to come.
 SLICE_ID = r"(\d+\.\d+[a-z]?|\d+[A-Z]|M\d+[a-z]?)\b"
 _PR_NUM = r"\d+[a-z]?\b(?!\.\d)"
 _PR_LIST = rf"(?:(?i:pull\s+requests?)\s+(?:\(PRs?\)\s*)?|PRs?\s*){_PR_NUM}(?:(?:,\s*|,?\s+and\s+){_PR_NUM})*"
@@ -6147,6 +6688,8 @@ IMPORT_PATH_UNCHECKED = {
     "/opt/knight/pyyaml": "a folder inside the built zap-active image, outside the checkout; containers/zap-active/Dockerfile copies"
                           " only the 16 pinned PyYAML files into its yaml/ folder, and a build step fails unless it holds"
                           " yaml/ alone and those files match their SHA-256 pins",
+    "/opt/jwt_tool": "a folder inside the built jwt_tool image, outside the checkout; containers/jwt_tool/Dockerfile unpacks into it"
+                     " the one source archive its SHA-256 pin names, and nothing of Knight's",
 }
 # In those folders, no module, package or link takes the name of a standard library module or of a top-level module a
 # hash-locked requirement installs, since Python searches them first.
@@ -6906,8 +7449,8 @@ def _under_not_guarded(value: ast.AST) -> bool:
 
 
 # The folders under $KNIGHT_HOME that hold records, evidence, loot, reports and plans; only src/knight/records.py names
-# them (loot in 1.1b, reports in M3, the per-engagement folder and its keys in 2.1, plans in 2.2, each
-# source's sealed application programming interface (API) key in GA-297).
+# them (keys holds an engagement's own keys, toolkeys each source's sealed application programming interface (API)
+# key).
 EVIDENCE_FOLDERS = frozenset({"evidence", "runs", "osint", "records", "raw", "loot", "reports", "engagements", "keys", "plans",
                               "toolkeys"})
 RECORDS_MODULE = "src/knight/records.py"
@@ -6942,12 +7485,11 @@ def _names_evidence_folder(node: ast.AST) -> bool:
     return False
 
 
-# The folders that may hold Go: the in-image wrapper's module, the module file naabu's image builds from, and the module
-# nuclei's image builds from, whose screen/ is Knight's template screen in Go. A folder
-# of GO_MODULE_ONLY holds a module file and no Go source: the one the Web Cache Vulnerability Scanner's image builds
-# from.
+# The folders that may hold Go: the in-image wrapper's module, the module file naabu's image builds from, and the
+# module nuclei's image builds from, whose screen/ is Knight's template screen in Go. A folder of GO_MODULE_ONLY holds a
+# module file and no Go source: the ones the Web Cache Vulnerability Scanner's and kubescape's images build from.
 GO_FOLDERS = (layout.place("wrapper"), layout.place("naabu"), layout.place("nuclei"))
-GO_MODULE_ONLY = (layout.place("wcvs"),)
+GO_MODULE_ONLY = (layout.place("wcvs"), layout.place("kubescape"))
 WRAPPER_GO_MOD = f"{GO_FOLDERS[0]}/go.mod"
 GO_MOD_DIRECTIVE = re.compile(r"^\s*(require|toolchain)\b")
 # Go's lexical tokens as far as the import check needs them: comments, the three string forms, rune literals,
@@ -7211,6 +7753,11 @@ PLANNING_MODULES = ("src/knight/plan.py", "src/knight/advisor.py", "src/knight/c
 PLANNING_RULES = "src/knight/rules/*.py"
 NO_FACT_MODULE = "src/knight/decision.py"
 JOUST_MODULE = "knight.joust"
+# The roots of what a planning module may not reach: the Joust, and knight.defender, whose Navigator layer, activity
+# log and per-profile score read every verdict. blind_modules derives
+# the rest from the tree: every module under src/knight that imports a root.
+BLIND_ROOTS = (JOUST_MODULE, "knight.defender")
+KNIGHT_PACKAGE = "src/knight/"
 JOUST_VERDICT = "joust_verdict"
 JOUST_PULL = "joust_pull"
 # Each kind the Joust writes, and the word its finding names it by.
@@ -7228,8 +7775,32 @@ def _imports_of(node: ast.Import | ast.ImportFrom, own: str) -> list[str]:
     return [f"{base}.{alias.name}" for alias in node.names]
 
 
-def _joust(dotted: str | None) -> bool:
-    return dotted is not None and (dotted == JOUST_MODULE or dotted.startswith(f"{JOUST_MODULE}."))
+def _joust(dotted: str | None, blind: tuple[str, ...]) -> str | None:
+    """The module of `blind` that `dotted` is or lies under, or None."""
+    return next((m for m in blind if dotted is not None and (dotted == m or dotted.startswith(f"{m}."))), None)
+
+
+def blind_modules(names: tuple[str, ...]) -> tuple[str, ...]:
+    """BLIND_ROOTS and every module under src/knight, of the tracked `names`, that imports one of them, in any import
+    form _imports_of reads, at module level or inside a function; sorted. Today that adds knight.cli, knight.demo,
+    knight.metrics and knight.report, each of which reads verdicts, and a new importer joins with no list edited.
+
+    One hop, not the closure: knight.report is imported by findings, sarif, ci, bundle, close, coverage and verifier, and the
+    closure through them holds nearly every module of the package, the planning modules among them, so it would refuse
+    the tree while naming no reader of a verdict. A module that reaches a root only by attribute (`import knight` then
+    `knight.joust`) is not found here; a planning module that does so is still named by check_joust_blind. No planning
+    module is added: one that imports a root is named for that line itself, and the planning modules that import it are
+    not named again for theirs.
+    """
+    planning = {*PLANNING_MODULES, NO_FACT_MODULE, *tracked.match(names, PLANNING_RULES)}
+    blind = set(BLIND_ROOTS)
+    for name in names:
+        if name.startswith(KNIGHT_PACKAGE) and name.endswith(".py") and name not in planning:
+            tree = ast.parse((ROOT / name).read_text(encoding="utf-8"), filename=name)
+            held = (full for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom)) for full in _imports_of(node, name))
+            if any(_joust(full, BLIND_ROOTS) for full in held):
+                blind.add(name.removeprefix("src/").removesuffix(".py").removesuffix("/__init__").replace("/", "."))
+    return tuple(sorted(blind))
 
 
 def _no_fact_items(tree: ast.Module) -> set[int]:
@@ -7243,9 +7814,9 @@ def _no_fact_items(tree: ast.Module) -> set[int]:
 
 
 def check_joust_blind(errors: list[str]) -> None:
-    """No planning module reads a Joust verdict: none imports knight.joust, reaches it through an imported name, or
-    names it in a string, and none holds the verdict kind `joust_verdict` or the pull kind `joust_pull` in any string,
-    a docstring included.
+    """No planning module reads a Joust verdict: none imports a module of blind_modules (knight.joust, knight.defender
+    and every module that imports either), reaches one through an imported name, or names one in a string, and none
+    holds the verdict kind `joust_verdict` or the pull kind `joust_pull` in any string, a docstring included.
 
     The planning modules are PLANNING_MODULES and every tracked module under src/knight/rules. decision.py is held to
     the same rule, except that each kind may be an item of its module-level NO_FACT tuple. tests/test_joust_blind.py
@@ -7256,6 +7827,7 @@ def check_joust_blind(errors: list[str]) -> None:
     outside = ("holds the {word} kind {kind!r} outside the NO_FACT tuple; decision.NO_FACT is the one place a "
                "planning path names it, so a {word} never makes a plan stale")
     names = tracked.files(ROOT)
+    reads = blind_modules(names)
     found: list[tuple[str, int, str]] = []
     for name in [*PLANNING_MODULES, NO_FACT_MODULE, *tracked.match(names, PLANNING_RULES)]:
         if name not in names:
@@ -7266,12 +7838,12 @@ def check_joust_blind(errors: list[str]) -> None:
         allowed = _no_fact_items(read.tree) if name == NO_FACT_MODULE else set()
         for node in read.of(ast.Import, ast.ImportFrom, ast.Attribute, ast.Constant):
             if isinstance(node, (ast.Import, ast.ImportFrom)):
-                found += [(name, node.lineno, blind.format(what=f"imports {full}")) for full in _imports_of(node, name) if _joust(full)]
-            elif isinstance(node, ast.Attribute) and _joust(_dotted(node, imported)):
-                found.append((name, node.lineno, blind.format(what=f"reaches {JOUST_MODULE}")))
+                found += [(name, node.lineno, blind.format(what=f"imports {full}")) for full in _imports_of(node, name) if _joust(full, reads)]
+            elif isinstance(node, ast.Attribute) and (reached := _joust(_dotted(node, imported), reads)):
+                found.append((name, node.lineno, blind.format(what=f"reaches {reached}")))
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                if _joust(node.value):
-                    found.append((name, node.lineno, blind.format(what=f"names {JOUST_MODULE} in a string")))
+                if named := _joust(node.value, reads):
+                    found.append((name, node.lineno, blind.format(what=f"names {named} in a string")))
                 for kind, word in JOUST_KINDS.items():
                     if kind in node.value and id(node) not in allowed:
                         found.append((name, node.lineno, outside.format(word=word, kind=kind) if name == NO_FACT_MODULE
@@ -7549,7 +8121,7 @@ SECURITY_MODULES = (
     "src/knight/artifacts.py",
 )
 
-# The rule families CI's ruff checks, from 06-build-review slice 1.5. A selector covers each code it is a prefix of.
+# The rule families CI's ruff checks. A selector covers each code it is a prefix of.
 RUFF_RULES = ("E4", "E7", "E9", "F", "B", "PLW1510")
 
 # mypy keys that take files or checks out of the gate whatever their value, and the flags strict turns on, each with the
@@ -7717,12 +8289,45 @@ FALCO_PLUGIN_KEYS = ("load_plugins", "plugins", "config_files")
 LAB_INHERITS = {"extends": "another service's capabilities and host mounts",
                 "volumes_from": "another service's mounts, the sensor's host binds among them"}
 # Every lab service that is no sensor's holds only these keys, as the sensor holds only SENSOR_SERVICE_KEYS, so pid,
-# ipc, network_mode, userns_mode, cgroup, devices, secrets, configs, user and the like fail; and it drops every
-# capability and keeps no-new-privileges with AppArmor's and seccomp's defaults. Its volumes may be named volumes only.
+# ipc, network_mode, userns_mode, cgroup, devices, secrets, configs and the like fail; and it drops every capability and
+# keeps no-new-privileges with AppArmor's and seccomp's defaults. Its volumes may be named volumes only. It
+# may hold environment, tmpfs and user too, for the infra profile's
+# third-party targets (lab/infra/README.md), each under its rule below.
 LAB_SERVICE_KEYS = frozenset({"image", "build", "pull_policy", "command", "profiles", "networks", "depends_on", "sysctls",
                               "read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart", "healthcheck",
-                              "volumes", "logging"})
+                              "volumes", "logging", "environment", "tmpfs", "user"})
 LAB_SERVICE_FIXED: dict[str, object] = {"cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"]}
+# A lab service's environment is a mapping of names to text with no dollar sign: compose fills `$NAME` and `${NAME}`
+# from the host's environment and its .env file, and a lab target may read its own (the 8.2.6 Grafana's traversal reads
+# /proc/self/environ), so no value may name the host's.
+LAB_ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
+LAB_ENV_RULE = ("a lab service's environment maps names of capitals, digits and underscores to text with no dollar "
+                "sign, since compose fills $NAME and ${NAME} from the host's environment")
+# The words a lab service's environment name or value may hold only in one of the lab's fixed test credentials: those
+# of KEY_WORDS, and `PASS`, `PWD` and `COOKIE` beside them, each found inside a longer word too, since a secret's name
+# or flag is often no whole word of its own: `PGPASSWORD`, `MYSQL_PWD`, `REDIS_PASS`, Erlang's `-setcookie`.
+LAB_SECRET_WORDS = KEY_WORDS | {"PASS", "PWD", "COOKIE"}
+# The lab's own fixed test credentials: the only environment entries whose name or value holds a word of
+# LAB_SECRET_WORDS, each on its own service alone, and only while LAB_CREDENTIALS_README's table names it in its
+# service's row beside its value, each in backticks. Each is a lab word, never a real secret; the
+# CouchDB node's flags carry its cookie, the weakness the lab is for.
+LAB_CREDENTIALS = {"grafana-kev": ("GF_SECURITY_ADMIN_PASSWORD",), "couchdb": ("COUCHDB_PASSWORD", "ERL_FLAGS")}
+LAB_CREDENTIALS_README = "lab/infra/README.md"
+LAB_CREDENTIALS_RULE = (f"no environment name or value of a lab service holds a word of LAB_SECRET_WORDS but the lab's "
+                        f"fixed test credentials, each on its own service and named in its service's row of "
+                        f"{LAB_CREDENTIALS_README}'s table beside its value")
+# Compose fills `$NAME` and `${NAME}` wherever they stand in the file, so no string of a lab service, past its
+# environment, tmpfs and user, which refuse one under their own rules, holds a dollar sign: a lab target reads its own
+# command line and mounts as it reads its environment.
+LAB_DOLLAR_RULE = ("a lab service holds no dollar sign in any string, since compose fills $NAME and ${NAME} from the "
+                   "host's environment and its .env file wherever they stand")
+# A lab service's tmpfs entry is a path inside the container, so it names no host path, with size and mode alone, each
+# at most once: no option that lets it execute or changes its owner.
+LAB_TMPFS_OPTIONS = {"size": re.compile(r"[0-9]+[kmg]?"), "mode": re.compile(r"[0-7]{3,4}")}
+LAB_TMPFS_RULE = ("a lab service's tmpfs entry is an absolute container path with size and mode alone and no dollar sign")
+# A lab service's user is a numeric uid:gid, neither of them 0, so it never runs as root where its image would not.
+LAB_USER = re.compile(r"([0-9]+):([0-9]+)")
+LAB_USER_RULE = "a lab service's user is a numeric uid:gid, neither of them 0"
 # The one network_mode a lab service may hold, with no networks key beside it: it joins no network at all, the default
 # one compose makes included (the https filler reads its input and writes a volume alone).
 LAB_OFFLINE = "none"
@@ -8058,7 +8663,7 @@ def check_sensors(errors: list[str]) -> None:
     names = tracked.files(ROOT)
     for need in (SENSORS_FILE, LAB_COMPOSE):
         if need not in names:
-            errors.append(f"{need}: missing or not tracked; check_sensors holds the lab's sensors to {SENSORS_FILE} (M4 part 3)")
+            errors.append(f"{need}: missing or not tracked; check_sensors holds the lab's sensors to {SENSORS_FILE}")
             return
     text = (ROOT / SENSORS_FILE).read_text(encoding="utf-8")
     ctext = (ROOT / LAB_COMPOSE).read_text(encoding="utf-8")
@@ -8125,10 +8730,81 @@ def _check_lab_build(errors: list[str], at: str, build: object) -> None:
             errors.append(f"{at} build {key} is {build[key]!r}; {LAB_BUILD_RULE}")
 
 
+def _check_lab_environment(errors: list[str], at: str, name: str, environment: object) -> None:
+    """LAB_ENV_RULE and LAB_CREDENTIALS_RULE: names of capitals, digits and underscores, text values with no dollar
+    sign, and a word of LAB_SECRET_WORDS, inside a longer word too, in a name or a value only in one of the service's
+    own fixed test credentials, named in its service's row of LAB_CREDENTIALS_README's table beside its value."""
+    if not isinstance(environment, dict):
+        errors.append(f"{at} holds environment {environment!r}; {LAB_ENV_RULE}")
+        return
+    readme: list[str] | None = None
+    for key, value in environment.items():
+        if not isinstance(key, str) or not LAB_ENV_NAME.fullmatch(key) or not isinstance(value, str):
+            errors.append(f"{at} environment {key!r} holds {value!r}; {LAB_ENV_RULE}")
+            continue
+        if "$" in value:
+            errors.append(f"{at} environment {key} holds a dollar sign; {LAB_ENV_RULE}")
+            continue
+        words = re.split(r"[^A-Z0-9]+", f"{key} {value}".upper())
+        secret = {found for found in LAB_SECRET_WORDS if any(found in word for word in words)}
+        if not secret:
+            continue
+        if key not in LAB_CREDENTIALS.get(name, ()):
+            errors.append(f"{at} environment {key} holds {', '.join(sorted(secret))}; {LAB_CREDENTIALS_RULE}")
+            continue
+        if readme is None:
+            path = ROOT / LAB_CREDENTIALS_README
+            readme = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+        if f"| {name} | `{key}` | `{value}` |" not in readme:
+            errors.append(f"{at} environment {key} is a lab test credential that {LAB_CREDENTIALS_README}'s table does not "
+                          f"name in its {name} row beside its value; {LAB_CREDENTIALS_RULE}")
+
+
+def _lab_tmpfs_entry(entry: object) -> bool:
+    """Whether a tmpfs entry is LAB_TMPFS_RULE's: an absolute container path with no empty, . or .. part, then size and
+    mode alone, each at most once, and no dollar sign anywhere (LAB_DOLLAR_RULE)."""
+    if not isinstance(entry, str) or "$" in entry:
+        return False
+    path, _, options = entry.partition(":")
+    if not path.startswith("/") or any(part in ("", ".", "..") for part in path.split("/")[1:]):
+        return False
+    seen: set[str] = set()
+    for option in options.split(",") if options else []:
+        key, eq, value = option.partition("=")
+        if not eq or key in seen or key not in LAB_TMPFS_OPTIONS or not LAB_TMPFS_OPTIONS[key].fullmatch(value):
+            return False
+        seen.add(key)
+    return True
+
+
+def _lab_dollars(node: object, where: str) -> list[str]:
+    """Each place in `node` where a string holds a dollar sign: `where`, then the keys and list indexes that lead there."""
+    if isinstance(node, str):
+        return [where] if "$" in node else []
+    if isinstance(node, dict):
+        return [found for key, value in node.items() for found in _lab_dollars(value, f"{where} {key}")]
+    if isinstance(node, list):
+        return [found for n, value in enumerate(node) for found in _lab_dollars(value, f"{where}[{n}]")]
+    return []
+
+
+def _check_lab_dollars(errors: list[str], ctext: str, name: str, service: dict[str, object]) -> None:
+    """LAB_DOLLAR_RULE on every key of a lab service but environment, tmpfs and user, each of which refuses a dollar sign
+    under its own rule."""
+    for key, value in service.items():
+        if key in ("environment", "tmpfs", "user"):
+            continue
+        for where in _lab_dollars(value, str(key)):
+            errors.append(f"{LAB_COMPOSE}:{_node_line(ctext, 'services', name, str(key))}: service {name} {where} holds a "
+                          f"dollar sign; {LAB_DOLLAR_RULE}")
+
+
 def _check_lab_service(errors: list[str], name: str, service: dict[str, object], ctext: str, declared: set[str]) -> None:
     """A lab service that is no sensor's holds only LAB_SERVICE_KEYS, the fixed values of LAB_SERVICE_FIXED, logging
-    only as LAB_LOGGING_RULE allows, no host mount, and networks the top level declares, at least one, or else
-    network_mode LAB_OFFLINE and no networks key; its build names a folder under lab/."""
+    only as LAB_LOGGING_RULE allows, environment, tmpfs and user only as LAB_ENV_RULE, LAB_CREDENTIALS_RULE,
+    LAB_TMPFS_RULE and LAB_USER_RULE allow, no dollar sign in any other string (LAB_DOLLAR_RULE), no host mount, and
+    networks the top level declares, at least one, or else network_mode LAB_OFFLINE and no networks key; its build
+    names a folder under lab/."""
     where = f"{LAB_COMPOSE}:{_node_line(ctext, 'services', name)}: service {name}"
     offline = service.get("network_mode") == LAB_OFFLINE and "networks" not in service
     for key in map(str, service):
@@ -8168,6 +8844,22 @@ def _check_lab_service(errors: list[str], name: str, service: dict[str, object],
                 errors.append(f"{at} joins network {joined}, which the top level networks do not declare; {LAB_NETWORK_RULE}")
     if "build" in service:
         _check_lab_build(errors, f"{LAB_COMPOSE}:{_node_line(ctext, 'services', name, 'build')}: service {name}", service["build"])
+    _check_lab_dollars(errors, ctext, name, service)
+    if "environment" in service:
+        at = f"{LAB_COMPOSE}:{_node_line(ctext, 'services', name, 'environment')}: service {name}"
+        _check_lab_environment(errors, at, name, service["environment"])
+    if "tmpfs" in service:
+        at = f"{LAB_COMPOSE}:{_node_line(ctext, 'services', name, 'tmpfs')}: service {name}"
+        tmpfs = service["tmpfs"]
+        for entry in tmpfs if isinstance(tmpfs, list) else [tmpfs]:
+            if not _lab_tmpfs_entry(entry):
+                errors.append(f"{at} holds tmpfs entry {entry!r}; {LAB_TMPFS_RULE}")
+    if "user" in service:
+        at = f"{LAB_COMPOSE}:{_node_line(ctext, 'services', name, 'user')}: service {name}"
+        user = service["user"]
+        ids = LAB_USER.fullmatch(user) if isinstance(user, str) else None
+        if ids is None or 0 in (int(ids.group(1)), int(ids.group(2))):
+            errors.append(f"{at} holds user {user!r}; {LAB_USER_RULE}")
 
 
 # Stands for every merge key of a mapping, so that a quoted "<<", which is a plain text key, is another.
@@ -8819,9 +9511,13 @@ def run(args: argparse.Namespace) -> int:
     check_seccomp(errors)
     check_techniques(errors)
     check_browser_sandbox(errors)
+    check_emulate_screen(errors)
+    check_atomic_trees(errors)
     check_disguise_packages(errors)
     check_authority_tls(errors)
     check_tool_trust(errors)
+    check_actors(errors)
+    check_actor_screen(errors)
     check_models(errors)
     check_metrics(errors)
     check_benchmark_suites(warnings)

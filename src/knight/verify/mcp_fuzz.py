@@ -441,7 +441,7 @@ def _first_tools(fresh: Sequence[Mapping[str, Any]]) -> Any:
 def first_whole_tools(run: Records) -> str | None:
     """The hash of the first whole tools list of the first session a run of the finding served, in record order, as
     the finding's hashes order them (findings._fuzz_candidates): a list before it that got an error, or was cut, holds
-    none of the definitions the run started from. None when the run holds no records or no such list (R4C3)."""
+    none of the definitions the run started from. None when the run holds no records or no such list."""
     if run is None or not _records(run):
         return None
     return next((r["definitions_sha256"] for r in run if _whole_first(r) and isinstance(r.get("definitions_sha256"), str)), None)
@@ -451,8 +451,8 @@ def judge_rug_pull(finding: Mapping[str, Any], first: Records, fresh: Records, o
     """The verdict a fresh definitions run's records give on a rug pull finding that rests on a failed stability check,
     whose newest source run's records are `first` and whose earlier source runs' are `older`, newest first. The fresh
     run's first tools list is compared with the first whole one of the newest of them whose record failed a check the
-    finding lists (first_whole_tools, R4C3), and the first run's fields come from the newest whose record failed the
-    check judged: a stable run of the same server is a source of the finding too (R3C3, R3C4). A rug pull two runs'
+    finding lists (first_whole_tools), and the first run's fields come from the newest whose record failed the
+    check judged: a stable run of the same server is a source of the finding too. A rug pull two runs'
     tools lists alone make is an observation and is never judged (RUG_NO_FINDING). A fresh run is judged only when
     every tools list it holds, both sessions, answered whole (every_tools_list_whole); otherwise it is inconclusive
     (RUG_PARTIAL), a failed check beside a list that is not whole too, since such a run cannot show every definition
@@ -627,14 +627,14 @@ def judge(finding: Mapping[str, Any], first: Records, fresh: Records, older: Seq
 
 def rug_cited(verdicts: Sequence[Verdict]) -> int:
     """The index, among a rug pull's fresh runs' verdicts in chain order (at least one), of the run whose verdict
-    rug_runs gives and the verdict cites: the first that reproduced, else the last (R5C2)."""
+    rug_runs gives and the verdict cites: the first that reproduced, else the last."""
     return next((n for n, v in enumerate(verdicts) if v.result == "reproduced"), len(verdicts) - 1)
 
 
 def rug_runs(verdicts: Sequence[Verdict]) -> Verdict:
     """The verdict a rug pull's fresh definitions runs of one knight verify give together, each run's own verdict in
     chain order (at least one): the first reproduced run's, since a run that shows the rug pull shows the server's
-    tools moved whatever a later run shows (R5C2). With none, the last run's, unless it is not_reproduced, which
+    tools moved whatever a later run shows. With none, the last run's, unless it is not_reproduced, which
     stands only when there are RUG_RUNS verdicts and every one is not_reproduced. Otherwise inconclusive (RUG_FEWER): a
     run that could not judge the rug pull beside a later stable run leaves the server's tools unproven stable, and the
     verdict cites the last run, which showed none. rug_cited names the run cited."""

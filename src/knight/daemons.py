@@ -25,8 +25,9 @@ Three daemons can be named:
   lima-knight-re) is refused, since the lanes, their images and the lab
   never run there, and any Daemon at that socket gets knight-re's
   environment and no image build.
-- knight-net, the VM a web call runs in when its engagement's signed scope
-  names it (decision 0020, as amended), is never configured either: its
+- knight-net, the VM a web call, and an identity call of exploit class,
+  runs in when its engagement's signed scope names it (decision 0020, as
+  amended), is never configured either: its
   socket is the one Lima forwards into knight-net's instance folder under the
   same LIMA_HOME, and it is known by that socket as knight-re is by its own.
   Any Daemon there gets the same placeholder environment, no image is built
@@ -67,6 +68,7 @@ from __future__ import annotations
 
 import fcntl
 import io
+import ipaddress
 import json
 import os
 import re
@@ -92,10 +94,32 @@ KNIGHT_RE = confine.NAME
 KNIGHT_NET = confine.NET
 # The role of a daemon that is neither VM's: the lanes daemon, or any other one a chain recorded (role).
 LANES = "lanes"
-# The one lane a signed scope may send to knight-net (planned_role).
+# The one lane a signed scope may send to knight-net whatever its class (planned_role).
 WEB = "web"
 # The one lane whose calls run on knight-re, whatever the scope names, and nothing else runs there (planned_role).
 RE = "re"
+# The lane whose exploit class work a signed scope that names knight-net sends there too (planned_role).
+IDENTITY = "identity"
+EXPLOIT = "exploit"
+# The lane and the tool whose calls record traffic, each on the sensor it names (planned_daemon).
+CAPTURE = "capture"
+CAPTURE_TOOL = "tshark"
+# The bundled lab as its compose file makes it: the network, the compose project and the project's own word for the
+# network. lab.py holds the first two and imports this module, so tests/test_daemons.py holds the three to it and to
+# lab/compose.yaml.
+LAB_NETWORK = "knight-lab"
+LAB_PROJECT = "knight-lab"
+LAB_KEY = "lab"
+# What a capture sensor's daemon is asked about that network, one JSON list of seven fields.
+LAB_FORMAT = ("[{{json .Name}},{{json .Id}},{{json .Driver}},{{json .Internal}},{{json .Labels}},{{json .Options}},"
+              "{{json .IPAM.Config}}]")
+NETWORK_ID = re.compile(r"[0-9a-f]{64}")
+# Where Linux lists this machine's network interfaces; a bridge has a folder of that name in its own.
+HOST_LINKS = Path("/sys/class/net")
+# Packet capture is proven in the bundled lab before it runs anywhere else, and no setting, flag, scope field or
+# environment variable says otherwise: only a change of this code does.
+LAB_ALONE = ("packet capture runs in the bundled practice lab alone for now, since it has not been proven anywhere else, "
+             "and the capture sensor {name!r} is refused: {why}")
 # Docker's own rule for a context name (docker/cli, cli/context/store/store.go).
 CONTEXT_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.+-]+")
 KEYS = ("context",)
@@ -1006,6 +1030,11 @@ def _is_socket(host: str, sock: Path) -> bool:
     return os.path.realpath(path) == os.path.realpath(sock)
 
 
+def one_socket(host: str, other: str) -> bool:
+    """Whether two unix:// endpoints are one socket, however each is spelt (_is_socket)."""
+    return other.startswith("unix://") and _is_socket(host, Path(other.removeprefix("unix://")))
+
+
 def knight_re() -> Daemon | None:
     """knight-re's daemon, at the socket Lima forwards into its instance folder, or None when that socket is not there."""
     sock = knight_re_socket()
@@ -1028,28 +1057,150 @@ def knight_net() -> Daemon | None:
     return Daemon(KNIGHT_NET, f"unix://{sock}") if sock.exists() else None
 
 
-def planned_role(lane: str, scope: dict[str, Any]) -> str:
-    """The daemon a call of `lane` runs on under the signed `scope`: "knight-re", "knight-net" or "lanes", read with no
+def planned_role(lane: str, scope: dict[str, Any], cls: str = "") -> str:
+    """The daemon a call of `lane` and class `cls` runs on under the signed `scope`: "knight-re", "knight-net" or "lanes", read with
+    no
     Docker command.
 
-    A reverse engineering call reads an artifact, so it runs on knight-re whatever the scope says;
-    the gate refuses it on any other daemon. A web call runs on knight-net when the scope names it as `web_daemon`
-    (decision 0020, as amended); every other call, and every web call of a scope with no `web_daemon`, runs on the lanes
-    daemon. The gate's first ask needs this before any daemon is reached, so it comes from the signed scope and the lane
-    alone.
+    A reverse engineering call reads an artifact, so it runs on knight-re whatever the scope says; the gate refuses it on
+    any other daemon.
+    When the scope names knight-net as its `web_daemon`, a web call runs there (decision 0020, as amended), and so does
+    an identity call of exploit class: the gate wants knight-net for that work, and the scope's
+    `web_daemon` is the operator's signed word that the engagement uses the VM. Every other call, and every call of a
+    scope with no `web_daemon`, runs on the lanes daemon, where the gate refuses exploit work of either lane. A caller
+    that names no class gets lanes for an identity call, so a slip fails closed. The gate's first ask needs this before
+    any daemon is reached, so it comes from the signed scope, the lane and the class alone.
     """
     if lane == RE:
         return KNIGHT_RE
-    return KNIGHT_NET if lane == WEB and scope.get("web_daemon") == KNIGHT_NET else LANES
+    if scope.get("web_daemon") != KNIGHT_NET:
+        return LANES
+    return KNIGHT_NET if lane == WEB or (lane == IDENTITY and cls == EXPLOIT) else LANES
 
 
-def for_call(lane: str, scope: dict[str, Any]) -> Daemon:
-    """The daemon a call of `lane` under the signed `scope` runs on, resolved to its socket now.
+@dataclass(frozen=True)
+class Sensor:
+    """One capture sensor of a verified scope, whole from its one entry: its name, its daemon, and what it records."""
+
+    name: str
+    daemon: Daemon
+    interface: str
+    segments: tuple[str, ...]
+    daemon_id: str
+
+
+def sensor_entry(name: object, scope: dict[str, Any]) -> tuple[str, str, tuple[str, ...], str]:
+    """The name, interface, segments and daemon id of the one `capture_sensors` entry of the verified `scope` that `name` names.
+
+    Read from the signed scope alone, with no Docker command, so a dry run reads it as a run does. A name the scope
+    does not list, or lists twice, and an entry with no interface, segment or daemon id, raise DaemonError."""
+    entries = scope.get("capture_sensors")
+    found = [e for e in entries if isinstance(e, dict) and e.get("name") == name] if isinstance(entries, list) else []
+    if not isinstance(name, str) or len(found) != 1:
+        raise DaemonError("the capture sensor the call names is not one entry of the signed scope's capture_sensors, so it reaches no daemon")
+    (entry,) = found
+    interface, segments = entry.get("interface"), entry.get("segments")
+    if not isinstance(interface, str) or not interface or not isinstance(segments, list) or not all(isinstance(s, str) for s in segments) or not segments:
+        raise DaemonError(f"the signed scope's capture sensor {name!r} names no interface or no segment, so it records nothing")
+    daemon_id = entry.get("daemon_id")
+    if not isinstance(daemon_id, str) or not daemon_id:
+        raise DaemonError(f"the signed scope's capture sensor {name!r} names no daemon_id, so nothing says which machine it is")
+    return name, interface, tuple(segments), daemon_id
+
+
+def _lab_refusal(daemon: Daemon, interface: str, segments: tuple[str, ...]) -> str | None:
+    """Why a capture on `interface` of `segments` is not one of the bundled lab's own network, or None when it is.
+
+    What the lab is comes from the sensor's own daemon and from this machine, never from the scope: the daemon carries
+    the network lab/compose.yaml makes, a bridge of compose's own with no way out; that network's interface, which
+    Docker names by the network's id, is a bridge on this machine, so a socket forwarded from another machine is no
+    lab; the sensor listens on that interface and no other; and each segment lies wholly in a range the network has.
+    What cannot be read is refused. This tells the lab from every other network an operator could name by mistake; an
+    operator who builds a copy of it on purpose works on a machine they control, as one who edits this code does."""
+    try:
+        proc = short(daemon.argv("network", "inspect", "--format", LAB_FORMAT, LAB_NETWORK), INSPECT_SECONDS, (MAX_REPLY + 1, MAX_REPLY), daemon.env())
+        if proc.returncode != 0 or len(proc.stdout) > MAX_REPLY:
+            raise ValueError
+        name, network, driver, internal, labels, options, config = json.loads(proc.stdout)
+        ranges = [ipaddress.ip_network(entry["Subnet"]) for entry in config]
+        # Compose gives the lab's network no option, so one that names its interface, or anything else, is not the lab's.
+        if ((name, driver, internal) != (LAB_NETWORK, "bridge", True) or internal is not True or options or not ranges or not NETWORK_ID.fullmatch(network)
+                or (labels["com.docker.compose.project"], labels["com.docker.compose.network"]) != (LAB_PROJECT, LAB_KEY)):
+            raise ValueError
+    except (DaemonError, subprocess.TimeoutExpired, OSError, ValueError, KeyError, TypeError, RecursionError):
+        return "its daemon does not say it carries the lab's network, which knight lab up starts"
+    bridge = f"br-{network[:12]}"
+    if interface != bridge:
+        return f"its interface is not the lab network's own bridge {bridge!r}"
+    if not (HOST_LINKS / bridge / "bridge").is_dir():
+        return f"the lab network's bridge {bridge!r} is not on this machine"
+    for segment in segments:
+        try:
+            wanted = ipaddress.ip_network(segment)
+        except ValueError:
+            wanted = None
+        if wanted is None or not any(wanted.version == held.version and wanted.subnet_of(held) for held in ranges):  # type: ignore[arg-type]
+            return "a segment of it is not wholly inside the lab network's own ranges"
+    return None
+
+
+def sensor(name: object, scope: dict[str, Any]) -> Sensor:
+    """The capture sensor `name` of the verified `scope`, its daemon resolved to its socket now.
+
+    The daemon and the interface come from the same `capture_sensors` entry the gate judged by the same name, with no
+    fallback: a name the scope does not list, or lists twice, is refused, and no other daemon stands in. The sensor's
+    name is its docker context's, read from the operator's context store as the lanes daemon's is, and its endpoint must
+    be a local unix:// socket (Daemon). A context that reaches knight-re's or knight-net's socket is refused: a capture
+    container joins its daemon's own network, and neither VM is a sensor.
+
+    The bundled practice lab is the one place a capture runs for now (LAB_ALONE), so the sensor's daemon is asked here,
+    once and before anything is built, claimed or started, whether the entry's interface and segments are the lab's own
+    (_lab_refusal). Every run of a capture call takes its daemon from here (run.call_daemon), whether knight run, a
+    dispatch, a campaign, a batch or a verify asked for it. A dry run and knight gate check ask no daemon, so neither
+    can say it. Whether the daemon is the one the scope names is asked next (run.sensor_identity)."""
+    name, interface, segments, daemon_id = sensor_entry(name, scope)
+    daemon = _inspect(name, lanes_env(), f"the docker context {name!r} of the capture sensor cannot be read")
+    if daemon.on_knight_re or daemon.on_knight_net:
+        raise DaemonError(f"the docker context of the capture sensor {name!r} reaches {role(daemon)}'s daemon, which is no sensor (decision 0007)")
+    if why := _lab_refusal(daemon, interface, segments):
+        raise DaemonError(LAB_ALONE.format(name=name, why=why))
+    return Sensor(name, daemon, interface, segments, daemon_id)
+
+
+def planned_daemon(call: dict[str, Any], scope: dict[str, Any], cls: str = "") -> str:
+    """The daemon the gate's ask before any daemon is reached names for `call`: the sensor a tshark capture call's
+    `sensor` input names, and planned_role's word for the lane and class `cls` of every
+    other call: a caller that names no class gets lanes for an identity call, as planned_role says.
+
+    A capture call that names no sensor reads "lanes", where the gate refuses every capture call. The run loop's first
+    ask, a dry run, knight gate check and the verifier's dry run all ask through here, so none of them shows an answer
+    the run would not get."""
+    if (call.get("lane"), call.get("tool")) == (CAPTURE, CAPTURE_TOOL):
+        inputs = call.get("inputs")
+        name = inputs.get("sensor") if isinstance(inputs, dict) else None
+        return name if isinstance(name, str) else LANES
+    return planned_role(str(call.get("lane")), scope, cls)
+
+
+def capture_fields(call: dict[str, Any]) -> dict[str, Any]:
+    """The sensor_ref and keep a capture lane call hands the gate, from its inputs alone, each None when they hold no such
+    text, and {} for a call of any other lane. Every asker reads them here, beside planned_daemon: the run loop, a dry
+    run, the verifier (run.gate_fields), knight gate check and the planner's preflight."""
+    if call.get("lane") != CAPTURE:
+        return {}
+    inputs = call.get("inputs")
+    inputs = inputs if isinstance(inputs, dict) else {}
+    return {name: inputs[given] if isinstance(inputs.get(given), str) else None for name, given in (("sensor_ref", "sensor"), ("keep", "keep"))}
+
+
+def for_call(lane: str, scope: dict[str, Any], cls: str = "") -> Daemon:
+    """The daemon a call of `lane` and class `cls` under the signed `scope` runs on, resolved to its socket now.
 
     knight-re's or knight-net's when planned_role names it, refused when its socket is not there: a reverse engineering
-    call, and a web call of a knight-net engagement, never falls back to the lanes daemon. The lanes daemon otherwise.
+    call, and a call of a knight-net engagement that planned_role sends there, never falls back to the lanes daemon. The
+    lanes daemon otherwise.
     """
-    planned = planned_role(lane, scope)
+    planned = planned_role(lane, scope, cls)
     if planned == KNIGHT_RE:
         found = knight_re()
         if found is None:
@@ -1309,7 +1460,7 @@ def route_lock(until: datetime | None = None, halted: Callable[[], object] | Non
     """Take knight-net's route lock and give its descriptor, which holds it until release_route_lock:
     one route at a time on the one VM, from before its relay starts until its unturn returns, so one call's
     late unturn never removes another's turn. The lock is beside the generation, in the folder every Knight home reads
-    (paths.net_shared_dir, 2045), and it is the process's own: it goes with the process however it ends. The run loop
+    (paths.net_shared_dir), and it is the process's own: it goes with the process however it ends. The run loop
     takes it (run.through_route), never open_route, so it waits only as long as the call may still wait.
 
     Waited for until `until`, what the call may still wait before its commit (ROUTE_LOCK_SECONDS when none is given);
@@ -1498,7 +1649,7 @@ def _close_seconds(deadline: datetime | None) -> float:
 
 
 def close_route(route: NetRoute, deadline: datetime | None = None) -> tuple[dict[str, int], list[str]]:
-    """Close the relay, then remove the turn (amending plan r2's order): the relay's counts as its
+    """Close the relay, then remove the turn: the relay's counts as its
     closed line gives them ({} when none came), and why any step was not confirmed (empty when all were).
 
     The relay goes first and under the call's hard deadline (`deadline`): it is told to close and given what is left

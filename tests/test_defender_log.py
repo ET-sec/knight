@@ -37,7 +37,7 @@ ENGAGEMENT = "lab-001"
 NAABU = dict(SCAN, tool="naabu")
 COLUMNS = ("entry", "time_utc", "lane", "tool", "profile", "target", "resolved_address", "source_address", "technique_ids", "status",
            "failure_class", "verdict", "shared_matches", "unattributed_alerts", "unattributed_highest", "one_address_alerts",
-           "one_address_highest")
+           "one_address_highest", "cloud_subject")
 MARK = "KNIGHT-CSV-4b7e"
 
 
@@ -71,12 +71,13 @@ def table(out):
 def expected(entry, verdict=""):
     """The row the chain entry gives, each cell read from the entry itself. A verdict word here comes from a verdict
     whose counts beside its status are all 0 (one step judged alone, its alerts all with both addresses), so its five
-    count cells read 0, 0, no priority, 0, no priority; a row with no word has five empty count cells."""
+    count cells read 0, 0, no priority, 0, no priority; a row with no word has five empty count cells. No call of these tests
+    is of the cloud-audit lane, so the last cell is empty."""
     d = entry["data"]
     cls = failure.of(d) if d.get("status") != "done" else None
     counts = ["0", "0", "", "0", ""] if verdict else [""] * 5
     return [str(entry["seq"]), entry["time"], d["lane"], d["tool"], d.get("profile") or "", d["target"], d.get("resolved_address") or "",
-            d.get("source_address") or "", " ".join(d.get("attack_ids") or []), d["status"], cls or "", verdict, *counts]
+            d.get("source_address") or "", " ".join(d.get("attack_ids") or []), d["status"], cls or "", verdict, *counts, ""]
 
 
 def judged(step, priority=None):
@@ -133,6 +134,27 @@ def test_a_done_call_that_stopped_halfway_is_partial_in_the_log_and_a_failed_one
     code, _, out = export(tmp_path, capsys)
     head, rows = table(out)
     assert code == 0 and [r[head.index("status")] for r in rows] == ["partial", "failed"]
+
+
+def test_a_cloud_call_names_the_account_it_read_and_no_other_lanes_call_does(home):  # noqa: F811
+    """The provider's host is one for every account, so without the account a client's own people could not tell whose settings a
+    row read. The column stands last, so a column an importer finds by its place is where it was."""
+    test_findings.scan()
+    d = defender()
+    before = len(d.log_rows(audit.entries(ENGAGEMENT), d.head(audit.entries(ENGAGEMENT))).rows)
+    one = {"lane": "cloud-audit", "tool": "github-org", "profile": "settings", "target": "api.github.com", "run_id": "c1", "status": "done", "cloud_account": "reader-seven"}
+    for subject in ("acme-lab", run.CLOUD_SUBJECT_NO_ID, "=1+1", None):
+        audit.append(ENGAGEMENT, "call", {**one, "subject": subject})
+    audit.append(ENGAGEMENT, "call", {**one, "lane": "scout", "subject": "acme-lab"})
+    audit.append(ENGAGEMENT, "call_started", {**{k: one[k] for k in ("lane", "tool", "target", "run_id")}, "call_id": "a" * 32, "plan": None, "daemon": None,
+                                              "address": "192.0.2.10", "subject": "acme-lab"})
+    entries = audit.entries(ENGAGEMENT)
+    rows = d.log_rows(entries, d.head(entries)).rows
+    assert d.LOG_COLUMNS[-1] == "cloud_subject" and {row[-1] for row in rows[:before]} == {""}
+    # The cell passes the guard every text cell passes, so no account's name can be a spreadsheet's formula.
+    assert [row[-1] for row in rows[before:]] == ["acme-lab", run.CLOUD_SUBJECT_NO_ID, "'=1+1", "", "", "acme-lab"]
+    # The test account that reads it is Knight's own setup and stands in no cell.
+    assert "reader-seven" not in d.log_csv(rows).decode()
 
 
 def test_verifier_verdict_entries_and_osint_entries_are_not_rows(home, tmp_path, capsys):  # noqa: F811

@@ -1,0 +1,52 @@
+# lab-discovery: Knight's first adversary profile. It is a micro
+# emulation plan, not a threat group: it names no group, as akira.yaml and cl0p.yaml do. Read with
+# knight.actors (knight-actor/1); a plan records its id, this file's SHA-256 and its steps.
+#
+# Its source is the Center for Threat-Informed Defense's Micro Emulation Plans, the Active Directory Enumeration plan
+# (src/ad_enum), which targets TA0007 Discovery with T1087, T1135, T1069, T1018, T1049 and T1033 (ATT&CK v11). The
+# source's page shows no published or updated date, so the date below is the day the page was read.
+#
+# Step 1, T1082 System Information Discovery, is not in that plan: it is the lab's own discovery step. The
+# plan's six techniques follow, each the emulate lane's. One of
+# them has a test the emulate image holds: step 2 names T1087.001 Local Account, the sub-technique of the plan's T1087
+# whose file holds Atomic's test. Steps T1135, T1069, T1018, T1049 and T1033 have no test the allowlist holds
+# (containers/invoke-atomic/allowlist.yaml says why for each), so knight plan --emulate lists them unknown. Each prediction is what the defender would see: the lab's Falco raises an alert when the emulate host accepts a
+# connection on port 22 (docs/joust.md), and every step reaches the host over that one session, so each is alerted.
+format: knight-actor/1
+id: lab-discovery
+name: Lab discovery micro emulation plan, no threat group
+sources:
+  - title: CTID Micro Emulation Plans, Active Directory Enumeration
+    url: https://github.com/center-for-threat-informed-defense/adversary_emulation_library/tree/master/micro_emulation_plans/src/ad_enum
+    date: "2026-12-12"
+steps:
+  - technique: T1082
+    lane: emulate
+    tool: invoke-atomic
+    test: T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c
+    prediction: alerted
+  - technique: T1087.001
+    lane: emulate
+    tool: invoke-atomic
+    test: T1087.001/f8aab3dd-5990-4bf8-b8ab-2226c951696f
+    prediction: alerted
+  - technique: T1135
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1069
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1018
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1049
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1033
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted

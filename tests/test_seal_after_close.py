@@ -301,7 +301,7 @@ SEALERS = ("seal", "Writer", "_seal", "seal_tool_key", "seal_note")
 
 def test_no_module_but_records_seals_a_file():
     # Every sealing primitive is called from records.py alone, so the guard above covers every writer in src/knight.
-    # The read of 767b6cd3: it scans the subpackages too, and a bare name imported from knight.evidence.
+    # It scans the subpackages too, and a bare name imported from knight.evidence.
     modules = _modules_but_records()
     assert {p.parent.name for p in modules} >= {"knight", "rules", "verify"}
     hits = [f"{p.relative_to(ROOT)}:{n}" for p in modules for n in _calls_of(p.read_text(encoding="utf-8"), SEALERS)]
@@ -335,7 +335,7 @@ def test_nothing_in_knight_removes_a_closed_marker():
     assert hits == []
 
 
-# --- detection: what a closed chain holds after its close (condition 4) --------------------------------------------
+# --- detection: what a closed chain holds after its close --------------------------------------------
 
 
 def test_audit_verify_names_each_kind_after_a_close_as_expected_or_not_and_still_exits_0(two, keys, capsys):  # noqa: F811
@@ -368,7 +368,7 @@ def test_a_chain_with_no_close_or_nothing_after_it_names_nothing(two, keys, caps
 
 
 def test_a_pause_and_a_hold_opened_after_a_close_are_named_and_doctor_warns(two, keys):  # noqa: F811
-    # Finding 1: one knight run --calls on main 41de7c08 left a credential_revoke after a close, a pause and a legal hold
+    # One knight run --calls on main 41de7c08 left a credential_revoke after a close, a pause and a legal hold
     # trigger; the chain of an engagement closed before 16107e0a may hold one, so the detection names it.
     from knight import audit, doctor
 
@@ -583,7 +583,7 @@ def test_no_module_but_records_takes_a_writer_card_through_its_private_readers_o
     assert hits == []
 
 
-# --- the read of 767b6cd3: doctor's `flagged`, one source each ----------------------------------------------------------
+# --- doctor's `flagged`, one source each ----------------------------------------------------------
 
 
 def test_doctor_warns_on_a_hold_of_an_expected_kind_that_no_release_follows(two, keys, monkeypatch):  # noqa: F811

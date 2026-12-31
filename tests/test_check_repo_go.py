@@ -61,7 +61,7 @@ def test_a_tracked_go_mod_in_another_folder_fails(tmp_path):
     errors = checked(tmp_path, base(**{"go.mod": "module knight\n", "tools__go.mod": "module knight/tools\n",
                                        "sandbox__wrapper__inner__go.mod": "module knight/wrapper/inner\n"}))
     assert [e.split(":", 1)[0] for e in errors] == ["go.mod", "sandbox/wrapper/inner/go.mod", "tools/go.mod"], errors
-    assert all("a Go module file outside sandbox/wrapper/go.mod, containers/wcvs/go.mod, containers/nuclei/go.mod and containers/naabu/go.mod" in e for e in errors), errors
+    assert all("a Go module file outside sandbox/wrapper/go.mod, containers/wcvs/go.mod, containers/nuclei/go.mod, containers/naabu/go.mod and containers/kubescape/go.mod" in e for e in errors), errors
 
 
 def test_the_cache_scanner_module_file_passes_and_no_go_source_beside_it(tmp_path):
@@ -74,6 +74,22 @@ def test_the_cache_scanner_module_file_passes_and_no_go_source_beside_it(tmp_pat
     assert len(errors) == 1 and errors[0].startswith("containers/wcvs/main.go: a Go source file outside sandbox/wrapper/, containers/naabu/ and containers/nuclei/"), errors
     errors = checked(tmp_path / "nested", base(**{"containers__wcvs__inner__go.mod": "module knight/wcvs/inner\n"}))
     assert len(errors) == 1 and errors[0].startswith("containers/wcvs/inner/go.mod: a Go module file outside"), errors
+
+
+def test_the_nuclei_module_and_its_screen_pass_and_go_elsewhere_still_fails(tmp_path):
+    # containers/nuclei/ builds nuclei from source as containers/naabu/ builds naabu, and it holds Knight's template
+    # screen in Go, screen/, which the image's build
+    # runs with nuclei's own YAML reader. So its module file and its Go source pass; a module nested inside it, and Go
+    # in any folder but the three, still fail. Failed before: the check refused Go source in containers/nuclei/.
+    mod = "module knight/nuclei\n\ngo 1.27.3\n\ntool example.com/scanner/cmd/scanner\n\nrequire example.com/scanner v1.0.0\n"
+    ok = base(**{"containers__nuclei__go.mod": mod, "containers__nuclei__go.sum": "example.com/scanner v1.0.0 h1:AAAA=\n", "containers__nuclei__screen__main.go": "package main\n"})
+    assert checked(tmp_path / "ok", ok) == []
+    errors = checked(tmp_path / "elsewhere", base(**{"nucleix__main.go": "package main\n"}))
+    # The whole message, so it keeps the screen's folder (the mutation slot of 68f9372c5 left its last clause unheld).
+    assert errors == ["nucleix/main.go: a Go source file outside sandbox/wrapper/, containers/naabu/ and containers/nuclei/; Knight's own Go is the in-image wrapper, standard "
+                      "library only, in sandbox/wrapper/, and nuclei's template screen in containers/nuclei/"], errors
+    errors = checked(tmp_path / "nested", base(**{"nuclei__inner__go.mod": "module knight/nuclei/inner\n"}))
+    assert len(errors) == 1 and errors[0].startswith("nuclei/inner/go.mod: a Go module file outside"), errors
 
 
 def test_a_wrapper_requirement_fails(tmp_path):
@@ -125,7 +141,7 @@ def test_a_c_that_is_no_import_passes(tmp_path):
     assert checked(tmp_path, base(**{"sandbox__wrapper__supervise__a.go": commented, "sandbox__wrapper__supervise__b.go": quoted})) == []
 
 
-def test_the_repository_keeps_go_inside_its_two_folders():
+def test_the_repository_keeps_go_inside_its_three_folders():
     mod = load()
     errors: list[str] = []
     mod.check_go_sources(errors)

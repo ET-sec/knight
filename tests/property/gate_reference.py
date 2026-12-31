@@ -929,6 +929,29 @@ def letter_authority_ok(scope: dict[str, Any]) -> bool:
     return isinstance(check, dict) and check.get("confirmed") is True
 
 
+def segment_held(scope: dict[str, Any], seg: Any, cls: str | None) -> bool:
+    """Some one entry of the scope's targets holds all of a capture segment, the same name or range or a wider range, and that very entry is the operator's
+    own, is free in internal mode, or has its owner's proof."""
+    mode = _auth(scope).get("mode")
+    return ascii_text(seg) and any(
+        (mode == "self_owned" or (mode == "internal" and free_entry(scope, e)) or (mode in ("internal", "letter") and entry_proven(scope, e, cls)))
+        and ascii_text(e) and (canonical(e) == canonical(seg) or cidr_contains_net(net_of(canonical(e)), net_of(canonical(seg))))
+        for e in _items(scope.get("targets")))
+
+
+def capture_ok(scope: dict[str, Any], call: dict[str, Any], cls: str | None) -> bool:
+    """A capture call may run: some segment under `capture` holds its target and lies whole inside one targets entry, a sensor of the name it gives records that
+    segment, and the segment's owner consented to as much of each packet as it keeps, 128 bytes where the consent does
+    not say. A keep word the call leaves out, or one that is neither, is more than any consent covers but whole packets."""
+    name, keep, target = call.get("sensor_ref"), call.get("keep", "full"), target_of(call)
+    for seg in _items(scope.get("capture")):
+        recorded = any(isinstance(s, dict) and s.get("name") == name and seg in s.get("segments", []) for s in _items(scope.get("capture_sensors")))
+        agreed = [c.get("keep", "first_128_bytes") for c in _items(scope.get("capture_consent")) if isinstance(c, dict) and c.get("segment") == seg]
+        if isinstance(name, str) and matches(seg, target) and segment_held(scope, seg, cls) and recorded and any(keep == "first_128_bytes" or keep == k == "full" for k in agreed):
+            return True
+    return False
+
+
 def osint_source(tools: dict[str, Any], call: dict[str, Any]) -> dict[str, Any] | None:
     """The catalog's osint map for the call's tool: None when the catalog has no such tool, {} when it has no map."""
     tool = tools.get(call.get("tool")) if isinstance(call.get("tool"), str) else None

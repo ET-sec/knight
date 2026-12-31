@@ -125,7 +125,7 @@ test_an_unknown_class_or_minimum_is_printed_as_it_is if {
 
 # needs_signature shares every check but the approval with allow, the class among
 # them, so a call below its tool's minimum is never offered for signing.
-exploit_tools(m) := object.union(data.catalog.tools, {"metasploit": object.union(data.catalog.tools.metasploit, {"isolation_min": m})})
+exploit_tools(m) := object.union(data.catalog.tools, {"nuclei": object.union(data.catalog.tools.nuclei, {"isolation_min": m})})
 
 S(i, m) if gate.needs_signature with input as i with data.scope as g.scope with time.now_ns as g.noon with data.catalog.tools as exploit_tools(m)
 

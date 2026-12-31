@@ -224,7 +224,7 @@ HEADER = (
 # The entry kinds Knight always writes with a signed statement (decision 0047, item 9).
 ALWAYS_SIGNED = ("resume", "pause_acknowledged", "chain_repair", "legal_hold_released", "authority_check", "engagement_closed", "finding_rejected",
                  "finding_confirmed", "report_signed", "signer_pair")
-# The one shape Knight always signs inside a kind it does not (B-L6): a sched entry, which is a pause, a crash or a
+# The one shape Knight always signs inside a kind it does not: a sched entry, which is a pause, a crash or a
 # continue, is signed only when it is a continue after a crash with presence signed, which keeps its statement and the
 # pair's document. It is named by its kind, op and presence together, a key no text entry kind can equal, so the tables
 # below hold it beside the kinds and a sched entry of any other shape is held to nothing.
@@ -1835,7 +1835,7 @@ def check_signed_entries(manifest: Manifest, key: Pair, entries: "list[dict[str,
             continue
         if text is None or not (isinstance(signature, dict) if by_pair else isinstance(signature, str) and HEX128.fullmatch(signature)):
             if always and kind == SIGNED_CONTINUE and "statement" not in fields and "signature" not in fields:
-                # A signed continue as Knight wrote one before the chain kept its statement (B-L6) still fails; its line
+                # A signed continue as Knight wrote one before the chain kept its statement still fails; its line
                 # says what is seen and what it means: the chain keeps the entry, so its
                 # bundles fail here from now on, and only a new engagement gives a bundle that passes.
                 problems.append("%s holds no statement and no signature, as a signed continue Knight wrote before it kept the statement in the "

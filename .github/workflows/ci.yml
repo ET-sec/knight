@@ -97,6 +97,7 @@ jobs:
           tests/live/test_swap_live.py
           tests/live/test_seed_live.py
           tests/live/test_browser_egress_live.py
+          tests/live/test_capture_live.py
           tests/live/test_websocket_live.py
           tests/live/test_egress_live.py
           tests/live/test_relay_live.py
@@ -142,6 +143,7 @@ jobs:
           tests/test_m3b_browser.py
           tests/test_mode.py
           tests/test_nuclei_templates.py
+          tests/test_oidcflow.py
           tests/test_output.py
           tests/test_param_finder.py
           tests/test_parse.py
@@ -170,8 +172,23 @@ jobs:
           tests/test_unstopped_line.py
           tests/test_verify.py
           tests/test_verify_ai.py
+          tests/test_verify_infra.py
+          tests/test_findings_infra.py
+          tests/test_findings_unjudged.py
+          tests/test_verify_identity.py
+          tests/test_verify_capture.py
+          tests/test_github_org.py
+          tests/test_github_repos.py
+          tests/test_kubescape_parser.py
+          tests/test_verify_cloud.py
+          tests/test_verify_cloud_repos.py
+          tests/test_findings_cloud_repos.py
+          tests/test_cloud_answers.py
+          tests/test_docs_cloud.py
+          tests/test_findings_cloud.py
           tests/test_verify_mcp.py
           tests/test_verify_scout.py
+          tests/test_run_cloud.py
           tests/test_workflow_guard.py
           tests/test_verify_web_checks.py
           tests/test_web_check_findings.py
@@ -226,6 +243,7 @@ jobs:
           tests/test_agents_lab.py
           tests/test_anchor_real.py
           tests/test_approvals_v2_exit.py
+          tests/test_caldera_import.py
           tests/test_browse_guard.py
           tests/test_campaign_ledger.py
           tests/test_campaign_pause.py
@@ -242,9 +260,12 @@ jobs:
           tests/test_credential.py
           tests/test_decide.py
           tests/test_defender_layer.py
+          tests/test_directory_paths.py
           tests/test_doctor.py
           tests/test_eventlog.py
           tests/test_evidence.py
+          tests/test_github_org_client.py
+          tests/test_github_repos_client.py
           tests/test_graph_failures.py
           tests/test_guard.py
           tests/test_home.py
@@ -281,6 +302,7 @@ jobs:
           tests/test_rea_unpack.py
           tests/test_report_canary.py
           tests/test_rules_ai_mcp.py
+          tests/test_rules_infra.py
           tests/test_rules_hashing.py
           tests/test_rules_rank_hook.py
           tests/test_rules_common_v2.py
@@ -338,6 +360,8 @@ jobs:
           tests/live/test_m3b_retest.py
           tests/live/test_m5_exit.py
           tests/live/test_m7_exit.py
+          tests/live/test_m6_exit.py
+          tests/live/test_m6_identity_exit.py
           tests/live/test_oast_live.py
           tests/test_admission.py
           tests/test_advisor_plan.py
@@ -347,6 +371,7 @@ jobs:
           tests/test_check_quickstart.py
           tests/test_check_repo_attack.py
           tests/test_check_repo_datamap.py
+          tests/test_check_repo_emulate.py
           tests/test_check_repo_home.py
           tests/test_check_repo_models.py
           tests/test_check_repo_sensors.py
@@ -461,10 +486,13 @@ jobs:
           tests/test_egress_proxy.py
           tests/test_es2_exit.py
           tests/test_findings.py
+          tests/test_findings_identity.py
           tests/test_gate_metadata.py
           tests/test_graph_api_map.py
           tests/test_graph_channels.py
           tests/test_invoke_atomic_folder.py
+          tests/test_make_atomic_json.py
+          tests/test_jwt_tool_folder.py
           tests/test_keystore.py
           tests/test_keystore_closed.py
           tests/test_ledgerline.py
@@ -472,6 +500,7 @@ jobs:
           tests/test_m3b_state_change.py
           tests/test_m5_canary_controls.py
           tests/test_mcp_call_profiles.py
+          tests/test_metasploit_folder.py
           tests/test_modelpipe.py
           tests/test_mutation_edges.py
           tests/test_observe.py
@@ -491,6 +520,8 @@ jobs:
           tests/test_findings_access.py
           tests/test_findings_workflow.py
           tests/test_smugglex.py
+          tests/test_tshark.py
+          tests/test_zeek.py
           tests/test_wcvs.py
           tests/test_upgrade.py
           tests/test_parse_stealth.py
@@ -586,6 +617,9 @@ jobs:
           tests/test_packed.py
           tests/test_profile.py
           tests/test_records.py
+          tests/test_report_actor.py
+          tests/test_report_m6_lab.py
+          tests/test_report_leak.py
           tests/test_report_joust.py
           tests/test_run.py
           tests/live/test_run_live.py
@@ -599,7 +633,7 @@ jobs:
           tests/test_sched.py
           tests/test_sched_scenarios.py
           tests/test_scope.py
-          tests/test_scope_access_control.py
+          tests/test_scope_access_control.py tests/test_scope_cluster_files.py tests/test_run_cluster.py tests/test_kubescape_folder.py
           tests/test_accounts.py
           tests/test_accounts_keys.py
           tests/test_supply_trust.py
@@ -834,7 +868,7 @@ jobs:
             command -v runsc >/dev/null || { echo "runsc is not installed; a self-hosted runner is provisioned ahead of this job"; exit 1; }
             docker info --format '{{json .Runtimes}}' | grep -q '"runsc"' || { echo "runsc is not a registered docker runtime on this runner"; exit 1; }
           fi
-      # Slice 1.8, the capture witness. Docker gets an address range of this run's own, picked at random from
+      # The capture witness. Docker gets an address range of this run's own, picked at random from
       # 172.18.0.0 to 172.31.240.0 in /20 blocks and rerolled while a route already covers it, so a lab address is not
       # fixed across runs; the capture below and the first witness test read the range. The runsc install step above edited daemon.json
       # too and does not restart docker, so the pool is merged into the file it left and docker is restarted once, here,
@@ -1103,7 +1137,7 @@ jobs:
             command -v runsc >/dev/null || { echo "runsc is not installed; a self-hosted runner is provisioned ahead of this job"; exit 1; }
             docker info --format '{{json .Runtimes}}' | grep -q '"runsc"' || { echo "runsc is not a registered docker runtime on this runner"; exit 1; }
           fi
-      # Slice 1.8, the capture witness. Docker gets an address range of this run's own, picked at random from
+      # The capture witness. Docker gets an address range of this run's own, picked at random from
       # 172.18.0.0 to 172.31.240.0 in /20 blocks and rerolled while a route already covers it, so a lab address is not
       # fixed across runs; the capture below and the first witness test read the range. The runsc install step above edited daemon.json
       # too and does not restart docker, so the pool is merged into the file it left and docker is restarted once, here,
@@ -1219,6 +1253,7 @@ jobs:
           tests/live/test_accounts_live.py
           tests/live/test_swap_live.py
           tests/live/test_m5_proxy_exit.py
+          tests/live/test_m6_identity_exit.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -1333,7 +1368,7 @@ jobs:
             command -v runsc >/dev/null || { echo "runsc is not installed; a self-hosted runner is provisioned ahead of this job"; exit 1; }
             docker info --format '{{json .Runtimes}}' | grep -q '"runsc"' || { echo "runsc is not a registered docker runtime on this runner"; exit 1; }
           fi
-      # Slice 1.8, the capture witness. Docker gets an address range of this run's own, picked at random from
+      # The capture witness. Docker gets an address range of this run's own, picked at random from
       # 172.18.0.0 to 172.31.240.0 in /20 blocks and rerolled while a route already covers it, so a lab address is not
       # fixed across runs; the capture below and the first witness test read the range. The runsc install step above edited daemon.json
       # too and does not restart docker, so the pool is merged into the file it left and docker is restarted once, here,
@@ -1428,7 +1463,7 @@ jobs:
       # began to build the PyRIT image, so lab-2 stays under the advisory line too. The egress live
       # test followed them, unchanged, when the M5 exit test gained the origin live test; the egress
       # image this job already builds for the proxy exit test serves it. The live tests of tests/test_run.py, which moved
-      # here from lab when lab's run on 92720f40 took 39 minutes 57 seconds of its 45, moved on to
+      # here from lab when lab's run took 39 minutes 57 seconds of its 45, moved on to
       # lab-4. The lab account test and the swap test ran here until the staging live test took lab-3 past the advisory
       # line; both moved to lab-2 together, with their short tracebacks. The WebSocket live test, whose frames hold a seeded
       # account too, runs here, so this step prints short tracebacks again. The staging live test,
@@ -1568,7 +1603,7 @@ jobs:
             command -v runsc >/dev/null || { echo "runsc is not installed; a self-hosted runner is provisioned ahead of this job"; exit 1; }
             docker info --format '{{json .Runtimes}}' | grep -q '"runsc"' || { echo "runsc is not a registered docker runtime on this runner"; exit 1; }
           fi
-      # Slice 1.8, the capture witness. Docker gets an address range of this run's own, picked at random from
+      # The capture witness. Docker gets an address range of this run's own, picked at random from
       # 172.18.0.0 to 172.31.240.0 in /20 blocks and rerolled while a route already covers it, so a lab address is not
       # fixed across runs; the capture below and the first witness test read the range. The runsc install step above edited daemon.json
       # too and does not restart docker, so the pool is merged into the file it left and docker is restarted once, here,
@@ -1663,7 +1698,7 @@ jobs:
       # have a module of their own since, tests/live/test_run_live.py, and the unit shards alone run the offline ones. U2b's brief exit test,
       # tests/live/test_m5_brief_exit.py, runs here too, so lab stays under that line, and so does
       # tests/live/test_garak_scored_live.py, which would put lab-3 over it.
-      # The browser egress live tests (re-anchored onto 2e1e40269) ran here in place of
+      # The browser egress live tests ran here in place of
       # tests/live/test_crash_points_live.py, which went to lab-2 then and to lab. The live retest test, tests/live/test_m3b_retest.py, went
       # back to lab-2, where it had run before. Later the browser egress tests moved on to lab-5, and the retest test back here.
       # ZAP's API scan, the agents' and the crash point tests came here from
@@ -1798,7 +1833,7 @@ jobs:
             command -v runsc >/dev/null || { echo "runsc is not installed; a self-hosted runner is provisioned ahead of this job"; exit 1; }
             docker info --format '{{json .Runtimes}}' | grep -q '"runsc"' || { echo "runsc is not a registered docker runtime on this runner"; exit 1; }
           fi
-      # Slice 1.8, the capture witness. Docker gets an address range of this run's own, picked at random from
+      # The capture witness. Docker gets an address range of this run's own, picked at random from
       # 172.18.0.0 to 172.31.240.0 in /20 blocks and rerolled while a route already covers it, so a lab address is not
       # fixed across runs; the capture below and the first witness test read the range. The runsc install step above edited daemon.json
       # too and does not restart docker, so the pool is merged into the file it left and docker is restarted once, here,
@@ -1909,6 +1944,7 @@ jobs:
           tests/live/test_stealth_live.py
           tests/live/test_workflow_live.py
           tests/live/test_seed_live.py
+          tests/live/test_capture_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -2020,7 +2056,7 @@ jobs:
             command -v runsc >/dev/null || { echo "runsc is not installed; a self-hosted runner is provisioned ahead of this job"; exit 1; }
             docker info --format '{{json .Runtimes}}' | grep -q '"runsc"' || { echo "runsc is not a registered docker runtime on this runner"; exit 1; }
           fi
-      # Slice 1.8, the capture witness. Docker gets an address range of this run's own, picked at random from
+      # The capture witness. Docker gets an address range of this run's own, picked at random from
       # 172.18.0.0 to 172.31.240.0 in /20 blocks and rerolled while a route already covers it, so a lab address is not
       # fixed across runs; the capture below and the first witness test read the range. The runsc install step above edited daemon.json
       # too and does not restart docker, so the pool is merged into the file it left and docker is restarted once, here,
@@ -2120,11 +2156,12 @@ jobs:
           KNIGHT_SHARD_COUNT: "1"
           PYTHONUNBUFFERED: "1"
         run: >-
-          timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/live/test_guard_counts_live.py
+          timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v --tb=short tests/live/test_guard_counts_live.py
           tests/live/test_nuclei_live.py
           tests/live/test_zap_oast_live.py
           tests/live/test_smuggle_cache_live.py
           tests/live/test_api_map_live.py
+          tests/live/test_m6_exit.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a

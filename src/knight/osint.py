@@ -1007,7 +1007,7 @@ def _bounded_child(read_end: int, write_end: int, mask: set[int | signal.Signals
         signal.signal(signal.SIGALRM, signal.SIG_DFL)
         signal.setitimer(signal.ITIMER_REAL, OSINT_PARSE_WALL_SECONDS + OSINT_PARSE_CHILD_SLACK_SECONDS)
         # The child's own CPU timer, beside the CPU limit set below: on macOS that limit did not end a parse that reads
-        # the clock on every pass, and this timer did (the macOS triage of main 04694f2e, row 2).
+        # the clock on every pass, and this timer did.
         signal.signal(signal.SIGPROF, signal.SIG_DFL)
         signal.setitimer(signal.ITIMER_PROF, OSINT_PARSE_CPU_SECONDS)
         # The CPU limit's own signal, with its default action whatever this process ignores (an ignore survives exec).

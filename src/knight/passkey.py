@@ -76,8 +76,8 @@ from knight import mode as editions
 from knight import paths
 from knight.mode import MODES
 
-# Signer kinds a scope may name in `approval_signers`: a passkey, or the key file's signer pair alone (the wiring plan's
-# P7, question Q4 A). ED25519 is the word the key file had before the pair: the schema still lists it, and
+# Signer kinds a scope may name in `approval_signers`: a passkey, or the key file's signer pair alone. ED25519 is the
+# word the key file had before the pair: the schema still lists it, and
 # `scope_problems` refuses a scope that names it, saying to name the pair. A recorded signer of that kind is history.
 WEBAUTHN, PAIR, ED25519 = "webauthn", "pair", "ed25519"
 # Why a scope naming ED25519 is refused.

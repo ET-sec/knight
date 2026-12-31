@@ -285,7 +285,7 @@ KEPT = {*(f"{folder}/{name}" for folder in ("sandbox/broker", "containers/browse
           for name in ("Dockerfile", "run.sh")),
         "containers/newtool/Dockerfile", "containers/newtool/sub/run.py", "containers/newtool/tool.lock", "containers/pyrit/Dockerfile", "containers/pyrit/techniques.yaml",
         "sandbox/wrapper/main.go", "lab/compose.yaml", "lab/compose.ipv6.yaml", "lab/answer-key.yaml", "lab/lure/Dockerfile",
-        "policy/gate.rego", "catalog/tools.yaml", "profiles/web/zap.yaml", "sandbox/seccomp/zap.json", "config/schemas/scope.schema.json",
+        "policy/gate.rego", "catalog/tools.yaml", "profiles/web/zap.yaml", "actors/lab-discovery.yaml", "sandbox/seccomp/zap.json", "config/schemas/scope.schema.json",
         "examples/scope/lab.yaml", "config/knight.toml", "demo/manifest.json", "checker/knight_check.py"}
 
 
@@ -336,7 +336,7 @@ def test_what_docker_builds_from_lies_in_the_archive_and_what_knight_decides_fro
     # A plain build folder is what pip spoils; a decision read from an unpacked copy is one its user could edit.
     bundle = lay(clone, tmp_path / "build")
     decided = {"containers/newtool/tool.lock", "containers/pyrit/techniques.yaml", "lab/compose.yaml", "lab/compose.ipv6.yaml", "lab/answer-key.yaml"}
-    folders = {"policy", "catalog", "profiles", "sandbox/seccomp", "examples", "config", "demo", "checker"}
+    folders = {"policy", "catalog", "profiles", "actors", "sandbox/seccomp", "examples", "config", "demo", "checker"}
     of_docker = {name for name in KEPT if not any(name.startswith(f"{folder}/") for folder in folders)}
     assert archived(bundle).keys() == of_docker and list(archived(bundle)) == sorted(of_docker)
     assert plain(bundle).keys() == (KEPT - of_docker) | decided

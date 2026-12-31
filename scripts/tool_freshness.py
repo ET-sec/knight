@@ -21,7 +21,7 @@ python scripts/tool_freshness.py scan --grype ./grype --out freshness
     staged first (src/knight/supply.py stage): a temporary copy with each
     artifact its lock names fetched from the official source and kept only
     once it verifies against the pinned trust root. Only ZAP, the Scrapling
-    crawler, Playwright, garak, Snyk Agent Scan, PyRIT, invoke-atomic, smugglex
+    crawler, Playwright, garak, Snyk Agent Scan, PyRIT, invoke-atomic, smugglex, jwt_tool
     and the relay (supply.NO_IDENTITY_EXEMPT, the list knight tools install takes them
     under) build with no pinned signer identity, from the checkout folder,
     once their lock agrees with its pins. A folder whose
@@ -642,10 +642,10 @@ def build_tag(folder: str, file: str) -> str:
 
 
 # The tools the daily scan builds with no pinned signer identity are supply.NO_IDENTITY_EXEMPT, the list knight tools
-# install takes them under: ZAP, the Scrapling crawler, Playwright, garak, Snyk Agent Scan, PyRIT, invoke-atomic, smugglex
-# and the relay. Each builds from its checkout folder, whose image digest (ZAP, Playwright), wheel hashes (Scrapling,
-# Playwright, garak, Snyk Agent Scan, PyRIT, the relay) or
-# file hashes on ADD --checksum lines (invoke-atomic, smugglex) its lock pins, once the lock agrees with those pins. Any
+# install takes them under: ZAP, the Scrapling crawler, Playwright, garak, Snyk Agent Scan, PyRIT, invoke-atomic, smugglex,
+# jwt_tool and the relay. Each builds from its checkout folder, whose image digest (ZAP, Playwright), wheel hashes (Scrapling,
+# Playwright, garak, Snyk Agent Scan, PyRIT, the relay) or file hashes on ADD --checksum lines (invoke-atomic, smugglex, jwt_tool) its
+# lock pins, once the lock agrees with those pins. Any
 # other tool with no identity is refused and fails the run, and a listed tool that has an identity is staged and
 # verified like any other.
 

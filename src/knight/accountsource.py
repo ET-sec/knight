@@ -9,6 +9,25 @@ supervisor never loads (tests/test_campaign_supervisor.py). accounts.PREFIX is t
 from __future__ import annotations
 
 PREFIX = "acct-"
+# The account route's table: each profile that takes a test account's sealed credential
+# on its standard input, as (lane, tool, catalog profile, the kind of credential it opens). accounts.PROFILES is its rows
+# without the kind; profile.py opens the account slots for these profiles alone, and scripts/check_repo.py
+# STDIN_KEY_PROFILES names each, held equal by tests/test_profile.py. A row's kind is the one kind accounts.resolve
+# opens for it.
+ROUTES: tuple[tuple[str, str, str, str], ...] = (("web", "signin", "account", "password"), ("web", "signin", "swap", "password"),
+                                                 ("web", "signin", "seed", "password"), ("web", "signin", "swaplist", "password"),
+                                                 ("web", "signin", "upgrade", "password"),
+                                                 ("web", "playwright", "workflow", "password"), ("web", "playwright", "variant", "password"),
+                                                 ("emulate", "invoke-atomic", "run", "ssh_key"),
+                                                 ("emulate", "caldera-import", "import", "caldera_key"),
+                                                 ("cloud-audit", "github-org", "settings", "cloud_token"),
+                                                 ("cloud-audit", "github-org", "repositories", "cloud_token"))
+# The one reader of a cloud_token, as (lane, tool, catalog profile, the provider it reads):
+# github-org, Knight's own, whose two profiles each read the token once on their standard input as caldera-import reads its
+# key, by their rows of ROUTES. Somebody else's cloud tool, as Prowler is, never holds the token (decision D12), so it has a row in neither
+# table. accounts.open_cloud alone reads this one.
+CLOUD_READERS: tuple[tuple[str, str, str, str], ...] = (("cloud-audit", "github-org", "settings", "github"),
+                                                        ("cloud-audit", "github-org", "repositories", "github"))
 # An accounts entry's lockout_after is the client's own number: how many failed sign-ins lock the account. Knight stops one
 # before it (accounts._locked). LOCKOUT_DEFAULT stands when the entry names none. An account
 # that locks at its first failed sign-in is never signed in to, so LOCKOUT_MIN is 2. config/schemas/scope.schema.json holds the

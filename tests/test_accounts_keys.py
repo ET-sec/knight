@@ -204,7 +204,7 @@ def test_account_key_add_zeroes_the_password_it_read_when_the_store_refuses_it(s
         read.append(got)
         return got
 
-    def store_refuses(engagement, account_id, given, verified_scope):
+    def store_refuses(engagement, account_id, given, verified_scope, kind=accounts.PASSWORD):
         # The password reached the store whole before the refusal, so the zeroes below are the command's own.
         assert bytes(given) == secret
         raise accounts.AccountError(f"engagement {engagement} account {account_id}: nothing was stored")
@@ -516,7 +516,7 @@ def _form_secret(case: str) -> bytes:
             "a short password": b"user-" + tail + b"@lab.test:ab1", "a seven-byte password": b"user-" + tail + b"@lab.test:abc1234"}[case]
 
 
-# Finding 1: the tool splits the secret at its first colon, so accounts.add takes `<user name>:<password>` alone: a
+# The tool splits the secret at its first colon, so accounts.add takes `<user name>:<password>` alone: a
 # colon, a user name before it and a password of 8 bytes or more after it, refused in fixed words that quote nothing.
 # Failed before: each was stored, and every sign-in then failed as bad_frame or sent a short password the output
 # search could match by chance.
@@ -557,10 +557,10 @@ def resign(signed, *entries, targets=None):
     return scope.verify(path, public)
 
 
-MOVED = "the audit chain's added entry for its key binds the password to another account id or target than the verified "
+MOVED = "the audit chain's added entry for its key binds the credential to another account id, target or login name than the verified "
 
 
-# Finding 6, scenario A: the handle's entry moved to another target, or given to another account id, by a later signed
+# The handle's entry moved to another target, or given to another account id, by a later signed
 # scope. resolve refuses before the file is opened, so the password never reaches the new target. Failed before: the
 # sealed file followed its handle and opened.
 @pytest.mark.parametrize("moved", ["another target", "another id", "the target spelled another way"])
@@ -591,7 +591,7 @@ def test_a_password_whose_handle_a_later_scope_moves_is_never_opened(signed, mon
         accounts.resolve(ENGAGEMENT, account_id, later)
     reason = str(refused.value)
     assert reason == (f"engagement {ENGAGEMENT} account {account_id}: {MOVED}scope now gives it, so it is not used; add "
-                      "the password again with knight account key add")
+                      "the credential again with knight account key add")
     assert "shop-two" not in reason and "juice" not in reason and leaked(secret, reason) == []
 
 
@@ -642,7 +642,7 @@ def test_the_same_password_added_after_its_handle_moved_writes_the_new_binding(s
     assert len(key_entries()) == 2 and leaked(secret) == []
 
 
-# Finding 6, scenario B: a later scope drops the account. Its password is removed by the sealed source the chain names
+# A later scope drops the account. Its password is removed by the sealed source the chain names
 # live, as `knight account key list` prints it. Failed before: remove refused the id the scope no longer listed, so the
 # password stayed sealed until close and came back into use when a scope listed the handle again.
 def test_a_dropped_accounts_password_is_removed_by_its_source(signed, no_terminal, capsys):
@@ -668,7 +668,7 @@ def test_a_dropped_accounts_password_is_removed_by_its_source(signed, no_termina
 
 
 # --- A test for each guard it found untested. -----
-# Each failed with its guard taken out of a scratch copy of accounts.py, as the round's notes record.
+# Each failed with its guard taken out of a scratch copy of accounts.py.
 
 
 # _dropped takes a dropped account's sealed source only when it starts with the account source prefix, acct-, so a
@@ -740,6 +740,533 @@ def test_an_entry_whose_target_spelling_refuses_binds_no_password(signed):
     with pytest.raises(accounts.AccountError) as refused:
         accounts.resolve(ENGAGEMENT, "customer", changed)
     assert str(refused.value) == words and leaked(secret, words) == []
+
+
+# --- An account whose credential is an SSH key -------------
+# The accounts row may name credential_kind ssh_key. Its sealed secret is `<user name>:<the key in
+# base64url, one line>`, the key an unencrypted Ed25519 private key in OpenSSH form, checked once at add; check_key's
+# rule does not move. The kind is bound in the added entry's account_sha256, and each reader opens its own kind alone.
+# Each test here failed before: add and resolve took no kind, and nothing read a key.
+
+from cryptography.hazmat.primitives import serialization  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import ed25519, rsa  # noqa: E402
+
+ATOMIC = {"id": "atomic", "target": "juice-shop.lab.test", "role": "tester", "credential_ref": "lab-atomic",
+          "credential_kind": "ssh_key", "ssh_user": "atomic"}
+ATOMIC_SOURCE = "acct-lab-atomic"
+
+
+def openssh(key) -> bytes:
+    return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH,
+                             serialization.NoEncryption())
+
+
+def ssh_secret(pem: bytes | None = None, user: bytes = b"atomic") -> bytes:
+    pem = openssh(ed25519.Ed25519PrivateKey.generate()) if pem is None else pem
+    return user + b":" + base64.urlsafe_b64encode(pem).rstrip(b"=")
+
+
+@pytest.fixture
+def signed_ssh(tmp_path):
+    """The example scope with a password account and an ssh_key account, signed: as `signed` gives it."""
+    path = tmp_path / "lab.yaml"
+    path.write_text(yaml.safe_dump(accounts_doc(CUSTOMER, ATOMIC)))
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return path, public, scope.verify(path, public), private
+
+
+def test_an_ssh_key_account_keeps_its_key_and_resolve_opens_it_as_an_ssh_key_alone(signed_ssh):
+    verified = signed_ssh[2]
+    secret = ssh_secret()
+    key_id = accounts.add(ENGAGEMENT, "atomic", bytearray(secret), verified, kind="ssh_key")
+    credential = accounts.resolve(ENGAGEMENT, "atomic", verified, kind="ssh_key")
+    try:
+        assert credential.key_id == key_id and bytes(credential.key) == secret
+    finally:
+        credential.zero()
+    (added,) = [e for e in key_entries() if e["op"] == "added"]
+    assert added["account_sha256"] == accounts.account_sha256("atomic", ATOMIC["target"], "ssh_key", "atomic")
+    assert added["account_sha256"] != accounts.account_sha256("atomic", ATOMIC["target"], "ssh_key", "other")
+    assert added["account_sha256"] != account_sha256("atomic", ATOMIC["target"])
+    assert leaked(secret) == []
+
+
+def test_a_reader_never_opens_a_credential_of_another_kind(signed_ssh):
+    """Condition 1, both ways: a sign-in never gets the SSH key as a password, and the emulate lane never gets a password."""
+    verified = signed_ssh[2]
+    accounts.add(ENGAGEMENT, "atomic", bytearray(ssh_secret()), verified, kind="ssh_key")
+    accounts.add(ENGAGEMENT, "customer", bytearray(canary()), verified)
+    with pytest.raises(accounts.AccountError, match="names its credential as ssh_key, and this call takes a password"):
+        accounts.resolve(ENGAGEMENT, "atomic", verified)
+    with pytest.raises(accounts.AccountError, match="names its credential as password, and this call takes a ssh_key"):
+        accounts.resolve(ENGAGEMENT, "customer", verified, kind="ssh_key")
+
+
+@pytest.mark.parametrize("account, kind, named", [("atomic", "password", "ssh_key"), ("customer", "ssh_key", "password")])
+def test_add_refuses_a_kind_the_signed_entry_does_not_name_and_writes_nothing(signed_ssh, account, kind, named):
+    verified = signed_ssh[2]
+    secret = ssh_secret() if kind == "ssh_key" else canary()
+    with pytest.raises(accounts.AccountError) as refused:
+        accounts.add(ENGAGEMENT, account, bytearray(secret), verified, kind=kind)
+    assert str(refused.value) == (f"engagement {ENGAGEMENT} account {account}: the signed scope names its credential as "
+                                  f"{named}, and {kind} was given, so nothing was stored")
+    assert key_entries() == [] and leaked(secret, str(refused.value)) == []
+
+
+def _encrypted_header(pem: bytes) -> bytes:
+    """`pem` with its OpenSSH header's cipher name changed from none, as an encrypted key's names one."""
+    lines = pem.decode("ascii").splitlines()
+    body = bytearray(base64.b64decode("".join(lines[1:-1])))
+    at = body.index(b"\x00\x00\x00\x04none")
+    body[at:at + 8] = b"\x00\x00\x00\x04nonx"
+    return ("\n".join([lines[0], base64.b64encode(bytes(body)).decode("ascii"), lines[-1]]) + "\n").encode("ascii")
+
+
+@pytest.mark.parametrize("secret", [
+    pytest.param(lambda: ssh_secret(openssh(rsa.generate_private_key(public_exponent=65537, key_size=1024))),
+                 id="an RSA key"),
+    pytest.param(lambda: ssh_secret(_encrypted_header(openssh(ed25519.Ed25519PrivateKey.generate()))),
+                 id="a header naming a cipher other than none"),
+    pytest.param(lambda: ssh_secret(b"-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n"),
+                 id="no key in the frame"),
+    pytest.param(lambda: b"atomic:" + b"not-base64url!" * 4, id="not base64url"),
+    pytest.param(lambda: ssh_secret(user=b"Atomic"), id="a user name ssh would not take"),
+    pytest.param(lambda: ssh_secret(user=b""), id="no user name"),
+    pytest.param(lambda: ssh_secret(user=b"root"), id="root"),
+    pytest.param(lambda: ssh_secret(user=b"atomic2"), id="a user name the signed scope does not name"),
+    pytest.param(lambda: ssh_secret().replace(b":", b"", 1), id="no colon"),
+])
+def test_an_ssh_key_secret_out_of_its_form_is_refused_and_never_repeated(signed_ssh, secret):
+    verified = signed_ssh[2]
+    given = secret()
+    with pytest.raises(accounts.AccountError) as refused:
+        accounts.add(ENGAGEMENT, "atomic", bytearray(given), verified, kind="ssh_key")
+    assert str(refused.value).startswith(f"engagement {ENGAGEMENT} account atomic: the ssh_key is refused and nothing "
+                                         "was stored: ")
+    assert key_entries() == [] and leaked(given, str(refused.value)) == []
+
+
+def test_the_store_rule_for_a_secret_does_not_move():
+    """Condition 4: standard base64 holds a plus sign, which check_key refuses; base64url does not."""
+    with pytest.raises(records.RecordError, match="plus sign"):
+        records.check_key(b"atomic:" + b"ab+cd" * 8)
+    records.check_key(ssh_secret())
+
+
+def test_a_scope_that_changes_the_kind_after_add_leaves_the_key_unopened(signed_ssh, tmp_path):
+    path, public, verified, private = signed_ssh
+    accounts.add(ENGAGEMENT, "atomic", bytearray(ssh_secret()), verified, kind="ssh_key")
+    doc = yaml.safe_load(path.read_text())
+    # A password account names no ssh_user: the schema refuses one that does.
+    doc["scope"]["accounts"][1].pop("ssh_user", None)
+    doc["scope"]["accounts"][1]["credential_kind"] = "password"
+    path.write_text(yaml.safe_dump(doc))
+    scope.sign(path, private)
+    changed = scope.verify(path, public)
+    with pytest.raises(accounts.AccountError, match="binds the credential to another account id, target or login name"):
+        accounts.resolve(ENGAGEMENT, "atomic", changed)
+
+
+# The login name a test runs as was signed nowhere, so the key file alone picked it, root included.
+def test_a_key_is_kept_only_for_the_login_name_the_signed_scope_names(signed_ssh):
+    verified = signed_ssh[2]
+    for user, words in ((b"root", accounts.NOT_SSH_USER), (b"other", accounts.OTHER_SSH_USER)):
+        with pytest.raises(accounts.AccountError) as refused:
+            accounts.add(ENGAGEMENT, "atomic", bytearray(ssh_secret(user=user)), verified, kind="ssh_key")
+        assert str(refused.value).endswith(words)
+    assert key_entries() == []
+    # Only the name root is refused, not one that begins with it.
+    assert accounts.SSH_USER.fullmatch(b"rooted") and not accounts.SSH_USER.fullmatch(b"root")
+    assert accounts.ssh_user(verified, "atomic") == "atomic" and accounts.ssh_user(verified, "customer") is None
+    assert accounts.ssh_user(verified, "nobody") is None and accounts.ssh_user({}, None) is None
+
+
+def test_a_scope_that_changes_the_login_name_after_add_leaves_the_key_unopened(signed_ssh):
+    path, public, verified, private = signed_ssh
+    accounts.add(ENGAGEMENT, "atomic", bytearray(ssh_secret()), verified, kind="ssh_key")
+    doc = yaml.safe_load(path.read_text())
+    doc["scope"]["accounts"][1]["ssh_user"] = "other"
+    path.write_text(yaml.safe_dump(doc))
+    scope.sign(path, private)
+    with pytest.raises(accounts.AccountError, match="binds the credential to another account id, target or login name"):
+        accounts.resolve(ENGAGEMENT, "atomic", scope.verify(path, public), kind="ssh_key")
+
+
+def test_account_key_add_takes_the_kind_and_refuses_one_the_scope_does_not_name(signed_ssh, monkeypatch, capsys):
+    secret = ssh_secret()
+    read, write = os.pipe()
+    os.write(write, secret)
+    os.close(write)
+    assert cli.main(add_argv(signed_ssh, "atomic", "--kind", "ssh_key", "--key-fd", str(read))) == 0
+    assert capsys.readouterr().out.startswith("stored key ")
+    read, write = os.pipe()
+    os.write(write, secret)
+    os.close(write)
+    assert cli.main(add_argv(signed_ssh, "atomic", "--key-fd", str(read))) == 2
+    err = capsys.readouterr().err
+    assert "the signed scope names its credential as ssh_key, and password was given" in err
+    assert leaked(secret, err) == []
+
+
+def test_account_key_add_stores_the_labs_own_key_with_no_key_typed(signed_ssh, no_terminal, monkeypatch, capsys):
+    # The scope names the host as the lab shows it; tests/test_lab.py holds what happens when it does not.
+    monkeypatch.setattr(cli, "_emulate_key_fits", lambda _verified, _account: None, raising=False)
+    # `--lab-emulate` takes the key knight lab up --emulate made. Failed before: no such option.
+    secret = ssh_secret()
+    handed: list[bytearray] = []
+
+    def kept() -> bytearray:
+        handed.append(bytearray(secret))
+        return handed[-1]
+
+    monkeypatch.setattr(cli.lab, "emulate_secret", kept)
+    assert cli.main(add_argv(signed_ssh, "atomic", "--lab-emulate")) == 0
+    out, err = capsys.readouterr()
+    assert out.startswith("stored key ") and leaked(secret, out, err) == []
+    # What the command read is zeroed once the store has it.
+    assert handed[0] == bytes(len(secret))
+    # A descriptor beside it is refused before any key is read, and so is an account that holds no ssh_key.
+    assert cli.main(add_argv(signed_ssh, "atomic", "--lab-emulate", "--key-fd", "9")) == 2
+    assert "takes no --key-fd" in capsys.readouterr().err and len(handed) == 1
+    assert cli.main(add_argv(signed_ssh, "customer", "--lab-emulate")) == 2
+    assert leaked(secret, capsys.readouterr().err) == []
+
+
+# The key half is decoded byte by byte into one bytearray (accounts.b64url_into), at add and in
+# the harness's watch, with the rules run.ps1's decoder keeps. Failed before the fix: no such decoder existed, and both
+# sites went through base64.urlsafe_b64decode on an immutable copy of the padded text.
+
+@pytest.mark.parametrize("size", list(range(1, 13)) + [251, 419])
+def test_b64url_into_decodes_what_urlsafe_b64encode_wrote_into_a_bytearray(size):
+    raw = bytes((n * 37 + 11) % 256 for n in range(size))
+    text = base64.urlsafe_b64encode(raw).rstrip(b"=")
+    with memoryview(text) as view:
+        got = accounts.b64url_into(view)
+    assert isinstance(got, bytearray) and got == raw
+
+
+@pytest.mark.parametrize("text", [b"", b"A", b"AB=", b"A*BC", b"AB", b"QUJD+w", b"QUJD/w", b"QUJDRA=="])
+def test_b64url_into_refuses_a_byte_off_the_alphabet_a_length_or_leftover_bits(text):
+    with memoryview(text) as view:
+        assert accounts.b64url_into(view) is None
+
+
+def test_the_ssh_key_check_and_the_watch_read_the_key_through_the_one_decoder():
+    import inspect
+
+    from knight import run
+
+    for source in (inspect.getsource(accounts._ssh_key_problem), inspect.getsource(run.open_password)):
+        assert "b64url_into(" in source, source
+        for copy in ("urlsafe_b64decode(", "bytes(watch)", "bytes(pem)", "bytes(secret[colon", "half + b"):
+            assert copy not in source, copy
+
+
+# --- An account whose credential is a Caldera server's API key --------
+# The accounts row may name credential_kind caldera_key. Its sealed secret is the key alone, with no user name and no
+# colon form, held to records.check_key's rule as it is: 16 to 4096 bytes of printable ASCII with none of
+# TOOL_KEY_REFUSED. The kind is bound in the added entry's account_sha256, and each reader opens its own kind alone, so no
+# sign-in or SSH session gets a Caldera key and a reader of a Caldera key gets no other kind. Each test here failed
+# before: the schema and accounts.KINDS knew no caldera_key.
+CALDERA = {"id": "red-key", "target": "juice-shop.lab.test", "role": "reader", "credential_ref": "lab-caldera",
+           "credential_kind": "caldera_key"}
+
+
+def caldera_key() -> bytes:
+    """A Caldera API key as a server's configuration holds one, made at random: no colon, no user name."""
+    return b"lab-canary-" + secrets.token_urlsafe(24).encode("ascii")
+
+
+@pytest.fixture
+def signed_caldera(tmp_path):
+    """The example scope with a password account, an ssh_key account and a caldera_key account, signed."""
+    path = tmp_path / "lab.yaml"
+    path.write_text(yaml.safe_dump(accounts_doc(CUSTOMER, ATOMIC, CALDERA)))
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return path, public, scope.verify(path, public), private
+
+
+def test_a_caldera_key_account_keeps_its_key_alone_and_resolve_opens_it_as_a_caldera_key_alone(signed_caldera):
+    verified = signed_caldera[2]
+    secret = caldera_key()
+    assert b":" not in secret
+    key_id = accounts.add(ENGAGEMENT, "red-key", bytearray(secret), verified, kind="caldera_key")
+    credential = accounts.resolve(ENGAGEMENT, "red-key", verified, kind="caldera_key")
+    try:
+        assert credential.key_id == key_id and bytes(credential.key) == secret
+    finally:
+        credential.zero()
+    (added,) = [e for e in key_entries() if e["op"] == "added"]
+    assert added["account_sha256"] == accounts.account_sha256("red-key", CALDERA["target"], "caldera_key")
+    assert added["account_sha256"] != accounts.account_sha256("red-key", CALDERA["target"], "password")
+    assert leaked(secret) == []
+
+
+def test_no_other_reader_opens_a_caldera_key_and_a_caldera_reader_opens_no_other_kind(signed_caldera):
+    """Condition 1, every way: a sign-in and an SSH session never get the Caldera key, and a Caldera reader never gets a
+    password or an SSH key."""
+    verified = signed_caldera[2]
+    accounts.add(ENGAGEMENT, "red-key", bytearray(caldera_key()), verified, kind="caldera_key")
+    accounts.add(ENGAGEMENT, "customer", bytearray(canary()), verified)
+    accounts.add(ENGAGEMENT, "atomic", bytearray(ssh_secret()), verified, kind="ssh_key")
+    for kind in ("password", "ssh_key"):
+        with pytest.raises(accounts.AccountError, match=f"names its credential as caldera_key, and this call takes a {kind}"):
+            accounts.resolve(ENGAGEMENT, "red-key", verified, kind=kind)
+    for account, named in (("customer", "password"), ("atomic", "ssh_key")):
+        with pytest.raises(accounts.AccountError, match=f"names its credential as {named}, and this call takes a caldera_key"):
+            accounts.resolve(ENGAGEMENT, account, verified, kind="caldera_key")
+
+
+@pytest.mark.parametrize("account, kind, named", [("red-key", "password", "caldera_key"), ("red-key", "ssh_key", "caldera_key"),
+                                                  ("customer", "caldera_key", "password"), ("atomic", "caldera_key", "ssh_key")])
+def test_add_refuses_a_caldera_key_for_another_kind_and_another_kind_for_a_caldera_key(signed_caldera, account, kind, named):
+    verified = signed_caldera[2]
+    secret = caldera_key()
+    with pytest.raises(accounts.AccountError) as refused:
+        accounts.add(ENGAGEMENT, account, bytearray(secret), verified, kind=kind)
+    assert str(refused.value) == (f"engagement {ENGAGEMENT} account {account}: the signed scope names its credential as "
+                                  f"{named}, and {kind} was given, so nothing was stored")
+    assert key_entries() == [] and leaked(secret, str(refused.value)) == []
+
+
+@pytest.mark.parametrize("secret", [
+    pytest.param(b"k" * 15, id="15 bytes"), pytest.param(b"k" * 4097, id="4097 bytes"), pytest.param(b"lab-canary key-with-a-space", id="a space"),
+    pytest.param(b"lab-canary-key\n" + b"k" * 8, id="a line end"), pytest.param(b"lab-canary-key\x00" + b"k" * 8, id="a zero byte"),
+    *[pytest.param(b"lab-canary-key" + byte + b"k" * 8, id=f"refused byte {byte!r}") for byte in REFUSED_BYTES],
+])
+def test_a_caldera_key_out_of_check_keys_rule_is_refused_and_never_repeated(signed_caldera, secret):
+    verified = signed_caldera[2]
+    with pytest.raises(accounts.AccountError) as refused:
+        accounts.add(ENGAGEMENT, "red-key", bytearray(secret), verified, kind="caldera_key")
+    assert str(refused.value).startswith(f"engagement {ENGAGEMENT} account red-key: the caldera_key is refused and nothing was "
+                                         "stored: ")
+    assert key_entries() == []
+    if len(secret) >= 16:
+        assert leaked(secret, str(refused.value)) == []
+
+
+def test_a_caldera_key_holding_a_colon_is_kept_whole(signed_caldera):
+    """The key alone: a colon is one of its bytes, never a user name's end, so add seals it whole and resolve opens it
+    whole."""
+    verified = signed_caldera[2]
+    secret = b"lab:canary:" + secrets.token_urlsafe(16).encode("ascii")
+    accounts.add(ENGAGEMENT, "red-key", bytearray(secret), verified, kind="caldera_key")
+    credential = accounts.resolve(ENGAGEMENT, "red-key", verified, kind="caldera_key")
+    try:
+        assert bytes(credential.key) == secret
+    finally:
+        credential.zero()
+    assert accounts.CALDERA_KEY in accounts.KINDS and accounts.CALDERA_KEY == "caldera_key"
+
+
+def test_account_key_add_on_a_terminal_asks_for_a_caldera_key_alone(signed_caldera, monkeypatch, capsys):
+    """A caldera_key is asked for as the key alone, never in the SSH key's `<user name>:` form, which an operator who
+    followed it would seal as a key no server takes; each kind has a form of its own."""
+    secret, asked = caldera_key(), []
+
+    def typed(prompt="Password: ", stream=None):
+        asked.append(prompt)
+        return secret.decode()
+
+    monkeypatch.setattr(sys, "stdin", _Stdin(tty=True))
+    monkeypatch.setattr(getpass, "getpass", typed)
+    assert cli.main(add_argv(signed_caldera, "red-key", "--kind", "caldera_key")) == 0
+    out, err = capsys.readouterr()
+    assert asked == ["<the Caldera API key alone> for account red-key (not shown): "]
+    assert leaked(secret, out, err) == []
+    assert set(cli.ACCOUNT_KEY_FORMS) == set(accounts.KINDS) and len(set(cli.ACCOUNT_KEY_FORMS.values())) == len(accounts.KINDS)
+
+
+def test_account_key_add_takes_the_caldera_key_kind_and_refuses_another(signed_caldera, capsys):
+    secret = caldera_key()
+    read, write = os.pipe()
+    os.write(write, secret)
+    os.close(write)
+    assert cli.main(add_argv(signed_caldera, "red-key", "--kind", "caldera_key", "--key-fd", str(read))) == 0
+    out = capsys.readouterr()
+    assert out.out.startswith("stored key ") and leaked(secret, out.out, out.err) == []
+    credential = accounts.resolve(ENGAGEMENT, "red-key", signed_caldera[2], kind="caldera_key")
+    try:
+        assert bytes(credential.key) == secret
+    finally:
+        credential.zero()
+    read, write = os.pipe()
+    os.write(write, secret)
+    os.close(write)
+    assert cli.main(add_argv(signed_caldera, "red-key", "--key-fd", str(read))) == 2
+    err = capsys.readouterr().err
+    assert "the signed scope names its credential as caldera_key, and password was given" in err
+    assert leaked(secret, err) == []
+
+
+# --- An account whose credential reads one cloud provider, on stand-ins alone ------------------
+# The accounts row names credential_kind cloud_token and its provider, never a target. The owner's word of 2026-12-22: no
+# key of a real account is kept by hand, and real accounts wait for the vault signer. So add keeps a stand-in alone,
+# knight-stand-in- and 16 to 64 of a-z and 0-9; a real GitHub token is refused by its name, and resolve asks the same
+# again of what it opens. Each test here failed before: the schema and accounts.KINDS knew no cloud_token.
+GH_READER = {"id": "gh-reader", "provider": "github", "role": "reader", "credential_ref": "gh-reader-key", "credential_kind": "cloud_token"}
+CLOUD_SUBJECT = {"provider": "github", "id": "example-org", "host": "api.github.com", "account": "gh-reader"}
+CLOUD_READ = {"engagement": ENGAGEMENT, "run_id": "r1", "lane": "cloud-audit", "tool": "github-org", "profile": "settings",
+              "subject_kind": "cloud_subject", "subject": "example-org", "target": "api.github.com", "cloud_account": "gh-reader"}
+# What each real form is called in its refusal. The prefixes stand apart from their random halves, so no text here has a
+# token's shape.
+REAL_FORMS = [("ghp" + "_", "a classic personal access token"), ("github" + "_pat_", "a fine-grained personal access token"),
+              ("gho" + "_", "an OAuth access token"), ("ghu" + "_", "a GitHub App user token"),
+              ("ghs" + "_", "a GitHub App installation token"), ("ghr" + "_", "a GitHub App refresh token")]
+
+
+def stand_in() -> bytes:
+    """A stand-in for a provider's token, made at random."""
+    return b"knight-stand-in-" + secrets.token_hex(16).encode("ascii")
+
+
+@pytest.fixture
+def signed_cloud(tmp_path):
+    """The example scope with a password account and a cloud_token account, signed."""
+    path = tmp_path / "lab.yaml"
+    path.write_text(yaml.safe_dump(accounts_doc(CUSTOMER, GH_READER)))
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return path, public, scope.verify(path, public), private
+
+
+def with_subjects(verified, *rows):
+    """The verified scope with `rows` as its cloud_subjects. Signing a row needs the administrator's file, which
+    tests/test_scope.py stands in for; the reader below reads the rows of the scope it is handed."""
+    return {**verified, "cloud_subjects": list(rows)}
+
+
+def test_a_cloud_token_account_keeps_a_stand_in_and_resolve_opens_it_as_a_cloud_token_alone(signed_cloud):
+    verified, secret = signed_cloud[2], stand_in()
+    key_id = accounts.add(ENGAGEMENT, "gh-reader", bytearray(secret), verified, kind="cloud_token")
+    credential = accounts.resolve(ENGAGEMENT, "gh-reader", verified, kind="cloud_token")
+    try:
+        assert credential.key_id == key_id and bytes(credential.key) == secret
+    finally:
+        credential.zero()
+    # Bound to the account's id, its provider and its kind: another provider or another kind gives another hash.
+    (added,) = [e for e in key_entries() if e["op"] == "added"]
+    assert added["account_sha256"] == accounts.account_sha256("gh-reader", "github", "cloud_token")
+    for kind in ("password", "ssh_key", "caldera_key"):
+        with pytest.raises(accounts.AccountError, match=f"names its credential as cloud_token, and this call takes a {kind}"):
+            accounts.resolve(ENGAGEMENT, "gh-reader", verified, kind=kind)
+    assert leaked(secret) == []
+
+
+@pytest.mark.parametrize("prefix, name", REAL_FORMS)
+def test_a_real_provider_token_is_refused_by_name_and_never_kept_or_repeated(signed_cloud, prefix, name):
+    secret = prefix.encode() + secrets.token_hex(18).encode("ascii")
+    with pytest.raises(accounts.AccountError) as refused:
+        accounts.add(ENGAGEMENT, "gh-reader", bytearray(secret), signed_cloud[2], kind="cloud_token")
+    assert str(refused.value) == (f"engagement {ENGAGEMENT} account gh-reader: the cloud_token is refused and nothing was stored: it "
+                                  f"has the form of {name}, a real credential; {accounts.WAITS_FOR_THE_VAULT}")
+    assert key_entries() == [] and leaked(secret, str(refused.value)) == []
+
+
+@pytest.mark.parametrize("make", [
+    pytest.param(lambda: secrets.token_hex(20).encode("ascii"), id="GitHub's old form"),
+    pytest.param(lambda: b"knight-stand-in-" + b"a" * 15, id="15 characters"),
+    pytest.param(lambda: b"knight-stand-in-" + b"a" * 65, id="65 characters"),
+    pytest.param(lambda: b"knight-stand-in-" + b"A" * 20, id="upper case"),
+    pytest.param(lambda: b"x" + stand_in(), id="something before it"),
+    pytest.param(lambda: stand_in() + b":" + b"p" * 8, id="something after it"),
+    pytest.param(lambda: canary(), id="a user name and a password"),
+    pytest.param(lambda: b"knight-stand-in-" + b"ghp" + b"_" + b"a" * 36, id="a real token behind the stand-in's word"),
+])
+def test_whatever_is_no_stand_in_is_refused_in_fixed_words(signed_cloud, make):
+    secret = make()
+    with pytest.raises(accounts.AccountError) as refused:
+        accounts.add(ENGAGEMENT, "gh-reader", bytearray(secret), signed_cloud[2], kind="cloud_token")
+    said = str(refused.value)
+    assert said.startswith(f"engagement {ENGAGEMENT} account gh-reader: the cloud_token is refused and nothing was stored: ")
+    assert accounts.WAITS_FOR_THE_VAULT in said
+    assert key_entries() == [] and leaked(secret, said) == []
+
+
+def test_a_sealed_cloud_token_that_is_no_stand_in_is_never_handed_out(signed_cloud, monkeypatch):
+    """resolve asks the stand-in's rule again of what it opened: a token sealed past add's check, as by an older or a
+    changed build, opens for no call, and its bytes are zeroed."""
+    verified = signed_cloud[2]
+    secret = b"ghp" + b"_" + secrets.token_hex(18).encode("ascii")
+    with monkeypatch.context() as past:
+        past.setattr(accounts, "_cloud_token_problem", lambda given: None)
+        accounts.add(ENGAGEMENT, "gh-reader", bytearray(secret), verified, kind="cloud_token")
+    opened, real = [], records.open_tool_key
+
+    def keep(engagement, source):
+        opened.append(real(engagement, source))
+        return opened[-1]
+
+    monkeypatch.setattr(accounts.records, "open_tool_key", keep)
+    with pytest.raises(accounts.AccountError, match="a classic personal access token, a real credential") as refused:
+        accounts.resolve(ENGAGEMENT, "gh-reader", verified, kind="cloud_token")
+    assert [set(held) for _, held in opened] == [{0}]
+    assert leaked(secret, str(refused.value)) == []
+
+
+def test_a_cloud_credential_is_opened_by_its_own_reader_alone(signed_cloud):
+    """A cloud_token opens for the two profiles of github-org, Knight's
+    own reader, in cloud-audit and for no other lane, tool or profile, Prowler among them, and for the account of the one
+    row of the call's subject. Failed before: the one reader was prowler's github profile; and for repositories
+    before that profile had its file."""
+    verified, secret = with_subjects(signed_cloud[2], CLOUD_SUBJECT), stand_in()
+    key_id = accounts.add(ENGAGEMENT, "gh-reader", bytearray(secret), verified, kind="cloud_token")
+    for named in ({"subject": "example-org"}, {"subject": "Example-Org"}, {"profile": "repositories"}):
+        credential = accounts.open_cloud(dict(CLOUD_READ, **named), verified)
+        try:
+            assert credential.key_id == key_id and bytes(credential.key) == secret
+        finally:
+            credential.zero()
+    for other in ({"lane": "cicd"}, {"tool": "kubescape"}, {"tool": "prowler", "profile": "github"}, {"profile": "aws"}, {"profile": None}):
+        with pytest.raises(accounts.AccountError, match="no cloud credential is opened for this call's lane, tool and profile"):
+            accounts.open_cloud(dict(CLOUD_READ, **other), verified)
+    # The standard input route writes one for those same two profiles, and for no other.
+    assert [(row.lane, row.tool, row.profile) for row in accounts.PROFILES if accounts.kind_for(row) == "cloud_token"] == [
+        ("cloud-audit", "github-org", "settings"), ("cloud-audit", "github-org", "repositories")]
+
+
+@pytest.mark.parametrize("call, rows", [
+    pytest.param({"subject": "another-org"}, [CLOUD_SUBJECT], id="a subject the scope does not list"),
+    pytest.param({"subject": 7}, [CLOUD_SUBJECT], id="a subject that is no text"),
+    pytest.param({}, [], id="no rows"),
+    pytest.param({}, [CLOUD_SUBJECT, dict(CLOUD_SUBJECT, id="Example-Org")], id="a subject listed twice"),
+    pytest.param({"cloud_account": "customer"}, [CLOUD_SUBJECT], id="another account than the row's"),
+    pytest.param({"cloud_account": None}, [CLOUD_SUBJECT], id="no account"),
+    pytest.param({}, [dict(CLOUD_SUBJECT, provider="aws")], id="another provider"),
+])
+def test_a_cloud_credential_is_opened_for_the_one_row_of_the_calls_subject(signed_cloud, call, rows):
+    verified = with_subjects(signed_cloud[2], *rows)
+    accounts.add(ENGAGEMENT, "gh-reader", bytearray(stand_in()), verified, kind="cloud_token")
+    with pytest.raises(accounts.AccountError, match="the signed scope's cloud_subjects give this call's subject no one row of its provider and account"):
+        accounts.open_cloud(dict(CLOUD_READ, **call), verified)
+
+
+def test_a_cloud_reader_opens_no_password_for_a_row_that_names_one(signed_cloud):
+    # sign refuses such a row; the reader asks for the kind again of whatever scope it is handed.
+    verified = with_subjects(signed_cloud[2], dict(CLOUD_SUBJECT, account="customer"))
+    accounts.add(ENGAGEMENT, "customer", bytearray(canary()), verified)
+    with pytest.raises(accounts.AccountError, match="names its credential as password, and this call takes a cloud_token"):
+        accounts.open_cloud(dict(CLOUD_READ, cloud_account="customer"), verified)
+
+
+def test_account_key_add_on_a_terminal_asks_for_a_stand_in_alone(signed_cloud, monkeypatch, capsys):
+    secret, asked = stand_in(), []
+
+    def typed(prompt="Password: ", stream=None):
+        asked.append(prompt)
+        return secret.decode()
+
+    monkeypatch.setattr(sys, "stdin", _Stdin(tty=True))
+    monkeypatch.setattr(getpass, "getpass", typed)
+    assert cli.main(add_argv(signed_cloud, "gh-reader", "--kind", "cloud_token")) == 0
+    out, err = capsys.readouterr()
+    assert asked == ["<a stand-in alone, knight-stand-in- and 16 to 64 of a-z and 0-9> for account gh-reader (not shown): "]
+    assert leaked(secret, out, err) == []
 
 
 # Real passwords hold the characters an API key may not, and many are short. Failed before: the store

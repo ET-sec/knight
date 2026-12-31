@@ -22,14 +22,14 @@ calls := {
 	"analyze": object.union(g.recon, {"lane": "identity", "tool": "jwt_tool", "profile": "offline"}),
 	"verify": rp.replay,
 	"exploit": g.with_approval(g.signoff),
-	"capture": object.union(g.capture, {"planned": true}),
+	"capture": g.signed_capture,
 }
 
 weak_classes := {"recon", "scan"}
 
 proof(strength) := {"verified": true, "method": "dns", "strength": strength}
 
-# The capture scope's standing approval and autonomy level, with `p` as the proof of both entries the calls fall under.
+# The capture scope, with `p` as the proof of both entries the calls fall under.
 with_proof(p) := object.union(object.remove(g.capture_scope, ["authorization"]), {"authorization": object.union(
 	object.remove(g.scope.authorization, ["domain_proofs"]),
 	{"domain_proofs": {"juice-shop": p, "10.20.0.0/24": p}},

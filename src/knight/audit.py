@@ -2445,7 +2445,7 @@ def pair_place(chain: list[dict[str, Any]], key: Any, engagement: str | None) ->
 def statement_signed(kind: str, entry: dict[str, Any], key: Any, place: int) -> bool:
     """Whether the statement in `entry` is signed by the operator as a document of `kind`: before `place`, where the
     chain's history ends (`pair_place`), the stored hex is history, checked by the pair's Ed25519 half alone; from it
-    on, the stored format 2 document with both halves (condition 2). Only a SignerError, or a statement that has no
+    on, the stored format 2 document with both halves. Only a SignerError, or a statement that has no
     UTF-8 bytes (a lone surrogate), reads as not signed."""
     from knight import signer
 
@@ -3023,7 +3023,7 @@ def repair(
 # --- the legal hold ------------------------------------------------------
 
 # Entries that set a legal hold whatever they carry: an injection pause, a lane stopped at a decoy, a revoked owner's
-# proof and a revoked run credential (map 2.1, question 9). A refused call or lookup of class target_caused sets one
+# proof and a revoked run credential. A refused call or lookup of class target_caused sets one
 # too (`_holds`).
 HOLDS = ("injection_suspected", "lane_stopped", "authorization_revoked", "credential_revoke")
 HOLD_RELEASED = "legal_hold_released"

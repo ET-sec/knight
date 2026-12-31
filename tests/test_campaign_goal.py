@@ -84,7 +84,7 @@ def test_a_capped_job_gives_exhausted_with_gaps():
 
 
 def test_a_target_that_never_answered_gives_exhausted_with_gaps_and_counts_once():
-    # Failed before (absence-audit row 6): no rule plans more for a target whose sweeps heard nothing, and the pass read
+    # Failed before: no rule plans more for a target whose sweeps heard nothing, and the pass read
     # as plain exhausted, so a target that was down closed as one that was tested.
     chain = loop_of()
     one, two = planned_turn(chain, 1, "web-1"), planned_turn(chain, 2, "web-2")

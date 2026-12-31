@@ -1,0 +1,9 @@
+ptrace
+process_vm_readv
+process_vm_writev
+kcmp
+perf_event_open
+socket
+socketpair
+socketcall
+connect

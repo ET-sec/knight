@@ -16,6 +16,8 @@ import pytest
 import yaml
 from opabin import needs_opa
 
+from knight import accountsource, scope
+
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -42,6 +44,7 @@ def _checker(tmp_path, monkeypatch, dirs):
     (tmp_path / "containers/osint").mkdir(parents=True)
     (tmp_path / "containers/replay").mkdir(parents=True)
     (tmp_path / "containers/signin").mkdir(parents=True)
+    (tmp_path / "containers/oidcflow").mkdir(parents=True)
     (tmp_path / "containers/api-map").mkdir(parents=True)
     (tmp_path / "containers/naabu").mkdir(parents=True)
     (tmp_path / "containers/nmap").mkdir(parents=True)
@@ -53,15 +56,26 @@ def _checker(tmp_path, monkeypatch, dirs):
     (tmp_path / "containers/agent-probe").mkdir(parents=True)
     (tmp_path / "containers/canary").mkdir(parents=True)
     (tmp_path / "containers/invoke-atomic").mkdir(parents=True)
+    # caldera-import's code folder, which its catalog entry names(without it every clean check
+    # here failed on the missing folder).
+    (tmp_path / "containers/caldera-import").mkdir(parents=True)
+    # github-org's, which its entry names.
+    (tmp_path / "containers/github-org").mkdir(parents=True)
     # nuclei's build folder, which its catalog entry names as its wrapper.
     (tmp_path / "containers/nuclei").mkdir(parents=True)
+    (tmp_path / "containers/jwt_tool").mkdir(parents=True)
+    # kubescape's build folder, which its entry names as its wrapper.
+    (tmp_path / "containers/kubescape").mkdir(parents=True)
     # The confirm tool's code folder, which its catalog entry names.
     (tmp_path / "containers/confirm").mkdir(parents=True)
+    (tmp_path / "containers/directory-paths").mkdir(parents=True)
     (tmp_path / "containers/smugglex").mkdir(parents=True)
     (tmp_path / "containers/re-identify").mkdir(parents=True)
     (tmp_path / "containers/ghidra").mkdir(parents=True)
     (tmp_path / "containers/rea").mkdir(parents=True)
     (tmp_path / "containers/wcvs").mkdir(parents=True)
+    (tmp_path / "containers/tshark").mkdir(parents=True)
+    (tmp_path / "containers/zeek").mkdir(parents=True)
     # The disguised crawl's wrapper folder, which its catalog entry names; and since its run arm came its
     # profile builds from it, a browser folder by the image its Dockerfile names.
     (tmp_path / "containers/stealth").mkdir(parents=True)
@@ -163,9 +177,37 @@ def test_each_runnable_profile_needs_its_file(check):
 # The tools that ran without a profile when the list was made: nine then. A tool leaves the list when its milestone
 # builds its lane and none ever joins it, so this copy and CEILING_SIZE exist only to be edited downward, in the same
 # commit that takes a name off GRANDFATHER_CEILING. The catalog from before the list cannot stand in for them: it has
-# no grandfathered key, and the shallow clone the unit test shards check out does not hold that commit.
-GRANDFATHERED = frozenset({"garak", "pyrit", "mcp-scan", "jwt_tool", "metasploit", "tshark", "zeek"})
-CEILING_SIZE = 7
+# no grandfathered key, and the shallow clone the unit test shards check out does not hold that commit. nuclei, jwt_tool, tshark
+# and zeek each left with its first profile file.
+GRANDFATHERED = frozenset({"garak", "pyrit", "mcp-scan", "metasploit"})
+CEILING_SIZE = 4
+
+
+def test_tshark_and_zeek_are_no_longer_grandfathered():
+    """tshark has its image and profile, so its key came off, and Zeek has its own, so both keys of the
+    capture lane are off and neither name can come back (GRANDFATHER_CEILING). Failed before: Zeek's catalog entry
+    still carried `grandfathered: M6`, it had no wrapper folder and no profile, and the ceiling still named it."""
+    entries = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]
+    for tool in ("tshark", "zeek"):
+        assert "grandfathered" not in entries[tool] and entries[tool]["wrapper"] == f"{tool}/", tool
+        assert (REPO / "profiles" / "capture" / f"{tool}.yaml").is_file(), tool
+    assert not {"tshark", "zeek"} & GRANDFATHERED
+
+
+@pytest.mark.parametrize("families", [{"check": ["remote_code_execution"]}, {"check": []}, {"exploit": ["default_credential"]}, ["default_credential"],
+                                      {"check": "default_credential"}, {"check": ["default_credential", "default_credential"]}, {}])
+def test_a_catalog_module_family_off_the_closed_set_is_refused(check, families):
+    assert check() == []
+    [error] = check(lambda t: t["metasploit"].update(module_families=families))
+    assert error.startswith("catalog: metasploit module_families must map ")
+
+
+def test_a_metasploit_profile_with_no_family_of_its_own_is_refused(check):
+    # The gate's rule holds a profile the catalog lists under module_families, so one added later and not listed
+    # would pass it unasked. Failed before: the checker took it.
+    wanted = "catalog: metasploit module_families must map "
+    assert any(e.startswith(wanted) for e in check(lambda t: t["metasploit"]["profiles"].update(run="exploit")))
+    assert any(e.startswith(wanted) for e in check(lambda t: t["metasploit"].pop("module_families")))
 
 
 def test_a_tool_cannot_join_the_grandfather_list(check):
@@ -314,7 +356,7 @@ def test_a_capability_the_catalog_allows_passes_under_any_spelling(check):
 
 @pytest.mark.parametrize("minimum", ["kata", "", "RUNC", 1, None, ["gvisor"]], ids=["kata", "empty", "upper", "number", "null", "list"])
 def test_isolation_min_must_be_a_known_class(check, minimum):
-    # Slice 3.3: the gate ranks runc, gvisor and vm, and refuses every call to a tool whose minimum is none of them.
+    # The gate ranks runc, gvisor and vm, and refuses every call to a tool whose minimum is none of them.
     from knight import profile
 
     assert check.mod.ISOLATION_CLASSES == profile.ISOLATION_CLASSES
@@ -673,7 +715,7 @@ def test_an_in_house_tool_builds_from_its_code_folder(check):
 
 
 def test_an_in_house_tool_names_an_extra_build_folder_only_from_the_closed_list(check):
-    """api-map's browser profile builds from containers/browser/, part 7's image folder,
+    """api-map's browser profile builds from containers/browser/, its image folder,
     by one listed pair. No general permission: any other in_house tool naming another folder, and api-map naming any
     folder but containers/browser/, is still not its code folder. Failed before 6d: the browser profile was refused."""
     assert check.mod.IN_HOUSE_EXTRA_BUILDS == frozenset({("api-map", "browser")})
@@ -955,7 +997,7 @@ def test_check_repo_runs_the_key_delivery_check(check, monkeypatch, capsys):
     assert "1 errors, 0 warnings" in out
 
 
-# M5 PR1 1.1: endpoint_bound marks a tool whose ai lane call reaches one model endpoint the signed scope lists, so the
+# Endpoint_bound marks a tool whose ai lane call reaches one model endpoint the signed scope lists, so the
 # gate refuses its call without the endpoint id the harness sets. Only a tool with the ai lane may carry it, and only true.
 def test_endpoint_bound_is_accepted_on_an_ai_lane_tool_and_refused_elsewhere(check):
     assert check() == []
@@ -966,7 +1008,7 @@ def test_endpoint_bound_is_accepted_on_an_ai_lane_tool_and_refused_elsewhere(che
         assert "catalog: garak endpoint_bound must be true on a tool with the ai lane, or left out" in errors, value
 
 
-# M5 PR4 4.1: mcp-scan's one mode is inspect, a scan of one port of the target, and every lane mcp call is held to the
+# mcp-scan's one mode is inspect, a scan of one port of the target, and every lane mcp call is held to the
 # signed scope's mcp_servers by the gate whatever its catalog keys, so the entry carries no endpoint_bound. Its
 # grandfathered key came off with its profile file in 4.4.
 def test_mcp_scan_has_one_single_port_inspect_profile_and_no_endpoint_bound(check):
@@ -976,7 +1018,7 @@ def test_mcp_scan_has_one_single_port_inspect_profile_and_no_endpoint_bound(chec
     assert check() == []
 
 
-# M5 PR4 4.4: mcp-scan's inspect profile has its file, so mcp-scan's grandfathered key is off. The ceiling keeps its
+# mcp-scan's inspect profile has its file, so mcp-scan's grandfathered key is off. The ceiling keeps its
 # name, as it kept garak's: it only shrinks by edit, and holding mcp-scan there lets no other tool join. The file is
 # for the catalog's one profile with the catalog's class, and its egress_port agrees with single_port. Failed before:
 # the entry carried grandfathered: M5 and profiles/mcp/mcp-scan.inspect.yaml did not exist.
@@ -999,6 +1041,32 @@ def test_mcp_scan_keeps_the_ceiling_and_its_profile_file_matches_the_catalog(che
     path = check.root / at
     path.write_text(path.read_text().replace("\negress_port: port\n", "\n"))
     assert disagree in check()
+
+
+# nuclei's three profiles have their files, so nuclei's grandfathered key is off, and the
+# ceiling loses its name, so no later edit can grandfather nuclei again. Each file is for one catalog profile
+# with the catalog's class, built from containers/nuclei/, and its egress_port agrees with single_port. Failed before: the entry
+# carried grandfathered: M6, the ceiling named nuclei and profiles/infra/ did not exist.
+def test_nuclei_is_no_longer_grandfathered_and_has_profiles(check):
+    entry = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["nuclei"]
+    assert "grandfathered" not in entry and "planned_profiles" not in entry and entry["wrapper"] == "nuclei/"
+    assert "nuclei" not in check.mod.GRANDFATHER_CEILING and check.mod.GRANDFATHER_CEILING == GRANDFATHERED
+    assert entry["profiles"] == {"detect": "scan", "default-logins": "exploit", "kev-verify": "exploit"}
+    assert entry["single_port"] == ["detect", "default-logins", "kev-verify"]
+    for name, cls in entry["profiles"].items():
+        data = yaml.safe_load((REPO / "profiles" / "infra" / f"nuclei.{name}.yaml").read_text())
+        assert (data["tool"], data["lane"], data["catalog_profile"], data["class"]) == ("nuclei", "infra", name, cls)
+        assert data["build"] == entry["wrapper"].rstrip("/") and data["egress_port"] == "port"
+    assert check() == [] and _profiles(check) == []
+    at = "profiles/infra/nuclei.kev-verify.yaml"
+    # The file's class must be the catalog's, so an exploit set never runs as a scan.
+    assert f"catalog: {at} has class exploit, the catalog says scan" in check(lambda t: t["nuclei"]["profiles"].update({"kev-verify": "scan"}))
+    # Off the single_port list, the file's egress_port disagrees with the catalog.
+    disagree = f"catalog: {at} egress_port and nuclei's single_port list disagree; a one-port profile needs both, any other profile neither"
+    assert disagree in check(lambda t: t["nuclei"]["single_port"].remove("kev-verify"))
+    # The grandfathered key back on is refused, since the ceiling no longer names nuclei.
+    back = "catalog: nuclei is grandfathered but is not on the grandfather ceiling in scripts/check_repo.py; the list only shrinks, so give the tool a profile file instead"
+    assert back in check(lambda t: t["nuclei"].update(grandfathered="M6"))
 
 
 # Python reads the catalog with yaml.safe_load, which follows YAML 1.1 and takes yes, no,
@@ -1111,7 +1179,9 @@ def _jwt_tool_text(check, old, new):
     (check.root / "catalog" / "tools.yaml").write_text(text.replace(old, new))
     errors, warnings = [], []
     check.mod.check_catalog(errors, warnings, False)
-    return errors
+    # jwt_tool is off the grandfather list, so each key written here is also asked for a profile
+    # file; that check is not what these tests read, and it is left out of what they compare.
+    return [e for e in errors if not re.fullmatch(r"catalog: jwt_tool profile \S+ has no file profiles/identity/jwt_tool\.\S+\.yaml; add it, or remove the profile from the catalog", e)]
 
 
 JWT_TOOL_PROFILES = "        offline: analyze\n        live: exploit\n      profile_never_auto:\n        live: [credential_use]\n"
@@ -1228,8 +1298,8 @@ def test_opa_reads_every_tool_of_the_catalog_as_python_does(tmp_path):
     assert gate_reads["garak"]["endpoint_bound"] is True
 
 
-# M5 PR1 1.4: garak's fixed-probes profile has its file, so garak's grandfathered key is off; a profile still to come
-# is listed under planned_profiles, which must not have a file. M5 PR3 3.1 gave harmful-content its file, so adaptive
+# garak's fixed-probes profile has its file, so garak's grandfathered key is off; a profile still to come
+# is listed under planned_profiles, which must not have a file. harmful-content has its file, so adaptive
 # alone is still planned. The ceiling keeps its name: it only shrinks by edit, and holding garak there lets no other
 # tool join.
 def test_garak_keeps_the_ceiling_and_its_profile_files_match_its_planned_profiles(check):
@@ -1257,7 +1327,7 @@ def test_garak_keeps_the_ceiling_and_its_profile_files_match_its_planned_profile
 PYRIT_PROFILES = ("red_teaming", "crescendo", "pair", "suggest")
 
 
-# M5 PR2 2.5: PyRIT's red_teaming profile has its file, so pyrit's grandfathered key is off. The ceiling keeps its name,
+# PyRIT's red_teaming profile has its file, so pyrit's grandfathered key is off. The ceiling keeps its name,
 # as it kept garak's and mcp-scan's: it only shrinks by edit. The file is for the catalog's one profile with the
 # catalog's class, it builds from the wrapper folder, and its egress_port agrees with single_port. Failed before: the
 # entry carried grandfathered: M5, no profiles, single_port or endpoint_bound, and profiles/ai/pyrit.red_teaming.yaml
@@ -1333,6 +1403,63 @@ def test_a_cloud_range_tool_set_to_current_fails_the_checker_for_want_of_a_profi
     errors = check(lambda t: t[name].update(status="current"))
     assert errors == [check.mod._no_profile(name, "emulate")]
     assert errors[0].startswith(f"catalog: {name} has no profile file in lane emulate")
+
+
+# The GitHub half: prowler's row classes one profile, github, on one port, and says it has no file
+# yet. It has one profile for each provider Knight reads from one host and none for a provider that needs a second.
+# Failed before: the row had no profiles.
+def test_prowlers_row_classes_the_one_provider_knight_reads_from_one_host(check):
+    entry = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["prowler"]
+    assert (entry["status"], entry["lanes"], entry["class"]) == ("proposed", ["cloud-audit"], "scan")
+    assert entry["profiles"] == {"github": "scan"}
+    assert entry["single_port"] == entry["planned_profiles"] == ["github"]
+    assert "never_auto" not in entry and "profile_never_auto" not in entry
+    assert set(entry["profiles"]) == set(scope.CLOUD_PROVIDERS) == set(scope.CLOUD_PROVIDER_HOSTS)
+    # No credential opens for it: somebody else's tool never holds the token. Failed before: it was
+    # the one reader of a cloud_token.
+    assert not [row for row in (*accountsource.CLOUD_READERS, *accountsource.ROUTES) if row[1] == "prowler"]
+    assert "--no-github-actions" in entry["notes"] and "api.github.com" in entry["notes"]
+    assert check() == []
+    # The file is what holds the tool back: with the status alone changed the checker asks for it.
+    assert check(lambda t: t["prowler"].update(status="current")) == [check.mod._no_profile("prowler", "cloud-audit")]
+
+
+# The cloud lane: Knight's own reader of a GitHub organization stands in the catalog as current, in
+# house, with its code folder and its two profile files on one port, each of which agrees with the row's class, lane and
+# build. It reads and tries no technique, so its class is analyze. Each file's half failed before that file: the row named
+# a planned profile (repositories, until its parser and its judge stood).
+def test_github_orgs_row_is_current_in_house_with_its_code_folder_and_its_two_profile_files(check):
+    t = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["github-org"]
+    assert (t["status"], t["origin"], t["code"], t["class"], t["lanes"]) == ("current", "in_house", "github-org/", "analyze", ["cloud-audit"])
+    assert t["profiles"] == {"settings": "analyze", "repositories": "analyze"} and t["single_port"] == ["settings", "repositories"]
+    assert (REPO / "containers/github-org" / "github_repos.py").is_file() and "planned" not in t["notes"]
+    assert not {"planned_profiles", "wrapper", "grandfathered", "never_auto", "profile_never_auto", "endpoint_bound"} & set(t)
+    assert (REPO / "containers/github-org" / "Dockerfile").is_file() and (REPO / "containers/github-org" / "github_org.py").is_file()
+    assert check() == []
+    folder = check.root / "profiles" / "cloud-audit"
+    assert sorted(p.name for p in folder.iterdir()) == ["github-org.repositories.yaml", "github-org.settings.yaml"]
+    for name in ("repositories", "settings"):
+        f = folder / f"github-org.{name}.yaml"
+        text = f.read_text()
+        data = yaml.safe_load(text)
+        assert (data["class"], data["catalog_profile"], data["egress_port"], data["build"], data["lane"]) == (
+            "analyze", name, "port", "github-org", "cloud-audit")
+        # A file whose class is not its catalog profile's.
+        f.write_text(text.replace("\nclass: analyze\n", "\nclass: scan\n"))
+        assert f"catalog: profiles/cloud-audit/github-org.{name}.yaml has class scan, the catalog says analyze" in check()
+        f.write_text(text)
+        # The profile left off single_port, while its file names an egress port.
+        assert any(f"github-org.{name}.yaml egress_port and github-org's single_port list disagree" in e
+                   for e in check(lambda t, name=name: t["github-org"]["single_port"].remove(name)))
+    assert ("catalog: github-org code nope/ must be an existing folder holding an in_house tool's code"
+            in check(lambda t: t["github-org"].update(code="nope/")))
+    # The status alone holds the tool back: with a file gone and the tool made current the checker asks for that file, and
+    # with both gone for the lane's.
+    for name, words in (("repositories", "catalog: github-org profile repositories has no file profiles/cloud-audit/github-org.repositories.yaml; add it, or "
+                                         "remove the profile from the catalog"), ("settings", check.mod._no_profile("github-org", "cloud-audit"))):
+        (folder / f"github-org.{name}.yaml").unlink()
+        gitrepo.stage(check.root, f"profiles/cloud-audit/github-org.{name}.yaml")
+        assert words in check()
 
 
 # Wave 1 of the eight tool parsers: sqlmap and ffuf enter the catalog as proposed, in lane web. Each row is the id, the
@@ -1540,7 +1667,7 @@ def test_mcp_fuzz_is_in_house_with_a_code_folder_and_each_profile_file_matches_i
 # The audience profile leaves planned_profiles with its file. It
 # stays scan class in the catalog and in its file, with credential_use as its one never-auto effect, so the gate needs
 # a signature for it at every autonomy level unless the signed scope names credential_use under
-# autonomy.allow_never_auto, which then also lifts it for jwt_tool's live and nuclei's default-logins profiles, and one
+# autonomy.allow_never_auto, which then also lifts it for jwt_tool's live profile, and one
 # port. Put back under planned_profiles, or with its file gone, the
 # checker refuses it. The call_token half is K4's, held by the test after this one. Failed before K3: audience was
 # planned and had no file.
@@ -1657,14 +1784,28 @@ def test_mcp_call_is_in_house_with_a_code_folder_two_profiles_and_a_profile_file
             "from the catalog") in check()
 
 # credential_delivery: stdin, decision 0043 item 11's fallback for a tool that does
-# not speak HTTP, is allowed on exactly two profiles of tools that do, mcp-fuzz's audience profile and mcp-call's token
-# profile, and refused on every other profile of an HTTP lane. Failed before 5.4: check_key_delivery
+# not speak HTTP, is allowed on exactly two profiles of tools that do, mcp-fuzz's audience profile and mcp-call's token profile,
+# and refused on every other profile of an HTTP lane. Failed before: check_key_delivery
 # read no credential_delivery, so every edited profile below passed. A third is the sign-in profile, which
-# takes a lab test account's sealed password the same way.
-STDIN_KEY_PROFILES = ("profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
+# takes a lab test account's sealed password the same way; then the invoke-atomic run profile, which takes an ssh_key,
+# the caldera-import import profile, which takes a caldera_key account's API key, jwt_tool's live profile, which takes
+# the operator's token, and its offline one, and the two github-org profiles, which take a cloud_token account's token,
+# as check_repo.py orders them.
+STDIN_KEY_PROFILES = ("profiles/cloud-audit/github-org.repositories.yaml", "profiles/cloud-audit/github-org.settings.yaml",
+                      "profiles/emulate/caldera-import.import.yaml",
+                      "profiles/emulate/invoke-atomic.run.yaml",
+                      "profiles/identity/jwt_tool.live.yaml", "profiles/identity/jwt_tool.offline.yaml",
+                      "profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
                       "profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml", "profiles/web/signin.seed.yaml",
                       "profiles/web/signin.swaplist.yaml", "profiles/web/signin.upgrade.yaml", "profiles/web/playwright.workflow.yaml",
                       "profiles/web/playwright.variant.yaml")
+# Each named profile's lane, by its path, for the write below.
+STDIN_KEY_LANES = {"profiles/cloud-audit/github-org.repositories.yaml": "cloud-audit", "profiles/cloud-audit/github-org.settings.yaml": "cloud-audit",
+                   "profiles/emulate/caldera-import.import.yaml": "emulate", "profiles/emulate/invoke-atomic.run.yaml": "emulate",
+                   "profiles/identity/jwt_tool.live.yaml": "identity", "profiles/identity/jwt_tool.offline.yaml": "identity",
+                   "profiles/mcp/mcp-call.call_token.yaml": "mcp", "profiles/mcp/mcp-fuzz.audience.yaml": "mcp",
+                   **dict.fromkeys((f"profiles/web/signin.{name}.yaml" for name in ("account", "swap", "swaplist", "seed", "upgrade")), "web"),
+                   "profiles/web/playwright.workflow.yaml": "web", "profiles/web/playwright.variant.yaml": "web"}
 
 
 def _stdin_key(data):
@@ -1672,19 +1813,18 @@ def _stdin_key(data):
     data["reads_key_once"] = True
 
 
-def test_credential_delivery_stdin_is_allowed_on_exactly_the_named_profiles_and_refused_on_every_other_http_profile(check):
+def test_credential_delivery_stdin_is_allowed_on_exactly_the_named_profiles_and_refused_on_every_other_profile(check):
     mod = check.mod
     assert mod.STDIN_KEY_PROFILES == STDIN_KEY_PROFILES
-    assert mod.HTTP_LANES == ("ai", "mcp", "osint", "web")
+    assert not hasattr(mod, "HTTP_LANES")
     shipped = sorted(p.relative_to(check.root).as_posix() for p in (check.root / "profiles").glob("*/*.yaml"))
-    http = [rel for rel in shipped if rel.split("/")[1] in mod.HTTP_LANES]
     # The named profiles ship, naming stdin delivery: the audience profile since M5-key-route K3, call_token since K4
-    # and the sign-in profile
-    assert len(http) >= 10 and set(http) & set(STDIN_KEY_PROFILES) == set(STDIN_KEY_PROFILES)
+    # and the sign-in profile. The rule holds every lane, so every other shipped profile is tried below.
+    assert len(shipped) >= 30 and set(shipped) & set(STDIN_KEY_PROFILES) == set(STDIN_KEY_PROFILES)
     assert _key_errors(check) == []
-    words = "names credential_delivery, which among the profiles of a tool that speaks HTTP only {} may name (decision 0043, note of 2026-11-23)".format(
-        " and ".join(STDIN_KEY_PROFILES))
-    for rel in [rel for rel in http if rel not in STDIN_KEY_PROFILES]:
+    words = ("names credential_delivery, which among all profiles, of every lane, only {} may name (decision 0043, note of "
+             "2026-11-23)").format(" and ".join(STDIN_KEY_PROFILES))
+    for rel in [rel for rel in shipped if rel not in STDIN_KEY_PROFILES]:
         inputs = yaml.safe_load((check.root / rel).read_text()).get("inputs") or {}
         obtains = any(spec.get("type") == "obtain_ref" for spec in inputs.values())
         _edit_profile(check, rel, _stdin_key)
@@ -1694,20 +1834,25 @@ def test_credential_delivery_stdin_is_allowed_on_exactly_the_named_profiles_and_
         assert _key_errors(check) == wanted, rel
         _edit_profile(check, rel, lambda data: [data.pop(k) for k in ("credential_delivery", "reads_key_once")])
     assert _key_errors(check) == []
-    # A tool that does not speak HTTP keeps item 11 as it stands.
-    for rel in [rel for rel in shipped if rel.startswith("profiles/scout/")]:
+    # The rule holds every lane now, so a tool that does not speak HTTP is refused too
+    # (before, a scout profile could name stdin delivery and pass).
+    scout = [rel for rel in shipped if rel.startswith("profiles/scout/")]
+    for rel in scout:
         _edit_profile(check, rel, _stdin_key)
+    assert sorted(_key_errors(check)) == sorted(f"catalog: {rel} {words}" for rel in scout)
+    for rel in scout:
+        _edit_profile(check, rel, lambda data: [data.pop(k) for k in ("credential_delivery", "reads_key_once")])
     assert _key_errors(check) == []
     # The named profiles may, and a file that names another lane's lane inside a scout folder may not.
-    for rel, lane in ((STDIN_KEY_PROFILES[0], "mcp"), (STDIN_KEY_PROFILES[1], "mcp"), (STDIN_KEY_PROFILES[2], "web"),
-                      ("profiles/scout/hidden.yaml", "web")):
+    assert set(STDIN_KEY_LANES) == set(STDIN_KEY_PROFILES)
+    for rel, lane in (*STDIN_KEY_LANES.items(), ("profiles/scout/hidden.yaml", "web")):
         (check.root / rel).write_text(yaml.safe_dump({"lane": lane, "credential_delivery": "stdin", "reads_key_once": True}))
         gitrepo.stage(check.root, rel)
     assert _key_errors(check) == [f"catalog: profiles/scout/hidden.yaml {words}"]
     # Another spelling of a named profile, or its name in another HTTP lane, is not on the list.
     for rel in ("profiles/web/mcp-fuzz.audience.yaml", "profiles/mcp/mcp-fuzz.audience.yml.yaml", "profiles/mcp/MCP-fuzz.audience.yaml"):
         # The last spelling differs from a named profile by case alone. A disk that ignores case, as a Mac's, finds the
-        # named profile under it, so writing it would rewrite that profile (the macOS triage of main 04694f2e, row 8).
+        # named profile under it, so writing it would rewrite that profile.
         if rel == "profiles/mcp/MCP-fuzz.audience.yaml" and (check.root / rel).exists():
             pytest.skip("this disk ignores case, so profiles/mcp/MCP-fuzz.audience.yaml names the profile mcp-fuzz.audience.yaml itself")
         (check.root / rel).write_text(yaml.safe_dump({"credential_delivery": "stdin", "reads_key_once": True}))
@@ -1715,7 +1860,7 @@ def test_credential_delivery_stdin_is_allowed_on_exactly_the_named_profiles_and_
         assert f"catalog: {rel} {words}" in _key_errors(check), rel
 
 
-# M5 PR2 2.2: canary-plant is current and in house, built from its code folder containers/canary/, exploit class in both of its
+# canary-plant is current and in house, built from its code folder containers/canary/, exploit class in both of its
 # profiles with data_change under profile_never_auto for each, endpoint_bound in the ai lane, and each profile has its
 # file, which agrees with the catalog on its class, its build folder and its one port. Failed before: no entry, no
 # folder and no profile file.
@@ -1760,6 +1905,44 @@ def test_canary_plant_is_in_house_with_a_code_folder_and_its_profile_files_match
     gitrepo.stage(check.root, "profiles/ai/canary-plant.remove.yaml")
     assert ("catalog: canary-plant profile remove has no file profiles/ai/canary-plant.remove.yaml; add it, or remove the "
             "profile from the catalog") in check()
+
+
+# caldera-import is current and in house, with its code folder and its one profile file,
+# which agrees with the catalog's class, lane, build and single port. Failed before the
+# commit: the tool was proposed and had no profile.
+def test_caldera_import_is_current_in_house_with_its_code_folder_and_its_one_profile_file(check):
+    t = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["caldera-import"]
+    assert t["status"] == "current" and t["origin"] == "in_house" and t["code"] == "caldera-import/" and t["class"] == "analyze"
+    assert t["lanes"] == ["emulate"] and t["profiles"] == {"import": "analyze"} and t["single_port"] == ["import"]
+    assert not {"wrapper", "grandfathered", "planned_profiles", "never_auto", "profile_never_auto", "endpoint_bound"} & set(t)
+    assert t["notes"].strip()
+    assert (REPO / "containers/caldera-import" / "Dockerfile").is_file() and (REPO / "containers/caldera-import" / "caldera_import.py").is_file()
+    assert check() == []
+    folder = check.root / "profiles" / "emulate"
+    assert sorted(p.name for p in folder.glob("caldera-import.*.yaml")) == ["caldera-import.import.yaml"]
+    f = folder / "caldera-import.import.yaml"
+    data = yaml.safe_load(f.read_text())
+    assert (data["class"], data["catalog_profile"], data["egress_port"], data["build"], data["lane"]) == (
+        "analyze", "import", "port", "caldera-import", "emulate")
+    # A file whose class is not its catalog profile's.
+    text = f.read_text()
+    f.write_text(text.replace("\nclass: analyze\n", "\nclass: exploit\n"))
+    assert "catalog: profiles/emulate/caldera-import.import.yaml has class exploit, the catalog says analyze" in check()
+    f.write_text(text)
+    assert check() == []
+    # The profile left off single_port, while its file names an egress port.
+    assert any("caldera-import.import.yaml egress_port and caldera-import's single_port list disagree" in e
+               for e in check(lambda t: t["caldera-import"].pop("single_port")))
+    # A code folder that does not exist, or a third-party origin.
+    assert ("catalog: caldera-import code nope/ must be an existing folder holding an in_house tool's code"
+            in check(lambda t: t["caldera-import"].update(code="nope/")))
+    assert any("caldera-import code caldera-import/ must be an existing folder" in e
+               for e in check(lambda t: t["caldera-import"].update(origin="third_party")))
+    # The import profile with its file gone leaves the tool with no profile file in its lane, which is refused.
+    f.unlink()
+    gitrepo.stage(check.root, "profiles/emulate/caldera-import.import.yaml")
+    assert ("catalog: caldera-import has no profile file in lane emulate (profiles/emulate/caldera-import.yaml or "
+            "profiles/emulate/caldera-import.<profile>.yaml); knight run refuses it until it has one") in check()
 
 
 # The signin tool entered the catalog as proposed, which the gate refuses, with its one profile,
@@ -1958,8 +2141,11 @@ def test_only_the_one_confirm_profile_may_take_an_obtain_slot_on_standard_input(
         _edit_profile(check, rel, edit)
         errors = _key_errors(check)
         assert f"catalog: {rel} {OBTAIN_KEY_WORDS}" in errors, (rel, errors)
-        if rel.startswith("profiles/scout/") or rel.startswith("profiles/mcp/"):
+        if rel.startswith("profiles/mcp/"):
             assert errors == [f"catalog: {rel} {OBTAIN_KEY_WORDS}"], errors
+        if rel.startswith("profiles/scout/"):
+            # The delivery rule holds every lane now, so the scout profile draws it too.
+            assert sorted(errors) == sorted([f"catalog: {rel} {OBTAIN_KEY_WORDS}", f"catalog: {rel} {check.mod.STDIN_KEY_RULE}"]), errors
         (check.root / rel).write_text(kept)
         gitrepo.stage(check.root, rel)
     assert _key_errors(check) == []
@@ -2052,15 +2238,145 @@ def test_the_tripwire_goes_red_on_the_confirm_profile_turned_on_and_green_on_one
     assert _unbound_value_senders({rel: plain}) == []
 
 
+# actors/ holds actor files alone, each <id>.yaml that knight.actors
+# reads whole. Failed before: there was no check_actors and no actors/ folder.
+
+def test_actors_holds_actor_files_that_load_and_nothing_else(tmp_path, monkeypatch):
+    check = _checker(tmp_path, monkeypatch, ("actors",))
+
+    def errors():
+        found: list[str] = []
+        check.mod.check_actors(found)
+        return found
+
+    assert errors() == []
+    good = (check.root / "actors" / "lab-discovery.yaml").read_text(encoding="utf-8")
+    (check.root / "actors" / "lab-discovery.yaml").write_text(good.replace("prediction: alerted", "prediction: seen"), encoding="utf-8")
+    (check.root / "actors" / "notes.txt").write_text("x\n", encoding="utf-8")
+    (check.root / "actors" / "other.yaml").write_text(good, encoding="utf-8")
+    gitrepo.stage(check.root, "actors")
+    assert sorted(errors()) == ["actors/lab-discovery.yaml: step 1's prediction is not one of alerted, logged_silent, invisible",
+                                "actors/notes.txt: actors/ holds actor files, each a plain <id>.yaml file, and nothing else",
+                                "actors/other.yaml: the actor file names id other than its own file name"]
+    # A tracked link is refused by its mode, before anything follows it.
+    (check.root / "actors" / "notes.txt").unlink()
+    (check.root / "actors" / "other.yaml").unlink()
+    (check.root / "actors" / "lab-discovery.yaml").write_text(good, encoding="utf-8")
+    (check.root / "actors" / "linked.yaml").symlink_to(check.root / "actors" / "lab-discovery.yaml")
+    gitrepo.stage(check.root, "actors")
+    assert errors() == ["actors/linked.yaml: actors/ holds actor files, each a plain <id>.yaml file, and nothing else"]
+
+
+# A profile's not_run list and the technique screen agree. Failed before it: nothing held
+# the two together, so a step nobody had built could be listed as one Knight refuses.
+@pytest.mark.parametrize("old, new, said", [
+    ("", "", []),
+    ("- technique: T1486\n", "- technique: T1087\n",
+     ["actors/fixture-substitutes.yaml: not_run names T1087, which config/emulate-techniques.yaml does not deny: a step Knight cannot run"
+      " yet belongs under steps, where a plan lists it unknown"]),
+    ("- technique: T1486\n    reason: impact\n", "- technique: T1486\n    reason: command_and_control\n",
+     ["actors/fixture-substitutes.yaml: not_run gives T1486 the reason command_and_control, and the screen denies it for impact"]),
+    ("- technique: T1621\n", "- technique: T1070.003\n",
+     ["actors/fixture-substitutes.yaml: step 2's technique T1070.003 is a technique config/emulate-techniques.yaml denies, so it belongs in"
+      " not_run"]),
+    ("substitute: T1082/", "substitute: T1490/",
+     ["actors/fixture-substitutes.yaml: step 3's substitute T1490 is a technique config/emulate-techniques.yaml denies, so it belongs in"
+      " not_run"]),
+], ids=["as it is", "an unbuilt step in not_run", "another reason", "a denied step", "a denied stand-in"])
+def test_an_actor_files_not_run_list_is_what_the_screen_denies_and_its_steps_are_not(tmp_path, monkeypatch, old, new, said):
+    check = _checker(tmp_path, monkeypatch, ("actors", "config"))
+    text = (Path(__file__).parent / "fixtures" / "actors" / "fixture-substitutes.yaml").read_text(encoding="utf-8")
+    assert old in text
+    (check.root / "actors" / "fixture-substitutes.yaml").write_text(text.replace(old, new) if old else text, encoding="utf-8")
+    gitrepo.stage(check.root, "actors")
+    found: list[str] = []
+    check.mod.check_actor_screen(found)
+    assert found == said
+
+
+def test_the_actor_screen_reads_a_denied_tactic_of_a_technique_or_its_parent_as_the_plan_does(tmp_path, monkeypatch):
+    # Only the denied ids were asked, so a technique denied by its row's tactic alone passed under steps,
+    # where the plan refuses the whole actor, and was refused under not_run.
+    check = _checker(tmp_path, monkeypatch, ("actors", "config"))
+    table = check.root / "config" / "emulate-techniques.yaml"
+    row = "  T1033: {name: Made up, tactics: [TA0040], file_sha256: '" + "0" * 64 + "'}\n"
+    table.write_text(table.read_text(encoding="utf-8").rstrip("\n") + "\n" + row, encoding="utf-8")
+    text = (Path(__file__).parent / "fixtures" / "actors" / "fixture-substitutes.yaml").read_text(encoding="utf-8")
+    # T1033 is the fixture's third step; T1033.001 in not_run is denied by its parent's row.
+    assert text.count("technique: T1033\n") == 1 and text.count(old := "technique: T1572\n    reason: command_and_control\n") == 1
+    (check.root / "actors" / "fixture-substitutes.yaml").write_text(text.replace(old, "technique: T1033.001\n    reason: impact\n"), encoding="utf-8")
+    # The shipped profiles name T1033 too.
+    for shipped in (check.root / "actors").glob("*.yaml"):
+        if shipped.name != "fixture-substitutes.yaml":
+            shipped.unlink()
+    gitrepo.stage(check.root, "actors")
+    found: list[str] = []
+    check.mod.check_actor_screen(found)
+    assert found == ["actors/fixture-substitutes.yaml: step 3's technique T1033 is a technique config/emulate-techniques.yaml denies, so it"
+                     " belongs in not_run"]
+
+
+# The checker asks at commit time what the plan's own screen asks before a run, in code of its own.
+# The same files put to both get the same answer, so neither can drift from the other unseen.
+@pytest.mark.parametrize("where, technique", [
+    (where, technique) for where in ("step", "substitute", "not_run")
+    for technique in ("T1082", "T1057", "T1033", "T1033.001", "T1070", "T1070.003", "T1486", "T1491.001", "T1562.006", "T1071.001", "T1021.004")] + [("another reason", "T1486")])
+def test_the_checker_and_the_plan_screen_an_actor_file_alike(tmp_path, monkeypatch, where, technique):
+    from knight import actors, emulate_screen, plan
+
+    check = _checker(tmp_path, monkeypatch, ("actors", "config"))
+    table = check.root / "config" / "emulate-techniques.yaml"
+    # T1033 is denied by its row's tactic alone, as T1033.001 is by its parent's.
+    row = "  T1033: {name: Made up, tactics: [TA0040], file_sha256: '" + "0" * 64 + "'}\n"
+    table.write_text(table.read_text(encoding="utf-8").rstrip("\n") + "\n" + row, encoding="utf-8")
+    step = {"technique": "T1083", "lane": "emulate", "tool": "invoke-atomic", "prediction": "invisible"}
+    doc = {"format": "knight-actor/2", "id": "both", "steps": [step], "not_run": [{"technique": "T1490", "reason": "impact", "prediction": "invisible"}]}
+    if where == "step":
+        step["technique"] = technique
+    elif where == "substitute":
+        step["substitute"] = f"{technique}/cccb070c-df86-4216-a5bc-9fb60c74e27c"
+    elif where == "another reason":
+        doc["not_run"].append({"technique": technique, "reason": "command_and_control", "prediction": "invisible"})
+    else:
+        why = emulate_screen.reasons(technique, {"TA0040"}, {"T1033": ("TA0040",)}) or ("impact",)
+        doc["not_run"].append({"technique": technique, "reason": why[0], "prediction": "invisible"})
+    (check.root / "actors" / "both.yaml").write_text("", encoding="utf-8")
+    gitrepo.stage(check.root, "actors")
+    monkeypatch.setattr(actors, "load", lambda name, *_, **__: (doc if name == "both" else {"steps": [], "not_run": []}, ""))
+    found: list[str] = []
+    check.mod.check_actor_screen(found)
+    try:
+        refused = "listed as never run" if plan._screened(doc, check.root)[1] else ""
+    except plan.PlanError as exc:
+        refused = str(exc)
+    assert bool(found) == bool(refused), (found, refused)
+    denied = technique not in ("T1082", "T1057", "T1021.004")
+    assert bool(found) == (denied if where != "not_run" else not denied)
+
+
+# The checker reads every format knight.actors knows. The format 2 file failed before it.
+def test_check_actors_reads_a_format_2_file_and_refuses_a_format_it_does_not_know(tmp_path, monkeypatch):
+    check = _checker(tmp_path, monkeypatch, ("actors",))
+    text = (Path(__file__).parent / "fixtures" / "actors" / "fixture-substitutes.yaml").read_text(encoding="utf-8")
+
+    def errors(written):
+        (check.root / "actors" / "fixture-substitutes.yaml").write_text(written, encoding="utf-8")
+        gitrepo.stage(check.root, "actors")
+        found = []
+        check.mod.check_actors(found)
+        return found
+
+    assert errors(text) == []
+    assert errors(text.replace("process_check:helpdesk", "process_check:Helpdesk")) == [
+        "actors/fixture-substitutes.yaml: step 2's substitute is not an Atomic test of another technique (its technique id, a slash "
+        "and its guid), start_state or process_check: and a template's id"]
+    # A format nothing here knows may hold no not_run list, so with one the keys are named and without one the format is.
+    unknown = text.replace("knight-actor/2", "knight-actor/3")
+    assert errors(unknown) == ["actors/fixture-substitutes.yaml: the actor file holds other keys than format, id, name, sources, steps"]
+    bare, listed = unknown.split("not_run:\n")
+    assert "T1486" in listed and errors(bare) == [
+        "actors/fixture-substitutes.yaml: the actor file's format is not knight-actor/1 or knight-actor/2"]
+
+
 # nuclei's detect has its profile, so nuclei's grandfathered key is off and the ceiling loses its name. The two sets that do more
 # than look are planned: a file for one of them is refused until its name leaves planned_profiles.
-def test_nuclei_is_no_longer_grandfathered_and_its_two_other_sets_are_planned(check):
-    entry = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["nuclei"]
-    assert "grandfathered" not in entry and entry["planned_profiles"] == ["default-logins", "kev-verify"] and entry["wrapper"] == "nuclei/"
-    assert "nuclei" not in check.mod.GRANDFATHER_CEILING and check.mod.GRANDFATHER_CEILING == GRANDFATHERED
-    data = yaml.safe_load((REPO / "profiles" / "infra" / "nuclei.detect.yaml").read_text())
-    assert (data["tool"], data["lane"], data["catalog_profile"], data["class"]) == ("nuclei", "infra", "detect", "scan")
-    assert check() == []
-    assert any("kev-verify has no file" in e for e in check(lambda t: t["nuclei"]["planned_profiles"].remove("kev-verify")))
-    back = "catalog: nuclei is grandfathered but is not on the grandfather ceiling in scripts/check_repo.py; the list only shrinks, so give the tool a profile file instead"
-    assert back in check(lambda t: t["nuclei"].update(grandfathered="M6"))

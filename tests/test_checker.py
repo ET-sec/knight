@@ -2495,18 +2495,19 @@ def test_the_goldens_cover_six_renderers_and_the_checker_reads_each_as_knight_do
     # reports moved to /11, and 30 with the /10 demo pair;
     # reports moved to /12, and 32 with the /11 demo pair; reports moved to /13, and 34 with the /12 demo pair;
     # reports moved to /15, and 36 with the /13 demo pair; reports moved to /16, and 38 with the /15 demo pair; reports moved to /17, and
-    # 40 with M7's lab pair, and 42 with the /16 demo pair; reports moved to /18, and 44 with the /17 demo pair).
-    assert len(GOLDENS) == 44
+    # 40 with M7's lab pair, and 42 with the /16 demo pair; reports moved to /18, and 44 with the /17 demo pair, and 46
+    # with M6's lab pair).
+    assert len(GOLDENS) == 46
     seen = {}
     for path in GOLDENS:
         seen.setdefault(_agrees_with_knight(path.read_bytes()), []).append(path.name)
     # The repository holds a golden for these fifteen renderers and none for knight.report/2, /7 or /14; the next test renders
     # every one.
-    assert sorted(seen) == ["knight.report/1", "knight.report/10", "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/15", "knight.report/16", "knight.report/17", "knight.report/18", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6", "knight.report/8", "knight.report/9"], seen
+    assert sorted(seen) == ["knight.report/1", "knight.report/10", "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/15", "knight.report/16", "knight.report/17", "knight.report/18", "knight.report/19", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6", "knight.report/8", "knight.report/9"], seen
 
 
 @pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6",
-                                      "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10", "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/14", "knight.report/15", "knight.report/16", "knight.report/17", "knight.report/18"])
+                                      "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10", "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/14", "knight.report/15", "knight.report/16", "knight.report/17", "knight.report/18", "knight.report/19"])
 def test_the_checker_reads_the_header_and_the_index_of_every_renderer_as_knight_does(home, signed, renderer):
     import importlib
 
@@ -2514,7 +2515,7 @@ def test_the_checker_reads_the_header_and_the_index_of_every_renderer_as_knight_
 
     report = importlib.import_module("knight.report")
     assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6",
-                                "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10", "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/14", "knight.report/15", "knight.report/16", "knight.report/17", "knight.report/18")
+                                "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10", "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/14", "knight.report/15", "knight.report/16", "knight.report/17", "knight.report/18", "knight.report/19")
     # A chain Knight's own run path wrote: a scan, three replays of one finding and the verdict that verifies it.
     scan()
     finding = csp_at_root()
@@ -3675,7 +3676,7 @@ OF_ITS_KIND = {
     "signer_pair": {"signer_pair": bundlefix.pair_fingerprint(), "before": bundlefix.fingerprint(bundlefix.OPERATOR), "history": True,
                     "follows": {"seq": 3, "hash": bundlefix.chain(bundlefix.STEPS[:4])[-1]["hash"]}},
 }
-# The one shape Knight always signs inside a kind it does not always sign (B-L6): a sched entry of a continue with
+# The one shape Knight always signs inside a kind it does not always sign: a sched entry of a continue with
 # presence signed, after a crash (control.py), with what its statement names, cut down as above.
 SIGNED_CONTINUE = ("sched", "continue", "signed")
 OF_ITS_SHAPE = {SIGNED_CONTINUE: {"continue": "after_crash", "crash_entry": {"seq": 2, "hash": "ab" * 32}, "epoch": 2}}
@@ -3690,7 +3691,7 @@ def test_the_kinds_knight_always_signs_each_have_a_statement_of_their_own():
     assert sorted(OF_ITS_KIND) == sorted(ALWAYS_SIGNED) == sorted(checker.ALWAYS_SIGNED)
     named = [mark for mark in checker.STATEMENT_MARKS if isinstance(mark, str)]
     assert sorted([*named, "report_signed", "signer_pair"]) == sorted(ALWAYS_SIGNED)
-    # The one shape Knight always signs inside a kind it does not (B-L6): every other key of the marks is that shape.
+    # The one shape Knight always signs inside a kind it does not: every other key of the marks is that shape.
     assert [mark for mark in checker.STATEMENT_MARKS if not isinstance(mark, str)] == list(OF_ITS_SHAPE) == list(checker.ALWAYS_SIGNED_SHAPES)
     # The purposes an authority check's statement names, the one of today and the one before its fields were sealed.
     assert checker.STATEMENT_MARKS["authority_check"] == ("kind", (callback.OLD_STATEMENT, callback.STATEMENT))
@@ -3820,7 +3821,7 @@ def test_a_signed_continue_holds_with_its_statement_and_fails_with_none(tmp_path
     proc = run_checker(build(tmp_path / "history", steps=_steps_with(_continue_step(history=True))).root)
     assert proc.returncode == 0, proc.stdout
     assert any(line.startswith("note: 1 chain entries before the signer_pair entry") and line.endswith("(sched 1)") for line in lines(proc))
-    # A signed continue as Knight wrote one before B-L6, with neither, fails, and so does one whose statement or
+    # A signed continue as Knight wrote one before the chain kept them, with neither, fails, and so does one whose statement or
     # signature is not one: it is counted ahead as a signed entry. Failing before it, the one with neither
     # failed in the same words as the rest; now its line says it was written before Knight kept the statement.
     # Failing before it, that line asked for a new signed continue, which mends no bundle of the chain; it
@@ -3844,7 +3845,7 @@ def test_a_signed_continue_holds_with_its_statement_and_fails_with_none(tmp_path
 
 
 def test_a_signed_entry_whose_kind_is_no_word_is_named_as_signed_never_by_its_kind(tmp_path):
-    """The M5 close's final-head mutation run: an entry that carries a statement and a signature,
+    """An entry that carries a statement and a signature,
     and whose kind is text that is no word or is no text at all, is named "the signed entry" in its line. It is never
     named by the kind as the chain wrote it, which whoever wrote the chain chose. With `or` for the `and` of the word
     check, a kind of text that is no word was printed as it is, and a kind that is no text stopped the checker."""
@@ -4102,7 +4103,7 @@ def test_a_fingerprint_is_a_row_of_its_own_from_the_first_column_where_no_bundle
     assert [row for row in written if re.match(r"(pair-sha256|sha256|SHA256)", row)] == [mine, client]
 
 
-# --- the last round: a value printed as it is never opens a row ---------------------------------------
+# --- a value printed as it is never opens a row ---------------------------------------
 
 
 def _raw_hostile(tmp_path) -> list:
@@ -4184,7 +4185,7 @@ def test_the_writer_never_cuts_a_line_before_a_value_marked_to_stay_on_its_row(c
     assert checker.STAYS not in checker.shown("a " + checker.STAYS + "b") and "\\x1f" in checker.shown("a " + checker.STAYS + "b")
 
 
-# --- the last round: a long run says so, and a stopped one ends in words ------------------------------
+# --- a long run says so, and a stopped one ends in words ------------------------------
 
 SIGNATURES_NEXT = ("note: this tool now checks the signatures of %d chain entries, about 8 thousandths of a second each for one the signer pair "
                    "signed, both halves, and about 4 for one from before the pair. Until a line below says they held, it is still at work")
@@ -4239,7 +4240,7 @@ def test_a_run_the_reader_stops_ends_in_words_and_the_not_held_sentence(tmp_path
     assert out[-len(CANNOT_CHECK) - 2:-1] == ["This tool cannot check:", *CANNOT_CHECK] and out[-1] == not_held(1)
 
 
-# --- the last round: the rows a bundle can make the run print -----------------------------------------
+# --- the rows a bundle can make the run print -----------------------------------------
 
 
 def test_the_escaped_form_of_a_value_is_cut_to_the_length_its_plain_form_is():
@@ -4280,7 +4281,7 @@ def test_no_bundle_can_make_the_run_print_more_than_a_fixed_number_of_rows(tmp_p
     assert bundlefix.load_checker().MAX_ROWS == cap
 
 
-# --- the last round: the checker's own file, when it cannot be read -----------------------------------
+# --- the checker's own file, when it cannot be read -----------------------------------
 
 OWN_FILE_NOT_READ = "note: this tool could not read its own file, so it did not compare the copy of it in this bundle with the file being run"
 
@@ -4313,7 +4314,7 @@ def test_the_checker_says_when_it_cannot_read_its_own_file(tmp_path, capsys):
     assert said(unnamed) == [OWN_FILE_NOT_READ]
 
 
-# --- the last round, after its verifier: two values left that could open a row -------------------------------------
+# --- two values left that could open a row -------------------------------------
 
 
 def test_the_reports_signature_file_is_named_cut_wherever_it_is_named(tmp_path):

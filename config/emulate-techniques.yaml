@@ -1,0 +1,31 @@
+# The emulation technique screen's reviewed data (docs/engineering/known-gaps.md, emulation technique
+# screening). scripts/check_repo.py check_emulate_screen refuses a test in containers/invoke-atomic/allowlist.yaml whose technique
+# has no row under `techniques`, is a denied technique or a sub-technique of one, or has a denied tactic among its
+# tactics. policy/gate.rego refuses a call whose test's technique is one of denied_techniques too, by a set of its own
+# (denied_atomic_techniques); tests/test_check_repo_emulate.py pins both to the ones docs/tools/emulate.md writes.
+#
+# The ids are MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK) Enterprise 20.1 ids, the release
+# whose split of T1562 Impair Defenses gave T1685 to T1690; T1562 itself stays denied by id, so an
+# Atomic pin older than the split cannot bring its tests back. denied_techniques holds every technique v20.1 files under
+# a denied tactic (attack.mitre.org's tactic pages, read 2026-12-12), so a row whose tactics are mistyped cannot let one
+# through, and T1070; and the four social engineering techniques (T1566, T1598, T1534, T1684), out of scope by the
+# ground rules (CONTRIBUTING.md) and under no denied tactic; and the 36 ids ATT&CK has retired that lead to one of these or
+# stood under a denied tactic (knight.emulate_screen RETIRED), which an older Atomic file still carries. A row is added by hand, by the person who
+# adds the test to the allowlist, from the technique's page on attack.mitre.org; nothing here is read from the Atomic
+# library or the network. Each row also pins file_sha256, the SHA-256 of the Atomic file the image fetches for that
+# technique (containers/invoke-atomic/Dockerfile's ADD), whose copy under tests/fixtures/invoke-atomic/ the check reads: the file's
+# own attack_technique must be the row's id and it must hold each allowlisted test once, so a file filed under another
+# technique cannot sit in the image under an allowed name. That holds the label, never what a test's commands do: a
+# person reads those before the test is allowed. A new file is a new review of its row.
+#
+# The check finds a few words in a test's command, cleanup and input defaults that clear logs, stop a sensor, destroy or
+# download, or that reach another host (knight.emulate_screen WATCHED_WORDS). A test that holds one stays only with a reason a person wrote in its
+# row, as reviewed: {<guid>: {<word>: <reason>}}. No test holds one today. It catches a slip, not a hidden command.
+format: knight-emulate-screen/1
+denied_tactics: [TA0011, TA0040, TA0112]  # Command and Control, Impact, Defense Impairment
+denied_techniques: [T1685, T1686, T1688, T1689, T1690, T1562, T1070, T1485, T1486, T1489, T1490, T1491, T1496, T1498, T1499, T1529, T1531, T1561, T1565, T1657, T1687, T1112, T1207, T1222, T1484, T1553, T1556, T1578, T1599, T1600, T1601, T1647, T1666, T1495, T1667, T1001, T1008, T1071, T1090, T1092, T1095, T1102, T1104, T1105, T1132, T1205, T1219, T1568, T1571, T1572, T1573, T1659, T1665, T1566, T1598, T1534, T1684, T1024, T1026, T1032, T1043, T1065, T1079, T1094, T1172, T1188, T1483, T1487, T1488, T1492, T1493, T1494, T1054, T1089, T1116, T1130, T1144, T1148, T1150, T1162, T1174, T1198, T1536, T1547.011, T1099, T1107, T1126, T1146, T1192, T1193, T1194, T1656, T1672]
+techniques:
+  T1082: {name: System Information Discovery, tactics: [TA0007],  # TA0007 Discovery
+          file_sha256: 227c971954b4da7bcac0ebc5b6e04644298bc7aa62a5a56df96c0904c0eb3e06}
+  T1087.001: {name: "Account Discovery: Local Account", tactics: [TA0007],  # TA0007 Discovery
+              file_sha256: 19ed67c896923e99e03f5ed824d71e680f03134f8e66b3e7eed513ca1261432c}

@@ -95,7 +95,7 @@ OPERATOR_PAIR = Pair(OPERATOR, OPERATOR_MLDSA)
 SIGNER_KIND: dict[Any, str] = {"resume": "resume", "pause_acknowledged": "acknowledge", "chain_repair": "repair",
                                 "legal_hold_released": "release_hold", "authority_check": "callback", "engagement_closed": "close",
                                 "finding_rejected": "reject", "finding_confirmed": "confirm", "report_signed": "report", "signer_pair": "signer_pair",
-                                # A sched entry of a signed continue after a crash (B-L6), by its kind, op and presence.
+                                # A sched entry of a signed continue after a crash, by its kind, op and presence.
                                 ("sched", "continue", "signed"): "continue"}
 
 

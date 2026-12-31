@@ -1,0 +1,23 @@
+# jwt_tool 2.3.0's Python requirements, each pinned by version and by the SHA-256 of the one file the Dockerfile adds
+# for it (two for pycryptodomex, one wheel per architecture), so pip --require-hashes refuses any other file. The
+# build installs them offline from those files alone. jwt_tool's own requirements.txt also names cprint, which its
+# code never imports (it takes cprint from termcolor), so it is left out. ratelimit is the one PyPI ships only as
+# source; pip builds it with the setuptools build-requirements.txt installs first. The versions shared with another
+# image are that image's: certifi, termcolor and setuptools pyrit's, the others garak's.
+certifi==2026.11.20 \
+    --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f
+charset-normalizer==3.5.2 \
+    --hash=sha256:b6b751274acb69d77b3323d6b7dbaa3c7fdfc1eb829b7eb61d262f32e1af9685
+idna==3.20 \
+    --hash=sha256:ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c
+pycryptodomex==3.24.2 \
+    --hash=sha256:97dc6ea02ec1ed55dca0fbc98758ac23d0ca8ce9d7ea32d538c2851e23b8b27f \
+    --hash=sha256:e340408a601003f235b50117cd16f87b2a5b4760765aafe93340eeaadeb0414d
+ratelimit==2.2.1 \
+    --hash=sha256:af8a9b64b821529aca09ebaf6d8d279100d766f19e90b5059ac6a718ca6dee42
+requests==2.34.2 \
+    --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0
+termcolor==3.3.0 \
+    --hash=sha256:cf642efadaf0a8ebbbf4bc7a31cec2f9b5f21a9f726f4ccbb08192c9c26f43a5
+urllib3==2.8.0 \
+    --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3

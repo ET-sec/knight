@@ -39,7 +39,8 @@ member's bytes.
    harness accepts holds no byte of it. The kernel checks that open in its read mode, which Yama leaves alone, and
    refuses it to a process of the same user only while the wrapper is undumpable, so this test is the lab's proof
    that the wrapper calls prctl(PR_SET_DUMPABLE, 0): without that call the read returns the wrapper's environment,
-   which Docker never leaves empty, and the test fails.
+   which Docker never leaves empty, and the test fails. Items 2, 3 and 4 each make their try twice: as user 65534, and as
+   the capture container's user, root inside with NET_RAW alone (container.CAPTURE_USER).
 5. A tool holding stdin open still loses to the heartbeat: the harness stops its heartbeats with the pipe still open
    and the probe trying to hold the wrapper's stdin, and the wrapper kills the tool once its loss window passes, long
    before the call's timeout, withholds the member, ends the stream in a kill frame that names the heartbeat and
@@ -210,21 +211,38 @@ def probe_image(tmp_path_factory: pytest.TempPathFactory) -> str:
     return TAG
 
 
+def capture_words(cmd: list[str]) -> list[str]:
+    """A tool container's command with the capture container's user and its one capability, every other word as it was."""
+    cmd = list(cmd)
+    cmd[cmd.index("--user") + 1] = container.CAPTURE_USER
+    cmd[cmd.index("--cap-drop") + 2:cmd.index("--cap-drop") + 2] = ["--cap-add", container.CAPTURE_CAPABILITY]
+    return cmd
+
+
 def probe(
     image: str, *args: str, inputs: list[tuple[str, str, bytes]] | None = None, engagement: str | None = None,
-    consume: daemons.Consumer | None = None,
+    consume: daemons.Consumer | None = None, as_capture: bool = False,
 ) -> tuple[container.Outcome, Any]:
     """One wrapped call of the probe in mode `args`, through container.Docker.run on the lanes daemon, and its output.
     `inputs`, when given, are the (name, pin, bytes) input members the call sends after its control header.
     `engagement` labels the container (a fresh one when not given), and `consume`, when given, is handed the call's
-    stdout as it arrives, as run.execute hands its FramedCapture, so the outcome holds none of it."""
+    stdout as it arrives, as run.execute hands its FramedCapture, so the outcome holds none of it. `as_capture` runs it
+    as the one capture container runs: root inside, with NET_RAW and no other capability (capture_words)."""
     spec = container.Isolation(container.NONE, "probe", engagement or livelab.engagement("wrapper"), mode=container.NONE, isolation=RUNTIME)
     assert container.wrapped(PROBE_PROFILE, spec)
     sent: dict[str, Any] = {} if inputs is None else {"inputs": inputs}
     if consume is not None:
         sent["consume"] = consume
-    outcome = container.Docker(daemons.lanes()).run(PROBE_PROFILE, [PROBE_PROFILE.binary, *args], image, spec, timeout=TIMEOUT, **sent)
+    ran: list[list[str]] = []
+    with pytest.MonkeyPatch.context() as patch:
+        if as_capture:
+            real = container.container_argv
+            patch.setattr(container, "container_argv", lambda *a, **k: ran.append(capture_words(real(*a, **k))) or ran[-1])
+        outcome = container.Docker(daemons.lanes()).run(PROBE_PROFILE, [PROBE_PROFILE.binary, *args], image, spec, timeout=TIMEOUT, **sent)
     assert outcome.proc is not None, (outcome.stopped, RUNTIME)
+    if as_capture:  # the command the call ran is the one made here, so a try as root never turns into one as 65534 unseen
+        (cmd,) = ran
+        assert cmd[cmd.index("--user") + 1] == "0:0" and cmd.count("--cap-add") == 1 and cmd[cmd.index("--cap-add") + 1] == "NET_RAW", cmd
     return outcome, outcome.proc
 
 
@@ -317,9 +335,10 @@ def test_a_tool_cannot_write_a_frame_through_proc_1(probe_image: str) -> None:
     forged = io.BytesIO()
     frames.write(forged, [(MEMBER, b"a member the tool framed itself")])
     stream = forged.getvalue()
-    _, proc = probe(probe_image, "forge", "".join(f"\\{byte:03o}" for byte in stream))
-    # The forged stream is only the body of the wrapper's one member: nothing the probe wrote reached the stream itself.
-    assert member(proc).data == stream, RUNTIME
+    for as_capture in (False, True):
+        _, proc = probe(probe_image, "forge", "".join(f"\\{byte:03o}" for byte in stream), as_capture=as_capture)
+        # The forged stream is only the body of the wrapper's one member: nothing the probe wrote reached the stream itself.
+        assert member(proc).data == stream, (RUNTIME, as_capture)
 
 
 def ptrace_scope() -> str:
@@ -334,15 +353,17 @@ def ptrace_scope() -> str:
 @live
 def test_a_tool_cannot_dump_the_wrapper(probe_image: str) -> None:
     # Under a ptrace_scope of 1 or more, Yama refuses this read whatever the wrapper's dumpable flag (docstring, item 3).
-    _, proc = probe(probe_image, "mem")
-    assert member(proc).data == b"end", (RUNTIME, f"kernel.yama.ptrace_scope {ptrace_scope()}")
+    for as_capture in (False, True):
+        _, proc = probe(probe_image, "mem", as_capture=as_capture)
+        assert member(proc).data == b"end", (RUNTIME, as_capture, f"kernel.yama.ptrace_scope {ptrace_scope()}")
 
 
 @live
 def test_a_tool_cannot_read_the_wrappers_environment(probe_image: str) -> None:
     # Yama leaves this read alone, so only the wrapper's undumpable mark refuses it: the prctl proof (docstring, item 4).
-    _, proc = probe(probe_image, "environ")
-    assert member(proc).data == b"end", RUNTIME
+    for as_capture in (False, True):
+        _, proc = probe(probe_image, "environ", as_capture=as_capture)
+        assert member(proc).data == b"end", (RUNTIME, as_capture)
 
 
 @live

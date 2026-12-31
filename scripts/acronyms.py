@@ -50,7 +50,7 @@ ALLOWED = frozenset({
     "ENOTDIR", "ENOTEMPTY", "EPERM", "EPIPE", "EROFS", "ESRCH", "ETIMEDOUT", "EXDEV", "ECONNREFUSED",
     "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "SELECT", "INSERT", "UPDATE", "FROM",
     "ADD", "CMD", "COPY", "ENTRYPOINT", "ENV", "RUN", "WORKDIR",
-    "BRICKSTORM", "IDA", "INCOMPLETE", "JEB", "NVIDIA", "SAP",  # names, and a word knight halt prints
+    "ARMO", "BRICKSTORM", "IDA", "INCOMPLETE", "JEB", "NVIDIA", "SAP", "SCYTHE",  # names, and a word knight halt prints
     "BSD", "CNRI", "GPL", "ISC", "LGPL", "MIT", "MPL", "NPSL", "OFL", "PSF", "SIL",  # licenses, each written out in docs/credits.md
     "EU", "GB", "SVG", "TOML", "US",  # a union, a country, a unit and two file formats every reader knows
     "ESTABLISHED", "RELATED", "SERVFAIL", "DEL", "XDG", "EMSGSIZE",  # fixed words of iptables, DNS, ASCII and Linux

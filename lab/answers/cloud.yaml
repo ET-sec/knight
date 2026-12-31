@@ -1,0 +1,90 @@
+# The answer key for the cloud lane: a made up GitHub organization, Acme-Lab, what is planted in it, and which findings Knight must
+# report there. No lab service answers for it, since the reader asks api.github.com alone: tests/githubanswers.py lays the
+# planted values over GitHub's own example replies (tests/fixtures/github-org/published) and a stand-in on loopback serves
+# them to both of Knight's readers (tests/test_cloud_answers.py). Version 1.
+#
+# Every setting stands here once, with the state it must reach: failed, passed or unsaid. `planted` names the keys of
+# GitHub's reply that differ from its example and their value; `left_out` means that GitHub does not send the key. A row that is good or
+# not said is a control: a finding on it is a false one.
+#
+# A repository's `rules` say what holds its default branch: none, four (a review, a check, no forced push, no deletion) or
+# other (GitHub's example, two rules of other kinds). `older` says how GitHub answers for the older protection: not_protected and
+# not_found are its two recorded replies, strong is its example with forced pushes and deletion shut; null when it is not asked.
+#
+# `verdict` is what `knight verify` must say of a finding after three more reads that answer the same: reproduced, or a
+# person looks, for the four settings of a branch, which no read can settle (docs/tools/cicd-and-cloud.md).
+#
+# The name and the numbers are made up. The numbers lie far above those GitHub has given out so far, so that no page sends a
+# reader to somebody's repository. Whether an account of this name exists nobody has asked GitHub; if one does, it is not meant.
+#
+# It is a regression key. It says how Knight reads what GitHub's pages describe, and nothing of how a real organization answers.
+version: 1
+host: api.github.com
+organization: Acme-Lab
+counted: {public_repos: 2, total_private_repos: 4}
+settings:
+  two_factor_required: {planted: {two_factor_requirement_enabled: false}, state: failed, severity: critical}
+  default_repository_permission: {planted: {default_repository_permission: write}, state: failed, severity: high}
+  repository_creation: {planted: {members_can_create_private_repositories: true}, state: failed, severity: low}
+  repository_deletion: {planted: {members_can_delete_repositories: false}, state: passed}
+  verified_domain: {planted: {is_verified: left_out}, state: unsaid}
+  workflow_token_permission: {planted: {default_workflow_permissions: write}, state: failed, severity: high}
+  workflow_may_approve: {planted: {can_approve_pull_request_reviews: false}, state: passed}
+repositories:
+  # Nothing holds its branch and nothing scans it: every weakness at once.
+  - name: checkout
+    number: 9000000001
+    private: true
+    rules: none
+    older: not_protected
+    scanning: {secret_scanning: disabled, push_protection: disabled}
+    bad: [review_required, status_checks_required, force_push_blocked, branch_deletion_blocked, secret_scanning, push_protection]
+  # The clean control.
+  - name: storefront
+    number: 9000000002
+    private: false
+    rules: four
+    older: null
+    scanning: {secret_scanning: enabled, push_protection: enabled}
+    good: [review_required, status_checks_required, force_push_blocked, branch_deletion_blocked, secret_scanning, push_protection]
+  # Held by the older protection alone; a reader that asks for rules only would call it open.
+  - name: billing
+    number: 9000000003
+    private: true
+    rules: none
+    older: strong
+    scanning: {secret_scanning: enabled, push_protection: disabled}
+    good: [review_required, status_checks_required, force_push_blocked, branch_deletion_blocked, secret_scanning]
+    bad: [push_protection]
+  # GitHub says "Branch not protected" and two rules of other kinds hold: its word alone is no finding.
+  - name: handbook
+    number: 9000000004
+    private: false
+    rules: other
+    older: not_protected
+    scanning: {secret_scanning: enabled, push_protection: enabled}
+    good: [secret_scanning, push_protection]
+  # The token may not see the older protection, nor whether it is scanned: not said, and the page names both rights.
+  - name: payments
+    number: 9000000005
+    private: true
+    rules: none
+    older: not_found
+    scanning: left_out
+  # Archived: asked nothing, whatever the list says of it.
+  - name: museum
+    number: 9000000006
+    private: true
+    archived: true
+    scanning: {secret_scanning: disabled, push_protection: disabled}
+findings:
+  - {setting: two_factor_required, severity: critical, verdict: reproduced}
+  - {setting: default_repository_permission, severity: high, verdict: reproduced}
+  - {setting: repository_creation, severity: low, verdict: reproduced}
+  - {setting: workflow_token_permission, severity: high, verdict: reproduced}
+  - {setting: review_required, severity: high, repositories: [9000000001], verdict: a person looks}
+  - {setting: status_checks_required, severity: high, repositories: [9000000001], verdict: a person looks}
+  - {setting: force_push_blocked, severity: high, repositories: [9000000001], verdict: a person looks}
+  - {setting: branch_deletion_blocked, severity: medium, repositories: [9000000001], verdict: a person looks}
+  - {setting: secret_scanning, severity: high, repositories: [9000000001], verdict: reproduced}
+  - {setting: push_protection, severity: high, repositories: [9000000001, 9000000003], verdict: reproduced}

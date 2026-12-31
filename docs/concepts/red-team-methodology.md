@@ -100,6 +100,26 @@ ATT&CK gives attackers and defenders a shared vocabulary. A finding tagged T1078
 
 > **In Knight:** A tool profile names the ATT&CK techniques it uses, or in the ai and mcp lanes the ATLAS ones, and a call records them. `knight joust navigator` writes the ATT&CK ones as a Navigator layer. Knight pins no release of ATT&CK or ATLAS, and its report says so. Some tactics are deliberately out of bounds: Knight builds no command and control framework or implants, and never tampers with the defender's telemetry, which rules out Defense Impairment against the client's monitoring (architecture.md section 16; roadmap, "Ground rules").
 
+## Emulating a named group
+
+Public reports describe how real groups work: which techniques they used, in which order, against whom. An **adversary profile** turns such a report into a list a tester can work through, so the defenders learn how they would fare against that group and not against attacks in general.
+
+Three things keep such a list honest:
+
+- **Every technique in the source is on the list.** One that is left out without a word makes the test look more complete than it was.
+- **A step that is not run is named with the reason.** Some steps would do harm, such as encryption. Some are aimed at people. Some need a machine the test does not have.
+- **A stand-in is called one.** When a different technique or a given starting point takes a step's place, the result says something about the stand-in and nothing about the step.
+
+> **In Knight:** A profile is a file under `actors/`, written from public sources that it names. `knight plan --emulate <actor>` plans it, with `--rules actor-1` for a file in format `knight-actor/2`, and every call still goes through the gate; a step that runs an attack test needs its own signature. A file in format `knight-actor/2` can say of a step that something takes its place, and each technique falls in one of these groups:
+>
+> | Profile | Techniques | Can run | Assumed start stands in | Another technique's test stands in | No reviewed test yet | Refused by rule |
+> |---|---|---|---|---|---|---|
+> | `lab-discovery` | 7 | 2 | 0 | 0 | 5 | 0 |
+> | `akira` | 60 | 2 | 5 | 1 | 39 | 13 |
+> | `cl0p` | 41 | 1 | 1 | 0 | 24 | 15 |
+>
+> So the two profiles that carry a group's name are mostly lists of what Knight does not replay, and a plan says so line by line. The stand-in test of `akira` can run, since the reviewed list of tests holds it. `knight joust score --actor <actor>` then compares the profile's techniques with what the defender saw. [tools/emulate.md](../tools/emulate.md) describes each profile.
+
 ## Assumed breach
 
 An assumed breach test skips the question "can an attacker get in?" and starts from "an attacker is already in; what happens next?" The client gives the tester a starting point: a standard employee laptop and account, a foothold on one server, or a set of leaked cloud credentials.
@@ -112,7 +132,13 @@ Why organizations choose it:
 
 The starting point is given by the client and recorded. In the European Threat Intelligence-based Ethical Red Teaming (TIBER-EU) framework this kind of help is called a **leg-up**, and every leg-up is documented so the final report shows what the testers achieved on their own and what they were given.
 
-> **In Knight:** Knight starts from the outside. It cannot start from an account or a host the client gives you: the tool that signs in is `proposed`, so the gate refuses it.
+> **In Knight:** The signed scope's `start_state` block states an assumed breach: its `identities` name the test accounts an emulation begins as by their ids in the scope's `accounts:` block, whose `credential_ref` is the handle of the sealed credential, never a plain secret; an emulate call runs as one of them ([scope.md](../scope.md)), and an adversary profile may name that start in place of its break-in steps.
+
+## Process checks
+
+Some steps of a real group's playbook are aimed at people: a call to the help desk by somebody who pretends to be an employee and needs a new password, or a request to enroll a new multi-factor device. A test can learn what such a step would do without making the call. The tester sits down with the team that would receive it, walks through the written procedure, and writes down what it says and what would have happened. That written walk-through is a **process check**.
+
+> **In Knight:** Knight never plans a call against people. A profile in format `knight-actor/2` names a process check in such a step's place (`substitute: process_check:helpdesk`), and the plan lists the step as one a person fills in. The form is in the engagement kit (`templates/process-check-helpdesk.md`). `knight evidence record-check ENGAGEMENT helpdesk FILE --scope SCOPE --pub KEY` refuses a file that is empty, belongs to another form, still holds a blank, leaves a question out or unanswered, or is filled in for another engagement. It seals the filled file under the engagement's evidence key and writes one audit chain entry that names the form and the file's hash, never its text. A plan recorded before that entry is stale and is made again. Whether the answers are true rests with the tester who signs the check.
 
 ## Deconfliction and the white cell
 

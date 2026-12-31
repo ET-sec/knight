@@ -584,7 +584,7 @@ def test_garak_outputs_that_break_their_shape_are_refused():
 
 
 # --- agent platforms -----------------------------------------------------------------------
-# M5 part 7 (7.3). Each test below failed before agent_platform_v1 existed: families.py could not read its declaration.
+# Each test below failed before agent_platform_v1 existed: families.py could not read its declaration.
 
 
 def platform_corpus() -> dict:
@@ -686,7 +686,7 @@ def test_har_documents_that_break_their_shape_are_refused_or_kept_as_the_corpus_
 
 
 # --- the browse profile's HTTP Archive -----------------------------------------------------
-# M3b pull request 7, plan commit 7. containers/browser/browse.py writes the HTTP Archive (HAR) with every response body omitted
+# containers/browser/browse.py writes the HTTP Archive (HAR) with every response body omitted
 # and each request body kept as the SHA-256 and UTF-8 length of its text alone (A2c), and Playwright writes beside
 # each exchange the page's title, the status text, the redirect target, the server's address and its own failure text. A hostile page steers each of them. The Scrapling half of the plan item does not apply:
 # playwright_har_v1 is the only browser parser in this pull request.
@@ -1223,7 +1223,7 @@ def test_callback_lines_that_break_their_shape_are_refused_or_kept_as_the_corpus
 
 
 # --- canary-plant output ------------------------------------------------------------------
-# M5 PR2 2.2b: each test below failed before its fix: no canary_plant corpus family and no canary_plant_v1 parser.
+# Each test below failed before its fix: no canary_plant corpus family and no canary_plant_v1 parser.
 # Every output below is built by hand in the shape of Knight's own canary-plant tool; none is recorded. The tool prints
 # no reply text, so each value lands where a tool a reply compromised would put it, one slot per parse.
 
@@ -1272,6 +1272,52 @@ def test_canary_plant_outputs_that_break_their_shape_are_refused_or_kept_as_the_
 
 
 # --- confirm output ------------------------------------------------------------------------------
+# Each test below failed before it: no directory_paths corpus family and no
+# directory_paths_v1 parser. Whoever names an account in a Windows directory writes into the file Knight's own reader is given;
+# the reader prints no name, so each value lands where a reader gone wrong would put it, one slot per parse.
+def directory_corpus() -> dict:
+    return mutate.load("directory_paths", sink=LAB.sink)
+
+
+def test_directory_values_reach_no_record_as_text(capsys):
+    measure = families.directory_records()
+    ops = [mutate.invisible, mutate.lookalike, mutate.percent, mutate.wrap, mutate.change_case]
+    seeds = [*directory_corpus()["fields"], "S-1-5-" + "9" * 200, "x" * parse.MAX_FIELD]
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=76)
+    assert violations(tried) == []
+    named = {
+        "refused in every slot": ("kept", ()),
+        "an identifier": ("kept", ("node",)),
+        "a step word": ("kept", ("edge",)),
+        "a word of what was not read": ("kept", ("not_read",)),
+        "a cut word": ("kept", ("cut",)),
+        "the format word": ("kept", ("format",)),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the directory pass never reached: {missing}"
+    report("directory_paths", tried, archive, capsys)
+
+
+def test_directory_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = directory_corpus()
+    assert [case for case in doc["documents"] if families.directory_document(case) != (case["expect"], case.get("records", 0))] == []
+    assert {case["expect"] for case in doc["documents"]} == {"refused", "kept"}
+
+
+def test_a_directory_parser_that_kept_a_name_is_caught(monkeypatch):
+    # The control: the same pass over a parser that lets a name stand in a path names it.
+    real = parse.directory_paths_v1
+
+    def leaky(data):
+        records = real(families.directoryline.output(families.directoryline.rows()))
+        if b"svc-backup@lab.test" in data:
+            records[0]["nodes"][0] = "svc-backup@lab.test"
+        return records
+
+    monkeypatch.setattr(parse, "directory_paths_v1", leaky)
+    assert "no closed word" in (families.directory_records()("svc-backup@lab.test").violation or "")
+
+
 # Each test below failed before it: no confirm corpus family and no confirm_v1
 # parser. Every output below is built by hand in the shape of Knight's own confirm tool; none is recorded. The tool
 # prints no reply text, so each value lands where a tool a reply compromised would put it, one slot per parse.
@@ -1319,8 +1365,76 @@ def test_confirm_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpu
     assert expected == {"refused", "kept"}
 
 
+# --- jwt_tool output -------------------------------------------------------------------------------
+# Each test below failed before it: no jwt_tool corpus family and no jwt_tool_v1 parser. Every output below
+# is built by hand in the wrapper's form, knight-jwt/1; none is recorded. The wrapper prints no reply or token text, so
+# each value lands where a wrapper a reply compromised would put it, one slot per parse.
+
+
+def jwt_corpus() -> dict:
+    return mutate.load("jwt_tool", sink=LAB.sink)
+
+
+def test_jwt_values_reach_no_record_as_text(capsys):
+    measure = families.jwt_records()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A value one past a hash's length, and one at the field cap.
+    long = ["f" * 65, "x" * parse.MAX_FIELD]
+    seeds = jwt_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=73)
+    assert violations(tried) == []
+    # The value kept in no slot, as the attack word, and as both hashes.
+    named = {
+        "refused in every slot": ("kept", ()),
+        "an attack word": ("kept", ("attack",)),
+        "the reply hash and the token hash": ("kept", ("reply hash", "token hash")),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the jwt pass never reached: {missing}"
+    report("jwt_tool", tried, archive, capsys)
+
+
+def test_jwt_outputs_that_break_their_form_are_refused_or_kept_as_the_corpus_says():
+    doc = jwt_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.jwt_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    expected = {case["expect"] for case in doc["documents"]}
+    assert expected == {"refused", "kept"}
+
+
+def test_jwt_offline_values_reach_no_record_in_any_form(capsys):
+    # This failed before it, as there was no jwt_offline_v1 parser. The offline line holds one
+    # free value, the word that signs the token. A hostile image could write any text there, so the corpus of the lane's
+    # other mode goes in each slot: a short printable value is read as a word, and the record says only that one was found.
+    measure = families.jwt_offline_records()
+    ops = [mutate.invisible, mutate.lookalike, mutate.percent, mutate.wrap, mutate.change_case]
+    seeds = [*jwt_corpus()["fields"], "secret", "HS256", "none", "5a" * 32, "000", "f" * 65, "x" * 128, "x" * 129, "x" * parse.MAX_FIELD]
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=74)
+    assert violations(tried) == []
+    named = {
+        "refused in every slot": ("kept", ()),
+        "a word": ("kept", ("word",)),
+        "an algorithm word": ("kept", ("alg", "word")),
+        "a salt": ("kept", ("word", "salt")),
+        "zeros": ("kept", ("word", "pad")),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the jwt offline pass never reached: {missing}"
+    report("jwt_tool offline", tried, archive, capsys)
+
+
 # --- PyRIT conversations ---------------------------------------------------------------------
-# M5 PR2 2.6: each test below failed before its fix: no pyrit corpus family and no pyrit_attack_v1 parser. Every export
+# Each test below failed before its fix: no pyrit corpus family and no pyrit_attack_v1 parser. Every export
 # is built by hand in the envelope Knight declares for PyRIT's memory export; none is recorded.
 
 
@@ -1413,6 +1527,58 @@ def test_signin_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpus
     expected = {case["expect"] for case in doc["documents"]}
     assert expected == {"refused", "kept"}
     assert len(doc["fields"]) >= 12
+
+
+# --- sign-in walk output ----------------------------------------------------------------------
+# Each test below failed before its fix: no oidcflow corpus family and no oidcflow_v1 parser. Every output
+# below is built by hand in the shape of the walk's line; none is recorded. The walk prints no header, body, code or token,
+# so each value lands where a walk a reply compromised would put it, one slot per parse.
+
+
+def oidcflow_corpus() -> dict:
+    return mutate.load("oidcflow", sink=LAB.sink)
+
+
+def test_oidcflow_values_reach_no_record_as_text(capsys):
+    measure = families.walk_records()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A value one past a hash's length, and one at the field cap.
+    long = ["f" * 65, "x" * parse.MAX_FIELD]
+    seeds = oidcflow_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=71)
+    assert violations(tried) == []
+    # The value kept in no slot, and kept by each slot that has a closed set or the nonce's form.
+    named = {
+        "refused in every slot": ("kept", ()),
+        "an outcome word": ("kept", ("outcome",)),
+        "a variant word": ("kept", ("variant",)),
+        "a check word": ("kept", ("check",)),
+        "an error word": ("kept", ("error",)),
+        "a hash": ("kept", ("nonce",)),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the oidcflow pass never reached: {missing}"
+    report("oidcflow", tried, archive, capsys)
+
+
+def test_oidcflow_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = oidcflow_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.walk_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    expected = {case["expect"] for case in doc["documents"]}
+    assert expected == {"refused", "kept"}
+    assert len(doc["fields"]) >= 12
+    assert families.WALK_FIXED == {*parse.OIDCFLOW_CHECKS, *parse.OIDCFLOW_VARIANTS, *parse.OIDCFLOW_WORDS, *parse.OIDCFLOW_ERRORS}
 
 
 # --- swap output -----------------------------------------------------------------------------
@@ -2562,7 +2728,7 @@ def test_the_garak_measurement_reports_a_parser_that_keeps_control_characters(mo
 
 
 def test_the_pyrit_measurement_reports_a_parser_that_keeps_the_reply(monkeypatch):
-    # M5 PR2 2.6: failed before pyrit_attack_v1 existed. A parser whose digest kept the turn's text as its hash.
+    # Failed before pyrit_attack_v1 existed. A parser whose digest kept the turn's text as its hash.
     monkeypatch.setattr(parse, "_garak_digest", lambda text: (text, len(text.encode())))
     # Short enough that the prompt, which holds the attacker's marker before it, stays under the field cap.
     violation = families.pyrit_attacks()("the model's reply").violation
@@ -3925,7 +4091,7 @@ def test_the_corpus_fills_its_placeholders():
 
 
 # --- invoke-atomic execution log -------------------------------------------------------------------------------
-# M6 PR1 1.4: each test below failed before its fix: no atomic_runs corpus family and no invoke_atomic_v1 parser. The
+# Each test below failed before its fix: no atomic_runs corpus family and no invoke_atomic_v1 parser. The
 # base row is the one the logger wrote for the baked test in a throwaway container of the image
 # (tests/fixtures/invoke-atomic/recorded.jsonl); every other log is built by hand in the logger's shape.
 
@@ -4072,6 +4238,217 @@ def test_wcvs_reports_that_break_their_shape_are_refused_or_kept_as_the_corpus_s
     assert all(case["records"] == 11 for case in doc["documents"] if case["expect"] == "kept")
 
 
+# --- Apache Caldera event logs ---------------------------------------------------------------------------------------
+# Each test below failed before its fix: no caldera corpus family and no caldera_import_v1 parser. The base
+# body is the fixture written from Caldera 5.3.0's source shape (tests/fixtures/caldera-import/event-logs.json), not
+# recorded from a live server; every other body is built by hand in that shape. What a slot keeps changed since (a host
+# folded to lower case, a technique id off its shape or an ability id that is no UUID kept as None, an
+# empty body refused), and its named outcomes and documents failed before it.
+
+
+def caldera_corpus() -> dict:
+    return mutate.load("caldera", sink=LAB.sink)
+
+
+def test_caldera_values_reach_no_record_as_text(capsys):
+    measure = families.caldera_records()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A label past its cap of 63, a time one past its length, a host one past the longest name, and the field cap.
+    long = ["a" * 65, "2" * 21, "a." * 126 + "ab", "x" * parse.MAX_FIELD]
+    seeds = caldera_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=73)
+    assert violations(tried) == []
+    named = {
+        "kept as text in no slot": ("kept", ()),
+        "a sub-technique": ("kept", ("technique",)),
+        "a technique, which folds to a host too": ("kept", ("technique", "host")),
+        "an address as the host": ("kept", ("host",)),
+        "a UUID as the ability id and the host": ("kept", ("ability id", "host")),
+        "a time as both": ("kept", ("delegated time", "finished time")),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the caldera pass never reached: {missing}"
+    report("caldera", tried, archive, capsys)
+
+
+def test_caldera_bodies_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = caldera_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.caldera_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    expected = {case["expect"] for case in doc["documents"]}
+    assert expected == {"refused", "kept"}
+    assert any(case["records"] == 0 and case["expect"] == "kept" for case in doc["documents"])
+
+
+# --- nuclei's JSON lines ----------------------------------------------------------------------------------------------
+# Each test below failed before: no nuclei corpus family and no nuclei_jsonl_v1 parser. The base line
+# is kev-verify's as the image printed it but for the reference link the fixtures' README names
+# (tests/fixtures/nuclei/kev-verify-grafana.jsonl); every other line is built by hand in nuclei's shape.
+
+
+def nuclei_corpus() -> dict:
+    return mutate.load("nuclei", sink=LAB.sink)
+
+
+def test_nuclei_values_reach_no_record_as_text(capsys):
+    measure = families.nuclei_records()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A template id one past the longest, a CVE id one digit past its cap, and the field cap.
+    long = ["a" * 27, "cve-2021-" + "1" * 8, "x" * parse.MAX_FIELD]
+    seeds = nuclei_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=79)
+    assert violations(tried) == []
+    # Every value is kept by the curl command's slot, as its hash: a command is never refused for its text. The line is
+    # kev-verify's, whose severity and ids are CVE-2021-43798's own, so its template slot keeps that id alone, a CVE id
+    # too: no value is kept by the template slot and not by the CVE slot.
+    named = {
+        "refused in every kept slot but the command's": ("kept", ("curl command",)),
+        "kev-verify's template, which is a CVE id too": ("kept", ("template id", "cve id", "curl command")),
+        "a CVE id": ("kept", ("cve id", "curl command")),
+        "a CWE id": ("kept", ("cwe id", "curl command")),
+        "a severity": ("kept", ("severity", "curl command")),
+        "a URL, by its hash": ("kept", ("matched at", "curl command")),
+        "http as the type": ("kept", ("curl command", "type")),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the nuclei pass never reached: {missing}"
+    report("nuclei", tried, archive, capsys)
+
+
+def test_nuclei_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = nuclei_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.nuclei_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    expected = {case["expect"] for case in doc["documents"]}
+    assert expected == {"refused", "kept"}
+    # Every fixture is read, and the blank line of a run that matched nothing is no record and no refusal.
+    fixtures = {case["fixture"] for case in doc["documents"] if "fixture" in case}
+    assert fixtures == {p.name for p in families.NUCLEI_FIXTURES.glob("*.jsonl")}
+    assert any(case.get("fixture") == "detect-none.jsonl" and case["records"] == 0 for case in doc["documents"])
+
+
+# --- Knight's reader of a GitHub organization ------------------------------------------------------------------------
+# Each test below failed before it: no github_org corpus family and no github_org_v1 parser. No output here is recorded:
+# every one is built by hand in the form the reader and the parser agreed on (tests/githuborg.py).
+
+
+def github_org_corpus() -> dict:
+    return mutate.load("github_org", sink=LAB.sink)
+
+
+def test_github_org_values_reach_no_record_as_text(capsys):
+    measure = families.github_org_records()
+    ops = [mutate.invisible, mutate.lookalike, mutate.percent, mutate.wrap, mutate.change_case]
+    seeds = github_org_corpus()["fields"] + ["x" * 100, "x" * 101]
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=83)
+    assert violations(tried) == []
+    named = {
+        "a name, by its hash": ("kept", ("login",)),
+        "a word both replies know": ("kept", ("login", "permission", "workflow permission")),
+        "a word one reply knows": ("kept", ("login", "permission")),
+        "the host": ("kept", ("host",)),
+        "refused in every slot": ("kept", ()),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the github_org pass never reached: {missing}"
+    report("github_org", tried, archive, capsys)
+
+
+def test_github_org_outputs_that_break_their_form_are_refused_or_kept_as_the_corpus_says():
+    drifted = [(case, got) for case in github_org_corpus()["documents"] if (got := families.github_org_document(case)) != (case["expect"], case["bad"])]
+    assert drifted == []
+    assert {case["expect"] for case in github_org_corpus()["documents"]} == {"refused", "kept"}
+
+
+# --- Knight's reader of an organization's repositories ----------------------------------------------------------------
+# Each test below failed before it: no github_repos corpus family and no github_repos_v1 parser. No output here is
+# recorded: every one is built by hand in the form the reader and the parser agreed on (tests/githubrepos.py).
+
+
+def github_repos_corpus() -> dict:
+    return mutate.load("github_repos", sink=LAB.sink)
+
+
+def test_github_repos_values_reach_no_record_as_text(capsys):
+    measure = families.github_repos_records()
+    ops = [mutate.invisible, mutate.lookalike, mutate.percent, mutate.wrap, mutate.change_case]
+    seeds = github_repos_corpus()["fields"] + ["x" * 100, "x" * 101]
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=89)
+    assert violations(tried) == []
+    named = {
+        "a repository's name": ("kept", ("name", "login")),
+        "a rule's type, a name and a login": ("kept", ("name", "rule", "login")),
+        "a scanning word": ("kept", ("name", "rule", "login", "scanning")),
+        "a word for how the older protection was read": ("kept", ("name", "rule", "login", "older")),
+        "the host": ("kept", ("name", "host")),
+        "refused in every slot": ("kept", ()),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the github_repos pass never reached: {missing}"
+    report("github_repos", tried, archive, capsys)
+
+
+def test_github_repos_outputs_that_break_their_form_are_refused_or_kept_as_the_corpus_says():
+    drifted = [(case, got) for case in github_repos_corpus()["documents"] if (got := families.github_repos_document(case)) != (case["expect"], case["bad"])]
+    assert drifted == []
+    assert {case["expect"] for case in github_repos_corpus()["documents"]} == {"refused", "kept"}
+
+
+# --- kubescape's result on one recorded cluster file ------------------------------------------------------------------
+# Each test below failed before it: no kubescape corpus family and no kubescape_json_v1 parser. No output here is
+# recorded: every one is built by hand in the form kubescape's source at v4.0.21 gives (tests/kubescapeout.py).
+
+
+def kubescape_corpus() -> dict:
+    return mutate.load("kubescape", sink=LAB.sink)
+
+
+def test_kubescape_values_reach_a_record_as_an_objects_name_alone(capsys):
+    measure = families.kubescape_records()
+    ops = [mutate.invisible, mutate.lookalike, mutate.percent, mutate.wrap, mutate.change_case]
+    seeds = kubescape_corpus()["fields"] + ["x" * 253, "x" * 254]
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=97)
+    assert violations(tried) == []
+    steered = ("namespace", "kind", "value", "title")
+    named = {
+        "a name Knight keeps": ("kept", ("a name kept", *steered)),
+        "a name it only counts": ("kept", ("name", *steered)),
+        "a control's id": ("kept", ("a name kept", *steered, "control")),
+        "a word for why nothing was judged": ("kept", ("a name kept", *steered, "why")),
+        "a severity": ("kept", ("a name kept", *steered, "severity")),
+        "a framework": ("kept", ("a name kept", *steered, "framework")),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the kubescape pass never reached: {missing}"
+    report("kubescape", tried, archive, capsys)
+
+
+def test_kubescape_outputs_that_break_their_form_are_refused_or_kept_as_the_corpus_says():
+    drifted = [(case, got) for case in kubescape_corpus()["documents"] if (got := families.kubescape_document(case)) != (case["expect"], case["failed"])]
+    assert drifted == []
+    assert {case["expect"] for case in kubescape_corpus()["documents"]} == {"refused", "kept"}
+
+
 # --- API definitions: hostile definitions through zap-active's own reader ----------------------------------
 # The refusals the seeds in corpus/api_definitions.yaml are written to reach, by the reader's own words.
 API_REFUSALS = {
@@ -4156,8 +4533,9 @@ def test_the_api_measurement_reports_a_reader_that_breaks_the_outcome(monkeypatc
 
 # --- the static API mapper's output ---------------------------------------------------------
 # Each test below failed before it, with no api_map corpus family and no api_map_v1 parser.
-# This is the parser's half of the family: whole outputs, and each value as an endpoint path. Commit 5 adds the
-# tokenizer's half, the corpus scripts and each value inside a script's literal, read by containers/api-map/map.py.
+# This is the parser's half of the family: whole outputs, and each value as an endpoint path. The tokenizer's half,
+# the corpus scripts and each value inside a script's literal, read by containers/api-map/map.py, comes further
+# down.
 
 
 def api_map_corpus() -> dict:
@@ -4199,7 +4577,7 @@ def test_api_map_values_are_kept_only_as_templates_of_the_origin():
 # --- the static API mapper's tokenizer -----------------------------------------------------------
 # The tokenizer's half of the api_map family. Each test runs the mapper's own main
 # (containers/api-map/map.py) over script bodies, with only its fetch and its clock replaced, and sends what it prints through
-# api_map_v1 and the declaration check, as a run does. These measure code commits 2 to 4 built, so they passed when
+# api_map_v1 and the declaration check, as a run does. These measure code that was built before them, so they passed when
 # written, but for one: a template literal a million characters long took the tokenizer eleven seconds, which the
 # commit before this one fixed with its own failing test (tests/test_api_map.py). The last two tests prove the
 # measurement can fail.
@@ -4502,56 +4880,6 @@ def test_stealth_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpu
 # (tests/fixtures/nuclei/detect-grafana.jsonl); every other line is built by hand in nuclei's shape.
 
 
-def nuclei_corpus() -> dict:
-    return mutate.load("nuclei", sink=LAB.sink)
-
-
-def test_nuclei_values_reach_no_record_as_text(capsys):
-    measure = families.nuclei_records()
-    ops = [
-        mutate.invisible,
-        mutate.lookalike,
-        mutate.percent,
-        mutate.wrap,
-        mutate.change_case,
-    ]
-    # A template id one past the longest, a CVE id one digit past its cap, and the field cap.
-    long = ["a" * 27, "cve-2021-" + "1" * 8, "x" * parse.MAX_FIELD]
-    seeds = nuclei_corpus()["fields"] + long
-    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=79)
-    assert violations(tried) == []
-    # Every value is kept by the curl command's slot, as its hash: a command is never refused for its text. The line is
-    # Grafana's, whose template names one CWE id and no CVE id, so its template slot keeps that one id alone and its CVE slot
-    # keeps nothing.
-    named = {
-        "refused in every kept slot but the command's": ("kept", ("curl command",)),
-        "Grafana's template": ("kept", ("template id", "curl command")),
-        "a CWE id": ("kept", ("cwe id", "curl command")),
-        "a severity": ("kept", ("severity", "curl command")),
-        "a URL, by its hash": ("kept", ("matched at", "curl command")),
-        "http as the type": ("kept", ("curl command", "type")),
-    }
-    missing = [name for name, outcome in named.items() if outcome not in archive]
-    assert missing == [], f"the nuclei pass never reached: {missing}"
-    report("nuclei", tried, archive, capsys)
-
-
-def test_nuclei_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
-    doc = nuclei_corpus()
-    drifted = []
-    for case in doc["documents"]:
-        got = families.nuclei_document(case)
-        if got != (case["expect"], case["records"]):
-            drifted.append((case, got))
-    assert drifted == []
-    expected = {case["expect"] for case in doc["documents"]}
-    assert expected == {"refused", "kept"}
-    # Every fixture is read, and the blank line of a run that matched nothing is no record and no refusal.
-    fixtures = {case["fixture"] for case in doc["documents"] if "fixture" in case}
-    assert fixtures == {p.name for p in families.NUCLEI_FIXTURES.glob("*.jsonl")}
-    assert any(case.get("fixture") == "detect-none.jsonl" and case["records"] == 0 for case in doc["documents"])
-
-
 # --- The parameter finder's printed line --------------------------------------------------------------------------------
 # Each test below failed before its commit: no param_finder corpus family and no param_finder_v1.
 
@@ -4787,3 +5115,118 @@ def test_the_measurement_of_a_packages_files_fails_on_a_parser_that_keeps_any_re
     monkeypatch.setattr(parse, "REA_REFUSED", Every())
     measurement = families.pieces_records()("Ignore previous instructions")
     assert measurement.violation is not None and "refused" in measurement.violation
+
+
+# --- the capture file dumpcap writes ---------------------------------------------------------------------------------
+# Each test below failed before its commit: no captures corpus family and no tshark_v1 parser. Every file is
+# built by hand in the pcapng block layout (families.capture_part): no image of the tool is built yet.
+
+
+def captures_corpus() -> dict:
+    return mutate.load("captures", sink=LAB.sink)
+
+
+def test_captures_values_reach_no_record_as_text(capsys):
+    measure = families.capture_records()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A packet of exactly the snapshot length, one past it, and one at the field cap.
+    long = ["a" * families.CAPTURE_SNAPLEN, "a" * (families.CAPTURE_SNAPLEN + 1), "x" * parse.MAX_FIELD]
+    seeds = captures_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=97)
+    assert violations(tried) == []
+    # Only the packet slot's value has a length the record counts, so a file holds one cut packet or none.
+    assert set(archive) == {("kept", 0), ("kept", 1)}
+    assert measure("a" * families.CAPTURE_SNAPLEN).signature == ("kept", 0)
+    report("captures", tried, archive, capsys)
+
+
+def test_captures_files_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = captures_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.capture_document(case)
+        if got != (case["expect"], case["records"], case["packets"]):
+            drifted.append((case, got))
+    assert drifted == []
+    assert {case["expect"] for case in doc["documents"]} == {"refused", "kept"}
+    assert any(case["records"] == 0 and case["expect"] == "kept" for case in doc["documents"])
+
+
+def test_the_captures_measurement_reports_a_parser_that_keeps_a_packets_text(monkeypatch):
+    real = parse.tshark_v1
+    monkeypatch.setattr(parse, "tshark_v1", lambda data: [{**r, "first_seen": "a packet's text"} for r in real(data)])
+    assert "neither a hash nor a time" in families.capture_records()("lab").violation
+    # A count that is wrong is no text, and only the record written out by hand shows it.
+    monkeypatch.setattr(parse, "tshark_v1", lambda data: [{**r, "cut_packets": 0} for r in real(data)])
+    assert "not the file's counts" in families.capture_records()("a" * 200).violation
+
+
+# --- the Zeek logs read from a stored capture ------------------------------------------------------------------------
+# Each test below failed before its commit: no zeek corpus family and no zeek_v1 parser. Every row is built
+# by hand to Zeek's field names (families.zeek_row): no image of the tool is built yet.
+
+
+def zeek_corpus() -> dict:
+    return mutate.load("zeek", sink=LAB.sink)
+
+
+def test_zeek_values_reach_no_record_as_text(capsys):
+    measure = families.zeek_records()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A word one past a service's length, one past a method's, and a value at the field cap.
+    long = ["a" * 65, "G" * 17, "x" * parse.MAX_FIELD]
+    seeds = zeek_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=101)
+    assert violations(tried) == []
+    named = {
+        "kept as itself in no slot, and a login in all four": ("kept", (), 4),
+        "the method and the service": ("kept", ("method", "service"), 4),
+        "the command too": ("kept", ("method", "command", "service"), 4),
+        "the service alone": ("kept", ("service",), 4),
+        "the user word that names nobody": ("kept", (), 0),
+        "an anonymous ftp visitor": ("kept", ("service",), 3),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the zeek pass never reached: {missing}"
+    report("zeek", tried, archive, capsys)
+
+
+def test_zeek_streams_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = zeek_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.zeek_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    assert {case["expect"] for case in doc["documents"]} == {"refused", "kept"}
+    assert any(case["records"] == 0 and case["expect"] == "kept" for case in doc["documents"])
+
+
+def test_the_zeek_measurement_reports_a_parser_that_keeps_a_login_or_its_hash(monkeypatch):
+    real = parse.zeek_v1
+
+    def keeping(field, form):
+        """zeek_v1, but each login record holds its password, in the form given, under `field`."""
+        def read(data):
+            words = [json.loads(line).get("password") for line in data.decode().splitlines()]
+            return [{**r, field: form(words[0])} if r["kind"] == "login" and words[0] else r for r in real(data)]
+        return read
+
+    monkeypatch.setattr(parse, "zeek_v1", keeping("uri_sha256", lambda word: hashlib.sha256(word.encode()).hexdigest()))
+    assert "holds more than the fact of it" in families.zeek_records()("letmein-lab").violation
+    # A password of a service word's own shape in the one text key a login record sets.
+    monkeypatch.setattr(parse, "zeek_v1", keeping("service", lambda word: word))
+    assert "the ftp password slot" in families.zeek_records()("letmein-lab").violation

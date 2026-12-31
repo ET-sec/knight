@@ -751,7 +751,7 @@ def test_check_says_so_when_the_chain_cannot_be_read_a_second_time(home, tmp_pat
     assert plan.against_chain(doc)["problems"] == ["the audit chain cannot vouch for the plan's inputs: disk gone"]
 
 
-# --- review findings, second pass -----------------------------------------------------
+# --- second pass -----------------------------------------------------
 
 
 def test_planning_again_after_a_halt_records_the_plan_anew_and_it_runs(home, tmp_path, keys, capsys, docker):
@@ -892,7 +892,7 @@ def test_check_says_so_when_the_chain_disappears_while_read(home, tmp_path, keys
     assert "disappeared" in plan.against_chain(doc)["problems"][0]
 
 
-# --- review findings, round two -------------------------------------------------------
+# --- third pass -------------------------------------------------------
 
 
 def test_planning_while_a_claimed_job_runs_is_refused_until_it_finishes_or_a_halt(home, tmp_path, keys, capsys):
@@ -1260,7 +1260,7 @@ def test_the_chain_views_show_a_claim_and_a_spend_inside_a_start(home, tmp_path,
     assert lines[2] == f"entry 2: call_started scout naabu juice-shop.lab.test; claims {doc['sha256'][:12]} rank 1 run r9"
 
 
-# --- review findings, round two mutants ------------------------------------------------
+# --- third pass, mutants ------------------------------------------------
 
 
 def _chain(*specs):
@@ -1418,7 +1418,7 @@ def test_a_candidate_recorded_without_exec_sha256_reads_plan_again(home, tmp_pat
 
 
 def test_the_relay_entry_kinds_are_in_no_fact_and_a_signed_plan_batch_survives_the_first_pyrit_call(home):
-    # M5 PR2 2.3, failed before it: modelpipe.py did not exist, and NO_FACT named neither kind. A tool's model calls
+    # Failed before: modelpipe.py did not exist, and NO_FACT named neither kind. A tool's model calls
     # are written between its plan's head and its later calls, and each says what a model was asked and answered, by
     # hash and count, nothing a plan is made from; a batch signed for a plan must survive the first such call.
     from knight import modelpipe
@@ -1431,7 +1431,7 @@ def test_the_relay_entry_kinds_are_in_no_fact_and_a_signed_plan_batch_survives_t
     assert decision.moved(audit.read("lab-001"), {"seq": head["seq"], "hash": head["hash"]}) == []
 
 
-# --- the targets a finished sweep found nothing open on (absence-audit row 6) -------------------------------------------
+# --- the targets a finished sweep found nothing open on -------------------------------------------
 
 
 def _recorded(nodes=(), edges=(), done=(("naabu", "top1000"),), targets=("a.lab.test",), **scope_fields):
@@ -1562,3 +1562,15 @@ def test_only_a_port_the_rules_are_done_with_is_passed_over():
 def test_a_port_another_call_got_an_answer_from_was_looked_at(node, said):
     reached = {"id": "x", "host": "host:a.lab.test", "address": "10.0.0.5", "port": 3000, **node}
     assert decision.passed_over(_asked(_port(None, None), reached)) == said
+
+
+@pytest.mark.parametrize("lane, tool", [("ai", "garak"), ("mcp", "mcp-scan"), ("infra", "nuclei"), ("identity", "jwt_tool"), ("emulate", "invoke-atomic")])
+def test_a_port_a_finished_call_asked_is_never_said_to_be_one_no_rule_took(lane, tool):
+    """Failed before for the last three: the loop named the port and ended with a gap, though a call had asked the service there."""
+    node = {"kind": "service", "host": "host:a.lab.test", "address": "192.0.2.10", "port": 2222, "protocol": "tcp", "state": "open", "name": "ssh",
+            "basis": {"service": "probed"}}
+    recorded = {"graph": {"nodes": [node]}, "done": [], "scope": {"targets": ["a.lab.test"], "excluded": [], "flagged_decoys": []}}
+    assert decision.passed_over(recorded) == [{"target": "a.lab.test", "ports": [2222]}]
+    job = {"lane": lane, "tool": tool, "target": "a.lab.test", "inputs": {"port": 2222}}
+    assert decision.passed_over({**recorded, "done": [job]}) == []
+    assert decision.passed_over({**recorded, "done": [{**job, "inputs": {"port": 22}}]}) == [{"target": "a.lab.test", "ports": [2222]}]

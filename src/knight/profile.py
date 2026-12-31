@@ -52,7 +52,7 @@ from typing import Any
 
 import yaml
 
-from knight import accountsource, confine, frames, layout, onekey, parsers, wire
+from knight import accountsource, confine, emulate_screen, frames, layout, onekey, parsers, wire
 from knight.gate import repo_root
 
 SLOT = re.compile(r"^\{([a-z_.]+)\}$")
@@ -163,8 +163,8 @@ CANARY_DOC_SLOT = "ai.canary_doc"
 KNOWN_SLOTS |= {CANARY_DOC_SLOT}
 # The account slots: the typed sign-in step of the accounts entry of the signed scope that the call's top-level
 # `account` names, and the Host header built for that entry's target. Only the harness fills them, from the signed
-# scope and never from the call, and only for a web lane profile that takes its key on standard input
-# (credential_delivery: stdin). The run loop fills them (run.account_slots). The password field's slot is named
+# scope and never from the call, and only for a profile of the account route's table whose kind is password that takes
+# its key on standard input (credential_delivery: stdin). The run loop fills them (run.account_slots). The password field's slot is named
 # pass_field, since a slot whose name holds a key word reads as a key passed in argv (scripts/check_repo.py
 # check_key_delivery); it carries the name of the form field, never the password.
 ACCOUNT_SLOTS = frozenset({"account.kind", "account.path", "account.username_field", "account.pass_field",
@@ -188,6 +188,18 @@ KNOWN_SLOTS |= {OBTAIN_FORM_SLOT}
 CONFIRM_TOOL = "confirm"
 CONFIRM_SLOTS = frozenset({"confirm.path", "confirm.host_header"})
 KNOWN_SLOTS |= CONFIRM_SLOTS
+# The emulate lane's slots: the Atomic test an atomic_ref input names, and the base64
+# body of the host's ssh-ed25519 public key, from the signed scope's emulation_hosts entry the call's target names, the
+# one key the session trusts. No slot is named with the word key.
+ATOMIC_SLOTS = frozenset({"atomic.technique", "atomic.guid"})
+EMULATE_HOST_SLOT = "emulate.ssh_host"
+EMULATE_SLOTS = ATOMIC_SLOTS | {EMULATE_HOST_SLOT}
+KNOWN_SLOTS |= EMULATE_SLOTS
+# The capture profile's slots (run.capture_slots): the interface of the signed scope's capture sensor the
+# call names, and the capture filter the harness builds from the ranges of the segments that hold the call's address.
+# Only the harness fills them, never the call, and only for the one profile that records traffic (records_traffic).
+SENSOR_SLOTS = frozenset({"sensor.interface", "sensor.filter"})
+KNOWN_SLOTS |= SENSOR_SLOTS
 NAME = re.compile(r"[a-z0-9_-]+")
 # A finding input names a finding by its id (findings.finding_id), and nothing else.
 INPUT_TYPES = {"enum", "port", "int", "port_list", "finding"}
@@ -198,6 +210,27 @@ FINDING_ID = re.compile(r"F-[0-9a-f]{24}")  # matched in full, so a trailing new
 # tool starts and hands it to the tool on stdin.
 INPUT_TYPES |= {"sha256"}
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")  # matched in full, so upper case or a trailing newline never passes
+# A capture_ref input pins a stored capture by its SHA-256: the recording a finished capture call of the
+# engagement left as sealed evidence. The harness opens the seal in memory (run.capture_member) and sends the bytes as
+# input frames, as a sha256 input's are, and never writes them: a recording can hold logins, and inputs/ is plaintext
+# that outlives the engagement. Its cap is the most the capture parser reads (parse.MAX_INPUT, held equal by
+# tests/test_profile.py), since a larger capture has no record to name it.
+INPUT_TYPES |= {"capture_ref"}
+CAPTURE_REF_LANE = "capture"
+MAX_CAPTURE_BYTES = 16 * 1024 * 1024
+# A capture_ref input may also stand inside one word of a template: as the value of a script variable the tool takes as
+# `<name>=<value>`, as Zeek sets its script's KnightRows::capture. VALUE_SLOT is that one shape, a name of
+# letters, digits, underscores and `::`, an equals sign, then the input's whole slot; validate lets it stand only around
+# a capture_ref input, whose value is 64 hex digits, so the word never reads as a flag and never splits in two.
+VALUE_SLOT = re.compile(r"^([A-Za-z][A-Za-z0-9_]*(?:::[A-Za-z][A-Za-z0-9_]*)*=)\{(inputs\.[a-z_]+)\}$")
+# A sensor_ref input names one capture sensor of the signed scope's capture_sensors by its name, and nothing else: the
+# harness takes the interface and the daemon from that entry (run.capture_slots, run.call_daemon). The same words the
+# scope schema gives a sensor's name (scope.SENSOR_NAME, held equal by tests/test_profile.py).
+INPUT_TYPES |= {"sensor_ref"}
+SENSOR_REF = re.compile(r"[a-z][a-z0-9-]{0,30}")  # matched in full, so a trailing newline never passes
+# How much of each packet a capture call may ask to keep, the gate's two keep words (policy/gate.rego keep_within), with
+# the snapshot length each one passes to dumpcap. 262144 is the most dumpcap keeps of a packet.
+CAPTURE_SNAPLEN = {"first_128_bytes": "128", "full": "262144"}
 # An mcp_server_ref input names another MCP server of the signed scope's mcp_servers by its id, and nothing else: the
 # harness takes the id from that entry (run.foreign_servers) and refuses one no entry, or more than one, has. The scope
 # schema sets no pattern for an id, so this is Knight's own, and containers/mcpfuzz/fuzz.py holds the same one (SERVER_ID).
@@ -242,6 +275,16 @@ BRIEF_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")  # matched in full, so a trailin
 # passes the label and {ai.obtain_form}, the form that entry signs, so args_sha256 binds both, and the gate reads the label
 # from the input, which is why it is named obtain.
 INPUT_TYPES |= {"obtain_ref"}
+# A token_check_ref input names a token_checks entry of the signed scope by its id, in
+# the form scope.TOKEN_CHECK_ID holds an id to, copied so this module does not load scope.py; a test holds them equal.
+# It never carries the path a jwt_tool live call sends its tokens to or the canary an authorized reply holds: the
+# harness reads both from the signed entry into IDENTITY_SLOTS (run.token_check_slots), so no text a caller wrote
+# reaches a request. A profile with such an input takes no default for it and passes both slots in every argument
+# template, and only such a profile may name them (_validate_named_by_call, _refused_identity_slots).
+INPUT_TYPES |= {"token_check_ref"}
+TOKEN_CHECK_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")  # matched in full, so a trailing newline never passes
+IDENTITY_SLOTS = frozenset({"identity.path", "identity.canary"})
+KNOWN_SLOTS |= IDENTITY_SLOTS
 OBTAIN_INPUT = "obtain"
 OBTAIN_LABEL = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")  # matched in full, so a trailing newline never passes
 OBTAIN_LABEL_MAX = 56
@@ -275,6 +318,22 @@ STEP_ROLES = frozenset({"button", "checkbox", "link", "menuitem", "option", "rad
 # holds it to parse.CALLBACK_TOKEN.
 STEP_TOKEN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
 STEP_TOKEN_REFUSED = "holds a callback token's shape, which a step may not carry"
+# A sign-in walk's job is three plain text inputs, the client, its registered redirect and
+# the checks to make as one comma-joined word, which a person writes, never the advisor (advisor.PERSON_WRITTEN). Plain
+# text, so that a finished walk is a job graph.py reads like any other.
+# Each is checked here by the grammar containers/oidcflow/oidcflow.py job_refusal checks again in the image and passed as one argv
+# word, so args_sha256 binds it. oidcflow.py runs in the image and is not imported here, so its words are written again,
+# and tests/test_oidcflow.py runs both checks over one table, tests/fixtures/oidcflow/jobs.json.
+FLOW_TYPES = ("flow_client", "flow_redirect", "flow_checks")
+FLOW_INPUTS = {"flow_client": "client_id", "flow_redirect": "redirect", "flow_checks": "checks"}  # each type's input in a job
+INPUT_TYPES |= set(FLOW_TYPES)
+FLOW_CHECKS = ("redirect", "state", "pkce", "nonce", "audience")  # oidcflow.CHECKS
+FLOW_CHECKS_WORD = re.compile(r"[a-z]+(,[a-z]+)*")  # oidcflow.CHECKS_WORD
+FLOW_CLIENT = re.compile(r"[A-Za-z0-9._-]{1,128}")  # oidcflow.CLIENT
+FLOW_REDIRECT_MAX = 2048  # oidcflow.REDIRECT_MAX
+_FLOW_LABEL = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
+FLOW_REDIRECT = re.compile(rf"(https?)://({_FLOW_LABEL}(\.{_FLOW_LABEL})*\.test)(:(?P<port>[1-9][0-9]{{0,4}}))?"
+                           r"(/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)")  # oidcflow.REDIRECT
 # A workflow's step list: a workflow_steps input takes the workflow
 # grammar browse.py read_steps checks with workflow=True: sign_in first and once, an open next, and fill steps that type
 # a value into a field by its role and accessible name. A steps input, the browse profile's, never takes either. Both
@@ -327,6 +386,17 @@ PATHS_MAX_PATH = 256  # stealth.py MAX_PAGE_PATH, parse.MAX_FIELD
 # feeds them to the tool's standard input, so no template names the input and no argument tells the tool about it.
 INPUT_TYPES |= {"artifact"}
 SEED_FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+# An atomic_ref input names one Atomic Red Team test as <technique>/<guid>, the technique
+# and auto_generated_guid run.ps1 holds a test to, and nothing else: the harness matches it against the invoke-atomic
+# image's allowlist (containers/invoke-atomic/allowlist.yaml) before anything is claimed and fills {atomic.technique} and
+# {atomic.guid}, the two slots parse.atomic_check reads back, from it.
+INPUT_TYPES |= {"atomic_ref"}
+ATOMIC_REF = re.compile(r"T[0-9]{4}(?:\.[0-9]{3})?/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# An operation_ref input names one Caldera operation by its id, a UUID in lower case:
+# the one whose event logs the caldera-import client reads, which the client holds to the same form. It takes no
+# default, since the call names the operation.
+INPUT_TYPES |= {"operation_ref"}
+OPERATION_REF = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # The members a seeded read never writes: one that holds a credential, a login, an address mail goes to
 # or what the user may do, since the canary cannot be taken back and would lock the test account out or change its rights.
 # A name is read in its words, split at _, digits and capitals, and whole with those taken out.
@@ -383,11 +453,23 @@ DEFAULT_ISOLATION = "runc"
 # The one lane whose calls read an artifact the signed scope lists and never a target (daemons.RE, policy/gate.rego
 # artifact_call), what such a call says its subject is, and the network it runs on, none (container.NONE).
 ARTIFACT_LANE = "re"
+# The lane whose calls read one recorded cluster file, on the lanes daemon with no network, and the field that names what a call of
+# either lane reads, by its SHA-256, in place of a target. The field's name is the call's subject_kind too.
+CLUSTER_LANE = "cluster-audit"
+FILE_LANES = {ARTIFACT_LANE: "artifact", CLUSTER_LANE: "cluster_file"}
+# The lane whose calls name a cloud account, tenant or organization of the signed scope, and the one kind the gate reads for it.
+CLOUD_LANE, CLOUD_SUBJECT = "cloud-audit", "cloud_subject"
 ARTIFACT_SUBJECT = "artifact"
 ARTIFACT_NETWORK = "none"
 # The input types a profile of lane re may name beside its artifact: words and numbers of the profile's own, never a file.
 ARTIFACT_PLAIN = ("enum", "int", "word_set")
 ISOLATION_CLASSES = ("runc", "gvisor", "vm")
+# A profile that names `network: none` runs with no network at all: container.NONE,
+# with no guard, no address and no port, since it opens nothing. It is the key's one value, so the key only ever takes
+# the network away; every other profile runs behind its guard. The target is still resolved, screened and gated.
+NO_NETWORK = "none"
+# What a profile with no network may not carry: each is a way out, or needs one.
+NEEDS_NETWORK = ("egress_port", "proxy", "broker", "resolve_argv", "model_pipe", "conversations", "family_args")
 # The address families a call may connect over. A profile serves family 6 only when it names its family 6
 # arguments under `family_args`, which go right after the binary in every template and in the list scan; family 4 is
 # every profile's and takes none, so a family 4 command line is the one it was before.
@@ -398,6 +480,8 @@ FAMILY_ARGS_KEYS = ("6",)
 # for one family never covers a call of the other, though approval.BOUND and batch.BOUND hold no family. A standing entry
 # holds no args_sha256: it covers whichever family its target matches, limited by the scope's address_families.
 FAMILY_MARKER = "knight:address_family=6"
+# What args_sha256 hashes ahead of a capture call's command line, with the id of the sensor's daemon after it.
+SENSOR_MARKER = "knight:sensor_daemon="
 # The tools whose output member may arrive as an empty member frame (frames.py, version 2), as lane/tool: a run that
 # finds nothing writes nothing. Each other tool's member must carry a body.
 MAY_BE_EMPTY_TOOLS = frozenset({"scout/naabu"})
@@ -415,6 +499,16 @@ LETTER_FLAGS = {"nmap": "-s"}
 # before one names the target (_validate_one_target).
 TARGET_SLOTS = ("{resolved_ip}", "{target}", "{replay.host_header}", "{account.host_header}", "{confirm.host_header}", "{ai.host_header}",
                 "{mcp.server_name}", "{osint.url}", "{broker.url}", "{proxy.url}", "{oast_listener}", "{subject}")
+# The reviewed template sets of nuclei's image, one folder each under containers/nuclei/templates/,
+# the same three containers/nuclei/scan.py runs and the build's Go screen, containers/nuclei/screen/, reads (tests/test_nuclei_folder.py holds
+# the three equal).
+# The gate classes a nuclei call by its catalog profile and never reads the argv, so a nuclei profile is the catalog
+# profile of its own name and runs that set alone (_validate_nuclei): a scan class profile never runs an exploit set.
+NUCLEI_TOOL = ("infra", "nuclei")
+NUCLEI_SET_FLAG = "--set"
+# The image's wrapper (containers/nuclei/scan.py), the one reader of NUCLEI_SET_FLAG: a profile that ran nuclei itself could name
+# another set with nuclei's own -t, whatever --set it kept.
+NUCLEI_WRAPPER = "/opt/knight/scan.py"
 # What `knight plan --estimate` may read from a profile (docs/decisions/0017-model-providers-and-advisor.md).
 ESTIMATE_KEYS = {"requests_at_least", "requests_at_most", "more_when", "bytes_out_per_request_max"}
 # The broker map an osint profile may name (GA-297), and the slot only such a profile may use: the address its tool
@@ -505,17 +599,7 @@ MAX_ATLAS_IDS = 16
 ATLAS_LANES = frozenset({"ai", "mcp"})
 
 
-# The reviewed template sets of nuclei's image, one folder each under containers/nuclei/templates/: detect alone,
-# the same containers/nuclei/scan.py runs and the build's Go screen, containers/nuclei/screen/, reads (tests/test_nuclei_folder.py holds
-# the three lists equal).
-# The gate classes a nuclei call by its catalog profile and never reads the argv, so a nuclei profile is the catalog
-# profile of its own name and runs that set alone (_validate_nuclei): a scan class profile never runs an exploit set.
-NUCLEI_TOOL = ("infra", "nuclei")
-NUCLEI_SETS = ("detect",)
-NUCLEI_SET_FLAG = "--set"
-# The image's wrapper (containers/nuclei/scan.py), the one reader of NUCLEI_SET_FLAG: a profile that ran nuclei itself could name
-# another set with nuclei's own -t, whatever --set it kept.
-NUCLEI_WRAPPER = "/opt/knight/scan.py"
+NUCLEI_SETS = ("detect", "default-logins", "kev-verify")
 
 
 class ProfileError(Exception):
@@ -644,6 +728,11 @@ class Profile:
         return None if name is None else self.values(inputs)[name]
 
     @property
+    def no_network(self) -> bool:
+        """Whether the profile's tool runs with no network at all (validate checks the key); False means behind its guard."""
+        return self.data.get("network") == NO_NETWORK
+
+    @property
     def tmp_mb(self) -> int:
         """Megabytes of the in-memory /tmp, the tool's only writable place; it counts against the memory limit."""
         return int(self.data.get("tmp_mb", DEFAULT_TMP_MB))
@@ -652,6 +741,11 @@ class Profile:
     def network(self) -> str | None:
         """The profile's `network` key, none alone, or None for a profile whose tool runs behind a guard (_validate_network)."""
         return self.data.get("network")
+
+    @property
+    def cluster_input(self) -> str | None:
+        """The name of the one input that names a recorded cluster file, for a profile of lane cluster-audit; else None."""
+        return next((name for name, spec in self.data["inputs"].items() if spec["type"] == "sha256"), None) if self.data["lane"] == CLUSTER_LANE else None
 
     @property
     def artifact_input(self) -> tuple[str, int] | None:
@@ -704,11 +798,13 @@ class Profile:
                     raise ProfileError(f"{name} {value!r} is not a whole number from {low} to {high}")
             if kind == "finding" and not (isinstance(value, str) and FINDING_ID.fullmatch(value)):
                 raise ProfileError(f"{name} {value!r} is not a finding id: F- and 24 lower-case hex digits")
-            if kind in ("sha256", "artifact") and not (isinstance(value, str) and SHA256_HEX.fullmatch(value)):
+            if kind in ("sha256", "artifact", "capture_ref") and not (isinstance(value, str) and SHA256_HEX.fullmatch(value)):
                 raise ProfileError(f"{name} {value!r} is not a SHA-256: 64 lower-case hex digits")
             # Fixed words: the value may be any text a caller wrote, so the refusal quotes none of it.
             if kind == "mcp_server_ref" and not (isinstance(value, str) and MCP_SERVER_ID.fullmatch(value)):
                 raise ProfileError(f"the {name} input is not an MCP server id: a letter or digit, then up to 127 letters, digits, dots, dashes or underscores")
+            if kind == "sensor_ref" and not (isinstance(value, str) and SENSOR_REF.fullmatch(value)):
+                raise ProfileError(f"the {name} input is not a capture sensor's name: a lower-case letter, then up to 30 lower-case letters, digits or hyphens")
             if kind == "word_set" and not _word_set_ok(value, spec):
                 # Fixed words: the value may be any text a caller wrote, so the refusal quotes none of it.
                 raise ProfileError(f"the {name} input must name 1 to {spec['max_items']} different words of {', '.join(spec['values'])}, in that order")
@@ -731,6 +827,11 @@ class Profile:
             if kind == "obtain_ref" and not (isinstance(value, str) and len(value) <= OBTAIN_LABEL_MAX and OBTAIN_LABEL.fullmatch(value)):
                 raise ProfileError(f"the {name} input is not an obtain label: a lower case label of 1 to {OBTAIN_LABEL_MAX} characters, a letter, "
                                    "then letters and digits in runs joined by single hyphens")
+            if kind == "atomic_ref" and not (isinstance(value, str) and ATOMIC_REF.fullmatch(value)):
+                raise ProfileError(f"the {name} input is not an Atomic test: a technique id such as T1082, a slash, and the "
+                                   "test's guid in lower case")
+            if kind == "operation_ref" and not (isinstance(value, str) and OPERATION_REF.fullmatch(value)):
+                raise ProfileError(f"the {name} input is not a Caldera operation id: a UUID in lower case")
             if kind == "plant_ref" and not (isinstance(value, str) and PLANT_REF.fullmatch(value)):
                 raise ProfileError(f"the {name} input is not a plant call's id: 32 lower-case hex digits")
             # Fixed words: a path or a marker may be any text a caller wrote, so neither refusal quotes it.
@@ -748,8 +849,13 @@ class Profile:
                     raise ProfileError(f"{name} is required: the step list a person writes for the job")
                 # The word, never the list: argv and args_sha256 take it whole, and exec_sha256 binds its SHA-256 (binding.members).
                 value = steps_word(value, name, kind == "workflow_steps")
+            if kind in FLOW_TYPES and (why := flow_input_refusal(kind, value)) is not None:
+                raise ProfileError(f"the {name} input of a sign-in walk: {why}")
             if kind == "seed_field" and not (isinstance(value, str) and SEED_FIELD.fullmatch(value)):
                 raise ProfileError(f"the {name} input must be one JSON member name: a letter or _, then at most 63 letters, digits or _")
+            if kind == "token_check_ref" and not (isinstance(value, str) and TOKEN_CHECK_ID.fullmatch(value)):
+                raise ProfileError(f"the {name} input is not a token check's id: a lower case id of 1 to 64 letters, digits, hyphens and "
+                                   "underscores that starts with a letter")
             if kind == "seed_field" and seed_member_refused(value):
                 raise ProfileError(f"the {name} input names a member that may hold a password, a login, an email address or a role, which a seeded "
                                    "read never writes: name one every reader of the object is shown and nothing signs in or decides by")
@@ -1074,6 +1180,32 @@ def _steps_render(value: Any) -> str | None:
         return None
 
 
+def flow_input_refusal(kind: str, value: Any) -> str | None:
+    """Why oidcflow.py job_refusal would refuse `value` as the sign-in walk's input of type `kind`, in fixed words that
+    quote nothing of it, or None when it would take it."""
+    if kind == "flow_client":
+        return None if isinstance(value, str) and FLOW_CLIENT.fullmatch(value) else "client_id is 1 to 128 letters, digits, dots, hyphens and underscores"
+    if kind == "flow_redirect":
+        if not (isinstance(value, str) and len(value) <= FLOW_REDIRECT_MAX and value.isascii()):
+            return f"redirect is ASCII of at most {FLOW_REDIRECT_MAX} characters"
+        match = FLOW_REDIRECT.fullmatch(value)
+        if match is None or (match.group("port") is not None and int(match.group("port")) > 65535):
+            return "redirect is an http or https URL of a .test name, with a path and no user info, query or fragment"
+        return None
+    words = value.split(",") if isinstance(value, str) and FLOW_CHECKS_WORD.fullmatch(value) else []
+    if not (1 <= len(words) <= len(FLOW_CHECKS) and len(set(words)) == len(words) and all(w in FLOW_CHECKS for w in words)):
+        return f"checks is one to {len(FLOW_CHECKS)} of {', '.join(FLOW_CHECKS)}, each once, joined by commas with no space"
+    return None
+
+
+def flow_refusal(job: Any) -> str | None:
+    """Why oidcflow.py job_refusal would refuse a sign-in walk's three inputs, `job` mapping client_id, redirect and checks
+    to their values, or None when it would take them: the same checks, in its order."""
+    if not isinstance(job, dict) or set(job) != set(FLOW_INPUTS.values()):
+        return "the job is client_id, redirect and checks, and nothing else"
+    return next((why for kind in FLOW_TYPES if (why := flow_input_refusal(kind, job[FLOW_INPUTS[kind]])) is not None), None)
+
+
 def egress_fields(lane: Any, tool: Any, catalog_profile: Any, inputs: Any, root: Path | None = None) -> dict[str, Any]:
     """`{"egress_port": n}` for a call to a one-port profile, from its typed port input; `{}` for every other call.
 
@@ -1097,27 +1229,30 @@ def egress_fields(lane: Any, tool: Any, catalog_profile: Any, inputs: Any, root:
 
 
 def subject_fields(lane: Any) -> dict[str, str]:
-    """`{"subject_kind": "artifact"}` for a call of lane re, and `{}` for every other call but an open source
-    intelligence (OSINT) lookup, which types its own subject.
+    """`{"subject_kind": "artifact"}` for a call of lane re, `cluster_file` for one of lane cluster-audit,
+    `cloud_subject` for one of lane cloud-audit, and `{}` for every other call but an open source intelligence (OSINT) lookup, which types its own subject.
 
     The harness sets the field and drops a caller's. A host call gets none, since the gate reads a missing kind as a
     host's, so its run record and its chain entries keep the bytes they had.
     """
-    return {"subject_kind": ARTIFACT_SUBJECT} if lane == ARTIFACT_LANE else {}
+    if lane == CLOUD_LANE:
+        return {"subject_kind": CLOUD_SUBJECT}
+    return {"subject_kind": FILE_LANES[lane]} if isinstance(lane, str) and lane in FILE_LANES else {}
 
 
 def dropped_fields(lane: Any) -> tuple[str, ...]:
-    """The key a caller's call loses because no call of its lane has it: `artifact`, for every lane but re.
+    """The keys a caller's call loses because no call of its lane has them: `artifact`, for every lane but re, and `cluster_file`,
+    for every lane but cluster-audit.
 
-    The gate holds a call of lane re to a closed list of keys and a call on a host to none, so without this the record
+    The gate holds a call of either lane to a closed list of keys and a call on a host to none, so without this the record
     of a scan could name a binary the scan never read. The run loop, the queue and `knight gate check` drop it.
     """
-    return () if lane == ARTIFACT_LANE else ("artifact",)
+    return tuple(field for own, field in FILE_LANES.items() if own != lane)
 
 
 def gate_fields(call: dict[str, Any], prof: Profile | None = None) -> dict[str, str]:
     """What the gate is told of the container `call` runs in: `isolation`, the class its profile names, and, for a call
-    of lane re alone, `network_mode`, the profile's own `network` key, and `memory_record`, the record of a memory kill
+    of lane re or cluster-audit, `network_mode`, the profile's own `network` key, and, on lane re alone, `memory_record`, the record of a memory kill
     Knight trusts on knight-re (confine.MEMORY_RECORD), left out while none is ruled, so the gate refuses the call. The
     container's spec and exec_sha256 read the same key, so the gate never hears of another network than the call's.
 
@@ -1137,10 +1272,40 @@ def gate_fields(call: dict[str, Any], prof: Profile | None = None) -> dict[str, 
         except (ProfileError, TypeError):
             return {}
     named = {"isolation": prof.isolation} if "isolation" in prof.data else {}
-    if lane != ARTIFACT_LANE:
+    if lane not in FILE_LANES:
         return named
-    trusted = {} if confine.MEMORY_RECORD is None else {"memory_record": confine.MEMORY_RECORD}
+    trusted = {} if confine.MEMORY_RECORD is None or lane != ARTIFACT_LANE else {"memory_record": confine.MEMORY_RECORD}
     return named | ({"network_mode": prof.network} if prof.network is not None else {}) | trusted
+
+
+def planned_class(tool: Any, catalog_profile: Any, root: Path | None = None) -> str:
+    """The class the gate judges a call of `tool` and `catalog_profile` by, read from the catalog as gate.rego's
+    catalog_class reads it: the profile's class for a tool that lists profiles, the tool's own class for one that lists
+    none when the call names no profile.
+
+    The planner places identity exploit work on knight-net by it (daemons.planned_role), and the
+    planner's preflight, `knight gate check` and the dry run's knight-net note load no profile of their own, so they
+    read it here, as egress_fields reads a port. A call this cannot read (a tool the catalog does not hold or whose
+    status the gate does not run, a profile it does not list, a catalog that cannot be read) gets "", which plans lanes,
+    where the gate refuses identity exploit work: a slip fails closed.
+    """
+    # Imported here: knight.tools imports this module.
+    from knight import estimate, tools
+
+    try:
+        entry = tools.parse_catalog(((root or repo_root()) / "catalog" / "tools.yaml").read_bytes())[tool]
+        # As the gate reads it, and estimate._approval: a tool whose status the gate does not run has no class, and a
+        # `profiles` key holding anything but false means the tool has profiles, so its class comes from the profile
+        # named; a null, empty or non-mapping one gives no class at all.
+        if entry.get("status") not in estimate.RUNNABLE:
+            found = None
+        elif "profiles" in entry and entry["profiles"] is not False:
+            found = entry["profiles"].get(catalog_profile) if isinstance(entry["profiles"], dict) else None
+        else:
+            found = None if catalog_profile else entry.get("class")
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, KeyError, TypeError, AttributeError):
+        return ""
+    return found if isinstance(found, str) else ""
 
 
 def ai_endpoint(call: dict[str, Any], verified_scope: dict[str, Any]) -> str | None:
@@ -1177,6 +1342,64 @@ def mcp_server(call: dict[str, Any], verified_scope: dict[str, Any]) -> str | No
     if len(ids) == 1 and isinstance(ids[0], str) and ids[0]:
         return ids[0]
     return None
+
+
+# The one tool and lane a caldera_servers entry serves: the emulate lane's analyze tool, caldera-import.
+# The gate holds every emulate analyze call to caldera_server_ok, so a call of another such tool, which
+# this names no server for, is refused there.
+CALDERA_TOOL = ("emulate", "caldera-import")
+
+
+def caldera_server(call: dict[str, Any], verified_scope: dict[str, Any]) -> str | None:
+    """The id of the one caldera_servers entry of the signed scope whose target is a caldera-import call's target and
+    whose port is its egress_port, else None.
+
+    Named through scope_servers, where mcp_server is: the run loop, which drops a caller's value first (run.HARNESS_ONLY),
+    `knight gate check`, which pops it first, and the planner's preflight, whose call holds the candidate's own fields
+    alone. The gate refuses every emulate analyze call without it, so
+    zero entries or several for the target and port leave the call without one. The target is compared as written, as
+    the gate compares it, and a port matches only as a whole number on both sides, so a boolean or a float never does.
+    """
+    entries = verified_scope.get("caldera_servers")
+    port = call.get("egress_port")
+    if (call.get("lane"), call.get("tool")) != CALDERA_TOOL or not isinstance(entries, list) or type(port) is not int:
+        return None
+    ids = [e.get("id") for e in entries if isinstance(e, dict) and e.get("target") == call.get("target") and type(e.get("port")) is int and e.get("port") == port]
+    if len(ids) == 1 and isinstance(ids[0], str) and ids[0]:
+        return ids[0]
+    return None
+
+
+MODULE_CHECK = ("infra", "metasploit", "check")
+MODULE_ALLOWLIST = "containers/metasploit/allowlist.yaml"
+
+
+def module_family(call: dict[str, Any], root: Path | None = None) -> str | None:
+    """The family of the module a metasploit check names, from the one entry of containers/metasploit/allowlist.yaml whose `ref` is the call's
+    `module` input as written, else None. A caller's value is dropped first (run.HARNESS_ONLY).
+    None for a file that does not read, by the reader the Atomic allowlist has, which takes no key twice; for a module listed
+    twice; and for a family outside emulate_screen.MODULE_FAMILIES. The gate refuses a module check without a family, so each fails
+    closed. No approval binds the family by itself: a module enters by an edit under containers/metasploit/ alone, and that moves the hash an
+    approval binds only for a profile built from that folder, which the module check's profile must be, with a test."""
+    inputs = call.get("inputs")
+    module = inputs.get("module") if isinstance(inputs, dict) else None
+    if (call.get("lane"), call.get("tool"), call.get("profile")) != MODULE_CHECK or not isinstance(module, str):
+        return None
+    try:
+        doc = emulate_screen.load(((root or repo_root()) / MODULE_ALLOWLIST).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
+        return None
+    rows = doc.get("modules") if isinstance(doc, dict) and doc.get("format") == "knight-metasploit-allowlist/1" else None
+    named = [row.get("family") for row in rows if isinstance(row, dict) and row.get("ref") == module] if isinstance(rows, list) else []
+    return named[0] if len(named) == 1 and named[0] in emulate_screen.MODULE_FAMILIES else None
+
+
+def scope_servers(call: dict[str, Any], verified_scope: dict[str, Any]) -> dict[str, str]:
+    """The servers the signed scope names for a call by its target and egress_port, its mcp_server and its
+    caldera_server, and the family of the module it checks (module_family), each only when one is named, so
+    `call |= scope_servers(...)` sets what the harness names and no other key."""
+    named = {"mcp_server": mcp_server(call, verified_scope), "caldera_server": caldera_server(call, verified_scope), "module_family": module_family(call)}
+    return {key: value for key, value in named.items() if value is not None}
 
 
 def api_fields(call: dict[str, Any], verified_scope: dict[str, Any], values: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1225,7 +1448,15 @@ def fill(template: list[str], slots: dict[str, str]) -> list[str]:
     out = []
     for arg in template:
         m = SLOT.match(arg)
-        if m is None:
+        held = VALUE_SLOT.match(arg) if m is None else None
+        if held is not None and held.group(2) in slots:
+            # A capture_ref input inside its word (VALUE_SLOT): the name and its equals sign, then the input's value,
+            # which is a capture's SHA-256 and nothing else, held here beside the word it fills.
+            value = str(slots[held.group(2)])
+            if not SHA256_HEX.fullmatch(value):
+                raise ProfileError(f"slot {held.group(2)} inside a word takes a SHA-256 alone: 64 lower-case hex digits")
+            out.append(held.group(1) + value)
+        elif m is None:
             out.append(arg)
         elif m.group(1) in slots:
             value = str(slots[m.group(1)])
@@ -1239,16 +1470,17 @@ def fill(template: list[str], slots: dict[str, str]) -> list[str]:
     return out
 
 
-def args_sha256(template_argv: list[str], family: int = 4) -> str:
+def args_sha256(template_argv: list[str], family: int = 4, sensor: str | None = None) -> str:
     """The argument hash an approval binds: the argv with every slot filled but the resolved address and a plant's own
     document id ({ai.canary_doc} of a profile with no plant_ref input), which run.py fills beside the address.
 
     A family 4 call hashes the argv alone, the bytes an older Knight hashed; a family 6 call hashes it after
-    FAMILY_MARKER, so the two families never share a hash, even for a profile whose command line is the same in both.
+    FAMILY_MARKER, so the two families never share a hash, even for a profile whose command line is the same in both. A
+    capture call hashes it after SENSOR_MARKER and `sensor`, its sensor's daemon id; every other call names none.
     """
     if family not in FAMILIES:
         raise ProfileError(f"address family {family!r} is not 4 or 6")
-    hashed = list(template_argv) if family == 4 else [FAMILY_MARKER, *template_argv]
+    hashed = [*([SENSOR_MARKER + sensor] if sensor is not None else []), *([FAMILY_MARKER] if family != 4 else []), *template_argv]
     return hashlib.sha256(json.dumps(hashed, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -1336,6 +1568,33 @@ def read(lane: str, tool: str, root: Path | None = None, catalog_profile: str | 
     return Profile(data), f"profiles/{lane}/{name}", raw
 
 
+# The inputs the call names, each with what a default's refusal says the call names: the other MCP server, passed whole
+# in every template, or jwt_tool live's token check, whose signed path and canary every template takes by
+# IDENTITY_SLOTS. Either way args_sha256 binds what the call sends.
+NAMED_BY_CALL = {"mcp_server_ref": "the server", "token_check_ref": "the token check"}
+
+
+def _validate_named_by_call(name: str, spec: dict[str, Any], data: dict[str, Any]) -> None:
+    """An input of a type NAMED_BY_CALL holds takes no default, since the call names it. An mcp_server_ref is passed
+    whole in every argument template, so args_sha256 binds that value and no other. A token_check_ref is one input of
+    an identity lane profile that takes its key on standard input, and every template passes both IDENTITY_SLOTS, the
+    signed entry's path and canary, so args_sha256 binds those and the input's own text reaches no request."""
+    kind = spec["type"]
+    if kind not in NAMED_BY_CALL:
+        return
+    if "default" in spec:
+        raise ProfileError(f"{kind} input {name} takes no default; the call names {NAMED_BY_CALL[kind]}")
+    if kind == "token_check_ref":
+        if data.get("lane") != "identity" or data.get("credential_delivery") != "stdin" or [
+                other.get("type") for other in data["inputs"].values()].count(kind) != 1:
+            raise ProfileError(f"token_check_ref input {name} must be the one such input of an identity lane profile that takes its key on standard input")
+        if not all("{identity.path}" in argv and "{identity.canary}" in argv for argv in data["argv_by_profile"].values()):
+            raise ProfileError(f"token_check_ref input {name} needs {{identity.path}} and {{identity.canary}} in every argument template")
+        return
+    if not all("{inputs." + name + "}" in argv for argv in data["argv_by_profile"].values()):
+        raise ProfileError(f"{kind} input {name} must be passed in every argument template, so args_sha256 binds it")
+
+
 def validate(data: Any, lane: str, tool: str) -> None:
     if not isinstance(data, dict):
         raise ProfileError("profile is not a mapping")
@@ -1383,12 +1642,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
                 raise ProfileError(f"sha256 input {name} takes no default; the call names the hash")
             if not all("{inputs." + name + "}" in argv for argv in data["argv_by_profile"].values()):
                 raise ProfileError(f"sha256 input {name} must be passed in every argument template, so args_sha256 binds it")
-        if spec["type"] == "mcp_server_ref":
-            # The call names the other server, so args_sha256 binds that server and no other, as a whole argument.
-            if "default" in spec:
-                raise ProfileError(f"mcp_server_ref input {name} takes no default; the call names the server")
-            if not all("{inputs." + name + "}" in argv for argv in data["argv_by_profile"].values()):
-                raise ProfileError(f"mcp_server_ref input {name} must be passed in every argument template, so args_sha256 binds it")
+        _validate_named_by_call(name, spec, data)
         if spec["type"] == "objective_ref":
             # The call names the id; the harness fills {ai.objective} with that entry's text, so every template carries
             # the slot and args_sha256 binds the text an approval covers.
@@ -1422,9 +1676,10 @@ def validate(data: Any, lane: str, tool: str) -> None:
     if data.get("binary") == APIMAP_BINARY and not _names_pages(data):
         raise ProfileError("a profile that runs the browser API mapper names its page list ({" + API_MAP_PAGES_SLOT
                            + "}), so it runs behind the recording relay")
+    _validate_emulate(data, specs, lane)
     _validate_nuclei(data, lane, tool)
     slots_ok = (KNOWN_SLOTS | {f"inputs.{k}" for k in specs} | ({BROKER_SLOT} if "broker" in data else set())
-                | (PROXY_SLOTS if "proxy" in data else set())) - _refused_account_slots(data, lane)
+                | (PROXY_SLOTS if "proxy" in data else set())) - _refused_account_slots(data, lane) - _refused_identity_slots(data)
     for argv in templates:
         if not argv or argv[0] != tool:
             raise ProfileError(f"argument template must start with {tool}")
@@ -1446,7 +1701,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
                 raise ProfileError(f"slot {arg} is filled only for a profile in the mcp lane")
             if m and m.group(1) not in slots_ok:
                 raise ProfileError(f"unknown slot {arg}")
-            if "{" in arg and not m:
+            if "{" in arg and not m and not _capture_value_slot(arg, specs):
                 raise ProfileError(f"slot {arg} must be a whole argument")
     if "family_args" in data:
         _validate_family_args(data["family_args"], forbidden)
@@ -1489,7 +1744,11 @@ def validate(data: Any, lane: str, tool: str) -> None:
         raise ProfileError("cleanup must say in words how the step is undone")
     # Before the estimate, whose rule follows from the network: a profile of the wrong kind is told so, not that its floor is off.
     _validate_network(data, lane, templates, data.get("isolation", DEFAULT_ISOLATION))
-    _validate_estimate(data.get("estimate"), specs, data["argv_by_profile"], silent=data.get("network") == ARTIFACT_NETWORK)
+    if "network" in data and lane != ARTIFACT_LANE:
+        _validate_no_network(data, lane, specs, templates)
+    if lane == CLUSTER_LANE:
+        _validate_cluster(data, specs)
+    _validate_estimate(data.get("estimate"), specs, data["argv_by_profile"], silent=unguarded(data), no_network="network" in data)
     # A one-port profile names the port input its command uses, and every template must pass that input,
     # so the port the gate and the egress guard read is the port the tool is told to reach.
     if "egress_port" in data:
@@ -1560,12 +1819,12 @@ NETWORK_KEYS = ("egress_port", "proxy", "broker", "credential_delivery", "model_
 
 
 def _validate_network(data: dict[str, Any], lane: str, templates: list[list[str]], isolation: str) -> None:
-    """A profile of lane re reads one artifact, on no network, and no other lane's does either (decision 0020).
+    """A profile of lane re reads one artifact, on no network, and no other lane's profile reads one (decision 0020).
 
     `network: none` is the one value the key takes; a profile without it runs behind a guard, as every one did before
     the key. It goes with the gvisor class, which runs on no network alone, and with one artifact input, whose bytes
     reach the tool through the in-image wrapper, so the profile declares `output`. Its image is a build folder, never a
-    pinned image, so the id `knight re images export` recorded on the Mac decides what runs (M7 2.1). The input takes no default and no
+    pinned image, so the id `knight re images export` recorded on the Mac decides what runs. The input takes no default and no
     template names it: the call's `artifact` field, which the gate judges, is the artifact's name, and the harness holds
     the two equal. Beside it stand only the plain types of ARTIFACT_PLAIN: a sha256 input's member is a file of the Knight
     home that nobody signed for and the gate never judged, and the next type that reads a file is refused until a commit
@@ -1574,8 +1833,8 @@ def _validate_network(data: dict[str, Any], lane: str, templates: list[list[str]
     if "network" in data and network != ARTIFACT_NETWORK:
         raise ProfileError(f"network {network!r} is refused: the key takes {ARTIFACT_NETWORK!r} alone, and a profile without it runs behind a guard")
     if lane != ARTIFACT_LANE:
-        if "network" in data or named:
-            raise ProfileError(f"network none and an artifact input belong to lane {ARTIFACT_LANE}, whose calls read an artifact and reach nothing")
+        if named:
+            raise ProfileError(f"an artifact input belongs to lane {ARTIFACT_LANE}, whose calls read an artifact and reach nothing")
         return
     if network != ARTIFACT_NETWORK or len(named) != 1 or isolation != "gvisor" or "output" not in data:
         raise ProfileError(f"a profile of lane {ARTIFACT_LANE} names network none, isolation gvisor, one artifact input and an output manifest")
@@ -1599,22 +1858,28 @@ def _validate_network(data: dict[str, Any], lane: str, templates: list[list[str]
         raise ProfileError("a profile that reads an artifact passes the tool no target, no address and no hash: its bytes are the tool's standard input")
 
 
+def _refused_identity_slots(data: dict[str, Any]) -> frozenset[str]:
+    """IDENTITY_SLOTS for a profile with no token_check_ref input, since no signed entry fills them for it, and none for
+    one with such an input: validate takes them out of the slots it allows."""
+    inputs = data.get("inputs")
+    named = isinstance(inputs, dict) and any(isinstance(spec, dict) and spec.get("type") == "token_check_ref" for spec in inputs.values())
+    return frozenset() if named else IDENTITY_SLOTS
+
+
 def _refused_account_slots(data: dict[str, Any], lane: str) -> frozenset[str]:
-    """The account slots a profile may not name: none for a web lane profile that takes its key on standard input
-    (credential_delivery: stdin), every one of ACCOUNT_SLOTS for any other. validate takes them out of the slots it
-    allows."""
-    account_ok = lane == "web" and data.get("credential_delivery") == "stdin"
-    return frozenset() if account_ok else ACCOUNT_SLOTS
-
-
-def _account_slot(m: re.Match[str] | None, arg: str, slots_ok: set[str]) -> re.Match[str] | None:
-    """`m`, the slot match of the template argument `arg`, returned unchanged, after refusing an account slot that
-    `slots_ok` left out (_refused_account_slots): it is filled only for a web lane profile that takes its key on
-    standard input. Since ACCOUNT_SLOTS is in KNOWN_SLOTS, a slot of it is out of `slots_ok` exactly when the profile
-    is not such a profile."""
-    if m and m.group(1) in ACCOUNT_SLOTS - slots_ok:
-        raise ProfileError(f"slot {arg} is filled only for a web lane profile that takes its key on standard input")
-    return m
+    """The account and emulate slots a profile may not name. A profile of the account route's table
+    (accountsource.ROUTES) that takes its key on standard input (credential_delivery: stdin) may name the slots its row's
+    kind fills: ACCOUNT_SLOTS for a password row, EMULATE_SLOTS for an ssh_key row (run.account_slots,
+    run.emulate_slots). Every other profile may name neither. The sensor slots go to the one profile that
+    records traffic alone (records_traffic). validate takes them out of the slots it allows."""
+    kinds = {r[3] for r in accountsource.ROUTES if (r[0], r[1], r[2]) == (lane, data.get("tool"), data.get("catalog_profile"))}
+    stdin = data.get("credential_delivery") == "stdin"
+    refused = set(ACCOUNT_SLOTS | EMULATE_SLOTS)
+    if stdin and "password" in kinds:
+        refused -= ACCOUNT_SLOTS
+    if stdin and "ssh_key" in kinds:
+        refused -= EMULATE_SLOTS
+    return frozenset(refused) | (frozenset() if records_traffic(data) else SENSOR_SLOTS)
 
 
 def _validate_nuclei(data: dict[str, Any], lane: str, tool: str) -> None:
@@ -1643,6 +1908,45 @@ def _validate_nuclei(data: dict[str, Any], lane: str, tool: str) -> None:
         isinstance(data.get(k) or {}, dict) for k in ("family_args", "argv_when_set")) else []
     if any(at(extra) for extra in added):
         raise ProfileError(f"a nuclei profile names {NUCLEI_SET_FLAG} only in its argument templates, never in family_args or argv_when_set")
+
+
+def _validate_emulate(data: dict[str, Any], specs: dict[str, Any], lane: str) -> None:
+    """The emulate lane's rules. An atomic_ref input takes no default, since the call
+    names the test, and every argument template carries both atomic slots, since the harness fills them from it, so
+    args_sha256 binds the test an approval covers; a profile takes at most one. An emulate slot (EMULATE_SLOTS) is
+    refused in a profile outside the emulate lane, and an atomic slot in a profile with no atomic_ref input, whose value
+    would have nowhere to come from."""
+    # A template that is not a list is the main loop's to refuse, in its own words.
+    templates = {k: v for k, v in data["argv_by_profile"].items() if isinstance(v, list)}
+    refs = [name for name, spec in specs.items() if spec["type"] == "atomic_ref"]
+    if len(refs) > 1:
+        raise ProfileError("a profile takes at most one atomic_ref input")
+    for name, spec in specs.items():
+        if spec["type"] == "operation_ref" and "default" in spec:
+            raise ProfileError(f"operation_ref input {name} takes no default; the call names the operation")
+    for name in refs:
+        if "default" in specs[name]:
+            raise ProfileError(f"atomic_ref input {name} takes no default; the call names the test")
+        if not all(all("{" + s + "}" in argv for s in sorted(ATOMIC_SLOTS)) for argv in templates.values()):
+            raise ProfileError(f"atomic_ref input {name} needs {{atomic.technique}} and {{atomic.guid}} in every argument "
+                               "template, so args_sha256 binds the test")
+    for argv in templates.values():
+        for arg in argv:
+            m = SLOT.match(arg) if isinstance(arg, str) else None
+            if m and m.group(1) in EMULATE_SLOTS and lane != "emulate":
+                raise ProfileError(f"slot {arg} is filled only for a profile in the emulate lane")
+            if m and m.group(1) in ATOMIC_SLOTS and not refs:
+                raise ProfileError(f"slot {arg} is filled only for a profile with an atomic_ref input")
+
+
+def _account_slot(m: re.Match[str] | None, arg: str, slots_ok: set[str]) -> re.Match[str] | None:
+    """`m`, the slot match of the template argument `arg`, returned unchanged, after refusing an account slot that
+    `slots_ok` left out (_refused_account_slots): it is filled only for a profile of the account route's table of its
+    kind that takes its key on standard input. Since ACCOUNT_SLOTS and EMULATE_SLOTS are in KNOWN_SLOTS, a slot of
+    either is out of `slots_ok` exactly when the profile is not such a profile."""
+    if m and m.group(1) in (ACCOUNT_SLOTS | EMULATE_SLOTS) - slots_ok:
+        raise ProfileError(f"slot {arg} is filled only for a profile of the account route's table that takes its key on standard input")
+    return m
 
 
 def _validate_attack(ids: Any) -> None:
@@ -1820,11 +2124,14 @@ def _validate_brief_ref(data: dict[str, Any], lane: str) -> None:
 def _validate_operator_refs(data: dict[str, Any], lane: str) -> None:
     """The rules of the inputs that name an entry of the signed scope and reach the command line through their own
     argv_when_set entry alone: a brief_ref (_validate_brief_ref) and an obtain_ref (_validate_obtain_ref). It also runs
-    the rules of a steps input (_validate_steps), kept out of validate so validate stays within its recorded length."""
+    the rules of a steps input (_validate_steps), of a capture_ref input (_validate_capture_ref) and of the profile that records
+    traffic (_validate_recording), kept out of validate so validate stays within its recorded length."""
     _validate_brief_ref(data, lane)
     _validate_obtain_ref(data, lane)
     _validate_confirm(data, lane)
     _validate_steps(data)
+    _validate_capture_ref(data, lane)
+    _validate_recording(data)
     _validate_paths(data)
 
 
@@ -2220,6 +2527,31 @@ def _validate_delivery(data: dict[str, Any]) -> None:
         raise ProfileError("a profile with credential_delivery: stdin must declare reads_key_once: true, that its tool reads the key once and zeroes it")
 
 
+def _validate_no_network(data: dict[str, Any], lane: str, specs: dict[str, Any], templates: list[Any]) -> None:
+    """A profile that takes its network away: the key's one value, none of the keys that need a network, no finding to
+    replay, no address in a command line, and not in the osint lane, whose fetchers run outside the run loop."""
+    if data["network"] != NO_NETWORK:
+        raise ProfileError(f"network {data['network']!r} must be {NO_NETWORK}, the one value the key takes: a profile that names none runs behind its guard")
+    if lane == "osint":
+        raise ProfileError("network: none is refused in the osint lane, whose sources are each a lookup over the network")
+    held = [key for key in NEEDS_NETWORK if key in data]
+    if held or any(spec["type"] == "finding" for spec in specs.values()):
+        raise ProfileError(f"a profile with network: none sends nothing, so it names no {held[0] if held else 'finding input'}")
+    if any(arg == "{resolved_ip}" for argv in templates for arg in argv):
+        raise ProfileError("a profile with network: none reaches no address, so no argument template passes {resolved_ip}")
+
+
+def _validate_cluster(data: dict[str, Any], specs: dict[str, Any]) -> None:
+    """A profile of lane cluster-audit reads one recorded cluster file and reaches nothing: `network: none`, exactly one sha256 input, which
+    the run loop holds to the file the call names and the gate judged (cluster_input), an output manifest, since its bytes reach the
+    tool through the in-image wrapper, and beside it plain inputs alone, so no second file is read that nobody signed for."""
+    if data.get("network") != NO_NETWORK or "output" not in data or [spec["type"] for spec in specs.values()].count("sha256") != 1:
+        raise ProfileError(f"a profile of lane {CLUSTER_LANE} names network none, one sha256 input and an output manifest")
+    if other := [(name, spec["type"]) for name, spec in specs.items() if spec["type"] not in ("sha256", *ARTIFACT_PLAIN)]:
+        raise ProfileError(f"a profile of lane {CLUSTER_LANE} takes one recorded file and inputs of type {', '.join(ARTIFACT_PLAIN)} alone, "
+                           f"and {other[0][0]} is a {other[0][1]}")
+
+
 def _validate_output(output: Any, parsed: bool, tool: str) -> None:
     """The output manifest: one member name to `{max_bytes: N}`, the name by the frame name rule (frames.py), and for a tool
     in MAY_BE_EMPTY_TOOLS `may_be_empty: true` on a member that may arrive as an empty member frame.
@@ -2245,6 +2577,110 @@ def _validate_output(output: Any, parsed: bool, tool: str) -> None:
     # The in-image wrapper fills one member from the tool's stdout, so a second could never arrive.
     if len(output) != wire.MEMBERS:
         raise ProfileError("a profile declares exactly one output member: the in-image wrapper fills one member from the tool's stdout")
+
+
+def records_traffic(data: dict[str, Any]) -> bool:
+    """Whether `data` is the one profile that records traffic: tshark's capture class profile of the capture lane. Its
+    container alone joins its sensor's own network with NET_RAW (container.host_network_refusal, decision 0007), and it
+    is known by these three words, never by a key a profile could set."""
+    return (data.get("lane"), data.get("tool"), data.get("class")) == (CAPTURE_REF_LANE, "tshark", "capture")
+
+
+def reads_recording(data: dict[str, Any]) -> bool:
+    """Whether `data` takes a capture_ref input, so its call reads a stored recording of other people's traffic. Every container
+    is asked this, a test's own small profile with no inputs among them, so a missing key is no input and no error."""
+    return any(spec.get("type") == "capture_ref" for spec in (data.get("inputs") or {}).values())
+
+
+def unguarded(data: dict[str, Any]) -> bool:
+    """Whether no egress guard stands beside the profile's container: the one that records traffic, on its sensor host's own
+    network, which no guard can hold, and one that reads a recording, which has no network to guard. It
+    is read from what the profile does, never from a key a profile could leave out."""
+    return records_traffic(data) or reads_recording(data)
+
+
+def _capture_value_slot(arg: str, specs: dict[str, Any]) -> bool:
+    """Whether template word `arg` is VALUE_SLOT's shape around a capture_ref input of `specs`: the one slot that may
+    stand inside a word."""
+    m = VALUE_SLOT.match(arg)
+    spec = specs.get(m.group(2).removeprefix("inputs.")) if m is not None else None
+    return isinstance(spec, dict) and spec.get("type") == "capture_ref"
+
+
+def _validate_capture_ref(data: dict[str, Any], lane: str) -> None:
+    """A capture_ref input: at most one, in the capture lane alone, with a cap the harness reads no further than, no
+    default, its hash in every argument template so args_sha256 binds the one capture, and only on a profile that
+    declares output, since only a wrapped call is sent its input as frames."""
+    refs = {name: spec for name, spec in data["inputs"].items() if spec["type"] == "capture_ref"}
+    if not refs:
+        return
+    if len(refs) > 1 or lane != CAPTURE_REF_LANE:
+        raise ProfileError("a profile takes at most one capture_ref input, and only in the capture lane")
+    ((name, spec),) = refs.items()
+    if not (type(spec.get("max_bytes")) is int and 1 <= spec["max_bytes"] <= MAX_CAPTURE_BYTES):
+        raise ProfileError(f"capture_ref input {name} needs a whole-number max_bytes from 1 to {MAX_CAPTURE_BYTES}")
+    if "default" in spec:
+        raise ProfileError(f"capture_ref input {name} takes no default; the call names the capture")
+    if not all("{inputs." + name + "}" in argv or any((m := VALUE_SLOT.match(arg)) and m.group(2) == f"inputs.{name}" for arg in argv)
+               for argv in data["argv_by_profile"].values()):
+        raise ProfileError(f"capture_ref input {name} must be passed in every argument template, so args_sha256 binds it")
+    if "output" not in data:
+        raise ProfileError(f"capture_ref input {name} needs a profile that declares output: only a wrapped call is sent its input as frames")
+
+
+def _validate_recording(data: dict[str, Any]) -> None:
+    """The rules of the one profile that records traffic (records_traffic), and of a sensor_ref input, which no other
+    profile takes. No guard holds that profile's container (decision 0007), so its command line is held here word by word:
+
+    - its program is dumpcap, from the image Knight builds for it and under that image's own seccomp file
+      (RECORDING_PROGRAM), never tshark, which takes the same flags and carries every protocol decoder;
+    - its inputs name the sensor and the keep word, the two the gate judges, under those names and with no default, so a
+      call that leaves one out is refused and an approval covers what the call says;
+    - its stop_after input is a closed list of durations, so every capture ends by itself;
+    - every template is one of RECORDING_ARGV's, whole: dumpcap's interface and filter from the signed scope, the
+      snapshot length of its own keep word, the two stops, the sensor's name written into the file, and the frames to
+      standard output. So no template adds a flag that decodes, reads a file, writes one, lists or changes an interface;
+    - it declares its one output member, no larger than the capture parser reads, and names that parser (RECORDING_PARSER),
+      since a recording is kept only once the parser has shown how much of each packet it holds (run.file_capture).
+    """
+    specs = data["inputs"]
+    refs = [name for name, spec in specs.items() if spec["type"] == "sensor_ref"]
+    if not records_traffic(data):
+        if refs:
+            raise ProfileError("a sensor_ref input is only for the profile that records traffic")
+        return
+    if (data.get("binary"), data.get("build"), data.get("seccomp")) != RECORDING_PROGRAM or "image" in data:
+        raise ProfileError("the profile that records traffic runs {}, which decodes nothing, from the image built in {}/, under seccomp {}".format(
+            RECORDING_PROGRAM[0], layout.place(RECORDING_PROGRAM[1]), RECORDING_PROGRAM[2]))
+    keep = specs.get("keep", {})
+    if refs != ["sensor"] or keep.get("type") != "enum" or set(keep.get("values") or []) != set(CAPTURE_SNAPLEN) or data.get("mode_input") != "keep":
+        raise ProfileError(f"the profile that records traffic takes a sensor_ref input named sensor and a mode input named keep, of {' and '.join(CAPTURE_SNAPLEN)}")
+    stops = specs.get("stop_after", {}).get("values") if specs.get("stop_after", {}).get("type") == "enum" else None
+    if not isinstance(stops, list) or not all(isinstance(s, str) and re.fullmatch(r"duration:[1-9][0-9]{0,3}", s) for s in stops):
+        raise ProfileError("the profile that records traffic takes an enum input named stop_after, each value duration: and a whole number of seconds")
+    if "default" in specs["sensor"] or "default" in keep:
+        raise ProfileError("the sensor and keep inputs take no default; the call names both, so its approval covers both")
+    for word, argv in data["argv_by_profile"].items():
+        if argv != [CAPTURE_SNAPLEN.get(word, "") if arg == SNAPLEN else arg for arg in RECORDING_ARGV]:
+            raise ProfileError(f"the {word} template is not the one command line that records traffic (profile.RECORDING_ARGV)")
+    if "argv_when_set" in data or "family_args" in data or "resolve_argv" in data:
+        raise ProfileError("the profile that records traffic adds no word to its command line and looks no name up")
+    output = data.get("output")
+    if not isinstance(output, dict) or any(not isinstance(m, dict) or type(m.get("max_bytes")) is not int or m["max_bytes"] > MAX_CAPTURE_BYTES for m in output.values()):
+        raise ProfileError(f"the profile that records traffic declares one output member of at most {MAX_CAPTURE_BYTES} bytes, the most the capture parser reads")
+    if data.get("parser") != RECORDING_PARSER:
+        raise ProfileError(f"the profile that records traffic names the parser {RECORDING_PARSER}, without which nothing shows how much of each packet was kept, and nothing is kept")
+
+
+# The one command line that records traffic, with SNAPLEN where a template carries its keep word's snapshot length. The
+# size stop is in dumpcap's kilobytes of 1000 bytes and sits under MAX_CAPTURE_BYTES by more than one whole packet of
+# 262144 bytes, so a capture the size ended is still one the parser reads.
+SNAPLEN = "<snapshot length>"
+RECORDING_PARSER = "tshark_v1"
+RECORDING_PROGRAM = ("/usr/bin/dumpcap", "tshark", "tshark-capture")
+CAPTURE_STOP_KB = 16000
+RECORDING_ARGV = ("tshark", "-q", "-i", "{sensor.interface}", "-f", "{sensor.filter}", "-s", SNAPLEN, "-a", "{inputs.stop_after}",
+                  "-a", f"filesize:{CAPTURE_STOP_KB}", "--capture-comment", "{inputs.sensor}", "-w", "-")
 
 
 def _validate_burst(specs: dict[str, Any]) -> None:
@@ -2382,14 +2818,20 @@ def _held_spelling(arg: str) -> bool:
     return any(flag.startswith(name) for flag in REPLAY_HELD_FLAGS)
 
 
-def _validate_estimate(est: Any, specs: dict[str, Any], templates: dict[str, Any], silent: bool = False) -> None:
+def _validate_estimate(est: Any, specs: dict[str, Any], templates: dict[str, Any], silent: bool = False, no_network: bool = False) -> None:
     """What the estimate counts: a floor per mode, or the int input that caps the requests. Every profile declares one.
-    One that runs on no network (`silent`) sends nothing, so its floor is 0 in every mode."""
+    A floor is at least 1, and exactly 0 for a `silent` profile, one that records traffic or reads a recording and so
+    sends nothing: its estimate is a floor of 0 in every mode, never a cap. A profile with no network
+    (`no_network`, `network: none`) sends nothing either, and is held to the same floor in words of its own."""
     modes = set(templates)
     if not isinstance(est, dict) or not set(est) <= ESTIMATE_KEYS:
         raise ProfileError(f"profile needs an estimate mapping with keys from {sorted(ESTIMATE_KEYS)}")
     if ("requests_at_least" in est) == ("requests_at_most" in est):
         raise ProfileError("estimate needs exactly one of requests_at_least (a floor per mode) or requests_at_most (the input that caps requests)")
+    if no_network:
+        if est.get("requests_at_least") != dict.fromkeys(modes, 0) or any(type(n) is not int for n in est["requests_at_least"].values()) or len(est) != 1:
+            raise ProfileError("a profile with network: none sends no request, so its estimate is requests_at_least 0 for each mode, and nothing else")
+        return
     if "requests_at_least" in est:
         floors = est["requests_at_least"]
         # A floor is a whole number, or the name of a port_list input whose length it is.
@@ -2400,11 +2842,14 @@ def _validate_estimate(est: Any, specs: dict[str, Any], templates: dict[str, Any
             return n in scans if scans else type(n) is int and (n == 0 if silent else n >= 1)
 
         if not isinstance(floors, dict) or set(floors) != modes or not all(floor_ok(m, n) for m, n in floors.items()):
-            least = "0, since the profile runs on no network," if silent else "a whole number of at least 1, or a port_list input,"
-            raise ProfileError(f"estimate requests_at_least must give {least} for each mode in {sorted(modes)}")
+            if silent:
+                raise ProfileError(f"estimate requests_at_least must give 0 for each mode in {sorted(modes)}, since the profile sends nothing")
+            raise ProfileError(f"estimate requests_at_least must give a whole number of at least 1, or a port_list input, for each mode in {sorted(modes)}")
         if "bytes_out_per_request_max" in est:
             # A floor on requests bounds nothing above, so a per-request bound cannot give a total.
             raise ProfileError("estimate bytes_out_per_request_max needs requests_at_most, since a floor on requests bounds no total")
+    elif silent:
+        raise ProfileError(f"estimate requests_at_least must give 0 for each mode in {sorted(modes)}, since the profile sends nothing")
     elif not isinstance(est["requests_at_most"], str) or specs.get(est["requests_at_most"], {}).get("type") != "int":
         raise ProfileError(f"estimate requests_at_most {est['requests_at_most']!r} must name an int input of this profile")
     if "more_when" in est and not (isinstance(est["more_when"], str) and est["more_when"].strip()):

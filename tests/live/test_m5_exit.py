@@ -1714,7 +1714,7 @@ def test_a_server_that_changes_list_invoices_before_the_call_gets_no_tools_call_
     fake.answers["mcp-call.call"] = lambda r: printed
     call = invoice_call(eng, "m5-call-changed-definition", 1)
     result = run.execute(dict(call), verified, public, approval_doc=approved(call, verified, public, tmp_path / f"{eng}.key"))
-    # A call the client never sent fails in fixed words (P6-3), and the record keeps the refusal.
+    # A call the client never sent fails in fixed words, and the record keeps the refusal.
     assert result.status == "failed" and result.reasons == [run.CALL_NOT_SENT_REASON], (result.reasons, result.detail)
     assert result.failure_class == failure.TOOL
     (kept,) = result.tool_calls

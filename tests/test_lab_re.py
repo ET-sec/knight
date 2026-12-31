@@ -77,7 +77,7 @@ def test_no_binary_is_committed_under_lab_re():
 # The binaries' hashes rest on the toolchain's pins, and no repository check holds apt pins
 # or the snapshot, so this test does. It took any digest of debian:trixie-slim, so a Dependabot bump of the
 # base went green and moved the bytes. manifest.json records the base and the snapshot beside the hashes they made,
-# and the Dockerfile is held equal to them. Its L2: a sources file in the newer form spells the switch `Trusted: yes`.
+# and the Dockerfile is held equal to them. A sources file in the newer form spells the switch `Trusted: yes`.
 def test_the_toolchain_is_the_base_and_snapshot_the_manifest_records_with_every_package_pinned_and_signed():
     text = (LAB / "toolchain" / "Dockerfile").read_text(encoding="utf-8")
     doc = json.loads((LAB / "manifest.json").read_text(encoding="utf-8"))

@@ -12,7 +12,7 @@ window from the creation of its own run, lists the head commit's check runs (che
 
 A check run with a required check's name collides unless it comes from a run of ci.yml, or, for workflow-guard, from
 a run of workflow-guard.yml on pull_request_target, the one event that runs main's copy, and that run is for pull
-requests into main alone (ruled 2026-11-05): a second pull request of the same head into another branch
+requests into main alone: a second pull request of the same head into another branch
 runs that branch's ci.yml, or its copy of the guard, on the head commit, files main's rules never judged. GitHub lists
 a run's pull requests in its pull_requests field, every base of which must be main; for a head in a fork that list is
 empty, and the run is judged by the open pull requests whose head is this commit (commits/{sha}/pulls,
@@ -23,7 +23,7 @@ commit status of a required check's name for that check, so a commit status on t
 required name collides as well (statuses: read). It has no run to wait for, so it fails the guard once no
 colliding run is still running. On a collision the step waits until every colliding check and run has completed, so
 the guard's failure is the latest workflow-guard check, then fails. It waits for colliding runs alone, never for every
-run (ruled 2026-11-05, (i)). With no collision it passes, or fails at once when
+run. With no collision it passes, or fails at once when
 an earlier step of the job failed (GUARD_STATUS is the job's status, and the step runs with if: !cancelled()). A
 look that fails while the step waits (a rate limit, a 5xx answer, a timeout) is said and tried again after the time the
 answer asks for, or POLL_SECONDS, so an error never ends the wait while a collider runs; the job's 360 minutes bound

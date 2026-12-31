@@ -282,7 +282,7 @@ def _finite(text: str) -> float:
 
 
 def loads(text: str | bytes) -> Any:
-    """The one strict JSON reader for what carries a signature document (condition 3): a name twice in one object,
+    """The one strict JSON reader for what carries a signature document: a name twice in one object,
     NaN or an infinity, written as a word or as a number past a float's range, and anything after the value but white
     space are refused with SignerError, as is text that is not JSON or nests past the interpreter's depth."""
     try:
@@ -308,7 +308,7 @@ def dumps(document: dict[str, Any]) -> str:
 
 def classical_document(stored: object) -> dict[str, Any]:
     """The format 1 document for an Ed25519 signature stored before the pair as 128 lowercase hex digits, as the chain
-    holds it: the reader wraps the stored bytes itself, so the stored value never names its own format (condition 2).
+    holds it: the reader wraps the stored bytes itself, so the stored value never names its own format.
     Anything else is refused."""
     if not isinstance(stored, str) or not _HEX_SIGNATURE.fullmatch(stored):
         raise SignerError("a signature stored before the pair is 128 lowercase hex digits")

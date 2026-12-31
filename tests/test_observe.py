@@ -618,7 +618,7 @@ def test_a_failed_write_with_no_system_words_is_warned_by_its_class_and_never_ra
 
 
 def test_a_label_outside_the_vocabulary_is_still_refused(monkeypatch):
-    """Slice 2.5, PR2a, commits 7 and 9: the vocabulary is the nine labels whose sites name them, and a near miss of any
+    """The vocabulary is the nine labels whose sites name them, and a near miss of any
     of them, or a label padded with an argument or a target, is refused before a write as before."""
     assert observe.LABELS == ("docker image inspect", "waiting on the install lock", "docker build", "doh lookup",
                               "docker run", "opa eval", "guard start", "guard drop", "chain lock wait")

@@ -332,7 +332,7 @@ def test_check_parsers_runs_the_disguised_check(monkeypatch):
     assert seen and seen[0][0] == ("stealth_crawl_v1",) and "stealth" in seen[0][1]
 
 
-# M7 2.5's arm: the run loop files a binary's record for a call on an artifact alone, and lane re holds every such call.
+# The run loop files a binary's record for a call on an artifact alone, and lane re holds every such call.
 # Failed before the arm: any lane's profile could name any routed parser.
 def test_a_binarys_parser_belongs_to_lane_re_and_a_targets_parser_does_not(tree):
     profiles = {

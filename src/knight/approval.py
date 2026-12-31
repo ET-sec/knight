@@ -75,7 +75,9 @@ from knight.scope import PasskeySigner, private_pair, public_pair
 
 # Fields copied from the call and checked against it again on verify. A field the call does not hold is not copied,
 # and verify then holds the call to the same absence: an approval with no account covers only a call with none.
-BOUND = ("engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account", "owner_account")
+# A cloud-audit call's subject and the account its subject's row names are bound too.
+BOUND = ("engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account", "owner_account",
+         "subject", "cloud_account")
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target", "args_sha256", "exec_sha256")
 # An approval only has to bridge the operator's signature and the job claim,
 # so it lives minutes. Verify enforces the cap too, so a longer expiry signed
@@ -89,6 +91,8 @@ STAMP = "%Y-%m-%dT%H:%M:%SZ"
 # web-1. Use ACCOUNT_ID.fullmatch, since a search or a match would let a trailing newline pass `$`.
 ACCOUNT_ID_PATTERN = "^[a-z0-9_-]{1,64}$"
 ACCOUNT_ID = re.compile(ACCOUNT_ID_PATTERN)
+# The refusal of an import whose operation is not an operation id. It quotes nothing of the value.
+OPERATION_REFUSED = "the call's operation is not a Caldera operation id, a UUID in lower case, so nothing is signed"
 # The refusal of a call whose account is not an account id; batch.sign gives it too. It quotes nothing of the value.
 ACCOUNT_REFUSED = ("the call names an account that is not an account id of 1 to 64 characters from a-z, 0-9, _ and -, "
                    "so nothing is signed")
@@ -99,6 +103,10 @@ ACCOUNT_NOT_COVERED = ("the call names an account that is not an account id of 1
 
 class ApprovalError(Exception):
     """The approval is missing, malformed, forged, spent or for another call."""
+
+
+# Why sign refuses an emulate call whose `test` input is not the shape profile.ATOMIC_REF holds, quoting none of it.
+TEST_REFUSED = "the call's test input is not a technique and a test guid, <technique>/<guid>, so nothing is signed"
 
 
 def _now() -> datetime:
@@ -148,13 +156,13 @@ SLOT = re.compile(r"\{[a-z_.]+\}")
 SHOWN_BYTES = 8192
 
 
-def held_to(argv: list[str], args_sha256: str, family: int = 4) -> None:
-    """Refuse (ApprovalError) a command line to show that is not the one `args_sha256` binds for that address family, so what a
-    person is shown and what they sign are one."""
+def held_to(argv: list[str], args_sha256: str, family: int = 4, sensor: str | None = None) -> None:
+    """Refuse (ApprovalError) a command line to show that is not the one `args_sha256` binds for that address family and, for a capture call,
+    for the daemon of its `sensor` (run.capture_sensor), so what a person is shown and what they sign are one."""
     # Imported here: profile reads the catalog and the anchor, which this module's readers do not all need.
     from knight import profile
 
-    if profile.args_sha256(argv, family=family) != args_sha256:
+    if profile.args_sha256(argv, family=family, sensor=sensor) != args_sha256:
         raise ApprovalError("the command line to show is not the one the call's args_sha256 binds, so nothing is signed")
 
 
@@ -202,6 +210,38 @@ def account_refused(call: dict[str, Any]) -> bool:
                for key in ("account", "owner_account"))
 
 
+def atomic_test(call: dict[str, Any]) -> str | None:
+    """The Atomic test an emulate call names in its `test` input, which the argument hash binds and the approval holds
+    nowhere else, so the signer is shown it; None for a call of another lane and
+    for one that names none. A value off profile.ATOMIC_REF raises ApprovalError in TEST_REFUSED, so the line a person
+    signs can hold nothing else. profile is imported here, as records is in load_json, when the first call needs it."""
+    inputs = call.get("inputs")
+    if call.get("lane") != "emulate" or not isinstance(inputs, dict) or "test" not in inputs:
+        return None
+    from knight.profile import ATOMIC_REF
+
+    test = inputs["test"]
+    if not isinstance(test, str) or ATOMIC_REF.fullmatch(test) is None:
+        raise ApprovalError(TEST_REFUSED)
+    return test
+
+
+def caldera_operation(call: dict[str, Any]) -> str | None:
+    """The Caldera operation an import call names in its `operation` input, which the argument hash binds and the approval
+    holds nowhere else, so the signer is shown it; None for a call of another tool and for one that
+    names none. A value off profile.OPERATION_REF raises ApprovalError in OPERATION_REFUSED, so the line a person signs
+    can hold nothing else. profile is imported here, as records is in load_json, when the first call needs it."""
+    inputs = call.get("inputs")
+    if (call.get("lane"), call.get("tool")) != ("emulate", "caldera-import") or not isinstance(inputs, dict) or "operation" not in inputs:
+        return None
+    from knight.profile import OPERATION_REF
+
+    operation = inputs["operation"]
+    if not isinstance(operation, str) or OPERATION_REF.fullmatch(operation) is None:
+        raise ApprovalError(OPERATION_REFUSED)
+    return operation
+
+
 def mismatch(document: str, field: str, held: Any, asked: Any) -> str:
     """Why a signed document whose bound `field` is not the call's does not cover it. A test account's id is not repeated,
     since a refusal's words reach the attempt log and the sanitized report; the sealed record names it."""
@@ -212,8 +252,10 @@ def mismatch(document: str, field: str, held: Any, asked: Any) -> str:
     return f"{document} {field} {held!r} does not match the call's {asked!r}"
 
 
-def summary(approval: dict[str, Any], call: dict[str, Any] | None = None) -> str:
-    """What a person sees before touching an authenticator for one call, the test account it signs in as included, and for
+def summary(approval: dict[str, Any], test: str | None = None, operation: str | None = None, call: dict[str, Any] | None = None) -> str:
+    """What a person sees before touching an authenticator for one call, the test account it signs in as included, the
+    Atomic test an emulate call runs (`atomic_test`), worded as batch.summary words both, and the Caldera operation an
+    import reads (`caldera_operation`), and for
     a seeded read that it writes, into which member of which object of `call` (profile.seed_words)."""
     from knight.profile import seed_words
 
@@ -222,6 +264,16 @@ def summary(approval: dict[str, Any], call: dict[str, Any] | None = None) -> str
     account = f" as account {approval['account']}" if "account" in approval else ""
     if "owner_account" in approval:
         account += f", reading what account {approval['owner_account']} owns,"
+    if test is not None:
+        account += f", test {test}"
+    if operation is not None:
+        account += f", operation {operation}"
+    # A cloud-audit call's host is the provider's, the same for every subject, so its subject and account are
+    # named.
+    if "subject" in approval:
+        account += f" reading subject {approval['subject']}"
+    if "cloud_account" in approval:
+        account += f" as cloud account {approval['cloud_account']}"
     if writes is not None:
         account += f" THIS CALL {writes},"
     return (
@@ -242,19 +294,22 @@ def sign(
     argv: list[str] | None = None,
     family: int = 4,
     members: Sequence[str] = (),
+    sensor: str | None = None,
 ) -> dict[str, Any]:
     """Return a signed approval for exactly this call, with a passkey assertion when `approvers` are given.
 
     `argv` is the command line the person is shown (run.execute's dry run gives it), `family` the call's address family and
-    `members` what its inputs by hash hold (member_lines). The passkey page shows all three, and nothing is signed when `argv`
+    `members` what its inputs by hash hold (member_lines) and which sensor it records on; `sensor` is that sensor's daemon id. The passkey page shows all three, and nothing is signed when `argv`
     is not what the call's args_sha256 binds (held_to)."""
     missing = [f for f in REQUIRED if not isinstance(call.get(f), str) or not call[f]]
     if missing:
         raise ApprovalError(f"call is missing {', '.join(missing)}")
     if account_refused(call):
         raise ApprovalError(ACCOUNT_REFUSED)
+    test = atomic_test(call)
+    operation = caldera_operation(call)
     if argv is not None:
-        held_to(argv, call["args_sha256"], family)
+        held_to(argv, call["args_sha256"], family, sensor)
     if not 1 <= ttl_minutes <= TTL_MAX_MINUTES:
         raise ApprovalError(f"ttl must be 1 to {TTL_MAX_MINUTES} minutes")
     approval = {f: call[f] for f in BOUND if f in call}
@@ -266,8 +321,8 @@ def sign(
     if approvers:
         if passkey_signer is None:
             raise ApprovalError("the scope lists passkey approvers, so this approval needs a passkey signature")
-        said = summary(approval, call)
-        approval["passkey"] = passkey_signer(document, approvers, said if argv is None else [said, *command(argv, family, members)])
+        shown = summary(approval, test, operation, call)
+        approval["passkey"] = passkey_signer(document, approvers, shown if argv is None else [shown, *command(argv, family, members)])
     return approval
 
 

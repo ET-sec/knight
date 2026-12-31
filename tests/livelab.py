@@ -29,9 +29,11 @@ import fcntl
 import io
 import json
 import os
+import re
 import secrets
 import sys
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import shutil
 import subprocess
@@ -242,6 +244,75 @@ def staging_profile(**profiles: bool):
         yield
     finally:
         remove_services(lab.STAGING)
+
+
+@contextmanager
+def capture_profile(**profiles: bool):
+    """The lab up with the capture profile and `profiles` for the block, and the login, its client and the weak TLS
+    service removed after it, by the staging profile's rules above (tests/test_livelab.py
+    test_only_livelab_starts_the_capture_profile). It starts no sensor: a live test's own capture call is that."""
+    try:
+        lab.up(capture=True, **profiles)
+        yield
+    finally:
+        remove_services(lab.CAPTURE)
+
+
+# The record whose note of 2026-12-22 lets one container, the capture's, join its host's network as root, and the question
+# the maintainer answers to put that note in force.
+CAPTURE_RECORD = ROOT / "docs" / "decisions" / "0007-rootless-containers.md"
+CAPTURE_NOTE = "- Note, 2026-12-22"
+# The one opening that puts the note in force; what the yes covers follows it.
+CAPTURE_YES = re.compile(re.escape(CAPTURE_NOTE) + r", confirmed by the maintainer on \d{4}-\d{2}-\d{2}\. ")
+CAPTURE_QUESTION = "waits for the maintainer's yes: may one container join its host's network as root"
+
+
+def capture_waits() -> bool:
+    """Whether the capture note of decision 0007 is not in force yet, so no test may start a capture and the pages say that
+    none is to be run. Only the words of a yes open it (CAPTURE_YES, the whole first sentence): a note that says anything else,
+    a no among it, and one that is missing or stands there twice, is not in force. So the commit that writes the
+    maintainer's yes there turns the live test and the pages' test together."""
+    notes = [line for line in CAPTURE_RECORD.read_text(encoding="utf-8").splitlines() if line.startswith(f"{CAPTURE_NOTE},")]
+    return len(notes) != 1 or CAPTURE_YES.match(notes[0]) is None
+
+
+@contextmanager
+def identity_profile(**profiles: bool):
+    """The lab up with the identity profile and `profiles` for the block, and the stand-in identity provider removed
+    after it.
+
+    Main's pinned down line names lab.PROFILES and leaves identity out, as it leaves staging out, so the live module that
+    starts the identity profile (tests/live/test_m6_identity_exit.py) does it here, and the removal is in a finally, so
+    it runs when the block raises and when the lab does not come up (tests/test_livelab.py
+    test_only_livelab_starts_the_identity_profile).
+    """
+    try:
+        lab.up(identity=True, **profiles)
+        yield
+    finally:
+        remove_services(lab.IDENTITY)
+
+
+@contextmanager
+def module_home(tmp_path_factory: pytest.TempPathFactory, name: str) -> Iterator[None]:
+    """A home of the block's own, made under pytest's temporary root and named from `name`, the anchor at a file that
+    does not exist there, and the tripwire armed, for a fixture of a whole module.
+
+    pytest sets such a fixture up before tests/conftest.py's private home, anchor seams and tripwire, and lab.up asks
+    daemons.lanes, which reads the home's knight.toml, so a fixture that starts or removes lab services does it in this
+    block (tests/test_livelab.py test_a_fixture_of_a_whole_module_that_starts_the_lab_sets_its_own_home_first), as
+    tests/live/test_m6_exit.py's emulate_host does by hand. Everything is put back when the block ends.
+    """
+    # Imported here: conftest imports this module before any test, and these are the tests' own helpers.
+    import realknight
+    from knight import anchor
+
+    base = tmp_path_factory.getbasetemp()
+    with realknight.untouched(realknight.REAL_ROOTS), pytest.MonkeyPatch.context() as m:
+        m.setenv("KNIGHT_HOME", str(tmp_path_factory.mktemp(f"{name}-home")))
+        m.setattr(anchor, "anchor_path", lambda: base / "no-anchor" / "anchor.toml")
+        m.setattr(anchor, "STOP_AT", base)
+        yield
 
 
 # The staging scope's targets: Juice Shop as in the lab scope, and the staging profile's edge, the one target of its

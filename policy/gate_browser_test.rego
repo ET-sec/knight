@@ -102,8 +102,15 @@ test_a_browser_on_lanes_under_a_knight_net_scope_gets_both_reasons if {
 	reasons(on(browse, "lanes"), d.net_scope) == {d.scope_reason("lanes"), browser_reason("lanes")}
 }
 
-# Test 8: Playwright's other lanes. knight-net runs web work only, and the browser rule wants knight-net in every
-# lane, so a browser call outside the web lane runs on no daemon at all.
+# Playwright's other lanes. knight-net runs web work and identity exploit work, and a browser in the web lane
+# alone, and the browser rule wants knight-net in every lane, so a browser call outside the web lane runs on no daemon.
+# On knight-net the browser stays refused outside the web lane. knight-net takes identity exploit work too, so the
+# words differ by lane: an ai call reads the lane words, and an
+# identity call reads the browser words, whatever its class.
+off_lane_reason("ai") := "lane ai never runs on knight-net, which runs web work and identity exploit work only"
+
+off_lane_reason("identity") := "playwright/browse drives a browser, which runs only on knight-net and only in the web lane"
+
 test_a_browser_outside_the_web_lane_runs_on_no_daemon if {
 	every lane in ["identity", "ai"] {
 		lane in pw.lanes
@@ -112,9 +119,31 @@ test_a_browser_outside_the_web_lane_runs_on_no_daemon if {
 		reasons(on(in_lane(lane), "lanes"), lanes_scope) == {browser_reason("lanes")}
 		every s in [lanes_scope, object.union(d.net_scope, {"techniques": lanes_scope.techniques})] {
 			not allowed(on(in_lane(lane), "knight-net"), s)
-			reasons(on(in_lane(lane), "knight-net"), s) == {sprintf("lane %s never runs on knight-net, which runs web work only", [lane])}
+			reasons(on(in_lane(lane), "knight-net"), s) == {off_lane_reason(lane)}
 		}
 	}
+}
+
+# Two rules meet here: identity exploit work runs on knight-net, and the browser rule runs a browser in the web lane
+# alone. Identity exploit work that drives a browser is refused on
+# knight-net with the browser words, where the same call with no browser mark runs, so the union never lets a browser
+# out of the web lane. It failed on the plain union of the two rules, which allowed it.
+xpw := object.union(pw, {"profiles": {"browse": "exploit", "trace": "scan"}})
+
+xmarked := object.union(xpw, {"browser_profiles": ["browse"]})
+
+browse_exploit := object.union(g.recon, {"lane": "identity", "tool": "playwright", "profile": "browse", "args_sha256": "aaa", "exec_sha256": "eee"})
+
+signed_browse_exploit := object.union(browse_exploit, {"approval": object.union(g.signoff, {"lane": "identity", "tool": "playwright", "profile": "browse"})})
+
+test_identity_exploit_that_drives_a_browser_is_refused_on_knight_net if {
+	call := on(signed_browse_exploit, "knight-net")
+	gate.identity_exploit with input as call with data.scope as g.scope with data.catalog.tools.playwright as xmarked with time.now_ns as g.noon
+	gate.allow with input as call with data.scope as g.scope with data.catalog.tools.playwright as xpw with time.now_ns as g.noon
+	not gate.allow with input as call with data.scope as g.scope with data.catalog.tools.playwright as xmarked with time.now_ns as g.noon
+	reasons := gate.deny with input as call with data.scope as g.scope with data.catalog.tools.playwright as xmarked with time.now_ns as g.noon
+	reasons == {"playwright/browse drives a browser, which runs only on knight-net and only in the web lane"}
+	gate.run_wide with input as call with data.scope as g.scope with data.catalog.tools.playwright as xmarked with time.now_ns as g.noon
 }
 
 # Test 9.

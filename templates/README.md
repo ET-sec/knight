@@ -18,6 +18,7 @@ Every template leaves governing law and jurisdiction blank as [governing law: __
 | [data-handling.md](data-handling.md) | Agree how evidence, captures and credentials are stored, kept, held and destroyed | Both parties |
 | [findings-report.md](findings-report.md) | Write the full and sanitized report, with a reproduce block per finding and a "not tested and why" section | The tester of record |
 | [cleanup-attestation.md](cleanup-attestation.md) | State what Knight changed and how each change was reverted | The tester of record, acknowledged by the client |
+| [process-check-helpdesk.md](process-check-helpdesk.md) | Record, in place of a profile step Knight never runs against people, what the client's help desk procedure says it would do with a caller asking for a password reset or a new multi-factor device; `knight evidence record-check` seals the filled file as evidence | The tester of record |
 
 ## Printable forms
 

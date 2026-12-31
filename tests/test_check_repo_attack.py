@@ -83,10 +83,41 @@ def test_the_checker_names_a_profile_with_a_duplicate(tree):
     assert tree(["T1046", "T1595.001", "T1046"]) == [f"profiles: {NMAP} attack names T1046 twice"]
 
 
+# An analyze profile reads what was already run (caldera-import's, the client's own
+# Caldera operation) and tries no technique, so it may leave `attack` out; one that names a list is still held to its
+# shape, and another class leaving it out is still refused, as is another analyze profile no one named. Failed before
+# the commit: every profile outside the ai and mcp lanes needed the list.
+CALDERA = "profiles/emulate/caldera-import.import.yaml"
+
+
+def test_an_analyze_profile_may_name_no_attack_ids_and_one_that_names_some_is_held_to_their_shape(tree):
+    assert "attack" not in yaml.safe_load((tree.root / CALDERA).read_text(encoding="utf-8"))
+    assert errors_of(tree.mod) == []
+    for attack, why in (([], "attack must be a list of 1 to 16 technique ids"), (["t1046"], "attack holds 't1046', which is not a technique id such as T1046 or T1595.002")):
+        path = tree.root / CALDERA
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        path.write_text(yaml.safe_dump({**data, "attack": attack}), encoding="utf-8")
+        gitrepo.stage(tree.root, CALDERA)
+        assert errors_of(tree.mod) == [f"profiles: {CALDERA} {why}"]
+    data["class"] = "exploit"
+    data.pop("attack")
+    (tree.root / CALDERA).write_text(yaml.safe_dump(data), encoding="utf-8")
+    gitrepo.stage(tree.root, CALDERA)
+    assert errors_of(tree.mod) == [f"profiles: {CALDERA} names no attack ids; list the MITRE ATT&CK technique ids its tool tries under attack"]
+    # Back to analyze, and a copy at another path, of the same class, is refused: the exemption is the named file's.
+    (tree.root / CALDERA).write_text(yaml.safe_dump({**data, "class": "analyze"}), encoding="utf-8")
+    gitrepo.stage(tree.root, CALDERA)
+    other = "profiles/emulate/caldera-import.other.yaml"
+    (tree.root / other).write_text(yaml.safe_dump({**data, "class": "analyze"}), encoding="utf-8")
+    gitrepo.stage(tree.root, other)
+    assert tree.mod.NO_ATTACK_PROFILES == ("profiles/cloud-audit/github-org.repositories.yaml", "profiles/cloud-audit/github-org.settings.yaml", CALDERA)
+    assert errors_of(tree.mod) == [f"profiles: {other} names no attack ids; list the MITRE ATT&CK technique ids its tool tries under attack"]
+
+
 def test_the_shipped_profiles_pass():
     mod = load()
     assert errors_of(mod) == []
-    # Forty-seven profiles, each held to the rule: none is skipped for a shape the checker does not read. The ai and
+    # Sixty-four profiles, each held to the rule: none is skipped for a shape the checker does not read. The ai and
     # mcp lanes' sixteen (garak's fixed-probes and harmful-content, Snyk Agent Scan, mcp-fuzz's authorization,
     # definitions, protocol, audience and origin, mcp-call's call and call_token, canary-plant's plant and remove, and
     # PyRIT's red_teaming, crescendo, pair and suggest) name ATLAS ids under atlas, which the checker reads as well.
@@ -96,14 +127,22 @@ def test_the_shipped_profiles_pass():
     # upgrade name replay's ATT&CK id, and the proposed confirm bearer attempt names T1550.001, and the static API map
     # profile the crawl's. The smugglex scan and the Web Cache Vulnerability Scanner scan are
     # the web lane's staging-only exploit profiles, each naming T1190. The seeded read names
-    # replay's, as the swap does, and the proposed browser API map profile the crawl's too. The
-    # disguised crawl is the web lane's exploit profile marked disguised, naming the crawl's id as well.
-    # The signed-in workflow map and its variant name the crawl's and T1078.001, and the swap's list what the swap names.
-    # nuclei's detect is the infra lane's one profile, a scan that names T1595.002, as ZAP's baseline does.
-    # The parameter finder's names T1595.003, a scan with a word list.
-    # re-identify's identify, Ghidra's export and REA's static and unpack (M7) are the profiles of lane re, which read a file and
-    # name no technique.
-    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 52
+    # replay's, as the swap does. jwt_tool's live profile is the identity lane's first, and names T1550.001.
+    # invoke-atomic's run is the emulate lane's, and names T1082, the technique of the
+    # one test its image held then. caldera-import's import is the emulate lane's analyze
+    # profile, which reads what was already run, tries no technique and names no id, as the rule lets an analyze profile.
+    # nuclei's three are the infra lane's: detect names T1595.002, default-logins
+    # T1078.001 and kev-verify T1190. jwt_tool's live is the identity lane's, and its offline
+    # profile names T1110.002. The capture lane's two profiles, tshark's capture
+    # and Zeek's parse of the recording, name T1040, network sniffing, and
+    # the browser API map profile, the disguised crawl, the signed-in workflow map and its variant name the crawl's technique, the last two
+    # T1078.001 as well, the swap's list what the swap names, and the parameter finder T1595.003, a scan with a word list. The github-org settings
+    # profile is the cloud-audit lane's first: it is of the analyze class, reads settings and names no id.
+    # Its repositories profile reads what protects each default branch and names none either. Knight's
+    # reader of a collected Windows directory and its sign-in walk (4.6), which names T1528, are
+    # the identity lane's. kubescape is the cluster-audit lane's one, and reads a recorded file. re-identify's identify, Ghidra's export and REA's static
+    # and unpack are the profiles of lane re, which read a file and name no technique.
+    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 65
 
 
 def test_the_checker_and_the_loader_hold_one_pattern_and_one_cap():

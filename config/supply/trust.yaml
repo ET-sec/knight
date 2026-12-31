@@ -12,6 +12,9 @@
 #   kind           openpgp: the upstream signs its release with an OpenPGP key; identity is the key's 40 digit
 #                    fingerprint, and key_file the armored public key under keys/ with its Secure Hash Algorithm
 #                    256 (SHA-256) in file_sha256.
+#                  openpgp_list: the upstream signs one list of its release's file hashes with an OpenPGP key, and no
+#                    file itself; identity, key_file and file_sha256 are openpgp's. Knight takes a file only when the
+#                    list, checked against that key, names the file's SHA-256 and the lock holds the same one.
 #                  gosumdb: the Go checksum database vouches for the module; identity is its verifier key line.
 #                  registry_digest: the image is pinned by the digest in the tool lock; the registry signs nothing
 #                    Knight checks.
@@ -214,13 +217,14 @@ rows:
       - the .sha256 file Maven Central publishes beside guava 33.7.2, repo1.maven.org, and its .asc signature, by the key with fingerprint BDB5FA4FE719D787FB3D3197F6D4A1D411E9D1AE (not checked by Knight)
     cooldown_days: 7
   # Checked 2026-12-05: no upstream of invoke-atomic publishes a signature
-  # Knight can check. The PowerShell 7.7.0 release carries hashes.sha256 and no .asc or .sig file; Invoke-AtomicRedTeam
-  # 2.3.0 and powershell-yaml 0.4.12 carry only the PowerShell Gallery's SHA-512 package hash (no signature block in any
-  # script or manifest, no .signature.p7s, no release files on GitHub); atomic-red-team has no releases and is pinned by
+  # Knight can check. The PowerShell release carries hashes.sha256 and no .asc or .sig file, 7.7.0 as read that day and
+  # 7.7.1, which is pinned now, as read on 2026-12-24; Invoke-AtomicRedTeam
+  # 2.3.0 carries only the PowerShell Gallery's SHA-512 package hash (no signature block in any script or manifest, no
+  # .signature.p7s, no release files on GitHub); atomic-red-team has no releases and is pinned by
   # commit; the ssh client's Ubuntu packages come from the snapshot archive of 2026-12-01. containers/invoke-atomic/tool.lock pins
   # every file by SHA-256, the Dockerfile fetches each by an ADD --checksum line the build checks, and nothing else is
   # fetched at build or at run time. A second place to compare a hash: the release's hashes.sha256 for the PowerShell
-  # tarball, the gallery's package hash for each module (fetched from the gallery's blob store, where its package
+  # tarball, the gallery's package hash for the module (fetched from the gallery's blob store, where its package
   # address redirects), and the snapshot's Packages index for each Ubuntu package. The Atomic Red Team test file has
   # none beyond its commit. Every pin was published at least 7 days before it was taken. A build's redirects (GitHub
   # sends release files to release-assets.githubusercontent.com) are the Docker build's own; the hash on each ADD line
@@ -237,8 +241,80 @@ rows:
       - https://snapshot.ubuntu.com
     second_source:
       - the release's hashes.sha256 for the PowerShell tarball, github.com/PowerShell/PowerShell
-      - the PowerShell Gallery's package hash for Invoke-AtomicRedTeam and powershell-yaml
+      - the PowerShell Gallery's package hash for Invoke-AtomicRedTeam
       - the Packages index of snapshot.ubuntu.com 20261201T000000Z for each Ubuntu package
+    cooldown_days: 7
+  # kubescape's command, which containers/kubescape/ builds from its Go module, so this row is naabu's and nuclei's. The project's
+  # ready image is not taken: its signature was made with a key whose public half is published nowhere. go.sum pins every module and
+  # containers/kubescape/tool.lock the command's own module line. The framework files in containers/kubescape/rules/ are no Go module:
+  # this row does not cover them, and containers/kubescape/README.md gives the hash of each.
+  - tool: kubescape
+    kind: gosumdb
+    identity: sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://proxy.golang.org
+      - https://sum.golang.org
+    second_source: []
+    cooldown_days: 7
+  # nuclei publishes no signature Knight can check: release v3.11.1 carries one checksums file and no .asc, .sig,
+  # Sigstore bundle or GitHub attestation. Its release binary scanned with 26 fixable Critical or High rows on
+  # 2026-12-15, so Knight builds it from source, as naabu is
+  # built: containers/nuclei/go.mod names nuclei's command as a tool at v3.11.1 and raises the eight modules whose nuclei pins carry
+  # a fixable row past those pins (containers/nuclei/README.md), and go mod download checks every module against go.sum, as
+  # naabu's does. The identity below is the Go checksum database's key line, as naabu's is. Its reviewed templates are
+  # vendored in containers/nuclei/templates/, each upstream file named by its commit and git blob id in containers/nuclei/README.md and held
+  # by the folder hash. v3.11.1 was published 2026-08-08, more than 7 days before it was pinned.
+  # The install takes nuclei because supply.GO_SOURCE_AGREED names it, since the maintainer's yes of 2026-12-27.
+  - tool: nuclei
+    kind: gosumdb
+    identity: sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://proxy.golang.org
+      - https://sum.golang.org
+    second_source: []
+    cooldown_days: 7
+  # Checked 2026-12-22: Metasploit's Docker Hub image signs nothing Knight checks, so
+  # containers/metasploit/Dockerfile pins its base, metasploitframework/metasploit-framework 6.5.14, by digest and fetches nothing
+  # else. 6.5.14 was published 2026-12-03, more than 7 days before it was pinned. Docker Hub publishes the image for
+  # linux/amd64 alone. The tool takes no tool.lock until catalog/tools.yaml names containers/metasploit/ as its build folder.
+  - tool: metasploit
+    kind: registry_digest
+    identity: ""
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://registry-1.docker.io
+    second_source:
+      - the release tag 6.5.14 in the upstream repository, github.com/rapid7/metasploit-framework, compared file by file
+        with the image's copies of the allowlisted module, lib/msf/core/rpc/v10/rpc_module.rb and service.rb,
+        msfrpcd and plugins/msgrpc.rb; containers/metasploit/upstream.sha256 pins the tag's hashes and the build's self-test
+        holds the image to them; a check of those five files, the rest held by the digest alone
+    cooldown_days: 7
+  # Checked 2026-12-14: no upstream of jwt_tool publishes a signature
+  # Knight can check. ticarpi/jwt_tool publishes no release file and no signature, and its lightweight tag v2.3.0 names
+  # commit 3bc7407c alone; Knight checks the PyPI files of its Python requirements by hash alone. So it installs exempt
+  # by name on a hash lock. containers/jwt_tool/tool.lock pins the source archive of the commit tagged v2.3.0 and each Python
+  # requirement's file from PyPI by SHA-256, the Dockerfile fetches each by an ADD --checksum line the build checks,
+  # every RUN runs with no network, and nothing is fetched at run time. A second place to compare a hash: the tag on
+  # github.com, which names the commit, and PyPI's own SHA-256 for each file in its JSON metadata. GitHub makes a
+  # commit's archive when asked and serves it from codeload.github.com by redirect, so its bytes are GitHub's to
+  # change: a changed archive fails the build's check, and nothing that fails it is built. Every pin was published at
+  # least 7 days before it was taken.
+  - tool: jwt_tool
+    kind: none
+    identity: ""
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://github.com
+      - https://files.pythonhosted.org
+    second_source:
+      - the tag v2.3.0 on github.com/ticarpi/jwt_tool, which names the commit the archive is made from
+      - PyPI's SHA-256 for each requirement's file, in its JSON metadata
     cooldown_days: 7
   # Checked 2026-12-07: smugglex publishes no signature Knight can check. Release v0.4.0
   # carries a .sha256 file beside each Linux tarball and no .asc, .sig or Sigstore bundle. containers/smugglex/tool.lock pins both
@@ -267,24 +343,6 @@ rows:
   # release as naabu's is. The 2.0.0 commit was published 2025-08-24, more than 7 days before
   # it was pinned.
   - tool: web-cache-vulnerability-scanner
-    kind: gosumdb
-    identity: sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8
-    key_file: ""
-    file_sha256: ""
-    hosts:
-      - https://proxy.golang.org
-      - https://sum.golang.org
-    second_source: []
-    cooldown_days: 7
-  # nuclei publishes no signature Knight can check: release v3.11.1 carries one checksums file and no .asc, .sig,
-  # Sigstore bundle or GitHub attestation. Its release binary scanned with 26 fixable Critical or High rows on
-  # 2026-12-15, so Knight builds it from source, as naabu is
-  # built: containers/nuclei/go.mod names nuclei's command as a tool at v3.11.1 and raises the eight modules whose nuclei pins carry
-  # a fixable row past those pins (containers/nuclei/README.md), and go mod download checks every module against go.sum, as
-  # naabu's does. The identity below is the Go checksum database's key line, as naabu's is. Its reviewed templates are
-  # vendored in containers/nuclei/templates/, each upstream file named by its commit and git blob id in containers/nuclei/README.md and held
-  # by the folder hash. v3.11.1 was published 2026-08-08, more than 7 days before it was pinned.
-  - tool: nuclei
     kind: gosumdb
     identity: sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8
     key_file: ""
@@ -347,4 +405,35 @@ rows:
       - https://files.pythonhosted.org
     second_source:
       - the matching release tag in the upstream repository, github.com/python-hyper/h11
+    cooldown_days: 7
+  # Wireshark, whose source dumpcap is built from (containers/tshark/). It signs no file: www.wireshark.org publishes one list of
+  # each release's file hashes, SIGNATURES-<version>.txt, as an OpenPGP cleartext signed message. Checked by hand on
+  # 2026-12-22 for 5.0.1: the list verified with gpgv against the key below, which the same site serves, and named the
+  # SHA-256 of the tarball fetched that day. The fingerprint is the release key's.
+  # The install takes tshark because supply.SIGNED_LIST_AGREED names it, since the maintainer's yes of 2026-12-27.
+  - tool: tshark
+    kind: openpgp_list
+    identity: 5A5ADBA7DBEA6C3F87224F1982244A78E6FEAEEA
+    key_file: keys/wireshark.asc
+    file_sha256: 3da43a960ff72c654f30b6edcac8c3da9ab2844c69d7a3b269a23eeed5a0b26a
+    hosts:
+      - https://www.wireshark.org
+    second_source: []
+    cooldown_days: 2
+  # Zeek's image, which containers/zeek/ builds from. Zeek signs its source archive and no image:
+  # checked on 2026-12-22, no signature, attestation or package list stands beside zeek/zeek:9.0.2 on Docker Hub.
+  # containers/zeek/tool.lock pins the image by the digest of its multi-platform index, and the Dockerfile builds from it by digest
+  # and fetches nothing else. This row pins no identity, and supply.ORDERED holds zeek by its
+  # fingerprint, that digest, by the maintainer's order of 2026-12-27. The host,
+  # registry-1.docker.io, is where Docker Hub's images are read from, as scripts/check_images_arch.py says. The second
+  # source's path, public.ecr.aws/zeek/zeek, was not read by Knight and is to be checked.
+  - tool: zeek
+    kind: registry_digest
+    identity: ""
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://registry-1.docker.io
+    second_source:
+      - the same release's image index digest on Amazon's public registry, public.ecr.aws/zeek/zeek
     cooldown_days: 7

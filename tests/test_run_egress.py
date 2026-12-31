@@ -1207,9 +1207,8 @@ def test_report_lint_rehashes_the_proxys_sealed_exchange_log(verified, home, tmp
 
 
 # --- Eight mutation survivors in the egress proxy lines of run.py ----------------------------------------
-# A mutation run by another lane covered these lines and found no test fails when each is changed. Each test below
-# fails on its mutant and passes on the real line; one line (item 5, the getattr default) is an equivalent mutant,
-# written up in the status file, not here.
+# A mutation run covered these lines and found no test fails when each is changed. Each test below
+# fails on its mutant and passes on the real line; one line (the getattr default) is an equivalent mutant.
 
 
 def test_proxy_witness_reads_a_none_facts_as_an_empty_record():

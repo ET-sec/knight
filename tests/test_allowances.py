@@ -104,7 +104,7 @@ def test_rebinding_the_register_opens_and_closes_nothing(monkeypatch):
 
 
 def test_the_rows_are_frozen_and_every_annotation_resolves():
-    # Mutation survivors of the stopped run: frozen=True, and an import used only in annotations.
+    # Mutation survivors: frozen=True, and an import used only in annotations.
     with pytest.raises(dataclasses.FrozenInstanceError):
         allowances.ROWS[0].id = "t9-99"  # type: ignore[misc]
     typing.get_type_hints(allowances)
@@ -184,7 +184,7 @@ PLACES = {
     "t1-16-passkey-algorithms": ({("src/knight/passkey.py", s) for s in ("ALGORITHMS", "cose_key", "_check_signature", "verify_registration")}, ("ecdsa-p256", "rsa", "ed25519", "classical-certificate")),
     "t1-17-authenticator-request": ({("src/knight/authenticator.py", "creation_options")}, ("ecdsa-p256", "ed25519", "rsa")),
     "t1-18-client-cosign": ({("src/knight/authorize.py", s) for s in ("COSIGN_KEY_TYPES", "COSIGN_RSA_MIN_BITS", "cosign_keys", "ssh_verify")}, ("ed25519", "ecdsa-p256", "rsa")),
-    "t1-21-upstream-signatures": ({("src/knight/supply.py", "verify_openpgp"), ("src/knight/supply.py", "GOSUMDB")}, ("upstream-signature", "ed25519")),
+    "t1-21-upstream-signatures": ({("src/knight/supply.py", "verify_openpgp"), ("src/knight/supply.py", "verify_openpgp_list"), ("src/knight/supply.py", "GOSUMDB")}, ("upstream-signature", "ed25519")),
     "t1-22-bundle-witness": ({("src/knight/bundle.py", "witness"), ("checker/knight_check.py", "check_witness")}, OPERATOR),
     # Every place that reads format 1 history is named, as well as the verifier itself; K2 adds the checker's.
     "t1-23-signer-format-1": ({("src/knight/signer.py", "verify_classical"), ("src/knight/audit.py", "statement_signed"),

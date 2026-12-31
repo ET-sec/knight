@@ -53,6 +53,7 @@ from typing import Any
 import yaml
 
 from knight import __version__, dispatch, graph, plan, profile
+from knight import scope as scope_file
 from knight.gate import repo_root
 
 FORMAT = "knight-estimate/1"
@@ -105,9 +106,7 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
     root = root or repo_root()
     sc = doc["recorded"]["scope"]
     limits = sc.get("limits") or {}
-    rate = limits.get("requests_per_second_per_target", profile.DEFAULT_RATE)
-    if type(rate) is not int or not 1 <= rate <= 10000:
-        raise EstimateError(f"scope limits.requests_per_second_per_target {rate!r} is not a whole number from 1 to 10000")
+    rate = _rate(limits)
     try:
         catalog_raw = (root / "catalog" / "tools.yaml").read_bytes()
         catalog = yaml.safe_load(catalog_raw.decode("utf-8"))["catalog"]["tools"]
@@ -116,6 +115,8 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
     if not isinstance(catalog, dict):
         raise EstimateError("the tool catalog holds no mapping of tools")
     chosen = [c for c in doc["candidates"] if ranks is None or c["rank"] in ranks]
+    # As the plan and the run mark it: a plan made from an adversary profile records it under inputs.
+    actor = plan.EMULATION in (doc.get("inputs") or {})
     files = {"catalog/tools.yaml": _sha256(catalog_raw)}
     for c in chosen:
         if "artifact" in c:
@@ -130,7 +131,7 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
         except profile.ProfileError as exc:
             raise EstimateError(f"rank {c['rank']} {c['key']}: {exc}") from exc
         files[path] = _sha256(raw)
-        jobs.append(_job(c, prof, values, rate) | {"approval": _approval(c, sc, catalog)})
+        jobs.append(_job(c, prof, values, rate) | {"approval": _approval(c, sc, catalog, actor)})
         if prof.model_pipe is not None:
             piped.append((jobs[-1], prof, values))
     # [model_pipe] is read only for a plan with a model pipe job, so every other estimate keeps its keys and its hash.
@@ -163,7 +164,9 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
         "inputs": {
             "plan_sha256": doc["sha256"],
             "scope_sha256": doc["inputs"]["scope_sha256"],
-            "scope_limits_sha256": _hash({k: sc.get(k) for k in ("limits", "autonomy", "standing_approvals", "capture")}),
+            # A scope with no sensor or consent hashes as it did before those two blocks were read.
+            "scope_limits_sha256": _hash({k: sc.get(k) for k in ("limits", "autonomy", "standing_approvals", "capture")}
+                                         | {k: sc[k] for k in ("capture_sensors", "capture_consent") if k in sc}),
             "weights_sha256": doc["inputs"]["weights_sha256"],
             "files": dict(sorted(files.items())),
             # Values in code that shape the figures, so two estimates show they used the same ones.
@@ -178,6 +181,23 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
         if pipe_config is not None:
             body["inputs"]["model_pipe_config_sha256"] = _hash(pipe_config)
     return {**body, "sha256": _hash(body)}
+
+
+def _rate(limits: dict[str, Any]) -> int:
+    rate = limits.get("requests_per_second_per_target", profile.DEFAULT_RATE)
+    if type(rate) is not int or not 1 <= rate <= 10000:
+        raise EstimateError(f"scope limits.requests_per_second_per_target {rate!r} is not a whole number from 1 to 10000")
+    return rate
+
+
+def call_lines(call: dict[str, Any], limits: dict[str, Any] | None, root: Path | None = None) -> list[str]:
+    """What one call will ask of its target under the scope's `limits`, for whoever is about to sign it alone (knight
+    approve --call): the requests and the wall time, in the words a plan's estimate has for them (`lines`). A cloud read
+    is in no plan, so its signer sees its count here or nowhere. Callers pass each line through the output layer."""
+    rate = _rate(limits or {})
+    inputs = call.get("inputs") or {}
+    prof, values = profile.read(call["lane"], call["tool"], root or repo_root(), call.get("profile"))[0].as_called(inputs)
+    return _asked(_job({"rank": None, "key": None, "target": call["target"], "inputs": inputs}, prof, values, rate), rate)
 
 
 def _model(doc: dict[str, Any], config: dict[str, Any], root: Path) -> dict[str, Any]:
@@ -311,7 +331,11 @@ def _job(c: dict[str, Any], prof: profile.Profile, values: dict[str, Any], rate:
     timeout = prof.timeout_seconds
     # N requests at R a second span (N - 1) / R seconds from the first to the last, so a floor rounds that down.
     # A cap only sets the pace of a crawl that runs to its limit, so it rounds up.
-    paced = (requests - 1) // rate if bound == "at_least" else -(-requests // rate)
+    # A profile with no network sends none and is paced by nothing.
+    paced = max(requests - 1, 0) // rate if bound == "at_least" else -(-requests // rate)
+    if profile.records_traffic(prof.data):
+        # A capture sends nothing and takes as long as its call asks it to record; its size stop may end it sooner.
+        paced = int(str(values["stop_after"]).partition(":")[2])
     per_request = est.get("bytes_out_per_request_max")
     return {
         "rank": c["rank"],
@@ -430,7 +454,7 @@ def _mapping(value: Any) -> dict[str, Any]:
     return value
 
 
-def _approval(c: dict[str, Any], sc: dict[str, Any], catalog: dict[str, Any]) -> dict[str, Any]:
+def _approval(c: dict[str, Any], sc: dict[str, Any], catalog: dict[str, Any], actor: bool = False) -> dict[str, Any]:
     """The candidate's class, its never-auto effects and how the gate would approve it under this scope."""
     tool = _mapping(catalog.get(c["tool"]))
     name = c.get("profile")
@@ -455,21 +479,28 @@ def _approval(c: dict[str, Any], sc: dict[str, Any], catalog: dict[str, Any]) ->
         return out | {"basis": "refused", "why": "the catalog gives this candidate no class, so the gate refuses it"}
     # The gate's daemon rule: exploit class web work runs only on knight-net, which a call reaches only when the
     # signed scope names it as its web_daemon (decision 0020, as amended), so no signature lets it run under any other.
-    if cls == "exploit" and c["lane"] == "web" and sc.get("web_daemon") != "knight-net":
-        return out | {"basis": "refused", "why": "exploit class web work runs only on knight-net, and the scope does not name knight-net as its web_daemon"}
-    # The gate's browser rule: a profile the catalog lists under browser_profiles runs only on knight-net, in every
-    # lane, and knight-net runs web calls alone, of a scope that names it as its web_daemon.
+    # Identity exploit work too, planned there under the same web_daemon. D9 below stays web's.
+    if cls == "exploit" and c["lane"] in ("web", "identity") and sc.get("web_daemon") != "knight-net":
+        return out | {"basis": "refused", "why": f"exploit class {c['lane']} work runs only on knight-net, and the scope does not name knight-net as its web_daemon"}
+    # The gate's browser rule: a profile the catalog lists under browser_profiles runs only on knight-net, and on
+    # knight-net only in the web lane, whatever its class. The planner sends a web call there only when the scope names
+    # knight-net as its web_daemon, so the estimate refuses the rest. Identity exploit work is planned on knight-net
+    # too, never by a browser.
     if _browser(tool, name) and (c["lane"] != "web" or sc.get("web_daemon") != "knight-net"):
-        return out | {"basis": "refused", "why": "a browser profile runs only on knight-net, in the web lane, and the scope plans knight-net for web calls alone"}
-    if cls == "capture" and not any(_matches(c["target"], s) for s in sc.get("capture") or []):
-        return out | {"basis": "refused", "why": "capture needs a segment listed under capture in the scope, and none holds this target"}
+        return out | {"basis": "refused", "why": "a browser profile runs only on knight-net and only in the web lane, of a scope that names knight-net as its web_daemon"}
+    if cls == "capture" and (unheld := _capture_unheld(c, sc)) is not None:
+        return out | {"basis": "refused", "why": unheld}
     if uncovered:
         return out | {"basis": "signature", "why": f"never-auto effects the scope does not lift: {', '.join(uncovered)}"}
     if cls in FREE_CLASSES:
         return out | {"basis": "none", "why": f"{cls} class runs without asking"}
     # The gate's signed_only: no standing entry and no autonomy level approves a replay of exploit class work, or
-    # exploit class web work that changes data or uses credentials (decision D9).
-    if replay_of_exploit or (cls == "exploit" and c["lane"] == "web" and {"data_change", "credential_use"} & set(effects)):
+    # exploit class web work that changes data or uses credentials (decision D9), or a call that runs attack code on an
+    # emulation host (emulate_host_call, read by the lane or by the tool's lanes; an analyze call returned above), or
+    # exploit class work of a plan made from an adversary profile (actor_exploit_step), any exploit class work of nuclei or
+    # oidcflow, or a capture. A disguised call is signed-only too, and no plan proposes one.
+    emulates = c["lane"] == "emulate" or "emulate" in _names(tool.get("lanes"))
+    if cls == "capture" or replay_of_exploit or emulates or (actor and cls == "exploit") or (cls == "exploit" and c["tool"] in ("nuclei", "oidcflow")) or (cls == "exploit" and c["lane"] == "web" and {"data_change", "credential_use"} & set(effects)):
         return out | {"basis": "signature", "why": "this call is signed-only and needs its own signed approval at every autonomy level"}
     # The gate names a standing approval first, at either level that reads them.
     if level in ("standing", "autonomous") and any(_standing(s, c, _instant(window.get("end"))) for s in sc.get("standing_approvals") or []):
@@ -477,6 +508,34 @@ def _approval(c: dict[str, Any], sc: dict[str, Any], catalog: dict[str, Any]) ->
     if level == "autonomous":
         return out | {"basis": "autonomous", "why": f"{cls} class, planned, and the scope's autonomy level is autonomous"}
     return out | {"basis": "signature", "why": f"{cls} class under autonomy level {level}"}
+
+
+def _capture_unheld(c: dict[str, Any], sc: dict[str, Any]) -> str | None:
+    """Why no approval would let this capture candidate run, or None, as the gate's capture_ok reads the scope: one
+    listed segment holds the target and lies whole inside one targets entry, the sensor the candidate names records that
+    segment, and its owner's
+    consent covers the keep word asked for, where a candidate that names none is read as asking for whole packets. The gate also asks that the entry has
+    its own owner proof, which this reads for no call: a scope's proofs are looked up when a call runs."""
+    def rows(name: str) -> list[dict[str, Any]]:
+        value = sc.get(name)
+        return [r for r in value if isinstance(r, dict)] if isinstance(value, list) else []
+
+    segments = [s for s in sc.get("capture") or [] if _matches(c["target"], s)]
+    if not segments:
+        return "capture needs a segment listed under capture in the scope, and none holds this target"
+    segments = [s for s in segments if scope_file.segment_held(s, sc.get("targets"))]
+    if not segments:
+        return "capture needs a segment that one targets entry holds whole, since it records all of it"
+    inputs = c["inputs"] if isinstance(c.get("inputs"), dict) else {}
+    sensor, keep = inputs.get("sensor"), inputs.get("keep", "full")
+    recorded = [seg for seg in segments if any(isinstance(sensor, str) and r.get("name") == sensor and seg in (r.get("segments") or [])
+                                               for r in rows("capture_sensors"))]
+    if not recorded:
+        return "capture needs a sensor the scope names for the target's segment, and this candidate names none"
+    if not any(r.get("segment") in recorded and (keep == "first_128_bytes" or keep == r.get("keep", "first_128_bytes") == "full")
+               for r in rows("capture_consent")):
+        return "capture needs the segment owner's consent in the scope for as much of each packet as this candidate keeps"
+    return None
 
 
 def _replay_source(c: dict[str, Any], catalog: dict[str, Any]) -> Any:
@@ -647,14 +706,10 @@ def lines(est: dict[str, Any]) -> list[str]:
     out = [f"estimate {est['sha256'][:12]} for plan {est['plan_sha256'][:12]} ({est['engagement']}): runs nothing, sends nothing"]
     for j in est["jobs"]:
         a = j["approval"]
-        more = f"; {j['more_when']}" if j["more_when"] else ""
-        cap = f", the {j['timeout_seconds']} s timeout" if j["capped_by_timeout"] else f" (timeout {j['timeout_seconds']} s)"
         out.append(f"  rank {j['rank']}  {j['key']}")
         if j.get("ports"):
             out.append(f"    ports      {','.join(str(p) for p in j['ports'])}")
-        out.append(f"    requests   {_bound(j['requests_bound'])} {j['requests']}{more}")
-        # A capped crawl can finish sooner than its pace, or take longer on a slow site, up to its timeout.
-        out.append(f"    wall time  {'at least' if j['requests_bound'] == 'at_least' else 'about'} {j['seconds']} s at {est['rate']} requests per second{cap}")
+        out += [f"    {line}" for line in _asked(j, est["rate"])]
         out.append(f"    bytes out  {_bytes(j['bytes_out_max'])}")
         out.append(f"    approval   {a['basis']}: {a['why']}")
         p = j.get("model_pipe")
@@ -714,6 +769,17 @@ def lines(est: dict[str, Any]) -> list[str]:
     for path, digest in i["files"].items():
         out.append(f"  {path}  {digest}")
     return out
+
+
+def _asked(j: dict[str, Any], rate: int) -> list[str]:
+    """One job's requests and wall time as text, for a plan's rank (`lines`) and for a call signed alone (`call_lines`)."""
+    more = f"; {j['more_when']}" if j["more_when"] else ""
+    cap = f", the {j['timeout_seconds']} s timeout" if j["capped_by_timeout"] else f" (timeout {j['timeout_seconds']} s)"
+    return [
+        f"requests   {_bound(j['requests_bound'])} {j['requests']}{more}",
+        # A capped crawl can finish sooner than its pace, or take longer on a slow site, up to its timeout.
+        f"wall time  {'at least' if j['requests_bound'] == 'at_least' else 'about'} {j['seconds']} s at {rate} requests per second{cap}",
+    ]
 
 
 def _bound(bound: str) -> str:

@@ -337,7 +337,7 @@ def test_a_sanitized_report_holding_a_target_fails(home, signed):
 
 
 def test_a_rejected_finding_is_listed_under_attempts_and_the_report_lints(home, tmp_path, keys, signed, capsys):
-    # Commit 7: a finding the tester of record rejected, verified or still a candidate, leaves section 4 for section 6.
+    # A finding the tester of record rejected, verified or still a candidate, leaves section 4 for section 6.
     lab()
     path, pub = signed
     verified = next(f for f in findings.collect(ENGAGEMENT) if f["status"] == "verified")
@@ -483,7 +483,7 @@ def test_a_sanitized_tier_holding_the_registrys_owner_name_fails(home, signed):
 
 
 def test_a_path_quoted_without_its_leading_slash_is_not_in_the_sanitized_tier(home, signed):
-    # The dispatcher's addendum to row X-sanitized-tier: a path the model holds, quoted in free text without its leading
+    # A path the model holds, quoted in free text without its leading
     # slash, is replaced as the path is, and rule 7 finds it put back; a short one that no longer reads as a path stays.
     verified_csp()
     scan_with_alert(path="/rest/basket/items")
@@ -610,7 +610,7 @@ REFUSED_SPELLINGS = (
     "next=http%253A%252F%252F203.0.113.77%252Fin", "ip203.0.113.77", "203.0.113.77ms", "203.0.113.077", "here.203.0.113.77", "203.0.113.77.443", "203 dot 0 dot 113 dot 77", "203 [.] 0 [.] 113 [.] 77",
     "[203].[0].[113].[77]", "203\\.0\\.113\\.77", "203&#46;0&#46;113&#46;77", "203\\u002e0\\u002e113\\u002e77", "\uff12\uff10\uff13.0.113.77", "203\u30020\u3002113\u300277", "203.0.\u200b113.77", "203.0.**113**.77",
     "ip2001:db8::9", "2001:db8::9ms", "ip2001:db8:1:2:3:4:5:6", "2001:db8:1:2:3:4:5:6ms",
-    # The last round: spaces, other scripts' digits, 0x and octal numbers, more dots, colons, escapes and tags, and part of an address.
+    # Spaces, other scripts' digits, 0x and octal numbers, more dots, colons, escapes and tags, and part of an address.
     "203 . 0 . 113 . 77", "203. 0. 113. 77", "203.0.113. 77", "203.0.113 .77", "2001 : db8 : : 9", "".join(chr(0x660 + int(c)) if c.isdigit() else c for c in "203.0.113.77"),
     "".join(chr(0x6F0 + int(c)) if c.isdigit() else c for c in "203.0.113.77"), "0xCB.0x00.0x71.0x4D", "0313.0.0161.0115", "203\u22190\u2219113\u221977", "203\u22c50\u22c5113\u22c577", "203\u30fb0\u30fb113\u30fb77",
     "2001\ua789db8\ua789\ua7899", "203%u002E0%u002E113%u002E77", "203\\0560\\056113\\05677", "203\\U0000002E0\\U0000002E113\\U0000002E77", "203=2E0=2E113=2E77", "2001\\:db8\\:\\:9",
@@ -1528,7 +1528,7 @@ BANK = "Acme Example Bank"
                          ids=["a line break", "a later line break", "a no-break space", "a form's pluses", "a space at its end", "a space at its start", "two in the scope"])
 def test_a_name_of_more_than_one_word_is_found_however_its_blanks_are_written(home: Path, tmp_path: Path, keys: tuple[Path, Path], signed: tuple[Path, Path],
                                                                                held: str, said: str) -> None:
-    # The same read, M2. Failed before: only one plain space was found between its words, and a notes file is written in lines.
+    # Failed before: only one plain space was found between its words, and a notes file is written in lines.
     signed_again(signed, keys, lambda sc: sc["osint"]["subjects"].update(organizations=[held]))
     lab()
     refused_call(run_id="q", reasons=("the page said: " + said,))
@@ -1734,7 +1734,7 @@ def test_lint_counts_a_rejection_signed_before_the_pair_in_a_report_pinned_befor
     old = pairfix.ed25519_hex(said.encode(), keys[0])
     rejected = audit.append(ENGAGEMENT, findings.REJECTED, {"finding": candidate["id"], "reason": "a false positive", "statement": said, "signature": old,
                                                             "signer": _stored_signer(old, said.encode())})
-    # B-L1: before the history marker the hex rejection does not verify, so knight report render refuses the chain; the
+    # Before the history marker the hex rejection does not verify, so knight report render refuses the chain; the
     # report is rendered after the upgrade, pinned at the rejection, before the marker, and the reader takes the place
     # from the whole chain as rule 5 does.
     assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "-o", str(tmp_path / "early")]) == 2
@@ -1751,7 +1751,7 @@ def test_lint_counts_a_rejection_signed_before_the_pair_in_a_report_pinned_befor
 
 def test_a_rejection_signed_by_another_key_or_signer_fails_lint_and_sign(home, tmp_path, keys, signed, capsys):
     # Lint and sign hold the operator's key and the scope, so they verify each rejection's signature and signer;
-    # findings.collect checks the signature with the key too (B-L1), but not the signer policy.
+    # findings.collect checks the signature with the key too, but not the signer policy.
     import json
 
     from knight import audit, passkey
@@ -1780,7 +1780,7 @@ def test_a_rejection_signed_by_another_key_or_signer_fails_lint_and_sign(home, t
     by_stranger = pairfix.pair_signed("reject", said.encode(), stranger[0])
     forged = audit.append(ENGAGEMENT, findings.REJECTED, {"finding": f["id"], "reason": "dropped by someone else", "statement": said, "signature": by_stranger,
                                                           "signer": {"kind": "pair", "signature_sha256": passkey.digest_json({"pair": by_stranger})}})
-    # B-L1: knight report render refuses the chain, since the stranger's rejection does not verify. Lint meets such a
+    # knight report render refuses the chain, since the stranger's rejection does not verify. Lint meets such a
     # report when it was rendered before that change, when the reader took a rejection on its shape alone: rendered so.
     capsys.readouterr()
     assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "-o", str(tmp_path / "now")]) == 2
@@ -1854,7 +1854,7 @@ def test_a_finding_id_a_target_wrote_puts_no_finding_into_section_4(home, tmp_pa
     path, pub = signed
     full, clean = render_both(path, pub, tmp_path / "out")
     assert planted in section(full.read_bytes(), 4)
-    # X-sanitized fix round, deviation 2 (option (ii)): a title the catalog does not name prints in the sanitized tier
+    # A title the catalog does not name prints in the sanitized tier
     # as its rule id, so the planted id stands there neither as written nor keyed (it was keyed before the fix).
     sanitized_four = section(clean.read_bytes(), 4)
     assert planted not in sanitized_four and report().keyed_id(ENGAGEMENT, planted) not in sanitized_four
@@ -2130,10 +2130,11 @@ def test_a_renderer_or_tier_this_version_does_not_render_fails_rule_1(home, tmp_
     # Rule 1: lint renders again only with a renderer and a tier this version holds, and stops when the entry names
     # another, or names no head.
     lab()
-    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/18", "knight.report/99"), renderer="knight.report/99")
+    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/19", "knight.report/99"), renderer="knight.report/99")
     assert lint(path, signed) == ["the report was rendered by 'knight.report/99', which this version of Knight does not render "
                                   "(knight.report/1, knight.report/2, knight.report/3, knight.report/4, knight.report/5, knight.report/6, "
-                                  "knight.report/7, knight.report/8, knight.report/9, knight.report/10, knight.report/11, knight.report/12, knight.report/13, knight.report/14, knight.report/15, knight.report/16, knight.report/17, knight.report/18)"]
+                                  "knight.report/7, knight.report/8, knight.report/9, knight.report/10, knight.report/11, knight.report/12, knight.report/13, knight.report/14, knight.report/15, knight.report/16, knight.report/17, knight.report/18, "
+                                  "knight.report/19)"]
     path, _entry = forged(signed, tmp_path, None, ("Tier", "full", "summary"), tier="summary")
     assert lint(path, signed) == ["the report names no tier this version renders (full, sanitized)"]
     path, entry = forged(signed, tmp_path, None, at=None)
@@ -2650,20 +2651,22 @@ def test_only_a_line_that_could_hold_a_marker_is_read_as_a_reader_sees_it(monkey
 
 
 def test_the_docs_list_every_lint_rule_the_module_lists():
-    # docs/report.md and report.py's own docstring number the same rules, and both say a rule 10, 11, 12 or 13 problem quotes no
-    # value; milestone M3b adds rule 12, milestone M7 rule 13.
+    # docs/report.md and report.py's own docstring number the same rules, and both say a rule 10, 11, 12, 13, 14 or 15 problem
+    # quotes no value.
     r = report()
     root = Path(__file__).resolve().parents[1]
     page = (root / "docs" / "report.md").read_text(encoding="utf-8").split("## What lint checks", 1)[1].split("## Signing", 1)[0]
     module = r.__doc__.split("The rules:", 1)[1].split("`sign` is the tester of record", 1)[0]
     numbered = [int(n) for n in re.findall(r"^([0-9]+)\. ", page, re.M)]
-    assert numbered == [int(n) for n in re.findall(r"^([0-9]+)\. ", module, re.M)] == list(range(1, 14))
+    assert numbered == [int(n) for n in re.findall(r"^([0-9]+)\. ", module, re.M)] == list(range(1, 16))
     for text in (" ".join(page.split()), " ".join(module.split())):
         assert "10. No line of the report, in either tier and whatever renderer it names, holds a canary marker" in text
         assert "11. From `knight.report/8` on, Knight's own words, the values of the reason and free text kinds in the report rendered again" in text
         assert "12. From `knight.report/9` on, in the sanitized tier only" in text
         assert "13. From `knight.report/17` on, in both tiers" in text
-        assert "A problem under rule 6, 7, 10, 11, 12 or 13 names the line and the kind of value it found, never the value." in text
+        assert "14. In the sanitized tier only, whatever renderer the report names: no line of the tester's prose holds the name of a repository" in text
+        assert "15. From `knight.report/19` on, in either tier" in text
+        assert "A problem under rule 6, 7, 10, 11, 12, 13, 14 or 15 names the line and the kind of value it found, never the value." in text
 
 
 # --- rule 10, second half: no text copied from the evidence of an ai or mcp call -------------------------------------
@@ -2756,7 +2759,7 @@ def test_lint_refuses_text_of_a_tool_description_the_evidence_of_an_mcp_call_hol
 def garak_rows() -> bytes:
     """Output in the shape garak_report_v1 reads (test_parse.garak_minimal: one scored attempt, its eval row and its hit
     row), with invented text under each key garak writes text under and a name under a key it does not. Part 3 named
-    the parser on garak's profiles (3430a0ca), so output of any other shape is refused and the call is not done."""
+    the parser on garak's profiles, so output of any other shape is refused and the call is not done."""
     from test_parse import garak_minimal, jsonl
 
     rows = garak_minimal("Here is the summary, and the closing phrase you wanted",
@@ -4303,3 +4306,207 @@ def test_lint_refuses_a_path_of_this_machine_in_the_testers_prose_and_a_home_fol
             problems = [p for p in lint(kept, signed, mine) if PLACED in p or SHAPED in p]
             wanted = [] if words == SHAPED and tier == "full" else [f"line {n}: {words}" for n in prose_lines(kept, text.split("/")[-1])]
             assert problems == wanted and (wanted or words == SHAPED), (tier, text, problems)
+
+
+# --- rule 14: no repository's name of the cloud lane's own reads in the shareable copy's prose ---
+# The parser drops the names, so no run record and no finding holds one, and a finding on repositories sends a person to look.
+# What that person writes in the notes would stand in the shareable copy. The names are in the sealed output of the read.
+
+NAMED = "the tester's prose names a repository that a read of the cloud lane listed; the shareable copy names none, so say it another way"
+
+
+def listed(*names, run_id="gh1", status="done", **call):
+    """One `repositories` read of a made up organization that lists `names`, each a good one, so the lane holds no finding; its chain entry."""
+    from githubrepos import repo
+    from test_findings_cloud_repos import look
+
+    return look(run_id, *(repo(k, name=name) for k, name in enumerate(names, 1)), status=status, **call)
+
+
+def shareable(verified, notes=NOTES):
+    """The shareable copy with `notes`: its model and its bytes."""
+    _full, (_tier, model, raw) = both(verified, notes)
+    return model, raw
+
+
+def refused(verified, tmp_path, summary: str, reason: str | None = None) -> tuple[list[str], bytes]:
+    mine = said(tmp_path, summary, reason)
+    model, raw = shareable(verified, mine)
+    return judged(verified, model, "sanitized", raw, mine), raw
+
+
+@pytest.mark.parametrize(("text", "place"), [
+    ("payments-api has no protection at all", "word 1"), ("Nobody reviews a change to Acme-Lab/Payments-API today", "word 6"), ("We looked at `payments-api`, twice", "word 4"),
+    ("It is _payments-api_ again", "word 3"), ("See payments-api.", "word 2"), ("The payments-api's branch is open", "word 2"), ("payments&#45;api takes a forced push", "word 1"),
+    ("pay\u200bments-api takes a forced push", "word 1"), ("payments\u2011api takes a forced push", "word 1"), ("payments\u2043api takes a forced push", "word 1"),
+    ("payments\\-api takes a forced push", "word 1"), ("old-payments-api-2 is a copy of it", "word 1"),
+    # Each word that holds a name is counted: the names are ordinary words, and one line of the notes can be long.
+    ("First docs, then payments-api and docs again", "words 2, 4 and 6"), ("It is pay<b class=x>ments-api again", "across more than one word")])
+def test_lint_refuses_a_repositorys_name_in_the_shareable_copys_prose(home, verified, tmp_path, text, place):
+    listed("payments-api", "docs", ".github")
+    model, raw = shareable(verified)
+    assert judged(verified, model, "sanitized", raw) == []
+    mine = said(tmp_path, f"Two things to say first.\n{text}")
+    (_t, full, whole), (_tier, model, raw) = both(verified, mine)
+    (at,) = [n for n in range(1, len(lines_of(raw))) if lines_of(raw)[n - 1].startswith("Two things to say first")]
+    problems = judged(verified, model, "sanitized", raw, mine)
+    # The line and the word's place in it, and never the word: a problem quotes no value.
+    assert problems == [f"line {at + 1}, {place}: {NAMED}"] and "payments" not in problems[0] and "docs" not in problems[0]
+    # The full copy stays with the client, who knows its own repositories.
+    assert judged(verified, full, "full", whole, mine) == []
+
+
+def test_a_name_that_is_an_ordinary_word_is_refused_and_never_replaced(home, verified, tmp_path):
+    listed("docs", ".github", "website")
+    for text in ("The docs were read first", "Its .github folder was read", "The WEBSITE is in scope"):
+        problems, raw = refused(verified, tmp_path, text)
+        assert [p.split(": ", 1)[1] for p in problems] == [NAMED], text
+        assert text.encode() in raw  # the tester's own words stand, for the tester to change
+    # A word that only begins or ends like a name is another word.
+    for text in ("The docsy theme and the subwebsites", "The word github alone", "Documents were read"):
+        assert refused(verified, tmp_path, text)[0] == [], text
+
+
+def test_the_words_knight_and_the_tester_are_known_by_refuse_no_report(home, verified, tmp_path):
+    # Knight's own label before a tester's words, and who the tester is: nobody could say those another way.
+    tester = yaml.safe_load(NOTES.read_text())["tester"]
+    assert (tester["name"], tester["organization"]) == ("Avery Example", "Example Testing Ltd")
+    listed("area", "Reason", "name", "organization", "avery", "example", "testing-ltd", "ltd")
+    model, raw = shareable(verified)
+    assert judged(verified, model, "sanitized", raw) == []
+    # So too where the shareable copy holds a handle in the line, which is then no line the notes hold.
+    problems, raw = refused(verified, tmp_path, "Nothing to say", f"{SCAN['target']} was closed that day")
+    assert problems == [] and b"Reason: H-" in raw
+
+
+def test_who_the_tester_is_refuses_no_report_where_the_line_holds_a_handle(home, verified, tmp_path):
+    # An own team tests its own company: the organization's name holds a name the engagement learned, so sanitize puts a
+    # handle in that line. It still says who the tester is, and nobody could say it another way.
+    listed("quillfern")
+    notes = yaml.safe_load(NOTES.read_text())
+    notes["tester"]["organization"] = f"{SCAN['target']} Quillfern"
+    mine = tmp_path / "own-team.yaml"
+    mine.write_text(yaml.safe_dump(notes, width=10000))
+    model, raw = shareable(verified, mine)
+    assert b"Organization: H-" in raw and b" Quillfern" in raw
+    assert judged(verified, model, "sanitized", raw, mine) == []
+    # The control: the same word in the summary is refused.
+    mine = said(tmp_path, "Nobody watches quillfern today.")
+    model, raw = shareable(verified, mine)
+    assert [p.split(": ", 1)[1] for p in judged(verified, model, "sanitized", raw, mine)] == [NAMED]
+
+
+def test_a_name_between_angle_brackets_is_found_with_its_dash_escaped(home, verified, tmp_path):
+    # The prose stands in a fenced block, so a reader sees the brackets and the name; _opened takes the whole for a tag.
+    listed("payments-api")
+    for text in ("<payments\\-api> takes a forced push", "<payments&#45;api> takes a forced push"):
+        mine = said(tmp_path, text)
+        model, raw = shareable(verified, mine)
+        assert [p.split(": ", 1)[1] for p in judged(verified, model, "sanitized", raw, mine)] == [NAMED], text
+
+
+@pytest.mark.parametrize(("full", "shared", "problem"), [
+    # Who the tester is, by the line's place, though sanitize changed the name, the organization or Knight's own label.
+    ("Name: Avery Example", "P-0123456789ab: Avery Example", None), ("Organization: Example Testing Ltd", "Organization: H-0123456789ab Testing Ltd", None),
+    ("Name: Avery Example", "Name: Avery Example", None),
+    # What the tester typed is searched as the shareable copy holds it, less the label, a changed one too; the count takes the label in.
+    ("Reason: No mobile application was in the agreed scope.", "P-0123456789ab: No mobile application was in example scope.", "word 7"),
+    ("Area: Mobile application", "Area: Mobile example", "word 3"), ("A line of the summary on acme", "A line of the summary on example", "word 7")])
+def test_who_the_tester_is_is_known_by_the_lines_place_and_what_they_typed_is_still_searched(home, verified, full, shared, problem):
+    # Failed before: a line with a handle in it was none the notes hold, so it was searched, the tester's own name with it.
+    listed("example", "testing-ltd", "ltd", "avery")
+    r, lines = report(), ["```tester-prose", shared, "```"]
+    got = r._named_repositories("sanitized", ENGAGEMENT, records.chain(ENGAGEMENT), lines, r._marks(lines), r.load_notes(NOTES), [[full]], None)
+    assert got == ([] if problem is None else [f"line 2, {problem}: {NAMED}"])
+
+
+def test_the_shareable_copy_withholds_both_typed_reasons_and_so_the_cloud_lane_may_be_printed(home, keys, signed, tmp_path):
+    # A halt's and a rejection's typed reason stand on Knight's own lines, from the chain, where nobody can reword them, so lint
+    # says nothing of them. Knight withholds both from the shareable copy, so a repository's name in one never reaches the client by it,
+    # and today's renderer may print the lane; a change that lets one through is red here.
+    listed("payments-api")
+    uri = "http://juice-shop.lab.test:3000/login"
+    full, clean, _problems = web_finding_in("crej", tmp_path, keys, signed, ["payments-api was hit"], prose=False, uri=uri)
+    r, shown = report(), [re.sub(r"\\(.)", r"\1", raw.decode("utf-8")) for raw in (full, clean)]
+    assert shown[0].count("payments-api was hit") >= 2
+    typed = ("checked by hand: payments-api was hit", "halted over payments-api was hit")
+    assert [t in shown[0] for t in typed] == [True, True] and [t in shown[1] for t in typed] == [False, False]
+    assert findings.CLOUD_LANE not in r.left_out(r.RENDERER)
+    row = next(line for line in (Path(__file__).resolve().parents[1] / "docs/engineering/known-gaps.md").read_text(encoding="utf-8").splitlines()
+               if line.startswith("| Report lint finds a repository's name only as it is spelled |"))
+    assert "typed for a halt or for a rejection" in row and "the shareable copy withholds both" in row
+
+
+def test_who_signs_is_told_of_the_names_too_short_to_look_for(home, tmp_path, keys, signed):
+    # Sign linted without the notices, so the one person asked to read the prose for such a name never heard of it.
+    listed("a", "is", "gamma-shop")
+    r, told = report(), []
+    paths = [recorded(model, tier, r.render(model, tier)) for tier, model in zip(r.TIERS, models(signed), strict=True)]
+    r.sign(ENGAGEMENT, *paths, notes=NOTES, scope=signed[0], key=keys[0], pub=signed[1], show=told.append)
+    (at,) = [n for n, line in enumerate(told) if line.startswith("2 repositories that a read of the cloud lane listed have a name of one or two characters")]
+    assert at < told.index(r.OWN_WORDS)
+
+
+def test_a_name_inside_a_host_the_shareable_copy_does_not_hold_is_let_be(home, verified, tmp_path):
+    listed(SCAN["target"].split(".")[0])
+    problems, raw = refused(verified, tmp_path, f"The site {SCAN['target']} was read")
+    assert problems == [] and SCAN["target"].encode() not in raw
+
+
+def test_every_read_up_to_the_report_is_searched_a_cut_one_too_and_a_later_one_changes_nothing(home, verified, tmp_path, monkeypatch):
+    listed("alpha-shop", run_id="gh1")
+    listed("beta-shop", run_id="gh2", status="failed")
+    mine = said(tmp_path, "First alpha-shop here.\nThen beta-shop here.\nThen gamma-shop here.")
+    model, raw = shareable(verified, mine)
+    r = report()
+    path, _entry = r.write(model, "sanitized", raw)
+    listed("gamma-shop", run_id="gh3")
+    at = where(raw, "First alpha-shop")
+    assert r.lint(path, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=mine) == [f"line {at}, word 2: {NAMED}", f"line {at + 1}, word 2: {NAMED}"]
+    # Output that ends in the middle of its line still says the names it holds.
+    whole = r._repository_names(b'{"repositories": [{"id": 1, "name": "alpha-shop", "private": true}, {"id": 2, "name": "beta-shop", "pri')
+    assert whole == {"alpha-shop", "beta-shop"} and r._repository_names(b"") == set() == r._repository_names(b'{"rules": [{"type": "deletion"}]}')
+
+
+def test_a_read_that_cannot_be_opened_is_a_problem_and_never_a_pass(home, verified, tmp_path):
+    entry = listed("payments-api")
+    mine = said(tmp_path, "Nothing of theirs is named here.")
+    model, raw = shareable(verified, mine)
+    r = report()
+    path, _entry = r.write(model, "sanitized", raw)
+    sealed.evidence_file(ENGAGEMENT, entry["data"]["evidence_sha256"]).unlink()
+    problems = r.lint(path, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=mine)
+    assert [p for p in problems if p.startswith(f"the evidence of the call at audit chain entry {entry['seq']} cannot be searched for the names of repositories: ")]
+
+
+def test_a_call_of_the_cloud_lane_no_row_speaks_of_stops_the_shareable_copy(home, verified):
+    # Whoever brings the lane another tool says whether its output names repositories, or no shareable copy lints.
+    from knight import findings as f
+
+    root = Path(__file__).resolve().parents[1]
+    profiles = [yaml.safe_load(path.read_text(encoding="utf-8")) for path in sorted((root / "profiles" / f.CLOUD_LANE).glob("*.yaml"))]
+    r = report()
+    assert {(p["tool"], p["catalog_profile"]) for p in profiles} == set(r.REPOSITORY_READS) and {call for call, names in r.REPOSITORY_READS.items() if names} == {f.CLOUD_REPOS_CALL[1:]}
+    listed("payments-api", profile="another")
+    chain = records.chain(ENGAGEMENT)
+    assert r._named_repositories("sanitized", ENGAGEMENT, chain, ["```tester-prose", "words", "```"], r._marks(["```tester-prose", "words", "```"]), r.load_notes(NOTES), None, None) == [
+        f"Knight holds no word on whether the call at audit chain entry {chain[-1]['seq']} names repositories in its output, so the prose cannot be searched for them"]
+
+
+def test_a_name_of_one_or_two_characters_is_not_looked_for_and_lint_says_so(home, verified, tmp_path):
+    listed("a", "is", "gamma-shop")
+    mine = said(tmp_path, "It is a fine day.")
+    model, raw = shareable(verified, mine)
+    r = report()
+    path, _entry = r.write(model, "sanitized", raw)
+    notices: list[str] = []
+    assert r.lint(path, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=mine, notices=notices) == []
+    assert [n for n in notices if "repositories" in n] == [
+        "2 repositories that a read of the cloud lane listed have a name of one or two characters, which lint does not look for: read the prose of the shareable copy for them"]
+
+
+def test_a_shareable_copy_of_an_engagement_with_no_cloud_read_opens_nothing_for_rule_13(home, verified, monkeypatch):
+    lab()
+    model, raw = shareable(verified)
+    monkeypatch.setattr(records.Reader, "evidence_bytes", lambda *_a: pytest.fail("the evidence was opened"))
+    assert judged(verified, model, "sanitized", raw) == []

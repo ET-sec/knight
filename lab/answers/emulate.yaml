@@ -1,0 +1,29 @@
+# The answer key for the bundled lab's emulate profile (lab.up(emulate=True)): where the
+# emulate host answers, the one user it lets in, and for each test on invoke-atomic's allowlist the verdict the Joust
+# should give its step when the lab's Falco watches the host. Version 1. Every value but the threshold, alert_priority,
+# which this file sets (Notice, the threshold the live Joust test signs), is tied by a test
+# (tests/test_lab.py test_the_emulate_answer_key_rows_match_their_one_source) to the one place it comes from: the host,
+# port, user and user id from src/knight/lab.py and the alias in lab/compose.yaml, each test from
+# containers/invoke-atomic/allowlist.yaml, the rule and its priority from lab/falco/knight_lab_rules.yaml, and each verdict from
+# that priority against the threshold below, by the Joust's own order of Falco's priority names.
+#
+# Why `alerted`: the test reaches the host through one SSH session, whose connection the rule fires on at Notice with
+# the session's two addresses, the step's own, so at a threshold of Notice the Joust matches it to the step at the
+# threshold. The test's own commands run on the host as processes, and the lab's Falco loads no process rule, so
+# they add no alert.
+version: 1
+emulate:
+  host: emulate.lab.test
+  port: 22
+  user: atomic
+  uid: 10022
+  rule: Knight lab connection accepted on the emulate host
+  priority: Notice
+  alert_priority: Notice
+  tests:
+    - technique: T1082
+      guid: cccb070c-df86-4216-a5bc-9fb60c74e27c
+      verdict: alerted
+    - technique: T1087.001
+      guid: f8aab3dd-5990-4bf8-b8ab-2226c951696f
+      verdict: alerted

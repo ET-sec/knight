@@ -462,6 +462,6 @@ def test_a_web_2_plan_whose_swap_accounts_were_all_taken_out_fails_against_the_c
 def test_every_rule_set_but_the_ones_before_the_names_is_held_to_the_chains_accounts():
     from knight import rules
 
-    # re-1 and re-2 came after the names and plan no account at all, so they are held as well.
-    assert set(rules.RULE_SETS) - plan.UNNAMED_ACCOUNT_RULES == {"web-2", "web-3", "re-1", "re-2"}
+    # The others came after the names, so they are held as well, those that plan no account at all among them.
+    assert set(rules.RULE_SETS) - plan.UNNAMED_ACCOUNT_RULES == {"web-2", "web-3", "re-1", "re-2", "infra-1", "emulate-1", "actor-1"}
     assert plan.UNNAMED_ACCOUNT_RULES <= set(rules.RULE_SETS)

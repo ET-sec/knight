@@ -21,7 +21,8 @@
 #
 # install_seconds is the same in every job, since every job installs every tool: 630.32 s, the average of the ten jobs of
 # that commit's two runs (the other is 51794077242), which took 536 s to 809 s. Until then this file said 446 s, of
-# 2026-12-03, before smugglex and the Web Cache Vulnerability Scanner joined the install.
+# 2026-12-03, before smugglex and the Web Cache Vulnerability Scanner joined the install. kubescape has joined it since, built from source, and its
+# build is not in the number: the first run that installs it gives the new one.
 #
 # The live step has a stop of its own, 2520 s after it starts, before the job's 45 minutes. On this run lab's used 2483 s.
 [source]
@@ -63,6 +64,9 @@ install_seconds = 630.32
 # sign-ins and three objects each. Replaced by the measured number after lab-2's first run with them.
 "tests/live/test_swap_live.py" = 63.399
 "tests/live/test_m5_proxy_exit.py" = 85.954
+# A projection, image builds included: 180 s for jwt_tool's two tests, and 150 s for the sign-in walk's two signed calls, the directory
+# reader's four and the builds of their two images. The first run's measured number replaces it.
+"tests/live/test_m6_identity_exit.py" = 330.0
 
 [lab-3]
 setup_seconds = 63
@@ -123,6 +127,8 @@ install_seconds = 630.32
 # A projection, never run: three calls of the sign-in tool at 12 s each and the lab's start with apishop and its accounts
 # at 60 s, 10 percent more. Replaced with the measured number after lab-5's first run with this module.
 "tests/live/test_seed_live.py" = 105.6
+# A projection, image builds included. The first run's measured number replaces it.
+"tests/live/test_capture_live.py" = 240.0
 "tests/live/test_oast_live.py" = 122.968
 
 # The sixth lab job. Its set-up is a projection, the largest of lab-2 to lab-5 (lab alone runs the
@@ -139,3 +145,6 @@ install_seconds = 630.32
 "tests/live/test_smuggle_cache_live.py" = 476.722
 # A projection: a crawl of up to 50 pages, the mapper's image build and one map. The first run's measured number replaces it.
 "tests/live/test_api_map_live.py" = 150.0
+# A projection, the emulation image's build included, and 30 s for kubescape's two reads of a recorded cluster. The first run's measured
+# number replaces it.
+"tests/live/test_m6_exit.py" = 450.0

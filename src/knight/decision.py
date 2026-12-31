@@ -119,6 +119,8 @@ SUBJECT_FIELDS = ("subject_kind", "artifact")
 # What a planned call must share with its candidate, compared as JSON, by the claim. exec_sha256 is what the call runs
 # (binding.py), as the harness computes it. Before the gate, exec_drift asks the hash alone and awaiting_signature the
 # rest, so the two checks never overlap and neither disagrees with the claim.
+# account is the test account the candidate names (rule set emulate-1); a candidate that names none, as every other set's
+# does, matches only a call that names none.
 COMPARED = ("lane", "tool", "profile", "target", "inputs", *ACCOUNT_FIELDS, *SUBJECT_FIELDS, "exec_sha256")
 # COMPARED less the harness's hash: what the call's author chose, so what a made-up or altered plan reference cannot match.
 CHOSEN = ("lane", "tool", "profile", "target", "inputs", *ACCOUNT_FIELDS, *SUBJECT_FIELDS)
@@ -330,7 +332,7 @@ def silent_targets(recorded: dict[str, Any]) -> list[str]:
     """The scope's targets, by name, that a finished port sweep looked at and that nothing in a plan's recorded
     graph shows answering: down, filtered or empty, and nothing says which. A host that refused every port is one too,
     since nmap folds those ports into a summary no parser of Knight's reads. A rule set plans no more work for such a
-    target, so without this a loop would report it as tested (absence-audit row 6).
+    target, so without this a loop would report it as tested.
 
     Read from what the plan recorded, by the graph's own `exposes` edges: a target that exposes anything but a node
     _no_answer names, such as an open port or a crawled application, did answer. A target no sweep has
@@ -361,7 +363,7 @@ def passed_over(recorded: dict[str, Any]) -> list[dict[str, Any]]:
     HTTP, and a port asked about by number that is no longer open, since a rule asks only about ports a sweep found open.
     A port no service scan was asked about yet is still planned, and a port nmap's own sweep reported shut was never seen
     open, so neither is named. Nor is one where another call got an answer, as a crawl a person started did, or one a
-    call of the ai or mcp lane finished at; one the scope lists for them and no call asked is a gap as any other. No name
+    call of the ai, mcp, infra, identity or emulate lane finished at; one the scope lists for them and no call asked is a gap as any other. No name
     nmap gave is kept, since the target chose it. Outside the rule sets, some of which are frozen, and outside the plan's hash, as silent_targets is."""
     from knight.rules import common, web_1
 
@@ -371,7 +373,7 @@ def passed_over(recorded: dict[str, Any]) -> list[dict[str, Any]]:
              and (j.get("inputs") or {}).get("port_profile") == "listed" for p in (j.get("inputs") or {}).get("ports") or []}
     looked = {(n.get("host"), n.get("address"), n.get("port")) for n in nodes
               if n.get("kind") in ("web_app", "ai_endpoint", "mcp_server", "agent_platform") and not _no_answer(n)}
-    asked_there = {(f"host:{j.get('target')}", (j.get("inputs") or {}).get("port")) for j in done if j.get("lane") in ("ai", "mcp")}
+    asked_there = {(f"host:{j.get('target')}", (j.get("inputs") or {}).get("port")) for j in done if j.get("lane") in ("ai", "mcp", "infra", "identity", "emulate")}
     found: dict[str, set[int]] = {}
     for n in nodes:
         host, port = str(n.get("host")), n.get("port")
@@ -511,7 +513,7 @@ def _recorded_candidate(call: dict[str, Any], ref: dict[str, Any], verified_scop
     The record must come from this scope, agree with every other record of
     the same plan in a verified chain, and hold a candidate at the rank, and
     the call must match that candidate in lane, tool, profile, target,
-    inputs and accounts (CHOSEN). Freshness is not asked. A made-up plan reference, or a real one
+    inputs, account, owner_account, subject_kind and artifact (CHOSEN). Freshness is not asked. A made-up plan reference, or a real one
     with any of those fields changed, matches nothing, so it goes on to the
     gate like any call.
     """
@@ -555,7 +557,8 @@ def awaiting_signature(call: dict[str, Any], ref: dict[str, Any], verified_scope
 
     Read only. The newest record of the plan in this chain must agree with
     every other record of it and come from this scope, the call must match
-    its candidate in lane, tool, profile, target, inputs and accounts
+    its candidate in lane, tool, profile, target, inputs, account,
+    owner_account, subject_kind and artifact
     (`_recorded_candidate`; a moved exec_sha256 is `exec_drift`'s, asked
     first), and that record must list the rank under `needs_signature`.
     Freshness is not asked: the record match is what a made-up reference

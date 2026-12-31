@@ -1,0 +1,23 @@
+# The emulate host's whole sshd config (lab/emulate-host/README.md), copied into the image at build. The server runs
+# as the user atomic, not root, so it can let in that one user alone, through the one key lab.py wrote to the
+# emulate-keys volume at this start, and opens nothing but a session and the powershell subsystem.
+Port 22
+HostKey /run/emulate/ssh_host_ed25519_key
+AuthorizedKeysFile /run/emulate/authorized_keys
+AllowUsers atomic
+PidFile none
+UsePAM no
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+PermitUserEnvironment no
+AllowTcpForwarding no
+AllowStreamLocalForwarding no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+GatewayPorts no
+PrintMotd no
+LogLevel INFO
+Subsystem powershell /opt/microsoft/powershell/7/pwsh -sshs -NoLogo -NoProfile

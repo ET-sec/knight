@@ -755,3 +755,102 @@ def test_links_keeps_each_distinct_agreement_per_host_and_drops_what_is_not_in_t
                                      {"host": "objects.nmap.org", "tls": a})
     many = types.SimpleNamespace(handlers=[_Kept({f"h{n}.nmap.org": [a, b] for n in range(9)})])
     assert len(supply._links(many)) == supply.MAX_LINKS
+
+
+# --- An upstream that signs one list of its release's hashes, as Wireshark does ---------------------------
+# Each test below failed before: `openpgp_list` was no kind, so a tool whose upstream signs a list had no signer Knight
+# could pin and could install only by joining NO_IDENTITY_EXEMPT.
+SHARK_TARBALL = "https://www.wireshark.org/download/src/all-versions/wireshark-5.0.1.tar.xz"
+SHARK_LIST = "https://www.wireshark.org/download/src/all-versions/SIGNATURES-5.0.1.txt"
+SHARK_NAME = "wireshark-5.0.1.tar.xz"
+
+
+def test_a_signed_list_tool_no_one_agreed_to_is_not_fetched(keys, https, monkeypatch):
+    # Failed before: the list was good, so the file was fetched and kept though nobody had agreed to it.
+    monkeypatch.setattr(supply, "SIGNED_LIST_AGREED", frozenset({"another"}))
+    serve_list(https, BODY, clearsign(keys, "a", hash_list((SHARK_NAME, BODY))))
+    with pytest.raises(supply.FetchError, match="tshark: the maintainer has not agreed yet .* so Knight fetches nothing for it"):
+        supply.fetch(shark_entry(BODY, keys.fingerprint["a"]), shark_row(keys), today=TODAY)
+    assert kept() == {} and https.seen == []
+
+
+def shark_row(keys: Keys, pinned: str = "a", **change) -> supply.TrustRow:
+    return row(keys, pinned, **{"tool": "tshark", "kind": "openpgp_list", "key_file": "keys/wireshark.asc", "hosts": ("www.wireshark.org",), **change})
+
+
+def shark_entry(body: bytes, identity: str, **change) -> dict:
+    made = entry(body, identity, url=SHARK_TARBALL, signature=SHARK_LIST)
+    return {**made, "folder": "tshark", "tool": "tshark", "version": "5.0.1", "signer": {"identity": identity, "kind": "openpgp_list"}, **change}
+
+
+def hash_list(*rows: tuple[str, bytes]) -> bytes:
+    """The upstream's list: each file's size, SHA-256 and SHA-1, and words on how to check them."""
+    text = "".join(f"{name}: {len(body)} bytes\nSHA256({name})={sha256(body)}\nSHA1({name})={hashlib.sha1(body).hexdigest()}\n\n" for name, body in rows)
+    return (text + "You can validate these hashes using the following commands (among others):\n").encode()
+
+
+def clearsign(keys: Keys, name: str, data: bytes) -> bytes:
+    return keys.gpg(name, "--clear-sign", "--output", "-", data=data)
+
+
+def serve_list(https, body: bytes, signed: bytes) -> None:
+    serve(https, body, signed, SHARK_TARBALL, SHARK_LIST)
+
+
+def test_a_file_the_signed_list_names_by_its_hash_is_kept_owner_only(keys, https):
+    serve_list(https, BODY, clearsign(keys, "a", hash_list((SHARK_NAME, BODY), ("Wireshark-5.0.1-x64.exe", b"another file"))))
+    got = supply.fetch(shark_entry(BODY, keys.fingerprint["a"]), shark_row(keys), today=TODAY)
+    assert got == {SHARK_NAME: supply.artifact_path(sha256(BODY))} and kept() == {sha256(BODY): BODY}
+    assert stat.S_IMODE(got[SHARK_NAME].stat().st_mode) == 0o600
+
+
+def test_a_list_that_does_not_vouch_for_the_locks_hash_keeps_nothing_and_fetches_no_file(keys, https):
+    signed = clearsign(keys, "a", hash_list((SHARK_NAME, BODY)))
+    unsigned_line = f"SHA256({SHARK_NAME})={sha256(BODY)}\n".encode()
+    empty = clearsign(keys, "a", hash_list())
+    cases = {
+        "a line changed after it was signed": (signed.replace(sha256(BODY).encode(), b"0" * 64), "does not verify against the pinned key"),
+        "another key's list": (clearsign(keys, "b", hash_list((SHARK_NAME, BODY))), "does not verify against the pinned key"),
+        "another file's list": (clearsign(keys, "a", hash_list(("wireshark-5.0.0.tar.xz", BODY))), "names the SHA-256 of wireshark-5.0.1.tar.xz 0 times"),
+        "two lines for the file": (clearsign(keys, "a", hash_list((SHARK_NAME, BODY), (SHARK_NAME, b"other"))), "2 times"),
+        "another hash for the file": (clearsign(keys, "a", hash_list((SHARK_NAME, b"other"))), "names another SHA-256 for"),
+        # The line stands outside the signed text, where a reader of the raw file would find it.
+        "a line after the armor": (empty + unsigned_line, "names the SHA-256 of wireshark-5.0.1.tar.xz 0 times"),
+        "a line before the armor": (unsigned_line + empty, "is not an OpenPGP cleartext signed message"),
+        "two signed messages": (empty + signed, "does not verify against the pinned key .*: gpgv exited 2"),
+        "a detached signature": (keys.sign("a", BODY), "is not an OpenPGP cleartext signed message"),
+        "a binary signed message": (keys.gpg("a", "--sign", "--output", "-", data=hash_list((SHARK_NAME, BODY))), "is not an OpenPGP cleartext signed message"),
+        "nothing": (b"", "is not an OpenPGP cleartext signed message"),
+    }
+    for case, (served, why) in cases.items():
+        serve_list(https, BODY, served)
+        with pytest.raises(supply.VerifyError, match=why):
+            supply.fetch(shark_entry(BODY, keys.fingerprint["a"]), shark_row(keys), today=TODAY)
+        assert kept() == {} and SHARK_TARBALL not in https.seen, case
+
+
+def test_a_file_whose_bytes_are_not_the_listed_hash_is_refused(keys, https):
+    serve_list(https, BODY + b"x", clearsign(keys, "a", hash_list((SHARK_NAME, BODY))))
+    with pytest.raises(supply.FetchError, match="SHA-256 is|bytes"):
+        supply.fetch(shark_entry(BODY, keys.fingerprint["a"]), shark_row(keys), today=TODAY)
+    assert kept() == {}
+
+
+def test_a_signed_list_lock_names_its_release_in_both_file_names(keys, https):
+    good = shark_entry(BODY, keys.fingerprint["a"])
+    assert supply._file_versions("containers/tshark/tool.lock", good) == []
+    for signature in ("SIGNATURES-5.0.0.txt", "SIGNATURES.txt", "SIGNATURES-5.0.1", "SIGNATURES-5.0.10.txt", "x/SIGNATURES-5.0.1.txt/latest"):
+        found = supply._file_versions("containers/tshark/tool.lock", {**good, "signature": f"https://www.wireshark.org/{signature}"})
+        assert len(found) == 1 and "does not carry the lock's version 5.0.1" in found[0], signature
+    # The tool's own name is no release file's: Wireshark's tarball holds tshark and dumpcap.
+    odd = {**good, "artifacts": [{**good["artifacts"][0], "name": "tshark-5.0.1.tar.xz"}]}
+    assert supply._file_versions("containers/tshark/tool.lock", odd) == ["containers/tshark/tool.lock: artifact tshark-5.0.1.tar.xz does not carry the lock's version 5.0.1 in its file name"]
+    assert supply.unfetchable(shark_row(keys)) is None and not supply.exempt(shark_row(keys))
+
+
+def test_one_signed_text_and_no_other_refusing_status_passes_as_a_cleartext_message():
+    text = "[GNUPG:] PLAINTEXT 74 0 \n"
+    assert supply._signature_problem(text + GOOD, 0, PINNED, cleartext=True) is None
+    for status in (GOOD, text + text + GOOD, text + GOOD.replace("GOODSIG", "EXPKEYSIG"), text + GOOD + "[GNUPG:] NODATA 1\n"):
+        assert supply._signature_problem(status, 0, PINNED, cleartext=True), status
+    assert supply._signature_problem(text + GOOD, 1, PINNED, cleartext=True)

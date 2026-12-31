@@ -98,8 +98,8 @@ def test_a_workflow_of_another_file_that_posts_no_required_name_passes(gc):
 
 
 def test_after_a_failed_step_with_no_collision_it_fails_at_once(gc):
-    # An earlier step found the pull request's files break main's rules. The step waits only for colliding runs
-    # (ruled 2026-11-05, (i)), so a run of another workflow that posts no required name is not waited for.
+    # An earlier step found the pull request's files break main's rules. The step waits only for colliding
+    # runs, so a run of another workflow that posts no required name is not waited for.
     for name in ("clean", "other-running"):
         state, lines = _decide(gc, name, failing=True)
         assert state == "fail", name

@@ -1713,7 +1713,7 @@ def load_process(pid: int, top: int) -> int:
     """The load's own process, from `pid`, the stand-in's parent: `pid` or the ancestor of it whose parent is `top`,
     the shell the test started, or `top` itself where the load runs in it. On the Mac's bash 3.2 a command inside
     $(...), as mktemp is, runs in a process of its own below the load's, so the stand-in's parent is that process and
-    not the load (the macOS triage of main 04694f2e, row 7); elsewhere the two are one."""
+    not the load; elsewhere the two are one."""
     while pid != top:
         parent = int(subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True, check=True).stdout)
         if parent == top:

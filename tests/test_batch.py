@@ -4,6 +4,7 @@ import shutil
 from datetime import timedelta
 
 import pytest
+import stockexploit
 from opabin import needs_opa
 
 import pairfix
@@ -481,7 +482,7 @@ def test_an_unreadable_plan_is_refused(home, tmp_path, keys, capsys):
 
 
 def test_approve_reads_a_sealed_plan_and_refuses_without_the_key(home, tmp_path, keys, capsys):
-    # Slice 2.2: approve --plan reads the plan file through records.py, so it signs a sealed plan with the key and
+    # Approve --plan reads the plan file through records.py, so it signs a sealed plan with the key and
     # signs nothing without it.
     path = signed(tmp_path, keys)
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
@@ -556,14 +557,15 @@ def test_only_the_harness_marks_a_call_planned(home, tmp_path, keys, capsys, doc
     assert seen and all(c.get("planned") is True for c in seen)
 
 
-EXPLOIT = {"engagement": "lab-001", "run_id": "r1", "lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "args_sha256": "a" * 64}
+EXPLOIT = {"engagement": "lab-001", "run_id": "r1", **stockexploit.CALL, "target": "juice-shop.lab.test", "args_sha256": "a" * 64}
 
 
 def lab_scope(path, keys, **changes):
     return dict(audit.apply_halt(verified(path, keys)), **changes)
 
 
-def test_the_gate_reports_autonomous_work(home, tmp_path, keys):
+def test_the_gate_reports_autonomous_work(home, tmp_path, keys, monkeypatch):
+    stockexploit.in_catalog(monkeypatch, tmp_path)
     s = lab_scope(signed(tmp_path, keys), keys, autonomy={"level": "autonomous"})
     allowed = gate.ask(dict(EXPLOIT, planned=True), s)
     assert allowed.allow and allowed.approval_basis == "autonomous"
@@ -572,8 +574,9 @@ def test_the_gate_reports_autonomous_work(home, tmp_path, keys):
     assert any("never-auto effects" in r and "off_plan" in r for r in off.reasons)
 
 
-def test_the_gate_reports_standing_work_and_free_work(home, tmp_path, keys):
-    entry = {"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "exec_sha256": "e" * 64, "expires": "2027-12-31T23:59:59Z"}
+def test_the_gate_reports_standing_work_and_free_work(home, tmp_path, keys, monkeypatch):
+    stockexploit.in_catalog(monkeypatch, tmp_path)
+    entry = {**stockexploit.CALL, "target": "juice-shop.lab.test", "exec_sha256": "e" * 64, "expires": "2027-12-31T23:59:59Z"}
     s = lab_scope(signed(tmp_path, keys), keys, autonomy={"level": "standing"}, standing_approvals=[entry])
     assert gate.ask(dict(EXPLOIT, planned=True, exec_sha256="e" * 64), s).approval_basis == "standing"
     recon = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test"}
@@ -602,7 +605,8 @@ def test_a_chain_that_vanishes_or_breaks_while_signing_is_refused(home, tmp_path
         batch.sign(doc, verified(path, keys), keys[1], keys[0], "r9")
 
 
-def test_gate_check_ignores_a_planned_flag_in_the_call_file(home, tmp_path, keys, capsys):
+def test_gate_check_ignores_a_planned_flag_in_the_call_file(home, tmp_path, keys, capsys, monkeypatch):
+    stockexploit.in_catalog(monkeypatch, tmp_path)
     path = signed(tmp_path, keys, autonomy={"level": "autonomous"})
     call = tmp_path / "call.json"
     call.write_text(json.dumps(dict(EXPLOIT, planned=True)))
@@ -1109,7 +1113,9 @@ def test_approve_plan_with_no_account_prints_what_it_did(home, tmp_path, keys, c
 
 def test_the_batch_fields_name_the_owner_account():
     assert "owner_account" in batch.BOUND and "owner_account" in batch.ITEM_FIELDS
-    assert batch.ITEM_FIELDS[-2:] == ("account", "owner_account") and batch.BOUND[-2:] == ("account", "owner_account")
+    # A cloud-audit call's subject and account follow them.
+    assert batch.ITEM_FIELDS[-5:-1] == ("account", "owner_account", "subject", "cloud_account")
+    assert batch.BOUND[-4:] == ("account", "owner_account", "subject", "cloud_account")
 
 
 @pytest.mark.parametrize("value", UNBOUNDED_ACCOUNTS.values(), ids=UNBOUNDED_ACCOUNTS.keys())
@@ -1139,3 +1145,25 @@ def test_approve_plan_names_the_owner_of_each_item_that_holds_one(home, tmp_path
     items = json.loads(out.read_text())["items"]
     assert items and all((i["account"], i["owner_account"]) == ("other", "owner") for i in items)
     assert item_lines(capsys.readouterr().out) == [item_line(i, doc) + "  account other, reading what account owner owns" for i in items]
+
+
+# The list knight approve --plan prints once the batch is
+# signed names an emulate item's Atomic test after its account, as batch.summary words it, since the item binds the
+# test too. It failed before: the line named the account alone.
+def test_approve_plan_names_the_test_of_each_emulate_item(home, tmp_path, keys, capsys, monkeypatch):
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    atomic = "T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c"
+    real = run.execute
+
+    def execute(call, *args, **kwargs):
+        result = real(call, *args, **kwargs)
+        if kwargs.get("dry_run"):
+            result.call = dict(result.call, lane="emulate", account="atomic", inputs=dict(result.call.get("inputs") or {}, test=atomic))
+        return result
+
+    monkeypatch.setattr(run, "execute", execute)
+    code, _, _, _, out = sign_batch(tmp_path, keys, capsys, path=path, doc=doc)
+    assert code == 0
+    items = json.loads(out.read_text())["items"]
+    assert items and all((i["lane"], i["account"], i["test"]) == ("emulate", "atomic", atomic) for i in items)
+    assert item_lines(capsys.readouterr().out) == [item_line(i, doc) + f"  account atomic, test {atomic}" for i in items]

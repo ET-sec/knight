@@ -48,8 +48,9 @@ def test_exploit_work_gets_the_skeptic_checks_that_apply(home, tmp_path, keys):
 
 def test_a_crown_jewel_and_a_never_auto_effect_are_named(home, tmp_path, keys):
     n = notes.for_plan(with_candidate(lab_plan(tmp_path, keys), factors={"tier": "crown_jewel"}, **JWT))["2"]
-    assert checks(n, "skeptic") == ["crown_jewel", "no_rollback", "never_auto", "first_contact"]
-    assert "credential_use" in n["skeptic"][2]["says"]
+    # jwt_tool's live profile names its cleanup, so the skeptic no longer says it has no rollback.
+    assert checks(n, "skeptic") == ["crown_jewel", "never_auto", "first_contact"]
+    assert "credential_use" in n["skeptic"][1]["says"]
 
 
 # Port 3000 named from nmap's port table only, with no fingerprint to read: its service basis is inferred.
@@ -177,7 +178,9 @@ def test_a_standing_approval_the_gate_would_ignore_names_nothing(home, tmp_path,
     assert "named_in_scope" not in checks(notes.for_plan(doc)["2"], "defender")
     # A never-auto effect the scope does not lift is never covered by one.
     jwt = with_candidate(lab_plan(tmp_path, keys), exec_sha256=EXEC, **JWT)
-    jwt["recorded"]["scope"] |= {"autonomy": {"level": "standing"}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": "2027-12-31T23:59:59Z"}]}
+    # Under a knight-net scope, the only one that runs identity exploit work; with none the estimate
+    # refuses the call before its never-auto check, which this asks about.
+    jwt["recorded"]["scope"] |= {"web_daemon": "knight-net", "autonomy": {"level": "standing"}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": "2027-12-31T23:59:59Z"}]}
     assert "named_in_scope" not in checks(notes.for_plan(jwt)["2"], "defender")
 
 

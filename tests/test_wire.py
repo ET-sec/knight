@@ -129,7 +129,7 @@ def test_the_wrapper_readme_marks_the_heartbeat_interval_and_the_loss_window() -
     assert f"heartbeat byte every {interval}<!--fact:heartbeat_interval_seconds--> second" in text
     assert f"no heartbeat has come for {window}<!--fact:loss_window_seconds--> seconds" in text
     assert "every second" not in text, "the README gives the heartbeat interval with no fact marker"
-    # Finding 12: the README spells out process identifier.
+    # The README spells out process identifier.
     assert "process identifier" in text and not re.search(r"\bpid\b", text), "the README writes pid for process identifier"
 
 

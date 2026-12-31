@@ -20,7 +20,9 @@ one OSINT check, comes next, and a last seeded group of letter and internal
 mode calls closes the set: owner's proofs of every strength, the
 administrator's ranges, targets and answers on the never-connect list
 (decision 0030), the lane/class pairs a letter scope allows and whether a
-phone callback confirmed the letter's signer. Run as a
+phone callback confirmed the letter's signer. Before that group comes one of
+capture calls alone, which vary the sensor, the keep word, the owner's consent,
+the daemon and the approval. Run as a
 script with --record, this module writes
 data/osint-disagreements-6404559.json: the cases of each class R1 to R7 the
 gate at 6404559 answered with allow and a reason side by side, the verdict
@@ -132,6 +134,9 @@ TOOLS = [
     ("infra", "nuclei", "no-such-profile", None),
     ("infra", "metasploit", None, None),
 ]
+# Each pair's class from the table above, as the run loop names it to the planner: identity exploit work is planned on
+# knight-net under a knight-net scope, and a pair the gate cannot class gets "".
+TOOL_CLASS = {(lane, tool, profile): cls or "" for lane, tool, profile, cls in TOOLS}
 # The tool and profile pairs the catalog marks single_port: a call of one reaches one port of the target, so the
 # generator gives it an egress_port. A hand-kept copy of catalog/tools.yaml's single_port lists, held equal to them by
 # test_the_generators_single_port_copy_is_the_catalogs; a drift stops the suite drawing single-port cases for a profile.
@@ -175,15 +180,26 @@ SINGLE_PORT = {
     ("signin", "upgrade"),
     # The browser map profile, reaching the one port of the origin whose pages it maps, as the static map does.
     ("api-map", "browser"),
+    # invoke-atomic's run, reaching the one SSH port of its emulation host.
+    ("invoke-atomic", "run"),
+    # caldera-import's import, reaching the one port of its Caldera server.
+    ("caldera-import", "import"),
+    # nuclei's three profiles, each reaching the one port its call names.
+    ("nuclei", "detect"), ("nuclei", "default-logins"), ("nuclei", "kev-verify"),
+    # jwt_tool's live attack, reaching the one port of its target.
+    ("jwt_tool", "live"),
+    # The three cloud-audit profiles, each reaching port 443 of the provider's one host.
+    ("prowler", "github"), ("github-org", "settings"), ("github-org", "repositories"),
     # The disguised crawl, reaching the one port of the origin whose typed pages it opens.
     ("stealth", "crawl"),
-    # nuclei's three profiles, each reaching the one port of its call.
-    ("nuclei", "detect"), ("nuclei", "default-logins"), ("nuclei", "kev-verify"),
+    # The sign-in walk, reaching the one port of its issuer.
+    ("oidcflow", "flow"),
 }
 # The lane/class pairs the catalog's tools reach, the list a letter scope signs when the client's rules of engagement
 # allow every technique. A letter scope needs a list; the cases that are not about it carry this one.
 TECHNIQUES = [
-    "ai/exploit", "ai/scan", "capture/analyze", "capture/capture", "cicd/analyze", "cicd/recon", "cloud-audit/scan",
+    "ai/exploit", "ai/scan", "capture/analyze", "capture/capture", "cicd/analyze", "cicd/recon", "cloud-audit/analyze", "cloud-audit/scan",
+    "cluster-audit/scan",
     "emulate/analyze", "emulate/exploit", "identity/analyze", "identity/exploit", "infra/exploit", "infra/scan",
     "mcp/exploit", "mcp/scan", "osint/recon", "re/analyze", "scout/recon", "scout/scan", "web/exploit", "web/recon",
     "web/scan", "web/verify",
@@ -193,8 +209,23 @@ TECHNIQUES = [
 CONFIRMED = {"confirmed": True, "entry": 1, "at": "2026-10-12T09:30:00+00:00"}
 
 
+# The one capture sensor of the seeded scopes, and what a tshark call names unless a case says otherwise. It draws
+# nothing from rng, so the seeded groups keep their draws.
+SENSOR = "sensor-a"
+CAPTURE_INPUTS = {"sensor": SENSOR, "keep": "first_128_bytes"}
+
+
+def with_sensor(sc: dict[str, Any], keep: str | None = None) -> dict[str, Any]:
+    """`sc` with one sensor for every segment its capture list holds and the owner's consent for each, which a capture
+    call needs, and which a call that reads a stored capture needs the consent of."""
+    segments = list(sc["capture"])
+    sc["capture_sensors"] = [{"name": SENSOR, "host": "10.20.30.250", "daemon_id": "sensor-1", "interface": "eth1", "segments": segments}] if segments else []
+    sc["capture_consent"] = [{"segment": s, "owner_consent_ref": f"consent-{i}"} | ({"keep": keep} if keep else {}) for i, s in enumerate(segments, 1)]
+    return sc
+
+
 def base_scope() -> dict[str, Any]:
-    return {
+    return with_sensor({
         "engagement": "lab-001",
         "operator": "operator-1",
         "halted": False,
@@ -216,16 +247,21 @@ def base_scope() -> dict[str, Any]:
         "flagged_decoys": [],
         "capture": ["10.20.30.0/24", "fd00:20:30::/120"],
         "standing_approvals": [],
-    }
+    })
 
 
 def asked(call: dict[str, Any], sc: dict[str, Any]) -> dict[str, Any]:
     """A target-lane case as the run loop's first ask hands it to the gate, with no draw from rng. The scope names
     knight-net as its web daemon, as an engagement that runs exploit class web work does (decision 0020, as amended),
-    and the call carries the daemon that scope plans for its lane and the carried addresses of an IPv6 target and
-    answer."""
+    and the call carries the daemon that scope plans for its lane and class and the carried addresses of an IPv6 target
+    and answer. A capture lane call carries its sensor and keep word as every asker hands them over
+    (daemons.capture_fields), and tshark's daemon is the sensor it names. A case that sets `inputs` or `daemon` keeps
+    its own."""
     sc["web_daemon"] = "knight-net"
-    return {"input": gate.with_carried(call | {"daemon": daemons.planned_role(call["lane"], sc)}), "scope": sc, "now_ns": NOW_NS}
+    cls = TOOL_CLASS.get((call["lane"], call["tool"], call.get("profile")), "")
+    named = {"inputs": CAPTURE_INPUTS if call.get("tool") == "tshark" else {}} | call
+    sent = {k: v for k, v in named.items() if k != "inputs"} | daemons.capture_fields(named)
+    return {"input": gate.with_carried({"daemon": daemons.planned_daemon(named, sc, cls)} | sent), "scope": sc, "now_ns": NOW_NS}
 
 
 def base_call(rng: random.Random) -> dict[str, Any]:
@@ -233,7 +269,7 @@ def base_call(rng: random.Random) -> dict[str, Any]:
     lane, tool, profile, cls = rng.choice(TOOLS[:4] * 3 + TOOLS[4:12])
     call: dict[str, Any] = {"engagement": "lab-001", "run_id": "run-1", "lane": lane, "tool": tool, "target": "juice-shop.lab.test"}
     set_tool(call, (lane, tool, profile))
-    if cls == "capture":
+    if lane == "capture":
         call["target"] = "10.20.30.7"
     if cls in ("exploit", "capture") and rng.random() < 0.7:
         _sign(rng, {}, call)
@@ -536,6 +572,8 @@ OSINT_RESOLVED = {"edge": [PUBLIC_V6, PUBLIC_V4]}
 
 def osint_scope() -> dict[str, Any]:
     sc = base_scope()
+    # A lookup reads neither, and the recorded cases under data/ hold neither.
+    del sc["capture_sensors"], sc["capture_consent"]
     sc["osint"] = copy.deepcopy(OSINT_BLOCK)
     return sc
 
@@ -678,7 +716,7 @@ def osint_guard_cases() -> list[dict[str, Any]]:
         ({}, {"targets": [*base_scope()["targets"], "jüice-shop.lab.test"]}),
         ({}, {}),
         # A letter scope whose list leaves osint/recon out and that holds no phone callback, then one whose list is
-        # malformed: the lookup goes by the osint block alone, with no reason and never run-wide (R1 review).
+        # malformed: the lookup goes by the osint block alone, with no reason and never run-wide.
         ({}, {"authorization": letter, "techniques": ["scout/recon"]}),
         ({}, {"authorization": {**letter, "authority_check": dict(CONFIRMED)}, "techniques": "osint/recon"}),
     ]
@@ -819,11 +857,18 @@ def _authority_check(callback: random.Random) -> Any:
     return callback.choice([{"confirmed": "true", "entry": 1}, {"entry": 1}, True, [dict(CONFIRMED)]])
 
 
-def authority_case(rng: random.Random, roe: random.Random | None = None, callback: random.Random | None = None, letter: bool = False) -> dict[str, Any]:
+# The profiles that became single_port once the authority seeds were fixed. The port of a call of one is drawn from a generator
+# of its own: a draw more from the shared one gave 377 of the 400 authority cases another call, scope or signature, so a
+# verdict could not be held to the verdict the gate before gave the same case.
+LATER_PORTS = {("nuclei", "detect"), ("nuclei", "default-logins"), ("nuclei", "kev-verify")}
+
+
+def authority_case(rng: random.Random, roe: random.Random | None = None, callback: random.Random | None = None, letter: bool = False,
+                   ports: random.Random | None = None) -> dict[str, Any]:
     """A call in letter or internal mode whose scope lists entries with proofs of every strength, or none. A letter
     scope's techniques come from `roe` and its phone callback from `callback`, generators of their own, so the other
     draws stay where the seed puts them; without them a letter scope lists every technique and carries a confirmed
-    callback. With `letter` the call is in letter mode whatever the mode draw says, which is still made."""
+    callback, and the port of a LATER_PORTS profile from `ports` for the same reason. With `letter` the call is in letter mode whatever the mode draw says, which is still made."""
     sc = base_scope()
     if rng.random() < 0.5 and not letter:
         auth: dict[str, Any] = {"mode": "internal", "approver": "ciso", "ticket": "SEC-1", "admin_ranges": rng.choice(ADMIN_LISTS)}
@@ -835,7 +880,7 @@ def authority_case(rng: random.Random, roe: random.Random | None = None, callbac
     set_tool(call, (lane, tool, profile))
     if "egress_port" in call:
         # The port a served file proves, or another one it does not.
-        call["egress_port"] = rng.choice([443, 8080])
+        call["egress_port"] = (ports if ports is not None and (tool, profile) in LATER_PORTS else rng).choice([443, 8080])
     if rng.random() < 0.5:
         call["target"] = rng.choice(AUTHORITY_ADDRESSES)
         covering = [e for e in AUTHORITY_ENTRIES if _covers(e, call["target"]) and e not in targets]
@@ -853,6 +898,7 @@ def authority_case(rng: random.Random, roe: random.Random | None = None, callbac
     addresses = {a: p for a in AUTHORITY_ADDRESSES if (p := _address_proof(rng)) is not None}
     sc["authorization"] = {**auth, "signature_verified": True, "domain_proofs": proofs, "address_proofs": addresses}
     sc["targets"], sc["capture"] = targets, list(targets)
+    with_sensor(sc)
     if auth["mode"] == "letter":
         techniques = _techniques(roe, f"{lane}/{cls}") if roe is not None else list(TECHNIQUES)
         if techniques is not None:
@@ -864,26 +910,112 @@ def authority_case(rng: random.Random, roe: random.Random | None = None, callbac
 
 
 def authority_cases(seed: int = SEED, count: int = AUTHORITY_CASES) -> Iterator[dict[str, Any]]:
-    rng, roe, callback = random.Random(seed + 4), random.Random(seed + 5), random.Random(seed + 6)
+    rng, roe, callback, ports = random.Random(seed + 4), random.Random(seed + 5), random.Random(seed + 6), random.Random(seed + 8)
     for _ in range(count):
-        yield authority_case(rng, roe, callback)
+        yield authority_case(rng, roe, callback, ports=ports)
 
 
 # Letter mode calls that list every technique and carry a confirmed callback, so the proof rules keep letter cases to
-# break once the authority cases above vary the techniques and the callback (R1 review).
-LETTER_CASES = 200
+# break once the authority cases above vary the techniques and the callback.
+LETTER_CASES = 300
 
 
 def letter_cases(seed: int = SEED, count: int = LETTER_CASES) -> Iterator[dict[str, Any]]:
-    rng = random.Random(seed + 7)
+    rng, ports = random.Random(seed + 7), random.Random(seed + 9)
     for _ in range(count):
-        yield authority_case(rng, letter=True)
+        yield authority_case(rng, letter=True, ports=ports)
+
+
+# --- capture calls -------------------------------------------------------------------------
+
+# A group of its own, since the target lane cases above draw a capture call about one time in twenty and their floors
+# count it with exploit work, so a gate that refused every capture went unseen there.
+CAPTURE_CASES = 400
+
+
+def _c_sensor(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
+    call["inputs"] = {**call["inputs"], "sensor": rng.choice(["sensor-b", "lanes", None, 7])}
+
+
+def _c_keep(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
+    call["inputs"] = {**call["inputs"], "keep": rng.choice(["full", "full", "everything", None])}
+
+
+def _c_consent(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
+    sc["capture_consent"] = rng.choice([
+        [], sc["capture_consent"][:1], sc["capture_consent"][1:], [dict(c, keep="full") for c in sc["capture_consent"]],
+        [dict(c, segment="10.20.31.0/24") for c in sc["capture_consent"]], ["10.20.30.0/24"],
+    ])
+
+
+def _c_sensors(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
+    (one,) = sc["capture_sensors"]
+    v4, v6 = one["segments"]
+    sc["capture_sensors"] = rng.choice([
+        [], [dict(one, segments=[v4])], [dict(one, segments=[v6])], [dict(one, segments=[v4]), dict(one, name="sensor-b", segments=[v6])],
+    ])
+
+
+def _c_daemon(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
+    call["daemon"] = rng.choice(["lanes", "knight-net", "knight-re", "sensor-b"])
+
+
+CAPTURE_MUTATIONS = [
+    (_c_sensor, 2), (_c_keep, 4), (_c_consent, 4), (_c_sensors, 3), (_c_daemon, 2), (_autonomy, 9), (_bad_approval, 2),
+    (_capture, 1), (_exclude, 1), (_window, 1), (_halt, 1),
+]
+
+
+def capture_case(rng: random.Random) -> dict[str, Any]:
+    # The scope opens both address families: without that line the gate refuses every IPv6 case for its family, and no
+    # rule of a capture is what decides it.
+    sc = base_scope() | {"address_families": [4, 6]}
+    call: dict[str, Any] = {"engagement": "lab-001", "run_id": "run-1", "lane": "capture", "tool": "tshark",
+                            "target": rng.choice(["10.20.30.7", "fd00:20:30::7"]), "inputs": dict(CAPTURE_INPUTS)}
+    if rng.random() < 0.35:
+        # Whole packets, on an owner's consent that says so; the changes below may still take either half away.
+        with_sensor(sc, "full")
+        call["inputs"]["keep"] = "full"
+    if rng.random() < 0.6:
+        _sign(rng, sc, call)
+    funcs, weights = [f for f, _ in CAPTURE_MUTATIONS], [w for _, w in CAPTURE_MUTATIONS]
+    # Each change at most once, since the sensor and consent changes read the lists as the base scope holds them.
+    for f in dict.fromkeys(rng.choices(funcs, weights, k=rng.choice([0, 1, 1, 2, 2]))):
+        f(rng, sc, call)
+    return asked(call, sc)
+
+
+# A segment wider than every targets entry, in place of one the base scope lists.
+WIDER_SEGMENTS = {"10.20.30.0/24": ["10.20.0.0/16", "10.0.0.0/8", "0.0.0.0/0"], "fd00:20:30::/120": ["fd00:20:30::/64", "::/0"]}
+
+
+def _c_wide(wide: random.Random, sc: dict[str, Any]) -> None:
+    """One segment written wider in every list that names it, drawn from a generator of its own."""
+    old = wide.choice(sorted(WIDER_SEGMENTS))
+    new = wide.choice(WIDER_SEGMENTS[old])
+
+    def put(entries: list[Any]) -> list[Any]:
+        return [new if e == old else e for e in entries]
+
+    sc["capture"] = put(sc["capture"])
+    sc["capture_sensors"] = [dict(s, segments=put(s["segments"])) for s in sc["capture_sensors"]]
+    sc["capture_consent"] = [dict(c, segment=put([c["segment"]])[0]) if isinstance(c, dict) else c for c in sc["capture_consent"]]
+
+
+def capture_cases(seed: int = SEED, count: int = CAPTURE_CASES) -> Iterator[dict[str, Any]]:
+    rng, wide = random.Random(seed + 8), random.Random(seed + 9)
+    for _ in range(count):
+        case = capture_case(rng)
+        if wide.random() < 0.1:
+            _c_wide(wide, case["scope"])
+        yield case
 
 
 def all_cases() -> list[dict[str, Any]]:
     """Every case the suite holds the gate to: target lanes, OSINT lookups, special-use answers, the guard cases, the
-    letter and internal mode cases, then the letter mode cases, so each earlier group keeps its place."""
-    return [*cases(), *osint_cases(), *special_cases(), *osint_guard_cases(), *authority_cases(), *letter_cases()]
+    letter and internal mode cases, the capture cases, then the letter mode cases, so each earlier group keeps its
+    place and the letter mode cases stay the last."""
+    return [*cases(), *osint_cases(), *special_cases(), *osint_guard_cases(), *authority_cases(), *capture_cases(), *letter_cases()]
 
 
 # --- the disagreements the gate at 6404559 gave ------------------------------------------------

@@ -212,7 +212,7 @@ def test_rounds_that_disagree_or_an_actor_neither_refused_nor_served_are_inconcl
     assert access.judge_seed(seeded(actor=seen(500, False, B, 20))) == ("inconclusive", access.ROUNDS_DISAGREE)
 
 
-# Commit 4's mutation: the judge holds a record with no error to all its rounds itself, though the parse refuses one
+# The judge holds a record with no error to all its rounds itself, though the parse refuses one
 # without them, so the last two rows are inconclusive too.
 @pytest.mark.parametrize("rec", [seeded(rounds=2, error="timeout"), seeded(rounds=0, error="bad_reply"),
                                  {**seeded(), "rounds": None, "seed_status": None, "error": "timeout"},

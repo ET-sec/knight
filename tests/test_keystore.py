@@ -1341,7 +1341,7 @@ def test_ensure_refuses_an_id_that_differs_only_by_case_with_a_keystore_error(tm
     assert not records.keys_dir("LAB-001").exists()
 
 
-# --- The blocking mutation of a2671229 over main 88508913, keystore.py: six survivors the tests below kill --------------
+# --- keystore.py: six survivors the tests below kill --------------
 # Each test fails on its mutant, applied by hand, and passes on a2671229. Four more survivors are a `continue` or a
 # closing `return None` whose removal changes nothing; those are not tested here.
 

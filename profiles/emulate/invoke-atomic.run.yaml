@@ -1,0 +1,62 @@
+# invoke-atomic run profile for the emulate lane: one Atomic Red Team test from the
+# image's baked allowlist, on one emulation host, over one PowerShell remoting session over SSH, then that test's
+# cleanup, whether or not the test ran, and the session closed. Field reference: docs/tools/emulate.md.
+#
+# Built by Knight from containers/invoke-atomic/: PowerShell 7, Invoke-AtomicRedTeam and the allowlisted technique files, hash
+# locked, nothing fetched at run time. The entry point, /opt/knight/run.ps1, installs nothing on the host, opens no
+# listener and never runs a prerequisite fetch; a command past its 120 seconds may still be running on the host after it.
+#
+# The key: the call names one test account in its top-level `account`; the signed scope's
+# entry for it names credential_kind ssh_key, and it is one of the scope's start_state identities. The harness opens
+# that account's sealed `<user name>:<key>` after the gate (accounts.resolve, which opens an ssh_key for this row and
+# nothing else), writes it once as the one standard input frame and zeroes it; run.ps1 writes the key owner-only into
+# a folder of its own on the memory-backed /tmp, the only copy, and removes it in a finally. No broker, no environment
+# variable and no argument carries the key. The key is never spent: it stays sealed until `knight account key remove`
+# or the engagement's close.
+#
+# The class is exploit and the call carries the catalog entry's three never-auto effects, privilege_escalation,
+# persistence and data_change, and credential_use, since it names a test account, which no scope waives: every call
+# runs only on its own signed approval, which names the account, whatever standing approval, autonomy level or
+# allow_never_auto the scope holds. The approval binds the hash of the filled arguments below, so another test or
+# another host is another call. The gate holds the target to the signed scope's emulation_hosts (an entry's host or address),
+# and the address the name resolved to to that entry's addresses.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness fills:
+# - the host is {resolved_ip}, the one address the gate approved; the egress guard drops every packet to any other.
+#   The port is 22, the call's one port input (egress_port), fixed by its enum.
+# - the host key the session trusts is {emulate.ssh_host}, the base64 body of the ssh-ed25519 public key the signed
+#   scope's emulation_hosts entry for the call's target names; the signer saw its fingerprint.
+# - the test is {atomic.technique} and {atomic.guid}, from the call's atomic_ref input, which the harness holds to
+#   containers/invoke-atomic/allowlist.yaml before anything is claimed; run.ps1 holds them to the baked allowlist again.
+id: invoke-atomic.run
+tool: invoke-atomic
+lane: emulate
+catalog_profile: run
+class: exploit
+build: invoke-atomic
+binary: /opt/microsoft/powershell/7/pwsh
+license: MIT
+upstream: https://github.com/redcanaryco/invoke-atomicredteam
+attack: [T1082]
+mode_input: session
+egress_port: port
+seccomp: invoke-atomic
+credential_delivery: stdin
+reads_key_once: true
+inputs:
+  session: {type: enum, values: [ssh], default: ssh}
+  port: {type: port, values: [22]}
+  test: {type: atomic_ref}
+argv_by_profile:
+  ssh: [invoke-atomic, -NoLogo, -NoProfile, -NonInteractive, -File, /opt/knight/run.ps1, -HostName, "{resolved_ip}", -Port, "{inputs.port}", -HostPublic, "{emulate.ssh_host}", -Technique, "{atomic.technique}", -TestGuid, "{atomic.guid}"]
+forbidden_flags: [-Command, -EncodedCommand, -ExecutionPolicy, -ConfigurationName, -CustomPipeName, -WorkingDirectory]
+capabilities: []
+timeout_seconds: 600
+memory: 512m
+pids: 64
+evidence: [stdout_jsonl]
+parser: invoke_atomic_v1
+cleanup: run.ps1 runs the test's own cleanup command in the same call, whether or not the test ran, and exits 6 unless the host replied in time that it exited 0; that reply is the host's word, and nothing else checks what is left on it
+estimate:
+  requests_at_least: {ssh: 1}
+  more_when: never; the call opens one session to one host and runs one test and its cleanup

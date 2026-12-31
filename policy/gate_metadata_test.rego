@@ -28,20 +28,20 @@ meta_addrs := array.concat(meta_v4, meta_v6)
 
 with_reach(call, addr) := object.union(call, {"metadata_reach": addr})
 
-# metasploit infra/exploit check, planned so it carries no off_plan effect: a
-# clean base whose only never-auto effect is the one a metadata reach adds.
-base := object.union(g.exploit, {"planned": true})
+# garak's harmful-content call, planned so it carries no off_plan effect: a clean base whose only never-auto effect is the one a metadata
+# reach adds. nuclei's kev-verify, the stock exploit call, runs on a signature alone, so no level or entry could be shown on it.
+base := object.union(g.garak, {"profile": "harmful-content", "egress_port": 8080, "planned": true, "exec_sha256": "eee"})
 
 # Its own signed approval, so the base call is allowed on its own.
 signed_base := object.union(g.exploit, {"approval": g.signoff})
 
 # Scopes that would auto-run the base call: autonomous, and standing with an
 # entry for the call. Neither lists credential_use, so a metadata reach stops it.
-auto_scope := object.union(g.scope, {"autonomy": {"level": "autonomous", "allow_never_auto": []}})
+auto_scope := object.union(g.garak_scope, {"autonomy": {"level": "autonomous", "allow_never_auto": []}})
 
-ms_entry := {"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}
+ms_entry := {"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}
 
-standing_scope := object.union(g.scope, {"autonomy": {"level": "standing", "allow_never_auto": []}, "standing_approvals": [ms_entry]})
+standing_scope := object.union(g.garak_scope, {"autonomy": {"level": "standing", "allow_never_auto": []}, "standing_approvals": [ms_entry]})
 
 CE(i, s) := e if e := gate.call_effects with input as i with data.scope as s with time.now_ns as g.noon
 
@@ -79,7 +79,7 @@ test_a_credential_fetch_follow_up_carries_credential_use_so_autonomy_runs_it_onl
 	# An autonomous scope that does not name credential_use cannot run it: the
 	# reach adds the effect, so the follow-up still needs a signature.
 	not g.allowed_with(with_reach(base, addr), auto_scope)
-	lifted := object.union(g.scope, {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}})
+	lifted := object.union(g.garak_scope, {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}})
 	g.allowed_with(with_reach(base, addr), lifted)
 }
 

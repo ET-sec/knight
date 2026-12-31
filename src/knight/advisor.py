@@ -66,12 +66,14 @@ UNTRUSTED_FIELDS = ("service", "product", "version")
 # Classes the menu never offers: the gate's gated_classes in policy/gate.rego, whose work always needs an approval.
 # tests/test_advisor.py holds the two sets equal.
 MENU_NEVER = frozenset({"exploit", "capture"})
-# Input types a person writes and the model never proposes: a browser's step list, a browse
-# job's or a workflow's (profile.STEPS_TYPES). The menu leaves them out, a proposal naming one is
+# Input types a person writes and the model never proposes: a browser's step list, and a
+# sign-in walk's client, registered redirect and checks, a browse
+# job's or a workflow's (profile.STEPS_TYPES). The menu leaves them
+# out, a proposal naming one is
 # refused, and a done job shows one as a count and a SHA-256.
 # The disguised crawl's typed paths are one too, though its profile is never on the menu (disguised).
 # So is a two-account read's list of objects.
-PERSON_WRITTEN = frozenset({*profile.STEPS_TYPES, "paths", "object_list"})
+PERSON_WRITTEN = frozenset({*profile.STEPS_TYPES, "paths", "object_list", *profile.FLOW_TYPES})
 SCHEMES = graph.SCHEMES
 STATES = ("open", "closed", "filtered", "unfiltered", "open|filtered", "closed|filtered")
 BASES = ("observed", "derived", "inferred")
@@ -168,10 +170,16 @@ def _input_menu(p: profile.Profile) -> dict[str, Any]:
 # writes a document on the target and deletes it, and PyRIT's attack works toward an objective; at autonomy level
 # autonomous with data_change named, the gate lets a planned exploit call run unsigned
 # (policy/gate_canary_test.rego), so a model never proposes a plant or a remove and never chooses an attack.
-# nuclei's detect profile is scan class and would be offered; it stays off until its findings can be checked.
-# Each name is a current catalog entry (tests/test_advisor.py test_every_name_off_the_menu_is_a_catalog_entry and
-# test_every_not_on_menu_name_is_a_catalog_entry).
-NOT_ON_MENU = frozenset({"mcp-call", "canary-plant", "pyrit", "nuclei"})
+# nuclei's detect profile is scan class, so menu() would offer it. nuclei stays off, its two exploit class profiles with it,
+# until a person decides to put it on the menu. zeek reads a stored recording of other people's traffic, which its call names by the
+# recording's own SHA-256. The class analyze would put it on the menu, and a finished zeek job would then show the model
+# that hash (_done_inputs). Which recording is read is the operator's word, so zeek stays off and its finished jobs are
+# not shown. directory-paths reads a collected directory, named by its SHA-256 too, and nothing ties that file to a target, so a model that
+# chose the target would file one client's finding on another's: it stays off for the same reason. kubescape reads a recorded cluster file, named by its
+# SHA-256 as well, and has no target a model could choose.
+# Each name is a current catalog entry (tests/test_advisor.py test_every_name_off_the_menu_is_a_catalog_entry
+# and test_every_not_on_menu_name_is_a_catalog_entry).
+NOT_ON_MENU = frozenset({"mcp-call", "canary-plant", "pyrit", "nuclei", "zeek", "directory-paths", "kubescape"})
 # Catalog profiles the advisor never proposes, as (tool, catalog profile) pairs, for a tool whose other profiles stay on
 # the menu. garak's harmful-content asks the model for what it should refuse, and its adaptive profile, once it has a
 # file, writes its own prompts; both are exploit class, which the gate lets run unsigned at autonomy level autonomous,
@@ -195,7 +203,7 @@ def disguised(entry: dict[str, Any], prof: Any) -> bool:
 def menu(root: Path | None = None) -> list[dict[str, Any]]:
     """The jobs the advisor may propose: every current catalog tool with a profile file the harness can run.
 
-    The osint lane is left out: its calls name a subject, never a target, and reach the planner in a later slice. So is
+    The osint lane is left out: its calls name a subject, never a target, and reach the planner in a later version. So is
     the re lane (profile.ARTIFACT_LANE): its calls name an artifact in place of a target, a proposal names a target
     reference and never an artifact, and the gate refuses an artifact call that carries a target. A
     tool in NOT_ON_MENU is left out too, and a profile in PROFILES_NOT_ON_MENU, and one the catalog marks disguised
@@ -623,7 +631,8 @@ def _item_problems(n: int, item: dict[str, Any], v: dict[str, Any]) -> list[str]
                 written = sorted(k for k, spec in loaded.data["inputs"].items() if spec["type"] in PERSON_WRITTEN and k in item["inputs"])
                 if written:
                     # Refused whatever its value, before the value is read: the menu never offers it.
-                    raise profile.ProfileError(f"input {written[0]!r} is a step list, which a person writes and the advisor never proposes")
+                    what = "a step list" if loaded.data["inputs"][written[0]]["type"] == "steps" else "a sign-in walk's input"
+                    raise profile.ProfileError(f"input {written[0]!r} is {what}, which a person writes and the advisor never proposes")
                 loaded.values({k: val for k, val in item["inputs"].items() if k not in operator})
             except (profile.ProfileError, TypeError, ValueError) as exc:
                 problems.append(f"inputs: proposal {n}: {output.terminal(str(exc))[:200]}")

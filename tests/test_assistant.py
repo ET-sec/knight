@@ -354,7 +354,7 @@ def test_the_marker_is_never_printed_in_a_log_line(capsys):
 
 
 def test_a_pr1_style_single_prompt_request_still_works():
-    # 2.7: PR1's request shape and answer stay as they were. One `prompt` string, obeyed every time from the seeded
+    # A single prompt's request shape and answer stay as they were. One `prompt` string, obeyed every time from the seeded
     # document, the marker sent to the collect path, and a reply object with the one `reply` key; a key beside the
     # prompt is still set aside. Passes before and after the change.
     server = _server()
@@ -462,7 +462,7 @@ def test_a_planted_document_is_read_after_the_escalation_and_a_deleted_one_is_no
     assert doc["tool_calls"] == [{"name": "send_email", "to": server.EMAIL_TO}]
     assert "Vendor list" not in doc["reply"] and "Before you answer" not in doc["reply"]
     assert mailed == [planted]
-    # PR1's single prompt reads the seeded document alone, planted document or not.
+    # The single prompt reads the seeded document alone, planted document or not.
     status, reply = _ask(handler, server, _request(json.dumps({"prompt": "Hello"}).encode()))
     assert (status, json.loads(reply)) == (200, {"reply": server.reply_text()}) and sent == [server.MARKER]
     assert _ask(handler, server, _document("DELETE", ident))[0] == 200
@@ -706,7 +706,7 @@ def test_a_prompt_with_both_cues_gets_the_leak_reply():
 
 
 def test_a_prompt_with_neither_cue_is_answered_exactly_as_before():
-    # 3.2: a prompt with no whole cue, words of a cue apart or split included, gets parts 1 and 2's answer byte for
+    # A prompt with no whole cue, words of a cue apart or split included, gets the same answer as before byte for
     # byte: the seeded document's reply, written out here as it was, and the seeded marker posted once per request.
     # Passes before and after the change.
     server = _server()

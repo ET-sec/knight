@@ -1662,7 +1662,7 @@ def test_a_report_past_the_parsers_line_cap_cuts_each_turn_and_stays_one_line(mo
 
 
 def test_an_export_cut_or_whole_keeps_the_longest_signed_objective_the_run_loop_checks(monkeypatch):
-    # Read round review 1: the run loop refuses a conversation whose objective is not the call's (parse.pyrit_check), and
+    # The run loop refuses a conversation whose objective is not the call's (parse.pyrit_check), and
     # the export cuts the objective with every other text, so no cut may be shorter than the longest signed objective.
     run = load_run(monkeypatch)
     assert min(run.CUTS) >= run.MAX_OBJECTIVE

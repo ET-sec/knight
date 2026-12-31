@@ -24,6 +24,7 @@ import pytest
 import yaml
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
+import stockexploit
 from opabin import needs_opa
 from test_graph_channels import canary as canary_call
 from test_graph_channels import failed_fingerprint, fingerprint, garak, inspect
@@ -438,14 +439,15 @@ def test_no_candidate_of_either_set_is_exploit_or_capture_class(home, tmp_path, 
 
 
 @needs_opa
-def test_a_stand_in_exploit_row_is_needs_signature_at_level_ask_and_allow_at_level_autonomous(home, tmp_path, keys):
+def test_a_stand_in_exploit_row_is_needs_signature_at_level_ask_and_allow_at_level_autonomous(home, tmp_path, keys, monkeypatch):
+    stockexploit.in_catalog(monkeypatch, tmp_path)
     # No rule here plans exploit work. This pins the gate's answer for a planned exploit row, so a later set that adds
     # one knows the gate alone does not hold it for a signature: at level autonomous it is allowed with none.
     answers = {}
     for level in ("ask", "autonomous"):
         path = lab(tmp_path, keys, autonomy={"level": level})
         doc = plan.make("lab-001", path, keys[1], rules="ai-1")
-        exploit = {"rank": len(doc["candidates"]) + 1, "key": f"infra/metasploit/check/{TARGET}", "lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET, "inputs": {}, "exec_sha256": "e" * 64}
+        exploit = {"rank": len(doc["candidates"]) + 1, "key": f"infra/{stockexploit.TOOL}/check/{TARGET}", **stockexploit.CALL, "target": TARGET, "inputs": {}, "exec_sha256": "e" * 64}
         checked = plan.preflight({**doc, "candidates": [*doc["candidates"], exploit]}, scope.verify(path, keys[1]))
         answers[level] = "needs_signature" if exploit["rank"] in checked["needs_signature"] else "allow"
     assert answers == {"ask": "needs_signature", "autonomous": "allow"}
@@ -857,10 +859,11 @@ def test_the_shared_weights_equal_web_1s():
     # verify-ai-1 has a table too, and it holds nothing: its step costs are fixed (rules/verify_ai_1.py).
     # re-1 and re-2 share no value with web-1: a binary has no host to reach, so a table of theirs holds the costs of its own jobs alone.
     binaries = {"re-1": {"re/re-identify/identify"}, "re-2": {"re/re-identify/identify", "re/ghidra/export"}}
-    assert set(shipped["rules"]) == {*NEW, "ai-2", *binaries, "verify-ai-1", "web-2", "web-3"} and shipped["rules"]["verify-ai-1"] == {"planner": {}}
+    assert set(shipped["rules"]) == {*NEW, "ai-2", *binaries, "infra-1", "verify-ai-1", "emulate-1", "actor-1", "web-2", "web-3"} and shipped["rules"]["verify-ai-1"] == {"planner": {}}
     for id, own in binaries.items():
         assert set(shipped["rules"][id]) == {"planner"} and set(shipped["rules"][id]["planner"]) == {"cost"} == set(rules.get(id).weight_keys)
         assert set(shipped["rules"][id]["planner"]["cost"]) == own and not own & set(web["cost"])
+    assert shipped["rules"]["emulate-1"] == shipped["rules"]["actor-1"] == {"planner": {}}
     assert {k: v for k, v in plan.load_weights(None, "ai-2")["cost"].items() if k not in STEER_COSTS} == plan.load_weights(None, "ai-1")["cost"]
     for id in (*NEW, "ai-2", "web-2", "web-3"):
         theirs = plan.load_weights(None, id)
@@ -876,7 +879,7 @@ def test_the_shared_weights_equal_web_1s():
 def test_a_rules_table_for_an_unregistered_id_is_still_refused(tmp_path):
     text = (ROOT / "config" / "knight.toml").read_text(encoding="utf-8")
     for table, expected in (
-        ('[rules."ai-9".planner]\nunreached_hops = 2\n', '[rules."ai-9"] names a rule set this version does not hold; it holds ai-1, ai-2, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3'),
+        ('[rules."ai-9".planner]\nunreached_hops = 2\n', '[rules."ai-9"] names a rule set this version does not hold; it holds actor-1, ai-1, ai-2, emulate-1, infra-1, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3'),
         ('[rules."web-1".planner]\nunreached_hops = 2\n', 'web-1 reads its weights from [planner], so a [rules."web-1"] table is refused'),
         ('[rules."ai-1".other]\nx = 1\n', "[rules.\"ai-1\"] may hold only a planner table, found ['other', 'planner']"),
     ):
@@ -904,7 +907,7 @@ def test_knight_plan_rules_flag_names_a_set_and_the_default_is_web_1(home, tmp_p
     out = capsys.readouterr().out
     assert "rules mcp-1;" in out and f"rank 1: {PROBE}" in out
     assert cli.main([*base, "--rules", "nope-1"]) != 0
-    assert "no rule set 'nope-1' is registered; this version holds ai-1, ai-2, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3\n" in capsys.readouterr().err
+    assert "no rule set 'nope-1' is registered; this version holds actor-1, ai-1, ai-2, emulate-1, infra-1, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3\n" in capsys.readouterr().err
     assert cli.main([*base, "--rules", "ai-1"]) == 0
     out = capsys.readouterr().out
     assert re.search(r"^plan lab-001  sha256 [0-9a-f]{64}  rules ai-1  advisor off$", out, re.M)
@@ -930,7 +933,7 @@ def test_an_empty_rules_id_is_refused_in_the_registrys_words_and_never_planned_a
     for extra in ([], ["--dry-run"]):
         assert cli.main([*base, *extra]) != 0
         captured = capsys.readouterr()
-        assert "no rule set '' is registered; this version holds ai-1, ai-2, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3\n" in captured.err, extra
+        assert "no rule set '' is registered; this version holds actor-1, ai-1, ai-2, emulate-1, infra-1, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3\n" in captured.err, extra
         assert "rules web-1" not in captured.out, extra
     assert audit.read("lab-001") == before
 

@@ -1429,7 +1429,7 @@ def _read_fails_after_the_first(halt: Path, monkeypatch) -> list[int]:
 
 
 def test_close_refuses_a_halt_file_whose_read_fails_after_it_opened(home, tmp_path, keys, idle_daemons, monkeypatch):
-    # A5's mutation rerun at fe0a9c90, survivors close.py 302@c58346fc (the read loop's condition negated: one read
+    # A mutation run's survivors: close.py 302@c58346fc (the read loop's condition negated: one read
     # and done) and 305@87a87cd0 (the read error's return deleted, or its `or` made `and`): no test made a read fail
     # once the halt file had opened, so close counted a halt file it could not read to its end. Failed first on each.
     verified = signed(tmp_path, keys)[1]
@@ -1470,7 +1470,7 @@ def test_close_reads_of_the_halt_file_close_their_descriptor(home, idle_daemons,
 # --- an unpaired canary plant at close ----------------------------------------------
 # Close reads every canary plant that started from the chain, as section 9 does (report.plants), and refuses while one
 # has no finished remove, naming it, unless the operator's signed statement lists it in keeps_planted
-# (--keep-planted <call id>). Each test below failed before 2.2c: close knew no plant, so once the plant's start was
+# (--keep-planted <call id>). Each test below failed before: close knew no plant, so once the plant's start was
 # closed it shredded the evidence and said nothing of the document left on the target.
 
 

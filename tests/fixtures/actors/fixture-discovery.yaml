@@ -1,0 +1,24 @@
+# A test fixture, not an adversary profile Knight ships (Knight's first is actors/lab-discovery.yaml). Its sources are
+# placeholders of the right shape.
+format: knight-actor/1
+id: fixture-discovery
+name: Fixture discovery micro-plan
+sources:
+  - title: Fixture source
+    url: https://example.test/fixture-plan
+    date: "2026-12-12"
+steps:
+  - technique: T1082
+    lane: emulate
+    tool: invoke-atomic
+    test: T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c
+    prediction: logged_silent
+  - technique: T1033
+    lane: emulate
+    tool: invoke-atomic
+    prediction: invisible
+  - technique: T1046
+    lane: scout
+    tool: nmap
+    substitute: T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c
+    prediction: alerted

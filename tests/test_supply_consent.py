@@ -27,7 +27,7 @@ import pytest
 
 import anchorfix
 from knight import anchor, audit, ci, credential, daemons, decision, images, paths, supply
-from test_supply_lock import copy_repo
+from test_supply_lock import calls_proposed, copy_repo
 
 # The tools the screen lists, in catalog order, with each one's build folder, license and official source.
 SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
@@ -36,6 +36,7 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("playwright", "browser", "Apache-2.0", "https://playwright.dev"),
          ("stealth", "stealth", "Apache-2.0", "https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python"),
          ("scrapling", "crawler", "BSD-3-Clause", "https://github.com/D4Vinci/Scrapling"),
+         ("jwt_tool", "jwt_tool", "GPL-3.0", "https://github.com/ticarpi/jwt_tool"),
          ("garak", "garak", "Apache-2.0", "https://github.com/NVIDIA/garak"),
          ("pyrit", "pyrit", "MIT", "https://github.com/microsoft/PyRIT"),
          ("mcp-scan", "agent-scan", "Apache-2.0", "https://github.com/snyk/agent-scan"),
@@ -43,9 +44,12 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("rea", "rea", "MIT", "https://github.com/morluto/rea"),
          ("ghidra", "ghidra", "Apache-2.0", "https://github.com/NationalSecurityAgency/ghidra"),
          ("re-identify", "re-identify", "Apache-2.0", "https://github.com/lief-project/LIEF"),
+         ("tshark", "tshark", "GPL-2.0-or-later", "https://www.wireshark.org"),
+         ("zeek", "zeek", "BSD-3-Clause", "https://zeek.org"),
          ("smugglex", "smugglex", "MIT", "https://github.com/hahwul/smugglex"),
          ("web-cache-vulnerability-scanner", "wcvs", "Apache-2.0", "https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner"),
          ("invoke-atomic", "invoke-atomic", "MIT", "https://github.com/redcanaryco/invoke-atomicredteam"),
+         ("kubescape", "kubescape", "Apache-2.0", "https://github.com/kubescape/kubescape"),
          # Knight's own relay, after the catalog's tools (17B's W1a, D8 A): its source and licence are h11's.
          ("proxy", "proxy", "MIT", "https://github.com/python-hyper/h11"))
 ANSWER_KEYS = {"lock_sha256", "screen_sha256", "tools", "how", "pid"}
@@ -112,7 +116,7 @@ def no_install(monkeypatch):
             pytest.fail(f"{name} ran, and nothing may fetch, build or write the machine lock here")
         return called
 
-    for name in ("fetch", "stage", "write_machine_lock", "verify_openpgp", "_download_file", "_download_bytes"):
+    for name in ("fetch", "stage", "write_machine_lock", "verify_openpgp", "verify_openpgp_list", "_download_file", "_download_bytes"):
         monkeypatch.setattr(supply, name, refuse(f"supply.{name}"))
     for name in ("ready", "_build"):
         monkeypatch.setattr(images, name, refuse(f"images.{name}"))
@@ -187,27 +191,27 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
     # 2e's limit c: the screen says "no signer identity, pinned hash only"). Why, for each, is the test below's.
     # smugglex joined them, so no block on the screen says the install refuses its tool. The Web Cache Vulnerability
     # Scanner is none of them; its block is naabu's kind, below.
-    for tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "smugglex", "playwright", "proxy"):
+    for tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "smugglex", "invoke-atomic", "playwright", "proxy", "jwt_tool"):
         found = block(text, tool)
         named = f"{tool}, {supply.IN_HOUSE[tool]['what']}," if tool in supply.IN_HOUSE else tool
         assert "Upstream signs: nothing Knight checks; Knight checks the hash in the lock" in found
         assert f"Exempt by name: no signer identity, pinned hash only. {named} {supply.EXEMPT_WORDS[tool]}; the install " \
                "checks this lock against the pins its build folder builds from" in found
         assert "Not installed yet" not in found and "License note" not in found
-    # Nobody agreed to invoke-atomic's install; ghidra, re-identify and rea are current (the maintainer's decision of
-    # 2026-12-31), so the install takes them, and no other block says the install leaves its tool out.
-    assert sorted(b.split(" ", 1)[0] for b in text.split("\n\n") if "Not installed yet" in b) == ["invoke-atomic"]
+    # Every tool of the screen is current, so no block says the install leaves its tool out.
+    assert sorted(b.split(" ", 1)[0] for b in text.split("\n\n") if "Not installed yet" in b) == []
     for tool in ("ghidra", "re-identify", "rea"):
         assert "Not installed yet" not in block(text, tool) and "Exempt by name" in block(text, tool)
     assert "Artifact image: ghcr.io/zaproxy/zaproxy:2.17.1@sha256:" in block(text, "zap")
     assert "167876 bytes" in block(text, "scrapling")
-    # Playwright's lock names both Linux wheels, and every tool with a trust row now
-    # has a build folder with a lock, so the screen names none as not installed.
+    # Playwright's lock names both Linux wheels.
     playwright = block(text, "playwright")
     for arch in ("manylinux1_x86_64", "manylinux_2_17_aarch64.manylinux2014_aarch64"):
         assert f"Artifact playwright-1.66.1-py3-none-{arch}.whl: https://files.pythonhosted.org/packages/" in playwright
     assert "Upstream signs: nothing Knight checks; Knight checks the hash in the lock (each wheel's SHA-256)" in playwright
-    assert "Also not installed by this command" not in text and "no build folder yet" not in text
+    # metasploit has a trust row and a folder, but its catalog row names no build folder (wrapper) until the
+    # catalog half, so the screen lists it alone among the tools this command does not install.
+    assert "Also not installed by this command: metasploit, which the catalog names no build folder for yet" in text
     # A yes to Playwright lets its second image build too, so the screen names that image, and no other tool's.
     assert ("\n  Second image: containers/browser-signin/, built by knight tools build and knight net images export from the same base and "
             "the same pinned packages, only while a yes to playwright is the newest answer here\n") in playwright
@@ -227,16 +231,15 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
 # The screen says why each tool exempt by name has no signer identity, in words its trust
 # row gives. garak, mcp-scan and pyrit have none to check, as PyPI publishes no attestation for their releases; ZAP and
 # Scrapling keep the spike P3 words. The test below failed before its fix: one sentence named spike P3 for all four.
-def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_install, monkeypatch):
-    # invoke-atomic's words come back with a yes to its install, so the test stands one in.
-    monkeypatch.setattr(supply, "PROPOSED_AGREED", supply.PROPOSED_AGREED | {"invoke-atomic": ("2026-12-22", "a yes in a test", "a test")})
-    text = supply.screen(also=("invoke-atomic",)).text
+def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_install):
+    text = supply.screen().text
     rows = {row.tool: row for row in supply.trust_rows()}
     lines = (supply.folder() / "trust.yaml").read_text(encoding="utf-8").splitlines()
     pypi = "installs by pinned hash only: PyPI publishes no attestation for its release, so there is no signer to check"
     p3 = "installs without one, since nobody has yet confirmed what its upstream signs"
     # invoke-atomic's upstreams are not on PyPI, so it has words of its own, and
-    # smugglex, whose one upstream signs no release either, takes the same words.
+    # smugglex, whose one upstream signs no release either, takes the same words, and jwt_tool, whose
+    # source is a commit's archive and whose PyPI files Knight checks by hash alone, takes them too.
     unsigned = "installs by pinned hash only: its upstreams publish no signature Knight can check"
     unverified = ("installs by pinned hash only: PyPI attests its wheels, but Knight has no Sigstore verifier to check "
                   "that attestation")
@@ -246,9 +249,10 @@ def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_i
     # What stands on the block of a tool supply.ORDERED holds, and on no other.
     ordered = f"installs by its fingerprint alone, {supply.ORDER}"
     assert set(supply.EXEMPT_WORDS) == supply.NO_IDENTITY_EXEMPT == {"zap", "scrapling", "garak", "mcp-scan", "pyrit",
-                                                                       "invoke-atomic", "playwright", "smugglex", "proxy",
+                                                                       "invoke-atomic", "playwright", "smugglex", "proxy", "jwt_tool",
                                                                        "stealth"}
     assert supply.EXEMPT_WORDS["smugglex"] == supply._NO_SIGNATURE == unsigned
+    assert supply.EXEMPT_WORDS["jwt_tool"] == supply._NO_SIGNATURE == unsigned
     for tool in sorted(supply.NO_IDENTITY_EXEMPT):
         # The comment above the tool's row in config/supply/trust.yaml, the table's own account of its row.
         at = lines.index(f"  - tool: {tool}")
@@ -264,7 +268,7 @@ def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_i
         assert not rows[tool].identity and (rows[tool].kind == "pypi_hash" or not (unattested or no_verifier))
         no_signature = (f"no upstream of {tool} publishes a signature Knight can check" in comment
                         or f"{tool} publishes no signature Knight can check" in comment)
-        assert no_signature == (tool in ("invoke-atomic", "smugglex")), tool
+        assert no_signature == (tool in ("invoke-atomic", "smugglex", "jwt_tool")), tool
         own = {"proxy": relay}
         words = own[tool] if tool in own else pypi if unattested else unverified if no_verifier else unsigned \
             if no_signature else p3
@@ -348,8 +352,10 @@ def test_rea_says_that_its_fingerprint_is_newer_than_the_order_and_that_nobody_l
 def test_invoke_atomic_shows_its_own_words_and_never_the_pypi_sentence(no_install, monkeypatch):
     # The garak sentence names PyPI and would be false for invoke-atomic, whose upstreams are
     # a GitHub release, the PowerShell Gallery, a git commit and the Ubuntu archive.
+    as_it_stands = block(supply.screen().text, "invoke-atomic")
+    calls_proposed(monkeypatch, "invoke-atomic")
     found = block(supply.screen().text, "invoke-atomic")
-    # The catalog calls it proposed and nobody agreed to its install, so its block says that in place of the
+    # A catalog that calls it proposed, with nobody's yes to its install: its block says that in place of the
     # exempt line, which comes back with the yes.
     assert "  Not installed yet: invoke-atomic is proposed in the catalog and Knight's maintainer has not agreed yet to install it, so this install refuses invoke-atomic and fetches nothing for it" in found
     assert "Exempt by name" not in found
@@ -359,6 +365,7 @@ def test_invoke_atomic_shows_its_own_words_and_never_the_pypi_sentence(no_instal
     # A yes alone leaves it out until somebody asks for it by name, since no call can use a proposed tool.
     assert "knight tools install --also invoke-atomic" in block(supply.screen().text, "invoke-atomic")
     found = block(supply.screen(also=("invoke-atomic",)).text, "invoke-atomic")
+    assert found == as_it_stands
     assert "Not installed yet" not in found and "Build folder: containers/invoke-atomic/" in found and found.count("  Artifact ") > 10
     assert "invoke-atomic installs by pinned hash only: its upstreams publish no signature Knight can check; the " \
            "install checks this lock against the pins its build folder builds from" in found

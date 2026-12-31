@@ -3,8 +3,7 @@
 The parser sandbox's child imports the module that holds the parser it runs (sandbox.spec). This module imports
 knight.parse alone, so the child imports no more than a registry parser's child does. Run from modelpipe.py, which
 pulls in ctypes through daemons and confine, it was refused on macOS: ctypes asks for os.uname as it loads, the
-sandbox profile denies that, and the child answered denied for every request, good or bad (the macOS triage of main
-04694f2e, row 1).
+sandbox profile denies that, and the child answered denied for every request, good or bad.
 
 The bounds are the shim's (modelshim.py), written here again since modelshim imports an HTTP server the child has no
 use for; tests/test_modelpipe.py holds the two to the same values.

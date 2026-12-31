@@ -1,0 +1,60 @@
+# Sign-in walk profile for the identity lane: one OpenID Connect authorization code flow
+# on one issuer, with no browser. Field reference: docs/tools/identity.md.
+#
+# Built by Knight from containers/oidcflow/ (oidcflow.py, standard library only, base image by digest, pip, ensurepip and every shell
+# removed), on containers/signin/'s model. The tool dials the address the gate approved ({resolved_ip}) on the one port the call
+# names, over plain http, with no proxy, takes the call's target as the Host, and follows no redirect. It reads the
+# issuer's discovery document, asks the authorization endpoint with the registered redirect, three variants of it and
+# once with no code challenge, and only when the nonce or the audience is asked sends one POST of the code to the token
+# endpoint: the sign-in. It prints one JSON line of closed words, an error word or null, and the run's nonce, and never
+# a header, a body, a code, a token, a state, the nonce it sent or the verifier.
+#
+# The job is three plain text inputs, the client, its registered redirect and the checks as one comma-joined word, which
+# a person writes for each call and the advisor never proposes (advisor.PERSON_WRITTEN). Plain text, so a finished walk
+# is a job graph.py reads like any other. profile.py checks each by the grammar oidcflow.py checks again, and passes
+# each as one argument, so the argument hash binds them; the signer is shown all three before signing.
+#
+# It signs in and holds the issuer's tokens, so it is exploit class with never-auto credential_use, signed only at
+# every autonomy level (gate signed_only, oidcflow_exploit), on knight-net alone as identity exploit work, against a
+# target the scope marks staging (catalog staging_only), and kept in the bundled lab by run.py
+# (NET_OFF_LAB_SIGNIN_WAITING).
+id: oidcflow.flow
+tool: oidcflow
+lane: identity
+catalog_profile: flow
+class: exploit
+build: oidcflow
+binary: /opt/knight/oidcflow.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+attack: [T1528]
+mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the call carries it
+# (catalog single_port).
+egress_port: port
+inputs:
+  scheme: {type: enum, values: [http], default: http}
+  port: {type: port}
+  client_id: {type: flow_client}
+  redirect: {type: flow_redirect}
+  checks: {type: flow_checks}
+argv_by_profile:
+  http: [oidcflow, --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, http, --client-id, "{inputs.client_id}", --redirect, "{inputs.redirect}", --checks, "{inputs.checks}"]
+forbidden_flags: []
+capabilities: []
+timeout_seconds: 60
+memory: 128m
+pids: 16
+# As every exploit class profile under runc, it names a seccomp file: the sign-in tool's (sandbox/seccomp/README.md), since both are one
+# Python script on one base image that opens one connection at a time and starts nothing.
+seccomp: signin
+# The tool's one line of JSON on standard output, read by stdout_jsonl and parsed by oidcflow_v1 (parse.py), whose
+# records go to the run record's sign_in_walks field.
+evidence: [stdout_jsonl]
+parser: oidcflow_v1
+cleanup: "nothing to undo on the target by Knight, though what the walk leaves stays: the issuer holds each code it handed out until it expires or is taken, and the tokens of the one sign-in stay usable as the lab user until their exp; the issuer's logs hold each request. Knight keeps no code and no token"
+# What `knight plan --estimate` counts (decision 0017). The discovery document always; then the authorize requests and
+# the one exchange its checks ask.
+estimate:
+  requests_at_least: {http: 1}
+  more_when: "the discovery document comes first, and a walk whose endpoints are off the issuer's origin stops there; the base case is one authorize request, redirect adds three, pkce one, and nonce or audience the one POST to the token endpoint, seven requests at most"

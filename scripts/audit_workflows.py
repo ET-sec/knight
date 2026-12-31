@@ -133,7 +133,7 @@ def extract(rev: str, into: Path, repo: Path | None = None) -> list[str]:
 
     git ls-tree lists the tree and git cat-file blob reads each file, so nothing in the commit runs: no checkout, no
     filter or hook, and no attribute applies. Every entry is checked before the folder is made: a symbolic link or a
-    submodule is refused (ruled 2026-11-05), as is any mode but a regular file's, and a name with an empty, `.` or
+    submodule is refused, as is any mode but a regular file's, and a name with an empty, `.` or
     `..` part, or a part that is .git in any case, which would land outside the folder or in a repository's own
     files. Each file is written with mode 0644, so none is executable."""
     repo = check_repo.ROOT if repo is None else repo

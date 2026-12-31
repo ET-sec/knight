@@ -424,7 +424,7 @@ def test_a_store_whose_name_differs_only_by_case_from_a_chain_is_reported_not_ra
     audit.chain_path refuses it, and the whole count stopped. It is reported as unknown now."""
     build()
     # A disk that ignores case, as a Mac's, holds `DM-ACME.noindex` and `dm-acme.noindex` as one folder, so there is no
-    # second store to report (the macOS triage of main 04694f2e, row 8).
+    # second store to report.
     if (records.engagements_dir() / "DM-ACME.noindex").exists():
         pytest.skip("this disk ignores case, so `DM-ACME.noindex` is the folder of the engagement dm-acme itself")
     put(records.engagements_dir() / "DM-ACME.noindex" / "evidence" / "a", 3)

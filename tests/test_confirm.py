@@ -670,7 +670,7 @@ def test_the_parser_keeps_the_four_words_with_the_code_for_other_alone(row, reco
     {**ANSWERED, "body_bytes": None},
     {**ANSWERED, "body_whole": None},
     {**ANSWERED, "body_whole": 1},
-    # The run's nonce (C-L1): 64 lower-case hexadecimal characters, never null, always last.
+    # The run's nonce: 64 lower-case hexadecimal characters, never null, always last.
     {**ANSWERED, "nonce": "5E" * 32},
     {**ANSWERED, "nonce": "5e" * 31},
     {**ANSWERED, "nonce": None},
@@ -708,7 +708,7 @@ def test_a_record_with_a_value_or_reply_text_breaks_its_declaration():
             parsers.check_records("confirm_v1", [{**records[0], **extra}])
 
 
-# The parse pass's mutation survivors at bf0d9c68: each case below failed on its own hand mutant of confirm_v1. Without
+# Mutation survivors at bf0d9c68: each case below failed on its own hand mutant of confirm_v1. Without
 # its check, a leading byte order mark (which utf8 drops), a missing line feed after a trailing space, a null op and a
 # null result were each read as a record, and an array of exactly the tool's key names raised TypeError.
 @pytest.mark.parametrize("data, words", [

@@ -1,0 +1,38 @@
+# caldera-import's one profile. Knight's own client in containers/caldera-import/ reads one
+# operation's event logs from the Caldera server the signed scope lists for the call's target and port (caldera_servers,
+# named by the harness as caldera_server), with the key of the one test account that server's entry names, read once on
+# standard input from the account route (accountsource.ROUTES, kind caldera_key). It sends one fixed POST with
+# enable_agent_output false, which Caldera 5.3.0 serves by reading the operation's chain: it stores, starts and changes
+# nothing. The class is analyze: it reads what the client's own team already ran and tries no technique, so it names
+# no ATT&CK id (scripts/check_repo.py check_attack_ids). The body goes to caldera_import_v1, whose steps the run loop keeps
+# apart from assets, targets and the graph: a step's host is Caldera's word.
+id: caldera-import.import
+tool: caldera-import
+lane: emulate
+catalog_profile: import
+class: analyze
+build: caldera-import
+binary: /opt/knight/caldera_import.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+mode_input: scheme
+egress_port: port
+credential_delivery: stdin
+reads_key_once: true
+inputs:
+  scheme: {type: enum, values: [https], default: https}
+  port: {type: port}
+  operation: {type: operation_ref}
+argv_by_profile:
+  https: [caldera-import, --address, "{resolved_ip}", --server-name, "{target}", --port, "{inputs.port}", --operation, "{inputs.operation}"]
+forbidden_flags: [--key, --cafile, --bundle, --insecure, --header, --url]
+capabilities: []
+timeout_seconds: 120
+memory: 128m
+pids: 16
+evidence: [stdout_json, stderr_summary]
+parser: caldera_import_v1
+cleanup: nothing to undo; the one POST reads an operation's event logs and stores, starts and changes nothing on the server
+estimate:
+  requests_at_least: {https: 1}
+  more_when: never; the client sends one request a run and follows no redirect

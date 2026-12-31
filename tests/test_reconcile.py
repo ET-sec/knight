@@ -773,7 +773,7 @@ def test_a_start_a_halt_closed_whose_call_is_still_live_is_left_alone(verified, 
     assert [e["data"]["start_entry"] for e in _entries() if e["kind"] == "call"] == [start["seq"]]
 
 
-# Car 1's mutation run: the guards of reconcile's pass over starts a halt closed, pinned.
+# The guards of reconcile's pass over starts a halt closed, pinned.
 
 
 @pytest.mark.parametrize("call_id", [None, "not-a-call-id"])
@@ -2284,7 +2284,7 @@ def test_a_daemon_with_no_id_is_not_reached_when_its_listed_again_container_is_r
     assert row["swept"] == [x] and row["error"] is None and row["reached"] is False and audit.answered(row) is True
 
 
-# --- Survivors of the mutation pass on the round's lines ---------------------------------------------------
+# --- Survivors of a mutation pass ---------------------------------------------------
 
 def test_a_daemon_whose_second_kill_pass_stalls_keeps_what_its_first_pass_killed(monkeypatch, real_sweep, real_drop_all):
     # The sweep banks a daemon's first pass, so a second pass that stalls past the sweep's limit still leaves a row
@@ -2555,7 +2555,7 @@ def test_a_sweep_survives_an_unexpected_error_in_the_stopped_step(monkeypatch, r
 
 def test_stopped_keeps_a_removed_id_out_of_left_when_the_lease_drop_fails(monkeypatch):
     # Taking the lease is kept apart from dropping it: a lease-file unlink that fails after the container is already
-    # removed is not a leftover, so the removed id stays in `swept` and never also lands in `left` (review finding).
+    # removed is not a leftover, so the removed id stays in `swept` and never also lands in `left`.
     class BadDrop:
         def __enter__(self):
             return True

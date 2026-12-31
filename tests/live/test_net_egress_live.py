@@ -4,7 +4,7 @@ Runs on a Mac with the CyberLab volume open and knight-net started by `sandbox/v
 run profile (sandbox/vm/sandbox-net-run.sb). Opt in with KNIGHT_NET_TESTS=1, and name the target with
 KNIGHT_NET_EGRESS_TARGET=<IPv4 address>:<port>: a web listener of the owner's own, started for this module alone on a
 high port of a host off this Mac (another machine, at an address of its own), never a service that host already runs
-and never a public host (decision 3 of plan r2). It answers every GET with one line, the value of
+and never a public host. It answers every GET with one line, the value of
 KNIGHT_NET_EGRESS_BANNER, for example:
 
     mkdir -p /tmp/knight-egress && echo "$KNIGHT_NET_EGRESS_BANNER" > /tmp/knight-egress/index.html

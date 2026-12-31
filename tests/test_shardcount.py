@@ -159,7 +159,7 @@ def test_writes_a_count_of_its_own():
 # module's pytestmark, by an autouse fixture and by a module skipped whole; 1 failed; 2 xfailed, one of them never run;
 # 1 xpassed and 1 error.
 SUMMARY = {"passed": 8, "skipped": 6, "failed": 1, "xfailed": 2, "xpassed": 1, "error": 1}
-# The count is the tests that passed, and only those (finding M3 of the 2026-11-06 review): an xfailed test, which
+# The count is the tests that passed, and only those: an xfailed test, which
 # can never fail, and an xpassed one are published beside it and never in it, as is a test that failed or errored. A
 # skip, however it is made, passes nothing, so a conftest.py that skips every test cannot keep the count up.
 COUNT = 8
@@ -339,7 +339,7 @@ def test_without_the_switch_the_runners_other_file_commands_are_left_alone(tree)
 # A hook that wraps a test's call or rewrites its report could turn a failure into a pass or a skip into a run, which
 # no count of reports can see through, and one that sets the session's exit status at the end turns a failing run
 # green; scripts/check_repo.py refuses one under tests/ or src/, in a conftest.py anywhere, the root's included, and in
-# a module pytest is told to load as a plugin (finding M4 of the 2026-11-06 review).
+# a module pytest is told to load as a plugin.
 WRAPPER = """\
 import pytest
 
@@ -785,7 +785,7 @@ def test_check_repo_runs_the_xfail_check(tmp_path, monkeypatch, capsys):
 # The floor rests on three things a branch could change to keep it up over failing or missing tests: the counter, the
 # lines of tests/conftest.py that wire it in, and pytest's options in pyproject.toml, where an addopts `--deselect`
 # inside the floor's slack or a `-p` hook module would pass unseen. scripts/check_repo.py holds each, as main has it,
-# in FLOOR_HELD, so a change to one changes the record in the same commit (finding M5 of the 2026-11-06 review).
+# in FLOOR_HELD, so a change to one changes the record in the same commit.
 FLOOR_FILES = ("pyproject.toml", "tests/shardcount.py", "tests/conftest.py")
 PYTEST_TABLE = "[tool.pytest.ini_options]\n"
 WIRING = "pytest_configure = shardcount.pytest_configure\n"
@@ -914,9 +914,9 @@ def test_check_repo_runs_the_floor_check(tmp_path, monkeypatch, capsys):
 
 # There were two ways round the hook rule and the floor's record. A conftest.py, or a
 # module one imports, runs in the process that counts, so it can reach the shard's counter or the session and rewrite
-# the count or the exit status without defining a refused hook (M5); and a refused hook can be bound by an assignment,
-# an import or hookimpl's specname, or wrap the test loop (M4). The computed spellings of an xfail mark got past the
-# xfail rule (M3). scripts/check_repo.py now refuses a tracked conftest.py at the root and a refused hook bound by any
+# the count or the exit status without defining a refused hook; and a refused hook can be bound by an assignment,
+# an import or hookimpl's specname, or wrap the test loop. The computed spellings of an xfail mark got past the
+# xfail rule. scripts/check_repo.py now refuses a tracked conftest.py at the root and a refused hook bound by any
 # name, and in every conftest.py, every module one imports from the tracked tree and every module pytest is told to
 # load as a plugin it refuses a reference to the counter, a write to the session's result, a plugin looked up by a
 # computed name, a computed mark, and eval or exec. Each reproduction runs first, under xdist as CI's shards do, to show

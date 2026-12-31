@@ -30,7 +30,8 @@ garak_harmful := object.union(recon, {"lane": "ai", "tool": "garak", "profile": 
 
 garak_standing := object.union(level("standing"), {"ai_endpoints": garak_scope.ai_endpoints, "standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}]})
 
-jwt_live := object.union(recon, {"lane": "identity", "tool": "jwt_tool", "profile": "live", "args_sha256": "aaa", "exec_sha256": "eee", "planned": true})
+# Identity exploit work runs only on knight-net, so the call names that daemon.
+jwt_live := object.union(recon, {"lane": "identity", "tool": "jwt_tool", "profile": "live", "args_sha256": "aaa", "exec_sha256": "eee", "planned": true, "daemon": "knight-net", "egress_port": 3000})
 
 jwt_signoff := object.union(signoff, {"lane": "identity", "tool": "jwt_tool", "profile": "live"})
 
@@ -38,7 +39,7 @@ jwt_signoff := object.union(signoff, {"lane": "identity", "tool": "jwt_tool", "p
 test_no_autonomy_is_ask if not allowed_with(planned_exploit, scope)
 
 test_ask_names_the_exploit_reason if {
-	"\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan" in reasons_with(planned_exploit, scope)
+	"\"nuclei\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan" in reasons_with(planned_exploit, scope)
 	count([r | some r in reasons_with(planned_exploit, scope); contains(r, "never-auto")]) == 0
 }
 
@@ -60,7 +61,13 @@ test_standing_level_uses_standing_approvals if {
 	basis_with(garak_harmful, garak_standing) == "standing"
 }
 
-test_standing_level_covers_only_listed_calls if not allowed_with(planned_exploit, garak_standing)
+# The one entry covers its own call and no other: the same call under another profile, or bound to other bytes, is not on it.
+test_standing_level_covers_only_listed_calls if {
+	allowed_with(garak_harmful, garak_standing)
+	not allowed_with(object.union(garak_harmful, {"exec_sha256": "fff"}), garak_standing)
+	not allowed_with(object.union(garak_harmful, {"profile": "adaptive"}), garak_standing)
+	not allowed_with(planned_exploit, garak_standing)
+}
 
 test_standing_does_not_cover_off_plan_work if {
 	call := object.remove(garak_harmful, ["planned"])
@@ -76,8 +83,8 @@ test_off_plan_lifted_by_name if {
 }
 
 test_autonomous_runs_planned_exploit_work if {
-	allowed_with(planned_exploit, level("autonomous"))
-	basis_with(planned_exploit, level("autonomous")) == "autonomous"
+	allowed_with(garak_harmful, garak_at("autonomous"))
+	basis_with(garak_harmful, garak_at("autonomous")) == "autonomous"
 }
 
 test_autonomous_prefers_a_matching_standing_approval_as_basis if {
@@ -148,11 +155,11 @@ test_an_unplanned_harmful_content_call_needs_a_signature_at_every_level_when_off
 	}
 }
 
-test_autonomous_still_refuses_off_plan_work if not allowed_with(exploit, level("autonomous"))
+test_autonomous_still_refuses_off_plan_work if not allowed_with(object.remove(garak_harmful, ["planned"]), garak_at("autonomous"))
 
-test_autonomous_still_refuses_out_of_scope if not allowed_with(object.union(planned_exploit, {"target": "elsewhere"}), level("autonomous"))
+test_autonomous_still_refuses_out_of_scope if not allowed_with(object.union(garak_harmful, {"target": "elsewhere"}), garak_at("autonomous"))
 
-test_autonomous_still_refuses_after_the_window if not gate.allow with input as planned_exploit with data.scope as level("autonomous") with time.now_ns as 1793577600000000000
+test_autonomous_still_refuses_after_the_window if not gate.allow with input as garak_harmful with data.scope as garak_at("autonomous") with time.now_ns as 1793577600000000000
 
 test_autonomous_does_not_cover_credential_use if {
 	not allowed_with(jwt_live, level("autonomous"))
@@ -233,9 +240,7 @@ test_free_class_work_has_no_approval_basis_at_any_level if {
 
 # --- found by mutation testing -------------------------------------------------
 
-standing_metasploit := object.union(level("standing"), {"standing_approvals": [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}]})
-
-test_every_never_auto_name_can_be_allowed if allowed_with(planned_exploit, lifted("autonomous", ["privilege_escalation", "credential_use", "persistence", "data_change", "off_plan"]))
+test_every_never_auto_name_can_be_allowed if allowed_with(garak_harmful, object.union(garak_at("autonomous"), {"autonomy": {"level": "autonomous", "allow_never_auto": ["privilege_escalation", "credential_use", "persistence", "data_change", "off_plan"]}}))
 
 test_unknown_names_are_never_allowed if {
 	a := gate.allowed_never_auto with input as planned_exploit with data.scope as lifted("autonomous", ["bogus"]) with time.now_ns as noon
@@ -243,11 +248,17 @@ test_unknown_names_are_never_allowed if {
 }
 
 test_ask_never_counts_standing if {
-	s := object.union(scope, {"standing_approvals": [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}]})
-	not gate.standing_ok with input as planned_exploit with data.scope as s with time.now_ns as noon
+	# The entry covers the call at level standing, so the level alone is what it lacks here.
+	gate.standing_ok with input as garak_harmful with data.scope as garak_standing with time.now_ns as noon
+	s := object.union(garak_standing, {"autonomy": {"level": "ask"}})
+	not gate.standing_ok with input as garak_harmful with data.scope as s with time.now_ns as noon
 }
 
-test_a_signature_wins_over_a_matching_standing_approval if basis_with(object.union(planned_exploit, {"approval": signoff}), standing_metasploit) == "signed"
+test_a_signature_wins_over_a_matching_standing_approval if {
+	basis_with(garak_harmful, garak_standing) == "standing"
+	signed := object.union(garak_harmful, {"args_sha256": "aaa", "approval": object.union(signoff, {"lane": "ai", "tool": "garak", "profile": "harmful-content"})})
+	basis_with(signed, garak_standing) == "signed"
+}
 
 test_allow_never_auto_as_a_mapping_is_refused if bad_shape in reasons_with(planned_exploit, object.union(scope, {"autonomy": {"level": "autonomous", "allow_never_auto": {"a": "off_plan"}}}))
 

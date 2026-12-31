@@ -1,0 +1,41 @@
+# jwt_tool's offline profile. Knight's wrapper (containers/jwt_tool/knight_jwt.py) takes one token as the one frame on its standard input, from the same token store slot the
+# live profile reads (knight identity key add), and signs it again with the empty key and each word of the public list the image holds,
+# jwt-common.txt from the archive containers/jwt_tool/tool.lock pins, which the image build and the wrapper both hold to its
+# SHA-256. The container sends nothing: `network: none` runs it with no network and no guard, and the seccomp profile
+# refuses the calls that make a socket. Knight itself looks the call's target up first, as for any call, and refuses one whose
+# name leads to a decoy, an excluded address or one its owner has not proved (docs/tools/identity.md). It prints one knight-jwt-offline/1 line of a fixed length. A word that signs the
+# token is the target's key, so it stands in that line, in the sealed evidence, and in no record, reason, chain entry,
+# finding or report, plain or hashed (parse.jwt_offline_v1).
+# In its record `found` false means only that neither the empty key nor any of the 129 common words of that one list signs
+# the token: it says nothing about how strong the key is. `found` null means that no key was tried at all, since the token
+# is not signed with HS256, HS384 or HS512.
+id: jwt_tool.offline
+tool: jwt_tool
+lane: identity
+catalog_profile: offline
+class: analyze
+build: jwt_tool
+binary: /opt/knight/jwt.py
+version: "2.3.0"
+upstream: https://github.com/ticarpi/jwt_tool
+license: GPL-3.0
+attack: [T1110.002]
+network: none
+mode_input: list
+seccomp: jwt_tool-offline
+credential_delivery: stdin
+reads_key_once: true
+inputs:
+  list: {type: enum, values: [common], default: common}
+argv_by_profile:
+  common: [jwt_tool, offline, --list, common]
+forbidden_flags: [--proxy, --token]
+capabilities: []
+parser: jwt_offline_v1
+timeout_seconds: 60
+memory: 256m
+pids: 16
+evidence: [stdout_jsonl, stderr_summary]
+cleanup: nothing to undo; the container sends nothing, and the token it read is spent
+estimate:
+  requests_at_least: {common: 0}

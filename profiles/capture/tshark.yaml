@@ -1,0 +1,69 @@
+# The one profile that records traffic (capture class). Field reference:
+# docs/tools/capture.md.
+#
+# Every call needs an approval, a sensor the signed scope names for the
+# segment that holds the call's address, the network owner's consent there
+# for the keep word it asks for, and --allow-rootful. The container joins its
+# sensor host's own network with NET_RAW and no other capability, and no
+# egress guard holds it (decision 0007, the note of 2026-12-22). The harness
+# adds the network and the capability itself, for this profile alone, so
+# neither is named here.
+#
+# Built by Knight from containers/tshark/: Wireshark 5.0.1's own signed source, dumpcap
+# alone. dumpcap writes the frames it reads and decodes none of them, so no
+# dissector runs in the process that holds NET_RAW; it drops that capability
+# itself once the interface is open. Zeek reads the stored capture later, in
+# a call of its own with no network.
+#
+# The two templates below are the only two this profile may hold, word for
+# word (src/knight/profile.py RECORDING_ARGV): the interface and the filter
+# come from the signed scope and never from the call, the snapshot length is
+# the keep word's, the sensor's name is written into the file, and the frames
+# go to standard output, sealed as the call's evidence.
+#
+# Runs under sandbox/seccomp/tshark-capture.json: Docker's default less the calls
+# one process uses to trace another, those that open or accept a connection,
+# and every socket but a packet and a netlink one. The file's SHA-256 is bound into exec_sha256.
+id: tshark.capture
+tool: tshark
+lane: capture
+class: capture
+build: tshark
+binary: /usr/bin/dumpcap
+version: "5.0.1"
+upstream: https://www.wireshark.org
+license: GPL-2.0-or-later
+attack: [T1040]
+seccomp: tshark-capture
+mode_input: keep
+inputs:
+  # A capture sensor of the signed scope, by its name.
+  sensor: {type: sensor_ref}
+  # How much of each packet is kept. first_128_bytes is a snapshot length, not headers alone: it holds short messages
+  # whole, logins among them. full needs a consent that says full. Neither is a default: the call says which.
+  keep: {type: enum, values: [first_128_bytes, full]}
+  # When the capture ends by itself, in dumpcap's own word for it. The size stop below may end it sooner.
+  stop_after: {type: enum, values: ["duration:60", "duration:300", "duration:600", "duration:1800"], default: "duration:300"}
+argv_by_profile:
+  first_128_bytes: [tshark, -q, -i, "{sensor.interface}", -f, "{sensor.filter}", -s, "128", -a, "{inputs.stop_after}", -a, "filesize:16000", --capture-comment, "{inputs.sensor}", -w, "-"]
+  full: [tshark, -q, -i, "{sensor.interface}", -f, "{sensor.filter}", -s, "262144", -a, "{inputs.stop_after}", -a, "filesize:16000", --capture-comment, "{inputs.sensor}", -w, "-"]
+# Every flag that decodes, reads a file, writes more than one, lists or changes an interface, or reads another
+# process: tshark's, for the case the binary is ever tshark, and dumpcap's own. The two templates above are held word
+# for word as well, so this list is the second check.
+forbidden_flags: [-r, -T, -V, -X, -x, -P, -o, -z, -Y, -R, "-2", -e, -E, -G, -b, --ring-buffer, -D, --list-interfaces, --list-sources, -L, --list-data-link-types, -I, --monitor-mode, -A, -M, -S, -Z, -k, --process-info, --temp-dir, --compress-type, --signal-pipe, --log-file, --list-time-stamp-types]
+capabilities: []
+# Longer than the longest stop_after by the time a container takes to start and to end.
+timeout_seconds: 1920
+memory: 256m
+tmp_mb: 16
+pids: 32
+parser: tshark_v1
+evidence: [pcapng]
+# The one member the in-image wrapper fills from dumpcap's standard output. The cap is the most the parser reads, and
+# the size stop sits under it by more than one whole packet, so a capture the size ended is still one with a record.
+output:
+  capture.pcapng: {max_bytes: 16777216}
+# What `knight plan --estimate` counts (decision 0017): a capture sends nothing.
+estimate:
+  requests_at_least: {first_128_bytes: 0, full: 0}
+  more_when: "never: dumpcap records what crosses the sensor's interface and sends no packet"

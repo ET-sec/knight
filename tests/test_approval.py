@@ -10,9 +10,10 @@ from types import SimpleNamespace
 
 import pairfix
 import pytest
+import stockexploit
 from opabin import needs_opa
 
-from knight import approval, audit, binding, cli, passkey, profile, run, scope
+from knight import approval, audit, binding, cli, estimate, passkey, profile, run, scope
 from knight.gate import repo_root
 from test_binding import inputs_for, read_from, runnable
 
@@ -23,7 +24,7 @@ CALL = {
     "engagement": "lab-001",
     "run_id": "r1",
     "lane": "infra",
-    "tool": "metasploit",
+    "tool": "stock-exploit",
     "profile": "check",
     "target": "juice-shop.lab.test",
     "args_sha256": "a" * 64,
@@ -239,7 +240,7 @@ def test_call_without_an_argument_hash_cannot_be_approved(keys):
         approval.sign({k: v for k, v in CALL.items() if k != "args_sha256"}, "operator-1", keys[0])
 
 
-# Slice 3.4/3: a per-call approval binds exec_sha256, the hash of everything that decides what the call runs.
+# A per-call approval binds exec_sha256, the hash of everything that decides what the call runs.
 
 
 def test_call_without_an_exec_hash_cannot_be_approved(keys):
@@ -296,16 +297,87 @@ SUMMARY_FIELDS = dict(CALL, expires="2026-12-01T00:10:00Z")
 
 def test_the_summary_with_no_account_is_what_it_was():
     assert approval.summary(dict(SUMMARY_FIELDS)) == (
-        "approve infra/metasploit/check on juice-shop.lab.test for run r1 of lab-001, args aaaaaaaaaaaa, "
+        "approve infra/stock-exploit/check on juice-shop.lab.test for run r1 of lab-001, args aaaaaaaaaaaa, "
         "exec eeeeeeeeeeee, until 2026-12-01T00:10:00Z"
     )
 
 
 def test_the_summary_names_the_account_it_approves():
     assert approval.summary(dict(SUMMARY_FIELDS, account="deploy")) == (
-        "approve infra/metasploit/check on juice-shop.lab.test as account deploy for run r1 of lab-001, "
+        "approve infra/stock-exploit/check on juice-shop.lab.test as account deploy for run r1 of lab-001, "
         "args aaaaaaaaaaaa, exec eeeeeeeeeeee, until 2026-12-01T00:10:00Z"
     )
+
+
+# The signature covers an emulate call's Atomic test
+# through the argument hash, but the summary shown before a passkey touch named the account and twelve digits of that
+# hash, so two tests on one host read as one. The test follows the account, worded as batch.summary words it. Each test
+# here failed before: summary took no test, and sign passed none and took any text.
+ATOMIC_TEST = "T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c"
+EMULATE = dict(CALL, lane="emulate", tool="invoke-atomic", profile="run", account="atomic",
+               inputs={"session": "ssh", "port": 22, "test": ATOMIC_TEST})
+
+
+def shown_to_a_passkey(call, key):
+    """The summary sign hands the passkey signer for `call`."""
+    seen = []
+
+    def touch(document, approvers, text):
+        seen.append(text)
+        return {}
+
+    approval.sign(call, "operator-1", key, approvers=[{"stand-in": True}], passkey_signer=touch)
+    (text,) = seen
+    return text
+
+
+def test_the_summary_names_the_atomic_test_it_approves():
+    assert approval.summary(dict(SUMMARY_FIELDS, account="atomic"), ATOMIC_TEST) == (
+        f"approve infra/stock-exploit/check on juice-shop.lab.test as account atomic, test {ATOMIC_TEST} for run r1 of "
+        "lab-001, args aaaaaaaaaaaa, exec eeeeeeeeeeee, until 2026-12-01T00:10:00Z"
+    )
+
+
+def test_a_passkey_is_shown_the_atomic_test_of_an_emulate_call_and_of_no_other(keys):
+    assert f" as account atomic, test {ATOMIC_TEST} for run r1 " in shown_to_a_passkey(copy.deepcopy(EMULATE), keys[0])
+    # Another lane's input of that name is not an Atomic test, and an emulate call that holds none names none.
+    assert "test T1082" not in shown_to_a_passkey(dict(copy.deepcopy(EMULATE), lane="infra"), keys[0])
+    assert ", test " not in shown_to_a_passkey(dict(EMULATE, inputs={"port": 22}), keys[0])
+    assert ", test " not in shown_to_a_passkey({k: v for k, v in EMULATE.items() if k != "inputs"}, keys[0])
+
+
+@pytest.mark.parametrize("value", [5, None, "", "T1082", ATOMIC_TEST + "\n", ATOMIC_TEST + " for run r2"], ids=repr)
+def test_an_emulate_approval_is_never_signed_for_a_test_off_the_references_shape(keys, value):
+    with pytest.raises(approval.ApprovalError) as refused:
+        approval.sign(dict(EMULATE, inputs={"test": value}), "operator-1", keys[0])
+    assert str(refused.value) == ("the call's test input is not a technique and a test guid, <technique>/<guid>, so "
+                                  "nothing is signed")
+
+
+# The operation an import reads was only inside the argument hash, so a person signed one
+# operation id unseen. The summary they are shown names it.
+OPERATION = "0d2ca8a4-1f2e-4b6a-9c1d-2e3f4a5b6c7d"
+IMPORT = dict(CALL, lane="emulate", tool="caldera-import", profile="import", account="red-key", inputs={"port": 8443, "operation": OPERATION})
+
+
+def test_the_line_a_person_signs_an_import_on_names_its_operation(keys):
+    shown = []
+    signed = approval.sign(dict(IMPORT), "operator-1", keys[0], approvers=[{"id": "x"}], passkey_signer=lambda document, approvers, said: shown.append(said) or {"id": "x"})
+    assert len(shown) == 1 and f"emulate/caldera-import/import on juice-shop.lab.test as account red-key, operation {OPERATION} for run r1" in shown[0]
+    assert "operation" not in signed and "inputs" not in signed  # shown, and bound by the argument hash as before
+
+
+@pytest.mark.parametrize("operation", [OPERATION.upper(), OPERATION + "\n", "", None, 7, [OPERATION]])
+def test_an_operation_that_is_no_id_is_never_signed_or_quoted(keys, operation):
+    with pytest.raises(approval.ApprovalError) as refused:
+        approval.sign(dict(IMPORT, inputs={"port": 8443, "operation": operation}), "operator-1", keys[0])
+    assert str(refused.value) == "the call's operation is not a Caldera operation id, a UUID in lower case, so nothing is signed"
+
+
+def test_only_an_import_call_names_an_operation():
+    assert approval.caldera_operation(IMPORT) == OPERATION
+    for call in (CALL, dict(IMPORT, tool="invoke-atomic"), dict(IMPORT, lane="infra"), dict(IMPORT, inputs={"port": 8443}), dict(IMPORT, inputs=None)):
+        assert approval.caldera_operation(call) is None
 
 
 # An approval signs only an account id of the scope's id pattern, the one the schema and the gate hold, so
@@ -421,22 +493,21 @@ def lab(tmp_path, keys):
 
 
 @pytest.fixture
-def check_profile(monkeypatch):
-    """A profile file for metasploit's check profile, which the repository does not ship: nmap's, so this exploit class
-    call dry-runs and hashes the way knight approve --call and knight gate check need. knight run refuses a tool on the
-    catalog's grandfather list, metasploit among them, so the list is emptied too. It takes the exploit class the
-    catalog gives the check profile, since binding.members refuses a profile whose class is not the catalog's."""
+def check_profile(monkeypatch, tmp_path):
+    """A profile file for the check of the tests' own exploit tool (stockexploit.py), whose row this puts in the catalog: nmap's,
+    so this exploit class call dry-runs and hashes the way knight approve --call and knight gate check need. It takes the
+    exploit class the row gives the check profile, since binding.members refuses a profile whose class is not the catalog's."""
+    stockexploit.in_catalog(monkeypatch, tmp_path)
     nmap = ROOT / "profiles" / "scout" / "nmap.yaml"
     data = dict(profile.load("scout", "nmap").data, **{"class": "exploit"})
     real = profile.read
 
     def read(lane, tool, root=None, catalog_profile=None):
-        if (lane, tool, catalog_profile) == ("infra", "metasploit", "check"):
-            return profile.Profile(dict(data)), "profiles/infra/metasploit.check.yaml", nmap.read_bytes()
+        if (lane, tool, catalog_profile) == ("infra", "stock-exploit", "check"):
+            return profile.Profile(dict(data)), "profiles/infra/stock-exploit.check.yaml", nmap.read_bytes()
         return real(lane, tool, root, catalog_profile)
 
     monkeypatch.setattr(profile, "read", read)
-    monkeypatch.setattr(run.tools, "grandfathered", frozenset)
 
 
 def file_call(lab, keys, call):
@@ -454,6 +525,13 @@ def files(tmp_path, lab, keys, check_profile):
     return call, signed
 
 
+def asks(path, call):
+    """The two lines knight approve --call prints of what `call` will ask, under the scope at `path`."""
+    lines = [f"  {line}" for line in estimate.call_lines(call, scope.load(path).get("limits"))]
+    assert [line.split()[0] for line in lines] == ["requests", "wall"]
+    return lines
+
+
 def check(lab, keys, call, *extra):
     return cli.main(["gate", "check", "--scope", str(lab), "--pub", str(keys[1]), "--call", str(call), *extra])
 
@@ -464,7 +542,7 @@ FORGED = {"exec_sha256": "f" * 64, "isolation": "none", "network_mode": "host", 
 
 
 def test_check_strips_and_sets_exec_sha256(lab, keys, tmp_path, monkeypatch, capsys):
-    # Slice 3.4/2: knight gate check hands the gate the harness's exec_sha256, as knight run does, and drops a call
+    # knight gate check hands the gate the harness's exec_sha256, as knight run does, and drops a call
     # file's value for every field only the harness may set.
     asked = []
     monkeypatch.setattr(cli.gate, "ask", lambda call, s: asked.append(dict(call)) or cli.gate.Decision(True, []))
@@ -531,7 +609,9 @@ def test_approve_call_shows_the_step_list_as_its_word_before_signing(lab, keys, 
     real = approval.sign
     monkeypatch.setattr(approval, "sign", lambda *a, **k: seen.append(capsys.readouterr().out) or real(*a, **k))
     assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
-    assert len(seen) == 1 and seen[0].startswith(f"playwright on juice-shop.lab.test:  steps {BROWSE_WORD}\n")
+    # What the call will ask comes last before the signature.
+    shown = seen[0].splitlines()
+    assert len(seen) == 1 and shown[0] == f"playwright on juice-shop.lab.test:  steps {BROWSE_WORD}" and shown[-2:] == asks(lab, BROWSE_CALL)
     assert json.loads(out.read_text())["exec_sha256"] == binding.exec_sha256("web", "playwright", "browse", BROWSE_CALL["inputs"])
 
 
@@ -691,7 +771,7 @@ def test_every_kind_of_typed_list_a_runnable_profile_takes_is_one_of_those():
 def test_approve_call_refuses_a_call_that_does_not_run(lab, keys, tmp_path, capsys):
     # knight run refuses metasploit, a tool on the catalog's grandfather list, so there is no call to bind.
     call, out = tmp_path / "call.json", tmp_path / "approval.json"
-    call.write_text(json.dumps({k: v for k, v in CALL.items() if k != "exec_sha256"}))
+    call.write_text(json.dumps({**{k: v for k, v in CALL.items() if k != "exec_sha256"}, "tool": "metasploit"}))
     assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 2
     assert "the call does not run: 'metasploit' is on the catalog's grandfather list" in capsys.readouterr().err
     assert not out.exists()
@@ -871,7 +951,8 @@ def test_approve_call_names_the_seeds_it_signs(lab, keys, tmp_path, capsys):
     assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
     # Before the signature, right behind the command line that binds them.
     lines = capsys.readouterr().out.splitlines()
-    assert lines[-3:-1] == ["  seed /b?x=1", "  seed /rest/products/search?q=apple"]
+    asked = asks(lab, ACTIVE_CALL)
+    assert lines[-5:-3] == ["  seed /b?x=1", "  seed /rest/products/search?q=apple"] and lines[-3:-1] == asked
     assert lines[-1].startswith("approved zap on juice-shop.lab.test for run r1 until ")
     signed = json.loads(out.read_text())
     assert signed["args_sha256"] == body["args_sha256"]
@@ -939,7 +1020,7 @@ def test_approve_call_names_the_account_it_signs(account_lab, keys, tmp_path, ca
     assert signed["account"] == "deploy"
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "signin on juice-shop.lab.test as account deploy:" and profile.args_sha256(quoted(lines)) == signed["args_sha256"]
-    assert lines[-2:] == [f"approved signin on juice-shop.lab.test for run r1 until {signed['expires']}; wrote {out}", "  account deploy"]
+    assert lines[-4:] == [*asks(account_lab, SIGNIN_CALL), f"approved signin on juice-shop.lab.test for run r1 until {signed['expires']}; wrote {out}", "  account deploy"]
 
 
 def test_approve_call_with_no_account_names_none(lab, keys, tmp_path, capsys):
@@ -950,7 +1031,7 @@ def test_approve_call_with_no_account_names_none(lab, keys, tmp_path, capsys):
     assert "account" not in signed
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "zap on juice-shop.lab.test:" and not [line for line in lines if "account" in line]
-    assert lines[-1] == f"approved zap on juice-shop.lab.test for run r1 until {signed['expires']}; wrote {out}"
+    assert lines[-3:] == [*asks(lab, ZAP_CALL), f"approved zap on juice-shop.lab.test for run r1 until {signed['expires']}; wrote {out}"]
 
 
 # --- the owner of a two-account read ---------------------------------------------------------
@@ -987,9 +1068,80 @@ def test_an_approval_is_never_signed_for_an_owner_outside_the_id_pattern(keys, v
 
 def test_the_summary_names_the_owner_beside_the_account():
     assert approval.summary(dict(SUMMARY_FIELDS, account="other", owner_account="owner")) == (
-        "approve infra/metasploit/check on juice-shop.lab.test as account other, reading what account owner owns, "
+        "approve infra/stock-exploit/check on juice-shop.lab.test as account other, reading what account owner owns, "
         "for run r1 of lab-001, args aaaaaaaaaaaa, exec eeeeeeeeeeee, until 2026-12-01T00:10:00Z"
     )
+
+
+# Knight approve --call prints the Atomic test an emulate call signs for, on its own line after the
+# account. Failed before: it printed the account alone. The line comes before the
+# signature: a key file asks for no touch, so a line after it is one nobody could act on. Failed before: it came last.
+def test_approve_call_names_the_atomic_test_it_signs(tmp_path, keys, capsys, monkeypatch):
+    import yaml
+
+    path = tmp_path / "emulate.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["knowledge"] = {"level": "gray_box"}
+    doc["scope"]["accounts"] = [{"id": "atomic", "target": "juice-shop.lab.test", "role": "tester",
+                                 "credential_ref": "lab-atomic", "credential_kind": "ssh_key", "ssh_user": "tester1"}]
+    doc["scope"]["start_state"] = {"kind": "assumed_breach", "identities": ["atomic"]}
+    doc["scope"]["emulation_hosts"] = [{"host": "juice-shop.lab.test", "addresses": ["10.20.0.5"],
+                                        "ssh_ed25519": "AAAAC3NzaC1lZDI1NTE5AAAAIIfSGdurCfQpbyBd8gMEGw6KBSW4D4Oi7SV130t6w9gu"}]
+    path.write_text(yaml.safe_dump(doc))
+    scope.sign(path, keys[0])
+    call, out = tmp_path / "emulate.json", tmp_path / "approval.json"
+    call.write_text(json.dumps(file_call(path, keys, copy.deepcopy(EMULATE))))
+    before, sign = [], approval.sign
+    monkeypatch.setattr(approval, "sign", lambda *a, **kw: (before.append(capsys.readouterr().out), sign(*a, **kw))[1])
+    assert cli.main(["approve", "--scope", str(path), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
+    signed = json.loads(out.read_text())
+    # The approval holds no test of its own: the argument hash binds it.
+    assert signed["account"] == "atomic" and "test" not in signed
+    # The login name comes before the signature: the call names its account by id alone.
+    [said] = [text.splitlines() for text in before]
+    assert said[0] == "invoke-atomic on juice-shop.lab.test as account atomic:" and profile.args_sha256(quoted(said)) == signed["args_sha256"]
+    assert said[-4:] == ["invoke-atomic on juice-shop.lab.test: account atomic signs in over SSH as tester1", f"  test {ATOMIC_TEST}", *asks(path, EMULATE)]
+    assert capsys.readouterr().out.splitlines() == [
+        f"approved invoke-atomic on juice-shop.lab.test for run r1 until {signed['expires']}; wrote {out}", "  account atomic"]
+
+
+# The same for knight approve --plan, whose batch line named each test after the signature alone.
+def test_a_plans_signer_is_shown_each_atomic_test_and_operation_before_the_signature():
+    doc = {"candidates": [dict(copy.deepcopy(EMULATE), rank=1), dict(copy.deepcopy(CALL), rank=2), dict(IMPORT, rank=3), dict(copy.deepcopy(EMULATE), rank=4), "odd"]}
+    assert cli._bound_shown(doc, [1, 2, 3]) == [f"rank 1: test {ATOMIC_TEST}", f"rank 3: operation {OPERATION}"]
+    assert cli._bound_shown(doc, [2]) == [] == cli._bound_shown({}, [1])
+    with pytest.raises(approval.ApprovalError):
+        cli._bound_shown({"candidates": [dict(copy.deepcopy(EMULATE), rank=1, inputs={"test": "\x1b[2J"})]}, [1])
+
+
+# knight approve --plan, the ordinary way for an adversary profile, named the account's id alone.
+def test_a_plans_signer_is_shown_each_login_name_once_before_the_signature():
+    listed = {"accounts": [{"id": "atomic", "ssh_user": "tester1"}, {"id": "web"}, {"id": "other", "ssh_user": "x\x1b[2J"}]}
+    doc = {"candidates": [{"rank": 1, "account": "atomic", "target": "192.0.2.5"}, {"rank": 2, "account": "atomic", "target": "192.0.2.5"},
+                          {"rank": 3, "account": "web", "target": "192.0.2.5"}, {"rank": 4, "target": "192.0.2.5"}, {"rank": 5, "account": "other", "target": "192.0.2.6"}, "odd"]}
+    assert cli._logins_shown(doc, listed, [1, 2, 3, 4]) == ["account atomic signs in to 192.0.2.5 over SSH as tester1"]
+    assert cli._logins_shown(doc, listed, [3, 4]) == [] == cli._logins_shown({}, {}, [1])
+    [line] = cli._logins_shown(doc, listed, [5])
+    assert "\x1b" not in line
+    source = (repo_root() / "src" / "knight" / "cli.py").read_text(encoding="utf-8")
+    shown = source.split("def show(ranks: list[int]) -> None:", 1)[1].split("signed = batch.sign(", 1)[0]
+    assert "_logins_shown(doc, verified, ranks)" in shown
+
+
+# knight gate check printed allow, or asked for a signature, for an emulate call knight run refuses unasked.
+def test_gate_check_refuses_an_emulate_call_the_run_would_refuse_and_never_asks_the_gate(tmp_path, keys, monkeypatch, capsys):
+    import yaml
+
+    path = tmp_path / "emulate.yaml"
+    path.write_text(EXAMPLE.read_text())
+    scope.sign(path, keys[0])
+    asked = []
+    monkeypatch.setattr(cli.gate, "ask", lambda *a, **k: asked.append(a) or cli.gate.Decision(True, []))
+    call = tmp_path / "emulate.json"
+    call.write_text(json.dumps(copy.deepcopy(EMULATE)))
+    assert yaml.safe_load(EXAMPLE.read_text())["scope"].get("emulation_hosts") is None
+    assert cli.main(["gate", "check", "--scope", str(path), "--pub", str(keys[1]), "--call", str(call)]) == 2
+    assert capsys.readouterr().out == f"refuse\n  - {run.ACCOUNT_UNLISTED}\n" and asked == []
 
 
 # knight approve --call prints the owner a two-account read signs for, on its own line after the
@@ -1027,10 +1179,130 @@ def test_approve_call_names_the_owner_account_it_signs(swap_lab, keys, tmp_path,
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "signin on juice-shop.lab.test as account deploy, reading what account owner owns:"
     # What it reads stands before the signature, once, and the command line above it holds both.
-    assert lines[-5:] == ["  object /api/notes/1", "  marker knight-lab-note-of-owner",
+    assert lines[-7:] == ["  object /api/notes/1", "  marker knight-lab-note-of-owner", *asks(swap_lab, swap),
                           f"approved signin on juice-shop.lab.test for run r1 until {signed['expires']}; wrote {out}", "  account deploy",
                           "  owner account owner"]
-    assert {'    "/api/notes/1"', '    "knight-lab-note-of-owner"'} <= set(lines[1:-5])
+    assert {'    "/api/notes/1"', '    "knight-lab-note-of-owner"'} <= set(lines[1:-7])
+
+
+# An approval binds a cloud-audit call's subject and the account its
+# subject's row names, so one signed for one organization or account never runs a read of another. Failed before:
+# approval.BOUND held neither, and the gate's `signed` compared neither.
+CLOUD_SIGNED = dict(CALL, lane="cloud-audit", tool="prowler", subject="example-org", cloud_account="gh-reader")
+
+
+def test_an_approval_binds_a_cloud_calls_subject_and_account():
+    assert {"subject", "cloud_account"} <= set(approval.BOUND)
+    from knight import batch
+
+    assert {"subject", "cloud_account"} <= set(batch.BOUND) & set(batch.ITEM_FIELDS)
+
+
+def test_an_approval_for_one_cloud_subject_and_account_covers_that_read_and_no_other(keys):
+    signed = approval.sign(dict(CLOUD_SIGNED), "operator-1", keys[0])
+    assert (signed["subject"], signed["cloud_account"]) == ("example-org", "gh-reader")
+    approval.verify(signed, dict(CLOUD_SIGNED), "operator-1", keys[1])
+    for other in ({"subject": "another-org"}, {"cloud_account": "someone-else"}):
+        with pytest.raises(approval.ApprovalError, match="does not match the call's"):
+            approval.verify(signed, dict(CLOUD_SIGNED, **other), "operator-1", keys[1])
+
+
+# knight approve signs a cloud-audit call as knight run will run it, with the host and the
+# account its subject's row names, and the line a person reads names the subject and the account, since the host is the
+# same for every subject. Failed before: approve signed the file's own call, so the documented call with no target was
+# refused as missing one, and two organizations gave the person one same line.
+CLOUD_ROW = {"provider": "github", "id": "example-org", "host": "api.github.com", "account": "gh-reader"}
+CLOUD_DOCUMENTED = {"engagement": "lab-001", "run_id": "r1", "lane": "cloud-audit", "tool": "prowler", "profile": "github",
+                    "subject_kind": "cloud_subject", "subject": "example-org", "args_sha256": profile.args_sha256(["read"], family=4)}
+
+
+def cloud_dry_run(monkeypatch):
+    """A dry run and its files in the place of a tool that has none to run here: one word of a command line, no input by hash."""
+    monkeypatch.setattr(run, "execute", lambda c, *a, **k: run.Result("dry_run", dict(c, exec_sha256="e" * 64), argv=["read"]))
+    monkeypatch.setattr(approval, "member_lines", lambda call: [])
+
+
+def test_approve_signs_the_documented_cloud_call_with_its_subjects_host_and_account(lab, keys, tmp_path, monkeypatch, capsys):
+    import yaml
+
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["cloud_subjects"] = [CLOUD_ROW]
+    lab.write_text(yaml.safe_dump(doc))
+    # prowler has no profile on this tree, so the dry run that gives the exec hash stands in here.
+    cloud_dry_run(monkeypatch)
+    call, out = tmp_path / "cloud.json", tmp_path / "approval.json"
+    call.write_text(json.dumps(CLOUD_DOCUMENTED))
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
+    signed = json.loads(out.read_text())
+    assert (signed["target"], signed["subject"], signed["cloud_account"]) == ("api.github.com", "example-org", "gh-reader")
+    harness = run.cloud_target(dict(CLOUD_DOCUMENTED), doc["scope"]) | {"exec_sha256": "e" * 64}
+    assert approval.verify(signed, harness, "operator-1", keys[1])["signature_verified"] is True
+    printed = capsys.readouterr().out
+    assert "  subject example-org" in printed and "  cloud account gh-reader" in printed
+
+
+# A read of an organization's repositories asks up to 500 times and its finding's check up to
+# 1,500 more, and only a plan's signer was shown an estimate; no plan holds a cloud call. Failed before: the terminal said
+# nothing before the signature.
+def test_approve_call_says_what_the_call_will_ask_before_it_signs(lab, keys, tmp_path, monkeypatch, capsys):
+    import yaml
+
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["cloud_subjects"] = [CLOUD_ROW]
+    doc["scope"].setdefault("limits", {})["requests_per_second_per_target"] = 1
+    lab.write_text(yaml.safe_dump(doc))
+    # The tool is held until the vault signer stands, its dry run too, so the dry run that gives the exec hash stands in.
+    cloud_dry_run(monkeypatch)
+    before, sign = [], approval.sign
+    monkeypatch.setattr(approval, "sign", lambda *a, **kw: (before.append(capsys.readouterr().out), sign(*a, **kw))[1])
+    call, out = tmp_path / "cloud.json", tmp_path / "approval.json"
+    call.write_text(json.dumps(dict(CLOUD_DOCUMENTED, tool="github-org", profile="repositories")))
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
+    (requests, wall) = before[0].splitlines()[-2:]
+    assert len(before) == 1 and requests.startswith("  requests   at least 3; "), before
+    for words in ("none takes more than 500 in one call", "up to 1,500 more", f"sign with --ttl {approval.TTL_MAX_MINUTES}",
+                  "check one organization at a time (one knight verify run, with --finding once for each finding of that organization)"):
+        assert words in requests, words
+    assert wall == "  wall time  at least 2 s at 1 requests per second (timeout 660 s)"
+
+
+def test_an_estimate_that_cannot_be_made_is_said_and_stops_no_signature(lab, keys, tmp_path, monkeypatch, capsys):
+    # As on a plan's batch: the estimate informs the signature and decides nothing.
+    monkeypatch.setattr(estimate, "call_lines", lambda *a, **k: 1 / 0)
+    call, out = tmp_path / "zap.json", tmp_path / "approval.json"
+    call.write_text(json.dumps(file_call(lab, keys, ZAP_CALL)))
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
+    assert capsys.readouterr().out.splitlines()[-2] == "  estimate unavailable: division by zero" and out.is_file()
+
+
+def test_two_cloud_subjects_give_the_signer_two_lines():
+    base = dict(CLOUD_DOCUMENTED, target="api.github.com", exec_sha256="e" * 64, expires="2026-12-01T00:10:00Z")
+    one = approval.summary(dict(base, cloud_account="gh-reader"))
+    other = approval.summary(dict(base, subject="another-org", cloud_account="gh-other"))
+    assert one != other and "reading subject example-org as cloud account gh-reader" in one
+    from knight import batch
+
+    item = {"rank": 1, "lane": "cloud-audit", "tool": "prowler", "profile": "github", "target": "api.github.com",
+            "subject": "example-org", "cloud_account": "gh-reader"}
+    shown = batch.summary({"plan_sha256": "p" * 64, "plan_entry": 1, "run_id": "r1", "engagement": "lab-001",
+                           "expires": "2026-12-01T00:10:00Z", "items": [item]})
+    assert "reading subject example-org as cloud account gh-reader" in shown
+
+
+# A cloud call for a subject the scope does not list gets the host run.CLOUD_UNLISTED, which the
+# gate always refuses, so approve refuses it in plain words and signs nothing. Failed before: it was signed.
+def test_approve_refuses_a_cloud_call_for_a_subject_the_scope_does_not_list(lab, keys, tmp_path, monkeypatch, capsys):
+    import yaml
+
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["cloud_subjects"] = [CLOUD_ROW]
+    lab.write_text(yaml.safe_dump(doc))
+    cloud_dry_run(monkeypatch)
+    call, out = tmp_path / "cloud.json", tmp_path / "approval.json"
+    call.write_text(json.dumps(dict(CLOUD_DOCUMENTED, subject="another-org")))
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 2
+    assert "the call's cloud subject is not one the scope lists once in cloud_subjects" in capsys.readouterr().err
+    assert not out.exists()
 
 
 def test_approve_shows_a_swaps_object_and_marker_on_their_own_lines_and_nothing_for_another_call():

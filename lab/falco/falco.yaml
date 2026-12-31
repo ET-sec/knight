@@ -1,10 +1,11 @@
 # The lab Falco's whole config, copied into the image at build (lab/falco/Dockerfile). It is the load
-# test's run 3 config with the lab's rule, its alerts written as JSON to a file and standard output off.
+# test's run 3 config with the lab's rule file (five rules), its alerts written as JSON to a
+# file and standard output off.
 # catalog/sensors.yaml holds its SHA-256, so any change here needs a catalog change a reviewer sees.
 #
 # No config.d and no plugin: with the container plugin loaded, Falco opens each container's own files on its event
-# thread, and the lab's rule reads no container field. No web server and no reload: the service has no network, and
-# the config and the rule are fixed at build.
+# thread, and the lab's rules read no container field. No web server and no reload: the service has no network, and
+# the config and the rules are fixed at build.
 config_files: []
 rules_files:
   - /etc/falco/knight_lab_rules.yaml

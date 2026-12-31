@@ -14,7 +14,7 @@ is `unknown`.
 
 The certificate reader parses bytes the far end chooses. It reads the Distinguished Encoding Rules (DER) form of the
 leaf down to the subject public key's algorithm identifier and nothing more: at most MAX_DER bytes, a fixed number of
-elements, no recursion, and it returns a word for any input without raising (Q2).
+elements, no recursion, and it returns a word for any input without raising.
 """
 
 from __future__ import annotations

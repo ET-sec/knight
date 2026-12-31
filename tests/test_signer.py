@@ -551,7 +551,7 @@ def test_verify_classical_refuses_a_bad_signature_and_an_unknown_kind(pair, othe
     ],
 )
 def test_the_strict_reader_refuses_a_name_twice_a_non_number_and_trailing_data(text, why):
-    # Failing before W2 (condition 3): there was no strict reader, and json.loads keeps the last of two equal names.
+    # Failing before: there was no strict reader, and json.loads keeps the last of two equal names.
     with pytest.raises(signer.SignerError, match=why):
         signer.loads(text)
 
@@ -585,7 +585,7 @@ def test_a_stored_document_reads_back_as_written_and_is_an_object(pair):
 
 
 def test_a_signature_stored_before_the_pair_is_wrapped_by_the_reader_as_format_1(pair):
-    # Failing before W2 (condition 2): the chain holds an Ed25519 signature as 128 hex digits, and the reader, never
+    # Failing before: the chain holds an Ed25519 signature as 128 hex digits, and the reader, never
     # the stored value, says it is format 1.
     data = b"a statement signed before the pair"
     stored = pair.ed25519.sign(data).hex()

@@ -1,4 +1,4 @@
-"""The model pipe on the lanes daemon (M5 PR2 2.3): a tool behind its call's guard reaches a stand-in model only through
+"""The model pipe on the lanes daemon: a tool behind its call's guard reaches a stand-in model only through
 its standard streams, and the same tool cannot reach the stand-in itself.
 
 The stand-in model is the test's own: an Ollama-shaped server on the host's loopback address, which the harness
@@ -448,7 +448,7 @@ IPV4_CONFIG = {"Subnet": "172.18.0.0/16", "Gateway": "172.18.0.1"}
 
 
 def test_the_stand_in_binds_the_ipv4_gateway_whichever_subnet_docker_lists_first():
-    """Pull request 304's lab-3 run listed the lab network's IPv6 subnet first, the stand_in fixture
+    """One lab-3 run listed the lab network's IPv6 subnet first, the stand_in fixture
     took the first entry's gateway, and its IPv4 socket could not bind it (socket.gaierror, address family not
     supported). The fixture takes the IPv4 gateway in either order, and a network with none fails in plain words."""
     assert ipv4_gateway([IPV6_CONFIG, IPV4_CONFIG], lab.NETWORK) == "172.18.0.1"

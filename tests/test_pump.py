@@ -439,7 +439,7 @@ def test_a_pause_the_pump_sees_while_a_let_go_lookup_waits_for_its_rate_stops_it
 
 
 def test_a_raised_lookups_text_reaches_neither_the_event_log_nor_the_queue_database(monkeypatch, signed):
-    """Row X8.15, condition 7 of the follow-up's plan read: one pass through knightd's pump. A lookup that raises out
+    """One pass through knightd's pump. A lookup that raises out
     of its lane keeps its text sealed for the key holder; the event log and the queue database, which close cannot
     reach, are made and shown to exist, and neither holds it, nor does any other file under the Knight home."""
     _real_lanes(monkeypatch)

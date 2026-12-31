@@ -37,7 +37,7 @@ from types import ModuleType
 
 LIST = "RELEASE-FILES"
 # What Knight decides from, and the checker it prints the path of.
-DECIDES = ("policy", "catalog", "profiles", "sandbox/seccomp", "examples/scope", "config", "demo", "checker")
+DECIDES = ("policy", "catalog", "profiles", "actors", "sandbox/seccomp", "examples/scope", "config", "demo", "checker")
 # In config/ and in no installed package: the registry of the documents' facts, which only the repository's own checks read.
 LEFT_OUT = ("config/facts.yaml",)
 # What Docker builds from beside the folders with a Dockerfile of their own: the tree images.WRAPPED folders take, and

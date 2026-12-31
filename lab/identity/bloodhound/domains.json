@@ -1,0 +1,26 @@
+{
+  "data": [
+    {
+      "ObjectIdentifier": "S-1-5-21-1000000001-2000000002-3000000003",
+      "Trusts": [],
+      "Links": [],
+      "ChildObjects": [],
+      "Aces": [],
+      "GPOChanges": {},
+      "IsDeleted": false,
+      "IsACLProtected": false,
+      "Properties": {
+        "name": "lab.test",
+        "domain": "lab.test",
+        "domainsid": "S-1-5-21-1000000001-2000000002-3000000003",
+        "functionallevel": "2016"
+      }
+    }
+  ],
+  "meta": {
+    "methods": 0,
+    "type": "domains",
+    "count": 1,
+    "version": 5
+  }
+}

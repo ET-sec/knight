@@ -735,7 +735,7 @@ def test_a_module_named_like_the_standard_library_or_a_dependency_in_a_folder_py
     root = repo(tmp_path / "repo", {**ROOT_FILES, "requirements-dev.txt": LOCKED, **files})
     # Each fixture file goes into git's index by its name as written too: on a disk that ignores case, as a Mac's,
     # git add gave Tests/live/test_halt_live.py the case of tests/, which the tree already tracks, and Tests/ was never
-    # in the index (the macOS triage of main 04694f2e, row 8).
+    # in the index.
     for path in files:
         track(root, path)
     track(root, name)
@@ -1902,7 +1902,7 @@ PLANTED_IN_SCRIPTS = tuple(PLANTED_AS)
 # The checker's own import list: by name from
 # its file in scripts/, the scripts beside it that it imports, and from src/, the package knight. Nothing else is ever
 # looked up in scripts/, src/ or the repository root during a run.
-GUEST_SCRIPTS = ("facts", "livemods", "locked_policy", "make_metrics", "make_seccomp", "pins", "tracked")
+GUEST_SCRIPTS = ("facts", "livemods", "locked_policy", "make_atomic_json", "make_metrics", "make_seccomp", "pins", "tracked")
 SUMMARY = re.compile(r"[0-9]+ errors, [0-9]+ warnings")
 # A sitecustomize.py for the checker's child. A path hook first on sys.path_hooks wraps the finder of every folder on
 # the import path and notes each name looked up in it, from the moment python -m starts runpy, marked "before", and

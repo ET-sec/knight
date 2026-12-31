@@ -9,13 +9,12 @@ import rego.v1
 import data.knight.gate
 import data.knight.gate_autonomy_test.garak_harmful
 import data.knight.gate_autonomy_test.garak_standing
-import data.knight.gate_autonomy_test.planned_exploit
-import data.knight.gate_test.capture
 import data.knight.gate_test.capture_scope
 import data.knight.gate_test.exploit
 import data.knight.gate_test.noon
 import data.knight.gate_test.recon
 import data.knight.gate_test.scope as base_scope
+import data.knight.gate_test.signed_capture
 
 # The accounts the calls below name are ones the signed scope lists for their
 # target, so the account check (accounts_ok) passes and only the
@@ -201,16 +200,17 @@ test_a_standing_approved_planned_exploit_call_is_refused_once_it_names_an_accoun
 }
 
 test_an_autonomous_planned_exploit_call_is_refused_once_it_names_an_account if {
-	s := listing(level("autonomous"), "juice-shop")
-	allowed_with(planned_exploit, s)
-	i := object.union(planned_exploit, {"account": "deploy"})
+	s := listing(object.union(garak_standing, {"autonomy": {"level": "autonomous"}, "standing_approvals": []}), "juice-shop")
+	allowed_with(garak_harmful, s)
+	i := object.union(garak_harmful, {"account": "deploy"})
 	not allowed_with(i, s)
 	sign_in_reason in reasons_with(i, s)
 }
 
-test_a_planned_capture_call_is_refused_once_it_names_an_account if {
+# The approval names no account, so it signs for the call without one and for no other.
+test_a_signed_capture_call_is_refused_once_it_names_an_account if {
 	s := listing(capture_scope, "10.20.0.0/24")
-	c := object.union(capture, {"planned": true})
+	c := signed_capture
 	allowed_with(c, s)
 	i := object.union(c, {"account": "deploy"})
 	not allowed_with(i, s)
@@ -225,7 +225,7 @@ test_an_unlisted_id_gets_only_the_not_listed_reason if {
 
 # --- an unlisted or malformed account on gated work: one reason ------------
 # account_named holds only for a listed account, so an unlisted id or one
-# outside the id pattern on a standing-approved or planned capture call is
+# outside the id pattern on a standing-approved or signed capture call is
 # refused with the not-listed or not-an-id reason alone, never also told it
 # needs a signed approval.
 
@@ -243,12 +243,12 @@ test_an_unlisted_or_malformed_account_on_a_standing_approved_exploit_call_gets_o
 	reasons_with(j, s) == {not_an_id("juice-shop")}
 }
 
-test_an_unlisted_or_malformed_account_on_a_planned_capture_call_gets_one_reason if {
+test_an_unlisted_or_malformed_account_on_a_signed_capture_call_gets_one_reason if {
 	s := listing(capture_scope, "10.20.0.0/24")
-	i := object.union(capture, {"planned": true, "account": "ghost"})
+	i := object.union(signed_capture, {"account": "ghost", "approval": {"account": "ghost"}})
 	not allowed_with(i, s)
 	reasons_with(i, s) == {not_listed("ghost", "10.20.0.5")}
-	j := object.union(capture, {"planned": true, "account": "x\ndeploy"})
+	j := object.union(signed_capture, {"account": "x\ndeploy", "approval": {"account": "x\ndeploy"}})
 	not allowed_with(j, s)
 	reasons_with(j, s) == {not_an_id("10.20.0.5")}
 }

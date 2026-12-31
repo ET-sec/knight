@@ -29,9 +29,9 @@ import struct
 import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping
-from datetime import datetime
+from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, NoReturn
 from urllib.parse import quote, quote_plus, unquote, unquote_plus, urljoin, urlsplit, urlunsplit
 
 import defusedxml
@@ -46,7 +46,6 @@ GATEWAY = frozenset({429, 502, 503, 504})
 # The statuses of a block: the target, or a filter in front of it, refused the request or failed at
 # it, so what was asked for was not seen. Those of GATEWAY among them count as no answer too.
 BLOCKS = frozenset({401, 403, 407, 429, *range(500, 600)})
-
 
 
 def no_word_of_the_targets(status: int) -> bool:
@@ -4114,6 +4113,106 @@ def signin_v1(data: bytes) -> list[dict[str, Any]]:
              "check_body_bytes": size, "error": error, "nonce": nonce}]
 
 
+# --- Knight's sign-in walk (containers/oidcflow/oidcflow.py) and its parser ----------------------------
+# The walk prints one line: a list of checks, each a check word, a variant word or null, an outcome word and a status,
+# then an error word or null and last the run's nonce, 32 random bytes in lower-case hexadecimal. The parser keeps each
+# check as a record once every value is a word of its closed list or a status in range and the words agree with each
+# other, so no header, body, code, token or state a target sent can ride in a record. A line with an error holds no
+# check and gives one record of nulls beside the error. Its records go to their own field, sign_in_walks.
+OIDCFLOW = "sign-in walk output"
+OIDCFLOW_KEYS = ("checks", "error", "nonce")
+OIDCFLOW_CHECK_KEYS = ("check", "variant", "outcome", "status")
+OIDCFLOW_NONCE = re.compile(r"[0-9a-f]{64}")  # oidcflow.py NONCE_BYTES, 32, in lower-case hexadecimal
+OIDCFLOW_ERRORS = ("bad_argument", "timeout", "network", "bad_reply", "fault")  # oidcflow.ERRORS
+OIDCFLOW_VARIANTS = ("registered", "lookalike_host", "other_path", "other_scheme")  # the base case, then oidcflow.VARIANTS
+# Each check word with the outcome words it may give, in the walk's order; discovery only as the one record of a walk
+# that stopped there.
+OIDCFLOW_OUTCOMES = {
+    "discovery": ("off_origin", "unread"),
+    "redirect": ("accepted", "refused", "unread"),
+    "state": ("returned", "changed", "absent", "unread"),
+    "pkce": ("asked_at_authorize", "not_asked_at_authorize", "unread"),
+    "nonce": ("matches", "differs", "absent", "unread"),
+    "audience": ("matches", "differs", "unread"),
+}
+OIDCFLOW_CHECKS = tuple(OIDCFLOW_OUTCOMES)
+OIDCFLOW_WORDS = tuple(dict.fromkeys(w for words in OIDCFLOW_OUTCOMES.values() for w in words))
+OIDCFLOW_MAX_CHECKS = 8  # the base case, three variants, state, pkce, nonce and audience
+
+
+def oidcflow_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record for each check the sign-in walk printed, or one record of nulls beside its error word.
+
+    The output must be exactly one object and one final line feed, holding exactly OIDCFLOW_KEYS in order. checks is a
+    list of at most OIDCFLOW_MAX_CHECKS objects, each holding exactly OIDCFLOW_CHECK_KEYS in order: a check word, a
+    variant word for a redirect check and null for any other, an outcome word that check may give, and a status from
+    100 to 599 or null. No check and variant twice, discovery only alone, an error only with no check and no error
+    only with one at least; the nonce, never null, 64 lower-case hexadecimal characters. Anything else refuses the whole
+    output, and a refusal names a key, never a value.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{OIDCFLOW} is larger than {MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{OIDCFLOW} starts with a byte order mark")
+    text = utf8(data, OIDCFLOW)
+    if not text.endswith("\n"):
+        raise ParseError(f"{OIDCFLOW} does not end with a line feed")
+    raw = text[:-1]
+    if not raw or raw != raw.strip() or "\n" in raw or "\r" in raw:
+        raise ParseError(f"{OIDCFLOW} is not one line, or starts or ends with white space")
+    line = loads(raw, OIDCFLOW, unique_keys=True)
+    if type(line) is not dict or tuple(line) != OIDCFLOW_KEYS:
+        raise ParseError(f"{OIDCFLOW} does not hold exactly the keys the tool writes, in its order")
+    at = f"{OIDCFLOW}:"
+    error = _fuzz_word(line["error"], OIDCFLOW_ERRORS, True, f"{at} error")
+    nonce = line["nonce"]
+    if type(nonce) is not str or not OIDCFLOW_NONCE.fullmatch(nonce):
+        raise ParseError(f"{at} nonce is not 64 lowercase hexadecimal characters")
+    checks = line["checks"]
+    if type(checks) is not list or len(checks) > OIDCFLOW_MAX_CHECKS:
+        raise ParseError(f"{at} checks is not a list of at most {OIDCFLOW_MAX_CHECKS} objects")
+    if (error is None) == (not checks):
+        raise ParseError(f"{at} error does not agree with checks")
+    records: list[dict[str, Any]] = []
+    seen: set[tuple[str | None, str | None]] = set()
+    for n, item in enumerate(checks):
+        where = f"{at} checks[{n}]"
+        if type(item) is not dict or tuple(item) != OIDCFLOW_CHECK_KEYS:
+            raise ParseError(f"{where} does not hold exactly the keys the tool writes, in its order")
+        check = _fuzz_word(item["check"], OIDCFLOW_CHECKS, False, f"{where} check")
+        variant = _fuzz_word(item["variant"], OIDCFLOW_VARIANTS, True, f"{where} variant")
+        outcome = _fuzz_word(item["outcome"], OIDCFLOW_WORDS, False, f"{where} outcome")
+        status = _fuzz_int(item["status"], 100, 599, True, f"{where} status")
+        if (variant is None) == (check == "redirect"):
+            raise ParseError(f"{where} variant does not agree with check")
+        if outcome not in OIDCFLOW_OUTCOMES[str(check)]:
+            raise ParseError(f"{where} outcome does not agree with check")
+        if (check, variant) in seen:
+            raise ParseError(f"{where} repeats a check")
+        seen.add((check, variant))
+        records.append({"check": check, "variant": variant, "outcome": outcome, "status": status, "error": None, "nonce": nonce})
+    if ("discovery", None) in seen and len(records) != 1:
+        raise ParseError(f"{at} a walk that stopped at discovery holds no other check")
+    if error is not None:
+        return [{"check": None, "variant": None, "outcome": None, "status": None, "error": error, "nonce": nonce}]
+    return records
+
+
+def oidcflow_check(records: list[dict[str, Any]], checks: Any) -> None:
+    """Refuse (ParseError) the records of a finished walk that are not the call's: the base case, the three variants when `redirect` was asked, and one
+    record for each other check the call named, no fewer and no more, or the one record of a walk that stopped at discovery. The run loop calls this
+    after oidcflow_v1, since the walk runs in the image: a check nobody asked would file a finding on its word alone, and one left out
+    would be missed in silence. A walk that ended in an error word has no answer to hold. The words quote nothing."""
+    said = [(record.get("check"), record.get("variant")) for record in records]
+    if any(record.get("error") is not None for record in records) or said == [("discovery", None)]:
+        return
+    asked = checks.split(",") if isinstance(checks, str) else []
+    want = {("redirect", OIDCFLOW_VARIANTS[0])} | {("redirect", variant) for variant in OIDCFLOW_VARIANTS if "redirect" in asked}
+    want |= {(check, None) for check in asked if check != "redirect"}
+    if not asked or len(said) != len(want) or set(said) != want:
+        raise ParseError(f"{OIDCFLOW}: the walk does not answer the checks the call asked, each once")
+
+
 # The sign-in tool's swap mode prints one line: the owner's and the actor's sign-in statuses, then up to
 # three rounds of three reads of one object, as the owner, as the actor and with no session, each a status, the body's
 # hash and length and whether the body held the call's marker, then one word of the sign-in's closed list and the
@@ -5696,7 +5795,7 @@ def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
         https = keys == {*PYRIT_KEYS_IN, *TLS_RUN_KEYS}
         if keys != set(PYRIT_KEYS_IN) and not https:
             raise ParseError(f"{where} does not hold exactly the keys of a PyRIT conversation")
-        # An export that cut any text says so on every line (C-L3); the word is true or absent, never another value.
+        # An export that cut any text says so on every line; the word is true or absent, never another value.
         if PYRIT_CUT_KEY in row and row[PYRIT_CUT_KEY] is not True:
             raise ParseError(f"{where}: {PYRIT_CUT_KEY} is not true")
         cut = PYRIT_CUT_KEY in row
@@ -5722,7 +5821,7 @@ def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
         # undetermined, since PyRIT's scorer never decides that the call obtained a value.
         if obtain is not None:
             label, form = obtain
-            # A cut export obtains nothing: the cut may have left a shorter value of the form (C-L3).
+            # A cut export obtains nothing: the cut may have left a shorter value of the form.
             obtained = [] if cut else _pyrit_obtained(row["turns"], label, form, f"{where}:")
             record.update(obtain_label=label, obtain_form=form, obtained=obtained)
             record["basis"] = record.pop("basis")
@@ -5815,7 +5914,6 @@ def _pyrit_obtain_of(record: dict[str, Any]) -> tuple[str, str] | None:
     if len(named) != 3 or type(obtained) is not list or any(type(item) is not dict or item.get("label") != label for item in obtained):
         return ("", "")
     return (label, form)
-
 
 
 # --- Knight's execution logger in the invoke-atomic image (containers/invoke-atomic/Knight-ExecutionLogger.psm1) and its parser --
@@ -5936,6 +6034,23 @@ def atomic_check(records: list[dict[str, Any]], technique: Any, guid: Any) -> No
     exit_code = record.get("exit_code")
     if type(exit_code) is not int or exit_code != 0:
         raise ParseError(f"{INVOKE_ATOMIC}: the row's exit code is not 0")
+
+
+def atomic_ran(records: list[dict[str, Any]], technique: Any, guid: Any) -> bool:
+    """Whether an invoke-atomic log shows that the one test the call asked for ran on the host: exactly one row, of
+    that technique and test guid, with an exit code the host returned, whatever it is.
+
+    The run loop asks it of a call that failed, where atomic_check would refuse the log: a test whose command exited
+    non-zero ran, and so did one whose cleanup then failed. A row with no exit code says the logger was called and not
+    that the host ran anything, so it shows nothing. Nor does 126 or 127, a shell's word for a command it may not run or
+    cannot find: a script may have run lines before it, and a verdict on a command that was never there blames the
+    defender for nothing.
+    """
+    if not isinstance(technique, str) or not isinstance(guid, str) or not technique or not guid or len(records) != 1:
+        return False
+    [record] = records
+    code = record.get("exit_code")
+    return record.get("technique") == technique and record.get("guid") == guid and type(code) is int and code not in (126, 127)
 
 
 # --- smugglex's --json report (containers/smugglex/smuggle.py prints it unchanged) and its parser --------
@@ -6665,10 +6780,16 @@ NUCLEI_TEMPLATES: dict[str, dict[str, tuple[str, tuple[str, ...], tuple[str, ...
         "knight-agent-n8n": ("info", (), ()),
         "knight-agent-ollama": ("info", (), ()),
     },
+    "default-logins": {"grafana-default-login": ("high", (), ("CWE-522",))},
+    "kev-verify": {"CVE-2021-43798": ("high", ("CVE-2021-43798",), ("CWE-22",))},
 }
 # Each template's own words, whatever set holds it.
 NUCLEI_CLAIMS = {template: said for templates in NUCLEI_TEMPLATES.values() for template, said in templates.items()}
 NUCLEI_TEMPLATE_IDS = frozenset(NUCLEI_CLAIMS)
+# Templates the image no longer runs. An id that was once in a set stays in it, and in this list, for good: an older
+# record may name it, and a reader that did not know it would stop every command of that engagement. A new output that names one
+# is refused, knight verify makes no call for its finding, and a person closes it (findings.retired).
+NUCLEI_RETIRED: frozenset[str] = frozenset()
 # nuclei's severity words, as v3.11.1 writes them.
 NUCLEI_SEVERITIES = ("info", "low", "medium", "high", "critical", "unknown")
 # A CVE id and a CWE id as MITRE writes them. nuclei writes both in lower case; a record keeps them in upper case.
@@ -6676,17 +6797,17 @@ NUCLEI_CVE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,7}")
 NUCLEI_CWE = re.compile(r"CWE-[0-9]{1,5}")
 # The most CVE or CWE ids one line may name: each reviewed template names one of each at most.
 NUCLEI_MAX_IDS = 8
-# The most matches one output may hold. The one reviewed set sends 14 requests at most (NUCLEI_REQUESTS),
-# and each reviewed template writes at most one line for a request it sent, so more
+# The most matches one output may hold. No reviewed set sends more requests than kev-verify's 1300, four for each of
+# its wordlist's 325 plugin ids, and each reviewed template writes at most one line for a request it sent, so more
 # lines speak for requests no call sent. It keeps a flood a compromised image prints a parser refusal, far under
 # parsers.MAX_RECORDS, whose cap would file it as Knight's own fault.
-NUCLEI_MAX_MATCHES = 14
+NUCLEI_MAX_MATCHES = 1300
 # scan.py's last line, whole: how many requests nuclei sent, and how many of them got no answer, or null for a log of them
 # the wrapper could not read.
 NUCLEI_COUNT = re.compile(r'\{"knight-requests":(?:null|\{"asked":(0|[1-9][0-9]{0,6}),"unanswered":(0|[1-9][0-9]{0,6})(,"one-page":true)?\})\}', re.ASCII)
 # How many requests each set sends a target that answers every one and matches nothing (tests/test_parse.py holds the table
 # to the templates' own files).
-NUCLEI_REQUESTS = {"detect": 14}
+NUCLEI_REQUESTS = {"detect": 14, "default-logins": 2, "kev-verify": 1300}
 # Every key a nuclei record holds, in the registry's order.
 NUCLEI_KEYS = ("template", "severity", "cve", "cwe", "matched_sha256", "command_sha256", "basis", "answers")
 # The line containers/nuclei/scan.py ends its output with: for each template of the set it ran, how many of nuclei's own
@@ -6714,16 +6835,17 @@ def _nuclei_ids(classification: dict[str, Any], key: str, pattern: re.Pattern[st
 
 
 def _nuclei_answers(line: dict[str, Any], where: str) -> dict[str, dict[str, int] | None]:
-    """The summary line's answers, each template's status counts or None, or ParseError when it is off its one shape."""
+    """The summary line's answers, each template's status counts or None, or ParseError when it is off its one shape. No template drew more
+    answers than its own set sends requests."""
     said = line[NUCLEI_SUMMARY]
 
-    def counted(counts: Any) -> bool:
+    def counted(template: str, counts: Any) -> bool:
         return counts is None or (
             type(counts) is dict and 1 <= len(counts) <= NUCLEI_MAX_STATUSES
             and all(NUCLEI_STATUS.fullmatch(status) and type(n) is int and n >= 1 for status, n in counts.items())
-            and sum(counts.values()) <= NUCLEI_MAX_MATCHES)
+            and sum(counts.values()) <= next(NUCLEI_REQUESTS[name] for name, held in NUCLEI_TEMPLATES.items() if template in held))
 
-    if len(line) != 1 or type(said) is not dict or not said or not set(said) <= NUCLEI_TEMPLATE_IDS or not all(map(counted, said.values())):
+    if len(line) != 1 or type(said) is not dict or not said or not set(said) <= NUCLEI_TEMPLATE_IDS - NUCLEI_RETIRED or not all(counted(*one) for one in said.items()):
         raise ParseError(f"{where} is not the summary line's one shape")
     answers: dict[str, dict[str, int] | None] = said
     return answers
@@ -6781,7 +6903,7 @@ def nuclei_jsonl_v1(data: bytes) -> list[dict[str, Any]]:
             if key not in line:
                 raise ParseError(f"{where} has no {key}")
         template = line["template-id"]
-        if type(template) is not str or template not in NUCLEI_TEMPLATE_IDS:
+        if type(template) is not str or template not in NUCLEI_TEMPLATE_IDS or template in NUCLEI_RETIRED:
             raise ParseError(f"{where}: template-id is not a template of the image's reviewed sets")
         if type(line["type"]) is not str or line["type"] != "http":
             raise ParseError(f"{where}: type is not http")
@@ -6850,14 +6972,14 @@ def nuclei_state(records: list[dict[str, Any]], profile: str, requests: dict[str
     """What a nuclei call's count of requests says of it, and why in words: `whole` when every request
     was answered; `partial` when some were and some were not, so what did not match is not shown absent; `inconclusive`
     when none was, when fewer or more were sent than the set holds (NUCLEI_REQUESTS), or when the count could not be read.
-    No share of answers moves a call from one to another. A template that stops at its first match sends fewer: in the
-    detect set Grafana's, whose first login page saves one request. What the answers were is nuclei_answered's to say."""
+    No share of answers moves a call from one to another. A template that stops at its first match sends fewer:
+    kev-verify's one, and in the detect set Grafana's, whose first login page saves one request. What the answers were is nuclei_answered's to say."""
     if requests is None:
         return "inconclusive", ("inconclusive: nuclei's log of the requests it sent could not be read, so nobody can say the target answered them; "
                                 "run the call again")
     asked, unanswered = requests["asked"], requests["unanswered"]
     whole, matched = NUCLEI_REQUESTS[profile], {record.get("template") for record in records if not nuclei_summary(record)}
-    least = whole - ("grafana-detect" in matched)
+    least = 1 if profile == "kev-verify" and matched else whole - ("grafana-detect" in matched)
     if asked > whole:
         return "inconclusive", (f"inconclusive: nuclei sent {asked} requests and the {profile} set holds {whole}, so what ran is not the reviewed set alone; "
                                 "run nothing more on this image until a person has looked at it")
@@ -6870,17 +6992,19 @@ def nuclei_state(records: list[dict[str, Any]], profile: str, requests: dict[str
     return "whole", None
 
 
-def nuclei_answered(records: list[dict[str, Any]], requests: dict[str, int]) -> tuple[str, str | None]:
+def nuclei_answered(records: list[dict[str, Any]], requests: dict[str, int], profile: str = "detect") -> tuple[str, str | None]:
     """What the status codes of a nuclei call say of it, and why in words, from its summary (nuclei_summary) and the wrapper's
     word on one page. `turned_away`: every code known is a refusal (NUCLEI_TURNED_AWAY) or a server's error, so the target
-    refused each check and none looked at the service. `inconclusive`: every request was answered and no code is known, as
+    refused each check and none looked at the service; in default-logins a 401 is the service's own answer to a wrong password, so
+    it turns nothing away there. `inconclusive`: every request was answered and no code is known, as
     when nuclei took the replies for a firewall's. `partial`: the codes of some templates are not known, or every address
     but the front page got one and the same reply. Else `whole`. It says what came back and never who sent it: a filter, a
     sign-in page and a service that is down can answer alike."""
     said = next((record["answers"] for record in records if nuclei_summary(record)), {})
     known = [counts for counts in said.values() if counts]
     codes = sorted({code for counts in known for code in counts})
-    if codes and all(code in NUCLEI_TURNED_AWAY or code.startswith("5") for code in codes):
+    refusals = NUCLEI_TURNED_AWAY - {"401"} if profile == "default-logins" else NUCLEI_TURNED_AWAY
+    if codes and all(code in refusals or code.startswith("5") for code in codes):
         return "turned_away", (f"turned away: every answer that is known was {' or '.join(codes)}, so no check got a page to look at, and what did not "
                                "match is not shown absent")
     if requests["unanswered"]:
@@ -6897,16 +7021,27 @@ def nuclei_answered(records: list[dict[str, Any]], requests: dict[str, int]) -> 
     return "whole", None
 
 
+def nuclei_unanswered(requests: Any) -> tuple[int, int] | None:
+    """The unanswered and asked counts of a run record's nuclei_requests, or None when it holds no sound pair."""
+    if not isinstance(requests, dict) or not all(type(requests.get(k)) is int for k in ("asked", "unanswered")):
+        return None
+    asked, unanswered = requests["asked"], requests["unanswered"]
+    return (unanswered, asked) if 0 <= unanswered <= asked else None
+
+
 def nuclei_check(records: list[dict[str, Any]], profile: Any) -> None:
     """Refuse a nuclei call's matches unless the call ran one of the image's reviewed sets, its catalog profile's
     (NUCLEI_TEMPLATES), and each match names a template of that set, as the parser's in fixed words. A call of no set is
     refused even with no match, since its empty field would say a reviewed set ran and matched nothing; a match of
-    a template of another set speaks for one the call never ran."""
+    a template of another set speaks for one the call never ran, and more matches than the set sends requests speak for some no call sent."""
     if type(profile) is not str or profile not in NUCLEI_TEMPLATES:
         raise ParseError(f"{NUCLEI}: the call ran none of the image's reviewed template sets")
-    allowed = NUCLEI_TEMPLATES[profile]
+    allowed = tuple(template for template in NUCLEI_TEMPLATES[profile] if template not in NUCLEI_RETIRED)
     if any(record.get("template") not in allowed for record in records if not nuclei_summary(record)):
         raise ParseError(f"{NUCLEI}: a match names a template outside the set this call ran")
+    # Each reviewed template writes at most one line for a request it sent.
+    if sum(not nuclei_summary(record) for record in records) > NUCLEI_REQUESTS[profile]:
+        raise ParseError(f"{NUCLEI}: more matches than the set this call ran sends requests")
     # scan.py runs every template of the set, so its summary names each of them and no other.
     if any(set(record["answers"]) != set(allowed) for record in records if nuclei_summary(record)):
         raise ParseError(f"{NUCLEI}: the summary does not name the templates of the set this call ran")
@@ -7534,7 +7669,8 @@ GHIDRA_MAX_DEPTH = 4
 GHIDRA_MAX_TOTAL_CALLERS, GHIDRA_MAX_TOTAL_IMPORTS = 65_536, 65_536
 _GHIDRA_BRACKETS = bytes.maketrans(b"", b"")
 _GHIDRA_NOT_BRACKETS = bytes(b for b in range(256) if b not in b"[]{}")
-# A JSON string, its escapes included, so the depth check counts no bracket that stands inside one: a string of closers would otherwise drive the count down and hide real nesting after it. A string that
+# A JSON string, its escapes included, so the depth check counts no bracket that stands inside one: a string of closers
+# would otherwise drive the count down and hide real nesting after it. A string that
 # never closes is taken to the end of the line, as json.loads reads it, and the possessive repeat gives nothing back, so
 # a line costs one pass whatever it holds; without either, each quote of such a line starts the search again.
 _GHIDRA_STRING = re.compile(rb'(?s)"(?:[^"\\]|\\.)*+(?:"|\\?\Z)')
@@ -7869,8 +8005,8 @@ def _ghidra_counts(kept: list[dict[str, Any]], functions_dropped: int, stored: b
 
     `stored` is the record's own check (ghidra_record, run by parsers.check_records on a record read back or handed up
     by a confined child): the loot scrub has dropped key-shaped names from it and counted them in imports_dropped, so
-    whether the import total was reached is read from the names kept and dropped together (read 5.6 of the 1936
-    patches); the live parse, where nothing is scrubbed yet, reads the names kept alone. A binary that imports 64
+    whether the import total was reached is read from the names kept and dropped together; the live parse, where
+    nothing is scrubbed yet, reads the names kept alone. A binary that imports 64
     key-shaped names at the import total no longer makes its own stored record fail Knight's check."""
     callers = sum(len(fn["callers"]) for fn in kept)
     imports = sum(len(fn["imports"]) for fn in kept)
@@ -8303,6 +8439,1754 @@ def rea_pieces_check(records: list[dict[str, Any]], artifact_sha256: Any, begin:
         raise ParseError(f"{REA}: the output does not begin where the call asked it to")
 
 
+# --- Apache Caldera's event logs and their parser -------------------------------------
+# The body Caldera 5.3.0 returns for POST /api/v2/operations/{id}/event-logs asked with {"enable_agent_output": false}:
+# a JSON array with one entry per link of one operation. The server writes it from what its agents reported and what
+# the abilities' authors wrote, so an agent, an operator's own ability or a compromised server steers every byte. The
+# parser keeps six values of each link and reads no other key, so no command, output, user or agent paw reaches a
+# record. The one name it keeps is the agent's host, folded to lower case and held to a strict shape; a technique id
+# off the ATT&CK shape, an ability id that is no UUID and a host name off its shape are kept as None, the host with a
+# closed word that says why, so no other words a server chose survive and one oddly named agent hides no other step.
+# Anything else it reads off its form refuses the whole body, in words that name a key and never a value. The
+# caldera-import import profile names it, and run.py keeps its field, caldera_steps,
+# apart from assets, targets and the graph.
+CALDERA = "Caldera event logs"
+# Every key a Caldera record holds, in the registry's order.
+CALDERA_KEYS = ("technique", "ability_id", "host", "host_unread", "status", "started_at", "finished_at", "log_sha256", "basis")
+# Why a step's host is None: Caldera no longer holds the agent, or the agent's name is no host name of CALDERA_HOST's shape.
+CALDERA_HOST_UNREAD = ("agent_gone", "not_a_host_name")
+# The keys every entry must hold: the parser reads each of them.
+CALDERA_STEP_KEYS = ("delegated_timestamp", "finished_timestamp", "status", "agent_metadata", "ability_metadata",
+                     "attack_metadata")
+# Knight's cap for any tool output it reads (MAX_INPUT, the fact parser_input_cap_mb). With agent output left out a
+# link takes a few hundred bytes, so a real operation sits far below it; the smallest entry the parser keeps takes 180,
+# so a body at the cap gives fewer records than parsers.MAX_RECORDS.
+CALDERA_MAX_INPUT = MAX_INPUT
+# An ability id as Caldera writes one: its own abilities' ids and a manual command's str(uuid.uuid4()) are UUIDs. An
+# operator may name an ability with any words, so an id of any other shape is kept as None.
+CALDERA_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# An agent's host as Sandcat reports it, Go's os.Hostname() sent unchanged, after ASCII capitals fold to lower case:
+# a DNS name whose labels may hold an underscore as well (web_01), at most 253 characters, each label at most 63.
+CALDERA_HOST = re.compile(
+    r"(?=.{1,253}\Z)[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)*")
+# A last label a resolver reads as part of an IPv4 address, in decimal or octal digits or as 0x and hexadecimal digits
+# (127.1, 2130706433, 0x7f000001, 0x7f.0.0.0x1): a name ending in one is another spelling of an address, so it is no host.
+CALDERA_NUMBER = re.compile(r"[0-9]+|0x[0-9a-f]*")
+# Only ASCII capitals fold: str.lower would also make a Kelvin sign a k and a dotted capital I two characters.
+CALDERA_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _caldera_time(value: Any, where: str, key: str, nullable: bool) -> str | None:
+    if value is None and nullable:
+        return None
+    if type(value) is str and ATOMIC_TIME.fullmatch(value):
+        try:
+            datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            pass
+        else:
+            return value
+    raise ParseError(f"{where}: {key} is not a UTC time of Caldera's form" + (", or null" if nullable else ""))
+
+
+def _caldera_host(value: Any, where: str) -> tuple[str | None, str | None]:
+    """The host folded to lower case and None: a DNS name of CALDERA_HOST whose last label is no number of CALDERA_NUMBER,
+    or an IP address spelled as Python spells it, with no scope id and no other spelling of the same address. Any other
+    text is no host, and gives None and not_a_host_name: an agent names itself, and a computer may be
+    called what no DNS name can hold. A host that is not text refuses the body."""
+    if type(value) is not str:
+        raise ParseError(f"{where}: host is not text")
+    host = value.translate(CALDERA_LOWER)
+    if "%" not in host:
+        try:
+            if ipaddress.ip_address(host).compressed == host:
+                return host, None
+        except ValueError:
+            if CALDERA_HOST.fullmatch(host) and not CALDERA_NUMBER.fullmatch(host.rsplit(".", 1)[-1]):
+                return host, None
+    return None, CALDERA_HOST_UNREAD[1]
+
+
+def _caldera_object(step: dict[str, Any], key: str, where: str) -> dict[str, Any]:
+    """The step's object `key`, refused when `key` holds no object."""
+    holder = step[key]
+    if type(holder) is not dict:
+        raise ParseError(f"{where}: {key} is not an object")
+    return holder
+
+
+def _caldera_inner(holder: dict[str, Any], key: str, inner: str, where: str) -> Any:
+    """The value under `inner` of the object `key`, refused when the object has no `inner`."""
+    if inner not in holder:
+        raise ParseError(f"{where}: {key} has no {inner}")
+    return holder[inner]
+
+
+def caldera_import_v1(data: bytes) -> list[dict[str, Any]]:
+    """The records of a Caldera operation's event logs, one per link in the body's order, or none for an empty array:
+    the technique id (None when Caldera's is null or off the ATT&CK shape, as a manual command's "auto-generated" is),
+    the ability id (None unless it is a UUID, folded to lower case), the agent's host (folded to lower case, or None
+    when agent_metadata is empty because Caldera no longer holds the agent that ran the link, or when the agent's name is
+    not a DNS name or an IP address once ASCII capitals are folded), why the host is None (a word of CALDERA_HOST_UNREAD,
+    else None), the status as the whole
+    number Caldera reports, the time the link was handed to an agent, the time it finished (None while unfinished),
+    the body's SHA-256 and the basis word derived: Caldera reported it, Knight observed none of it.
+
+    The whole body is refused, in words that name a key and never a value, when it is empty, larger than
+    CALDERA_MAX_INPUT, starts with a byte order mark, is not UTF-8 JSON, repeats a key in an object or is not an array,
+    or when an entry is not an object, lacks a key the parser reads or holds one off its form: a time that is not a
+    real UTC time of Caldera's form, a status that is not a whole number in the signed 32-bit range, a technique id that
+    is neither text nor null, an ability id that is not text, or a non-empty agent_metadata whose host is missing or is
+    not text. Every other key is left unread. The two times are
+    kept as Caldera gave them, so no order between them is assumed.
+    """
+    if len(data) > CALDERA_MAX_INPUT:
+        raise ParseError(f"{CALDERA} is larger than {CALDERA_MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{CALDERA} starts with a byte order mark")
+    steps = loads(utf8(data, CALDERA), CALDERA, unique_keys=True)
+    if type(steps) is not list:
+        raise ParseError(f"{CALDERA} is not a JSON array")
+    digest = hashlib.sha256(data).hexdigest()
+    records = []
+    for n, step in enumerate(steps, 1):
+        where = f"{CALDERA}: step {n}"
+        if type(step) is not dict:
+            raise ParseError(f"{where} is not an object")
+        for key in CALDERA_STEP_KEYS:
+            if key not in step:
+                raise ParseError(f"{where} has no {key}")
+        agent = _caldera_object(step, "agent_metadata", where)
+        host, unread = (_caldera_host(_caldera_inner(agent, "agent_metadata", "host", where), where) if agent
+                        else (None, CALDERA_HOST_UNREAD[0]))
+        ability_id = _caldera_inner(_caldera_object(step, "ability_metadata", where), "ability_metadata", "ability_id",
+                                    where)
+        if type(ability_id) is not str:
+            raise ParseError(f"{where}: ability_id is not text")
+        ability_id = ability_id.translate(CALDERA_LOWER)
+        technique = _caldera_inner(_caldera_object(step, "attack_metadata", where), "attack_metadata", "technique_id",
+                                   where)
+        if technique is not None and type(technique) is not str:
+            raise ParseError(f"{where}: technique_id is neither text nor null")
+        status = step["status"]
+        if type(status) is not int or not ATOMIC_INT_MIN <= status <= ATOMIC_INT_MAX:
+            raise ParseError(f"{where}: status is not a whole number in the signed 32-bit range")
+        records.append({
+            "technique": technique if technique is not None and ATOMIC_TECHNIQUE.fullmatch(technique) else None,
+            "ability_id": ability_id if CALDERA_UUID.fullmatch(ability_id) else None,
+            "host": host,
+            "host_unread": unread,
+            "status": status,
+            "started_at": _caldera_time(step["delegated_timestamp"], where, "delegated_timestamp", False),
+            "finished_at": _caldera_time(step["finished_timestamp"], where, "finished_timestamp", True),
+            "log_sha256": digest,
+            "basis": {"record": "derived"},
+        })
+    return records
+
+
+# --- kubescape's result on one recorded cluster file -------------------------------------
+# What Knight's kubescape script prints (kubescape/scan.py): its own summary on one line, then kubescape's result on another. The form of the
+# second is the one kubescape's source gives at v4.0.21 (core/pkg/resultshandling/printer/v2) and the two modules it
+# pins: opa-utils v0.0.318 for the controls, their words and an object's id, and k8s-interface v0.0.221 for the id's five
+# parts. A word or a shape those pages do not name refuses the whole output. The first real results, of v4.0.23 on 2026-12-29, fitted as
+# they came (tests/fixtures/kubescape/).
+KUBE = "kubescape's output"
+KUBE_SUMMARY = "knight-kubescape"
+KUBE_HEAD = ("framework", "controls", "objects", "read", "passed_over", "system_uid", "owned")
+# The frameworks whose makers name one cloud as the only place they are for. The script widens each to files and says so in its line, and in
+# the line of no other.
+KUBE_WIDENED = ("cis-aks-t1.2.0", "cis-aks-t1.8.0", "cis-eks-t1.7.0", "cis-eks-t1.8.0", "cis-gke-v1.9.0")
+# Every framework the image holds, as its makers name each file (kubescape/scan.py FRAMEWORKS).
+KUBE_FRAMEWORKS = ("agentruntimehardening", "allcontrols", "armobest", "cis-aks-t1.2.0", "cis-aks-t1.8.0", "cis-eks-t1.7.0", "cis-eks-t1.8.0",
+                   "cis-gke-v1.9.0", "cis-v1.10.0", "cis-v1.12.0", "clusterscan", "devopsbest", "ism", "mitre",
+                   "nsa", "security", "soc2", "workloadscan")
+# kubescape/scan.py KINDS: the kinds a cluster file may hold, each in its one version.
+KUBE_KINDS = {
+    "APIService": "apiregistration.k8s.io/v1", "CSIStorageCapacity": "storage.k8s.io/v1", "CiliumClusterwideNetworkPolicy": "cilium.io/v2",
+    "CiliumNetworkPolicy": "cilium.io/v2", "ClusterRole": "rbac.authorization.k8s.io/v1", "ClusterRoleBinding": "rbac.authorization.k8s.io/v1",
+    "CronJob": "batch/v1", "DaemonSet": "apps/v1", "Deployment": "apps/v1", "EndpointSlice": "discovery.k8s.io/v1", "Endpoints": "v1",
+    "Gateway": "networking.istio.io/v1", "HTTPRoute": "gateway.networking.k8s.io/v1", "HorizontalPodAutoscaler": "autoscaling/v2",
+    "Ingress": "networking.k8s.io/v1", "Job": "batch/v1", "Lease": "coordination.k8s.io/v1",
+    "MutatingWebhookConfiguration": "admissionregistration.k8s.io/v1", "Namespace": "v1", "NetworkPolicy": "networking.k8s.io/v1", "Node": "v1",
+    "PersistentVolume": "v1", "PersistentVolumeClaim": "v1", "Pod": "v1", "PodDisruptionBudget": "policy/v1", "PodSecurityPolicy": "policy/v1beta1",
+    "PodTemplate": "v1", "ReplicaSet": "apps/v1", "ReplicationController": "v1", "Role": "rbac.authorization.k8s.io/v1",
+    "RoleBinding": "rbac.authorization.k8s.io/v1", "Sandbox": "agents.x-k8s.io/v1beta1", "SandboxTemplate": "extensions.agents.x-k8s.io/v1beta1",
+    "Service": "v1", "ServiceAccount": "v1", "StatefulSet": "apps/v1", "StorageClass": "storage.k8s.io/v1",
+    "TCPRoute": "gateway.networking.k8s.io/v1alpha2", "UDPRoute": "gateway.networking.k8s.io/v1alpha2",
+    "ValidatingWebhookConfiguration": "admissionregistration.k8s.io/v1", "VirtualService": "networking.istio.io/v1", "WorkerPool": "ate.dev/v1alpha1",
+}
+# kubescape/scan.py OWNERS: what Kubernetes' own controllers make from what, in one namespace. No kind stands on both ends of a loop.
+KUBE_OWNERS = {"Pod": ("DaemonSet", "Job", "ReplicaSet", "ReplicationController", "StatefulSet"), "ReplicaSet": ("Deployment",), "Job": ("CronJob",)}
+KUBE_OBJECTS = 2500  # kubescape/scan.py MAX_OBJECTS
+KUBE_CONTROLS = 500  # the most controls one result may name; a framework holds a few dozen
+KUBE_NAMED = 50  # the most objects a record names; `counted` and `which` take every one
+KUBE_STATES = ("failed", "passed", "skipped")
+# Why kubescape did not judge a control or an object (opa-utils reporthandling/apis/statuses.go), "" where it says nothing. Its one other
+# word, KUBE_MUTED, is an exception's: Knight hands it an empty list of those (kubescape/rules/exceptions.json).
+KUBE_WHY = ("irrelevant", "configuration", "integration", "requires review", "manual review", "notEvaluated", "incompleteCoverage")
+KUBE_MUTED = "w/exceptions"
+# Knight's own words for a control nobody judged: one kubescape left out of its result, which it does without a word when a control is made for
+# a live cluster alone; one that wants a kind of object no recorded file holds; and one that wants an image's registry, which a container
+# with no network never reaches. "configuration" is kubescape's word for one that wants a list somebody fills in.
+KUBE_LEFT_OUT, KUBE_NOT_RECORDED, KUBE_NETWORK, KUBE_EMPTY = "left out", "not recorded", "needs a network", "configuration"
+# Controls whose pass says nothing, and why: each finds no fault where the list it looks things up in is empty, as the release ships it, or
+# where the image scans, the config maps, the secrets, the API server's own settings or the cloud's name it asks about are not in the file. The rule of
+# C-0315 runs only in a mode the release ships switched off. A failure stands. Worked out
+# again from the release's files by tests/test_kubescape_folder.py.
+KUBE_PASS_SAYS_NOTHING = {
+    **dict.fromkeys(("C-0001", "C-0303", "C-0313", "C-0315", "C-0317"), KUBE_EMPTY),
+    **dict.fromkeys(("C-0012", "C-0020", "C-0079", "C-0083", "C-0084", "C-0085", "C-0089", "C-0141", "C-0211", "C-0212", "C-0255", "C-0258", "C-0274"), KUBE_NOT_RECORDED),
+}
+# Controls that answer the same whatever the file holds, so neither word is a verdict: an image's signature, and an image held to a list of
+# allowed registries that is empty, which every image fails.
+KUBE_SAYS_NOTHING = {**dict.fromkeys(("C-0078", "C-0304"), KUBE_EMPTY), **dict.fromkeys(("C-0236", "C-0237"), KUBE_NETWORK)}
+# The kinds a control looks up beside one another, so a file that holds none of one may change its answer: a workload whose roles nobody recorded
+# passes the control on its rights. Pod stands for any kind that runs pods. By the kinds the release's rules ask for, which
+# tests/test_kubescape_folder.py works out again.
+_KUBE_RIGHTS = ("ClusterRole", "ClusterRoleBinding", "Role", "RoleBinding")
+_KUBE_POLICIES = ("CiliumClusterwideNetworkPolicy", "CiliumNetworkPolicy", "NetworkPolicy")
+KUBE_BESIDE: dict[str, tuple[str, ...]] = {
+    **dict.fromkeys(("C-0002", "C-0007", "C-0014", "C-0015", "C-0031", "C-0035", "C-0037", "C-0053", "C-0063", "C-0065", "C-0186", "C-0187", "C-0188", "C-0191", "C-0265",
+                     "C-0278", "C-0279", "C-0280", "C-0281", "C-0282"), _KUBE_RIGHTS),
+    **dict.fromkeys(("C-0267", "C-0272"), ("ClusterRole", "ClusterRoleBinding", "Pod", "Role", "RoleBinding", "ServiceAccount")),
+    "C-0185": ("ClusterRole", "ClusterRoleBinding", "Role"),
+    "C-0261": ("ClusterRoleBinding", "Pod", "RoleBinding", "ServiceAccount"),
+    **dict.fromkeys(("C-0225", "C-0239", "C-0262"), ("ClusterRoleBinding", "RoleBinding")),
+    **dict.fromkeys(("C-0034", "C-0190", "C-0307"), ("Pod", "ServiceAccount")),
+    "C-0189": ("Namespace", "ServiceAccount"),
+    **dict.fromkeys(("C-0049", "C-0054", "C-0206"), (*_KUBE_POLICIES[:2], "Namespace", _KUBE_POLICIES[2])),
+    **dict.fromkeys(("C-0030", "C-0260"), (*_KUBE_POLICIES, "Pod")),
+    "C-0299": ("NetworkPolicy", "Pod"),
+    "C-0192": ("MutatingWebhookConfiguration", "Namespace", "ValidatingWebhookConfiguration"),
+    **dict.fromkeys(("C-0021", "C-0042", "C-0083", "C-0084", "C-0274", "C-0293"), ("Pod", "Service")),
+    "C-0089": ("APIService", "Service"),
+    **dict.fromkeys(("C-0245", "C-0298"), ("Ingress", "Service")),
+    "C-0256": ("Ingress", "Pod", "Service"),
+    "C-0266": ("HTTPRoute", "Pod", "Service", "TCPRoute", "UDPRoute", "VirtualService"),
+    "C-0302": ("HTTPRoute", "Service", "TCPRoute", "UDPRoute"),
+    "C-0300": ("HorizontalPodAutoscaler", "Pod"),
+    "C-0058": ("Node", "Pod"),
+    "C-0264": ("PersistentVolume", "StorageClass"),
+    **dict.fromkeys(("C-0016", "C-0211"), ("Pod", "PodSecurityPolicy")),
+    **dict.fromkeys(("C-0297", "C-0309", "C-0311"), ("Sandbox", "SandboxTemplate")),
+    **dict.fromkeys(("C-0312", "C-0313"), ("Sandbox", "SandboxTemplate", "WorkerPool")),
+}
+KUBE_RUNS_PODS = frozenset({"CronJob", "DaemonSet", "Deployment", "Job", "Pod", "PodTemplate", "ReplicaSet", "ReplicationController", "StatefulSet"})
+# Every cluster has some of each of these, since Kubernetes makes them itself, so a file without one was not recorded whole. Without the first
+# four a control finds a fault that is none, such as a service account that does not exist, so neither of its words counts. Without the
+# others it finds too little: its pass says nothing, and a failure in the roles the file does hold stands.
+KUBE_NEITHER = frozenset({"Namespace", "Pod", "Service", "ServiceAccount"})
+KUBE_ALWAYS = KUBE_NEITHER | frozenset(_KUBE_RIGHTS)
+KUBE_MISSED = KUBE + ", line 2 says that kubescape missed something, so a control may have judged nothing"
+KUBE_UID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+KUBE_MUTE = KUBE + ": {} was muted by an exception, and Knight gives kubescape none"
+# kubescape's words for a control's severity (opa-utils reporthandling/apis/severity.go); the last two are none.
+KUBE_SEVERITY = {"Critical": "critical", "High": "high", "Medium": "medium", "Low": "low", "Negligible": None, "Unknown": None}
+KUBE_CONTROL = re.compile(r"C-[0-9]{4}")
+# An object's id: k8s-interface's group/version/namespace/kind/name, a core object's group empty and an object's of the whole cluster its namespace;
+# and as opa-utils writes it for an object read from a file, behind a hash of the file's path.
+KUBE_REF = re.compile(r"([^/]*)/([^/]+)/([^/]*)/([^/]+)/([^/]+)")
+KUBE_ID = re.compile(r"path=[^/]{1,64}/api=(.+)", re.DOTALL)
+KUBE_FORM = re.compile(r"path=[^/]{1,64}/api=")  # stands somewhere in a joined id too
+# What Knight keeps of a name: Kubernetes' own letters, and the colon a role's name may hold.
+KUBE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,252}")
+
+
+def _kube_ref(text: Any) -> str | None:
+    """`text` when it is the id of one object of a kind and version KUBE_KINDS lists, under names Knight keeps; else None."""
+    found = KUBE_REF.fullmatch(text) if type(text) is str else None
+    if found is None:
+        return None
+    group, version, namespace, kind, name = found.groups()
+    known = KUBE_KINDS.get(kind) == (f"{group}/{version}" if group else version)
+    return found.group(0) if known and KUBE_NAME.fullmatch(name) and (not namespace or KUBE_NAME.fullmatch(namespace)) else None
+
+
+def _kube_made(one: str, owner: Any) -> bool:
+    """Whether the object `one` may be made from `owner`, by their ids: a pair of KUBE_OWNERS in one namespace."""
+    made, maker = KUBE_REF.fullmatch(one), KUBE_REF.fullmatch(owner) if type(owner) is str else None
+    return made is not None and maker is not None and maker.group(4) in KUBE_OWNERS.get(made.group(4), ()) and made.group(3) == maker.group(3) != ""
+
+
+class KubeHead(NamedTuple):
+    """The script's own line: the framework and its controls, how many objects of each kind were read, how many of them the framework asks nothing
+    about, the uid of the file's kube-system namespace, and each object's owner of those in the file."""
+
+    framework: str
+    controls: list[str]
+    objects: dict[str, int]
+    passed_over: int
+    system_uid: str
+    owned: dict[str, str]
+
+
+def _kube_head(line: str) -> KubeHead:
+    """The script's own line, held to its form."""
+    doc = loads(line, f"{KUBE}, line 1", unique_keys=True)
+    said = doc.get(KUBE_SUMMARY) if type(doc) is dict and len(doc) == 1 else None
+    if type(said) is not dict or tuple(said) != (*KUBE_HEAD, *(("widened",) if said.get("framework") in KUBE_WIDENED else ())) or said.get("widened", True) is not True:
+        raise ParseError(f"{KUBE}, line 1 is not the script's own summary")
+    objects, owned = said["objects"], said["owned"]
+    if said["framework"] not in KUBE_FRAMEWORKS:
+        raise ParseError(f"{KUBE}, line 1: framework is none the script takes")
+    listed = said["controls"]
+    if type(listed) is not list or not 0 < len(listed) <= KUBE_CONTROLS or not all(type(cid) is str and KUBE_CONTROL.fullmatch(cid) for cid in listed) or listed != sorted(set(listed)):
+        raise ParseError(f"{KUBE}, line 1: controls is not the ids of 1 to {KUBE_CONTROLS} controls, each once and in order")
+    if type(objects) is not dict or not all(kind in KUBE_KINDS and _whole_number(n) and n > 0 for kind, n in objects.items()):
+        raise ParseError(f"{KUBE}, line 1: objects is not a count for each kind the script takes")
+    read = sum(objects.values())
+    if not _whole_number(said["read"]) or said["read"] != read or not 0 < read <= KUBE_OBJECTS:
+        raise ParseError(f"{KUBE}, line 1: read is not the number of the objects, from 1 to {KUBE_OBJECTS}")
+    if not _whole_number(said["passed_over"]) or not 0 <= said["passed_over"] <= read:
+        raise ParseError(f"{KUBE}, line 1: passed_over is not a number of the objects read")
+    if type(said["system_uid"]) is not str or not KUBE_UID.fullmatch(said["system_uid"]):
+        raise ParseError(f"{KUBE}, line 1: system_uid is no uid of a namespace")
+    if type(owned) is not dict or len(owned) > read or not all(_kube_made(one, owner) for one, owner in owned.items()):
+        raise ParseError(f"{KUBE}, line 1: owned names an object and one no controller makes it from")
+    return KubeHead(said["framework"], listed, objects, said["passed_over"], said["system_uid"], owned)
+
+
+def _kube_chain(ref: str, owned: Mapping[str, str]) -> list[str]:
+    """`ref`, its owner, its owner's owner and so on, as far as the file holds them under names Knight keeps. It ends, since KUBE_OWNERS has
+    no loop."""
+    chain = [ref]
+    while (owner := _kube_ref(owned.get(chain[-1]))) is not None:
+        chain.append(owner)
+    return chain
+
+
+def _kube_status(said: Any, where: str, word: Any = None) -> tuple[str, str | None]:
+    """A status of kubescape's, {"status", "subStatus"}, as its word and why nothing was judged; `word` is the one a control states beside it."""
+    status = said.get("status", word) if type(said) is dict else None
+    why = said.get("subStatus", "") if type(said) is dict else None
+    if why == KUBE_MUTED:
+        raise ParseError(KUBE_MUTE.format(where))
+    if status not in KUBE_STATES or word is not None and status != word or type(why) is not str or why not in ("", *KUBE_WHY):
+        raise ParseError(f"{KUBE}: {where} has a status that is none of kubescape's words")
+    return status, why or None
+
+
+def kube_not_held(cid: str, objects: Collection[str]) -> list[str]:
+    """The kinds the control `cid` looks up (KUBE_BESIDE) of which a file holds none, by the kinds it does hold."""
+    return [kind for kind in KUBE_BESIDE.get(cid, ()) if not (KUBE_RUNS_PODS & set(objects) if kind == "Pod" else kind in objects)]
+
+
+def _kube_verdict(one: Mapping[str, Any]) -> tuple[str, str, str | None]:
+    """One control on one object: kubescape's word, what Knight makes of it, and why it was not judged. A passed object is judged only when it has
+    rules and each says passed with no word beside it: opa-utils v0.0.318 (rulesStatus) makes "passed" of no rule at all and of
+    a rule with no status. A failed rule under a skipped object is one a person has to review, and stays kubescape's own
+    "skipped"; under a passed one it is an exception's work, or no form Knight knows."""
+    status, why = _kube_status(one.get("status"), "an object")
+    rules = one.get("rules", [])
+    if type(rules) is not list or not all(type(rule) is dict for rule in rules):
+        raise ParseError(f"{KUBE}: an object's rules are no list of them")
+    clean = bool(rules)
+    words: set[str] = set()
+    for rule in rules:
+        if rule.get("exception"):
+            raise ParseError(KUBE_MUTE.format("a rule"))
+        unsaid = rule.get("status") == ""
+        said, word = _kube_status({**rule, "status": "skipped"} if unsaid else rule, "a rule")
+        if status == "passed" and said == "failed":
+            raise ParseError(f"{KUBE}: an object passed over a rule that failed")
+        clean = clean and said == "passed" and word is None
+        words |= set() if word is None else {word}
+    if status != "passed" or (clean and why is None):
+        return status, status, why
+    return status, "skipped", why or min(words, default=None)
+
+
+class KubeControl(NamedTuple):
+    """One control of the result's summary: kubescape's own word, why it judged nothing, the severity, and its own count of the objects by word."""
+
+    said: str
+    why: str | None
+    severity: str | None
+    own: dict[str, int]
+
+
+def _kube_controls(doc: Any) -> dict[str, KubeControl]:
+    """The controls of the result's summary, by id."""
+    details = doc.get("summaryDetails") if type(doc) is dict else None
+    controls = details.get("controls") if type(details) is dict else None
+    if type(controls) is not dict or not controls:
+        raise ParseError(f"{KUBE}, line 2 names no control, so it judged nothing")
+    if len(controls) > KUBE_CONTROLS:
+        raise ParseError(f"{KUBE}, line 2 names more than {KUBE_CONTROLS} controls")
+    held = {}
+    for cid, control in controls.items():
+        if not KUBE_CONTROL.fullmatch(cid) or type(control) is not dict or control.get("controlID") != cid:
+            raise ParseError(f"{KUBE}, line 2: a control is not named by its own id")
+        severity, counters = control.get("severity"), control.get("ResourceCounters")
+        if type(severity) is not str or severity not in KUBE_SEVERITY or type(control.get("status")) is not str:
+            raise ParseError(f"{KUBE}, line 2: a control has no status or a severity that is none of kubescape's words")
+        own = {word: counters.get(f"{word}Resources") for word in KUBE_STATES} if type(counters) is dict else {}
+        if not own or not all(_whole_number(n) for n in own.values()):
+            raise ParseError(f"{KUBE}, line 2: a control has no count of its objects")
+        beside = control.get("subStatusCounters")
+        if counters.get("excludedResources", 0) != 0 or type(beside) is dict and any(n != 0 for n in beside.values()):
+            raise ParseError(KUBE_MUTE.format("an object a control counts"))
+        held[cid] = KubeControl(*_kube_status(control.get("statusInfo", {}), "a control", control["status"]), KUBE_SEVERITY[severity], own)
+    return held
+
+
+class KubeTally:
+    """What the objects of the result say of one control; `cid` is its id, by which its word may say nothing (KUBE_SAYS_NOTHING, KUBE_PASS_SAYS_NOTHING),
+    and `lacks` the kinds it looks up of which the file holds none (kube_not_held)."""
+
+    def __init__(self, cid: str = "", lacks: Collection[str] = ()) -> None:
+        self.mute = KUBE_SAYS_NOTHING.get(cid) or (KUBE_NOT_RECORDED if KUBE_NEITHER & set(lacks) else None)
+        self.blind = KUBE_PASS_SAYS_NOTHING.get(cid) or (KUBE_NOT_RECORDED if KUBE_ALWAYS & set(lacks) else None)
+        self.told = dict.fromkeys(KUBE_STATES, 0)  # by kubescape's status alone, as its own counts are made
+        self.count = dict.fromkeys(KUBE_STATES, 0)  # by what Knight makes of it (_kube_verdict)
+        self.why: set[str] = set()
+        self.failed: list[str] = []
+        self.other = 0
+
+    def add(self, status: str, made: str, why: str | None, ref: str | None) -> bool:
+        """Takes one object's verdict on the control (_kube_verdict); whether the object was judged by it."""
+        self.told[status] += 1
+        if self.mute is not None or self.blind is not None and made == "passed":
+            made = "skipped"
+        self.count[made] += 1
+        if made != "failed":
+            self.why |= set() if why is None else {why}
+        elif ref is None:
+            self.other += 1
+        else:
+            self.failed.append(ref)
+        return made != "skipped"
+
+    def record(self, control: KubeControl, owned: Mapping[str, str]) -> dict[str, Any]:
+        """The part of the control's record that the objects give. It is passed on one ground alone: kubescape says so with no word beside it, at
+        least one object passed, none was left unjudged, and kubescape's own counts are its objects'."""
+        matched = self.told == control.own
+        if self.mute is None and (control.said == "failed" or self.count["failed"] or control.own["failed"]):
+            state = "failed"
+        elif control.said == "passed" and control.why is None and self.count["passed"] and not self.count["skipped"] and matched:
+            state = "passed"
+        else:
+            state = "skipped"
+        bad = set(self.failed)
+        tops: set[str] = set()
+        names: Counter[str] = Counter()
+        for ref in self.failed:
+            chain = _kube_chain(ref, owned)
+            tops.add(chain[-1])
+            names[next(one for one in reversed(chain) if one in bad)] += 1
+        return {"state": state, "why": (self.mute or self.blind or control.why or min(self.why, default=None)) if state == "skipped" else None, **self.count, "matched": matched,
+                "counted": len(tops) + self.other, "other": self.other, "objects": _kube_named(names),
+                "which": hashlib.sha256("\n".join(sorted(tops)).encode()).hexdigest() if tops else None}
+
+
+def _kube_named(names: Mapping[str, int]) -> list[dict[str, Any]]:
+    """At most KUBE_NAMED of the objects, one of each kind and then the next of each, so no kind pushes every other off the list."""
+    kinds: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for ref in sorted(names):
+        _group, _version, namespace, kind, name = ref.split("/")
+        kinds.setdefault(kind, []).append((ref, {"namespace": namespace or None, "kind": kind, "name": name, "failed": names[ref]}))
+    turns = sorted((turn, kind, held) for kind, refs in kinds.items() for turn, (_ref, held) in enumerate(refs))
+    return [held for _turn, _kind, held in turns[:KUBE_NAMED]]
+
+
+def _kube_objects(results: Any, counted: Mapping[str, int]) -> list[tuple[str | None, list[Any]]]:
+    """Each object of the result, by its id when Knight keeps it, and the controls tried on it. More of a kind than the script counted in the file
+    is refused, and so is a result none of whose ids has the form Knight reads."""
+    if type(results) is not list:
+        raise ParseError(f"{KUBE}, line 2: results is not a list")
+    objects: list[tuple[str | None, list[Any]]] = []
+    ids: set[str] = set()
+    kinds: Counter[str] = Counter()
+    for result in results:
+        whole, judged = (result.get("resourceID"), result.get("controls", [])) if type(result) is dict else (None, None)
+        if type(whole) is not str or type(judged) is not list or whole in ids:
+            raise ParseError(f"{KUBE}, line 2: a result names no object, or one that another result names")
+        ids.add(whole)
+        found = KUBE_ID.fullmatch(whole)
+        ref = _kube_ref(found.group(1)) if found else None
+        if ref is not None:
+            kinds[ref.split("/")[3]] += 1
+        objects.append((ref, judged))
+    if ids and not any(KUBE_FORM.search(whole) for whole in ids):
+        raise ParseError(f"{KUBE}, line 2: no object has an id of the form Knight reads")
+    if any(n > counted.get(kind, 0) for kind, n in kinds.items()):
+        raise ParseError(f"{KUBE}, line 2 names more objects of a kind than the script read")
+    return objects
+
+
+def _kube_missed(doc: Any, controls: Collection[str]) -> set[str]:
+    """The controls whose rule did not run, by what kubescape says of its own scan (scanCoverage). It ends well when it could not read one of its
+    settings, and says so there alone, so a result that says it missed anything else is refused. kubescape v4.0.23 writes the field only when there
+    is a gap to name (core/pkg/resultshandling/printer/v2/utils.go), so none at all is a scan that missed nothing."""
+    said = doc.get("scanCoverage", {}) if type(doc) is dict else None
+    if type(said) is not dict or any(said.get(gap) for gap in ("policyDegradations", "failedGVRPulls", "partialGVRPulls", "silentFailedGVRCount")):
+        raise ParseError(KUBE_MISSED)
+    left = said.get("notEvaluatedControls", [])
+    if type(left) is not list or not all(type(one) is dict and type(one.get("controlID")) is str and one["controlID"] in controls for one in left):
+        raise ParseError(KUBE_MISSED)
+    return {one["controlID"] for one in left}
+
+
+def kubescape_json_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record for each control of the framework in one kubescape scan of a recorded cluster file, in the order of their ids: the framework, the state, why
+    nothing was judged where kubescape or Knight's own tables say so, the severity, how many objects failed, passed or were not judged (`skipped`), whether
+    kubescape's own three counts are its objects' (`matched`), how many objects the file held (`read`), how many of
+    them the framework asks nothing about (`passed_over`) and any control judged (`judged`), the kinds the control looks up of which the file holds none (`not_held`), and the uid of the file's kube-system namespace. Of the failed ones: how many there are once a Deployment, its ReplicaSets and their Pods count as one
+    (`counted`) and a hash of those (`which`, None when there is none), so a new Pod's name makes no new finding; how many
+    Knight cannot name (`other`); and of the others at most KUBE_NAMED, each the highest of its chain that failed itself, with
+    how many failed objects it stands for.
+
+    A control is passed only when kubescape judged it so on an object (KubeTally.record). kubescape v4.0.21 says "passed" of a control that
+    found nothing to look at, with the word "irrelevant" beside it: that one is skipped here, and an object that failed is never behind a
+    control that passed. A control kubescape left out of its result has a record that says so. One whose answer says nothing of the file is skipped
+    too (KUBE_PASS_SAYS_NOTHING, KUBE_SAYS_NOTHING), and one that lacks a kind every cluster has (KUBE_NEITHER, KUBE_ALWAYS). An id that is not one object of a kind the script takes, such as a subject of the cluster's roles, whose id is
+    several joined, or one under a name of other letters, is counted and not kept.
+    Nothing else of the result is kept: not a control's title, a rule, a path, or the value kubescape quotes from an
+    object's settings (`evidence`), which can be a password. Whatever is off the form refuses the whole output, in words
+    that quote nothing of it."""
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{KUBE} is larger than {MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{KUBE} starts with a byte order mark")
+    lines = utf8(data, KUBE).split("\n")
+    if len(lines) != 3 or lines[2]:
+        raise ParseError(f"{KUBE} is not two lines, each with its line feed")
+    head = _kube_head(lines[0])
+    doc = loads(lines[1], f"{KUBE}, line 2", unique_keys=True)
+    controls = _kube_controls(doc)
+    if not set(controls) <= set(head.controls):
+        raise ParseError(f"{KUBE}, line 2 names a control the framework does not hold")
+    unrun = _kube_missed(doc, controls)
+    tally = {cid: KubeTally(cid, kube_not_held(cid, head.objects)) for cid in controls}
+    judged = 0
+    for ref, tried in _kube_objects(doc.get("results", []), head.objects):
+        seen: set[str] = set()
+        verdict = False
+        for one in tried:
+            cid = one.get("controlID") if type(one) is dict else None
+            if type(cid) is not str or cid not in controls or cid in seen:
+                raise ParseError(f"{KUBE}, line 2: an object has a control the summary does not name, or one twice")
+            seen.add(cid)
+            verdict |= tally[cid].add(*_kube_verdict(one), ref)
+        judged += ref is not None and verdict
+    left_out = KubeControl("skipped", KUBE_LEFT_OUT, None, dict.fromkeys(KUBE_STATES, 0))
+    records = []
+    for cid in head.controls:
+        control = controls.get(cid, left_out)
+        said = (tally[cid] if cid in tally else KubeTally()).record(control, head.owned)
+        if cid in unrun and said["state"] == "passed":
+            said |= {"state": "skipped", "why": "notEvaluated"}
+        records.append({"control_id": cid, "framework": head.framework, "severity": control.severity, **said, "read": sum(head.objects.values()), "judged": judged,
+                        "passed_over": head.passed_over, "not_held": kube_not_held(cid, head.objects), "system_uid": head.system_uid, "basis": {"record": "observed"}})
+    return records
+
+
+KUBE_LANE = "cluster-audit"  # kubescape's one lane in the catalog, and nothing but recorded cluster files is read there
+KUBE_NOTHING = "inconclusive: kubescape judged no object of the cluster file by any control, so nothing was tested and no list is kept"
+KUBE_PARTLY = "not whole: kubescape judged nothing for {n} of its {of} controls, so they are not shown clean"
+
+
+def kube_check(records: list[dict[str, Any]], lane: Any, framework: Any, system_uid: Any) -> None:
+    """Refuse a kubescape call's records unless the call is of the cluster-audit lane and each is of the framework it named and of the cluster whose
+    uid the signed scope's row for the file states, as the
+    parser's in fixed words. The script runs in an image, so its word for the framework is held again here."""
+    if lane != KUBE_LANE:
+        raise ParseError(f"{KUBE}: the call is not one of the {KUBE_LANE} lane")
+    if any(record["framework"] != framework for record in records):
+        raise ParseError(f"{KUBE}: the result is of another framework than the one this call names")
+    if type(system_uid) is not str or any(record["system_uid"] != system_uid for record in records):
+        raise ParseError(f"{KUBE}: the file is of another cluster than the one the signed scope names for it, by the uid of its kube-system namespace")
+
+
+# --- Knight's reader of a GitHub organization's settings ---------------
+# The reader sends two requests with a read-only token, GET /orgs/{subject} and GET /orgs/{subject}/actions/permissions/workflow, and
+# prints one line: the host whose certificate it checked, and of each reply the keys named here, each as GitHub sent it. A
+# key GitHub did not send is not on the line. Anything but two whole replies of status 200 ends the call before this parser
+# is asked, so a 408, a 429, a 5xx or a cut reply reaches no record.
+GITHUB_ORG = "github-org output"
+GITHUB_ORG_FORM = "knight-github-org"
+GITHUB_ORG_LINE = (GITHUB_ORG_FORM, "host", "organization", "workflow")
+GITHUB_ORG_MAX = 16 * 1024
+CLOUD_PROVIDER = "github"
+# The one name the provider's certificate is checked against. The judge of the lane stands on it (verify/cloud.py).
+CLOUD_HOST = "api.github.com"
+# The name of an account GitHub writes: letters, digits and single hyphens, at most 39; an older one may hold an underscore.
+GITHUB_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")
+_SWITCH = (True, False)
+# Every key of the two replies this parser reads beside the login, with the values GitHub's own pages give it: "Get an
+# organization" and "Get default workflow permissions for an organization", read on 2026-12-25. null reads as no key at all.
+GITHUB_ORG_KEYS: dict[str, dict[str, tuple[Any, ...]]] = {
+    "organization": {
+        "two_factor_requirement_enabled": _SWITCH,
+        "default_repository_permission": ("read", "write", "admin", "none"),
+        "members_can_create_repositories": _SWITCH,
+        "members_can_create_public_repositories": _SWITCH,
+        "members_can_create_private_repositories": _SWITCH,
+        "members_can_create_internal_repositories": _SWITCH,
+        "members_can_delete_repositories": _SWITCH,
+        "is_verified": _SWITCH,
+    },
+    "workflow": {
+        "default_workflow_permissions": ("read", "write"),
+        "can_approve_pull_request_reviews": _SWITCH,
+    },
+}
+CLOUD_STATES = ("failed", "passed", "unsaid")
+CLOUD_KEYS = ("setting", "state", "severity", "owner", "host", "basis")
+_ORG_PAGE = "GitHub's REST reference, Get an organization"
+_WORKFLOW_PAGE = "GitHub's REST reference, Get default workflow permissions for an organization"
+
+
+class CloudSetting(NamedTuple):
+    """One setting of an organization Knight judges: how bad it can be, the greatest word first, what each of those means, in one
+    sentence the report prints, and its source: the page that says what the key holds, and the key. The severity words are the ones Prowler
+    5.55.0 gives its check of the same setting, read as text; no Prowler runs. A word a read once gave stays among the severities for good,
+    since an older record may hold it, and `retired` names it when no new read gives it."""
+
+    severities: tuple[str, ...]
+    bad: tuple[str, ...]  # one sentence for each severity, in the same order
+    source: str
+    retired: tuple[str, ...] = ()
+
+    def today(self) -> tuple[str, ...]:
+        """The severities a new read may give."""
+        return tuple(word for word in self.severities if word not in self.retired)
+
+
+CLOUD_SETTINGS: dict[str, CloudSetting] = {
+    "two_factor_required": CloudSetting(
+        ("critical",), ("Members need no second factor to sign in, so a stolen password is enough to act as one of them",), f"{_ORG_PAGE}: two_factor_requirement_enabled"),
+    "default_repository_permission": CloudSetting(
+        ("high",), ("Every member may write to every repository, whatever team they are in",), f"{_ORG_PAGE}: default_repository_permission"),
+    # high when members may make public repositories, low when only private or internal ones.
+    "repository_creation": CloudSetting(
+        ("high", "low"), ("Members who are no owners may create public repositories", "Members who are no owners may create private or internal repositories"),
+        f"{_ORG_PAGE}: members_can_create_public_repositories, "
+        "members_can_create_private_repositories, members_can_create_internal_repositories, members_can_create_repositories"),
+    "repository_deletion": CloudSetting(
+        ("high",), ("Members who administer a repository may delete it or give it away",), f"{_ORG_PAGE}: members_can_delete_repositories"),
+    "verified_domain": CloudSetting(
+        ("medium",), ("The organization has verified no domain, so a copy of it looks as real",), f"{_ORG_PAGE}: is_verified"),
+    "workflow_token_permission": CloudSetting(
+        ("high",), ("A workflow's own token may write to its repository unless the workflow says otherwise",), f"{_WORKFLOW_PAGE}: default_workflow_permissions"),
+    "workflow_may_approve": CloudSetting(
+        ("medium",), ("A workflow may approve a pull request, so a review can pass with no person",), f"{_WORKFLOW_PAGE}: can_approve_pull_request_reviews"),
+}
+# Every list of settings a read has ever asked for, each in its order, today's last. One setting more, one
+# less or another order is one list more here. A list that stands is never edited and never taken out: a run record does not
+# name its list, and one that nobody knows any more stops every command of its engagement. A setting no list asks for any more
+# keeps its row in CLOUD_SETTINGS, so a finding made of it is still listed and says so (cloud_retired). The same holds for CLOUD_REPO_LISTS.
+CLOUD_LISTS: tuple[tuple[str, ...], ...] = (
+    ("two_factor_required", "default_repository_permission", "repository_creation", "repository_deletion", "verified_domain", "workflow_token_permission",
+     "workflow_may_approve"),
+)
+
+
+def cloud_scope(count: int) -> str:
+    """What the lane reads of the account itself, in the words every page says it in: `count` settings, since an older read asked for
+    as many as its own list held."""
+    return f"{count} settings of the organization, no repository was read"
+
+
+CLOUD_SCOPE = cloud_scope(len(CLOUD_LISTS[-1]))
+CLOUD_NOTHING = (f"inconclusive: the provider said nothing of any of the {len(CLOUD_LISTS[-1])} settings, which it leaves out for a token that may not see them, so "
+                 "nothing is said of the account")
+CLOUD_PARTLY = "not whole: the provider did not say {n} of the {of} settings it was asked, so they are not shown clean; {scope}"
+
+
+def cloud_name_sha256(name: str) -> str:
+    """The SHA-256 a cloud record keeps in place of an account's name: GitHub reads a name in any case."""
+    return hashlib.sha256(name.lower().encode("utf-8")).hexdigest()
+
+
+def _repository_creation(org: Mapping[str, Any]) -> tuple[str, str | None]:
+    """Who may create a repository. GitHub says it once for all kinds and once for each; the kind internal exists for an
+    enterprise alone. When a needed key is missing, or the one word and the three contradict each other, it is not said."""
+    every, public, private = (org.get(f"members_can_create_{kind}repositories") for kind in ("", "public_", "private_"))
+    internal = org.get("members_can_create_internal_repositories")
+    if None in (every, public, private) or every is not any((public, private, internal)):
+        return "unsaid", None
+    return ("failed", "high" if public else "low") if every else ("passed", None)
+
+
+def cloud_states(org: Mapping[str, Any], workflow: Mapping[str, Any]) -> dict[str, tuple[str, str | None]]:
+    """What the two replies say of each setting today's list asks for: a state, and a severity when it failed. A key that
+    is missing or null is `unsaid`: GitHub leaves out what a token may not see, so it is never good and never bad."""
+
+    def of(setting: str, value: Any, bad: tuple[Any, ...]) -> tuple[str, str | None]:
+        if value is None:
+            return "unsaid", None
+        return ("failed", CLOUD_SETTINGS[setting].today()[0]) if value in bad else ("passed", None)
+
+    return {
+        "two_factor_required": of("two_factor_required", org.get("two_factor_requirement_enabled"), (False,)),
+        "default_repository_permission": of("default_repository_permission", org.get("default_repository_permission"), ("write", "admin")),
+        "repository_creation": _repository_creation(org),
+        "repository_deletion": of("repository_deletion", org.get("members_can_delete_repositories"), (True,)),
+        "verified_domain": of("verified_domain", org.get("is_verified"), (False,)),
+        "workflow_token_permission": of("workflow_token_permission", workflow.get("default_workflow_permissions"), ("write",)),
+        "workflow_may_approve": of("workflow_may_approve", workflow.get("can_approve_pull_request_reviews"), (True,)),
+    }
+
+
+def github_org_v1(data: bytes) -> list[dict[str, Any]]:
+    """The records of one read of a GitHub organization, one for each setting of today's list (CLOUD_LISTS) in its order: the setting, whether it
+    failed, passed or was not said, a severity when it failed, the SHA-256 of the account's name, the host whose certificate was
+    checked, and the basis observed: Knight's own reader read GitHub's reply.
+
+    No name and no value is kept. The whole output is refused, in words that name a key and never a value, when it is larger than
+    GITHUB_ORG_MAX, is not UTF-8, is not one line of JSON with its line feed, repeats a key, or is off the reader's form: other
+    keys or another order, another host, no login, a key the reader never copies, or a value GitHub's pages do not give the key.
+    So an output cut short, or a word nobody has read yet, never reads as a clean account."""
+    if len(data) > GITHUB_ORG_MAX:
+        raise ParseError(f"{GITHUB_ORG} is larger than {GITHUB_ORG_MAX} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{GITHUB_ORG} starts with a byte order mark")
+    text = utf8(data, GITHUB_ORG)
+    if not text.endswith("\n") or "\n" in text[:-1]:
+        raise ParseError(f"{GITHUB_ORG} is not one line with its line feed")
+    doc = loads(text, GITHUB_ORG, unique_keys=True)
+    if type(doc) is not dict or tuple(doc) != GITHUB_ORG_LINE or type(doc[GITHUB_ORG_FORM]) is not int or doc[GITHUB_ORG_FORM] != 1:
+        raise ParseError(f"{GITHUB_ORG} is not the reader's one line in its form 1")
+    if type(doc["host"]) is not str or doc["host"] != CLOUD_HOST:
+        raise ParseError(f"{GITHUB_ORG}: host is not {CLOUD_HOST}, the one name the provider's certificate is checked against")
+    for part, keys in GITHUB_ORG_KEYS.items():
+        reply = doc[part]
+        if type(reply) is not dict or not set(reply) <= {*keys, *(("login",) if part == "organization" else ())}:
+            raise ParseError(f"{GITHUB_ORG}: {part} is not an object of the keys the reader copies")
+        for key, known in keys.items():
+            value = reply.get(key)
+            if value is not None and not any(type(value) is type(word) and value == word for word in known):
+                raise ParseError(f"{GITHUB_ORG}: {part}.{key} is not a value GitHub's pages give it")
+    login = doc["organization"].get("login")
+    if type(login) is not str or not GITHUB_LOGIN.fullmatch(login):
+        raise ParseError(f"{GITHUB_ORG}: organization.login is not an account's name")
+    owner, states = cloud_name_sha256(login), cloud_states(doc["organization"], doc["workflow"])
+    return [{"setting": setting, "state": states[setting][0], "severity": states[setting][1], "owner": owner, "host": CLOUD_HOST, "basis": {"record": "observed"}}
+            for setting in CLOUD_LISTS[-1]]
+
+
+def cloud_check(records: list[dict[str, Any]], subject: Any) -> None:
+    """Refuse a cloud call's records unless they speak for the one account the call names, as the parser's in fixed words. The reader
+    holds the reply to the subject too; it runs in an image, so its word is held again here."""
+    if type(subject) is not str or not subject:
+        raise ParseError(f"{GITHUB_ORG}: the call names no cloud subject")
+    if any(record["owner"] != cloud_name_sha256(subject) for record in records):
+        raise ParseError(f"{GITHUB_ORG}: the reply speaks for another account than the one this call names")
+
+
+def _cloud_listed(records: Any, lists: tuple[tuple[str, ...], ...], older: bool) -> bool:
+    """Whether `records` are rows of the settings of today's list, the last of `lists`, whole and in its order; for a record that was sealed
+    before (`older`), of any one of the lists a read ever asked for."""
+    if not isinstance(records, list) or not all(isinstance(r, Mapping) for r in records):
+        return False
+    named = tuple(r.get("setting") for r in records)
+    return named in lists if older else named == lists[-1]
+
+
+def cloud_retired(setting: str, severity: Any) -> bool:
+    """Whether no new read asks for a setting Knight knows, or none gives it this severity any more, so none can judge a finding of the two."""
+    return setting not in (*CLOUD_LISTS[-1], *CLOUD_REPO_LISTS[-1]) or severity in (CLOUD_SETTINGS | CLOUD_REPO_SETTINGS)[setting].retired
+
+
+def cloud_read(records: Any, *, older: bool = False) -> dict[str, tuple[str, str | None]] | None:
+    """What one run's records say of each setting, its state and severity, or None when they are not the parser's rows, one for each
+    setting of today's list in its order, of one account and one host: then nobody can say what was read. `older` is for a record that is read
+    back: it may hold any list a read ever asked for and any severity word one ever gave. A new output never gets it."""
+    if not _cloud_listed(records, CLOUD_LISTS, older):
+        return None
+    if len({(str(r.get("owner")), str(r.get("host"))) for r in records}) != 1:
+        return None
+    said = {str(r["setting"]): (str(r.get("state")), r.get("severity")) for r in records}
+    for setting, (state, severity) in said.items():
+        row = CLOUD_SETTINGS[setting]
+        if state not in CLOUD_STATES or (severity not in (row.severities if older else row.today()) if state == "failed" else severity is not None):
+            return None
+    return said
+
+
+# --- Knight's reader of an organization's repositories --------------------------------------------------------
+# The second program of the same image (containers/github-org/github_repos.py) prints one line that names every repository of GitHub's list, each
+# with a word for how its rules were read, the rules in force on its default branch, and how the older branch protection
+# was read. GitHub's words "Branch not protected" also stand for a branch a ruleset protects, so they make a
+# finding only beside a whole answer of the rules that holds none, and one that says no more than that (an older
+# protection may be written for a pattern, and nobody has seen what GitHub answers then). A list that is not read whole, a rate limit and any answer that
+# speaks of no one repository end the call before this parser is asked.
+GITHUB_REPOS = "github-org repositories output"
+GITHUB_REPOS_FORM = "knight-github-repos"
+GITHUB_REPOS_LINE = (GITHUB_REPOS_FORM, "host", "login", "counted", "requests", "most_requests", "repositories")
+GITHUB_REPOS_MAX = 4 * 1024 * 1024
+# The most repositories a record holds the numbers of, each once for each setting: as many as the reader's 100 pages of 50. A longer list ends
+# the read there, and this parser refuses one too, so a part of a list never stands for the whole. It is never lowered: an older record may hold
+# as many, and a finding that says so is refused above it (findings._cloud_set), which stops its engagement.
+GITHUB_REPOS_MOST = 5000
+GITHUB_REPOS_COUNTED = ("public_repos", "total_private_repos")
+GITHUB_REPO_KEYS = ("id", "name", "private", "archived", "secret_scanning", "secret_scanning_push_protection", "read", "rules", "older", "protection")
+GITHUB_REPO_NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
+GITHUB_RULE = re.compile(r"[a-z_]{1,64}")
+GITHUB_SCANNING = ("enabled", "disabled")
+# How a repository's rules were read; those of the first line were asked for, so the older protection was owed beside them.
+GITHUB_RULES_ASKED = ("rules", "forbidden", "not_found", "too_many_rules")
+GITHUB_RULES_READ = (*GITHUB_RULES_ASKED, "archived", "no_branch", "past_the_most")
+GITHUB_OLDER_READ = ("protected", "not_protected", "no_right", "forbidden", "not_found", "past_the_most")
+GITHUB_OLDER_HIDDEN = ("no_right", "not_found")  # what GitHub answers a token without the right, the second also for no such page
+# What the reader prints of an older protection. Whether administrators are held too moves no state: a rule stands or it does not.
+GITHUB_PROTECTION_KEYS = ("approvals", "checks", "enforce_admins", "allow_force_pushes", "allow_deletions")
+GITHUB_COUNTED_RULES = ("pull_request", "required_status_checks")
+_RULES_PAGE = "GitHub's REST reference, Get rules for a branch"
+_OLDER_PAGE = "Get branch protection"
+_LIST_PAGE = "GitHub's REST reference, List organization repositories"
+
+
+class CloudBranch(NamedTuple):
+    """What makes one branch setting good: a rule of `rule`, with a count of 1 or more where it is counted, or the older protection's
+    key `older`, a count of 1 or more or a plain no."""
+
+    rule: str
+    older: str
+
+
+CLOUD_BRANCH: dict[str, CloudBranch] = {
+    "review_required": CloudBranch("pull_request", "approvals"),
+    "status_checks_required": CloudBranch("required_status_checks", "checks"),
+    "force_push_blocked": CloudBranch("non_fast_forward", "allow_force_pushes"),
+    "branch_deletion_blocked": CloudBranch("deletion", "allow_deletions"),
+}
+CLOUD_SCANNING = {"secret_scanning": "secret_scanning", "push_protection": "secret_scanning_push_protection"}
+# The settings Knight judges of an account's repositories, each one row for the whole account. The severity words are Prowler 5.55.0's
+# for its check of the same setting but the first: Prowler asks there for two approvals and says medium, and Knight asks for one.
+_OPEN = "On at least one repository no ruleset holds the default branch, and no older rule by its own name, so "
+CLOUD_REPO_SETTINGS: dict[str, CloudSetting] = {
+    "review_required": CloudSetting(
+        ("high",), (f"{_OPEN}a change may go in with nobody's review",),
+        f"{_RULES_PAGE}: pull_request, required_approving_review_count; {_OLDER_PAGE}: required_pull_request_reviews"),
+    "status_checks_required": CloudSetting(
+        ("high",), (f"{_OPEN}a change may go in with no check that has to pass",),
+        f"{_RULES_PAGE}: required_status_checks; {_OLDER_PAGE}: required_status_checks"),
+    "force_push_blocked": CloudSetting(
+        ("high",), (f"{_OPEN}whoever may write may also rewrite its history",),
+        f"{_RULES_PAGE}: non_fast_forward; {_OLDER_PAGE}: allow_force_pushes"),
+    "branch_deletion_blocked": CloudSetting(
+        ("medium",), (f"{_OPEN}whoever may write may also delete it",), f"{_RULES_PAGE}: deletion; {_OLDER_PAGE}: allow_deletions"),
+    "secret_scanning": CloudSetting(
+        ("high",), ("At least one repository is not scanned for secrets, so a key committed there stays unseen",),
+        f"{_LIST_PAGE}: security_and_analysis.secret_scanning"),
+    "push_protection": CloudSetting(
+        ("high",), ("At least one repository takes a push that holds a secret",), f"{_LIST_PAGE}: security_and_analysis.secret_scanning_push_protection"),
+}
+# The settings no number of reads can prove bad: each read repeats the same words, and an older rule for a pattern may hold the branch. A
+# person looks once.
+CLOUD_LOOK_ONCE = tuple(CLOUD_BRANCH)
+CLOUD_REPOS_COUNTS = ("failed", "passed", "unsaid", "not_shown", "not_reached", "refused", "archived")
+# Every list a read of the repositories has ever asked for, today's last: CLOUD_LISTS' rule.
+CLOUD_REPO_LISTS: tuple[tuple[str, ...], ...] = (
+    ("review_required", "status_checks_required", "force_push_blocked", "branch_deletion_blocked", "secret_scanning", "push_protection"),
+)
+
+
+def cloud_repo_scope(count: int) -> str:
+    """cloud_scope of a read of the account's repositories."""
+    return f"{count} settings of each repository the token may see, the archived ones aside"
+
+
+CLOUD_REPO_SCOPE = cloud_repo_scope(len(CLOUD_REPO_LISTS[-1]))
+CLOUD_REPOS_NOTHING = (f"inconclusive: the provider said nothing of any of the {len(CLOUD_REPO_LISTS[-1])} settings of any repository, so nothing is said of the "
+                       "account's repositories")
+CLOUD_REPOS_NONE = "the list holds no repository that is not archived, so there was nothing to ask and nothing is called good"
+CLOUD_REPOS_REFUSED = "of at least {n} of {of} repositories GitHub refused the answer, gave none that could be read whole, or named no default branch to ask about"
+CLOUD_REPOS_PARTLY = "not whole: {n} of the {of} settings were not said of every repository, so they are not shown clean; {scope}"
+CLOUD_REPOS_UNCOUNTED = "GitHub's own counts do not show that the list holds every repository, so no setting is called good"
+# The reader takes the list from the oldest on, so past its top number it is always the same ones that are left, the newest.
+CLOUD_REPOS_PAST = ("the newest {n} of {of} repositories were not read to the end: one read asks a set number of questions at most and begins with the oldest, so "
+                    "another run reads the same ones again")
+CLOUD_BYPASS = "Who may pass a rule by was not read"
+# The two rights a read may be missing, in the words the run and the report say it in. No right is ever required.
+CLOUD_RIGHT_OLDER = ("on at least {n} of {of} repositories GitHub did not show whether an older branch protection stands; it shows that to a token with the right "
+                     "Administration, read, which this token may not have. Knight does not need that right: without it, what the rules leave open stays "
+                     "unsaid, neither good nor bad")
+CLOUD_RIGHT_SCANNING = ("on at least {n} of {of} repositories GitHub did not say whether secret scanning or push protection is on; it says so to an administrator of "
+                        "the repository and to an owner or a security manager of the organization alone. Knight does not need that right: without it the "
+                        "two settings stay unsaid, neither good nor bad")
+
+
+class CloudRepos(NamedTuple):
+    """What one read says of one setting over an account's repositories: the state and severity of the whole, on how many it is bad, good or
+    not said, of the last how many GitHub hides from a token without a right, how many the read did not reach and how many GitHub refused
+    or gave no whole answer of, how many are archived and so were not asked about, whether GitHub's own counts show that the list held every repository, a hash of the very
+    repositories it is bad on, the hash of the account's name, and GitHub's own number of each repository that is bad, good or not said. One
+    on none of the three lists is archived or not on the account's list. No finding and no page holds a number."""
+
+    state: str
+    severity: str | None
+    failed: int
+    passed: int
+    unsaid: int
+    not_shown: int
+    not_reached: int
+    refused: int
+    archived: int
+    whole: bool
+    which: str | None
+    owner: str
+    failed_ids: list[int]
+    passed_ids: list[int]
+    unsaid_ids: list[int]
+
+
+def _rule_stands(repo: Mapping[str, Any], kind: str) -> bool:
+    """Whether the rules GitHub gave whole hold one of `kind`, with a count of 1 or more where it is counted."""
+    return repo["read"] == "rules" and any(rule["type"] == kind and (kind not in GITHUB_COUNTED_RULES or rule.get("count", 0) >= 1) for rule in repo["rules"])
+
+
+def cloud_repo_states(repo: Mapping[str, Any]) -> dict[str, str]:
+    """What the line says of each setting of CLOUD_REPO_SETTINGS for one repository that is not archived.
+
+    A branch setting is `passed` when a rule in force or the older protection asks for it. It is `failed` on three things together
+    alone: the rules were read whole, there is none of any kind, and GitHub said of the older
+    protection that the branch is not protected. All else is `unsaid`. A scanning setting is what GitHub's word says."""
+    bare = repo["read"] == "rules" and repo["rules"] == [] and repo.get("older") == "not_protected"
+    held = repo.get("protection") or {}
+    states = {}
+    for setting, (kind, key) in CLOUD_BRANCH.items():
+        word = held.get(key)
+        older = word is False if key.startswith("allow_") else word is not None and word >= 1
+        states[setting] = "passed" if older or _rule_stands(repo, kind) else "failed" if bare else "unsaid"
+    said = {None: "unsaid", "enabled": "passed", "disabled": "failed"}
+    return states | {setting: said[repo.get(key)] for setting, key in CLOUD_SCANNING.items()}
+
+
+def cloud_repos_state(setting: str, failed: int, passed: int, unsaid: int, whole: bool) -> tuple[str, str | None]:
+    """One setting over the whole account: bad when it is bad on one repository, good only when it is good on every one of a list
+    GitHub's own counts bear out, and else not said. Good on every one of none is no word either.
+
+    An older record is held to the state this gives too (_repos_row), so whoever changes this rule keeps the old one for it."""
+    if failed:
+        return "failed", CLOUD_REPO_SETTINGS[setting].today()[0]
+    return ("passed" if whole and passed and not unsaid else "unsaid"), None
+
+
+def cloud_repos_sha256(owner: str, numbers: list[int]) -> str:
+    """The SHA-256 that stands for the very repositories a setting is bad on: of the hash of the account's name and GitHub's own number of
+    each, which a new name does not move. A finding speaks of these and of no other, so rejecting it never hides the next one."""
+    return hashlib.sha256(json.dumps([owner, sorted(numbers)], separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _whole_number(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _in_order(row: Any, keys: tuple[str, ...], needed: tuple[str, ...] = ()) -> bool:
+    """Whether `row` is an object of some of `keys`, in their order, with each of `needed` among them."""
+    return type(row) is dict and list(row) == [key for key in keys if key in row] and all(key in row for key in needed)
+
+
+def _github_repo(repo: Any) -> None:
+    """Refuse one repository of the line that is off the reader's form, in words that name a key and never a value."""
+
+    def refuse(what: str) -> NoReturn:
+        raise ParseError(f"{GITHUB_REPOS}: a repository's {what} is not as the reader prints it")
+
+    if not _in_order(repo, GITHUB_REPO_KEYS, ("id", "name", "private", "archived", "read")):
+        refuse("row of keys")
+    if not _whole_number(repo["id"]) or type(repo["name"]) is not str or not GITHUB_REPO_NAME.fullmatch(repo["name"]) or repo["name"] in (".", ".."):
+        refuse("id or name")
+    if type(repo["private"]) is not bool or type(repo["archived"]) is not bool:
+        refuse("private or archived")
+    if any(key in repo and (type(repo[key]) is not str or repo[key] not in GITHUB_SCANNING) for key in CLOUD_SCANNING.values()):
+        refuse("scanning word")
+    read, rules, older = repo["read"], repo.get("rules"), repo.get("older")
+    if type(read) is not str or read not in GITHUB_RULES_READ or (read == "archived") is not repo["archived"] or (read == "rules") is not ("rules" in repo):
+        refuse("word for its rules")
+    if read == "rules":
+        if type(rules) is not list:
+            refuse("list of rules")
+        for rule in rules:
+            if not _in_order(rule, ("type", "count"), ("type",)) or type(rule["type"]) is not str or not GITHUB_RULE.fullmatch(rule["type"]):
+                refuse("rule")
+            if "count" in rule and (rule["type"] not in GITHUB_COUNTED_RULES or not _whole_number(rule["count"])):
+                refuse("rule's count")
+    # The older protection is asked for only where the rules leave one of the four open, and then always said.
+    owed = read in GITHUB_RULES_ASKED and not all(_rule_stands(repo, branch.rule) for branch in CLOUD_BRANCH.values())
+    if ("older" in repo) is not owed or (owed and (type(older) is not str or older not in GITHUB_OLDER_READ)) or (older == "protected") is not ("protection" in repo):
+        refuse("word for its older branch settings")
+    if "protection" in repo:
+        held = repo["protection"]
+        if not _in_order(held, GITHUB_PROTECTION_KEYS) or not all(
+                _whole_number(value) if key in ("approvals", "checks") else type(value) is bool for key, value in held.items()):
+            refuse("older branch settings")
+
+
+def _github_repos_line(data: bytes) -> dict[str, Any]:
+    """The reader's one line, held to its form. The whole output is refused, in words that name a key and never a value, when it is larger
+    than GITHUB_REPOS_MAX, is not UTF-8, is not one line of JSON with its line feed, repeats a key or a repository, or is off
+    the form."""
+    if len(data) > GITHUB_REPOS_MAX:
+        raise ParseError(f"{GITHUB_REPOS} is larger than {GITHUB_REPOS_MAX} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{GITHUB_REPOS} starts with a byte order mark")
+    text = utf8(data, GITHUB_REPOS)
+    if not text.endswith("\n") or "\n" in text[:-1]:
+        raise ParseError(f"{GITHUB_REPOS} is not one line with its line feed")
+    doc = loads(text, GITHUB_REPOS, unique_keys=True)
+    if type(doc) is not dict or tuple(doc) != GITHUB_REPOS_LINE or type(doc[GITHUB_REPOS_FORM]) is not int or doc[GITHUB_REPOS_FORM] != 1:
+        raise ParseError(f"{GITHUB_REPOS} is not the reader's one line in its form 1")
+    if type(doc["host"]) is not str or doc["host"] != CLOUD_HOST:
+        raise ParseError(f"{GITHUB_REPOS}: host is not {CLOUD_HOST}, the one name the provider's certificate is checked against")
+    if type(doc["login"]) is not str or not GITHUB_LOGIN.fullmatch(doc["login"]):
+        raise ParseError(f"{GITHUB_REPOS}: login is not an account's name")
+    counted, sent, repos = doc["counted"], doc["requests"], doc["repositories"]
+    if not _in_order(counted, GITHUB_REPOS_COUNTED) or not all(_whole_number(value) for value in counted.values()):
+        raise ParseError(f"{GITHUB_REPOS}: counted is not GitHub's own two counts")
+    if not _whole_number(sent) or not _whole_number(doc["most_requests"]) or not 1 <= sent <= doc["most_requests"]:
+        raise ParseError(f"{GITHUB_REPOS}: requests is not a number from 1 to most_requests")
+    if type(repos) is not list:
+        raise ParseError(f"{GITHUB_REPOS}: repositories is not a list")
+    if len(repos) > GITHUB_REPOS_MOST:
+        raise ParseError(f"{GITHUB_REPOS} names more than {GITHUB_REPOS_MOST} repositories")
+    for repo in repos:
+        _github_repo(repo)
+    if len({repo["id"] for repo in repos}) != len(repos) or len({repo["name"].lower() for repo in repos}) != len(repos):
+        raise ParseError(f"{GITHUB_REPOS}: a repository stands on the list twice")
+    return doc
+
+
+def github_repos_v1(data: bytes) -> list[dict[str, Any]]:
+    """The records of one read of an organization's repositories, one for each setting of today's list (CLOUD_REPO_LISTS) in its order: the setting
+    over the whole account (cloud_repos_state), a severity when it failed, on how many repositories it is bad, good or not
+    said, of the last how many GitHub hides from a token without a right, how many the read did not reach and how many it refused, how many are archived, whether GitHub's own counts
+    show that the list was whole, a hash of the ones it is bad on (cloud_repos_sha256), the SHA-256 of the account's name, the host whose certificate was checked, and the basis.
+
+    No repository's name or rule is kept. GitHub's own number of each is, in the sealed run record alone, on the list of the bad, the good or
+    the not said ones, in rising order, so the judge can ask what became of each: at most GITHUB_REPOS_MOST. A
+    longer list, and an output off the reader's form, is refused whole (_github_repos_line)."""
+    doc = _github_repos_line(data)
+    counted, repos = doc["counted"], doc["repositories"]
+    whole = len(counted) == len(GITHUB_REPOS_COUNTED) and sum(counted.values()) == len(repos)
+    live = [(repo, cloud_repo_states(repo)) for repo in repos if not repo["archived"]]
+    owner = cloud_name_sha256(doc["login"])
+    records: list[dict[str, Any]] = []
+    for setting in CLOUD_REPO_LISTS[-1]:
+        numbers = {state: sorted(repo["id"] for repo, states in live if states[setting] == state) for state in CLOUD_STATES}
+        count = {state: len(numbers[state]) for state in CLOUD_STATES}
+        hidden = sum(states[setting] == "unsaid" and (setting in CLOUD_SCANNING or repo.get("older") in GITHUB_OLDER_HIDDEN) for repo, states in live)
+        past = sum(states[setting] == "unsaid" and setting in CLOUD_BRANCH and "past_the_most" in (repo["read"], repo.get("older")) for repo, states in live)
+        # What is left of the unsaid ones and has a reason: GitHub's refusal, or an answer that could not be read whole.
+        refused = sum(states[setting] == "unsaid" and setting in CLOUD_BRANCH and (repo["read"] != "rules" or repo.get("older") == "forbidden") and repo.get("older") not in GITHUB_OLDER_HIDDEN
+                      and "past_the_most" not in (repo["read"], repo.get("older")) for repo, states in live)
+        state, severity = cloud_repos_state(setting, count["failed"], count["passed"], count["unsaid"], whole)
+        records.append({"setting": setting, "state": state, "severity": severity, **count, "not_shown": hidden, "not_reached": past, "refused": refused, "archived": len(repos) - len(live), "whole": whole,
+                        "which": cloud_repos_sha256(owner, numbers["failed"]) if numbers["failed"] else None, **{f"{state}_ids": numbers[state] for state in CLOUD_STATES},
+                        "owner": owner, "host": CLOUD_HOST, "basis": {"record": "observed"}})
+    return records
+
+
+def _rising(numbers: Any) -> bool:
+    """Whether `numbers` is a list of whole numbers, each greater than the one before, so none stands twice."""
+    return type(numbers) is list and all(_whole_number(n) for n in numbers) and all(a < b for a, b in zip(numbers, numbers[1:], strict=False))
+
+
+def _repos_row(r: Mapping[str, Any], older: bool) -> CloudRepos | None:
+    """One row of a record as the parser makes it, or None: its state is the one its counts give, its counts are the lengths of its lists,
+    no repository stands on two of them, and its hash is the one of the bad ones. An `older` row may give any severity word one ever gave."""
+    lists = [r.get(f"{state}_ids") for state in CLOUD_STATES]
+    if not all(_whole_number(r.get(key)) for key in CLOUD_REPOS_COUNTS) or type(r.get("whole")) is not bool or not all(_rising(numbers) for numbers in lists):
+        return None
+    row = CloudRepos(str(r.get("state")), r.get("severity"), *(r[key] for key in CLOUD_REPOS_COUNTS), r["whole"], r.get("which"), str(r.get("owner")), *lists)
+    counts = (row.failed, row.passed, row.unsaid)
+    state, severity = cloud_repos_state(str(r["setting"]), *counts, row.whole)
+    given = CLOUD_REPO_SETTINGS[str(r["setting"])].severities if older and state == "failed" else (severity,)
+    if row.state != state or row.severity not in given or row.not_shown + row.not_reached + row.refused > row.unsaid:
+        return None
+    if tuple(map(len, lists)) != counts or len({n for numbers in lists for n in numbers}) != sum(counts):
+        return None
+    return row if row.which == (cloud_repos_sha256(row.owner, row.failed_ids) if row.failed else None) else None
+
+
+def cloud_repos_read(records: Any, *, older: bool = False) -> dict[str, CloudRepos] | None:
+    """What one run's records say of each setting over the account's repositories, or None when they are not the parser's rows of one
+    read: today's list whole and in its order, of one account, one host and the same repositories, each row one the parser can make. A
+    record with no list of numbers is none. `older` as in cloud_read."""
+    if not _cloud_listed(records, CLOUD_REPO_LISTS, older):
+        return None
+    said: dict[str, CloudRepos] = {}
+    for r in records:
+        row = _repos_row(r, older)
+        if row is None:
+            return None
+        said[str(r["setting"])] = row
+    held = {(row.owner, str(r.get("host")), frozenset((*row.failed_ids, *row.passed_ids, *row.unsaid_ids)), row.archived, row.whole) for r, row in zip(records, said.values(), strict=True)}
+    return said if len(held) == 1 else None
+
+
+def cloud_repos_gaps(read: Mapping[str, CloudRepos]) -> list[str]:
+    """What keeps a read from being whole, one sentence each: a list GitHub's own counts do not bear out, the newest repositories the read
+    did not reach, those GitHub refused or gave no whole answer of, and each right the token was missing, by its name. A repository is counted
+    in each setting it left open, so of a refusal and of a right the greatest count is what is sure: "at least". Those not reached leave one setting open together, so there it is exact."""
+    out = [] if all(row.whole for row in read.values()) else [CLOUD_REPOS_UNCOUNTED]
+    row = max(read.values(), key=lambda row: row.not_reached)
+    if row.not_reached:
+        out.append(CLOUD_REPOS_PAST.format(n=row.not_reached, of=row.failed + row.passed + row.unsaid))
+    row = max(read.values(), key=lambda row: row.refused)
+    if row.refused:
+        out.append(CLOUD_REPOS_REFUSED.format(n=row.refused, of=row.failed + row.passed + row.unsaid))
+    for settings, words in ((CLOUD_BRANCH, CLOUD_RIGHT_OLDER), (CLOUD_SCANNING, CLOUD_RIGHT_SCANNING)):
+        # A list need not ask for each of them (CLOUD_REPO_LISTS).
+        for row in sorted((read[setting] for setting in settings if setting in read), key=lambda row: row.not_shown)[-1:]:
+            if row.not_shown:
+                out.append(words.format(n=row.not_shown, of=row.failed + row.passed + row.unsaid))
+    return out
+
+
+# --- Knight's jwt_tool wrapper (containers/jwt_tool/) and its parser -----------------------------------------
+# jwt_tool's own console names an attack in words that can carry a claim name from the target's token, prints the
+# forged token in offline mode, and colours each line. So the wrapper that reads the token on standard input
+# writes one object per request in its own form, knight-jwt/1, and jwt_tool_v1 reads that form alone,
+# as invoke_atomic_v1 reads the one row Knight's logger writes in the invoke-atomic image.
+JWT_TOOL = "jwt_tool output"
+JWT_FORMAT = "knight-jwt/1"
+# The wrapper's keys, in the order it writes them. The forged token's hash is forged_jwt_sha256: gitleaks' generic
+# key rule reads 64 hex characters after a key holding the word token as a secret, so a recorded run would block a
+# commit.
+JWT_KEYS_IN = ("format", "attack", "status", "bytes", "canary_found", "response_sha256", "forged_jwt_sha256")
+# The five attacks docs/tools/identity.md lists, each one of jwt_tool's -X exploits. The live profile names four of them;
+# key_confusion is in no profile.
+JWT_ATTACKS = ("alg_none", "null_sig", "key_confusion", "jwks_inject", "psychic_sig")
+# A record's keys, in the registry's order (`knight.parsers.FIELDS`).
+JWT_KEYS = ("attack", "status", "bytes", "matches_baseline", "response_sha256", "forged_jwt_sha256", "basis")
+# A call names one attack, and alg_none's is the most requests one attack sends: four, one per spelling of none. Sixteen
+# lines is room beside that, and 64 KiB room for sixteen lines of the wrapper's keys.
+JWT_MAX_LINES = 16
+JWT_MAX_INPUT = 64 * 1024
+JWT_BYTES_MAX = 2**31 - 1
+
+
+def jwt_tool_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record for each request Knight's jwt_tool wrapper reports, or none for an empty output: the attack, the
+    reply's status code and length in bytes, whether the reply was a 2xx one that held the canary of the signed token check
+    (the forged token was accepted), and the SHA-256 of the reply and of the forged token. No token, reply or claim text
+    is kept, and no host, so a record is never an asset.
+
+    The output must be the wrapper's form, knight-jwt/1: one object per line, each line ending in one line feed, at most
+    JWT_MAX_LINES lines and JWT_MAX_INPUT bytes, each object holding exactly the wrapper's keys in its order. A byte
+    order mark, a line that is empty or starts or ends with white space, a carriage return, a format or attack outside
+    its set, a status outside 100 to 599 or a length outside 0 to JWT_BYTES_MAX (a float or a bool among them), a
+    canary_found that is not true or false, a hash that is not 64 lowercase hexadecimal characters, or a key repeated,
+    added or missing refuses the whole output. A refusal names a line and a key, never a value.
+    """
+    if not data:
+        return []
+    if len(data) > JWT_MAX_INPUT:
+        raise ParseError(f"{JWT_TOOL} is larger than {JWT_MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{JWT_TOOL} starts with a byte order mark")
+    text = utf8(data, JWT_TOOL)
+    if not text.endswith("\n"):
+        raise ParseError(f"{JWT_TOOL} does not end with a line feed")
+    lines = text[:-1].split("\n")
+    if len(lines) > JWT_MAX_LINES:
+        raise ParseError(f"{JWT_TOOL} holds more than {JWT_MAX_LINES} lines")
+    records: list[dict[str, Any]] = []
+    for n, raw in enumerate(lines, start=1):
+        at = f"{JWT_TOOL} line {n}:"
+        if not raw or raw != raw.strip() or "\r" in raw:
+            raise ParseError(f"{at} is empty, or starts or ends with white space")
+        line = loads(raw, f"{JWT_TOOL} line {n}", unique_keys=True)
+        if type(line) is not dict:
+            raise ParseError(f"{at} is not an object")
+        if tuple(line) != JWT_KEYS_IN:
+            raise ParseError(f"{at} does not hold exactly the keys the wrapper writes, in its order")
+        _fuzz_word(line["format"], (JWT_FORMAT,), False, f"{at} format")
+        records.append({
+            "attack": _fuzz_word(line["attack"], JWT_ATTACKS, False, f"{at} attack"),
+            "status": _fuzz_int(line["status"], 100, 599, False, f"{at} status"),
+            "bytes": _fuzz_int(line["bytes"], 0, JWT_BYTES_MAX, False, f"{at} bytes"),
+            "matches_baseline": _fuzz_bool(line["canary_found"], f"{at} canary_found"),
+            "response_sha256": _fuzz_hash(line["response_sha256"], False, f"{at} response_sha256"),
+            "forged_jwt_sha256": _fuzz_hash(line["forged_jwt_sha256"], False, f"{at} forged_jwt_sha256"),
+            "basis": {"matches_baseline": "observed"},
+        })
+    return records
+
+
+# How many forged tokens each attack sends, so a run's lines are its own attack's and no more than it sends: the
+# wrapper's jwt_tool calls give alg_none four spellings of none and every other attack one token.
+JWT_SENDS = {"alg_none": 4, "null_sig": 1, "key_confusion": 1, "jwks_inject": 1, "psychic_sig": 1}
+
+
+def jwt_check(records: list[dict[str, Any]], attack: Any, whole: bool = True, rounds: int = 1) -> None:
+    """Refuse (ParseError) jwt_tool records that are not the call's one attack, as the parser's: a call that names no
+    attack, a record of another attack, or a count that is not the forged tokens that attack sends. Fewer pass with `whole`
+    false alone, for a run that stopped part way and said so (run.jwt_stopped): at exit 0 every token was sent, so an
+    image that exits 0 with fewer lines files no finished attack. A call of `rounds` 3 sends the attack's
+    tokens three times over, so its count is three times the attack's. The run loop calls this after jwt_tool_v1, since the
+    wrapper runs in the image, which a compromised image controls. The words quote nothing."""
+    if not isinstance(attack, str) or attack not in JWT_SENDS:
+        raise ParseError(f"{JWT_TOOL}: the call names no attack")
+    if any(record.get("attack") != attack for record in records):
+        raise ParseError(f"{JWT_TOOL}: a line's attack is not the call's")
+    if rounds not in (1, 3):
+        raise ParseError(f"{JWT_TOOL}: the call names no count of rounds")
+    if len(records) > JWT_SENDS[attack] * rounds:
+        raise ParseError(f"{JWT_TOOL}: more lines than the call's attack sends forged tokens")
+    if whole and len(records) < JWT_SENDS[attack] * rounds:
+        raise ParseError(f"{JWT_TOOL}: fewer lines than the call's attack sends forged tokens")
+
+
+# The same wrapper's offline mode sends nothing: it signs one token again
+# with each word of the public list the image holds and prints one line in a form of its own, knight-jwt-offline/1. The
+# word that signs it is the target's key and stands in a public list, so its hash gives it back within a second: the
+# line is the word's one place, in the sealed evidence, and neither the word nor any hash of it leaves this parser.
+JWT_OFFLINE = "jwt_tool offline output"
+JWT_OFFLINE_FORMAT = "knight-jwt-offline/1"
+JWT_OFFLINE_KEYS_IN = ("format", "alg", "found", "word", "salt", "pad")
+# How many words are tried after the empty key, which every text that says found or not found says too.
+JWT_OFFLINE_WORDS = 129
+# The token header's algorithm as the wrapper names it: the three keyed-hash ones it tries, none, or other.
+JWT_OFFLINE_HMAC = ("HS256", "HS384", "HS512")
+JWT_OFFLINE_ALGS = (*JWT_OFFLINE_HMAC, "none", "other")
+# The evidence file's own SHA-256 and size stand in the run record, the chain and the report. A line that said only the
+# word could be written again for each word of the list and matched to that hash, and its length would narrow the word,
+# so every line carries 32 random bytes and is padded to this one size. A line without either is refused.
+JWT_OFFLINE_BYTES = 512
+# The list's longest word has 72 characters; the cap leaves room for a longer list, never for a file.
+JWT_WORD_MAX = 128
+
+
+def jwt_offline_v1(data: bytes) -> list[dict[str, Any]]:
+    """The one line of the wrapper's offline mode -> one `{alg, found, basis}` record.
+
+    `alg` is the token header's algorithm as a word of JWT_OFFLINE_ALGS and `found` whether the empty key or a word of the
+    public list signs the token, derived from the token alone: nothing was sent, so nothing was observed of the target.
+    `found` false means only that neither the empty key nor any of the 129 common words of that one list signs the token:
+    it says nothing about how strong the key is. `found` null means that no key was tried at all, since the token is not
+    signed with HS256, HS384 or HS512. The word itself, which is empty for the empty key, the salt and the padding are held to their form and dropped; the word is read back from the sealed evidence
+    by a person alone. Output of any size but JWT_OFFLINE_BYTES, a second line, another format or algorithm, a key
+    repeated, added, missing or out of order, a word beside found false or null, no word beside found true, true or
+    false under an algorithm nothing is tried for, null under one of the three that are tried, a word that is longer than
+    JWT_WORD_MAX or not printable ASCII, or a salt or padding
+    of another form refuses the whole output. A refusal names a key at most, never a value.
+    """
+    if len(data) != JWT_OFFLINE_BYTES:
+        raise ParseError(f"{JWT_OFFLINE} is not one line of {JWT_OFFLINE_BYTES} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{JWT_OFFLINE} starts with a byte order mark")
+    text = utf8(data, JWT_OFFLINE)
+    if not text.endswith("\n") or "\n" in text[:-1] or "\r" in text or text != text.lstrip() or text[:-1] != text[:-1].rstrip():
+        raise ParseError(f"{JWT_OFFLINE} is not one line that ends with a line feed")
+    line = loads(text[:-1], JWT_OFFLINE, unique_keys=True)
+    if type(line) is not dict or tuple(line) != JWT_OFFLINE_KEYS_IN:
+        raise ParseError(f"{JWT_OFFLINE} does not hold exactly the keys the wrapper writes, in its order")
+    _fuzz_word(line["format"], (JWT_OFFLINE_FORMAT,), False, f"{JWT_OFFLINE} format")
+    alg = _fuzz_word(line["alg"], JWT_OFFLINE_ALGS, False, f"{JWT_OFFLINE} alg")
+    found = None if line["found"] is None else _fuzz_bool(line["found"], f"{JWT_OFFLINE} found")
+    word = line["word"]
+    if (found is True) is (word is None):
+        raise ParseError(f"{JWT_OFFLINE}: found and word do not agree")
+    if (found is None) is (alg in JWT_OFFLINE_HMAC):
+        raise ParseError(f"{JWT_OFFLINE}: found must be null for an algorithm that is not tried, and for no other")
+    if found and not (type(word) is str and len(word) <= JWT_WORD_MAX and word.isascii() and word.isprintable()):
+        raise ParseError(f"{JWT_OFFLINE} word is not at most {JWT_WORD_MAX} printable characters")
+    _fuzz_hash(line["salt"], False, f"{JWT_OFFLINE} salt")
+    if type(line["pad"]) is not str or line["pad"].strip("0"):
+        raise ParseError(f"{JWT_OFFLINE} pad is not zeros")
+    return [{"alg": alg, "found": found, "basis": {"found": "derived"}}]
+
+
+# Knight's own reader of a collected Windows directory (containers/directory-paths/paths.py), which is not BloodHound: one JSON
+# line for each path, then one that says what was read. An id is a Windows security identifier of a fixed shape, numbers alone,
+# and a line holds no name, so no text of the data reaches a record. The words, the counts and the caps are the reader's own,
+# held equal by tests/test_directory_paths.py.
+DIRECTORY = "directory-paths output"
+DIRECTORY_FORMAT = "knight-directory-paths/1"
+DIRECTORY_EDGES = ("AdminTo", "MemberOf")
+# Each cap that left something out: a road longer than the most steps, too many looks, too many paths.
+DIRECTORY_CUTS = ("hops", "looks", "paths")
+DIRECTORY_PATHS_MAX = 1000
+DIRECTORY_HOPS_MAX = 16
+DIRECTORY_COUNTS = ("users", "groups", "computers", "disabled", "enabled_unsaid", "disabled_computers", "deleted", "other_domain",
+                    "local_accounts", "unread_ids", "undescribed_ids", "admins_not_collected", "relations_not_collected", "unnamed")
+# What a collected directory may hold and the reader does not follow: files first, then relations, each by the collector's
+# own word, then the properties that mark a way in, and one word for every other property.
+DIRECTORY_NOT_READ = ("aiacas", "certtemplates", "containers", "enterprisecas", "gpos", "issuancepolicies", "ntauthstores", "ous", "rootcas",
+                      "Aces", "AllowedToAct", "AllowedToDelegate", "ChildObjects", "ContainedBy", "DcomUsers", "DumpSMSAPassword", "GPOChanges",
+                      "HasSIDHistory", "Links", "LocalGroups", "PSRemoteUsers", "PrivilegedSessions", "RegistrySessions", "RemoteDesktopUsers",
+                      "SPNTargets", "Sessions", "Trusts", "UnconstrainedDelegation", "UserRights", "TrustedToAuth", "DontReqPreauth", "HasSPN", "Properties")
+DIRECTORY_PATH_KEYS = ("format", "line", "nodes", "edges")
+DIRECTORY_READ_KEYS = ("format", "line", "paths", "cut", *DIRECTORY_COUNTS, "not_read")
+DIRECTORY_ACCOUNT = re.compile(r"(S-1-5-21-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10})-[0-9]{1,10}")
+DIRECTORY_SHARED = re.compile(r"S-1-(?!5-21-)[0-9]{1,3}(?:-[0-9]{1,10}){1,8}")
+DIRECTORY_ID_MAX = 100
+
+
+def directory_paths_v1(data: bytes) -> list[dict[str, Any]]:
+    """The reader's lines -> one record for each path and one, always last, of what was read (`line` says which).
+
+    A path is its ids from an account to a computer and the word of each step between them, derived from the data and
+    never tried. The last record holds the counts, `cut`, each cap that left something out, and `not_read`, what the data
+    holds that the reader names and did not follow: with them, no path never reads as safe. A key of the other kind of line is null.
+    Output with no last line, a line after it, another format or word, a key repeated, added, missing or out of order, an
+    id of another shape, a path that does not start at an account of the one domain, visits an id twice, does not end in
+    an AdminTo step to an account of the domain or is longer than the cap, the same path twice, or a count that is not the lines' refuses the whole
+    output. A refusal names a line and a key, never a value."""
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{DIRECTORY} starts with a byte order mark")
+    text = utf8(data, DIRECTORY)
+    if not text.endswith("\n") or "\r" in text:
+        raise ParseError(f"{DIRECTORY} is not lines that each end with a line feed")
+    lines = text[:-1].split("\n")
+    if len(lines) > DIRECTORY_PATHS_MAX + 1:
+        raise ParseError(f"{DIRECTORY} holds more than {DIRECTORY_PATHS_MAX} paths")
+    records: list[dict[str, Any]] = []
+    seen: set[tuple[str, ...]] = set()
+    domains: set[str] = set()
+    for n, raw in enumerate(lines, 1):
+        where = f"{DIRECTORY} line {n}"
+        row = loads(raw, where, unique_keys=True)
+        last = n == len(lines)
+        if type(row) is not dict or tuple(row) != (DIRECTORY_READ_KEYS if last else DIRECTORY_PATH_KEYS):
+            raise ParseError(f"{where} does not hold exactly the keys the reader writes, in its order")
+        _fuzz_word(row["format"], (DIRECTORY_FORMAT,), False, f"{where} format")
+        _fuzz_word(row["line"], ("read" if last else "path",), False, f"{where} line")
+        if last:
+            records.append(_directory_read(row, len(lines) - 1, where))
+            continue
+        nodes, edges = _directory_path(row, where)
+        if tuple(nodes) in seen:
+            raise ParseError(f"{where} is a path told twice")
+        seen.add(tuple(nodes))
+        domains |= {account[1] for account in map(DIRECTORY_ACCOUNT.fullmatch, nodes) if account}
+        if len(domains) > 1:
+            raise ParseError(f"{where} nodes are of more than one domain")
+        records.append({"line": "path", "nodes": nodes, "edges": edges, "paths": None, "cut": None, **dict.fromkeys(DIRECTORY_COUNTS),
+                        "not_read": None, "basis": {"nodes": "derived"}})
+    return records
+
+
+def _directory_path(row: dict[str, Any], where: str) -> tuple[list[str], list[str]]:
+    nodes, edges = row["nodes"], row["edges"]
+    if type(nodes) is not list or type(edges) is not list or not 1 <= len(edges) <= DIRECTORY_HOPS_MAX or len(nodes) != len(edges) + 1:
+        raise ParseError(f"{where} is not a path of 1 to {DIRECTORY_HOPS_MAX} steps")
+    for edge in edges:
+        _fuzz_word(edge, DIRECTORY_EDGES, False, f"{where} edges")
+    if any(type(node) is not str or not (DIRECTORY_ACCOUNT.fullmatch(node) or DIRECTORY_SHARED.fullmatch(node)) for node in nodes):
+        raise ParseError(f"{where} nodes holds what is no security identifier")
+    if len(set(nodes)) != len(nodes):
+        raise ParseError(f"{where} nodes visits an id twice")
+    if edges[-1] != "AdminTo" or not DIRECTORY_ACCOUNT.fullmatch(nodes[0]) or not DIRECTORY_ACCOUNT.fullmatch(nodes[-1]):
+        raise ParseError(f"{where} does not lead from an account to a computer it administers")
+    return list(nodes), list(edges)
+
+
+def _directory_read(row: dict[str, Any], paths: int, where: str) -> dict[str, Any]:
+    for key in ("paths", *DIRECTORY_COUNTS):
+        if type(row[key]) is not int or row[key] < 0:
+            raise ParseError(f"{where} {key} is not a count")
+    if row["paths"] != paths:
+        raise ParseError(f"{where} paths is not the number of paths before it")
+    for key, words in (("cut", DIRECTORY_CUTS), ("not_read", DIRECTORY_NOT_READ)):
+        said = row[key]
+        if type(said) is not list or any(type(w) is not str or w not in words for w in said) or said != sorted(set(said)):
+            raise ParseError(f"{where} {key} is not distinct words of its closed set, in order")
+    return {"line": "read", "nodes": None, "edges": None, "paths": paths, "cut": list(row["cut"]), **{k: row[k] for k in DIRECTORY_COUNTS},
+            "not_read": list(row["not_read"]), "basis": {"nodes": "derived"}}
+
+
+# A UTC time a capture or Zeek record keeps is before the year 10000, the last one datetime writes.
+UTC_SECONDS_MAX = 253402300800
+
+
+def _utc(seconds: int | float, what: str, key: str) -> str:
+    """`seconds` since 1970 as a UTC time of the second, refused when it is not a number from 0 to before the year
+    10000. A refusal names the key, never the value."""
+    if type(seconds) not in (int, float) or not 0 <= seconds < UTC_SECONDS_MAX:
+        raise ParseError(f"{what}: {key} is not a time from 1970 to before the year 10000")
+    try:
+        return datetime.fromtimestamp(int(seconds), UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError) as exc:
+        raise ParseError(f"{what}: {key} is not a time from 1970 to before the year 10000") from exc
+
+
+# --- the capture file dumpcap writes on the capture profile, and its parser --------------------------------------------
+# The capture profile runs dumpcap, which writes frames to a pcapng file and decodes none of them.
+# tshark_v1 reads that file's block headers alone: its one section, the one interface the sensor records, and each
+# enhanced packet block's lengths and time. It never reads a byte of a packet, so nothing a host on the segment sent
+# reaches the record. The record says how many packets the capture holds, how many bytes it kept of how many crossed the
+# wire, how many packets the snapshot length cut, the interface's link type and snapshot length, the first and last
+# packet's time in UTC, and the file's SHA-256: enough to show the keep word held (a first_128_bytes capture names
+# snaplen 128 and holds no longer packet) and to tie the stored capture to its record.
+CAPTURE = "capture file"
+PCAPNG_SECTION, PCAPNG_INTERFACE, PCAPNG_STATISTICS, PCAPNG_PACKET = 0x0A0D0D0A, 0x00000001, 0x00000005, 0x00000006
+# A section header's byte order magic as each byte order writes it, and the struct prefix that reads that order.
+PCAPNG_ORDERS = {b"\x4d\x3c\x2b\x1a": "<", b"\x1a\x2b\x3c\x4d": ">"}
+# The interface option that names its time resolution (if_tsresol), the default with none (microseconds), and the
+# finest each base may name: nanoseconds in tens, about one in a billion in twos.
+PCAPNG_TSRESOL, PCAPNG_TSRESOL_DEFAULT, PCAPNG_TSRESOL_MOST = 9, 6, {10: 9, 2: 30}
+# The interface statistics option that counts the packets the interface dropped (isb_ifdrop), an eight byte number.
+PCAPNG_IFDROP = 5
+# Every key a capture record holds, in the registry's order.
+TSHARK_KEYS = ("link_type", "snaplen", "packets", "captured_bytes", "wire_bytes", "cut_packets", "dropped", "first_seen",
+               "last_seen", "capture_sha256")
+
+
+def _pcapng_options(options: bytes, order: str, block: str) -> dict[int, bytes]:
+    """Each option code of a block's option list with its value; an option that runs past its block refuses the file."""
+    at = 0
+    found: dict[int, bytes] = {}
+    while len(options) - at >= 4:
+        code, length = struct.unpack_from(order + "HH", options, at)
+        if code == 0:
+            break
+        value = options[at + 4:at + 4 + length]
+        if len(value) != length:
+            raise ParseError(f"{CAPTURE}: an option of {block} runs past its block")
+        found[code] = value
+        at += 4 + length + (-length % 4)
+    return found
+
+
+def _pcapng_units(value: bytes | None) -> int:
+    """The time units per second an interface's if_tsresol option names, or the default's when it names none."""
+    if value is None:
+        return int(10**PCAPNG_TSRESOL_DEFAULT)
+    base = 2 if len(value) == 1 and value[0] & 0x80 else 10
+    power = value[0] & 0x7F if len(value) == 1 else -1
+    if not 0 <= power <= PCAPNG_TSRESOL_MOST[base]:
+        raise ParseError(f"{CAPTURE}: the interface's time resolution is not one byte Knight reads")
+    return int(base**power)
+
+
+def tshark_v1(data: bytes) -> list[dict[str, Any]]:
+    """The one record of the pcapng file dumpcap wrote on the capture profile, or none for an empty file: the
+    interface's link type and snapshot length, the packet count, the bytes kept and on the wire, how many packets the
+    snapshot length cut, the packets the interface dropped (None when no statistics block counts them), the first and
+    last packet's time in UTC (None with no packet), and the file's SHA-256.
+
+    An empty file is no record: dumpcap wrote nothing, which the run loop judges. Anything else must be one pcapng
+    section of either byte order describing exactly one interface, every block whole with its two lengths equal, and
+    holding only the blocks dumpcap writes (the section header, the interface, enhanced packets and interface
+    statistics). A packet that names another interface, comes before its interface, or keeps more bytes than its
+    block, the wire or the interface's snapshot length allow refuses the whole file, so a capture whose record names
+    snaplen 128 kept no more of any packet. No byte of a packet is read, and a refusal quotes nothing from the file.
+    """
+    if not data:
+        return []
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{CAPTURE} is larger than {MAX_INPUT} bytes")
+    if len(data) < 12 or data[:4] != struct.pack("<I", PCAPNG_SECTION):
+        raise ParseError(f"{CAPTURE} is not pcapng: it does not start with a section header block")
+    order = PCAPNG_ORDERS.get(data[8:12])
+    if order is None:
+        raise ParseError(f"{CAPTURE}: the section header's byte order magic is not pcapng's")
+    at, sections = 0, 0
+    # The one interface's link type, snapshot length and time units per second.
+    interface: tuple[int, int, int] | None = None
+    packets = captured = wire = cut = 0
+    times: list[int] = []
+    # The packets the interface dropped, as its last statistics block counts them; None when no block counts them.
+    dropped: int | None = None
+    while at < len(data):
+        if len(data) - at < 12:
+            raise ParseError(f"{CAPTURE} ends inside a block")
+        kind, length = struct.unpack_from(order + "II", data, at)
+        if length < 12 or length % 4 or length > len(data) - at:
+            raise ParseError(f"{CAPTURE}: a block's length is not that of a whole block inside the file")
+        if struct.unpack_from(order + "I", data, at + length - 4)[0] != length:
+            raise ParseError(f"{CAPTURE}: a block's two lengths differ")
+        body = data[at + 8:at + length - 4]
+        at += length
+        if kind == PCAPNG_SECTION:
+            sections += 1
+            if sections > 1 or len(body) < 16 or struct.unpack_from(order + "H", body, 4)[0] != 1:
+                raise ParseError(f"{CAPTURE} holds a second section, or a section header of a version dumpcap does not write")
+        elif kind == PCAPNG_INTERFACE:
+            if interface is not None or len(body) < 8:
+                raise ParseError(f"{CAPTURE} describes more than one interface, or an interface block is too short")
+            link, _, snaplen = struct.unpack_from(order + "HHI", body)
+            options = _pcapng_options(body[8:], order, "the interface block")
+            interface = (link, snaplen, _pcapng_units(options.get(PCAPNG_TSRESOL)))
+        elif kind == PCAPNG_PACKET:
+            if interface is None or len(body) < 20:
+                raise ParseError(f"{CAPTURE}: a packet comes before its interface, or a packet block is too short")
+            number, high, low, kept, sent = struct.unpack_from(order + "IIIII", body)
+            if number != 0:
+                raise ParseError(f"{CAPTURE}: a packet names an interface the file does not describe")
+            if kept > len(body) - 20 or kept > sent or (interface[1] and kept > interface[1]):
+                raise ParseError(f"{CAPTURE}: a packet keeps more bytes than its block, the wire or the snapshot length allow")
+            packets, captured, wire = packets + 1, captured + kept, wire + sent
+            cut += 1 if kept < sent else 0
+            times.append(((high << 32) | low) // interface[2])
+        elif kind == PCAPNG_STATISTICS:
+            if interface is None or len(body) < 12 or struct.unpack_from(order + "I", body)[0] != 0:
+                raise ParseError(f"{CAPTURE}: an interface statistics block is too short or names an interface the file does not describe")
+            count = _pcapng_options(body[12:], order, "an interface statistics block").get(PCAPNG_IFDROP)
+            if count is not None and len(count) != 8:
+                raise ParseError(f"{CAPTURE}: the interface's drop count is not an eight byte number")
+            dropped = dropped if count is None else struct.unpack(order + "Q", count)[0]
+        else:
+            raise ParseError(f"{CAPTURE} holds a block of a kind dumpcap does not write")
+    if interface is None:
+        raise ParseError(f"{CAPTURE} describes no interface")
+    return [{
+        "link_type": interface[0],
+        "snaplen": interface[1],
+        "packets": packets,
+        "captured_bytes": captured,
+        "wire_bytes": wire,
+        "cut_packets": cut,
+        "dropped": dropped,
+        "first_seen": _utc(min(times), CAPTURE, "a packet's time") if times else None,
+        "last_seen": _utc(max(times), CAPTURE, "a packet's time") if times else None,
+        "capture_sha256": hashlib.sha256(data).hexdigest(),
+    }]
+
+
+# --- the Zeek logs the parse profile writes, and their parser ----------------------------------------------------------
+# Zeek reads a stored capture in an analyze call of its own, with no network, and writes its logs as JSON lines,
+# each row naming its log in _path, as Zeek's json-streaming-logs package writes them; the parse profile is to write
+# exactly that stream. zeek_v1 keeps the rows of five logs, conn, dns, http, ssl and ftp, and passes over every other
+# log's rows. Of a row it keeps typed fields alone: Zeek's connection uid, the time, the two addresses and ports, Zeek's
+# own words (a service, a state, a query type, a TLS version or cipher) each of a fixed shape, whole numbers, and host
+# names and URLs only as SHA-256 hashes. A method or command word a client sent is kept only in its fixed shape.
+# A login is kept as a fact alone: one login record per connection and protocol, naming the
+# protocol, the connection and the side that sent it; an anonymous ftp visit under one of Zeek's guest names is none.
+# Zeek reads no login inside TLS, so each one it logs crossed in
+# plain text. No user name or password reaches a record, nor a hash of either, since a password, or a user name from a
+# short list, is found by hashing candidates (the report's PUBLIC_HASH_LANES warning).
+ZEEK = "Zeek log"
+ZEEK_KINDS = ("conn", "dns", "http", "ssl", "ftp", "login")
+ZEEK_READ = ZEEK_KINDS[:-1]
+ZEEK_PATH = re.compile(r"[a-z0-9_]{1,64}")
+ZEEK_UID = re.compile(r"C[0-9A-Za-z]{8,30}")
+ZEEK_UID_MAX = 31
+# A word Zeek writes itself: a service list, a query type or reply code name, a TLS version or a cipher name.
+ZEEK_WORD = re.compile(r"[A-Za-z0-9_.,-]{1,64}")
+ZEEK_WORD_MAX = 64
+# Every word Zeek's transport_proto type prints: a flow of any other IP protocol, such as Generic Routing Encapsulation
+# (GRE), is unknown_transport.
+ZEEK_PROTOS = ("tcp", "udp", "icmp", "unknown_transport")
+# What Zeek names query type 255 (ANY), the one query type name off ZEEK_WORD's shape.
+ZEEK_ANY = "*"
+ZEEK_CONN_STATES = ("S0", "S1", "SF", "REJ", "S2", "S3", "RSTO", "RSTR", "RSTOS0", "RSTRH", "SH", "SHR", "OTH")
+# A word a client on the segment sent: kept only in this shape, and None otherwise.
+ZEEK_METHOD = re.compile(r"[A-Z]{1,16}")
+ZEEK_COMMAND = re.compile(r"[A-Z]{3,4}")
+# Where each log a login crosses names its user and its password, and the user words that name nobody.
+ZEEK_LOGIN_KEYS = {"ftp": ("user", "password"), "http": ("username", "password")}
+ZEEK_NO_USER = ("", "-", "<unknown>")
+# The user names Zeek reads as an anonymous visitor's on ftp (`FTP::guest_ids`), compared in lower case.
+ZEEK_GUESTS = ("anonymous", "ftp", "ftpuser", "guest")
+# A whole number Zeek writes as a count, and the longest connection, in seconds, a record keeps in milliseconds.
+ZEEK_COUNT_MAX, ZEEK_SECONDS_MAX = 2**63 - 1, 10**9
+ZEEK_MAX_RECORDS = 100_000
+# Every key a Zeek record holds, in the registry's order; a kind that has no value for a key holds None there.
+ZEEK_KEYS = ("kind", "uid", "seen", "proto", "orig_address", "orig_port", "resp_address", "resp_port", "service", "side",
+             "duration_ms", "orig_bytes", "resp_bytes", "conn_state", "query_sha256", "qtype_name", "rcode_name", "method",
+             "host_sha256", "uri_sha256", "uri_query", "status_code", "tls_version", "cipher", "server_name_sha256", "established",
+             "command", "reply_code")
+# The keys a login record copies from the row it was read in.
+ZEEK_ENDS = ("uid", "seen", "orig_address", "orig_port", "resp_address", "resp_port")
+# The last row Knight's script prints once Zeek is done with the recording: how many rows it
+# printed before it and how many packets Zeek read, in this one shape. A stream that does not end with it, or whose
+# count of rows is another, lost rows, as when a line of the script failed while it ran, so it is refused whole. The run
+# loop holds the packets against the capture's own record (run.traffic_held).
+ZEEK_END_PATH = "knight_end"
+# The row also states the protocol violations Zeek met and the gaps in the streams it read, always:
+# the script in the tree prints both on every last row, so a row without them lost them, and it is refused.
+ZEEK_END = re.compile(r'\{"_path":"knight_end","rows":(0|[1-9][0-9]{0,8}),"packets":(0|[1-9][0-9]{0,12})'
+                      r',"violations":(0|[1-9][0-9]{0,8}),"gaps":(0|[1-9][0-9]{0,8})\}')
+# What the script prints of a web address: the part before its first ?, with no user and password before
+# its host, and whether a query stood there. An address that still holds either is no row of the script's. The script
+# cuts an address that begins with one slash alone at its first ?, as a path, and prints any other that holds an @ as
+# <hidden> whole, so an @ is the script's only in a path.
+ZEEK_ONE_SLASH = re.compile(r"/(?!/)")
+
+
+def _zeek_whole(value: Any, key: str, what: str, most: int, *, nullable: bool = True) -> int | None:
+    if value is None and nullable:
+        return None
+    if type(value) is not int or not 0 <= value <= most:
+        raise ParseError(f"{what}: {key} is not a whole number from 0 to {most}")
+    return value
+
+
+def _zeek_word(row: dict[str, Any], key: str, what: str) -> str | None:
+    value = row.get(key)
+    if value is None:
+        return None
+    if type(value) is not str or not ZEEK_WORD.fullmatch(value):
+        raise ParseError(f"{what}: {key} is not a word of the shape Zeek writes")
+    return value
+
+
+def _zeek_hash(value: Any, key: str, what: str, *, name: bool = False) -> str | None:
+    """The SHA-256 of a host name, in lower case with no final dot, or of a URL as Zeek wrote it; None when absent."""
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise ParseError(f"{what}: {key} is not text")
+    return hashlib.sha256((value.lower().rstrip(".") if name else value).encode("utf-8")).hexdigest()
+
+
+def _zeek_address(value: Any, key: str, what: str) -> str:
+    # An IPv6 zone is free text in an address, so it is refused before ipaddress, which would keep it, reads the value.
+    try:
+        if type(value) is not str or "%" in value:
+            raise ValueError(key)
+        return str(ipaddress.ip_address(value))
+    except ValueError as exc:
+        raise ParseError(f"{what}: {key} is not an IP address") from exc
+
+
+def _zeek_login(row: dict[str, Any], path: str, what: str) -> bool:
+    """Whether the row names a user or a password: a login crossed. Neither value is kept or hashed.
+
+    An ftp row whose user is one of Zeek's guest names (`FTP::guest_ids`) is an anonymous visit, which carries no
+    credential, so it names no login whatever its password holds (an address the visitor typed, by custom).
+    """
+    values: dict[str, str | None] = {}
+    for key in ZEEK_LOGIN_KEYS[path]:
+        value = row.get(key)
+        if value is not None and type(value) is not str:
+            raise ParseError(f"{what}: {key} is not text")
+        values[key] = value
+    user = values[ZEEK_LOGIN_KEYS[path][0]]
+    if path == "ftp" and user is not None and user.lower() in ZEEK_GUESTS:
+        return False
+    return any(value is not None and value not in ZEEK_NO_USER for value in values.values())
+
+
+def _zeek_web(row: dict[str, Any], key: str, what: str) -> Any:
+    """A host or a web address as the script prints it, or a refusal: neither holds a user and password before a host,
+    and an address holds no query, nor an @ but in a path that begins with one slash.
+    The words name the key and never the value."""
+    value = row.get(key)
+    if type(value) is str and ("@" in value if key == "host" else "?" in value or ("@" in value and not ZEEK_ONE_SLASH.match(value))):
+        raise ParseError(f"{what}: {key} holds a query or a user before its host, which the script never prints")
+    return value
+
+
+def _zeek_query(row: dict[str, Any], what: str) -> bool | None:
+    """Whether a query stood in the web address: true or false beside an address, and nothing without one."""
+    query = row.get("uri_query")
+    if ("uri" in row) != ("uri_query" in row) or ("uri_query" in row and type(query) is not bool):
+        raise ParseError(f"{what}: uri_query is not true or false beside a uri")
+    return query
+
+
+def _zeek_kind(row: dict[str, Any], path: str, what: str, record: dict[str, Any]) -> None:
+    """Fill the keys of the row's own log into `record`."""
+    if path in ("conn", "dns"):
+        if row.get("proto") not in ZEEK_PROTOS:
+            raise ParseError(f"{what}: proto is not a transport Zeek names")
+        record["proto"] = row["proto"]
+    if path == "conn":
+        duration = row.get("duration")
+        if duration is not None and (type(duration) not in (int, float) or not 0 <= duration <= ZEEK_SECONDS_MAX):
+            raise ParseError(f"{what}: duration is not a number of seconds from 0 to {ZEEK_SECONDS_MAX}")
+        state = row.get("conn_state")
+        if state is not None and state not in ZEEK_CONN_STATES:
+            raise ParseError(f"{what}: conn_state is not a state Zeek writes")
+        record.update(service=_zeek_word(row, "service", what), conn_state=state,
+                      duration_ms=None if duration is None else int(duration * 1000),
+                      orig_bytes=_zeek_whole(row.get("orig_bytes"), "orig_bytes", what, ZEEK_COUNT_MAX),
+                      resp_bytes=_zeek_whole(row.get("resp_bytes"), "resp_bytes", what, ZEEK_COUNT_MAX))
+    elif path == "dns":
+        qtype = ZEEK_ANY if row.get("qtype_name") == ZEEK_ANY else _zeek_word(row, "qtype_name", what)
+        record.update(query_sha256=_zeek_hash(row.get("query"), "query", what, name=True), qtype_name=qtype,
+                      rcode_name=_zeek_word(row, "rcode_name", what))
+    elif path == "http":
+        method = row.get("method")
+        record.update(method=method if type(method) is str and ZEEK_METHOD.fullmatch(method) else None,
+                      host_sha256=_zeek_hash(_zeek_web(row, "host", what), "host", what, name=True),
+                      uri_sha256=_zeek_hash(_zeek_web(row, "uri", what), "uri", what),
+                      uri_query=_zeek_query(row, what),
+                      status_code=_zeek_whole(row.get("status_code"), "status_code", what, 999))
+    elif path == "ssl":
+        established = row.get("established")
+        if established is not None and type(established) is not bool:
+            raise ParseError(f"{what}: established is not true or false")
+        record.update(tls_version=_zeek_word(row, "version", what), cipher=_zeek_word(row, "cipher", what),
+                      server_name_sha256=_zeek_hash(row.get("server_name"), "server_name", what, name=True),
+                      established=established)
+    else:
+        command = row.get("command")
+        record.update(command=command if type(command) is str and ZEEK_COMMAND.fullmatch(command) else None,
+                      reply_code=_zeek_whole(row.get("reply_code"), "reply_code", what, 999))
+
+
+def zeek_v1(data: bytes) -> list[dict[str, Any]]:
+    """The records of the conn, dns, http, ssl and ftp rows of the Zeek logs the parse profile wrote, each followed by
+    a login record the first time an http or ftp row of its connection names a user or a password; none for a stream
+    of Knight's last row alone.
+
+    The stream is UTF-8 JSON lines ending in a line feed, each one object whose _path names a Zeek log, then Knight's last
+    row (ZEEK_END), which states how many rows stand before it; a stream with no such last row, an empty one among them,
+    or with another count, lost rows and is refused. A row of another log is passed over. A web address or a host that
+    still holds a query or a user before its host is refused, since the script prints neither. A kept row needs Zeek's connection uid, a time and two IP addresses and ports; a value of the
+    wrong type, a Zeek word off its shape, a key repeated in a row or more than ZEEK_MAX_RECORDS records refuses the
+    whole stream, in words that name a key and never a value. A user name or a password is read only to see that one is
+    there: neither, nor its hash, reaches a record.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{ZEEK} is larger than {MAX_INPUT} bytes")
+    text = utf8(data, ZEEK)
+    if not text.endswith("\n"):
+        raise ParseError(f"{ZEEK} does not end with a line feed")
+    records: list[dict[str, Any]] = []
+    logins: set[tuple[str, str]] = set()
+    lines = text[:-1].split("\n")
+    for n, line in enumerate(lines, 1):
+        what = f"{ZEEK} line {n}"
+        if ZEEK_END.fullmatch(line) is not None and n == len(lines):
+            break
+        row = loads(line, what, unique_keys=True)
+        if type(row) is not dict:
+            raise ParseError(f"{what} is not an object")
+        path = row.get("_path")
+        if type(path) is not str or not ZEEK_PATH.fullmatch(path):
+            raise ParseError(f"{what}: _path is not the name of a Zeek log")
+        if path == ZEEK_END_PATH:
+            raise ParseError(f"{what}: Knight's last row stands before another row, or not in its one shape")
+        if path not in ZEEK_READ:
+            continue
+        uid = row.get("uid")
+        if type(uid) is not str or not ZEEK_UID.fullmatch(uid):
+            raise ParseError(f"{what}: uid is not a Zeek connection uid")
+        record: dict[str, Any] = dict.fromkeys(ZEEK_KEYS)
+        record.update(kind=path, uid=uid, seen=_utc(row.get("ts"), what, "ts"),
+                      orig_address=_zeek_address(row.get("id.orig_h"), "id.orig_h", what),
+                      orig_port=_zeek_whole(row.get("id.orig_p"), "id.orig_p", what, 65535, nullable=False),
+                      resp_address=_zeek_address(row.get("id.resp_h"), "id.resp_h", what),
+                      resp_port=_zeek_whole(row.get("id.resp_p"), "id.resp_p", what, 65535, nullable=False))
+        _zeek_kind(row, path, what, record)
+        records.append(record)
+        if path in ZEEK_LOGIN_KEYS and _zeek_login(row, path, what) and (path, uid) not in logins:
+            logins.add((path, uid))
+            records.append({**dict.fromkeys(ZEEK_KEYS), **{key: record[key] for key in ZEEK_ENDS},
+                            "kind": "login", "service": path, "side": "orig"})
+        if len(records) > ZEEK_MAX_RECORDS:
+            raise ParseError(f"{ZEEK} holds more than {ZEEK_MAX_RECORDS} records")
+    zeek_end(data, rows=len(lines) - 1)
+    return records
+
+
+def zeek_end(data: bytes, rows: int | None = None) -> dict[str, int]:
+    """The counts the stream's last row states, `rows`, `packets`, `violations` and `gaps`, read from its last line alone; a
+    ParseError unless that line is Knight's last row in its one shape (ZEEK_END) and, given `rows`, states that many rows
+    before it. The run loop reads the packets here once zeek_v1 has read the whole stream, and keeps every count in the
+    run record (`zeek_end`). `violations` and `gaps` are the protocol violations Zeek met and the gaps in the streams it
+    read, each counted as often as Zeek met one, so a connection may count many times. The capture
+    lane says them aloud. They do not say which login Zeek missed. The words quote no count."""
+    last = data[:-1].rsplit(b"\n", 1)[-1] if data.endswith(b"\n") else b""
+    found = ZEEK_END.fullmatch(last.decode("ascii", "replace"))
+    if found is None:
+        raise ParseError(f"{ZEEK} does not end with Knight's last row, so rows may be missing")
+    if rows is not None and int(found[1]) != rows:
+        raise ParseError(f"{ZEEK}: Knight's last row states another number of rows than the stream holds")
+    return {"rows": int(found[1]), "packets": int(found[2]), "violations": int(found[3]), "gaps": int(found[4])}
+
+
 PARSERS = {
     "nmap_xml_v1": nmap_xml_v1,
     "scrapling_crawl_v1": scrapling_crawl_v1,
@@ -8325,6 +10209,7 @@ PARSERS = {
     "pyrit_attack_v1": pyrit_attack_v1,
     "invoke_atomic_v1": invoke_atomic_v1,
     "signin_v1": signin_v1,
+    "oidcflow_v1": oidcflow_v1,
     "confirm_v1": confirm_v1,
     "api_map_v1": api_map_v1,
     "swap_v1": swap_v1,
@@ -8337,11 +10222,20 @@ PARSERS = {
     "stealth_crawl_v1": stealth_crawl_v1,
     "workflow_v1": workflow_v1,
     "workflow_variant_v1": workflow_variant_v1,
-    "nuclei_jsonl_v1": nuclei_jsonl_v1,
     "re_identify_v1": re_identify_v1,
     "ghidra_json_v1": ghidra_json_v1,
     "rea_evidence_v1": rea_evidence_v1,
     "rea_pieces_v1": rea_pieces_v1,
+    "caldera_import_v1": caldera_import_v1,
+    "nuclei_jsonl_v1": nuclei_jsonl_v1,
+    "jwt_tool_v1": jwt_tool_v1,
+    "jwt_offline_v1": jwt_offline_v1,
+    "directory_paths_v1": directory_paths_v1,
+    "tshark_v1": tshark_v1,
+    "zeek_v1": zeek_v1,
+    "github_org_v1": github_org_v1,
+    "github_repos_v1": github_repos_v1,
+    "kubescape_json_v1": kubescape_json_v1,
 }
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
 # `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, probes hold
@@ -8381,6 +10275,22 @@ PARSERS = {
 # binary's SHA-256 and the SHA-256 and length of REA's own answers, never text of either; run.ARTIFACT_FIELDS files it likewise.
 # re_pieces hold the line of the same driver on the files REA took out of a package: counts, closed words, and the SHA-256 and size of
 # each file handed back, never a name out of the package; run.ARTIFACT_FIELDS files it likewise, and artifacts.take reads it.
+# captures hold the one record of a capture file dumpcap wrote:
+# counts, lengths, two times and the file's hash, never a byte of a packet; traffic holds the typed rows of the Zeek logs
+# read from a stored capture and the logins they show as a fact alone, never a user name, a password or a hash of either.
+# caldera_steps hold the links of a Caldera operation's event logs: technique and ability ids, the agent's host, the
+# status as a whole number, two times and the body's hash, never a command, its output, a user or a name. nuclei_matches hold what nuclei matched:
+# a template id of the image's reviewed sets, the severity, CVE and CWE ids, and the hashes of the URL matched at and
+# of the curl command, never a URL, an extracted value or a payload.
+# jwt_checks hold what Knight's jwt_tool wrapper reported for each request: the attack, the reply's status code and
+# length, whether the reply was a 2xx one that held the signed canary, and the SHA-256 of the reply and of the forged
+# token, never a token, a claim or a reply byte. jwt_keys hold the one line of the same wrapper's offline mode: the token
+# header's algorithm as a closed word and whether a word of the public list signs the token, never the word or its hash.
+# cloud_settings hold what a cloud provider said of seven settings of one account: the setting, a state, a severity word, the
+# hash of the account's name and the host whose certificate was checked, never a name or a setting's value. cloud_repositories hold
+# the same of six settings over the account's repositories, each with counts and GitHub's numbers of them, never a repository's name.
+# directory_paths hold what Knight's own reader worked out from a collected Windows directory: each path by security
+# identifiers and step words, and one last record of counts and of what it did not read, never a name.
 RECORD_FIELD = {
     "nmap_xml_v1": "assets",
     "scrapling_crawl_v1": "pages",
@@ -8403,6 +10313,7 @@ RECORD_FIELD = {
     "pyrit_attack_v1": "pyrit_turns",
     "invoke_atomic_v1": "atomic_runs",
     "signin_v1": "signins",
+    "oidcflow_v1": "sign_in_walks",
     "confirm_v1": "confirm_results",
     "api_map_v1": "api_endpoints",
     "swap_v1": "swaps",
@@ -8415,11 +10326,20 @@ RECORD_FIELD = {
     "stealth_crawl_v1": "disguised_pages",
     "workflow_v1": "workflows",
     "workflow_variant_v1": "workflow_variants",
-    "nuclei_jsonl_v1": "nuclei_matches",
     "re_identify_v1": "re_identities",
     "ghidra_json_v1": "re_functions",
     "rea_evidence_v1": "re_overviews",
     "rea_pieces_v1": "re_pieces",
+    "caldera_import_v1": "caldera_steps",
+    "nuclei_jsonl_v1": "nuclei_matches",
+    "jwt_tool_v1": "jwt_checks",
+    "jwt_offline_v1": "jwt_keys",
+    "directory_paths_v1": "directory_paths",
+    "tshark_v1": "captures",
+    "zeek_v1": "traffic",
+    "github_org_v1": "cloud_settings",
+    "github_repos_v1": "cloud_repositories",
+    "kubescape_json_v1": "cluster_controls",
 }
 
 

@@ -7,23 +7,24 @@ Scrapling's and Playwright's wheels by hash. It runs
 with KNIGHT_LAB_TESTS=1 and Docker, in CI's `lab` job, and never on a workstation by an agent.
 
 1. `knight tools install` with no terminal and no `--accept-lock` is the dry run: it prints the consent screen, records
-   nothing, installs nothing and exits 2. The screen lists nmap, naabu, the Zed Attack Proxy (ZAP), Playwright, Scrapling, garak,
-   PyRIT, mcp-scan (Snyk Agent Scan), rea, ghidra, re-identify, smugglex, the Web Cache Vulnerability Scanner and invoke-atomic
-   (Invoke-AtomicRedTeam), each with its version, official source, license, what its upstream signs, its build folder
+   nothing, installs nothing and exits 2. The screen lists nmap, naabu, the Zed Attack Proxy (ZAP), Playwright, Scrapling,
+   jwt_tool, garak, PyRIT, mcp-scan (Snyk Agent Scan), rea, ghidra, re-identify, smugglex, the Web Cache Vulnerability Scanner, invoke-atomic
+   (Invoke-AtomicRedTeam) and kubescape, each with its version, official source, license, what its upstream signs, its build folder
    and the lock hash, which the test reads from the screen.
 2. `knight tools install --accept-lock <that hash>` consents in continuous integration (CI) mode, records one
    `tool_consent` entry with "how": "ci_marker", then one entry per tool in the tools chain. nmap (OpenPGP signature
    checked with gpgv against the pinned key), naabu (Go checksum database) and the Web Cache Vulnerability Scanner
    (built from source as naabu is, its modules checked against go.sum by the Go checksum database)
    are fetched, verified, built and written to the manifest with the id the Docker daemon gives each image. ZAP,
-   Playwright, Scrapling, garak, mcp-scan, PyRIT and smugglex have no pinned signer identity yet and
-   install exempt by name (supply.NO_IDENTITY_EXEMPT; smugglex): each
-   lock is held to its build folder's pins, the builds pull ZAP's and Playwright's bases by digest, install the wheels
-   of Playwright, Scrapling, garak, mcp-scan and PyRIT by hash, and fetch the two release tarballs of smugglex each by
-   its SHA-256, and each `tool_installed` entry says "exempt". invoke-atomic, rea, ghidra and re-identify are on the screen and
-   are refused in words, with nothing fetched or built: the catalog calls invoke-atomic proposed, and no yes to its
-   install is written down, and the other three run in knight-re alone, on a Mac, which a lab job's machine is not. The
-   command exits 0.
+   Playwright, Scrapling, jwt_tool, garak, mcp-scan, PyRIT, smugglex and invoke-atomic have no pinned signer identity
+   yet and install exempt by name (supply.NO_IDENTITY_EXEMPT; invoke-atomic, smugglex,
+   jwt_tool): each lock is held to its build folder's pins, the builds pull ZAP's and Playwright's bases
+   by digest, install the wheels of Playwright, Scrapling, garak, mcp-scan and PyRIT by hash, and fetch the two release
+   tarballs of smugglex, invoke-atomic's PowerShell tarball, module, technique file and Ubuntu packages, and jwt_tool's
+   source archive and its requirements' files each by its SHA-256, and each `tool_installed` entry says "exempt".
+   nuclei is built from its makers' Go source as naabu is, tshark is taken by its makers' signed list of hashes, and Zeek by its
+   fingerprint (supply.ORDERED). Each tool of REFUSED is refused in words at the fetch stage, and nothing is fetched for it: its
+   calls run in knight-re alone, on a Mac, which a lab job's machine is not, so each waits until it is asked for by name. The command exits 0.
 3. A scout call (nmap) against the bundled lab, under an engagement of the test's own, runs on the installed image, and
    its chain holds a `tool_set` entry naming the lock hash before the call starts.
 
@@ -65,6 +66,7 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("playwright", "browser", "Apache-2.0", "https://playwright.dev"),
          ("stealth", "stealth", "Apache-2.0", "https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python"),
          ("scrapling", "crawler", "BSD-3-Clause", "https://github.com/D4Vinci/Scrapling"),
+         ("jwt_tool", "jwt_tool", "GPL-3.0", "https://github.com/ticarpi/jwt_tool"),
          ("garak", "garak", "Apache-2.0", "https://github.com/NVIDIA/garak"),
          ("pyrit", "pyrit", "MIT", "https://github.com/microsoft/PyRIT"),
          ("mcp-scan", "agent-scan", "Apache-2.0", "https://github.com/snyk/agent-scan"),
@@ -72,17 +74,20 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("rea", "rea", "MIT", "https://github.com/morluto/rea"),
          ("ghidra", "ghidra", "Apache-2.0", "https://github.com/NationalSecurityAgency/ghidra"),
          ("re-identify", "re-identify", "Apache-2.0", "https://github.com/lief-project/LIEF"),
+         ("tshark", "tshark", "GPL-2.0-or-later", "https://www.wireshark.org"),
+         ("zeek", "zeek", "BSD-3-Clause", "https://zeek.org"),
          ("smugglex", "smugglex", "MIT", "https://github.com/hahwul/smugglex"),
          ("web-cache-vulnerability-scanner", "wcvs", "Apache-2.0", "https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner"),
          ("invoke-atomic", "invoke-atomic", "MIT", "https://github.com/redcanaryco/invoke-atomicredteam"),
+         ("kubescape", "kubescape", "Apache-2.0", "https://github.com/kubescape/kubescape"),
          # Knight's own recording relay, after the catalog's tools (17B's W1a): its source and licence are h11's.
          ("proxy", "proxy", "MIT", "https://github.com/python-hyper/h11"))
 # The tools this install verifies against a pinned signer, and the ones it takes exempt by name with no identity.
-VERIFIED, EXEMPT = ("nmap", "naabu", "nuclei", "web-cache-vulnerability-scanner"), ("zap", "playwright", "scrapling", "garak", "mcp-scan",
-                                                                         "pyrit", "smugglex", "stealth", "proxy")
-# The screen's tools this install refuses in words, fetching and building nothing: nobody agreed to invoke-atomic, and the calls of
-# rea, ghidra and re-identify run on a Mac alone, so on this Linux runner each waits until it is asked for by name.
-REFUSED = ("invoke-atomic", "rea", "ghidra", "re-identify")
+VERIFIED, EXEMPT = ("nmap", "naabu", "nuclei", "web-cache-vulnerability-scanner", "tshark", "kubescape"), ("zap", "playwright", "scrapling", "jwt_tool", "garak", "mcp-scan",
+                                                                         "pyrit", "smugglex", "invoke-atomic", "zeek", "stealth", "proxy")
+# The screen's tools this install refuses in words, fetching and building nothing: the calls of rea, ghidra and
+# re-identify run on a Mac alone, so on this Linux runner each waits until it is asked for by name.
+REFUSED = ("rea", "ghidra", "re-identify")
 LOCK_HASH = re.compile(r"^Lock hash: ([0-9a-f]{64})$", re.MULTILINE)
 
 

@@ -1,9 +1,9 @@
 """The test accounts a scope lists: the sealed source name of an account's handle, and whether a call's account is
-listed for its target (src/knight/accounts.py). M3b part 5. Failed before: the module did not exist."""
+listed for its target (src/knight/accounts.py). Failed before: the module did not exist."""
 
 import pytest
 
-from knight import accounts, naming, records
+from knight import accounts, accountsource, naming, records
 
 ACCOUNT = {"id": "customer", "target": "juice-shop.lab.test", "role": "customer", "credential_ref": "juice-customer"}
 SCOPE = {"accounts": [
@@ -79,3 +79,17 @@ def test_a_host_name_with_two_trailing_dots_or_not_ascii_is_not_listed():
     assert naming.canonical_target("juice-shop.lab.test..") != "juice-shop.lab.test"
     assert not accounts.listed(SCOPE, "customer", "juice-shop.lab.test..")
     assert not accounts.listed(SCOPE, "customer", "juice-shop.lab.tеst")
+
+
+@pytest.mark.parametrize("lane, tool, name, kind", accountsource.ROUTES)
+def test_only_a_password_is_counted_as_a_sign_in_and_asked_to_be_shown_first(lane, tool, name, kind, monkeypatch):
+    """An SSH key, a Caldera key and a cloud token pass the account route too, and no account call can show that one works. Failed
+    before: every Atomic test over SSH and every Caldera import was refused until an account call had shown a password it does not
+    have, and two of them that ended done locked the account."""
+    call = {"engagement": "e", "lane": lane, "tool": tool, "profile": name, "account": "a"}
+    entries = [{"seq": 1, "kind": "tool_key", "data": {}}]
+    monkeypatch.setattr(accounts.toolkey, "live_keys", lambda found: {"source": "k" * 8})
+    monkeypatch.setattr(accounts, "sealed_source", lambda *a: "source")
+    password = kind == accounts.PASSWORD
+    assert (accounts.unshown(call, {}, entries) is None) is (not password or name == accounts.PROVING)
+    assert accounts.key_ids({"credential_key_id": "k" * 8}, call) == (["k" * 8] * accounts.tries(call) if password else None)

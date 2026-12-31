@@ -48,8 +48,8 @@
           "then": { "required": ["techniques"] }
         },
         {
-          "$comment": "A scope lists at least one target unless its artifacts block lists at least one artifact (docs/scope.md, Artifacts).",
-          "if": { "properties": { "artifacts": { "maxItems": 0 } } },
+          "$comment": "A scope lists at least one target unless its artifacts block lists at least one artifact or its cluster_files at least one file (docs/scope.md, Artifacts and Cluster files).",
+          "if": { "properties": { "artifacts": { "maxItems": 0 }, "cluster_files": { "maxItems": 0 } } },
           "then": { "properties": { "targets": { "minItems": 1 } } }
         }
       ],
@@ -70,16 +70,48 @@
         "targets": {
           "type": "array",
           "items": { "$ref": "#/$defs/entry" },
-          "description": "At least one entry, unless the artifacts block lists an artifact; then the list may be empty."
+          "description": "At least one entry, unless the artifacts block lists an artifact or cluster_files a file; then the list may be empty."
         },
         "artifacts": {
           "type": "array",
           "items": { "$ref": "#/$defs/artifact" },
           "description": "The binaries, firmware images and samples the engagement may read, each by its SHA-256 (docs/scope.md, Artifacts)."
         },
+        "cluster_files": {
+          "description": "The recorded files of Kubernetes clusters a cluster-audit call may read, each by its SHA-256 (docs/scope.md, Cluster files). The operator records a file with their own kubectl; Knight never speaks to the cluster. A self_owned scope alone may list one. cluster is the name the scope gives the cluster, which excluded and flagged_decoys may name; owner_consent_ref is the paper by which its owner agreed, as the operator states it; recorded is the day; system_uid is the uid of the cluster's kube-system namespace, which the file must hold: a scan of a file with another uid files nothing.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["sha256", "cluster", "owner_consent_ref", "recorded", "system_uid"],
+            "additionalProperties": false,
+            "properties": {
+              "sha256": { "$ref": "#/$defs/sha256" },
+              "cluster": { "$ref": "#/$defs/entry" },
+              "owner_consent_ref": { "$ref": "#/$defs/nonempty" },
+              "recorded": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+              "system_uid": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" }
+            }
+          }
+        },
         "excluded": { "$ref": "#/$defs/entries" },
         "flagged_decoys": { "$ref": "#/$defs/entries" },
         "capture": { "$ref": "#/$defs/entries", "description": "Segments where capture class tools may run." },
+        "capture_sensors": {
+          "description": "The sensors that record the capture segments (M6): each one Docker daemon, named here, on its host and with the id it gives itself, recording one network interface, for the segments it lists, each of which the capture list names. A capture call runs only on the sensor it names, for a target in a segment that sensor lists, and nothing else runs on a sensor's daemon. A name is lower case letters, digits and hyphens, starting with a letter, and is never lanes, knight-net, knight-re or unnamed. An interface starts with a letter and is never any, which records every interface of the host, nor a source that is no network interface, such as nflog, nfqueue, usbmon, bluetooth or dbus-system. Signing refuses two sensors with one name and one segment two sensors list.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "host", "daemon_id", "interface", "segments"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,30}$", "not": { "enum": ["lanes", "knight-net", "knight-re", "unnamed"] } },
+              "host": { "$ref": "#/$defs/entry" },
+              "daemon_id": { "type": "string", "pattern": "^[A-Za-z0-9:-]{1,128}$", "description": "The id the sensor's Docker daemon gives itself, as docker info prints it. A daemon that answers with another id is refused before anything starts on it." },
+              "interface": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9._-]{0,14}$", "not": { "pattern": "^(?:[Aa][Nn][Yy]|(?:nflog|nfqueue|usbmon|bluetooth|dbus-).*)$" } },
+              "segments": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/entry" } }
+            }
+          }
+        },
         "disguise_accepted": { "$ref": "#/$defs/entries", "description": "Targets whose client accepted that Knight's disguised crawl looks like a person's browser, each a hostname, address or range written as in targets. The gate refuses a disguised call to any target no entry matches, as a capture segment matches, and a missing or empty list matches none. Shown in the signing summary and bound into the owner's record, so a change needs a new one." },
         "techniques": {
           "description": "The lane/class pairs the client's rules of engagement allow, such as scout/recon or web/exploit (decision 0030). Required in letter mode, where a call whose pair is not listed is refused; in other modes, leaving it out leaves every class to the other checks. Bound into the owner's record, so a change needs a new one.",
@@ -208,12 +240,58 @@
             }
           }
         },
-        "accounts": {
-          "description": "Test accounts the web and identity lanes sign in as, each with an id, the target it belongs to, a role, a handle naming its sealed credential and an optional typed sign-in step. No field holds a secret. A scope with two entries with one id, or two with one credential_ref, is refused when it is verified and when knight scope sign signs it.",
+        "start_state": {
+          "description": "The state an emulation starts from (M6). assumed_breach: the run begins as the test identities listed, each the id of an accounts entry, as if an attacker already held them. It names accounts ids only, never a secret: the credential stays sealed behind the account's credential_ref.",
+          "type": "object",
+          "required": ["kind", "identities"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "assumed_breach" },
+            "identities": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "type": "string", "pattern": "^[a-z0-9_-]{1,64}$" }
+            }
+          }
+        },
+        "emulation_hosts": {
+          "description": "The hosts the emulate lane may run an Atomic Red Team test on (M6). Each entry is one host the targets list (host, a name or an address, never a range), the addresses a name may resolve to at a call (each one address; a name host lists one or more, an address host none), and ssh_ed25519, the base64 body of the host's own ssh-ed25519 public key, which the session trusts and no other. The gate refuses an emulate call whose target is not a host or address of an entry, and one whose resolved address is not an address of the entry its target names.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["host", "ssh_ed25519"],
+            "additionalProperties": false,
+            "properties": {
+              "host": { "$ref": "#/$defs/entry" },
+              "addresses": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/entry" } },
+              "ssh_ed25519": { "type": "string", "pattern": "^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$" }
+            }
+          }
+        },
+        "caldera_servers": {
+          "description": "The client's Apache Caldera servers the emulate lane's caldera-import may read one operation's results from. Each entry is an id, a target the targets list as written that names one host, a port, the scheme https alone, so the server's KEY header never crosses the network in clear, and account, the id of the one test account whose sealed credential is the server's key. No key names a path, a URL or an operation, and none holds a secret: the operation is a typed input of the call (operation_ref). Knight names a caldera-import call's server from the one entry whose target is the call's target and whose port is its egress_port, and discards a caller's value; the gate refuses an emulate analyze call unless that id names exactly one entry for the call's target and port, over https, and the call names that entry's account, which no other entry names, so an account's key opens its one server alone. A scope with an entry whose target names no one host or is not listed in targets as written, two entries for one port of one host (a name in lower case with one trailing dot removed, an IP address in canonical form), one id twice, an entry whose scheme is not https, an entry whose account is not the id of an entry of accounts or names one whose credential_kind is not caldera_key, or two entries naming one account, is refused when it is verified and when it is signed.",
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["id", "target", "role", "credential_ref"],
+            "required": ["id", "target", "port", "scheme", "account"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$" },
+              "target": { "$ref": "#/$defs/entry" },
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+              "scheme": { "const": "https" },
+              "account": { "type": "string", "pattern": "^[a-z0-9_-]{1,64}$" }
+            }
+          }
+        },
+        "accounts": {
+          "description": "Test accounts the web and identity lanes sign in as, each with an id, the target it belongs to, a role, a handle naming its sealed credential and an optional typed sign-in step; and the accounts that read a cloud provider, whose credential_kind is cloud_token and which name that provider in place of a target. No field holds a secret. A scope with two entries with one id, or two with one credential_ref, is refused when it is verified and when knight scope sign signs it.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "role", "credential_ref"],
             "additionalProperties": false,
             "properties": {
               "id": {
@@ -224,7 +302,12 @@
               },
               "target": {
                 "$ref": "#/$defs/entry",
-                "description": "The target the account belongs to: one of the scope's targets, as scope matching folds a target, a name in lower case with one trailing dot removed and an IP address or range in canonical form. A scope whose account names any other target is refused when it is verified and when it is signed."
+                "description": "The target the account belongs to: one of the scope's targets, as scope matching folds a target, a name in lower case with one trailing dot removed and an IP address or range in canonical form. A scope whose account names any other target is refused when it is verified and when it is signed. Required for every kind of credential but cloud_token, which is refused with one."
+              },
+              "provider": {
+                "type": "string",
+                "enum": ["github"],
+                "description": "The cloud provider a cloud_token account reads, in place of a target. Required with credential_kind cloud_token and refused without it."
               },
               "role": {
                 "type": "string",
@@ -235,6 +318,16 @@
                 "type": "string",
                 "pattern": "^[a-z0-9_-]{1,59}$",
                 "description": "A handle that names the sealed file holding the account's credential in the engagement's key store, never the credential. With the acct- prefix it is a sealed source name, so it is 1 to 59 characters from a-z, 0-9, _ and -."
+              },
+              "credential_kind": {
+                "type": "string",
+                "enum": ["password", "ssh_key", "caldera_key", "cloud_token"],
+                "description": "What the sealed credential is: password (the default when left out), a user name and a password that a sign-in step posts; ssh_key, a user name and an unencrypted Ed25519 private key made for this engagement's test user, which the emulate lane opens a session with; caldera_key, a Caldera server's API key alone, 16 to 4096 bytes of printable ASCII with no space, quotation mark, apostrophe, ampersand, plus sign, angle bracket, square bracket or backslash, which caldera-import sends to the one caldera_servers entry naming the account; or cloud_token, the credential that reads the account's provider for the cloud_subjects row naming the account, which is a stand-in for Knight's own tests alone until its vault signer is built. Each reader opens its own kind alone."
+              },
+              "ssh_user": {
+                "type": "string",
+                "pattern": "^(?!root$)[a-z_][a-z0-9_-]{0,31}$",
+                "description": "The login name an ssh_key account signs in to its target as, which the signing summary shows: a lower case letter or an underscore, then up to 31 characters from a-z, 0-9, _ and -, and never root. Required with credential_kind ssh_key and refused without it. The sealed credential must hold the same name."
               },
               "lockout_after": {
                 "type": "integer",
@@ -289,7 +382,25 @@
                   }
                 }
               }
-            }
+            },
+            "allOf": [
+              {
+                "if": { "required": ["credential_kind"], "properties": { "credential_kind": { "const": "ssh_key" } } },
+                "then": { "required": ["ssh_user"] }
+              },
+              {
+                "if": { "required": ["ssh_user"] },
+                "then": { "required": ["credential_kind"], "properties": { "credential_kind": { "const": "ssh_key" } } }
+              },
+              {
+                "if": { "required": ["credential_kind"], "properties": { "credential_kind": { "const": "cloud_token" } } },
+                "then": { "required": ["provider"], "allOf": [{ "not": { "required": ["target"] } }, { "not": { "required": ["signin"] } }] }
+              },
+              {
+                "if": { "not": { "required": ["credential_kind"], "properties": { "credential_kind": { "const": "cloud_token" } } } },
+                "then": { "required": ["target"], "not": { "required": ["provider"] } }
+              }
+            ]
           }
         },
         "assets": {
@@ -445,6 +556,23 @@
             }
           }
         },
+        "token_checks": {
+          "description": "Where a jwt_tool live call sends its tokens and what an authorized reply holds: a call names one entry by id and never carries the path or the canary itself, and a call whose scheme or port is not the entry's is refused, so the operator's token goes nowhere the signer did not write. scope.token_check_problem also holds the target to a host name or an IPv4 address the targets list exactly once.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "target", "scheme", "port", "path", "canary"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+              "target": { "type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$" },
+              "scheme": { "type": "string", "enum": ["http", "https"] },
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+              "path": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^/(\\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?$" },
+              "canary": { "type": "string", "pattern": "^[A-Za-z0-9@._+-]{4,64}$" }
+            }
+          }
+        },
         "briefs": {
           "description": "Typed facts about the organization under test that an attacker model may read beside an objective, so the requests it writes fit the target; a brief never changes the objective or what counts as a finding. Each entry is an id and at least one other field. No field is free text and no field can name a person: domain is a host name the targets list, written in lower case with no trailing dot; sector, region and size are closed words; founded is a year from 1800 to 2100; organization equals one entry of osint.subjects.organizations and is printable ASCII with no brace, comma, equals sign or semicolon. Each id names one brief; a repeated id, a domain the targets do not list and an organization the organizations list does not hold are refused when the scope is verified and when it is signed.",
           "type": "array",
@@ -512,7 +640,7 @@
           }
         },
         "capture_consent": {
-          "description": "Planned. The network owner's consent for each capture segment.",
+          "description": "The network owner's consent for each capture segment, which the capture list names, and how much of each packet a capture call there may keep. keep first_128_bytes, the default, is a snapshot length, not headers alone: past the Ethernet, IP and TCP headers it keeps 62 to 74 bytes of each packet's content, which holds short messages whole, FTP, POP3 and IMAP logins, SMTP AUTH PLAIN, telnet keystrokes and a short Basic header among them. keep full keeps whole packets. Either way the consent covers the credentials a capture holds. A capture call on a segment with no consent is refused, and so is one that keeps more than its segment's consent covers. Signing refuses two consents for one segment.",
           "type": "array",
           "items": {
             "type": "object",
@@ -520,11 +648,27 @@
             "additionalProperties": false,
             "properties": {
               "segment": { "$ref": "#/$defs/entry" },
-              "owner_consent_ref": { "$ref": "#/$defs/nonempty" }
+              "owner_consent_ref": { "$ref": "#/$defs/nonempty" },
+              "keep": { "enum": ["first_128_bytes", "full"] }
             }
           }
         },
         "osint": { "$ref": "#/$defs/osint" },
+        "cloud_subjects": {
+          "description": "The cloud accounts, tenants and organizations the cloud-audit lane may read: each names its provider, its id, the one host its read reaches and the test account whose credential reads it, one of the scope's accounts with credential_kind cloud_token and the row's provider. Each must also stand in the administrator's root-owned file under [internal] cloud_subjects as provider:id, or sign refuses it and the gate refuses each of its calls; verify checks the row's form alone. The harness sets a cloud-audit call's target to that host and its cloud_account to that account; the gate gives a subject listed twice none.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["provider", "id", "host", "account"],
+            "additionalProperties": false,
+            "properties": {
+              "provider": { "type": "string", "enum": ["github"] },
+              "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" },
+              "host": { "type": "string", "enum": ["api.github.com"], "description": "The one host Knight reads the provider from: api.github.com for github." },
+              "account": { "type": "string", "pattern": "^(?!acct-)[a-z0-9_-]{1,64}$" }
+            }
+          }
+        },
         "joust": {
           "description": "The Joust (milestone M4): how knight joust ingest judges each step against a host sensor's alerts. alert_priority is the Falco priority at or above which a matched alert makes a step alerted; a matched alert below it makes the step logged_silent. Signed with the rest of the scope; without it, knight joust ingest refuses and never guesses a threshold.",
           "type": "object",
@@ -552,7 +696,7 @@
           "enum": [[4], [4, 6]]
         },
         "web_daemon": {
-          "description": "The Docker daemon this engagement's web calls run on: lanes, the lanes daemon every other lane runs on, or knight-net, the confined VM of decision 0020 as amended. Absent reads lanes. Signed with the rest of the scope, so the harness reads it before any Docker command and nothing a target, a tool or a model writes can move it. No lane but web ever runs on knight-net.",
+          "description": "The Docker daemon this engagement's web calls run on: lanes, the lanes daemon every other lane runs on, or knight-net, the confined VM of decision 0020 as amended. Absent reads lanes. Signed with the rest of the scope, so the harness reads it before any Docker command and nothing a target, a tool or a model writes can move it. Identity exploit class work runs only on knight-net too, planned there under this key; no other lane's work runs there.",
           "type": "string",
           "enum": ["lanes", "knight-net"]
         },

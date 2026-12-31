@@ -328,10 +328,10 @@ def table_problems(doc: Any, kinds: Sequence[str]) -> list[str]:
     if not isinstance(doc, dict) or list(doc) != ["verification"]:
         return [f"{TABLE_PATH}: the file holds one top-level key, verification"]
     body = doc["verification"]
-    if (not isinstance(body, dict) or not {"version", "web"} <= set(body) <= {"version", "web", "ai", "mcp", "mcp_fuzz", "scout", "web_checks", RACE_PART}
+    if (not isinstance(body, dict) or not {"version", "web"} <= set(body) <= {"version", "web", "ai", "mcp", "mcp_fuzz", "scout", "infra", "identity", "capture", "cloud", "web_checks", RACE_PART}
             or type(body["version"]) is not int or body["version"] < 1):
-        return [f"{TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai, mcp, mcp_fuzz, scout, web_checks and race "
-                "(verify/ai.py, verify/mcp.py, verify/mcp_fuzz.py, verify/scout.py and verify/web_checks.py check the first five, race_problems below the last)"]
+        return [f"{TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai, mcp, mcp_fuzz, scout, web_checks, infra, identity, capture, cloud and race "
+                "(verify/ai.py, verify/mcp.py, verify/mcp_fuzz.py, verify/scout.py, verify/web_checks.py, verify/infra.py, verify/identity.py, verify/capture.py and verify/cloud.py check the first nine, race_problems below the last)"]
     if RACE_PART in body:
         return race_problems(body[RACE_PART]) + table_problems({"verification": {k: v for k, v in body.items() if k != RACE_PART}}, kinds)
     web = body["web"]
@@ -365,8 +365,8 @@ def _checked(root: Path) -> tuple[dict[str, Any], tuple[str, ...]]:
 
 def load(root: Path) -> tuple[dict[str, Any], tuple[str, ...]]:
     """The web part of the table under `root`, its version and web rows, and the finding schema's criteria kinds it was
-    checked against; VerifyError says what is wrong. The ai, mcp, mcp_fuzz, scout and web_checks rows (verify/ai.py,
-    verify/mcp.py, verify/mcp_fuzz.py, verify/scout.py and verify/web_checks.py) and the race rows (race_table) are left out, so the web part's hash is the
+    checked against; VerifyError says what is wrong. Every other lane's part of the table
+    and the race rows (race_table) are left out, so the web part's hash is the
     one every web verdict carried before they came."""
     doc, kinds = _checked(root)
     body = doc["verification"]
@@ -1025,7 +1025,7 @@ def fixture_problems(folder: Path) -> list[str]:
 RACE_PART = "race"
 RACE_ROW_KEYS = {"method", "path", "success", "refused"}
 RACE_SUCCESS_KEYS = {"status_is", "marker"}  # status_is required, marker optional
-# A race row may also name a read of the action's recorded uses (D4 A): `uses`,
+# A race row may also name a read of the action's recorded uses: `uses`,
 # the origin form path the race tool sends a GET of one second before the burst and one second after it, and the member
 # of its JSON reply that holds the count (containers/replay/replay.py USES_FLAG and USES_MEMBER). The harness fills it into the
 # race call's command line (race_uses), so the argument hash binds both GETs, and the judge then reads both counts.

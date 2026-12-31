@@ -127,7 +127,7 @@ from knight import relaycall as krelay
 REAL_WHICH = shutil.which
 # The address the fake daemon reports for every guard on its network, by family, as guard.source_address reads it.
 SOURCE_ADDRESSES = {4: "172.18.0.250", 6: "fd00:db8::250"}
-# OOM-FC (M1/L2): the default for the holder's count knob. Left at this sentinel, a tool call's `counted` is derived
+# OOM-FC: the default for the holder's count knob. Left at this sentinel, a tool call's `counted` is derived
 # from its memory record, so a kill Docker recorded is one the hierarchical parent counts too (counted True) and a clean
 # record reads counted False; the fake then never reports the impossible oom_killed True with counted False. A test sets
 # holder_count to True (the lost case), False, or None with a why (an unreadable count) to drive the other verdicts.
@@ -781,7 +781,7 @@ class FakeBackend:
         if why:
             return container.Outcome(stopped=why)
         # As Docker.run: a none spec has no network and no guard, so none starts and none is removed.
-        guarded = isolation.mode != container.NONE
+        guarded = isolation.mode not in (container.NONE, container.SENSOR)
         if guarded:
             port = isolation.port
             if port is not None and (type(port) is not int or not 1 <= port <= 65535):
@@ -845,7 +845,7 @@ class FakeBackend:
             if not why and commit is not None:
                 # As Docker.run: the call's commit, after the stop check and handed its source address, then the stop
                 # asked once more before the tool.
-                why = commit(source=self._source(isolation, run, step) if guarded else {"address": None, "reason": container.NO_SOURCE})
+                why = commit(source=self._source(isolation, run, step) if guarded else {"address": None, "reason": container.SENSOR_SOURCE if isolation.mode == container.SENSOR else container.NO_SOURCE})
                 if not why:
                     why = ask(True)
             if not why:
@@ -986,7 +986,7 @@ class FakeBackend:
         outcome.relay, outcome.relay_guard, outcome.browse_guard = relay_report, relay_guard, browse_guard
         if proc is not None:
             outcome.memory = self.memory(run, proc.returncode)
-            # OOM-FC (M1/L2): the parent's count joins Docker's own record, as container.Docker._run attaches it. A name
+            # OOM-FC: the parent's count joins Docker's own record, as container.Docker._run attaches it. A name
             # lookup always reads a clean, fresh parent (counted False). For a tool, the count is derived from the record
             # when the knob is left at DERIVE_COUNT (a kill Docker recorded the hierarchical parent counts too, a clean
             # record reads False), so the fake never reports oom_killed True with counted False; the knob forces the lost

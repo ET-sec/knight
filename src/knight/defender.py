@@ -4,8 +4,9 @@ Knowledge (ATT&CK) Navigator layer, and the calls as an activity log in comma se
 `layer` reads a verified audit chain up to one head and nothing else: no record, no evidence, no key, no file, no
 environment and no clock. Of each step it takes the newest `joust_verdict` entry (joust.newest, so a verdict a newer
 one supersedes counts for nothing) and the technique ids of the `call` entry that verdict names, as the run loop
-copied them from the profile (`attack_ids`). Each technique gets one object, scored and colored by the least detected
-status among the steps that name it: `invisible`, then `logged_silent`, then `alerted` (WORST_FIRST). A step with no
+wrote them (`attack_ids`: the profile's, or an emulate call's test's own technique, run.tried).
+Each technique gets one object, scored and colored by the least detected status among the steps that name it:
+`invisible`, then `logged_silent`, then `alerted` (WORST_FIRST). A step with no
 verdict adds nothing, so a technique no judged step names is absent. Its comment counts the steps by status and, when
 above 0 over those steps, the counts a status alone would hide (`_hidden`): matched alerts another step also matched,
 and alerts in a step's window that the status does not count, with the highest priority among them, in the words
@@ -31,7 +32,8 @@ call with no outcome at that head (audit.no_outcome_starts) but an OSINT lookup'
 the LOG_COLUMNS: the entry number, the entry's own Coordinated Universal Time (UTC) time, and the call's lane, tool,
 profile, target, resolved address, source address, technique ids, status and failure class, each read from that
 entry, with the status word of the step's newest `joust_verdict` entry and the counts a status alone would hide from
-the same entry (HIDDEN_COLUMNS: whole numbers and Falco priority names). A replay verdict, an open source
+the same entry (HIDDEN_COLUMNS: whole numbers and Falco priority names), and last, for a cloud-audit call alone, the
+cloud account it asked for, whose target is the provider's one host for every account. A replay verdict, an open source
 intelligence (OSINT) lookup and every other entry kind but such a start is no row, and the start of an OSINT lookup
 (audit.is_lookup) is no row either, since it asked a public source and never the client's target. The row of a start
 carries what its `call_started` entry records, its `address` as the resolved address, and the status STARTED_NO_OUTCOME; it has no
@@ -53,7 +55,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from knight import audit, failure, joust, output
+from knight import actors, audit, failure, joust, output
 from knight.parse import FALCO_PRIORITIES, FALCO_RANK, MAX_FIELD
 
 # The Navigator layer format this module writes, and the oldest Navigator release that reads it (the layer format
@@ -181,13 +183,33 @@ def _comment(counts: dict[str, int], hidden: list[dict[str, Any]]) -> str:
     return said
 
 
-def layer(entries: list[dict[str, Any]], pinned: dict[str, Any]) -> Layer:
-    """The Navigator layer of a verified chain at the head `pinned` (`head`), from the newest verdict of each step."""
-    cut = _upto(entries, pinned)
+def _plan_of(data: dict[str, Any]) -> str | None:
+    """The hash of the plan a call entry's data names (decision.plan_ref, as run.execute writes it), or None for a call that
+    names none or names one out of its form."""
+    ref = data.get("plan")
+    sha = ref.get("sha256") if isinstance(ref, dict) else None
+    return sha if isinstance(sha, str) and SHA256.fullmatch(sha) else None
+
+
+def plan_of(data: Any) -> str | None:
+    """`_plan_of` for any entry's data."""
+    return _plan_of(data) if isinstance(data, dict) else None
+
+
+def named_techniques(entry: Any) -> set[str]:
+    """The technique ids a `call` entry names in the form of one; none for any other entry."""
+    found = _ids(entry)
+    return found[0] if found is not None else set()
+
+
+def _counted_steps(cut: list[dict[str, Any]]) -> tuple[list[tuple[str, set[str], dict[str, Any], str, str | None]], int, int]:
+    """The newest verdict of each step of `cut` that the Joust judges, as (status, the technique ids of its call entry,
+    the counts its status alone would hide, its call entry's lane or NO_LANE, the plan its call names), in chain order; then the verdicts dropped whole (a status outside
+    joust.STATUSES, or a call entry that is missing, newer than the verdict or no judged step) and the ids dropped
+    alone. The one reading `layer` and `score` share."""
     judged = _judged(cut)
-    by_technique: dict[str, dict[str, int]] = {}
-    hidden_by: dict[str, list[dict[str, Any]]] = {}
-    steps = dropped_verdicts = dropped_ids = 0
+    counted: list[tuple[str, set[str], dict[str, Any], str, str | None]] = []
+    dropped_verdicts = dropped_ids = 0
     for verdict in joust.newest(cut):
         data = verdict["data"]
         status, seq = data.get("status"), data["call_entry"]
@@ -196,9 +218,21 @@ def layer(entries: list[dict[str, Any]], pinned: dict[str, Any]) -> Layer:
             dropped_verdicts += 1
             continue
         kept, bad = found
-        steps += 1
         dropped_ids += bad
-        hidden = _hidden(data)
+        lane = cut[seq]["data"].get("lane")
+        counted.append((str(status), kept, _hidden(data), lane if isinstance(lane, str) and actors.NAME_WORD.fullmatch(lane) else NO_LANE,
+                        _plan_of(cut[seq]["data"])))
+    return counted, dropped_verdicts, dropped_ids
+
+
+def layer(entries: list[dict[str, Any]], pinned: dict[str, Any]) -> Layer:
+    """The Navigator layer of a verified chain at the head `pinned` (`head`), from the newest verdict of each step."""
+    cut = _upto(entries, pinned)
+    by_technique: dict[str, dict[str, int]] = {}
+    hidden_by: dict[str, list[dict[str, Any]]] = {}
+    counted, dropped_verdicts, dropped_ids = _counted_steps(cut)
+    steps = len(counted)
+    for status, kept, hidden, _lane, _plan in counted:
         for technique in kept:
             counts = by_technique.setdefault(technique, dict.fromkeys(joust.STATUSES, 0))
             counts[str(status)] += 1
@@ -233,9 +267,281 @@ def summary(built: Layer) -> str:
             f"with a status Knight does not write or no judged step, and {built.dropped_ids} ids that are not technique ids")
 
 
+# --- the per-profile Joust score --------------------------------------------------------
+# An adversary profile's technique list scored against the chain: for each listed technique, in the list's order, the
+# least detected status among the steps whose call entry names it (WORST_FIRST, as the layer colors it), or NO_VERDICT
+# when no judged step with a verdict names it; and over the steps that name at least one listed technique, how many
+# hold each status. It reads what `layer` reads, through the same checks (_counted_steps), and nothing else, and it is
+# a read: no file, no chain entry. A technique matches by its id exactly, so a listed T1059 is not met by a step that
+# names T1059.004 alone. This module is one no planning or advising module may import (scripts/check_repo.py
+# check_joust_blind, a root of its blind_modules, in every import form; tests/test_joust_blind.py), so
+# the score cannot rank the next plan's steps.
+NO_VERDICT = "no_verdict"
+PROFILE_EMPTY = "the profile lists no technique"
+PROFILE_BAD_ID = "the profile lists an id that is not a technique id (T and four digits, then a dot and three digits or nothing)"
+PROFILE_REPEATED = "the profile lists one technique twice"
+PROFILE_MAX = 512
+# The lane of a step whose call entry holds none that reads as a lane name; the parentheses keep it apart from every lane.
+NO_LANE = "(no lane)"
+# The adversary profile itself may give the list. It is read from the chain, where each
+# `knight plan --emulate` entry holds the actor it planned under inputs.emulation.actor (its id, its file's SHA-256 and
+# its steps), and never from actors/, so an actor file edited after the plan moves no score and whoever holds the chain
+# can recompute one. These two words are decision.PLAN and plan.EMULATION, held equal by a test: this module imports no
+# planning module.
+PLAN_KIND, EMULATION = "plan", "emulation"
+ACTOR_BAD_ID = "an actor id is a lower-case letter, then up to 47 lower-case letters, digits or dashes"
+ACTOR_UNPLANNED = "no plan of this engagement recorded that actor by this head; plan it with knight plan --emulate, or list the techniques with --technique"
+ACTOR_TWO_FORMS = ("this engagement's plans recorded that actor in two forms, from two versions of its file, so no one list is its "
+                   "profile; read the score with --at before the second plan, or list the techniques with --technique")
+ACTOR_FORM = ("the actor this engagement's plan recorded is not a file hash, steps that each name a technique and a lane, and "
+              "techniques not run with a reason Knight knows")
+# A step counts for the profile only when its call names one of the plans that recorded the profile: a test
+# run by hand, or for another plan, shows nothing of a run of this one, so it is counted apart and said.
+ELSEWHERE_WORDS = "steps with a verdict that name a listed technique are of no plan of this profile, so they are not counted"
+# Steps another tool ran and Knight only imported hold no step of the Joust, so the score says so rather than count none. Those of a
+# finished caldera-import are told apart as `derived`: counts its call entry holds
+# (run.imported_steps), never mixed with a verdict, since a step, its host and its end are the server's word alone.
+IMPORT = ("emulate", "caldera-import")
+DERIVED = "derived"
+DERIVED_WORDS = ("That is Caldera's word: Knight saw none of these steps, asked no sensor about them and ties none to a host or to a plan, so "
+                 "none of them is a verdict")
+IMPORTED = "not_scored"
+IMPORTED_WORDS = "steps imported from another tool's run are not scored"
+
+
+@dataclass(frozen=True)
+class Actor:
+    """The adversary profile an engagement's plans recorded: its id, its file's SHA-256, the techniques and the lanes its
+    steps name, each once, in the order of the steps, each technique Knight never runs with its reason, and the hash of
+    each plan that recorded it."""
+
+    id: str
+    sha256: str
+    techniques: tuple[str, ...]
+    lanes: tuple[str, ...]
+    not_run: tuple[tuple[str, str], ...] = ()
+    plans: tuple[str, ...] = ()
+
+
+def recorded_actor(entries: list[dict[str, Any]], pinned: dict[str, Any], actor_id: str) -> Actor:
+    """The one form of `actor_id` that the plans of a verified chain recorded up to the head `pinned` (`head`). An actor no
+    plan recorded, one recorded in two forms and one out of its form are each refused in fixed words."""
+    if not isinstance(actor_id, str) or actors.ID.fullmatch(actor_id) is None:
+        raise DefenderError(ACTOR_BAD_ID)
+    held: list[dict[str, Any]] = []
+    plans: list[str] = []
+    for entry in _upto(entries, pinned):
+        if entry.get("kind") != PLAN_KIND:
+            continue
+        node = entry.get("data")
+        for key in ("inputs", EMULATION, "actor"):
+            node = node.get(key) if isinstance(node, dict) else None
+        if isinstance(node, dict) and node.get("id") == actor_id:
+            if node not in held:
+                held.append(node)
+            sha = entry["data"].get("sha256")
+            if isinstance(sha, str) and SHA256.fullmatch(sha):
+                plans.append(sha)
+    if not held:
+        raise DefenderError(ACTOR_UNPLANNED)
+    if len(held) > 1:
+        raise DefenderError(ACTOR_TWO_FORMS)
+    sha256, steps = held[0].get("sha256"), held[0].get("steps")
+    if not isinstance(sha256, str) or SHA256.fullmatch(sha256) is None or not isinstance(steps, list) or not steps:
+        raise DefenderError(ACTOR_FORM)
+    for step in steps:
+        technique, lane = (step.get("technique"), step.get("lane")) if isinstance(step, dict) else (None, None)
+        if (not isinstance(technique, str) or ATTACK_ID.fullmatch(technique) is None
+                or not isinstance(lane, str) or actors.NAME_WORD.fullmatch(lane) is None):
+            raise DefenderError(ACTOR_FORM)
+    never = held[0].get("not_run", [])
+    if not isinstance(never, list):
+        raise DefenderError(ACTOR_FORM)
+    not_run = []
+    for entry in never:
+        technique, reason = (entry.get("technique"), entry.get("reason")) if isinstance(entry, dict) else (None, None)
+        if (not isinstance(technique, str) or ATTACK_ID.fullmatch(technique) is None
+                or not isinstance(reason, str) or reason not in actors.NOT_RUN):
+            raise DefenderError(ACTOR_FORM)
+        not_run.append((technique, reason))
+    return Actor(actor_id, sha256, tuple(dict.fromkeys(s["technique"] for s in steps)), tuple(dict.fromkeys(s["lane"] for s in steps)),
+                 tuple(not_run), tuple(dict.fromkeys(plans)))
+
+
+@dataclass(frozen=True)
+class Score:
+    """A profile's score at one head: each listed technique with its status and its steps' counts, the counts of each
+    status over the steps that name a listed technique, the steps with a verdict that name none, what `layer` would
+    drop, the counts of each status over the same steps by the lane of their call entries, one row a lane by name, and
+    the steps that name a listed technique and are of none of the plans the score was asked for."""
+
+    head: dict[str, Any]
+    techniques: list[dict[str, Any]]
+    counts: dict[str, int]
+    steps: int
+    outside: int
+    dropped_verdicts: int
+    dropped_ids: int
+    lanes: list[dict[str, Any]]
+    elsewhere: int = 0
+    imported: dict[str, Any] | None = None
+
+
+def _whole(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _import_held(held: Any) -> bool:
+    """Whether an entry's `imported` is of the form run.imported_steps writes."""
+    if (not isinstance(held, dict) or held.get("basis") != DERIVED or not isinstance(held.get("operation"), str)
+            or not all(_whole(held.get(key)) for key in ("steps", "unnamed", "left_out"))):
+        return False
+    rows = held.get("techniques")
+    if not isinstance(rows, list) or not all(isinstance(row, dict) and isinstance(row.get("technique"), str) and ATTACK_ID.fullmatch(row["technique"])
+                                             and _whole(row.get("steps")) and _whole(row.get("succeeded")) and row["succeeded"] <= row["steps"] for row in rows):
+        return False
+    return len({row["technique"] for row in rows}) == len(rows) and sum(row["steps"] for row in rows) + held["unnamed"] <= held["steps"]
+
+
+def _imported(cut: list[dict[str, Any]], techniques: list[str]) -> dict[str, Any] | None:
+    """What the finished imports of `cut` say of the listed techniques, or None when there is none: how many operations and
+    steps, each listed technique they name with its steps and those Caldera calls a success, and the steps that name another
+    technique (`outside`), those with no technique id (`unnamed`), and how many techniques an entry had no room for (`left_out`),
+    since a listed one may be among them. An operation imported again counts once, by its newest import. One off its form is `unread`."""
+    newest: dict[tuple[str, str], dict[str, Any]] = {}
+    unread = 0
+    for entry in cut:
+        data = entry.get("data")
+        if entry.get("kind") != "call" or not isinstance(data, dict) or (data.get("lane"), data.get("tool")) != IMPORT or data.get("status") != "done":
+            continue
+        held = data.get("imported")
+        if isinstance(held, dict) and _import_held(held):
+            newest[(str(data.get("target")), held["operation"])] = held
+        elif held is not None:
+            unread += 1
+    if not newest and not unread:
+        return None
+    rows = [row for held in newest.values() for row in held["techniques"]]
+    told = [{"technique": t, **{key: sum(row[key] for row in rows if row["technique"] == t) for key in ("steps", "succeeded")}}
+            for t in techniques if any(row["technique"] == t for row in rows)]
+    return {"basis": DERIVED, "operations": len(newest), "steps": sum(held["steps"] for held in newest.values()), "techniques": told,
+            "outside": sum(row["steps"] for row in rows if row["technique"] not in techniques),
+            **{key: sum(held[key] for held in newest.values()) for key in ("unnamed", "left_out")}, "unread": unread}
+
+
+def score(entries: list[dict[str, Any]], pinned: dict[str, Any], techniques: list[str], plans: tuple[str, ...] | None = None) -> Score:
+    """The per-profile score of a verified chain at the head `pinned` (`head`) for the profile's `techniques`. With `plans`,
+    the hashes of the plans that recorded the profile (Actor.plans), a step counts only when its call names one of them, and
+    any other step that names a listed technique is counted in `elsewhere` alone. None counts every step."""
+    if not techniques:
+        raise DefenderError(PROFILE_EMPTY)
+    if len(techniques) > PROFILE_MAX:
+        raise DefenderError(f"the profile lists more than {PROFILE_MAX} techniques")
+    if any(not isinstance(t, str) or ATTACK_ID.fullmatch(t) is None for t in techniques):
+        raise DefenderError(PROFILE_BAD_ID)
+    if len(set(techniques)) != len(techniques):
+        raise DefenderError(PROFILE_REPEATED)
+    cut = _upto(entries, pinned)
+    counted, dropped_verdicts, dropped_ids = _counted_steps(cut)
+    listed = set(techniques)
+    by_technique = {technique: dict.fromkeys(joust.STATUSES, 0) for technique in techniques}
+    counts = dict.fromkeys(joust.STATUSES, 0)
+    by_lane: dict[str, dict[str, int]] = {}
+    steps = outside = elsewhere = 0
+    for status, kept, _hidden_counts, lane, plan in counted:
+        named = kept & listed
+        if not named:
+            outside += 1
+            continue
+        if plans is not None and plan not in plans:
+            elsewhere += 1
+            continue
+        steps += 1
+        counts[status] += 1
+        by_lane.setdefault(lane, dict.fromkeys(joust.STATUSES, 0))[status] += 1
+        for technique in named:
+            by_technique[technique][status] += 1
+    rows = []
+    for technique in techniques:
+        held = by_technique[technique]
+        worst = next((status for status in WORST_FIRST if held[status]), NO_VERDICT)
+        rows.append({"technique": technique, "status": worst, "steps": sum(held.values()), "counts": held})
+    return Score({"seq": pinned["seq"], "hash": pinned["hash"]}, rows, counts, steps, outside, dropped_verdicts, dropped_ids,
+                 [{"lane": lane, "steps": sum(by_lane[lane].values()), "counts": by_lane[lane]} for lane in sorted(by_lane)], elsewhere, _imported(cut, techniques))
+
+
+def _named(actor: Actor) -> int:
+    """How many techniques the profile names, each once: its steps' and those Knight never runs."""
+    return len({*actor.techniques, *(technique for technique, _reason in actor.not_run)})
+
+
+def score_document(built: Score, actor: Actor | None = None) -> dict[str, Any]:
+    """The score as data for `knight joust score --json`: fixed words, technique ids, lane names, whole numbers and the
+    head, with the actor's id, file hash, lanes and count of all it names when its techniques came from `actor`."""
+    covered = sum(1 for row in built.techniques if row["status"] != NO_VERDICT)
+    alerted = sum(1 for row in built.techniques if row["status"] == "alerted")
+    return {"head": built.head, "techniques": built.techniques, "listed": len(built.techniques), "with_verdict": covered,
+            "alerted": alerted, "steps": built.steps, "counts": built.counts, "outside": built.outside,
+            "dropped_verdicts": built.dropped_verdicts, "dropped_ids": built.dropped_ids, "lanes": built.lanes, "elsewhere": built.elsewhere,
+            "imported_steps": IMPORTED if built.imported is None else DERIVED, **({"imported": built.imported} if built.imported is not None else {}),
+            **({"actor": {"id": actor.id, "sha256": actor.sha256, "lanes": list(actor.lanes), "named": _named(actor),
+                          "not_run": [{"technique": technique, "reason": reason} for technique, reason in actor.not_run]}} if actor is not None else {})}
+
+
+def _held(counts: dict[str, int]) -> str:
+    return ", ".join(f"{counts[status]} {status}" for status in joust.STATUSES if counts[status]) or "no step"
+
+
+def _plural(n: int, one: str) -> str:
+    return f"{n} {one}{'' if n == 1 else 's'}"
+
+
+def _imported_lines(built: Score) -> list[str]:
+    """What the imports say, in fixed words: whose word it is first, then a line for each listed technique they name."""
+    told = built.imported
+    if told is None:
+        return []
+    lines = []
+    if told["operations"]:
+        lines = [f"  {DERIVED}: Caldera reports {_plural(told['steps'], 'step')} in {_plural(told['operations'], 'operation')}, and {len(told['techniques'])} of the "
+                 f"{len(built.techniques)} techniques above are among them. {DERIVED_WORDS}",
+                 *(f"  {row['technique']:<10} {DERIVED:<13} {_plural(row['steps'], 'step')} Caldera reports, {row['succeeded']} of them a success" for row in told["techniques"])]
+    if told["left_out"] or told["unnamed"]:
+        lines.append(f"  not told apart: {_plural(told['left_out'], 'technique')} past the 512 an import's entry names, and {_plural(told['unnamed'], 'step')} with no "
+                     "technique id, so a listed technique may be among them")
+    if told["unread"]:
+        lines.append(f"  {_plural(told['unread'], 'import')} {'holds' if told['unread'] == 1 else 'hold'} counts Knight does not write, so nothing is said of "
+                     f"{'its' if told['unread'] == 1 else 'their'} steps")
+    return lines
+
+
+def score_lines(built: Score, actor: Actor | None = None) -> list[str]:
+    """The score in fixed words, one line for the profile, then one per technique in the profile's order. With `actor`, a
+    line for it first, then after the techniques one line per lane, the profile's own in its order, and three that say
+    how much of all the profile names has a verdict, what is not counted and what is not scored."""
+    doc = score_document(built)
+    by_status = ", ".join(f"{built.counts[status]} {status}" for status in joust.STATUSES)
+    lines = [f"profile score at audit chain entry {built.head['seq']}: {doc['with_verdict']} of {doc['listed']} techniques have "
+             f"a verdict, {doc['alerted']} alerted; {built.steps} steps name a listed technique ({by_status}); {built.outside} steps "
+             f"with a verdict name none; dropped {built.dropped_verdicts} verdicts and {built.dropped_ids} ids, as the layer drops them"]
+    for row in built.techniques:
+        lines.append(f"  {row['technique']:<10} {row['status']:<13} {_held(row['counts'])}")
+    if actor is None:
+        return lines + _imported_lines(built)
+    lines += [f"  {line}" for line in actors.not_run_lines([{"technique": technique, "reason": reason} for technique, reason in actor.not_run])]
+    by_lane = {row["lane"]: row["counts"] for row in built.lanes}
+    for lane in dict.fromkeys((*actor.lanes, *by_lane)):
+        said = "" if lane in actor.lanes else "; the profile names no step in this lane"
+        lines.append(f"  lane {lane:<18} {_held(by_lane.get(lane, dict.fromkeys(joust.STATUSES, 0)))}{said}")
+    return [f"adversary profile {actor.id}, as this engagement's plan recorded it, file SHA-256 {actor.sha256}", *lines,
+            f"  with a verdict: {doc['with_verdict']} of the {_named(actor)} techniques the profile names; "
+            f"{doc['listed'] - doc['with_verdict']} have none and {_named(actor) - doc['listed']} are never run",
+            f"  {built.elsewhere} {ELSEWHERE_WORDS}", *(_imported_lines(built) or [f"  {IMPORTED_WORDS}"])]
+
+
 # The activity log's columns, in order: the header row names them.
 LOG_COLUMNS = ("entry", "time_utc", "lane", "tool", "profile", "target", "resolved_address", "source_address", "technique_ids",
-               "status", "failure_class", "verdict", *HIDDEN_COLUMNS)
+               "status", "failure_class", "verdict", *HIDDEN_COLUMNS, "cloud_subject")
 # The call entry keys whose text a row copies, by column.
 LOG_TEXT = {"lane": "lane", "tool": "tool", "profile": "profile", "target": "target", "resolved_address": "resolved_address",
             "source_address": "source_address", "status": "status"}
@@ -257,6 +563,11 @@ class Log:
 
     rows: list[list[str]]
     dropped_ids: int
+
+
+def _cloud_subject(data: dict[str, Any]) -> str:
+    """The account a cloud-audit call or start names, whose target is the provider's one host; empty for any other lane's."""
+    return cell(data.get("subject")) if data.get("lane") == "cloud-audit" else ""
 
 
 def cell(value: Any) -> str:
@@ -323,6 +634,7 @@ def log_rows(entries: list[dict[str, Any]], pinned: dict[str, Any]) -> Log:
             # The count cells pass the guard every text cell passes, so the shape check in `_hidden` is not all that
             # keeps a formula out of them.
             **{column: cell(words.get(seq, {}).get(column, "")) for column in HIDDEN_COLUMNS},
+            "cloud_subject": _cloud_subject(data),
         }
         rows.append([by_column[column] for column in LOG_COLUMNS])
     return Log(rows, dropped)
@@ -340,6 +652,7 @@ def _started_row(entry: dict[str, Any], data: dict[str, Any]) -> list[str]:
         "resolved_address": cell(data.get("address")),
         "source_address": cell(source.get("address") if isinstance(source, dict) else None),
         "status": STARTED_NO_OUTCOME,
+        "cloud_subject": _cloud_subject(data),
     }
     return [by_column.get(column, "") for column in LOG_COLUMNS]
 

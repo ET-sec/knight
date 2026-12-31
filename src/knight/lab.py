@@ -16,7 +16,7 @@ by joining its network there. Compose runs with the shell's COMPOSE_
 variables stripped: COMPOSE_PROFILES=injection would otherwise start the
 hostile services on a plain `up`.
 
-Since 3.7a PR2 the network carries IPv6 too: `up` names a second file,
+The network carries IPv6 too: `up` names a second file,
 `lab/compose.ipv6.yaml`, which gives the network a fixed unique local
 address (ULA) /64 and Juice Shop, the decoy and the sink fixed addresses in
 it, and changes nothing else. When the daemon refuses that network's IPv6
@@ -92,12 +92,44 @@ cache behind it and an origin behind that, one image of lab/staging in three
 roles on the one lab network. `up(staging=True)` starts them, and
 lab/answers/staging.yaml says what smugglex and the web cache scanner must
 find there.
+
+The profile `emulate` holds emulate.lab.test, the
+emulate lane's SSH test host with PowerShell 7 as its powershell subsystem,
+and the profile `emulate-keys` the one-shot service that fills its keys
+(lab/emulate-host/README.md). Only `up(emulate=True)`, which `knight lab up
+--emulate` calls, names them, as only `up(joust=True)`, which no command
+calls, names Falco. It makes a fresh Ed25519 host key and client
+key (make_ssh_keys), pipes the host key and the authorized key line to the
+filler on its standard input, keeps the client key and the host's public
+key line owner only in `lab-emulate` under the Knight home (emulate_folder),
+and starts the host, which mounts the volume read only. As with tls, the
+host key sits in the volume until `down`, and a start that fails removes the
+host, the volume and the kept keys at once (_drop_emulate).
+
+The profile `infra` holds the infra lane's three
+targets (lab/infra/README.md): grafana-kev.lab.test, Grafana
+8.2.6 with CVE-2021-43798 (Common Vulnerabilities and Exposures);
+grafana-login.lab.test, Grafana 8.2.7 with its default admin login; and
+couchdb.lab.test, CouchDB 3.2.1 with CVE-2022-24706.
+Each is a third-party image by its index digest, on the lab's internal
+network alone, with a read-only root and no capability. `up(infra=True)`
+starts them with the lab, as `up(agents=True)` starts the agents.
+
+The profile `capture` holds traffic for the capture
+lane to record: login.lab.test, which takes a login in plain text,
+weak-tls.lab.test, which speaks TLS 1.0 with no certificate, and
+login-client.lab.test, which logs in to the first and opens a session to
+the second every two seconds, one image of lab/capture in three roles.
+`up(capture=True)` starts them, and lab/answers/capture.yaml says what must
+be found. No sensor runs in the lab.
 """
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import datetime as dt
+import errno
 import hashlib
 import io
 import ipaddress
@@ -129,6 +161,18 @@ VERIFY = "verify"
 AI = "ai"
 MCP = "mcp"
 AGENTS = "agents"
+# The infra profile (lab/infra/README.md): the infra lane's three targets.
+# Out of PROFILES, as agents is: no CI step starts it until the exit test, and the pinned down line does not name
+# it. down and status name it beside, so `knight lab up --infra` has a teardown. Each service's lab name and the ports
+# its Falco rule watches (lab/falco/knight_lab_rules.yaml), the first being the one a call names (lab/answers/infra.yaml):
+# CouchDB's Erlang port mapper, then the node's distribution port, the two Metasploit's check connects to, then its
+# HTTP port, which no call names but a scan or a crawl may reach.
+INFRA = "infra"
+INFRA_SERVICES: dict[str, tuple[str, tuple[int, ...]]] = {
+    "grafana-kev": ("grafana-kev.lab.test", (3301,)),
+    "grafana-login": ("grafana-login.lab.test", (3302,)),
+    "couchdb": ("couchdb.lab.test", (4369, 9100, 5984)),
+}
 # The oast profile: Knight's own callback listener and a blind fixture that calls back to it,
 # both on the one lab network (Path A, lab/oast/README.md). Out of PROFILES, as ai and mcp are: no CI step starts it,
 # and the pinned down line does not name it. down and status name it beside, so `knight lab up --oast` has a teardown.
@@ -141,6 +185,16 @@ API = "api"
 # are checked against (lab/answers/staging.yaml). Out of PROFILES, as api is: no CI step starts it, and the pinned down
 # line does not name it. down and status name it beside, so `knight lab up --staging` has a teardown.
 STAGING = "staging"
+# The identity profile: idp, a stand-in identity provider with a weak signing key, a
+# redirect checked by its prefix and a path that takes an unsigned token, beside the BloodHound-shaped dataset in lab/identity/bloodhound (lab/answers/identity.yaml).
+# Out of PROFILES, as api is: no CI step starts it, and the pinned down line does not name it. down and status name it
+# beside, so `knight lab up --identity` has a teardown.
+IDENTITY = "identity"
+# The capture profile: a login in plain text, the client that logs in to it and a weak TLS service,
+# the traffic the capture lane is checked against (lab/answers/capture.yaml). Out of PROFILES, as staging is: no CI step
+# starts it, and the pinned down line does not name it. down and status name it beside, so `knight lab up --capture`
+# has a teardown.
+CAPTURE = "capture"
 JOUST = "joust"
 # The profiles CI's lab jobs name when they take the lab down with main's pinned line (tests/test_lab.py
 # test_the_lab_down_line_names_every_profile), joust among them since the lab jobs run the live Joust test. crash, ai
@@ -215,7 +269,7 @@ AUTHORITY_CERT = "authority.pem"
 HTTPS_PAIRS_MAX = 65536
 # The images that ship the pinned bundle at /opt/knight/cacert.pem (scripts/check_repo.py TOOL_TRUST_FOLDERS, held equal
 # by tests/test_lab.py). On the lab network alone a call of one reads bundle() in that file's place.
-BUNDLE_BUILDS = ("agent-scan", "browser-signin", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin", "smugglex", "wcvs")
+BUNDLE_BUILDS = ("agent-scan", "caldera-import", "browser-signin", "canary", "garak", "github-org", "jwt_tool", "mcp-call", "mcpfuzz", "pyrit", "signin", "smugglex", "wcvs")
 # The lab's two test accounts: the seeder's profile and its one service. Out of PROFILES, as tls-pair is:
 # no CI step starts it, the seeder runs as a one-off container removed when it ends, and down and status name it beside.
 ACCOUNTS = "accounts"
@@ -249,6 +303,32 @@ JOUST_UNREAD = "the joust profile was not started: cannot tell from docker info 
 ALERTS_NOT_REGULAR = "Falco's alert file did not land as a regular file"
 ALERTS_TOO_LARGE = (f"Falco's alert file is larger than {parse.FALCO_MAX_INPUT} bytes, the most Falco's parser reads, "
                     "so it was not copied")
+# The emulate profile (lab/emulate-host/README.md): the emulate lane's test host, an SSH
+# server with PowerShell 7 as its powershell subsystem, and the one-shot service that fills its keys. Out of PROFILES,
+# as tls is: only up(emulate=True) names it, and down and status name it beside.
+EMULATE = "emulate"
+EMULATE_KEYS = "emulate-keys"
+EMULATE_SERVICE = "emulate-host"
+EMULATE_HOST = "emulate.lab.test"
+EMULATE_PORT = 22
+# The one user the host lets in, and its user and group id, which the image runs the server as (lab/emulate-host/Dockerfile).
+EMULATE_USER = "atomic"
+EMULATE_UID = 10022
+EMULATE_VOLUME = "emulate-keys"
+EMULATE_VOLUME_NAME = "knight-lab-emulate"
+EMULATE_MOUNT = "/run/emulate"
+# The files up(emulate=True) keeps, owner only, in emulate_folder(): the client's private key the host lets in, and
+# the host's public key line, which a client checks the host against.
+EMULATE_CLIENT_KEY = "id_ed25519"
+EMULATE_HOST_KEY = "host_ed25519.pub"
+# The comment every key line of the profile ends with, which keys.sh requires.
+EMULATE_COMMENT = "knight-lab"
+# The kept host key line, the base64 body as the scope schema's ssh_ed25519 takes it, and the most either kept file holds.
+EMULATE_HOST_LINE = re.compile(rb"ssh-ed25519 (AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}) " + EMULATE_COMMENT.encode("ascii") + rb"\n")
+EMULATE_FILE_MAX = 4096
+EMULATE_NOT_UP = "the lab's emulate host is not up and healthy; start it with knight lab up --emulate"
+EMULATE_UNREAD = "it may be up; run knight lab down --emulate, then knight lab up --emulate"
+EMULATE_WAIT_SECONDS = 60
 
 
 class LabError(Exception):
@@ -402,27 +482,28 @@ class SeederOutput:
 
 @overload
 def up(*, injection: bool = ..., verify: bool = ..., ai: bool = ..., mcp: bool = ..., agents: bool = ...,
-       oast: bool = ..., joust: bool = ..., tls: bool = ..., https: bool = ..., api: bool = ...,
-       staging: bool = ..., accounts: Literal[False] = ...) -> str | None: ...
+       infra: bool = ..., oast: bool = ..., joust: bool = ..., tls: bool = ..., https: bool = ..., api: bool = ...,
+       staging: bool = ..., identity: bool = ..., capture: bool = ..., accounts: Literal[False] = ..., emulate: bool = ...) -> str | None: ...
 
 
 @overload
 def up(*, injection: bool = ..., verify: bool = ..., ai: bool = ..., mcp: bool = ..., agents: bool = ...,
-       oast: bool = ..., joust: bool = ..., tls: bool = ..., https: bool = ..., api: bool = ...,
-       staging: bool = ..., accounts: Literal[True]) -> tuple[str | None, LabAccounts]: ...
+       infra: bool = ..., oast: bool = ..., joust: bool = ..., tls: bool = ..., https: bool = ..., api: bool = ...,
+       staging: bool = ..., identity: bool = ..., capture: bool = ..., accounts: Literal[True], emulate: bool = ...) -> tuple[str | None, LabAccounts]: ...
 
 
 def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: bool = False, agents: bool = False,
-       oast: bool = False, joust: bool = False, tls: bool = False, https: bool = False, api: bool = False,
-       staging: bool = False, accounts: bool = False) -> str | None | tuple[str | None, LabAccounts]:
+       infra: bool = False, oast: bool = False, joust: bool = False, tls: bool = False, https: bool = False, api: bool = False,
+       staging: bool = False, identity: bool = False, capture: bool = False, accounts: bool = False, emulate: bool = False) -> str | None | tuple[str | None, LabAccounts]:
     """Start the lab and return once every service reports healthy; with `injection`, the hostile services too, with
     `verify`, the flip service, with `ai`, the scripted assistant and its canary listener, with `mcp`, the hostile
-    server ledgerline, with `agents`, the six static agent platform responders, with `oast`, Knight's callback
-    listener and the blind fixture that calls back to it, with `api`, the practice API apishop, with `staging`, the
-    edge, the cache and the origin of the staging front end, with `tls`, the egress proxy's TLS responder under a fresh
+    server ledgerline, with `agents`, the six static agent platform responders, with `infra`, the infra lane's three
+    targets (INFRA_SERVICES), with `oast`, Knight's callback listener and the blind fixture that calls back to it, with `api`, the practice API apishop, with `staging`, the
+    edge, the cache and the origin of the staging front end, with `identity`, the stand-in identity provider idp, with
+    `capture`, the plain text login, its client and the weak TLS service, with `tls`, the egress proxy's TLS responder under a fresh
     lab pair, with `https`, tlsbad and an https listener beside the http port of each mcp or ai service started, under
-    leaves of a lab authority made at this start (_start_https), and with `joust`, Falco, after the lanes daemon says
-    it runs rootful.
+    leaves of a lab authority made at this start (_start_https), with `emulate`, the emulate lane's SSH test host under
+    keys made at this start (_start_emulate), and with `joust`, Falco, after the lanes daemon says it runs rootful.
 
     With `accounts`, once all of that is up, the seeder runs once (_seed), and up returns a pair: the value below, and
     the two test accounts the seeder made, as LabAccounts, read from its standard output into memory and written
@@ -430,9 +511,10 @@ def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: 
     caller seals each account with accounts.add and then zeroes them with LabAccounts.zero.
 
     Without `joust` or `tls` the lab comes up in one compose call that names neither profile. With `tls`, the lab
-    comes up the same way first, then the pair goes in and the responder starts (_start_tls). With `joust`, Falco
-    comes up alone last (_attach_falco), waited for with FALCO_ATTACH_SECONDS; a Falco that does not report healthy
-    in that time is raised by name.
+    comes up the same way first, then the pair goes in and the responder starts (_start_tls). With `emulate`, the
+    keys go in and the host starts the same way, after the lab and before Falco. With `joust`, Falco comes up alone
+    last (_attach_falco), waited for with FALCO_ATTACH_SECONDS; a Falco that does not report healthy in that time is
+    raised by name.
 
     Returns None when the lab network carries IPv6 beside IPv4, and why it carries IPv4 only when the daemon refused
     the IPv6 half (ipv6_file), the lab then being up from compose_file alone. A failure with no line in which the
@@ -440,8 +522,8 @@ def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: 
     """
     if joust:
         _refuse_rootless()
-    asked = ((INJECTION, injection), (VERIFY, verify), (AI, ai), (MCP, mcp), (AGENTS, agents), (OAST, oast), (API, api),
-             (STAGING, staging))
+    asked = ((INJECTION, injection), (VERIFY, verify), (AI, ai), (MCP, mcp), (AGENTS, agents), (INFRA, infra), (OAST, oast), (API, api),
+             (STAGING, staging), (IDENTITY, identity), (CAPTURE, capture))
     if any(on for name, on in asked if name in HTTPS_SERVICES):
         _make_https_slots()
     why = _up_lab(tuple(name for name, on in asked if on))
@@ -449,6 +531,8 @@ def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: 
         _start_tls(ipv6=why is None)
     if https:
         _start_https(tuple(name for name, on in ((MCP, mcp), (AI, ai)) if on), ipv6=why is None)
+    if emulate:
+        _start_emulate(ipv6=why is None)
     if joust:
         _attach_falco(ipv6=why is None)
     if accounts:
@@ -808,6 +892,200 @@ def _drop_https(profiles: tuple[str, ...], ipv6: bool) -> str:
     return _remove_volume(HTTPS_VOLUME_NAME, "the https keys")
 
 
+def emulate_folder() -> Path:
+    """The owner-only folder under the Knight home that holds the emulate host's client key and host key line while the
+    emulate profile is up."""
+    try:
+        return paths.home() / "lab-emulate"
+    except anchor.AnchorError as exc:
+        raise LabError(f"cannot find the Knight home for the emulate host's keys: {exc}") from exc
+
+
+def make_ssh_keys() -> tuple[bytes, bytes, bytes, bytes]:
+    """Two fresh Ed25519 keys for the emulate host, in OpenSSH form: (the host's private key, the host's public key
+    line, the client's private key, the authorized key line that lets the client in). Each public line ends with
+    EMULATE_COMMENT; the authorized line starts with `restrict`, so the host gives the client no terminal and no
+    forwarding whatever it asks."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    private = serialization.PrivateFormat.OpenSSH
+    public = serialization.PublicFormat.OpenSSH
+    openssh = serialization.Encoding.OpenSSH
+    host, client = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+    comment = f" {EMULATE_COMMENT}".encode("ascii")
+    return (host.private_bytes(serialization.Encoding.PEM, private, serialization.NoEncryption()),
+            host.public_key().public_bytes(openssh, public) + comment,
+            client.private_bytes(serialization.Encoding.PEM, private, serialization.NoEncryption()),
+            b"restrict " + client.public_key().public_bytes(openssh, public) + comment)
+
+
+def _start_emulate(ipv6: bool) -> None:
+    """Fill the emulate host's volume with a fresh host key and the one authorized key through the filler's standard
+    input, keep the client's key and the host's key line on the host, owner only, and start the host alone, from the
+    files the lab came up on."""
+    # The home is found before any key is made, so a home that cannot hold the client key refuses first, as tls does.
+    folder = emulate_folder()
+    host_key, host_line, client_key, authorized = make_ssh_keys()
+    try:
+        fill = ("run", "--rm", "--no-deps", "-T", EMULATE_KEYS)
+        proc = _compose(*fill, profiles=(EMULATE_KEYS,), ipv6=ipv6, given=(authorized + b"\n" + host_key).decode("ascii"))
+        del host_key
+        if proc.returncode != 0:
+            said = proc.stderr.strip() or proc.stdout.strip()
+            raise LabError(f"the emulate host's keys were not written: {said}")
+        try:
+            paths.private_dir(folder)
+            if folder.is_symlink() or not folder.is_dir():
+                raise LabError(f"{folder} is not a folder")
+            os.chmod(folder, 0o700)
+            paths.replace_private(folder / EMULATE_CLIENT_KEY, client_key)
+            paths.replace_private(folder / EMULATE_HOST_KEY, host_line + b"\n")
+        except OSError as exc:
+            raise LabError(f"cannot keep the emulate host's client key in {folder}: {exc.strerror or exc}") from exc
+        # The host reads its keys only when it starts, so one already up is recreated to serve the new ones.
+        command = ("up", "--detach", "--force-recreate", "--wait", "--wait-timeout", str(EMULATE_WAIT_SECONDS),
+                   EMULATE_SERVICE)
+        proc = _compose(*command, timeout=EMULATE_WAIT_SECONDS + 60, profiles=(EMULATE,), ipv6=ipv6)
+        if proc.returncode != 0:
+            said = proc.stderr.strip() or proc.stdout.strip()
+            raise LabError(f"the emulate host did not become healthy within {EMULATE_WAIT_SECONDS} seconds: {said}")
+    except LabError as exc:
+        # Any failure once a key may be in the volume or the folder drops the host, the volume and the folder's keys,
+        # so no key of a start that failed stays on the daemon host or under the Knight home until `down`.
+        raise LabError(f"{exc}{_drop_emulate(ipv6)}") from exc
+    except BaseException as exc:
+        # A person waits here for up to a minute, so an interrupt drops the same three and goes on up as it came.
+        left = _drop_emulate(ipv6)
+        if left:
+            exc.add_note(f"the emulate host is not wholly gone{left}")
+        raise
+
+
+def _drop_emulate(ipv6: bool) -> str:
+    """Remove the emulate host, the host copies of its keys and the volume that holds its key, after a start that failed
+    and for stop_emulate. Returns "" once the volume is gone, else the words a LabError adds."""
+    left = ""
+    try:
+        # The folder is opened without following a link, and each file is removed through that open folder, so a
+        # lab-emulate that is a link (to a folder of the user's own keys, say) has nothing inside its target
+        # removed. A link or a missing folder holds no key of this start.
+        try:
+            fd = os.open(emulate_folder(), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except (FileNotFoundError, NotADirectoryError):
+            fd = None
+        except OSError as exc:
+            if exc.errno != errno.ELOOP:
+                raise
+            fd = None
+        if fd is not None:
+            try:
+                for name in (EMULATE_CLIENT_KEY, EMULATE_HOST_KEY):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(name, dir_fd=fd)
+            finally:
+                os.close(fd)
+    except (OSError, LabError) as exc:
+        # Unlike the tls certificate, the client key is a private key, so a copy that stays is named.
+        left = f"; the client key under the Knight home was not removed ({exc}), so run knight lab down"
+    try:
+        _compose("rm", "--stop", "--force", EMULATE_SERVICE, profiles=(EMULATE,), ipv6=ipv6)
+    except LabError:
+        pass
+    return left + _remove_volume(EMULATE_VOLUME_NAME, "the emulate host's key")
+
+
+def stop_emulate() -> None:
+    """Stop the emulate host alone, and remove its keys on the host and in its volume; the rest of the lab stays up."""
+    left = _drop_emulate(ipv6=False)
+    if left:
+        raise LabError(f"the emulate host is not wholly gone{left}")
+
+
+def _emulate_file(name: str) -> bytes:
+    """The bytes of a file _start_emulate wrote in emulate_folder(): a regular file, the owner's alone, no larger than
+    EMULATE_FILE_MAX, read through its folder opened with no link followed, and through no link itself."""
+    path = emulate_folder() / name
+    try:
+        folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        finally:
+            os.close(folder)
+        with os.fdopen(fd, "rb") as src:
+            found = os.fstat(src.fileno())
+            if not stat.S_ISREG(found.st_mode) or stat.S_IMODE(found.st_mode) & 0o077 or found.st_size > EMULATE_FILE_MAX:
+                raise LabError(f"{path} is not the owner-only file knight lab up --emulate writes, so it is not read")
+            return src.read(EMULATE_FILE_MAX)
+    except OSError as exc:
+        raise LabError(f"cannot read {path}: {exc.strerror or exc}; knight lab up --emulate writes it") from exc
+
+
+def _emulate_address() -> str:
+    """The emulate host's IPv4 address on the lab network, from its one running and healthy container on the lanes
+    daemon. Reads only. The image takes an IPv4 host alone, and a plan takes no emulation host written as a name."""
+    try:
+        daemon = daemons.lanes()
+    except daemons.DaemonError as exc:
+        raise LabError(str(exc)) from exc
+    env = daemon.env()
+    ps = _docker(daemon, env, "ps", "--no-trunc", "--filter", f"label=com.docker.compose.project={PROJECT}",
+                 "--filter", f"label=com.docker.compose.service={EMULATE_SERVICE}", "--filter", "health=healthy",
+                 "--format", "{{.ID}}", timeout=daemons.INSPECT_SECONDS)
+    ids = ps.stdout.split()
+    if ps.returncode == 0 and not ids:
+        raise LabError(EMULATE_NOT_UP)
+    if ps.returncode != 0 or len(ids) != 1:
+        raise LabError(f"cannot tell the lab's one emulate host from docker ps; {EMULATE_UNREAD}")
+    got = _docker(daemon, env, "container", "inspect", "--format", "{{json .NetworkSettings.Networks}}", ids[0],
+                  timeout=daemons.INSPECT_SECONDS)
+    try:
+        address = ipaddress.IPv4Address(json.loads(got.stdout)[NETWORK]["IPAddress"])
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise LabError(f"the lab's emulate host has no IPv4 address on the lab network that Knight can read; {EMULATE_UNREAD}") from exc
+    return str(address)
+
+
+def emulate_host_key() -> str:
+    """The base64 body of the emulate host's public SSH key, as its last start kept it: what a scope's emulation_hosts entry
+    names as ssh_ed25519. Each start makes a new one."""
+    line = EMULATE_HOST_LINE.fullmatch(_emulate_file(EMULATE_HOST_KEY))
+    if line is None:
+        raise LabError(f"{emulate_folder() / EMULATE_HOST_KEY} does not hold the one host key line knight lab up --emulate writes; {EMULATE_UNREAD}")
+    return line.group(1).decode("ascii")
+
+
+def emulate_scope() -> dict[str, Any]:
+    """What a scope says to emulate on the lab's host as it stands now, for `knight lab up --emulate` to print: the
+    host by its address, the proof that it is the operator's own, the one test account as the start state, and the host
+    key the session trusts. It holds no secret."""
+    body = emulate_host_key()
+    address = _emulate_address()
+    return {
+        "targets": [address],
+        "knowledge": {"level": "gray_box", "provided": ["accounts"]},
+        "authorization": {"mode": "self_owned", "owner_statement": "I own and operate every target in this lab.",
+                          "owned": [{"range": address, "statement": "The lab's emulation host, on the lab's own network."}]},
+        "accounts": [{"id": EMULATE_USER, "target": address, "role": "tester", "credential_ref": "lab-emulate",
+                      "credential_kind": "ssh_key", "ssh_user": EMULATE_USER}],
+        "start_state": {"kind": "assumed_breach", "identities": [EMULATE_USER]},
+        "emulation_hosts": [{"host": address, "ssh_ed25519": body}],
+    }
+
+
+def scope_lines(entry: dict[str, Any]) -> list[str]:
+    """`entry` as the lines a scope file holds it in: its keys alone, two spaces in, as they stand under `scope:`. The
+    head is left out, since a file with a second one is another scope."""
+    return [f"  {one}" for one in yaml.safe_dump(entry, sort_keys=False, width=200).splitlines()]
+
+
+def emulate_secret() -> bytearray:
+    """The client key the emulate host lets in, as `knight account key add --kind ssh_key` takes one: the user name, a
+    colon and the key file in base64url with no padding. The caller seals it (accounts.add) and zeroes it."""
+    key = _emulate_file(EMULATE_CLIENT_KEY)
+    return bytearray(EMULATE_USER.encode("ascii") + b":" + base64.urlsafe_b64encode(key).rstrip(b"="))
+
+
 def trust() -> bytes:
     """The lab certificate `up(tls=True)` kept, as the egress proxy's upstream trust; b"" when the tls profile is not up.
 
@@ -948,25 +1226,33 @@ def retest_fixed(fixed: bool) -> None:
 
 
 def down() -> None:
-    """Stop the lab and remove its containers, network and the tls volume with its pair, then the lab certificate's
-    folder on the host. The next `up` starts clean, and the next `up(tls=True)` makes a new pair."""
+    """Stop the lab and remove its containers, network and volumes with the keys they hold, then the lab certificate's
+    folder and the emulate host's key folder on the host. The next `up` starts clean, and the next `up(tls=True)` or
+    `up(emulate=True)` makes new keys."""
     # The profiles are named so their services, if started, come down too.
-    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST, API, STAGING, ACCOUNTS, RETEST_SWITCH, HTTPS, HTTPS_PAIR))
+    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, AGENTS, INFRA, TLS, TLS_PAIR, OAST, API, STAGING, IDENTITY, CAPTURE, ACCOUNTS,
+                                                                 RETEST_SWITCH, HTTPS, HTTPS_PAIR, EMULATE, EMULATE_KEYS))
     if proc.returncode != 0:
         raise LabError(f"lab did not stop: {proc.stderr.strip()}")
-    folder = tls_folder()
-    try:
-        if folder.is_symlink():
-            folder.unlink()
-        elif folder.exists():
-            shutil.rmtree(folder)
-    except OSError as exc:
-        raise LabError(f"cannot remove the lab certificate's folder {folder}: {exc.strerror or exc}") from exc
+    # Every folder is tried, and each one left is named, so a tls folder that will not go never leaves the emulate
+    # folder, which holds a private client key, untried.
+    left = []
+    for folder, holds in ((tls_folder(), "the lab certificate's folder"), (emulate_folder(), "the emulate host's key folder")):
+        try:
+            if folder.is_symlink():
+                folder.unlink()
+            elif folder.exists():
+                shutil.rmtree(folder)
+        except OSError as exc:
+            left.append(f"cannot remove {holds} {folder}: {exc.strerror or exc}")
+    if left:
+        raise LabError("; ".join(left))
 
 
 def status() -> dict[str, str]:
     """Map each lab service to its health: healthy, starting, unhealthy, or the container state."""
-    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST, API, STAGING, ACCOUNTS, RETEST_SWITCH, HTTPS, HTTPS_PAIR))
+    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, AGENTS, INFRA, TLS, TLS_PAIR, OAST, API, STAGING, IDENTITY, CAPTURE, ACCOUNTS,
+                                                                 RETEST_SWITCH, HTTPS, HTTPS_PAIR, EMULATE, EMULATE_KEYS))
     if proc.returncode != 0:
         raise LabError(f"cannot read lab status: {proc.stderr.strip()}")
     services: dict[str, str] = {}
@@ -984,7 +1270,8 @@ def status() -> dict[str, str]:
 # no plugin path is added to it: that would trust a second large client with replies from a daemon VM root controls.
 # So up_net makes the lab network and Juice Shop's one container itself, from the juice-shop service of
 # lab/compose.yaml and its IPv6 half in lab/compose.ipv6.yaml, which stay the one source. Only Juice Shop runs there
-# in this version (D-new 11): the other services are compose builds, and no image is built on knight-net.
+# in this version: the other services are compose's, builds and the
+# infra profile's pulled images, and knight-net starts no other.
 
 NET_SERVICE = "juice-shop"
 # The name compose gives the service's container, so knight lab status and down on the CI stand-in, whose daemon is

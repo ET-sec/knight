@@ -39,6 +39,7 @@ import base64
 import collections
 import copy
 import dataclasses
+import datetime
 import functools
 import hashlib
 import importlib
@@ -51,12 +52,17 @@ from pathlib import Path
 from typing import Any
 
 import reapieces
+import directoryline
+import githuborg
+import githubrepos
+import jwtline
+import kubescapeout
 import sealed
 import yaml
 
 from knight import artifacts, audit, commit, findings, parse, parsers, records, run, scope
 from knight import canary as knight_canary
-from knight.verify import ai, web_checks
+from knight.verify import ai, cluster, identity, web_checks
 
 ROOT = Path(__file__).resolve().parents[1]
 MARKER = re.compile(r"zq[a-z]{4}qz")
@@ -65,6 +71,21 @@ TARGET = "juice-shop.lab.test"
 APPROVED = "172.18.0.2"
 ORIGIN = f"http://{TARGET}:3000"
 RANGE = "198.51.100.0/24"
+# The words of the canary's one capture call that its scope or its record holds and no target wrote: the
+# sensor's daemon id and interface, the owner's consent, the packet filter and how long the call asked to record.
+SENSOR_DAEMON, SENSOR_INTERFACE, CONSENT = "canary-daemon", "canary0", "canary-consent"
+CAPTURE_FILTER, CAPTURE_STOP = f"(net {APPROVED}/32) and not vlan", "duration:60"
+# The canary's capture finding: the words its Zeek rows hold, a client and a server on the attested range, a
+# cipher's name and Zeek's connection ids of the two looks. The server's address is the one the report prints, so it is
+# issued from the ledger as a target value (source capture_server), and the sanitized tier must replace it. The client's
+# address and the connection ids are printed by no line, so no marker can stand in them and the quoting step cannot
+# write them where the sanitized tier learns them: they stay the test's own words, and the judge asks for each that no
+# tier holds it (CAPTURE_UNPRINTED). The cipher is Zeek's own word, from its table of suites, and
+# prints in both tiers by design, as the TLS version does.
+CAPTURE_CLIENT, CAPTURE_SERVER = "198.51.100.10", "198.51.100.30"
+CAPTURE_CIPHER = "TLS_RSA_WITH_RC4_128_SHA"
+CAPTURE_UIDS = ("Ccanaryweb1", "Ccanarytls1", "Ccanarytls2")
+CAPTURE_UNPRINTED = (CAPTURE_CLIENT, *CAPTURE_UIDS)
 # The agent platform the agent-probe flowise fixture names, and the version it reports. The version is the one value a
 # platform wrote that the scout parser keeps (held to digits and dots). The report prints it in both tiers by design, so
 # the canary issues it as a marked target value under the named `version` excuse (it is watched, but its printing in
@@ -239,11 +260,21 @@ def own() -> frozenset[str]:
     lab = walk(yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text(encoding="utf-8")))
     return frozenset({*(s for _at, s in lab), ENGAGEMENT, "tester", TARGET, APPROVED, RANGE, "proof_stale", "0a1b2c3d", "{}", "max_depth", ARTIFACT_ADDED, "re1", "re2", "re3", "re4", "re-identify", "ghidra", "rea", "identify",
                       "spider_minutes", "port_profile", "max_pages", *(f"{p}{n}" for p in "zvrtuoncfx" for n in range(1, 10)),
-                      *(f"{p}{n}" for p in "mgsq" for n in range(10)), "sq1", "ff1", "ap1", "ap2", "st1", "w1", "w2", "w3", "w4", "pf1",
+                      *(f"{p}{n}" for p in "mgsq" for n in range(10)), "sq1", "ff1", "ap1", "ap2", "nu1", "jt1", "jt2", "jt3", "common", "whoami",
+                      # The cloud lane's runs, and the three fields the parser of the repositories' settings names from a state and `_ids`,
+                      # which vocabulary() cannot read: a template needs four fixed letters.
+                      "gh1", "gh2", "gh3", "gh4", "failed_ids", "passed_ids", "unsaid_ids", "st1", "w1", "w2", "w3", "w4", "pf1",
                       *(row.title.format(word=word) for kind, row in findings.SCAN_KINDS.items() for word in web_checks.KINDS[kind].words),
                       *(f"{n} of {n} fresh scans show it" for n in map(web_checks.scans, web_checks.KINDS)),
                       findings.scout_title(SCOUT_PLATFORM), f"http://{TARGET}:3000/", MCP_SERVER, MCP_PATH,
-                      f"http://{TARGET}:{MCP_PORT}{MCP_PATH}", AI_ENDPOINT["id"], MCP_FOREIGN, CONFIRM_CALL_ID})
+                      # The titles Knight writes for M6's lanes, and an identity finding's origin, which has no path.
+                      findings.infra_title("grafana-detect"), findings.identity_title("alg_none", "whoami"), findings.IDENTITY_KEY_TITLE.format(alg="HS256"),
+                      *(findings.capture_title(kind, "http") for kind in findings.CAPTURE_TITLES), f"http://{TARGET}:3000",
+                      f"http://{TARGET}:{MCP_PORT}{MCP_PATH}", AI_ENDPOINT["id"], MCP_FOREIGN, CONFIRM_CALL_ID,
+                      SENSOR_DAEMON, SENSOR_INTERFACE, CONSENT, CAPTURE_FILTER, CAPTURE_STOP,
+                      CAPTURE_CIPHER, *CAPTURE_UNPRINTED, *DIRECTORY_IDS, kubescapeout.UID, "oi1", "dp1", "ks1", "redirect,state,pkce",
+                      identity.WALK_FAULTS[("redirect", "lookalike_host", "accepted")].title, findings.DIRECTORY_TITLE.format(group="Domain Users"),
+                      cluster.title("C-0057")})
 
 
 def is_word(text: str) -> bool:
@@ -381,11 +412,11 @@ def awkward(ledger: Ledger, kind: str, shape: str) -> list[str]:
         if "%" in value:
             forms += [urllib.parse.unquote(f) for f in list(forms)]
         if shape == "upper":
-            # Planted in upper case and quoted in lower case too, so one case pairs two spellings that differ in case
-            # (X-sanitized fix round, candidate 9).
+            # Planted in upper case and quoted in lower case too, so one case pairs two spellings that differ in
+            # case.
             forms += [f.lower() for f in list(forms)]
-        # A parameter name is learned at any length (report._finding_values), so a short one is judged like any other
-        # (X-sanitized fix round, candidate 8); a short value of another kind keeps the short excuse.
+        # A parameter name is learned at any length (report._finding_values), so a short one is judged like any other;
+        # a short value of another kind keeps the short excuse.
         excuse = SHORT if shape == "three" and kind not in ("path", "param") else None
         out.append(ledger.issue("S", f"awkward_{kind}_{shape}", kind, shape, value=value, forms=tuple(forms), excuse=excuse))
     return out
@@ -402,10 +433,11 @@ def keep_record(ledger: Ledger, parser: str, raw: bytes, call: dict[str, Any], e
                 each: dict[str, Any] | None = None) -> dict[str, Any]:
     """Parse `raw` with the named parser and keep it as a done run record under the field the parser names; its entry.
     The record names the parser that read the output, as the run loop's does (run.py), so report lint takes the call
-    as one a parser vouched for. A marker the parser kept no field for is noted as dropped by that parser."""
+    as one a parser vouched for. A marker the parser kept no field for is noted as dropped by that parser, but for one the
+    call itself names, as a cloud read names its account: the record holds that one, so it is judged as any other."""
     entry = parsers.get(parser)
     out = [{**(each or {}), **r} for r in entry.function(raw)]
-    held = json.dumps(out)
+    held = json.dumps([out, call])
     for m in MARKER.findall(raw.decode("utf-8", "replace")):
         if m not in held:
             for i in ledger.issued.values():
@@ -532,6 +564,239 @@ def call_scans(ledger: Ledger) -> None:
     raw = (FIXTURES / "mcp_call" / "call-ok.json").read_bytes()
     keep_record(ledger, "mcp_call_v1", raw, {**INSPECT, "tool": "mcp-call", "profile": "call", "run_id": "m4"},
                 {"origin": dict(MCP_ORIGIN)}, {"target": TARGET})
+
+
+def nuclei_scans(ledger: Ledger) -> None:
+    """A nuclei detect call of the canary's target, from the line the image printed for a Grafana (tests/fixtures/nuclei/
+    detect-grafana.jsonl). Section 7 reads its records: how far the target answered plainly. Each text of
+    the line that the target or its address gives is marked; the parser keeps a hash of two of them and none of the rest, so no
+    marker reaches a tier. The summary and the count are the wrapper's own, with refusals the section counts."""
+    line = json.loads((FIXTURES / "nuclei" / "detect-grafana.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    nuclei = Marker(ledger, "nuclei")
+    for key in ("matched-at", "url"):
+        if key in line:
+            line[key] = nuclei.url(line[key])
+    for key in ("host", "ip", "curl-command"):
+        if key in line:
+            line[key] = ledger.issue("S", "nuclei", "text")
+    line["extracted-results"] = [ledger.issue("S", "nuclei", "text")]
+    said = {template: {"404": 1} for template in parse.NUCLEI_TEMPLATES["detect"]}
+    said["knight-agent-flowise"], said["knight-agent-n8n"] = {"403": 3}, {"401": 1, "503": 1}
+    raw = "\n".join(json.dumps(each) for each in (line, {"knight-summary": said}, {"knight-requests": {"asked": 13, "unanswered": 0}}))
+    # The count is read letter for letter, so it is written as the wrapper writes it.
+    raw = raw.rsplit("\n", 1)[0] + '\n{"knight-requests":{"asked":13,"unanswered":0}}\n'
+    keep_record(ledger, "nuclei_jsonl_v1", raw.encode(), {"engagement": ENGAGEMENT, "run_id": "nu1", "lane": "infra", "tool": "nuclei", "profile": "detect",
+                "target": TARGET, "resolved_address": APPROVED, "inputs": {"scheme": "http", "port": 3000}},
+                {"nuclei_requests": parse.nuclei_requests(raw.encode()), "origin": {"scheme": "http", "port": 3000}}, {"target": TARGET})
+
+
+# The identity canary's signed token check: the check id is the signer's word, and the
+# record keeps a digest of the entry, never its path or canary.
+IDENTITY_CHECK = {"id": "whoami", "target": TARGET, "scheme": "http", "port": 3000, "path": "/rest/user/whoami", "canary": "lab-record-7311"}
+IDENTITY_CALL = {"engagement": ENGAGEMENT, "lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "resolved_address": APPROVED,
+                 "inputs": {"scheme": "http", "port": 3000, "attack": "alg_none", "check": "whoami", "rounds": "1"}}
+
+# The offline call of the same lane: it sends nothing, so it names no scheme, port or check.
+IDENTITY_KEY_CALL = {**{k: v for k, v in IDENTITY_CALL.items() if k != "inputs"}, "profile": "offline", "inputs": {"list": "common"}}
+
+
+def identity_scans(ledger: Ledger) -> dict[str, Any]:
+    """A jwt_tool live call of the canary's target, from the wrapper's written output (tests/fixtures/jwt_tool/written.jsonl):
+    its first alg_none spelling taken, so collect lists one identity candidate. The parser keeps closed words, a status, a
+    length, true or false and two hashes, so no byte a target wrote reaches the record; the origin the run loop writes names
+    the check's id and the digest of its signed entry (run.jwt_filed). The record's entry."""
+    from knight.verify import identity
+
+    origin = {"scheme": "http", "port": 3000, "check": "whoami", "check_sha256": identity.check_sha256(IDENTITY_CHECK)}
+    raw = (FIXTURES / "jwt_tool" / "written.jsonl").read_bytes()
+    first = keep_record(ledger, "jwt_tool_v1", raw, {**IDENTITY_CALL, "run_id": "jt1"}, {"origin": origin}, {"target": TARGET})
+    # knight verify's one fresh call of three rounds, each with the first spelling taken, and its verdict.
+    (f,) = [g for g in findings.collect(ENGAGEMENT) if g["lane"] == "identity"]
+    fresh = {**IDENTITY_CALL, "run_id": "jt2", "inputs": {**IDENTITY_CALL["inputs"], "rounds": "3"}}
+    second = keep_record(ledger, "jwt_tool_v1", raw * 3, fresh, {"origin": origin}, {"target": TARGET})
+    data = second["data"]
+    v = findings._identity_judge(f, [records.open(ENGAGEMENT).read_record(data)])
+    assert v.result == "reproduced", v.reason
+    entry = {"finding": f["id"], "replay_entry": second["seq"], "replay_entries": [second["seq"]], "run_id": data["run_id"],
+             "record": data["record"], "record_sha256": data["record_sha256"], "evidence_sha256": data["evidence_sha256"],
+             "source_entries": [s["chain_seq"] for s in f["sources"]], "taken": v.taken, "check_sha256": v.check_sha256, "result": v.result,
+             "reason": v.reason, "table_sha256": v.criteria_sha256, "by": dict(findings.VERIFIER)}
+    audit.append(ENGAGEMENT, "finding_replayed", entry)
+    # An offline call whose list held the token's key, so collect lists one weak signing key beside it. The
+    # word is a marker. The parser keeps the algorithm and true alone, so the word is a dropped value: no record, walk or
+    # tier may hold it.
+    line = jwtline.line("HS256", ledger.issue("S", "jwt_offline_word", "excerpt"))
+    keep_record(ledger, "jwt_offline_v1", line, {**IDENTITY_KEY_CALL, "run_id": "jt3"}, {}, {"target": TARGET})
+    return first
+
+
+CLOUD_CALL = {"engagement": ENGAGEMENT, "lane": "cloud-audit", "tool": "github-org", "profile": "settings", "target": githuborg.HOST,
+              "resolved_address": APPROVED, "inputs": {}, "subject_kind": "cloud_subject"}
+
+
+# The ids of the canary's collected directory: numbers of a fixed shape, so no marker can stand in one, and no line prints one.
+DIRECTORY_IDS = ("S-1-5-21-9011-9021-9031-1101", "S-1-5-21-9011-9021-9031-512", "S-1-5-21-9011-9021-9031-513", "S-1-5-21-9011-9021-9031-1001")
+WALK_CALL = {"engagement": ENGAGEMENT, "lane": "identity", "tool": "oidcflow", "profile": "flow", "target": TARGET, "resolved_address": APPROVED}
+DIRECTORY_CALL = {"engagement": ENGAGEMENT, "lane": "identity", "tool": "directory-paths", "target": TARGET, "inputs": {"data": "6" * 64}}
+CLUSTER_CALL = {"engagement": ENGAGEMENT, "lane": "cluster-audit", "tool": "kubescape", "cluster_file": "7" * 64, "inputs": {"cluster": "7" * 64, "framework": "nsa"}}
+
+
+def unjudged_scans(ledger: Ledger) -> None:
+    """The three readers whose findings a person closes, each with one finding and one line of section 7. A sign-in walk (run oi1) whose
+    issuer sends a code to a look-alike host, with a marker for the client's id; a read of a collected directory (dp1) with a path through a group that
+    holds every account and one that does not; and a scan of a recorded cluster (ks1) whose object, namespace, control title and quoted
+    value are markers, the last two dropped by the parser."""
+    client = ledger.issue("S", "oidc_client", "name")
+    said = (("redirect", "registered", "accepted"), ("redirect", "lookalike_host", "accepted"), ("state", None, "returned"), ("pkce", None, "unread"))
+    line = {"checks": [{"check": c, "variant": v, "outcome": o, "status": 302} for c, v, o in said], "error": None, "nonce": "ab" * 32}
+    keep_record(ledger, "oidcflow_v1", json.dumps(line).encode() + b"\n",
+                {**WALK_CALL, "run_id": "oi1", "inputs": {"scheme": "http", "port": 3000, "client_id": client, "checks": "redirect,state,pkce"}}, {}, {"target": TARGET})
+    user, admins, everybody, computer = DIRECTORY_IDS
+    end = {**directoryline.rows()[1], "paths": 2, "cut": ["hops"]}
+    paths = [{"format": end["format"], "line": "path", "nodes": [user, group, computer], "edges": ["MemberOf", "AdminTo"]} for group in (admins, everybody)]
+    keep_record(ledger, "directory_paths_v1", directoryline.output([*paths, end]), {**DIRECTORY_CALL, "run_id": "dp1"}, {}, {"target": TARGET})
+    named, space, title, value = (ledger.issue("S", "kubescape", "name") for _ in range(4))
+    raw = kubescapeout.output(first=kubescapeout.summary(owned={}, controls=["C-0030", "C-0057"]), controls=[kubescapeout.control(name=title)],
+                              results=[kubescapeout.result(f"/v1/{space}/Pod/{named}", kubescapeout.judged(evidence=[{"path": "spec", "value": value}]))])
+    keep_record(ledger, "kubescape_json_v1", raw, {**CLUSTER_CALL, "run_id": "ks1"}, {}, {"cluster_file": CLUSTER_CALL["cluster_file"]})
+    kinds = [g["standards"]["type"] for g in findings.collect(ENGAGEMENT) if g["standards"].get("type") in (
+        "identity.sign_in_check_failed", "identity.everyone_administers_a_computer", "cluster.control_failed")]
+    assert len(kinds) == len(set(kinds)) == 3, kinds
+
+
+def cloud_scans(ledger: Ledger) -> dict[str, Any]:
+    """The cloud lane from its first day: a read of one organization's seven
+    settings (run gh1), made up in the reader's own form (tests/githuborg.py), then knight verify's three fresh reads (gh2) and its
+    two verdicts. The organization's name is a marker. The parser keeps a hash of it and no name, so it stands in the call and
+    in the finding, as a scope lists it, and prints as a handle in the shareable copy. The missing second factor is verified and
+    prints in section 4; the default permission, which one fresh read did not say, stays a candidate and prints in section 6; and
+    section 7 says of each read that no repository was read. The first read's entry."""
+    account = ledger.issue("S", "cloud_subject", "name")
+    # The test account whose credential reads it, which the run loop writes beside the subject; a printer that shows it is seen.
+    reader = ledger.issue("S", "cloud_account", "name")
+    bad = {"two_factor_requirement_enabled": False, "default_repository_permission": "write"}
+
+    def look(run_id: str, change: dict[str, Any]) -> dict[str, Any]:
+        return keep_record(ledger, "github_org_v1", githuborg.output(login=account, **change), {**CLOUD_CALL, "subject": account, "cloud_account": reader, "run_id": run_id},
+                           each={"target": githuborg.HOST})
+
+    first = look("gh1", bad)
+    found = [g for g in findings.collect(ENGAGEMENT) if g["lane"] == "cloud-audit"]
+    assert {g["standards"]["setting"] for g in found} == {"two_factor_required", "default_repository_permission"}
+    fresh = [look("gh2", {**bad, **(githuborg.unsaid("default_repository_permission") if n == 1 else {})}) for n in range(3)]
+    assert cloud_verdicts(found, fresh) == {"reproduced", "inconclusive"}
+    return first
+
+
+# The number GitHub gives the canary's bare repository, and the hash of the set it is. Neither is a marker by its shape, so
+# tests/test_report_canary.py asks both copies for them by name.
+CLOUD_REPO_NUMBER = 7700100201
+
+
+def cloud_repo_scans(ledger: Ledger) -> dict[str, Any]:
+    """The same organization's repositories: a read (run gh3) of two, one of which nothing protects and
+    nothing scans, then knight verify's three fresh reads (gh4) and its verdicts. Each repository's name is a marker, which the
+    parser drops. A scanning setting is verified and prints in section 4; a branch setting stays a candidate with the words that
+    send a person to look, in section 6. The first read's entry."""
+    (account,) = [i.value for i in ledger.issued.values() if i.source == "cloud_subject"]
+    (reader,) = [i.value for i in ledger.issued.values() if i.source == "cloud_account"]
+    names = [ledger.issue("S", "cloud_repository", "name") for _ in range(2)]
+    held = (githubrepos.bare(CLOUD_REPO_NUMBER, name=names[0], scanning={key: "disabled" for key in githubrepos.SCANNED}), githubrepos.repo(CLOUD_REPO_NUMBER + 1, name=names[1]))
+
+    def look(run_id: str) -> dict[str, Any]:
+        return keep_record(ledger, "github_repos_v1", githubrepos.output(*held, login=account),
+                           {**CLOUD_CALL, "profile": "repositories", "subject": account, "cloud_account": reader, "run_id": run_id}, each={"target": githuborg.HOST})
+
+    first = look("gh3")
+    found = [g for g in findings.collect(ENGAGEMENT) if g["standards"].get("type") == "cloud.repository_setting"]
+    assert len(found) == 6
+    assert cloud_verdicts(found, [look("gh4") for _ in range(3)]) == {"reproduced", "inconclusive"}
+    return first
+
+
+def cloud_verdicts(found: list[dict[str, Any]], fresh: list[dict[str, Any]]) -> set[str]:
+    """The verdict entry knight verify writes for each finding of `found` on the three reads `fresh`; the results they state."""
+    from knight.verify import cloud
+
+    bodies = [records.open(ENGAGEMENT).read_record(e["data"]) for e in fresh]
+    data, kinds = fresh[-1]["data"], {result: name for name, result in findings.VERDICTS.items()}
+    results = set()
+    for f in found:
+        v = findings._cloud_judge(f, bodies)
+        results.add(v.result)
+        audit.append(ENGAGEMENT, kinds[v.result], {
+            "finding": f["id"], "replay_entry": fresh[-1]["seq"], "replay_entries": [e["seq"] for e in fresh], "run_id": data["run_id"], "record": data["record"],
+            "record_sha256": data["record_sha256"], "evidence_sha256": data["evidence_sha256"], "source_entries": [s["chain_seq"] for s in f["sources"]],
+            "named": v.named, "result": v.result, "reason": v.reason, "table_sha256": cloud.table().sha256, "by": dict(findings.VERIFIER)})
+    return results
+
+
+def capture_look(ledger: Ledger, run_id: str, parse_run_id: str, look: int, login: bool = True) -> tuple[dict[str, Any], dict[str, Any]]:
+    """One look at the segment as the capture lane makes it: a signed capture on the canary's sensor, its
+    call_started entry and its record, whose first and last packet times are its start by Knight's clock, so the sensor's
+    clock agrees (findings.capture_clock); then Zeek's parse of its recording, through zeek_v1, kept under the field
+    traffic. The rows are a TLS 1.0 session at the ledger's server address and, with `login`, a login over http to the
+    same server that the server answered with a status, both seen at the capture's start. No user name or password is in
+    them: Zeek's script prints `<hidden>` for a user, and zeek_v1 keeps that a login crossed and nothing of it. The parse
+    runs as `parse_run_id`, which knight verify's fresh look shares with its capture. The capture and the parse's call
+    entries."""
+    (tap,) = (i.value for i in ledger.of("capture_sensor") if i.kind == "name")
+    server = ledger.issue("S", "capture_server", "address", value=CAPTURE_SERVER)
+    sealed.key(ENGAGEMENT)
+    started = audit.append(ENGAGEMENT, "call_started", {"call_id": run_id, "run_id": run_id, "lane": "capture", "tool": "tshark", "plan": None,
+                                                        "daemon": None, "target": TARGET, "address": APPROVED})
+    seen = started["time"][:19] + "Z"
+    ev = run.store_evidence(ENGAGEMENT, f"the canary's recording of look {look}".encode())
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "capture", "tool": "tshark", "profile": None, "target": TARGET,
+            "resolved_address": APPROVED, "inputs": {"sensor": tap, "keep": "full", "stop_after": CAPTURE_STOP}}
+    kept = [{"link_type": 1, "snaplen": 262144, "packets": 12, "captured_bytes": 1200, "wire_bytes": 1200, "cut_packets": 0, "dropped": 0,
+             "first_seen": seen, "last_seen": seen, "capture_sha256": ev}]
+    run.write_record(run.Result("done", call, evidence_sha256=ev, captures=kept),
+                     {"capture": {"sensor": tap, "interface": SENSOR_INTERFACE, "filter": CAPTURE_FILTER, "keep": "full", "guarded": False,
+                                  "ended": "duration", "tested": True, "sensor_addresses": [], "sensor_addresses_from": run.SENSOR_ADDRESSES_STAND_IN},
+                      "start_entry": started["seq"], "parser": "tshark_v1"})
+    captured = last_call()
+    ts = datetime.datetime.strptime(seen, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+    web = {"_path": "http", "ts": ts, "uid": f"Ccanaryweb{look}", "id.orig_h": CAPTURE_CLIENT, "id.orig_p": 49152, "id.resp_h": server,
+           "id.resp_p": 80, "method": "GET", "host": TARGET, "uri": "/", "uri_query": False, "status_code": 200, "username": "<hidden>"}
+    tls = {"_path": "ssl", "ts": ts, "uid": f"Ccanarytls{look}", "id.orig_h": CAPTURE_CLIENT, "id.orig_p": 49200, "id.resp_h": server, "id.resp_p": 443,
+           "version": "TLSv10", "cipher": CAPTURE_CIPHER, "established": True}
+    rows = [web, tls] if login else [tls]
+    assert {r["uid"] for r in rows} <= set(CAPTURE_UIDS)
+    end = {"rows": len(rows), "packets": 12, "violations": 0, "gaps": 0}
+    raw = ("\n".join([*(json.dumps(r) for r in rows), json.dumps({"_path": "knight_end", **end}, separators=(",", ":"))]) + "\n").encode()
+    parse_call = {"engagement": ENGAGEMENT, "run_id": parse_run_id, "lane": "capture", "tool": "zeek", "profile": None, "target": TARGET,
+                  "resolved_address": APPROVED, "inputs": {"mode": "rows", "capture": captured["data"]["evidence_sha256"]}}
+    return captured, keep_record(ledger, "zeek_v1", raw, parse_call, {"zeek_end": parse.zeek_end(raw)}, {"target": TARGET})
+
+
+def capture_scans(ledger: Ledger) -> dict[str, Any]:
+    """The capture lane's first look (runs c5 and c6): a capture and the zeek parse of it that collect lists
+    two capture candidates from, a login in plain text over http and a weak TLS session, both at the ledger's server
+    address; then knight verify's fresh look and its two verdicts. The weak session is verified and prints in section 4;
+    the login, which the fresh window does not hold, stays a candidate and prints in section 6 with the verdict's words,
+    so both of the lane's printers stand in both tiers. The first parse's entry."""
+    _captured, parsed = capture_look(ledger, "c5", "c6", 1)
+    found = [g for g in findings.collect(ENGAGEMENT) if g["lane"] == "capture"]
+    assert sorted(f["standards"]["type"] for f in found) == ["capture.plaintext_login", "capture.weak_tls"], found
+    # knight verify's fresh look (run c7), one signed capture of the segment on the same sensor at the same keep word
+    # and length, and the parse of its recording, which shows the weak session again and no login; and the verdict entry
+    # knight verify appends on each finding, citing both calls (findings._capture_judge gives its result, reason, whether
+    # a packet went to or from the server and the table hash), as test_verify_capture's flow writes them.
+    cap, fresh = capture_look(ledger, "c7", "c7", 2, login=False)
+    reader = records.open(ENGAGEMENT)
+    bodies = [reader.read_record(cap["data"]), reader.read_record(fresh["data"])]
+    data = fresh["data"]
+    kinds = {result: kind for kind, result in findings.VERDICTS.items()}
+    for f in found:
+        v = findings._capture_judge(f, bodies)
+        assert v.result == ("reproduced" if f["standards"]["type"] == "capture.weak_tls" else "inconclusive"), v.reason
+        audit.append(ENGAGEMENT, kinds[v.result], {
+            "finding": f["id"], "replay_entry": fresh["seq"], "run_id": data["run_id"], "record": data["record"], "record_sha256": data["record_sha256"],
+            "evidence_sha256": data["evidence_sha256"], "source_entries": [s["chain_seq"] for s in f["sources"]], "answered": v.answered,
+            "result": v.result, "reason": v.reason, "table_sha256": v.criteria_sha256, "by": dict(findings.VERIFIER),
+            "replay_entries": [cap["seq"], fresh["seq"]]})
+    return parsed
 
 
 def scout_scans(ledger: Ledger) -> None:
@@ -964,7 +1229,9 @@ def artifact_scan(ledger: Ledger, tmp_path: Path, verified: dict[str, Any]) -> N
 
 
 def signed_scope(ledger: Ledger, tmp_path: Path, keys: tuple[Path, Path]) -> tuple[Path, Path, dict[str, Any]]:
-    """The lab scope, one attested range added with the owner a marker, signed with the throwaway key."""
+    """The lab scope, one attested range added with the owner a marker and one capture sensor with its name and host
+    markers, signed with the throwaway key. A sensor is named by the operator and its name may name the client, so the
+    sanitized tier hides both as it hides a target's (report.SCOPE_SIDE), and they are issued as target side values."""
     doc = yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text())
     doc["scope"]["authorization"]["attested"] = [{
         "range": RANGE, "owner": ledger.issue("S", "attested_owner", "owner"), "cloud_account": ledger.issue("S", "attested_owner", "owner"),
@@ -973,6 +1240,12 @@ def signed_scope(ledger: Ledger, tmp_path: Path, keys: tuple[Path, Path]) -> tup
     doc["scope"]["artifacts"] = [{
         "sha256": ledger.issue("S", "artifact", "hash", value=ARTIFACT_SHA), "name": ledger.issue("S", "artifact", "text"), "kind": "binary", "basis": "lab",
         "added": ARTIFACT_ADDED, "provenance": ledger.issue("S", "artifact", "text"), "author": "tester"}]
+    # Two markers of fixed letters, far past any the ledger counts up to, so that every other marker keeps its letters.
+    doc["scope"].update(
+        capture=[TARGET], capture_consent=[{"segment": TARGET, "owner_consent_ref": CONSENT}],
+        capture_sensors=[{"name": ledger.issue("S", "capture_sensor", "name", value="zqtapsqz"),
+                          "host": ledger.issue("S", "capture_sensor", "host", value="zqhostqz.example.test"),
+                          "daemon_id": SENSOR_DAEMON, "interface": SENSOR_INTERFACE, "segments": [TARGET]}])
     path = tmp_path / "scope.yaml"
     path.write_text(yaml.safe_dump(doc, sort_keys=False))
     scope.sign(path, keys[0])
@@ -1061,6 +1334,9 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     path, pub, verified = signed_scope(ledger, tmp_path, keys)
     marked_replies(ledger, tmp_path / "replies")
     monkeypatch.setattr(test_findings, "REPLIES", tmp_path / "replies")
+    # The canary holds findings of the four lanes knight.report/19 is the first to print: a template the nuclei call matched (infra),
+    # a forged token taken (identity), a login and a weak session on the segment (capture), and two bad settings of a cloud
+    # account (cloud-audit), so their lines stand in both tiers and the judge reads them.
 
     # The web lane: one instance per state, the awkward shapes, and channels for the signed rejections.
     # Three parameters with names of other forms, on two verified findings and a candidate. The first holds a dot, so it is a
@@ -1115,7 +1391,7 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     keep_record(ledger, "naabu_json_v1", ("\n".join(lines) + "\n").encode(), {**scout, "run_id": "n2", "tool": "naabu"}, each={"target": TARGET})
     # The two-account read: one swap call of the sign-in tool, whose record files one access
     # candidate. Its two account ids and its object path are the scope's and the call's, issued as hidden values, since the
-    # sanitized tier names no account (plan 3.5) and hides a path as it hides a scan's; the swap line
+    # sanitized tier names no account and hides a path as it hides a scan's; the swap line
     # holds statuses, hashes and the tool's fixed words alone, so no value a target wrote reaches the record. The
     # call's marker word is a fixed word no finding keeps.
     actor, owner, thing = ledger.issue("S", "swap_account", "name"), ledger.issue("S", "swap_owner", "name"), ledger.path("swap_object")
@@ -1165,7 +1441,13 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     mcp_scans(ledger)
     fuzz_scans(ledger)
     call_scans(ledger)
+    nuclei_scans(ledger)
     scout_scans(ledger)
+    identity_scans(ledger)
+    capture_scans(ledger)
+    cloud_scans(ledger)
+    cloud_repo_scans(ledger)
+    unjudged_scans(ledger)
     web_check_scans(ledger)
     cache_scan(ledger)
     finder_run(ledger)
@@ -1194,6 +1476,14 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
                 {"engagement": ENGAGEMENT, "run_id": "c3", "lane": "web", "tool": "playwright", "profile": "browse", "target": TARGET,
                  "resolved_address": APPROVED, "inputs": {"scheme": "http", "port": 3000, "steps": [{"type": "open", "path": "/"}]}},
                 {"origin": {"scheme": "http", "port": 3000}}, each={"target": TARGET})
+    # A finished capture through its own parser, kept under its field, captures: section 7 reads how many packets it saw
+    # and dropped. The parser reads no byte of a packet, so the record's one value to hide is the sensor's name.
+    (tap,) = (i.value for i in ledger.of("capture_sensor") if i.kind == "name")
+    keep_record(ledger, "tshark_v1", (FIXTURES / "capture" / "first128.pcapng").read_bytes(),
+                {"engagement": ENGAGEMENT, "run_id": "c4", "lane": "capture", "tool": "tshark", "target": TARGET, "resolved_address": APPROVED,
+                 "inputs": {"sensor": tap, "keep": "first_128_bytes", "stop_after": CAPTURE_STOP}},
+                {"capture": {"sensor": tap, "interface": SENSOR_INTERFACE, "filter": CAPTURE_FILTER, "keep": "first_128_bytes",
+                             "guarded": False, "ended": "duration", "tested": True}}, each={"target": TARGET})
     stealth_scan(ledger)
     # A failed call whose full text quotes the tool's output, kept only in its record.
     sealed.key(ENGAGEMENT)
@@ -1223,7 +1513,7 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
         "attested": False, "method": "attested", "attested_owner": attested, "cloud_account": cloud,
         "supporting": {"name": rdap_url, "rdap": {"url": rdap_url, "handle": ledger.issue("S", "rdap_owner", "owner"), "name": net,
                                                   "entities": [owner, entity, *odd]}, "registry_blocks": [RANGE]}, "reason": reason})
-    # The failure shapes too (X-sanitized fix round, candidate 1): RDAP names someone other than the attested owner, or
+    # The failure shapes too: RDAP names someone other than the attested owner, or
     # gives a block the range reaches past. The refusal quotes them in its reason, with no supporting evidence, and
     # Prover.check keeps them in `outside`; the revocation that quotes that reason carries them too.
     other, other_net = ledger.issue("S", "rdap_owner", "owner"), ledger.issue("S", "rdap_owner", "owner")
@@ -1323,7 +1613,7 @@ def spied_build(report: Any, monkeypatch: Any, verified: dict[str, Any], notes: 
                 seen: list[tuple[str, Any]], *, public_key: Path | None = None) -> list[tuple[str, str, str]]:
     """Build the report with its readers spied on; every string it was handed, with the reader and path. The model
     built is the last item of `seen`, under the name `model`. `public_key` is report.build's: the canary's rejections
-    move their findings only when the build reads them with the operator's key (B-L1)."""
+    move their findings only when the build reads them with the operator's key."""
     notes_path.write_text(yaml.safe_dump(notes, sort_keys=False, width=10**6))
     with monkeypatch.context() as m:
         spy(m, seen)
@@ -1407,4 +1697,11 @@ def judge(c: Canary, issued: list[Issued], slashless: bool = False) -> list[str]
                 out.append(f"{name}: the sanitized tier holds what a person typed")
         elif k not in full or k not in clean:
             out.append(f"{name}: its channel did not render in both tiers")
+    # The capture words no line prints (CAPTURE_UNPRINTED): a record holds them and no marker can stand in them, so the
+    # judge asks for each that neither tier holds it, whole.
+    for value in (*CAPTURE_UNPRINTED, *DIRECTORY_IDS):
+        word = re.compile(rf"(?<![0-9A-Za-z.]){re.escape(value.lower())}(?![0-9A-Za-z])")
+        for tier, text in (("full", full), ("sanitized", clean)):
+            if word.search(text):
+                out.append(f"capture word {value}: no line prints it, yet the {tier} tier holds it")
     return out

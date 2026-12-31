@@ -74,10 +74,10 @@ time of the halt however many guards there are.
 Every function that runs docker takes the daemon it works on (daemons.py),
 so a guard starts, stops and drops on the daemon its tool runs on.
 
-Since 3.7a PR2 knight-egress carries IPv6 beside IPv4 where the daemon gives
+knight-egress carries IPv6 beside IPv4 where the daemon gives
 it: ensure_egress_network creates it with --ipv6 and no IPv6 subnet, so
 Docker picks a unique local address (ULA) /64, and makes again with --ipv6
-one made IPv4 only before 3.7a PR2 that no container uses. A daemon that
+one made IPv4 only by an earlier version that no container uses. A daemon that
 refuses --ipv6 in its own words for a network it will not give IPv6
 (daemons.IPV6_REFUSED: no IPv6 pool, IPv6 not supported or off) gets the
 network IPv4 only with the label FALLBACK_LABEL, and the IPv4 calls run on

@@ -405,9 +405,11 @@ def check(
 
 
 def subject(call: dict[str, Any]) -> dict[str, Any]:
-    """What a call is about, as its chain entries name it: its target, or, for a call of lane re, the artifact it reads,
-    by SHA-256, and no target."""
-    return {"target": call["target"]} if "target" in call else {"artifact": call["artifact"]}
+    """What a call is about, as its chain entries name it: its target, or, for a call of lane re or cluster-audit, the
+    file it reads, by SHA-256, and no target."""
+    if "target" in call:
+        return {"target": call["target"]}
+    return {"cluster_file": call["cluster_file"]} if "cluster_file" in call and "artifact" not in call else {"artifact": call["artifact"]}
 
 
 def entry_data(
@@ -480,6 +482,11 @@ def entry_data(
         data["credential"] = credential
     if generation is not None:
         data["generation"] = generation
+    # A cloud-audit call's chain names what it read and with which account, not only the provider's host; every other
+    # entry keeps its bytes.
+    if call.get("lane") == "cloud-audit":
+        data["subject"] = call.get("subject")
+        data["cloud_account"] = call.get("cloud_account")
     if key_ids is not None:
         data["credential_key_ids"] = key_ids
     return data

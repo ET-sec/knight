@@ -817,14 +817,17 @@ def highest(model: report.Model, verified_scope: dict[str, Any] | None = None) -
     scan, so a record left not judged when its secrets capped at read makes the scan incomplete, and knight ci refuses
     to attest it rather than pass a job silently. A finding rejection that does not verify with the operator's
     public key the model was built with moves nothing, so knight ci refuses that scan too rather than score a finding
-    a rejection names. knight ci asks before it writes the file, so a refusal leaves none."""
+    a rejection names. It refuses, too, a scan in which a change of Knight's own rules took a verified finding away
+    (findings.old_verified): a job must not end green for that; nor for a recording whose logins were set aside
+    unjudged (findings.capture_set_aside). knight ci asks before it writes the file,
+    so a refusal leaves none."""
     seq = model.head["seq"]
     capped: list[str] = []
     unverified: list[int] = []
     # The findings as the model's renderer read them: up to knight.report/5 with no ai finding (report.NO_AI).
-    verified = [f for f in findings.collect(model.engagement, seq, capped=capped, ai=model.renderer not in report.NO_AI, races=model.renderer not in report.NO_RACES,
-                                            public_key=model.public_key, unverified=unverified, verified_scope=verified_scope, without=report.left_out(model.renderer))
-                if f["status"] == "verified"]
+    read = findings.collect(model.engagement, seq, capped=capped, ai=model.renderer not in report.NO_AI, races=model.renderer not in report.NO_RACES,
+                            public_key=model.public_key, unverified=unverified, verified_scope=verified_scope, without=report.left_out(model.renderer))
+    verified = [f for f in read if f["status"] == "verified"]
     if capped:
         # A web record whose secrets pass the cap when scrubbed at read is not judged (findings): its findings are
         # missing, so the scan is incomplete and knight ci refuses to attest it rather than pass a job silently.
@@ -833,6 +836,12 @@ def highest(model: report.Model, verified_scope: dict[str, Any] | None = None) -
         past = "" if model.public_key is None else f"; {findings.unverified_past(model.engagement, model.public_key)}"
         raise CiError(f"knight ci refuses a scan whose finding rejections do not verify with the operator's public key, at audit chain "
                       f"entr{'y' if len(unverified) == 1 else 'ies'} {', '.join(map(str, unverified))}; run knight findings --pub to see each{past}")
+    asked = [f for f in read if f["status"] == "candidate" and f.get("lane") in findings.TABLE_LANES]
+    life = findings.lifecycle(model.engagement, seq, without=report.left_out(model.renderer)) if asked else {}
+    lost = sum(findings.old_verified(f, life.get(f["id"], [])) for f in asked)
+    if lost:
+        raise CiError(f"knight ci refuses a scan in which {lost} finding{'' if lost == 1 else 's'} verified by another table of rules than today's "
+                      f"{'is a candidate' if lost == 1 else 'are candidates'} again; run knight findings to see which, and knight verify to judge {'it' if lost == 1 else 'them'} anew")
     other = sorted({findings.lane_text(f.get("lane")) for f in verified if f.get("lane") != sarif.WEB_LANE})
     if other:
         raise CiError(f"knight ci reads a ZAP risk only from findings of lane {sarif.WEB_LANE!r}, and a verified finding is of lane {', '.join(other)}")
@@ -842,6 +851,11 @@ def highest(model: report.Model, verified_scope: dict[str, Any] | None = None) -
     if unrated:
         raise CiError(f"knight ci reads a ZAP risk from each verified finding, and a verified {', '.join(unrated)} finding holds none; "
                       "read it in the report")
+    # A recording whose logins or weak sessions were set aside, in whole or in part, was not judged: its candidates are missing, as a capped record's are.
+    aside = findings.capture_set_aside(model.engagement, seq) if findings.CAPTURE_LANE not in report.left_out(model.renderer) else []
+    if aside:
+        raise CiError(f"knight ci refuses an incomplete scan: {len(aside)} recording{' of the capture lane was' if len(aside) == 1 else 's of the capture lane were'} "
+                      "set aside, in whole or in part; run knight findings to see which record and why")
     risk = {f["id"]: f["severity"].get("risk") for f in verified}
     found = []
     for fid in sarif.listed(model):

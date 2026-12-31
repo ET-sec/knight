@@ -31,17 +31,19 @@ from typing import Any
 from knight import audit, broker, keystore, naming, records, toolkey
 from knight.accountsource import LOCKOUT_DEFAULT, lockout_after
 from knight.accountsource import PREFIX as PREFIX
+from knight.accountsource import CLOUD_READERS, ROUTES
 from knight.rules import common
 
 # PREFIX, the start of the sealed source name every account's credential is kept under, lives in the leaf module
 # accountsource, which scope.py reads without loading this one.
 # The chain entry kind osint.TOOL_KEY_ENTRY names, as toolkey keeps it; tests/test_accounts_keys.py holds the two equal.
 TOOL_KEY_ENTRY = toolkey.TOOL_KEY_ENTRY
-# The account route's table: the profiles that take a test account's sealed password on their standard input. It
-# stands beside toolkey.PROFILES, the token table; scripts/check_repo.py STDIN_KEY_PROFILES is the two together, held
+# The account route's table: the profiles that take a test account's sealed credential on their standard input, one
+# kind each (accountsource.ROUTES). It stands beside toolkey.PROFILES, the token table; scripts/check_repo.py STDIN_KEY_PROFILES is the two together, held
 # equal by tests/test_profile.py.
 # The swap profile takes two, the owner's and the actor's, as a pair of frames (container.key_feed). The
-# upgrade profile takes one, as the account profile does.
+# upgrade profile takes one, as the account profile does. Each is a row of accountsource.ROUTES, whose
+# rows PROFILES is.
 SWAP_ROW = toolkey.Row("web", "signin", "swap")
 # The seed profile takes the same two frames, and writes one canary into the
 # owner's object before it reads.
@@ -55,11 +57,17 @@ WORKFLOW_ROW = toolkey.Row("web", "playwright", "workflow")
 # The same map run twice, the second time with one step left out: the same one account, signed in twice.
 VARIANT_ROW = toolkey.Row("web", "playwright", "variant")
 WORKFLOW_ROWS: tuple[toolkey.Row, ...] = (WORKFLOW_ROW, VARIANT_ROW)
-PROFILES: tuple[toolkey.Row, ...] = (toolkey.Row("web", "signin", "account"), SWAP_ROW, SEED_ROW, LIST_ROW, UPGRADE_ROW, *WORKFLOW_ROWS)
+PROFILES: tuple[toolkey.Row, ...] = tuple(toolkey.Row(lane, tool, profile) for lane, tool, profile, _ in ROUTES)
 # The rows whose call names an owner beside its account and signs both in by one step (run.account_slots).
 TWO_ACCOUNTS: tuple[toolkey.Row, ...] = (SWAP_ROW, SEED_ROW, LIST_ROW)
 # The rows whose reads look for a marker the call names: once, or once for each object of a list.
 MARKED: tuple[toolkey.Row, ...] = (SWAP_ROW, LIST_ROW)
+
+
+def kind_for(row: toolkey.Row) -> str:
+    """The one kind of credential the account route's row opens (accountsource.ROUTES), or KeyError for a row the table
+    does not hold."""
+    return {(lane, tool, profile): kind for lane, tool, profile, kind in ROUTES}[(row.lane, row.tool, row.profile)]
 
 
 # The fewest bytes the password half of `<user name>:<password>` may hold. The tool splits
@@ -70,6 +78,38 @@ PASSWORD_MIN = 8
 NO_COLON = "the secret holds no colon, and it must be <user name>:<password>"
 NO_USER = "the secret's user name, before its first colon, is empty"
 SHORT_PASSWORD = f"the secret's password, after its first colon, is shorter than {PASSWORD_MIN} bytes"
+
+# The kinds of credential an accounts entry names (the scope schema's credential_kind; an entry with none holds a
+# password). Each reader opens its own kind alone: a sign-in takes a password,
+# caldera-import a caldera_key, and the emulate lane's invoke-atomic an ssh_key, `<user name>:<key>`, the key an
+# unencrypted Ed25519 private key in OpenSSH form, encoded in base64url without padding on one line, so
+# records.check_key's rule holds it as it is. A caldera_key is
+# a Caldera server's API key alone, with no user name and no colon form:
+# records.check_key's rule is its whole form, 16 to 4096 bytes of printable ASCII with none of TOOL_KEY_REFUSED,
+# so no space, line end or zero byte reaches the `KEY` header and the watch searches the output for a key long enough
+# not to match by chance. A cloud_token reads one cloud provider and names that provider in place of a target; its whole
+# form is STAND_IN, and open_cloud alone asks for it.
+PASSWORD, SSH_KEY, CALDERA_KEY, CLOUD_TOKEN = "password", "ssh_key", "caldera_key", "cloud_token"
+KINDS = (PASSWORD, SSH_KEY, CALDERA_KEY, CLOUD_TOKEN)
+# The one form a cloud_token takes: a stand-in, made for Knight's own tests. No key of a
+# real account is kept by hand, and real accounts wait for the vault signer. A real GitHub token is refused by its name,
+# read from the prefix GitHub gives each kind, and whatever else is no stand-in is refused too. It is one lock of two, and
+# run.CLOUD_SIGNER_STANDS is the other: the vault signer's own change turns both, and no other change loosens this form.
+STAND_IN = re.compile(rb"knight-stand-in-[a-z0-9]{16,64}")
+REAL_TOKENS = ((b"ghp_", "a classic personal access token"), (b"github_pat_", "a fine-grained personal access token"),
+               (b"gho_", "an OAuth access token"), (b"ghu_", "a GitHub App user token"),
+               (b"ghs_", "a GitHub App installation token"), (b"ghr_", "a GitHub App refresh token"))
+WAITS_FOR_THE_VAULT = ("Knight keeps no credential of a real cloud account until its vault signer is built, so a cloud_token is a "
+                       "stand-in alone: knight-stand-in- and 16 to 64 of a-z and 0-9")
+NOT_STAND_IN = f"it is not a stand-in; {WAITS_FOR_THE_VAULT}"
+# The user name an SSH session signs in as, the pattern containers/invoke-atomic/run.ps1 holds it to, never root. The signed scope's
+# entry writes it as ssh_user, and add refuses a secret that holds another: the scope's signer reads the name a
+# test runs as, and a key file alone never picks it.
+SSH_USER = re.compile(rb"(?!root\Z)[a-z_][a-z0-9_-]{0,31}")
+NOT_SSH_USER = "the secret's user name, before its first colon, is not a user name an SSH session takes, or is root"
+OTHER_SSH_USER = "the secret's user name, before its first colon, is not the ssh_user the signed scope names for this account"
+NOT_SSH_KEY = ("the secret's key, after its first colon, is not an unencrypted Ed25519 private key in OpenSSH form, "
+               "encoded in base64url on one line")
 
 
 # How each password a call handed the tool fared, as the call's closing entry says it by key id (`sign_ins`). A session alone
@@ -135,19 +175,106 @@ def _entry(verified_scope: dict[str, Any], account_id: object) -> dict[str, Any]
     return None
 
 
-def account_sha256(account_id: str, target: str) -> str:
-    """The SHA-256 an added entry binds an account's password to: the account id and its
+def ssh_user(scope: dict[str, Any], account_id: object) -> str | None:
+    """The login name the scope's entry for `account_id` signs in over SSH as (its ssh_user), or None for an entry that
+    names none and for an id it does not list."""
+    named = (_entry(scope, account_id) or {}).get("ssh_user")
+    return named if isinstance(named, str) else None
+
+
+def account_sha256(account_id: str, target: str, kind: str = PASSWORD, user: str | None = None) -> str:
+    """The SHA-256 an added entry binds an account's credential to: the account id and its
     target as naming.canonical_target spells it, as one compact JSON array, so a later scope that gives the handle to
-    another id or another target gives another hash."""
-    return hashlib.sha256(json.dumps([account_id, naming.canonical_target(target)], separators=(",", ":")).encode()).hexdigest()
+    another id or another target gives another hash. A kind other than password joins the array,
+    so a scope that changes an entry's kind gives another hash too, and a password's hash is the one it
+    always was. So does `user`, an ssh_key entry's ssh_user, so a key added for one login name never signs in as another
+    under a later scope."""
+    parts = [account_id, naming.canonical_target(target)] + ([kind] if kind != PASSWORD else []) + ([user] if user is not None else [])
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def kind_of(entry: dict[str, Any]) -> str:
+    """The kind of credential an accounts entry names: its credential_kind, or password when it names none."""
+    kind = entry.get("credential_kind", PASSWORD)
+    return kind if isinstance(kind, str) else repr(kind)
+
+
+# The base64url alphabet, by byte, for b64url_into.
+_B64URL = {c: n for n, c in enumerate(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")}
+
+
+def b64url_into(text: memoryview) -> bytearray | None:
+    """`text`, base64url with its padding left off, decoded byte by byte into a new bytearray, so no immutable copy of
+    the text or of what it decodes to is made and the caller can zero the one result; None for a
+    byte off the alphabet, a length no such text has, or leftover bits that are not zero, the rules run.ps1's
+    ConvertFrom-Base64UrlBytes keeps. A result begun and then refused is zeroed before None is returned."""
+    if len(text) < 2 or len(text) % 4 == 1:
+        return None
+    out = bytearray(len(text) * 3 // 4)
+    acc = bits = at = 0
+    for c in text:
+        value = _B64URL.get(c)
+        if value is None:
+            out[:] = bytes(len(out))
+            return None
+        acc = ((acc << 6) | value) & 0xFFFF
+        bits += 6
+        if bits >= 8:
+            bits -= 8
+            out[at] = (acc >> bits) & 0xFF
+            at += 1
+    if acc & ((1 << bits) - 1):
+        out[:] = bytes(len(out))
+        return None
+    return out
+
+
+def _ssh_key_problem(secret: bytes | bytearray) -> str | None:
+    """Why `secret` is no `<user name>:<key>` an SSH account keeps, in fixed words that quote none of it, or None.
+
+    The key half is read through a memoryview and decoded once by b64url_into, as base64url with its padding left off,
+    into one bytearray handed to the loader as it is, and zeroed before this returns, so this makes no copy of the key
+    text of its own. The key is loaded with no passphrase, which an encrypted key does not pass, and must load as an
+    Ed25519 key; the loaded key object the cryptography library makes holds the key until it is let go, and cannot be
+    zeroed (known-gaps.md)."""
+    from cryptography.exceptions import UnsupportedAlgorithm
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    colon = secret.find(b":")
+    if colon < 0:
+        return NO_COLON
+    if not SSH_USER.fullmatch(bytes(secret[:colon])):
+        return NOT_SSH_USER
+    with memoryview(secret) as view, view[colon + 1:] as half:
+        pem = b64url_into(half)
+    if pem is None:
+        return NOT_SSH_KEY
+    try:
+        key = serialization.load_ssh_private_key(pem, password=None)
+    except (ValueError, TypeError, UnsupportedAlgorithm):
+        return NOT_SSH_KEY
+    finally:
+        pem[:] = bytes(len(pem))
+    return None if isinstance(key, ed25519.Ed25519PrivateKey) else NOT_SSH_KEY
+
+
+def _cloud_token_problem(secret: bytes | bytearray) -> str | None:
+    """Why `secret` is no cloud_token Knight keeps, in fixed words that quote none of it, or None for a stand-in
+    (STAND_IN). It is read in place, so no copy of it is made."""
+    for prefix, name in REAL_TOKENS:
+        if secret.startswith(prefix):
+            return f"it has the form of {name}, a real credential; {WAITS_FOR_THE_VAULT}"
+    return None if STAND_IN.fullmatch(secret) else NOT_STAND_IN
 
 
 def _bound(engagement: str, account_id: str, entry: dict[str, Any]) -> str:
-    """account_sha256 of a listed entry, refused in fixed words for a target that spelling refuses."""
-    target = entry.get("target")
+    """account_sha256 of a listed entry and the kind it names, refused in fixed words for a target that spelling
+    refuses. A cloud_token names no target, so its provider stands in the target's place."""
+    target = entry.get("provider" if kind_of(entry) == CLOUD_TOKEN else "target")
     try:
         if isinstance(target, str):
-            return account_sha256(account_id, target)
+            return account_sha256(account_id, target, kind_of(entry), ssh_user({"accounts": [entry]}, account_id))
     except naming.GraphError:
         pass
     raise AccountError(f"engagement {engagement} account {account_id}: its target cannot be spelled as scope matching "
@@ -192,13 +319,24 @@ def _live_secret_again(engagement: str, source: str, secret: bytes | bytearray) 
         current[:] = bytes(len(current))
 
 
-def add(engagement: str, account_id: str, secret: bytes | bytearray, verified_scope: dict[str, Any]) -> str:
+def _kind_refusal(engagement: str, account_id: str, verified_scope: dict[str, Any], kind: str) -> str | None:
+    """Why the account the verified scope lists by `account_id` is refused for `kind`, or None: its entry names another
+    kind."""
+    named = kind_of(_entry(verified_scope, account_id) or {})
+    return None if named == kind else f"engagement {engagement} account {account_id}: the signed scope names its credential as {named}"
+
+
+def add(engagement: str, account_id: str, secret: bytes | bytearray, verified_scope: dict[str, Any],
+        kind: str = PASSWORD) -> str:
     """Keep `secret` sealed as the password of the account the verified scope lists by `account_id`, replacing an
     earlier one; returns the new key id.
 
     Refused, with nothing written, in this order: an engagement the verified scope does not name; an account id the
-    scope's `accounts` does not list; a closed engagement; a secret records.check_password refuses, in its fixed words;
-    a secret with no colon, an empty user name before its first colon or fewer than PASSWORD_MIN bytes after it; an
+    scope's `accounts` does not list; a kind other than the one its entry names; a closed engagement; a password records.check_password refuses and any other kind records.check_key does, in fixed words;
+    for a password, a secret with no colon, an empty user name before its first colon or fewer than PASSWORD_MIN bytes
+    after it, and for an ssh_key one out of its form (_ssh_key_problem), while a caldera_key is the key alone, which
+    check_key's rule holds whole, and a cloud_token is a stand-in alone (_cloud_token_problem); an
+    ssh_key whose user name is not the entry's ssh_user; an
     engagement that cannot have a writer card (keystore.ensure); and the account's live password given again
     (_live_secret_again) while its added entry binds it to the account_sha256 bound now, since a second added entry
     would read as a new password. The same password under another binding, which a later scope that moved the handle
@@ -209,16 +347,27 @@ def add(engagement: str, account_id: str, secret: bytes | bytearray, verified_sc
     entry leaves no key file behind, as osint.add_key does. The caller zeroes `secret`.
     """
     source = sealed_source(engagement, account_id, verified_scope)
+    if why := _kind_refusal(engagement, account_id, verified_scope, kind):
+        raise AccountError(f"{why}, and {kind} was given, so nothing was stored")
     if audit.marker_there(engagement):
         raise _closed(engagement, account_id)
     try:
-        records.check_password(secret)
+        (records.check_password if kind == PASSWORD else records.check_key)(secret)
         colon = secret.find(b":")
-        form = NO_COLON if colon < 0 else NO_USER if colon == 0 else SHORT_PASSWORD if len(secret) - colon - 1 < PASSWORD_MIN else None
+        if kind == SSH_KEY:
+            form = _ssh_key_problem(secret)
+            if form is None and bytes(secret[:colon]) != (ssh_user(verified_scope, account_id) or "").encode():
+                form = OTHER_SSH_USER
+        elif kind == CALDERA_KEY:
+            form = None  # the key alone: check_key's rule, just run, is its whole form
+        elif kind == CLOUD_TOKEN:
+            form = _cloud_token_problem(secret)
+        else:
+            form = NO_COLON if colon < 0 else NO_USER if colon == 0 else SHORT_PASSWORD if len(secret) - colon - 1 < PASSWORD_MIN else None
         if form is not None:
             raise records.RecordError(form)
     except records.RecordError as exc:
-        raise AccountError(f"engagement {engagement} account {account_id}: the password is refused and nothing was "
+        raise AccountError(f"engagement {engagement} account {account_id}: the {kind} is refused and nothing was "
                            f"stored: {exc}") from None
     bound = _bound(engagement, account_id, _entry(verified_scope, account_id) or {})
     try:
@@ -311,10 +460,18 @@ def tries(call: dict[str, Any]) -> int:
     return 2 if named == (VARIANT_ROW.lane, VARIANT_ROW.tool, VARIANT_ROW.profile) else 1
 
 
+def _password_call(call: dict[str, Any]) -> bool:
+    """Whether the call's row of the account route opens a password; a call the route does not list reads as one."""
+    return all(kind == PASSWORD for lane, tool, name, kind in ROUTES if (lane, tool, name) == (call.get("lane"), call.get("tool"), call.get("profile")))
+
+
 def key_ids(extra: dict[str, Any], call: dict[str, Any]) -> list[str] | None:
     """The key ids of the passwords a sign-in call opened, the account's and then its owner's, as the run loop keeps them in
     `extra`, each once for every sign-in the call makes with it (tries), or None for any other call. The call's start entry
-    names them, so a call that never ends is counted too, and a variant's as the two sign-ins it may have made."""
+    names them, so a call that never ends is counted too, and a variant's as the two sign-ins it may have made. None for a call that
+    opens an SSH key, a Caldera key or a cloud token (_password_call): no account locks at one, and no line of its tool says a login."""
+    if not _password_call(call):
+        return None
     return [extra[key] for key in ("credential_key_id", "owner_credential_key_id") if key in extra for _ in range(tries(call))] or None
 
 
@@ -410,9 +567,10 @@ def unshown(call: dict[str, Any], verified_scope: dict[str, Any], entries: list[
     """Why a swap, a list, a seed, an upgrade or a signed-in workflow map opens no password yet, in words that name no account, or None.
     Those profiles do not show that their check refuses a visitor, so a site that answers a wrong password with a cookie would look like a login each time:
     each password the call names must first be shown to work by a done `account` call of that same key in this engagement.
+    A call that opens a key or a token signs in nowhere by a password, so none is asked of it.
     An account that keeps no live key is left to resolve, which says so. `entries` is the verified chain when the caller
     holds it, under the commit's lock; a chain lock that stays held passes as audit.LockTimeout, as resolve passes it."""
-    if call.get("profile") == PROVING:
+    if call.get("profile") == PROVING or not _password_call(call):
         return None
     engagement = call["engagement"]
     if entries is None:
@@ -485,7 +643,7 @@ def gone_at_commit(engagement: str, account_id: str, verified_scope: dict[str, A
             "was removed or replaced after the call opened it, so nothing signs in")
 
 
-def resolve(engagement: str, account_id: str, verified_scope: dict[str, Any], more: int = 1) -> broker.Credential:
+def resolve(engagement: str, account_id: str, verified_scope: dict[str, Any], kind: str = PASSWORD, more: int = 1) -> broker.Credential:
     """The password of the account the verified scope lists by `account_id`, opened for one call.
 
     The run loop opens it once the gate has allowed the call and its arguments are built, and writes it as the tool's
@@ -498,10 +656,13 @@ def resolve(engagement: str, account_id: str, verified_scope: dict[str, Any], mo
     that moved the handle gives, a key whose failed sign-ins are one short of the entry's lockout_after
     (_locked, with `more` the sign-ins the call makes), before its file is opened, and a file that does not open, which is one
     moved from another account or engagement or changed. The password is returned in a broker.Credential, which names
-    the key id alone and which the caller zeroes, and zeroed here on every other path. A chain lock that stays held past
+    the key id alone and which the caller zeroes, and zeroed here on every other path. A cloud_token that opens as no
+    stand-in is refused too, so one sealed past add's check is handed to no call. A chain lock that stays held past
     its wait passes as audit.LockTimeout, as toolkey.open_for_call passes it.
     """
     source = sealed_source(engagement, account_id, verified_scope)
+    if why := _kind_refusal(engagement, account_id, verified_scope, kind):
+        raise AccountError(f"{why}, and this call takes a {kind}, so it is not opened")
     where = f"engagement {engagement} account {account_id}"
     try:
         entries = audit.entries(engagement)
@@ -523,8 +684,8 @@ def resolve(engagement: str, account_id: str, verified_scope: dict[str, Any], mo
         raise AccountError(f"the audit chain names key {live} for {where}, and its key file holds key {filed}, so it "
                            "is not used")
     if _added(entries, source, live).get("account_sha256") != _bound(engagement, account_id, _entry(verified_scope, account_id) or {}):
-        raise AccountError(f"{where}: the audit chain's added entry for its key binds the password to another account "
-                           "id or target than the verified scope now gives it, so it is not used; add the password "
+        raise AccountError(f"{where}: the audit chain's added entry for its key binds the credential to another account "
+                           "id, target or login name than the verified scope now gives it, so it is not used; add the credential "
                            "again with knight account key add")
     stopped = _locked(where, _entry(verified_scope, account_id) or {}, live, entries, more)
     if stopped is not None:
@@ -543,6 +704,8 @@ def resolve(engagement: str, account_id: str, verified_scope: dict[str, Any], mo
         if key_id != live:
             raise AccountError(f"the audit chain names key {live} for {where}, and its key file opened as key "
                                f"{key_id}, so it is not used")
+        if kind == CLOUD_TOKEN and (form := _cloud_token_problem(secret)):
+            raise AccountError(f"{where}: key {live} is not used: {form}")
         try:
             credential = broker.Credential(key_id, secret)
         except broker.BrokerError as exc:
@@ -552,3 +715,30 @@ def resolve(engagement: str, account_id: str, verified_scope: dict[str, Any], mo
     finally:
         if not handed:
             secret[:] = bytes(len(secret))
+
+
+def cloud_row(verified_scope: dict[str, Any], subject: Any) -> dict[str, Any] | None:
+    """The one row of the verified scope's cloud_subjects whose id is `subject`, compared in lower case as the gate compares
+    it, or None: no such row, more than one, a subject that is no text, or rows that are no list."""
+    rows = verified_scope.get("cloud_subjects")
+    found = [r for r in rows if isinstance(r, dict) and isinstance(r.get("id"), str) and isinstance(subject, str)
+             and r["id"].lower() == subject.lower()] if isinstance(rows, list) else []
+    return found[0] if len(found) == 1 else None
+
+
+def open_cloud(call: dict[str, Any], verified_scope: dict[str, Any]) -> broker.Credential:
+    """The stand-in token of a cloud-audit call's account, opened by resolve for that call: the one reader of a cloud_token.
+
+    Refused for a lane, tool and profile accountsource.CLOUD_READERS does not list, and unless the verified scope's
+    cloud_subjects hold exactly one row of the call's subject (cloud_row), whose provider is that profile's and whose
+    account is the call's cloud_account. The run loop calls it for those profiles alone (run.open_password), once the gate has
+    allowed the call, and holds every such call back before the gate until the vault signer stands (run.cloud_slots)."""
+    asked = (call.get("lane"), call.get("tool"), call.get("profile"))
+    provider = next((row[3] for row in CLOUD_READERS if row[:3] == asked), None)
+    if provider is None:
+        raise AccountError("no cloud credential is opened for this call's lane, tool and profile")
+    row, account = cloud_row(verified_scope, call.get("subject")), call.get("cloud_account")
+    if row is None or row.get("provider") != provider or not isinstance(account, str) or row.get("account") != account:
+        raise AccountError("the signed scope's cloud_subjects give this call's subject no one row of its provider and "
+                           "account, so no cloud credential is opened")
+    return resolve(str(call.get("engagement")), account, verified_scope, kind=CLOUD_TOKEN)

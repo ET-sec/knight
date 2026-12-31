@@ -47,7 +47,7 @@ pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
 
 ROOT = Path(__file__).resolve().parents[1]
 # The reason a test of code that only ever runs inside a Linux container (its image is Linux) is skipped elsewhere,
-# as on macOS, where it fails for want of what only Linux has (the macOS triage of main 04694f2e, rows 3, 4 and 6).
+# as on macOS, where it fails for want of what only Linux has.
 CONTAINER_ONLY = "container-only code, runs on Linux"
 HOST = "tls.lab.test"
 OTHER = "juice.lab.test"

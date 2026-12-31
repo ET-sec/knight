@@ -31,7 +31,8 @@ def point_at(monkeypatch, name: str, path: Path) -> None:
 def own_entry(monkeypatch, rule_set: rules.RuleSet) -> rules.RuleSet:
     """Write the set's entry, every field but its frozen table, as SET in its own module, the first it declares, where
     register reads it; the entry goes when the test ends."""
-    entry = {f.name: getattr(rule_set, f.name) for f in dataclasses.fields(rule_set) if f.name != "frozen"}
+    entry = {f.name: getattr(rule_set, f.name) for f in dataclasses.fields(rule_set)
+             if f.name != "frozen" and not (f.name in ("account", "unasked") and getattr(rule_set, f.name) is None)}
     monkeypatch.setattr(sys.modules[rule_set.modules[0]], "SET", entry, raising=False)
     return rule_set
 
@@ -198,7 +199,7 @@ def undeclared_jobs(target, done, nodes, failed):
 
 
 def code_of(rule_set: rules.RuleSet) -> dict[str, object]:
-    return {field: getattr(rule_set, field) for field in ("jobs", "score", "advisor_filter", "weights", "cap_key", "rank") if getattr(rule_set, field) is not None}
+    return {field: getattr(rule_set, field) for field in ("jobs", "score", "advisor_filter", "weights", "cap_key", "rank", "account", "unasked") if getattr(rule_set, field) is not None}
 
 
 def test_every_registered_set_runs_only_code_it_hashes():
@@ -213,9 +214,9 @@ def test_every_registered_set_runs_only_code_it_hashes():
     web = rules.get("web-1")
     assert web.modules[0] == ENTRY and web.weights.__module__ == ENTRY
     entry = importlib.import_module(ENTRY).SET
-    # The one field added after it was frozen, rank, it leaves out, and register holds web-1 to that field's default.
-    assert {field: getattr(web, field) for field in entry} == entry and set(entry) == {f.name for f in dataclasses.fields(web)} - {"frozen", "rank"}
-    assert web.rank is None
+    # The fields added after it was frozen it leaves out, and register holds web-1 to each one's default.
+    assert {field: getattr(web, field) for field in entry} == entry and set(entry) == {f.name for f in dataclasses.fields(web)} - {"frozen", "rank", "account", "unasked"}
+    assert web.rank is web.account is web.unasked is None
 
 
 @pytest.mark.parametrize("field", ["jobs", "score", "advisor_filter", "weights"])

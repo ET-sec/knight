@@ -1,0 +1,20 @@
+{
+ "format": "knight-yaml-tree/1",
+ "sha256": "5c95ee8201c29fa82b670f7c35a45f575636932d51b6cee73daeaf1c14338b3a",
+ "source": "allowlist.yaml",
+ "tree": {
+  "format": "s:knight-atomic-allowlist/1",
+  "tests": [
+   {
+    "technique": "s:T1082",
+    "guid": "s:cccb070c-df86-4216-a5bc-9fb60c74e27c",
+    "name": "s:List OS Information"
+   },
+   {
+    "technique": "s:T1087.001",
+    "guid": "s:f8aab3dd-5990-4bf8-b8ab-2226c951696f",
+    "name": "s:Enumerate all accounts (Local)"
+   }
+  ]
+ }
+}

@@ -5,6 +5,7 @@ import hashlib
 import os
 import json
 import re
+import shlex
 import shutil
 import signal
 from decimal import Decimal
@@ -12,6 +13,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+import stockexploit
 from opabin import needs_opa
 
 import livelab
@@ -465,11 +467,12 @@ def test_a_candidate_whose_call_cannot_be_hashed_stops_the_plan(home, tmp_path, 
 
 @needs_opa
 def test_preflight_lists_a_standing_matching_candidate_as_allowed(home, tmp_path, keys, monkeypatch):
-    standing = [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET, "exec_sha256": "e" * 64, "expires": "2027-12-31T23:59:59Z"}]
+    stockexploit.in_catalog(monkeypatch, tmp_path)
+    standing = [{**stockexploit.CALL, "target": TARGET, "exec_sha256": "e" * 64, "expires": "2027-12-31T23:59:59Z"}]
     path = signed(tmp_path, keys, autonomy={"level": "standing"}, standing_approvals=standing)
     doc = plan.make("lab-001", path, keys[1])
     # Exploit work no rule plans yet, added the way a rule set that plans it would, with the hash its plan records.
-    exploit = {"rank": len(doc["candidates"]) + 1, "key": f"infra/metasploit/check/{TARGET}", "lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET, "inputs": {}, "exec_sha256": "e" * 64}
+    exploit = {"rank": len(doc["candidates"]) + 1, "key": f"infra/{stockexploit.TOOL}/check/{TARGET}", **stockexploit.CALL, "target": TARGET, "inputs": {}, "exec_sha256": "e" * 64}
     more = {**doc, "candidates": [*doc["candidates"], exploit]}
     seen = []
     real = gate.ask
@@ -481,14 +484,15 @@ def test_preflight_lists_a_standing_matching_candidate_as_allowed(home, tmp_path
 
 
 @needs_opa
-def test_an_advised_candidate_that_needs_a_signature_is_refused_whatever_the_menu_offered(home, tmp_path, keys):
+def test_an_advised_candidate_that_needs_a_signature_is_refused_whatever_the_menu_offered(home, tmp_path, keys, monkeypatch):
     # The needs_signature branch ran before the advised one, so exploit work an advisor
     # proposed was planned and queued for knight approve --plan; only the menu kept it out. This hands the preflight
     # such a candidate directly, past the menu. Failed before the change: the rank was listed under needs_signature
     # and nothing was refused.
+    stockexploit.in_catalog(monkeypatch, tmp_path)
     path = signed(tmp_path, keys)
     doc = plan.make("lab-001", path, keys[1])
-    exploit = {"rank": len(doc["candidates"]) + 1, "key": f"infra/metasploit/check/{TARGET}", "lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET, "inputs": {}, "exec_sha256": "e" * 64}
+    exploit = {"rank": len(doc["candidates"]) + 1, "key": f"infra/{stockexploit.TOOL}/check/{TARGET}", **stockexploit.CALL, "target": TARGET, "inputs": {}, "exec_sha256": "e" * 64}
     verified = scope.verify(path, keys[1])
     # The same candidate from the planner's own rules keeps today's path: planned, and listed for a signature.
     planned = plan.preflight({**doc, "candidates": [*doc["candidates"], exploit]}, verified, refused_advisor=[])
@@ -863,7 +867,7 @@ def written(doc) -> Path:
 
 @needs_opa
 def test_plan_check_passes_with_the_key_and_refuses_cleanly_without_it(home, tmp_path, keys, capsys):
-    # Slice 2.2's exit test: the plan file is sealed, so checking it needs the engagement's key, and without the key
+    # The plan file is sealed, so checking it needs the engagement's key, and without the key
     # the refusal is one line that names the engagement and why its key is not here.
     scan("top100")
     record = planned_record(tmp_path, keys, capsys)
@@ -881,7 +885,7 @@ def test_plan_check_passes_with_the_key_and_refuses_cleanly_without_it(home, tmp
 
 @needs_opa
 def test_a_plan_file_holds_no_plaintext(home, tmp_path, keys, capsys):
-    # Slice 2.2's exit test: the plan copies the scope, its signature and the graph the scans reported; none of it
+    # The plan copies the scope, its signature and the graph the scans reported; none of it
     # may be readable on disk.
     scan("top100")
     record = planned_record(tmp_path, keys, capsys)
@@ -909,7 +913,7 @@ def _relabel_kind(blob: bytes) -> bytes:
 @pytest.mark.parametrize("change", ["engagement", "kind", "body", "swap"])
 @needs_opa
 def test_a_sealed_plan_relabeled_for_another_engagement_or_name_does_not_open(home, tmp_path, keys, capsys, change):
-    # Slice 2.2's exit test: the chain entry that names the file holds the SHA-256 of its plaintext, and the header is
+    # The chain entry that names the file holds the SHA-256 of its plaintext, and the header is
     # bound into the seal. A header relabeled for another engagement sends the reader to that engagement's chain, which
     # names no such file, so it is refused there before any key is unwrapped. An edited kind, a changed byte or another
     # plan of the same engagement under this one's name is found by the chain's entry and then opens nothing.
@@ -1137,7 +1141,7 @@ def no_unwrap(monkeypatch) -> None:
 
 @needs_opa
 def test_the_same_plan_again_unwraps_no_key_and_writes_nothing(home, tmp_path, keys, monkeypatch):
-    # Decision B: the chain's entry for the file already holds this plan's plaintext hash, so the same plan made again
+    # The chain's entry for the file already holds this plan's plaintext hash, so the same plan made again
     # is known to be there without opening the file. Under passphrase custody nothing asks for the passphrase.
     home.mkdir(parents=True, exist_ok=True)
     (home / "knight.toml").write_text('[evidence]\ncustody = "passphrase"\n')
@@ -1456,7 +1460,7 @@ def _dry_candidate(engagement: str, c: dict) -> run.Result:
 
 @needs_opa
 def test_plan_dry_run_prints_allowed_argv_and_refusals(home, tmp_path, keys, capsys, monkeypatch):
-    # M4 PR7: knight plan --dry-run shows what each candidate would run and what the gate says, and makes no plan.
+    # knight plan --dry-run shows what each candidate would run and what the gate says, and makes no plan.
     path = signed(tmp_path, keys, targets=["a.lab.test", "b.lab.test"])
     real_ask = cli.gate.ask
 
@@ -2318,7 +2322,7 @@ def test_a_gate_that_cannot_be_asked_stops_planning(home, tmp_path, keys, monkey
 
 @needs_opa
 def test_an_infrastructure_gate_answer_stops_planning_and_drops_no_advisor_candidate(home, tmp_path, keys, monkeypatch):
-    # Slice 1.6: an opa that cannot answer at all said "refuse" for an advisor's candidate, so the planner dropped a
+    # An opa that cannot answer at all said "refuse" for an advisor's candidate, so the planner dropped a
     # candidate the gate never judged and planned on without it. It stops planning now, for every candidate alike.
     from test_gate import EXITS_1, fake_opa
 
@@ -2581,7 +2585,7 @@ def test_the_policy_hash_names_each_rule_file_with_its_bytes(tmp_path, monkeypat
     assert plan.policy_sha256() == expected
 
 
-# Slice 3.4: the plan names the profile files it was checked against too, since a profile decides what a call runs.
+# The plan names the profile files it was checked against too, since a profile decides what a call runs.
 
 
 def policy_root(tmp_path, monkeypatch):
@@ -3044,7 +3048,7 @@ def test_plan_key_for_a_closed_chain_without_a_key_gives_the_keystore_refusal_no
 
 
 # --- A5: a closed marker that is a link to nowhere ------------------------------------------------------------------
-# T8 of the plan. Failed first: _plan_closed asked closed_path(...).exists(), which follows a link, so with the marker
+# Failed first: _plan_closed asked closed_path(...).exists(), which follows a link, so with the marker
 # a link to nowhere a recorded plan was read past the closed check.
 
 
@@ -3056,3 +3060,1540 @@ def test_a_plan_of_an_engagement_whose_closed_marker_is_a_link_to_nowhere_is_ref
     records.forget()
     assert refused_line(capsys, path) == "refuse: engagement lab-001 is closed; its plans cannot be read"
     assert marker.is_symlink()
+
+
+# --- The adversary-profile object (knight.actors) --------------------------------------
+# An actor file is read strictly: a fixed set of keys, each value text of its own pattern, no repeated key, no tag, and
+# nothing credential- or marker-shaped in its free text. Each test failed before: knight.actors did not exist.
+
+ACTOR_FIXTURE = Path(__file__).parent / "fixtures" / "actors"
+
+
+def _actor_text(**change):
+    import yaml as _yaml
+
+    doc = _yaml.safe_load((ACTOR_FIXTURE / "fixture-discovery.yaml").read_text(encoding="utf-8"))
+    doc.update(change)
+    return _yaml.safe_dump(doc, sort_keys=False).encode()
+
+
+def test_an_actor_file_loads_with_its_hash_and_its_steps_in_order():
+    from knight import actors
+
+    doc, digest = actors.load("fixture-discovery", ACTOR_FIXTURE)
+    raw = (ACTOR_FIXTURE / "fixture-discovery.yaml").read_bytes()
+    assert digest == hashlib.sha256(raw).hexdigest()
+    assert doc["id"] == "fixture-discovery" and [s["technique"] for s in doc["steps"]] == ["T1082", "T1033", "T1046"]
+    assert doc["steps"][0]["test"] == "T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c" and "test" not in doc["steps"][1]
+    assert doc["sources"] == [{"title": "Fixture source", "url": "https://example.test/fixture-plan", "date": "2026-12-12"}]
+    # A plan records the id, the file's hash and the steps alone.
+    assert actors.recorded(doc, digest) == {"id": "fixture-discovery", "sha256": digest, "steps": doc["steps"]}
+
+
+@pytest.mark.parametrize("text, words", [
+    (b"format: knight-actor/1\nformat: knight-actor/1\n", "repeats a key"),
+    (b"format: !!str knight-actor/1\n", "a YAML tag"),
+    (b"format: &f knight-actor/1\nid: *f\n", "anchor"),
+    (b"<<: {format: knight-actor/1}\n", "merge key"),
+    (_actor_text(format="knight-actor/2"), "format"),
+    (_actor_text(id="Fixture"), "id"),
+    (_actor_text(extra="x"), "keys"),
+    (_actor_text(steps=[]), "steps"),
+    (_actor_text(sources=[{"title": "x", "url": "http://example.test/", "date": "2026-12-12"}]), "url"),
+    (_actor_text(sources=[{"title": "x", "url": "https://example.test/", "date": "12/12/2026"}]), "date"),
+    (_actor_text(name="AKIAIOSFODNN7EXAMPLEKEYVALUE01234"), "name"),
+    (_actor_text(name="see https://evil.test/x"), "name"),
+    (_actor_text(steps=[{"technique": "T1082", "lane": "emulate", "tool": "invoke-atomic", "prediction": "seen"}]), "prediction"),
+    (_actor_text(steps=[{"technique": "t1082", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted"}]), "technique"),
+    (_actor_text(steps=[{"technique": "T1082", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted",
+                         "test": "T1033/cccb070c-df86-4216-a5bc-9fb60c74e27c"}]), "test"),
+    (_actor_text(steps=[{"technique": "T1082", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted",
+                         "substitute": "T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c"}]), "substitute"),
+    (_actor_text(steps=[{"technique": "T1033", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted",
+                         "substitute": "T1082"}]), "substitute"),
+    (_actor_text(steps=[{"technique": "T1082", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted",
+                         "test": "T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c",
+                         "substitute": "T1033/cccb070c-df86-4216-a5bc-9fb60c74e27c"}]), "both"),
+    (_actor_text(steps=[{"technique": "T1082", "lane": "Emulate", "tool": "invoke-atomic", "prediction": "alerted"}]), "lane"),
+    (_actor_text().replace(b"Fixture discovery micro-plan", "Fixture caf\u00e9".encode("utf-8")), "ASCII"),
+    # A key that is not a scalar, and nesting past the format's depth, are refusals in fixed words.
+    (b"? [a]\n: b\n", "not plain text"),
+    (b"x: " + b"[" * 3000 + b"]" * 3000 + b"\n", "nests deeper"),
+    (_actor_text(steps=[{"technique": "T1082", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted",
+                         "account": "atomic"}]), "keys"),
+])
+def test_an_actor_file_out_of_its_form_is_refused_in_fixed_words(tmp_path, text, words):
+    from knight import actors
+
+    (tmp_path / "fixture-discovery.yaml").write_bytes(text)
+    with pytest.raises(actors.ActorError) as refused:
+        actors.load("fixture-discovery", tmp_path)
+    assert words in str(refused.value)
+    assert "AKIA" not in str(refused.value) and "evil" not in str(refused.value)
+
+
+def test_an_actor_id_names_its_file_and_nothing_else(tmp_path):
+    from knight import actors
+
+    for bad in ("../x", "Fixture", "", "a" * 49, "x.yaml"):
+        with pytest.raises(actors.ActorError):
+            actors.load(bad, tmp_path)
+    (tmp_path / "other.yaml").write_bytes((ACTOR_FIXTURE / "fixture-discovery.yaml").read_bytes())
+    with pytest.raises(actors.ActorError, match="names id"):
+        actors.load("other", tmp_path)
+
+
+# --- knight-actor/2, a step stood in for by the assumed-breach start or a process check ---
+# Format 2 is format 1 with two more substitutes, neither of them a call, and a list of techniques Knight never runs. A caller names the formats it reads, and one
+# that names none reads format 1 alone. Each test failed before: load took no formats and knew one.
+
+
+def _v2(tmp_path, *steps, fmt="knight-actor/2"):
+    from knight import actors
+
+    (tmp_path / "fixture-discovery.yaml").write_bytes(_actor_text(format=fmt, steps=list(steps)))
+    return actors.load("fixture-discovery", tmp_path, formats=actors.FORMATS)[0]["steps"]
+
+
+def _step_with(**more):
+    return {"technique": "T1033", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted"} | more
+
+
+def test_a_v2_actor_keeps_each_substitute_as_written():
+    from knight import actors
+
+    doc, digest = actors.load("fixture-substitutes", ACTOR_FIXTURE, formats=actors.FORMATS)
+    assert doc["format"] == "knight-actor/2"
+    assert [s.get("substitute") for s in doc["steps"]] == ["start_state", "process_check:helpdesk", EMU_TEST, None]
+    assert doc["steps"][3]["test"] == EMU_TEST
+    # What a plan would record is the steps and the techniques never run, and still no name and no source.
+    assert actors.recorded(doc, digest) == {"id": "fixture-substitutes", "sha256": digest, "steps": doc["steps"], "not_run": doc["not_run"]}
+
+
+# A technique Knight refuses by rule must not stop a whole profile and must not be left out unsaid,
+# so format 2 lists it apart from the steps, with its reason, and prints it. `knight plan --emulate` prints it once a rule
+# set plans format 2; `knight joust score --actor` prints it too.
+def test_a_not_run_technique_is_printed_and_never_planned():
+    from knight import actors
+    from knight.rules import emulate_1
+
+    doc, digest = actors.load("fixture-substitutes", ACTOR_FIXTURE, formats=actors.FORMATS)
+    assert actors.not_run_lines(doc["not_run"]) == [
+        "T1486      not_run       it would harm the host, its data, its service or its owner",
+        "T1685      not_run       it would weaken or blind the defender's own controls",
+        "T1572      not_run       it would open a remote control channel",
+        "T1070.001  not_run       it would remove the traces a defender reads"]
+    # An entry names no lane, tool or test, so no rule set could make a call of it, and emulate-1 takes no such actor.
+    assert all(set(entry) == {"technique", "reason", "prediction"} for entry in doc["not_run"])
+    node = _emulate_nodes(doc["steps"])
+    node[0]["actor"] = actors.recorded(doc, digest)
+    with pytest.raises(plan.PlanError, match="the recorded actor is not an id, a file hash and 1 to 64 steps"):
+        emulate_1._rule_jobs(TARGET, [], node)
+
+
+NOT_RUN = {"technique": "T1486", "reason": "impact", "prediction": "alerted"}
+
+
+@pytest.mark.parametrize("listed, words", [
+    ([NOT_RUN | {"lane": "emulate"}], "not_run entry 1 holds other keys than prediction, reason, technique"),
+    ([NOT_RUN | {"tool": "invoke-atomic"}], "not_run entry 1 holds other keys than prediction, reason, technique"),
+    ([NOT_RUN | {"test": "T1486/cccb070c-df86-4216-a5bc-9fb60c74e27c"}], "not_run entry 1 holds other keys than prediction, reason, technique"),
+    ([{"technique": "T1486", "prediction": "alerted"}], "not_run entry 1 holds other keys than prediction, reason, technique"),
+    ([NOT_RUN | {"technique": "Encrypt"}], "not_run entry 1's technique is not an ATT&CK technique id such as T1082 or T1003.001"),
+    ([NOT_RUN | {"reason": "not built yet"}], "not_run entry 1's reason is not one of command_and_control, defense_impairment, impact, indicator_removal, social_engineering"),
+    ([NOT_RUN | {"prediction": "seen"}], "not_run entry 1's prediction is not one of alerted, logged_silent, invisible"),
+    ([NOT_RUN, dict(NOT_RUN)], "not_run entry 2's technique is a step's or an earlier entry's"),
+    ([NOT_RUN | {"technique": "T1033"}], "not_run entry 1's technique is a step's or an earlier entry's"),
+    ([], "the actor file's not_run is not a list of 1 to 64"),
+    ([NOT_RUN | {"technique": f"T{n:04d}"} for n in range(2000, 2065)], "the actor file's not_run is not a list of 1 to 64"),
+    ("T1486", "the actor file's not_run is not a list of 1 to 64"),
+])
+def test_a_not_run_entry_that_names_a_lane_a_tool_or_a_test_is_refused(tmp_path, listed, words):
+    from knight import actors
+
+    (tmp_path / "fixture-discovery.yaml").write_bytes(_actor_text(format="knight-actor/2", steps=[_step_with()], not_run=listed))
+    with pytest.raises(actors.ActorError) as refused:
+        actors.load("fixture-discovery", tmp_path, formats=actors.FORMATS)
+    assert str(refused.value) == words
+
+
+def test_a_v1_file_takes_no_not_run_list(tmp_path):
+    from knight import actors
+
+    (tmp_path / "fixture-discovery.yaml").write_bytes(_actor_text(not_run=[NOT_RUN]))
+    with pytest.raises(actors.ActorError, match="^the actor file holds other keys than format, id, name, sources, steps$"):
+        actors.load("fixture-discovery", tmp_path, formats=actors.FORMATS)
+
+
+@pytest.mark.parametrize("substitute", ["start-state", "start_state ", "START_STATE", "process_check", "process_check:", "process_check:Helpdesk",
+                                        "process_check:../helpdesk", "process_check:help desk", "process_check:" + "a" * 33,
+                                        "T1033/cccb070c-df86-4216-a5bc-9fb60c74e27c", "T1082"])
+def test_a_v2_substitute_out_of_its_three_forms_is_refused_and_not_quoted(tmp_path, substitute):
+    from knight import actors
+
+    with pytest.raises(actors.ActorError) as refused:
+        _v2(tmp_path, _step_with(substitute=substitute))
+    assert str(refused.value) == ("step 1's substitute is not an Atomic test of another technique (its technique id, a slash and its "
+                                  "guid), start_state or process_check: and a template's id")
+
+
+def test_a_v2_step_never_names_both_a_test_and_a_substitute(tmp_path):
+    from knight import actors
+
+    with pytest.raises(actors.ActorError, match="names both a test and a substitute"):
+        _v2(tmp_path, _step_with(technique="T1082", test=EMU_TEST, substitute="start_state"))
+
+
+@pytest.mark.parametrize("substitute", ["start_state", "process_check:helpdesk", "process_check:" + "a" * 32])
+def test_a_v1_file_takes_no_v2_substitute_even_from_a_caller_that_reads_both(tmp_path, substitute):
+    from knight import actors
+
+    assert _v2(tmp_path, _step_with(substitute=substitute)) == [_step_with(substitute=substitute)]
+    with pytest.raises(actors.ActorError, match="substitute is not an Atomic test of another technique: its technique id"):
+        _v2(tmp_path, _step_with(substitute=substitute), fmt="knight-actor/1")
+
+
+def test_every_v1_file_records_the_same_steps_byte_for_byte():
+    import yaml as _yaml
+
+    from knight import actors
+
+    read = 0
+    for folder in (ROOT / "actors", ACTOR_FIXTURE):
+        for path in sorted(folder.glob("*.yaml")):
+            written = _yaml.safe_load(path.read_text(encoding="utf-8"))
+            if written["format"] != "knight-actor/1":
+                continue
+            read += 1
+            by_default, both = actors.load(path.stem, folder), actors.load(path.stem, folder, formats=actors.FORMATS)
+            assert json.dumps(both) == json.dumps(by_default), path.name
+            assert json.dumps(both[0]["steps"], sort_keys=True) == json.dumps(written["steps"], sort_keys=True), path.name
+    assert read >= 2
+
+
+# --- Cl0p, a named adversary profile ---------------------------------------------------
+# Failed before: there was no actors/cl0p.yaml.
+def _cl0p():
+    from knight import actors
+
+    return actors.load("cl0p", ROOT / "actors", formats=actors.FORMATS)
+
+
+def test_the_cl0p_profile_holds_every_technique_of_its_two_sources_once_and_no_other():
+    import yaml as _yaml
+
+    listed = _yaml.safe_load((ACTOR_FIXTURE / "cl0p-techniques.yaml").read_text(encoding="utf-8"))
+    doc, _ = _cl0p()
+    held = [row["technique"] for row in [*doc["steps"], *doc["not_run"]]]
+    assert (len(listed["report"]), len(listed["plan"])) == (24, 22)
+    assert sorted(held) == sorted({*listed["report"], *listed["plan"]}) and len(held) == 41
+
+
+def test_the_cl0p_profile_names_each_refused_technique_with_its_reason():
+    from knight import actors
+
+    doc, _ = _cl0p()
+    lines = actors.not_run_lines(doc["not_run"])
+    assert len(lines) == len(doc["not_run"]) == 15
+    assert {entry["technique"]: entry["reason"] for entry in doc["not_run"]} == {
+        **dict.fromkeys(("T1105", "T1071.001", "T1001.003", "T1095", "T1571", "T1205"), "command_and_control"),
+        **dict.fromkeys(("T1112", "T1562.006"), "defense_impairment"), **dict.fromkeys(("T1070.001", "T1070.004"), "indicator_removal"),
+        **dict.fromkeys(("T1489", "T1490", "T1486", "T1491.001", "T1657"), "impact")}
+    assert "T1486      not_run       it would harm the host, its data, its service or its owner" in lines
+    _tactics, denied, _rows = plan._screen(ROOT)
+    refused = {row["technique"] for row in [*doc["steps"], *doc["not_run"]] if denied & {row["technique"], row["technique"].split(".", 1)[0]}}
+    assert refused == {entry["technique"] for entry in doc["not_run"]}
+
+
+def test_the_named_profile_plans_its_in_scope_steps_and_lists_an_uncovered_technique_as_unknown():
+    # Through emulate-1's frozen rule itself, which `knight plan --emulate` hands no format 2 actor; actor-1's plan is below.
+    from knight.rules import emulate_1
+
+    doc, _ = _cl0p()
+    jobs, notes = emulate_1._rule_jobs(EMU_ADDRESS, [], _emulate_nodes(doc["steps"]))
+    [at] = [n for n, step in enumerate(doc["steps"], 1) if step["technique"] == "T1082"]
+    assert [(j["suffix"], j["inputs"]["test"]) for j in jobs] == [(f"/step-{at:03d}", EMU_TEST)]
+    assert doc["steps"][0] == {"technique": "T1190", "lane": "emulate", "tool": "invoke-atomic", "substitute": "start_state",
+                               "prediction": "invisible"}
+    # The step the assumed start stands in for is no call, and each other is unknown by its number and its id.
+    assert [n["why"] for n in notes] == ["step 1 is not of its form, so it is not planned"] + [
+        f"unknown: step {n} ({step['technique']}) names no Atomic test, so it is not planned"
+        for n, step in enumerate(doc["steps"], 1) if n not in (1, at)]
+
+
+def test_emulate_1_refuses_the_cl0p_profile_by_its_format_since_actor_1_is_the_set_that_reads_it(home, tmp_path, keys):
+    from knight import audit
+
+    with pytest.raises(plan.PlanError) as refused:
+        plan.make("lab-001", _emulate_scope(tmp_path, keys), keys[1], rules="emulate-1", emulate="cl0p")
+    assert str(refused.value) == ("actor 'cl0p': the actor file's format is knight-actor/2, and only knight-actor/1 is read here; "
+                                  "rule set actor-1 reads it: add --rules actor-1")
+    assert not audit.chain_path("lab-001").exists()
+
+
+def test_plan_emulate_with_emulate_1_refuses_a_v2_actor_naming_its_format(home, tmp_path, keys, monkeypatch):
+    from knight import audit
+
+    monkeypatch.setattr(plan, "ACTORS", str(ACTOR_FIXTURE))
+    path = _emulate_scope(tmp_path, keys)
+    for dry_run in (True, False):
+        with pytest.raises(plan.PlanError) as refused:
+            plan.make("lab-001", path, keys[1], dry_run=dry_run, rules="emulate-1", emulate="fixture-substitutes")
+        assert str(refused.value) == ("actor 'fixture-substitutes': the actor file's format is knight-actor/2, and only "
+                                      "knight-actor/1 is read here; rule set actor-1 reads it: add --rules actor-1")
+    assert not audit.chain_path("lab-001").exists()
+
+
+def test_emulate_1_makes_no_call_of_a_step_stood_in_for_by_the_start_state_or_a_process_check():
+    # The refusal above keeps a format 2 file from this set. Its frozen rule holds too when such a step reaches it, as
+    # from a plan file edited by hand: the step is a note and no call.
+    from knight import actors
+    from knight.rules import emulate_1
+
+    doc, _ = actors.load("fixture-substitutes", ACTOR_FIXTURE, formats=actors.FORMATS)
+    jobs, notes = emulate_1._rule_jobs(EMU_ADDRESS, [], _emulate_nodes(doc["steps"]))
+    assert [j["suffix"] for j in jobs] == ["/step-003", "/step-004"]
+    assert [n["why"] for n in notes] == ["step 1 is not of its form, so it is not planned", "step 2 is not of its form, so it is not planned"]
+
+
+# --- knight plan --emulate and rule set emulate-1 ---------------------------------------
+# An actor's steps become invoke-atomic candidates on the signed scope's emulation hosts, each naming its test by
+# technique and guid and the test account the scope gives that host; every other step is a note in fixed words with
+# ids alone. Each test failed before: there was no emulate-1 and no --emulate.
+
+EMU_HOST_PUBLIC = "AAAAC3NzaC1lZDI1NTE5AAAAIIfSGdurCfQpbyBd8gMEGw6KBSW4D4Oi7SV130t6w9gu"
+EMU_TEST = "T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c"
+# The actor lab-discovery's allowlisted tests in step order.
+EMU_TESTS = (EMU_TEST, "T1087.001/f8aab3dd-5990-4bf8-b8ab-2226c951696f")
+# The emulation host is written by its address: the gate refuses an emulate call to a name that carries no resolved
+# address (1.1), and a plan asks the gate before any address is resolved, so a name host does not plan today (a stop of
+# 1.5's). Test accounts need a scope that provides them, so the knowledge level is gray_box.
+EMU_ADDRESS = "172.18.0.2"
+EMU_ACCOUNT = {"id": "atomic", "target": EMU_ADDRESS, "role": "tester", "credential_ref": "lab-atomic", "credential_kind": "ssh_key",
+               "ssh_user": "atomic"}
+
+
+def _emulate_scope(tmp_path, keys, **changes):
+    owned = {"mode": "self_owned", "owner_statement": "I own and operate every target in this lab.",
+             "owned": [{"range": EMU_ADDRESS, "statement": "The lab's emulation host, on the lab's own network."}]}
+    return signed(tmp_path, keys, **({"authorization": owned, "targets": [EMU_ADDRESS], "knowledge": {"level": "gray_box", "provided": ["accounts"]},
+                                       "accounts": [EMU_ACCOUNT], "start_state": {"kind": "assumed_breach", "identities": ["atomic"]},
+                                       "emulation_hosts": [{"host": EMU_ADDRESS, "ssh_ed25519": EMU_HOST_PUBLIC}]} | changes))
+
+
+def _emulate_dry(path, keys):
+    return plan.make("lab-001", path, keys[1], dry_run=True, rules="emulate-1", emulate="lab-discovery")
+
+
+def test_plan_emulate_emits_the_profiles_in_scope_steps_and_lists_an_uncovered_technique_as_unknown(home, tmp_path, keys):
+    doc = _emulate_dry(_emulate_scope(tmp_path, keys), keys)
+    assert doc["rules"] == "emulate-1"
+    # Steps 1 and 2 name an allowlisted test; the other five stay unknown.
+    steps = doc["candidates"]
+    assert [s["key"] for s in steps] == [f"emulate/invoke-atomic/ssh/{EMU_ADDRESS}/step-{n:03d}" for n in (1, 2)]
+    for step in steps:
+        assert (step["lane"], step["tool"], step["profile"], step["rule"]) == ("emulate", "invoke-atomic", "run", "emulate.step")
+        assert step["account"] == "atomic"
+    assert [s["inputs"] for s in steps] == [{"session": "ssh", "port": 22, "test": test} for test in EMU_TESTS]
+    unknown = sorted(s["why"] for s in doc["skipped"] if s["why"].startswith("unknown:"))
+    assert unknown == [f"unknown: step {n} ({t}) names no Atomic test, so it is not planned"
+                       for n, t in ((3, "T1135"), (4, "T1069"), (5, "T1018"), (6, "T1049"), (7, "T1033"))]
+    # The plan records the actor's id, its file's hash and its steps, and never its name or sources.
+    raw = (ROOT / "actors" / "lab-discovery.yaml").read_bytes()
+    recorded = doc["inputs"]["emulation"]
+    assert recorded["actor"]["id"] == "lab-discovery" and recorded["actor"]["sha256"] == hashlib.sha256(raw).hexdigest()
+    assert set(recorded["actor"]) == {"id", "sha256", "steps"} and "Lab discovery" not in json.dumps(doc)
+    assert recorded["allowlist"] == [{"technique": t, "guid": g} for t, g in (test.split("/") for test in EMU_TESTS)]
+
+
+@needs_opa
+def test_plan_check_reproduces_an_emulate_plan_and_its_calls_name_the_account(home, tmp_path, keys):
+    path = _emulate_scope(tmp_path, keys)
+    made = plan.make("lab-001", path, keys[1], rules="emulate-1", emulate="lab-discovery")
+    assert plan.check(made, keys[1]) == []
+    calls = plan.calls(made, "r1")
+    assert [call["inputs"]["test"] for call in calls] == list(EMU_TESTS)
+    assert all(call["account"] == "atomic" and call["profile"] == "run" for call in calls)
+    # A recorded step changed by hand in the plan file is recomputed from the file, and the plan no longer matches.
+    edited = copy.deepcopy(made)
+    edited["recorded"]["emulation"]["actor"]["steps"][1]["test"] = EMU_TEST.replace("T1082", "T1087")
+    # The step is recomputed from the plan file: its note moves, not only the inputs' copy.
+    assert "skipped differs when recomputed" in plan.check(edited, keys[1])
+
+
+# An emulate-1 candidate names the account its call signs in as, and the claim compared every
+# field its author chose but that one, and the chain's plan record did not hold it. Failed before: the record had no
+# account and the claim took a call that named another.
+@needs_opa
+def test_a_planned_emulate_call_is_held_to_the_account_its_recorded_candidate_names(home, tmp_path, keys):
+    path = _emulate_scope(tmp_path, keys)
+    made = plan.make("lab-001", path, keys[1], rules="emulate-1", emulate="lab-discovery")
+    decision.record_plan(made, "plan.plan")
+    [recorded] = [e["data"] for e in audit.read("lab-001") if e["kind"] == "plan"]
+    # One call for each of the allowlist's two tests; the first is held here.
+    assert [c["account"] for c in recorded["candidates"]] == ["atomic", "atomic"]
+    candidate, call = recorded["candidates"][0], plan.calls(made, "r1")[0]
+    call["exec_sha256"] = candidate["exec_sha256"]
+    assert decision._differs(candidate, call) == []
+    assert decision._differs(candidate, dict(call, account="other")) == ["account"]
+    assert decision._differs(candidate, {k: v for k, v in call.items() if k != "account"}) == ["account"]
+    ref, sc = {"sha256": made["sha256"], "rank": candidate["rank"]}, scope.verify(path, keys[1])
+    assert decision._recorded_candidate(call, ref, sc) is not None
+    assert decision._recorded_candidate(dict(call, account="other"), ref, sc) is None
+    with pytest.raises(decision.DecisionError, match="rank 1 in account"):
+        decision.claim(dict(call, account="other"), ref, sc)
+
+
+def test_a_candidate_of_another_rule_set_records_no_account_and_its_call_may_name_none(home, tmp_path, keys):
+    path = signed(tmp_path, keys)
+    made = plan.make("lab-001", path, keys[1], dry_run=True)
+    assert made["candidates"] and all("account" not in c for c in made["candidates"])
+    bare = {"lane": "scout", "tool": "nmap", "target": "t", "inputs": {}, "exec_sha256": "e"}
+    assert decision._differs(bare, dict(bare)) == [] and decision._differs(bare, dict(bare, account="deploy")) == ["account"]
+    assert "account" in decision.COMPARED and "account" in decision.CHOSEN and "account" not in decision.CANDIDATE_FIELDS
+
+
+# The command as a person walks it, to its last printed line. Failed before its fix: an emulation set gives
+# a candidate a fixed order and no reach, so the printer ended in a KeyError once the plan was recorded, and the person saw
+# neither where the plan is nor the command that signs it.
+@needs_opa
+@pytest.mark.parametrize("rules, actor, skipped, ranks", [("emulate-1", "lab-discovery", 5, "1,2"), ("actor-1", "cl0p", 40, "1")])
+def test_knight_plan_prints_an_actors_plan_and_the_command_it_prints_signs_it(home, tmp_path, keys, capsys, rules, actor, skipped, ranks):
+    path = _emulate_scope(tmp_path, keys)
+    capsys.readouterr()
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--emulate", actor, "--rules", rules]) == 0
+    said = capsys.readouterr().out
+    # The line under a call says what orders it, in the set's own words, then the rule and why the call is planned.
+    assert re.search(rf"^       fixed: the actor's steps in the actor's order.*; (emulate|actor)\.step: .*{EMU_TEST}$", said, re.M), said
+    assert len(re.findall(r"^  skipped ", said, re.M)) == skipped
+    [record] = re.findall(r"^record: (.+)$", said, re.M)
+    assert said.splitlines()[-1] == f"record: {record}" and Path(record).is_file()
+    # The command it prints, with the three places a person fills in, signs every call of that plan.
+    [command] = re.findall(rf"^needs your signature: ranks {ranks}; sign them in one batch with:\n  knight (approve .+)$", said, re.M)
+    batch = tmp_path / "batch.json"
+    for place, value in (("<your key>", keys[0]), ("<run id>", "r1"), ("<batch file>", batch)):
+        assert command.count(place) == 1
+        command = command.replace(place, shlex.quote(str(value)))
+    assert cli.main(shlex.split(command)) == 0
+    said = capsys.readouterr().out
+    # Shown before the signature, whose first line of its own is the one that names what was signed.
+    assert said.index(f"  rank 1: test {EMU_TEST}\n") < said.index("  rank 1: emulate/invoke-atomic/run on ") and said.count(f"test {EMU_TEST}") == 2
+    assert [i["account"] for i in json.loads(batch.read_text())["items"]] == ["atomic"] * len(ranks.split(","))
+
+
+def test_knight_plan_has_words_for_what_every_registered_rule_sets_score_gives():
+    # Failed before the same fix, which gave the printer its one place for these words. A set to come that gives neither
+    # the factors nor an order in words fails here, and not in a person's terminal.
+    from knight import rules
+
+    weights = {"tiers": dict.fromkeys(("crown_jewel", "standard", "low"), "1"), "unreached_hops": 3, "exploration_weight": "0.5",
+               "recon_likelihood": "1", "recon_confidence": "1"}
+    said = {name: cli._weighed(rule_set.score(TARGET, {}, weights)[1]) for name, rule_set in rules.RULE_SETS.items()}
+    assert {"web-1", "emulate-1"} <= set(said)
+    for name, words in said.items():
+        assert words.startswith(("fixed: ", "by SHA-256: ")) or re.fullmatch(r"\S+ reach \([a-z_]+, [0-9]+ hops\) x \S+ x \S+ x \S+", words), (name, words)
+
+
+# The plan asks the gate about an actor's step as the run will, so an exploit step is
+# listed as waiting for a signature. Failed before: the preflight and the dry run named no actor_step.
+@needs_opa
+def test_the_plan_and_its_dry_run_ask_the_gate_about_an_actors_step_as_one(home, tmp_path, keys, monkeypatch, capsys):
+    from knight import cli, gate
+
+    path = _emulate_scope(tmp_path, keys)
+    real_ask, asked = gate.ask, []
+    monkeypatch.setattr(gate, "ask", lambda call, sc, **k: asked.append(call) or real_ask(call, sc, **k))
+    made = plan.make("lab-001", path, keys[1], rules="emulate-1", emulate="lab-discovery")
+    assert [c.get("actor_step") for c in asked] == [True, True] and made["recorded"]["gate_preflight"]["needs_signature"] == [1, 2]
+    asked.clear()
+    path = signed(tmp_path, keys)
+    ordinary, verified = plan.make("lab-001", path, keys[1]), scope.verify(path, keys[1])
+    cli._dry_candidates(ordinary, verified, keys[1])
+    assert len(asked) == 2 and all("actor_step" not in c for c in asked)
+    # The dry run reads the mark from the plan's inputs, as the preflight does.
+    asked.clear()
+    ordinary["inputs"]["emulation"] = {}
+    cli._dry_candidates(ordinary, verified, keys[1])
+    assert [c.get("actor_step") for c in asked] == [True]
+
+
+# The score reads the actor the chain recorded, through the real planner and its record.
+# Failed before: `knight joust score` had no --actor.
+@needs_opa
+def test_an_actor_file_edited_after_the_plan_leaves_the_score_unchanged(home, tmp_path, keys, monkeypatch, capsys):
+    from knight import audit, cli, defender
+
+    folder = tmp_path / "actors"
+    folder.mkdir()
+    file = folder / "lab-discovery.yaml"
+    file.write_bytes((ROOT / "actors" / "lab-discovery.yaml").read_bytes())
+    monkeypatch.setattr(plan, "ACTORS", str(folder))
+    path = _emulate_scope(tmp_path, keys)
+
+    def record():
+        decision.record_plan(plan.make("lab-001", path, keys[1], rules="emulate-1", emulate="lab-discovery"), "plan.json")
+
+    def score():
+        capsys.readouterr()
+        code = cli.main(["joust", "score", "lab-001", "--actor", "lab-discovery", "--json"])
+        captured = capsys.readouterr()
+        return code, captured.out, captured.err
+
+    record()
+    first = score()
+    assert first[0] == 0, first[2]
+    doc = json.loads(first[1])
+    assert doc["actor"] == {"id": "lab-discovery", "sha256": hashlib.sha256(file.read_bytes()).hexdigest(), "lanes": ["emulate"], "not_run": [], "named": 7}
+    assert [row["technique"] for row in doc["techniques"]] == ["T1082", "T1087.001", "T1135", "T1069", "T1018", "T1049", "T1033"]
+    # The real plan entry's hash is the one its calls will name.
+    [recorded_as] = [e["data"]["sha256"] for e in audit.entries("lab-001") if e["kind"] == decision.PLAN]
+    assert defender.recorded_actor(audit.entries("lab-001"), defender.head(audit.entries("lab-001")), "lab-discovery").plans == (recorded_as,)
+    file.write_text(file.read_text(encoding="utf-8").replace("technique: T1033", "technique: T1057"), encoding="utf-8")
+    assert score() == first
+    file.unlink()
+    assert score() == first
+    # A plan made from the edited file is a second form of the actor, so no one list is its profile.
+    file.write_bytes((ROOT / "actors" / "lab-discovery.yaml").read_bytes().replace(b"technique: T1033", b"technique: T1057"))
+    record()
+    code, _, err = score()
+    assert code == 2 and "in two forms" in err
+    # defender imports no planning module, so it holds these two words itself.
+    assert (defender.PLAN_KIND, defender.EMULATION) == (decision.PLAN, plan.EMULATION)
+    assert [e["kind"] for e in audit.entries("lab-001")].count(decision.PLAN) == 2
+
+
+def test_emulate_takes_emulate_1_alone_and_no_advisor(home, tmp_path, keys):
+    path = _emulate_scope(tmp_path, keys)
+    with pytest.raises(plan.PlanError, match="no other set takes one"):
+        plan.make("lab-001", path, keys[1], dry_run=True, rules="web-1", emulate="lab-discovery")
+    with pytest.raises(plan.PlanError, match="no other set takes one"):
+        plan.make("lab-001", path, keys[1], dry_run=True, rules="emulate-1")
+    with pytest.raises(plan.PlanError) as refused:
+        plan.make("lab-001", path, keys[1], advise=lambda r: ({}, []), rules="emulate-1", emulate="lab-discovery")
+    assert str(refused.value) == plan.advisor_refused("emulate-1")
+    for bad in ("../lab-discovery", "/etc/passwd", "Lab-Discovery"):
+        with pytest.raises(plan.PlanError, match="actor"):
+            plan.make("lab-001", path, keys[1], dry_run=True, rules="emulate-1", emulate=bad)
+
+
+def _emulate_nodes(steps, allowlist=({"technique": "T1082", "guid": "cccb070c-df86-4216-a5bc-9fb60c74e27c"},), identities=("atomic",),
+                   accounts=({"id": "atomic", "target": EMU_ADDRESS, "kind": "ssh_key"},), hosts=({"host": EMU_ADDRESS},)):
+    return [{"kind": "emulation", "actor": {"id": "fixture-discovery", "sha256": "0" * 64, "steps": list(steps)},
+             "allowlist": list(allowlist), "identities": list(identities), "accounts": list(accounts), "hosts": list(hosts)}]
+
+
+def test_emulate_1_plans_only_a_named_allowlisted_test_and_says_why_each_other_step_does_not_plan():
+    from knight.rules import emulate_1
+
+    doc, _ = __import__("knight.actors", fromlist=["load"]).load("fixture-discovery", ACTOR_FIXTURE)
+    steps = doc["steps"] + [{"technique": "T1033", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted",
+                             "substitute": EMU_TEST},
+                            {"technique": "T1082", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted",
+                             "test": "T1082/00000000-0000-0000-0000-000000000000"},
+                            {"technique": "T1082", "lane": "emulate", "tool": "invoke-atomic", "prediction": "seen"}]
+    jobs, notes = emulate_1._rule_jobs(EMU_ADDRESS, [], _emulate_nodes(steps))
+    assert [(j["suffix"], j["inputs"]["test"]) for j in jobs] == [("/step-001", EMU_TEST), ("/step-004", EMU_TEST)]
+    assert jobs[1]["why"] == f"step 4 of actor fixture-discovery: test {EMU_TEST}, standing in for T1033"
+    assert [n["why"] for n in notes] == [
+        "unknown: step 2 (T1033) names no Atomic test, so it is not planned",
+        "step 3 (T1046) is no emulate lane step of invoke-atomic, so emulate-1 does not plan it",
+        "unknown: step 5 (T1082) names T1082/00000000-0000-0000-0000-000000000000, which the image's allowlist does not list",
+        "step 6 is not of its form, so it is not planned"]
+    # The account rule names the one ssh_key identity for the host, and nothing for another rule's candidate.
+    nodes = _emulate_nodes(steps)
+    assert emulate_1.account({"rule": "emulate.step", "target": EMU_ADDRESS}, nodes) == "atomic"
+    assert emulate_1.account({"rule": "web.first-crawl", "target": EMU_ADDRESS}, nodes) is None
+
+
+@pytest.mark.parametrize("change, planned", [
+    ({"hosts": ({"host": "other.lab.test"},)}, False),
+    ({"identities": ()}, False),
+    ({"accounts": ({"id": "atomic", "target": EMU_ADDRESS, "kind": "password"},)}, False),
+    ({"accounts": ({"id": "atomic", "target": EMU_ADDRESS, "kind": "ssh_key"}, {"id": "second", "target": EMU_ADDRESS, "kind": "ssh_key"}),
+      "identities": ("atomic", "second")}, False),
+    ({"accounts": ({"id": "atomic", "target": "other.lab.test", "kind": "ssh_key"},)}, False),
+    ({}, True),
+])
+def test_emulate_1_plans_on_an_emulation_host_with_one_ssh_key_identity_alone(change, planned):
+    from knight.rules import emulate_1
+
+    step = {"technique": "T1082", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted", "test": EMU_TEST}
+    jobs, notes = emulate_1._rule_jobs(EMU_ADDRESS, [], _emulate_nodes([step], **change))
+    assert bool(jobs) == planned
+    if not planned and "hosts" not in change:
+        assert [n["why"] for n in notes] == ["no single start_state identity with an ssh_key credential is listed for this "
+                                             "emulation host, so no step of the actor plans on it"]
+
+
+@pytest.mark.parametrize("allowlist", [[{"technique": "t1082", "guid": "x"}], [{"technique": "T1082"}], "T1082"])
+def test_emulate_1_refuses_a_recorded_allowlist_out_of_its_form(allowlist):
+    from knight.rules import emulate_1
+
+    step = {"technique": "T1082", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted", "test": EMU_TEST}
+    assert emulate_1._rule_jobs(EMU_ADDRESS, [], _emulate_nodes([step]))[0]
+    with pytest.raises(plan.PlanError, match="allowlist"):
+        emulate_1._rule_jobs(EMU_ADDRESS, [], [{**_emulate_nodes([step])[0], "allowlist": allowlist}])
+
+
+# --- Rule set actor-1 -------------------------------------------------------------------
+# An adversary profile's steps, each in its own lane, from a frozen table of two rows; every step and technique that makes no
+# call is a note. Each test failed before: no rule set was registered under the id.
+
+def _whys(notes):
+    return [n["why"] for n in notes]
+
+
+def test_the_cl0p_profile_plans_one_call_and_accounts_for_its_other_forty_techniques(home, tmp_path, keys):
+    doc = plan.make("lab-001", _emulate_scope(tmp_path, keys), keys[1], dry_run=True, rules="actor-1", emulate="cl0p")
+    held, _ = _cl0p()
+    (call,) = doc["candidates"]
+    assert (call["lane"], call["tool"], call["profile"], call["rule"], call["account"]) == ("emulate", "invoke-atomic", "run", "actor.step", "atomic")
+    assert call["inputs"] == {"session": "ssh", "port": 22, "test": EMU_TEST}
+    # Every other technique of the 41 is named once, with why it makes no call: stood in for, unknown or refused.
+    said = [s["why"] for s in doc["skipped"]]
+    named = [re.search(r"T[0-9]{4}(?:\.[0-9]{3})?", why).group(0) for why in said]
+    assert len(said) == 40 and sorted([*named, "T1082"]) == sorted(row["technique"] for row in [*held["steps"], *held["not_run"]])
+    assert [sum(why.startswith(word) for why in said) for word in ("unknown: ", "refused: ", "step 1 (T1190) is stood in for by the signed scope's assumed-breach start")] == [24, 15, 1]
+    assert "refused: T1486 is never run (impact)" in said
+    assert doc["inputs"]["emulation"]["actor"]["not_run"] == held["not_run"]
+
+
+def test_a_cross_lane_actor_plans_each_step_in_its_own_lane_and_notes_the_rest():
+    from knight import actors
+    from knight.rules import actor_1
+
+    doc, _ = actors.load("akira", ROOT / "actors", formats=actors.FORMATS)
+    at = {step["technique"]: n for n, step in enumerate(doc["steps"], 1)}
+    nodes = _emulate_nodes(doc["steps"])
+    nodes[0]["actor"]["not_run"] = doc["not_run"]
+    jobs, notes = actor_1._rule_jobs(EMU_ADDRESS, [], nodes)
+    assert {(j["lane"], j["tool"], j["profile"], j["mode"], j["suffix"]) for j in jobs} == {
+        ("emulate", "invoke-atomic", "run", "ssh", f"/step-{at['T1082']:03d}"), ("scout", "nmap", None, "top100", f"/step-{at['T1046']:03d}")}
+    [scan] = [j for j in jobs if j["lane"] == "scout"]
+    assert scan["inputs"] == {"port_profile": "top100"} and actor_1.account({"rule": scan["rule"], "lane": "scout", "tool": "nmap", "target": EMU_ADDRESS}, nodes) is None
+    assert len(notes) == len(doc["steps"]) + len(doc["not_run"]) - 2
+    # A host of the scope that is no emulation host takes no step at all, the scan among them, and repeats no note.
+    assert actor_1._rule_jobs("other.lab.test", [], nodes) == ([], [])
+
+
+def test_a_profile_of_the_older_format_plans_the_same_calls_as_under_emulate_1(home, tmp_path, keys):
+    path = _emulate_scope(tmp_path, keys)
+    old, new = (plan.make("lab-001", path, keys[1], dry_run=True, rules=rules, emulate="lab-discovery") for rules in plan.EMULATION_RULES)
+    kept = ("lane", "tool", "profile", "target", "account", "inputs", "exec_sha256", "key")
+    assert [{k: c[k] for k in kept} for c in new["candidates"]] == [{k: c[k] for k in kept} for c in old["candidates"]] != []
+    assert new["skipped"] == old["skipped"] and new["rules"] == "actor-1"
+
+
+@pytest.mark.parametrize("step, why", [
+    ({"lane": "web", "tool": "smugglex"}, "unknown: step 1 (T1190) is a step of web/smugglex, which actor-1 plans no call of"),
+    ({"lane": "infra", "tool": "nuclei"}, "unknown: step 1 (T1190) is a step of infra/nuclei, which actor-1 plans no call of"),
+    ({"lane": "scout", "tool": "naabu", "technique": "T1046"}, "unknown: step 1 (T1046) is a step of scout/naabu, which actor-1 plans no call of"),
+    ({"lane": "scout", "tool": "nmap"}, "unknown: step 1 (T1190) is no plain T1046 step, the one actor-1 plans in scout/nmap"),
+    ({"lane": "scout", "tool": "nmap", "technique": "T1046", "substitute": EMU_TEST}, "unknown: step 1 (T1046) is no plain T1046 step, the one actor-1 plans in scout/nmap"),
+    ({"lane": "emulate", "tool": "nmap", "technique": "T1046"}, "unknown: step 1 (T1046) is a step of emulate/nmap, which actor-1 plans no call of"),
+    ({"substitute": "process_check:helpdesk"}, "step 1 (T1190) is stood in for by the written check helpdesk, which a person fills in, so no call of it is planned"),
+    ({"substitute": "process_check:../x"}, "step 1 is not of its form, so it is not planned"),
+    ({"test": EMU_TEST, "technique": "T1082", "substitute": "start_state"}, "step 1 is not of its form, so it is not planned"),
+    ({"prediction": "seen"}, "step 1 is not of its form, so it is not planned"),
+])
+def test_a_step_outside_the_frozen_table_or_its_form_is_a_note_and_no_call(step, why):
+    # A staging-only tool's step is among them: the table holds no row for one, so none plans on any target.
+    from knight.rules import actor_1
+
+    whole = {"technique": "T1190", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted"} | step
+    jobs, notes = actor_1._rule_jobs(EMU_ADDRESS, [], _emulate_nodes([whole]))
+    assert jobs == [] and _whys(notes) == [why]
+
+
+@pytest.mark.parametrize("change, why", [
+    ({"identities": ()}, "step 1 (T1082) is not planned: no single start_state identity with an ssh_key credential is listed for this emulation host"),
+    ({"accounts": ({"id": "atomic", "target": "other.lab.test", "kind": "ssh_key"},)}, "step 1 (T1082) is not planned: no single start_state identity with an ssh_key credential is listed for this emulation host"),
+    ({"hosts": ({"host": "other.lab.test"},)}, None),
+])
+def test_a_profile_plans_on_no_host_and_under_no_account_the_scope_does_not_list(change, why):
+    from knight.rules import actor_1
+
+    steps = [{"technique": "T1082", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted", "test": EMU_TEST},
+             {"technique": "T1046", "lane": "scout", "tool": "nmap", "prediction": "alerted"}]
+    assert [j["lane"] for j in actor_1._rule_jobs(EMU_ADDRESS, [], _emulate_nodes(steps))[0]] == ["emulate", "scout"]
+    jobs, notes = actor_1._rule_jobs(EMU_ADDRESS, [], _emulate_nodes(steps, **change))
+    assert [j["lane"] for j in jobs] == (["scout"] if why else []) and _whys(notes) == ([why] if why else [])
+
+
+def test_an_ipv6_emulation_host_takes_no_emulate_step_and_a_scope_with_no_such_host_still_lists_the_steps():
+    from knight.rules import actor_1
+
+    six = "2001:db8::7"
+    step = {"technique": "T1082", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted", "test": EMU_TEST}
+    jobs, notes = actor_1._rule_jobs(six, [], _emulate_nodes([step], hosts=({"host": six},), accounts=({"id": "atomic", "target": six, "kind": "ssh_key"},)))
+    assert jobs == [] and _whys(notes) == ["step 1 (T1082) is not planned: this emulation host is an IPv6 address, and the emulate image takes IPv4 alone"]
+    jobs, notes = actor_1._rule_jobs(EMU_ADDRESS, [], _emulate_nodes([dict(step), {**step, "test": "T1082/00000000-0000-0000-0000-000000000000"}], hosts=()))
+    # The first step could run but for the host, and this test held its silence in place.
+    assert jobs == [] and _whys(notes) == ["step 1 (T1082) is not planned: the scope lists no emulation host",
+                                           "unknown: step 2 (T1082) names T1082/00000000-0000-0000-0000-000000000000, which the image's allowlist does not list"]
+    scan = {"technique": "T1046", "lane": "scout", "tool": "nmap", "prediction": "alerted"}
+    assert _whys(actor_1._rule_jobs(EMU_ADDRESS, [], _emulate_nodes([scan], hosts=()))[1]) == ["step 1 (T1046) is not planned: the scope lists no emulation host"]
+
+
+NAME_HOST_BLOCK = ("this emulation host is written as a name, and the gate takes an emulate call to an address alone; list it by its IPv4 "
+                   "address")
+
+
+@needs_opa
+def test_the_port_scan_of_an_ipv6_emulation_host_plans_under_actor_1_and_its_emulate_step_does_not(home, tmp_path, keys):
+    # docs/tools/emulate.md says so; the whole plan, the gate's look at each candidate with it.
+    six = "fd00::5"
+    signed_for = lambda **more: _emulate_scope(tmp_path, keys, targets=[six], accounts=[dict(EMU_ACCOUNT, target=six)],  # noqa: E731
+                                               emulation_hosts=[{"host": six, "ssh_ed25519": EMU_HOST_PUBLIC}],
+                                               authorization={"mode": "self_owned", "owner_statement": "I own and operate every target in this lab.",
+                                                              "owned": [{"range": six, "statement": "The lab's emulation host, on the lab's own network."}]}, **more)
+    with pytest.raises(plan.PlanError, match="address family 6 is outside the scope's address_families"):
+        plan.make("lab-001", signed_for(), keys[1], rules="actor-1", emulate="akira")
+    doc = plan.make("lab-001", signed_for(address_families=[4, 6]), keys[1], rules="actor-1", emulate="akira")
+    assert [(c["lane"], c["tool"], c["target"]) for c in doc["candidates"]] == [("scout", "nmap", six)]
+    assert [w for w in _whys(doc["skipped"]) if "is an IPv6 address, and the emulate image takes IPv4 alone" in w]
+
+
+@needs_opa
+def test_an_emulation_host_written_as_a_name_takes_no_emulate_step_of_actor_1_and_stops_no_other_host(home, tmp_path, keys):
+    # For this set too: the set holds its own list of hosts it cannot sign in to, and without the name on it
+    # the gate's one refusal at preflight stopped the plan of every other host. The scan of the named host still plans.
+    other = "172.18.0.9"
+    lab = _emulate_scope(tmp_path, keys, **{
+        "targets": [TARGET, other], "accounts": [dict(EMU_ACCOUNT, target=TARGET), dict(EMU_ACCOUNT, id="second", target=other, credential_ref="lab-second")],
+        "authorization": {"mode": "self_owned", "owner_statement": "I own and operate every target in this lab.",
+                          "owned": [{"range": other, "statement": "The lab's emulation host, on the lab's own network."}]},
+        "start_state": {"kind": "assumed_breach", "identities": ["atomic", "second"]},
+        "emulation_hosts": [{"host": TARGET, "addresses": [EMU_ADDRESS], "ssh_ed25519": EMU_HOST_PUBLIC}, {"host": other, "ssh_ed25519": EMU_HOST_PUBLIC}]})
+    doc = plan.make("lab-001", lab, keys[1], rules="actor-1", emulate="akira")
+    assert sorted((c["lane"], c["target"], c.get("account")) for c in doc["candidates"]) == [
+        ("emulate", other, "second"), ("emulate", other, "second"), ("scout", other, None), ("scout", TARGET, None)]
+    said = [s["why"] for s in doc["skipped"] if s["entry"] == TARGET and NAME_HOST_BLOCK in s["why"]]
+    assert len(said) == 2 and all(re.fullmatch(rf"step [0-9]+ \({t}\) is not planned: " + re.escape(NAME_HOST_BLOCK), why)
+                                  for t, why in zip(("T1082", r"T1087\.002"), said, strict=True)), said
+    assert not any(NAME_HOST_BLOCK in s["why"] for s in doc["skipped"] if s["entry"] == other)
+
+
+def test_the_cl0p_profile_names_all_forty_one_techniques_on_a_scope_with_no_emulation_host():
+    from knight.rules import actor_1
+
+    held, _ = _cl0p()
+    nodes = _emulate_nodes(held["steps"], hosts=())
+    nodes[0]["actor"]["not_run"] = held["not_run"]
+    jobs, notes = actor_1._rule_jobs(EMU_ADDRESS, [], nodes)
+    named = [re.search(r"T[0-9]{4}(?:\.[0-9]{3})?", why).group(0) for why in _whys(notes)]
+    assert jobs == [] and sorted(named) == sorted(row["technique"] for row in [*held["steps"], *held["not_run"]]) and len(named) == 41
+
+
+@pytest.mark.parametrize("change", [{"excluded": [EMU_ADDRESS]}, {"flagged_decoys": [EMU_ADDRESS]}])
+def test_a_profile_whose_only_emulation_host_no_rule_plans_is_named_in_the_plan(home, tmp_path, keys, change, capsys):
+    from knight.rules import actor_1
+
+    # The rule is never asked about such a host and cannot see why, so its own set says that nothing of the actor plans, at
+    # the host the scope writes: a report prints a skip's entry as a host.
+    lab = _emulate_scope(tmp_path, keys, **{"targets": [EMU_ADDRESS, TARGET], **change})
+    doc = plan.make("lab-001", lab, keys[1], dry_run=True, rules="actor-1", emulate="cl0p")
+    said = {"entry": EMU_ADDRESS, "why": actor_1.UNASKED.format(actor="cl0p")}
+    assert doc["candidates"] == [] and doc["skipped"].count(said) == 1 and "actor cl0p" in said["why"]
+    # `knight plan` never calls such a plan satisfied, dry or not.
+    assert cli.main(["plan", "lab-001", "--scope", str(lab), "--pub", str(keys[1]), "--emulate", "cl0p", "--rules", "actor-1", "--dry-run"]) == 1
+    out = capsys.readouterr().out
+    assert f"skipped {EMU_ADDRESS}: {said['why']}" in out and "no step of the actor is planned; the skipped lines above say why" in out and "is satisfied" not in out
+    # A plan the rule did answer for holds no such line.
+    whole = plan.make("lab-001", _emulate_scope(tmp_path, keys), keys[1], dry_run=True, rules="actor-1", emulate="cl0p")
+    assert not any(s["why"] == said["why"] for s in whole["skipped"])
+
+
+def test_the_unasked_line_stays_out_of_a_plan_whose_every_step_is_a_call_and_stands_for_each_place_otherwise():
+    from knight.rules import actor_1
+
+    # One step, one call and no note. Nothing but the call keeps the line out.
+    step = {"technique": "T1082", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted", "test": EMU_TEST}
+    nodes = _emulate_nodes([step])
+    jobs, notes = actor_1._rule_jobs(EMU_ADDRESS, [], nodes)
+    assert len(jobs) == 1 and notes == [] and actor_1.unasked({"candidates": jobs, "skipped": notes}, [TARGET], nodes) == []
+    empty = {"candidates": [], "skipped": [{"entry": TARGET, "why": "excluded by the scope"}]}
+    why = actor_1.UNASKED.format(actor=nodes[0]["actor"]["id"])
+    assert actor_1.unasked(empty, ["a.lab.test", TARGET], nodes) == [{"entry": e["host"], "why": why} for e in nodes[0]["hosts"]]
+    # With no host listed it stands for each target the scope writes, and a note of the rule's own keeps it out.
+    bare = _emulate_nodes([step], hosts=())
+    none = "no step of actor fixture-discovery is planned: the scope lists no emulation host"
+    assert actor_1.unasked(empty, ["a.lab.test", TARGET], bare) == [{"entry": e, "why": none} for e in ("a.lab.test", TARGET)]
+    for opening in actor_1.NOTES:
+        assert actor_1.unasked({"candidates": [], "skipped": [{"entry": TARGET, "why": opening + "x"}]}, [TARGET], bare) == []
+
+
+def test_a_scope_of_ranges_with_no_emulation_host_is_told_that_and_not_of_an_exclusion(home, tmp_path, keys):
+    # No rule is asked about a range, so the set's own line stands for it. It named an exclusion that was not there.
+    lab = signed(tmp_path, keys, targets=["172.18.0.0/24"], authorization={
+        "mode": "self_owned", "owner_statement": "I own and operate every target in this lab.",
+        "owned": [{"range": "172.18.0.0/24", "statement": "The lab's own network."}]})
+    doc = plan.make("lab-001", lab, keys[1], dry_run=True, rules="actor-1", emulate="cl0p")
+    assert doc["candidates"] == []
+    assert {"entry": "172.18.0.0/24", "why": "no step of actor cl0p is planned: the scope lists no emulation host"} in doc["skipped"]
+    assert not any("excluded or a decoy" in s["why"] for s in doc["skipped"])
+
+
+def _scored_by_the_scan(doc):
+    """The techniques a profile names that nmap's own profile records beside the one actor-1 plans a scan for."""
+    import yaml as _yaml
+
+    from knight.rules import actor_1
+
+    recorded = set(_yaml.safe_load((ROOT / "profiles" / "scout" / "nmap.yaml").read_text(encoding="utf-8"))["attack"]) - {actor_1.ROWS[actor_1.SCAN]["technique"]}
+    return recorded & {row["technique"] for row in [*doc["steps"], *doc.get("not_run", [])]}
+
+
+def test_a_profile_that_lists_a_technique_the_scan_also_records_is_caught():
+    # The guard below asks every profile file. This is the profile it is there for.
+    assert _scored_by_the_scan({"steps": [{"technique": "T1046"}, {"technique": "T1595.001"}]}) == {"T1595.001"}
+
+
+@pytest.mark.parametrize("name", sorted(path.stem for path in (ROOT / "actors").glob("*.yaml")))
+def test_no_shipped_profile_lists_another_technique_that_the_scan_also_records(name):
+    # nmap's profile records more than T1046, so such a step would be scored by the T1046 scan though its plan said "not planned".
+    from knight import actors
+
+    assert not _scored_by_the_scan(actors.load(name, ROOT / "actors", formats=actors.FORMATS)[0])
+
+
+@pytest.mark.parametrize("not_run, why", [
+    ([{"technique": "T1486", "reason": "impact", "prediction": "alerted"}], "refused: T1486 is never run (impact)"),
+    ([{"technique": "T1486; x", "reason": "impact", "prediction": "alerted"}], "not_run entry 1 is not of its form"),
+    ([{"technique": "T1486", "reason": "because", "prediction": "alerted"}], "not_run entry 1 is not of its form"),
+    (["T1486"], "not_run entry 1 is not of its form"),
+])
+def test_a_technique_never_run_is_a_note_in_fixed_words_and_a_hand_written_one_is_not_quoted(not_run, why):
+    from knight.rules import actor_1
+
+    nodes = _emulate_nodes([{"technique": "T1033", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted"}])
+    nodes[0]["actor"]["not_run"] = not_run
+    assert _whys(actor_1._rule_jobs(EMU_ADDRESS, [], nodes)[1])[1:] == [why]
+    for bad in ([], "T1486", [{}] * 65):
+        nodes[0]["actor"]["not_run"] = bad
+        with pytest.raises(plan.PlanError, match="techniques not run"):
+            actor_1._rule_jobs(EMU_ADDRESS, [], nodes)
+
+
+def test_a_screened_step_of_any_lane_makes_no_call_and_is_listed_as_never_run(home, tmp_path, keys, monkeypatch):
+    folder = tmp_path / "actors"
+    folder.mkdir()
+    (folder / "loud.yaml").write_text("format: knight-actor/2\nid: loud\nname: A made up profile\nsources:\n  - title: Made up\n    url: https://example.com/x\n"
+                                      "    date: \"2026-12-23\"\nsteps:\n  - technique: T1486\n    lane: scout\n    tool: nmap\n    prediction: alerted\n", encoding="utf-8")
+    monkeypatch.setattr(plan, "ACTORS", str(folder))
+    doc = plan.make("lab-001", _emulate_scope(tmp_path, keys), keys[1], dry_run=True, rules="actor-1", emulate="loud")
+    assert doc["candidates"] == [] and _whys(doc["skipped"]) == ["never run: step 1 (T1486) is a technique the emulate lane denies, so it is listed and no test of it is planned"]
+
+
+def test_a_scan_whose_technique_the_table_denies_is_never_planned_though_its_step_names_no_test(home, tmp_path, keys, monkeypatch):
+    # The screen lists a denied step that names no test and refuses nothing, and this set's scan names none:
+    # without the list in the rule the scan would plan with its technique denied. The control is the same plan under the table as it is.
+    path = _emulate_scope(tmp_path, keys)
+    asked = lambda: plan.make("lab-001", path, keys[1], dry_run=True, rules="actor-1", emulate="akira")  # noqa: E731
+    assert sorted(c["lane"] for c in asked()["candidates"]) == ["emulate", "emulate", "scout"]
+    _screen_copy(tmp_path, monkeypatch, lambda text: text.replace("denied_techniques: [T1685,", "denied_techniques: [T1046, T1685,"))
+    doc = asked()
+    assert [c["lane"] for c in doc["candidates"]] == ["emulate", "emulate"]
+    [at] = doc["inputs"]["emulation"]["never_run"]
+    assert f"never run: step {at} (T1046) is a technique the emulate lane denies, so it is listed and no test of it is planned" in _whys(doc["skipped"])
+
+
+def test_actor_1_keeps_its_own_copy_of_the_actor_formats_words_equal_to_the_readers():
+    from knight import actors
+    from knight.rules import actor_1
+
+    assert actor_1.START_STATE == actors.START_STATE and actor_1.REASONS == tuple(sorted(actors.NOT_RUN)) and actor_1.NOT_RUN_KEYS == actors.NOT_RUN_KEYS
+    assert actor_1.PROCESS_CHECK.pattern.replace("(", "").replace(")", "") == actors.PROCESS_CHECK.pattern
+
+
+def test_the_scan_row_plans_the_technique_that_nmaps_own_profile_records():
+    import yaml as _yaml
+
+    from knight.rules import actor_1
+
+    assert set(actor_1.ROWS) == {("emulate", "invoke-atomic"), ("scout", "nmap")}
+    assert actor_1.ROWS[actor_1.SCAN]["technique"] in _yaml.safe_load((ROOT / "profiles" / "scout" / "nmap.yaml").read_text(encoding="utf-8"))["attack"]
+    assert plan.load_weights(None, "actor-1") == {"cost": {"emulate/invoke-atomic/ssh": 1, "scout/nmap/top100": 1}}
+
+
+@needs_opa
+def test_plan_check_reproduces_an_actor_1_plan_and_a_step_changed_by_hand_no_longer_checks_out(home, tmp_path, keys):
+    made = plan.make("lab-001", _emulate_scope(tmp_path, keys), keys[1], rules="actor-1", emulate="cl0p")
+    assert plan.check(made, keys[1]) == []
+    changed = copy.deepcopy(made)
+    changed["recorded"]["emulation"]["actor"]["not_run"].pop()
+    assert plan.check(changed, keys[1]) != []
+
+
+@needs_opa
+def test_knight_plan_takes_actor_1_beside_emulate_and_no_other_set(home, tmp_path, keys, capsys):
+    path = _emulate_scope(tmp_path, keys)
+    base = ["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--dry-run"]
+    assert cli.main([*base, "--emulate", "cl0p", "--rules", "actor-1"]) == 0
+    assert "rules actor-1" in capsys.readouterr().out
+    assert cli.main([*base, "--emulate", "cl0p", "--rules", "web-1"]) != 0
+    assert "--emulate plans with rule set emulate-1 or actor-1" in capsys.readouterr().err
+    # Named without --rules, the default set refuses the newer format and says which set reads it.
+    assert cli.main([*base, "--emulate", "cl0p"]) != 0
+    assert "rule set actor-1 reads it: add --rules actor-1" in capsys.readouterr().err
+    assert cli.main([*base, "--rules", "actor-1"]) != 0
+    assert "knight plan --emulate <actor>" in capsys.readouterr().err
+
+
+def test_the_actor_reader_holds_profiles_atomic_ref_and_imports_nothing_of_knights():
+    # scripts/check_repo.py reads actor files with no runtime package installed, so knight.actors imports no Knight
+    # module; its copy of the atomic_ref pattern is held equal to profile's here.
+    import ast
+
+    from knight import actors, profile
+
+    assert actors.ATOMIC_REF.pattern == profile.ATOMIC_REF.pattern
+    tree = ast.parse((ROOT / "src" / "knight" / "actors.py").read_text(encoding="utf-8"))
+    named = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    assert not {m for m in named if m and m.split(".")[0] == "knight"}, named
+
+
+
+
+@needs_opa
+def test_the_preflight_asks_about_the_call_with_its_account_so_a_lifted_scope_still_needs_a_signature(home, tmp_path, keys):
+    # A scope at level autonomous that lifts all three of invoke-atomic's never-auto effects: a call with no account
+    # would pass, so the preflight must ask about the call the plan makes, which names its account (credential_use).
+    path = _emulate_scope(tmp_path, keys, autonomy={"level": "autonomous", "allow_never_auto": ["privilege_escalation", "persistence", "data_change", "off_plan"]})
+    doc = _emulate_dry(path, keys)
+    assert plan.preflight(doc, scope.verify(path, keys[1]))["needs_signature"] == [1, 2]
+
+
+@needs_opa
+def test_a_batch_dry_runs_each_emulate_call_with_the_account_its_candidate_names(home, tmp_path, keys, monkeypatch):
+    from knight import batch
+
+    path = _emulate_scope(tmp_path, keys)
+    made = plan.make("lab-001", path, keys[1], rules="emulate-1", emulate="lab-discovery")
+    # Recorded as knight plan records it, so the batch reads it as the chain's current plan.
+    written, _ = plan.write(made)
+    decision.record_plan(made, written.name, None)
+    seen = []
+
+    def execute(call, *a, **k):
+        seen.append(dict(call))
+        raise run.RunError("stopped here by the test")
+
+    monkeypatch.setattr(run, "execute", execute)
+    with pytest.raises(batch.BatchError, match="rank 1: stopped here by the test"):
+        batch.sign(made, scope.verify(path, keys[1]), keys[1], keys[0], "r9")
+    assert [c.get("account") for c in seen] == ["atomic"] and seen[0]["inputs"]["test"] == EMU_TEST
+
+
+@needs_opa
+def test_an_emulation_host_written_as_a_name_is_left_out_with_a_note_and_stops_nothing_else(home, tmp_path, keys):
+    # The plan asks the gate before any name is resolved, and the gate takes no emulate call to
+    # a name with no address. Failed before: that one refusal at preflight stopped the plan of every other host too.
+    name_host = {"authorization": {"mode": "self_owned", "owner_statement": "I own and operate every target in this lab."},
+                 "targets": [TARGET], "accounts": [dict(EMU_ACCOUNT, target=TARGET)],
+                 "emulation_hosts": [{"host": TARGET, "addresses": [EMU_ADDRESS], "ssh_ed25519": EMU_HOST_PUBLIC}]}
+    path = _emulate_scope(tmp_path, keys, **name_host)
+    assert scope.verify(path, keys[1])
+    alone = plan.make("lab-001", path, keys[1], rules="emulate-1", emulate="lab-discovery")
+    assert alone["candidates"] == [] and [s["why"] for s in alone["skipped"] if s["entry"] == TARGET] == [NAME_HOST_NOTE]
+    # Beside a host written by its address, that one plans, and the note stands.
+    other = "172.18.0.9"
+    both = {**name_host, "targets": [TARGET, other], "accounts": [dict(EMU_ACCOUNT, target=TARGET), dict(EMU_ACCOUNT, id="second", target=other, credential_ref="lab-second")],
+            "authorization": {**name_host["authorization"], "owned": [{"range": other, "statement": "The lab's emulation host, on the lab's own network."}]},
+            "start_state": {"kind": "assumed_breach", "identities": ["atomic", "second"]},
+            "emulation_hosts": [*name_host["emulation_hosts"], {"host": other, "ssh_ed25519": EMU_HOST_PUBLIC}]}
+    doc = plan.make("lab-001", _emulate_scope(tmp_path, keys, **both), keys[1], rules="emulate-1", emulate="lab-discovery")
+    assert [(c["target"], c["account"]) for c in doc["candidates"]] == [(other, "second")] * 2
+    assert [s["why"] for s in doc["skipped"] if s["entry"] == TARGET] == [NAME_HOST_NOTE]
+
+
+NAME_HOST_NOTE = ("this emulation host is written as a name, and the gate takes an emulate call to an address alone, so no step of "
+                  "the actor plans on it; list it by its IPv4 address")
+
+
+def test_emulate_1_plans_nothing_on_a_host_written_as_a_name():
+    from knight.rules import emulate_1
+
+    step = {"technique": "T1082", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted", "test": EMU_TEST}
+    nodes = _emulate_nodes([step], hosts=({"host": TARGET},), accounts=({"id": "atomic", "target": TARGET, "kind": "ssh_key"},))
+    jobs, notes = emulate_1._rule_jobs(TARGET, [], nodes)
+    assert jobs == [] and [n["why"] for n in notes] == [NAME_HOST_NOTE]
+
+
+@pytest.mark.parametrize("change", [lambda t: t + "Tests: []\n", lambda t: t.replace("format:", "note: x\nformat:", 1),
+                                    lambda t: t.replace("    name:", "    why: x\n    name:", 1)], ids=["a repeated key", "a key too many", "a row's key too many"])
+def test_the_plan_refuses_an_allowlist_two_readers_could_read_two_ways(tmp_path, monkeypatch, change):
+    # Failed before: the plan read it with PyYAML's safe loader, which takes each of these.
+    import shutil
+
+    text = (ROOT / "containers/invoke-atomic" / "allowlist.yaml").read_text(encoding="utf-8")
+    assert change(text) != text
+    for folder in ("actors", "config"):
+        shutil.copytree(ROOT / folder, tmp_path / folder)
+    (tmp_path / "containers/invoke-atomic").mkdir(parents=True)
+    (tmp_path / "containers/invoke-atomic" / "allowlist.yaml").write_text(text, encoding="utf-8")
+    monkeypatch.setattr(plan.gate, "repo_root", lambda: tmp_path)
+    assert plan._emulation_input("lab-discovery")["allowlist"] == [dict(zip(("technique", "guid"), ref.split("/"), strict=True)) for ref in EMU_TESTS]
+    (tmp_path / "containers/invoke-atomic" / "allowlist.yaml").write_text(change(text), encoding="utf-8")
+    with pytest.raises(plan.PlanError, match="^containers/invoke-atomic/allowlist.yaml .*, so no emulate step can be held to it$"):
+        plan._emulation_input("lab-discovery")
+
+
+def test_emulate_1_names_an_account_listed_by_a_range_as_the_gate_does_and_plans_nothing_on_ipv6():
+    from knight.rules import emulate_1
+
+    step = {"technique": "T1082", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted", "test": EMU_TEST}
+    host = "10.20.0.5"
+    by_range = _emulate_nodes([step], hosts=({"host": host},), accounts=({"id": "atomic", "target": "10.20.0.0/24", "kind": "ssh_key"},))
+    assert emulate_1._rule_jobs(host, [], by_range)[0] and emulate_1.account({"rule": emulate_1.RULE, "target": host}, by_range) == "atomic"
+    # A host account and a range account that both list the host are two identities, so nothing plans.
+    two = _emulate_nodes([step], hosts=({"host": host},), identities=("atomic", "wide"),
+                         accounts=({"id": "atomic", "target": host, "kind": "ssh_key"}, {"id": "wide", "target": "10.20.0.0/24", "kind": "ssh_key"}))
+    assert emulate_1._rule_jobs(host, [], two)[0] == []
+    six = "fd00::5"
+    jobs, notes = emulate_1._rule_jobs(six, [], _emulate_nodes([step], hosts=({"host": six},), accounts=({"id": "atomic", "target": six, "kind": "ssh_key"},)))
+    assert jobs == [] and [n["why"] for n in notes] == ["this emulation host is an IPv6 address, and the emulate image takes IPv4 alone, so no step of the actor plans on it"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda e: e.update(extra="x"),
+    lambda e: e["actor"].update(sha256="not a hash"),
+    lambda e: e["actor"].update(sha256={"a": 1}),
+])
+def test_a_recorded_emulation_input_out_of_its_form_is_refused(home, tmp_path, keys, change):
+    doc = _emulate_dry(_emulate_scope(tmp_path, keys), keys)
+    recorded = copy.deepcopy(doc["recorded"])
+    change(recorded["emulation"])
+    with pytest.raises(plan.PlanError):
+        plan.compute(recorded, "emulate-1")
+
+
+def test_knight_plan_emulate_dry_run_plans_the_actor_and_check_and_estimate_refuse_it(home, tmp_path, keys, capsys):
+    path = _emulate_scope(tmp_path, keys)
+    code = cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--emulate", "lab-discovery", "--dry-run"])
+    out = capsys.readouterr().out
+    assert "rules emulate-1" in out and f"emulate/invoke-atomic/ssh/{EMU_ADDRESS}/step-001" in out, out
+    assert code in (0, 2)
+    for flags in (["--rules", "web-1", "--emulate", "lab-discovery", "--dry-run"], ["--check", str(tmp_path / "x.plan"), "--emulate", "lab-discovery"]):
+        assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), *flags]) != 0
+        assert "--emulate" in capsys.readouterr().err
+
+
+# --- The line a person signs ---------------------------------------------------------------
+# The line a person signs a plan batch on names each emulate call's test id beside its host and account, and the item
+# that line is made from binds the test, so a batch whose item names another test than its call's is refused. Failed
+# before the fix: two steps on one host read the same on the signing line.
+
+@needs_opa
+def test_two_steps_on_one_host_print_two_lines_that_name_their_tests(home, tmp_path, keys, monkeypatch):
+    from types import SimpleNamespace
+
+    from knight import batch, profile
+
+    two = {"actor": {"id": "two-steps", "sha256": "0" * 64, "steps": [
+        {"technique": "T1082", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted", "test": EMU_TEST},
+        {"technique": "T1033", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted",
+         "test": "T1033/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}]},
+        "allowlist": [{"technique": "T1082", "guid": "cccb070c-df86-4216-a5bc-9fb60c74e27c"},
+                      {"technique": "T1033", "guid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}]}
+    monkeypatch.setattr(plan, "_emulation_input", lambda actor_id, *_rules: copy.deepcopy(two))
+    # The stand-in T1033 test is allowlisted here, so the screen table holds its row, as a real allowlist edit
+    # would add one (--check holds every allowlisted technique to a row).
+    _screen_copy(tmp_path, monkeypatch, lambda t: t.replace("techniques:\n  T1082:", "techniques:\n  T1033: {name: System Owner/User Discovery, tactics: [TA0007], file_sha256: '" + "0" * 64 + "'}\n  T1082:"))
+    path = _emulate_scope(tmp_path, keys)
+    made = plan.make("lab-001", path, keys[1], rules="emulate-1", emulate="two-steps")
+    written, _ = plan.write(made)
+    decision.record_plan(made, written.name, None)
+    by_test = {c["inputs"]["test"]: c for c in made["candidates"]}
+    assert len(by_test) == 2
+
+    # The command line each signs for, and the hash that binds it: the signer holds the one to the other.
+    argv = ["pwsh", "-File", "/opt/knight/run.ps1"]
+    bound = profile.args_sha256(argv, family=4)
+
+    def execute(call, *a, **k):
+        held = by_test[call["inputs"]["test"]]
+        return SimpleNamespace(status="dry_run", reasons=[], argv=argv, call=dict(call, args_sha256=bound, exec_sha256=held["exec_sha256"]))
+
+    monkeypatch.setattr(run, "execute", execute)
+    signed = batch.sign(made, scope.verify(path, keys[1]), keys[1], keys[0], "r9")
+    assert [i["test"] for i in signed["items"]] == [EMU_TEST, "T1033/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"]
+    line = batch.summary(signed)
+    for test in by_test:
+        assert f"on {EMU_ADDRESS} as account atomic, test {test}" in line, line
+    # The item binds what the line says: a call of another test is refused under it.
+    ref = {"sha256": made["sha256"], "rank": signed["items"][0]["rank"]}
+    call = {"engagement": "lab-001", "run_id": "r9", **{f: signed["items"][0][f] for f in batch.BOUND if f in signed["items"][0]},
+            "inputs": {"session": "ssh", "port": 22, "test": "T1033/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}}
+    with pytest.raises(batch.BatchError, match=r"^batch rank 1 test 'T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c' does not match the call's test$"):
+        batch.expand(signed, call, ref, signed["signed_by"], keys[1], scope.verify(path, keys[1]))
+    # Both ways: an emulate item that names no test approves no emulate call, whatever the
+    # call's test, so one call has one test on the signing line. Failed before the fix: expand checked the test only
+    # when the item held one.
+    # A batch signed whole whose emulate items name no test: the dry run here hands back calls with no test input.
+    def untested(call, *a, **k):
+        held = by_test[call["inputs"]["test"]]
+        inputs = {k2: v for k2, v in call["inputs"].items() if k2 != "test"}
+        return SimpleNamespace(status="dry_run", reasons=[], argv=argv, call=dict(call, inputs=inputs, args_sha256=bound, exec_sha256=held["exec_sha256"]))
+
+    monkeypatch.setattr(run, "execute", untested)
+    bare = batch.sign(made, scope.verify(path, keys[1]), keys[1], keys[0], "r9")
+    assert all("test" not in i for i in bare["items"])
+    own = dict(call, inputs={"session": "ssh", "port": 22, "test": EMU_TEST})
+    with pytest.raises(batch.BatchError, match=r"^batch rank 1 names no test for this emulate call, so it approves none$"):
+        batch.expand(bare, own, ref, bare["signed_by"], keys[1], scope.verify(path, keys[1]))
+    # Failed before: a call of the lane that runs no test, as the read of a Caldera operation is, names none on either side, and a signed batch
+    # could never cover it.
+    reads = dict(call, tool="caldera-import", inputs={"scheme": "https", "port": 8443})
+    bare["items"][0] = {**bare["items"][0], "tool": "caldera-import"}
+    assert batch.expand(bare, reads, ref, bare["signed_by"], keys[1], scope.verify(path, keys[1]))["args_sha256"] == bound
+
+
+# --- The plan-time technique screen ---------------------------------------------------
+# knight plan --emulate reads config/emulate-techniques.yaml (the reviewed table) before anything starts and refuses
+# an actor when what a step would run, its test or its substitute, is a denied technique, a sub-technique of one, or a
+# technique the table files under a denied tactic. A denied step that runs nothing refuses nothing (below), so each step
+# here names a test. emulate-1's frozen module is not moved: the screen is in plan.py's emulate input, so a refused actor
+# reaches no frozen check, chain or gate.
+SCREEN_GUID = "0123abcd-0123-4567-89ab-0123456789ab"
+
+
+def _screened_actor(tmp_path, monkeypatch, *steps):
+    """actors/screened.yaml under tmp_path: lab-discovery's seven steps, then `steps` (technique, extra key, its value),
+    from step 8 on; plan reads its actors from there."""
+    folder = tmp_path / "actors"
+    folder.mkdir()
+    text = (ROOT / "actors" / "lab-discovery.yaml").read_text(encoding="utf-8").replace("\nid: lab-discovery\n", "\nid: screened\n")
+    for technique, key, value in steps:
+        text += (f"  - technique: {technique}\n    lane: emulate\n    tool: invoke-atomic\n" + (f"    {key}: {value}\n" if key else "")
+                 + "    prediction: alerted\n")
+    (folder / "screened.yaml").write_text(text, encoding="utf-8")
+    monkeypatch.setattr(plan, "ACTORS", str(folder))
+
+
+def _nothing_after_the_screen(monkeypatch):
+    """A refusal before anything starts: the frozen check, the first thing make does after the emulate input, fails the
+    test if it is reached."""
+    def reached(rule_set):
+        raise AssertionError("the plan went past the emulate input")
+    monkeypatch.setattr(plan.hashing, "frozen_problems", reached)
+
+
+def test_a_profile_that_orders_a_log_clear_step_is_refused_before_anything_starts(home, tmp_path, keys, monkeypatch):
+    path = _emulate_scope(tmp_path, keys)
+    _screened_actor(tmp_path, monkeypatch, ("T1070.001", "test", f"T1070.001/{SCREEN_GUID}"))
+    _nothing_after_the_screen(monkeypatch)
+    with pytest.raises(plan.PlanError) as refused:
+        plan.make("lab-001", path, keys[1], rules="emulate-1", emulate="screened")
+    assert str(refused.value) == ("actor 'screened': step 8's technique T1070.001 is a technique the emulation screen denies "
+                                  "(config/emulate-techniques.yaml), so no step of the actor is planned")
+
+
+@pytest.mark.parametrize("step, words", [
+    (("T1071", "test", f"T1071/{SCREEN_GUID}"), "step 8's technique T1071 is a technique the emulation screen denies"),
+    (("T1485", "test", f"T1485/{SCREEN_GUID}"), "step 8's technique T1485 is a technique the emulation screen denies"),
+    (("T1562.001", "test", f"T1562.001/{SCREEN_GUID}"), "step 8's technique T1562.001 is a technique the emulation screen denies"),
+    (("T1070", "test", f"T1070/{SCREEN_GUID}"), "step 8's technique T1070 is a technique the emulation screen denies"),
+    (("T1087", "substitute", f"T1070.004/{SCREEN_GUID}"), "step 8's substitute T1070.004 is a technique the emulation screen denies"),
+    (("T1486", "substitute", f"T1490/{SCREEN_GUID}"), "step 8's substitute T1490 is a technique the emulation screen denies"),
+    (("T1566.001", "test", f"T1566.001/{SCREEN_GUID}"), "step 8's technique T1566.001 is a technique the emulation screen denies"),
+    (("T1087", "substitute", f"T1684.002/{SCREEN_GUID}"), "step 8's substitute T1684.002 is a technique the emulation screen denies"),
+], ids=["command and control", "impact", "a sub-technique of a denied one", "indicator removal", "a substitute",
+        "a denied stand-in for a denied technique", "social engineering", "social engineering as a stand-in"])
+def test_an_actor_step_the_screen_denies_is_refused_whatever_else_it_holds(home, tmp_path, keys, monkeypatch, step, words):
+    path = _emulate_scope(tmp_path, keys)
+    _screened_actor(tmp_path, monkeypatch, step)
+    _nothing_after_the_screen(monkeypatch)
+    with pytest.raises(plan.PlanError) as refused:
+        plan.make("lab-001", path, keys[1], dry_run=True, rules="emulate-1", emulate="screened")
+    assert str(refused.value).startswith(f"actor 'screened': {words} (")
+
+
+def _screen_copy(tmp_path, monkeypatch, edit):
+    """The reviewed table, `edit`ed, at tmp_path, and plan reading its screen from there."""
+    copy_path = tmp_path / "emulate-techniques.yaml"
+    copy_path.write_text(edit((ROOT / "config" / "emulate-techniques.yaml").read_text(encoding="utf-8")), encoding="utf-8")
+    monkeypatch.setattr(plan, "SCREEN", str(copy_path))
+
+
+def test_a_step_whose_technique_the_table_files_under_a_denied_tactic_is_refused(home, tmp_path, keys, monkeypatch):
+    path = _emulate_scope(tmp_path, keys)
+    _screen_copy(tmp_path, monkeypatch, lambda t: t.replace("tactics: [TA0007]", "tactics: [TA0007, TA0040]"))
+    _nothing_after_the_screen(monkeypatch)
+    with pytest.raises(plan.PlanError) as refused:
+        plan.make("lab-001", path, keys[1], dry_run=True, rules="emulate-1", emulate="lab-discovery")
+    assert str(refused.value).startswith("actor 'lab-discovery': step 1's technique T1082 is filed under the denied tactic TA0040 (")
+
+
+@pytest.mark.parametrize("edit", [
+    # Only the reader sees a key repeated inside one row, since the row then holds its three keys.
+    lambda t: t.replace("tactics: [TA0007],", "tactics: [TA0040], tactics: [TA0007],"),
+    lambda t: t.replace("techniques:\n  T1082:", "techniques:\n  <<: {T1082: {name: x, tactics: [TA0040], file_sha256: '" + "a" * 64 + "'}}\n  T1082:"),
+    lambda t: t.replace(" T1070,", ""),
+    lambda t: t.replace("denied_tactics: [TA0011, TA0040, TA0112]", "denied_tactics: [TA0011, TA0112]"),
+    lambda t: t.replace("denied_tactics: [TA0011,", "denied_tactics: [TA0011, TA0011,"),
+    lambda t: t.replace("tactics: [TA0007],", "tactics: [TA0007], extra: 1,"),
+    lambda t: t.replace("file_sha256: 227c97", "file_sha256: x27c97"),
+    lambda t: t.replace("format: knight-emulate-screen/1", "format: knight-emulate-screen/2"),
+    lambda t: t.replace("denied_tactics: [TA0011,", "denied_tactics: [TA11,"),
+    lambda t: t.replace("denied_techniques: [T1685,", "denied_techniques: [T1685, 1070,"),
+    lambda t: t.replace("tactics: [TA0007]", "tactics: []"),
+    lambda t: t.replace("techniques:\n  T1082:", "techniques:\n  t1082:"),
+    lambda t: "denied_tactics: [",
+    lambda t: "",
+], ids=["a key repeated in one row", "a merge key", "the floor without T1070", "the floor without TA0040",
+        "an id twice in one list", "a row with a fourth key", "a pin that is not hex", "another format", "a tactic id out of form", "a technique id out of form",
+        "a row with no tactics", "a row id out of form", "not YAML", "empty"])
+def test_a_screen_table_knight_cannot_read_refuses_every_emulate_plan(home, tmp_path, keys, monkeypatch, edit):
+    path = _emulate_scope(tmp_path, keys)
+    _screen_copy(tmp_path, monkeypatch, edit)
+    _nothing_after_the_screen(monkeypatch)
+    with pytest.raises(plan.PlanError, match="cannot be read as the emulation technique screen, so no emulate step can be screened"):
+        plan.make("lab-001", path, keys[1], dry_run=True, rules="emulate-1", emulate="lab-discovery")
+
+
+def test_a_missing_screen_table_refuses_every_emulate_plan(home, tmp_path, keys, monkeypatch):
+    path = _emulate_scope(tmp_path, keys)
+    monkeypatch.setattr(plan, "SCREEN", str(tmp_path / "absent.yaml"))
+    _nothing_after_the_screen(monkeypatch)
+    with pytest.raises(plan.PlanError, match="cannot be read as the emulation technique screen"):
+        plan.make("lab-001", path, keys[1], dry_run=True, rules="emulate-1", emulate="lab-discovery")
+
+
+@pytest.mark.parametrize("edit, words", [
+    (lambda t: t.replace("tactics: [TA0007],", "tactics: [TA0040], tactics: [TA0007],"), "is repeated, in some case, in one mapping"),
+    (lambda t: t.replace(" T1070,", ""), "denied_techniques leaves out T1070, which the emulate lane denies by name"),
+], ids=["a repeated key", "the floor"])
+def test_a_screen_table_refusal_names_what_is_wrong_with_it(home, tmp_path, keys, monkeypatch, edit, words):
+    # Each refusal is the reader's or the floor's own, never the form check's alone.
+    path = _emulate_scope(tmp_path, keys)
+    _screen_copy(tmp_path, monkeypatch, edit)
+    _nothing_after_the_screen(monkeypatch)
+    with pytest.raises(plan.PlanError) as refused:
+        plan.make("lab-001", path, keys[1], dry_run=True, rules="emulate-1", emulate="lab-discovery")
+    assert words in str(refused.value)
+
+
+@needs_opa
+def test_plan_check_screens_a_recorded_actor_against_the_table_as_it_stands(home, tmp_path, keys, monkeypatch):
+    # A plan made before its technique was denied no longer checks out.
+    path = _emulate_scope(tmp_path, keys)
+    made = plan.make("lab-001", path, keys[1], rules="emulate-1", emulate="lab-discovery")
+    assert plan.check(made, keys[1]) == []
+    _screen_copy(tmp_path, monkeypatch, lambda t: t.replace("denied_techniques: [T1685,", "denied_techniques: [T1082, T1685,"))
+    assert plan.check(made, keys[1]) == [
+        "the recorded actor does not pass the emulation screen: actor 'lab-discovery': step 1's technique T1082 is a "
+        "technique the emulation screen denies (" + plan.SCREEN + "), so no step of the actor is planned"]
+
+
+# --- A denied step that runs nothing is listed as never run -------------------------------
+# One denied step used to refuse the whole actor even when it named no test or only a safe stand-in, so an actor file could
+# not say that the attacker uses T1105 or T1490. Only what would run is refused now.
+def _said(doc):
+    return [s["why"] for s in doc["skipped"]]
+
+
+def test_a_denied_step_that_runs_nothing_is_listed_as_never_run_and_the_rest_of_the_actor_plans(home, tmp_path, keys, monkeypatch):
+    path = _emulate_scope(tmp_path, keys)
+    plain = _emulate_dry(path, keys)
+    _screened_actor(tmp_path, monkeypatch, ("T1490", None, None), ("T1486", "substitute", EMU_TEST), ("T1105", None, None),
+                    ("T1071.001", None, None))
+    doc = plan.make("lab-001", path, keys[1], dry_run=True, rules="emulate-1", emulate="screened")
+    planned, before = ([(c["key"].rsplit("/", 1)[1], c["inputs"]["test"]) for c in d["candidates"]] for d in (doc, plain))
+    assert before and planned == [*before, ("step-009", EMU_TEST)]
+    never = [f"never run: step {n} ({t}) is a technique the emulate lane denies, so it is listed and no test of it is planned"
+             for n, t in ((10, "T1105"), (11, "T1071.001"), (8, "T1490"))]  # the notes stand in text order
+    assert [why for why in _said(doc) if why.startswith("never run:")] == never
+    # Each denied step has the one note, and the steps that only want a test keep the frozen set's own word.
+    assert [why for why in _said(doc) if any(f"step {n} (" in why for n in (8, 10, 11))] == never
+    assert (unknown := [why for why in _said(plain) if why.startswith("unknown:")]) and [why for why in _said(doc) if why.startswith("unknown:")] == unknown
+    assert doc["inputs"]["emulation"]["never_run"] == [8, 10, 11]
+
+
+@pytest.mark.parametrize("technique", ["T1684.001", "T1566.004"])
+def test_a_social_engineering_step_with_no_test_is_listed_as_never_run_and_not_as_a_gap(home, tmp_path, keys, monkeypatch, technique):
+    # A profile may say that its group calls the help desk. Failed before: the step read `unknown`, a gap to fill.
+    path = _emulate_scope(tmp_path, keys)
+    plain = _emulate_dry(path, keys)
+    _screened_actor(tmp_path, monkeypatch, (technique, None, None))
+    doc = plan.make("lab-001", path, keys[1], dry_run=True, rules="emulate-1", emulate="screened")
+    assert [why for why in _said(doc) if "step 8 (" in why] == [
+        f"never run: step 8 ({technique}) is a technique the emulate lane denies, so it is listed and no test of it is planned"]
+    assert doc["inputs"]["emulation"]["never_run"] == [8] and len(doc["candidates"]) == len(plain["candidates"]) > 0
+
+
+def test_an_actor_with_no_such_step_records_what_it_did_before(home, tmp_path, keys):
+    doc = _emulate_dry(_emulate_scope(tmp_path, keys), keys)
+    assert set(doc["inputs"]["emulation"]) == {"actor", "allowlist"} and not [w for w in _said(doc) if w.startswith("never run")]
+
+
+def test_a_step_of_another_lane_that_is_denied_is_never_run_too(home, tmp_path, keys, monkeypatch):
+    path = _emulate_scope(tmp_path, keys)
+    _screened_actor(tmp_path, monkeypatch, ("T1490", None, None))
+    actor = tmp_path / "actors" / "screened.yaml"
+    head, tail = actor.read_text(encoding="utf-8").split("  - technique: T1490\n", 1)
+    actor.write_text(head + "  - technique: T1490\n" + tail.replace("lane: emulate", "lane: scout").replace("tool: invoke-atomic", "tool: nmap"), encoding="utf-8")
+    doc = plan.make("lab-001", path, keys[1], dry_run=True, rules="emulate-1", emulate="screened")
+    assert [w for w in _said(doc) if "step 8 (" in w] == ["never run: step 8 (T1490) is a technique the emulate lane denies, so it is listed and no test of it is planned"]
+
+
+def test_a_step_with_no_test_whose_technique_the_table_files_under_a_denied_tactic_is_never_run(home, tmp_path, keys, monkeypatch):
+    path = _emulate_scope(tmp_path, keys)
+    plain = _emulate_dry(path, keys)
+    _screen_copy(tmp_path, monkeypatch, lambda t: t.replace("techniques:\n  T1082:", "techniques:\n  T1135: {name: x, tactics: [TA0040], file_sha256: '" + "0" * 64 + "'}\n  T1082:"))
+    doc = _emulate_dry(path, keys)
+    assert [w for w in _said(doc) if "step 3 (" in w] == ["never run: step 3 (T1135) is a technique the emulate lane denies, so it is listed and no test of it is planned"]
+    assert len(doc["candidates"]) == len(plain["candidates"]) > 0
+
+
+@needs_opa
+def test_plan_check_holds_the_never_run_steps_to_the_screen_as_it_stands(home, tmp_path, keys, monkeypatch):
+    path = _emulate_scope(tmp_path, keys)
+    _screened_actor(tmp_path, monkeypatch, ("T1490", None, None))
+    made = plan.make("lab-001", path, keys[1], rules="emulate-1", emulate="screened")
+    assert plan.check(made, keys[1]) == []
+    said = ["the recorded actor does not pass the emulation screen: the steps it records as never run are not the ones the screen denies now"]
+    for never in (None, [], [3], [3, 8]):
+        edited = copy.deepcopy(made)
+        if never is None:
+            del edited["recorded"]["emulation"]["never_run"]
+        else:
+            edited["recorded"]["emulation"]["never_run"] = never
+        assert plan.check(edited, keys[1])[-1:] == said, never
+    # A technique denied since, on a step that runs nothing: plan again, and it is listed for what it is.
+    _screen_copy(tmp_path, monkeypatch, lambda t: t.replace("denied_techniques: [T1685,", "denied_techniques: [T1135, T1685,"))
+    assert plan.check(made, keys[1]) == said
+
+
+@pytest.mark.parametrize("never", [[], [0], [9], [8, 8], [1], [True], ["8"], 8])
+def test_never_run_steps_off_their_form_make_no_plan(home, tmp_path, keys, monkeypatch, never):
+    # Read from a plan file, so held here: numbers of the actor's own steps that name nothing to run, in order, each once.
+    path = _emulate_scope(tmp_path, keys)
+    _screened_actor(tmp_path, monkeypatch, ("T1490", None, None))
+    recorded = copy.deepcopy(plan.make("lab-001", path, keys[1], dry_run=True, rules="emulate-1", emulate="screened")["recorded"])
+    recorded["emulation"]["never_run"] = never
+    with pytest.raises(plan.PlanError, match="the recorded never-run steps are not numbers of the actor's steps that name nothing to run"):
+        plan.compute(recorded, "emulate-1")
+
+
+# --- The screen's half of not_run ---------------------------------------------
+# A format 2 actor names what Knight refuses by rule in not_run. The screen holds that list from its own side, so it can
+# neither carry a denied technique past the steps nor hide a step Knight has only not built. The entry tests failed before:
+# the screen read the steps alone. The step test is the control: a step that would run a denied technique still stops the whole plan.
+
+
+def _with_not_run(*entries, steps=None):
+    return {"id": "listed", "steps": steps or [_step_with()], "not_run": [{"technique": t, "reason": r, "prediction": "alerted"} for t, r in entries]}
+
+
+def test_a_step_the_screen_denies_still_stops_the_whole_plan():
+    listed = _with_not_run(("T1490", "impact"), steps=[_step_with(), _step_with(technique="T1486", test=f"T1486/{SCREEN_GUID}")])
+    with pytest.raises(plan.PlanError) as refused:
+        plan._screened(listed, ROOT)
+    assert str(refused.value) == ("actor 'listed': step 2's technique T1486 is a technique the emulation screen denies (config/emulate-techniques.yaml), "
+                                  "so no step of the actor is planned")
+
+
+def test_a_format_2_profile_is_screened_by_what_would_run_and_by_its_not_run_list_both():
+    # The two rules meet here. Failed before: a denied step refused the profile whatever
+    # stood in for it, so two phishing steps the assumed start replaces would have refused Akira whole.
+    entry = ("T1490", "impact")
+    for step in (_step_with(technique="T1566.001", substitute="start_state"), _step_with(technique="T1684.001", substitute="process_check:helpdesk")):
+        rows, never = plan._screened(_with_not_run(entry, steps=[_step_with(), step]), ROOT)
+        assert "T1082" in rows and never == []
+    assert plan._screened(_with_not_run(entry, steps=[_step_with(), _step_with(technique="T1566.004")]), ROOT)[1] == [2]
+    for step, field in ((_step_with(technique="T1566.001", test=f"T1566.001/{SCREEN_GUID}"), "technique T1566.001"),
+                        (_step_with(technique="T1087", substitute=f"T1684.002/{SCREEN_GUID}"), "substitute T1684.002")):
+        with pytest.raises(plan.PlanError, match=f"step 2's {field} is a technique the emulation screen denies"):
+            plan._screened(_with_not_run(entry, steps=[_step_with(), step]), ROOT)
+    # The steps passing hides nothing in the other list.
+    with pytest.raises(plan.PlanError, match="not_run entry 1's technique T1057 is not one the emulation screen denies"):
+        plan._screened(_with_not_run(("T1057", "impact"), steps=[_step_with(technique="T1566.001", substitute="start_state")]), ROOT)
+
+
+@pytest.mark.parametrize("technique", ["T1486", "T1070.001", "T1105", "T1685"])
+def test_the_assumed_start_stands_in_for_no_denied_step_but_social_engineering(technique):
+    # A test identity can take the place of a phishing mail, never of encryption or a cleared log. Failed before: the step passed,
+    # and its plan said the start stood in for it. The control is the phishing step, which passes.
+    stood = [_step_with(), _step_with(technique=technique, substitute="start_state")]
+    with pytest.raises(plan.PlanError) as refused:
+        plan._screened(_with_not_run(("T1490", "impact"), steps=stood), ROOT)
+    assert str(refused.value) == (f"actor 'listed': step 2's technique {technique} is a technique the emulation screen denies (config/emulate-techniques.yaml), "
+                                  "and the assumed start stands in for social engineering alone, so it belongs under not_run")
+    plan._screened(_with_not_run(("T1490", "impact"), steps=[_step_with(), _step_with(technique="T1566.001", substitute="start_state")]), ROOT)
+
+
+@pytest.mark.parametrize("technique", ["T1057", "T1082", "T1021.004"])
+def test_a_not_run_entry_the_screen_does_not_deny_is_refused(technique):
+    with pytest.raises(plan.PlanError) as refused:
+        plan._screened(_with_not_run(("T1486", "impact"), (technique, "impact")), ROOT)
+    assert str(refused.value) == (f"actor 'listed': not_run entry 2's technique {technique} is not one the emulation screen denies "
+                                  "(config/emulate-techniques.yaml), so it belongs under steps, where a plan lists it unknown")
+
+
+def test_a_not_run_entry_is_denied_by_its_id_its_parents_or_a_denied_tactic(tmp_path, monkeypatch):
+    assert "T1082" in plan._screened(_with_not_run(("T1486", "impact"), ("T1573.002", "command_and_control"), ("T1070.001", "indicator_removal"),
+                                                   ("T1566.004", "social_engineering")), ROOT)[0]
+    # A technique the table files under a denied tactic by its row alone is one the screen denies too.
+    _screen_copy(tmp_path, monkeypatch, lambda text: text.replace("tactics: [TA0007]", "tactics: [TA0007, TA0040]"))
+    plan._screened(_with_not_run(("T1082", "impact")), ROOT)
+
+
+@pytest.mark.parametrize("technique, reason, true", [
+    ("T1486", "command_and_control", "impact"), ("T1070.001", "defense_impairment", "indicator_removal"),
+    ("T1562.001", "impact", "defense_impairment"), ("T1090.003", "impact", "command_and_control"),
+    ("T1684.001", "impact", "social_engineering"), ("T1486", "social_engineering", "impact")])
+def test_a_not_run_entry_whose_reason_is_not_why_the_technique_is_denied_is_refused(technique, reason, true):
+    # Failed before: the screen asked whether a technique is denied and never why, so the score printed a wrong reason.
+    with pytest.raises(plan.PlanError) as refused:
+        plan._screened(_with_not_run((technique, reason)), ROOT)
+    assert str(refused.value) == f"actor 'listed': not_run entry 1's reason is not why Knight refuses {technique}, which is {true}"
+    plan._screened(_with_not_run((technique, true)), ROOT)
+
+
+def test_the_screen_knows_why_each_technique_of_its_floor_is_denied_and_an_id_past_it_takes_any_reason(tmp_path, monkeypatch):
+    from knight import actors, emulate_screen
+
+    listed = [t for ids in emulate_screen.REASONS.values() for t in ids]
+    assert sorted(listed) == sorted(emulate_screen.DENIED_TECHNIQUES) and len(set(listed)) == len(listed)
+    assert set(emulate_screen.REASONS) == set(actors.NOT_RUN)
+    assert set(emulate_screen.TACTIC_REASONS) == set(emulate_screen.DENIED_TACTICS)
+    # A table may deny more than the floor. By a tactic, the tactic says why; by an id alone, nothing here can.
+    _screen_copy(tmp_path, monkeypatch, lambda text: text.replace("tactics: [TA0007]", "tactics: [TA0007, TA0040]").replace("denied_techniques: [T1685,", "denied_techniques: [T1057, T1685,"))
+    with pytest.raises(plan.PlanError, match="which is impact$"):
+        plan._screened(_with_not_run(("T1082", "indicator_removal")), ROOT)
+    for reason in actors.NOT_RUN:
+        plan._screened(_with_not_run(("T1057", reason)), ROOT)
+
+
+@needs_opa
+def test_plan_check_screens_a_recorded_not_run_list_too(home, tmp_path, keys):
+    path = _emulate_scope(tmp_path, keys)
+    made = plan.make("lab-001", path, keys[1], rules="emulate-1", emulate="lab-discovery")
+    made["recorded"]["emulation"]["actor"]["not_run"] = [{"technique": "T1057", "reason": "impact", "prediction": "alerted"}]
+    assert any("not_run entry 1's technique T1057 is not one the emulation screen denies" in p for p in plan.check(made, keys[1]))
+
+
+# --- The Akira profile -------------------------------------------------------------------
+# actors/akira.yaml against what its two sources publish (tests/fixtures/actors/akira-techniques.yaml). Each failed before
+# There was no such file.
+
+
+def _akira():
+    from knight import actors
+
+    return actors.load("akira", ROOT / "actors", formats=actors.FORMATS)[0]
+
+
+def test_the_akira_profile_holds_every_technique_of_its_two_sources():
+    import yaml as _yaml
+
+    from knight import actors
+
+    doc = _akira()
+    published = _yaml.safe_load((ACTOR_FIXTURE / "akira-techniques.yaml").read_text(encoding="utf-8"))
+    advisory, group = published["sources"]
+    assert [(s["url"], s["date"]) for s in doc["sources"]] == [(s["url"], s["revised"]) for s in (advisory, group)]
+    tables = [t for row in advisory["tables"].values() for t in row]
+    assert (len(tables), len(advisory["text"]), len(group["text"])) == (53, 2, 17)
+    named = {published["renamed"].get(t, t) for t in (*tables, *advisory["text"], *group["text"])}
+    held = [entry["technique"] for entry in (*doc["steps"], *doc["not_run"])]
+    assert sorted(held) == sorted(named) and (len(doc["steps"]), len(doc["not_run"])) == (47, 13)
+    assert all(actors.TECHNIQUE.fullmatch(t) for t in published["renamed"].values())
+
+
+def test_the_akira_profile_names_what_runs_what_is_stood_in_for_and_nothing_else():
+    steps = _akira()["steps"]
+    # Two steps Knight holds what runs, and T1087.002's stand-in: another technique's test, and named as one.
+    assert [(s["technique"], s["lane"], s.get("test"), s.get("substitute")) for s in steps
+            if "test" in s or s["lane"] != "emulate" or "/" in s.get("substitute", "")] == [
+        ("T1046", "scout", None, None),
+        ("T1082", "emulate", EMU_TEST, None),
+        ("T1087.002", "emulate", None, "T1087.001/f8aab3dd-5990-4bf8-b8ab-2226c951696f")]
+    assert [s["technique"] for s in steps if s.get("substitute") == "start_state"] == ["T1078", "T1133", "T1190", "T1566.001", "T1566.002"]
+    # Every other step names no test at all, so a plan can only list it as unknown.
+    assert sum(1 for s in steps if s["lane"] == "emulate" and not {"test", "substitute"} & set(s)) == 39
+    assert {(s["lane"], s["tool"]) for s in steps} == {("emulate", "invoke-atomic"), ("scout", "nmap")}
+
+
+def test_the_akira_profile_lists_each_technique_knight_refuses_with_its_reason():
+    from knight import actors
+
+    doc = _akira()
+    by_reason = {}
+    for entry in doc["not_run"]:
+        by_reason.setdefault(entry["reason"], []).append(entry["technique"])
+    assert by_reason == {
+        "defense_impairment": ["T1222.001", "T1685", "T1686"],
+        "command_and_control": ["T1090", "T1090.003", "T1105", "T1219", "T1572", "T1573.002"],
+        "impact": ["T1486", "T1490", "T1531", "T1657"]}
+    assert len(actors.not_run_lines(doc["not_run"])) == 13
+    # Knight sends nothing for any of them, nor for a break-in stood in for, so a defender has nothing to see.
+    assert {entry["prediction"] for entry in doc["not_run"]} == {"invisible"}
+    assert {s["prediction"] for s in doc["steps"] if s.get("substitute") == "start_state"} == {"invisible"}
+    assert "T1486      not_run       it would harm the host, its data, its service or its owner" in actors.not_run_lines(doc["not_run"])
+
+
+@pytest.mark.parametrize("actor_id", sorted(path.stem for path in (ROOT / "actors").glob("*.yaml")))
+def test_every_actor_knight_ships_passes_the_technique_screen(actor_id):
+    from knight import actors
+
+    # No step the screen denies, and no not_run entry it does not: the list of refused techniques is whole and true.
+    plan._screened(actors.load(actor_id, ROOT / "actors", formats=actors.FORMATS)[0], ROOT)
+
+
+def test_emulate_1_refuses_the_akira_profile_by_its_format_since_actor_1_is_the_set_that_reads_it(home, tmp_path, keys):
+    path = _emulate_scope(tmp_path, keys)
+    with pytest.raises(plan.PlanError) as refused:
+        plan.make("lab-001", path, keys[1], dry_run=True, rules="emulate-1", emulate="akira")
+    assert str(refused.value) == ("actor 'akira': the actor file's format is knight-actor/2, and only knight-actor/1 is read here; "
+                                  "rule set actor-1 reads it: add --rules actor-1")
+
+
+# --- Every allowlisted technique has a row of the table ------------------------
+# The repo checker refuses an allowlisted test whose technique has no row; the plan now holds that itself, at make and
+# at --check, so a checkout whose allowlist was edited by hand to add a technique the table does not know plans nothing.
+def _no_rows(text):
+    return text[: text.index("\ntechniques:")] + "\ntechniques: {}\n"
+
+
+def test_an_allowlisted_technique_with_no_row_of_the_table_refuses_the_plan(home, tmp_path, keys, monkeypatch):
+    path = _emulate_scope(tmp_path, keys)
+    _screen_copy(tmp_path, monkeypatch, _no_rows)
+    _nothing_after_the_screen(monkeypatch)
+    with pytest.raises(plan.PlanError) as refused:
+        plan.make("lab-001", path, keys[1], dry_run=True, rules="emulate-1", emulate="lab-discovery")
+    assert str(refused.value) == ("containers/invoke-atomic/allowlist.yaml lists T1082, T1087.001, which the emulation screen holds no row "
+                                  f"for ({plan.SCREEN}), so no emulate step is planned")
+
+
+@needs_opa
+def test_plan_check_holds_a_recorded_allowlist_to_the_table_as_it_stands(home, tmp_path, keys, monkeypatch):
+    path = _emulate_scope(tmp_path, keys)
+    made = plan.make("lab-001", path, keys[1], rules="emulate-1", emulate="lab-discovery")
+    _screen_copy(tmp_path, monkeypatch, _no_rows)
+    assert plan.check(made, keys[1]) == [
+        "the recorded actor does not pass the emulation screen: containers/invoke-atomic/allowlist.yaml lists T1082, "
+        f"T1087.001, which the emulation screen holds no row for ({plan.SCREEN}), so no emulate step is planned"]
+
+
+# --- A hand-edited technique is printed escaped -------------------------------
+# Only a plan file edited by hand holds a technique off its form; --check names it in its refusal, so its text is
+# printed escaped (its ascii form), never as written, and an id in form is printed as it is.
+@needs_opa
+def test_plan_check_prints_a_hand_edited_technique_escaped(home, tmp_path, keys):
+    path = _emulate_scope(tmp_path, keys)
+    made = plan.make("lab-001", path, keys[1], rules="emulate-1", emulate="lab-discovery")
+    edited = copy.deepcopy(made)
+    # Step 1 runs a test. A denied step that runs nothing is listed as never run and refuses nothing.
+    edited["recorded"]["emulation"]["actor"]["steps"][0]["technique"] = "T1070.\x1b[2J"
+    problems = plan.check(edited, keys[1])
+    assert not any("\x1b" in p for p in problems), problems
+    assert any("step 1's technique 'T1070.\\x1b[2J' is a technique the emulation screen denies" in p for p in problems), problems
+
+
+def test_an_allowlisted_technique_with_no_row_is_named_escaped_when_off_its_form():
+    with pytest.raises(plan.PlanError) as refused:
+        plan._rowed([{"technique": "T1082"}, {"technique": "T9\x1b[2J"}], {})
+    assert "\x1b" not in str(refused.value)
+    assert str(refused.value).startswith("containers/invoke-atomic/allowlist.yaml lists 'T9\\x1b[2J', T1082, which")

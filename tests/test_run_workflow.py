@@ -149,12 +149,12 @@ SECRET = b"lab:canary%41-0123456789abcdef"  # a colon in it: the frame is cut at
 ], ids=["fill-value", "fill-name", "click-name", "open-path", "open-path-encoded"])
 def test_a_step_that_holds_the_accounts_own_password_is_refused_and_never_repeated(monkeypatch, step):
     password = broker.Credential("0123456789abcdef", bytearray(b"customer@example.test:" + SECRET))
-    monkeypatch.setattr(run, "open_password", lambda *a: (password, None, None))
+    monkeypatch.setattr(run, "open_password", lambda *a: (password, None, None, None))
     # As if an account call had shown the password, which the tests of the count below ask for real.
     monkeypatch.setattr(accounts, "unshown", lambda *a: None)
     call = dict(copy.deepcopy(WORKFLOW), inputs=dict(WORKFLOW["inputs"], steps=[*STEPS[:2], step]))
     with contextlib.ExitStack() as kept:
-        *_, unopened = run.open_passwords(call, {}, kept, {})
+        *_, unopened, _decoded = run.open_passwords(call, {}, kept, {})
     assert unopened == ([run.WORKFLOW_STEP_PASSWORD], run.failure.POLICY)
     assert SECRET.decode() not in run.WORKFLOW_STEP_PASSWORD
     # The frame itself is untouched, for `kept` to zero.

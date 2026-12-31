@@ -3,7 +3,9 @@
 Each `sandbox/seccomp/<name>.remove` lists one system call name a line. This script
 writes `sandbox/seccomp/<name>.json`: the vendored `sandbox/seccomp/docker-default.json` with
 those names taken out of every rule whose action is SCMP_ACT_ALLOW, and a
-rule left with no name dropped. Every other rule, and every key beside the
+rule left with no name dropped. A line may hold numbers after the name, as
+`socket 16 17` does: the name then stays only in the default's own rules that
+allow it for one of those values of its first argument, and nowhere else. Every other rule, and every key beside the
 rules, is the default's own, in the default's order. The default's action
 for a name no rule allows is an error, so a removed name is refused.
 
@@ -85,6 +87,33 @@ def names(text: str) -> list[str]:
     return [line.strip() for line in text.splitlines() if line.strip()]
 
 
+def held(line: str) -> tuple[str, tuple[int, ...]]:
+    """One line of a removal list: the name, and the values of its first argument it is still allowed for, none for a
+    name taken out whole. Raises ValueError for a value that is no whole number."""
+    name, *values = line.split()
+    return name, tuple(int(v) for v in values)
+
+
+def first_value(rule: dict[str, Any]) -> int | None:
+    """The one value of the first argument a rule asks for, or None for a rule that asks for anything else."""
+    # Plain steps, since the Semgrep the policy job runs cannot read a mapping pattern that takes the rest of the keys.
+    args = rule.get("args")
+    if not isinstance(args, list) or len(args) != 1 or not isinstance(args[0], dict):
+        return None
+    value = args[0].get("value")
+    return value if isinstance(value, int) and args[0] == {"index": 0, "value": value, "op": "SCMP_CMP_EQ"} else None
+
+
+def not_allowed(doc: dict[str, Any], line: str) -> str | None:
+    """The name of a removal line when the default allows no such name, `name value` when it allows the name and has no
+    rule for that value of its first argument, or None."""
+    name, values = held(line)
+    if name not in allowed(doc):
+        return name
+    has = {first_value(rule) for rule in doc["syscalls"] if rule.get("action") == ALLOW and name in rule.get("names", [])}
+    return next((f"{name} {value}" for value in values if value not in has), None)
+
+
 def allowed(doc: dict[str, Any]) -> set[str]:
     """Every name some allow rule of a profile names, whatever that rule's conditions."""
     return {n for rule in doc["syscalls"] if rule.get("action") == ALLOW for n in rule.get("names", [])}
@@ -107,14 +136,14 @@ def native(doc: dict[str, Any]) -> dict[str, Any]:
 
 
 def cut(default: bytes, removed: list[str]) -> bytes:
-    """The profile `default` with the names in `removed` taken out of its allow rules, as the bytes this script writes:
-    JSON indented with tabs, as the default is, keys in the default's order, ending in a newline."""
+    """The profile `default` with the names in `removed` taken out of its allow rules, each but from those for a value the
+    line keeps (held), as the bytes this script writes: JSON indented with tabs, as the default is, keys in the default's order, ending in a newline."""
     doc = json.loads(default)
-    gone = set(removed)
+    gone = dict(held(line) for line in removed)
     rules = []
     for rule in doc["syscalls"]:
         if rule.get("action") == ALLOW:
-            kept = [n for n in rule.get("names", []) if n not in gone]
+            kept = [n for n in rule.get("names", []) if n not in gone or first_value(rule) in gone[n]]
             if not kept:
                 continue
             rule = {**rule, "names": kept}

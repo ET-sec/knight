@@ -13,15 +13,19 @@ Every refusal and every failed or halted call this version writes carries one cl
   (supply.call_hold, held by knight tools install) still held past audit.LOCK_SECONDS (`audit.LockTimeout`), or a
   tool that exited while another process held its output pipe past daemons.READER_END_SECONDS (`output_held`).
 - `infra_fatal`: an image that cannot be built, a lookup Knight will not make, a call that raised out of its lane,
-  or a `sha256` input member or an output member cap the harness refuses before anything is claimed (failure `harness`).
-- `infra_disruption`: reserved for a later slice (a container disrupted after the commit point).
+  or a `sha256` input member or an output member cap the harness refuses before anything is claimed (failure `harness`),
+  Zeek's rows refused because the capture's own record is gone or counts other packets (run.OwnRefusal), and a cloud
+  call held back while Knight has no vault signer (run.NoVaultSigner).
+- `infra_disruption`: reserved for a later version (a container disrupted after the commit point).
 - `tool`: the tool's own exit, its timeout or its output cap, a stream that broke its declared output manifest
   (`output_manifest`), a source that stopped answering, or a token call whose output held its token (`key_in_output`).
 - `operator`: a pause or cancel by the operator, a call whose scope was signed again while it got ready
   (credential.SCOPE_MOVED), a call to a client's address inside the range the operator's own practice lab holds
   (run.client_on_lab_refusal), or a call to a third-party tool not installed, with no manifest, no
   manifest row for it, or a row whose tag the Docker daemon holds no image for, as after a prune or a Docker reset
-  (`tool_not_installed`, run.py), which is the operator's install state and never the target's doing, or a call under
+  (`tool_not_installed`, run.py), which is the operator's install state and never the target's doing, and Zeek's rows
+  refused because the signed scope names a host or a segment by a name, or the recording is of a link type Zeek is not
+  shown to read (run.OwnRefusal), or a call under
   an installed Knight that was replaced while it ran (images.Replaced).
 - `unknown_outcome`: a lost runner after the commit point; knight reconcile writes it on the `abandoned` outcome of a call
   whose process died after its commit (reconcile.py).
@@ -51,7 +55,7 @@ UNKNOWN_OUTCOME = "unknown_outcome"
 
 # The nine classes of system-design section 14.1, in its order.
 NAMES = (TARGET_CAUSED, DECOY, POLICY, INFRA_TRANSIENT, INFRA_FATAL, INFRA_DISRUPTION, TOOL, OPERATOR, UNKNOWN_OUTCOME)
-# Reserved: no code writes it until the slice that needs it, a later one.
+# Reserved: no code writes it yet; the code that needs it comes in a later version.
 RESERVED = (INFRA_DISRUPTION,)
 WRITTEN = tuple(name for name in NAMES if name not in RESERVED)
 # The classes a run credential may count, unless an uncounted mark says otherwise.

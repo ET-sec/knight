@@ -26,20 +26,25 @@ a daemon that does not answer raises, so a halt can say which daemon it did
 not reach (audit.py). Docker is the only backend. Its
 isolation is a guard container per call (guard.py) whose network namespace
 the tool joins, or no network at all for a `none` spec: no capabilities, a
-read-only root, a non-root user, and memory, process and time limits. A
-gvisor call runs on the same backend under the runsc runtime (below). The
-seam is where a Firecracker backend (M6) and a VM backend (M7) are meant to
+read-only root, a non-root user, and memory, process and time limits. The
+one capture call is the exception: root inside its container, with NET_RAW
+(CAPTURE_USER). A gvisor call runs on the same backend under the runsc
+runtime (below). The seam is where a Firecracker backend (M6) and a VM backend (M7) are meant to
 plug in. Neither is built.
 
-An isolation spec is in one of three modes. A `guarded` spec opens the one
+An isolation spec is in one of four modes. A `guarded` spec opens the one
 address the gate approved, for a tool. A `resolve` spec opens only Docker's
 embedded resolver, for the list scan that looks a lab name up; it runs on
 the internal lab network alone, where Docker answers lab names itself and
 forwards nothing from the host. A `none` spec runs its container with no
-network at all, on Docker's `none` network (decision 0023), which makes it
-the one container with no guard: nothing is there for a guard to open, so
+network at all, on Docker's `none` network (decision 0023), so it has
+no guard: nothing is there for a guard to open, so
 none starts and none is removed, and the call is still asked, committed and
-timed in a guarded call's order. Every other container runs behind a guard.
+timed in a guarded call's order. A `sensor` spec runs the capture profile's
+container on its sensor host's own network, behind no guard either, since a
+guard holds a call in a network of its own (decision 0007, the note of
+2026-12-22); no other profile runs in that mode, and that one runs in no
+other. Every other container runs behind a guard.
 A guarded or resolve spec with no address, a resolve spec on any other
 network, one that opens anything but Docker's resolver, and a none spec on
 any network but `none` or with an address, a port, a guard image or a
@@ -296,12 +301,41 @@ SECCOMP_COPIES = "seccomp"
 WRAPPER_GRACE_SECONDS = 30
 
 
+# What the one container that records traffic gets and no other does (decision 0007, the note of 2026-12-22):
+# its sensor host's own network, since a container in a network of its own sees only its own traffic, and NET_RAW, which
+# lets a program read raw packets. container_argv adds both itself, for that one profile alone, so no profile names
+# either and scripts/check_repo.py still refuses one that does. No other capability is ever added: a capture that
+# proved to need NET_ADMIN is a question for the owner, never an edit here.
+HOST_NETWORK = "host"
+CAPTURE_CAPABILITY = "NET_RAW"
+# The user that container runs as: root inside the container, since NET_RAW gives Knight's powerless user nothing there.
+# Measured on 2026-12-22 with these capability and privilege flags and no network: user 65534 held an empty effective set and was
+# refused a packet socket, and user 0 held NET_RAW, no other capability, and opened one. The hash binds this word
+# (capture_mode), so changing it makes every approval of a capture call signed before it no longer match.
+CAPTURE_USER = "0:0"
+# What keeps other people's packets in that container's memory: no swap past its own limit,
+# where the sensor's daemon honors that flag, and a core limit of 1 byte. Not 0: a kernel whose core_pattern hands a dump to
+# a program, as Ubuntu's does, ignores 0, and at exactly 1 it hands none over; 1 is also under the least it writes to a
+# file. That was read in Linux 7.0 (fs/coredump.c, coredump_pipe and coredump_file); no crash was made. `{memory}` is the
+# profile's own limit, which the hash binds by itself; the hash binds these words too (capture_mode).
+CAPTURE_KEPT_IN = ("--memory-swap", "{memory}", "--ulimit", "core=1")
+
+
+def capture_mode() -> dict[str, Any]:
+    """What a capture call's exec_sha256 binds in place of the guarded network (binding.members): the host's network, the
+    one capability, the user and the words that keep packets in its memory (CAPTURE_KEPT_IN), so an approval covers exactly this
+    much power and an edit to any of it moves the hash."""
+    return {"kind": HOST_NETWORK, "capability": CAPTURE_CAPABILITY, "user": CAPTURE_USER, "kept_in": list(CAPTURE_KEPT_IN)}
+
+
 # An isolation spec's modes: a tool behind a guard open to one address, a lab name lookup behind a guard open to Docker's
-# resolver, or a container with no network at all and no guard. A none spec's network is Docker's `none` network.
+# resolver, a container with no network at all and no guard, or the one capture container on its sensor host's own
+# network, which no guard can hold (host_network_refusal). A none spec's network is Docker's `none` network.
 GUARDED = "guarded"
 RESOLVE = "resolve"
 NONE = "none"
-MODES = (GUARDED, RESOLVE, NONE)
+SENSOR = "sensor"
+MODES = (GUARDED, RESOLVE, NONE, SENSOR)
 
 
 class RunError(Exception):
@@ -366,11 +400,13 @@ def fatal(message: str) -> RunError:
 class Isolation:
     """Where one container runs, what it may reach, and the labels a halt finds it by.
 
-    Every container but a `none` one runs behind a guard of its own. In `guarded` mode `allowed` is the one address
+    Every container but a `none` or a `sensor` one runs behind a guard of its own. In `guarded` mode `allowed` is the one address
     the guard opens, and `port` the one TCP port there for a one-port profile or an osint source (443). In `resolve`
     mode `allowed` is Docker's embedded resolver (guard.EMBEDDED_RESOLVER), `port` stays None and `network` is the
     lab's. In `none` mode the container has no network at all: `network` is Docker's `none` network and `allowed`,
-    `port`, `guard_image` and `until` stay None, since no guard runs. `guard_image` is the guard image the call
+    `port`, `guard_image` and `until` stay None, since no guard runs. In `sensor` mode, the capture profile's alone,
+    `network` is the sensor host's own (HOST_NETWORK) and the same four stay None: a guard holds a call in a network of
+    its own, and this one joins the host's. `guard_image` is the guard image the call
     already made ready. `call_id` and `attempt` name the call the
     container belongs to and `deadline` the time its call must be over by, in the knight.call, knight.attempt and
     knight.deadline labels of the container and its guard (guard.call_labels); a spec with no call id carries none.
@@ -528,6 +564,16 @@ def check_isolation(isolation: Isolation, *, broker: object = None, egress: obje
         if isolation.until is not None:
             raise RunError("a none spec runs no guard and takes no guard's until")
         return
+    if isolation.mode == SENSOR:
+        if isolation.network != HOST_NETWORK:
+            raise RunError(f"a sensor spec runs on its host's own network {HOST_NETWORK!r} alone; not on {isolation.network!r}")
+        for given, word in ((isolation.allowed, "address"), (isolation.port, "port"), (isolation.guard_image, "guard image"),
+                            (isolation.until, "guard's until"), (isolation.callback, "callback address")):
+            if given is not None:
+                raise RunError(f"a sensor spec runs behind no guard and takes no {word}")
+        if isolation.call_id is None:
+            raise RunError("a sensor spec names its call, so a halt finds the one container no guard holds")
+        return
     if isolation.allowed is None:
         raise RunError("the isolation spec names no address for its guard, and Knight runs no container on an open network")
     if isolation.mode not in MODES:
@@ -579,7 +625,15 @@ def check_delivery(prof: profile.Profile, isolation: Isolation, credential: obje
     call that takes a token on its tool's standard input never runs an egress proxy beside its tool: the token would
     land in the proxy's sealed exchange log the harness watch never searches, so the two are refused together here,
     the last of the three layers that catch it (profile.validate and run._execute refuse it first) and a bug's net all the same.
+
+    First, a sensor spec and the capture profile go together or not at all, so the one container no guard holds is the
+    one decision 0007's note names, refused here before anything starts and again by container_argv. So do a profile that
+    reads a stored recording and a spec with no network.
     """
+    if (isolation.mode == SENSOR) != profile.records_traffic(prof.data):
+        raise RunError(f"{prof.data.get('id')!r} in mode {isolation.mode!r}: only the capture profile runs in mode {SENSOR!r}, and it runs in no other (decision 0007)")
+    if profile.reads_recording(prof.data) and isolation.mode != NONE:
+        raise RunError(f"{prof.data.get('id')!r} in mode {isolation.mode!r}: a call that reads a stored recording runs with no network at all")
     tool = prof.data.get("id")
     stdin = prof.credential_delivery == "stdin"
     if credential is None:
@@ -840,6 +894,8 @@ SOURCE_SPENT = f"{guard.SOURCE_UNREAD}: the call's budget before its commit was 
 SOURCE_FAILED = f"{guard.SOURCE_UNREAD}: the read failed on Knight's side"
 # Why a call with no network, a `none` spec's, has no source address to hand its commit.
 NO_SOURCE = "the call runs with no network, so no guard gives it a source address"
+# The same for a capture call: it runs on its sensor's own network behind no guard, and sends nothing by design.
+SENSOR_SOURCE = "the call records traffic on its sensor's own network, so no guard gives it a source address"
 
 
 class Commit(Protocol):
@@ -1335,6 +1391,33 @@ PROXY_CLEARED = tuple(word for name in ("HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY"
 NO_SWAP = frozenset({"garak.harmful-content", "nmap.service_scan"})
 
 
+def host_network_refusal(prof: profile.Profile, network: str, daemon: daemons.Daemon, *, runtime: str | None = None,
+                         extras: bool = False) -> str | None:
+    """Why a container may not start on `network`, for the two rules decision 0007's note adds, or None.
+
+    A host's own network goes to the one profile that records traffic (profile.records_traffic) and to no other, and
+    that profile runs nowhere else, so it never runs half allowed. It never runs on knight-re's or knight-net's daemon,
+    under another runtime, or with anything a target or a key reaches it by (`extras`: a trust file, a bundle or an open
+    standard input for a key), it names no capability of its own, and it names a seccomp file, since the kernel's system
+    call filter is one of the walls that stand where Knight's guard cannot (its packets pass a guard's rules).
+    """
+    if not profile.records_traffic(prof.data):
+        if network == HOST_NETWORK:
+            return f"{prof.data.get('id')!r} may not join its host's network: only the capture profile does, on its sensor (decision 0007)"
+        return None
+    if network != HOST_NETWORK:
+        return f"the capture profile records its sensor's own network, so it does not start on network {network!r} (decision 0007)"
+    if daemon.on_knight_net or daemon.on_knight_re:
+        return "a capture call never runs on knight-net or knight-re: neither VM's daemon is a sensor (decision 0007)"
+    if runtime is not None or extras:
+        return "a capture call runs under runc with no key, trust file or bundle handed to it (decision 0007)"
+    if prof.data.get("capabilities"):
+        return "the capture profile names no capability of its own: the harness adds the one it gets (decision 0007)"
+    if prof.seccomp is None:
+        return "the capture profile names no seccomp file, and it runs with one alone (decision 0007)"
+    return None
+
+
 def container_argv(
     prof: profile.Profile, argv: list[str], network: str, name: str, run_id: str, engagement: str, lane: str = "", image: str | None = None, *, daemon: daemons.Daemon,
     call_id: str | None = None, attempt: int | None = None, deadline: datetime | None = None, runtime: str | None = None, wrapped: bool = False,
@@ -1345,6 +1428,10 @@ def container_argv(
         # A second stop under class_refusal, whatever spec reached here: the one runtime Knight names is gVisor's, and
         # it never runs on a network (scripts/check_repo.py check_runsc_network reads every call site for the same rule).
         raise RunError(f"runtime {runtime!r} runs only on network {NONE!r}: {UNGUARDED_GVISOR}; network {network!r} is refused (decision 0020, as amended)")
+    refused = host_network_refusal(prof, network, daemon, runtime=runtime, extras=stdin or trust is not None or bundle is not None)
+    if refused is not None:
+        raise RunError(refused)
+    records = network == HOST_NETWORK
     if not image:
         # The backend made the image ready before the call was claimed; a build here would land on whatever daemon built it.
         raise RunError(f"no image was made ready for {prof.data.get('id')!r}; the backend makes it ready before the call is claimed")
@@ -1371,15 +1458,16 @@ def container_argv(
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges:true",
         "--read-only", "--tmpfs", f"/tmp:rw,noexec,nosuid,size={prof.tmp_mb}m",
-        "--user", "65534:65534",
+        "--user", CAPTURE_USER if records else "65534:65534",
         "--memory", memory,
         # No swap beyond it. A tool that needs more is killed at its limit, and the call fails by that name
         # (run.memory_verdict); nothing it read from a target and no key it was handed reaches a disk as swap.
         *(("--memory-swap", memory) if stdin or prof.data.get("id") in NO_SWAP else ()),
         "--pids-limit", str(prof.data.get("pids", 128)),
         # A tool that crashes on a target's bytes leaves no core file of them. A host that pipes its cores to a collector
-        # may keep one all the same (core(5), docs/engineering/known-gaps.md).
-        "--ulimit", "core=0",
+        # may keep one all the same (core(5), docs/engineering/known-gaps.md). The capture container names a limit of its own below (CAPTURE_KEPT_IN),
+        # so no container is started with two.
+        *(() if records else ("--ulimit", "core=0")),
         "--cpus", "1",
         # The tool joins the call's own Knight-owned parent cgroup (OOM-FC): the holder keeps that parent alive and its
         # memory.events counts a kill Docker's own watcher may miss. Docker.run sets it for a call that carries an id
@@ -1393,7 +1481,9 @@ def container_argv(
         # Every proxy variable empty, after every other word, so none moves (PROXY_CLEARED).
         *PROXY_CLEARED,
     )
-    for cap in prof.data.get("capabilities") or []:
+    if records:
+        cmd += [memory if word == "{memory}" else word for word in CAPTURE_KEPT_IN]
+    for cap in [CAPTURE_CAPABILITY] if records else prof.data.get("capabilities") or []:
         cmd += ["--cap-add", cap]
     if trust is not None:
         # A proxied call's trust file (trust_file), read-only at TRUST_TARGET; every other call mounts nothing.
@@ -1478,7 +1568,7 @@ def second_source_unavailable(on_knight_re: bool, isolation: str, default_runtim
     call names no runtime, so it and the holder run under the daemon's default, and only runc is a runtime the holder is
     shown to watch (keyed on the runtime that actually runs the tool, not the declared class). It cannot
     exist on knight-re, whose daemon builds no image and loads only the images a reverse engineering profile names
-    (decision 0020; M7 2.1), so no holder image is ever there. A
+    (decision 0020), so no holder image is ever there. A
     holder-path call whose verdict could therefore only be unknown is refused before its tool runs, never run for a
     result that can only be unknown, as a doomed before-read is (holder_before_fault). The
     runtime strings are compared, never printed, so a daemon's own word never reaches a reason (sanitized tier). A
@@ -2438,8 +2528,9 @@ class Docker:
             return Outcome(stopped=why)
         name = name or f"knight-{secrets.token_hex(6)}"
         guard_name = f"{name}-guard"
-        # A none spec has no network, so no guard: the tool runs on Docker's none network and nothing is removed after it.
-        guarded = isolation.mode != NONE
+        # A none spec has no network, so no guard: the tool runs on Docker's none network and nothing is removed after it. A
+        # sensor spec's tool joins its host's own network, which no guard can hold, so it has none either.
+        guarded = isolation.mode not in (NONE, SENSOR)
         if guarded:
             # The guard opens the destination to the one user beside the tool that may dial it (_guard_owner).
             owner = _guard_owner(launch, proxy, relay)
@@ -2502,7 +2593,7 @@ class Docker:
                 # cannot start, or a "before" read that already dooms the count (cgroup v1, a memory_localevents mount, a
                 # layout the basename check refused) is known here to doom the verdict. The tool is not run (it would send
                 # its full traffic against the target for a result that can only be unknown): the call fails closed with
-                # the reason, before the commit writes any claim or spends any approval (findings 2 and 3). The holder
+                # the reason, before the commit writes any claim or spends any approval. The holder
                 # depends only on the guard, already up, and the daemon, not on the commit, so nothing orders it after it.
                 parent = holder_parent(name, systemd=self._driver() == "systemd")
                 holder_name = f"{name}-holder"
@@ -2560,7 +2651,7 @@ class Docker:
             if not why and commit is not None:
                 # The call's commit, after the stop check: nothing it spends is written for a call stopped here. It is
                 # handed the source address the guard gives the tool, read now the guard is up; a none spec has none.
-                why = commit(source=self._source(guard_name, isolation, step) if guarded else {"address": None, "reason": NO_SOURCE})
+                why = commit(source=self._source(guard_name, isolation, step) if guarded else {"address": None, "reason": SENSOR_SOURCE if isolation.mode == SENSOR else NO_SOURCE})
                 if not why and stopped:
                     # Asked once more now the commit is written, outside the chain's lock, so a halt or a stop that
                     # landed while the commit was written still keeps the tool from starting; the call's outcome then
@@ -2608,7 +2699,7 @@ class Docker:
                 # guarded or resolve gvisor spec never gets here, since check_isolation refused it above by class, and a
                 # guarded gvisor is refused before the holder (above).
                 cmd = container_argv(
-                    prof, argv, f"container:{guard_name}" if guarded else NONE, name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon,
+                    prof, argv, f"container:{guard_name}" if guarded else isolation.network, name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon,
                     call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline,
                     runtime="runsc" if not guarded and isolation.isolation == "gvisor" else None, wrapped=wrap, stdin=credential is not None or pipe is not None,
                     cgroup_parent=parent, seccomp=seccomp, trust=trust, bundle=bundle,
@@ -2716,8 +2807,7 @@ class Docker:
                 # it inside this one call. The runtime the container actually ran under (its own inspect's
                 # `.HostConfig.Runtime`) is not runc, so the tool may not have joined the parent the holder watched and
                 # the count cannot be trusted: it is unknown, never a clean that would let a kill go uncounted.
-                # The runtime string itself is never printed into the reason (sanitized tier, second_source_unavailable
-                # above): a daemon's own word must not reach a count_why, so the phrase is Knight's own fixed words.
+                # A daemon's own word never reaches a count_why (sanitized tier), so the phrase is Knight's own fixed words.
                 counted, count_why = None, "the tool ran under a runtime that is not runc, so the call's cgroup count cannot be trusted"
             memory = replace(memory, counted=counted, count_why=count_why)
         outcome.closed, outcome.guarded, outcome.broker, outcome.memory = closed, guarded, report, memory

@@ -12,6 +12,7 @@ own event log uses.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import ipaddress
@@ -196,7 +197,7 @@ def test_both_backends_ask_and_guard_in_the_same_order(backend, stop_at):
 
 
 def test_both_backends_run_and_remove_the_holder_in_the_same_order(backend):
-    # OOM-FC M1: a call that carries an id runs a holder; both backends must start it after the guard is up and the stop
+    # OOM-FC: a call that carries an id runs a holder; both backends must start it after the guard is up and the stop
     # asked again, before the tool, and remove it last, after the tool and the guard. The fake's holder event order is
     # held to Docker.run's here, so a fake whose holder start or removal drifts (started before the commit, or removed
     # before the guard) is caught, which no GUARDED contract test, running no holder, can show.
@@ -219,8 +220,8 @@ def test_both_backends_run_and_remove_the_holder_in_the_same_order(backend):
 
 
 def test_the_fake_counts_a_kill_docker_recorded_as_the_hierarchical_parent_would():
-    # OOM-FC M1/L2: the fake must not report the impossible oom_killed True with counted False. When Docker's record
-    # holds a kill, the call's own parent counted it too (the kernel counts a kill in every ancestor, M5), so the fake
+    # OOM-FC: the fake must not report the impossible oom_killed True with counted False. When Docker's record
+    # holds a kill, the call's own parent counted it too (the kernel counts a kill in every ancestor), so the fake
     # derives counted True from its memory record, not a hard-coded False; a knob still forces the lost (True),
     # unchanged (False) or unreadable (None) count. This is the one combination the earlier hard-coded False could not
     # model, so a later verdict test on the fake could assert a state the real backend never produces.
@@ -640,7 +641,7 @@ def test_both_backends_refuse_a_resolve_spec_off_the_lab(backend, network):
 @pytest.mark.parametrize(("change", "why"), [
     ({"allowed": "172.18.0.2"}, "a resolve spec opens only Docker's resolver '127.0.0.11', not '172.18.0.2'"),
     ({"port": 53}, "a resolve spec opens Docker's resolver alone and takes no port"),
-    ({"mode": "open"}, "isolation mode 'open' is not one of 'guarded', 'resolve', 'none'"),
+    ({"mode": "open"}, "isolation mode 'open' is not one of 'guarded', 'resolve', 'none', 'sensor'"),
 ])
 def test_both_backends_refuse_a_resolve_spec_that_opens_anything_but_dockers_resolver(backend, change, why):
     # The lookup's guard opens Docker's resolver on the lab and nothing else, so a spec asking for an address, a
@@ -812,6 +813,103 @@ def test_a_none_spec_on_a_named_network_is_refused(backend, network):
     box, log, _ = backend
     with pytest.raises(container.RunError, match=rf"^a none spec runs on Docker's network 'none', with no network at all; not on {re.escape(repr(network))}$"):
         box.run(PROF, ARGV, "knight-nmap:test", none_spec(network=network), name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+# --- A capture call's spec, on its sensor host's own network behind no guard ------------------------------
+# Each test below failed before: there was no sensor mode, so every container with a network ran behind a guard.
+SENSOR_SPEC = {"network": "host", "run_id": "r1", "engagement": "lab-001", "lane": "capture", "mode": "sensor", "call_id": CALL_ID, "attempt": 1,
+               "holder_image": "knight-holder:test"}
+
+
+def sensor_spec(**change):
+    return container.Isolation(**{**SENSOR_SPEC, **change})
+
+
+def test_both_backends_run_the_capture_profile_with_no_guard_and_say_so_to_its_commit(backend, monkeypatch):
+    # The stop is asked and the commit written in a guarded call's order, but no guard starts, and the outcome and the
+    # commit's own words say none did, so no record of a capture call names an egress or a guarded source address.
+    box, log, _ = backend
+    cmds = recorded(box, monkeypatch)
+    monkeypatch.setattr(container, "_seccomp_copy", lambda prof, bound: Path("/srv/copy/tshark-capture.json"))
+    if isinstance(box, fakebackend.FakeBackend):
+        box.answers["tshark.capture"] = lambda r: b""
+    handed = []
+    outcome = box.run(_recording(), ARGV, "knight-tshark:test", sensor_spec(), name=NAME, commit=lambda **kw: handed.append(kw))
+    assert handed == [{"source": {"address": None, "reason": container.SENSOR_SOURCE}}] and container.SENSOR_SOURCE != container.NO_SOURCE
+    assert outcome.stopped is None and outcome.proc.returncode == 0 and not outcome.guarded
+    assert not any("-guard" in str(part) for row in log for part in row)
+    for cmd in cmds:
+        assert _after(cmd, "--network") == ["host"] and _after(cmd, "--cap-add") == ["NET_RAW"] and "knight.call=" + CALL_ID in cmd
+
+
+@pytest.mark.parametrize("prof", [PROF, UNWRAPPED], ids=["wrapped", "unwrapped"])
+def test_both_backends_refuse_a_sensor_spec_for_any_other_profile(backend, prof):
+    box, log, _ = backend
+    with pytest.raises(container.RunError, match=r"only the capture profile runs in mode 'sensor', and it runs in no other \(decision 0007\)$"):
+        box.run(prof, ARGV, "knight-nmap:test", sensor_spec(), name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+def test_both_backends_run_a_profile_that_reads_a_recording_with_no_network_and_no_other_way(backend):
+    # Failed before: nothing in the container layer held such a call to a network of its own kind.
+    box, log, _ = backend
+    data = {**PROF.data, "inputs": {**PROF.data["inputs"], "capture": {"type": "capture_ref", "max_bytes": 4096}}}
+    assert profile.reads_recording(data) and profile.unguarded(data) and not profile.records_traffic(data)
+    assert not profile.reads_recording(PROF.data) and not profile.unguarded(PROF.data)
+    # Failed before: a profile with no inputs, as two live test files hand a backend, was a KeyError.
+    for none in ({k: v for k, v in PROF.data.items() if k != "inputs"}, {**PROF.data, "inputs": None}):
+        assert not profile.reads_recording(none) and not profile.unguarded(none)
+        container.check_delivery(profile.Profile(none), GUARDED, None)
+    with pytest.raises(container.RunError, match="a call that reads a stored recording runs with no network at all$"):
+        box.run(profile.Profile(data), ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+def test_both_backends_refuse_a_name_lookup_by_a_profile_that_reads_a_recording(backend):
+    # The lookup's guard opens Docker's resolver alone, and a container that may hold other people's
+    # traffic is given not even that. Such a profile names no lookup of its own, and the scout lane's nmap resolves for it.
+    box, log, _ = backend
+    data = {**PROF.data, "inputs": {**PROF.data["inputs"], "capture": {"type": "capture_ref", "max_bytes": 4096}}}
+    spec = container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed=guard.EMBEDDED_RESOLVER, guard_image="knight-guard:test", mode=container.RESOLVE)
+    with pytest.raises(container.RunError, match="in mode 'resolve': a call that reads a stored recording runs with no network at all$"):
+        box.run(profile.Profile(data), LOOKUP, "knight-nmap:test", spec, name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+@pytest.mark.parametrize("spec", [lambda: GUARDED, lambda: none_spec()], ids=["guarded", "none"])
+def test_both_backends_refuse_the_capture_profile_in_any_other_mode(backend, spec):
+    box, log, _ = backend
+    with pytest.raises(container.RunError, match="only the capture profile runs in mode 'sensor', and it runs in no other"):
+        box.run(_recording(), ARGV, "knight-tshark:test", spec(), name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+@pytest.mark.parametrize(("change", "why"), [
+    ({"network": "bridge"}, "a sensor spec runs on its host's own network 'host' alone; not on 'bridge'"),
+    ({"network": "none"}, "a sensor spec runs on its host's own network 'host' alone; not on 'none'"),
+    ({"allowed": "172.18.0.2"}, "a sensor spec runs behind no guard and takes no address"),
+    ({"port": 443}, "a sensor spec runs behind no guard and takes no port"),
+    ({"guard_image": "knight-guard:test"}, "a sensor spec runs behind no guard and takes no guard image"),
+    ({"until": datetime(2026, 10, 29, 12, 0, tzinfo=UTC)}, "a sensor spec runs behind no guard and takes no guard's until"),
+    ({"callback": "172.18.0.9"}, "a sensor spec runs behind no guard and takes no callback address"),
+    ({"call_id": None, "attempt": None}, "a sensor spec names its call, so a halt finds the one container no guard holds"),
+], ids=["bridge", "none", "address", "port", "guard-image", "until", "callback", "no-call"])
+def test_a_sensor_spec_takes_nothing_a_guard_would_use_and_names_its_call(backend, change, why):
+    box, log, _ = backend
+    with pytest.raises(container.RunError, match=rf"^{re.escape(why)}$"):
+        box.run(_recording(), ARGV, "knight-tshark:test", sensor_spec(**change), name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+@pytest.mark.parametrize("isolation", ["gvisor", "vm"])
+def test_a_sensor_spec_runs_under_runc_alone(backend, isolation):
+    # The class rule is older than the sensor mode and judges a spec before its mode's own checks, so this one held before
+    # 5.2 too. It wants that rule's own words, so a refusal for any other reason does not pass for it.
+    box, log, _ = backend
+    why = {"gvisor": GUARDED_GVISOR.format("sensor"), "vm": VM}[isolation]
+    with pytest.raises(container.RunError, match=rf"^{re.escape(why)}$"):
+        box.run(_recording(), ARGV, "knight-tshark:test", sensor_spec(isolation=isolation), name=NAME)
     assert log == []
 
 
@@ -1088,7 +1186,8 @@ def test_the_gvisor_refusal_names_the_structural_reason():
 def test_container_argv_refuses_runsc_with_any_network_but_none(network):
     # A second stop under the class rule: whatever spec reached it, container_argv never builds a runsc run on a
     # network, since a gVisor tool behind a guard would be an unguarded tool. On network none it builds as before, and
-    # a runc call (no runtime) on a guard's network is untouched.
+    # a runc call (no runtime) on a guard's network is untouched. A host's own network is the capture profile's alone
+    # (decision 0007), so there this recon call is refused without a runtime too, in that rule's words.
     why = (f"runtime 'runsc' runs only on network 'none': a guard's rules live in the network namespace, and a gVisor tool's"
            f" frames and loopback never pass through it, so a gVisor tool behind a guard would be an unguarded tool;"
            f" network {network!r} is refused (decision 0020, as amended)")
@@ -1096,7 +1195,11 @@ def test_container_argv_refuses_runsc_with_any_network_but_none(network):
         container_argv_words(daemons.lanes(), network=network, runtime="runsc")
     words = container_argv_words(daemons.lanes(), network=container.NONE, runtime="runsc")
     assert words[words.index("--network") + 1] == "none" and words[words.index("--runtime") + 1] == "runsc"
-    assert "--runtime" not in container_argv_words(daemons.lanes(), network=network)
+    if network == "host":
+        with pytest.raises(container.RunError, match="may not join its host's network: only the capture profile does"):
+            container_argv_words(daemons.lanes(), network=network)
+    else:
+        assert "--runtime" not in container_argv_words(daemons.lanes(), network=network)
 
 
 def test_container_argv_joins_the_cgroup_parent_when_given_and_omits_it_otherwise():
@@ -1550,6 +1653,103 @@ INSPECT = ("inspect", HOST, ["inspect", "--format", container.STATE_FORMAT, "--"
 RM = ("rm", HOST, ["rm", "-f", "--", NAME])
 
 
+# --- The one container that records traffic (decision 0007, the note of 2026-12-22) ------------------------
+# Each test below failed before: container_argv took any network word, "host" included, for any profile, and knew no
+# capture profile. No capture profile is built yet (5.3), so this one is nmap's with the three words that name it.
+
+
+def _recording(**change):
+    data = {**profile.load("scout", "nmap").data, "id": "tshark.capture", "lane": "capture", "tool": "tshark", "class": "capture",
+            "seccomp": "tshark-capture", "capabilities": []}
+    return profile.Profile({**data, **change})
+
+
+def _capture_argv(prof=None, network="host", daemon=OTHER, **more):
+    more = {"seccomp": Path("/srv/copy/tshark-capture.json"), **more}
+    return container.container_argv(prof or _recording(), ARGV, network, NAME, "r1", "lab-001", "capture", "knight-tshark:test", daemon=daemon, **more)
+
+
+def _after(cmd, flag):
+    return [cmd[i + 1] for i, word in enumerate(cmd) if word == flag]
+
+
+def test_the_capture_container_adds_net_raw_and_no_other_capability_and_keeps_every_other_wall():
+    cmd = _capture_argv()
+    assert _after(cmd, "--network") == ["host"] and _after(cmd, "--cap-add") == ["NET_RAW"] and _after(cmd, "--cap-drop") == ["ALL"]
+    assert _after(cmd, "--user") == [container.CAPTURE_USER]
+    assert _after(cmd, "--security-opt") == ["no-new-privileges:true", "seccomp=/srv/copy/tshark-capture.json"]
+    # Word for word every other tool's container but for those three and the seccomp file its own profile names.
+    plain = container.container_argv(profile.Profile({**_recording().data, "lane": "scout"}), ARGV, "container:g", NAME, "r1", "lab-001", "capture",
+                                     "knight-tshark:test", daemon=OTHER, seccomp=Path("/srv/copy/tshark-capture.json"))
+    assert _after(plain, "--user") == ["65534:65534"] and "--cap-add" not in plain
+    at = cmd.index("--cap-add")
+    # One core limit and no second: it was started with every tool's core=0 and then its own (failed before).
+    assert _after(cmd, "--ulimit") == ["core=1"] and _after(plain, "--ulimit") == ["core=0"]
+    # Neither swap nor a core file on the sensor host takes a packet from its memory (failed before).
+    # The limit is 1 byte and not 0: a kernel that hands its dumps to a program ignores a limit of 0.
+    kept_in = ["--memory-swap", _after(cmd, "--memory")[0], "--ulimit", "core=1"]
+    assert cmd[at - 4:at] == kept_in and "--memory-swap" not in plain
+    same = [*cmd[:at - 4], *cmd[at + 2:]]
+    core = plain.index("--ulimit")
+    plain = [*plain[:core], *plain[core + 2:]]
+    same[same.index("--network") + 1], same[same.index("--user") + 1] = "container:g", "65534:65534"
+    assert same == plain
+    for word in ("--privileged", "--volume", "-v", "--mount", "--pid", "--ipc", "--device", "docker.sock"):
+        assert not any(word == w or word == "docker.sock" and word in w and w != OTHER.host for w in cmd), word
+
+
+def test_only_the_capture_profile_may_join_its_hosts_network():
+    # Each word of the three that name it counts: another lane, tool or class is no capture profile.
+    for change in ({"lane": "scout"}, {"tool": "zeek"}, {"class": "analyze"}):
+        with pytest.raises(container.RunError, match=r"may not join its host's network: only the capture profile does, on its sensor \(decision 0007\)$"):
+            _capture_argv(_recording(**change))
+    with pytest.raises(container.RunError, match="may not join its host's network"):
+        container.container_argv(UNWRAPPED, ARGV, "host", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=OTHER)
+    # And it runs nowhere else, so it never starts half allowed.
+    for network in ("container:g", container.NONE, "bridge", "knight-lab"):
+        with pytest.raises(container.RunError, match="the capture profile records its sensor's own network"):
+            _capture_argv(network=network)
+
+
+def test_a_capture_container_is_refused_on_a_vms_daemon_and_with_anything_handed_to_it():
+    for name in (daemons.KNIGHT_NET, daemons.KNIGHT_RE):
+        with pytest.raises(container.RunError, match="a capture call never runs on knight-net or knight-re"):
+            _capture_argv(daemon=daemons.Daemon(name, "unix:///run/some.sock"))
+    for more in ({"stdin": True}, {"trust": "/srv/trust.pem"}, {"bundle": "/srv/bundle.pem"}):
+        with pytest.raises(container.RunError, match="with no key, trust file or bundle handed to it"):
+            _capture_argv(**more)
+    with pytest.raises(container.RunError, match=r"runs only on network 'none'"):
+        _capture_argv(runtime="runsc")
+    for caps in (["NET_ADMIN"], ["NET_RAW"], ["SYS_ADMIN"]):
+        with pytest.raises(container.RunError, match="names no capability of its own"):
+            _capture_argv(_recording(capabilities=caps))
+    bare = {k: v for k, v in _recording().data.items() if k != "seccomp"}
+    with pytest.raises(container.RunError, match="names no seccomp file"):
+        _capture_argv(profile.Profile(bare))
+
+
+def test_the_capture_container_runs_as_root_inside_it_with_net_raw_alone_and_no_other_container_does():
+    # Failed before the measurement of 2026-12-22: the constant was the powerless user, to whom NET_RAW gives nothing under
+    # no-new-privileges, so dumpcap could have opened no packet socket.
+    cmd = _capture_argv()
+    assert _after(cmd, "--user") == ["0:0"] and _after(cmd, "--cap-add") == ["NET_RAW"] and _after(cmd, "--cap-drop") == ["ALL"]
+    assert "no-new-privileges:true" in _after(cmd, "--security-opt") and "--read-only" in cmd and "--privileged" not in cmd
+    plain = _capture_argv(profile.load("scout", "nmap"), network="none", seccomp=None)
+    assert _after(plain, "--user") == ["65534:65534"] and "--cap-add" not in plain
+
+
+def test_the_capture_user_is_one_line_and_the_packet_capabilities_have_one_home_each():
+    named: dict[str, list[str]] = {}
+    for path in sorted((Path(container.__file__).parent).rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Constant) and node.value in ("NET_RAW", "NET_ADMIN", "SYS_ADMIN"):
+                named.setdefault(node.value, []).append(path.name)
+    # The egress guard holds both, as before; the capture container's NET_RAW is container.CAPTURE_CAPABILITY's alone,
+    # and nothing but the guard names NET_ADMIN.
+    assert named == {"NET_RAW": ["container.py", "guard.py"], "NET_ADMIN": ["guard.py"]}
+    assert container.capture_mode() == {"kind": "host", "capability": "NET_RAW", "user": container.CAPTURE_USER, "kept_in": ["--memory-swap", "{memory}", "--ulimit", "core=1"]}
+
+
 def test_a_tool_container_is_no_longer_started_with_rm():
     cmd = container.container_argv(UNWRAPPED, ARGV, "container:g", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=OTHER)
     assert "--rm" not in cmd
@@ -1968,7 +2168,7 @@ def test_a_stop_during_the_holder_start_records_the_stop_not_an_infra_fault(monk
 
 
 def test_a_stop_while_the_holder_before_read_faults_records_the_stop_not_the_fault(monkeypatch):
-    # The fault sub-branch (container.py:1618, mutation row 3): the holder started and its "before" read came
+    # The fault sub-branch (container.py:1618): the holder started and its "before" read came
     # back, but that read already dooms the count (localevents 1: the parent counts only its own kills, so a tool's kill
     # would not show). A halt, run stop or lane stop that landed while the read ran wins over the holder fault, exactly
     # as it does over a holder whose start failed: the call names the stop and nothing is spent, instead of the infra
@@ -3267,7 +3467,7 @@ class EgressDaemon:
             self.asked.append("inspect")
             return subprocess.CompletedProcess(cmd, 0 if self.created else 1, "[]" if self.created else "", "" if self.created else self.MISSING)
         if args[:2] == ["network", "create"] and args[-1] == "knight-egress":
-            # 3.7a PR2: the guard asks for both families first and, refused, for IPv4 alone under the fallback label.
+            # The guard asks for both families first and, refused, for IPv4 alone under the fallback label.
             self.asked.append(" ".join(args[2:-1]) or "create")
             if self.create_fails or self.other_failure:
                 v6_said = self.NO_POOL if self.other_failure else self.NO_V6_POOL
@@ -4399,19 +4599,21 @@ def test_a_call_with_no_key_on_stdin_names_a_swap_limit_when_its_tools_peak_is_m
 
 def test_every_tool_container_leaves_no_core_file():
     """Only a tool fed on its standard input ran with core=0, so a crash of any other, under the
-    wrapper or not, could write a target's bytes to the host's disk. Every profile is held to it, each way it can start."""
+    wrapper or not, could write a target's bytes to the host's disk. Every profile is held to it, each way it can start. The capture profile starts one way
+    alone, on its sensor's network, with the limit of 1 byte of its own."""
     root = Path(__file__).resolve().parents[1] / "profiles"
     paths = sorted(root.glob("*/*.yaml"))
     assert len(paths) >= 20
     for path in paths:
         tool, _, named = path.stem.partition(".")
         prof = profile.load(path.parent.name, tool, catalog_profile=named or None)
-        for how in ({}, {"wrapped": True}, {"stdin": True}):
-            words = dockerargv.args(container.container_argv(prof, [prof.binary], container.NONE, NAME, "r1", "lab-001", path.parent.name,
-                                                             "knight-tool:test", daemon=daemons.lanes(), **how,
+        records = profile.records_traffic(prof.data)
+        for how in ({},) if records else ({}, {"wrapped": True}, {"stdin": True}):
+            words = dockerargv.args(container.container_argv(prof, [prof.binary], container.HOST_NETWORK if records else container.NONE, NAME, "r1", "lab-001", path.parent.name,
+                                                             "knight-tool:test", daemon=OTHER if records else daemons.lanes(), **how,
                                                              seccomp=None if prof.seccomp is None else Path("/opt/seccomp.json")))
             # Before the image, so Docker reads it and not the tool.
-            assert words.count("--ulimit") == 1 and words[words.index("--ulimit") + 1] == "core=0", (path.name, how)
+            assert words.count("--ulimit") == 1 and words[words.index("--ulimit") + 1] == ("core=1" if records else "core=0"), (path.name, how)
             assert words.index("--ulimit") < words.index("knight-tool:test"), (path.name, how)
 
 
@@ -4508,7 +4710,7 @@ def test_docker_run_hands_on_the_seccomp_hash_its_isolation_bound(backend, monke
     assert seen == [] and log == [] and committed == []
 
 
-# --- PR1b boundary mutation at 498cc357: container.py:710, :718 and :728 survived ----------------------------------------
+# --- boundary mutants in container.py that no test killed ----------------------------------------
 # Each raise turns a failure on the way to Docker into a RunError naming it; with the raise deleted, a bad name, an
 # unreadable file or a copy that cannot be written reached Docker as some other error or as a copy never written. The
 # test below failed on each of the three mutants.
@@ -4642,7 +4844,7 @@ def test_a_home_seccomp_folder_that_is_a_link_to_a_private_folder_is_refused_and
         monkeypatch.setattr(os, "lstat", owner_only_link)
     mode = stat.filemode(os.lstat(folder).st_mode)
     # A link as made has the mode this system gives a new link: lrwxrwxrwx on Linux, and on macOS the mode the umask
-    # leaves, lrwxr-xr-x under 022 (the macOS triage of main 04694f2e, row 11). Either the mode test or the S_ISDIR
+    # leaves, lrwxr-xr-x under 022. Either the mode test or the S_ISDIR
     # test refuses it.
     probe = tmp_path / "probe-link"
     probe.symlink_to(target, target_is_directory=True)
@@ -4809,7 +5011,7 @@ def test_docker_run_forwards_the_oast_callback_to_the_guard(backend, monkeypatch
     assert seen[-1] == {"callback": None, "callback_port": None, "oast": False}
 
 
-# --- M5 PR2 2.3: a tool's model calls on its standard streams ---------------------------------------------------
+# --- A tool's model calls on its standard streams ---------------------------------------------------
 # The model pipe's feed is the tool's standard input, as a key's is, and only for a call whose profile declares the
 # pipe. Each test failed before 2.3: Docker.run and the fake took no `pipe`, and container had no check_pipe.
 
@@ -4932,8 +5134,10 @@ def test_every_profiles_tool_container_names_each_proxy_variable_empty():
     for path in sorted(root.glob("*/*.yaml")):
         tool, _, named = path.stem.partition(".")
         prof = profile.load(path.parent.name, tool, catalog_profile=named or None)
+        # The capture profile's container runs on its sensor host's network and on no other (host_network_refusal).
+        network = container.HOST_NETWORK if profile.records_traffic(prof.data) else container.NONE
         for wrapped in (False, True):
-            words = dockerargv.args(container.container_argv(prof, [prof.binary], container.NONE, NAME, "r1", "lab-001", path.parent.name,
+            words = dockerargv.args(container.container_argv(prof, [prof.binary], network, NAME, "r1", "lab-001", path.parent.name,
                                                              "knight-tool:test", daemon=daemons.lanes(), wrapped=wrapped,
                                                              seccomp=None if prof.seccomp is None else Path("/opt/seccomp.json")))
             pairs = {words[i + 1] for i, word in enumerate(words) if word == "--env"}

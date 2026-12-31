@@ -1,9 +1,8 @@
 # nuclei, built by Knight
 
-The infra lane's scanner: `nuclei` in `catalog/tools.yaml`. This folder builds its image, which holds one set of seven
-templates, `detect` (scan class): they recognize seven services and look for no hole. The profile that runs it is
-`profiles/infra/nuclei.detect.yaml`. The catalog's other two profiles, `default-logins` and `kev-verify` (exploit class), are
-planned: they have no profile file, and no template of theirs is in this image.
+The infra lane's scanner: `nuclei` in `catalog/tools.yaml`, with the profiles `detect` (scan class), `default-logins`
+and `kev-verify` (exploit class). This folder builds its image.
+The profiles that run it are in `profiles/infra/`.
 
 ## How it is built
 
@@ -70,35 +69,35 @@ To bump nuclei, run these inside the builder image:
   blocked the scan. The second, the last of all, is the count of the call's requests, below.
 - The fixed command passes `-duc` (no update check, so nothing is fetched at run time), `-ni` (no interactsh client) and
   `-ud` with the set's folder: nuclei's templates directory for the run, the one place besides the home folder from
-  which it opens a helper file such as a wordlist without `-lfa`.
+  which it opens a helper file such as kev-verify's wordlist without `-lfa`.
 - It asks the target by its name, pinned to the address the gate approved: it writes `<address> <target>` to a hosts
   file of its own and hands nuclei that file's path in `HOSTS_PATH`, so the Host header and the TLS name are the
   target's and the connection goes to the approved address. A target given as an IP address is
   asked by that address. The URL keeps the port even at 80 or 443, since nuclei reads a name with no dot and no port as
-  a relative path; so a raw request marked unsafe, which no template here is, would send its Host header as the name and its port, where
+  a relative path; so kev-verify's raw request, marked unsafe, sends its Host header as the name and its port, where
   nuclei's other requests and Knight's other HTTP tools send the bare name at the scheme's own port.
 - It counts what the target left unanswered. nuclei on its own drops a host after 30 errors in a row,
   or after one refused connection, and says nothing. The fixed command passes `-nmhe`, so nuclei never drops the
   target, and `-tlog`, a log of each request it sent, in the wrapper's own folder. The wrapper prints one last line, the
   requests sent and those that got no answer, or null for a log it could not read. Knight files a call with some
-  unanswered as done and not whole, and one with none answered, fewer or more sent than its set holds or no count as
+  unanswered as done and not whole, and one with none answered, fewer sent than its set holds or no count as
   inconclusive. It reads the first line too: a call whose every known answer was a refusal or a server's error is filed as
   turned away, and one with no known answer as inconclusive (`nuclei_answered` in `src/knight/parse.py`). None ever reads as clean.
+- Every request carries `knight-nuclei (authorized security test)` as its User-Agent (`-H`), where nuclei on its own takes the
+  name of another browser for each.
 - It tells a filter that answers every address but the front page with one page. For `detect` alone,
   whose templates ask for the front page and seven other addresses, the command also passes `-sresp` and `-srd` with a
   folder of the wrapper's own, where nuclei stores each reply, and `-rsr`, which cuts a reply at 2 MB. The wrapper reads
   the folder and removes it after each template, so big pages leave room in `/tmp` and the call goes on.
 When every address but the front page got one and the same reply, with a 2xx or a 3xx, and the front page got
   another, the last line says `"one-page":true`. This adds no request, and every reply stays in the container.
-- Every request carries `knight-nuclei (authorized security test)` as its User-Agent (`-H`), where nuclei on its own takes the
-  name of another browser for each.
 - It refuses everything else with one fixed line, so no `-dast`, `-fuzz`, `-code`, `-headless` or other nuclei flag
   reaches nuclei from a call.
 
 The screen, `screen/`, is a Go program the build runs in its builder stage with no network. It reads each template with
 `gopkg.in/yaml.v3`, the YAML reader nuclei parses templates with, so the screen and nuclei read the same keys,
 and the sets reach the image only once it passes. It fails the build on any of these:
-- a set folder other than `detect`, or an empty set;
+- a set folder other than `detect`, `default-logins` and `kev-verify`, or an empty set;
 - a link, or any file in a set but its `.yaml` templates and their wordlists under `helpers/wordlists/`: nuclei loads a
   `.json` template too;
 - a template that is not one YAML document of `id`, `info` and `http` alone, which leaves out every `javascript`,
@@ -125,13 +124,13 @@ and the sets reach the image only once it passes. It fails the build on any of t
 That half says where a request goes. The second half, `screen/effect.go`, says what the template makes the target do
 there, and is asked of a template the first half passes. A GET is no promise: CVE-2017-5638 is a plain GET
 whose header makes a server run a command. The screen knows three effects, each a closed shape that every request of the
-template must fit whole. The one set holds the first alone; a template of the other two is named as what it is and refused:
+template must fit whole, and each held by the set whose profile is approved for it:
 
 | Effect | The shape | Held by | Approval |
 |---|---|---|---|
 | looks | a GET or HEAD of a plain address, with plain headers, no body and no payload, that names no action, no secret and no other host | every set | none: `detect` is scan class |
-| signs in | a POST of one user name and one password, in fields of those names, from lists of plain words in the template, no more than 16 pairs, to an address whose last step is a sign-in | no set here | it would need exploit class with `credential_use`, and a signed approval of its own at every autonomy level |
-| reads a file | a GET one value or step of which ends in `/etc/passwd` or `win.ini`, on the target itself, with no other path of the server beside it and a matcher for that file's own words; each value of its one list, which holds no more than 400, is put in its place and judged with it | no set here | it would need exploit class, and a signed approval of its own at every autonomy level |
+| signs in | a POST of one user name and one password, in fields of those names, from lists of plain words in the template, no more than 16 pairs, to an address whose last step is a sign-in | `default-logins` | exploit class with `credential_use`, and only on its own signed approval, at every autonomy level |
+| reads a file | a GET one value or step of which ends in `/etc/passwd` or `win.ini`, on the target itself, with no other path of the server beside it and a matcher for that file's own words; each value of its one list, which holds no more than 400, is put in its place and judged with it | `kev-verify` | exploit class, and only on its own signed approval, at every autonomy level |
 
 Anything else fails the build, in the words of what gave it away: it runs a command, it changes something, it takes a
 secret, or the screen cannot tell. It reads the author's id, name, tags and weakness ids (Common Weakness Enumeration, CWE), the request with its
@@ -154,6 +153,9 @@ out too and counted under `knight-withheld-keys`, so a later nuclei cannot open 
 
 A value of 8 to 10 digits in an address reads as a host written as one number, so a date such as `?day=20261223` is refused.
 
+The screen asks request by request. In `default-logins` a look may follow the sign-in, and whether nuclei keeps the session
+between the two has not been seen: if it does, that look is made as the user who signed in.
+
 A page whose own name is install, setup, debug, start, backup or init is a look, unless a query or another action word stands
 beside it.
 
@@ -166,17 +168,22 @@ repo-checks job of CI runs.
 
 ## The template sets
 
-The one upstream file is a byte-for-byte copy from https://github.com/projectdiscovery/nuclei-templates at commit
+Each upstream file is a byte-for-byte copy from https://github.com/projectdiscovery/nuclei-templates at commit
 `e7a2f7f0267cc447568b0463bf398a85685e6793`, which the tag v10.5.4 names (2026-12-04).
-- It is named below by its path there and its git blob id, the one GitHub's contents API gave for that commit.
-- `git hash-object` gives the same id for the file here, and `tests/test_nuclei_folder.py` holds the row to its file.
+- Each is named below by its path there and its git blob id, the one GitHub's contents API gave for that commit.
+- `git hash-object` gives the same id for the file here, and `tests/test_nuclei_folder.py` holds each row to its file.
 - The folder hash, which the binding's `exec_sha256` covers, holds every byte.
 
 | File here | Upstream path | Commit | Git blob id | What it sends |
 |---|---|---|---|---|
 | `detect/grafana-detect.yaml` | http/exposed-panels/grafana-detect.yaml | e7a2f7f0267cc447568b0463bf398a85685e6793 | 65a1b54421734e8559a5e01c1961bb41637164ae | Two GETs, `/login` and `/graph/login`. It reads the Grafana version from the page. |
+| `default-logins/grafana-default-login.yaml` | http/default-logins/grafana/grafana-default-login.yaml | e7a2f7f0267cc447568b0463bf398a85685e6793 | 7d4609d52e4f20ab02ef746df67ea9ed97406561 | One `POST /login` for each of two pairs, admin with prom-operator and admin with admin. A match is a session cookie and "Logged in". |
+| `kev-verify/CVE-2021-43798.yaml` | http/cves/2021/CVE-2021-43798.yaml | e7a2f7f0267cc447568b0463bf398a85685e6793 | e899a956dc1dfba977704b699437aa3bdfe2baba | Raw GETs (`unsafe: true`) of `/public/plugins/<plugin>/` and `../` up to `/etc/passwd` (or `windows/win.ini`). It reads a file and changes nothing. One plugin of the wordlist after another, four requests each, at most 50 at once, until the first match (`stop-at-first-match`); at most 1300 requests, though its own `max-request` says 3. Its tags name `kev`. |
+| `kev-verify/helpers/wordlists/grafana-plugins.txt` | helpers/wordlists/grafana-plugins.txt | e7a2f7f0267cc447568b0463bf398a85685e6793 | bf0f233231014cd05f72c06ea1866a8885d441e4 | 325 Grafana plugin ids, the payload of the CVE template above |
 
 - **Knight's own templates.** `detect/knight/` holds Knight's six templates for the platforms the agent probe names.
   Each sends only the agent table's rows that name its platform or read
   its version, and a version row reports only a reply of its own product with a non-empty version
 (`tests/test_nuclei_templates.py`).
+- **The CVE template's wordlist.** That nuclei finds it at run time, from the set's folder, was shown by a run
+  of the image.

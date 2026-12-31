@@ -35,7 +35,14 @@ The steps, in order:
    definitions calls of one knight verify, and an `mcp.auth_metadata_internal_server` finding an
    authorization run found one fresh authorization call, and an
    `mcp.token_audience_not_validated` finding one fresh audience call, each
-   server set the same way. An audience call is signed only
+   server set the same way. A capture finding's group, every finding of one
+   recorded target, gets one fresh capture of the segment on the sensor and
+   at the keep word of the capture its newest source parsed, and as long as
+   that capture, then one zeek parse of that recording, whose hash the capture's
+   result fills in after the first pass (findings.Verifying `steps` and
+   `follow`), over the family of that target (Verifying `family`). The capture is signed (Verifying `signs`): emit_calls writes it
+   alone, and the parse, of class analyze, signs nothing. The verdict cites
+   both calls, the parse in `replay_entry`, and is never not_reproduced. An audience call is signed only
    (Group.signed_only): knight verify asks a signed approval for it at every
    autonomy level, whatever the scope's allow_never_auto says (_signed), and
    keeps its group only when the token slot of the server the source call
@@ -82,7 +89,8 @@ The steps, in order:
    does not list at the head, since the reader refuses a verdict no vouched
    record reported and the chain only grows. The append's check refuses a
    verdict for a finding a verdict already moved, unless it is a drop a
-   later scan reported again, one citing an entry that is not in the chain
+   later scan reported again or a verdict another table of the lane's
+   rules made, one citing an entry that is not in the chain
    or is not one of the finding's calls, and one judged on finished calls
    that a later call on the finding's target overtook after the first of
    them (the finding's row's reported_after), which the reader would not
@@ -157,6 +165,13 @@ Key = tuple[str, int, str, str, str]
 SIGNED_ONLY = "exploit"
 NEEDS_APPROVALS = "needs a signed approval for each of its three replay calls"
 NEEDS_APPROVAL_ONE = "needs a signed approval for its one replay call"
+NEEDS_CAPTURE_APPROVAL = "needs a signed approval for its one capture call"
+# Why a part that signs every one of its calls needs them: the cloud row's three reads (findings.Verifying `signs`).
+READS_WITH_CREDENTIAL = "whose fresh looks each read the account with a test account's credential"
+# What whoever signs those three is told before the first signature: one read may take ten minutes and they run one after
+# another, so the usual ten minutes end before the third, and two large organizations in one run outlive even the longest.
+SIGN_READS = (f"they run one after another, so sign each with --ttl {approval.TTL_MAX_MINUTES} and check one organization at a time (one knight verify run, with "
+              "--finding once for each finding of that organization)")
 # A fresh run's call is built from the record of the finding's newest source (an audience run's
 # token server, findings._mcp_fuzz_foreign). A record that read at the plan and cannot be read when the call is built
 # skips the finding in these fixed words, and no call is made.
@@ -278,6 +293,12 @@ class Group:
         return f"{scheme}://{findings.host_header(host, scheme, port)}{path}"
 
     @property
+    def family(self) -> int | None:
+        """The address family its calls name, the one every finding of the group was last seen over (plan), or None."""
+        part = _shape(findings.lane_row(self.findings[0].get("lane"), f"finding {self.findings[0]['id']}"), self.findings[0])
+        return part.family(self.findings[0]) if part.family is not None else None
+
+    @property
     def exploit(self) -> bool:
         """Whether its source is exploit class work, whose replay the gate allows only with a signed approval for each call."""
         entry = tools.catalog().get(self.source[0]) or {}
@@ -293,11 +314,21 @@ class Group:
         return [*(entry.get("never_auto") or []), *((entry.get("profile_never_auto") or {}).get(prof) or [])]
 
     @property
+    def signs(self) -> tuple[int, ...] | None:
+        """The ordinals of the calls its row's verify part signs one by one (findings.Verifying `signs`): the capture row's
+        first call, a signed capture of the segment, whose parse is of class analyze and signs nothing, and all three reads
+        of the cloud row. None for every other part, whose calls are each signed when the group is signed only."""
+        row = findings.lane_row(self.findings[0].get("lane"), f"finding {self.findings[0]['id']}")
+        part = row.part_for(*self.source)
+        return part.signs if part is not None else None
+
+    @property
     def signed_only(self) -> bool:
         """Whether knight verify runs its replay calls only with a signed approval for each: a replay of exploit class
-        work, and a replay call the catalog marks never-auto. knight verify asks for the approval at every autonomy
-        level, so no scope's allow_never_auto lets such a replay run unsigned, though it may let the source call run so."""
-        return self.exploit or bool(self.never_auto)
+        work, a replay call the catalog marks never-auto, and a part that names the calls it signs (a fresh capture, or the reads of a cloud account).
+        knight verify asks for the approval at every autonomy level, so no scope's allow_never_auto lets such a replay
+        run unsigned, though it may let the source call run so."""
+        return self.exploit or bool(self.never_auto) or self.signs is not None
 
     def names(self) -> list[str]:
         """The file name of each call's file and of its approval, by ordinal: the lowest finding id and the ordinal, one
@@ -326,7 +357,7 @@ class Group:
         part = _shape(row, self.findings[0], self.one_call)
         target = part.target(engagement, self.findings[0]) if part.target is not None else host
         # Every finding of the group was last seen over one family (plan).
-        family = part.family(self.findings[0]) if part.family is not None else None
+        family = self.family
         signed = self.approvals or [None] * part.calls
         out: list[dict[str, Any]] = []
         for n in range(1, part.calls + 1):
@@ -334,8 +365,12 @@ class Group:
             # A web group whose row reads the reply's body asks for one control send on its first call (controls 1).
             if self.control is not None and n == 1:
                 inputs = inputs | {"controls": web.CONTROLS}
+            # A part whose calls differ names each one's lane, tool and profile (the capture row: a capture, then its parse).
+            lane, tool, prof = part.steps[n - 1] if part.steps is not None else (lane, tool, prof)
             call: dict[str, Any] = {"engagement": engagement, "run_id": run_id, "lane": lane, "tool": tool,
                                     "profile": prof, "target": target, "inputs": inputs}
+            if part.names is not None:
+                call |= part.names(self.findings[0])
             if family is not None:
                 call["address_family"] = family
             # A replay of exploit class work runs each call only with its own signed approval.
@@ -695,9 +730,14 @@ def _signed(groups: list[Group], skipped: list[tuple[dict[str, Any], str]], appr
             kept.append(g)
             continue
         names = g.names()
+        signs = g.signs
         if g.exploit:
             # One call off the lab, three on it: the count is the group's own.
             said = f"found by {g.source[0]}/{g.source[1]}, {SIGNED_ONLY} class work, so it {NEEDS_APPROVAL_ONE if len(names) == 1 else NEEDS_APPROVALS}"
+        elif signs is not None and len(signs) == len(names) and not g.never_auto:
+            said = f"found by {g.source[0]}/{g.source[1]}, {READS_WITH_CREDENTIAL}, so it {NEEDS_APPROVALS}; {SIGN_READS}"
+        elif signs is not None and not g.never_auto:
+            said = f"found by {g.source[0]}/{g.source[1]}, whose fresh look records the segment in a capture call, so it {NEEDS_CAPTURE_APPROVAL}"
         else:
             said = (f"found by {g.source[0]}/{g.source[1]}, whose fresh run carries never-auto {', '.join(g.never_auto)}, so it "
                     f"{NEEDS_APPROVAL_ONE if len(names) == 1 else NEEDS_APPROVALS}")
@@ -705,6 +745,10 @@ def _signed(groups: list[Group], skipped: list[tuple[dict[str, Any], str]], appr
         signed: list[dict[str, Any]] = []
         if approvals is not None:
             for n, name in enumerate(names, 1):
+                if signs is not None and n not in signs:
+                    # A call the part does not sign (a parse of class analyze) carries no approval.
+                    signed.append(None)
+                    continue
                 try:
                     signed.append(approval.load_json(approvals / name, "approval"))
                 except approval.ApprovalError as exc:
@@ -783,13 +827,14 @@ def _keyed(groups: list[Group], skipped: list[tuple[dict[str, Any], str]], verif
 
 def emit_calls(engagement: str, run_id: str, verified_scope: dict[str, Any], public_key: Path, folder: Path,
                only: list[str] | None = None, retest: list[str] | None = None,
-               skipped: list[tuple[dict[str, Any], str]] | None = None) -> list[Path]:
+               skipped: list[tuple[dict[str, Any], str]] | None = None, reads: list[Path] | None = None) -> list[Path]:
     """Write the replay calls of each signed-only group (Group.signed_only) to `folder`, one file per call named by the
     group's lowest finding id and the ordinal, for `knight approve --call`; the files written. Each holds the argument hash the
     harness takes for it, from a dry run that sends nothing and records nothing, and `knight verify --approvals` reads
     each signed file back under the same name. A group whose calls cannot be built, its source record unread since the
-    plan, is skipped in UNBUILT's words, printed, and no call of it is written (S5-3). Off the lab only one exploit class
-    request is planned a run (ONE_ROAD); each finding the plan skips so joins `skipped`, when given, for the caller to say."""
+    plan, is skipped in UNBUILT's words, printed, and no call of it is written. Off the lab only one exploit class
+    request is planned a run (ONE_ROAD); each finding the plan skips so joins `skipped`, when given, for the caller to say. The files of a group whose calls each
+    read an account with a credential join `reads`, when given, for the caller to say what signing them needs (SIGN_READS)."""
     # With `retest`, the one group a retest of that finding replays (plan_retest).
     groups, left = ((plan_retest(engagement, retest, verified_scope, public_key=public_key)[0], []) if retest is not None
                     else plan(engagement, only, public_key=public_key, verified_scope=verified_scope))
@@ -811,13 +856,18 @@ def emit_calls(engagement: str, run_id: str, verified_scope: dict[str, Any], pub
         built = _built(g, engagement, run_id)
         if built is None:
             continue
-        for name, call in zip(g.names(), built, strict=True):
+        for n, (name, call) in enumerate(zip(g.names(), built, strict=True), 1):
+            if g.signs is not None and n not in g.signs:
+                # The parse of a fresh capture is of class analyze and names a recording that does not exist yet: no file.
+                continue
             dry = run.execute(dict(call), verified_scope, public_key, dry_run=True,
                               statuses=findings.REPLAYED if retest is not None else findings.CANDIDATE)
             if dry.status != "dry_run":
                 raise VerifierError(f"replay call {g.names().index(name) + 1} of finding {g.findings[0]['id']} does not build: {'; '.join(dry.reasons)}"
                                     + ("" if retest is not None else "; name the findings to replay with knight verify --finding <id> to leave it out"))
             files.append((folder / name, call | {"args_sha256": dry.call["args_sha256"]}))
+            if reads is not None and g.signs is not None and len(g.signs) == len(built) and not g.never_auto:
+                reads.append(folder / name)
     _record_unverifiable(engagement, run_id, verified_scope, public_key, unverifiable)
     folder.mkdir(parents=True, exist_ok=True)
     for path, call in files:
@@ -969,6 +1019,12 @@ def verify(
     # group of one call (an MCP server's second inventory) is done after the first pass.
     firsts = execute([calls[0] for calls in planned])
     more = [n for n, result in enumerate(firsts) if result.status == "done" and len(planned[n]) > 1]
+    for n in more:
+        # A part whose later calls read the first's result fills them in now (the parse names the fresh recording).
+        g = groups[n]
+        part = _shape(findings.lane_row(g.findings[0].get("lane"), f"finding {g.findings[0]['id']}"), g.findings[0])
+        if part.follow is not None:
+            planned[n] = [planned[n][0], *(part.follow(c, firsts[n]) for c in planned[n][1:])]
     held = _held(engagement, run_id, public_key, firsts, report.paused) if more else None
     rest = execute([c for n in more for c in planned[n][1:]]) if more and held is None else []
     made: list[list[Any]] = [[result, *[None] * (len(planned[n]) - 1)] for n, result in enumerate(firsts)]
@@ -1619,7 +1675,7 @@ def _judge_group(engagement: str, group: Group, results: list[Any], by_record: d
                 why = f"the record of the run that reported finding {f['id']} cannot be read, so no verdict is written: {exc}"
                 out.append(Outcome(f["id"], "unrecorded", why))
                 continue
-            # A rug pull reproduced cites the first fresh run that shows it, every other verdict the last (R5C2).
+            # A rug pull reproduced cites the first fresh run that shows it, every other verdict the last.
             out.append(_append(engagement, f, reached[cite], verdict, {}, reached, listed=listed, resumed=resumed, retest=retest, sends=sends,
                                public_key=public_key, verified_scope=verified_scope))
         return out
@@ -1644,7 +1700,8 @@ def _listed(engagement: str, public_key: Path | None = None, *, resumed: dict[st
             verified_scope: dict[str, Any] | None = None) -> dict[str, dict[str, Any]] | str:
     """The findings collect lists at the chain's head, by id, read with the operator's public key and the verified scope a
     person's entry is held to, or why it lists none. `resumed` is given the chain entry of each drop that rests on replies
-    that settle nothing (collect's `resume`)."""
+    that settle nothing, and of each verdict another
+    table of its lane's rules made (collect's `resume`)."""
     head, _entries = records.counted(engagement)
     try:
         return {f["id"]: f for f in findings.collect_complete(engagement, upto=head["seq"] if head is not None else None, public_key=public_key,
@@ -1708,8 +1765,8 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
     `call` is the entry `replay_entry` names. `replays` lists every call entry of the group that reached the chain, in
     chain order, and the verdict cites them as `replay_entries`; without it the verdict cites `call` alone, in the shape a
     verdict on one call of three sends has. `listed` is collect's listing at the head, by id, read here when not given, and
-    `resumed` the drops that listing set aside (_listed): a verdict may be written over such a drop at once,
-    named by its entry, so a rejection or a verdict another shell wrote since stands.
+    `resumed` the verdicts that listing set aside (_listed): one may be written over such a verdict at once (and
+    over one another table made), named by its entry, so a rejection or a verdict another shell wrote since stands.
     Of `extra` the entry takes only the keys EXTRA_KEYS names. With `retest` the entry is that retest's kind
     (RETEST_KINDS) with its two hashes, and it is appended only when no entry since the retest read the finding moved or
     named it (_unmoved), in place of the check that no verdict moved it first."""
@@ -1763,7 +1820,7 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
     call_lane = row.replay_for(by.get("tool"), by.get("profile"))
     run_id = cdata.get("run_id")
     held_reader = records.open(engagement)
-    # The reader reopens a rug pull's drop on a definitions run of its server that is no source of it (S5-1), so such a
+    # The reader reopens a rug pull's drop on a definitions run of its server that is no source of it, so such a
     # run after the drop lets a verdict move the finding again, as a later source does. A record that cannot be read
     # leaves the sources alone: the verdict is then refused rather than written over a drop the reader may keep.
     try:
@@ -1792,7 +1849,9 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
             # source of this finding newer than the drop, as the reader reopens on, and not any scan of its target.
             last = moved[-1]
             again = [*(s["chain_seq"] for s in f["sources"]), *reopeners]
-            reopened = last.get("kind") == "finding_dropped" and (last["seq"] == (resumed or {}).get(fid) or any(n > last["seq"] for n in again))
+            # And a verdict the listing set aside may be written over, that very entry and no later one (collect's `resume`): a
+            # drop on replies that settle nothing, or any verdict another table of the lane's rules made.
+            reopened = last["seq"] == (resumed or {}).get(fid) or last.get("kind") == "finding_dropped" and any(n > last["seq"] for n in again)
             if not reopened:
                 return f"finding {fid} was already moved by audit entry {last['seq']}, so no second verdict is written"
         for cite in cited:
@@ -2126,11 +2185,12 @@ def _unspent(nonce: str, entries: list[dict[str, Any]], nonces: set[str]) -> Non
 
 
 def _dry_gate(call: dict[str, Any], verified_scope: dict[str, Any], prover: authorize.Prover) -> gate.Decision:
-    """The gate's answer about a dry-run call, with the class its profile names, the daemon the scope plans for its lane
-    and the owner's proof for its target, as the run loop's first ask hands them to the gate (cli._dry_ask)."""
+    """The gate's answer about a dry-run call, with what its profile and inputs name (run.gate_fields), the daemon the
+    scope plans for its lane and class and the owner's proof for its target, as the run loop's first ask hands them to the gate
+    (cli._dry_ask)."""
     prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile"))
-    gate_class = profile.gate_fields(call, prof)
-    return gate.ask({**call, **gate_class, "daemon": daemons.planned_role(call["lane"], verified_scope)}, prover.attach(verified_scope, call.get("target"), call.get("artifact")))
+    gate_class = run.gate_fields(prof, call)
+    return gate.ask({**call, **gate_class, "daemon": daemons.planned_daemon(call, verified_scope, prof.tool_class)}, prover.attach(verified_scope, call.get("target"), call.get("artifact")))
 
 
 def _gate_refusal(dried: list[tuple[str, dict[str, Any]]], approvals: list[dict[str, Any]], verified_scope: dict[str, Any], public_key: Path,

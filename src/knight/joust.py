@@ -12,7 +12,10 @@ that its tool set; a call refused after its commit, failed before its tool start
 ended before its tool started, sent nothing; a call halted while its tool ran, or failed in a way that does not say
 whether its tool started (docker run's own exit, say), may or may not have sent anything; a step whose call entry
 records no source address its guard gave it, since that address could not be read or the call was recorded before the
-field existed, could match no alert. None of these is judged, and `steps` lists each with a fixed reason.
+field existed, could match no alert. None of these is judged, and `steps` lists each with a fixed reason. Nor is a
+failed call of the emulate lane, whose step is the attack test and not the session that carries it, unless its entry
+says the test ran on the host (`_test_ran`): a verdict would tell the client that the defender missed, or saw, a
+technique nobody tried.
 
 A sensor alert (a `parse.falco_json_v1` record) matches a step when its time is in the window, both ends inclusive,
 its destination address is the step's address and its source address is the address the step's guard gave the tool,
@@ -159,6 +162,12 @@ PULL_DISAGREES = "the verdict's pull does not name a pull entry of this chain th
 NO_PULL = "no pull has written a verdict for it yet"
 TOOL_NEVER_STARTED = "its tool never started after its commit, so it sent nothing a sensor could see"
 UNKNOWN_RUN = "it was halted, or failed in a way that does not say whether its tool started, after its commit, so whether it sent anything is not known"
+# The lane whose step is an attack test run on the host. Its tool can start, open a session and fail before the test
+# does, so its calls are held to `test_ran` too (run._failed_test_ran writes it).
+EMULATE_LANE = "emulate"
+TEST_NEVER_RAN = "its attack test never ran on the host, so there was nothing of its technique for a sensor to see"
+TEST_NOT_SHOWN = ("its call failed and its entry does not say that its attack test ran on the host, so whether there was anything of its"
+                  " technique for a sensor to see is not known")
 # The reason a call fails when the in-image wrapper refused an input member before its tool started (run.WRAPPER_REFUSED,
 # held equal by a test). It is the one failure of class `tool` whose tool never ran.
 WRAPPER_REFUSED = "the in-image wrapper refused an input member before the tool started"
@@ -185,6 +194,10 @@ LOOT_REFUSED = "the loot store refused a secret the output carried: "
 # An open source intelligence (OSINT) lookup writes a call start too (osint.LANE, held equal by a test) and its outcome is an `osint_query` entry. It
 # goes to a third-party source no lab sensor sees, so it is no step and is never listed.
 LOOKUP_LANE, LOOKUP = "osint", "osint_query"
+# A caldera-import call reads the event logs of an operation another team ran (profile.CALDERA_TOOL, held equal by a test). It tries no
+# technique, so it is no step and is never listed, however it ends: a verdict on it would say that the defender missed, or saw, an attack
+# nobody made with it.
+LOG_IMPORT = ("emulate", "caldera-import")
 
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z")
@@ -554,12 +567,12 @@ def steps(entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
     `entries` must come from a verified read (audit.entries). A step holds its call's ids and target, its two chain
     entries, its canonical address and source address, its ATT&CK ids as the call entry has them, and the window's
     `start` and `end`. Each call not judged holds its ids, target (or, on a binary, its hash as
-    `artifact`), entries and a fixed reason. An OSINT lookup is neither.
+    `artifact`), entries and a fixed reason. An OSINT lookup is neither, and so is an import of another team's log (LOG_IMPORT).
     """
     starts: dict[int, dict[str, Any]] = {}
     for e in entries:
         data = e.get("data")
-        if e.get("kind") == audit.CALL_STARTED and type(e.get("seq")) is int and not (isinstance(data, dict) and data.get("lane") == LOOKUP_LANE):
+        if e.get("kind") == audit.CALL_STARTED and type(e.get("seq")) is int and not (isinstance(data, dict) and (data.get("lane") == LOOKUP_LANE or _reads_a_log(data))):
             starts[e["seq"]] = e
         elif e.get("kind") == LOOKUP and isinstance(data, dict) and type(data.get("start_entry")) is int:
             starts.pop(data["start_entry"], None)
@@ -567,7 +580,7 @@ def steps(entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
     unjudged: list[tuple[int, dict[str, Any]]] = []
     for e in entries:
         data = e.get("data")
-        if e.get("kind") != "call" or not isinstance(data, dict) or type(e.get("seq")) is not int:
+        if e.get("kind") != "call" or not isinstance(data, dict) or type(e.get("seq")) is not int or _reads_a_log(data):
             continue
         start = starts.pop(data["start_entry"], None) if type(data.get("start_entry")) is int else None
         if start is None:
@@ -583,6 +596,10 @@ def steps(entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
         if ran is not True:
             unjudged.append((e["seq"], _unjudged(e, start, TOOL_NEVER_STARTED if ran is False else UNKNOWN_RUN)))
             continue
+        tested = _test_ran(data)
+        if tested is not True:
+            unjudged.append((e["seq"], _unjudged(e, start, TEST_NEVER_RAN if tested is False else TEST_NOT_SHOWN)))
+            continue
         address, source = _address(data.get("resolved_address")), _address(data.get("source_address"))
         if address is None or source is None:
             unjudged.append((e["seq"], _unjudged(e, start, NO_ADDRESS if address is None else NO_SOURCE)))
@@ -594,6 +611,11 @@ def steps(entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
         })
     unjudged.extend((seq, _unjudged(None, start, NO_OUTCOME)) for seq, start in starts.items())
     return judged, [row for _, row in sorted(unjudged, key=lambda pair: pair[0])]
+
+
+def _reads_a_log(data: dict[str, Any]) -> bool:
+    """Whether an entry's call is an import of another team's log (LOG_IMPORT)."""
+    return (data.get("lane"), data.get("tool")) == LOG_IMPORT
 
 
 def _ran(data: dict[str, Any]) -> bool | None:
@@ -619,6 +641,17 @@ def _ran(data: dict[str, Any]) -> bool | None:
     if status == "failed" and cls is None and isinstance(data.get("replay_of"), dict) and _sha256(data.get("evidence_sha256")):
         return True
     return None
+
+
+def _test_ran(data: dict[str, Any]) -> bool | None:
+    """Whether the attack test of a call whose tool started ran on the host: True, False, or None where its entry does
+    not say. Every call outside the emulate lane is its own step, so True. A `done` emulate call holds the row of its
+    test with exit code 0 (parse.atomic_check), so True; a failed one is what its entry's `test_ran` says, true or
+    false, and None for one that holds no such word."""
+    if data.get("lane") != EMULATE_LANE or data.get("status") == "done":
+        return True
+    said = data.get("test_ran")
+    return said if isinstance(said, bool) else None
 
 
 def _one_reason(reasons: Any, test: Any) -> bool:

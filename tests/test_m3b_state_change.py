@@ -267,12 +267,14 @@ def judged_race(eng: str, keys: list[str], found: dict[str, Any], *, exits: int)
 
 
 @pytest.fixture(scope="module")
-def fresh_apishop() -> None:
+def fresh_apishop(tmp_path_factory: pytest.TempPathFactory) -> None:
     """apishop started anew, once for this module, so every code is unused: its container is removed first, since a
-    code spent by an earlier session stays spent while the container lives."""
-    livelab.remove_services(lab.API)
-    lab.up(api=True)
-    assert lab.status().get("apishop") == "healthy", lab.status()
+    code spent by an earlier session stays spent while the container lives. Under a home of its own
+    (livelab.module_home), since pytest sets this fixture up before tests/conftest.py's private home."""
+    with livelab.module_home(tmp_path_factory, "fresh-apishop"):
+        livelab.remove_services(lab.API)
+        lab.up(api=True)
+        assert lab.status().get("apishop") == "healthy", lab.status()
 
 
 @pytest.fixture

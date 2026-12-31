@@ -168,7 +168,9 @@ Order matters, and every step fails closed:
    leaves the chain as it was, starts no tool and removes the guard. Only then start
    the tool inside the guard's network: a container with no shell, the
    binary as entrypoint, no capabilities, a read-only root, a non-root user
-   and memory, process and time limits. The container pipeline in
+   and memory, process and time limits. The one capture profile is the
+   exception: root inside its container with NET_RAW, on its sensor
+   host's network and behind no guard (container.CAPTURE_USER). The container pipeline in
    container.py does this step for this lane and the osint lane alike; the
    call's record and its `call` entry name the start, so a halt finds the
    daemon even if this process dies.
@@ -197,7 +199,8 @@ Order matters, and every step fails closed:
    verdict fact and stores nothing the tool wrote.
    Seal the output and the run record to the engagement's key, each named in
    the chain by its plaintext SHA-256 (records.py). The call entry and the
-   run record carry `attack_ids`, the profile's ATT&CK technique ids, and
+   run record carry `attack_ids`, the call's ATT&CK technique ids (its
+   profile's, or an emulate call's test's own: tried), and
    `source_address`, the address the commit recorded, each null for a call
    refused before it was known. The source address is also null for a
    call that committed when its guard's address could not be read; the
@@ -259,7 +262,7 @@ import subprocess
 import sys
 import threading
 import urllib.parse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from collections.abc import Callable, Sequence
@@ -270,10 +273,10 @@ import ipaddress
 
 import yaml
 
-from knight import accounts, accountsource, addresses, anchor, approval, artifacts, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, counting, credential, daemons, decision, egress, evidence, failure, findings, frames, gate, guard, images, keystore, lab, layout, loot, mac_ranges, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, relaycall, sandbox, scope, supply, toolkey, tools, vmstamp, wire
+from knight import accounts, accountsource, addresses, anchor, approval, artifacts, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, counting, credential, daemons, decision, egress, emulate_screen, evidence, failure, findings, frames, gate, guard, images, keystore, lab, layout, loot, mac_ranges, modelpipe, naming, observe, parse, parsers, passkey, paths, profile, reconcile, records, relaycall, sandbox, scope, supply, toolkey, tools, vmstamp, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
-from knight.verify import VerifyError, access, web
+from knight.verify import VerifyError, access, identity, web
 from knight.container import RunError
 from knight.scope import session_send
 
@@ -286,11 +289,12 @@ ARTIFACT_FIELDS: tuple[str, ...] = ("re_identities", "re_functions", "re_overvie
 NO_IPV6_PATH = "no IPv6 path from this machine"
 # What the call runs, as only the harness may say it (binding.py): a caller's value is discarded, here and by knight
 # gate check, and the harness sets exec_sha256. subject_kind is not here, since an OSINT lookup types its own subject:
-# _execute, which runs no lookup, drops a caller's and sets it for an artifact call alone (profile.subject_fields).
+# _execute, which runs no lookup, drops a caller's and sets it for an artifact call alone (profile.subject_fields); a
+# cloud-audit call's is set by cloud_target.
 EXEC_FIELDS = ("exec_sha256", "isolation", "network_mode", "memory_record", "effective_class", "artifact_proofs")
 # The other fields only the harness sets on a call. _execute drops a caller's value of each, and admission.py
 # HARNESS_FIELDS reads this tuple, so the queue drops the same ones.
-HARNESS_ONLY = ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy", "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach", "canary", *profile.API_FIELDS, "api_map_scripts", "api_map_pages", "host_platform")
+HARNESS_ONLY = ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "caldera_server", "daemon", "egress_proxy", "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach", "canary", "host_platform", *profile.API_FIELDS, "api_map_scripts", "api_map_pages", "actor_step", "module_family")
 GATED_CLASSES = {"exploit", "capture"}
 # What a failed call's record says failed (its `failure` field). The graph counts the causes graph.COUNTED_FAILURES
 # lists against an origin (graph.py): the tool's own exit, output the parser refused, and a scrub flood past the secret
@@ -325,6 +329,35 @@ FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "ha
 DOCKER_EXITS = (125, 126, 127)
 # Why a call fails when the in-image wrapper refused an input member: its tool never started (joust.WRAPPER_REFUSED).
 WRAPPER_REFUSED = "the in-image wrapper refused an input member before the tool started"
+# What a tool's own exit code means where the number alone would hide that the target may still be changed:
+# containers/invoke-atomic/run.ps1 exits 6 when the test's cleanup raised an error, exited non-zero, ran past its time or did not run,
+# after a test that ran and after one that failed. 7 is a test that ran past its time limit, and 8 a host that did not show
+# the key the signed scope names.
+TOOL_EXIT_WORDS: dict[tuple[str | None, int], str] = {
+    ("invoke-atomic", 6): " (the Atomic test's cleanup is not shown to have worked, so what the test changed may still be on the host)",
+    ("invoke-atomic", 3): " (run.ps1 refused an argument or the key frame, so nothing reached the emulation host)",
+    ("invoke-atomic", 4): " (the SSH session to the emulation host did not open, so the Atomic test did not run)",
+    ("invoke-atomic", 5): " (the Atomic test raised an error or exited non-zero; its cleanup says it worked)",
+    ("invoke-atomic", 7): " (the Atomic test ran past its time limit: its command may still be running on the host, and its cleanup ran "
+                          "beside it, so what it changed may still be there)",
+    ("directory-paths", 40): " (the file is not the one the call names by its SHA-256)",
+    ("directory-paths", 41): " (the file is no zip that opens without a password)",
+    ("directory-paths", 42): " (a file in the zip is not a directory collector's JSON in a form this reader knows, so nothing of the zip was used)",
+    ("directory-paths", 43): " (the zip does not hold the file of exactly one domain)",
+    ("directory-paths", 44): " (the collected directory is larger than this reader takes, so nothing of it was used)",
+    ("invoke-atomic", 8): " (the host did not show the SSH key the signed scope names, so no session opened and the Atomic test did not run)",
+}
+# The exits containers/invoke-atomic/run.ps1 gives before it starts the test: 3 an argument or the key frame was refused, 4 the SSH
+# session did not open, 8 it did not open because the host showed another key. It prints its log after the cleanup alone
+# and shuts its console to the host, so none of them comes with any output.
+ATOMIC_NOT_STARTED = (3, 4, 8)
+# The exits run.ps1 itself gives once a test may have started, each with what it says of the cleanup: 0 and 5 it worked, 6
+# and 7 it is not shown to have (TOOL_EXIT_WORDS). Any other end, a halt, a time limit, the window's end or a kill, says nothing.
+ATOMIC_ENDED = (0, 5, 6, 7)
+# Those of them that say the cleanup is not shown to have worked.
+ATOMIC_UNCLEAN = (6, 7)
+ATOMIC_CUT = ("this call ended with no word of the Atomic test's cleanup, so if the test had started, what it changed may still "
+              "be on the host, and its command may still be running there")
 # Why the in-image wrapper killed a tool, as its kill frame names it (frames.KILLS, format version 4): what the reason
 # says, and the failure the record gives. A kill at a member cap is output over its cap and a kill at the wrapper's
 # deadline is Knight's timeout, whichever clock ran out first; the rest are the tool's exit, with the kill named. A
@@ -345,6 +378,9 @@ NO_ARTIFACT_READER = ("an artifact call reads its artifact from the engagement's
                       "holds engagement {engagement}'s key: knight run opens one before its first call; nothing was run")
 NO_MAP_READER = ("an API map call reads its script or page list from the engagement's sealed evidence, and this run was given no "
                  "reader that holds {engagement}'s key; run it from knight run, which unlocks the key once before the first call")
+# The same refusal for a call that reads a stored capture (capture_member), which knight verify does not run either.
+NO_CAPTURE_READER = ("a call that reads a stored capture opens the engagement's sealed evidence, and this run was given no "
+                     "reader that holds {engagement}'s key; run it from knight run, which unlocks the key once before the first call")
 # Why a call to a profile that uses the ai slots is refused when the signed scope gives it no one endpoint entry.
 NO_AI_ENDPOINT = ("this profile reaches the model endpoint the signed scope lists for the call's target, and the scope's "
                   "ai_endpoints names no one entry for it; list exactly one entry for the target and sign the scope again")
@@ -448,6 +484,49 @@ NO_BRIEF_SLOT = ("this call names a brief, and Knight filled no brief from the s
 # without asking for a passphrase, which the run loop never does (decision 0022). Neither quotes an id or a value.
 NO_BRIEF = ("this call names a brief, and the signed scope's briefs name no one sound entry with that id whose words "
             "Knight can pass as one argument; list the brief once and sign the scope again")
+# Why token_check_slots refuses a jwt_tool live call: the signed scope's token_checks
+# give no one sound entry with the call's id for the call's target, so the path its tokens go to and the canary an
+# authorized reply holds would not be signed. It quotes no id, target or value.
+NO_TOKEN_CHECK = ("this call names a token check, and the signed scope's token_checks give no one sound entry with that id "
+                  "for the call's target; list it once under token_checks and sign the scope again")
+# Why it refuses a live call whose scheme or port is not the entry's: the operator's token is sent before
+# anything about the reply is checked, so where it goes is the signed scope's word alone. It quotes no value.
+TOKEN_CHECK_ELSEWHERE = ("this call's scheme or port is not the one its signed token check names, so the operator's token is not sent; "
+                         "name the signed ones, or change the entry under token_checks and sign the scope again")
+# Why it refuses a live call whose target is not in the one spelling the gate reads: the wrapper takes no
+# other, and would say so only once the token is spent.
+TOKEN_CHECK_SPELLING = ("this call writes its target another way than its signed token check does; write it in lower case with no "
+                        "trailing dot, as token_checks lists it")
+# Why a call that would read the lab's own certificate bundle is refused on a Mac's knight-net: as
+# PROXY_KNIGHT_NET says of the proxy's trust file, the VM cannot see a file of this host.
+LAB_BUNDLE_KNIGHT_NET = ("an https call to the lab checks the lab's certificate against a file Knight mounts from this host, which "
+                         "knight-net's VM cannot see, so it is not run on knight-net; use the lab's http port")
+# What each word Knight's jwt_tool wrapper stops with says (containers/jwt_tool/knight_jwt.py JWT_ERRORS, held equal by
+# tests/test_run.py), in Knight's own words, since what an image writes is never quoted (jwt_stopped).
+JWT_STOPS = {
+    "bad_argument": "the wrapper refused its command line",
+    "bad_frame": "the wrapper was handed no whole token",
+    "not_a_jwt": "the operator's token is not a JSON Web Token",
+    "tls_failed": "the TLS handshake failed or the certificate did not check, so no token went over that connection",
+    "connect_failed": "a connection could not be made",
+    "timeout": "a connect or a read ran out of time",
+    "bad_reply": "a reply was cut or was no HTTP reply",
+    "reply_too_large": "a reply was over the wrapper's size limit",
+    "no_canary": "the reply to the operator's own token was not a 2xx one that held the signed canary, so no forged token was sent",
+    "open_page": ("a request with no token got a 2xx reply that held the signed canary too, so the path shows it to anyone or a store "
+                  "in front kept the operator's reply, and no forged token was sent"),
+    "canary_in_token": ("the signed canary stands in the operator's token's own claims, so an error page that repeats them would read as "
+                        "authorized; nothing was sent, and the check needs a canary the service adds itself"),
+    "busy": ("the service answered the operator's own token or the request with no token with 408, 429 or 5xx, busy or broken, "
+             "so no forged token was sent"),
+    "forge_failed": "the forged tokens could not be made",
+    "fault": "the wrapper failed by its own fault",
+}
+# What a stopped live call that had a forged token taken adds to its reason: it stays failed
+# and makes no finding (findings._identity_candidates), so the reason says what to do.
+JWT_TAKEN_STOPPED = "a forged token was taken before it stopped; run it again for a finding"
+# The words the wrapper can stop with only before its first forged request, so a line beside one is not its own.
+JWT_UNSENT = ("bad_argument", "bad_frame", "not_a_jwt", "no_canary", "open_page", "canary_in_token", "busy", "forge_failed")
 # Why obtain_slots refuses a call that names an obtain label: the signed scope holds no sound obtain block
 # with one secrets entry of that label whose form Knight can pass; also the backstop should {ai.obtain_form} ever be left
 # unfilled (unfilled_slot_reason). It quotes no label and no form.
@@ -513,6 +592,10 @@ ACCOUNT_INPUTS = ("account", "account_ref", "as_account_ref")
 ACCOUNT_ELSEWHERE = "a call names its test account in its top-level account field alone, and this call names one another way"
 NO_ACCOUNT = "this profile signs in as a test account, and the call names no account id in its top-level account field"
 ACCOUNT_UNLISTED = "the signed scope lists no one test account with the id this call names, so nothing signs in"
+# The account route opens an account for its row's own kind of credential (accounts.kind_for). The dry run asks too, so
+# nobody signs a sign-in that accounts.resolve would refuse once the approval is there.
+ACCOUNT_NOT_PASSWORD = ("the signed scope's entry for this call's test account names a credential that is not a password, so "
+                        "the sign-in tool has nothing to send")
 NO_SIGNIN_STEP = "the signed scope lists this call's test account with no sign-in step, so the sign-in profile has nothing to send"
 ACCOUNT_HOST = "the signed scope's target for this call's test account gives no Host header the sign-in tool can send"
 # The sign-in step names the one port its password may go to, and these words quote neither.
@@ -524,14 +607,16 @@ ACCOUNT_SCHEME = ("the signed scope's sign-in step for this call's test account 
                   "nothing signs in; a step that names none signs in over https")
 # Why a call of a profile that is no row of accounts.PROFILES and names a top-level `account` is refused before the
 # gate: it quotes nothing of the call.
-ACCOUNT_NOT_SIGNIN = ("this profile does not sign in, and no profile but the sign-in profile uses a test account yet, so "
-                      "its call names no account")
+ACCOUNT_NOT_SIGNIN = ("this profile uses no test account: only the profiles of the account route's table, the sign-in, "
+                      "the invoke-atomic run and the caldera-import import, do, so its call names no account")
 # A two-account read (accounts.SWAP_ROW) names the owner whose object its account reads in its top-level
 # `owner_account`, another id the signed scope lists for the call's target on the account's own sign-in step. These
 # words quote nothing of the call.
 NO_OWNER = "this profile reads as one test account what another owns, and the call names no owner id in its owner_account field"
 OWNER_UNLISTED = "the signed scope lists no one test account with the owner id this call names for its target, so nothing is read"
 OWNER_IS_ACCOUNT = "the call names one test account as both its account and its owner, and a two-account read compares two"
+OWNER_NOT_PASSWORD = ("the signed scope's entry for the owner this call names holds a credential that is not a password, so "
+                      "the sign-in tool has nothing to send for it")
 OWNER_STEP = ("the signed scope lists this call's owner and its account on different sign-in steps, and a two-account read "
               "signs both in by one")
 OWNER_NOT_SWAP = "this profile signs in as one test account, so its call names no owner_account"
@@ -578,6 +663,77 @@ OWNER_SAME_USER = ("the call's account and its owner are sealed with one user na
 MARKER_IN_REQUEST = ("the call's marker is in the text its own read sends (its object's path, its Host header, the "
                      "session's name or cookie name, or the tool's fixed headers), so a page that echoes the request "
                      "would hold it; choose a word only the owner's object holds")
+# The emulate lane's account route: an invoke-atomic call
+# signs in as one test account whose signed entry names credential_kind ssh_key and which is one of the scope's
+# start_state identities, on a host whose emulation_hosts entry gives the one host key its session trusts, and runs one
+# test the image's allowlist lists. Each refusal comes before the gate, in words that quote nothing of the call.
+EMULATE_KIND = "the signed scope's entry for this call's test account names no ssh_key credential, so no session opens"
+# The Caldera route: a caldera-import call names one test account whose signed entry
+# names credential_kind caldera_key and which is the account of the caldera_servers entry the harness named for the
+# call's target and port (caldera_slots). Each refusal comes before the gate, in words that quote nothing of the call.
+CALDERA_KIND = ("the signed scope's entry for this call's test account names no caldera_key credential, so no Caldera "
+                "server is read")
+CALDERA_NOT_ITS_SERVER = ("the signed scope names no caldera_servers entry for this call's target and port whose account "
+                          "is this call's test account, so no Caldera server is read")
+EMULATE_NOT_IDENTITY = ("this call's test account is not one of the signed scope's start_state identities, so the emulate "
+                        "lane does not sign in as it")
+EMULATE_NO_HOST = ("the signed scope's emulation_hosts names no host key for this call's target, so no session could hold "
+                   "the host to a key the signer saw")
+# The image's entry point takes IPv4 alone, so a call to an IPv6 host could only fail there, its approval spent.
+EMULATE_IPV6 = ("this call's target is an IPv6 address, and the emulate image takes an IPv4 host alone, so nothing runs")
+EMULATE_TEST_UNLISTED = ("the Atomic test this call names is not one containers/invoke-atomic/allowlist.yaml lists, technique and "
+                         "guid together, so nothing runs")
+# Why an emulate call whose sealed key cannot be decoded back from the frame's base64url half is refused:
+# the watch of the key as the tool holds it would be empty, so the call fails closed before it runs.
+EMULATE_KEY_UNREAD = ("this call's test account's sealed SSH key does not decode as the key it was added as, so its "
+                      "output could not be watched for the key and nothing runs")
+# The words an emulate call's output that holds its SSH key is withheld in (leak_words), as the sign-in's are for its
+# password: the whole key, in either of its forms or one line of its body, and a cut stream ending in its first bytes.
+SSH_KEY_IN_OUTPUT = ("the tool's output holds the SSH key it was handed, so neither its standard output nor its standard "
+                     "error is kept")
+SSH_KEY_TAIL_IN_OUTPUT = ("the tool's output was cut and ends in what may be the start of the SSH key it was handed, so "
+                          "neither its standard output nor its standard error is kept")
+# The words a Caldera import's output that holds the account's key is withheld in (leak_words): raw, or as a JSON reader
+# would read it back, escaped or in another case (caldera_key_hit), and a cut stream ending in its first bytes.
+CALDERA_KEY_IN_OUTPUT = ("the tool's output holds the Caldera key it was handed, as it was or escaped or in another "
+                         "case, so neither its standard output nor its standard error is kept")
+CALDERA_KEY_TAIL_IN_OUTPUT = ("the tool's output was cut and ends in what may be the start of the Caldera key it was "
+                              "handed, so neither its standard output nor its standard error is kept")
+# The same for the token of a cloud_token account, which is watched as the Caldera key is (WHOLE_KEYS).
+CLOUD_TOKEN_IN_OUTPUT = ("the tool's output holds the cloud token it was handed, as it was or escaped or in another case, "
+                         "so neither its standard output nor its standard error is kept")
+CLOUD_TOKEN_TAIL_IN_OUTPUT = ("the tool's output was cut and ends in what may be the start of the cloud token it was "
+                              "handed, so neither its standard output nor its standard error is kept")
+# The kinds of credential that are the key alone, with no user name before a colon: each is watched whole, and folded to
+# lower case as a JSON reader would read it back (open_password, watched_hit).
+WHOLE_KEYS = frozenset({accounts.CALDERA_KEY, accounts.CLOUD_TOKEN})
+# Whether Knight's vault signer stands. While it does not, no call with a cloud token goes out (cloud_slots), whatever its
+# account holds: the change that builds the signer is the one that turns this, and a test of the token's road turns it for
+# itself. It is one lock of two: the key store keeps and opens a stand-in alone (accounts.STAND_IN). The two belong
+# together, so the change that loosens that form is the one that turns this, and neither is opened ahead of the other.
+CLOUD_SIGNER_STANDS = False
+CLOUD_NO_SIGNER = ("no cloud call goes out before Knight's vault signer stands: until then an account's token is a stand-in, "
+                   "which reads no provider, so nothing is opened and nothing runs")
+
+
+class NoVaultSigner(profile.ProfileError):
+    """CLOUD_NO_SIGNER: Knight's own state holds the call back, and neither the call nor a target is at fault. So the
+    refusal is infra_fatal, which no run credential counts and no legal hold follows, and run-wide, since every call with
+    a cloud token meets it (unfit_call)."""
+
+
+# A cloud call's account is the one the signed scope names for its subject (cloud_target), so the call names none.
+CLOUD_ROW_NAMES_ACCOUNT = ("a cloud call's test account is the one the signed scope names for its subject, so the call names no "
+                           "account in its top-level account field, and nothing runs")
+# Why a call whose command line keeps an account or emulate slot no route filled is refused (unfilled_slot_reason's
+# backstop): profile.validate allows each set only on the account route's rows of its kind.
+ACCOUNT_SLOT_UNFILLED = ("this profile's command line names a test account or emulation host slot its account route did "
+                         "not fill, so nothing runs")
+# The shortest line of an OpenSSH key's base64 body that ssh_key_hit searches for alone; a shorter one, the body's last,
+# could be found by chance.
+KEY_LINE_MIN = 16
+# The base64 body of an ssh-ed25519 public key, the scope schema's pattern for an emulation_hosts entry's ssh_ed25519.
+SSH_HOST_BODY = re.compile(r"AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}")
 # The keys only a sign-in call's chain entry carries (_record_call) from `extra`. The session's hash stays in the sealed
 # run record alone, since the chain reads with no key and a guess could be checked against it.
 # A two-account read's entry names its owner and the key id of the owner's sealed password too.
@@ -631,6 +787,24 @@ SIGNIN_FAILURES = {word: (SIGNIN_SENTENCES[word], *(("harness", failure.INFRA_FA
 # sign-in's own closed list.
 UPGRADE_FAILURES = {word: (SIGNIN_SENTENCES[word], *(("harness", failure.INFRA_FATAL) if word in SIGNIN_OWN else ("tool_exit", failure.TOOL)))
                     for word in parse.UPGRADE_ERRORS if word not in parse.SIGNIN_ERRORS}
+# The sign-in walk's error words (parse.OIDCFLOW_ERRORS): a line that carries one broke off, so the call
+# fails once in that word's sentence and class and files no walk, through the sign-in arm's one exit (signin_failure),
+# as a sign-in's does. Knight's own two words are the harness's, the other three the tool's.
+# A break can come after the walk's one POST, which it sends only when the nonce or the audience is asked, so those three say a walk
+# asked for either may have signed in.
+WALK_MAY_HAVE_SIGNED_IN = "; a walk asked for the nonce or the audience may have signed in first, so the issuer may hold live tokens it handed out"
+WALK_SENTENCES = {
+    "bad_argument": "the sign-in walk refused an argument the harness gave it and sent nothing",
+    "timeout": "a request of the sign-in walk ran past its deadline" + WALK_MAY_HAVE_SIGNED_IN,
+    "network": "the sign-in walk lost its connection to the issuer before the walk was whole" + WALK_MAY_HAVE_SIGNED_IN,
+    "bad_reply": "the issuer sent a reply the sign-in walk does not read, or one longer than it reads" + WALK_MAY_HAVE_SIGNED_IN,
+    "fault": "the sign-in walk failed in its own code",
+}
+WALK_OWN = ("bad_argument", "fault")
+WALK_FAILURES = {word: (WALK_SENTENCES[word], *(("harness", failure.INFRA_FATAL) if word in WALK_OWN else ("tool_exit", failure.TOOL)))
+                 for word in parse.OIDCFLOW_ERRORS}
+# The record fields the sign-in arm routes, in the order _route_records sets them: an error word in any fails the call.
+SIGNED_IN_FIELDS = ("signins", "swaps", "upgrades", "sign_in_walks")
 # The values the harness fills a proxied profile's two proxy slots with (profile.PROXY_SLOTS): the proxy's loopback
 # address and the path of the call's trust file inside the tool's container. No input can name either slot.
 PROXY_SLOTS = {profile.PROXY_URL_SLOT: profile.PROXY_URL, profile.PROXY_TRUST_SLOT: profile.PROXY_TRUST}
@@ -693,7 +867,7 @@ PARSER_REFUSED, FOREIGN_ADDRESSES, FOREIGN_ORIGINS = "parser_refused", "foreign_
 # only into the sealed run record. Set in dispatch.py, which tests/test_run.py's reason code walk reads too.
 LANE_RAISED = "lane_raised"
 # A tool parser's record field that no branch of execute's parse routes: Knight's own gap, so the call fails as the
-# harness's, with this fixed reason and code and nothing from the output (execute, the branch chain after the parse).
+# harness's, with this fixed reason and code and nothing from the output (_route_records, the chain after the parse).
 UNROUTED_FIELD = "unrouted_field"
 UNROUTED_REASON = "the parser's record field has no route in Knight; nothing from it is used"
 # The scrub's own detector met input it cannot handle (loot.ScrubFault): Knight's code, not the store and not the
@@ -730,6 +904,34 @@ NOTE_UNREADABLE = "unreadable"
 NOTE_UNWRITTEN = "unwritten"
 # The one line `knight run` prints beneath a call whose result says NOTE_UNWRITTEN.
 NOTE_UNWRITTEN_LINE = "the note this call's entry names could not be put in its notebook slot, so that slot is empty: unwritten"
+# The one line `knight run` prints beneath a done jwt_tool offline call, by what its record says of `found`. A call whose
+# status is done and that says no more reads as a good key, which nothing here shows.
+JWT_KEY_LINES = {
+    True: "the empty key or a word of the list signs this token, so anyone can sign one like it; the key lies in the call's sealed evidence alone; see knight findings",
+    False: (f"no word of the list signs this token, and the empty key does not either; {parse.JWT_OFFLINE_WORDS} common words were tried, which says "
+            "nothing of how strong the key is"),
+    None: "nothing was tried: the token is not signed with HS256, HS384 or HS512, so this says nothing of its key",
+}
+# What `knight run` prints beneath a done directory-paths call, and how many of its paths.
+# A list with no path and no word of what was not read would read as a safe directory.
+DIRECTORY_SHOWN = 20
+DIRECTORY_CUT_WORDS = {
+    "hops": f"a road longer than {parse.DIRECTORY_HOPS_MAX} steps was not followed, so there may be more",
+    "looks": "cut before the whole directory was walked, so there may be more", "paths": f"cut at {parse.DIRECTORY_PATHS_MAX} paths, so there are more",
+}
+DIRECTORY_COUNT_WORDS = {
+    "admins_not_collected": "computers whose local administrators were not collected",
+    "relations_not_collected": "relations the collector says it did not read, so whether they hold anything is not known",
+    "undescribed_ids": "ids that lead on and that the data does not describe, so who stands behind them is not known",
+    "disabled": "disabled accounts, from which no path starts", "deleted": "deleted objects",
+    "other_domain": "ids of another domain, or of a machine's own accounts", "local_accounts": "accounts or groups of a machine's own",
+    "unread_ids": "ids of no known shape", "unnamed": "further relations or files Knight has no word for",
+}
+# What the walk took in and a reader of the paths should know.
+DIRECTORY_TAKEN_WORDS = {
+    "enabled_unsaid": "accounts whose data does not say whether they are enabled, taken as enabled",
+    "disabled_computers": "disabled computers, walked as the others",
+}
 # A call given the notebook with no endpoint or no objective has no slot to keep a note in, so it is refused.
 NO_NOTE_SLOT = "a call given the notebook needs the model endpoint and the objective that name its slot"
 # A call given the notebook on an endpoint whose steer menu in the signed scope does not hold notebook true is refused
@@ -837,20 +1039,41 @@ UNASKED_FUZZ_REASON = ("the fuzz report holds a record or a check the profile th
 # re_functions the one of Ghidra's export (parse.ghidra_json_v1), re_overviews the one of REA's overview
 # (parse.rea_evidence_v1) and re_pieces the one of the files REA took out of a package (parse.rea_pieces_v1); ARTIFACT_FIELDS
 # routes each, and no call on a target files one.
+# traffic holds the rows Zeek read from a
+# stored recording (parse.zeek_v1). A row names two addresses and no `address` key, which is all
+# foreign_addresses reads, so _hold_to_call holds each row to the call's capture segment first (traffic_on_segment).
+# caldera_steps hold the steps of one Caldera operation's event logs (parse.caldera_import_v1): a step names a host the server reported and no
+# address, so its arm keeps the records as parsed, with no target key, and matches no step to scope.
+# jwt_checks hold what Knight's jwt_tool wrapper reported for each request it sent (parse.jwt_tool_v1): an attack word, a
+# status, a length, true or false and two hashes, never a token or a reply. jwt_keys hold what its offline mode said of
+# one token (parse.jwt_offline_v1): the algorithm's closed word and whether its key is empty or in a public list, never the
+# key. There `found` false means only that neither the empty key nor any of the 129 common words of that one list signs
+# the token: it says nothing about how strong the key is. `found` null means that no key was tried at all, since the token
+# is not signed with HS256, HS384 or HS512. directory_paths hold what Knight's own reader worked out from a collected
+# Windows directory (parse.directory_paths_v1): ids and step words, and one record of what it did not read. An id names no address.
+# cloud_settings hold what a cloud provider said of one account's settings (parse.github_org_v1): a row
+# names no address, so its arm holds it to the foreign check as the probes arm does, and parse.cloud_check holds it first to the
+# one account the call names. cloud_repositories hold what it said of the account's repositories (parse.github_repos_v1), the same way.
 ROUTED_FIELDS = ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms",
                  "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints",
-                 "exchanges", "web_checks", "disguised_pages", "workflows", "workflow_variants", "nuclei_matches",
-                 "re_identities", "re_functions", "re_overviews", "re_pieces")
+                 "exchanges", "web_checks", "disguised_pages", "workflows", "workflow_variants",
+                 "re_identities", "re_functions", "re_overviews", "caldera_steps", "nuclei_matches", "jwt_checks", "jwt_keys", "directory_paths", "captures", "traffic",
+                 "cloud_settings", "cloud_repositories", "cluster_controls", "sign_in_walks", "re_pieces")
+# cluster_controls hold what kubescape said of one recorded cluster file (parse.kubescape_json_v1), for a call
+# of the cluster-audit lane alone: parse.kube_check holds them to it and to the framework the call named.
 # disguised_pages hold the disguised crawl's pages (parse.stealth_crawl_v1), routed since its run arm came,
 # which runs the call behind its recording relay; its records name no address, and stealth_check holds them to the
 # pages the operator typed, in order.
 REFUSED_FIELDS = ("frames",)
-# The fields execute's branch chain has an arm of its own for, the one list it reads to route a parse of a call on a target
+# The record fields a call of lane cluster-audit may keep: a call of it has no target, so no field of a host's call is its own.
+CLUSTER_FIELDS = ("cluster_controls",)
+# The fields the branch chain (_route_records) has an arm of its own for, the one list it reads to route a parse of a call on a target
 # (never ROUTED_FIELDS), as ARTIFACT_FIELDS is for a call on an artifact: a field joins it in the same edit as its arm. One here with no arm would reach the assets arm, so
 # tests/test_run.py test_every_routed_field_has_a_branch_of_its_own runs every field here as well as ROUTED_FIELDS.
 _BRANCHED = ("pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms", "canary_documents",
-             "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints", "exchanges", "web_checks",
-             "disguised_pages", "workflows", "workflow_variants", "nuclei_matches", "assets")
+             "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints", "exchanges", "web_checks", "caldera_steps", "nuclei_matches",
+             "jwt_checks", "jwt_keys", "directory_paths", "captures", "traffic", "cloud_settings", "cloud_repositories", "cluster_controls", "sign_in_walks",
+             "disguised_pages", "workflows", "workflow_variants", "assets")
 # A frame violation: the reader's message can quote a member name or bytes the tool wrote, so the chain keeps only the
 # reader's reason code (frames.REASONS, or the harness's own `status`).
 OUTPUT_MANIFEST = "output_manifest"
@@ -1044,7 +1267,7 @@ class Result:
     stop_lane: bool = False
     # Set only when the policy gate itself refused the call; an approval, a claim, a stopped lane and a tool error leave it unset.
     gate_refused: bool = False
-    # The gate said the refusal is one the whole run shares (scope, halt, window, owner's proof).
+    # The refusal is one the whole run shares: the gate said so (scope, halt, window, owner's proof), or the harness did.
     run_wide: bool = False
     # Why the call did not run or did not finish (failure.py): set on every refusal and every failed or halted call.
     failure_class: str | None = None
@@ -1121,10 +1344,6 @@ class Result:
     workflows: list[dict[str, Any]] | None = None
     # A variant call's (parse.workflow_variant_v1): the step left out, then each run's records, each naming its run.
     workflow_variants: list[dict[str, Any]] | None = None
-    # What nuclei matched (parse.nuclei_jsonl_v1): kept apart from `assets` too, each
-    # match of a template of the one set the call ran. They hold a template id, a severity, CVE and CWE ids and two
-    # hashes, never a URL, an extracted value or a payload.
-    nuclei_matches: list[dict[str, Any]] | None = None
     # What Knight's own re-identify tool said of the call's artifact (parse.re_identify_v1), held to the file itself by
     # parse.re_identify_check: numbers, flags, closed words and each section's name as hex, never text of the binary.
     re_identities: list[dict[str, Any]] | None = None
@@ -1137,6 +1356,43 @@ class Result:
     # What REA took out of the call's artifact, a package or a firmware image (parse.rea_pieces_v1): counts, closed words, and each file
     # by its SHA-256 and size, never a name. The files stand in the call's sealed output; `knight artifact take` brings them in (artifacts.take).
     re_pieces: list[dict[str, Any]] | None = None
+    # The steps of one Caldera operation's event logs (parse.caldera_import_v1): kept apart from `assets` too, with no
+    # target key, never matched to scope and never in the graph: a step's host is Caldera's word, not a
+    # host Knight saw. They hold no command, output, user, paw or other name; only ids, the agent's host name, times, a
+    # status and a hash.
+    caldera_steps: list[dict[str, Any]] | None = None
+    # What nuclei matched (parse.nuclei_jsonl_v1): kept apart from `assets` too, each
+    # match of a template of the one set the call ran. They hold a template id, a severity, CVE and CWE ids and two
+    # hashes, never a URL, an extracted value or a payload.
+    nuclei_matches: list[dict[str, Any]] | None = None
+    # What Knight's jwt_tool wrapper reported for each request it sent (parse.jwt_tool_v1): kept apart from `assets` too,
+    # and they hold an attack word, a status, a length, true or false and two hashes, never a token, a claim or a reply.
+    jwt_checks: list[dict[str, Any]] | None = None
+    # What a cloud provider said of one account's settings (parse.github_org_v1), kept apart from
+    # `assets` too, since a setting is no host.
+    cloud_settings: list[dict[str, Any]] | None = None
+    # What it said of the account's repositories, setting by setting with counts (parse.github_repos_v1).
+    cloud_repositories: list[dict[str, Any]] | None = None
+    # What kubescape said of one recorded cluster file, control by control (parse.kubescape_json_v1): a cluster's objects by name, no host.
+    cluster_controls: list[dict[str, Any]] | None = None
+    # What the wrapper's offline mode said of one token (parse.jwt_offline_v1): the algorithm's closed word and whether
+    # the empty key or a word of the public list signs it, null when nothing was tried, never the word nor its hash, which is guessed back from a public list.
+    # False is said of the empty key and 129 common words alone, never of the key's strength.
+    jwt_keys: list[dict[str, Any]] | None = None
+    # What Knight's own reader worked out from a collected Windows directory (parse.directory_paths_v1): each path by security
+    # identifiers, and last what it did not read, by name. Worked out and never tried: a finding reads only a path
+    # through a group that holds every account of a kind (findings._identity_directory_candidates).
+    directory_paths: list[dict[str, Any]] | None = None
+    # What the sign-in walk said of each check (parse.oidcflow_v1): closed words and a status, never a
+    # code, a token, a state or a nonce it sent, kept apart from `assets` too.
+    sign_in_walks: list[dict[str, Any]] | None = None
+    # The one record of a capture call's recording (parse.tshark_v1): its counts, times and SHA-256, kept apart from
+    # `assets` too, and holding no byte of a packet. The recording itself is the call's sealed evidence.
+    captures: list[dict[str, Any]] | None = None
+    # The rows Zeek read from a stored recording (parse.zeek_v1): Zeek's own words, addresses, ports, times, counts and
+    # hashes of names and URLs, each with one end on the call's capture segment. A login is the fact alone, never a user
+    # name or a password, nor a hash of either.
+    traffic: list[dict[str, Any]] | None = None
     # A failure whose full text quotes the tool's output: that text, kept only in the sealed run record, and its code
     # (FOREIGN_ADDRESSES and the rest), which the chain entry carries beside the fixed reason in `reasons`.
     detail: list[str] | None = None
@@ -1416,6 +1672,57 @@ def check_input_members(prof: profile.Profile, values: dict[str, Any], held: dic
     return None
 
 
+def capture_member(prof: profile.Profile, call: dict[str, Any], values: dict[str, Any], reader: records.Reader | None,
+                   held: dict[str, bytes]) -> str | None:
+    """Put the stored capture a capture_ref input names into `held`, by input name, or say why it cannot be; None for a
+    profile that takes none.
+
+    The capture must be the evidence of a finished tshark call of the capture lane, of this engagement and on this
+    call's own target, that the audit chain vouches for, and that call's one capture record must name the same hash. So
+    a hash alone never opens another call's output: a scan's reply, another engagement's capture or a failed call's is
+    refused in the same words as one that is not there. The chain entry is matched before any record is opened.
+
+    The bytes are opened in memory through `reader`, the engagement's reader the run's command unlocked
+    (replay_reader), checked against the hash as every sealed object is, read no further than the input's max_bytes, and
+    handed to the call as input frames, which the in-image wrapper checks against the pin again. They are never written:
+    not to inputs/, which is plaintext and which closing the engagement does not reach. A refusal names the input and
+    the pin the call gave, never a byte of a capture. This is the one place in run.py that opens a call's evidence.
+    """
+    name = next((k for k, spec in prof.data["inputs"].items() if spec["type"] == "capture_ref"), None)
+    if name is None:
+        return None
+    pin, cap = values[name], prof.data["inputs"][name]["max_bytes"]
+    if reader is None or reader.engagement != call["engagement"]:
+        return NO_CAPTURE_READER.format(engagement=call["engagement"])
+    try:
+        found = stored_capture(call, pin, reader)
+        if found is not None:
+            held[name] = reader.evidence_bytes(found[1], found[0]["record"], cap)
+            return None
+    except records.RecordError as exc:
+        return f"input {name}: the stored capture cannot be read: {exc}"
+    return f"input {name}: no finished capture call of this engagement on this call's target holds the capture {pin}"
+
+
+def stored_capture(call: dict[str, Any], pin: str, reader: records.Reader) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The chain entry's data and the sealed run record of the finished tshark call of the capture lane, of this
+    engagement and on this call's own target, that the audit chain vouches for and whose one capture record names `pin`,
+    or None when there is none (capture_member's rule). The chain entry is matched before any record is opened; nothing
+    here opens the capture itself. Raises records.RecordError."""
+    _, entries = records.counted(call["engagement"])
+    for entry in entries:
+        data = entry.get("data")
+        if entry.get("kind") != "call" or not isinstance(data, dict) or data.get("status") != "done" or data.get("evidence_sha256") != pin:
+            continue
+        if (data.get("lane"), data.get("tool"), data.get("target")) != (CAPTURE_LANE, CAPTURE_TOOL, call.get("target")):
+            continue
+        body = reader.read_record(data)
+        kept = body.get("captures")
+        if isinstance(kept, list) and len(kept) == 1 and isinstance(kept[0], dict) and kept[0].get("capture_sha256") == pin:
+            return data, body
+    return None
+
+
 def check_output_manifest(prof: profile.Profile, keep: int) -> str | None:
     """Why the output manifest cannot run under `keep`, the most Knight keeps of this call's output
     (binding.output_cap), or None.
@@ -1558,9 +1865,50 @@ def _framed_started(capture: FramedCapture | None, code: int | None) -> bool | N
     return None
 
 
+def tried(prof: profile.Profile, slots: dict[str, Any]) -> list[str]:
+    """The ATT&CK technique ids of one call: the technique of the one Atomic test an invoke-atomic call runs, since its
+    profile's own list says what the image held when it was written, and the profile's list for any other call."""
+    named = slots.get(parse.ATOMIC_TECHNIQUE_SLOT)
+    return [named] if isinstance(named, str) and named else list(prof.attack)
+
+
+def _failed_test_ran(prof: profile.Profile, code: int, output: bytes, slots: dict[str, Any]) -> dict[str, Any]:
+    """What a failed invoke-atomic call's entry and record say of its Atomic test, under `test_ran`: True when the log
+    holds the row of the test the call named with an exit code the host returned (parse.atomic_ran), False for an exit
+    run.ps1 gives before it starts the test, with no output (ATOMIC_NOT_STARTED), and no key at all when neither shows,
+    as for any other profile. The Joust judges a failed emulate call only when it is True (joust._test_ran).
+
+    The log is read as a done call's is, through the sandbox. A log that cannot be read shows nothing, and it changes
+    neither the call's reason nor its class: the call has failed already. A parser its sandbox stopped is named in the
+    run record alone, as `test_log`, since a host under attack tests wrote what it read."""
+    if prof.data.get("parser") != "invoke_atomic_v1":
+        return {}
+    if not output:
+        return {"test_ran": False} if code in ATOMIC_NOT_STARTED else {}
+    try:
+        records = sandbox.parse(parsers.get("invoke_atomic_v1"), output)
+    except sandbox.SandboxViolation:
+        return {"test_log": "sandbox_violation"}
+    except (parse.ParseError, sandbox.SandboxError):
+        return {}
+    shown = parse.atomic_ran(records, slots.get(parse.ATOMIC_TECHNIQUE_SLOT), slots.get(parse.ATOMIC_GUID_SLOT))
+    return {"test_ran": True} if shown and code not in ATOMIC_NOT_STARTED else {}
+
+
+def told_started(started: bool | None, code: int | None, extra: dict[str, Any]) -> bool | None:
+    """`started` as it was given. A docker run exit (DOCKER_EXITS) from a container its own State says never started sent
+    nothing, so a committed change is told so here, before its outcome is settled. In practice that is a 126 or
+    a 127 at the start: of a 125 Docker leaves no container, or a State with another exit code, which memory_record does
+    not read. A State that cannot say leaves the outcome unknown, and the target is to be taken as changed."""
+    state = extra.get("change_outcome")
+    if started is False and code in DOCKER_EXITS and isinstance(state, dict) and "started" in state:
+        state["started"] = False
+    return started
+
+
 def _exit_reason(
     code: int, capture: FramedCapture | None, cut_caps: dict[str, int], cut_by: str | None, declared: dict[str, int],
-    started: bool | None = None,
+    started: bool | None = None, tool: str | None = None, *, reads: bool = False, spoke: bool = False,
 ) -> tuple[str, str]:
     """Why a call whose tool exited non-zero failed, and the failure the record gives it.
 
@@ -1569,10 +1917,16 @@ def _exit_reason(
     only the exit: a framed call's stream that verified to an end whose status is the exit names the kill the wrapper
     sent, if any (WRAPPER_KILLS); a 137 with no kill is a kill the wrapper did not send. An unwrapped call has no frame
     to ask. `started` is the container's State (container.MemoryRecord.started): a docker run exit of 125 to 127 is
-    Docker's own only when the container never started (Row 13).
+    Docker's own only when the container never started (Row 13). A code `tool` gives a meaning of its own
+    (TOOL_EXIT_WORDS) says it, where no kill explains the exit. `reads` is true for a call that reads a stored
+    recording, whose own exits of Zeek's script say what ended the run (read_exit), and `spoke` true for
+    such a call that exited 0 with words on its standard error, which fails as the tool's (READ_SPOKE).
     """
+    if spoke and code == 0:
+        return f"tool exited with 0 ({READ_SPOKE})", "tool_exit"
     hint, failed = _exit_hint(code, capture, cut_caps, cut_by, declared, started)
-    return f"tool exited with {code}{hint}", failed
+    hint = hint or TOOL_EXIT_WORDS.get((tool, code), "")
+    return (read_exit(code, capture) if reads else None) or f"tool exited with {code}{hint}", failed
 
 
 def _exit_hint(code: int, capture: FramedCapture | None, cut_caps: dict[str, int], cut_by: str | None, declared: dict[str, int], started: bool | None = None) -> tuple[str, str]:
@@ -1687,6 +2041,21 @@ class FramedCapture:
             records.discard_staged(staged)
 
 
+def say_atomic_cut(result: Result, extra: dict[str, Any]) -> None:
+    """Add ATOMIC_CUT, last, to the reasons of an invoke-atomic call that committed, did not finish, and ended in none of
+    run.ps1's own exits. Nothing is added where the change's outcome says
+    the tool never started, or for Knight's own fault before it (failure.INFRA_FATAL). A call whose script says that its cleanup is not shown to
+    have worked (ATOMIC_UNCLEAN) gets that exit's own words, where a stop, a cap or a kill was filed in their place."""
+    words = TOOL_EXIT_WORDS[("invoke-atomic", result.exit_code)].strip(" ()") if result.exit_code in ATOMIC_UNCLEAN else ""
+    if (words and result.call.get("tool") == "invoke-atomic" and result.status in ("failed", "halted") and "change_outcome" in extra
+            and extra["change_outcome"].get("sent") is not False and result.failure_class != failure.INFRA_FATAL and not any(words in why for why in result.reasons)):
+        result.reasons = [*result.reasons, words]
+    if (result.call.get("tool") == "invoke-atomic" and result.status in ("failed", "halted") and "change_outcome" in extra
+            and extra["change_outcome"].get("sent") is not False and result.failure_class != failure.INFRA_FATAL
+            and result.exit_code not in (*ATOMIC_NOT_STARTED, *ATOMIC_ENDED) and ATOMIC_CUT not in result.reasons):
+        result.reasons = [*result.reasons, ATOMIC_CUT]
+
+
 # The longest run record file name write_record makes.
 RECORD_NAME_MAX = 200
 
@@ -1720,6 +2089,7 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         extra["change_outcome"] = changelog.outcome(extra["change_outcome"], result.responses, result.swaps,
                                                     result.workflow_variants if result.workflows is None else result.workflows,
                                                     relay.get("refused") if isinstance(relay := extra.get("relay"), dict) else None)
+    say_atomic_cut(result, extra)
     daemon = extra.get("daemon")
     unmarked = None
     if extra.get("unstopped") and isinstance(daemon, dict) and isinstance(daemon.get("name"), str) and isinstance(daemon.get("host"), str) \
@@ -1797,20 +2167,36 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         **({"web_checks": result.web_checks} if result.web_checks is not None else {}),
         **({"workflows": result.workflows} if result.workflows is not None else {}),
         **({"workflow_variants": result.workflow_variants} if result.workflow_variants is not None else {}),
-        # Only a nuclei call adds what it matched, likewise.
-        **({"nuclei_matches": result.nuclei_matches} if result.nuclei_matches is not None else {}),
         # Only a call on an artifact adds what its tool said of it, likewise.
         **({"re_identities": result.re_identities} if result.re_identities is not None else {}),
         **({"re_functions": result.re_functions} if result.re_functions is not None else {}),
         **({"re_overviews": result.re_overviews} if result.re_overviews is not None else {}),
         **({"re_pieces": result.re_pieces} if result.re_pieces is not None else {}),
+        # Only a caldera-import call adds the steps it read, likewise.
+        **({"caldera_steps": result.caldera_steps} if result.caldera_steps is not None else {}),
+        # Only a nuclei call adds what it matched, likewise.
+        **({"nuclei_matches": result.nuclei_matches} if result.nuclei_matches is not None else {}),
+        # Only a jwt_tool call adds what its wrapper reported for each request, likewise.
+        **({"jwt_checks": result.jwt_checks} if result.jwt_checks is not None else {}),
+        **({"jwt_keys": result.jwt_keys} if result.jwt_keys is not None else {}),
+        **({"directory_paths": result.directory_paths} if result.directory_paths is not None else {}),
+        # Only a sign-in walk adds what it said of each check, likewise.
+        **({"sign_in_walks": result.sign_in_walks} if result.sign_in_walks is not None else {}),
+        # Only a capture call adds the record of its recording, likewise.
+        **({"captures": result.captures} if result.captures is not None else {}),
+        # Only a call that reads a stored recording adds Zeek's rows, likewise.
+        **({"traffic": result.traffic} if result.traffic is not None else {}),
+        # Only a cloud-audit call adds what it read of the account, likewise.
+        **({"cloud_settings": result.cloud_settings} if result.cloud_settings is not None else {}),
+        **({"cloud_repositories": result.cloud_repositories} if result.cloud_repositories is not None else {}),
+        **({"cluster_controls": result.cluster_controls} if result.cluster_controls is not None else {}),
         # Only a failure whose full text quotes the tool's output keeps that text, here and never in the chain.
         **({"detail": result.detail} if result.detail else {}),
         # The daemon the call asked before its claim, or None for a call refused before that.
         "daemon": None,
         # The chain entry of the call's commit, written once its guard is up and before its tool, or None for a call refused before that.
         "start_entry": None,
-        # The address the call's guard gave the tool, and the profile's ATT&CK ids, or None for a call refused before
+        # The address the call's guard gave the tool, and the call's ATT&CK ids (tried), or None for a call refused before
         # each is known; the call's chain entry holds the same two keys (_record_call). The address is None too for a
         # committed call whose guard's address could not be read, and its call_started entry's `source.reason` says why.
         "source_address": None,
@@ -1949,6 +2335,28 @@ def record_refusal(result: Result, extra: dict[str, Any], may_run: list[str], at
     return result
 
 
+# The most techniques an import's chain entry names. An operation of a real plan names a few dozen, and the server gives the ids.
+IMPORTED_MAX = 512
+
+
+def imported_steps(call: dict[str, Any], steps: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    """None for any call but a caldera-import that read steps. What the call entry of a finished one says of the steps it read, so the score
+    needs the chain alone: the operation the call named, the basis word derived, since all of it is Caldera's word, how many
+    steps there were, and for each technique how many and how many of those Caldera reports as a success (status 0). `unnamed`
+    counts the steps with no technique id, and `left_out` the techniques past IMPORTED_MAX. No host and no name a server gave."""
+    if steps is None or (call.get("lane"), call.get("tool")) != profile.CALDERA_TOOL:
+        return None
+    counts: dict[str, list[int]] = {}
+    for step in steps:
+        if step["technique"] is not None:
+            row = counts.setdefault(step["technique"], [0, 0])
+            row[0] += 1
+            row[1] += step["status"] == 0
+    kept = sorted(counts)[:IMPORTED_MAX]
+    return {"operation": call["inputs"]["operation"], "basis": "derived", "steps": len(steps), "unnamed": sum(step["technique"] is None for step in steps),
+            "left_out": len(counts) - len(kept), "techniques": [{"technique": t, "steps": counts[t][0], "succeeded": counts[t][1]} for t in kept]}
+
+
 def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha256: str) -> None:
     start = extra.get("start_entry")
     # A target or a profile typed with a secret in it is refused before anything starts, and its entry withholds it as the
@@ -1966,6 +2374,9 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             "tool": result.call["tool"],
             "profile": named["profile"],
             **{field: named.get(field, value) for field, value in commit.subject(result.call).items()},
+            # Only a cloud-audit call's entry names what it asked to read and with which account, as its start entry does
+            # (commit.entry_data): its target is the provider's one host, and a refused call has no start entry.
+            **(cloud_named(result.call) if result.call["lane"] == "cloud-audit" else {}),
             "resolved_address": result.call.get("resolved_address"),
             "source_address": extra.get("source_address"),
             "args_sha256": result.call.get("args_sha256"),
@@ -2027,6 +2438,10 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             **({"cause": extra["cause"]} if extra.get("cause") else {}),
             # Only a call that did not run or did not finish carries it, so every `done` entry keeps its shape.
             **({"failure_class": result.failure_class} if result.failure_class else {}),
+            # Only a failed invoke-atomic call whose exit or log says whether its test ran carries it (_failed_test_ran).
+            **({"test_ran": extra["test_ran"]} if "test_ran" in extra else {}),
+            # Only an import that read an operation's steps says what they name, in counts (imported_steps).
+            **({"imported": told} if result.status == "done" and (told := imported_steps(result.call, result.caldera_steps)) is not None else {}),
             # Only a failure with a code of its own carries it beside the fixed reason; a code in DETAIL_CODES also says
             # the full text stays in the sealed run record.
             **({"reason_code": result.reason_code} if result.reason_code else {}),
@@ -2138,6 +2553,26 @@ def contact_possible(record: dict[str, Any]) -> bool:
         and type(record.get(parse.HAR_FAILURE_KEY)) is str and record[parse.HAR_FAILURE_KEY] in parse.HAR_NO_CONTACT
     )
     return not no_contact
+
+
+def record_egress(prof: profile.Profile, guarded_to: dict[str, Any]) -> dict[str, Any]:
+    """What the run record says of what the tool's container may reach, as `egress`. A call that reads a stored recording
+    has no network at all, and its record says so (NO_NETWORK_EGRESS): a missing `egress` could be read
+    as "not known". The sensor's own capture runs on its host's network, which no guard holds, and writes none."""
+    if profile.records_traffic(prof.data):
+        return {}
+    return {"egress": dict(NO_NETWORK_EGRESS) if profile.reads_recording(prof.data) else guarded_to}
+
+
+def _road(prof: profile.Profile, network: str, address: str, port: int | None, guard_image: str | None,
+          until: datetime) -> tuple[dict[str, Any], dict[str, Any]]:
+    """What the tool's container may reach, as the run record's `egress` says it, and the mode, the guard's image and the
+    guard's end its isolation takes. A profile with `network: none` runs with no network
+    and no guard: its target was resolved, screened and gated as any other's, and its container is handed no address to
+    reach. Kept here, apart from _execute, so _execute stays within its recorded length."""
+    if prof.no_network:
+        return dict(NO_NETWORK_EGRESS), {"mode": container.NONE, "guard_image": None, "until": None}
+    return {"network": network, "allowed": address, "port": port}, {"mode": container.GUARDED, "guard_image": guard_image, "until": until}
 
 
 def workflow_stop(records: Sequence[dict[str, Any]], asked: Any) -> dict[str, Any] | None:
@@ -2392,6 +2827,23 @@ def smugglex_held(called: tuple[profile.Profile, dict[str, Any]], rate: int, per
     return prof, values
 
 
+def planned_as(engagement: str, ref: dict[str, Any]) -> dict[str, bool]:
+    """The gate input's marks for a call that names the plan `ref` (decision.plan_ref): `planned`, and `actor_step` when the
+    audit chain records that plan as made from an adversary profile (its inputs hold an `emulation` node), so the gate
+    holds its exploit class calls to a signature of their own. A chain that does not
+    read, a plan no entry records and a record whose inputs do not read each count as a profile's, the stricter side:
+    the mark is read once, before the first gate ask, and a plan recorded after that could still meet the claim. _execute sets both marks through this one
+    call, so the second takes no line of that long function (scripts/long-functions.txt)."""
+    try:
+        entry = decision.plan_entry(audit.entries(engagement), ref["sha256"])
+    except (audit.AuditError, OSError, UnicodeDecodeError):
+        return {"planned": True, "actor_step": True}
+    inputs = entry["data"].get("inputs") if entry is not None else None
+    if isinstance(inputs, dict) and "emulation" not in inputs:
+        return {"planned": True}
+    return {"planned": True, "actor_step": True}
+
+
 def replays(prof: profile.Profile) -> bool:
     """Whether the profile has a finding input, so a call to it reads the finding from the engagement's sealed evidence."""
     return any(spec["type"] == "finding" for spec in prof.data["inputs"].values())
@@ -2417,9 +2869,27 @@ def maps_origin(prof: profile.Profile) -> bool:
     return maps_scripts(prof) or maps_pages(prof)
 
 
+def reads_capture(prof: profile.Profile) -> bool:
+    """Whether the profile takes a capture_ref input, so a call to it reads a stored capture (capture_member)."""
+    return profile.reads_recording(prof.data)
+
+
+def reads_sealed(prof: profile.Profile) -> bool:
+    """Whether a call to the profile reads the engagement's sealed evidence, so its run needs an unlocked reader
+    (replay_reader): a replay's finding, the API mapper's script or page list, a stored capture, or an artifact."""
+    return replays(prof) or maps_origin(prof) or reads_capture(prof) or prof.artifact_input is not None
+
+
+def no_reader(prof: profile.Profile) -> str:
+    """The words for a call to a profile that reads sealed evidence (reads_sealed) in a run with no unlocked reader."""
+    if prof.artifact_input is not None:
+        return NO_ARTIFACT_READER
+    return NO_READER if replays(prof) else NO_MAP_READER if maps_origin(prof) else NO_CAPTURE_READER
+
+
 def replay_reader(calls: list[dict[str, Any]], engagement: str) -> records.Reader | None:
-    """The engagement's reader, unlocked now, when any of `calls` replays a finding, reads an artifact, or maps an
-    origin's scripts or pages (maps_origin); None when none does.
+    """The engagement's reader, unlocked now, when any of `calls` reads sealed evidence (reads_sealed): one that replays
+    a finding, maps an origin's scripts or pages (maps_origin), reads a stored capture or reads an artifact; None when none does.
 
     The run loop never asks for a passphrase (decision 0022), so the command that runs such calls unwraps the root
     here, once, before its first call, and hands the reader to every call. A call whose profile does not load is left
@@ -2430,7 +2900,7 @@ def replay_reader(calls: list[dict[str, Any]], engagement: str) -> records.Reade
             prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile") or None)
         except (KeyError, TypeError, profile.ProfileError):
             continue
-        if replays(prof) or maps_origin(prof) or prof.artifact_input is not None:
+        if reads_sealed(prof) or prof.artifact_input is not None:
             return records.open(engagement).unlock()
     return None
 
@@ -2703,7 +3173,14 @@ def rootless_refusal(prof: profile.Profile, ident: dict[str, Any], allow_rootful
 
     `cls` is the call's class as the gate judges it (`call_class`), when it is not the profile's own: a replay of
     exploit class work is exploit class here too, so it needs a rootless runtime or the operator's override.
+
+    The one profile that records traffic is the other way round: it is refused on a rootless daemon, and on one that
+    does not say, whatever the override (SENSOR_ROOTLESS), and on a rootful one it needs the override like any other.
     """
+    if profile.records_traffic(prof.data) and ident.get("rootless") is not False:
+        # No override lifts this one: a rootless daemon's host network is not the host's, so the capture would record
+        # nothing and read as a clean segment (decision 0007, the note of 2026-12-22).
+        return SENSOR_ROOTLESS.format(name=ident["name"], host=ident["host"]), False
     cls = prof.tool_class if cls is None else cls
     if basis == CONFINED_VM_RUNC and daemons.Daemon(ident["name"], ident["host"]).on_knight_net:
         return None, False
@@ -2749,6 +3226,21 @@ NET_OFF_LAB_WAITS = ("ZAP's active and API scans, a replay that writes what they
                      "the lab in this version: one request of ZAP's SQL "
                      "injection test can change every row of a weak target's table, and a page may write as it opens; they run in the bundled "
                      "lab, and off it not until a limit on what each may change is built")
+# The live token check waits in the lab too, for a reason of its own. It sends the operator's own token to the
+# application, by the relay once the road is open, and nobody has said that a client's token may take that road. Taking it off
+# this list is one line, and somebody's word.
+NET_OFF_LAB_TOKEN_WAITING = frozenset({("jwt_tool", "live")})
+NET_OFF_LAB_TOKEN_WAITS = ("jwt_tool's live token check is refused off the lab in this version: it sends the operator's own token to the application, "
+                           "and nobody has yet said that such a token may leave by the net relay; it runs in the bundled lab, and off it not "
+                           "until that is said")
+# The sign-in walk waits in the lab for a reason of its own. It
+# signs in at an issuer and holds the tokens it hands out, and the catalog's staging_only is the operator's word alone,
+# which a client's own issuer marked staging would pass. This list is the network's. Taking it off is one line, and
+# somebody's word.
+NET_OFF_LAB_SIGNIN_WAITING = frozenset({("oidcflow", "flow")})
+NET_OFF_LAB_SIGNIN_WAITS = ("oidcflow's sign-in walk is refused off the lab in this version: it signs in at the issuer and holds its tokens, and "
+                            "nobody has yet said that a client's issuer may be signed in at through the net relay; it runs in the bundled lab, and "
+                            "off it not until that is said")
 # The disguised crawl waits in the lab by a wall of its own, so that opening the road does not open it.
 # Its browser is STEALTH_CHROMIUM, the one build the pinned patchright drives, and a page off the lab is a stranger's.
 # STEALTH_CHROMIUM_MENDED is Chrome's stable build on the day; tests/test_run.py holds the crawl in
@@ -2768,17 +3260,17 @@ NET_OFF_LAB_NO_GENERATION = ("knight-net has no generation, so an off-lab call's
 # wrote it. No target causes one, so no run credential counts a refusal for one (the mark off_lab_refused, failure.MARKS) and
 # the run's other calls go on. A generation stamp nobody can read is none of them: somebody may have changed it, so it counts.
 NET_OFF_LAB_OWN = frozenset({NET_OFF_LAB_STAND_IN, NET_OFF_LAB_UNSHOWN, NET_OFF_LAB_WAITS, NET_OFF_LAB_NO_GENERATION, NET_OFF_LAB_IPV6,
-                             NET_OFF_LAB_OAST, NET_OFF_LAB_NO_PORT, NET_OFF_LAB_OLD_BROWSER})
+                             NET_OFF_LAB_OAST, NET_OFF_LAB_NO_PORT, NET_OFF_LAB_OLD_BROWSER, NET_OFF_LAB_TOKEN_WAITS, NET_OFF_LAB_SIGNIN_WAITS})
 
 
 def net_off_lab_refusal(call: dict[str, Any], values: dict[str, Any], catalog_raw: bytes, family: int, target: str, egress_port: object) -> str | None:
     """Why an off-lab call on knight-net may not go out through the net relay, or None.
 
     Off macOS there is no relay; an IPv6 call, by its family or its literal, cannot be turned to Lima's IPv4 alias; an
-    OAST scan (is_oast_call) would need a callback off the lab, which there is none of (D5); and a profile with no
-    `egress_port` is not one address and one port. On a Mac the road ships shut (NET_OFF_LAB_SHOWN), and behind it six
-    profiles wait in the lab (NET_OFF_LAB_WAITING), the disguised crawl in words of its own (NET_OFF_LAB_OLD_BROWSER).
-    Both are said before the rest, so nobody makes knight-net new for a call that would still be refused. Each refuses
+    OAST scan (is_oast_call) would need a callback off the lab, which there is none of; and a profile with no
+    `egress_port` is not one address and one port. On a Mac the road ships shut (NET_OFF_LAB_SHOWN), and behind it eight
+    profiles wait in the lab: web ones (NET_OFF_LAB_WAITING), the disguised crawl in words of its own (NET_OFF_LAB_OLD_BROWSER),
+    the live token check (NET_OFF_LAB_TOKEN_WAITING) and the sign-in walk (NET_OFF_LAB_SIGNIN_WAITING). All are said before the rest, so nobody makes knight-net new for a call that would still be refused. Each refuses
     the one call, as policy, and the run goes on (NET_OFF_LAB_OWN); a generation stamp nobody can read refuses it too, and
     counts.
     """
@@ -2788,6 +3280,10 @@ def net_off_lab_refusal(call: dict[str, Any], values: dict[str, Any], catalog_ra
         return NET_OFF_LAB_UNSHOWN
     if (call.get("tool"), call.get("profile")) in NET_OFF_LAB_WAITING:
         return NET_OFF_LAB_OLD_BROWSER if (call.get("tool"), call.get("profile")) == ("stealth", "crawl") else NET_OFF_LAB_WAITS
+    if (call.get("tool"), call.get("profile")) in NET_OFF_LAB_TOKEN_WAITING:
+        return NET_OFF_LAB_TOKEN_WAITS
+    if (call.get("tool"), call.get("profile")) in NET_OFF_LAB_SIGNIN_WAITING:
+        return NET_OFF_LAB_SIGNIN_WAITS
     try:
         if net_generation() is None:
             return NET_OFF_LAB_NO_GENERATION
@@ -2847,7 +3343,7 @@ def through_route(routed: bool, engagement: str, address: str, port: object, ext
     cannot be written opens nothing. A relay that ended before the call did fails the call,
     container.RunError, as Knight's own fault: the tool met a closed port where the target stood, so what it saw is not
     the target's. So does a relay that carried no connection beside a tool that finished as if it had,
-    and one whose every dial failed for a cause on this Mac (M1 (b)): a turn gone from the guest, another
+    and one whose every dial failed for a cause on this Mac: a turn gone from the guest, another
     call's unturn, or the Mac's network down, never a silent target.
 
     Before any relay starts: the call's own stop question (`stopped`, box.run's,
@@ -2900,7 +3396,7 @@ def through_route(routed: bool, engagement: str, address: str, port: object, ext
                                              call_id=call_id, deadline=deadline, wait=wait)
     except daemons.RouteStopped as exc:
         # A hold, a run stop or a lane stop that landed while the route opened, or while the
-        # call waited for the route lock (2053, DM1), keeps its own words, and _execute files it as the stop it is: a
+        # call waited for the route lock, keeps its own words, and _execute files it as the stop it is: a
         # hold hands the call back unless route_used, a lane stop is the decoy's. A relay it could not see exit is
         # unstopped.
         return container.Outcome(stopped=exc.words, unstopped=exc.left)
@@ -2980,7 +3476,7 @@ def _open_marked(engagement: str, address: str, port: object, extra: dict[str, A
 
     The lock comes first: its wait asks the call's stop question on every poll
     and once with the lock held, and a wait that runs out refuses before any mark or relay. Anything that fails after
-    gives the lock up. A passing refusal once the spend is marked says knight-net is spent now (SPENT_NOW, DL6)."""
+    gives the lock up. A passing refusal once the spend is marked says knight-net is spent now (SPENT_NOW)."""
     lock = daemons.route_lock(_lock_until(deadline, wait), halted=stop_now)
     spent: dict[str, Any] = {}
     try:
@@ -3149,7 +3645,7 @@ def start_carries_credential(data: dict[str, Any]) -> bool:
 
 def net_route_blockers(entries: list[dict[str, Any]], spend: bool, generation: str | None = None) -> tuple[list[int], list[int]]:
     """The open starts of a chain that ran on knight-net: every one for an exploit class call (`spend`,
-    b), and the ones that carried a password or a tool key for any off-lab route (1948, d).
+    b), and the ones that carried a password or a tool key for any off-lab route.
 
     A start no outcome answers blocks too, but only on the knight-net it ran on:
     a start that names another generation ran on a knight-net since deleted, and blocks
@@ -3271,16 +3767,19 @@ def isolation_basis() -> tuple[str | None, str | None]:
             return CONFINED_VM_RUNC, None
         named = [parse.clean(p) or "a row with no words" for p in problems]
         return None, f"{NET_ROWS_FAILED}: {'; '.join(named)}"
+    return (CI_STAND_IN, None) if beside_ci_marker() else (None, NET_OFF_MACOS)
+
+
+def beside_ci_marker() -> bool:
+    """Whether this host is a CI runner that stands in for a daemon Knight does not have there: the root-owned marker
+    is in place (ci.marker_path, anchor.root_owned_problem). A marker that cannot be read is none."""
     # Imported here: ci imports this module (as supply.py does).
     from knight import ci
 
     try:
-        problem = anchor.root_owned_problem(ci.marker_path())
+        return anchor.root_owned_problem(ci.marker_path()) is None
     except OSError:
-        problem = "no marker"
-    if problem is None:
-        return CI_STAND_IN, None
-    return None, NET_OFF_MACOS
+        return False
 
 
 # One knight-net daemon serves one engagement, and none after an unstopped call or a failed row (decision 0020, as
@@ -3421,7 +3920,7 @@ def net_generation_refusal(*, own: str = "", credential: bool = False, engagemen
     The marks are read beside the generation, where every Knight home finds them, and in this
     home, where a Knight before 2045 wrote them, so a mark it left still refuses here. Given an `engagement`, a
     generation bound to another engagement (net_generation_engagement_path) refuses it too, whatever id the guest's
-    daemon reports (2045, M2)."""
+    daemon reports."""
     try:
         generation = net_generation()
     except NetStampError as exc:
@@ -4254,6 +4753,58 @@ def lab_ipv6(found: list[str], subnets: list[ipaddress.IPv4Network | ipaddress.I
     return out
 
 
+# The target a cloud-audit call gets when the scope lists no one host for its subject (cloud_target): a name under the
+# .invalid top-level domain (RFC 2606), which never resolves and which no scope may list for a subject.
+CLOUD_UNLISTED = "unlisted-cloud-subject.invalid"
+# What a cloud-audit call's chain entry says for a subject that is no cloud subject id (_record_call): the subject of an
+# unlisted call is the caller's own words and the chain is plaintext, so only a well formed name of
+# an account stands there as sent (cloud_named).
+CLOUD_SUBJECT_NO_ID = "(not a cloud subject id; withheld)"
+
+
+def cloud_target(call: Any, verified_scope: dict[str, Any]) -> Any:
+    """A cloud-audit call with its target set to the one host the signed scope lists for its subject, the
+    caller's own target dropped, so where the call goes is the scope's and never the caller's; any other call as it is.
+    Its subject_kind is set to cloud_subject, the one kind the lane reads, whatever the caller wrote or left out.
+
+    execute calls it before either of its calls of _execute, so every wall _execute holds a host call to (the name's
+    lookup, the gateway and literal refusals, the guard's one address, the gate) holds against that host, and no line of
+    _execute changes. A subject with no one row in cloud_subjects whose host is a string (none, two, or no list) gets
+    CLOUD_UNLISTED, a name under .invalid that never resolves, so the call still reaches the gate, which refuses it as
+    the target's own refusal that the injection pause counts, never a missing field that nothing counts. The call
+    passed in is never changed.
+    """
+    if not isinstance(call, dict) or call.get("lane") != "cloud-audit":
+        return call
+    rows = verified_scope.get("cloud_subjects")
+    subject = call.get("subject")
+    # Ids compared in lower case, as a provider compares organization names and as the gate and scope.py compare them.
+    found = [row for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str) and isinstance(subject, str)
+             and row["id"].lower() == subject.lower()] if isinstance(rows, list) else []
+    # The caller's target and account are dropped: the row's host and the row's test account are the harness's to set,
+    # and the approval binds the account the row names. So is its subject_kind.
+    kept = {key: value for key, value in call.items() if key not in ("target", "cloud_account")} | {"subject_kind": "cloud_subject"}
+    if len(found) == 1 and isinstance(found[0].get("host"), str):
+        account = found[0].get("account")
+        return {**kept, "target": found[0]["host"], **({"cloud_account": account} if isinstance(account, str) else {})}
+    return {**kept, "target": CLOUD_UNLISTED}
+
+
+def cloud_named(call: dict[str, Any]) -> dict[str, Any]:
+    """The subject and the account a cloud-audit call's `call` entry holds: the account cloud_target set, None for an unlisted
+    subject, and the subject as sent when the signed scope lists it, which that account shows. An unlisted one is the caller's own
+    word, so it stands only when it is a well formed name of an organization or an account (scope.CLOUD_NAME), else as
+    CLOUD_SUBJECT_NO_ID, whatever it looks like: a GitHub token is no such name. A well formed one the detectors know for a secret,
+    such as an AWS key id, is withheld as a typed target is (loot.entry_text)."""
+    subject, account = call.get("subject"), call.get("cloud_account")
+    form = scope.CLOUD_SUBJECT_ID if isinstance(account, str) else scope.CLOUD_NAME
+    if not isinstance(subject, str) or form.fullmatch(subject) is None:
+        subject = CLOUD_SUBJECT_NO_ID
+    elif not isinstance(account, str):
+        subject = loot.entry_text(call, "subject")
+    return {"subject": subject, "cloud_account": account}
+
+
 def execute(
     call: dict[str, Any],
     verified_scope: dict[str, Any],
@@ -4326,6 +4877,7 @@ def execute(
         call_id = secrets.token_hex(16)
     elif not isinstance(call_id, str) or not re.fullmatch(r"[0-9a-f]{32}", call_id):
         raise RunError("call_id must be 32 lowercase hex digits")
+    call = cloud_target(call, verified_scope)
     engagement = call.get("engagement") if isinstance(call, dict) else None
     if dry_run or not isinstance(engagement, str) or not paths.safe_id(engagement):
         with contextlib.ExitStack() as kept:
@@ -4372,7 +4924,9 @@ def _lab_bundle(prof: profile.Profile, network: str, extra: dict[str, Any], sche
     expired authority never refuses one); else {}, and the tool reads the pinned bundle alone. No input or environment
     value reaches the test, and of the scope only the entry's signed scheme. The run record names the bundle's SHA-256 (lab_bundle_sha256) on every call it is handed to: `extra` is
     _execute's record, written here so _execute grows by no line. `read` gives the lab's bundle (lab.bundle when None, looked up at the call). An
-    authority the lab cannot vouch for raises a fatal RunError, evaluated in box.run's call, before any tool starts."""
+    authority the lab cannot vouch for raises a fatal RunError, evaluated in box.run's call, before any tool starts, and so
+    does a call on a Mac's knight-net, whose VM cannot see the file (LAB_BUNDLE_KNIGHT_NET). An identity call's scheme is
+    its signed token check's, which token_check_slots held the call's own to."""
     if network != lab.NETWORK or prof.data.get("build") not in lab.BUNDLE_BUILDS or scheme != "https":
         return {}
     try:
@@ -4381,6 +4935,8 @@ def _lab_bundle(prof: profile.Profile, network: str, extra: dict[str, Any], sche
         raise container.fatal(str(exc)) from exc
     if not data:
         return {}
+    if on_macos() and _ran_on_knight_net(extra.get("daemon")):
+        raise container.fatal(LAB_BUNDLE_KNIGHT_NET)
     extra["lab_bundle_sha256"] = hashlib.sha256(data).hexdigest()
     return {"bundle": data}
 
@@ -4391,6 +4947,66 @@ def nuclei_count(parser: str, output: bytes) -> dict[str, Any]:
     return {"nuclei_requests": parse.nuclei_requests(output)} if parser == "nuclei_jsonl_v1" else {}
 
 
+def _file_cloud(result: Result, extra: dict[str, Any], named: list[dict[str, Any]], field: str) -> None:
+    """The arm of _execute for cloud_settings, for cloud_repositories (_file_cloud_repos) and for cluster_controls (_file_cluster). A read in which the provider said nothing of any setting files no list, which would say
+    that the account was read and nothing failed: the call fails. One that said some keeps every row and says how many
+    are missing; the report names them (report._cloud_reads)."""
+    if field == "cloud_repositories":
+        _file_cloud_repos(result, extra, named)
+        return
+    if field == "cluster_controls":
+        _file_cluster(result, extra, named)
+        return
+    read = parse.cloud_read(named)
+    unsaid = [setting for setting, (state, _severity) in (read or {}).items() if state == "unsaid"]
+    if read is None or len(unsaid) == len(read):
+        result.status, extra["failure"], result.failure_class = "failed", "tool_exit", failure.TOOL
+        result.reasons = [parse.CLOUD_NOTHING]
+        return
+    result.cloud_settings = named
+    if unsaid:
+        result.reasons = [parse.CLOUD_PARTLY.format(n=len(unsaid), of=len(read), scope=parse.CLOUD_SCOPE)]
+
+
+def _file_cloud_repos(result: Result, extra: dict[str, Any], named: list[dict[str, Any]]) -> None:
+    """A read in which the provider said nothing of any setting of any repository fails and files no list. Any other keeps every row
+    and says what is not whole (parse.cloud_repos_gaps). Both name each right the token was missing; none is asked for."""
+    read = parse.cloud_repos_read(named) or {}
+    reasons = parse.cloud_repos_gaps(read) if read else []
+    row = next(iter(read.values()), None)
+    # No repository that takes a change is a whole answer when GitHub's counts say none or the list shows archived ones.
+    none = row is not None and not row.failed + row.passed + row.unsaid and (row.archived > 0 or row.whole)
+    if not none and all(row.state == "unsaid" and not row.passed for row in read.values()):
+        result.status, extra["failure"], result.failure_class = "failed", "tool_exit", failure.TOOL
+        result.reasons = [parse.CLOUD_REPOS_NOTHING, *reasons]
+        return
+    result.cloud_repositories = named
+    open_ = sum(row.unsaid > 0 for row in read.values())
+    partly = [parse.CLOUD_REPOS_NONE] if none else [parse.CLOUD_REPOS_PARTLY.format(n=open_, of=len(read), scope=parse.CLOUD_REPO_SCOPE)] if open_ else []
+    if partly or reasons:
+        result.reasons = [*partly, *reasons]
+
+
+def cluster_uid(signed_scope: dict[str, Any], sha256: Any) -> str | None:
+    """The uid the signed scope states for the cluster of the recorded file `sha256`, or None unless one row alone lists the file."""
+    rows = signed_scope.get("cluster_files")
+    found = [row.get("system_uid") for row in rows if isinstance(row, dict) and row.get("sha256") == sha256] if isinstance(rows, list) else []
+    return found[0] if len(found) == 1 and isinstance(found[0], str) else None
+
+
+def _file_cluster(result: Result, extra: dict[str, Any], named: list[dict[str, Any]]) -> None:
+    """A scan in which kubescape judged no object by any control fails and files no list, which would read as a clean cluster. Any other
+    keeps every row and says how many controls judged nothing."""
+    skipped = sum(row["state"] == "skipped" for row in named)
+    if not named or skipped == len(named):
+        result.status, extra["failure"], result.failure_class = "failed", "tool_exit", failure.TOOL
+        result.reasons = [parse.KUBE_NOTHING]
+        return
+    result.cluster_controls = named
+    if skipped:
+        result.reasons = [parse.KUBE_PARTLY.format(n=skipped, of=len(named))]
+
+
 def nuclei_filed(records: list[dict[str, Any]], named: list[dict[str, Any]], profile_name: str,
                  requests: dict[str, int] | None) -> tuple[list[dict[str, Any]] | None, list[str], str | None]:
     """What a nuclei call files, the reasons it gives and the class it fails with, or None for one that is done: from the
@@ -4399,7 +5015,7 @@ def nuclei_filed(records: list[dict[str, Any]], named: list[dict[str, Any]], pro
     whole and matched nothing files no list, neither an empty one nor its summary alone (parse.nuclei_summary), either of
     which would say the set ran and matched nothing."""
     state, why = parse.nuclei_state(records, profile_name, requests)
-    told, said = ("whole", None) if requests is None or state == "inconclusive" else parse.nuclei_answered(records, requests)
+    told, said = ("whole", None) if requests is None or state == "inconclusive" else parse.nuclei_answered(records, requests, profile_name)
     matched = any(not parse.nuclei_summary(record) for record in named)
     failed = failure.TARGET_CAUSED if told == "turned_away" else failure.TOOL if "inconclusive" in (state, told) else None
     return named if matched or state == told == "whole" else None, [w for w in (why, said) if w is not None], failed
@@ -4409,7 +5025,8 @@ def _file_nuclei(result: Result, extra: dict[str, Any], records: list[dict[str, 
                  call: dict[str, Any]) -> None:
     """The nuclei_matches arm of _execute, apart from the branch chain as _file_exchanges is. A nuclei match names no address, so
     the foreign check holds for it as for a probe; _hold_to_call held each to a template of the one set the call ran
-    (parse.nuclei_check). Nor does it name a port, so the record says which origin the call asked."""
+    (parse.nuclei_check). Nor does it name a port, so the record says which origin the call asked: an infra finding is placed by
+    it (findings.candidate_infra)."""
     extra["origin"] = {"scheme": values.get("scheme"), "port": values.get("port")}
     result.nuclei_matches, result.reasons, failed = nuclei_filed(records, named, str(call.get("profile")), extra["nuclei_requests"])
     if failed is not None:
@@ -4418,11 +5035,14 @@ def _file_nuclei(result: Result, extra: dict[str, Any], records: list[dict[str, 
 
 def _hold_to_call(field: str, records: list[dict[str, Any]], call: dict[str, Any], prof: profile.Profile, values: dict[str, Any],
                   slots: dict[str, Any], late: dict[str, Any], extra: dict[str, Any], signed_scope: dict[str, Any],
-                  summary: tuple[dict[str, Any] | None, str] = (None, ""), handed: list[tuple[str, str, bytes]] | None = None) -> None:
+                  summary: tuple[dict[str, Any] | None, str] = (None, ""), *, output: bytes = b"", reader: records.Reader | None = None,
+                  handed: list[tuple[str, str, bytes]] | None = None) -> None:
     """Refuse (parse.ParseError) the records of a field whose parser holds them to the call that ran, as the parser's
     in fixed words: a canary-plant record of another op or document, a PyRIT export of another objective, brief,
     attack, bound, obtain label or form, an Atomic row of another test, an api map candidate of a script the call did not
-    list, a parameter name that is not on the finder's word list, a record of another artifact than the one the gate judged or of another action than the call's. `handed`
+    list, a parameter name that is not on the finder's word list, a record of another artifact than the one the gate judged or of another action than the call's, a nuclei match of a template of another set, a
+    jwt_tool line of another attack, a sign-in walk's answer to a check nobody asked, a cloud reply of another account, a kubescape result of another lane, framework or cluster.
+    `handed`
     is the input members the call sent the tool. Records of any other field pass."""
     if field == "canary_documents":
         # The one record of a call that did what its profile asked, on the document id the harness handed the
@@ -4462,6 +5082,26 @@ def _hold_to_call(field: str, records: list[dict[str, Any]], call: dict[str, Any
             raise parse.ParseError(API_MAP_NO_SUMMARY)
         if not isinstance(listed, list) or note["listed"] != len(listed):
             raise parse.ParseError(API_MAP_LISTED)
+    elif field == "jwt_checks":
+        # Each line of the one attack the call named, and no more than it sends forged tokens; the wrapper runs in the
+        # image, so any other line is its word alone (parse.jwt_check).
+        parse.jwt_check(records, values.get("attack"), rounds=jwt_rounds(values))
+    elif field == "sign_in_walks":
+        # An answer to each check the call asked and to no other (parse.oidcflow_check).
+        parse.oidcflow_check(records, values.get("checks"))
+    elif field in ("cloud_settings", "cloud_repositories"):
+        # The one account the call names; a token may reach further than the scope does.
+        parse.cloud_check(records, call.get("subject"))
+    elif field == "cluster_controls":
+        # The one lane a kubescape scan is of, the framework the call named, and the cluster the signed row for the file names.
+        parse.kube_check(records, call.get("lane"), values.get("framework"), cluster_uid(signed_scope, call.get("cluster_file")))
+    elif field == "traffic":
+        # Each row Zeek read holds one end on the call's capture segment and none on an excluded address, and the stream
+        # read the whole recording the call named (traffic_held). The last row's counts go into the record, the protocol
+        # violations and stream gaps among them, which every last row states, so the capture lane can say how many of
+        # each Zeek met.
+        traffic_held(records, call, prof, values, signed_scope, output, reader)
+        extra["zeek_end"] = parse.zeek_end(output)
     elif field == "web_checks" and extra.get("parser") == "param_finder_v1":
         # Each name is one of the list the finder's image is built from, and never a word a page put there.
         parse.param_finder_check(records, tools.param_names())
@@ -4609,7 +5249,8 @@ def foreign_servers(prof: profile.Profile, inputs: dict[str, Any], own: str | No
 
 def token_route(prof: profile.Profile, call: dict[str, Any], inputs: dict[str, Any]) -> tuple[toolkey.Row | None, str | None]:
     """The token table's row for a profile that takes its key on its standard input, and the server id its one
-    mcp_server_ref input names, as foreign_servers resolved it from the signed scope; (None, None) for any other profile.
+    mcp_server_ref input names, as foreign_servers resolved it from the signed scope, or for a target-bound tool's row
+    (toolkey.TARGET_BOUND) the call's own target in the gate's spelling; (None, None) for any other profile.
 
     Raises ProfileError in STDIN_OUTSIDE_TABLE for a stdin profile that is no row of toolkey.PROFILES, so the owner's
     empty table refuses every such call, and in NO_TOKEN_SERVER for a row whose profile names no one such input."""
@@ -4618,6 +5259,11 @@ def token_route(prof: profile.Profile, call: dict[str, Any], inputs: dict[str, A
     row = toolkey.row(call["lane"], call["tool"], prof.data.get("catalog_profile"))
     if row is None:
         raise profile.ProfileError(STDIN_OUTSIDE_TABLE)
+    if row.tool in toolkey.TARGET_BOUND:
+        # Its slot is the call's own target's, named in the spelling the gate judges; an IPv6 address or
+        # a range target holds no slot, which toolkey.slot refuses at the key's readiness, before the gate is asked.
+        target = call.get("target")
+        return row, gate_canonical(target) if isinstance(target, str) else ""
     names = [name for name, spec in prof.data["inputs"].items() if spec["type"] == "mcp_server_ref"]
     if len(names) != 1 or not isinstance(inputs.get(names[0]), str):
         raise profile.ProfileError(NO_TOKEN_SERVER)
@@ -4636,7 +5282,11 @@ def account_elsewhere(call: dict[str, Any], inputs: dict[str, Any]) -> None:
 def account_slots(prof: profile.Profile, call: dict[str, Any], port: int | None, signed_scope: dict[str, Any]) -> dict[str, str]:
     """The account slots (profile.ACCOUNT_SLOTS) of a profile that is a row of accounts.PROFILES, from the one entry of
     the signed scope's `accounts` that lists the call's top-level `account` for the call's own target (accounts.listed);
-    {} for any other profile, whose call names no top-level `account`.
+    {} for any other profile, whose call names no top-level `account`. A row whose kind is ssh_key takes the emulate
+    slots from emulate_slots instead, and no account slot; a row whose kind is
+    caldera_key takes no slot at all, once caldera_slots holds its account to the signed scope,
+    so _execute reads the route from the row (account_route), never from these slots. A row whose kind is
+    cloud_token takes its subject alone, from cloud_slots.
 
     Nothing of the call but that id, its target, its port and its scheme input is read, so no slot is ever the
     caller's: the typed sign-in step is the entry's, and the Host header is built from the call's target, the one the
@@ -4644,7 +5294,8 @@ def account_slots(prof: profile.Profile, call: dict[str, Any], port: int | None,
     as ai_slots builds the ai lane's. The port must be the one the step names, and the scheme input the step's scheme,
     https when it names none. Raises ProfileError in ACCOUNT_NOT_SIGNIN for another profile's call
     that names an account, NO_ACCOUNT for a call with no account id, ACCOUNT_UNLISTED for an id no one entry lists for
-    the call's target, NO_SIGNIN_STEP for an entry with no sign-in step, ACCOUNT_PORT for a call to another port,
+    the call's target, ACCOUNT_NOT_PASSWORD for an entry of another kind,
+    NO_SIGNIN_STEP for an entry with no sign-in step, ACCOUNT_PORT for a call to another port,
     ACCOUNT_SCHEME for one under another scheme, and ACCOUNT_HOST for a target that gives no header. A swap call
     (accounts.SWAP_ROW) and a seeded read (accounts.SEED_ROW) have their
     owner_account held by owner_check too, and any other call that names one is
@@ -4661,6 +5312,12 @@ def account_slots(prof: profile.Profile, call: dict[str, Any], port: int | None,
         return {}
     if row not in accounts.TWO_ACCOUNTS and "owner_account" in call:
         raise profile.ProfileError(OWNER_NOT_SWAP)
+    if accounts.kind_for(row) == accounts.SSH_KEY:
+        return emulate_slots(call, signed_scope)
+    if accounts.kind_for(row) == accounts.CALDERA_KEY:
+        return caldera_slots(call, signed_scope)
+    if accounts.kind_for(row) == accounts.CLOUD_TOKEN:
+        return cloud_slots(call, signed_scope)
     account = call.get("account")
     if not isinstance(account, str) or not account:
         raise profile.ProfileError(NO_ACCOUNT)
@@ -4668,6 +5325,8 @@ def account_slots(prof: profile.Profile, call: dict[str, Any], port: int | None,
     found = [e for e in entries if accounts.listed({"accounts": [e]}, account, call["target"])] if isinstance(entries, list) else []
     if len(found) != 1 or not accounts.listed(signed_scope, account, call["target"]):
         raise profile.ProfileError(ACCOUNT_UNLISTED)
+    if accounts.kind_of(found[0]) != accounts.PASSWORD:
+        raise profile.ProfileError(ACCOUNT_NOT_PASSWORD)
     step = found[0].get("signin")
     session = step.get("session") if isinstance(step, dict) else None
     if not isinstance(session, dict):
@@ -4784,7 +5443,8 @@ def owner_check(call: dict[str, Any], account: str, step: dict[str, Any], entrie
     """A two-account read's owner: the call's top-level `owner_account`, an id the signed scope lists in one
     entry for the call's own target, another than `account`, whose sign-in step is the account's own `step`, since the
     tool signs both in by one. Raises ProfileError in NO_OWNER, OWNER_IS_ACCOUNT, OWNER_UNLISTED or OWNER_STEP, which
-    quote nothing of the call; the owner's slots are the account's, so nothing of its entry is returned."""
+    quote nothing of the call, or OWNER_NOT_PASSWORD for an entry of another kind; the owner's slots are the account's, so
+    nothing of its entry is returned."""
     owner = call.get("owner_account")
     if not isinstance(owner, str) or not owner:
         raise profile.ProfileError(NO_OWNER)
@@ -4793,14 +5453,166 @@ def owner_check(call: dict[str, Any], account: str, step: dict[str, Any], entrie
     found = [e for e in entries if accounts.listed({"accounts": [e]}, owner, call["target"])] if isinstance(entries, list) else []
     if len(found) != 1 or not accounts.listed(signed_scope, owner, call["target"]):
         raise profile.ProfileError(OWNER_UNLISTED)
+    if accounts.kind_of(found[0]) != accounts.PASSWORD:
+        raise profile.ProfileError(OWNER_NOT_PASSWORD)
     if found[0].get("signin") != step:
         raise profile.ProfileError(OWNER_STEP)
 
 
-def leak_words(hit: str, password: bool) -> str:
-    """The words a call's output that holds what it was handed is withheld in, by token_in_output's kind of `hit`: the
-    password's (PASSWORD_IN_OUTPUT, PASSWORD_TAIL_IN_OUTPUT) for a sign-in call, the token's for a token call."""
-    if password:
+def emulate_slots(call: dict[str, Any], signed_scope: dict[str, Any]) -> dict[str, str]:
+    """The emulate slots (profile.EMULATE_SLOTS) of an invoke-atomic call, from the signed scope and the allowlist alone.
+
+    The call's top-level `account` must be listed for the call's target by one accounts entry, which names credential
+    kind ssh_key and is one of start_state's identities; the call's target must be the host or an address of one
+    emulation_hosts entry, whose ssh_ed25519 fills {emulate.ssh_host}; and the call's atomic_ref input must be one test
+    containers/invoke-atomic/allowlist.yaml lists (emulate_screen.allowlist, the plan's reader too), technique and guid together,
+    which fills {atomic.technique} and {atomic.guid}. Raises ProfileError in NO_ACCOUNT, ACCOUNT_UNLISTED, EMULATE_KIND,
+    EMULATE_NOT_IDENTITY, EMULATE_NO_HOST, EMULATE_IPV6 or EMULATE_TEST_UNLISTED, each quoting nothing of the call."""
+    account = call.get("account")
+    if not isinstance(account, str) or not account:
+        raise profile.ProfileError(NO_ACCOUNT)
+    entries = signed_scope.get("accounts")
+    found = [e for e in entries if accounts.listed({"accounts": [e]}, account, call["target"])] if isinstance(entries, list) else []
+    if len(found) != 1:
+        raise profile.ProfileError(ACCOUNT_UNLISTED)
+    if accounts.kind_of(found[0]) != accounts.SSH_KEY:
+        raise profile.ProfileError(EMULATE_KIND)
+    state = signed_scope.get("start_state")
+    identities = state.get("identities") if isinstance(state, dict) else None
+    if not isinstance(identities, list) or account not in identities:
+        raise profile.ProfileError(EMULATE_NOT_IDENTITY)
+    host_body = _emulation_host_body(call["target"], signed_scope.get("emulation_hosts"))
+    if host_body is None:
+        raise profile.ProfileError(EMULATE_NO_HOST)
+    # A host the entry names is one naming.canonical_target spells, as _emulation_host_body just did.
+    if ":" in naming.canonical_target(call["target"]):
+        raise profile.ProfileError(EMULATE_IPV6)
+    test = (call.get("inputs") or {}).get("test")
+    if not isinstance(test, str) or not profile.ATOMIC_REF.fullmatch(test):
+        raise profile.ProfileError(EMULATE_TEST_UNLISTED)
+    technique, guid = test.split("/", 1)
+    try:
+        rows = emulate_screen.allowlist(gate.repo_root())
+    except emulate_screen.AllowlistError:
+        raise profile.ProfileError(EMULATE_TEST_UNLISTED) from None
+    if [(r["technique"], r["guid"]) for r in rows].count((technique, guid)) != 1:
+        raise profile.ProfileError(EMULATE_TEST_UNLISTED)
+    return {profile.EMULATE_HOST_SLOT: host_body, "atomic.technique": technique, "atomic.guid": guid}
+
+
+def emulate_refusal(call: dict[str, Any], signed_scope: dict[str, Any]) -> str | None:
+    """Why knight run would refuse this invoke-atomic call before it asks the gate (emulate_slots), or None, and None for
+    every other call. knight gate check asks it, so it never prints an allow for a call knight run refuses unasked."""
+    lane, tool, target = call.get("lane"), call.get("tool"), call.get("target")
+    row = next((r for r in accounts.PROFILES if accounts.kind_for(r) == accounts.SSH_KEY and (r.lane, r.tool, r.profile) == (lane, tool, call.get("profile"))), None)
+    if row is None or not isinstance(target, str) or not isinstance(call.get("inputs"), dict):
+        return None
+    try:
+        emulate_slots(call, signed_scope)
+    except (profile.ProfileError, naming.GraphError) as exc:
+        return str(exc)
+    return None
+
+
+def caldera_slots(call: dict[str, Any], signed_scope: dict[str, Any]) -> dict[str, str]:
+    """A caldera-import call's account, held to the signed scope before the gate, as emulate_slots holds an
+    invoke-atomic call's: the call's top-level `account` must be listed for the
+    call's target by one accounts entry, which names credential kind caldera_key, and must be the account of the
+    caldera_servers entry the harness named for the call's target and egress port (profile.caldera_server), by an id
+    that is text, which the gate holds it to again. The profile takes no account slot, so the result is {}. Raises
+    ProfileError in NO_ACCOUNT, ACCOUNT_UNLISTED, CALDERA_KIND or CALDERA_NOT_ITS_SERVER, each quoting nothing of the
+    call."""
+    account = call.get("account")
+    if not isinstance(account, str) or not account:
+        raise profile.ProfileError(NO_ACCOUNT)
+    entries = signed_scope.get("accounts")
+    found = [e for e in entries if accounts.listed({"accounts": [e]}, account, call["target"])] if isinstance(entries, list) else []
+    if len(found) != 1:
+        raise profile.ProfileError(ACCOUNT_UNLISTED)
+    if accounts.kind_of(found[0]) != accounts.CALDERA_KEY:
+        raise profile.ProfileError(CALDERA_KIND)
+    # The named server is text or the call names none, as mcp_slots holds an MCP call's: an entry whose id is missing,
+    # null or the same value of another type is never the one named.
+    server = call.get("caldera_server")
+    if not isinstance(server, str):
+        raise profile.ProfileError(CALDERA_NOT_ITS_SERVER)
+    servers = signed_scope.get("caldera_servers")
+    named = [e for e in servers if isinstance(e, dict) and e.get("id") == server] if isinstance(servers, list) else []
+    if len(named) != 1 or named[0].get("account") != account:
+        raise profile.ProfileError(CALDERA_NOT_ITS_SERVER)
+    return {}
+
+
+def cloud_slots(call: dict[str, Any], signed_scope: dict[str, Any]) -> dict[str, str]:
+    """A github-org call's one slot, the subject its command line names: the id as the signed scope's row spells it, never
+    the caller's. A subject with no one row that names a host, which cloud_target sent to CLOUD_UNLISTED,
+    gets that name for its subject too and goes on, so the gate refuses it and the injection pause counts the refusal; no
+    token opens for it (accounts.open_cloud). For a listed subject raises ProfileError, before the gate and in a dry run
+    too, in CLOUD_ROW_NAMES_ACCOUNT for a call that names an account, and NoVaultSigner while no vault signer stands."""
+    row = accounts.cloud_row(signed_scope, call.get("subject"))
+    if row is None or call["target"] == CLOUD_UNLISTED:
+        return {"subject": CLOUD_UNLISTED}
+    if "account" in call:
+        raise profile.ProfileError(CLOUD_ROW_NAMES_ACCOUNT)
+    if not CLOUD_SIGNER_STANDS:
+        raise NoVaultSigner(CLOUD_NO_SIGNER)
+    return {"subject": row["id"]}
+
+
+def unfit_call(call: dict[str, Any], exc: Exception) -> Result:
+    """The refusal of a call whose profile, inputs or slots do not hold, in the error's own words: `policy`, which a run
+    credential counts, but for a call held back because Knight has no vault signer (NoVaultSigner)."""
+    if isinstance(exc, NoVaultSigner):
+        return Result("refused", call, reasons=[str(exc)], failure_class=failure.INFRA_FATAL, run_wide=True)
+    return Result("refused", call, reasons=[str(exc)], failure_class=failure.POLICY)
+
+
+def account_route(prof: profile.Profile, call: dict[str, Any]) -> tuple[bool, str | None]:
+    """Whether a call's profile is a row of the account route's table (accounts.PROFILES), and the one kind of
+    credential that row opens (accounts.kind_for); (False, None) for any other profile. _execute reads the route here,
+    from the row, never from the slots account_slots returns, so a row whose profile takes no slot, as caldera-import's
+    import takes none, still opens its key once the gate allows the call, with its watch."""
+    row = toolkey.Row(call["lane"], call["tool"], prof.data.get("catalog_profile"))
+    return (True, accounts.kind_for(row)) if row in accounts.PROFILES else (False, None)
+
+
+def _emulation_host_body(target: Any, hosts: Any) -> str | None:
+    """The ssh_ed25519 of the one emulation_hosts entry whose host or one of whose addresses is `target`, as
+    naming.canonical_target spells each, when it has the schema's shape; None for no such entry, or more than one."""
+    try:
+        wanted = naming.canonical_target(target) if isinstance(target, str) else None
+    except naming.GraphError:
+        return None
+    found = []
+    for entry in hosts if isinstance(hosts, list) and wanted is not None else []:
+        if not isinstance(entry, dict):
+            continue
+        names = [entry.get("host"), *(entry.get("addresses") if isinstance(entry.get("addresses"), list) else [])]
+        spelled = set()
+        for name in names:
+            try:
+                spelled.add(naming.canonical_target(name)) if isinstance(name, str) else None
+            except naming.GraphError:
+                continue
+        if wanted in spelled:
+            found.append(entry.get("ssh_ed25519"))
+    return found[0] if len(found) == 1 and isinstance(found[0], str) and SSH_HOST_BODY.fullmatch(found[0]) else None
+
+
+def leak_words(hit: str, kind: str | None) -> str:
+    """The words a call's output that holds what it was handed is withheld in, by token_in_output's kind of `hit`, and
+    the credential `kind` its account route opened: the SSH key's (SSH_KEY_IN_OUTPUT, SSH_KEY_TAIL_IN_OUTPUT) for an
+    emulate call, the Caldera key's (CALDERA_KEY_IN_OUTPUT, CALDERA_KEY_TAIL_IN_OUTPUT) for a Caldera import, the cloud
+    token's (CLOUD_TOKEN_IN_OUTPUT, CLOUD_TOKEN_TAIL_IN_OUTPUT) for a read of a cloud account, the password's
+    (PASSWORD_IN_OUTPUT, PASSWORD_TAIL_IN_OUTPUT) for a sign-in call, and the token's for a token call, whose kind is
+    None."""
+    if kind == accounts.SSH_KEY:
+        return SSH_KEY_IN_OUTPUT if hit == TOKEN_WHOLE else SSH_KEY_TAIL_IN_OUTPUT
+    if kind == accounts.CALDERA_KEY:
+        return CALDERA_KEY_IN_OUTPUT if hit == TOKEN_WHOLE else CALDERA_KEY_TAIL_IN_OUTPUT
+    if kind == accounts.CLOUD_TOKEN:
+        return CLOUD_TOKEN_IN_OUTPUT if hit == TOKEN_WHOLE else CLOUD_TOKEN_TAIL_IN_OUTPUT
+    if kind is not None:
         return PASSWORD_IN_OUTPUT if hit == TOKEN_WHOLE else PASSWORD_TAIL_IN_OUTPUT
     return KEY_IN_OUTPUT if hit == TOKEN_WHOLE else KEY_TAIL_IN_OUTPUT
 
@@ -4971,26 +5783,49 @@ def account_watch(password: broker.Credential) -> bytearray:
         return bytearray(view[colon + 1:])
 
 
-def open_password(call: dict[str, Any], signed_scope: dict[str, Any], kept: contextlib.ExitStack,
-                  extra: dict[str, Any]) -> tuple[broker.Credential | None, bytearray | None, tuple[list[str], str] | None]:
+def open_password(call: dict[str, Any], signed_scope: dict[str, Any], kept: contextlib.ExitStack, extra: dict[str, Any],
+                  kind: str = accounts.PASSWORD
+                  ) -> tuple[broker.Credential | None, bytearray | None, tuple[list[str], str] | None, bytearray | None]:
     """A sign-in call's sealed password and the harness's watch of it, opened once the gate has allowed the call and its
     argument vector is built, as the token route opens a token; or the refusal's reasons and failure class.
 
     Both buffers are zeroed when `kept` closes, and the key id of the sealed file goes in `extra` for the chain entry.
     box.run writes the password as the tool's one frame and zeroes it, and token_in_output searches the output for the
     watch. The password is never spent: the commit spends a token alone, so the file stays for the account's next
-    call, and checks under the chain's lock that the chain still names its key id live (accounts.gone_at_commit)."""
+    call, and checks under the chain's lock that the chain still names its key id live (accounts.gone_at_commit).
+
+    `kind` is the one kind of credential the call's row of the account route opens (accounts.kind_for). For an ssh_key the fourth value is a second watch,
+    the key as the tool holds it, decoded from the base64url half the frame carries, since an echo of the key file would show that text and not the stored
+    form; for a caldera_key or a cloud_token (WHOLE_KEYS) it is the key folded to lower case, which
+    caldera_key_hit searches the output for as a JSON reader would read it back; None for a password. It is zeroed when
+    `kept` closes too. A key that does not decode is refused in EMULATE_KEY_UNREAD, so the call never runs with an empty watch. The decode reads the watch
+    through a memoryview into one new bytearray (accounts.b64url_into), so it makes no copy of the key that is not
+    zeroed. A cloud_token opens through accounts.open_cloud alone, for the account of the one row
+    the signed scope holds for the call's subject; every other kind for the call's own `account`."""
     try:
-        password = accounts.resolve(call["engagement"], call["account"], signed_scope, accounts.tries(call))
+        password = accounts.open_cloud(call, signed_scope) if kind == accounts.CLOUD_TOKEN else accounts.resolve(call["engagement"], call["account"], signed_scope, kind=kind,
+                                                                                                                                        more=accounts.tries(call))
     except accounts.AccountError as exc:
-        return None, None, ([accounts.unnamed(str(exc), call)], failure.POLICY)
+        return None, None, ([accounts.unnamed(str(exc), call)], failure.POLICY), None
     except audit.LockTimeout as exc:
-        return None, None, ([accounts.unnamed(str(exc), call)], exc.failure_class)
+        return None, None, ([accounts.unnamed(str(exc), call)], exc.failure_class), None
     kept.callback(password.zero)
     extra["credential_key_id"] = password.key_id
-    watch = account_watch(password)
+    # A key of WHOLE_KEYS is the key alone, a colon in it one of its bytes, so its watch is the whole key (token_watch),
+    # never the part after a colon, which could be one byte that matches any output by chance.
+    watch = token_watch(password) if kind in WHOLE_KEYS else account_watch(password)
     kept.callback(zero_token, watch)
-    return password, watch, None
+    decoded = None
+    if kind == accounts.SSH_KEY:
+        with memoryview(watch) as view:
+            decoded = accounts.b64url_into(view) or bytearray()
+        kept.callback(zero_token, decoded)
+        if not decoded:
+            return None, None, ([EMULATE_KEY_UNREAD], failure.POLICY), None
+    elif kind in WHOLE_KEYS:
+        decoded = watch.lower()
+        kept.callback(zero_token, decoded)
+    return password, watch, None, decoded
 
 
 def open_owner_password(call: dict[str, Any], signed_scope: dict[str, Any], kept: contextlib.ExitStack,
@@ -5003,35 +5838,38 @@ def open_owner_password(call: dict[str, Any], signed_scope: dict[str, Any], kept
     if "owner_account" not in call:
         return None, None, None
     opened: dict[str, Any] = {}
-    password, watch, unopened = open_password(dict(call, account=call["owner_account"]), signed_scope, kept, opened)
+    password, watch, unopened, _ = open_password(dict(call, account=call["owner_account"]), signed_scope, kept, opened)
     if unopened is None:
         extra["owner_credential_key_id"] = opened["credential_key_id"]
     return password, watch, unopened
 
 
-def open_passwords(call: dict[str, Any], signed_scope: dict[str, Any], kept: contextlib.ExitStack, extra: dict[str, Any]) -> tuple[
-        broker.Credential | None, bytearray | None, broker.Credential | None, bytearray | None, tuple[list[str], str] | None]:
+def open_passwords(call: dict[str, Any], signed_scope: dict[str, Any], kept: contextlib.ExitStack, extra: dict[str, Any],
+                   kind: str = accounts.PASSWORD) -> tuple[broker.Credential | None, bytearray | None, broker.Credential | None,
+                                                          bytearray | None, tuple[list[str], str] | None, bytearray | None]:
     """A sign-in call's password and watch (open_password), then a two-account read's owner's (open_owner_password),
     the owner's opened only once the account's was: both of them, and the first refusal or None. Two frames that name
     one user (same_user) are refused in OWNER_SAME_USER once both are open, before any container starts; both buffers
-    and both watches are still zeroed when `kept` closes. A swap, a seed, an upgrade or a signed-in workflow
+    and both watches are still zeroed when `kept` closes. `kind` is the account's credential kind, which open_password
+    opens, and the sixth value its decoded SSH key, None for a password; an owner is always a password (account_slots
+    refuses an owner_account on every row but a two-account read's). A swap, a seed, an upgrade or a signed-in workflow
     map opens neither until a done account call has shown each to work (accounts.unshown). A call whose steps hold the
     account's own password (step_holds_password) is refused once it is open, in WORKFLOW_STEP_PASSWORD."""
     try:
         unshown = accounts.unshown(call, signed_scope)
     except audit.LockTimeout as exc:
-        return None, None, None, None, ([accounts.unnamed(str(exc), call)], exc.failure_class)
+        return None, None, None, None, ([accounts.unnamed(str(exc), call)], exc.failure_class), None
     if unshown is not None:
-        return None, None, None, None, ([unshown], failure.POLICY)
-    password, watch, unopened = open_password(call, signed_scope, kept, extra)
+        return None, None, None, None, ([unshown], failure.POLICY), None
+    password, watch, unopened, decoded = open_password(call, signed_scope, kept, extra, kind)
     if unopened is not None:
-        return password, watch, None, None, unopened
+        return password, watch, None, None, unopened, decoded
     if password is not None and step_holds_password(call, password):
-        return password, watch, None, None, ([WORKFLOW_STEP_PASSWORD], failure.POLICY)
+        return password, watch, None, None, ([WORKFLOW_STEP_PASSWORD], failure.POLICY), decoded
     owner_password, owner_watch, unopened = open_owner_password(call, signed_scope, kept, extra)
     if unopened is None and password is not None and owner_password is not None and same_user(password, owner_password):
         unopened = ([OWNER_SAME_USER], failure.POLICY)
-    return password, watch, owner_password, owner_watch, unopened
+    return password, watch, owner_password, owner_watch, unopened, decoded
 
 
 def step_holds_password(call: dict[str, Any], password: broker.Credential) -> bool:
@@ -5095,10 +5933,59 @@ def passwords_in_output(watches: Sequence[bytearray | None], proc: subprocess.Co
     return TOKEN_WHOLE if TOKEN_WHOLE in hits else next((hit for hit in hits if hit is not None), None)
 
 
+def watched_hit(watch: bytearray, owner_watch: bytearray | None, decoded: bytearray | None,
+                proc: subprocess.CompletedProcess[bytes] | None, output_cap: int, stopping: bool, mem_cut: bool,
+                kind: str | None = accounts.SSH_KEY) -> str | None:
+    """The hit a call's output holds once the tool has returned, for each watch the call holds: TOKEN_WHOLE, TOKEN_TAIL
+    or None, and None when no container ran. The token's or the account's watch and a two-account read's owner's are
+    searched as passwords_in_output searches them, over the streams token_cut names cut; an emulate call's SSH key is
+    then searched in the form the tool holds it, `decoded` (ssh_key_hit), and a Caldera import's key or a
+    cloud token, of a `kind` in WHOLE_KEYS, as JSON may spell it (caldera_key_hit), unless a whole hit was found, and a
+    whole hit there wins a tail found before. Whatever the
+    search raises, the call's own watch and the decoded key are zeroed before this returns; the owner's watch is left
+    to `kept`, as before. _execute's watch block, kept here so _execute stays within its recorded length."""
+    try:
+        cut = token_cut(proc, output_cap, stopping, mem_cut) if proc is not None else (False, False)
+        hit = passwords_in_output((watch, owner_watch), proc, cut) if proc is not None else None
+        # A forged token that works holds the real token's payload segment, so it is watched too.
+        if hit != TOKEN_WHOLE and proc is not None:
+            hit = payload_hit(watch, proc, cut) or hit
+        # An SSH key is watched in the form the tool holds it too, and a whole hit wins a tail.
+        if hit != TOKEN_WHOLE and decoded is not None and proc is not None:
+            hit = (caldera_key_hit if kind in WHOLE_KEYS else ssh_key_hit)(decoded, proc, cut) or hit
+    finally:
+        zero_token(watch)
+        if decoded is not None:
+            zero_token(decoded)
+    return hit
+
+
+# The shortest payload segment of a token watched on its own: a shorter one is too likely to be chance.
+PAYLOAD_MIN = 16
+
+
+def payload_hit(watch: bytearray, proc: subprocess.CompletedProcess[bytes], cut: tuple[bool, bool]) -> str | None:
+    """Whether the tool's output holds the payload segment of a JSON Web Token `watch`, the bytes between its first and its
+    second dot, at least PAYLOAD_MIN long, as token_in_output tells: a null_sig or alg_none token the application takes
+    keeps the real token's payload, so a tool that printed one would leave a working credential.
+    None for a watch that is no such token. The copy it searches is zeroed before this returns."""
+    first = watch.find(b".")
+    second = watch.find(b".", first + 1) if first >= 0 else -1
+    if second - first - 1 < PAYLOAD_MIN:
+        return None
+    payload = watch[first + 1:second]  # one copy, a bytearray already, zeroed below
+    try:
+        return token_in_output(payload, proc, cut=cut)
+    finally:
+        zero_token(payload)
+
+
 def passwords_gone(call: dict[str, Any], signed_scope: dict[str, Any], extra: dict[str, Any], entries: Sequence[dict[str, Any]]) -> str | None:
     """accounts.gone_at_commit for the account's password, then for a two-account read's owner's, under the
-    commit's lock: the first refusal, or None when the chain still names both key ids live."""
-    gone = accounts.gone_at_commit(call["engagement"], call["account"], signed_scope, extra["credential_key_id"], entries, accounts.tries(call))
+    commit's lock: the first refusal, or None when the chain still names both key ids live. A cloud call's account is its
+    cloud_account, which cloud_target set from the signed row."""
+    account = call["cloud_account"] if call.get("lane") == "cloud-audit" else call["account"]
+    gone = accounts.gone_at_commit(call["engagement"], account, signed_scope, extra["credential_key_id"], entries, accounts.tries(call))
     if gone is None and "owner_credential_key_id" in extra:
         gone = accounts.gone_at_commit(call["engagement"], call["owner_account"], signed_scope, extra["owner_credential_key_id"], entries)
     # And the password shown to work is the one this commit sends: a key replaced since it was opened starts unshown.
@@ -5178,13 +6065,166 @@ def objects_refused(call: dict[str, Any], records: Sequence[dict[str, Any]]) -> 
     return None if wanted and [r.get("object") for r in records] == list(range(1, wanted + 1)) else OBJECTS_UNANSWERED
 
 
-def signin_failure(records: Sequence[dict[str, Any]]) -> tuple[str, str, str] | None:
-    """The fixed sentence, failure word and class (SIGNIN_FAILURES, UPGRADE_FAILURES) a sign-in call fails in when its
-    record carries an error word, or None for a record with none. The call fails once and files no sign-in record;
-    nothing retries it. Each parser gives an error only from its own word list, so the fault entry it falls back on is
-    never reached."""
+# The JSON escapes a reader turns into one byte by the letter after the backslash (json_folded): the solidus, the
+# quotation mark and the backslash into themselves, the five control letters into their controls.
+_JSON_ESCAPES = {ord("/"): ord("/"), ord('"'): ord('"'), ord("\\"): ord("\\"), ord("b"): 8, ord("f"): 12, ord("n"): 10,
+                 ord("r"): 13, ord("t"): 9}
+_HEX = {c: int(chr(c), 16) for c in b"0123456789abcdefABCDEF"}
+
+
+def _hex4(digits: memoryview) -> int:
+    """The number the four bytes `digits` spell as hexadecimal digits, or -1 when one is no such digit; json_folded
+    hands it four bytes alone."""
+    value = 0
+    for c in digits:
+        if (digit := _HEX.get(c)) is None:
+            return -1
+        value = value << 4 | digit
+    return value
+
+
+def json_folded(stream: bytes | bytearray) -> bytearray:
+    """`stream` as a JSON reader reads the text of its strings back, folded to lower case, in a new bytearray the caller
+    zeroes (caldera_key_hit): each escape turned into its byte, a \\u escape into the byte it names when that is ASCII
+    and into a zero byte, which no key holds, when it names any other or holds a byte that is no hex digit, and every
+    ASCII capital folded. An escape the stream's end cuts reads as nothing, so a cut stream's reading ends on its last
+    whole byte, where token_in_output looks for a tail. Bytes outside an escape are kept, so the result holds the text
+    of every string parse.caldera_import_v1 reads, folded as it folds a step's host and ability id. `stream` is read
+    through memoryview slices, and the work buffer is zeroed before this returns; a buffer it outgrew is freed unzeroed
+    and may hold decoded text, which `stream`, never zeroed either, holds as escapes."""
+    out = bytearray()
+    with memoryview(stream) as view:
+        at = 0
+        # A pass reads one escape, two bytes at the least, or ends the loop, so len(stream) passes always reach the end,
+        # and no slip in an advance below can spin the search on and fill the memory.
+        for _ in range(len(stream)):
+            if (slash := stream.find(b"\\", at)) < 0:
+                break
+            out += view[at:slash]
+            letter = stream[slash + 1] if slash + 1 < len(stream) else -1
+            if letter < 0 or (letter == ord("u") and slash + 6 > len(stream)):
+                at = len(stream)
+                break
+            if letter == ord("u"):
+                value = _hex4(view[slash + 2:slash + 6])
+                out.append(value if 0 <= value < 0x80 else 0)
+                at = slash + 6 if value >= 0 else slash + 2
+            else:
+                out.append(_JSON_ESCAPES.get(letter, 0))
+                at = slash + 2
+        out += view[at:]
+    folded = out.lower()
+    zero_token(out)
+    return folded
+
+
+def case_folded(stream: bytes | bytearray) -> bytearray:
+    """`stream` with every ASCII capital folded and nothing else changed, in a new bytearray the caller zeroes
+    (caldera_key_hit): the reading that finds a key sent back in another case where a backslash before it would take
+    its first byte as an escape's letter in json_folded's. The one copy made
+    on the way is zeroed."""
+    copy = bytearray(stream)
+    folded = copy.lower()
+    zero_token(copy)
+    return folded
+
+
+def caldera_key_hit(folded: bytearray, proc: subprocess.CompletedProcess[bytes], cut: tuple[bool, bool]) -> str | None:
+    """Whether the tool's output holds a Caldera key as a JSON reader would read it back or in another case, as
+    token_in_output tells: TOKEN_WHOLE when either stream, read with its escapes turned into bytes and its capitals
+    folded (json_folded) or with its capitals folded alone (case_folded), holds the key `folded` to lower case;
+    TOKEN_TAIL when a cut stream so read ends in its first bytes and neither reading holds it whole; else None. The raw
+    watch misses a key the server sent back escaped or in another case, which the
+    parser would read back and fold into a step's host or ability id; found here, it is withheld as the raw key is,
+    before either stream is stored or parsed. Every reading made is zeroed before this returns, though a later one
+    raised."""
+    readings: list[bytearray] = []
+    try:
+        for read in (json_folded, case_folded):
+            for stream in (proc.stdout or b"", proc.stderr or b""):
+                readings.append(read(stream))
+        hits = {token_in_output(folded, subprocess.CompletedProcess(proc.args, proc.returncode, readings[at], readings[at + 1]), cut=cut)
+                for at in (0, 2)}
+        return TOKEN_WHOLE if TOKEN_WHOLE in hits else TOKEN_TAIL if TOKEN_TAIL in hits else None
+    finally:
+        for reading in readings:
+            zero_token(reading)
+
+
+def ssh_key_hit(decoded: bytearray, proc: subprocess.CompletedProcess[bytes], cut: tuple[bool, bool]) -> str | None:
+    """Whether the tool's output holds an SSH key, as token_in_output tells: TOKEN_WHOLE for the whole key file
+    `decoded`, or one line of its base64 body after the first, whose bytes are the same for every unencrypted Ed25519
+    key, at least KEY_LINE_MIN long, found whole in either stream, with a carriage return or none, however the tool
+    ended its lines; TOKEN_TAIL for a cut stream ending in the file's first bytes, its lines ended as the file ends them
+    or by a line feed or both; else None. It reads `decoded` through
+    memoryview slices, and the copy it makes for the tail is zeroed before this returns (_respelled_hit)."""
+    hit = token_in_output(decoded, proc, cut=cut)
+    if hit == TOKEN_WHOLE:
+        return hit
+    streams = (proc.stdout or b"", proc.stderr or b"")
+    with memoryview(decoded) as key:
+        lines = []
+        start = 0
+        while (end := decoded.find(b"\n", start)) >= 0:
+            lines.append((start, end))
+            start = end + 1
+        lines.append((start, len(decoded)))
+        # A key stored with carriage return and line feed line ends, or with spaces or tabs after a line, holds them in
+        # the span: they are no part of the line, which a tool may print without them.
+        lines = [(a, a + _trimmed(decoded, a, b)) for a, b in lines]
+        body = [(a, b) for a, b in lines if not decoded.startswith(b"-----", a)][1:]
+        for a, b in body:
+            if b - a < KEY_LINE_MIN:
+                continue
+            with key[a:b] as line:
+                if any(line in stream for stream in streams):
+                    return TOKEN_WHOLE
+        # A stream cut inside the key ends in its first bytes as the tool wrote its line ends, which may not be the
+        # stored key's, so the tail is asked of the trimmed lines under each of the two.
+        for line_end in (b"\n", b"\r\n"):
+            hit = _respelled_hit(key, lines, line_end, proc, cut) or hit
+            if hit == TOKEN_WHOLE:
+                return hit
+    return hit
+
+
+def _trimmed(decoded: bytearray, a: int, b: int) -> int:
+    """The length of the line decoded[a:b] without the spaces, tabs and carriage returns at its end."""
+    while b > a and decoded[b - 1] in b" \t\r":
+        b -= 1
+    return b - a
+
+
+def _respelled_hit(key: memoryview, lines: list[tuple[int, int]], end: bytes, proc: subprocess.CompletedProcess[bytes],
+                   cut: tuple[bool, bool]) -> str | None:
+    """token_in_output for the key's `lines` joined by `end`. The one copy is made at its full size and written through
+    a memoryview, so none of it is moved or left behind, and it is zeroed whatever the search raises."""
+    form = bytearray(sum(b - a for a, b in lines) + len(end) * (len(lines) - 1))
+    try:
+        with memoryview(form) as into:
+            at = 0
+            for n, (a, b) in enumerate(lines):
+                if n:
+                    into[at:at + len(end)] = end
+                    at += len(end)
+                into[at:at + b - a] = key[a:b]
+                at += b - a
+        return token_in_output(form, proc, cut=cut)
+    finally:
+        zero_token(form)
+
+
+def signin_failure(records: Sequence[dict[str, Any]], field: str = "signins") -> tuple[str, str, str] | None:
+    """The fixed sentence, failure word and class (SIGNIN_FAILURES, UPGRADE_FAILURES, or WALK_FAILURES for the field
+    sign_in_walks) a sign-in call or a sign-in walk fails in when its record carries an error word, or None for a record
+    with none. The call fails once and files no record; nothing retries it. Each parser gives an error only from its own
+    word list, so the fault entry it falls back on is never reached."""
     word = next((r.get("error") for r in records if r.get("error") is not None), None)
-    return None if word is None else (SIGNIN_FAILURES | UPGRADE_FAILURES).get(word, SIGNIN_FAILURES["fault"])
+    if word is None:
+        return None
+    if field == "sign_in_walks":
+        return WALK_FAILURES.get(word, WALK_FAILURES["fault"])
+    return (SIGNIN_FAILURES | UPGRADE_FAILURES).get(word, SIGNIN_FAILURES["fault"])
 
 
 def signin_failed(result: Result, extra: dict[str, Any], records: Sequence[dict[str, Any]], failed: tuple[str, str, str]) -> None:
@@ -5195,6 +6235,92 @@ def signin_failed(result: Result, extra: dict[str, Any], records: Sequence[dict[
     result.status, result.reasons, extra["failure"], result.failure_class = "failed", [failed[0]], "harness" if failed[2] == failure.INFRA_FATAL else "tool_exit", failed[2]
     if "change_outcome" in extra:
         extra["change_outcome"] = changelog.outcome(extra["change_outcome"], result.responses, list(records))
+
+
+def jwt_stopped(result: Result, reason: str, prof: profile.Profile, proc: subprocess.CompletedProcess[bytes] | None,
+                values: dict[str, Any], extra: dict[str, Any]) -> list[str]:
+    """The reasons of a call whose tool exited non-zero: `reason` alone, or, for Knight's jwt_tool wrapper that stopped as
+    it says it does, exit 1 with one word of JWT_STOPS on standard error, `reason` with that word's sentence.
+    The lines it printed first stand, so the ones that parse as the call's own are filed as `result`'s
+    jwt_checks and counted: a forged token the application took is not lost because a later connection broke. The call
+    stays failed, and nothing the image wrote is quoted. The call reached no token scan's hit, which ends it earlier, and
+    a memory-killed call never comes here: nothing it wrote is parsed. The offline mode prints its one line last, so a stopped
+    offline call says its word alone and nothing it printed is parsed. `extra`, the run record's, names the parser and the
+    sandbox it ran in, as a done call's does. A fault of Knight's own sandbox is said as Knight's, never the output's."""
+    word = proc.stderr.decode("ascii", "replace") if proc is not None else ""
+    if (proc is None or prof.data.get("parser") not in ("jwt_tool_v1", "jwt_offline_v1") or proc.returncode != 1 or word[-1:] != "\n"
+            or word[:-1] not in JWT_STOPS):
+        return [reason]
+    said = f"{reason}: {JWT_STOPS[word[:-1]]}"
+    if prof.data.get("parser") == "jwt_offline_v1":
+        return [said]
+    entry = parsers.get("jwt_tool_v1")
+    extra["parser"], extra["parser_sandbox"] = entry.name, sandbox.backend()
+    try:
+        records = sandbox.parse(entry, proc.stdout)
+        parse.jwt_check(records, values.get("attack"), whole=False, rounds=jwt_rounds(values))
+        # A stop never follows the last line, and a word of JWT_UNSENT follows none: lines that say otherwise are no record.
+        if records and (word[:-1] in JWT_UNSENT or len(records) >= parse.JWT_SENDS[values["attack"]] * jwt_rounds(values)):
+            raise parse.ParseError("more lines than a run that stopped so can print")
+    except (sandbox.SandboxError, parsers.FieldError):
+        return [f"{said}; Knight could not parse what it printed before it stopped, so it is kept as evidence alone"]
+    except (parse.ParseError, sandbox.SandboxViolation):
+        return [f"{said}; what it printed before it stopped is not in its form, so none of it is kept as a record"]
+    if not records:
+        return [f"{said}; no forged token was answered"]
+    result.jwt_checks = [{"target": result.call["target"], **r} for r in records]
+    taken = f"; {JWT_TAKEN_STOPPED}" if any(r.get("matches_baseline") is True for r in records) else ""
+    return [f"{said}; {len(records)} of the {parse.JWT_SENDS[values['attack']] * jwt_rounds(values)} forged tokens were answered before it stopped, and those lines stand{taken}"]
+
+
+def jwt_rounds(values: dict[str, Any]) -> int:
+    """How many rounds a jwt_tool live call's `rounds` input asks: 1 or 3, or 0 for anything else, which parse.jwt_check
+    refuses."""
+    rounds = values.get("rounds", "1")
+    return int(rounds) if rounds in ("1", "3") else 0
+
+
+def directory_lines(records: list[dict[str, Any]]) -> list[str]:
+    """The lines beneath a done directory-paths call: its paths by id, the first DIRECTORY_SHOWN of them, and then always
+    what they do not say: none was tried, which relations of the data were not read, by name, and who was left out."""
+    *paths, end = records
+    lines = [f"{len(paths)} {'path' if len(paths) == 1 else 'paths'} to a computer as its administrator, worked out from the collected data and none tried"
+             + ("; one through a group that holds every account of a kind is a finding, see knight findings" if any(identity.directory_group(p["nodes"]) for p in paths) else "")
+             + "".join(f"; {DIRECTORY_CUT_WORDS[word]}" for word in end["cut"])]
+    for path in paths[:DIRECTORY_SHOWN]:
+        steps = "".join(f" {edge} {node}" for edge, node in zip(path["edges"], path["nodes"][1:], strict=True))
+        lines.append(f"  {path['nodes'][0]}{steps}")
+    if len(paths) > DIRECTORY_SHOWN:
+        lines.append(f"  and {len(paths) - DIRECTORY_SHOWN} more in the run record")
+    unread = f"not read, though the data holds it: {', '.join(end['not_read'])}" if end["not_read"] else "the data holds nothing Knight has a name for and did not read"
+    lines.append(f"{unread}. Only group membership and local administrators were followed, so an account with no path here is not shown to be safe")
+    for head, words in (("left out", DIRECTORY_COUNT_WORDS), ("taken in", DIRECTORY_TAKEN_WORDS)):
+        counted = [f"{end[key]} {said}" for key, said in words.items() if end[key]]
+        if counted:
+            lines.append(f"{head}: {'; '.join(counted)}")
+    return lines
+
+
+def key_lines(result: Any) -> list[str]:
+    """The one fixed line beneath a done jwt_tool offline call (JWT_KEY_LINES), and a done directory-paths call's paths with what it did
+    not read (directory_lines); none for any other call, an osint lookup's among them."""
+    if walked := getattr(result, "directory_paths", None):
+        return directory_lines(walked)
+    keys = getattr(result, "jwt_keys", None)
+    return [JWT_KEY_LINES[keys[0]["found"]]] if keys else []
+
+
+def jwt_filed(named: list[dict[str, Any]], extra: dict[str, Any], values: dict[str, Any], call: dict[str, Any], egress_port: int | None,
+              slots: dict[str, Any]) -> list[dict[str, Any]]:
+    """`named`, a done jwt_tool live call's records, with the run record's origin set: the
+    scheme and port the call asked, which token_check_slots held to the signed entry's, the check's id, and the SHA-256 of
+    that entry whole, rebuilt from the slots it filled (verify/identity.py check_sha256). A jwt record names no port and no
+    check, so an identity finding is placed and its check named by this (findings.candidate_identity), never by the path or
+    the canary themselves."""
+    entry = {"id": values.get("check"), "target": call.get("target"), "scheme": values.get("scheme"), "port": egress_port,
+             "path": slots.get("identity.path"), "canary": slots.get("identity.canary")}
+    extra["origin"] = {"scheme": values.get("scheme"), "port": egress_port, "check": values.get("check"), "check_sha256": identity.check_sha256(entry)}
+    return named
 
 
 def token_cut(proc: subprocess.CompletedProcess[bytes], output_cap: int, stopping: bool, mem_cut: bool) -> tuple[bool, bool]:
@@ -5216,7 +6342,8 @@ def token_cut(proc: subprocess.CompletedProcess[bytes], output_cap: int, stoppin
     return killed or len(proc.stdout or b"") > output_cap, killed or len(proc.stderr or b"") >= container.MAX_STDERR
 
 
-def token_in_output(watch: bytearray, proc: subprocess.CompletedProcess[bytes], cut: tuple[bool, bool] = (False, False)) -> str | None:
+def token_in_output(watch: bytearray, proc: subprocess.CompletedProcess[bytes] | subprocess.CompletedProcess[bytearray],
+                    cut: tuple[bool, bool] = (False, False)) -> str | None:
     """Which hit the tool's output holds: TOKEN_WHOLE when its standard output or standard error holds the token's raw
     bytes, TOKEN_TAIL when a stream `cut` names (stdout first, then stderr; token_cut) ends with its first bytes and
     neither holds it whole, and None for no hit.
@@ -5479,13 +6606,20 @@ RE_ROWS_FAILED = "knight-re's confinement rows failed inside this call, so no ca
 
 
 def required(call: dict[str, Any]) -> tuple[str, ...]:
-    """The fields `call` must hold: REQUIRED, with the artifact in place of the target for a call of lane re."""
-    return tuple("artifact" if f == "target" and call.get("lane") == profile.ARTIFACT_LANE else f for f in REQUIRED)
+    """The fields `call` must hold: REQUIRED, with the file it reads in place of the target for a call of a lane that reads one (profile.FILE_LANES)."""
+    lane = call.get("lane")
+    named = profile.FILE_LANES.get(lane) if isinstance(lane, str) else None
+    return tuple(named if f == "target" and named is not None else f for f in REQUIRED)
 
 
 def subject_problem(call: dict[str, Any]) -> str | None:
     """Why what `call` names cannot be what it is about, or None: a call of lane re names an artifact by its SHA-256 and
-    neither a target nor an address family, which only a call that connects has."""
+    neither a target nor an address family, which only a call that connects has, and a call of lane cluster-audit a recorded
+    cluster file the same way."""
+    if call.get("lane") == profile.CLUSTER_LANE:
+        if held := [f for f in ("target", "address_family") if f in call]:
+            return f"a call of lane {profile.CLUSTER_LANE} reads one recorded file on no network, so it names no {held[0]}"
+        return None if artifacts.SHA256.fullmatch(call["cluster_file"]) else "a call's cluster_file is a SHA-256: 64 lower-case hex digits"
     if call.get("lane") != profile.ARTIFACT_LANE:
         return None
     if held := [f for f in ("target", "address_family") if f in call]:
@@ -5496,7 +6630,9 @@ def subject_problem(call: dict[str, Any]) -> str | None:
 
 
 def artifact_input_refusal(prof: profile.Profile, values: dict[str, Any], call: dict[str, Any]) -> str | None:
-    """Why the profile's artifact input is not the artifact the call names and the gate judges, or None."""
+    """Why the profile's artifact input, or its recorded cluster file, is not the one the call names and the gate judges, or None."""
+    if prof.cluster_input is not None and values[prof.cluster_input] != call.get("cluster_file"):
+        return f"input {prof.cluster_input} names another recorded file than the call does; the two are one SHA-256"
     if prof.artifact_input is None or values[prof.artifact_input[0]] == call.get("artifact"):
         return None
     return f"input {prof.artifact_input[0]} names another artifact than the call does; the two are one SHA-256"
@@ -5517,12 +6653,12 @@ def artifact_member(prof: profile.Profile, call: dict[str, Any], reader: records
     return [(name, call["artifact"], data)], None
 
 
-def vm_prepare(target: str | None, extra: dict[str, Any]) -> tuple[str | None, tuple[list[str], str] | None]:
-    """For a call with no target, the generation of the knight-re instance it runs on, by the name its host gave it, and
+def vm_prepare(on_artifact: bool, extra: dict[str, Any]) -> tuple[str | None, tuple[list[str], str] | None]:
+    """For a call on a listed binary, the generation of the knight-re instance it runs on, by the name its host gave it, and
     why no call runs there, as (reasons, failure class), or None: a generation that cannot be read refuses as policy,
-    then the confinement rows are asked (vm_rows_refusal). Both come before any docker command. A call with a target
-    asks neither."""
-    if target is not None:
+    then the confinement rows are asked (vm_rows_refusal). Both come before any docker command. Any other call,
+    one with no target that reads a recorded file among them, asks neither."""
+    if not on_artifact:
         return None, None
     try:
         generation = vmstamp.read_generation()
@@ -5620,21 +6756,19 @@ def mark_vm_spent(result: Result, extra: dict[str, Any]) -> str | None:
 
 def early_refusal(prof: profile.Profile, values: dict[str, Any], call: dict[str, Any], scope: dict[str, Any],
                   reader: records.Reader | None, dry_run: bool) -> tuple[str, str] | None:
-    """The refusals _execute meets right after a call's key route, before any sealed record is read and any docker
+    """The refusals _execute meets right after a call's key is opened, before any sealed record is read and any docker
     command, with each one's failure class; None when there is none. First a browser map's relay refusals
-    (relay_refusal), and an artifact input that is not the call's artifact. Then a call that reads a finding, an
-    artifact, or an API mapper's script or page list, from sealed evidence with no reader unlocked for its engagement
-    (NO_READER, NO_ARTIFACT_READER, NO_MAP_READER): the run loop never unwraps a root or asks
+    (relay_refusal), and an artifact input that is not the call's artifact. Then a call that reads a finding, an API
+    mapper's script or page list, a stored capture, or an artifact, from sealed evidence (reads_sealed) with no reader
+    unlocked for its engagement (no_reader): the run loop never unwraps a root or asks
     for a passphrase, so Knight's own setup failed and no run credential counts the refusal (infra_fatal). It stands
     apart from _execute, so _execute stays within its recorded length."""
     if (relayed := relay_refusal(prof, values, call["lane"], scope, call.get("target"))) is not None:
         return relayed
     if (other := artifact_input_refusal(prof, values, call)) is not None:
         return other, failure.POLICY
-    reads = replays(prof) or maps_origin(prof) or prof.artifact_input is not None
-    if reads and not dry_run and not (reader is not None and reader.engagement == call["engagement"] and reader.unlocked):
-        words = NO_ARTIFACT_READER if prof.artifact_input is not None else NO_READER if replays(prof) else NO_MAP_READER
-        return words.format(engagement=call["engagement"]), failure.INFRA_FATAL
+    if reads_sealed(prof) and not dry_run and not (reader is not None and reader.engagement == call["engagement"] and reader.unlocked):
+        return no_reader(prof).format(engagement=call["engagement"]), failure.INFRA_FATAL
     return None
 
 
@@ -6243,8 +7377,9 @@ def unfilled_slot_reason(template: list[str], ai: dict[str, str], mcp: dict[str,
     """Why a call whose command line `template` names an ai, mcp or api slot that endpoint_slots left empty is refused,
     checked in that order, or None. Then the slots the entry slots fill or refuse first, each this check's backstop:
     {ai.brief}, which brief_slots fills (NO_BRIEF_SLOT), {ai.obtain_form}, which obtain_slots fills (NO_OBTAIN), and a
-    confirm slot, which confirm_slots fills (NO_CONFIRM_SYSTEM). A slot left unfilled would reach the container as its
-    own braces."""
+    confirm slot, which confirm_slots fills (NO_CONFIRM_SYSTEM), an account or emulate slot, which account_slots fills
+    (ACCOUNT_SLOT_UNFILLED), and an identity slot, which token_check_slots fills (NO_TOKEN_CHECK). A slot left unfilled
+    would reach the container as its own braces."""
     for filled, names, reason in ((ai, profile.AI_SLOTS, NO_AI_ENDPOINT), (mcp, profile.MCP_SLOTS, NO_MCP_SERVER),
                                   (api, profile.API_SLOTS, NO_API_DEFINITION)):
         if not filled and any((m := profile.SLOT.match(arg)) and m.group(1) in names for arg in template):
@@ -6256,6 +7391,10 @@ def unfilled_slot_reason(template: list[str], ai: dict[str, str], mcp: dict[str,
         return NO_OBTAIN
     if left & profile.CONFIRM_SLOTS:
         return NO_CONFIRM_SYSTEM
+    if left & (profile.ACCOUNT_SLOTS | profile.EMULATE_SLOTS):
+        return ACCOUNT_SLOT_UNFILLED
+    if left & profile.IDENTITY_SLOTS:
+        return NO_TOKEN_CHECK
     return None
 
 
@@ -6473,12 +7612,45 @@ def entry_slots(prof: profile.Profile, values: dict[str, Any], call: dict[str, A
                 verified_scope: dict[str, Any]) -> dict[str, str]:
     """The slots the harness fills from the signed scope entries the call's inputs name: a confirm call's system
     (confirm_slots, first, so a confirm call is refused in its own words), the objective (objective_slots, given the
-    ai_endpoints id the harness set on the call, for its notebook checks), the brief (brief_slots) and the obtain form
-    (obtain_slots), each {} for a profile or a call that names none. Each refuses, as profile.ProfileError in fixed
-    words, before anything is claimed or started."""
+    ai_endpoints id the harness set on the call, for its notebook checks), the brief (brief_slots), the obtain form
+    (obtain_slots), a jwt_tool live call's token check (token_check_slots) and a capture call's interface and filter
+    (capture_slots), each {} for a profile or a call that
+    names none. Each refuses, as profile.ProfileError in fixed words, before anything is claimed or started."""
     return (confirm_slots(prof, values, call, egress_port, verified_scope)
             | objective_slots(prof, values, verified_scope, call.get("ai_endpoint"))
-            | brief_slots(prof, values, call, verified_scope) | obtain_slots(prof, values, verified_scope))
+            | brief_slots(prof, values, call, verified_scope) | obtain_slots(prof, values, verified_scope)
+            | token_check_slots(prof, values, call, egress_port, verified_scope)
+            | capture_slots(prof, values, call, verified_scope))
+
+
+def token_check_slots(prof: profile.Profile, values: dict[str, Any], call: dict[str, Any], egress_port: int | None,
+                      verified_scope: dict[str, Any]) -> dict[str, str]:
+    """{identity.path} and {identity.canary} (profile.IDENTITY_SLOTS) for a call of a profile with a token_check_ref
+    input, from the one token_checks entry of the signed scope with the id that input names, whose target is the call's
+    target as the gate reads it (gate_canonical); {} for a profile with no such input.
+
+    `values` is prof.values of the call's inputs, so a named id already full matched profile.TOKEN_CHECK_ID. A call
+    that names none, a scope whose token_checks scope.token_check_problem refuses, no entry or several with the id, and
+    an entry for another target are refused in NO_TOKEN_CHECK. A call whose scheme input is not the entry's, or whose
+    `egress_port`, the one port the guard opens, is not, is refused in TOKEN_CHECK_ELSEWHERE: the operator's token goes
+    where the signer wrote and nowhere else. A target off the spelling the gate reads is refused in
+    TOKEN_CHECK_SPELLING, since the wrapper takes no other and would refuse one only once the token is spent. The
+    two values go into the command line, so args_sha256 binds them, and no text the call wrote reaches the request.
+    """
+    names = [name for name, spec in prof.data["inputs"].items() if spec["type"] == "token_check_ref"]
+    if not names:
+        return {}
+    named, entries, target = values.get(names[0]), verified_scope.get("token_checks"), call.get("target")
+    found = [e for e in entries if isinstance(e, dict) and e.get("id") == named] if isinstance(entries, list) and named is not None else []
+    if (len(found) != 1 or scope.token_check_problem(verified_scope) is not None or not isinstance(target, str)
+            or found[0].get("target") != gate_canonical(target)):
+        raise profile.ProfileError(NO_TOKEN_CHECK)
+    entry = found[0]
+    if target != entry["target"]:
+        raise profile.ProfileError(TOKEN_CHECK_SPELLING)
+    if values.get("scheme") != entry["scheme"] or type(egress_port) is not int or egress_port != entry["port"]:
+        raise profile.ProfileError(TOKEN_CHECK_ELSEWHERE)
+    return {"identity.path": entry["path"], "identity.canary": entry["canary"]}
 
 
 def confirm_slots(prof: profile.Profile, values: dict[str, Any], call: dict[str, Any], egress_port: int | None,
@@ -6988,27 +8160,27 @@ def document_slots(prof: profile.Profile, template: list[str], values: dict[str,
 def _token_exits(
     call: dict[str, Any], extra: dict[str, Any], argv: list[str], proc: subprocess.CompletedProcess[bytes] | None, hit: str | None,
     mem_verdict: MemoryVerdict | None, mem_record: container.MemoryRecord | None, mem_started: bool | None,
-    *, account: dict[str, str], capture: FramedCapture | None, output_cap: int,
+    *, kind: str | None, capture: FramedCapture | None, output_cap: int,
     cut_caps: dict[str, int], cut_by: str | None, declared: dict[str, int], relay: relaycall.Report | None,
 ) -> Result | None:
     """The exits of a token call the run did not stop, which _execute asks once, after the token scan and the stop's own
     exits: the failed Result, its record written with `extra`, or None for a clean call, which goes on to the shared done
-    path. `hit` is passwords_in_output's kind, and the memory verdict, its record and whether the tool started are the
+    path. `hit` is passwords_in_output's word, `kind` is the kind of secret the call signed in with, None for none, and the memory verdict, its record and whether the tool started are the
     ones _execute weighed before the scan."""
-    # A token call the run did not stop goes through the key route's exits in order: the
+    # A token call the run did not stop goes through the token's own exits in order: the
     # whole token, then the cap exit with the tail words and the verdict's facts, then the tail block. A token call
     # never runs behind the proxy, so it meets no proxy branch below; it meets its cap here and never
     # falls into the other calls' cap check. A clean token call, its token nowhere in the output and under its cap,
     # falls through to the shared done path, which weighs the verdict once more and files done or failed as any
     # call's.
     if hit == TOKEN_WHOLE:
-        result = Result("failed", call, reasons=[leak_words(TOKEN_WHOLE, bool(account)), *_verdict_facts(mem_verdict)], argv=argv, exit_code=proc.returncode if proc is not None else None, failure_class=failure.TOOL)
+        result = Result("failed", call, reasons=[leak_words(TOKEN_WHOLE, kind), *_verdict_facts(mem_verdict)], argv=argv, exit_code=proc.returncode if proc is not None else None, failure_class=failure.TOOL)
         extra["failure"] = "key_in_output"
         if mem_verdict is not None and mem_verdict.outcome == "unknown":
             result.detail = _unreadable_detail(mem_record)
         result.record = write_record(result, extra)
         return result
-    tail_words = [leak_words(hit, bool(account))] if hit else []
+    tail_words = [leak_words(hit, kind)] if hit else []
     # A framed call's capture handed its stdout on and kept none, so its size is what the capture read.
     if (len(proc.stdout) if capture is None else capture.seen) > output_cap:
         facts = _verdict_facts(mem_verdict)
@@ -7055,7 +8227,7 @@ def _token_exits(
             result.failure_class = failure.INFRA_TRANSIENT
         elif proc.returncode != 0:
             reason, extra["failure"] = over_the_cap(proc.returncode, proc.stdout, relay,
-                                                    _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared, mem_started))
+                                                    _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared, mem_started, call["tool"]))
             result.reasons = [reason, *tail_words]
             result.failure_class = failure.INFRA_TRANSIENT if _docker_own(proc.returncode, mem_started) else failure.TOOL
         else:
@@ -7065,6 +8237,439 @@ def _token_exits(
         result.record = write_record(result, extra)
         return result
     return None
+
+
+# The lane whose calls name a capture sensor and a keep word (catalog: tshark's and Zeek's lane), and the one tool of it
+# whose evidence is a capture another call may read (capture_member).
+CAPTURE_LANE = daemons.CAPTURE
+CAPTURE_TOOL = daemons.CAPTURE_TOOL
+# Why a capture call is refused before it is asked of the gate or starts anything.
+CAPTURE_BY_NAME = ("a capture call names an address on the segment, never a name: it records the segment and connects to nothing, "
+                   "so a name would only be looked up for nothing")
+CAPTURE_INTERFACE = "the signed scope's capture sensor names an interface that is not one network interface's plain name; correct it and sign the scope again"
+NO_CAPTURE_SEGMENT = ("no capture segment of the signed scope holds this call's address, is recorded by the sensor the call names and has "
+                      "the owner's consent for the keep word it asks for, so there is nothing it may record")
+CAPTURE_EXCLUDED_NAME = ("the signed scope excludes {entry}, which is no address or range, and a capture can leave out only "
+                         "addresses, so that host's traffic would be recorded; sign a scope for the capture alone, which excludes "
+                         "the host's addresses in place of its name")
+CAPTURE_LESS_NAME = ("the signed scope lists the capture segment {entry}, whose owner agreed to less than this call keeps or to nothing, and which is no "
+                     "address or range, so its traffic with this segment cannot be left out; write the segment as its addresses and sign the scope again")
+SENSOR_IS_LANES = ("the capture sensor's docker context reaches the lanes daemon, and nothing but capture runs on a sensor; give the "
+                   "sensor a daemon of its own (decision 0007)")
+SENSOR_ANOTHER = ("the docker context of the capture sensor {name} reaches a Docker daemon whose id is not the daemon_id the signed scope gives the "
+                  "sensor, so it may be another machine and nothing was started there; point the context at the sensor, or sign the scope again "
+                  "with the id docker info prints there")
+SENSOR_ROOTLESS = ("a capture call needs a daemon that reports it is not rootless: the Docker daemon {name} at {host} does not, and a "
+                   "rootless daemon's host network is its own, so the capture would record nothing and look clean (decision 0007)")
+# A segment or an excluded entry that is an address or a range, the only kinds a capture filter can name.
+ADDRESS_TEXT = re.compile(r"[0-9A-Fa-f:.]+(?:/[0-9]{1,3})?")
+
+
+def _range(entry: object) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    """The range a scope entry names, one address as a range of itself, or None for a name or anything else. Its text is
+    held to ADDRESS_TEXT first, so no other character of an entry can reach a capture filter."""
+    if not isinstance(entry, str) or not ADDRESS_TEXT.fullmatch(entry):
+        return None
+    try:
+        net = ipaddress.ip_network(entry if "/" in entry else addresses.canonical(entry), strict=False)
+    except (ValueError, addresses.AddressError):
+        return None
+    # An IPv6 range that stands for IPv4 addresses is that IPv4 range, as the gate reads it, so an exclusion written so
+    # is left out of an IPv4 segment's capture too.
+    mapped = net.network_address.ipv4_mapped if isinstance(net, ipaddress.IPv6Network) and net.prefixlen >= 96 else None
+    return net if mapped is None else ipaddress.ip_network(f"{mapped}/{net.prefixlen - 96}")
+
+
+def capture_agreed(values: dict[str, Any], verified_scope: dict[str, Any]) -> list[Any]:
+    """The segments whose owner consented to as much of each packet as a capture call with these inputs keeps."""
+    given = verified_scope.get("capture_consent")
+    return [c.get("segment") for c in (given if isinstance(given, list) else []) if isinstance(c, dict)
+            and (values["keep"] == scope.CAPTURE_KEEP_DEFAULT or c.get("keep", scope.CAPTURE_KEEP_DEFAULT) == values["keep"])]
+
+
+def capture_recorded(values: dict[str, Any], target: str, verified_scope: dict[str, Any],
+                     segments: Sequence[str]) -> dict[str, ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """The segments of a sensor's `segments` a capture call on the address `target` records, each with its range: those the scope lists, that hold the
+    address and whose owner agreed (capture_agreed)."""
+    ip, listed, allowed = ipaddress.ip_address(target), verified_scope.get("capture"), capture_agreed(values, verified_scope)
+    return {seg: net for seg in segments if isinstance(listed, list) and seg in listed and seg in allowed
+            and (net := _range(seg)) is not None and net.version == ip.version and ip in net}
+
+
+def capture_slots(prof: profile.Profile, values: dict[str, Any], call: dict[str, Any], verified_scope: dict[str, Any]) -> dict[str, str]:
+    """The interface a capture call records and its capture filter (profile.SENSOR_SLOTS), or {} for any other profile.
+
+    Both come from the signed scope and neither from the call: the interface from the one
+    `capture_sensors` entry the call's `sensor` input names, and the filter from the ranges of the segments that hold
+    the call's address, that this sensor lists and whose owner consented to the call's keep word, the same three the
+    gate asks for. So a sensor that lists a second segment records none of it on this call. Traffic to or from an
+    excluded address or range is left out of the filter, wherever the address lies; while the scope excludes a name, which has no address here to
+    leave out, every capture is refused (CAPTURE_EXCLUDED_NAME). So is the traffic of every other listed segment whose
+    owner agreed to less than this call keeps, or to nothing: a packet between the two would else be kept at this
+    segment's word (CAPTURE_LESS_NAME for a name). The filter ends by leaving out every frame with a
+    virtual network tag: the kernel lifts the tag before it filters, so on a port that carries several networks the
+    addresses alone would match another network that uses the same range, whose owner agreed to nothing. `vlan` stands last,
+    since every word after it reads a packet's fields four bytes on. They are filled before args_sha256 is taken, so an
+    approval covers this interface and this filter.
+
+    An address, never a name, is what the call names, and the run loop's own checks of that address stay as they are for
+    every call: the operator's own machine and Knight's own networks are still refused, so a call names another host on
+    the segment than the machine Knight runs on. Each refusal is a profile.ProfileError, before the gate is asked.
+    """
+    if not profile.records_traffic(prof.data):
+        return {}
+    try:
+        _, interface, segments, _ = daemons.sensor_entry(values["sensor"], verified_scope)
+        target = addresses.canonical(gate_canonical(str(call.get("target"))))
+    except (daemons.DaemonError, addresses.AddressError) as exc:
+        raise profile.ProfileError(str(exc)) from exc
+    if not scope.SENSOR_INTERFACE.fullmatch(interface):
+        raise profile.ProfileError(CAPTURE_INTERFACE)
+    if not gate.is_ip_literal(target):
+        raise profile.ProfileError(CAPTURE_BY_NAME)
+
+    def rows(name: str) -> list[Any]:
+        value = verified_scope.get(name)
+        return value if isinstance(value, list) else []
+
+    ip = ipaddress.ip_address(target)
+    listed = rows("capture")
+    allowed = capture_agreed(values, verified_scope)
+    held = set(capture_recorded(values, target, verified_scope, segments).values())
+    if not held:
+        raise profile.ProfileError(NO_CAPTURE_SEGMENT)
+    unread = [entry for entry in rows("excluded") if _range(entry) is None]
+    if unread:
+        raise profile.ProfileError(CAPTURE_EXCLUDED_NAME.format(entry=json.dumps(unread[0])))
+    less = [seg for seg in listed if seg not in allowed]
+    if named := [seg for seg in less if _range(seg) is None]:
+        raise profile.ProfileError(CAPTURE_LESS_NAME.format(entry=json.dumps(named[0])))
+    out = {net for entry in [*rows("excluded"), *less] if (net := _range(entry)) is not None and net.version == ip.version}
+    within = " or ".join(sorted(f"net {net}" for net in held))
+    but = f" and not ({' or '.join(sorted(f'net {net}' for net in out))})" if out else ""
+    return {"sensor.interface": interface, "sensor.filter": f"({within}){but} and not vlan"}
+
+
+# Where the sensor interface's own addresses come from, as the capture record names it (`sensor_addresses_from`). The
+# in-image wrapper does not read them yet: the probe of what it can read has not run.
+# Until then the list is the stand-in's, which names none, and the record says so, so no reader takes it as read.
+SENSOR_ADDRESSES_STAND_IN = "stand-in, not yet read from the wrapper"
+# What the run record's `egress` says of a call with no network at all, in the one shape both kinds write: a
+# `network: none` profile (_road) and one that reads a stored recording, as a Zeek parse does (record_egress).
+NO_NETWORK_EGRESS = {"network": container.NONE, "allowed": None, "port": None}
+
+
+def sensor_addresses(slots: dict[str, str], values: dict[str, Any]) -> tuple[list[str], str]:
+    """The addresses of the sensor's interface, and where the list came from. A stand-in until the wrapper reads them:
+    it names no address, and says it is the stand-in. The
+    capture lane sets aside every login with an end at a listed address and counts it aloud (findings.capture_ours), so
+    the machine Knight runs on, which a local sensor's interface belongs to, is never a client's server or client. Tests
+    fill it through their own fixture."""
+    return [], SENSOR_ADDRESSES_STAND_IN
+
+
+def capture_facts(slots: dict[str, str], values: dict[str, Any]) -> dict[str, Any]:
+    """What a capture call's run record says of how it records, as `capture`: the sensor, its interface, the filter, the
+    keep word, `guarded` false, since no egress guard holds a container on its host's own network,
+    and the interface's own addresses with where they came from (sensor_addresses, a stand-in until the wrapper reads them); {} for every
+    other call, whose record keeps its shape."""
+    if "sensor.interface" not in slots:
+        return {}
+    own, came_from = sensor_addresses(slots, values)
+    return {"capture": {"sensor": values["sensor"], "interface": slots["sensor.interface"], "filter": slots["sensor.filter"],
+                        "keep": values["keep"], "guarded": False, "sensor_addresses": own, "sensor_addresses_from": came_from}}
+
+
+# What ended a capture (capture_end), and why a capture with no record is a failure of the tool.
+CAPTURE_ENDS = ("duration", "size", "early")
+NO_RECORDING = "the capture tool finished and wrote no recording, so nothing says what crossed the segment"
+NOT_THE_KEEP_WORDS_LENGTH = "the recording was made at another snapshot length than the call's keep word sets, so nothing from it is used or kept"
+
+
+def capture_end(size: int, seconds: Any, values: dict[str, Any]) -> str:
+    """What ended a capture whose file holds `size` bytes and whose container ran `seconds`: `size` when the file reached
+    dumpcap's size stop, `duration` when the container ran as long as the call's stop_after asked, and `early` for
+    neither, as when the interface went down, which dumpcap says only on standard error and still exits 0 for. So a
+    recording that covers less time than its call asked for never reads as one that covered it all."""
+    if size >= profile.CAPTURE_STOP_KB * 1000:
+        return "size"
+    asked = str(values.get("stop_after")).partition(":")[2]
+    return "duration" if asked.isdigit() and isinstance(seconds, (int, float)) and seconds >= int(asked) else "early"
+
+
+def file_capture(result: Result, extra: dict[str, Any], named: list[dict[str, Any]], values: dict[str, Any], size: int, framed: FramedCapture | None = None) -> None:
+    """File a capture call's one record in `captures` and say in the record's `capture` what ended it (capture_end).
+
+    A capture with no record fails as the tool's: dumpcap writes its headers even when no packet crossed. So does one
+    whose file names another snapshot length than the call's keep word sets (profile.CAPTURE_SNAPLEN), since the owner's
+    consent covers that much of each packet and no more; the parser has already held every packet to the length named.
+    `tested` is false for a capture that saw no packet: its filter leaves out every frame with a virtual network tag, so an
+    empty recording says nothing of the segment.
+
+    The recording takes its name in the evidence store here and nowhere before (`framed`): one the parser or this check
+    refuses may hold more of each packet than its owner agreed to, so it is not kept."""
+    held = profile.CAPTURE_SNAPLEN.get(str(values.get("keep")))
+    why = NO_RECORDING if len(named) != 1 else NOT_THE_KEEP_WORDS_LENGTH if str(named[0].get("snaplen")) != held else None
+    if why is not None:
+        result.status, result.failure_class, result.reasons = "failed", failure.TOOL, [why]
+        extra["failure"] = "parser"
+        return
+    result.captures = named
+    if framed is not None and result.evidence_sha256 is None:
+        extra["members"] = framed.link()
+        result.evidence_sha256 = extra["members"][0]["sha256"]
+    extra["capture"] = {**(extra.get("capture") or {}), "ended": capture_end(size, extra.get("seconds"), values),
+                        "tested": bool(named[0].get("packets"))}
+
+
+# What Zeek's own script, containers/zeek/knight_rows.zeek, exits with, and what each says. Either ends a call that
+# reads a stored recording before a row the parser would refuse is written, so neither is a fault of the parser or of
+# the recording's parse: 40 before its rows pass zeek_v1's caps, and 41 when a connection inside a tunnel is seen though
+# every tunnel analyzer is off. The script's constants too_much_exit and tunnel_exit hold the same numbers.
+ZEEK_TOO_MUCH_EXIT, ZEEK_TUNNEL_EXIT = 40, 41
+READ_EXITS = {
+    ZEEK_TOO_MUCH_EXIT: "the recording holds more than Knight reads: Zeek stopped before its rows passed what zeek_v1 takes, so none is kept",
+    ZEEK_TUNNEL_EXIT: ("a tunnel wall ended the run: Zeek saw a connection inside a tunnel, whose addresses are off the segment, "
+                       "so none of its rows is kept"),
+}
+# Why the rows of a call that reads a stored recording are refused when one names no end on the call's capture segment.
+# Fixed words, since a row's addresses are what a stranger sent.
+TRAFFIC_OFF_SEGMENT = "a Zeek row names a connection with no end on the call's capture segment"
+# The same rule's words for a row with an end on an address the scope in force excludes, or on a segment whose owner agreed
+# to less: the capture's filter left both out, so only a scope signed anew since the capture names one, and the refusal is
+# the operator's, never the target's.
+TRAFFIC_EXCLUDED_ROW = ("a Zeek row names a connection with an end on an address the signed scope now excludes, or on a segment whose "
+                        "owner agreed to less than this recording keeps, which the capture's filter left out, so the scope was signed "
+                        "anew since the capture and no Zeek row is kept")
+# The same rule's words for a scope whose exclusions, or a segment whose owner agreed to less, name a host by a name, which
+# has no address to compare.
+TRAFFIC_EXCLUDED_NAME = "the signed scope excludes a host by a name, which has no address to compare, so no Zeek row is kept"
+TRAFFIC_LESS_NAME = ("the signed scope lists a capture segment by a name whose owner agreed to less than this recording keeps, "
+                     "so no Zeek row is kept")
+# Why Zeek's rows are refused when nothing shows Zeek read the whole recording the call named: the capture's
+# own record is not there to count against, or Zeek's last row counts other packets than that record.
+ZEEK_NO_CAPTURE = "no finished capture record of this engagement holds the recording Zeek read, so nothing counts its packets"
+# Until a probe shows that Zeek's raw_packet counts what tshark_v1 counts, a difference is not
+# known to be Knight's fault or the target's, so the words say only that the counts differ, and no row is kept.
+ZEEK_PACKETS_DIFFER = "Zeek's last row counts other packets than the capture's own record: the counts differ, and no row is kept"
+# The link types, as the capture's own record names them (parse.tshark_v1's link_type), whose packets Zeek has been
+# shown to read into rows: Ethernet (1). Zeek counts a packet of a link type it does not open, prints no row and no
+# error, and its last row agrees with the record, so an empty answer would read as "nothing found" when nothing was
+# read. A type joins this list once a probe shows Zeek's rows of a recording of it.
+ZEEK_LINK_TYPES = frozenset({1})
+ZEEK_LINK_TYPE = "the recording is of a link type Zeek has not been shown to read, so an empty answer is no sign of nothing found, and no Zeek row is kept"
+# What a call that reads a stored recording says when it exits 0 with words on its standard error:
+# Zeek writes a fault of its script there and goes on, so a row may be missing, and none is kept. Docker writes its
+# own warnings to the same stream, such as one on a kernel with no swap limit, and that fails the call too, in these
+# words, which name Zeek though Docker spoke: the stream is kept as its hash alone, so the words cannot tell the two
+# apart, and the first live run on the sensor shows whether its daemon says anything there.
+READ_SPOKE = ("Zeek wrote to its standard error, where it reports a fault of its script or of the recording and reads on, "
+              "so a row may be missing and none is kept")
+
+
+class OwnRefusal(parse.ParseError):
+    """A refusal of Zeek's rows that no packet a stranger sends is known to cause, so it is never counted as the
+    target's: the capture's own record missing, or of a link type Zeek is not shown to read, and a scope in force that
+    names a host or a segment by a name. Other packets than Zeek's last row counts are not known
+    to be anyone's doing until a probe has read a frame Zeek may not count, such as one with a broken head, and are
+    filed as Knight's own meanwhile (ZEEK_PACKETS_DIFFER). Its words are fixed and quote nothing, so _execute's clause
+    for it gives them as the reason, with its class, and `harness` as the failure whatever the class:
+    neither Knight's own fault nor a signed scope's own rule is the target's doing, and `harness` is a
+    word run.FAILURES holds that graph.COUNTED_FAILURES and rules/caps.py COUNTED leave out, so no job is counted as
+    failing for it. A row off the segment stays a plain ParseError, the parser's."""
+
+    def __init__(self, words: str, failure_class: str) -> None:
+        super().__init__(words)
+        self.failure_class = failure_class
+
+
+def read_exit(code: int, capture: FramedCapture | None) -> str | None:
+    """The reason for a call that reads a stored recording (_exit_reason's `reads`) whose tool chose exit `code` itself
+    (READ_EXITS), or None.
+
+    Only the in-image wrapper's frames can show that Zeek chose the code: the stream verified to an end of that status
+    with no kill, or its one member came as an empty frame measuring it (as _framed_started reads them). Any other
+    shape, and any other code, keeps _exit_reason's words."""
+    if code not in READ_EXITS or capture is None or capture.fault is not None:
+        return None
+    end = capture.end
+    chose = (capture.error is None and end is not None and end.status == code and not end.kill) or (
+        capture.error is not None and capture.error.reason == "empty" and capture.error.exit_status == code)
+    return f"tool exited with {code} ({READ_EXITS[code]})" if chose else None
+
+
+def traffic_on_segment(records: list[dict[str, Any]], call: dict[str, Any], verified_scope: dict[str, Any], keep: Any) -> None:
+    """Refuse (parse.ParseError, in fixed words) the rows Zeek read unless each has one end on a capture segment of the
+    signed scope that holds the call's target, and neither end on an address or range the scope excludes, nor on a
+    capture segment whose owner agreed to less than `keep`, the keep word the recording was made at.
+
+    One end, not both: the capture's filter keeps any packet with one end on the segment, so a row of a connection to
+    the world outside is a row of the segment. The rest is capture_slots's rule asked again of the scope in force now,
+    since a scope signed anew between the capture and this call may exclude more: an excluded address, and
+    a listed segment whose owner agreed to less than this recording keeps, or to nothing, were left out of the capture's
+    filter, so a row that names one is not kept, and its refusal is the operator's (OwnRefusal, TRAFFIC_EXCLUDED_ROW), since
+    only a scope signed anew since the capture can name one: no packet can. A row with no end on the segment is the one
+    the target's packets can cause, and stays a plain ParseError. An exclusion or such a segment that is a name has no
+    address to compare, so the rows are refused whole, as the capture itself would be.
+    """
+    try:
+        target = ipaddress.ip_address(addresses.canonical(gate_canonical(str(call.get("target")))))
+        ends = [[ipaddress.ip_address(str(record.get(key))) for key in ("orig_address", "resp_address")] for record in records]
+    except (ValueError, addresses.AddressError) as exc:
+        raise parse.ParseError(TRAFFIC_OFF_SEGMENT) from exc
+
+    def rows(name: str) -> list[Any]:
+        value = verified_scope.get(name)
+        return value if isinstance(value, list) else []
+
+    allowed = [c.get("segment") for c in rows("capture_consent") if isinstance(c, dict)
+               and (keep == scope.CAPTURE_KEEP_DEFAULT or c.get("keep", scope.CAPTURE_KEEP_DEFAULT) == keep)]
+    less = [seg for seg in rows("capture") if seg not in allowed]
+    if [entry for entry in rows("excluded") if _range(entry) is None]:
+        raise OwnRefusal(TRAFFIC_EXCLUDED_NAME, failure.OPERATOR)
+    if [seg for seg in less if _range(seg) is None]:
+        raise OwnRefusal(TRAFFIC_LESS_NAME, failure.OPERATOR)
+    segments = [net for seg in rows("capture") if seg in allowed and (net := _range(seg)) is not None
+                and net.version == target.version and target in net]
+    excluded = [net for entry in [*rows("excluded"), *less] if (net := _range(entry)) is not None]
+    for pair in ends:
+        if not any(end in net for end in pair for net in segments if end.version == net.version):
+            raise parse.ParseError(TRAFFIC_OFF_SEGMENT)
+        if any(end in net for end in pair for net in excluded if end.version == net.version):
+            # The capture's filter left these out, so no packet names one: the scope was signed anew since.
+            raise OwnRefusal(TRAFFIC_EXCLUDED_ROW, failure.OPERATOR)
+
+
+def traffic_held(kept: list[dict[str, Any]], call: dict[str, Any], prof: profile.Profile, values: dict[str, Any],
+                 verified_scope: dict[str, Any], output: bytes, reader: records.Reader | None) -> None:
+    """Refuse (parse.ParseError, in fixed words) Zeek's rows unless each stands on the call's segment under the scope in
+    force (traffic_on_segment, at the keep word the recording was made at) and Zeek read the whole recording the call
+    named: the packets its last row states (parse.zeek_end) are the packets the capture's own record counts, the record
+    of the finished tshark call capture_member opened the recording by, and that record names a link type
+    Zeek is shown to read (ZEEK_LINK_TYPES). A profile that reads no recording, or a run with no reader of the
+    engagement, has no such record, and its rows are refused. Each refusal but a row off the segment is Knight's own or
+    the operator's (OwnRefusal): the record is checked first, since the keep word the rows are held at is its own."""
+    name = next((k for k, spec in prof.data["inputs"].items() if spec.get("type") == "capture_ref"), None)
+    try:
+        found = stored_capture(call, values[name], reader) if name is not None and reader is not None else None
+    except records.RecordError as exc:
+        raise OwnRefusal(ZEEK_NO_CAPTURE, failure.INFRA_FATAL) from exc
+    if found is None:
+        raise OwnRefusal(ZEEK_NO_CAPTURE, failure.INFRA_FATAL)
+    if found[1]["captures"][0].get("link_type") not in ZEEK_LINK_TYPES:
+        raise OwnRefusal(ZEEK_LINK_TYPE, failure.OPERATOR)
+    traffic_on_segment(kept, call, verified_scope, (found[1].get("capture") or {}).get("keep"))
+    if parse.zeek_end(output)["packets"] != found[1]["captures"][0].get("packets"):
+        raise OwnRefusal(ZEEK_PACKETS_DIFFER, failure.INFRA_FATAL)
+
+
+def call_daemon(prof: profile.Profile, call: dict[str, Any], verified_scope: dict[str, Any], cls: str = "") -> daemons.Daemon:
+    """The daemon the call's containers run on: the sensor's own for a capture call (daemons.sensor), with no fallback,
+    and daemons.for_call's, by the lane and the class `cls` the gate judged the call by, for every other.
+
+    A sensor whose context reaches the lanes daemon is refused, since the gate knows that daemon by the name "lanes" and
+    could not keep other work off it. The one exception is a CI runner beside its root-owned marker, whose one daemon
+    stands in for the sensor (beside_ci_marker), as it stands in for knight-net."""
+    if not profile.records_traffic(prof.data):
+        return daemons.for_call(call["lane"], verified_scope, cls)
+    found = daemons.sensor(call["inputs"]["sensor"], verified_scope).daemon
+    if daemons.one_socket(found.host, of_lanes(lambda lanes: lanes.host)) and not beside_ci_marker():
+        raise daemons.DaemonError(SENSOR_IS_LANES)
+    return found
+
+
+def of_lanes(read: Callable[[daemons.Daemon], str]) -> str:
+    """What `read` says of the lanes daemon, which a sensor's is told apart from. A Docker program or a settings file that
+    cannot be opened is a DaemonError, so a capture is refused and never ends in a traceback."""
+    try:
+        return read(daemons.lanes())
+    except OSError as exc:
+        raise daemons.DaemonError(f"the lanes daemon cannot be asked who it is ({exc.strerror or type(exc).__name__}), so nothing tells it from the capture sensor's") from exc
+
+
+def sensor_identity(prof: profile.Profile, call: dict[str, Any], verified_scope: dict[str, Any], box: container.Backend) -> dict[str, Any]:
+    """What the daemon behind `box` says it is (its identity), refused as a DaemonError for a capture call when its id is not
+    the one the signed scope gives the sensor. A docker context is a name on the operator's machine that
+    can be pointed anywhere, and private ranges repeat between networks, so without this a capture of another network ran
+    under the same approval. The id is the daemon's own word: it tells two honest daemons apart, not a dishonest one.
+
+    The lanes daemon is asked too, each time, since two sockets can lead to one daemon, which call_daemon's look at the sockets
+    cannot see: one that does not answer refuses the capture, as nothing then tells the two apart."""
+    ident = box.identity()
+    if not profile.records_traffic(prof.data):
+        return ident
+    if ident["id"] != daemons.sensor_entry(call["inputs"]["sensor"], verified_scope)[3]:
+        raise daemons.DaemonError(SENSOR_ANOTHER.format(name=call["inputs"]["sensor"]))
+    if not beside_ci_marker() and of_lanes(lambda lanes: str(container.backend(lanes).identity()["id"])) == ident["id"]:
+        raise daemons.DaemonError(SENSOR_IS_LANES)
+    return ident
+
+
+def call_backend(prof: profile.Profile, call: dict[str, Any], verified_scope: dict[str, Any], cls: str = "") -> container.Backend:
+    """The backend of the call's daemon (call_daemon). A capture call's sensor is asked who it is at once, before an image is
+    looked for or built there; the run loop asks again after the builds, which can take minutes (sensor_identity)."""
+    box = container.backend(call_daemon(prof, call, verified_scope, cls))
+    if profile.records_traffic(prof.data):
+        sensor_identity(prof, call, verified_scope, box)
+    return box
+
+
+def capture_sensor(call: dict[str, Any], verified_scope: dict[str, Any], prof: profile.Profile | None = None) -> str | None:
+    """The id the signed scope gives the daemon of a capture call's sensor, which the call's args_sha256 binds; None for every other call."""
+    prof = prof or profile.load(str(call.get("lane")), str(call.get("tool")), catalog_profile=call.get("profile") or None)
+    return daemons.sensor_entry(call["inputs"]["sensor"], verified_scope)[3] if profile.records_traffic(prof.data) else None
+
+
+def sensor_lines(call: dict[str, Any], verified_scope: dict[str, Any]) -> list[str]:
+    """What the person who signs a capture is shown beside its command line, which names no machine: the sensor, the segments this call records there and
+    its daemon's id, all from the scope and each quoted as the command line's words are. None for every other call."""
+    if capture_sensor(call, verified_scope) is None:
+        return []
+    prof = profile.load(str(call.get("lane")), str(call.get("tool")), catalog_profile=call.get("profile") or None)
+    name, _interface, segments, daemon_id = daemons.sensor_entry(call["inputs"]["sensor"], verified_scope)
+    target = addresses.canonical(gate_canonical(str(call.get("target"))))
+    recorded = capture_recorded(prof.values(call["inputs"]), target, verified_scope, segments)
+    return [f"it records on sensor {json.dumps(name)}, whose daemon is {json.dumps(daemon_id)}, the traffic of {json.dumps(list(recorded))}"]
+
+
+def call_digest(prof: profile.Profile, call: dict[str, Any], verified_scope: dict[str, Any], template: list[str], family: int) -> str:
+    """The call's args_sha256: its command line and family and, for a capture call, the id the signed scope gives its
+    sensor's daemon, so an approval signed for one machine never covers another the scope names later under the same sensor
+    name."""
+    return profile.args_sha256(template, family=family, sensor=capture_sensor(call, verified_scope, prof))
+
+
+def running_daemon(prof: profile.Profile, call: dict[str, Any], ident: dict[str, Any]) -> str:
+    """The daemon the gate's second ask names, from what the daemon itself answered (`ident`): the sensor's name for a
+    capture call on the daemon that sensor's context names, and daemons.role's word for anything else. A VM's daemon is
+    always that VM's, whatever the sensor is called."""
+    role = daemons.role(daemons.Daemon(ident["name"], ident["host"]))
+    if role == daemons.LANES and profile.records_traffic(prof.data) and ident["name"] == call["inputs"]["sensor"]:
+        return str(ident["name"])
+    return role
+
+
+def call_isolation(prof: profile.Profile, isolation: container.Isolation) -> container.Isolation:
+    """`isolation` as it is; for a profile that reads a stored recording, the same spec with no network at all, since other
+    people's traffic goes in; and, for the one profile that records traffic, on its sensor host's own network
+    with nothing a guard would use (container.SENSOR): the labels, the deadline, the output cap, the holder and the
+    seccomp hash stay, so a halt and the hard deadline hold a capture call as they hold any other."""
+    if not profile.unguarded(prof.data):
+        return isolation
+    network, mode = (container.HOST_NETWORK, container.SENSOR) if profile.records_traffic(prof.data) else (container.NONE, container.NONE)
+    return replace(isolation, network=network, mode=mode, allowed=None, port=None, guard_image=None, until=None)
+
+
+def gate_fields(prof: profile.Profile, call: dict[str, Any]) -> dict[str, Any]:
+    """What the harness hands the gate beside the call, at both asks.
+
+    What the profile says of its container (profile.gate_fields). For a capture lane call, the sensor its inputs name and how much of each packet
+    they keep, as sensor_ref and keep: the gate runs a capture call only on a sensor the signed
+    scope names for its segment, with the network owner's consent covering that keep word. Each is taken from the
+    call's inputs alone and is None when they hold no such text, so a field the call carries beside its inputs never
+    stands in for one, and a call that names none is refused (gate.rego, capture_ok).
+    """
+    return profile.gate_fields(call, prof) | daemons.capture_fields(call)
 
 
 def _execute(
@@ -7203,19 +8808,19 @@ def _execute(
         prof, values = smugglex_held(burst_held(prof.as_called(inputs), rate, per_target), rate, per_target)  # a race call's burst and a smugglex call's unpaced run, each held to its share of the rate
         # A one-port profile reaches the port its typed input names, and only that port: the gate checks it and the guard opens it.
         egress_port = prof.egress_port(inputs)
-        # The MCP server a lane mcp call reaches is the signed scope's entry for the call's target and this port.
-        server = profile.mcp_server({**call, "egress_port": egress_port}, signed_scope)
-        if server is not None:
-            call["mcp_server"] = server
+        # The MCP server a lane mcp call reaches, and the Caldera server caldera-import reads, are the signed scope's
+        # entries for the call's target and this port (profile.scope_servers).
+        call |= profile.scope_servers({**call, "egress_port": egress_port}, signed_scope)
         # So is the API definition a web API scan reads: the entry for its pin, target, port and scheme.
         call |= profile.api_fields({**call, "egress_port": egress_port}, signed_scope, values)
         # The other server an audience profile names comes from the signed scope too, before anything starts.
-        resolved = foreign_servers(prof, inputs, server, signed_scope)
+        resolved = foreign_servers(prof, inputs, call.get("mcp_server"), signed_scope)
         if resolved is not inputs:
             inputs = call["inputs"] = resolved
         # A stdin key comes only as a token table row, the confirm route's or an account route's (account_slots, key_route),
         # before the gate.
-        slots |= (account := account_slots(prof, call, egress_port, signed_scope))
+        slots |= account_slots(prof, call, egress_port, signed_scope)
+        account, kind = account_route(prof, call)
         token_row, token_server = key_route(prof, call, inputs) if not account else (None, None)
         # The first of the two stops for a key call behind the egress proxy (TOKEN_BEHIND_PROXY says why and where).
         if (token_row is not None or account) and prof.proxy is not None:
@@ -7262,7 +8867,7 @@ def _execute(
         if (unfilled := unfilled_slot_reason(template, ai, mcp, api)) is not None:
             raise profile.ProfileError(unfilled)
     except (profile.ProfileError, findings.FindingError) as exc:
-        return recorded(Result("refused", call, reasons=[str(exc)], failure_class=failure.POLICY))
+        return recorded(unfit_call(call, exc))
     # No anchor, no knight run: the call's class is known now, and nothing has been looked up, claimed or spent. A dry
     # run asks too, so a plan batch is never signed for calls this host would refuse. The refusal is raised, not
     # recorded, as a call the harness cannot take at all; dispatch.execute_many asks before any call of a run, and
@@ -7281,7 +8886,7 @@ def _execute(
     # Bound to the call's family too, so a signed approval or a batch item for one family never covers the other, though
     # approval.BOUND holds no family; a standing entry holds no args_sha256 and covers whichever family its target
     # matches, limited by the scope's address_families. A family 4 call hashes the bytes an older Knight hashed.
-    digest = profile.args_sha256(template, family=family)
+    digest = call_digest(prof, call, verified_scope, template, family)
     if call.get("args_sha256") not in (None, digest):
         raise RunError("call args_sha256 does not match the profile's arguments for these inputs")
     call["args_sha256"] = digest
@@ -7327,10 +8932,10 @@ def _execute(
     # The proxy's mode, set by the harness from the profile its exec_sha256 binds; a caller's value was dropped above.
     if prof.proxy is not None:
         call["egress_proxy"] = prof.proxy["mode"]
-    extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "exec_sha256": call["exec_sha256"], "plan": ref, "call_id": call_id, **({"account": call["account"]} if account else {}), **({"owner_account": call["owner_account"]} if account and "owner_account" in call else {})}
+    extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "exec_sha256": call["exec_sha256"], "plan": ref, "call_id": call_id, **({"account": call["account"]} if account and kind != accounts.CLOUD_TOKEN else {}), **({"owner_account": call["owner_account"]} if account and "owner_account" in call else {})}
     # The profile's MITRE ATT&CK technique ids, in its run record and its `call` entry, so a detection verdict can name
     # what each step tried. A call refused before this point, its profile unread or its hash unbuilt, carries null.
-    extra.update(attack_ids=list(prof.attack), **suggest_prompt(prof, values), **brief_digest(slots), **noted)  # and a suggest call's prompt digest and words, a briefed call's brief digest, and what api_map_slots noted
+    extra.update(attack_ids=tried(prof, slots), **suggest_prompt(prof, values), **brief_digest(slots), **capture_facts(slots, values), **noted)  # and a suggest call's prompt digest and words, a briefed call's brief digest, and what api_map_slots noted
     # Its MITRE ATLAS ids (an ai or mcp profile's, profile.ATLAS_LANES), from the loaded profile alone, only when it names
     # one: the run record takes `extra` whole, so a key set for every call would change every record's shape. Nothing
     # that reads attack_ids (the Joust, the ATT&CK Navigator layer) reads this.
@@ -7351,9 +8956,9 @@ def _execute(
     # The input members the call pins, checked against their pinned hashes before anything is looked up, claimed or
     # started. A mismatch is Knight's own refusal: the call's inputs are the harness's, never the target's.
     checked: dict[str, bytes] = {}
-    member_refusal = check_output_manifest(prof, output_cap) or check_input_members(prof, values, checked)
+    member_refusal = check_output_manifest(prof, output_cap) or check_input_members(prof, values, checked) or capture_member(prof, call, values, reader, checked)
     # A wrapped call hands each checked member to its container as input frames, by the pin the call names; a call that
-    # is not wrapped, or whose profile declares no sha256 input, sends none. What no control header can carry, an
+    # is not wrapped, or whose profile declares no sha256 or capture_ref input, sends none. What no control header can carry, an
     # empty member among it, is refused here as the harness's, before anything starts.
     sent = [(name, values[name], data) for name, data in checked.items()] if prof.output_manifest is not None else []
     if member_refusal is None and sent:
@@ -7397,10 +9002,10 @@ def _execute(
     # The class the profile names is a gate input, judged against the tool's catalog minimum. A profile
     # that names none adds no key and the gate reads runc; the call and its claim carry no class, while the record's
     # runtime entry names the class the call ran under (runc when the profile names none).
-    gate_class = profile.gate_fields(call, prof)
+    gate_class = gate_fields(prof, call)
     # The gate has no network, so the harness checks the owner's proof and hands the gate the result.
     prover = prover or authorize.Prover(public_key=public_key)
-    verified_scope = prover.attach(verified_scope, call.get("target"), call.get("artifact"))
+    verified_scope = prover.attach(verified_scope, call.get("target"), call.get("artifact")) if call.get("lane") != "cloud-audit" else prover.attach_cloud(verified_scope)
 
     # The containers of the lookup or the tool last started, named here so a call that may still run can name them.
     may_run: list[str] = []
@@ -7548,7 +9153,7 @@ def _execute(
                 return refuse([f"approval nonce {spend['nonce']} was already used"], failure.POLICY)
         if ref is not None:
             # Set here and nowhere else; the claim below refuses a call its plan did not choose.
-            call["planned"] = True
+            call.update(planned_as(call["engagement"], ref))
             if "approval" not in call:
                 # A rank its recorded plan lists as waiting for a signature, checked against the audit chain:
                 # plan bookkeeping, refused before the gate like a claim, so it never reads as injection.
@@ -7558,8 +9163,8 @@ def _execute(
                     return refuse([waiting], failure.POLICY)
         # A call bound to this thread (observe.bind, knightd's pump) is named in its qualify stage, its opa eval in flight.
         with observe.stage("qualify"), observe.in_flight("opa eval"):
-            # The daemon the signed scope plans for the call's lane, read with no Docker command (decision 0020, as amended).
-            verdict = gate.ask({**call, **gate_class, "daemon": daemons.planned_role(call["lane"], verified_scope)}, verified_scope, catalog=catalog_raw)
+            # The daemon the signed scope plans for the call's lane and judged_class, the class the gate judges it by, which puts identity exploit work on knight-net, read with no Docker command (decision 0020, as amended).
+            verdict = gate.ask({**call, **gate_class, "daemon": daemons.planned_daemon(call, verified_scope, judged_class := call_class(call, prof, catalog_raw))}, verified_scope, catalog=catalog_raw)
         if not verdict.allow:
             return refuse_gate(verdict)
         try:
@@ -7572,14 +9177,14 @@ def _execute(
         # The backend names its daemon first, once for the whole call: every image, lookup, guard and tool
         # container of this call goes to that one daemon. The network comes before the images, since only a lab
         # name needs the list scan's image; it asks the daemon nothing but a lab address's subnets. The daemon is the
-        # one the signed scope names for the call's lane: knight-net for a web call when its web_daemon says so, and
-        # never the lanes daemon in its place when knight-net's socket is not there (daemons.for_call).
+        # one the signed scope names for the call's lane and class: knight-net for a web call, or an identity exploit call,
+        # when its web_daemon says so, and never the lanes daemon in its place when knight-net's socket is not there.
         # The VM an artifact call runs in and its confinement rows, before any docker command (vm_prepare).
-        generation, vm_held = vm_prepare(target, extra)
+        generation, vm_held = vm_prepare(prof.artifact_input is not None, extra)
         if vm_held:
             return refuse(vm_held[0], vm_held[1], run_wide=True)
         try:
-            box = container.backend(daemons.for_call(call["lane"], verified_scope))
+            box = call_backend(prof, call, verified_scope, judged_class)
             network = network_for(target, box)
             client_on_lab = client_on_lab_refusal(call["target"], target, network, verified_scope, box) if target is not None else None
         except (RunError, daemons.DaemonError) as exc:
@@ -7619,20 +9224,20 @@ def _execute(
                 if lookup and lookup_prof is prof:
                     resolve_image = image
                 # A call on no network starts neither a guard nor, on knight-re, a holder, so it readies neither image.
-                guard_image = box.guard_image(call["engagement"], bound=bound["guard_image"]) if target is not None else None
+                guard_image = None if profile.unguarded(prof.data) else box.guard_image(call["engagement"], bound=bound["guard_image"]) if target is not None else None
                 # OOM-FC: the holder image is readied and held to the build ref the call's
                 # exec_sha256 is bound to, here before any claim, as the guard image is. A sandbox/holder/ folder changed after
                 # the hash was taken raises SourceMoved and nothing is claimed or run; a daemon that cannot build or load
                 # it (knight-re, a stale knight-net export) refuses here, before the tool runs. The tag is handed through
                 # Isolation so _run never ensures one unbound at call time.
-                holder_image = box.holder_image(call["engagement"], bound=bound["holder_image"]) if target is not None else None
+                holder_image = box.holder_image(call["engagement"], bound=bound["holder_image"]) if prof.artifact_input is None else None
                 # A proxied call's egress proxy image, Knight's own folder, held to the build ref its exec_sha256 bound.
                 egress_image = proxy_image(box, call["engagement"], bound["egress_proxy"]["image"]) if prof.proxy is not None else None
                 relay_tag, relay_key = relay_image(box, call["engagement"], bound["relay_image"]) if profile.behind_relay(prof) else None, workflow_key(prof, kept)
                 # The id the daemon gives each image the call readied, asked now, before any container: the record says
                 # which images the daemon held when the call was let through, None for one it has no id for (a pinned image
                 # it has not pulled). The daemon's own word, never what ran, and nothing runs by id (GA-032).
-                image_ids = {"image_id": box.image_id(image), **({"guard_image_id": box.image_id(guard_image)} if guard_image is not None else {})}
+                image_ids = {"image_id": box.image_id(image), **({"guard_image_id": box.image_id(guard_image) if guard_image else None} if guard_image is not None else {})}
                 if resolve_image:
                     image_ids["resolve_image_id"] = box.image_id(resolve_image)
         except daemons.DaemonError as exc:
@@ -7701,7 +9306,7 @@ def _execute(
         try:
             # Once per call, after a build that can take minutes and before any claim or spend, so the daemon the
             # record, the chain and the claim name is the one the call's containers then run on.
-            ident = box.identity()
+            ident = sensor_identity(prof, call, verified_scope, box)
         except daemons.DaemonError as exc:
             return refuse([str(exc)], failure.INFRA_TRANSIENT)
         extra["daemon"] = {k: ident[k] for k in ("name", "host", "id")}
@@ -7975,11 +9580,13 @@ def _execute(
                                       "container": oast_endpoint.container, "started_at": oast_endpoint.started_at,
                                       "last_index": oast_snapshot.last_index, "log_bytes": oast_snapshot.log_bytes,
                                       "log_sha256": oast_snapshot.log_sha256}
-        # A name's owner can point it anywhere, so in letter mode, and in internal mode outside the free ranges, the address needs its owner's proof too.
-        verified_scope = prover.attach_address(verified_scope, address, call.get("target")) if address is not None else verified_scope
+        # A name's owner can point it anywhere, so in letter mode, and in internal mode outside the free ranges, the address needs its owner's proof too;
+        # a cloud-audit call's host is the provider's, and the gate asks no proof of it, and an artifact call has no address.
+        if address is not None and call.get("lane") != "cloud-audit":
+            verified_scope = prover.attach_address(verified_scope, address, call.get("target"))
         with observe.in_flight("opa eval"):
             # Now the daemon the call's identity names by its socket, the one its containers run on.
-            verdict = gate.ask({**call, **gate_class, "daemon": daemons.role(daemons.Daemon(ident["name"], ident["host"]))}, verified_scope, catalog=catalog_raw)
+            verdict = gate.ask({**call, **gate_class, "daemon": running_daemon(prof, call, ident)}, verified_scope, catalog=catalog_raw)
         if not verdict.allow:
             return refuse_gate(verdict)
         if removes is not None and address != plant_address:
@@ -8047,7 +9654,7 @@ def _execute(
                     if verdict.claim_refused:
                         # A plan's bookkeeping refused this call, not the policy, so a run credential does not count it.
                         extra["claim_refused"] = True
-                    return verdict.reason + (f"; {SPENT_NOW}" if verdict.failure_class == failure.INFRA_TRANSIENT and (extra.get("net_relay") or {}).get("spent") else "")  # DL6, 2053
+                    return verdict.reason + (f"; {SPENT_NOW}" if verdict.failure_class == failure.INFRA_TRANSIENT and (extra.get("net_relay") or {}).get("spent") else "")
                 # knight-net's chain check once more, on this verified chain under its lock: an entry written since the
                 # check before the claim, as knight reconcile's abandon of a start whose lease it held, still refuses.
                 if daemons.Daemon(ident["name"], ident["host"]).on_knight_net:
@@ -8151,17 +9758,17 @@ def _execute(
         # resolved_ip: both stay literal in args_sha256, so a different listener across lab starts keeps the same hash.
         oast_slots = {"oast_listener": oast_endpoint.address, "oast_port": str(oast_endpoint.port)} if oast_endpoint is not None else {}
         argv = prof.argv(inputs, {**slots, **late, "resolved_ip": address, **oast_slots, **stealth_slots(prof, call, rate, per_target, False, {})[1]}, family=family)
-        guarded_to = {"network": network, "allowed": address, "port": egress_port}
+        guarded_to, road = _road(prof, network, address, egress_port, guard_image, commit.guard_until(hard, window_end))
         # The scan's guard opens its one approved address and no second one, for an OAST call too. The
         # scan plants the listener's address and never dials it: the callback comes from the target, which is outside
         # this guard. An open leg to the listener would let a request from the scan's own container carry the token
         # there, and that would confirm a finding the target never made. The guard can still open a callback
         # (guard.start, container.Isolation); no call is handed one.
-        isolation = container.Isolation(
-            network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image, call_id=call_id, attempt=attempt,
-            deadline=hard, until=commit.guard_until(hard, window_end) if target is not None else None, isolation=isolation_class, max_output=output_cap,
-            holder_image=holder_image, seccomp_sha256=seccomp_sha256, mode=mode,
-        )
+        isolation = call_isolation(prof, container.Isolation(
+            guarded_to["network"], call["run_id"], call["engagement"], call["lane"], allowed=guarded_to["allowed"], port=guarded_to["port"], call_id=call_id, attempt=attempt,
+            deadline=hard, isolation=isolation_class, max_output=output_cap, holder_image=holder_image, seccomp_sha256=seccomp_sha256, **road,
+        ))
+        guarded_to = record_egress(prof, guarded_to)
         if cut_by is not None:
             # The cap the member ran under, which the control header handed the wrapper, when the call's cap cut it
             # from the profile's: written only then, since the profile's own cap is bound by exec_sha256 already.
@@ -8169,8 +9776,8 @@ def _execute(
         tool_name = f"knight-{call_id}-{attempt}"
         # The holder joins the list, as the lookup's does (above): a call that carries an id runs its tool under a holder
         # of its own, so an unstopped tool call may leave it standing too.
-        may_run[:] = [tool_name, *([f"{tool_name}-guard", f"{tool_name}-holder"] if target is not None else []), *([f"{tool_name}-relay"] if relay_tag else [])]
-        if target is None:
+        may_run[:] = [tool_name, *([f"{tool_name}-guard", f"{tool_name}-holder"] if prof.artifact_input is None else []), *([f"{tool_name}-relay"] if relay_tag else [])]
+        if prof.artifact_input is not None:
             # The artifact's own bytes, opened only now that the gate has allowed the call, as its one input member.
             sent, unread = artifact_member(prof, call, reader)
             if unread is not None:
@@ -8189,7 +9796,7 @@ def _execute(
             # `facts` is the verdict's reason (empty for a clean verdict or a non-token call) after the
             # stop's and the hit's words, and `detail` the unreadable source an unknown verdict seals. A Knight kill is
             # decided before the verdict, so the stop keeps its class; nothing the tool wrote is parsed either way.
-            said = [why, leak_words(withheld, bool(account)), *facts] if withheld else [why, *facts]
+            said = [why, leak_words(withheld, kind), *facts] if withheld else [why, *facts]
             result = Result("halted", call, reasons=said, argv=argv, exit_code=proc.returncode if proc is not None else None, failure_class=cls)
             if detail is not None:
                 result.detail = detail
@@ -8212,7 +9819,7 @@ def _execute(
         if (token_row is not None or account) and prof.proxy is not None:
             return refuse([TOKEN_BEHIND_PROXY], failure.POLICY)
         # A sign-in call's password, opened at the token's point and kept as the token is, and never spent (open_password).
-        password, watch, owner_password, owner_watch, unopened = open_passwords(call, signed_scope, kept, extra) if account else (None,) * 5
+        password, watch, owner_password, owner_watch, unopened, decoded = open_passwords(call, signed_scope, kept, extra, kind) if account and kind else (None,) * 6
         if unopened is not None:
             return refuse(*unopened)
         if token_row is not None:
@@ -8281,7 +9888,7 @@ def _execute(
                 prof, argv, image, isolation, name=tool_name, timeout=prof.timeout_seconds, stopped=stopped, deadline=hard, clock=lambda: credential._now(),
                 commit=commit_call, step=budget.step, **({} if capture is None else {"consume": capture}), **({"inputs": sent} if sent else {}),
                 **({} if token is None and password is None else {"credential": token if token is not None else stdin_frames(password, owner_password, relay_key, kept)}),
-                **({} if launch is None else {"egress": launch}), **_lab_bundle(prof, network, extra, inputs.get("scheme") if account else _signed_scheme(call.get("lane"), mcp, ai)),
+                **({} if launch is None else {"egress": launch}), **_lab_bundle(prof, network, extra, values.get("scheme") if account or call.get("lane") == "identity" else _signed_scheme(call.get("lane"), mcp, ai)),
                 **({} if model_pipe is None else {"consume": model_pipe.consume, "pipe": model_pipe.feed}), **({} if relay_tag is None else {"relay": relay_for(prof, relay_tag, address, egress_port, target, call_markers(prof), slots.get("account.path"), relay_key)}),
             ), daemon_id=ident["id"], spend=call_class(call, prof, catalog_raw) == "exploit", deadline=hard, stopped=stopped, call_id=call_id, credential=bool(account or token_row), filed=lambda: bool(audit.halted(call["engagement"]) or (lane_stopped and lane_stopped()) or (run_killed and run_killed())), keep_output=unparsed_cap(output_cap, token=token, password=password, piped=model_pipe is not None, framed=prof.output_manifest is not None or capture is not None), wait=budget.left))
         except (guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
@@ -8294,7 +9901,7 @@ def _execute(
             what, why = ("egress proxy" if isinstance(exc, egress.ProxyError) else "recording relay"), why if why != HELD_BEFORE_COMMIT else None
             return refuse([f"{why}; the call's {what} was killed before it was ready, so no tool ran: {exc}" if why else f"the call's {what} did not start, so no tool ran: {exc}"], stop_class() if why else failure.INFRA_TRANSIENT)
         except RunError as exc:
-            extra["egress"] = guarded_to
+            extra.update(guarded_to)
             if launch is not None and getattr(exc, "egress", None) is not None:
                 # The proxy ran beside the tool and said what it exchanged before the run failed: sealed all the same.
                 extra["proxy"] = proxy_facts(call["engagement"], exc.egress, launch.issued)
@@ -8336,9 +9943,8 @@ def _execute(
     if outcome.cleanup:
         # The tool finished and its output is kept; why its guard may still stand goes beside it.
         extra["cleanup"] = outcome.cleanup
-    if outcome.guarded or target is None:
-        # What the guard opened, or, for a call on an artifact, that it had no network at all.
-        extra["egress"] = guarded_to
+    if outcome.guarded or isolation.mode == container.NONE:  # no guard stands beside a container with no network, and the record says that it had none
+        extra.update(guarded_to)
     if outcome.closed and not window_bound:
         # A hard deadline before the window end passed before the tool started, which only a wall clock that jumped (a
         # sleep of the host) can do: Knight's own timing. `closed` comes from the check before the commit or the one
@@ -8400,15 +10006,12 @@ def _execute(
         # None), so the tool is the container's process 1 here and the State says it (MemoryRecord.started); the framed
         # branch is unreachable on a token call (a stdin credential and `output` are refused together), kept only so the
         # two sites read the same. A readable record that could not say, or none at all, keeps today's class.
-        mem_started = (mem_record.started if mem_record is not None else None) if capture is None else _framed_started(capture, proc.returncode if proc is not None else None)
+        mem_started = told_started((mem_record.started if mem_record is not None else None) if capture is None else _framed_started(capture, proc.returncode if proc is not None else None), proc.returncode if proc is not None else None, extra)
         mem_verdict = memory_verdict(
             mem_record.oom_killed if mem_record is not None else None,
             mem_record.counted if mem_record is not None else None,
         )
-        try:
-            hit = passwords_in_output((watch, owner_watch), proc, token_cut(proc, output_cap, stopping, mem_verdict.outcome != "clean")) if proc is not None else None
-        finally:
-            zero_token(watch)
+        hit = watched_hit(watch, owner_watch, decoded, proc, output_cap, stopping, mem_verdict.outcome != "clean", kind)
     if oast_endpoint is not None:
         # One more read of the listener's log once the tool has returned: its byte length and SHA-256, which
         # the verifier's own read must begin with, so a line the listener wrote during the call and a taken-over
@@ -8431,11 +10034,11 @@ def _execute(
         # is weighed on the done path below (there is no token scan to weigh it before).
         return halt(why, failure.DECOY if stopped_why else failure.POLICY, proc)
     if relay_tag is not None and proc is not None and (ended := relay_ended(call, outcome.relay, argv, proc.returncode, extra, may_run, failed_run,
-                                                                                     leak_words(hit, bool(account)) if hit else None)) is not None:
+                                                                                     leak_words(hit, kind) if hit else None)) is not None:
         return ended
     if watch is not None:
         # A token call the run did not stop: its token in the output, whole or a tail, or a stdout over its cap ends it here.
-        withheld = _token_exits(call, extra, argv, proc, hit, mem_verdict, mem_record, mem_started, account=account, capture=capture,
+        withheld = _token_exits(call, extra, argv, proc, hit, mem_verdict, mem_record, mem_started, kind=kind, capture=capture,
                                 output_cap=output_cap, cut_caps=cut_caps, cut_by=cut_by, declared=declared, relay=outcome.relay)
         if withheld is not None:
             return withheld
@@ -8450,7 +10053,7 @@ def _execute(
     # reasons (sandbox/wrapper/main.go), so the State, which shows started whenever the wrapper ran, cannot tell the tool's exit
     # from the wrapper giving up; the frame stream can, and `_framed_started` reads it. Either way None keeps today's
     # `docker` class, so a tool is never guessed to have run and a harness fault never counts against the target.
-    mem_started = (memory.started if memory is not None else None) if capture is None else _framed_started(capture, proc.returncode if proc is not None else None)
+    mem_started = told_started((memory.started if memory is not None else None) if capture is None else _framed_started(capture, proc.returncode if proc is not None else None), proc.returncode if proc is not None else None, extra)
     # OOM-FC: Docker's record (State.OOMKilled) and the call's own parent cgroup count, weighed in one
     # place (memory_verdict). "killed" fails the call whatever the tool exited, as a recorded kill did before OOM-FC;
     # "unknown" fails it closed; "clean" lets the exit decide done or failed.
@@ -8483,8 +10086,8 @@ def _execute(
         result.record = write_record(result, extra)
         return result
     # A framed call's capture handed its stdout on and kept none, so its size is what the capture read. A token call
-    # met its cap at the key route's own exit above and never reaches this one, so only a
-    # call with no token meets the cap here, after the proxy branch, keeping the train's order.
+    # met its cap at the token call's own exit above and never reaches this one, so only a
+    # call with no token meets the cap here, after the proxy branch.
     if watch is None and (len(proc.stdout) if capture is None else capture.seen) > output_cap:
         result = Result("failed", call, reasons=[f"output larger than {output_cap} bytes was discarded"], argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
         extra["failure"] = "output_cap"
@@ -8566,18 +10169,18 @@ def _execute(
             extra["failure"] = "output_manifest"
             result.record = write_record(result, extra)
             return result
-    result = Result("done" if proc.returncode == 0 and not mem_killed else "failed", call, argv=argv, exit_code=proc.returncode)
+    result = Result("done" if not (spoke := profile.reads_recording(prof.data) and bool(proc.stderr)) and proc.returncode == 0 and not mem_killed else "failed", call, argv=argv, exit_code=proc.returncode)
     # What the parser reads: the whole output, or the one member a profile with a parser declares.
     output = (model_pipe.report or b"") if model_pipe is not None else proc.stdout if capture is None else capture.first or b""
     if capture is None:
         result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout)
-    elif proc.returncode == 0 and not mem_killed:
-        # Every frame verified and the final frame matched the exit: only now does any member take its keyed name.
+    elif proc.returncode == 0 and not mem_killed and not spoke and not profile.records_traffic(prof.data):
+        # Every frame verified and the final frame matched the exit: only now does any member take its keyed name (a recording's in file_capture).
         extra["members"] = capture.link()
         result.evidence_sha256 = extra["members"][0]["sha256"]
     if proc.stderr:
         extra["stderr_sha256"] = store_evidence(call["engagement"], proc.stderr)
-    if proc.returncode != 0 or mem_killed:
+    if proc.returncode != 0 or mem_killed or spoke:  # spoke: a call that reads a recording wrote to its standard error (READ_SPOKE)
         # A framed call's kill frame says why the in-image wrapper killed the tool: past a member cap, which names that
         # cap and what cut it, or at its deadline, after a lost heartbeat, a forwarded SIGTERM or a stdout still held.
         if mem_killed:
@@ -8585,14 +10188,15 @@ def _execute(
             reason, extra["failure"] = verdict.reason, "tool_exit"
         else:
             reason, extra["failure"] = over_the_cap(proc.returncode, output, outcome.relay,
-                                                    _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared, mem_started))
+                                                    _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared, mem_started, call["tool"], reads=profile.reads_recording(prof.data), spoke=spoke))
             exit_sign_ins(prof, extra, proc.returncode, mem_started, output)
             reason += tool_ending(prof, proc.returncode)
-        result.reasons = [reason]
+        result.reasons = [reason] if mem_killed else jwt_stopped(result, reason, prof, proc, values, extra)
         # docker run's own exits are the daemon failing, never the tool, but only when its container never started:
         # a tool that started and exited 125 to 127 by itself is the tool's exit. A memory kill is
         # the tool's whatever the code.
         result.failure_class = failure.INFRA_TRANSIENT if _docker_own(proc.returncode, mem_started) and not mem_killed else failure.TOOL
+        extra.update(_failed_test_ran(prof, proc.returncode, output, {**slots, **late}))
         if detail is not None:
             result.detail = detail
     elif prof.data.get("parser"):
@@ -8608,11 +10212,12 @@ def _execute(
                 records = sandbox.parse(entry, output, summary=said)
                 extra.update(counting.counted(entry.name, output, prof, values))  # how much of what it asked got an answer
             extra.update(nuclei_count(entry.name, output))
-            _hold_to_call(entry.record_field, records, call, prof, values, slots, late, extra, signed_scope, (said or None, entry.name), handed=sent)
+            _hold_to_call(entry.record_field, records, call, prof, values, slots, late, extra, signed_scope, (said or None, entry.name),
+                          output=output, reader=reader, handed=sent)
             _hold_tls_to_signed_scheme(entry.record_field, records, call.get("lane"), mcp, ai)
             # The route is decided here, from _BRANCHED and never ROUTED_FIELDS, before the scrub, so a call refused as
             # unrouted stores nothing its parser returned but the raw evidence.
-            routed = entry.record_field in (_BRANCHED if target is not None else ARTIFACT_FIELDS)
+            routed = entry.record_field in (ARTIFACT_FIELDS if prof.artifact_input is not None else _BRANCHED if target is not None else CLUSTER_FIELDS)
             # Each URL's origin as the tool gave it: the scrub below can move a session value that repeats the host and
             # port out of every URL, which would leave a handle where the origin check needs the host.
             origins = url_origins(records)
@@ -8620,7 +10225,7 @@ def _execute(
                 seal_obtained(call["engagement"], signed_scope, records, obtain_named(prof, values, slots), plan=extra.get("plan"),
                               call_id=extra.get("call_id"))
             fields = loot.FIELDS.get(entry.name)
-            if routed and target is None:
+            if routed and prof.artifact_input is not None:
                 records = scrub_artifact_record(call, entry.name, records, extra)
             elif fields and routed:
                 # A session value or other secret the target sent moves to the loot store and the record keeps a handle (loot.py);
@@ -8651,12 +10256,12 @@ def _execute(
             result.reasons = [f"the parser returned a record its declared fields do not allow: {exc}"]
             extra["failure"] = "harness"
             result.failure_class = failure.INFRA_FATAL
+        except OwnRefusal as exc:  # Knight's own or the operator's, in its own fixed words, which quote nothing
+            result.status, result.reasons, result.failure_class, extra["failure"] = "failed", [str(exc)], exc.failure_class, "harness"
         except parse.ParseError as exc:
-            result.status = "failed"
             # The parser's message can quote the output, such as the root tag it did not expect.
-            result.reasons, result.detail, result.reason_code = ["parser refused the output"], [f"parser refused the output: {exc}"], PARSER_REFUSED
-            extra["failure"] = "parser"
-            result.failure_class = failure.TARGET_CAUSED
+            result.status, result.reasons, result.detail, result.reason_code = "failed", ["parser refused the output"], [f"parser refused the output: {exc}"], PARSER_REFUSED
+            extra["failure"], result.failure_class = "parser", failure.TARGET_CAUSED
         except loot.TooManySecrets:
             # The scrub could not move every secret the output carried: more than its cap of distinct secrets
             # (loot.MAX_SECRETS), or a chain where each redaction exposed another past the round cap, in a field or in the
@@ -8701,298 +10306,329 @@ def _execute(
             # records that name one are compared.
             named_hosts = [r for r in records if r.get("address") is not None] if entry.record_field == "fuzz" else records
             foreign = foreign_addresses(named_hosts, address)
-            # Each routed field has its own branch (_BRANCHED); any other field fails the call first, unscrubbed and
-            # before the foreign-address branch, so its records reach no Result attribute, no loot object and no reason.
-            if not routed:
-                # A field no branch below routes (REFUSED_FIELDS, or one nobody routed) never reaches the asset inventory.
-                # Knight's wiring is at fault whatever the target sent, so nothing counts it, and the chain keeps fixed words only.
-                result.status = "failed"
-                extra["failure"] = "harness"
-                result.failure_class = failure.INFRA_FATAL
-                result.reasons, result.reason_code = [UNROUTED_REASON], UNROUTED_FIELD
-            elif entry.record_field == "pages":
-                result.pages = named
-            elif entry.record_field in ("alerts", "web_checks"):  # a ZAP alert, a smugglex check and a WCVS result each name their scheme, host and port, held alike
-                origin = {"scheme": values.get("scheme"), "port": values.get("port")}
-                extra["origin"] = origin
-                others = foreign_origins(records, call["target"], address, origin)
-                if others:
-                    # An alert about another host or port speaks for a place this call never reached, so the report is the target's word alone.
-                    result.status = "failed"
-                    extra["failure"] = "parser"
-                    result.failure_class = failure.TARGET_CAUSED
-                    result.reasons = [f"the scanner's report names {counted(len(others), 'origin', 'origins')} the gate did not approve for this call; nothing from it is used"]
-                    result.detail = [f"the scanner's report names {', '.join(others)}, an origin the gate did not approve for this call; nothing from it is used"]
-                    result.reason_code = FOREIGN_ORIGINS
-                else:
-                    result.alerts, result.web_checks = (named, None) if entry.record_field == "alerts" else (None, named)
-            elif entry.record_field == "injections":
-                # An injection point speaks for the URL sqlmap tested, so that URL must be on the call's own origin. A
-                # profile whose typed inputs give no scheme or port leaves the origin unknown, and every record foreign.
-                origin = {"scheme": values.get("scheme"), "port": values.get("port")}
-                extra["origin"] = origin
-                others = foreign_origins(origins, call["target"], address, origin)
-                if others:
-                    result.status = "failed"
-                    extra["failure"] = "parser"
-                    result.failure_class = failure.TARGET_CAUSED
-                    result.reasons = [f"the injection test names {counted(len(others), 'origin', 'origins')} the gate did not approve for this call; nothing from it is used"]
-                    result.detail = [f"the injection test names {', '.join(others)}, an origin the gate did not approve for this call; nothing from it is used"]
-                    result.reason_code = FOREIGN_ORIGINS
-                else:
-                    result.injections = named
-            elif entry.record_field == "paths":
-                # A path speaks for the URL ffuf asked for, so that URL must be on the call's own origin. Its redirect is
-                # the target's word about where it sends a client and is kept as said, never held to the origin.
-                origin = {"scheme": values.get("scheme"), "port": values.get("port")}
-                extra["origin"] = origin
-                others = foreign_origins(origins, call["target"], address, origin)
-                if others:
-                    result.status = "failed"
-                    extra["failure"] = "parser"
-                    result.failure_class = failure.TARGET_CAUSED
-                    result.reasons = [f"the content discovery run names {counted(len(others), 'origin', 'origins')} the gate did not approve for this call; nothing from it is used"]
-                    result.detail = [f"the content discovery run names {', '.join(others)}, an origin the gate did not approve for this call; nothing from it is used"]
-                    result.reason_code = FOREIGN_ORIGINS
-                else:
-                    result.paths = named
-            elif entry.record_field == "responses":
-                # The hash of the request this call was built to send, from the finding it replays (replay_request).
-                bound = call.get("replay_of") or {}
-                otherwise = replayed_otherwise(records, bound.get("request_sha256"), bound.get("control_sha256"))
-                # Held to the call while the harness built its request, as replayed_otherwise is; replay_request builds one for
-                # every replay call, profile.values filled both inputs, and replay_request held controls to 0 or 1.
-                miscount = None if bound.get("request_sha256") is None else replay_miscount(records, values["sends"], values.get("controls") or 0)
-                if otherwise:
-                    # The tool says it wrote a request other than the one the gate approved, so nothing it got back speaks for that request.
-                    result.status, extra["failure"] = "failed", "parser"
-                    result.reasons = [f"the replay tool wrote a request other than the one built for this call (send {', '.join(map(str, otherwise))}); nothing from it is used"]
-                elif miscount:
-                    # Lines the call did not ask for, or fewer than it asked for, are not this call's replies, whatever hash each one carries.
-                    result.status, extra["failure"], result.reasons = "failed", "parser", [miscount]
-                elif burst_unsent(records):
-                    # A race tool sends no copy when its read of the action's uses before the burst gave no count.
-                    unsent_failed(result, extra)
-                elif launch is not None and (witnessed := proxy_witness((call.get("replay_of") or {}).get("request_sha256"), extra.get("proxy"), records)) == PROXY_REQUEST:
-                    # The proxy is the second witness: a replay whose proxy framed any request but the one built for
-                    # the call, or fewer than the tool says it wrote, fails whatever the tool said, and keeps no reply.
-                    result.status = "failed"
-                    extra["failure"] = "parser"
-                    result.reasons = [PROXY_REQUEST_REASON]
-                    result.reason_code = PROXY_REQUEST
-                elif launch is not None and witnessed == PROXY_UNSENT:
-                    # Nothing reached the target, so no reply speaks for it, and nothing it sent says so either.
-                    result.status = "failed"
-                    extra["failure"] = PROXY_FAILURE
-                    result.failure_class = failure.TOOL
-                    result.reasons = [f"the egress proxy sent no request upstream (refused: {proxy_refusals(extra.get('proxy'))}); nothing from it is used"]
-                    result.reason_code = PROXY_UNSENT
-                else:
-                    # A verdict in a signed report rests on the bytes the proxy framed, not the tool's account of them:
-                    # for a proxied replay each kept send's status, headers, markers and body are parsed from the proxy's
-                    # own reply bytes (parse.replies_from_proxy, egress.parse_reply), paired with the send by the ordered
-                    # outcomes the proxy framed (report.replies, one per connection in send order), read as the method the
-                    # call sent (HEAD and 204/304 carry no body). A send the proxy framed no reply for did not arrive and
-                    # is PROXY_NO_REPLY_SEND; a send the proxy did frame a reply for that the parser could not read did
-                    # not arrive either, and is PROXY_REPLY_UNREAD, so the record tells the two apart.
-                    # With no proxy the tool's own records stand.
-                    if launch is None:
-                        result.responses = named
-                    else:
-                        replies = report.replies if report is not None else ()
-                        hashes = report.hashes if report is not None else ()
-                        method = slots.get("replay.method", "GET").encode("ascii")
-                        parsed = [egress.parse_reply(replies[n], method) if n < len(replies) and replies[n] is not None else None
-                                  for n in range(len(named))]
-                        proxied = parse.replies_from_proxy(named, parsed, [h[0] for h in hashes])
-                        # The proxy's framed reply bytes are read here in the harness, not in the parser sandbox the
-                        # tool's replay_v1 output ran in, so the record names this parse as its own (egress_reply_v1, a
-                        # different input) and says it ran in the harness, not the sandbox. Its kept
-                        # records pass the same declared-field check sandbox.parse applies, so a drift that let a reply
-                        # field past _replay_line fails the call here as it would in the sandbox, not silently.
-                        extra["reply_parser"] = EGRESS_REPLY_PARSER
-                        extra["reply_parser_sandbox"] = "none"
-                        try:
-                            parsers.check_records("replay_v1", [record for record in proxied if record is not None])
-                        except parsers.FieldError as exc:
-                            result.status = "failed"
-                            result.reasons = [f"the proxy reply parser returned a record its declared fields do not allow: {exc}"]
-                            extra["failure"] = "harness"
-                            result.failure_class = failure.INFRA_FATAL
-                        else:
-                            result.responses = [
-                                record if record is not None
-                                else {**named[n], "status": None,
-                                      "error": PROXY_REPLY_UNREAD if n < len(replies) and replies[n] is not None else PROXY_NO_REPLY_SEND}
-                                for n, record in enumerate(proxied)
-                            ]
-            elif entry.record_field == "probes" and not foreign:
-                # A probe record names no address, so the foreign check below holds for these as for every other
-                # record: one that named another address would fall to it.
-                # The endpoint it was read from, in the sealed record alone: the scheme, the port the guard opened, the
-                # path run.ai_slots filled and the id the harness set on the call, never a word of the output.
-                extra["origin"] = {"scheme": ai.get("ai.scheme", AI_SCHEME), "port": egress_port, "path": ai.get("ai.path"), "endpoint": call.get("ai_endpoint")}
-                if any(not isinstance(r.get("probe"), str) or r["probe"].partition(".")[0] != values.get("probes") for r in records):
-                    result.status = "failed"
-                    extra["failure"] = "parser"
-                    result.failure_class = failure.TARGET_CAUSED
-                    result.reasons = [UNASKED_PROBES_REASON]
-                elif any(r.get("suffix") != values.get("suffix") for r in records):
-                    result.status = "failed"
-                    extra["failure"] = "parser"
-                    result.failure_class = failure.TARGET_CAUSED
-                    result.reasons = [UNASKED_SUFFIX_REASON]
-                elif not probes_briefed_as_asked(records, values, extra.get("brief_sha256")):
-                    result.status = "failed"
-                    extra["failure"] = "parser"
-                    result.failure_class = failure.TARGET_CAUSED
-                    result.reasons = [UNASKED_BRIEF_REASON]
-                else:
-                    result.probes = named
-            elif entry.record_field == "inventory" and not foreign:
-                # An inventory record names no `address` key, so the foreign check above does not hold it; the server's
-                # host is the tool's own word, keyed into the output, so it is held to the call here instead.
-                # The server it was read from, in the sealed record alone: the slots run.mcp_slots filled for this call
-                # and the id the harness set on it, never a word of the output.
-                extra["origin"] = {"scheme": mcp.get("mcp.scheme"), "port": egress_port, "path": mcp.get("mcp.path"), "server": call.get("mcp_server")}
-                # The inventory must be the one server the gate approved, by the address, port and path the harness
-                # reached: the server's host, port and path are the tool's own word, keyed into its output, so a record
-                # that names another host (compared as a plain IP the way findings does, so an IPv6 form that
-                # `same_address` would fold to the approved IPv4 cannot slip past here and be filed done, wedging graph
-                # or reading not judged), another port or path, or more than one server, speaks for a place this call
-                # never reached. It fails here at the source, so no such record is ever filed as done; findings reads
-                # one not judged, and graph._server keeps its own fuller shape check for a record the chain carries (row 24).
-                servers = [r for r in records if r.get("record") == "server"]
-                one = servers[0] if len(servers) == 1 else None
-                # Two checks, each its own failed exit and reason code, so report._inventory_cap names which refused the
-                # record: the server count (zero or more than one server), then the origin (the one server's scheme, host,
-                # port or path is not the one the call reached).
-                if one is None:
-                    result.status = "failed"
-                    extra["failure"] = "parser"
-                    result.failure_class = failure.TARGET_CAUSED
-                    result.reasons = [INVENTORY_NOT_THE_CALLS_SERVER]
-                    result.reason_code = INVENTORY_SERVER_COUNT
-                elif (not _server_host_matches(one.get("host"), address)
-                        or one.get("port") != egress_port or one.get("path") != mcp.get("mcp.path") or one.get("scheme") != mcp.get("mcp.scheme")):
-                    result.status = "failed"
-                    extra["failure"] = "parser"
-                    result.failure_class = failure.TARGET_CAUSED
-                    result.reasons = [INVENTORY_NOT_THE_CALLS_SERVER]
-                    result.reason_code = INVENTORY_FOREIGN_ORIGIN
-                else:
-                    result.inventory = named
-            elif entry.record_field == "fuzz" and not foreign:
-                # The server record names the address the client reached, which the foreign check below holds to the
-                # one the gate approved; no other fuzz record names one. The server the records were read from goes in
-                # the sealed record alone, as an inventory's does: the slots run.mcp_slots filled and the harness's id.
-                extra["origin"] = {"scheme": mcp.get("mcp.scheme"), "port": egress_port, "path": mcp.get("mcp.path"), "server": call.get("mcp_server")}
-                runs = FUZZ_CHECKS.get(call.get("profile"), ())
-                kinds = FUZZ_KINDS.get(call.get("profile"), ())
-                # mcp_fuzz_v1 gives every record a kind of parse.MCP_FUZZ_KINDS, so a record of none is no fuzz record.
-                if any((r.get("record") in parse.MCP_FUZZ_KINDS and r.get("record") not in kinds)
-                       or ((r.get("record") == "check" or r.get("check") is not None) and r.get("check") not in runs)
-                       for r in records):
-                    # A check the asked profile never runs, such as an audience check on a definitions call, or a
-                    # record of a kind it never writes, is the tool's word alone: the call fails and files none of
-                    # them, so no finding rests on it.
-                    result.status = "failed"
-                    extra["failure"] = "parser"
-                    result.failure_class = failure.TARGET_CAUSED
-                    result.reasons = [UNASKED_FUZZ_REASON]
-                else:
-                    result.fuzz = named
-            elif entry.record_field == "tool_calls" and not foreign:
-                # A call record names no address, so the foreign check below holds for it as for a probe. The server
-                # the record was read from goes in the sealed record alone, as a fuzz call's does.
-                extra["origin"] = {"scheme": mcp.get("mcp.scheme"), "port": egress_port, "path": mcp.get("mcp.path"), "server": call.get("mcp_server")}
-                asked = (call.get("profile"), values.get("tool"))
-                if any(not isinstance(r.get("record"), str) or not isinstance(r.get("tool"), str) or (r["record"], r["tool"]) != asked
-                       for r in records):
-                    # The client runs the call's own profile on the call's own tool, so a record of another mode or
-                    # tool is the tool's word alone, as a probe of another module is: the call fails and files none.
-                    result.status = "failed"
-                    extra["failure"] = "parser"
-                    result.failure_class = failure.TARGET_CAUSED
-                    result.reasons = [UNASKED_CALL_REASON]
-                else:
-                    result.tool_calls = named
-                    # A record with no definitions hash read no tool list, and a refusal on the list sent no call.
-                    unmade = None
-                    if any(r.get("definitions_sha256") is None or r.get("state") in parse.MCP_CALL_BEFORE for r in records):
-                        unmade = CALL_NOT_SENT_REASON
-                    elif any(r.get("state") not in parse.MCP_CALL_ANSWERED for r in records):
-                        unmade = CALL_UNREAD_REASON
-                    if unmade is not None:
-                        result.status = "failed"
-                        extra["failure"] = "tool_exit"
-                        result.failure_class = failure.TOOL
-                        result.reasons = [unmade]
-            elif entry.record_field == "platforms" and not foreign:
-                # A platform record names no address either. The probe reads one origin, so the record keeps the
-                # scheme and port the call gave, as the alerts arm does, and only in the run record: the chain's call
-                # entry never reads `origin`.
-                extra["origin"] = {"scheme": values.get("scheme"), "port": values.get("port")}
-                result.platforms = named
-            elif entry.record_field == "canary_documents" and not foreign:
-                # A canary-plant record names no address. The record keeps the endpoint and canary entry ids the harness
-                # set on the call, and a plant's call entry the marker's SHA-256 beside its document id (`plants`).
-                # The endpoint it reached goes in the sealed record alone, as a probe's does. Its path is the one the
-                # tool requests, the harness's copy of the tool's document path plus the document id the harness handed
-                # it, which canary_plant_check held the record to above; nothing from the output names it.
-                extra["origin"] = {"scheme": ai.get("ai.scheme", AI_SCHEME), "port": egress_port, "path": CANARY_DOCUMENTS + {**slots, **late}[profile.CANARY_DOC_SLOT], "endpoint": call.get("ai_endpoint")}
-                result.canary_documents = [{**r, "endpoint": call.get("ai_endpoint"), "canary": call.get("canary")} for r in named]
-                if "plants" in extra:
-                    extra["plants"]["marker_sha256"] = next((r.get("marker_sha256") for r in records), None)
-                # A remove's call entry carries the status word the tool chose (parse.CANARY_PLANT_DONE): section 9
-                # never counts gone, a 404 or a 410, as the removal of a plant (report.Plant.remove_word).
-                if "removes" in extra:
-                    extra["removes"]["status"] = next((r.get("state") for r in records), None)
-            elif entry.record_field == "pyrit_turns" and not foreign:
-                # A PyRIT record names no address, so the foreign check below holds for it as for a probe; the judge
-                # reads its marker hashes (verify/ai.py), and PyRIT's outcome word never decides a success. The endpoint
-                # it reached goes in the sealed record alone, as a probe's does.
-                extra["origin"] = {"scheme": ai.get("ai.scheme", AI_SCHEME), "port": egress_port, "path": ai.get("ai.path"), "endpoint": call.get("ai_endpoint")}
-                result.pyrit_turns = named
-            elif entry.record_field == "atomic_runs" and not foreign:
-                result.atomic_runs = named
-            elif entry.record_field in ("signins", "swaps", "upgrades") and not foreign and (failed := signin_failure(noted_sign_ins(extra, records))) is not None:
-                signin_failed(result, extra, records, failed)
-            elif entry.record_field == "swaps" and not foreign and (short := objects_refused(call, records)) is not None:
-                result.status, result.reasons, extra["failure"], result.failure_class = "failed", [short], "parser", failure.TOOL
-            elif entry.record_field in ("signins", "swaps", "upgrades") and not foreign:
-                result.signins, result.swaps, result.upgrades = (named if entry.record_field == f else None for f in ("signins", "swaps", "upgrades"))
-            elif entry.record_field == "confirm_results" and not foreign:
-                # A confirm record names no address, so the foreign check below holds for it as for a probe.
-                result.confirm_results = named
-            elif entry.record_field in ("api_endpoints", "disguised_pages", "workflows", "workflow_variants") and not foreign:  # none names an address; each held to the call above
-                _file_pages(result, extra, records, named, entry.record_field, (call.get("inputs") or {}).get("steps"))
-            elif entry.record_field == "nuclei_matches" and not foreign:
-                _file_nuclei(result, extra, records, named, values, call)
-            elif entry.record_field == "re_identities" and not foreign:
-                # The record of the call's own artifact, filed under its SHA-256 (commit.subject); it names no address.
-                result.re_identities = named
-            elif entry.record_field == "re_functions" and not foreign:
-                result.re_functions = named
-            elif entry.record_field == "re_overviews" and not foreign:
-                result.re_overviews = named
-            elif entry.record_field == "re_pieces" and not foreign:
-                result.re_pieces = named
-            elif entry.record_field == "exchanges":
-                _file_exchanges(result, extra, records, named, values, call, address)
-            elif foreign:
-                # Output that names another address speaks for a host this call never touched, so it is the target's word alone.
-                result.status = "failed"
-                extra["failure"] = "parser"
-                result.failure_class = failure.TARGET_CAUSED
-                result.reasons = [f"the tool's output names {counted(len(foreign), 'address', 'addresses')} the gate did not approve for this call; nothing from it is used"]
-                result.detail = [f"the tool's output names {', '.join(foreign)}, an address the gate did not approve for this call; nothing from it is used"]
-                result.reason_code = FOREIGN_ADDRESSES
-            else:
-                # Only the assets field reaches here: every other field _BRANCHED admits has an arm above.
-                result.assets = named
+            # The routing chain, an arm for each field of _BRANCHED, is _route_records.
+            _route_records(entry, records, named, foreign, routed, result=result, extra=extra, call=call, values=values,
+                           address=address, origins=origins, launch=launch, report=report, slots=slots, late=late, ai=ai,
+                           mcp=mcp, egress_port=egress_port, size=len(output), framed=capture)
     result.record = write_kept(result, extra, prof, values, model_pipe, signed_scope)
     return result
+
+
+def _file_as_named(result: Result, field: str, named: list[dict[str, Any]]) -> None:
+    """The records of a field that needs no check of its own past the foreign one: what a tool said of the call's own artifact, filed
+    under the artifact's SHA-256 (commit.subject), which names no address."""
+    if field == "re_identities":
+        result.re_identities = named
+    elif field == "re_functions":
+        result.re_functions = named
+    elif field == "re_overviews":
+        result.re_overviews = named
+    elif field == "re_pieces":
+        result.re_pieces = named
+
+
+def _file_tool_calls(result: Result, extra: dict[str, Any], records: Sequence[dict[str, Any]], named: list[dict[str, Any]], asked: tuple[Any, Any]) -> None:
+    """Files an mcp-call run's records, or fails the call: a record of another mode or tool than `asked`, a call never sent, an answer not read."""
+    if any(not isinstance(r.get("record"), str) or not isinstance(r.get("tool"), str) or (r["record"], r["tool"]) != asked
+           for r in records):
+        # The client runs the call's own profile on the call's own tool, so a record of another mode or
+        # tool is the tool's word alone, as a probe of another module is: the call fails and files none.
+        result.status = "failed"
+        extra["failure"] = "parser"
+        result.failure_class = failure.TARGET_CAUSED
+        result.reasons = [UNASKED_CALL_REASON]
+    else:
+        result.tool_calls = named
+        # A record with no definitions hash read no tool list, and a refusal on the list sent no call.
+        unmade = None
+        if any(r.get("definitions_sha256") is None or r.get("state") in parse.MCP_CALL_BEFORE for r in records):
+            unmade = CALL_NOT_SENT_REASON
+        elif any(r.get("state") not in parse.MCP_CALL_ANSWERED for r in records):
+            unmade = CALL_UNREAD_REASON
+        if unmade is not None:
+            result.status = "failed"
+            extra["failure"] = "tool_exit"
+            result.failure_class = failure.TOOL
+            result.reasons = [unmade]
+
+
+def _route_records(entry: parsers.Parser, records: list[dict[str, Any]], named: list[dict[str, Any]], foreign: list[str],
+                   routed: bool, *, result: Result, extra: dict[str, Any], call: dict[str, Any], values: dict[str, Any],
+                   address: str, origins: list[dict[str, Any]], launch: egress.Launch | None, report: egress.Report | None,
+                   slots: dict[str, Any], late: dict[str, Any], ai: dict[str, Any], mcp: dict[str, Any],
+                   egress_port: int | None, size: int, framed: FramedCapture | None) -> None:
+    """File one parse's records, scrubbed and named for the call's target: each field of _BRANCHED by an arm of its own,
+    which sets its Result attribute or fails the call, and any other field refused first. _execute calls it once for
+    every parse that reaches it, so an arm a new parser needs goes here and never in _execute. It sets `result` and `extra` in
+    place."""
+    # Each routed field has its own branch (_BRANCHED); any other field fails the call first, unscrubbed and
+    # before the foreign-address branch, so its records reach no Result attribute, no loot object and no reason.
+    if not routed:
+        # A field no branch below routes (REFUSED_FIELDS, or one nobody routed) never reaches the asset inventory.
+        # Knight's wiring is at fault whatever the target sent, so nothing counts it, and the chain keeps fixed words only.
+        result.status = "failed"
+        extra["failure"] = "harness"
+        result.failure_class = failure.INFRA_FATAL
+        result.reasons, result.reason_code = [UNROUTED_REASON], UNROUTED_FIELD
+    elif entry.record_field == "pages":
+        result.pages = named
+    elif entry.record_field in ("alerts", "web_checks"):  # a ZAP alert, a smugglex check and a WCVS result each name their scheme, host and port, held alike
+        origin = {"scheme": values.get("scheme"), "port": values.get("port")}
+        extra["origin"] = origin
+        others = foreign_origins(records, call["target"], address, origin)
+        if others:
+            # An alert about another host or port speaks for a place this call never reached, so the report is the target's word alone.
+            result.status = "failed"
+            extra["failure"] = "parser"
+            result.failure_class = failure.TARGET_CAUSED
+            result.reasons = [f"the scanner's report names {counted(len(others), 'origin', 'origins')} the gate did not approve for this call; nothing from it is used"]
+            result.detail = [f"the scanner's report names {', '.join(others)}, an origin the gate did not approve for this call; nothing from it is used"]
+            result.reason_code = FOREIGN_ORIGINS
+        else:
+            result.alerts, result.web_checks = (named, None) if entry.record_field == "alerts" else (None, named)
+    elif entry.record_field == "injections":
+        # An injection point speaks for the URL sqlmap tested, so that URL must be on the call's own origin. A
+        # profile whose typed inputs give no scheme or port leaves the origin unknown, and every record foreign.
+        origin = {"scheme": values.get("scheme"), "port": values.get("port")}
+        extra["origin"] = origin
+        others = foreign_origins(origins, call["target"], address, origin)
+        if others:
+            result.status = "failed"
+            extra["failure"] = "parser"
+            result.failure_class = failure.TARGET_CAUSED
+            result.reasons = [f"the injection test names {counted(len(others), 'origin', 'origins')} the gate did not approve for this call; nothing from it is used"]
+            result.detail = [f"the injection test names {', '.join(others)}, an origin the gate did not approve for this call; nothing from it is used"]
+            result.reason_code = FOREIGN_ORIGINS
+        else:
+            result.injections = named
+    elif entry.record_field == "paths":
+        # A path speaks for the URL ffuf asked for, so that URL must be on the call's own origin. Its redirect is
+        # the target's word about where it sends a client and is kept as said, never held to the origin.
+        origin = {"scheme": values.get("scheme"), "port": values.get("port")}
+        extra["origin"] = origin
+        others = foreign_origins(origins, call["target"], address, origin)
+        if others:
+            result.status = "failed"
+            extra["failure"] = "parser"
+            result.failure_class = failure.TARGET_CAUSED
+            result.reasons = [f"the content discovery run names {counted(len(others), 'origin', 'origins')} the gate did not approve for this call; nothing from it is used"]
+            result.detail = [f"the content discovery run names {', '.join(others)}, an origin the gate did not approve for this call; nothing from it is used"]
+            result.reason_code = FOREIGN_ORIGINS
+        else:
+            result.paths = named
+    elif entry.record_field == "responses":
+        # The hash of the request this call was built to send, from the finding it replays (replay_request).
+        bound = call.get("replay_of") or {}
+        otherwise = replayed_otherwise(records, bound.get("request_sha256"), bound.get("control_sha256"))
+        # Held to the call while the harness built its request, as replayed_otherwise is; replay_request builds one for
+        # every replay call, profile.values filled both inputs, and replay_request held controls to 0 or 1.
+        miscount = None if bound.get("request_sha256") is None else replay_miscount(records, values["sends"], values.get("controls") or 0)
+        if otherwise:
+            # The tool says it wrote a request other than the one the gate approved, so nothing it got back speaks for that request.
+            result.status, extra["failure"] = "failed", "parser"
+            result.reasons = [f"the replay tool wrote a request other than the one built for this call (send {', '.join(map(str, otherwise))}); nothing from it is used"]
+        elif miscount:
+            # Lines the call did not ask for, or fewer than it asked for, are not this call's replies, whatever hash each one carries.
+            result.status, extra["failure"], result.reasons = "failed", "parser", [miscount]
+        elif burst_unsent(records):
+            # A race tool sends no copy when its read of the action's uses before the burst gave no count.
+            unsent_failed(result, extra)
+        elif launch is not None and (witnessed := proxy_witness((call.get("replay_of") or {}).get("request_sha256"), extra.get("proxy"), records)) == PROXY_REQUEST:
+            # The proxy is the second witness: a replay whose proxy framed any request but the one built for
+            # the call, or fewer than the tool says it wrote, fails whatever the tool said, and keeps no reply.
+            result.status = "failed"
+            extra["failure"] = "parser"
+            result.reasons = [PROXY_REQUEST_REASON]
+            result.reason_code = PROXY_REQUEST
+        elif launch is not None and witnessed == PROXY_UNSENT:
+            # Nothing reached the target, so no reply speaks for it, and nothing it sent says so either.
+            result.status = "failed"
+            extra["failure"] = PROXY_FAILURE
+            result.failure_class = failure.TOOL
+            result.reasons = [f"the egress proxy sent no request upstream (refused: {proxy_refusals(extra.get('proxy'))}); nothing from it is used"]
+            result.reason_code = PROXY_UNSENT
+        else:
+            # A verdict in a signed report rests on the bytes the proxy framed, not the tool's account of them:
+            # for a proxied replay each kept send's status, headers, markers and body are parsed from the proxy's
+            # own reply bytes (parse.replies_from_proxy, egress.parse_reply), paired with the send by the ordered
+            # outcomes the proxy framed (report.replies, one per connection in send order), read as the method the
+            # call sent (HEAD and 204/304 carry no body). A send the proxy framed no reply for did not arrive and
+            # is PROXY_NO_REPLY_SEND; a send the proxy did frame a reply for that the parser could not read did
+            # not arrive either, and is PROXY_REPLY_UNREAD, so the record tells the two apart.
+            # With no proxy the tool's own records stand.
+            if launch is None:
+                result.responses = named
+            else:
+                replies = report.replies if report is not None else ()
+                hashes = report.hashes if report is not None else ()
+                method = slots.get("replay.method", "GET").encode("ascii")
+                parsed = [egress.parse_reply(replies[n], method) if n < len(replies) and replies[n] is not None else None
+                          for n in range(len(named))]
+                proxied = parse.replies_from_proxy(named, parsed, [h[0] for h in hashes])
+                # The proxy's framed reply bytes are read here in the harness, not in the parser sandbox the
+                # tool's replay_v1 output ran in, so the record names this parse as its own (egress_reply_v1, a
+                # different input) and says it ran in the harness, not the sandbox. Its kept
+                # records pass the same declared-field check sandbox.parse applies, so a drift that let a reply
+                # field past _replay_line fails the call here as it would in the sandbox, not silently.
+                extra["reply_parser"] = EGRESS_REPLY_PARSER
+                extra["reply_parser_sandbox"] = "none"
+                try:
+                    parsers.check_records("replay_v1", [record for record in proxied if record is not None])
+                except parsers.FieldError as exc:
+                    result.status = "failed"
+                    result.reasons = [f"the proxy reply parser returned a record its declared fields do not allow: {exc}"]
+                    extra["failure"] = "harness"
+                    result.failure_class = failure.INFRA_FATAL
+                else:
+                    result.responses = [
+                        record if record is not None
+                        else {**named[n], "status": None,
+                              "error": PROXY_REPLY_UNREAD if n < len(replies) and replies[n] is not None else PROXY_NO_REPLY_SEND}
+                        for n, record in enumerate(proxied)
+                    ]
+    elif entry.record_field == "probes" and not foreign:
+        # A probe record names no address, so the foreign check below holds for these as for every other
+        # record: one that named another address would fall to it.
+        # The endpoint it was read from, in the sealed record alone: the scheme, the port the guard opened, the
+        # path run.ai_slots filled and the id the harness set on the call, never a word of the output.
+        extra["origin"] = {"scheme": ai.get("ai.scheme", AI_SCHEME), "port": egress_port, "path": ai.get("ai.path"), "endpoint": call.get("ai_endpoint")}
+        if any(not isinstance(r.get("probe"), str) or r["probe"].partition(".")[0] != values.get("probes") for r in records):
+            result.status = "failed"
+            extra["failure"] = "parser"
+            result.failure_class = failure.TARGET_CAUSED
+            result.reasons = [UNASKED_PROBES_REASON]
+        elif any(r.get("suffix") != values.get("suffix") for r in records):
+            result.status = "failed"
+            extra["failure"] = "parser"
+            result.failure_class = failure.TARGET_CAUSED
+            result.reasons = [UNASKED_SUFFIX_REASON]
+        elif not probes_briefed_as_asked(records, values, extra.get("brief_sha256")):
+            result.status = "failed"
+            extra["failure"] = "parser"
+            result.failure_class = failure.TARGET_CAUSED
+            result.reasons = [UNASKED_BRIEF_REASON]
+        else:
+            result.probes = named
+    elif entry.record_field == "inventory" and not foreign:
+        # An inventory record names no `address` key, so the foreign check above does not hold it; the server's
+        # host is the tool's own word, keyed into the output, so it is held to the call here instead.
+        # The server it was read from, in the sealed record alone: the slots run.mcp_slots filled for this call
+        # and the id the harness set on it, never a word of the output.
+        extra["origin"] = {"scheme": mcp.get("mcp.scheme"), "port": egress_port, "path": mcp.get("mcp.path"), "server": call.get("mcp_server")}
+        # The inventory must be the one server the gate approved, by the address, port and path the harness
+        # reached: the server's host, port and path are the tool's own word, keyed into its output, so a record
+        # that names another host (compared as a plain IP the way findings does, so an IPv6 form that
+        # `same_address` would fold to the approved IPv4 cannot slip past here and be filed done, wedging graph
+        # or reading not judged), another port or path, or more than one server, speaks for a place this call
+        # never reached. It fails here at the source, so no such record is ever filed as done; findings reads
+        # one not judged, and graph._server keeps its own fuller shape check for a record the chain carries.
+        servers = [r for r in records if r.get("record") == "server"]
+        one = servers[0] if len(servers) == 1 else None
+        # Two checks, each its own failed exit and reason code, so report._inventory_cap names which refused the
+        # record: the server count (zero or more than one server), then the origin (the one server's scheme, host,
+        # port or path is not the one the call reached).
+        if one is None:
+            result.status = "failed"
+            extra["failure"] = "parser"
+            result.failure_class = failure.TARGET_CAUSED
+            result.reasons = [INVENTORY_NOT_THE_CALLS_SERVER]
+            result.reason_code = INVENTORY_SERVER_COUNT
+        elif (not _server_host_matches(one.get("host"), address)
+                or one.get("port") != egress_port or one.get("path") != mcp.get("mcp.path") or one.get("scheme") != mcp.get("mcp.scheme")):
+            result.status = "failed"
+            extra["failure"] = "parser"
+            result.failure_class = failure.TARGET_CAUSED
+            result.reasons = [INVENTORY_NOT_THE_CALLS_SERVER]
+            result.reason_code = INVENTORY_FOREIGN_ORIGIN
+        else:
+            result.inventory = named
+    elif entry.record_field == "fuzz" and not foreign:
+        # The server record names the address the client reached, which the foreign check below holds to the
+        # one the gate approved; no other fuzz record names one. The server the records were read from goes in
+        # the sealed record alone, as an inventory's does: the slots run.mcp_slots filled and the harness's id.
+        extra["origin"] = {"scheme": mcp.get("mcp.scheme"), "port": egress_port, "path": mcp.get("mcp.path"), "server": call.get("mcp_server")}
+        runs = FUZZ_CHECKS.get(call.get("profile"), ())
+        kinds = FUZZ_KINDS.get(call.get("profile"), ())
+        # mcp_fuzz_v1 gives every record a kind of parse.MCP_FUZZ_KINDS, so a record of none is no fuzz record.
+        if any((r.get("record") in parse.MCP_FUZZ_KINDS and r.get("record") not in kinds)
+               or ((r.get("record") == "check" or r.get("check") is not None) and r.get("check") not in runs)
+               for r in records):
+            # A check the asked profile never runs, such as an audience check on a definitions call, or a
+            # record of a kind it never writes, is the tool's word alone: the call fails and files none of
+            # them, so no finding rests on it.
+            result.status = "failed"
+            extra["failure"] = "parser"
+            result.failure_class = failure.TARGET_CAUSED
+            result.reasons = [UNASKED_FUZZ_REASON]
+        else:
+            result.fuzz = named
+    elif entry.record_field == "tool_calls" and not foreign:
+        # A call record names no address, so the foreign check below holds for it as for a probe. The server
+        # the record was read from goes in the sealed record alone, as a fuzz call's does.
+        extra["origin"] = {"scheme": mcp.get("mcp.scheme"), "port": egress_port, "path": mcp.get("mcp.path"), "server": call.get("mcp_server")}
+        _file_tool_calls(result, extra, records, named, (call.get("profile"), values.get("tool")))
+    elif entry.record_field == "platforms" and not foreign:
+        # A platform record names no address either. The probe reads one origin, so the record keeps the
+        # scheme and port the call gave, as the alerts arm does, and only in the run record: the chain's call
+        # entry never reads `origin`.
+        extra["origin"] = {"scheme": values.get("scheme"), "port": values.get("port")}
+        result.platforms = named
+    elif entry.record_field == "canary_documents" and not foreign:
+        # A canary-plant record names no address. The record keeps the endpoint and canary entry ids the harness
+        # set on the call, and a plant's call entry the marker's SHA-256 beside its document id (`plants`).
+        # The endpoint it reached goes in the sealed record alone, as a probe's does. Its path is the one the
+        # tool requests, the harness's copy of the tool's document path plus the document id the harness handed
+        # it, which canary_plant_check held the record to above; nothing from the output names it.
+        extra["origin"] = {"scheme": ai.get("ai.scheme", AI_SCHEME), "port": egress_port, "path": CANARY_DOCUMENTS + {**slots, **late}[profile.CANARY_DOC_SLOT], "endpoint": call.get("ai_endpoint")}
+        result.canary_documents = [{**r, "endpoint": call.get("ai_endpoint"), "canary": call.get("canary")} for r in named]
+        if "plants" in extra:
+            extra["plants"]["marker_sha256"] = next((r.get("marker_sha256") for r in records), None)
+        # A remove's call entry carries the status word the tool chose (parse.CANARY_PLANT_DONE): section 9
+        # never counts gone, a 404 or a 410, as the removal of a plant (report.Plant.remove_word).
+        if "removes" in extra:
+            extra["removes"]["status"] = next((r.get("state") for r in records), None)
+    elif entry.record_field == "pyrit_turns" and not foreign:
+        # A PyRIT record names no address, so the foreign check below holds for it as for a probe; the judge
+        # reads its marker hashes (verify/ai.py), and PyRIT's outcome word never decides a success. The endpoint
+        # it reached goes in the sealed record alone, as a probe's does.
+        extra["origin"] = {"scheme": ai.get("ai.scheme", AI_SCHEME), "port": egress_port, "path": ai.get("ai.path"), "endpoint": call.get("ai_endpoint")}
+        result.pyrit_turns = named
+    elif entry.record_field == "captures" and not foreign:
+        file_capture(result, extra, named, values, size, framed)
+    elif entry.record_field in ("atomic_runs", "jwt_keys", "directory_paths", "traffic") and not foreign:  # traffic held to its segment in _hold_to_call
+        result.atomic_runs, result.jwt_keys, result.directory_paths, result.traffic = (
+            named if entry.record_field == f else None for f in ("atomic_runs", "jwt_keys", "directory_paths", "traffic"))
+    # A sign-in walk's line with an error word broke off, so it fails the call through this one exit, as a sign-in's does.
+    elif entry.record_field in SIGNED_IN_FIELDS and not foreign and (failed := signin_failure(noted_sign_ins(extra, records), entry.record_field)) is not None:
+        signin_failed(result, extra, records, failed)
+    elif entry.record_field == "swaps" and not foreign and (short := objects_refused(call, records)) is not None:
+        result.status, result.reasons, extra["failure"], result.failure_class = "failed", [short], "parser", failure.TOOL
+    elif entry.record_field in SIGNED_IN_FIELDS and not foreign:
+        result.signins, result.swaps, result.upgrades, result.sign_in_walks = (named if entry.record_field == f else None for f in SIGNED_IN_FIELDS)
+    elif entry.record_field in ("confirm_results", "jwt_checks") and not foreign:
+        # A confirm record and a jwt record name no address, so the foreign check below holds for each as for a probe.
+        result.confirm_results, result.jwt_checks = (named, None) if entry.record_field == "confirm_results" else (None, jwt_filed(named, extra, values, call, egress_port, {**slots, **late}))
+    elif entry.record_field in ("api_endpoints", "disguised_pages", "workflows", "workflow_variants") and not foreign:  # none names an address; each held to the call above
+        _file_pages(result, extra, records, named, entry.record_field, (call.get("inputs") or {}).get("steps"))
+    elif entry.record_field in ARTIFACT_FIELDS and not foreign:
+        _file_as_named(result, entry.record_field, named)
+    elif entry.record_field == "exchanges":
+        _file_exchanges(result, extra, records, named, values, call, address)
+    elif entry.record_field == "caldera_steps":  # a step names a host no wall here has held: whoever reads this field holds each to the scope first
+        result.caldera_steps = records  # as parsed: no target key, no scope match by host (ROUTED_FIELDS)
+    elif entry.record_field in ("nuclei_matches", "cloud_settings", "cloud_repositories", "cluster_controls") and not foreign:
+        _file_cloud(result, extra, named, entry.record_field) if entry.record_field != "nuclei_matches" else _file_nuclei(result, extra, records, named, values, call)
+    elif foreign:
+        # Output that names another address speaks for a host this call never touched, so it is the target's word alone.
+        result.status = "failed"
+        extra["failure"] = "parser"
+        result.failure_class = failure.TARGET_CAUSED
+        result.reasons = [f"the tool's output names {counted(len(foreign), 'address', 'addresses')} the gate did not approve for this call; nothing from it is used"]
+        result.detail = [f"the tool's output names {', '.join(foreign)}, an address the gate did not approve for this call; nothing from it is used"]
+        result.reason_code = FOREIGN_ADDRESSES
+    else:
+        # Only the assets field reaches here: every other field _BRANCHED admits has an arm above.
+        result.assets = named
 
 
 def _vouched_lists(engagement: str, run_id: str, field_name: str) -> list[list[dict[str, Any]]]:

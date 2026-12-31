@@ -77,9 +77,8 @@
 #         allows but that has no profile file yet. knight run, knight tools
 #         and the advisor menu refuse it even once a file appears, and the
 #         milestone that builds its lane takes the key off. The list only
-#         shrinks: scripts/check_repo.py holds the eight tools that still have
-#         the key of the nine that had it when it was made (GRANDFATHER_CEILING)
-#         and refuses any other.
+#         shrinks: scripts/check_repo.py names the tools that may still
+#         have the key (GRANDFATHER_CEILING) and refuses any other.
 # capabilities_allowed: optional list of Linux capabilities the tool's
 #         profile files may add, empty when absent. Never NET_ADMIN, NET_RAW,
 #         SYS_ADMIN or ALL. A profile handed a key, or one that opts in to
@@ -233,8 +232,8 @@ catalog:
       lanes: [identity]
       class: exploit
       status: current
-      grandfathered: M6
       origin: third_party
+      wrapper: jwt_tool/
       license: GPL-3.0
       upstream: https://github.com/ticarpi/jwt_tool
       profiles:
@@ -242,7 +241,26 @@ catalog:
         live: exploit
       profile_never_auto:
         live: [credential_use]
+      single_port: [live]
       last_reviewed: 2026-10-13
+    oidcflow:
+      lanes: [identity]
+      class: exploit
+      status: current
+      origin: in_house
+      code: oidcflow/
+      license: Apache-2.0
+      upstream: https://github.com/ET-sec/knight
+      profiles:
+        flow: exploit
+      single_port: [flow]
+      profile_never_auto:
+        flow: [credential_use]
+      staging_only:
+        reason: it signs in at the issuer and holds its live tokens
+        profiles: [flow]
+      last_reviewed: 2026-12-25
+      notes: Knight's own sign-in walk (containers/oidcflow/oidcflow.py), standard library only in its own image, which walks one OpenID Connect authorization code flow on the one address and port the gate approved, with no browser and no redirect followed. It reads the issuer's discovery document, asks the authorization endpoint with the registered redirect and three variants of it, and once with no code challenge, and only when a check needs the tokens sends one POST of the code to the token endpoint, which signs in. It prints a closed word for each check and never a code, a token, a state or a nonce. The flow profile is exploit class with never-auto credential_use, runs only on its own signed approval at every autonomy level, only on knight-net and only against a target the scope marks staging, and run.py keeps it in the bundled lab. It walks no SAML sign-in, which waits for a lab target that speaks it
     garak:
       lanes: [ai]
       class: scan
@@ -313,16 +331,15 @@ catalog:
       class: scan
       status: current
       origin: third_party
-      wrapper: nuclei/
       license: MIT
       upstream: https://github.com/projectdiscovery/nuclei
+      wrapper: nuclei/
       profiles:
         detect: scan
         default-logins: exploit
         kev-verify: exploit
       profile_never_auto:
         default-logins: [credential_use]
-      planned_profiles: [default-logins, kev-verify]
       single_port: [detect, default-logins, kev-verify]
       last_reviewed: 2026-10-13
     metasploit:
@@ -335,6 +352,8 @@ catalog:
       upstream: https://github.com/rapid7/metasploit-framework
       profiles:
         check: exploit
+      module_families:
+        check: [default_credential]
       last_reviewed: 2026-10-13
       notes: the framework is BSD-3-Clause; bundled third-party modules and libraries carry their own licenses, and Metasploit is a Rapid7 trademark
     rea:
@@ -374,22 +393,22 @@ catalog:
       lanes: [capture]
       class: capture
       status: current
-      grandfathered: M6
       origin: third_party
+      wrapper: tshark/
       license: GPL-2.0-or-later
       upstream: https://www.wireshark.org
-      last_reviewed: 2026-10-13
-      notes: captures only on interfaces and segments the scope lists under capture; payloads hashed and stored as evidence, personal data redacted in reports
+      last_reviewed: 2026-12-22
+      notes: records frames with dumpcap alone, built from Wireshark's signed source, and decodes none; only on the interface of a sensor the signed scope names, for a segment whose owner consented; the recording is sealed as the call's evidence and the record keeps counts, times and its hash
     zeek:
       lanes: [capture]
       class: analyze
       status: current
-      grandfathered: M6
       origin: third_party
+      wrapper: zeek/
       license: BSD-3-Clause
       upstream: https://zeek.org
-      last_reviewed: 2026-10-13
-      notes: turns captures into connection, DNS, HTTP and TLS logs Knight parses as typed fields
+      last_reviewed: 2026-12-25
+      notes: reads one stored recording of the same engagement and target, with no network, and prints the conn, dns, http, ssl and ftp rows Knight parses as typed fields; no user name leaves it, nor a password but one in a web address's path, a tunnel is not opened, an answer stands only with the script's last row counting its rows and the recording's packets, and a recording past what the parser reads ends the run
     dnsx:
       lanes: [scout]
       class: recon
@@ -642,6 +661,16 @@ catalog:
       single_port: [bearer]
       last_reviewed: 2026-12-06
       notes: Knight's own confirm tool in containers/confirm/, standard library only, as containers/canary/ is. The bearer profile makes one attempt with a value a second tier call sealed into its slot, one plain http GET of the path the signed scope's obtain.systems entry names for the value's label, at that system's target and port, with the value as a bearer token in the Authorization header, and reports one of four closed words (accepted for a 2xx, refused for 401 or 403, no_answer for no status, other for any other status, with its code). It follows no redirect, keeps no cookie, and keeps only the reply body's SHA-256 and length. The value reaches the tool only as one frame on its standard input, never in its arguments. The run loop opens the label's slot to write that frame only for a confirm profile that names that delivery, which the bearer profile does not yet, so every call to it is refused before the gate; a label is confirmed at most once. Parser confirm_v1. The gate refuses the tool because its status is proposed. The bearer profile is exploit class web work with the never-auto effect credential_use, so once promoted it runs only on its own signed approval and only on knight-net
+    directory-paths:
+      lanes: [identity]
+      class: analyze
+      status: current
+      origin: in_house
+      code: directory-paths/
+      license: Apache-2.0
+      upstream: https://github.com/ET-sec/knight
+      last_reviewed: 2026-12-25
+      notes: Knight's own reader of a collected Windows directory in containers/directory-paths/, standard library only, with no network. It is not BloodHound. From one zip of a collector's JSON files, named by its SHA-256, it works out which enabled account reaches a computer as its administrator through group membership and local administrators, by security identifiers and never a name. Its last line names each relation and each mark of a way in that the data holds and it did not follow, unconstrained delegation among them, counts what it has no word for, and says when a road longer than 16 steps was left, so no path never reads as safe. A path is derived and never tried, so it is no finding, but for one through a group that holds every account of a kind, such as Everyone. Parser directory_paths_v1.
     bloodhound:
       lanes: [identity]
       class: analyze
@@ -668,7 +697,7 @@ catalog:
         audience: [credential_use]
       single_port: [definitions, authorization, protocol, audience, origin]
       last_reviewed: 2026-10-13
-      notes: Knight's own list-only MCP client in containers/mcpfuzz/, which never sends tools/call, declares no client capability and prints hashes, counts and closed words only. The audience profile presents a token the tester owns, made for another in-scope server, so it carries credential_use and needs a signed approval unless the signed scope names credential_use under autonomy.allow_never_auto, which then also lifts it for jwt_tool's live and nuclei's default-logins profiles (knight verify's fresh audience run of a finding needs one whatever allow_never_auto says); its token comes once on standard input from the sealed slot knight mcp key add fills, spent by the call
+      notes: Knight's own list-only MCP client in containers/mcpfuzz/, which never sends tools/call, declares no client capability and prints hashes, counts and closed words only. The audience profile presents a token the tester owns, made for another in-scope server, so it carries credential_use and needs a signed approval unless the signed scope names credential_use under autonomy.allow_never_auto, which then also lifts it for jwt_tool's live profile (knight verify's fresh audience run of a finding needs one whatever allow_never_auto says); its token comes once on standard input from the sealed slot knight mcp key add fills, spent by the call
     mcp-call:
       lanes: [mcp]
       class: exploit
@@ -689,22 +718,29 @@ catalog:
     invoke-atomic:
       lanes: [emulate]
       class: exploit
-      status: proposed
+      status: current
       origin: third_party
       never_auto: [privilege_escalation, persistence, data_change]
       wrapper: invoke-atomic/
+      profiles:
+        run: exploit
+      single_port: [run]
       license: MIT
       upstream: https://github.com/redcanaryco/invoke-atomicredteam
       last_reviewed: 2026-10-13
     caldera-import:
       lanes: [emulate]
       class: analyze
-      status: proposed
-      origin: third_party
+      status: current
+      origin: in_house
+      code: caldera-import/
       license: Apache-2.0
-      upstream: https://github.com/apache/caldera
-      last_reviewed: 2026-10-13
-      notes: imports the results of a Caldera operation the client ran; Knight sends nothing to a target
+      upstream: https://github.com/ET-sec/knight
+      profiles:
+        import: analyze
+      single_port: [import]
+      last_reviewed: 2026-12-14
+      notes: Knight's own Caldera client in containers/caldera-import/, which reads one operation's event logs from the Caldera server the signed scope's caldera_servers lists for the call's target and port, in one fixed POST with enable_agent_output false that stores, starts and changes nothing. It sends the key of the one test account that entry names, a caldera_key read once on standard input; the key opens the whole server, so the bound on an import is the client's one request. A step's host is Caldera's word, kept apart from assets, targets and the graph
     stratus-red-team:
       lanes: [emulate]
       class: exploit
@@ -768,14 +804,36 @@ catalog:
       license: Apache-2.0
       upstream: https://github.com/prowler-cloud/prowler
       last_reviewed: 2026-10-13
-    kubescape:
+      # One profile, for the one provider whose whole read reaches one host; it has no file yet.
+      profiles:
+        github: scan
+      single_port: [github]
+      planned_profiles: [github]
+      notes: the github profile reads one organization the signed scope lists, from api.github.com alone, with --no-github-actions, since Prowler would clone each repository from github.com otherwise; the organization is the call's subject and never an input
+    # The cloud lane: Knight's own reader, so nobody else's program holds the token.
+    github-org:
       lanes: [cloud-audit]
+      class: analyze
+      status: current
+      origin: in_house
+      code: github-org/
+      license: Apache-2.0
+      upstream: https://github.com/ET-sec/knight
+      profiles:
+        settings: analyze
+        repositories: analyze
+      single_port: [settings, repositories]
+      last_reviewed: 2026-12-25
+      notes: Knight's own reader in containers/github-org/, whose settings profile reads the settings of the one GitHub organization the signed scope's cloud_subjects entry names, the call's subject, in two fixed GETs to api.github.com that change nothing. It sends the token of the account that entry names, a cloud_token read once on standard input, and prints ten named settings and the organization's login, never a reply whole; the bound on that call is the client's two requests, whatever the token itself may do. Its repositories profile runs github_repos.py of the same folder, at most 500 GETs in one call that read the organization's own list and what protects each default branch
+    kubescape:
+      lanes: [cluster-audit]
       class: scan
-      status: proposed
+      status: current
       origin: third_party
       license: Apache-2.0
       upstream: https://github.com/kubescape/kubescape
-      last_reviewed: 2026-10-13
+      wrapper: kubescape/
+      last_reviewed: 2026-12-29
     # The osint lane: passive lookups about subjects the signed scope lists.
     # Each source is a typed fetch Knight's own image (containers/osint/) makes behind
     # the egress guard, so only the catalog endpoint is reachable.

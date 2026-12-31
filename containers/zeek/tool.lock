@@ -1,0 +1,1 @@
+{"artifacts":[{"name":"image","ref":"zeek/zeek:9.0.2@sha256:3e411089767bdcb3c5e6c07c1326d8bbad95a7a5515c7fc345ca48373ca66366"}],"folder":"zeek","format":"knight-tool-lock/1","released":"2026-12-02","signature":"","signer":{"identity":"","kind":"registry_digest"},"tier":"repo","tool":"zeek","version":"9.0.2"}

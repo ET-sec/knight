@@ -6,8 +6,8 @@
 // nuclei see the same keys: a quoted key, a space before the colon, an explicit key or a merge key reads here as nuclei
 // reads it. A reader of lines would read each of those as no key at all.
 //
-// The rules. The templates root holds exactly the one set folder, detect, for the one
-// nuclei profile, and it holds at least one template. A set holds .yaml templates and the wordlists they name under
+// The rules. The templates root holds exactly the three set folders, detect, default-logins and kev-verify, one for each
+// nuclei profile, and each holds at least one template. A set holds .yaml templates and the wordlists they name under
 // helpers/wordlists/ alone, and no link: nuclei loads a .json template too, so any other file fails. Each template is
 // one YAML document, a mapping whose keys are id, info and http alone, so it has no javascript, code, headless, file,
 // flow, workflows, self-contained, dns, tcp, network, ssl, websocket or whois block, and no requests block, nuclei's
@@ -51,9 +51,9 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// The reviewed sets, one for each nuclei profile, as containers/nuclei/scan.py runs them and src/knight/profile.py
+// The three reviewed sets, one for each nuclei profile, as containers/nuclei/scan.py runs them and src/knight/profile.py
 // (NUCLEI_SETS) holds the profiles to them.
-var sets = []string{"detect"}
+var sets = []string{"detect", "default-logins", "kev-verify"}
 
 // The top-level keys a template may have.
 var topKeys = map[string]bool{"id": true, "info": true, "http": true}
@@ -121,7 +121,7 @@ func problems(root string) []string {
 		if held == "" {
 			held = "nothing"
 		}
-		found = append(found, fmt.Sprintf("the templates root holds %s, not the one set %s", held, strings.Join(sets, ", ")))
+		found = append(found, fmt.Sprintf("the templates root holds %s, not the three sets %s", held, strings.Join(sets, ", ")))
 	}
 	for _, name := range sets {
 		found = append(found, set(filepath.Join(root, name), name)...)

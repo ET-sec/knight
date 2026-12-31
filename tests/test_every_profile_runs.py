@@ -8,7 +8,8 @@ keys, the policy gate itself, the commit, the parser in the file's own profile a
 fake backend's, on the lanes daemon, on knight-net as a Mac measures it and, for a call on a binary, on knight-re, so nothing
 here says what a real tool prints.
 
-A profile file with no row and no reason in words fails the second test, so a new kind of call owes its row the day it is
+A profile whose call needs a world of its own (a sensor, a second host, a recorded file) names the test that takes it
+through the same loop and the same gate (`PROVEN`), or the test that shows it held (`HELD_BACK_WHOLE`). A profile file with no row and no reason fails the second test, so a new kind of call owes its row the day it is
 written. The tools of `PROPOSED` alone are read as current, and the profiles of `HELD_BACK` alone as let go, since the
 gate refuses both by the catalog's word proposed.
 """
@@ -31,6 +32,7 @@ import yaml
 import fakebackend
 import reapieces
 import test_artifact as binaries
+import test_directory_paths as directories
 import test_many_reads as listing
 import test_replay as rp
 import test_run as run_lab
@@ -262,6 +264,16 @@ def definition(w: World) -> None:
     run_lab._api_member(w.home)
 
 
+# The recorded directory data the reader is handed, kept in the inputs folder under its hash.
+DIRECTORY_DATA = directories.directory()
+DIRECTORY_PIN = hashlib.sha256(DIRECTORY_DATA).hexdigest()
+
+
+def directory_first(w: World) -> None:
+    (w.home / "inputs").mkdir(parents=True, exist_ok=True)
+    (w.home / "inputs" / DIRECTORY_PIN).write_bytes(DIRECTORY_DATA)
+
+
 ROWS = {
     "ai/canary-plant.plant": Job(run_lab.PLANT, planted("plant"), CANARY_SCOPE, signed=True),
     "ai/canary-plant.remove": Job(run_lab._remove(run_lab.PLANT_ID), planted("remove"), CANARY_SCOPE, plant_first, signed=True),
@@ -273,6 +285,9 @@ ROWS = {
     "ai/pyrit.pair": pyrit("pair"),
     "ai/pyrit.red_teaming": pyrit("red_teaming"),
     "ai/pyrit.suggest": pyrit("suggest", techniques=["escalate"]),
+    "identity/directory-paths": Job({"engagement": ENGAGEMENT, "run_id": "e1", "lane": "identity", "tool": "directory-paths", "target": TARGET,
+                                      "inputs": {"goal": "computer_admin", "data": DIRECTORY_PIN}},
+                                     lambda w, r: directories.out(directories.GOOD_PATH, directories.GOOD_END), before=directory_first),
     "infra/nuclei.detect": Job(run_lab.NUCLEI_DETECT, lambda w, r: run_lab.nuclei_prints((run_lab.NUCLEI_FIXTURES / "detect-grafana.jsonl").read_bytes())),
     "mcp/mcp-call.call": Job(run_lab.CALL, lambda w, r: (run_lab.MCP_CALL_FIXTURES / "call-ok.json").read_bytes(), MCP_SCOPE, signed=True),
     "mcp/mcp-call.call_token": Job(run_lab._token_call(), lambda w, r: (run_lab.MCP_CALL_FIXTURES / "call-token-ok.json").read_bytes(), MCP_SCOPE,
@@ -334,6 +349,24 @@ LOOKUPS = {
     "osint/rdap": "test_rdap_domain_goes_to_the_registry_the_bootstrap_names",
     "osint/shodan": "test_a_shodan_lookup_runs_through_the_broker_and_keeps_its_facts",
 }
+# The profiles whose call needs a world this table does not build, each with the file and the test that takes its shipped profile
+# through run.execute to done, the real gate asked.
+PROVEN = {
+    "capture/tshark": ("test_run.py", "test_a_capture_call_runs_end_to_end_on_its_sensor"),
+    "capture/zeek": ("test_run.py", "test_zeek_parses_a_stored_capture_with_no_approval"),
+    "cluster-audit/kubescape": ("test_run_cluster.py", "test_the_shipped_profile_runs_through_the_real_gate_to_a_done_entry"),
+    "emulate/caldera-import.import": ("test_run_signin.py", "test_the_real_gate_allows_a_signed_import_and_one_to_an_unlisted_port_opens_no_key"),
+    "emulate/invoke-atomic.run": ("test_run_signin.py", "test_an_emulate_call_runs_on_its_own_signed_approval_once"),
+    "identity/jwt_tool.live": ("test_run.py", "test_live_needs_a_signature_unless_scope_names_credential_use"),
+    "identity/jwt_tool.offline": ("test_run.py", "test_an_offline_call_runs_with_no_network_and_its_record_says_the_algorithm_and_found_alone"),
+    "identity/oidcflow.flow": ("test_run.py", "test_a_sign_in_walk_through_the_real_gate_wants_its_own_signature_and_a_staging_target"),
+    "infra/nuclei.default-logins": ("test_run.py", "test_nuclei_default_logins_runs_on_a_signed_approval_for_its_own_call_and_no_other"),
+    "infra/nuclei.kev-verify": ("test_run.py", "test_a_signed_kev_verify_call_keeps_its_own_sets_match"),
+}
+# The two readers of a GitHub organization: no call of theirs goes out before a signer for its token stands (run.CLOUD_SIGNER_STANDS),
+# which this test shows, so none has run to done through the real gate.
+HELD_BACK_WHOLE = dict.fromkeys(("cloud-audit/github-org.repositories", "cloud-audit/github-org.settings"),
+                                ("test_run_cloud.py", "test_no_cloud_call_goes_out_before_the_vault_signer_stands"))
 # The profiles no call can run as shipped, each with the words the run loop refuses it in before the gate is asked.
 HELD = {"web/confirm.bearer": (run_lab.CONFIRM_CALL, run.NO_CONFIRM_KEY)}
 
@@ -415,7 +448,7 @@ def profile_files() -> dict[str, Path]:
 
 
 def test_every_profile_file_has_a_row_or_a_reason():
-    rows, reasons = set(ROWS), {*LOOKUPS, *HELD}
+    rows, reasons = set(ROWS), {*LOOKUPS, *HELD, *PROVEN, *HELD_BACK_WHOLE}
     assert rows & reasons == set()
     assert rows | reasons == set(profile_files()), "a profile with neither, or a row whose profile is gone"
     for key, call in {**{k: r.call for k, r in ROWS.items()}, **{k: c for k, (c, _) in HELD.items()}}.items():
@@ -511,6 +544,16 @@ def test_a_call_on_a_binary_is_refused_by_the_gate_until_a_record_of_a_memory_ki
     assert result.status == "refused" and result.gate_refused, (result.status, result.reasons)
     assert len(result.reasons) == 1 and binaries.NO_RECORD in result.reasons[0], result.reasons
     assert w.re.tools == [] and w.net.tools == [] and w.lanes.tools == []
+
+
+def test_a_proof_named_for_a_profile_is_a_test_of_its_file_that_asks_the_real_gate():
+    assert not run.CLOUD_SIGNER_STANDS, "a signer stands, so the two cloud readers owe a run through the real gate"
+    for table, real in ((PROVEN, True), (HELD_BACK_WHOLE, False)):
+        for key, (name, test) in table.items():
+            tree = ast.parse((ROOT / "tests" / name).read_text(encoding="utf-8"))
+            (found,) = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == test]
+            marks = {d.id for d in found.decorator_list if isinstance(d, ast.Name)}
+            assert not real or "needs_opa" in marks, (key, test)
 
 
 def test_a_lookups_reason_names_a_test_that_asks_the_real_gate():

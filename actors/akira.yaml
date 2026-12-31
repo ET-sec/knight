@@ -1,0 +1,287 @@
+# akira: the Akira ransomware group, every technique its two public sources name. It is
+# read with knight.actors (knight-actor/2); a plan records its id, this file's SHA-256, its steps and its not_run list.
+#
+# Sources: advisory AA24-109A of the United States Cybersecurity and Infrastructure Security Agency (CISA), revised
+# 2025-11-13, and group G1024 of MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), version 2.0 of its
+# page. The advisory's Tables 10 to 21 name 53 techniques and its text two more, T1090.003 and T1573.002, of the ransom
+# note's site. G1024 names 17, five of them new. T1562.001 and T1562.004 in the advisory are T1685 and T1686 today. That
+# makes 60: 47 steps and 13 under not_run. tests/fixtures/actors/akira-techniques.yaml holds both lists as published, and
+# a test holds this file to them, so no technique can be dropped or added unsaid.
+#
+# What each step is, in the order of the advisory's tables:
+# - Two can run as themselves, under rule set actor-1: T1082 by its own Atomic test, and T1046 by the scout lane's port scan.
+# - T1087.002, Domain Account Discovery, names a stand-in, since the lab has no domain: T1087.001's test that lists a Linux
+#   host's local accounts, which containers/invoke-atomic/allowlist.yaml holds. Its call is never recorded
+#   under T1087.002, so a score shows no verdict there.
+# - Five of the break-in are stood in for by start_state, the test identity the signed scope lists: Knight sends no
+#   phishing mail and tries no entry flaw in this group's name.
+# - The other 39 name no test, so a plan lists each as unknown. Most need a Windows host, a domain or a second host.
+#
+# T1604 is an ATT&CK id for Android phones, which the advisory prints for any compromised device; it is kept as printed.
+# What the advisory describes there is a proxy for the group's own control traffic, which Knight never opens (T1090
+# below). It stands under steps with no test because the technique screen holds no phone id, so not_run may not name it.
+# T1021.004, Secure Shell (SSH), is Akira's step and never Knight's own session to the emulation host.
+#
+# not_run holds what Knight refuses by rule, whatever is signed: encryption, deleting backups, extortion, locking
+# accounts, weakening the defender's tools and remote control channels. No stand-in encrypts anything, fake files included.
+#
+# The predictions are of the bundled lab, for the defender's side to confirm before any run. Its Falco raises an alert when
+# the emulation host accepts a connection on port 22 (docs/joust.md). Every emulate step arrives over one, and the port
+# scan opens one, so each is alerted, and that says the connection was seen, never the technique. A break-in stood in for
+# sends nothing, and neither does a technique under not_run, so each of those is invisible.
+format: knight-actor/2
+id: akira
+name: Akira ransomware, every technique two public sources name
+sources:
+  - title: CISA advisory AA24-109A, StopRansomware, Akira Ransomware
+    url: https://www.cisa.gov/news-events/cybersecurity-advisories/aa24-109a
+    date: "2025-11-13"
+  - title: MITRE ATT&CK group G1024, Akira, page version 2.0
+    url: https://attack.mitre.org/groups/G1024/
+    date: "2026-07-31"
+steps:
+  # Initial access
+  - technique: T1078
+    lane: emulate
+    tool: invoke-atomic
+    substitute: start_state
+    prediction: invisible
+  - technique: T1133
+    lane: emulate
+    tool: invoke-atomic
+    substitute: start_state
+    prediction: invisible
+  - technique: T1190
+    lane: emulate
+    tool: invoke-atomic
+    substitute: start_state
+    prediction: invisible
+  - technique: T1566.001
+    lane: emulate
+    tool: invoke-atomic
+    substitute: start_state
+    prediction: invisible
+  - technique: T1566.002
+    lane: emulate
+    tool: invoke-atomic
+    substitute: start_state
+    prediction: invisible
+  # Execution
+  - technique: T1059.001
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1059.003
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1059.005
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1569.002
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # Persistence
+  - technique: T1098
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1136.001
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1136.002
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # Privilege escalation
+  - technique: T1068
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # Hiding
+  - technique: T1027
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1027.001
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1027.015
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1036
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1036.005
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1604
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # Credential access
+  - technique: T1003
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1003.001
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1003.002
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1003.003
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1110
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1110.003
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1555
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1555.003
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1555.004
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1558
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # Discovery
+  - technique: T1016
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1018
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1046
+    lane: scout
+    tool: nmap
+    prediction: alerted
+  - technique: T1057
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1069.001
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1069.002
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1082
+    lane: emulate
+    tool: invoke-atomic
+    test: T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c
+    prediction: alerted
+  - technique: T1087.002
+    lane: emulate
+    tool: invoke-atomic
+    substitute: T1087.001/f8aab3dd-5990-4bf8-b8ab-2226c951696f
+    prediction: alerted
+  - technique: T1482
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # Lateral movement
+  - technique: T1021
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1021.001
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1021.004
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1550.002
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # Collection
+  - technique: T1213.002
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1560.001
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # Exfiltration
+  - technique: T1048
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1537
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  - technique: T1567.002
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+not_run:
+  - technique: T1222.001
+    reason: defense_impairment
+    prediction: invisible
+  - technique: T1685
+    reason: defense_impairment
+    prediction: invisible
+  - technique: T1686
+    reason: defense_impairment
+    prediction: invisible
+  - technique: T1090
+    reason: command_and_control
+    prediction: invisible
+  - technique: T1090.003
+    reason: command_and_control
+    prediction: invisible
+  - technique: T1105
+    reason: command_and_control
+    prediction: invisible
+  - technique: T1219
+    reason: command_and_control
+    prediction: invisible
+  - technique: T1572
+    reason: command_and_control
+    prediction: invisible
+  - technique: T1573.002
+    reason: command_and_control
+    prediction: invisible
+  - technique: T1486
+    reason: impact
+    prediction: invisible
+  - technique: T1490
+    reason: impact
+    prediction: invisible
+  - technique: T1531
+    reason: impact
+    prediction: invisible
+  - technique: T1657
+    reason: impact
+    prediction: invisible

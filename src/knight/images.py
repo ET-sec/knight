@@ -29,8 +29,8 @@ images on knight-re from a Dockerfile that only copies files the folder
 hash covers onto a base already on the daemon, so the build has nothing to
 run and nothing to fetch.
 
-The folders in WRAPPED, ghidra, naabu, nmap, re-identify, rea and zap-active, carry the
-in-image wrapper: their hash covers the wrapper tree under wrapper/ beside
+The folders in WRAPPED (directory-paths, ghidra, kubescape, naabu, nmap, re-identify, tshark, rea, zap-active and zeek)
+carry the in-image wrapper: their hash covers the wrapper tree under wrapper/ beside
 the folder's own files, and `stage_wrapper` copies that tree into the build
 context, so an edit to the wrapper gives each of those images a new tag. `bake` copies the folder alone and
 stages no wrapper tree. The folders in STAGED take single files from other
@@ -82,7 +82,11 @@ FOLDER = layout.NAME
 # re-identify joined because the wrapper is what hands a tool its input bodies on standard input, and that is the only
 # way its reader takes a binary. ghidra joined for the same reason, for its
 # export entry, and rea for Knight's driver of REA.
-WRAPPED = ("ghidra", "naabu", "nmap", "re-identify", "rea", "zap-active")
+# zeek joined for Zeek's parse profile, whose recording reaches it as input frames and whose rows are the one
+# member it fills.
+# directory-paths joined for Knight's own reader of a collected directory, whose one file
+# reaches it as input frames.
+WRAPPED = ("directory-paths", "ghidra", "kubescape", "naabu", "nmap", "re-identify", "tshark", "rea", "zap-active", "zeek")
 # The wrapper tree's short name (layout.place says where it stands), and its path in a build context.
 WRAPPER_TREE = "wrapper"
 # The build folders whose image takes files held in another folder: each row is (the file's name in the build
@@ -1291,7 +1295,7 @@ def vet(wanted: str, *, daemon: daemons.Daemon, engagement: str | None = None) -
                                           "expires": applied["expires"], "reason": applied["reason"], "waiver_sha256": applied["sha256"]})
 
 
-# --- the images knight-net loads (D-new 3) -------------------------------------------------------
+# --- the images knight-net loads -----------------------------------------------------------------
 # knight-net builds nothing and fetches nothing while it runs, so every image a call there can run is made ready on the
 # lanes daemon, saved to a folder by `knight net images export`, and loaded by sandbox/vm/knight-net.sh build, which checks
 # each tar against the manifest line written here before it loads it.
@@ -1331,9 +1335,9 @@ def lab_ref(name: str) -> str:
 
 def net_images(root: Path | None = None, lab: bool | None = None) -> list[tuple[str, str]]:
     """Every image a call on knight-net can run, read from the profiles: ("build", folder) for one Knight builds,
-    ("image", reference) for one pinned by digest. Each web profile's, the resolver's (binding.RESOLVER) for a web
-    profile with no resolve_argv of its own, the recording relay's (relaycall.FOLDER) once a web profile maps pages,
-    the egress guard's, and the out-of-memory (OOM) holder's (OOM-FC), each once, in that order. ("lab", name) is a lab
+    ("image", reference) for one pinned by digest. Each web profile's and each identity exploit class profile's,
+    the resolver's (binding.RESOLVER) for such a profile with no resolve_argv of its own, the recording relay's
+    (relaycall.FOLDER) once a web profile maps pages, the egress guard's, and the out-of-memory (OOM) holder's (OOM-FC), each once, in that order. ("lab", name) is a lab
     page a profile's live proof reads there, built on the lanes daemon (the bot check page once a profile names a
     disguised parser), and only while NET_LAB_SWITCH is set to 1; `lab`, when
     given, says it in place of the switch, so a reader such as doctor answers the same whatever the switch."""
@@ -1348,22 +1352,26 @@ def net_images(root: Path | None = None, lab: bool | None = None) -> list[tuple[
         if entry not in found:
             found.append(entry)
 
-    folder = (root or repo_root()) / "profiles" / "web"
-    for path in sorted(folder.glob("*.yaml")):
-        tool, _, rest = path.name.removesuffix(".yaml").partition(".")
-        prof = profile.load("web", tool, root, rest or None)
-        add(prof)
-        if "resolve_argv" not in prof.data:
-            add(profile.load(*binding.RESOLVER, root))
-        # A browser map runs on knight-net alone, behind its relay, so
-        # the export needs the relay's image installed, as it needs every web tool's.
-        if profile.behind_relay(prof) and ("build", relaycall.FOLDER) not in found:
-            found.append(("build", relaycall.FOLDER))
-        # The disguised crawl's live proof runs on knight-net against the lab's bot check page, and knight-net builds
-        # no image, so the export carries the page's lab image too: kind "lab", built on the lanes
-        # daemon from lab/<name> and tagged knight-lab-<name>:local, as compose tags it.
-        if prof.data.get("parser") in profile.DISGUISED_PARSERS and with_lab and ("lab", NET_LAB_PAGE) not in found:
-            found.append(("lab", NET_LAB_PAGE))
+    # Every web profile, and each identity profile of exploit class, which runs on knight-net alone; an
+    # identity profile below exploit runs on the lanes daemon, so its image is not loaded into the VM.
+    for lane, only in (("web", None), ("identity", "exploit")):
+        for path in sorted(((root or repo_root()) / "profiles" / lane).glob("*.yaml")):
+            tool, _, rest = path.name.removesuffix(".yaml").partition(".")
+            prof = profile.load(lane, tool, root, rest or None)
+            if only is not None and prof.tool_class != only:
+                continue
+            add(prof)
+            if "resolve_argv" not in prof.data:
+                add(profile.load(*binding.RESOLVER, root))
+            # A browser map runs on knight-net alone, behind its relay, so
+            # the export needs the relay's image installed, as it needs every web tool's.
+            if profile.behind_relay(prof) and ("build", relaycall.FOLDER) not in found:
+                found.append(("build", relaycall.FOLDER))
+            # The disguised crawl's live proof runs on knight-net against the lab's bot check page, and knight-net builds
+            # no image, so the export carries the page's lab image too: kind "lab", built on the lanes
+            # daemon from lab/<name> and tagged knight-lab-<name>:local, as compose tags it.
+            if prof.data.get("parser") in profile.DISGUISED_PARSERS and with_lab and ("lab", NET_LAB_PAGE) not in found:
+                found.append(("lab", NET_LAB_PAGE))
     if ("build", "guard") not in found:
         found.append(("build", "guard"))
     # OOM-FC: every call that carries an id runs its tool under a holder of its own, so the holder image is built and

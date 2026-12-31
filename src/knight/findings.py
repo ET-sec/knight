@@ -93,9 +93,14 @@ candidates come from, its rules beyond the schema, how a verdict is judged
 again, its reproduce block, `reported_after`, the part knight verify judges
 the lane with (`Verifying`), and how report sections 4 and 6 print it.
 `collect`, `problems` and the report read a finding's row and nothing else
-of its lane. The table holds four rows: web, ZAP's alerts and
-their replays, ai, mcp, mcp-scan's inventories, and scout, the agent
-probe's platform records.
+of its lane. The table holds nine rows: web, ZAP's alerts and
+their replays; ai; mcp, mcp-scan's inventories; scout, the agent
+probe's platform records; infra, nuclei's matches; identity, the
+forged tokens an application took, the weak signing keys, the answers of a
+sign-in service and the groups of a collected directory; capture,
+the rows Zeek read in a stored recording of a consented segment;
+cloud-audit, the settings of a cloud account; and cluster-audit, the controls
+that failed on a recorded cluster file.
 
 The ai row holds the ai branch of finding/2. `candidate_ai` makes a
 candidate from one garak_report_v1 record whose replies held a canary marker,
@@ -172,6 +177,20 @@ the one the finding held, so after an upgrade the next second probe compares
 with the version the newest probe read, and a verified finding keeps the
 version its verdict judged.
 
+The capture lane has its own branch too. `candidates_capture` makes one
+candidate per kind, server address, port and service from the rows of one
+zeek parse record (parse.zeek_v1): a login that crossed the segment in plain
+text, or a session that agreed a weak TLS version or cipher by the table's
+closed lists (verify/capture.py). It holds the kind, the service, the side
+that sent a login and a weak session's version and cipher as Zeek's own
+words, and no user name, password, host name, URL or hash of any of them. A
+row with an end at a Knight call's own address, or inside one of the
+engagement's own calls to that server, makes none (capture_own,
+capture_ours). knight verify judges a capture finding on one fresh signed
+capture of the segment and one fresh zeek parse of it, and never says
+not_reproduced: a capture finding is left to a person, and a person's
+rejection is for good (verify/capture.py REJECT_FOR_GOOD).
+
 """
 
 from __future__ import annotations
@@ -182,16 +201,18 @@ import ipaddress
 import json
 import re
 import urllib.parse
+import weakref
 from collections.abc import Callable, Collection, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import Any, NamedTuple, TYPE_CHECKING
 
 from knight import accountsource, loot, parse, profile, records, relaycall, schema
 from knight.output import terminal
 from knight.gate import repo_root
 from knight.profile import OBJECT_PATH as _OBJECT_PATH
-from knight.verify import VerifyError, access, ai, mcp, mcp_fuzz, scout, upgrade, web, web_checks, workflow
+from knight.verify import VerifyError, access, ai, capture, cloud, cluster, identity, infra, mcp, mcp_fuzz, scout, upgrade, web, web_checks, workflow
 
 if TYPE_CHECKING:
     # Only for the types of a row's report printers: report.py imports this module.
@@ -285,6 +306,16 @@ REPLAY_ONLY = {CANDIDATE: CANDIDATE_ONLY, REPLAYED: REPLAYED_ONLY}
 RETEST_ONLY = "; a verified or fixed finding is replayed by knight verify --retest alone"
 # The kinds the web lane's reader judges again from their replay records, and the result each states.
 JUDGED_KINDS = {**VERDICTS, **RETESTS}
+# The lanes whose verdicts a change of the lane's own table outdates (`other_table`).
+TABLE_LANES = ("infra", "identity", "capture", "cloud-audit")
+# What the listing and the report say of a candidate whose newest verdict another table made (`old_table`).
+OLD_TABLE = "the verdict at audit chain entry {seq} was made by another table of rules than today's, so it moves nothing"
+VERIFY_AGAIN = "verify the finding again"
+# What each lane no longer looks for, by lane, and what follows for a finding of it (`retired`). What was once looked for is never
+# forgotten: an older record may hold it, and a finding nobody makes any more would leave a report without a word.
+RETIRED = {"infra": "the image no longer runs the template that found it", "identity": "the live profile no longer sends the attack that found it",
+           "capture": "today's rules no longer call its TLS version or cipher weak"}
+RETIRED_CLOSES = "so no fresh call can judge it, and a person closes it. " + identity.REJECTED
 VERIFIER = {"kind": "verifier", "name": "knight verify"}
 # The chain entry knight verify writes for one read of Knight's callback listener (verifier.py): the run that read it,
 # the one start of the listener it read (the container's id and when the daemon says it last started, never an
@@ -582,7 +613,12 @@ class Verifying:
     when set, gives the address family a finding's calls name, or None for calls that name none: a name leads to one machine
     over IPv4 and may lead to another over IPv6, so the second look goes where the finding was seen. Findings of two
     families are two groups. When each group's calls report the other's finding, that finding's verdict is not written
-    (`fresh`), and the next knight verify finds both last seen over one family. `apart`, when set, gives one more word findings
+    (`fresh`), and the next knight verify finds both last seen over one family. `steps`, when set, gives the lane, tool
+    and profile of each call n of a group, for a part whose calls are not all the row's replay call (the capture row's: a
+    capture, then the parse of its recording); `follow`, when set, gives each call after the first once the first
+    finished, from that call's result (the parse names the recording the capture made); and `signs`, when set, names the
+    calls that each carry a signed approval, which makes the group signed only. `names`, when set, gives what each call
+    names beside its target (the cloud row's: the account, since the provider's host is one for all of them). `apart`, when set, gives one more word findings
     must share to be asked by one group's calls."""
 
     lane: str
@@ -600,6 +636,10 @@ class Verifying:
     target: Callable[[str, dict[str, Any]], str] | None = None
     group: Callable[[dict[str, Any]], tuple[str, int, str, str, str]] | None = None
     cites: Callable[[dict[str, Any], list[dict[str, Any]], Any], int] | None = None
+    steps: tuple[tuple[str, str, str | None], ...] | None = None
+    follow: Callable[[dict[str, Any], Any], dict[str, Any]] | None = None
+    signs: tuple[int, ...] | None = None
+    names: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     family: Callable[[dict[str, Any]], int | None] | None = None
     apart: Callable[[dict[str, Any]], str] | None = None
 
@@ -665,10 +705,10 @@ class Lane:
     build: Callable[[str, records.Reader, dict[str, Any], dict[str, Any], dict[str, Any], Any], list[dict[str, Any]] | None]
     fold: Callable[[dict[str, Any], dict[str, Any]], None]
     problems: Callable[[dict[str, Any]], list[str]]
-    replay_call: tuple[str, str, str]
+    replay_call: tuple[str, str, str | None]
     # Every (lane, tool, profile) a replay call of this lane may carry; web has two (replay.request and the
     # non-proxied replay.active), every other lane one. Record matching reads this set, not replay_call alone.
-    replay_calls: tuple[tuple[str, str, str], ...]
+    replay_calls: tuple[tuple[str, str, str | None], ...]
     judged_again: Callable[[records.Reader, dict[str, Any], dict[str, Any], dict[int, tuple[dict[str, Any], dict[str, Any]]], dict[int, dict[str, Any]],
                             tuple[tuple[Any, Any], int] | None], tuple[dict[str, Any], dict[str, Any]] | None]
     blocks: Callable[..., tuple[dict[str, Any], dict[str, Any]]]
@@ -681,12 +721,12 @@ class Lane:
     section10: Callable[[_Chain, dict[str, Any], str], list[Line]]
     replay_seqs: Callable[[dict[str, Any], str], list[int]]
     verify: Verifying | None
-    replay_by: Callable[[Any, Any], tuple[str, str, str] | None] | None = None
+    replay_by: Callable[[Any, Any], tuple[str, str, str | None] | None] | None = None
     part_by: Callable[[Any, Any], Verifying | None] | None = None
     # section4_intro from knight.report/14 on, None for a lane whose line did not change.
     section4_intro_14: str | None = None
 
-    def replay_for(self, tool: Any, profile: Any) -> tuple[str, str, str]:
+    def replay_for(self, tool: Any, profile: Any) -> tuple[str, str, str | None]:
         """The lane, tool and profile of the call a finding found by `tool` and `profile` is judged on. A web
         active-scan finding replays through replay.active (web_replay_call); a row's replay_by may choose
         another call by source; every other finding through the row's replay_call."""
@@ -2656,8 +2696,6 @@ def _access_problems(f: dict[str, Any]) -> list[str]:
     return out + _access_reproduce_problems(f)
 
 
-
-
 # --- the WebSocket Origin finding ------------------------------------------------
 # A finished upgrade call (the sign-in tool's upgrade profile, its line read by parse.upgrade_v1 and filed by the run
 # loop in the record field `upgrades`) files one candidate of the web lane through the web row's further reading, as a
@@ -3210,7 +3248,6 @@ class RecordJudged(NamedTuple):
     place: Callable[[Any], dict[str, Any] | None]  # the location a call of the kind reached
 
 
-
 class JudgedParts(NamedTuple):
     """A kind's own words in the refusals the shared functions write, so the swap's stay as they were, and the id a
     call of the kind gives."""
@@ -3576,7 +3613,6 @@ def _swap_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[st
                        by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """_record_judged_again with the swap's row: the blocks a verdict on an access finding fills once it holds."""
     return _record_judged_again(SWAP_KIND, reader, f, entry, by_seq)
-
 
 
 def _access_listing(f: dict[str, Any]) -> list[str]:
@@ -3949,6 +3985,8 @@ def collect(engagement: str, upto: int | None = None, reader: records.Reader | N
     them moves nothing, so the finding is the candidate it was, and the dict
     is given the drop's chain entry by the finding's id: knight verify and the
     replay calls it makes read the chain so, and no report does.
+    It is given, too, the entry of a candidate's newest verdict that another table
+    made (`other_table`), which moves nothing for any reader.
     With `resettle` False such a drop stands until a later scan reports the finding
     again, and a verdict written over it moves nothing: the report renderers up to
     knight.report/9 (report.DROP_STANDS) read the chain so, and print the bytes they printed. With `races` False no race
@@ -4152,7 +4190,7 @@ def unjudged(engagement: str, upto: int | None = None, reader: records.Reader | 
     return out
 
 
-def lifecycle(engagement: str, upto: int | None = None, ai: bool = True, races: bool = True, *, without: Collection[str] = ()) -> dict[str, list[dict[str, Any]]]:
+def lifecycle(engagement: str, upto: int | None = None, ai: bool = True, *, races: bool = True, without: Collection[str] = ()) -> dict[str, list[dict[str, Any]]]:
     """For each finding `collect` lists, the chain entries that named it, in chain order, from the same read and checks.
 
     Those are its verdict entries and the replay calls whose `replay_of`
@@ -4229,6 +4267,11 @@ def held_by_lane(engagement: str, lanes: Collection[str], upto: int | None = Non
                 if row.name in lanes and row.name == data.get("lane") and body.get(field) is not None and data.get("tool") not in silent:
                     ids = _left_ids(engagement, reader, entry, data, body, body[field], row, build)
                     held.setdefault(row.name, set()).update({str(data.get("record"))} if ids is None else ids)
+        if CAPTURE_LANE in lanes:
+            # A recording whose rows were set aside (capture_set_aside: for its clock, as logins the recording shows no answer to, as the
+            # sensor machine's own, as Knight's own, or as not read whole) holds logins or weak sessions no finding names: the lane holds
+            # something, so a renderer that leaves the lane out is refused for it too. The reader the loop above opened is handed on.
+            held.setdefault(CAPTURE_LANE, set()).update(name for name, _seq, _why, _left in capture_set_aside(engagement, upto, reader))
     except (records.RecordError, loot.LootError) as exc:
         raise FindingError(str(exc)) from exc
     return {lane: len(names) for lane, names in sorted(held.items()) if names}
@@ -4361,6 +4404,8 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
         life = _verdicts(reader, found, replays, entries, reopen, bool(capped), moved, ai, left=left, unread=unread, unread_tools=unread_tools,
                          signed=_operator_signed(whole, public_key, verified_scope, newer_kind(found.values())), paired=_operator_signed(whole, public_key),
                          unverified=unverified, retested=retested, older=older, resume=resume, resettle=resettle)
+        if resume is not None:
+            resume.update(_set_aside(found, life))
     except (records.RecordError, loot.LootError) as exc:
         raise FindingError(str(exc)) from exc
     # Checked once every source is merged in, so a finding that grew past what the schema allows is caught too.
@@ -4724,6 +4769,66 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
     if older is not None:
         older.extend(fid for fid in sorted(found) if (found[fid]["verification"] or {}).get("chain_seq") in unsettled - shown_since)
     return life
+
+
+def other_table(lane: Any, data: Mapping[str, Any]) -> bool:
+    """Whether a verdict of `lane`, one of TABLE_LANES, states the hash of another table than that lane's today: text of a hash's
+    form, and not today's.
+
+    Such a verdict moves nothing, a drop like any other, and the finding is the candidate it was, to be verified by today's
+    table. Its lane still holds the calls it cites to every rule before it asks this. A forged hash gains nobody anything,
+    since it moves nothing; with today's hash, anything else that differs is refused."""
+    row = LANES.get(lane) if lane in TABLE_LANES else None
+    stated = data.get("table_sha256")
+    return (row is not None and row.verify is not None and isinstance(stated, str) and records.SHA256.fullmatch(stated) is not None
+            and stated != row.verify.table_sha256())
+
+
+def old_table(f: Mapping[str, Any], named: Sequence[Mapping[str, Any]]) -> int | None:
+    """The chain entry of a candidate's newest verdict when another table made it, or None; `named` is its `lifecycle`."""
+    verdicts = [e for e in named if e.get("kind") in VERDICTS]
+    return verdicts[-1]["seq"] if verdicts and f.get("status") == "candidate" and other_table(f.get("lane"), verdicts[-1]["data"]) else None
+
+
+def old_verified(f: Mapping[str, Any], named: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether a candidate holds a reproduced verdict of another table, so a change of the rules took a verified finding away; a
+    later verdict that did not verify it again takes nothing of that back."""
+    return f.get("status") == "candidate" and any(VERDICTS.get(str(e.get("kind"))) == "reproduced" and other_table(f.get("lane"), e["data"]) for e in named)
+
+
+def retired(f: Mapping[str, Any]) -> str | None:
+    """Why no fresh call can judge a finding of a template, an attack, a weak TLS word or a cloud setting Knight no longer looks for, or
+    None. The word stays known for good (parse.NUCLEI_RETIRED, verify/identity.py and verify/capture.py RETIRED, parse.cloud_retired),
+    so the finding stays listed."""
+    if f.get("lane") == CLOUD_LANE:
+        return CLOUD_RETIRED if _cloud_gone(f) else None
+    std = f.get("standards") or {}
+    gone = {"infra": lambda: std.get("template") in parse.NUCLEI_RETIRED, "identity": lambda: std.get("attack") in identity.RETIRED,
+            "capture": lambda: capture.retired(std.get("tls_version"), std.get("cipher"))}
+    lane = str(f.get("lane"))
+    return f"{RETIRED[lane]}, {RETIRED_CLOSES}" if lane in gone and gone[lane]() else None
+
+
+def outdated(f: Mapping[str, Any], named: Sequence[Mapping[str, Any]]) -> str | None:
+    """What a change of Knight's own rules did to a candidate, in the words the listing and section 6 share, or None: another
+    table made its newest verdict, or Knight no longer looks for what it names, and then nothing can verify it again."""
+    if f.get("status") != "candidate":
+        return None
+    seq, why = old_table(f, named), retired(f)
+    return why if seq is None else f"{OLD_TABLE.format(seq=seq)}; {why or VERIFY_AGAIN}"
+
+
+def _retired_replay(f: dict[str, Any]) -> str | None:
+    """`retired` as a row's `replayable` says it."""
+    why = retired(f)
+    return None if why is None else f"finding {f['id']}: {why}"
+
+
+def _set_aside(found: Mapping[str, Mapping[str, Any]], life: Mapping[str, Sequence[Mapping[str, Any]]]) -> dict[str, int]:
+    """For each candidate, the entry of its newest verdict that would have moved it, were the table that made it today's."""
+    old = {fid: [e["seq"] for e in life[fid] if VERDICTS.get(str(e.get("kind"))) in ("reproduced", "not_reproduced") and other_table(f.get("lane"), e["data"])]
+           for fid, f in found.items() if f.get("status") == "candidate"}
+    return {fid: seqs[-1] for fid, seqs in old.items() if seqs}
 
 
 def _unlisted(reader: records.Reader, entry: dict[str, Any], by_seq: dict[int, dict[str, Any]], incomplete: bool, left: Collection[str],
@@ -5424,7 +5529,6 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
         raise FindingError(f"{where} does not hold when its replay is judged again: by {web.TABLE_PATH} ({web.table().sha256[:12]}) the replies give {got.result}")
     last = held[-1]
     return own.blocks(want, got.criteria, last["run_id"], ref, last["evidence_sha256"], got.result, got.reason, entry["time"], seq, held if several else None, f["found_by"])
-
 
 
 def _replayed_since(entry: dict[str, Any], seq: int) -> bool:
@@ -7862,6 +7966,2983 @@ def _scout_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
     return report.mcp_replay_seqs(f, renderer)
 
 
+# --- the infra lane: what nuclei's reviewed templates matched --------------------------
+# The first of M6's four finding lanes, and the shape the others take: one tool, one record field, and fresh calls of the
+# same tool as the second look.
+INFRA_TOOL = "nuclei"
+INFRA_PARSER = "nuclei_jsonl_v1"
+# Every call whose matches are findings: each profile is a reviewed set of its own.
+INFRA_CALLS = tuple(("infra", INFRA_TOOL, profile) for profile in parse.NUCLEI_TEMPLATES)
+INFRA_REPRODUCE_FIELDS = ("lane", "tool", "profile", "run_id", "chain_seq", "evidence_sha256", "replays", "named", "criteria_sha256")
+# The title Knight writes for an infra finding, from the template id alone. It says what nuclei said and no more: the record
+# keeps no path and no reply, so the title names the origin and neither of them.
+INFRA_TITLE = "nuclei's reviewed template {template} matched at this origin"
+INFRA_PATH = "/"
+
+
+def infra_title(template: str) -> str:
+    return INFRA_TITLE.format(template=template)
+
+
+def infra_finding_id(engagement: str, target: str, scheme: str, port: int, template: str) -> str:
+    """The same template at the same origin in the same engagement gives the same id, whatever run matched it. The lane is
+    in the hash, so no infra id is another lane's."""
+    key = {"engagement": engagement, "lane": "infra", "target": target, "scheme": scheme, "port": port, "template": template}
+    return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
+def candidate_infra(engagement: str, call: dict[str, Any], template: Any, source: dict[str, Any], origin: dict[str, Any]) -> dict[str, Any]:
+    """One candidate infra finding from one template the nuclei call `call` matched.
+
+    `source` is the chain entry that vouches for the call's record, and `origin` the scheme and port the record says the call
+    used. The finding holds the template's id and what the reviewed template itself says of a match, its severity and its CVE
+    and CWE ids (parse.NUCLEI_CLAIMS), and nothing the target wrote. The record's two hashes stay in the record: a hash over a
+    few public passwords or paths tells a reader which of them matched."""
+    if (call.get("lane"), call.get("tool"), call.get("profile")) not in INFRA_CALLS:
+        raise FindingError(f"an infra finding comes from nuclei's reviewed sets in the infra lane, not {call.get('lane')}/{call.get('tool')}/{call.get('profile')}")
+    if not isinstance(template, str) or template not in parse.NUCLEI_TEMPLATES[call["profile"]]:
+        raise FindingError("a nuclei record names a template outside the set its call ran, so it makes no finding")
+    severity, cve, cwe = parse.NUCLEI_CLAIMS[template]
+    target = records.canonical_target(call["target"])
+    place = {"scheme": origin["scheme"], "host": target, "port": origin["port"], "path": INFRA_PATH}
+    return {
+        "schema": SCHEMA_ID,
+        "lane": "infra",
+        "id": infra_finding_id(engagement, target, origin["scheme"], origin["port"], template),
+        "engagement": engagement,
+        "status": "candidate",
+        "title": infra_title(template),
+        "target": target,
+        "location": {"url": _url(place), **place, "path_truncated": False, "method": "GET", "param": None},
+        "standards": {"type": infra.TYPE, "template": template, "severity": severity, "cve": list(cve), "cwe": list(cwe)},
+        "severity": {"scale": INFRA_TOOL, "level": severity},
+        "evidence_excerpt": None,
+        "attack": None,
+        "basis": infra.BASIS,
+        "found_by": {"lane": "infra", "tool": INFRA_TOOL, "profile": call["profile"], "parser": INFRA_PARSER},
+        "sources": [source],
+        "reproduce": {},
+        "verification": None,
+    }
+
+
+def _infra_origin(body: dict[str, Any], name: str) -> tuple[str, int]:
+    """The scheme and port a nuclei call asked: what its record says (_origin), or, for an older record, which
+    says neither, the call's own inputs, with the profiles' default scheme. One such record would otherwise stop every reader of
+    the engagement."""
+    if "origin" in body:
+        return _origin(body, name)
+    inputs = body["call"].get("inputs") or {}
+    return _origin({**body, "origin": {"scheme": inputs.get("scheme", "http"), "port": inputs.get("port")}}, name)
+
+
+def _infra_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                      matches: Any) -> list[dict[str, Any]]:
+    """The infra lane's candidates from one vouched nuclei record: one for each template it names, however many of that
+    template's requests matched, in the record's order. The run's summary record names none."""
+    name = data["record"]
+    if not isinstance(matches, list) or not all(isinstance(m, Mapping) for m in matches):
+        raise FindingError(f"record {name} holds nuclei matches that are not a list of match records")
+    templates = list(dict.fromkeys(m.get("template") for m in matches if not parse.nuclei_summary(m)))
+    if not templates:
+        return []
+    scheme, port = _infra_origin(body, name)
+    source = {
+        "run_id": data["run_id"],
+        "chain_seq": entry["seq"],
+        "record": name,
+        "record_sha256": data["record_sha256"],
+        "evidence_sha256": reader.evidence_digest(body, name),
+        "resolved_address": body["call"].get("resolved_address"),
+    }
+    return [candidate_infra(engagement, body["call"], template, dict(source), {"scheme": scheme, "port": port}) for template in templates]
+
+
+def _infra_fold(held: dict[str, Any], later: dict[str, Any]) -> None:
+    """The infra row's fold: a later match of the same template at the same origin adds its source and changes nothing else,
+    since every other field is the template's own."""
+    _add_source(held, later)
+
+
+def _infra_problems(f: dict[str, Any]) -> list[str]:
+    """The rules a knight.finding/2 infra finding keeps that the schema cannot state, read from the document alone.
+
+    Its template is one of the set its profile runs, its severity and ids are that template's own, and its url is the one its
+    location gives. A reproduce block is empty only for a candidate and for a finding the tester rejected. A full one names
+    three fresh calls of that profile in chain order, the last of them the block's own entry; reproduced needs all three to
+    name the template and not_reproduced none, and only of a set of infra.DROPS. The verdict, or the tester's rejection, comes after the last fresh call, a
+    verdict carries that call's evidence, and the first fresh call comes after every source the finding had at the verdict
+    but the fresh calls themselves."""
+    out: list[str] = []
+
+    def held(key: str) -> dict[str, Any]:
+        value = f.get(key)
+        return value if isinstance(value, dict) else {}
+
+    by, loc, standards, severity, ver = (held(k) for k in ("found_by", "location", "standards", "severity", "verification"))
+    template, profile, rep = standards.get("template"), by.get("profile"), f.get("reproduce")
+    # Compared by equality, as a hostile document may hold a list where a name belongs.
+    if ("infra", by.get("tool"), profile) not in list(INFRA_CALLS) or by.get("parser") != INFRA_PARSER:
+        out.append(f"finding.found_by: {by.get('tool')}/{profile} read by {by.get('parser')} is not work an infra finding comes from")
+    elif isinstance(template, str) and template not in parse.NUCLEI_TEMPLATES[str(profile)]:
+        out.append(f"finding.standards.template: {template} is not a template of the {profile} set")
+    if isinstance(template, str) and template in parse.NUCLEI_CLAIMS:
+        said, cve, cwe = parse.NUCLEI_CLAIMS[template]
+        if [standards.get("severity"), severity.get("level"), standards.get("cve"), standards.get("cwe")] != [said, said, list(cve), list(cwe)]:
+            out.append(f"finding.standards: the severity and ids are not what the template {template} says of itself")
+    if isinstance(loc.get("host"), str) and loc.get("scheme") in ("http", "https") and type(loc.get("port")) is int and isinstance(loc.get("path"), str) and loc.get("url") != _url(loc):
+        out.append(f"finding.location.url: {loc.get('url')!r} is not the url its own fields give, {_url(loc)!r}")
+    if not isinstance(rep, dict):
+        return out
+    result = ver.get("result")
+    if not rep:
+        if f.get("status") != "candidate" and result != "rejected":
+            out.append("finding.reproduce: empty, and only a candidate or a finding the tester rejected has no fresh calls")
+        return out
+    calls = rep.get("replays")
+    if any(k not in rep for k in INFRA_REPRODUCE_FIELDS) or type(rep["chain_seq"]) is not int or type(rep["named"]) is not int or not (
+            isinstance(calls, list) and len(calls) == infra.CALLS and all(isinstance(r, dict) and type(r.get("chain_seq")) is int for r in calls)):
+        # The schema names each missing or mistyped field.
+        return out
+    for key in ("tool", "profile"):
+        if rep[key] != by.get(key):
+            out.append(f"finding.reproduce.{key}: {rep[key]!r} is not the {key} that found the finding, {by.get(key)!r}")
+    seqs = [r["chain_seq"] for r in calls]
+    own = ("chain_seq", "run_id", "evidence_sha256")
+    if seqs != sorted(set(seqs)) or [calls[-1].get(k) for k in own] != [rep[k] for k in own]:
+        out.append("finding.reproduce.replays: not three fresh calls in chain order, the last of them the block's own entry")
+    if (result, rep["named"]) not in (("reproduced", infra.CALLS), ("not_reproduced", 0), ("rejected", infra.CALLS)):
+        out.append(f"finding.reproduce.named: {rep['named']} of {infra.CALLS} fresh calls does not go with the result {result}")
+    if result == "not_reproduced" and profile not in infra.DROPS:
+        out.append(f"finding.verification.result: a match of the {profile} set is the proof itself, so it is never dropped by fresh calls")
+    seq, verdict = ver.get("chain_seq"), result in ("reproduced", "not_reproduced")
+    if type(seq) is not int or seq <= rep["chain_seq"]:
+        out.append(f"finding.verification.chain_seq: {seq} is not after the last fresh call's entry, {rep['chain_seq']}")
+        return out
+    if verdict and ver.get("evidence_sha256") != rep["evidence_sha256"]:
+        out.append(f"finding.verification.evidence_sha256: {ver.get('evidence_sha256')} is not the last fresh call's {rep['evidence_sha256']}")
+    sources = f.get("sources")
+    if verdict and isinstance(sources, list):
+        earlier = [s["chain_seq"] for s in sources if isinstance(s, dict) and type(s.get("chain_seq")) is int and s["chain_seq"] < seq and s["chain_seq"] not in seqs]
+        if earlier and seqs[0] <= max(earlier):
+            out.append(f"finding.reproduce.replays: entry {seqs[0]} is not after {max(earlier)}, the last source the finding had at its verdict")
+    return out
+
+
+def infra_answered(f: dict[str, Any]) -> tuple[list[str], str | None]:
+    """Which addresses the fresh calls of a judged infra finding reached, each once, and the one its newest source before them
+    reached when none of those is it: then the verdict is on another machine than the one the finding was seen at.
+    When a call's record states no address, nobody knows that, so None."""
+    replays = f["reproduce"]["replays"]
+    reached = [r["resolved_address"] for r in replays]
+    before = [s for s in f["sources"] if s["chain_seq"] < replays[0]["chain_seq"]]
+    seen = max(before, key=lambda s: s["chain_seq"])["resolved_address"] if before else None
+    elsewhere = seen is not None and None not in reached and _address(seen) not in [_address(a) for a in reached]
+    return [a if a is not None else "an address its record does not state" for a in dict.fromkeys(reached)], seen if elsewhere else None
+
+
+def _infra_listing(f: dict[str, Any]) -> list[str]:
+    """The lines `knight findings` prints for one infra finding: its id, status and title, the origin, the template's own
+    severity and ids, and the verdict or rejection that moved it. No word a target wrote is in it."""
+    t = terminal
+    std, seen = f["standards"], len(f["sources"])
+    ids = [*std["cve"], *std["cwe"]]
+    lines = [f"{f['id']}  {f['status']:<9} {'infra':<28} {t(f['title'])}",
+             f"{'':<28}{t(f['location']['url'])}  severity {t(std['severity'])}, the template's own word{'  ' + ', '.join(t(i) for i in ids) if ids else ''}"
+             f"  seen in {seen} record{'' if seen == 1 else 's'}"]
+    ver, rep = f["verification"], f["reproduce"]
+    if ver is not None:
+        said = f"{'':<28}{t(str(ver['result']))} by {t(str(ver['by']['name']))} in entry {ver['chain_seq']}"
+        if "replays" in rep:
+            answered, seen = infra_answered(f)
+            said += (f", {rep['named']} of {infra.CALLS} fresh calls named it, entries {', '.join(str(r['chain_seq']) for r in rep['replays'])}, "
+                     f"answered by {', '.join(t(a) for a in answered)}{f', and not by {t(seen)}, where it was last seen' if seen is not None else ''}")
+        lines.append(said)
+    return lines
+
+
+def _infra_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
+    """Report section 4's lines for one verified infra finding (report.infra_section4)."""
+    from knight import report
+
+    return report.infra_section4(chain, f, life, renderer)
+
+
+def _infra_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[list[Line], str | None]:
+    """Report section 6's lines for the infra findings that are not in section 4 (report.infra_section6)."""
+    from knight import report
+
+    return report.infra_section6(chain, rows, life, renderer)
+
+
+def _infra_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
+    """Report section 10's line for one infra candidate (report.infra_section10)."""
+    from knight import report
+
+    return report.infra_section10(chain, f, renderer)
+
+
+def _infra_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
+    """The chain entries of the three fresh calls an infra finding's reproduce block rests on."""
+    return [r["chain_seq"] for r in (f.get("reproduce") or {}).get("replays") or []]
+
+
+
+def _infra_inconclusive(f: dict[str, Any], why: str) -> infra.Verdict:
+    return infra.Verdict("inconclusive", None, infra.BASIS, infra.table().sha256, why)
+
+
+def _address(value: Any) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """An address a source or a run record states, an IPv4-mapped spelling read as its IPv4 address; None for anything else."""
+    try:
+        ip = ipaddress.ip_address(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+    return ip.ipv4_mapped or ip if isinstance(ip, ipaddress.IPv6Address) else ip
+
+
+def _seen_at(f: dict[str, Any]) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """The address the newest source of `f` reached, or None when it states none."""
+    newest = max(f["sources"], key=lambda s: s["chain_seq"])
+    return _address(newest.get("resolved_address"))
+
+
+def _infra_family(f: dict[str, Any]) -> int | None:
+    """The family the fresh calls name: 6 when the newest source reached a name's IPv6 address, else none, as a call over IPv4
+    and a call on an address name none (run.call_family)."""
+    seen = _seen_at(f)
+    return 6 if isinstance(seen, ipaddress.IPv6Address) and _address(f["target"]) is None else None
+
+
+def _infra_judge(f: dict[str, Any], bodies: list[dict[str, Any]]) -> infra.Verdict:
+    """The infra judge on the match records of a group's finished calls, with whether each reached the address the newest source
+    of `f` did. A finished call that matched nothing and did not get every answer files no list (run.nuclei_filed): it is a run
+    that named nothing and shows no answer, not one that failed. A call that met one and the same reply at every address but the front page
+    (nuclei_requests.one_page) was answered by a filter, so what it did not name is not shown gone: its word that it was answered is left out."""
+    seen = _seen_at(f)
+    same = seen is not None and all(_address((body.get("call") or {}).get("resolved_address")) == seen for body in bodies)
+    lists = []
+    for body in bodies:
+        rows, count = body.get("nuclei_matches") or [], body.get("nuclei_requests")
+        filtered = isinstance(count, dict) and count.get("one_page") is True and isinstance(rows, list)
+        lists.append([row for row in rows if not (isinstance(row, Mapping) and parse.nuclei_summary(row))] if filtered else rows)
+    return infra.judge(f, lists, same_address=same)
+
+
+def _infra_which(ordinal: int, of: int) -> str:
+    return f"fresh nuclei call {ordinal} of {of}"
+
+
+def _infra_inputs(key: tuple[Any, ...], f: dict[str, Any], n: int) -> dict[str, Any]:
+    """Each fresh call asks the finding's origin what its source call asked it: the same set, at the same scheme and port."""
+    return {"scheme": key[0], "port": key[1]}
+
+
+def _infra_group(f: dict[str, Any]) -> tuple[str, int, str, str, str]:
+    """The request key knight verify groups an infra finding by: its origin. The set is in the group already, as the profile
+    that found it (verifier.plan), so three calls of one set judge every finding of that set at the origin."""
+    loc = f["location"]
+    return (loc["scheme"], loc["port"], "GET", INFRA_PATH, loc["host"])
+
+
+def _infra_table_sha256() -> str:
+    return infra.table().sha256
+
+
+def _infra_entry(f: dict[str, Any], verdict: infra.Verdict) -> dict[str, Any]:
+    """An infra verdict's own fields: the finding's source entries when it was judged, and how many of the fresh calls named
+    its template (None when they cannot say)."""
+    return {"source_entries": [s["chain_seq"] for s in f["sources"]], "named": verdict.named}
+
+
+def _infra_replay_by(tool: Any, profile: Any) -> tuple[str, str, str] | None:
+    """The fresh calls of a finding run the set that found it."""
+    return next((call for call in INFRA_CALLS if call == ("infra", tool, profile)), None)
+
+
+def _infra_cited(f: dict[str, Any], n: int, data: dict[str, Any]) -> str | None:
+    by = f.get("found_by") or {}
+    if (data.get("lane"), data.get("tool"), data.get("profile")) != ("infra", by.get("tool"), by.get("profile")) or not _mcp_same_target(f, data.get("target")):
+        return f"entry {n} is not a nuclei call of the set that found finding {f['id']}, on its target, so no verdict is written"
+    return None
+
+
+def _infra_fresh(f: dict[str, Any], listed: dict[str, Any], ref: int | None) -> str | None:
+    """Every match since knight verify planned, but for the group's own calls (verifier._append leaves them out of `listed`),
+    refuses the verdict, wherever it stands. The scout row asks only for one before `ref`; here the calls of another group at the
+    same origin, over the other family, may match after this group's last, and a verdict written then would move
+    nothing when the chain is read and keep every later one out."""
+    had = {s["chain_seq"] for s in f["sources"]}
+    newer = sorted(s["chain_seq"] for s in listed["sources"] if s["chain_seq"] not in had)
+    if newer:
+        return (f"finding {f['id']} was reported again by audit entry {newer[0]}, after knight verify planned its calls, so no verdict is "
+                "written on them; it stays a candidate for the next knight verify")
+    return None
+
+
+def _infra_replayable(f: dict[str, Any]) -> str | None:
+    """knight verify runs three fresh calls for every infra candidate; a set of exploit class asks for a signature on each
+    (verifier.Group.signed_only)."""
+    by = f.get("found_by") or {}
+    if _infra_replay_by(by.get("tool"), by.get("profile")) is None:
+        return f"finding {f['id']} was not found by one of nuclei's reviewed sets, so no fresh call can judge it"
+    return _retired_replay(f)
+
+
+def _infra_blocks(f: dict[str, Any], verdict: infra.Verdict, replays: list[dict[str, Any]], time: str, seq: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The reproduce and verification blocks a verdict at entry `seq` on the three fresh calls `replays` names, in chain
+    order, fills in `f`."""
+    if f.get("lane") != "infra":
+        raise FindingError(f"an infra verdict fills no reproduce block of a {f.get('lane')} finding")
+    if verdict.result not in ("reproduced", "not_reproduced"):
+        raise FindingError(f"an {verdict.result} verdict fills no reproduce block")
+    # knight verify's check before it writes hands no address (verifier._append's list holds none); the reader's blocks do.
+    calls = [{"chain_seq": r["chain_seq"], "run_id": r["run_id"], "evidence_sha256": r["evidence_sha256"], "resolved_address": r.get("resolved_address")} for r in replays]
+    last = {k: calls[-1][k] for k in ("chain_seq", "run_id", "evidence_sha256")}
+    reproduce = {"lane": "infra", "tool": f["found_by"]["tool"], "profile": f["found_by"]["profile"], **last, "replays": calls,
+                 "named": verdict.named, "criteria_sha256": verdict.criteria_sha256}
+    verification = {"result": verdict.result, "by": dict(VERIFIER), "time": time, "chain_seq": seq, "evidence_sha256": calls[-1]["evidence_sha256"], "reason": verdict.reason}
+    return reproduce, verification
+
+
+def _infra_verify_blocks(row: Lane, f: dict[str, Any], data: dict[str, Any], ref: int, time: str, seq: int,
+                         held: list[dict[str, Any]] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    verdict = infra.Verdict(data["result"], data["named"], infra.BASIS, data["table_sha256"], data["reason"])
+    return row.blocks(f, verdict, held or [], time, seq)
+
+
+def _infra_same_origin(f: dict[str, Any], body: dict[str, Any], name: str) -> bool:
+    """Whether a run record says its call used the finding's scheme and port."""
+    loc = f.get("location") or {}
+    return _infra_origin(body, name) == (loc.get("scheme"), loc.get("port"))
+
+
+def _infra_reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]],
+                          read: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> int | None:
+    """The first finished call of the finding's set after entry `ref` that may have asked its origin, or None. The chain
+    entry names no port, so `read` opens the call's record; one that cannot be read, or that names no origin, counts, so a
+    later match is never missed, and with no reader every such call on the target does."""
+    by = f.get("found_by") or {}
+    for e in entries:
+        d, seq = e.get("data"), e.get("seq")
+        if e.get("kind") != "call" or not isinstance(d, dict) or type(seq) is not int or seq <= ref or d.get("status") != "done":
+            continue
+        if (d.get("lane"), d.get("tool"), d.get("profile")) != ("infra", by.get("tool"), by.get("profile")) or not _mcp_maybe_target(f, d.get("target")):
+            continue
+        try:
+            if read is None or _infra_same_origin(f, read(d), str(d.get("record"))):
+                return seq
+        except (records.RecordError, FindingError, KeyError, TypeError, ValueError, AttributeError):
+            return seq
+    return None
+
+
+def _infra_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]],
+                        by_seq: dict[int, dict[str, Any]], moved: tuple[tuple[Any, Any], int] | None = None) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The reproduce and verification blocks an infra verdict entry gives once it holds; FindingError says why it does not.
+
+    A verdict names its fresh calls in `replay_entries`, in chain order, and each is a call of the set that found the finding,
+    on its target. One that moves a finding names three finished ones, of the finding's own scheme and port, the last of them
+    its `replay_entry`, and is judged again on their vouched records (verify/infra.py): every field it states must be what
+    that gives, the table hash among them. An inconclusive verdict may rest on calls that did not finish, name fewer than
+    three, or none that reached the chain: there is nothing to judge again then, and it moves nothing. Nor does a verdict that
+    misses a source the finding had before its fresh calls, or that a match between them and the verdict overtook: that is
+    stale, not forged. Nor does one another table of rules made (`other_table`)."""
+    seq, kind, data = entry["seq"], entry["kind"], entry["data"]
+    where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
+    if data.get("by") != VERIFIER:
+        raise FindingError(f"{where} was not written by knight verify")
+    if data.get("result") != VERDICTS[kind]:
+        raise FindingError(f"{where} states result {data.get('result')!r}, and that kind states {VERDICTS[kind]}")
+    ref, refs = data.get("replay_entry"), data.get("replay_entries")
+    if not (isinstance(refs, list) and len(refs) <= infra.CALLS and all(type(n) is int and 0 <= n < seq for n in refs)
+            and all(a < b for a, b in zip(refs, refs[1:], strict=False))):
+        raise FindingError(f"{where} names replay entries {refs!r}, which are not up to three entries before it in ascending chain order")
+    for n in refs:
+        call = by_seq.get(n) or {}
+        if call.get("kind") != "call" or not isinstance(call.get("data"), dict) or _infra_cited(f, n, call["data"]) is not None:
+            raise FindingError(f"{where} cites entry {n}, which is not a call of the set that found the finding, on its target")
+    if len(refs) != infra.CALLS or any(n not in replays for n in refs):
+        if kind == "finding_replay_inconclusive" and (ref is None or ref in refs):
+            return None
+        raise FindingError(f"{where} does not rest on three finished nuclei calls the audit chain vouches for")
+    if ref != refs[-1]:
+        raise FindingError(f"{where} names replay entry {ref!r}, which is not the last of its three fresh calls")
+    bodies = []
+    for n in refs:
+        cdata, body = replays[n]
+        if not _infra_same_origin(f, body, str(cdata.get("record"))):
+            raise FindingError(f"{where} cites entry {n}, a call of another origin than the finding's")
+        bodies.append(body)
+    last = replays[ref][0]
+    for key in ("run_id", "record", "record_sha256", "evidence_sha256"):
+        if data.get(key) != last.get(key):
+            raise FindingError(f"{where} names a {key} that does not match its last fresh call, entry {ref}")
+    named = data.get("source_entries")
+    if not (isinstance(named, list) and named and all(type(n) is int for n in named)):
+        raise FindingError(f"{where} names source entries {named!r}, which are no list of chain entries")
+    if sorted(s["chain_seq"] for s in f["sources"] if s["chain_seq"] < refs[0]) != named or any(
+            refs[0] < s["chain_seq"] < seq and s["chain_seq"] not in refs for s in f["sources"]):
+        # A match the verdict did not judge reported the finding before the verdict: stale, not forged.
+        return None
+    if other_table(f.get("lane"), data):
+        # Another table's verdict is asked nothing more: an error here would lock the engagement for every finding judged before a change.
+        return None
+    # Judged as it stood before the fresh calls, whatever reported it since.
+    got = _infra_judge({**f, "sources": [s for s in f["sources"] if s["chain_seq"] < refs[0]]}, bodies)
+    if [got.result, got.reason, got.named, got.criteria_sha256] != [data.get(k) for k in ("result", "reason", "named", "table_sha256")]:
+        raise FindingError(f"{where} does not hold when its fresh calls are judged again: by {infra.TABLE_PATH} ({infra.table().sha256[:12]}) "
+                           f"the calls give {got.result}")
+    if got.result == "inconclusive":
+        return None
+    calls = [{"chain_seq": n, "run_id": replays[n][0]["run_id"], "evidence_sha256": reader.evidence_digest(replays[n][1], replays[n][0]["record"]),
+              "resolved_address": replays[n][1]["call"].get("resolved_address")} for n in refs]
+    return _infra_blocks(f, got, calls, entry["time"], seq)
+
+
+# --- the identity lane: a forged token the application took -----------------------------
+# The second of M6's finding lanes: one tool, one record field, and fresh calls of the same profile as the second look.
+# A finding is
+# one forged token of one attack that a done jwt_tool live call had taken at one signed token check of one origin.
+IDENTITY_SOURCE = ("jwt_tool", "live")
+IDENTITY_PARSER = "jwt_tool_v1"
+IDENTITY_CALL = ("identity", *IDENTITY_SOURCE)
+# The ATT&CK technique the live profile names (profiles/identity/jwt_tool.live.yaml `attack`), held equal by the tests.
+IDENTITY_TECHNIQUE = "T1550.001"
+IDENTITY_REPRODUCE_FIELDS = ("lane", "tool", "profile", "run_id", "chain_seq", "evidence_sha256", "replays", "taken", "check_sha256", "criteria_sha256")
+# The title Knight writes for an identity finding, from the attack and the check's id alone, both words the signer or the
+# profile wrote. The record keeps no path, no reply and no token, so the title names none of them.
+IDENTITY_TITLE = "The application took a forged token of the {attack} attack at token check {check}"
+# The record keeps no path, only the signed check's digest, so the location's path is "/" marked as cut and its url is the
+# origin alone: nothing states a path that was not tested.
+IDENTITY_PATH = "/"
+# The offline profile's work, the lane's second reading: its record says of one token its algorithm and
+# whether its signing key is empty or a word of the public list, and it is no fresh call of anything, so no verdict rests on one.
+IDENTITY_KEY_SOURCE = ("jwt_tool", "offline")
+IDENTITY_KEY_PARSER = "jwt_offline_v1"
+IDENTITY_KEY_CALL = ("identity", *IDENTITY_KEY_SOURCE)
+IDENTITY_KEY_TITLE = "The signing key of an {alg} token is empty or a word of a public word list"
+# Why no call and no verdict moves such a finding, and what a rejection of it takes with it, in the words the listing, the
+# report and a refusal share. The id holds the target and the algorithm alone, so one rejection covers a second
+# application's key and a key that was changed and became weak once more.
+IDENTITY_KEY_CLOSES = ("no verdict judges a weak signing key, since the answer came from the token alone; a person closes it. "
+                       "A rejection stands for every application on this target that signs with this algorithm. " + identity.REJECTED)
+# What the listing and the report say when a call found such a key after the rejection, which moves nothing.
+IDENTITY_KEY_AGAIN = ("such a key was found again after the rejection, in entry {seq}: it may be the same key, never changed, a second "
+                      "application's, or a key that was changed and is weak again, and the finding stays dropped")
+
+
+def _identity_url(loc: Mapping[str, Any]) -> str:
+    """An identity finding's url: the origin of its location, with no path."""
+    return _url({**loc, "path": ""})
+
+
+def identity_title(attack: str, check: str) -> str:
+    return IDENTITY_TITLE.format(attack=attack, check=check)
+
+
+def identity_finding_id(engagement: str, target: str, scheme: str, port: int, check: str, attack: str) -> str:
+    """The same attack at the same token check of the same origin in the same engagement gives the same id, whatever run
+    had a token taken. The lane is in the hash, so no identity id is another lane's; the check's path, its canary, a token
+    and a reply are not, so the id says nothing of them."""
+    key = {"engagement": engagement, "lane": "identity", "target": target, "scheme": scheme, "port": port, "check": check, "attack": attack}
+    return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
+def _identity_check(body: dict[str, Any], name: str) -> tuple[str, str]:
+    """The token check's id and digest the run record says the call was made under (run.jwt_filed): the id the call's
+    own input names, and a SHA-256 of the signed entry (verify/identity.py check_sha256). Anything else is refused in fixed words."""
+    origin, inputs = body.get("origin"), body["call"].get("inputs") or {}
+    check = origin.get("check") if isinstance(origin, dict) else None
+    digest = origin.get("check_sha256") if isinstance(origin, dict) else None
+    if not isinstance(check, str) or check != inputs.get("check") or not isinstance(digest, str) or records.SHA256.fullmatch(digest) is None:
+        raise FindingError(f"record {name} does not say which signed token check its call used")
+    return check, digest
+
+
+def candidate_identity(engagement: str, call: dict[str, Any], attack: Any, source: dict[str, Any], origin: dict[str, Any]) -> dict[str, Any]:
+    """One candidate identity finding: the application took a forged token of `attack`, the attack the live call `call` sent.
+
+    `source` is the chain entry that vouches for the call's record, and `origin` the scheme, port, check id and check digest
+    the record says the call used. The finding holds the attack, the check's id and digest, and what Knight's table says of
+    the attack (verify/identity.py rows: its severity on Knight's own scale and its weakness), and the profile's technique.
+    It holds no token, no reply, no status, no hash of either and no path or canary. The run record keeps the status and
+    the hashes, and no token, reply or path."""
+    if (call.get("lane"), call.get("tool"), call.get("profile")) != IDENTITY_CALL:
+        raise FindingError(f"an identity finding comes from jwt_tool's live profile in the identity lane, not {call.get('lane')}/{call.get('tool')}/{call.get('profile')}")
+    if not isinstance(attack, str) or attack not in identity.ATTACKS:
+        raise FindingError("a jwt_tool record names an attack the live profile does not send, so it makes no finding")
+    row = identity.table().rows[attack]
+    target = records.canonical_target(call["target"])
+    place = {"scheme": origin["scheme"], "host": target, "port": origin["port"], "path": IDENTITY_PATH}
+    return {
+        "schema": SCHEMA_ID,
+        "lane": "identity",
+        "id": identity_finding_id(engagement, target, origin["scheme"], origin["port"], origin["check"], attack),
+        "engagement": engagement,
+        "status": "candidate",
+        "title": identity_title(attack, origin["check"]),
+        "target": target,
+        "location": {"url": _identity_url(place), **place, "path_truncated": True, "method": "GET", "param": None},
+        "standards": {"type": identity.TYPE, "attack": attack, "check": origin["check"], "check_sha256": origin["check_sha256"], "cwe": row["cwe"],
+                      "technique": IDENTITY_TECHNIQUE},
+        "severity": dict(row["severity"]),
+        "evidence_excerpt": None,
+        "attack": None,
+        "basis": identity.BASIS,
+        "found_by": {"lane": "identity", "tool": IDENTITY_SOURCE[0], "profile": IDENTITY_SOURCE[1], "parser": IDENTITY_PARSER},
+        "sources": [source],
+        "reproduce": {},
+        "verification": None,
+    }
+
+
+def _identity_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                         checks: Any) -> list[dict[str, Any]]:
+    """The identity lane's candidates from one vouched jwt_tool live record: one when a forged token of the call's attack was
+    taken, however many of its tokens were, and none when every one was refused. Only a done call makes one: run.jwt_stopped
+    keeps a stopped run's lines, a taken one among them, and its call stays failed, whose own reason says to run it
+    again. A line of another attack than the call's, or of no shape, is refused, as parse.jwt_check refuses it."""
+    name = data["record"]
+    if body.get("status") != "done":
+        return []
+    if not isinstance(checks, list) or not all(isinstance(c, Mapping) for c in checks):
+        raise FindingError(f"record {name} holds jwt_tool lines that are not a list of jwt records")
+    attack = (body["call"].get("inputs") or {}).get("attack")
+    if any(c.get("attack") != attack or type(c.get("matches_baseline")) is not bool for c in checks):
+        raise FindingError(f"record {name} holds a jwt_tool line that is not of its call's attack, or says no true or false of the canary")
+    if not any(c["matches_baseline"] for c in checks):
+        return []
+    scheme, port = _origin(body, name)
+    check, digest = _identity_check(body, name)
+    source = {
+        "run_id": data["run_id"],
+        "chain_seq": entry["seq"],
+        "record": name,
+        "record_sha256": data["record_sha256"],
+        "evidence_sha256": reader.evidence_digest(body, name),
+        "resolved_address": body["call"].get("resolved_address"),
+    }
+    return [candidate_identity(engagement, body["call"], attack, source, {"scheme": scheme, "port": port, "check": check, "check_sha256": digest})]
+
+
+def identity_weak_key(f: Mapping[str, Any]) -> bool:
+    """Whether the finding is the offline profile's, a signing key that is empty or a word of the public list."""
+    standards = f.get("standards")
+    return isinstance(standards, Mapping) and standards.get("type") == identity.WEAK_KEY_TYPE
+
+
+def identity_key_finding_id(engagement: str, target: str, alg: str) -> str:
+    """The same algorithm on the same target in the same engagement gives the same id, whatever run found the key. The
+    type is in the hash, so no forged token finding has this id; the word, the token and its issuer are not, since a hash
+    of a word of a public list gives the word back."""
+    key = {"engagement": engagement, "lane": "identity", "type": identity.WEAK_KEY_TYPE, "target": target, "alg": alg}
+    return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
+def candidate_identity_key(engagement: str, call: dict[str, Any], alg: Any, source: dict[str, Any]) -> dict[str, Any]:
+    """One candidate identity finding: the token of the offline call `call` is signed under the empty key or a word of the public list.
+
+    The call sent nothing, so its location names the signed target alone. It holds the algorithm and Knight's own words,
+    and never the word, a hash of it or anything of the token: the word lies in the call's sealed evidence."""
+    if (call.get("lane"), call.get("tool"), call.get("profile")) != IDENTITY_KEY_CALL:
+        raise FindingError(f"a weak signing key finding comes from jwt_tool's offline profile in the identity lane, not {call.get('lane')}/{call.get('tool')}/{call.get('profile')}")
+    if not isinstance(alg, str) or alg not in parse.JWT_OFFLINE_HMAC:
+        raise FindingError("a jwt_tool offline record names an algorithm that takes no word, so it makes no finding")
+    target = records.canonical_target(call["target"])
+    return {
+        "schema": SCHEMA_ID,
+        "lane": "identity",
+        "id": identity_key_finding_id(engagement, target, alg),
+        "engagement": engagement,
+        "status": "candidate",
+        "title": IDENTITY_KEY_TITLE.format(alg=alg),
+        "target": target,
+        "location": {"url": None, "scheme": None, "host": target, "port": None, "path": None, "path_truncated": False, "method": None, "param": None},
+        "standards": {"type": identity.WEAK_KEY_TYPE, "alg": alg, "cwe": identity.WEAK_KEY_CWE},
+        "severity": dict(identity.WEAK_KEY_SEVERITY),
+        "evidence_excerpt": None,
+        "attack": None,
+        "basis": identity.WEAK_KEY_BASIS,
+        "found_by": {"lane": "identity", "tool": IDENTITY_KEY_SOURCE[0], "profile": IDENTITY_KEY_SOURCE[1], "parser": IDENTITY_KEY_PARSER},
+        "sources": [source],
+        "reproduce": {},
+        "verification": None,
+    }
+
+
+def _identity_key_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                             keys: Any) -> list[dict[str, Any]]:
+    """The candidate of one vouched jwt_tool offline record: one when the empty key or a word of the list signs the
+    token, none when neither does, when nothing was tried, or when the call did not end done. No finding is no sign of a
+    strong key: 129 common words and the empty key were tried and no other, and `found` null says that none was. A record
+    that is not one line of the parser's shape is refused in fixed words, so a refusal never repeats what it holds."""
+    name = data["record"]
+    if body.get("status") != "done":
+        return []
+    if not isinstance(keys, list) or len(keys) != 1 or not isinstance(keys[0], Mapping):
+        raise FindingError(f"record {name} holds something other than the one line of a jwt_tool offline call")
+    alg, found = keys[0].get("alg"), keys[0].get("found")
+    if not isinstance(alg, str) or alg not in parse.JWT_OFFLINE_ALGS or type(found) is not (bool if alg in parse.JWT_OFFLINE_HMAC else type(None)):
+        raise FindingError(f"record {name} holds a jwt_tool offline line that names no algorithm Knight knows, or does not say of it whether a key was found")
+    if not found:
+        return []
+    source = {
+        "run_id": data["run_id"],
+        "chain_seq": entry["seq"],
+        "record": name,
+        "record_sha256": data["record_sha256"],
+        "evidence_sha256": reader.evidence_digest(body, name),
+        "resolved_address": body["call"].get("resolved_address"),
+    }
+    return [candidate_identity_key(engagement, body["call"], alg, source)]
+
+
+# --- the identity findings no verdict judges ---------------------------------------------------------------------------
+# Knight's sign-in walk says of each check of an issuer's sign-in how the issuer answered; an answer of identity.WALK_FAULTS makes a finding.
+WALK_SOURCE = ("oidcflow", "flow")
+WALK_PARSER = "oidcflow_v1"
+WALK_CALL = ("identity", *WALK_SOURCE)
+WALK_CLIENT = re.compile(r"[A-Za-z0-9._-]{1,128}")  # a client id as profile.FLOW_CLIENT takes one
+WALK_CLOSES = ("no verdict judges a finding of a sign-in walk, since each walk signs in and is a signed call of its own; a person walks again, or "
+               "closes it. " + identity.REJECTED)
+WALK_AGAIN = "the sign-in service answered so again after the rejection, in entry {seq}, and the finding stays dropped"
+# Knight's reader of a collected Windows directory works out who reaches a computer as its administrator. A path makes a finding only when a
+# group that holds every account of a kind is what leads there (identity.directory_group); section 7 of the report counts the others.
+DIRECTORY_SOURCE = ("directory-paths", None)
+DIRECTORY_PARSER = "directory_paths_v1"
+DIRECTORY_CALL = ("identity", *DIRECTORY_SOURCE)
+DIRECTORY_TITLE = "{group} reaches a computer as its administrator, so every account in it does"
+DIRECTORY_CLOSES = ("no verdict judges a finding from a collected directory, since the same file always gives the same answer; mend the rights, collect the "
+                    "directory again and read the new file, whose findings are its own, and close this one by hand. A rejection stands for this file alone.")
+
+
+class Unjudged(NamedTuple):
+    """One kind of identity finding a person closes: the call and the parser it comes from, why no verdict moves it, and what is said when a
+    call after its rejection says the same, or None where that says nothing new."""
+
+    call: tuple[str, str, str | None]
+    parser: str
+    closes: str
+    again: str | None
+
+
+IDENTITY_UNJUDGED = {
+    identity.WEAK_KEY_TYPE: Unjudged(IDENTITY_KEY_CALL, IDENTITY_KEY_PARSER, IDENTITY_KEY_CLOSES, IDENTITY_KEY_AGAIN),
+    identity.WALK_TYPE: Unjudged(WALK_CALL, WALK_PARSER, WALK_CLOSES, WALK_AGAIN),
+    identity.DIRECTORY_TYPE: Unjudged(DIRECTORY_CALL, DIRECTORY_PARSER, DIRECTORY_CLOSES, None),
+}
+
+
+def identity_unjudged(f: Mapping[str, Any]) -> Unjudged | None:
+    """The kind of identity finding no verdict judges that `f` is of, or None for a forged token's."""
+    standards = f.get("standards")
+    kind = standards.get("type") if isinstance(standards, Mapping) else None
+    return IDENTITY_UNJUDGED.get(kind) if isinstance(kind, str) else None
+
+
+def _key_id(key: dict[str, Any]) -> str:
+    return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
+def _vouched_source(reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    """The source block of a finding from one vouched record."""
+    return {"run_id": data["run_id"], "chain_seq": entry["seq"], "record": data["record"], "record_sha256": data["record_sha256"],
+            "evidence_sha256": reader.evidence_digest(body, data["record"]), "resolved_address": body["call"].get("resolved_address")}
+
+
+def _unjudged(engagement: str, call: tuple[str, str, str | None], parser: str, target: str, location: dict[str, Any], source: dict[str, Any],
+              **said: Any) -> dict[str, Any]:
+    """One candidate no verdict judges; `said` gives its id, title, standards, severity and basis."""
+    return {
+        "schema": SCHEMA_ID,
+        "lane": call[0],
+        "id": said["id"],
+        "engagement": engagement,
+        "status": "candidate",
+        "title": said["title"],
+        "target": target,
+        "location": location,
+        "standards": said["standards"],
+        "severity": said["severity"],
+        "evidence_excerpt": None,
+        "attack": None,
+        "basis": said["basis"],
+        "found_by": {"lane": call[0], "tool": call[1], "profile": call[2], "parser": parser},
+        "sources": [source],
+        "reproduce": {},
+        "verification": None,
+    }
+
+
+def _no_place(host: str) -> dict[str, Any]:
+    """The location of a finding whose call sent nothing: what it was about, and no address."""
+    return {"url": None, "scheme": None, "host": host, "port": None, "path": None, "path_truncated": False, "method": None, "param": None}
+
+
+def walk_finding_id(engagement: str, target: str, scheme: str, port: int, client: str, check: str, variant: str | None, outcome: str) -> str:
+    """The same answer to the same check for the same client at the same origin gives the same id, whatever walk heard it."""
+    return _key_id({"engagement": engagement, "lane": "identity", "type": identity.WALK_TYPE, "target": target, "scheme": scheme, "port": port,
+                    "client": client, "check": check, "variant": variant, "outcome": outcome})
+
+
+def _identity_walk_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                              rows: Any) -> list[dict[str, Any]]:
+    """The candidates of one vouched sign-in walk: one for each answer of identity.WALK_FAULTS, and none unless the issuer handed a code to the
+    registered redirect, since nothing after that counts otherwise. A refusal is in fixed words, so it never repeats what a record holds."""
+    name, call = data["record"], body["call"]
+    if body.get("status") != "done":
+        return []
+    if (call.get("lane"), call.get("tool"), call.get("profile")) != WALK_CALL:
+        raise FindingError(f"record {name} holds sign-in checks of another call than the sign-in walk's")
+    inputs = call.get("inputs") or {}
+    scheme, port, client = inputs.get("scheme", "http"), inputs.get("port"), inputs.get("client_id")
+    if scheme not in ("http", "https") or type(port) is not int or not 1 <= port <= 65535 or not isinstance(client, str) or not WALK_CLIENT.fullmatch(client):
+        raise FindingError(f"record {name} does not say which scheme, port and client its sign-in walk used")
+    if not isinstance(rows, list) or not all(isinstance(row, Mapping) for row in rows):
+        raise FindingError(f"record {name} holds sign-in checks that are not a list of check records")
+    said = [(row.get("check"), row.get("variant"), row.get("outcome")) for row in rows]
+    if not all(check in parse.OIDCFLOW_CHECKS and outcome in parse.OIDCFLOW_OUTCOMES[check] and (variant in parse.OIDCFLOW_VARIANTS) == (check == "redirect")
+               for check, variant, outcome in said if isinstance(check, str) and isinstance(outcome, str)) or any(
+                   not isinstance(check, str) or not isinstance(outcome, str) for check, _variant, outcome in said):
+        raise FindingError(f"record {name} holds a sign-in check Knight's walk does not make")
+    if ("redirect", "registered", "accepted") not in said:
+        return []
+    target = records.canonical_target(call["target"])
+    place = {"scheme": scheme, "host": target, "port": port, "path": IDENTITY_PATH}
+    location = {"url": _identity_url(place), **place, "path_truncated": True, "method": "GET", "param": None}
+    out = []
+    for key in said:
+        fault = identity.WALK_FAULTS.get(key)
+        if fault is None:
+            continue
+        check, variant, outcome = key
+        out.append(_unjudged(
+            engagement, WALK_CALL, WALK_PARSER, target, dict(location), _vouched_source(reader, entry, data, body),
+            id=walk_finding_id(engagement, target, scheme, port, client, check, variant, outcome), title=fault.title, basis=identity.WALK_BASIS,
+            standards={"type": identity.WALK_TYPE, "client": client, "check": check, "variant": variant, "outcome": outcome, "cwe": fault.cwe},
+            severity={"scale": identity.SCALE, "rating": fault.rating}))
+    return out
+
+
+def directory_finding_id(engagement: str, target: str, data_sha256: str, group: str) -> str:
+    """The same group in the same collected file gives the same id. The file is in it, so a rejection never hides what a later collection says."""
+    return _key_id({"engagement": engagement, "lane": "identity", "type": identity.DIRECTORY_TYPE, "target": target, "data": data_sha256, "group": group})
+
+
+def _identity_directory_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                                   rows: Any) -> list[dict[str, Any]]:
+    """The candidates of one vouched read of a collected directory: one for each group that holds every account of a kind and leads to a computer
+    as its administrator, with how many computers it leads to by the paths told. It holds no id of the directory."""
+    name, call = data["record"], body["call"]
+    if body.get("status") != "done":
+        return []
+    if (call.get("lane"), call.get("tool")) != DIRECTORY_CALL[:2]:
+        raise FindingError(f"record {name} holds paths of a directory from another call than the directory reader's")
+    file = (call.get("inputs") or {}).get("data")
+    if not isinstance(file, str) or records.SHA256.fullmatch(file) is None:
+        raise FindingError(f"record {name} does not say which collected file its call read")
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, Mapping) for row in rows) or [row.get("line") for row in rows] != ["path"] * (len(rows) - 1) + ["read"] \
+            or not isinstance(rows[-1].get("cut"), list) or not all(isinstance(row.get("nodes"), list) and all(isinstance(n, str) for n in row["nodes"]) for row in rows[:-1]):
+        raise FindingError(f"record {name} holds something other than the lines of Knight's directory reader")
+    reached: dict[str, set[str]] = {}
+    for row in rows[:-1]:
+        group = identity.directory_group(row["nodes"])
+        if group is not None:
+            reached.setdefault(group, set()).add(row["nodes"][-1])
+    target = records.canonical_target(call["target"])
+    return [_unjudged(
+        engagement, DIRECTORY_CALL, DIRECTORY_PARSER, target, _no_place(target), _vouched_source(reader, entry, data, body),
+        id=directory_finding_id(engagement, target, file, group), title=DIRECTORY_TITLE.format(group=identity.DIRECTORY_GROUPS[group]), basis=identity.DIRECTORY_BASIS,
+        standards={"type": identity.DIRECTORY_TYPE, "group": group, "computers": len(reached[group]), "whole": not rows[-1]["cut"], "data_sha256": file,
+                   "cwe": identity.DIRECTORY_CWE},
+        severity=dict(identity.DIRECTORY_SEVERITY)) for group in identity.DIRECTORY_GROUPS if group in reached]
+
+
+def _held(f: Mapping[str, Any], *keys: str) -> tuple[dict[str, Any], ...]:
+    return tuple(value if isinstance(value := f.get(key), dict) else {} for key in keys)
+
+
+def _unjudged_problems(f: dict[str, Any], call: tuple[str, str, str | None], parser: str, closes: str, want: tuple[Any, Any, Any] | None) -> list[str]:
+    """The rules a finding no verdict judges keeps that the schema cannot state. `want` is the id, title and severity its own fields give, or
+    None when they name no such finding. A line here names no value of the document, so nothing a hand wrote in it is repeated."""
+    by, loc, ver = _held(f, "found_by", "location", "verification")
+    out: list[str] = []
+    if (by.get("lane"), by.get("tool"), by.get("profile")) != call or by.get("parser") != parser:
+        out.append(f"finding.found_by: not the work of {call[1]}, which alone makes a finding of this kind")
+    if want is None:
+        out.append("finding.standards: not what a finding of this kind can state")
+    else:
+        for key, value in zip(("id", "title", "severity"), want, strict=True):
+            if f.get(key) != value:
+                out.append(f"finding.{key}: not the one its own fields give")
+    if "host" in loc and loc["host"] != f.get("target"):
+        out.append("finding.location.host: not the finding's target")
+    if f.get("status") != "candidate" and ver.get("result") != "rejected":
+        out.append(f"finding.verification.result: {closes}")
+    return out
+
+
+def _identity_walk_problems(f: dict[str, Any]) -> list[str]:
+    (std, loc), want = _held(f, "standards", "location"), None
+    key = (std.get("check"), std.get("variant"), std.get("outcome"))
+    fault = identity.WALK_FAULTS.get(key) if all(isinstance(v, str | None) for v in key) else None
+    if fault is not None and std.get("cwe") == fault.cwe and isinstance(std.get("client"), str) and type(loc.get("port")) is int:
+        want = (walk_finding_id(str(f.get("engagement")), str(f.get("target")), str(loc.get("scheme")), loc["port"], std["client"], str(key[0]), key[1], str(key[2])),
+                fault.title, {"scale": identity.SCALE, "rating": fault.rating})
+    out = _unjudged_problems(f, WALK_CALL, WALK_PARSER, WALK_CLOSES, want)
+    if want is not None and loc.get("url") != _identity_url(loc):
+        out.append("finding.location.url: not the origin its own fields give")
+    return out
+
+
+def _identity_directory_problems(f: dict[str, Any]) -> list[str]:
+    (std,), want = _held(f, "standards"), None
+    group, file = std.get("group"), std.get("data_sha256")
+    if isinstance(group, str) and group in identity.DIRECTORY_GROUPS and isinstance(file, str):
+        want = (directory_finding_id(str(f.get("engagement")), str(f.get("target")), file, group), DIRECTORY_TITLE.format(group=identity.DIRECTORY_GROUPS[group]),
+                identity.DIRECTORY_SEVERITY)
+    return _unjudged_problems(f, DIRECTORY_CALL, DIRECTORY_PARSER, DIRECTORY_CLOSES, want)
+
+
+def walk_open(f: Mapping[str, Any]) -> str:
+    """What a sign-in finding's answer leaves open, as words after a comma, or none."""
+    left = identity.WALK_OPEN.get(str(f["standards"]["check"]))
+    return "" if left is None else f"; {left}"
+
+
+def directory_reach(f: Mapping[str, Any]) -> str:
+    """How many computers a directory finding's group leads to, by the paths the reader told."""
+    n = f["standards"]["computers"]
+    return f"{'' if f['standards']['whole'] else 'at least '}{n} computer{'' if n == 1 else 's'}"
+
+
+def _unjudged_listing(f: dict[str, Any]) -> list[str]:
+    """The lines `knight findings` prints for a sign-in finding or a directory's: its id, status and title, where it is, its severity and what it
+    leaves open, and who closes it or who did."""
+    t, std, sev, seen = terminal, f["standards"], f["severity"], len(f["sources"])
+    kind = identity_unjudged(f)
+    assert kind is not None
+    walk = std["type"] == identity.WALK_TYPE
+    where = f"{f['location']['url']}, client {std['client']}" if walk else f"{f['target']}, {directory_reach(f)}, worked out from the collected file {std['data_sha256'][:12]} and none tried"
+    lines = [f"{f['id']}  {f['status']:<9} {'identity':<28} {t(f['title'])}",
+             f"{'':<28}{t(where)}  severity {t(str(sev['rating']))} on Knight's identity scale{'' if std['cwe'] is None else '  ' + t(std['cwe'])}{walk_open(f) if walk else ''}"
+             f"  seen in {seen} record{'' if seen == 1 else 's'}"]
+    ver = f["verification"]
+    lines.append(f"{'':<28}{kind.closes}" if ver is None else f"{'':<28}{t(str(ver['result']))} by {t(str(ver['by']['name']))} in entry {ver['chain_seq']}")
+    again = None if ver is None else identity_key_again(f, ver["chain_seq"])
+    return lines if again is None or kind.again is None else [*lines, f"{'':<28}{kind.again.format(seq=again)}"]
+
+
+def _identity_fold(held: dict[str, Any], later: dict[str, Any]) -> None:
+    """The identity row's fold: a later taken token of the same attack at the same check and origin, or a later token of
+    the same algorithm on the same target whose key is empty or a word of the list, adds its source and changes nothing else, the
+    check's digest among them, so the finding stays what it was made under."""
+    _add_source(held, later)
+
+
+def _identity_key_problems(f: dict[str, Any]) -> list[str]:
+    """The rules a weak signing key finding keeps that the schema cannot state, read from the document alone: it is the
+    offline profile's work, its title and id are the ones its algorithm gives, its location names its own target, and
+    only the tester moves it. A line here names no value of the document, so nothing a hand wrote in it is repeated."""
+    out: list[str] = []
+    named = (f.get(key) for key in ("found_by", "standards", "location", "verification"))
+    by, standards, loc, ver = (value if isinstance(value, dict) else {} for value in named)
+    alg, target, engagement = standards.get("alg"), f.get("target"), f.get("engagement")
+    if (by.get("lane"), by.get("tool"), by.get("profile")) != IDENTITY_KEY_CALL or by.get("parser") != IDENTITY_KEY_PARSER:
+        out.append("finding.found_by: not the offline profile's work, which alone finds a weak signing key")
+    if isinstance(alg, str) and alg in parse.JWT_OFFLINE_HMAC and isinstance(target, str) and isinstance(engagement, str):
+        if f.get("title") != IDENTITY_KEY_TITLE.format(alg=alg):
+            out.append("finding.title: not the title Knight gives a weak signing key of its algorithm")
+        if f.get("id") != identity_key_finding_id(engagement, target, alg):
+            out.append("finding.id: not the id of its engagement, target and algorithm")
+    if "host" in loc and loc["host"] != target:
+        out.append("finding.location.host: not the finding's target")
+    if f.get("status") != "candidate" and ver.get("result") != "rejected":
+        out.append(f"finding.verification.result: {IDENTITY_KEY_CLOSES}")
+    return out
+
+
+def _identity_problems(f: dict[str, Any]) -> list[str]:
+    """The rules a knight.finding/2 identity finding keeps that the schema cannot state, read from the document alone. A
+    weak signing key finding has its own (_identity_key_problems); the rest here is a forged token finding's.
+
+    Its attack is one of the live profile's, its severity and weakness are the table's row for that attack, its technique
+    is the profile's, and its url is the one its location gives. A reproduce block is empty only for a candidate and for a
+    finding the tester rejected. A full one names the one fresh live call of three rounds, the block's own
+    entry, under the finding's own check digest; reproduced needs a token taken in all three rounds. There is no
+    not_reproduced: the live profile is exploit class, so only the tester drops an identity finding. The verdict, or the tester's rejection, comes after the last fresh call, a verdict carries that call's evidence, and the
+    first fresh call comes after every source the finding had at the verdict but the fresh calls themselves."""
+    if identity_weak_key(f):
+        return _identity_key_problems(f)
+    if identity_unjudged(f) is not None:
+        return _identity_walk_problems(f) if f["standards"]["type"] == identity.WALK_TYPE else _identity_directory_problems(f)
+    out: list[str] = []
+
+    def held(key: str) -> dict[str, Any]:
+        value = f.get(key)
+        return value if isinstance(value, dict) else {}
+
+    by, loc, standards, severity, ver = (held(k) for k in ("found_by", "location", "standards", "severity", "verification"))
+    attack, rep = standards.get("attack"), f.get("reproduce")
+    # Compared by equality, as a hostile document may hold a list where a name belongs.
+    if (by.get("tool"), by.get("profile")) != IDENTITY_SOURCE or by.get("parser") != IDENTITY_PARSER:
+        out.append(f"finding.found_by: {by.get('tool')}/{by.get('profile')} read by {by.get('parser')} is not work an identity finding comes from")
+    if isinstance(attack, str) and attack in identity.ATTACKS:
+        row = identity.table().rows[attack]
+        if [severity, standards.get("cwe")] != [row["severity"], row["cwe"]]:
+            out.append(f"finding.severity: the severity and weakness are not what Knight's table says of the {attack} attack")
+    elif "attack" in standards:
+        out.append(f"finding.standards.attack: {attack!r} is not an attack of the live profile")
+    if "technique" in standards and standards.get("technique") != IDENTITY_TECHNIQUE:
+        out.append(f"finding.standards.technique: {standards.get('technique')!r} is not the live profile's {IDENTITY_TECHNIQUE}")
+    if isinstance(loc.get("host"), str) and loc.get("scheme") in ("http", "https") and type(loc.get("port")) is int and loc.get("url") != _identity_url(loc):
+        out.append(f"finding.location.url: {loc.get('url')!r} is not the origin its own fields give, {_identity_url(loc)!r}")
+    if not isinstance(rep, dict):
+        return out
+    result = ver.get("result")
+    if not rep:
+        if f.get("status") != "candidate" and result != "rejected":
+            out.append("finding.reproduce: empty, and only a candidate or a finding the tester rejected has no fresh calls")
+        return out
+    calls = rep.get("replays")
+    if any(k not in rep for k in IDENTITY_REPRODUCE_FIELDS) or type(rep["chain_seq"]) is not int or type(rep["taken"]) is not int or not (
+            isinstance(calls, list) and len(calls) == identity.CALLS and all(isinstance(r, dict) and type(r.get("chain_seq")) is int for r in calls)):
+        # The schema names each missing or mistyped field.
+        return out
+    for key, want in zip(("tool", "profile"), IDENTITY_SOURCE, strict=True):
+        if rep[key] != want:
+            out.append(f"finding.reproduce.{key}: {rep[key]!r} is not the fresh calls' {want!r}")
+    if rep["check_sha256"] != standards.get("check_sha256"):
+        out.append("finding.reproduce.check_sha256: the fresh calls were not made under the signed token check the finding was")
+    seqs = [r["chain_seq"] for r in calls]
+    own = ("chain_seq", "run_id", "evidence_sha256")
+    if seqs != sorted(set(seqs)) or [calls[-1].get(k) for k in own] != [rep[k] for k in own]:
+        out.append("finding.reproduce.replays: not the one fresh call of three rounds, the block's own entry")
+    if result == "not_reproduced":
+        out.append("finding.verification.result: no verdict drops an identity finding; the live profile is exploit class, so a person closes it")
+    elif (result, rep["taken"]) not in (("reproduced", identity.ROUNDS), ("rejected", identity.ROUNDS)):
+        out.append(f"finding.reproduce.taken: {rep['taken']} of {identity.ROUNDS} rounds does not go with the result {result}")
+    seq, verdict = ver.get("chain_seq"), result in ("reproduced", "not_reproduced")
+    if type(seq) is not int or seq <= rep["chain_seq"]:
+        out.append(f"finding.verification.chain_seq: {seq} is not after the last fresh call's entry, {rep['chain_seq']}")
+        return out
+    if verdict and ver.get("evidence_sha256") != rep["evidence_sha256"]:
+        out.append(f"finding.verification.evidence_sha256: {ver.get('evidence_sha256')} is not the last fresh call's {rep['evidence_sha256']}")
+    sources = f.get("sources")
+    if verdict and isinstance(sources, list):
+        earlier = [s["chain_seq"] for s in sources if isinstance(s, dict) and type(s.get("chain_seq")) is int and s["chain_seq"] < seq and s["chain_seq"] not in seqs]
+        if earlier and seqs[0] <= max(earlier):
+            out.append(f"finding.reproduce.replays: entry {seqs[0]} is not after {max(earlier)}, the last source the finding had at its verdict")
+    return out
+
+
+def identity_key_again(f: Mapping[str, Any], rejected: Any) -> int | None:
+    """The entry of the newest call that found a weak signing key, or heard the same answer in a sign-in, after its rejection at entry
+    `rejected`, or None. A rejected finding stays dropped whatever comes, so nothing but the line this gives tells the tester of the new find."""
+    later = [s["chain_seq"] for s in f["sources"] if type(rejected) is int and s["chain_seq"] > rejected]
+    kind = identity_unjudged(f)
+    return max(later) if kind is not None and kind.again is not None and later else None
+
+
+def _identity_listing(f: dict[str, Any]) -> list[str]:
+    """The lines `knight findings` prints for one identity finding: its id, status and title, the origin, the table's
+    severity, the weakness and the technique, and the verdict or rejection that moved it. No word a target wrote is in it.
+    A weak signing key's lines name the target, the algorithm and who closes it, and say where the key is, never the key;
+    after a rejection one line more says that such a key was found again."""
+    t = terminal
+    std, sev, seen = f["standards"], f["severity"], len(f["sources"])
+    if identity_weak_key(f):
+        lines = [f"{f['id']}  {f['status']:<9} {'identity':<28} {t(f['title'])}",
+                 f"{'':<28}{t(f['target'])}, found offline  severity {t(str(sev['rating']))} on Knight's identity scale  {t(std['cwe'])}"
+                 f"  seen in {seen} record{'' if seen == 1 else 's'}"]
+        ver = f["verification"]
+        lines.append(f"{'':<28}the key is empty or one of the {parse.JWT_OFFLINE_WORDS} common words tried and lies in the sealed evidence alone; {IDENTITY_KEY_CLOSES}" if ver is None else
+                     f"{'':<28}{t(str(ver['result']))} by {t(str(ver['by']['name']))} in entry {ver['chain_seq']}")
+        again = None if ver is None else identity_key_again(f, ver["chain_seq"])
+        return lines if again is None else [*lines, f"{'':<28}{IDENTITY_KEY_AGAIN.format(seq=again)}"]
+    if identity_unjudged(f) is not None:
+        return _unjudged_listing(f)
+    lines = [f"{f['id']}  {f['status']:<9} {'identity':<28} {t(f['title'])}",
+             f"{'':<28}{t(f['location']['url'])}  severity {t(str(sev['rating']))} on Knight's identity scale  {t(std['cwe'])}, {t(std['technique'])}"
+             f"  seen in {seen} record{'' if seen == 1 else 's'}"]
+    ver, rep = f["verification"], f["reproduce"]
+    if ver is not None:
+        said = f"{'':<28}{t(str(ver['result']))} by {t(str(ver['by']['name']))} in entry {ver['chain_seq']}"
+        if "replays" in rep:
+            said += (f", {rep['taken']} of {identity.ROUNDS} rounds of one fresh call, seconds apart, had a forged token taken, entry "
+                     f"{', '.join(str(r['chain_seq']) for r in rep['replays'])}")
+        lines.append(said)
+    return lines
+
+
+def _identity_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
+    """Report section 4's lines for one verified identity finding (report.identity_section4)."""
+    from knight import report
+
+    return report.identity_section4(chain, f, life, renderer)
+
+
+def _identity_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[list[Line], str | None]:
+    """Report section 6's lines for the identity findings that are not in section 4 (report.identity_section6)."""
+    from knight import report
+
+    return report.identity_section6(chain, rows, life, renderer)
+
+
+def _identity_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
+    """Report section 10's line for one identity candidate (report.identity_section10)."""
+    from knight import report
+
+    return report.identity_section10(chain, f, renderer)
+
+
+def _identity_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
+    """The chain entry of the one fresh call an identity finding's reproduce block rests on."""
+    return [r["chain_seq"] for r in (f.get("reproduce") or {}).get("replays") or []]
+
+
+
+def _identity_address(value: Any) -> str | None:
+    """An address a source or a run record states, an IPv4-mapped spelling read as its IPv4 address, written as Python
+    writes it; None for anything else. Both sides of the judge's address test go through it."""
+    try:
+        ip = ipaddress.ip_address(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return str(ip.ipv4_mapped)
+    return None if ip is None else str(ip)
+
+
+def _identity_seen(f: dict[str, Any]) -> dict[str, Any]:
+    """`f` with each source's address as _identity_address writes it, so the judge compares one spelling."""
+    return {**f, "sources": [{**s, "resolved_address": _identity_address(s.get("resolved_address"))} for s in f["sources"]]}
+
+
+def _identity_family(f: dict[str, Any]) -> int | None:
+    """The family the fresh calls name: 6 when the newest source reached a name's IPv6 address, else none, as a call over
+    IPv4 and a call on an address name none (run.call_family)."""
+    newest = max(f["sources"], key=lambda s: s["chain_seq"])
+    seen = _identity_address(newest.get("resolved_address"))
+    return 6 if seen is not None and ":" in seen and _identity_address(f["target"]) is None else None
+
+
+def _identity_inconclusive(f: dict[str, Any], why: str) -> identity.Verdict:
+    return identity.Verdict("inconclusive", None, identity.BASIS, identity.table().sha256, (f.get("standards") or {}).get("check_sha256"), why)
+
+
+def _identity_judge(f: dict[str, Any], bodies: list[dict[str, Any]]) -> identity.Verdict:
+    """The identity judge on the records of a group's finished calls: each call's jwt lines, the digest of the signed check
+    its record says it was made under (run.jwt_filed), and the address it reached (verify/identity.py)."""
+    fresh = [identity.Fresh(body.get("jwt_checks"), (body.get("origin") or {}).get("check_sha256"),
+                            _identity_address((body.get("call") or {}).get("resolved_address"))) for body in bodies]
+    return identity.judge(_identity_seen(f), fresh)
+
+
+def _identity_which(ordinal: int, of: int) -> str:
+    return f"fresh live call {ordinal} of {of}"
+
+
+def _identity_group(f: dict[str, Any]) -> tuple[str, int, str, str, str]:
+    """The request key knight verify groups an identity finding by: its origin, its check and its attack. Each finding has
+    calls of its own, since each asks one attack at one check."""
+    loc, std = f["location"], f["standards"]
+    return (loc["scheme"], loc["port"], std["check"], std["attack"], loc["host"])
+
+
+def _identity_inputs(key: tuple[Any, ...], f: dict[str, Any], n: int) -> dict[str, Any]:
+    """The fresh call asks what the source call asked, the same scheme, port, check and attack, in three rounds: one signed
+    call and one token for the three looks."""
+    return {"scheme": key[0], "port": key[1], "check": key[2], "attack": key[3], "rounds": str(identity.ROUNDS)}
+
+
+def _identity_table_sha256() -> str:
+    return identity.table().sha256
+
+
+def _identity_entry(f: dict[str, Any], verdict: identity.Verdict) -> dict[str, Any]:
+    """An identity verdict's own fields: the finding's source entries when it was judged, in how many rounds of the fresh
+    call a token was taken (None when it cannot say), and the check digest the call was held to."""
+    return {"source_entries": [s["chain_seq"] for s in f["sources"]], "taken": verdict.taken, "check_sha256": verdict.check_sha256}
+
+
+def _identity_replay_by(tool: Any, profile: Any) -> tuple[str, str, str] | None:
+    """The fresh calls of a finding run the live profile that found it."""
+    return IDENTITY_CALL if ("identity", tool, profile) == IDENTITY_CALL else None
+
+
+def _identity_cited(f: dict[str, Any], n: int, data: dict[str, Any]) -> str | None:
+    if (data.get("lane"), data.get("tool"), data.get("profile")) != IDENTITY_CALL or not _mcp_same_target(f, data.get("target")):
+        return f"entry {n} is not a jwt_tool live call on the target of finding {f['id']}, so no verdict is written"
+    return None
+
+
+def _identity_fresh(f: dict[str, Any], listed: dict[str, Any], ref: int | None) -> str | None:
+    """Every taken token since knight verify planned, but for the group's own calls, refuses the verdict, wherever it
+    stands, as the infra lane's rule does."""
+    had = {s["chain_seq"] for s in f["sources"]}
+    newer = sorted(s["chain_seq"] for s in listed["sources"] if s["chain_seq"] not in had)
+    if newer:
+        return (f"finding {f['id']} was reported again by audit entry {newer[0]}, after knight verify planned its calls, so no verdict is "
+                "written on them; it stays a candidate for the next knight verify")
+    return None
+
+
+def _identity_replayable(f: dict[str, Any]) -> str | None:
+    """knight verify makes one fresh live call of three rounds for every identity candidate. The live profile is exploit
+    class with the never-auto credential_use, so the call asks for a signature of its own (verifier.Group.signed_only).
+    It makes none for a weak signing key: another offline call spends a token to read the same answer. Nor for a sign-in walk's finding or a
+    collected directory's (IDENTITY_UNJUDGED)."""
+    unjudged = identity_unjudged(f)
+    if unjudged is not None:
+        return f"finding {f['id']}: {unjudged.closes}"
+    by = f.get("found_by") or {}
+    if _identity_replay_by(by.get("tool"), by.get("profile")) is None:
+        return f"finding {f['id']} was not found by jwt_tool's live profile, so no fresh call can judge it"
+    return _retired_replay(f)
+
+
+def _identity_blocks(f: dict[str, Any], verdict: identity.Verdict, replays: list[dict[str, Any]], time: str, seq: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The reproduce and verification blocks a reproduced verdict at entry `seq` on the one fresh call in `replays` fills in
+    `f`. No other verdict fills one: the judge has no not_reproduced."""
+    if f.get("lane") != "identity":
+        raise FindingError(f"an identity verdict fills no reproduce block of a {f.get('lane')} finding")
+    if verdict.result != "reproduced":
+        raise FindingError(f"an {verdict.result} verdict fills no reproduce block of an identity finding")
+    calls = [{k: r[k] for k in ("chain_seq", "run_id", "evidence_sha256")} for r in replays]
+    reproduce = {"lane": "identity", "tool": IDENTITY_SOURCE[0], "profile": IDENTITY_SOURCE[1], **calls[-1], "replays": calls, "taken": verdict.taken,
+                 "check_sha256": verdict.check_sha256, "criteria_sha256": verdict.criteria_sha256}
+    verification = {"result": verdict.result, "by": dict(VERIFIER), "time": time, "chain_seq": seq, "evidence_sha256": calls[-1]["evidence_sha256"], "reason": verdict.reason}
+    return reproduce, verification
+
+
+def _identity_verify_blocks(row: Lane, f: dict[str, Any], data: dict[str, Any], ref: int, time: str, seq: int,
+                            held: list[dict[str, Any]] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    verdict = identity.Verdict(data["result"], data["taken"], identity.BASIS, data["table_sha256"], data["check_sha256"], data["reason"])
+    return row.blocks(f, verdict, held or [], time, seq)
+
+
+def _identity_same_place(f: dict[str, Any], body: dict[str, Any], name: str) -> bool:
+    """Whether a run record says its call used the finding's scheme, port and check, and sent the finding's attack."""
+    loc, std = f.get("location") or {}, f.get("standards") or {}
+    inputs = (body.get("call") or {}).get("inputs") or {}
+    return (_origin(body, name) == (loc.get("scheme"), loc.get("port")) and _identity_check(body, name)[0] == std.get("check")
+            and inputs.get("attack") == std.get("attack"))
+
+
+def _identity_reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]],
+                             read: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> int | None:
+    """The first finished live call after entry `ref` that may have asked the finding's origin, check and attack, or None.
+    The chain entry names none of them, so `read` opens the call's record; one that cannot be read counts, so a later taken
+    token is never missed, and with no reader every live call on the target does. For a finding no verdict judges it is the first
+    finished call of its kind on the target, since the entry names no algorithm, client or file."""
+    unjudged = identity_unjudged(f)
+    for e in entries:
+        d, seq = e.get("data"), e.get("seq")
+        if e.get("kind") != "call" or not isinstance(d, dict) or type(seq) is not int or seq <= ref or d.get("status") != "done":
+            continue
+        if (d.get("lane"), d.get("tool"), d.get("profile")) != (IDENTITY_CALL if unjudged is None else unjudged.call) or not _mcp_maybe_target(f, d.get("target")):
+            continue
+        if unjudged is not None:
+            return seq
+        try:
+            if read is None or _identity_same_place(f, read(d), str(d.get("record"))):
+                return seq
+        except (records.RecordError, FindingError, KeyError, TypeError, ValueError, AttributeError):
+            return seq
+    return None
+
+
+def _identity_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]],
+                           by_seq: dict[int, dict[str, Any]], moved: tuple[tuple[Any, Any], int] | None = None) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The reproduce and verification blocks an identity verdict entry gives once it holds; FindingError says why it does not.
+
+    A verdict names its fresh calls in `replay_entries`, in chain order, each a jwt_tool live call on the finding's target.
+    One that moves a finding names the one finished call of three rounds of the finding's own origin, check and attack, its
+    `replay_entry`, and is judged again on their vouched records (verify/identity.py) with the finding as it stood before
+    them: every field it states must be what that gives, the table hash and the check digest among them. Only a reproduced
+    verdict moves one: the judge has no not_reproduced, so a verdict that says so is forged. An inconclusive
+    verdict may rest on a call that did not finish, or name none that reached the chain, and moves nothing.
+    Nor does a verdict that misses a source the finding had before its fresh calls, or that a later taken token overtook:
+    that is stale, not forged. Nor does one another table of rules made (`other_table`). knight verify writes no verdict on a
+    finding of IDENTITY_UNJUDGED, so any that names one is forged."""
+    seq, kind, data = entry["seq"], entry["kind"], entry["data"]
+    where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
+    unjudged = identity_unjudged(f)
+    if unjudged is not None:
+        raise FindingError(f"{where} judges what it cannot: {unjudged.closes}")
+    if data.get("by") != VERIFIER:
+        raise FindingError(f"{where} was not written by knight verify")
+    if data.get("result") != VERDICTS[kind]:
+        raise FindingError(f"{where} states result {data.get('result')!r}, and that kind states {VERDICTS[kind]}")
+    if data.get("result") == "not_reproduced":
+        raise FindingError(f"{where} drops it, and no verdict drops an identity finding: the live profile is exploit class, so a person closes it")
+    ref, refs = data.get("replay_entry"), data.get("replay_entries")
+    if not (isinstance(refs, list) and len(refs) <= identity.CALLS and all(type(n) is int and 0 <= n < seq for n in refs)
+            and all(a < b for a, b in zip(refs, refs[1:], strict=False))):
+        raise FindingError(f"{where} names replay entries {refs!r}, which are not up to {identity.CALLS} entry before it in ascending chain order")
+    for n in refs:
+        call = by_seq.get(n) or {}
+        if call.get("kind") != "call" or not isinstance(call.get("data"), dict) or _identity_cited(f, n, call["data"]) is not None:
+            raise FindingError(f"{where} cites entry {n}, which is not a jwt_tool live call on the finding's target")
+    if len(refs) != identity.CALLS or any(n not in replays for n in refs):
+        if kind == "finding_replay_inconclusive" and (ref is None or ref in refs):
+            return None
+        raise FindingError(f"{where} does not rest on one finished live call the audit chain vouches for")
+    if ref != refs[-1]:
+        raise FindingError(f"{where} names replay entry {ref!r}, which is not its fresh call")
+    bodies = []
+    for n in refs:
+        cdata, body = replays[n]
+        if not _identity_same_place(f, body, str(cdata.get("record"))):
+            raise FindingError(f"{where} cites entry {n}, a call of another origin, check or attack than the finding's")
+        bodies.append(body)
+    last = replays[ref][0]
+    for key in ("run_id", "record", "record_sha256", "evidence_sha256"):
+        if data.get(key) != last.get(key):
+            raise FindingError(f"{where} names a {key} that does not match its last fresh call, entry {ref}")
+    named = data.get("source_entries")
+    if not (isinstance(named, list) and named and all(type(n) is int for n in named)):
+        raise FindingError(f"{where} names source entries {named!r}, which are no list of chain entries")
+    if sorted(s["chain_seq"] for s in f["sources"] if s["chain_seq"] < refs[0]) != named or any(
+            refs[0] < s["chain_seq"] < seq and s["chain_seq"] not in refs for s in f["sources"]):
+        # A taken token the verdict did not judge reported the finding before the verdict: stale, not forged.
+        return None
+    if other_table(f.get("lane"), data):
+        # Another table's verdict is asked nothing more: an error here would lock the engagement for every finding judged before a change.
+        return None
+    # Judged as it stood before the fresh calls, whatever reported it since.
+    got = _identity_judge({**f, "sources": [s for s in f["sources"] if s["chain_seq"] < refs[0]]}, bodies)
+    if [got.result, got.reason, got.taken, got.criteria_sha256, got.check_sha256] != [data.get(k) for k in ("result", "reason", "taken", "table_sha256", "check_sha256")]:
+        raise FindingError(f"{where} does not hold when its fresh calls are judged again: by {identity.TABLE_PATH} ({identity.table().sha256[:12]}) "
+                           f"the calls give {got.result}")
+    if got.result != "reproduced":
+        return None
+    calls = [{"chain_seq": n, "run_id": replays[n][0]["run_id"], "evidence_sha256": reader.evidence_digest(replays[n][1], replays[n][0]["record"])} for n in refs]
+    return _identity_blocks(f, got, calls, entry["time"], seq)
+
+
+def _identity_key_stands(f: dict[str, Any]) -> bool:
+    """Every identity candidate stands once its records are folded in: each rests on one record, never on two together."""
+    return True
+
+
+# The offline profile's records, whose weak signing key candidates are the identity lane's, and those of the sign-in walk and the directory reader.
+EXTRA_READINGS["identity"] = (
+    Reading(field="jwt_keys", parsers={IDENTITY_KEY_SOURCE[0]: IDENTITY_KEY_PARSER}, build=_identity_key_candidates, stands=_identity_key_stands),
+    Reading(field="sign_in_walks", parsers={WALK_SOURCE[0]: WALK_PARSER}, build=_identity_walk_candidates, stands=_identity_key_stands),
+    Reading(field="directory_paths", parsers={DIRECTORY_SOURCE[0]: DIRECTORY_PARSER}, build=_identity_directory_candidates, stands=_identity_key_stands),
+)
+
+
+# --- the capture row ---------------------------------------------------------------------------------------------------
+# A capture finding is one fact Zeek read in a stored recording of a segment whose owner consented: a login that crossed
+# the segment in plain text (plaintext_login), or a session that agreed a weak TLS version or cipher (weak_tls), at one
+# server address, port and service. It comes from the `traffic` field of a vouched zeek parse record (parse.zeek_v1),
+# which holds Zeek's typed fields alone: no user name, no password and no hash of either. The finding holds less still:
+# the kind, the service, the side that sent a login, and a weak session's version and cipher as Zeek's own words. None
+# of the record's hashes of names and URLs, which are hashes of target text and short ones are guessable, and never
+# Zeek's uid, a time or the recording's hash, which change with each run. A login's value stays in the sealed recording
+# alone, which only the engagement's private key opens, as loot is kept. The finding says a login crossed this segment
+# in plain text, never that a service is exposed: a honeypot answers logins in plain text on purpose, and a recording
+# shows only that some host sent those bytes.
+# A row that is Knight's own is no candidate (capture_ours): one whose time falls inside one of the engagement's own calls, as
+# the chain held them before the parse's entry, when that call named the row's server or its guard gave its tool an address at
+# one end of the row; and one with an end at an address of the sensor's own interface, at any time. So Knight's lab client, a sign-in step of a scan, or a scan that offers old TLS versions on
+# purpose never makes a finding of its own. cross_boundary (a flow between two zones the scope names) waits: the signed
+# scope names no zones (config/schemas/scope.schema.json), so no row builds it. knight verify judges a capture finding on one
+# fresh signed capture of the segment and one fresh parse of it (verify/capture.py); capture has no not_reproduced.
+
+# The work a capture finding comes from, the parser whose records make it, and the two calls of a fresh look: the capture
+# call that records the segment and the parse that reads it. Neither call names a profile of the catalog.
+CAPTURE_LANE = "capture"
+CAPTURE_SOURCE: tuple[str, str | None] = ("zeek", None)
+CAPTURE_PARSER = "zeek_v1"
+CAPTURE_CALL: tuple[str, str, str | None] = (CAPTURE_LANE, "tshark", None)
+CAPTURE_PARSE_CALL: tuple[str, str, str | None] = (CAPTURE_LANE, *CAPTURE_SOURCE)
+CAPTURE_REPRODUCE_FIELDS = ("lane", "tool", "profile", "run_id", "chain_seq", "evidence_sha256", "capture_entry", "capture_evidence_sha256",
+                            "answered", "criteria_sha256")
+# The chain entry kind of a call's commit (audit.CALL_STARTED), read here for the engagement's own calls.
+CAPTURE_STARTED = "call_started"
+# The title Knight writes for each kind, from its service alone: what crossed the segment, never that a service is open.
+CAPTURE_TITLES = {
+    "plaintext_login": "A login crossed this segment in plain text over {service}, to this server's address and port",
+    "weak_tls": "A session with this server's address and port agreed a weak TLS version or cipher on this segment",
+}
+CAPTURE_SCHEME = "tcp"
+
+
+def capture_title(kind: str, service: str) -> str:
+    return CAPTURE_TITLES[kind].format(service=service)
+
+
+def capture_finding_id(engagement: str, kind: str, address: str, port: int, service: str) -> str:
+    """The same kind at the same server address, port and service in the same engagement gives the same id, whatever
+    recording showed it. The lane is in the hash, so no capture id is another lane's; Zeek's uid, a time, a run and the
+    recording's hash are not, as each changes with every run."""
+    key = {"engagement": engagement, "lane": CAPTURE_LANE, "kind": kind, "address": address, "port": port, "service": service}
+    return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
+def capture_url(address: str, port: int) -> str:
+    """The server's address and port as the location's url: tcp, never http, since the finding names no path."""
+    host = f"[{address}]" if ":" in address else address
+    return f"{CAPTURE_SCHEME}://{host}:{port}"
+
+
+def _capture_address(value: Any) -> str | None:
+    """An IP address as the parser writes one, or None for anything else. An IPv4 address mapped into IPv6 stays in the
+    family it crossed the wire in."""
+    if not isinstance(value, str) or "%" in value:
+        return None
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return None
+
+
+def _capture_named(value: Any) -> set[str]:
+    """Every spelling of a call's target or address a row's server address can be compared with: the address as written
+    and the gate's canonical form, which reads an IPv4 address mapped into IPv6 as its IPv4 address. A name gives its
+    canonical form alone, which no row's address equals."""
+    out = {a for a in (_capture_address(value),) if a is not None}
+    if isinstance(value, str):
+        try:
+            out.add(records.canonical_target(value))
+        except records.RecordError:
+            pass
+    return out
+
+
+class CaptureOwn(NamedTuple):
+    """What the chain says is Knight's own before a parse's entry: each of the engagement's own calls of a lane that sends,
+    as the server addresses it named, the addresses its guard gave its tool, its start and its end (its call entry's
+    time, else its hard deadline, else None while nothing bounds it), each to the second in UTC; and
+    `drift`, the range the sensor's clock may run off Knight's for the recording the rows come from, in seconds, low and
+    high (capture_drift); and `sensor`, the sensor interface's own addresses as the capture's
+    record names them (capture_sensor), which are Knight's own at any time."""
+
+    windows: tuple[tuple[frozenset[str], frozenset[str], str, str | None], ...]
+    drift: tuple[int, int] = (0, 0)
+    sensor: frozenset[str] = frozenset()
+
+
+# The format of a time a call's chain entries and a Zeek record write, cut to the second.
+CAPTURE_SECOND = "%Y-%m-%dT%H:%M:%S"
+
+
+def _capture_time(value: Any) -> datetime | None:
+    """A UTC time of the chain, of a call's deadline or of a Zeek record, to the second; None for anything else."""
+    try:
+        return datetime.strptime(str(value)[:19], CAPTURE_SECOND).replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def capture_own(entries: Sequence[dict[str, Any]], before: int, drift: tuple[int, int] = (0, 0),
+                sensor: Collection[str] = ()) -> CaptureOwn:
+    """Knight's own calls in the chain entries before entry `before` (CaptureOwn). A call of the capture lane sends
+    nothing to a server, so it names no window; any other lane's call that started names one, from its call_started
+    entry to its call entry, or to its hard deadline when no call entry ends it before `before` (a call that runs past
+    its deadline is stopped), or open when it names neither. Its guard's address counts inside its window alone, so a
+    client whose own network uses the same range as Knight's containers loses no finding outside our calls. `drift` is
+    the recording's clock range (capture_drift), which widens every window when a row is held to it."""
+    held = [e for e in entries if type(e.get("seq")) is int and e["seq"] < before and isinstance(e.get("data"), dict)]
+    ends: dict[int, tuple[str, dict[str, Any]]] = {}
+    for e in held:
+        d = e["data"]
+        if e.get("kind") == "call" and type(d.get("start_entry")) is int:
+            ends[d["start_entry"]] = (str(e.get("time"))[:19], d)
+    windows: list[tuple[frozenset[str], frozenset[str], str, str | None]] = []
+    for e in held:
+        d = e["data"]
+        if e.get("kind") != CAPTURE_STARTED or d.get("lane") == CAPTURE_LANE:
+            continue
+        end = ends.get(e["seq"])
+        said = [d.get("target"), d.get("address"), *((end[1].get("target"), end[1].get("resolved_address")) if end is not None else ())]
+        named = frozenset(a for value in said for a in _capture_named(value))
+        source = d.get("source") if isinstance(d.get("source"), dict) else {}
+        guards = [source.get("address"), *((end[1].get("source_address"),) if end is not None else ())]
+        sources = frozenset(a for a in (_capture_address(v) for v in guards) if a is not None)
+        until = end[0] if end is not None else (str(d["deadline"])[:19] if _capture_time(d.get("deadline")) is not None else None)
+        if named or sources:
+            windows.append((named, sources, str(e.get("time"))[:19], until))
+    return CaptureOwn(tuple(windows), drift, frozenset(sensor))
+
+
+def capture_ours(row: Mapping[str, Any], own: CaptureOwn, margin: int = capture.CLOCK_MARGIN_SECONDS) -> bool:
+    """Whether a Zeek record is Knight's own: its time falls inside one of the engagement's own calls, and that call named
+    the row's server, or its guard gave its tool an address at one end of the row. Such a row is never a candidate and
+    never shows a finding. The row's time is the sensor's and the call's Knight's, and the sensor's clock may run off
+    Knight's by any amount in the recording's drift range (capture_drift) as far as its packets show, so the window is
+    widened by that range and by `margin` seconds more: a recording quiet for a minute after
+    its capture started cannot hide a minute of clock error.
+
+    The guard's address matches only where a call reaches the segment with no address translation, as in the lab. Off
+    the lab a call's packets cross the segment under the address of the machine Knight runs on. So a row with an end at
+    one of the sensor interface's own addresses, as the capture's record names them (`own.sensor`), is Knight's own at
+    any time, in or out of a call: the machine a local sensor belongs to, its own traffic and another engagement's calls
+    from it, is never a client's server or client (this is no filter, so each such row
+    is counted aloud, CAPTURE_SENSOR_LEFT). Until the in-image wrapper reads them the record names no such address (a stand-in,
+    run.SENSOR_ADDRESSES_STAND_IN), and docs/engineering/known-gaps.md says so."""
+    server = _capture_address(row.get("resp_address"))
+    ends = {_capture_address(row.get("orig_address")), server} - {None}
+    if ends & own.sensor:
+        return True
+    seen = _capture_time(row.get("seen"))
+    if seen is None:
+        return False
+    low, high = own.drift
+    early, late = timedelta(seconds=margin - min(low, 0)), timedelta(seconds=margin + max(high, 0))
+    for named, sources, start, until in own.windows:
+        began, ended = _capture_time(start), _capture_time(until)
+        if began is None or seen < began - early or (ended is not None and seen > ended + late):
+            continue
+        if server in named or ends & sources:
+            return True
+    return False
+
+
+def _capture_of(entries: Sequence[dict[str, Any]], before: int, reader: records.Reader, parse_body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The chain entry and record of the finished capture call a zeek parse read: the first one before entry `before`,
+    on the parse's target, whose evidence is the recording the parse names (run.stored_capture's rule); None when none."""
+    call = parse_body.get("call") if isinstance(parse_body.get("call"), dict) else {}
+    pin = (call.get("inputs") or {}).get("capture")
+    for e in entries:
+        if not (type(e.get("seq")) is int and e["seq"] < before and _call_of(e, (CAPTURE_LANE,))):
+            continue
+        d = e["data"]
+        if (d.get("status") == "done" and d.get("tool") == CAPTURE_CALL[1] and isinstance(pin, str) and d.get("evidence_sha256") == pin
+                and d.get("target") == call.get("target")):
+            return e, reader.read_record(d)
+    return None
+
+
+# Why a capture's rows are set aside, in fixed words: the sensor's clock and Knight's do not agree within the table's
+# margin, so no row's time can be held against our own calls. knight findings and the report say it.
+CAPTURE_CLOCK_OFF = "logins or weak sessions were seen and not judged: the sensor's clock differs by {seconds} seconds"
+CAPTURE_CLOCK_UNREAD = ("logins or weak sessions were seen and not judged: the sensor's clock cannot be held against Knight's, since "
+                        "the capture's call has no start in the audit chain or its record no time")
+
+
+def capture_drift(entries: Sequence[dict[str, Any]], capture_entry: dict[str, Any], capture_body: dict[str, Any]) -> tuple[int, int] | None:
+    """The range, in whole seconds, by which the sensor's clock may run ahead of Knight's for one capture, as far as its
+    four times show: every packet crossed while the capture call ran, so the sensor's first
+    and last packet times, less the offset, lie inside the call, from its call_started entry to its call entry by
+    Knight's clock. The offset therefore lies from `last_seen` less the call's end up to `first_seen` less its start. A
+    recording quiet for a minute after its start gives a range a minute wide; a busy one a range of a few seconds. (0, 0)
+    for a capture that kept no packet, which has no time to hold; None when a time cannot be read."""
+    kept = capture_body.get("captures")
+    times = kept[0] if isinstance(kept, list) and len(kept) == 1 and isinstance(kept[0], Mapping) else {}
+    if times.get("first_seen") is None and times.get("last_seen") is None:
+        return (0, 0)
+    start_seq = (capture_entry.get("data") or {}).get("start_entry")
+    started = next((e for e in entries if e.get("seq") == start_seq), None) if type(start_seq) is int else None
+    began, ended = (_capture_time(started.get("time")) if started is not None else None), _capture_time(capture_entry.get("time"))
+    first, last = _capture_time(times.get("first_seen")), _capture_time(times.get("last_seen"))
+    if began is None or ended is None or first is None or last is None:
+        return None
+    return int((last - ended).total_seconds()), int((first - began).total_seconds())
+
+
+def capture_clock(entries: Sequence[dict[str, Any]], capture_entry: dict[str, Any], capture_body: dict[str, Any],
+                  margin: int = capture.CLOCK_MARGIN_SECONDS) -> str | None:
+    """Why the sensor's clock and Knight's do not agree for one capture, in fixed words, or None when they do: the first
+    and last packet times the capture's record holds, by the sensor's clock, lie inside the capture call, from its
+    call_started entry to its call entry by Knight's, within `margin` seconds, so the drift range (capture_drift) holds
+    an offset within the margin of none. A capture that kept no packet has no time to hold and agrees. A clock that
+    agrees so may still be off within the range, which capture_ours allows for."""
+    drift = capture_drift(entries, capture_entry, capture_body)
+    if drift is None:
+        return CAPTURE_CLOCK_UNREAD
+    low, high = drift
+    off = max(-high, low, 0)
+    return None if off <= margin else CAPTURE_CLOCK_OFF.format(seconds=off)
+
+
+# The chain a capture build reads, held once for each reader: one collect reads every record through one
+# reader, so the chain is read and checked once for all its zeek parse records, not once for each.
+_CAPTURE_CHAINS: weakref.WeakKeyDictionary[records.Reader, list[dict[str, Any]]] = weakref.WeakKeyDictionary()
+
+
+def _capture_entries(engagement: str, reader: records.Reader, upto: int) -> list[dict[str, Any]]:
+    """The engagement's chain as `reader` last read it for a capture build, read again only when it does not reach entry
+    `upto` yet. Entries before a record's own entry never change, so a held chain judges every earlier record the same."""
+    held = _CAPTURE_CHAINS.get(reader)
+    if held is None or not held or held[-1].get("seq", -1) < upto:
+        held = records.chain(engagement)
+        _CAPTURE_CHAINS[reader] = held
+    return held
+
+
+def _capture_kind(row: Any) -> str | None:
+    """The built kind a Zeek record is a fact of, or None: a login record a client sent over a service a login crosses
+    in, or a TLS session that agreed a weak version or cipher by the table (capture.weak), one a later rule retired among them:
+    a record does not say which rules it was filed under, so none may lose its finding in silence (`retired` says what it is)."""
+    if not isinstance(row, Mapping):
+        return None
+    if row.get("kind") == "login" and row.get("service") in capture.SERVICES["plaintext_login"] and row.get("side") == "orig":
+        return "plaintext_login"
+    if row.get("kind") == "ssl" and capture.weak(row.get("tls_version"), row.get("cipher"), ever=True):
+        return "weak_tls"
+    return None
+
+
+def candidates_capture(engagement: str, call: dict[str, Any], traffic: Any, source: dict[str, Any], own: CaptureOwn) -> list[dict[str, Any]]:
+    """The capture candidates of one zeek parse record's rows, one per kind, server address, port and service, in the
+    order the rows first show each; a row that is Knight's own (capture_ours) makes none.
+
+    `call` is the zeek parse call whose run record's traffic holds the rows, `source` the chain entry that vouches for it,
+    and `own` what the chain says is Knight's own before that entry. The target is the call's, the segment address the
+    capture was made for; the location is the server's address and port. A weak session's version and cipher are the
+    first such session's of the record, one weak by today's rules before one they retired. `collect` builds them through the capture row of `LANES` (`_capture_candidates`)."""
+    if (call.get("lane"), call.get("tool")) != (CAPTURE_LANE, CAPTURE_SOURCE[0]):
+        raise FindingError(f"a capture finding comes from a zeek parse in the capture lane, not {call.get('lane')}/{call.get('tool')}")
+    if not isinstance(traffic, list) or not all(isinstance(row, Mapping) for row in traffic):
+        raise FindingError("the zeek parse's record does not hold a list of Zeek records, so it makes no finding")
+    target = records.canonical_target(call["target"])
+    found: dict[str, dict[str, Any]] = {}
+    # A login counts only where the server answered on its connection: one host on
+    # the segment can send a user name and a password to any address with no server behind it.
+    answers = capture.server_answers(traffic)
+    for row in sorted(traffic, key=lambda row: row.get("kind") == "ssl" and capture.retired(row.get("tls_version"), row.get("cipher"))):
+        kind = _capture_kind(row)
+        if kind is None or (kind == "plaintext_login" and not capture.login_answered(row, answers)):
+            continue
+        address, port = _capture_address(row.get("resp_address")), row.get("resp_port")
+        if address is None or type(port) is not int or not 1 <= port <= 65535:
+            raise FindingError("a Zeek record of the zeek parse does not name its server's address and port in the parser's shape, so it makes no finding")
+        if capture_ours(row, own):
+            continue
+        service = str(row["service"]) if kind == "plaintext_login" else capture.SERVICES["weak_tls"][0]
+        fid = capture_finding_id(engagement, kind, address, port, service)
+        if fid in found:
+            continue
+        own_words = {"side": "orig"} if kind == "plaintext_login" else {"tls_version": row["tls_version"], "cipher": row.get("cipher")}
+        found[fid] = {
+            "schema": SCHEMA_ID,
+            "lane": CAPTURE_LANE,
+            "id": fid,
+            "engagement": engagement,
+            "status": "candidate",
+            "title": capture_title(kind, service),
+            "target": target,
+            "location": {"url": capture_url(address, port), "scheme": CAPTURE_SCHEME, "host": address, "port": port, "path": "/",
+                         "path_truncated": False, "method": "OTHER", "param": None},
+            # The CWE is the table's word for the kind: 319 for a login in plain text, 326 for a weak session.
+            "standards": {"type": capture.TYPES[kind], "service": service, "cwe": capture.RULE["cwe"][kind], **own_words},
+            # The table's word for the kind (verify/capture.py RULE, which the table is held to); no packet sets it.
+            "severity": {"scale": capture.SCALE, "level": capture.RULE["severity"][kind]},
+            "evidence_excerpt": None,
+            "attack": None,
+            # Zeek's reading of a recording: no Knight client read an answer.
+            "basis": "derived",
+            "found_by": {"lane": CAPTURE_LANE, "tool": CAPTURE_SOURCE[0], "profile": CAPTURE_SOURCE[1], "parser": CAPTURE_PARSER},
+            "sources": [source],
+            "reproduce": {},
+            "verification": None,
+        }
+    return list(found.values())
+
+
+def _capture_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                        traffic: Any) -> list[dict[str, Any]]:
+    """The capture lane's candidates from one vouched zeek parse record's traffic; each names the record's chain entry as
+    its one source. The chain is read for what is Knight's own (capture_own) only when a row is a fact of a built kind,
+    once for each reader (_capture_entries), and only up to the record's own entry, so the same record always builds the
+    same candidates. A recording whose sensor's clock and Knight's do not agree (capture_clock) builds none: no row's
+    time can be held against our own calls, and capture_set_aside says so, never in silence."""
+    name = data["record"]
+    if not isinstance(traffic, list):
+        raise FindingError(f"record {name} holds traffic that is not a list of Zeek records")
+    if not any(_capture_kind(row) is not None for row in traffic):
+        return []
+    source = {
+        "run_id": data["run_id"],
+        "chain_seq": entry["seq"],
+        "record": name,
+        "record_sha256": data["record_sha256"],
+        "evidence_sha256": reader.evidence_digest(body, name),
+        "resolved_address": body["call"].get("resolved_address"),
+    }
+    entries = _capture_entries(str(engagement), reader, entry["seq"])
+    why, drift, sensor = _capture_set_aside_why(entries, entry["seq"], reader, body)
+    if why is not None:
+        return []
+    return candidates_capture(engagement, body["call"], traffic, source, capture_own(entries, entry["seq"], drift, sensor))
+
+
+def capture_sensor(capture_body: Mapping[str, Any]) -> frozenset[str]:
+    """The sensor interface's own addresses a capture's record names (run.capture_facts, `sensor_addresses`), each in
+    the form the parser writes, or none: a record from before the field, or the stand-in (run.SENSOR_ADDRESSES_STAND_IN), names none."""
+    held = capture_body.get("capture") if isinstance(capture_body.get("capture"), Mapping) else {}
+    named = held.get("sensor_addresses") if isinstance(held, Mapping) else None
+    return frozenset(a for a in (_capture_address(v) for v in named or [] if isinstance(named, list)) if a is not None)
+
+
+def _capture_set_aside_why(entries: Sequence[dict[str, Any]], before: int, reader: records.Reader,
+                           body: dict[str, Any]) -> tuple[str | None, tuple[int, int], frozenset[str]]:
+    """Why no row of a zeek parse's record is judged, in fixed words, or None, the drift range of the capture it read
+    (capture_drift), and the sensor's own addresses its record names (capture_sensor): it is not set aside when that
+    capture is one the chain vouches for and its sensor's clock and Knight's agree (capture_clock)."""
+    found = _capture_of(entries, before, reader, body)
+    if found is None:
+        return CAPTURE_CLOCK_UNREAD, (0, 0), frozenset()
+    return capture_clock(entries, found[0], found[1]), capture_drift(entries, found[0], found[1]) or (0, 0), capture_sensor(found[1])
+
+
+def capture_set_aside(engagement: str, upto: int | None = None, reader: records.Reader | None = None) -> list[tuple[str, int, str, int]]:
+    """Each vouched zeek parse record whose rows of a built kind were not all judged, in chain order: its record name,
+    its chain entry, and either the fixed words of why none was (`_capture_set_aside_why`) with a count of 0, or
+    CAPTURE_UNANSWERED_LEFT and how many login rows the recording shows no answer to, or CAPTURE_SENSOR_LEFT and how many
+    other such rows have an end at the sensor's own addresses, or CAPTURE_OWN_LEFT and how many other such rows were left
+    out as Knight's own (capture_ours), one line each, and each row counted in the first of them that takes it, as
+    candidates_capture leaves it; and CAPTURE_NOT_WHOLE and how many protocol violations and
+    stream gaps the record's last row states, for any zeek parse record, since a login on such a connection may be
+    missed. knight findings and the report print each, so a login set aside is never silent."""
+    reader = reader or records.open(engagement)
+    _head, vouched = reader.vouched_records(upto)
+    out: list[tuple[str, int, str, int]] = []
+    for entry, data, body in vouched:
+        traffic = body.get("traffic")
+        if (data.get("lane"), data.get("tool")) != CAPTURE_PARSE_CALL[:2] or not isinstance(traffic, list):
+            continue
+        # The last row's counts, which the run record keeps (run._hold_to_call, `zeek_end`): protocol violations and stream
+        # gaps, said whether or not a login was read on their connections.
+        end = body.get("zeek_end") if isinstance(body.get("zeek_end"), Mapping) else {}
+        broken = sum(n for n in (end.get("violations"), end.get("gaps")) if type(n) is int and n > 0)
+        if broken:
+            out.append((str(data.get("record")), entry["seq"], CAPTURE_NOT_WHOLE, broken))
+        facts = [row for row in traffic if _capture_kind(row) is not None]
+        if not facts:
+            continue
+        entries = _capture_entries(engagement, reader, entry["seq"])
+        why, drift, sensor = _capture_set_aside_why(entries, entry["seq"], reader, body)
+        if why is not None:
+            out.append((str(data.get("record")), entry["seq"], why, 0))
+            continue
+        answers = capture.server_answers(traffic)
+        # Each row in the first line that takes it, in candidates_capture's order: a login the recording shows no answer
+        # to, then a row at the sensor's own addresses, then a row of Knight's own.
+        silent = [row for row in facts if _capture_kind(row) == "plaintext_login" and not capture.login_answered(row, answers)]
+        if silent:
+            out.append((str(data.get("record")), entry["seq"], CAPTURE_UNANSWERED_LEFT, len(silent)))
+        taken = {id(row) for row in silent}
+        rest = [row for row in facts if id(row) not in taken]
+        own = capture_own(entries, entry["seq"], drift, sensor)
+        machine = [row for row in rest if {_capture_address(row.get("orig_address")), _capture_address(row.get("resp_address"))} & sensor]
+        if machine:
+            out.append((str(data.get("record")), entry["seq"], CAPTURE_SENSOR_LEFT, len(machine)))
+        left = sum(1 for row in rest if capture_ours(row, own)) - len(machine)
+        if left:
+            out.append((str(data.get("record")), entry["seq"], CAPTURE_OWN_LEFT, left))
+    return out
+
+
+# What knight findings and the report say of rows left out as Knight's own.
+CAPTURE_OWN_LEFT = "rows of a login or a weak session left out as Knight's own"
+# What they say of rows with an end at the sensor interface's own addresses.
+CAPTURE_SENSOR_LEFT = "rows of a login or a weak session left out as the sensor machine's own"
+# What they say of a record whose last row states protocol violations or stream gaps.
+CAPTURE_NOT_WHOLE = "protocol violations and stream gaps, on whose connections a login may be missed"
+# What a login finding says of itself, in the report.
+CAPTURE_FORGED = ("Knight cannot tell a login a client sent from bytes made to look like one: the server answered on that "
+                  "connection, and a verdict of reproduced means only that such bytes crossed the segment again")
+# What they say of login rows on a connection the recording shows no answer on. A sensor that sees
+# one direction alone shows a real login with no answer too, so the words say what the recording shows.
+CAPTURE_UNANSWERED_LEFT = "rows of a login left out since the recording shows no answer from the server on their connection"
+# The clause a capture finding's line carries while the record of the capture it came from does not name the sensor
+# machine's own addresses (run.SENSOR_ADDRESSES_STAND_IN until the in-image wrapper reads them). It speaks of
+# traffic, which is true of a login and of a weak session alike.
+CAPTURE_SENSOR_UNKNOWN = ("the sensor machine's own addresses were not known when this was recorded, so that machine's own "
+                          "traffic may stand here")
+# The words a capture finding's server carries when the signed scope flags it as a decoy.
+CAPTURE_DECOY = ("the signed scope flags this server as a decoy: the login crossed the wire, and a decoy answers logins in plain "
+                 "text on purpose")
+
+
+def capture_sensor_unknown(engagement: str, rows: Sequence[Mapping[str, Any]], reader: records.Reader | None = None) -> set[str]:
+    """The ids of the capture findings in `rows` whose line says CAPTURE_SENSOR_UNKNOWN: a source of theirs is a zeek parse
+    whose capture's record names no sensor address read from the machine, the stand-in (run.SENSOR_ADDRESSES_STAND_IN)
+    or a record from before the field. capture_sensor takes no address from such a record, so the
+    sensor machine's own traffic was not set aside. One reader and one read of the chain serve every row, so a caller
+    asks once for all its rows: knight findings for its listing, the report once for its findings (report.build)."""
+    from knight import run
+
+    held = [f for f in rows if f.get("lane") == CAPTURE_LANE]
+    seqs = {s["chain_seq"] for f in held for s in f.get("sources") or [] if isinstance(s, Mapping) and type(s.get("chain_seq")) is int}
+    if not seqs:
+        return set()
+    reader = reader or records.open(engagement)
+    entries = _capture_entries(engagement, reader, max(seqs))
+    by_seq = {e.get("seq"): e for e in entries}
+    unknown: set[int] = set()
+    for seq in seqs:
+        entry = by_seq.get(seq)
+        if entry is None or not _call_of(entry, (CAPTURE_LANE,)):
+            continue
+        found = _capture_of(entries, seq, reader, reader.read_record(entry["data"]))
+        named = found[1].get("capture") if found is not None else None
+        if not isinstance(named, Mapping) or named.get("sensor_addresses_from") in (None, run.SENSOR_ADDRESSES_STAND_IN):
+            unknown.add(seq)
+    return {str(f["id"]) for f in held if any(isinstance(s, Mapping) and s.get("chain_seq") in unknown for s in f.get("sources") or [])}
+
+
+def capture_decoy(f: Mapping[str, Any], verified_scope: Mapping[str, Any] | None) -> bool:
+    """Whether the signed scope flags a capture finding's server as a decoy, as the gate matches an entry (an address, a
+    range, or a name whose resolved addresses hold it). The mark is read at print time from the scope in force: the
+    finding is built from the chain alone, and the wire fact stays true."""
+    from knight.rules import common
+
+    loc = f.get("location") if isinstance(f.get("location"), Mapping) else {}
+    address = loc.get("host") if isinstance(loc, Mapping) else None
+    if f.get("lane") != CAPTURE_LANE or not isinstance(address, str) or not isinstance(verified_scope, Mapping):
+        return False
+    entries = [e for e in verified_scope.get("flagged_decoys") or [] if isinstance(e, str)]
+    try:
+        target = records.canonical_target(address)
+    except records.RecordError:
+        return False
+    return common._matches(target, entries, verified_scope.get("resolved")) or common._matches(address, entries, verified_scope.get("resolved"))
+
+
+def _capture_fold(held: dict[str, Any], later: dict[str, Any]) -> None:
+    """The capture row's fold: a later recording that shows the same kind at the same server adds its source and changes
+    nothing else; a weak session keeps the version and cipher its first source read, but for ones today's rules retired, which
+    a later session that is weak by today's rules takes the place of."""
+    _add_source(held, later)
+    old, new = held["standards"], later["standards"]
+    if capture.retired(old.get("tls_version"), old.get("cipher")) and not capture.retired(new.get("tls_version"), new.get("cipher")):
+        old.update(tls_version=new["tls_version"], cipher=new["cipher"])
+
+
+def _capture_problems(f: dict[str, Any]) -> list[str]:
+    """The rules a knight.finding/2 capture finding keeps that the schema cannot state, read from the document alone.
+
+    The finding was found by a zeek parse and read by zeek_v1 (problems holds its lane to found_by's), its id is the
+    one its kind, server address, port and service give, its location's url is the one its address and port give, at an
+    address in the parser's form, and its severity is the table's word for its kind. A login names the client side and
+    no TLS word; a weak session names a version and cipher the table reads as weak. A reproduce block is empty only for a
+    candidate and for a finding the tester rejected. A full one is the fresh parse's, of the fresh capture before it:
+    the capture's entry before the parse's, the verdict after the parse's and sharing its evidence, and the parse after
+    each source the finding had at the verdict but its own."""
+    out: list[str] = []
+    rep, ver, by, loc, std = f.get("reproduce"), f.get("verification"), f.get("found_by"), f.get("location"), f.get("standards")
+    by = by if isinstance(by, dict) else {}
+    loc = loc if isinstance(loc, dict) else {}
+    std = std if isinstance(std, dict) else {}
+    # Compared by equality, as a hostile document may hold a list where a name belongs.
+    if (by.get("tool"), by.get("profile")) != CAPTURE_SOURCE or by.get("parser") != CAPTURE_PARSER:
+        out.append(f"finding.found_by: {by.get('tool')}/{by.get('profile')} read by {by.get('parser')} is not work a capture finding comes from")
+    address, port = loc.get("host"), loc.get("port")
+    if isinstance(address, str) and _capture_address(address) != address:
+        out.append(f"finding.location.host: {address!r} is not a server address in the form the parser writes")
+    if isinstance(address, str) and type(port) is int and loc.get("url") != capture_url(address, port):
+        out.append(f"finding.location.url: {loc.get('url')!r} is not the url its own address and port give, {capture_url(address, port)!r}")
+    kinds = [kind for kind in capture.BUILT if std.get("type") == capture.TYPES[kind]]
+    if kinds:
+        kind = kinds[0]
+        if std.get("service") not in capture.SERVICES[kind]:
+            out.append(f"finding.standards.service: {std.get('service')!r} is not a service a {kind} finding is read in")
+        if kind == "plaintext_login" and (std.get("side") != "orig" or "tls_version" in std or "cipher" in std):
+            out.append("finding.standards: a plaintext login names the client side and no TLS version or cipher")
+        if kind == "weak_tls" and ("side" in std or not capture.weak(std.get("tls_version"), std.get("cipher"), ever=True)):
+            out.append("finding.standards: a weak TLS finding names a version and cipher the table reads as weak, and no side")
+        if std.get("cwe") != capture.RULE["cwe"][kind]:
+            out.append(f"finding.standards.cwe: {std.get('cwe')!r} is not the table's CWE for {kind}, {capture.RULE['cwe'][kind]}")
+        sev = f.get("severity")
+        if isinstance(sev, dict) and sev.get("level") != capture.RULE["severity"][kind]:
+            out.append(f"finding.severity.level: {sev.get('level')!r} is not the table's word for {kind}, {capture.RULE['severity'][kind]!r}")
+        if isinstance(address, str) and type(port) is int and isinstance(std.get("service"), str) \
+                and f.get("id") != capture_finding_id(str(f.get("engagement")), kind, address, port, std["service"]):
+            out.append("finding.id: not the id its engagement, kind, server address, port and service give")
+    if not isinstance(rep, dict):
+        return out
+    result = ver.get("result") if isinstance(ver, dict) else None
+    if not rep:
+        if f.get("status") != "candidate" and result != "rejected":
+            out.append("finding.reproduce: empty, and only a candidate or a finding the tester rejected has no fresh capture")
+        return out
+    if [k for k in CAPTURE_REPRODUCE_FIELDS if k not in rep] or type(rep["chain_seq"]) is not int or type(rep["capture_entry"]) is not int:
+        # The schema names each missing or mistyped field.
+        return out
+    if rep["capture_entry"] >= rep["chain_seq"]:
+        out.append(f"finding.reproduce.capture_entry: {rep['capture_entry']} is not before the fresh parse's entry, {rep['chain_seq']}")
+    seq = ver.get("chain_seq") if isinstance(ver, dict) else None
+    if result in ("reproduced", "rejected") and (type(seq) is not int or seq <= rep["chain_seq"]):
+        out.append(f"finding.verification.chain_seq: {seq} is not after the fresh parse's entry, {rep['chain_seq']}")
+    if result == "reproduced" and isinstance(ver, dict) and ver.get("evidence_sha256") != rep["evidence_sha256"]:
+        out.append(f"finding.verification.evidence_sha256: {ver.get('evidence_sha256')} is not the fresh parse's {rep['evidence_sha256']}")
+    sources = f.get("sources")
+    if result == "reproduced" and type(seq) is int:
+        # The fresh parse reports the finding too and is folded in as a source of its own; it is no earlier one.
+        earlier = [s["chain_seq"] for s in sources if isinstance(s, dict) and type(s.get("chain_seq")) is int and s["chain_seq"] < seq
+                   and (s["chain_seq"], s.get("run_id"), s.get("evidence_sha256")) != (rep["chain_seq"], rep["run_id"], rep["evidence_sha256"])] \
+            if isinstance(sources, list) else []
+        if earlier and rep["capture_entry"] <= max(earlier):
+            out.append(f"finding.reproduce.capture_entry: {rep['capture_entry']} is not after {max(earlier)}, the last source the finding had at its verdict")
+    return out
+
+
+def _capture_listing(f: dict[str, Any]) -> list[str]:
+    """The lines `knight findings` prints for one capture finding: its id, status and title, the server's address, port
+    and service, a weak session's version and cipher, the severity word, and the verdict or rejection that moved it.
+    Nothing a host on the segment typed is in a finding, so nothing of it is printed."""
+    t = terminal
+    loc, std, sev = f["location"], f["standards"], f["severity"]
+    seen = len(f["sources"])
+    tls = f"  version {t(str(std.get('tls_version')))}  cipher {t(str(std.get('cipher')))}" if "tls_version" in std else ""
+    lines = [f"{f['id']}  {f['status']:<9} {'capture':<28} {t(f['title'])}",
+             f"{'':<28}server {t(str(loc['host']))} port {loc['port']}  service {t(str(std.get('service')))}{tls}  severity {t(str(sev.get('level')))}"
+             f"  seen in {seen} record{'' if seen == 1 else 's'}"]
+    ver, rep = f["verification"], f["reproduce"]
+    if ver is not None:
+        said = f"{'':<28}{t(str(ver['result']))} by {t(str(ver['by']['name']))} in entry {ver['chain_seq']}"
+        if "chain_seq" in rep:
+            said += f", fresh capture entry {rep['capture_entry']}, fresh parse entry {rep['chain_seq']}"
+        lines.append(said)
+    return lines
+
+
+def _capture_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
+    """Report section 4's lines for one verified capture finding (report.capture_section4)."""
+    from knight import report
+
+    return report.capture_section4(chain, f, life, renderer)
+
+
+def _capture_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[list[Line], str | None]:
+    """Report section 6's lines for the capture findings that are not in section 4 (report.capture_section6)."""
+    from knight import report
+
+    return report.capture_section6(chain, rows, life, renderer)
+
+
+def _capture_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
+    """Report section 10's line for one capture candidate (report.capture_section10)."""
+    from knight import report
+
+    return report.capture_section10(chain, f, renderer)
+
+
+def _capture_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
+    """The chain entries a capture finding's reproduce block rests on: the fresh capture's and the fresh parse's."""
+    rep = f.get("reproduce") or {}
+    return [rep[key] for key in ("capture_entry", "chain_seq") if type(rep.get(key)) is int]
+
+
+# The inputs of the fresh parse until the fresh capture has a recording: knight verify fills its hash in (_capture_follow).
+CAPTURE_PENDING = "0" * 64
+# Why the row's second look gives no verdict on a finding: verify/capture.py holds the words, under the table's hash.
+CAPTURE_NOT_A_PAIR, CAPTURE_OTHER_RECORDING, CAPTURE_OTHER_SEGMENT = capture.NOT_A_PAIR, capture.OTHER_RECORDING, capture.OTHER_SEGMENT
+CAPTURE_NO_ENTRY, CAPTURE_OTHER_SENSOR, CAPTURE_FRESH_CLOCK = capture.NO_ENTRY, capture.OTHER_SENSOR, capture.FRESH_CLOCK
+CAPTURE_ROW_REASONS = capture.ROW_REASONS
+# Why the reader refuses a drop of a capture finding: capture has no not_reproduced.
+CAPTURE_NO_DROP = ("capture has no not_reproduced: absence in a window proves nothing, and a capture finding is left to a person. "
+                   + capture.REJECT_FOR_GOOD)
+# Why no fresh capture can be built for a finding: the capture its newest source read is not one the chain vouches for.
+CAPTURE_NO_FIRST = "the capture finding {fid}'s newest source read no finished capture call of this engagement the audit chain vouches for"
+
+
+def reproduce_capture(finding: dict[str, Any], verdict: capture.Verdict, entry: dict[str, Any]) -> dict[str, Any]:
+    """The reproduce block a reproduced verdict of verify/capture.py gives a capture finding: the fresh parse's run, chain
+    entry and evidence from `entry`, the fresh capture's chain entry and evidence (its `capture_entry` and
+    `capture_evidence_sha256`), that a packet went to or from the server, and the capture part's hash. Capture has no
+    not_reproduced, and an inconclusive verdict fills no block."""
+    if finding.get("lane") != CAPTURE_LANE:
+        raise FindingError(f"a capture verdict fills no reproduce block of a {finding.get('lane')} finding")
+    if verdict.result != "reproduced":
+        raise FindingError(f"an {verdict.result} capture verdict fills no reproduce block")
+    return {"lane": CAPTURE_LANE, "tool": CAPTURE_SOURCE[0], "profile": CAPTURE_SOURCE[1], "run_id": entry["run_id"], "chain_seq": entry["chain_seq"],
+            "evidence_sha256": entry["evidence_sha256"], "capture_entry": entry["capture_entry"],
+            "capture_evidence_sha256": entry["capture_evidence_sha256"], "answered": True, "criteria_sha256": verdict.criteria_sha256}
+
+
+def _capture_inconclusive(f: dict[str, Any], why: str) -> capture.Verdict:
+    return capture.Verdict("inconclusive", None, capture.table().sha256, why)
+
+
+def _capture_second_look(f: dict[str, Any], cap: dict[str, Any], parsed: dict[str, Any], entries: Sequence[dict[str, Any]], parse_seq: int,
+                         cap_entry: dict[str, Any] | None, source: Mapping[str, Any]) -> capture.Verdict:
+    """The verdict a fresh capture and its parse give on `f`, the finding as it stood before them: verify/capture.py's
+    judge on the parse's rows, with the rows that are Knight's own (capture_ours, as the chain `entries` held them
+    before the parse's entry at `parse_seq`) left out of what may show the finding, the fresh capture held to the length
+    of `source`, the inputs of the capture the finding's newest source parsed (_capture_first), and what stopped it
+    (its record's `ended`); or inconclusive in fixed words when the two are not a capture and the parse of
+    its own recording, were made for another target than the finding's, which holds the address and its family, or on
+    another sensor or at another keep word than the source capture, or when the fresh capture's sensor
+    clock and Knight's do not agree (`cap_entry`), since then Knight's own rows cannot be told apart. When
+    they agree, Knight's own rows are held over the whole range the clock may still be off (capture_drift)."""
+    ccall, pcall = cap.get("call"), parsed.get("call")
+    if not isinstance(ccall, dict) or not isinstance(pcall, dict) or (ccall.get("lane"), ccall.get("tool")) != CAPTURE_CALL[:2] \
+            or (pcall.get("lane"), pcall.get("tool")) != CAPTURE_PARSE_CALL[:2]:
+        return _capture_inconclusive(f, CAPTURE_NOT_A_PAIR)
+    if (pcall.get("inputs") or {}).get("capture") != cap.get("evidence_sha256"):
+        return _capture_inconclusive(f, CAPTURE_OTHER_RECORDING)
+    if not (_mcp_same_target(f, ccall.get("target")) and _mcp_same_target(f, pcall.get("target"))):
+        return _capture_inconclusive(f, CAPTURE_OTHER_SEGMENT)
+    # The same sensor and the same keep word as the source capture: a login kept whole at `full` is cut at 128 bytes by
+    # `first_128_bytes`, and another sensor may record a wire that never carries the finding's server.
+    fresh = ccall.get("inputs") if isinstance(ccall.get("inputs"), Mapping) else {}
+    if (fresh.get("sensor"), fresh.get("keep")) != (source.get("sensor"), source.get("keep")):
+        return _capture_inconclusive(f, CAPTURE_OTHER_SENSOR)
+    if cap_entry is None or capture_clock(entries, cap_entry, cap) is not None:
+        return _capture_inconclusive(f, CAPTURE_FRESH_CLOCK)
+    # Knight's own rows are told apart over the whole range the fresh capture's clock may be off (capture_drift), as
+    # for a source recording. And a row with an end at the fresh capture's own sensor addresses is Knight's own at any
+    # time.
+    own = capture_own(entries, parse_seq, capture_drift(entries, cap_entry, cap) or (0, 0), capture_sensor(cap))
+    traffic = parsed.get("traffic")
+    ours = {n for n, row in enumerate(traffic) if isinstance(row, Mapping) and capture_ours(row, own)} if isinstance(traffic, list) else set()
+    ended = (cap.get("capture") or {}).get("ended") if isinstance(cap.get("capture"), Mapping) else None
+    return capture.judge(f, capture_length(fresh), traffic, ours, source_window=capture_length(source), ended=ended)
+
+
+def _capture_entry_of(entries: Sequence[dict[str, Any]], before: int, parse_body: dict[str, Any]) -> dict[str, Any] | None:
+    """The chain entry of the finished capture call a zeek parse read (run.stored_capture's rule), as _capture_of finds it."""
+    call = parse_body.get("call") if isinstance(parse_body.get("call"), dict) else {}
+    pin = (call.get("inputs") or {}).get("capture")
+    return next((e for e in entries if type(e.get("seq")) is int and e["seq"] < before and e.get("kind") == "call" and isinstance(e.get("data"), dict)
+                 and e["data"].get("status") == "done" and (e["data"].get("lane"), e["data"].get("tool")) == CAPTURE_CALL[:2]
+                 and isinstance(pin, str) and e["data"].get("evidence_sha256") == pin and e["data"].get("target") == call.get("target")), None)
+
+
+def _capture_parse_seq(entries: Sequence[dict[str, Any]], parsed: dict[str, Any]) -> int | None:
+    """The chain entry of the finished zeek parse whose record `parsed` is: its run, its tool and its evidence."""
+    call = parsed.get("call") if isinstance(parsed.get("call"), dict) else {}
+    seqs = [e["seq"] for e in entries if e.get("kind") == "call" and isinstance(e.get("data"), dict)
+            and (e["data"].get("lane"), e["data"].get("tool")) == CAPTURE_PARSE_CALL[:2] and e["data"].get("status") == "done"
+            and e["data"].get("run_id") == call.get("run_id") and e["data"].get("evidence_sha256") == parsed.get("evidence_sha256")]
+    return seqs[-1] if seqs else None
+
+
+def _capture_judge(f: dict[str, Any], bodies: list[dict[str, Any]]) -> capture.Verdict:
+    """knight verify's verdict on a group's two finished calls, in chain order: the fresh capture and its parse."""
+    if len(bodies) != 2:
+        return _capture_inconclusive(f, CAPTURE_NOT_A_PAIR)
+    entries = records.chain(str(f.get("engagement")))
+    seq = _capture_parse_seq(entries, bodies[1])
+    if seq is None:
+        return _capture_inconclusive(f, CAPTURE_NO_ENTRY)
+    _data, source = _capture_first(f)
+    return _capture_second_look(f, bodies[0], bodies[1], entries, seq, _capture_entry_of(entries, seq, bodies[1]),
+                                (source.get("call") or {}).get("inputs") or {})
+
+
+def _capture_which(ordinal: int, of: int) -> str:
+    return "the fresh capture call" if ordinal == 1 else "the fresh parse call"
+
+
+def _capture_first(f: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The chain entry data and record of the finished capture call the finding's newest source parsed: the call the
+    fresh capture repeats on the same sensor and at the same keep word. records.RecordError when it cannot be read or
+    is not one the chain vouches for, so knight verify skips the group in `verifier.UNBUILT`'s words."""
+    engagement = str(f.get("engagement"))
+    seqs = [s["chain_seq"] for s in f.get("sources") or [] if isinstance(s, dict) and type(s.get("chain_seq")) is int]
+    chain = records.chain(engagement)
+    newest = next((e for e in chain if seqs and e.get("seq") == max(seqs) and e.get("kind") == "call"), None)
+    if newest is None or not isinstance(newest.get("data"), dict):
+        raise records.RecordError(CAPTURE_NO_FIRST.format(fid=f["id"]))
+    reader = records.open(engagement)
+    pin = ((reader.read_record(newest["data"]).get("call") or {}).get("inputs") or {}).get("capture")
+    for e in chain:
+        d = e.get("data")
+        if (e.get("kind") == "call" and isinstance(d, dict) and d.get("status") == "done" and (d.get("lane"), d.get("tool")) == CAPTURE_CALL[:2]
+                and isinstance(pin, str) and d.get("evidence_sha256") == pin and d.get("target") == newest["data"].get("target")):
+            return d, reader.read_record(d)
+    raise records.RecordError(CAPTURE_NO_FIRST.format(fid=f["id"]))
+
+
+@functools.cache
+def _capture_profile_length() -> str:
+    """The stop_after word a capture call runs under when it names none: the capture profile's default."""
+    from knight import profile
+
+    said: str = profile.load(CAPTURE_LANE, CAPTURE_CALL[1]).data["inputs"]["stop_after"]["default"]
+    return said
+
+
+def capture_length(inputs: Any) -> Any:
+    """How long a capture call ran, in the capture profile's stop_after word: the one its recorded inputs name, else the
+    profile's default, which is what it ran under. A value of another type is returned as it is, and the judge refuses
+    it (capture.LENGTH)."""
+    named = inputs.get("stop_after") if isinstance(inputs, Mapping) else None
+    return _capture_profile_length() if named is None else named
+
+
+def _capture_inputs(key: tuple[Any, ...], f: dict[str, Any], n: int) -> dict[str, Any]:
+    """The inputs of call n of a fresh look: first the signed capture, on the sensor and at the keep word of the capture
+    the group's findings' newest sources parsed, and as long as it (capture_length; the table's rule is `as the source`,
+    never a number), all three read from the group's key (_capture_group); then the parse of its recording, whose hash
+    knight verify fills in once the capture finished (_capture_follow). records.RecordError when the key holds none,
+    as when the source capture could not be read at the plan, so knight verify skips the group in `verifier.UNBUILT`'s words."""
+    if n == 1:
+        said = str(key[3])[1:].rsplit("/", 2)
+        if len(said) != 3 or not all(said):
+            raise records.RecordError(CAPTURE_NO_FIRST.format(fid=f["id"]))
+        sensor, keep, length = said
+        return {"sensor": sensor, "keep": keep, "stop_after": length}
+    return {"mode": "rows", "capture": CAPTURE_PENDING}
+
+
+def _capture_follow(call: dict[str, Any], first: Any) -> dict[str, Any]:
+    """The fresh parse call once the fresh capture finished: its input names the recording that capture made."""
+    return {**call, "inputs": {**call["inputs"], "capture": getattr(first, "evidence_sha256", None)}}
+
+
+def _capture_group(f: dict[str, Any]) -> tuple[str, int, str, str, str]:
+    """The key knight verify groups capture findings by: the target whose segment was recorded, and the sensor, the keep
+    word and the length of the capture the finding's newest source parsed, held in the key's path as
+    /sensor/keep/stop_after. One fresh capture of the segment and one parse of it judge every finding of that key,
+    whatever its server, as one recording holds them all; a finding found at `full` and one at `first_128_bytes`, or on
+    two sensors, are two groups, so neither is judged on a wire its source did not record. The family is the shared
+    code's part of the key (`_capture_family`). A source capture that cannot be read gives a key with no path words, and
+    the group's capture call is then not built (_capture_inputs)."""
+    try:
+        _data, body = _capture_first(f)
+    except records.RecordError:
+        return (CAPTURE_SCHEME, 0, "OTHER", "/", str(f["target"]))
+    inputs = (body.get("call") or {}).get("inputs") or {}
+    return (CAPTURE_SCHEME, 0, "OTHER", f"/{inputs.get('sensor')}/{inputs.get('keep')}/{capture_length(inputs)}", str(f["target"]))
+
+
+def _capture_family(f: dict[str, Any]) -> int | None:
+    """The address family a fresh look's calls name (Verifying.family, shared code): the family of the target the
+    finding's sources were recorded for, an address in the gate's form. Two findings last seen over two families are two
+    groups, so each is captured again where it was seen. The target is an address, so the family is
+    the one the gate reads from it already, and a family 4 call keeps no field (run.call_family)."""
+    return capture.family(f.get("target"))
+
+
+def _capture_table_sha256() -> str:
+    return capture.table().sha256
+
+
+def _capture_entry(f: dict[str, Any], verdict: capture.Verdict) -> dict[str, Any]:
+    """A capture verdict's own fields: the finding's source entries when it was judged, so a reader rebuilds the finding
+    as it stood before the fresh capture, and whether a packet went to or from the server."""
+    return {"source_entries": [s["chain_seq"] for s in f["sources"]], "answered": verdict.answered}
+
+
+def _capture_cited(f: dict[str, Any], n: int, data: dict[str, Any]) -> str | None:
+    if (data.get("lane"), data.get("tool"), data.get("profile")) not in (CAPTURE_CALL, CAPTURE_PARSE_CALL) or not _mcp_same_target(f, data.get("target")):
+        return f"entry {n} is not a capture or zeek parse call on finding {f['id']}'s target, so no verdict is written"
+    return None
+
+
+def _capture_fresh(f: dict[str, Any], listed: dict[str, Any], ref: int | None) -> str | None:
+    """The finding knight verify judged is the one before the fresh capture: a parse that reported it between the
+    listing knight verify planned from and the cited call leaves the verdict judging an older finding."""
+    had = {s["chain_seq"] for s in f["sources"]}
+    newer = sorted(s["chain_seq"] for s in listed["sources"] if s["chain_seq"] not in had and (ref is None or s["chain_seq"] < ref))
+    if newer:
+        return (f"finding {f['id']} was reported again by audit entry {newer[0]}, before its fresh capture was read, so no verdict is written "
+                "on it; it stays a candidate for the next knight verify")
+    return None
+
+
+def _capture_verify_blocks(row: Lane, f: dict[str, Any], data: dict[str, Any], ref: int, time: str, seq: int,
+                           held: list[dict[str, Any]] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The blocks the verdict knight verify is about to write would give: the fresh capture is the first of the two calls
+    it cites (`held`), the parse at `ref` the second."""
+    if held is None or len(held) != 2 or held[1]["chain_seq"] != ref:
+        raise FindingError(f"a capture verdict on entry {ref} cites no fresh capture and parse, so it fills no blocks")
+    verdict = capture.Verdict(data["result"], data["answered"], data["table_sha256"], data["reason"])
+    return row.blocks(f, verdict, data["run_id"], ref, data["evidence_sha256"], time, seq, held[0]["chain_seq"], held[0]["evidence_sha256"])
+
+
+def _capture_replayable(f: dict[str, Any]) -> str | None:
+    """knight verify takes one fresh capture and parse for every capture candidate a zeek parse found."""
+    by = f.get("found_by") or {}
+    if (by.get("tool"), by.get("profile")) != CAPTURE_SOURCE:
+        return f"finding {f['id']} was not found by a zeek parse, so no fresh capture can judge it"
+    return _retired_replay(f)
+
+
+def _capture_blocks(f: dict[str, Any], verdict: capture.Verdict, run_id: Any, ref: int, evidence: Any, time: str, seq: int,
+                    capture_entry: int, capture_evidence: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The reproduce and verification blocks a verdict at entry `seq` on the fresh parse at entry `ref`, of the fresh
+    capture at `capture_entry`, fills in `f`, the finding as it stood before them (reproduce_capture)."""
+    reproduce = reproduce_capture(f, verdict, {"run_id": run_id, "chain_seq": ref, "evidence_sha256": evidence, "capture_entry": capture_entry,
+                                               "capture_evidence_sha256": capture_evidence})
+    verification = {"result": verdict.result, "by": dict(VERIFIER), "time": time, "chain_seq": seq, "evidence_sha256": evidence, "reason": verdict.reason}
+    return reproduce, verification
+
+
+def _capture_holds(f: dict[str, Any], body: dict[str, Any]) -> bool:
+    """Whether a parse's record may report finding `f` again: one of its rows is of the finding's kind at its server,
+    port and service. Knight's own rows are not told apart here, and a record that cannot be read counts as one that
+    may, so a later parse holds a verdict back rather than being missed."""
+    key = capture.kind_of(f)
+    traffic = body.get("traffic")
+    if key is None or not isinstance(traffic, list):
+        return True
+    kind, address, port, service = key
+    return any(_capture_kind(row) == kind and isinstance(row, Mapping) and row.get("resp_address") == address and row.get("resp_port") == port
+               and (kind != "plaintext_login" or row.get("service") == service) for row in traffic)
+
+
+def _capture_reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]],
+                            read: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> int | None:
+    """The first finished zeek parse after entry `ref` that may report the finding again, or None. A verdict on a fresh
+    capture a later parse is newer than then moves nothing when it is read: the fresh parse reports the finding too,
+    so only a parse after the verdict counts as newer once it is written (verifier._append leaves the run's own calls
+    out). With `read`, a parse counts when its record holds a row of the finding's kind at its server (_capture_holds);
+    with no reader, any parse on the finding's target counts."""
+    for e in entries:
+        d, seq = e.get("data"), e.get("seq")
+        if e.get("kind") != "call" or not isinstance(d, dict) or type(seq) is not int or seq <= ref:
+            continue
+        if d.get("status") == "done" and (d.get("lane"), d.get("tool"), d.get("profile")) == CAPTURE_PARSE_CALL and _mcp_maybe_target(f, d.get("target")):
+            if read is None:
+                return seq
+            try:
+                if _capture_holds(f, read(d)):
+                    return seq
+            except (records.RecordError, KeyError, TypeError, ValueError, AttributeError):
+                return seq
+    return None
+
+
+def _capture_before(reader: records.Reader, f: dict[str, Any], where: str, seqs: list[int],
+                    replays: dict[int, tuple[dict[str, Any], dict[str, Any]]]) -> dict[str, Any]:
+    """`f` as the parses at `seqs` alone build it: the finding before its fresh capture, by the capture row's own build
+    and fold. FindingError when one of them is not a vouched parse that reported it."""
+    before: dict[str, Any] | None = None
+    for n in seqs:
+        held = replays.get(n)
+        built = [g for g in _capture_candidates(str(f.get("engagement")), reader, {"seq": n}, held[0], held[1], held[1].get("traffic"))
+                 if g["id"] == f["id"]] if held is not None and held[1].get("traffic") is not None else []
+        if not built:
+            raise FindingError(f"{where} names source entry {n}, which is not a zeek parse that reported the finding")
+        if before is None:
+            before = built[0]
+        else:
+            _capture_fold(before, built[0])
+    if before is None:
+        raise FindingError(f"{where} names no source entry")
+    return before
+
+
+def _capture_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]],
+                          by_seq: dict[int, dict[str, Any]], moved: tuple[tuple[Any, Any], int] | None = None) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The reproduce and verification blocks a capture verdict entry gives once it holds; FindingError says why it does not.
+
+    A capture verdict names its fresh capture and the parse of it in `replay_entries`, the parse in `replay_entry`, and
+    the finding's source entries when it was judged. A drop is refused: capture has no not_reproduced. An inconclusive
+    verdict whose capture or parse was refused, failed or not made has no pair of records to judge and moves nothing,
+    whatever it cites. Otherwise the finding as its source entries build it is judged again on the two vouched records
+    (verify/capture.py), with what is Knight's own read from the chain before the parse's entry and the fresh capture
+    held to the length of the capture its newest source parsed, and every field the
+    verdict states must be what that gives, the table hash among them. A verdict whose source entries miss a source the
+    finding had before the parse, or after whose parse a source came before the verdict, is stale and moves nothing. The
+    parse itself is a source of the finding at its own entry, which neither rule counts. A verdict another table of rules made
+    moves nothing (`other_table`), and that is asked before the finding is built from its sources, which today's table does."""
+    seq, kind, data = entry["seq"], entry["kind"], entry["data"]
+    where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
+    if data.get("by") != VERIFIER:
+        raise FindingError(f"{where} was not written by knight verify")
+    if data.get("result") != VERDICTS[kind]:
+        raise FindingError(f"{where} states result {data.get('result')!r}, and that kind states {VERDICTS[kind]}")
+    if kind == "finding_dropped":
+        raise FindingError(f"{where} drops a capture finding: {CAPTURE_NO_DROP}")
+    ref, refs = data.get("replay_entry"), data.get("replay_entries")
+    inconclusive = kind == "finding_replay_inconclusive"
+    whole = isinstance(refs, list) and 1 <= len(refs) <= 2 and all(type(n) is int and 0 <= n < seq for n in refs) \
+        and all(a < b for a, b in zip(refs, refs[1:], strict=False))
+    if inconclusive and (refs == [] or (whole and (len(refs) != 2 or ref != refs[1] or any(n not in replays for n in refs)))):
+        # A capture or a parse that was refused, failed or never made leaves no pair of records: nothing to judge.
+        return None
+    if not whole or len(refs) != 2 or type(ref) is not int or ref != refs[1]:
+        raise FindingError(f"{where} names replay entries {refs!r}, which are not one fresh capture and the parse its replay_entry names")
+    cap_seq = refs[0]
+    if cap_seq not in replays or ref not in replays:
+        raise FindingError(f"{where} cites entries {refs!r}, which are not a done capture call and a done zeek parse the audit chain vouches for")
+    (cdata, cap_body), (pdata, parsed) = replays[cap_seq], replays[ref]
+    if (cdata.get("lane"), cdata.get("tool"), cdata.get("profile")) != CAPTURE_CALL or (pdata.get("lane"), pdata.get("tool"), pdata.get("profile")) != CAPTURE_PARSE_CALL:
+        raise FindingError(f"{where} cites entries {refs!r}, which are not a capture call and then a zeek parse")
+    for key in ("run_id", "record", "record_sha256", "evidence_sha256"):
+        if data.get(key) != pdata.get(key):
+            raise FindingError(f"{where} names a {key} that does not match its fresh parse entry {ref}")
+    named = data.get("source_entries")
+    if not (isinstance(named, list) and named and all(type(n) is int and 0 <= n < ref for n in named) and all(a < b for a, b in zip(named, named[1:], strict=False))):
+        raise FindingError(f"{where} names source entries {named!r}, which are not entries before its fresh parse in ascending chain order")
+    if other_table(f.get("lane"), data):
+        # Another table's verdict is asked nothing more: an error here would lock the engagement for every finding judged before a change.
+        return None
+    before = _capture_before(reader, f, where, named, replays)
+    had = sorted(s["chain_seq"] for s in f["sources"] if s["chain_seq"] < ref)
+    if had != named or any(ref < s["chain_seq"] < seq for s in f["sources"]):
+        # A parse the verdict did not judge reported the finding before the verdict: stale, not forged.
+        return None
+    entries = [by_seq[n] for n in sorted(by_seq)]
+    _data, source = _capture_first(before)
+    got = _capture_second_look(before, cap_body, parsed, entries, ref, by_seq.get(cap_seq), (source.get("call") or {}).get("inputs") or {})
+    stated = [data.get(k) for k in ("result", "reason", "answered", "table_sha256")]
+    if [got.result, got.reason, got.answered, got.criteria_sha256] != stated:
+        raise FindingError(f"{where} does not hold when its fresh capture is judged again: by {capture.TABLE_PATH} ({capture.table().sha256[:12]}) "
+                           f"it gives {got.result}")
+    if got.result == "inconclusive":
+        return None
+    own_row = lane_row(f.get("lane"), f"finding {f['id']}")
+    return own_row.blocks(before, got, pdata["run_id"], ref, reader.evidence_digest(parsed, pdata["record"]), entry["time"], seq, cap_seq,
+                          cdata.get("evidence_sha256"))
+
+
+# --- the cloud lane: a setting of a listed account that is bad ------------------------------
+# The last of M6's four finding lanes: Knight's own reader asks a GitHub organization for a list of settings, and no
+# repository is read. One finding is one
+# setting of one account the scope lists. A finding of the read of its repositories is one setting over the account's repositories, and names the very ones by one
+# hash.
+CLOUD_LANE = "cloud-audit"
+CLOUD_TOOL = "github-org"
+CLOUD_PROFILE = "settings"
+CLOUD_PARSER = "github_org_v1"
+CLOUD_CALL = (CLOUD_LANE, CLOUD_TOOL, CLOUD_PROFILE)
+# The read of the account's repositories, by the same reader.
+CLOUD_REPOS_CALL = (CLOUD_LANE, CLOUD_TOOL, "repositories")
+
+
+class CloudPart(NamedTuple):
+    """One of the lane's two reads: the parser of its output, the record field its rows stand in, the type of its findings, and how much of
+    the account it looks at, in the words every page says it in."""
+
+    parser: str
+    field: str
+    type: str
+    scope: str
+
+
+CLOUD_PARTS: dict[tuple[Any, Any, Any], CloudPart] = {
+    CLOUD_CALL: CloudPart(CLOUD_PARSER, "cloud_settings", cloud.TYPE, parse.CLOUD_SCOPE),
+    CLOUD_REPOS_CALL: CloudPart("github_repos_v1", "cloud_repositories", cloud.REPO_TYPE, parse.CLOUD_REPO_SCOPE),
+}
+CLOUD_WHICH = re.compile(r"[0-9a-f]{64}")
+# What stands beside a finding on repositories when the newest read of the account is not one of its own, so nobody takes it for a double of
+# the one of today and rejects it for good; and beside one whose verdict another table made.
+CLOUD_OLDER_SET = "an older set; the newest read, audit chain entry {seq}, names another"
+CLOUD_NEWEST_NONE = "not of the newest read: audit chain entry {seq} says the setting is good on every repository it was said of"
+CLOUD_NEWEST_UNSAID = "not of the newest read: audit chain entry {seq} did not say it of every repository, and names none as bad"
+CLOUD_OLD_TABLE = f"{OLD_TABLE}; {VERIFY_AGAIN}"
+# Beside a finding of a setting or a severity word no new read holds, and beside such a one whose verdict another table made.
+CLOUD_RETIRED = "today's reader no longer asks for this setting, or no longer gives it this severity, so no fresh read can judge it, and a person closes it. " + cloud.STAYS
+CLOUD_OLD_RETIRED = f"{OLD_TABLE}; {CLOUD_RETIRED}"
+# What the listing says beside a finding no read can verify, since that is where a person would reject it.
+CLOUD_LOOK = ("a person looks once: no read can say whether an older rule for a pattern holds the branch; leave it open when one does today, "
+              "since a rejection is for good")
+CLOUD_SUBJECT_KIND = "cloud_subject"
+# A subject as the signed scope's cloud_subjects writes one (config/schemas/scope.schema.json).
+CLOUD_SUBJECT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+CLOUD_REPRODUCE_FIELDS = ("lane", "tool", "profile", "run_id", "chain_seq", "evidence_sha256", "replays", "named", "criteria_sha256")
+# The provider's host is one for every account, so the place is its root and the account stands beside it.
+CLOUD_SCHEME, CLOUD_PORT, CLOUD_PATH = "https", 443, "/"
+
+
+def _cloud_call(data: Mapping[str, Any]) -> tuple[Any, Any, Any]:
+    """The lane, tool and profile a call, a call entry or a finding's found_by names, as CLOUD_PARTS is read by; three None when one of them
+    is no text, as a hostile document may hold a list where a name belongs."""
+    named = (data.get("lane"), data.get("tool"), data.get("profile"))
+    return named if all(isinstance(word, str) for word in named) else (None, None, None)
+
+
+def cloud_part(f: Mapping[str, Any]) -> CloudPart | None:
+    """The part of the lane that found the finding, or None when its found_by names no read of an account."""
+    by = f.get("found_by")
+    return CLOUD_PARTS.get(_cloud_call(by)) if isinstance(by, Mapping) else None
+
+
+def _cloud_held(kind: Any) -> dict[str, parse.CloudSetting]:
+    """The settings a finding of type `kind` can name, those no read asks for any more among them."""
+    return parse.CLOUD_SETTINGS if kind == cloud.TYPE else parse.CLOUD_REPO_SETTINGS if kind == cloud.REPO_TYPE else {}
+
+
+def _cloud_set(which: Any, count: Any) -> bool:
+    """Whether the two say which repositories a finding speaks of: one hash, and how many it stands for."""
+    return isinstance(which, str) and CLOUD_WHICH.fullmatch(which) is not None and type(count) is int and 1 <= count <= parse.GITHUB_REPOS_MOST
+
+
+def cloud_title(setting: str, severity: str) -> str:
+    """The title Knight writes for a cloud finding: the sentence the setting's row has for that severity. The account stands beside it, never in it, so the
+    shareable copy can hide the one and print the other."""
+    row = (parse.CLOUD_SETTINGS | parse.CLOUD_REPO_SETTINGS)[setting]
+    return row.bad[row.severities.index(severity)]
+
+
+def cloud_finding_id(engagement: str, provider: str, subject: str, setting: str, severity: str, which: str | None = None) -> str:
+    """The same setting, as bad, of the same account in the same engagement gives the same id, whatever run reported it. The lane is
+    in the hash, so no cloud id is another lane's, and the account is read in any case, as the provider reads it. The
+    severity is in it too: a setting that is bad in a lesser way is another finding, so rejecting the one never hides the other. So is, for
+    a setting of repositories, the hash `which` of the very ones it is bad on, for the same reason."""
+    key = {"engagement": engagement, "lane": CLOUD_LANE, "provider": provider, "subject": subject.lower(), "setting": setting, "severity": severity,
+           **({} if which is None else {"which": which})}
+    return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
+def _cloud_subject(body: dict[str, Any], name: str) -> str:
+    """The account a cloud call named, as the scope wrote it; FindingError when its record says none."""
+    call = body.get("call") or {}
+    subject = call.get("subject")
+    if call.get("subject_kind") != CLOUD_SUBJECT_KIND or not isinstance(subject, str) or not CLOUD_SUBJECT.fullmatch(subject):
+        raise FindingError(f"record {name} does not say which cloud account its call read")
+    return subject
+
+
+def candidate_cloud(engagement: str, call: dict[str, Any], setting: Any, severity: Any, source: dict[str, Any], which: Any = None,
+                    count: Any = None) -> dict[str, Any]:
+    """One candidate cloud finding from one setting the provider said is bad.
+
+    It holds the setting, a severity word, the account as the signed scope writes it, and the sentence of the setting's row; for a
+    setting of repositories also the one hash `which` that stands for them and how many they are, `count`. It holds no value the provider sent, and
+    no name and no number of a repository."""
+    part = CLOUD_PARTS.get(_cloud_call(call))
+    if part is None:
+        raise FindingError(f"a cloud finding comes from Knight's own reader in the {CLOUD_LANE} lane, not {call.get('lane')}/{call.get('tool')}/{call.get('profile')}")
+    held, each = _cloud_held(part.type), part.type == cloud.REPO_TYPE
+    if not isinstance(setting, str) or setting not in held or severity not in held[setting].severities:
+        raise FindingError("a cloud record names a setting or a severity Knight does not know, so it makes no finding")
+    if not _cloud_set(which, count) if each else (which, count) != (None, None):
+        raise FindingError("a cloud record does not say which repositories a setting is bad on, or says it of a setting of the account, so it makes no finding")
+    target, subject = records.canonical_target(call["target"]), call["subject"]
+    place = {"scheme": CLOUD_SCHEME, "host": target, "port": CLOUD_PORT, "path": CLOUD_PATH}
+    return {
+        "schema": SCHEMA_ID,
+        "lane": CLOUD_LANE,
+        "id": cloud_finding_id(engagement, parse.CLOUD_PROVIDER, subject, setting, severity, which),
+        "engagement": engagement,
+        "status": "candidate",
+        "title": cloud_title(setting, severity),
+        "target": target,
+        "location": {"url": _url(place), **place, "path_truncated": False, "method": "GET", "param": None},
+        "standards": {"type": part.type, "provider": parse.CLOUD_PROVIDER, "subject": subject, "setting": setting, "severity": severity, **({"which": which, "repositories": count} if each else {})},
+        "severity": {"scale": cloud.SCALE, "level": severity},
+        "evidence_excerpt": None,
+        "attack": None,
+        "basis": cloud.BASIS,
+        "found_by": {"lane": CLOUD_LANE, "tool": CLOUD_TOOL, "profile": call["profile"], "parser": part.parser},
+        "sources": [source],
+        "reproduce": {},
+        "verification": None,
+    }
+
+
+def _cloud_built(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any], rows: Any,
+                 failed: list[tuple[str, str | None, str | None, int | None]]) -> list[dict[str, Any]]:
+    """The candidates of one vouched read whose rows say `failed`: each a setting, its severity, and for a setting of repositories the hash
+    of the ones it is bad on and how many they are, else None twice."""
+    name = data["record"]
+    subject = _cloud_subject(body, name)
+    try:
+        parse.cloud_check(rows, subject)
+    except parse.ParseError as exc:
+        raise FindingError(f"record {name} holds a reply about another cloud account than its call's") from exc
+    source = {
+        "run_id": data["run_id"],
+        "chain_seq": entry["seq"],
+        "record": name,
+        "record_sha256": data["record_sha256"],
+        "evidence_sha256": reader.evidence_digest(body, name),
+        "resolved_address": body["call"].get("resolved_address"),
+    }
+    return [candidate_cloud(engagement, body["call"], setting, severity, dict(source), which, count) for setting, severity, which, count in failed]
+
+
+def _cloud_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                      rows: Any) -> list[dict[str, Any]]:
+    """The cloud lane's candidates from one vouched read of an account: one for each setting the provider said is bad, in the table's
+    order. A setting it did not say makes none. The record may be of any list a read ever asked for (parse.CLOUD_LISTS)."""
+    read = parse.cloud_read(rows, older=True)
+    if read is None:
+        raise FindingError(f"record {data['record']} holds cloud settings that are not the rows of any list a read of an account ever asked for")
+    return _cloud_built(engagement, reader, entry, data, body, rows, [(setting, severity, None, None) for setting, (state, severity) in read.items() if state == "failed"])
+
+
+def _cloud_repo_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                           rows: Any) -> list[dict[str, Any]]:
+    """The candidates from one vouched read of an account's repositories: one for each setting that is bad on one of them or more, which
+    names the very ones by one hash. A setting that was not said of some makes one all the same when it is bad on another. The record may be of any
+    list a read ever asked for (parse.CLOUD_REPO_LISTS)."""
+    read = parse.cloud_repos_read(rows, older=True)
+    if read is None:
+        raise FindingError(f"record {data['record']} holds the settings of cloud repositories that are not the rows of any list a read of them ever asked for")
+    return _cloud_built(engagement, reader, entry, data, body, rows, [(setting, row.severity, row.which, row.failed) for setting, row in read.items() if row.state == "failed"])
+
+
+def _cloud_fold(held: dict[str, Any], later: dict[str, Any]) -> None:
+    """The cloud row's fold: a later read that says the same adds its source and changes nothing else."""
+    _add_source(held, later)
+
+
+def _cloud_problems(f: dict[str, Any]) -> list[str]:
+    """The rules a knight.finding/2 cloud finding keeps that the schema cannot state, read from the document alone.
+
+    Its severity is one its setting has and is stated once, its id and title are the ones its own fields give, and its url is
+    its location's. A reproduce block is empty only for a candidate and for a finding the tester rejected. A
+    full one names three fresh reads in chain order, the last of them the block's own entry; reproduced needs all three to say
+    that the setting is bad and not_reproduced none. The verdict, or the tester's rejection, comes after the last fresh read, a
+    verdict carries that read's evidence, and the first fresh read comes after every source the finding had at the verdict but
+    the fresh reads themselves."""
+    out: list[str] = []
+
+    def held(key: str) -> dict[str, Any]:
+        value = f.get(key)
+        return value if isinstance(value, dict) else {}
+
+    by, loc, standards, severity, ver = (held(k) for k in ("found_by", "location", "standards", "severity", "verification"))
+    setting, rep = standards.get("setting"), f.get("reproduce")
+    part = CLOUD_PARTS.get(_cloud_call({**by, "lane": CLOUD_LANE}))
+    kind = part.type if part is not None else cloud.TYPE
+    allowed, each, which = _cloud_held(kind), kind == cloud.REPO_TYPE, standards.get("which")
+    if part is None or by.get("parser") != part.parser:
+        out.append(f"finding.found_by: {by.get('tool')}/{by.get('profile')} read by {by.get('parser')} is not work a cloud finding comes from")
+    if standards.get("type") != kind or (not isinstance(setting, str) or setting not in allowed):
+        out.append(f"finding.standards: not a setting the read that found it asks for, by its type {kind}")
+    if not _cloud_set(which, standards.get("repositories")) if each else {"which", "repositories"} & set(standards):
+        out.append("finding.standards.which: a finding on repositories holds the one hash that stands for them and how many they are, and no other finding does")
+    if each and ver.get("result") == "reproduced" and setting in parse.CLOUD_LOOK_ONCE:
+        out.append(f"finding.verification.result: the setting {setting} is looked at by a person, and no read can verify it")
+    if isinstance(setting, str) and setting in allowed:
+        said = standards.get("severity")
+        if said not in list(allowed[setting].severities) or severity.get("level") != said:
+            out.append(f"finding.standards.severity: {said!r} is not a severity the setting {setting} has, or the finding states another")
+        elif f.get("title") != cloud_title(setting, said):
+            out.append("finding.title: not the title Knight writes for its setting and severity")
+        subject, provider = standards.get("subject"), standards.get("provider")
+        if all(isinstance(v, str) for v in (subject, provider, said)) and f.get("id") != cloud_finding_id(
+                str(f.get("engagement")), str(provider), str(subject), setting, str(said), str(which) if each else None):
+            out.append("finding.id: not the id its engagement, provider, account, setting, severity and repositories give")
+    if isinstance(loc.get("host"), str) and loc.get("scheme") in ("http", "https") and type(loc.get("port")) is int and isinstance(loc.get("path"), str) and loc.get("url") != _url(loc):
+        out.append(f"finding.location.url: {loc.get('url')!r} is not the url its own fields give, {_url(loc)!r}")
+    if not isinstance(rep, dict):
+        return out
+    result = ver.get("result")
+    if not rep:
+        if f.get("status") != "candidate" and result != "rejected":
+            out.append("finding.reproduce: empty, and only a candidate or a finding the tester rejected has no fresh calls")
+        return out
+    calls = rep.get("replays")
+    if any(k not in rep for k in CLOUD_REPRODUCE_FIELDS) or type(rep["chain_seq"]) is not int or type(rep["named"]) is not int or not (
+            isinstance(calls, list) and len(calls) == cloud.CALLS and all(isinstance(r, dict) and type(r.get("chain_seq")) is int for r in calls)):
+        # The schema names each missing or mistyped field.
+        return out
+    for key in ("tool", "profile"):
+        if rep[key] != by.get(key):
+            out.append(f"finding.reproduce.{key}: {rep[key]!r} is not the {key} that found the finding, {by.get(key)!r}")
+    seqs = [r["chain_seq"] for r in calls]
+    own = ("chain_seq", "run_id", "evidence_sha256")
+    if seqs != sorted(set(seqs)) or [calls[-1].get(k) for k in own] != [rep[k] for k in own]:
+        out.append("finding.reproduce.replays: not three fresh calls in chain order, the last of them the block's own entry")
+    if (result, rep["named"]) not in (("reproduced", cloud.CALLS), ("not_reproduced", 0), ("rejected", cloud.CALLS)):
+        out.append(f"finding.reproduce.named: {rep['named']} of {cloud.CALLS} fresh calls does not go with the result {result}")
+    seq, verdict = ver.get("chain_seq"), result in ("reproduced", "not_reproduced")
+    if type(seq) is not int or seq <= rep["chain_seq"]:
+        out.append(f"finding.verification.chain_seq: {seq} is not after the last fresh call's entry, {rep['chain_seq']}")
+        return out
+    if verdict and ver.get("evidence_sha256") != rep["evidence_sha256"]:
+        out.append(f"finding.verification.evidence_sha256: {ver.get('evidence_sha256')} is not the last fresh call's {rep['evidence_sha256']}")
+    sources = f.get("sources")
+    if verdict and isinstance(sources, list):
+        earlier = [s["chain_seq"] for s in sources if isinstance(s, dict) and type(s.get("chain_seq")) is int and s["chain_seq"] < seq and s["chain_seq"] not in seqs]
+        if earlier and seqs[0] <= max(earlier):
+            out.append(f"finding.reproduce.replays: entry {seqs[0]} is not after {max(earlier)}, the last source the finding had at its verdict")
+    return out
+
+
+# What stands beside a finding that was mended in half, so nobody takes its drop for a mended setting.
+CLOUD_HALF = "what it says is mended, and the setting is still bad in a lesser way, which is a finding of its own"
+
+
+def _cloud_on(f: dict[str, Any]) -> str:
+    """On how many repositories a finding speaks, and its newest read, for the listing; nothing for a finding on the account."""
+    count = f["standards"].get("repositories")
+    return "" if count is None else f", on {count} {'repository' if count == 1 else 'repositories'}, newest read in entry {max(s['chain_seq'] for s in f['sources'])}"
+
+
+def cloud_newest(f: dict[str, Any], bodies: Mapping[int, Mapping[str, Any]]) -> str | None:
+    """What the newest finished read of the account's repositories that asked for the finding's setting says when it is not one of the
+    finding's own, or None: it is, or the finding is on no repositories, or `bodies`, the vouched run records by their call entry, hold none."""
+    std = f.get("standards") or {}
+    if f.get("lane") != CLOUD_LANE or std.get("type") != cloud.REPO_TYPE:
+        return None
+    reads = []
+    for seq, body in bodies.items():
+        call = body.get("call")
+        if isinstance(call, Mapping) and _cloud_call(call) == CLOUD_REPOS_CALL and str(call.get("subject")).lower() == str(std.get("subject")).lower():
+            read = parse.cloud_repos_read(body.get("cloud_repositories"), older=True)
+            if read is not None and std["setting"] in read:
+                reads.append((seq, read[std["setting"]]))
+    if not reads:
+        return None
+    seq, row = max(reads, key=lambda held: held[0])
+    if seq <= max(s["chain_seq"] for s in f["sources"]):
+        return None
+    return (CLOUD_OLDER_SET if row.which is not None else CLOUD_NEWEST_UNSAID if row.unsaid or not row.passed else CLOUD_NEWEST_NONE).format(seq=seq)
+
+
+def _cloud_gone(f: Mapping[str, Any]) -> bool:
+    """Whether no fresh read can judge a cloud finding, since today's reads hold its setting or its severity no more (parse.cloud_retired)."""
+    return parse.cloud_retired(f["standards"]["setting"], f["standards"]["severity"])
+
+
+def cloud_old_table(f: dict[str, Any], entries: Sequence[Mapping[str, Any]]) -> str | None:
+    """`outdated` of a cloud candidate, read from the chain's own entries, or None; every other lane's is said by its own readers."""
+    if f.get("lane") != CLOUD_LANE:
+        return None
+    return outdated(f, [e for e in entries if e.get("kind") in VERDICTS and isinstance(e.get("data"), dict) and e["data"].get("finding") == f["id"]])
+
+
+def cloud_notes(found: list[dict[str, Any]], entries: list[dict[str, Any]], bodies: Mapping[int, Mapping[str, Any]]) -> dict[str, list[str]]:
+    """What stands beside each cloud finding of `found` that its own document cannot say, by its id: cloud_newest and cloud_old_table."""
+    said = {f["id"]: [note for note in (cloud_newest(f, bodies), cloud_old_table(f, entries)) if note is not None] for f in found}
+    return {fid: notes for fid, notes in said.items() if notes}
+
+
+def cloud_numbers(engagement: str, f: dict[str, Any]) -> tuple[int, list[int]]:
+    """GitHub's own number of each repository a finding speaks of, and the chain entry of the read that says so: its newest source's sealed
+    run record, opened through the chain. No evidence is opened. FindingError for a finding that names no repositories."""
+    std, part = f.get("standards") or {}, cloud_part(f)
+    if part is None or part.type != cloud.REPO_TYPE:
+        raise FindingError(f"finding {f.get('id')} names no repositories")
+    seq = max(s["chain_seq"] for s in f["sources"])
+    try:
+        read = parse.cloud_repos_read((_mcp_fuzz_newest(f) or {}).get(part.field), older=True)
+    except records.RecordError as exc:
+        raise FindingError(f"the run record of finding {f['id']} cannot be read: {exc}") from exc
+    row = read.get(std["setting"]) if read is not None else None
+    if row is None or row.which != std["which"]:
+        raise FindingError(f"the run record of finding {f['id']} does not name its repositories")
+    return seq, row.failed_ids
+
+
+def _cloud_listing(f: dict[str, Any]) -> list[str]:
+    """The lines `knight findings` prints for one cloud finding: its id, status and title, the account as the signed scope writes it, the
+    setting and its severity, how much of the account the lane reads, and the verdict or rejection that moved it."""
+    t = terminal
+    std, seen = f["standards"], len(f["sources"])
+    part = cloud_part(f) or CLOUD_PARTS[CLOUD_CALL]
+    lines = [f"{f['id']}  {f['status']:<9} {CLOUD_LANE:<28} {t(f['title'])}",
+             f"{'':<28}{t(std['provider'])} account {t(std['subject'])}, setting {t(std['setting'])}  severity {t(std['severity'])}  {'no longer asked for' if _cloud_gone(f) else f'one of {part.scope}'}"
+             f"{_cloud_on(f)}  seen in {seen} record{'' if seen == 1 else 's'}"]
+    ver, rep = f["verification"], f["reproduce"]
+    if ver is not None:
+        said = f"{'':<28}{t(str(ver['result']))} by {t(str(ver['by']['name']))} in entry {ver['chain_seq']}"
+        if "replays" in rep:
+            said += f", {rep['named']} of {cloud.CALLS} fresh reads said it again, entries {', '.join(str(r['chain_seq']) for r in rep['replays'])}"
+        if ver.get("reason") == cloud.HALF:
+            said += f"; {CLOUD_HALF}"
+        lines.append(said)
+    if f["status"] == "candidate" and std["setting"] in parse.CLOUD_LOOK_ONCE:
+        lines.append(f"{'':<28}{CLOUD_LOOK}")
+    if part.type == cloud.REPO_TYPE:
+        lines.append(f"{'':<28}which ones, at a terminal: knight findings repositories {t(str(f['engagement']))} {f['id']}")
+    return lines
+
+
+def side_by_side(found: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`found` with the findings of one set of a cloud account's repositories side by side, each set where its first one stood: a branch
+    nothing holds is four findings of one fact, and a person looks once for all of them. Every other finding keeps its place."""
+    sets: dict[Any, list[dict[str, Any]]] = {}
+    for n, f in enumerate(found):
+        which = (f.get("standards") or {}).get("which") if f.get("lane") == CLOUD_LANE else None
+        sets.setdefault(n if which is None else (which, f["standards"].get("subject")), []).append(f)
+    return [f for held in sets.values() for f in held]
+
+
+def _cloud_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
+    """Report section 4's lines for one verified cloud finding (report.cloud_section4)."""
+    from knight import report
+
+    return report.cloud_section4(chain, f, life, renderer)
+
+
+def _cloud_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[list[Line], str | None]:
+    """Report section 6's lines for the cloud findings that are not in section 4 (report.cloud_section6)."""
+    from knight import report
+
+    return report.cloud_section6(chain, rows, life, renderer)
+
+
+def _cloud_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
+    """Report section 10's line for one cloud candidate (report.cloud_section10)."""
+    from knight import report
+
+    return report.cloud_section10(chain, f, renderer)
+
+
+def _cloud_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
+    """The chain entries of the three fresh reads a cloud finding's reproduce block rests on."""
+    return [r["chain_seq"] for r in (f.get("reproduce") or {}).get("replays") or []]
+
+
+def _cloud_inconclusive(f: dict[str, Any], why: str) -> cloud.Verdict:
+    return cloud.Verdict("inconclusive", None, cloud.BASIS, cloud.table().sha256, why)
+
+
+def _cloud_place(f: dict[str, Any], body: dict[str, Any]) -> bool:
+    """Whether a finished read was of the finding's own account behind the provider's own certificate: its call and the provider's
+    reply name the account, and the reader says which name the certificate was checked against (parse.CLOUD_HOST)."""
+    part = cloud_part(f)
+    rows = body.get(part.field) if part is not None else None
+    if part is None or (parse.cloud_repos_read(rows) if part.type == cloud.REPO_TYPE else parse.cloud_read(rows)) is None:
+        return False
+    try:
+        parse.cloud_check(rows or [], f["standards"]["subject"])
+        return all(r["host"] == f["target"] for r in rows or []) and _cloud_same_subject(f, body, "of a fresh read")
+    except (FindingError, parse.ParseError):
+        return False
+
+
+def _cloud_judge(f: dict[str, Any], bodies: list[dict[str, Any]], source: dict[str, Any] | None = None) -> cloud.Verdict:
+    """The cloud judge on the rows of a group's finished reads. The account and the certificate's name stand where another lane holds
+    the address.
+
+    A finding on repositories is judged by what became of each of them, which the run record of one of its own sources names: every
+    source of a finding names the same ones, since their hash is in its id. `source` is that record when the caller holds it; else
+    it is read back through the chain. One that is missing or changed raises records.RecordError, so knight verify writes no
+    verdict and says which record (verifier._judge_group): "cannot be read" is no answer about the account."""
+    same = all(_cloud_place(f, body) for body in bodies)
+    part = cloud_part(f)
+    if part is None or part.type != cloud.REPO_TYPE:
+        return cloud.judge(f, [body.get("cloud_settings") for body in bodies], same_place=same)
+    first = source if source is not None else _mcp_fuzz_newest(f) or {}
+    return cloud.judge_repositories(f, first.get(part.field) or [], [body.get(part.field) or [] for body in bodies], same_place=same)
+
+
+def _cloud_which(ordinal: int, of: int) -> str:
+    return f"fresh read {ordinal} of {of}"
+
+
+def _cloud_inputs(key: tuple[Any, ...], f: dict[str, Any], n: int) -> dict[str, Any]:
+    """A fresh read takes no input: which settings it asks for is written in the reader."""
+    return {}
+
+
+def _cloud_names(f: dict[str, Any]) -> dict[str, Any]:
+    """What a fresh read's call names beside its target: the account, as the finding's own call named it. Knight sets the target
+    and the test account from the scope's row for it."""
+    return {"subject": f["standards"]["subject"], "subject_kind": CLOUD_SUBJECT_KIND}
+
+
+def _cloud_group(f: dict[str, Any]) -> tuple[str, int, str, str, str]:
+    """The request key knight verify groups a cloud finding by: the provider's host and the account, which stand where another
+    lane's method and path do. One read asks for all its settings, so three judge every finding of the account that read made; the
+    findings of the other read are a group of their own, as each names the profile that found it."""
+    loc, std = f["location"], f["standards"]
+    return (loc["scheme"], loc["port"], std["provider"], std["subject"], loc["host"])
+
+
+def _cloud_table_sha256() -> str:
+    return cloud.table().sha256
+
+
+def _cloud_entry(f: dict[str, Any], verdict: cloud.Verdict) -> dict[str, Any]:
+    """A cloud verdict's own fields: the finding's source entries when it was judged, and how many of the fresh reads said
+    that the setting is bad (None when they cannot say)."""
+    return {"source_entries": [s["chain_seq"] for s in f["sources"]], "named": verdict.named}
+
+
+def _cloud_cited(f: dict[str, Any], n: int, data: dict[str, Any]) -> str | None:
+    if _cloud_call(data) != _cloud_call(f["found_by"]) or cloud_part(f) is None or not _mcp_same_target(f, data.get("target")):
+        return f"entry {n} is not a read of a cloud account on the host of finding {f['id']}, so no verdict is written"
+    return None
+
+
+def _cloud_replayable(f: dict[str, Any]) -> str | None:
+    """knight verify reads the account three times more for every cloud candidate today's reads can judge, each read signed (Verifying.signs)."""
+    if cloud_part(f) is None:
+        return f"finding {f['id']} was not found by Knight's own reader of a cloud account, so no fresh read can judge it"
+    return f"finding {f['id']}: {CLOUD_RETIRED}" if _cloud_gone(f) else None
+
+
+def _cloud_replay_by(tool: Any, profile: Any) -> tuple[str, str, str] | None:
+    """The read of the repositories for a finding it made; None for every other, the row's replay_call."""
+    return CLOUD_REPOS_CALL if (tool, profile) == CLOUD_REPOS_CALL[1:] else None
+
+
+def _cloud_part_by(tool: Any, profile: Any) -> Verifying | None:
+    return CLOUD_REPOS_VERIFY if (tool, profile) == CLOUD_REPOS_CALL[1:] else None
+
+
+def _cloud_blocks(f: dict[str, Any], verdict: cloud.Verdict, replays: list[dict[str, Any]], time: str, seq: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The reproduce and verification blocks a verdict at entry `seq` on the three fresh reads `replays` names, in chain
+    order, fills in `f`."""
+    if f.get("lane") != CLOUD_LANE:
+        raise FindingError(f"a cloud verdict fills no reproduce block of a {f.get('lane')} finding")
+    if verdict.result not in ("reproduced", "not_reproduced"):
+        raise FindingError(f"an {verdict.result} verdict fills no reproduce block")
+    # knight verify's check before it writes hands no address (verifier._append's list holds none); the reader's blocks do.
+    calls = [{"chain_seq": r["chain_seq"], "run_id": r["run_id"], "evidence_sha256": r["evidence_sha256"], "resolved_address": r.get("resolved_address")} for r in replays]
+    last = {k: calls[-1][k] for k in ("chain_seq", "run_id", "evidence_sha256")}
+    reproduce = {"lane": CLOUD_LANE, "tool": f["found_by"]["tool"], "profile": f["found_by"]["profile"], **last, "replays": calls,
+                 "named": verdict.named, "criteria_sha256": verdict.criteria_sha256}
+    verification = {"result": verdict.result, "by": dict(VERIFIER), "time": time, "chain_seq": seq, "evidence_sha256": calls[-1]["evidence_sha256"], "reason": verdict.reason}
+    return reproduce, verification
+
+
+def _cloud_verify_blocks(row: Lane, f: dict[str, Any], data: dict[str, Any], ref: int, time: str, seq: int,
+                         held: list[dict[str, Any]] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    verdict = cloud.Verdict(data["result"], data["named"], cloud.BASIS, data["table_sha256"], data["reason"])
+    return row.blocks(f, verdict, held or [], time, seq)
+
+
+def _cloud_same_subject(f: dict[str, Any], body: dict[str, Any], name: str) -> bool:
+    """Whether a run record says its call read the finding's account."""
+    return _cloud_subject(body, name).lower() == str((f.get("standards") or {}).get("subject")).lower()
+
+
+def _cloud_reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]],
+                          read: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> int | None:
+    """The first finished read after entry `ref` that may have read the finding's account, or None. The provider's host is
+    one for every account, so `read` opens the call's record; one that cannot be read, or that names no account, counts, so a
+    later report is never missed, and with no reader every such read does."""
+    for e in entries:
+        d, seq = e.get("data"), e.get("seq")
+        if e.get("kind") != "call" or not isinstance(d, dict) or type(seq) is not int or seq <= ref or d.get("status") != "done":
+            continue
+        if _cloud_call(d) != _cloud_call(f["found_by"]) or not _mcp_maybe_target(f, d.get("target")):
+            continue
+        try:
+            if read is None or _cloud_same_subject(f, read(d), str(d.get("record"))):
+                return seq
+        except (records.RecordError, FindingError, KeyError, TypeError, ValueError, AttributeError):
+            return seq
+    return None
+
+
+def _cloud_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]],
+                        by_seq: dict[int, dict[str, Any]], moved: tuple[tuple[Any, Any], int] | None = None) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The reproduce and verification blocks a cloud verdict entry gives once it holds; FindingError says why it does not.
+
+    A verdict names its fresh reads in `replay_entries`, in chain order, each a read on the provider's host. One that
+    moves a finding names three finished ones, each of the finding's own account, the last of them its `replay_entry`, and is
+    judged again on their vouched records (verify/cloud.py): every field it
+    states must be what that gives, the table hash among them. An inconclusive verdict may rest on reads that did not finish,
+    name fewer than three, or none that reached the chain: there is nothing to judge again then, and it moves nothing. Nor
+    does a verdict that misses a source the finding had before its fresh reads, or that a report between them and the verdict
+    overtook: that is stale, not forged. Nor does one another table of rules made (other_table)."""
+    seq, kind, data = entry["seq"], entry["kind"], entry["data"]
+    where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
+    if data.get("by") != VERIFIER:
+        raise FindingError(f"{where} was not written by knight verify")
+    if data.get("result") != VERDICTS[kind]:
+        raise FindingError(f"{where} states result {data.get('result')!r}, and that kind states {VERDICTS[kind]}")
+    ref, refs = data.get("replay_entry"), data.get("replay_entries")
+    if not (isinstance(refs, list) and len(refs) <= cloud.CALLS and all(type(n) is int and 0 <= n < seq for n in refs)
+            and all(a < b for a, b in zip(refs, refs[1:], strict=False))):
+        raise FindingError(f"{where} names replay entries {refs!r}, which are not up to three entries before it in ascending chain order")
+    for n in refs:
+        call = by_seq.get(n) or {}
+        if call.get("kind") != "call" or not isinstance(call.get("data"), dict) or _cloud_cited(f, n, call["data"]) is not None:
+            raise FindingError(f"{where} cites entry {n}, which is not a read of a cloud account on the finding's host")
+    if len(refs) != cloud.CALLS or any(n not in replays for n in refs):
+        if kind == "finding_replay_inconclusive" and (ref is None or ref in refs):
+            return None
+        raise FindingError(f"{where} does not rest on three finished reads the audit chain vouches for")
+    if ref != refs[-1]:
+        raise FindingError(f"{where} names replay entry {ref!r}, which is not the last of its three fresh reads")
+    bodies = []
+    for n in refs:
+        cdata, body = replays[n]
+        if not _cloud_same_subject(f, body, str(cdata.get("record"))):
+            raise FindingError(f"{where} cites entry {n}, a read of another account than the finding's")
+        bodies.append(body)
+    last = replays[ref][0]
+    for key in ("run_id", "record", "record_sha256", "evidence_sha256"):
+        if data.get(key) != last.get(key):
+            raise FindingError(f"{where} names a {key} that does not match its last fresh read, entry {ref}")
+    named = data.get("source_entries")
+    if not (isinstance(named, list) and named and all(type(n) is int for n in named)):
+        raise FindingError(f"{where} names source entries {named!r}, which are no list of chain entries")
+    if sorted(s["chain_seq"] for s in f["sources"] if s["chain_seq"] < refs[0]) != named or any(
+            refs[0] < s["chain_seq"] < seq and s["chain_seq"] not in refs for s in f["sources"]):
+        # A read the verdict did not judge reported the finding before the verdict: stale, not forged.
+        return None
+    # The table holds every word both parsers know, so it changes with each of them. A verdict another table made moves nothing, and the
+    # finding is a candidate again, to be verified by today's; an error here would lock the whole engagement. A forged hash gains nobody
+    # anything, since it moves nothing. With today's hash anything else that differs is refused below.
+    if other_table(CLOUD_LANE, data):
+        return None
+    # Every source of the finding names the same repositories, and each is a finished read the chain vouches for.
+    got = _cloud_judge(f, bodies, replays[named[0]][1])
+    if [got.result, got.reason, got.named, got.criteria_sha256] != [data.get(k) for k in ("result", "reason", "named", "table_sha256")]:
+        raise FindingError(f"{where} does not hold when its fresh reads are judged again: by {cloud.TABLE_PATH} ({cloud.table().sha256[:12]}) "
+                           f"the reads give {got.result}")
+    if got.result == "inconclusive":
+        return None
+    calls = [{"chain_seq": n, "run_id": replays[n][0]["run_id"], "evidence_sha256": reader.evidence_digest(replays[n][1], replays[n][0]["record"]),
+              "resolved_address": replays[n][1]["call"].get("resolved_address")} for n in refs]
+    return _cloud_blocks(f, got, calls, entry["time"], seq)
+
+
+# Three fresh reads of the finding's account, of the profile that found it. Each reads with a test account's credential, so the operator
+# signs each one, over the family of its newest source. Every report since the plan holds a verdict back, as for infra.
+CLOUD_VERIFY = Verifying(lane=CLOUD_LANE, calls=cloud.CALLS, which=_cloud_which, gave="settings", inputs=_cloud_inputs, judge=_cloud_judge,
+                         inconclusive=_cloud_inconclusive, table_sha256=_cloud_table_sha256, entry=_cloud_entry, cited=_cloud_cited,
+                         fresh=_infra_fresh, blocks=_cloud_verify_blocks, target=_mcp_target, group=_cloud_group, family=_infra_family,
+                         signs=(1, 2, 3), names=_cloud_names)
+CLOUD_REPOS_VERIFY = replace(CLOUD_VERIFY, gave="settings of the repositories")
+# The rows of the read of the repositories stand in a field of their own, and make the lane's findings too.
+EXTRA_READINGS[CLOUD_LANE] = (Reading(field="cloud_repositories", parsers={CLOUD_TOOL: CLOUD_PARTS[CLOUD_REPOS_CALL].parser}, build=_cloud_repo_candidates,
+                                      stands=lambda f: True),)
+
+# --- the cluster lane: a control that failed on a recorded cluster file ---------------------------------------------
+# kubescape's reading of one file, by the frameworks the image holds. A finding is one control on one file. Two frameworks may hold one
+# control, and then they find one thing.
+CLUSTER_LANE = parse.KUBE_LANE
+CLUSTER_TOOL = "kubescape"
+CLUSTER_PARSER = "kubescape_json_v1"
+CLUSTER_CALL = (CLUSTER_LANE, CLUSTER_TOOL, None)
+
+
+def cluster_finding_id(engagement: str, file: str, control: str, level: str, which: str | None) -> str:
+    """The same control on the same objects of the same recorded file gives the same id, whichever framework asked. The file is in it, so a
+    rejection never hides what a later recording says; so are the severity and the one hash of the objects, for the same reason."""
+    return _key_id({"engagement": engagement, "lane": CLUSTER_LANE, "file": file, "control": control, "severity": level, "which": which})
+
+
+def _cluster_file(body: dict[str, Any], name: str) -> str:
+    """The recorded file a cluster call names; FindingError when its record names none, or the call is another tool's."""
+    call = body.get("call") or {}
+    file = call.get("cluster_file")
+    if (call.get("lane"), call.get("tool")) != CLUSTER_CALL[:2]:
+        raise FindingError(f"record {name} holds controls of a cluster from another call than kubescape's")
+    if not isinstance(file, str) or records.SHA256.fullmatch(file) is None:
+        raise FindingError(f"record {name} does not say which recorded cluster file its call read")
+    return file
+
+
+def _cluster_row(row: Any) -> bool:
+    """Whether `row` is of the shape parse.kubescape_json_v1 gives a control, in the fields a finding reads."""
+    if not isinstance(row, Mapping) or row.get("state") not in parse.KUBE_STATES or row.get("framework") not in parse.KUBE_FRAMEWORKS:
+        return False
+    cid, which = row.get("control_id"), row.get("which")
+    return (isinstance(cid, str) and parse.KUBE_CONTROL.fullmatch(cid) is not None and (row.get("severity") is None or row["severity"] in cluster.LEVELS[:-1])
+            and type(row.get("counted")) is int and row["counted"] >= 0 and (which is None or isinstance(which, str) and records.SHA256.fullmatch(which) is not None))
+
+
+def _cluster_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                        rows: Any) -> list[dict[str, Any]]:
+    """The candidates of one vouched scan of a recorded cluster file: one for each control that failed, in the order of their ids. A control
+    nobody judged makes none, and section 7 of the report counts those. It names no object of the cluster."""
+    name = data["record"]
+    file = _cluster_file(body, name)
+    if body.get("status") != "done":
+        return []
+    if not isinstance(rows, list) or not all(_cluster_row(row) for row in rows):
+        raise FindingError(f"record {name} holds something other than the controls of a kubescape scan")
+    out = []
+    for row in rows:
+        if row["state"] != "failed":
+            continue
+        control, level, which = row["control_id"], row["severity"] or cluster.UNRATED, row["which"]
+        out.append(_unjudged(
+            engagement, CLUSTER_CALL, CLUSTER_PARSER, file, _no_place(file), _vouched_source(reader, entry, data, body),
+            id=cluster_finding_id(engagement, file, control, level, which), title=cluster.title(control), basis=cluster.BASIS,
+            standards={"type": cluster.TYPE, "control": control, "framework": row["framework"], "objects": row["counted"], "which": which},
+            severity={"scale": cluster.SCALE, "level": level}))
+    return out
+
+
+def _cluster_fold(held: dict[str, Any], later: dict[str, Any]) -> None:
+    """The cluster row's fold: another scan of the same file that says the same adds its source and changes nothing else."""
+    _add_source(held, later)
+
+
+def _cluster_problems(f: dict[str, Any]) -> list[str]:
+    """The rules a knight.finding/2 cluster finding keeps that the schema cannot state, read from the document alone."""
+    (std, sev), want = _held(f, "standards", "severity"), None
+    control, level = std.get("control"), sev.get("level")
+    if isinstance(control, str) and isinstance(level, str) and level in cluster.LEVELS and isinstance(std.get("which"), str | None):
+        want = (cluster_finding_id(str(f.get("engagement")), str(f.get("target")), control, level, std.get("which")), cluster.title(control),
+                {"scale": cluster.SCALE, "level": level})
+    return _unjudged_problems(f, CLUSTER_CALL, CLUSTER_PARSER, cluster.CLOSES, want)
+
+
+def _cluster_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]],
+                          by_seq: dict[int, dict[str, Any]], moved: tuple[tuple[Any, Any], int] | None = None) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """knight verify writes no verdict on a cluster finding, so any that names one is forged."""
+    raise FindingError(f"audit entry {entry['seq']}, a {entry['kind']} verdict for finding {f['id']}, judges what it cannot: {cluster.CLOSES}")
+
+
+def _cluster_blocks(*_args: Any, **_kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    raise FindingError(f"a cluster finding has no reproduce block: {cluster.CLOSES}")
+
+
+def _cluster_reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]],
+                            read: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> int | None:
+    """The first finished scan of the finding's file after entry `ref`, or None: the entry names the file and no framework."""
+    for e in entries:
+        d, seq = e.get("data"), e.get("seq")
+        if (e.get("kind") == "call" and isinstance(d, dict) and type(seq) is int and seq > ref and d.get("status") == "done"
+                and (d.get("lane"), d.get("tool")) == CLUSTER_CALL[:2] and d.get("cluster_file") == f.get("target")):
+            return seq
+    return None
+
+
+def _cluster_replayable(f: dict[str, Any]) -> str | None:
+    return f"finding {f['id']}: {cluster.CLOSES}"
+
+
+def cluster_objects(f: Mapping[str, Any]) -> str:
+    """On how many objects a control failed, once a Deployment, its ReplicaSets and their Pods count as one."""
+    n = f["standards"]["objects"]
+    return f"on {n} object{'' if n == 1 else 's'}" if n else "on no object kubescape names"
+
+
+def _cluster_listing(f: dict[str, Any]) -> list[str]:
+    """The lines `knight findings` prints for one cluster finding: its id, status and title, the file, on how many objects, kubescape's severity, and
+    who closes it or who did."""
+    t, std, seen, ver = terminal, f["standards"], len(f["sources"]), f["verification"]
+    return [f"{f['id']}  {f['status']:<9} {CLUSTER_LANE:<28} {t(f['title'])}",
+            f"{'':<28}cluster file {t(str(f['target'])[:12])}, {cluster_objects(f)}, framework {t(std['framework'])}  severity {t(str(f['severity']['level']))} by kubescape"
+            f"  seen in {seen} record{'' if seen == 1 else 's'}. {cluster.WHERE}.",
+            *([f"{'':<28}{cluster.LOOK_FIRST[std['control']]}."] if std["control"] in cluster.LOOK_FIRST else []),
+            f"{'':<28}{cluster.CLOSES}" if ver is None else f"{'':<28}{t(str(ver['result']))} by {t(str(ver['by']['name']))} in entry {ver['chain_seq']}"]
+
+
+def _cluster_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
+    """No verdict makes a cluster finding verified (_cluster_problems), so section 4 is never asked for one."""
+    raise FindingError(f"finding {f['id']} cannot stand among the verified: {cluster.CLOSES}")
+
+
+def _cluster_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[list[Line], str | None]:
+    """Report section 6's lines for the cluster findings (report.cluster_section6)."""
+    from knight import report
+
+    return report.cluster_section6(chain, rows, life, renderer)
+
+
+def _cluster_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
+    """Report section 10's line for one cluster candidate (report.cluster_section10)."""
+    from knight import report
+
+    return report.cluster_section10(chain, f, renderer)
+
+
+def _cluster_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
+    return []
+
+
+def unjudged_title(f: Mapping[str, Any]) -> str | None:
+    """The title Knight writes for a sign-in walk's, a collected directory's or a recorded cluster's finding, from its own closed words, or None for
+    any other finding and for one whose fields name none."""
+    std = f.get("standards")
+    if not isinstance(std, Mapping):
+        return None
+    if f.get("lane") == CLUSTER_LANE:
+        control = std.get("control")
+        return cluster.title(control) if isinstance(control, str) and parse.KUBE_CONTROL.fullmatch(control) else None
+    if f.get("lane") != "identity":
+        return None
+    if std.get("type") == identity.WALK_TYPE:
+        key = (std.get("check"), std.get("variant"), std.get("outcome"))
+        fault = identity.WALK_FAULTS.get(key) if all(isinstance(v, str | None) for v in key) else None
+        return None if fault is None else fault.title
+    if std.get("type") == identity.DIRECTORY_TYPE and isinstance(std.get("group"), str) and std["group"] in identity.DIRECTORY_GROUPS:
+        return DIRECTORY_TITLE.format(group=identity.DIRECTORY_GROUPS[std["group"]])
+    return None
+
+
 # The lane table: one row for each lane config/schemas/finding.schema.json allows a finding's `lane` to name. Code that lists,
 # checks, judges or prints a finding reads its lane's row; a new lane adds a row here and its value to that enum. No two
 # rows share a replay call, and each row's replay call names its own lane, so `_read` files a replay under one row.
@@ -7970,14 +11051,145 @@ LANES: dict[str, Lane] = {
                          inconclusive=_scout_inconclusive, table_sha256=_scout_table_sha256, entry=_scout_entry, cited=_scout_cited,
                          fresh=_scout_fresh, blocks=_scout_verify_blocks, target=_mcp_target, group=_scout_group),
     ),
+    "infra": Lane(
+        name="infra",
+        field="nuclei_matches",
+        parsers={INFRA_TOOL: INFRA_PARSER},
+        build=_infra_candidates,
+        fold=_infra_fold,
+        problems=_infra_problems,
+        # The fresh calls are calls of the set that found the finding, so the row's own is only the first of them.
+        replay_call=INFRA_CALLS[0],
+        replay_calls=INFRA_CALLS,
+        judged_again=_infra_judged_again,
+        blocks=_infra_blocks,
+        reported_after=_infra_reported_after,
+        replayable=_infra_replayable,
+        listing=_infra_listing,
+        section4_intro="Only findings that three fresh nuclei calls of the same reviewed set, at the same origin, each named again appear here.",
+        section4=_infra_section4,
+        section6=_infra_section6,
+        section10=_infra_section10,
+        replay_seqs=_infra_replay_seqs,
+        # Three fresh calls of the finding's set at its origin, on the target its newest source call wrote, as for mcp.
+        verify=Verifying(lane="infra", calls=infra.CALLS, which=_infra_which, gave="match records", inputs=_infra_inputs, judge=_infra_judge,
+                         inconclusive=_infra_inconclusive, table_sha256=_infra_table_sha256, entry=_infra_entry, cited=_infra_cited,
+                         fresh=_infra_fresh, blocks=_infra_verify_blocks, target=_mcp_target, group=_infra_group,
+                         family=_infra_family),
+        replay_by=_infra_replay_by,
+    ),
+    "identity": Lane(
+        name="identity",
+        field="jwt_checks",
+        parsers={IDENTITY_SOURCE[0]: IDENTITY_PARSER},
+        build=_identity_candidates,
+        fold=_identity_fold,
+        problems=_identity_problems,
+        # The fresh call is one live call of the same target, scheme, port, check and attack, signed, of three rounds.
+        replay_call=IDENTITY_CALL,
+        replay_calls=(IDENTITY_CALL,),
+        judged_again=_identity_judged_again,
+        blocks=_identity_blocks,
+        reported_after=_identity_reported_after,
+        replayable=_identity_replayable,
+        listing=_identity_listing,
+        section4_intro="Only identity findings that one fresh live call of the same attack at the same token check had taken again in each of its three rounds appear here.",
+        section4=_identity_section4,
+        section6=_identity_section6,
+        section10=_identity_section10,
+        replay_seqs=_identity_replay_seqs,
+        # One fresh live call of three rounds of the finding's attack at its check and origin, signed, over the family of its
+        # newest source, on the target its newest source call wrote, as for mcp.
+        verify=Verifying(lane="identity", calls=identity.CALLS, which=_identity_which, gave="jwt lines", inputs=_identity_inputs, judge=_identity_judge,
+                         inconclusive=_identity_inconclusive, table_sha256=_identity_table_sha256, entry=_identity_entry, cited=_identity_cited,
+                         fresh=_identity_fresh, blocks=_identity_verify_blocks, target=_mcp_target, group=_identity_group, family=_identity_family),
+        replay_by=_identity_replay_by,
+    ),
+    "capture": Lane(
+        name="capture",
+        field="traffic",
+        parsers={CAPTURE_SOURCE[0]: CAPTURE_PARSER},
+        build=_capture_candidates,
+        fold=_capture_fold,
+        problems=_capture_problems,
+        # A fresh look is two calls: one signed capture of the segment, then one zeek parse of that recording. The parse
+        # is the call a verdict names in replay_entry; every zeek parse's record is read for the candidates it holds.
+        replay_call=CAPTURE_PARSE_CALL,
+        replay_calls=(CAPTURE_CALL, CAPTURE_PARSE_CALL),
+        judged_again=_capture_judged_again,
+        blocks=_capture_blocks,
+        reported_after=_capture_reported_after,
+        replayable=_capture_replayable,
+        listing=_capture_listing,
+        section4_intro="Only capture findings a fresh signed capture of the same segment showed again appear here.",
+        section4=_capture_section4,
+        section6=_capture_section6,
+        section10=_capture_section10,
+        replay_seqs=_capture_replay_seqs,
+        # One fresh signed capture of the segment, then one parse of its recording, whose hash the first call's result
+        # fills in. Only the capture is signed: the parse is of class analyze. Its target is the one the finding's newest
+        # source call wrote, and its family the shared code's (Verifying.family), so the fresh look is at the same address
+        # and family.
+        verify=Verifying(lane="capture", calls=2, which=_capture_which, gave="recording or rows", inputs=_capture_inputs, judge=_capture_judge,
+                         inconclusive=_capture_inconclusive, table_sha256=_capture_table_sha256, entry=_capture_entry, cited=_capture_cited,
+                         fresh=_capture_fresh, blocks=_capture_verify_blocks, target=_mcp_target, group=_capture_group,
+                         family=_capture_family, steps=(CAPTURE_CALL, CAPTURE_PARSE_CALL), follow=_capture_follow, signs=(1,)),
+    ),
+    CLOUD_LANE: Lane(
+        name=CLOUD_LANE,
+        field="cloud_settings",
+        parsers={CLOUD_TOOL: CLOUD_PARSER},
+        build=_cloud_candidates,
+        fold=_cloud_fold,
+        problems=_cloud_problems,
+        replay_call=CLOUD_CALL,
+        # The reads of the repositories too: a finding they made is judged again on their records.
+        replay_calls=(CLOUD_CALL, CLOUD_REPOS_CALL),
+        judged_again=_cloud_judged_again,
+        blocks=_cloud_blocks,
+        reported_after=_cloud_reported_after,
+        replayable=_cloud_replayable,
+        listing=_cloud_listing,
+        section4_intro="Only cloud findings that three fresh reads of the same account each said again appear here.",
+        section4=_cloud_section4,
+        section6=_cloud_section6,
+        section10=_cloud_section10,
+        replay_seqs=_cloud_replay_seqs,
+        verify=CLOUD_VERIFY,
+        replay_by=_cloud_replay_by,
+        part_by=_cloud_part_by,
+    ),
+    CLUSTER_LANE: Lane(
+        name=CLUSTER_LANE,
+        field="cluster_controls",
+        parsers={CLUSTER_TOOL: CLUSTER_PARSER},
+        build=_cluster_candidates,
+        fold=_cluster_fold,
+        problems=_cluster_problems,
+        # No verdict judges a finding of the lane: the same file always gives the same answer.
+        replay_call=CLUSTER_CALL,
+        replay_calls=(CLUSTER_CALL,),
+        judged_again=_cluster_judged_again,
+        blocks=_cluster_blocks,
+        reported_after=_cluster_reported_after,
+        replayable=_cluster_replayable,
+        listing=_cluster_listing,
+        section4_intro="No finding of a recorded cluster file is verified, so none appears here.",
+        section4=_cluster_section4,
+        section6=_cluster_section6,
+        section10=_cluster_section10,
+        replay_seqs=_cluster_replay_seqs,
+        verify=None,
+    ),
 }
 
 
 # Every call whose finished record one of the lanes takes findings from, by lane, tool and profile. One that failed or was cut
 # short left no finding, whatever it saw, so the report says that its results were not judged.
-SCAN_CALLS = frozenset({*(("web", *source) for source in (*REPLAY_SOURCES, *ACCESS_PAIRS, UPGRADE_SOURCE, WORKFLOW_SOURCE, RACE_SOURCE,
+SCAN_CALLS: frozenset[tuple[str, str, str | None]] = frozenset({*(("web", *source) for source in (*REPLAY_SOURCES, *ACCESS_PAIRS, UPGRADE_SOURCE, WORKFLOW_SOURCE, RACE_SOURCE,
                                                               *(row.source for row in SCAN_KINDS.values()))),
-                        *(("ai", *source) for source in (*AI_SOURCES, *((PYRIT_SOURCE[0], attack) for attack in parse.PYRIT_ATTACKS))), ("mcp", *MCP_SOURCE), *MCP_FUZZ_CALLS, ("scout", *SCOUT_SOURCE)})
+                        *(("ai", *source) for source in (*AI_SOURCES, *((PYRIT_SOURCE[0], attack) for attack in parse.PYRIT_ATTACKS))), ("mcp", *MCP_SOURCE), *MCP_FUZZ_CALLS, ("scout", *SCOUT_SOURCE),
+                        *INFRA_CALLS, IDENTITY_CALL, IDENTITY_KEY_CALL, WALK_CALL, DIRECTORY_CALL, CAPTURE_PARSE_CALL, CLOUD_CALL, CLOUD_REPOS_CALL, CLUSTER_CALL})
 
 
 def check_lanes(table: Mapping[str, Lane]) -> None:

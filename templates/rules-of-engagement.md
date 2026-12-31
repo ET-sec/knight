@@ -65,7 +65,9 @@ These values become the `limits` block in the scope file. Knight reads `requests
 
 | Technique family | Allowed | Approval needed | Scope entry | Notes |
 |------------------|---------|-----------------|-------------|-------|
-| Reconnaissance, discovery and scanning | [yes / no] | No | `scout/recon`, `scout/scan`, `web/recon`, `cicd/recon`, `cloud-audit/scan` | |
+| Reconnaissance, discovery and scanning | [yes / no] | No | `scout/recon`, `scout/scan`, `web/recon`, `cicd/recon` | |
+| Reading the settings of a cloud account, tenant or organization with a test account | [yes / no] | Yes, for each call | `cloud-audit/analyze`, `cloud-audit/scan` | Read-only. In this version Knight refuses it in letter mode |
+| Reading a file the client recorded of a Kubernetes cluster | [yes / no] | No | `cluster-audit/scan` | Knight never speaks to the cluster. In this version Knight refuses it in letter mode and internal mode |
 | Web application scanning, passive | [yes / no] | No | `web/scan` | |
 | Web application active testing | [yes / no] | Yes, exploit class | `web/exploit` | |
 | Replaying a finding's recorded request to verify it | [yes / no] | No | `web/verify` | |

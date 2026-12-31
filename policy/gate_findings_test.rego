@@ -65,7 +65,7 @@ test_blank_owner_statement_refused if {
 # An excluded or decoy name with no key under resolved was accepted, and its host
 # then stayed reachable by address, through an in-scope range or behind another in-scope name. Every call under such a
 # scope is refused, and the reason names the entry. Failed before: the calls below were allowed.
-unrecorded_msg(e) := sprintf("the scope excludes or flags %q and its resolved record has no key for it, so that host could be reached by address: list the name's A and AAAA addresses there, or an empty list when it has none, and sign the scope again", [e])
+unrecorded_msg(e) := sprintf("the scope excludes or flags %q and its resolved record has no key for it, so that host could be reached by address: list the name's A and AAAA addresses there, or an empty list when it has no address, as for an organization, and sign the scope again", [e])
 
 test_a_scope_with_an_unrecorded_excluded_or_decoy_name_refuses_every_call if {
 	bare := object.remove(g.scope, ["excluded", "flagged_decoys", "resolved"])

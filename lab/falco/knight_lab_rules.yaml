@@ -1,14 +1,59 @@
-# The lab's one Falco rule (decision 6). Falco's default rules do not fire on a plain accepted
-# connection, so a scan of the lab would raise nothing to score. This rule fires once for each TCP connection Juice
-# Shop accepts on its port from another address, and prints both addresses, which land in output_fields as fd.cip
-# and fd.sip, the keys the Joust's parser reads (parse.FALCO_ADDRESS_KEYS). It reads no container field, since the
-# lab's Falco loads no plugin. A connection from the server's own address, Juice Shop's healthcheck among them,
-# writes nothing. catalog/sensors.yaml holds this file's SHA-256.
+# The lab's Falco rules (decision 6). Falco's default rules do not fire on a plain accepted connection, so
+# a scan of the lab would raise nothing to score. The first rule fires once for each TCP connection Juice Shop accepts
+# on its port from another address, and prints both addresses, which land in output_fields as fd.cip and fd.sip, the
+# keys the Joust's parser reads (parse.FALCO_ADDRESS_KEYS). No rule here reads a container field, since the lab's
+# Falco loads no plugin. A connection from the server's own address, Juice Shop's healthcheck among them, writes
+# nothing. catalog/sensors.yaml holds this file's SHA-256.
 - rule: Knight lab connection accepted on Juice Shop
   desc: A TCP connection accepted on Juice Shop's port 3000 in the lab, from an address other than the server's own.
   condition: >
     evt.type in (accept, accept4) and evt.dir = < and fd.l4proto = tcp and fd.sport = 3000
     and fd.cip != val(fd.sip)
   output: Knight lab connection accepted on Juice Shop (client=%fd.cip server=%fd.sip port=%fd.sport)
+  priority: NOTICE
+  tags: [knight_lab]
+# The emulate profile's rule: it fires once for each TCP connection accepted on port 22
+# from another address, and prints both addresses as the rule above does. It cannot name the emulate host's server:
+# the lab's Falco reads no container field, and on a host where it runs outside the root process namespace it reads no
+# process or user field either (measured on a Linux development machine 2026-12-05: proc.name <NA>, user.uid 4294967295). So the
+# Docker host's own SSH server fires it too, for a connection it accepts; such an alert names the Docker host's own
+# addresses, which no lab step has, so it matches no step and shows no step watched (docs/joust.md). The emulate
+# host's healthcheck connects from its own address and writes nothing.
+- rule: Knight lab connection accepted on the emulate host
+  desc: A TCP connection accepted on port 22, the emulate host's SSH port, from an address other than the server's own.
+  condition: >
+    evt.type in (accept, accept4) and evt.dir = < and fd.l4proto = tcp and fd.sport = 22
+    and fd.cip != val(fd.sip)
+  output: Knight lab connection accepted on the emulate host (client=%fd.cip server=%fd.sip port=%fd.sport)
+  priority: NOTICE
+  tags: [knight_lab]
+# The infra profile's rules (lab/infra/README.md): one for each of its three services,
+# keyed on the service's own port alone, as the rules above are, since the lab's Falco reads no container, process or
+# user field. Each fires once for each TCP connection accepted from another address and prints both addresses. No other
+# lab service listens on these ports. CouchDB's watches its Erlang Port Mapper Daemon (EPMD) port and its node's
+# distribution port, the two Metasploit's check connects to, and its HTTP port, which no call names but a scan or a
+# crawl may reach. Each service's healthcheck connects from its own address and writes nothing.
+- rule: Knight lab connection accepted on grafana-kev
+  desc: A TCP connection accepted on port 3301, grafana-kev's port in the lab's infra profile, from another address.
+  condition: >
+    evt.type in (accept, accept4) and evt.dir = < and fd.l4proto = tcp and fd.sport = 3301
+    and fd.cip != val(fd.sip)
+  output: Knight lab connection accepted on grafana-kev (client=%fd.cip server=%fd.sip port=%fd.sport)
+  priority: NOTICE
+  tags: [knight_lab]
+- rule: Knight lab connection accepted on grafana-login
+  desc: A TCP connection accepted on port 3302, grafana-login's port in the lab's infra profile, from another address.
+  condition: >
+    evt.type in (accept, accept4) and evt.dir = < and fd.l4proto = tcp and fd.sport = 3302
+    and fd.cip != val(fd.sip)
+  output: Knight lab connection accepted on grafana-login (client=%fd.cip server=%fd.sip port=%fd.sport)
+  priority: NOTICE
+  tags: [knight_lab]
+- rule: Knight lab connection accepted on couchdb
+  desc: A TCP connection accepted on 4369, 9100 or 5984, CouchDB's EPMD, node and HTTP ports, from another address.
+  condition: >
+    evt.type in (accept, accept4) and evt.dir = < and fd.l4proto = tcp and fd.sport in (4369, 9100, 5984)
+    and fd.cip != val(fd.sip)
+  output: Knight lab connection accepted on couchdb (client=%fd.cip server=%fd.sip port=%fd.sport)
   priority: NOTICE
   tags: [knight_lab]

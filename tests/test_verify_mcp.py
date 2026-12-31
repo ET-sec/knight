@@ -797,7 +797,7 @@ def test_a_rug_pull_on_two_runs_alone_or_with_no_first_check_is_not_judged():
         assert verdict == mcp_fuzz.Verdict("inconclusive", *UNSAID, RUG_ROW_SHA256, mcp_fuzz.RUG_NO_FIRST)
 
 
-# R3C4 and R3C3 (probes P2 and P3). Every definitions run that lists the tools is a source of the rug pull, so an older
+# Every definitions run that lists the tools is a source of the rug pull, so an older
 # stable run can put its list first in the finding, and a newer one can be the newest source. The fresh run is compared
 # with the first list of the newest source run whose record failed a check the finding lists, and the first fields
 # come from the newest whose record failed the check judged.
@@ -832,7 +832,7 @@ def test_a_rug_pull_takes_its_first_fields_from_the_newest_run_whose_check_faile
     assert mcp_fuzz.judge(finding, moved, definitions_records(), [stable, first]).reason == mcp_fuzz.RUG_MOVED
 
 
-# R3T2: a rug pull that rests on the across check alone is judged by that check when both pass, not by the first of
+# A rug pull that rests on the across check alone is judged by that check when both pass, not by the first of
 # RUG_CHECKS.
 def test_a_rug_pull_resting_on_the_across_check_alone_is_judged_by_it_on_a_stable_run():
     first = definitions_records(definitions_stable_in_session=("pass", None))
@@ -854,7 +854,7 @@ def errored_first(row: dict[str, Any], seen: list[dict[str, Any]]) -> dict[str, 
     return row
 
 
-# R4C3: a failing run whose first relist got the fault rpc_error, then listed A, then B, is compared from A, its first whole
+# A failing run whose first relist got the fault rpc_error, then listed A, then B, is compared from A, its first whole
 # tools list, as the finding's hashes order it. Failed before the fix: the judge read the run's first tools record
 # alone, which is not whole, and gave RUG_NO_FIRST on every verify.
 def test_a_rug_pull_whose_failing_run_errored_its_first_tools_list_is_compared_from_its_first_whole_list():
@@ -878,7 +878,7 @@ def test_a_rug_pull_whose_failing_run_errored_its_first_tools_list_is_compared_f
     assert mcp_fuzz.judge(finding, first, fixture_records("fuzz-definitions.jsonl", lambda r: errored_first(r, again))).reason == mcp_fuzz.RUG_NO_LIST
 
 
-# R3T7: each operand of the first tools list's wholeness, of a fresh run's records, and of a finding the rug pull and
+# Each operand of the first tools list's wholeness, of a fresh run's records, and of a finding the rug pull and
 # internal server judges can read.
 # A listing whose status is not ok holds no hash (the parser), so the status operand has no case of its own here.
 @pytest.mark.parametrize("change", [{"session": 2}, {"cut": True}, {"more": True}])
@@ -975,7 +975,7 @@ def test_a_fresh_authorization_run_with_no_internal_server_does_not_reproduce_it
 
 
 def test_a_fresh_authorization_run_that_read_no_document_is_inconclusive_even_on_a_404():
-    # R3C1, failed before the fix (the run gave not_reproduced): mcpfuzz records metadata_published not_found with the
+    # Failed before the fix (the run gave not_reproduced): mcpfuzz records metadata_published not_found with the
     # status of the last well-known path it read alone, so a 404 there cannot show the other path answered 404 too. A
     # server that answered 503 on the path that served its document and 404 on the root would drop a finding whose
     # server still names the internal authorization server.

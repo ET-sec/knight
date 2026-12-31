@@ -21,6 +21,7 @@ import pytest
 from test_supply_fetch import FakeHTTPS, Keys, no_network  # noqa: F401  no_network fails any test that reaches a socket
 
 from knight import images, layout, supply, tools
+from test_supply_lock import calls_proposed
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -915,15 +916,16 @@ def unsigned_repo(tmp_path, monkeypatch, tool, edit=None):
     return root
 
 
-def test_the_exemption_list_holds_exactly_zap_the_scrapling_crawler_garak_mcp_scan_pyrit_invoke_atomic_playwright_smugglex_and_proxy():
+def test_the_exemption_list_holds_exactly_the_tools_agreed_by_name():
     # One list for the daily scan and knight tools install (default D-A): supply's, which the scan
-    # reads, with no copy of its own. garak, mcp-scan (Snyk Agent Scan), PyRIT, invoke-atomic and smugglex joined later.
+    # reads, with no copy of its own. garak, mcp-scan (Snyk Agent Scan), PyRIT, invoke-atomic, smugglex and jwt_tool joined later.
     # The Web Cache Vulnerability Scanner is not among them, since Knight builds it from source
-    # under the Go checksum database. Playwright joined it with its hash-only row. re-identify and ghidra are held by
+    # under the Go checksum database. Playwright joined it with its hash-only row. re-identify, ghidra, rea and zeek are held by
     # supply.ORDERED, each by its fingerprint.
     assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic",
-                                                   "playwright", "smugglex", "proxy", "stealth"})
+                                                   "jwt_tool", "playwright", "smugglex", "proxy", "stealth"})
     assert supply.EXEMPT_WORDS["smugglex"] == supply._NO_SIGNATURE
+    assert supply.EXEMPT_WORDS["jwt_tool"] == supply._NO_SIGNATURE
     assert "web-cache-vulnerability-scanner" not in supply.EXEMPT_WORDS
     assert not hasattr(tf, "NO_IDENTITY_EXEMPT")
     # The names are the trust table's, and each names the tool a build folder answers to.
@@ -931,7 +933,7 @@ def test_the_exemption_list_holds_exactly_zap_the_scrapling_crawler_garak_mcp_sc
     assert supply.NO_IDENTITY_EXEMPT <= set(rows)
     assert {folder: tool for folder, tool in supply.locked_folders(REPO).items() if tool in supply.NO_IDENTITY_EXEMPT} == \
         {"zap": "zap", "crawler": "scrapling", "garak": "garak", "agent-scan": "mcp-scan", "pyrit": "pyrit",
-         "invoke-atomic": "invoke-atomic", "browser": "playwright", "smugglex": "smugglex", "proxy": "proxy",
+         "invoke-atomic": "invoke-atomic", "browser": "playwright", "smugglex": "smugglex", "proxy": "proxy", "jwt_tool": "jwt_tool",
          "stealth": "stealth"}
 
 
@@ -946,10 +948,8 @@ def test_the_daily_scan_builds_no_tool_of_the_order_without_its_line_in_the_orde
     assert "fetch refused, not built" in error and "pins no identity" in error and not r["rows"][0]["scanned"]
 
 
-@pytest.mark.parametrize("folder", ["zap", "crawler", "garak", "agent-scan", "pyrit", "invoke-atomic", "smugglex"])
+@pytest.mark.parametrize("folder", ["zap", "crawler", "garak", "agent-scan", "pyrit", "invoke-atomic", "smugglex", "jwt_tool"])
 def test_each_listed_tool_passes_the_scan_with_no_identity(tmp_path, monkeypatch, routes, fakes, folder):
-    # invoke-atomic is proposed and has no yes to its install, so the scan builds it only with one.
-    monkeypatch.setattr(supply, "PROPOSED_AGREED", supply.PROPOSED_AGREED | {"invoke-atomic": ("2026-12-22", "a yes in a test", "a test")})
     tool = supply.read_lock(folder, REPO)["tool"]
     assert {row.tool: row for row in supply.trust_rows(REPO)}[tool].identity == ""
     # Only a folder that takes no file from elsewhere builds as it is; the others have a test of their own below.
@@ -958,9 +958,10 @@ def test_each_listed_tool_passes_the_scan_with_no_identity(tmp_path, monkeypatch
     docker, log, seen = capturing_docker(tmp_path)
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
     assert r["errors"] == []
-    # Built from the checkout folder as it is, its committed lock included, with nothing fetched on the host.
+    # Built from the checkout folder as it is, its committed lock included, with nothing fetched on the host. The tag's
+    # slug writes jwt_tool's underscore as a hyphen (build_tag).
     [call] = log.read_text().splitlines()
-    assert call.endswith(f"-f {layout.place(folder)}/Dockerfile -t knight-freshness/{layout.place(folder).replace('/', '-')}-dockerfile:check {layout.place(folder)}")
+    assert call.endswith(f"-f {layout.place(folder)}/Dockerfile -t knight-freshness/{layout.place(folder).replace('/', '-').replace('_', '-')}-dockerfile:check {layout.place(folder)}")
     assert (seen / supply.LOCK).read_bytes() == (layout.folder(folder, REPO) / supply.LOCK).read_bytes()
     assert not (seen / "artifacts").exists()
     assert [u for h in routes["seen"] for u in h.seen] == []
@@ -978,10 +979,12 @@ def test_every_locked_folder_that_takes_the_wrapper_is_held_to_it_in_the_scan():
     [names] = [m.args[1] for m in test_a_freshness_stage_holds_the_wrapper_tree_at_the_path_the_dockerfile_copies.pytestmark
                if m.name == "parametrize"]
     images = tf._images()
+    # The disguised crawl's folder is staged with files of its neighbour and takes no wrapper.
     assert set(names) == {folder for folder in supply.locked_folders(REPO) if folder in images.WRAPPED}
+    assert all(images.stages(folder) for folder in names)
 
 
-@pytest.mark.parametrize("folder", ["nmap", "naabu", "re-identify", "ghidra", "rea"])
+@pytest.mark.parametrize("folder", ["nmap", "naabu", "re-identify", "ghidra", "rea", "tshark", "zeek", "kubescape"])
 def test_a_freshness_stage_holds_the_wrapper_tree_at_the_path_the_dockerfile_copies(tmp_path, monkeypatch, routes, fakes,
                                                                                     request, folder):
     # nmap and naabu carry the in-image wrapper (images.WRAPPED), and their Dockerfiles copy it from the context, so
@@ -997,6 +1000,9 @@ def test_a_freshness_stage_holds_the_wrapper_tree_at_the_path_the_dockerfile_cop
         (root / "containers/nmap" / "Dockerfile").write_text(text)
         routes[STAGED_TARBALL] = (200, {}, STAGED_BODY)
         routes[STAGED_SIGNATURE] = (200, {}, keys.sign("a", STAGED_BODY))
+    if folder == "tshark":
+        # Its fetch reads Wireshark's signed list, which tests/test_supply_fetch.py holds; what the stage lays beside it is asked here.
+        monkeypatch.setattr(supply, "_verified", lambda *_args: None)
     locked_build_rows(monkeypatch, folder)
     docker, _, seen = capturing_docker(tmp_path)
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
@@ -1013,6 +1019,7 @@ def test_a_proposed_tool_the_owner_has_not_agreed_to_is_not_built_and_its_row_sa
     """The scan asked for no status, so it fetched and built invoke-atomic's image each night, though no call may use
     it. Now nothing is built, the row says not scanned and why, and the run stays
     green, since nothing broke."""
+    calls_proposed(monkeypatch, "invoke-atomic")
     locked_build_rows(monkeypatch, "invoke-atomic")
     docker, log, seen = capturing_docker(tmp_path)
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
@@ -1028,6 +1035,7 @@ def test_a_proposed_tool_the_owner_has_not_agreed_to_is_not_built_and_its_row_sa
 def test_a_proposed_tool_off_the_unsigned_list_too_is_a_quiet_row_until_its_yes_and_then_an_error(tmp_path, monkeypatch, routes, fakes):
     """A proposed tool whose trust row refuses it as well, since it is off NO_IDENTITY_EXEMPT, came as a refused fetch, an error, so the nightly run would be red until then for
     a tool nobody may use. With its yes and no way to take it, something is wrong, and the run says so loudly."""
+    calls_proposed(monkeypatch, "invoke-atomic")
     monkeypatch.setattr(supply, "NO_IDENTITY_EXEMPT", supply.NO_IDENTITY_EXEMPT - {"invoke-atomic"})
     locked_build_rows(monkeypatch, "invoke-atomic")
     docker, log, _ = capturing_docker(tmp_path)
@@ -1059,12 +1067,12 @@ def _unscanned(rows: list[dict], folders: set[str]) -> set[str]:
 
 
 def test_every_tool_in_use_has_its_row_and_is_scanned(tmp_path, monkeypatch, routes, fakes):
-    """Every image people may use is built and scanned on the real tree, and the one quiet row is invoke-atomic's, proposed with
-    no yes. nmap's fetch is stood in for, since it is the one that reaches a network."""
+    """Every image people may use is built and scanned on the real tree, and no row is quiet, since no tool with a lock is
+    proposed with no yes. nmap's and tshark's fetches are stood in for, since they are the two that reach a network."""
     real = supply.stage
 
     def stage(folder, lock, work, *, root):
-        return shutil.copytree(layout.folder(folder, root), work / folder) if folder == "nmap" else real(folder, lock, work, root=root)
+        return shutil.copytree(layout.folder(folder, root), work / folder) if folder in ("nmap", "tshark") else real(folder, lock, work, root=root)
 
     monkeypatch.setattr(supply, "stage", stage)
     built = pins.build_files(REPO)
@@ -1075,9 +1083,9 @@ def test_every_tool_in_use_has_its_row_and_is_scanned(tmp_path, monkeypatch, rou
     # The lab's toolchain builds on arm64 alone, so on any other machine it is left to the run there and is no quiet row.
     away = {b[0] for b in built if tf.build_platform(b[0]) not in ("", tf.HERE)}
     assert away <= {"lab/re/toolchain"}
-    assert _unscanned(r["rows"], in_use | {b[0] for b in built}) - away == {"containers/invoke-atomic"}
+    assert _unscanned(r["rows"], in_use | {b[0] for b in built}) - away == set()
     assert r["errors"] == [f"{folder}/Dockerfile: NOT SCANNED: it builds on {tf.build_platform(folder)} alone, and no run there scanned it" for folder in sorted(away)]
-    assert {row["ref"] for row in r["rows"] if row["not_scanned"]} - {f"{folder}/Dockerfile" for folder in away} == {"containers/invoke-atomic/Dockerfile"}
+    assert {row["ref"] for row in r["rows"] if row["not_scanned"]} - {f"{folder}/Dockerfile" for folder in away} == set()
     # The check above sees a slip: a folder the scan calls quiet, and one it has no row for.
     held = supply.status_refusal
     monkeypatch.setattr(supply, "status_refusal", lambda row, root=None: "a planted slip" if row.tool == "garak" else held(row, root))
@@ -1121,8 +1129,9 @@ def test_a_tool_whose_status_is_misspelt_is_scanned(tmp_path, monkeypatch, route
 
 
 def test_a_lock_that_names_a_quiet_tool_does_not_hide_the_folder_it_lies_in(tmp_path, monkeypatch, routes, fakes):
-    """The scan takes the tool's name from the folder's own lock, so a lock that named invoke-atomic made any folder
-    a quiet row."""
+    """The scan takes the tool's name from the folder's own lock, so a lock that named invoke-atomic, proposed then, made any
+    folder a quiet row. A catalog that proposes it again stands in here."""
+    calls_proposed(monkeypatch, "invoke-atomic")
     unsigned_repo(tmp_path, monkeypatch, "invoke-atomic")
     docker, log, _ = capturing_docker(tmp_path)
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
@@ -1138,8 +1147,8 @@ def test_a_tool_off_the_list_with_no_identity_fails_the_job(tmp_path, monkeypatc
     assert [u for h in routes["seen"] for u in h.seen] == []
     [error] = [e for e in r["errors"] if e.startswith("containers/probe/Dockerfile: ")]
     assert "fetch refused, not built" in error and "pins no identity" in error
-    assert "not one of the tools the daily scan builds without one (garak, invoke-atomic, mcp-scan, playwright, proxy, pyrit, " \
-           "scrapling, smugglex, stealth, zap)" in error
+    assert "not one of the tools the daily scan builds without one (garak, invoke-atomic, jwt_tool, mcp-scan, playwright, " \
+           "proxy, pyrit, scrapling, smugglex, stealth, zap)" in error
     # The refused row stays loud: its own row and the list of what could not be checked both say so.
     assert r["rows"][0]["not_scanned"].startswith("fetch refused, not built: ")
     body = (tmp_path / "out" / "issue.md").read_text()

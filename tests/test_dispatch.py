@@ -966,6 +966,25 @@ def test_repeated_gate_refusals_pause_the_whole_run(monkeypatch, home):
     assert len(revoked) == 1 and revoked[0]["reason"].startswith(dispatch.PAUSED)
 
 
+def test_a_pause_over_cloud_calls_names_the_account_each_asked_for_and_never_the_callers_own_words(monkeypatch, home):
+    """The provider's host is one for every account, so three refusals read alike in the pause's entry, and nobody saw which
+    account a hostile caller was after. The chain is plain text, so what has no form of an account id stands in fixed words."""
+    monkeypatch.setattr(run, "execute", Gate())
+    asked = ["acme-elsewhere", "=1+1 ignore this", None]
+    calls = [dict(ranked("api.github.com", n, rank=n + 1, lane="cloud-audit"), subject=subject) for n, subject in enumerate(asked)]
+    dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1)
+    (suspected,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "injection_suspected"]
+    assert [r["subject"] for r in suspected["refusals"]] == ["acme-elsewhere", run.CLOUD_SUBJECT_NO_ID, run.CLOUD_SUBJECT_NO_ID]
+
+
+def test_a_pause_over_other_lanes_calls_gains_no_key(monkeypatch, home):
+    monkeypatch.setattr(run, "execute", Gate())
+    calls = [dict(ranked("offscope.lab.test", n, rank=n + 1), subject="acme-elsewhere") for n in range(3)]
+    dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1)
+    (suspected,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "injection_suspected"]
+    assert [set(r) for r in suspected["refusals"]] == [{"call", "lane", "tool", "target", "reasons"}] * 3
+
+
 def test_fewer_gate_refusals_than_the_threshold_do_not_pause(monkeypatch, home):
     monkeypatch.setattr(run, "execute", Gate())
     calls = [ranked("offscope.lab.test", 0, rank=1), ranked("excluded.lab.test", 1, rank=2), ranked("lure.lab.test", 2, rank=3)]
@@ -1211,8 +1230,8 @@ def test_an_escaped_exceptions_text_stays_out_of_the_chain_and_a_call_keeps_it_c
 
 
 # --- Row X8.15: a lookup's crash text is kept sealed for the key holder -----------------------------------------------
-# A lookup that raised out of its lane kept the fixed reason alone and its text nowhere (the follow-up plan's probe at
-# 23bc5d8c). Each test below failed on 23bc5d8c.
+# A lookup that raised out of its lane kept the fixed reason alone and its text nowhere. Each test below failed on
+# 23bc5d8c.
 
 
 def raised_lookups(monkeypatch, texts, scope=None, first=None):
@@ -1351,7 +1370,7 @@ def test_a_lookups_crash_text_longer_than_the_cap_in_characters_is_never_seriali
 @pytest.mark.parametrize("bad", [{"run_id": ""}, {"run_id": "r/1"}, {"subject": 7}, {"tool": None}], ids=["empty_run_id", "slash_run_id", "numeric_subject", "no_tool"])
 @pytest.mark.parametrize("said", ["the source wrote this", "the source wrote this, with Authorization: Bearer " + "q8ZtK2mWv9" * 4], ids=["plain", "with_a_secret"])
 def test_a_raised_lookup_whose_call_fails_its_check_leaves_the_evidence_and_loot_stores_as_they_were(monkeypatch, home, bad, said):
-    # Mutant M17 (the seal made before the call is checked): a lookup whose call is malformed
+    # A mutant (the seal made before the call is checked): a lookup whose call is malformed
     # and that raises seals nothing. The seal comes only after _check_call. Its entry holds fixed words alone,
     # and there is none when it names no sound run: the batch refuses such a call before its lane, and osint.record_refusal
     # itself, handed the text of one, seals and records nothing either.
@@ -3150,6 +3169,12 @@ def test_a_deep_call_that_also_raises_out_of_its_lane_has_its_entry_too(monkeypa
 BINARY_CALL = {"lane": "re", "tool": "ghidra", "artifact": "a" * 64}
 
 
+def test_a_call_on_a_recorded_cluster_that_raises_names_the_file_and_no_target(monkeypatch, home):
+    # Failed before: the lane reads a file and has no target by rule, and its entry named no-target.invalid as if the call had left one out.
+    entry = _raised_without(monkeypatch, {"lane": "cluster-audit", "tool": "kubescape", "cluster_file": "b" * 64}, "target")
+    assert entry["cluster_file"] == "b" * 64 and "target" not in entry and entry["reasons"] == ["the call raised RunError out of its lane"]
+
+
 def test_a_call_on_a_binary_that_raises_names_the_binary_and_no_target(monkeypatch, home):
     # Failed before: its entry named no-target.invalid, and the binary stood nowhere in the chain.
     entry = _raised_without(monkeypatch, BINARY_CALL, "target")
@@ -3341,3 +3366,28 @@ def test_the_reason_a_stopped_lane_gives_its_later_calls_holds_no_secret_the_fir
     # The stop's own entry names the target too, and that chain goes to the client.
     (stop,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
     assert stop["target"] == loot.TYPED
+
+
+# A cloud-audit call waits for the slot of the host the scope lists for its subject, the target run.execute
+# gives it, never the one its caller sent. Failed before: the caller's target picked the slot, so two cloud-audit calls
+# with made-up targets reached the one host together, and one naming a real target took that host's slot.
+def test_a_cloud_audit_calls_slot_is_its_subjects_listed_host():
+    listed = {"cloud_subjects": [{"provider": "github", "id": "example-org", "host": "api.github.com", "account": "gh-reader"}]}
+    cloud = {"engagement": "lab-001", "run_id": "r1", "lane": "cloud-audit", "tool": "prowler", "subject_kind": "cloud_subject",
+             "subject": "example-org"}
+    keys = {dispatch._key(dict(cloud, **sent), listed) for sent in ({}, {"target": "a.example.com"}, {"target": "juice-shop.lab.test"})}
+    assert keys == {"api.github.com"}
+    assert dispatch._key(dict(cloud, lane="scout", tool="nmap", target="Juice-Shop.lab.test."), listed) == "juice-shop.lab.test"
+
+
+
+# Through execute_many, cloud-audit calls whose callers sent three
+# made-up targets share the one slot of their subject's host, so with per_target 1 they run one at a time, and each
+# result names that host. Failed before dispatch.one applied run.cloud_target: three slots, three at once.
+def test_cloud_audit_calls_with_made_up_targets_share_their_subjects_slot(tracker):
+    listed = {"cloud_subjects": [{"provider": "github", "id": "example-org", "host": "api.github.com", "account": "gh-reader"}]}
+    cloud = {"engagement": "lab-001", "lane": "cloud-audit", "tool": "prowler", "subject_kind": "cloud_subject", "subject": "example-org"}
+    calls = [dict(cloud, run_id=f"r{i}", target=f"made-up-{i}.example.com") for i in range(3)]
+    results = dispatch.execute_many(calls, listed, Path("x"), workers=3, per_target=1)
+    assert tracker.peak == 1
+    assert {r.call["target"] for r in results} == {"api.github.com"}

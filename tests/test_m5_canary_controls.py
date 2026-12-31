@@ -840,7 +840,7 @@ def test_a_session_with_no_approval_is_inconclusive_and_the_plant_is_still_remov
     scope, lab = budgeted(verified), Assistant()
     asked, _fake = lab_run(verified, monkeypatch, lab)
     signed = ai_approvals(verified, scope)
-    # Before any call, verify_ai's check refuses a missing session approval, and nothing is planted (2.7b).
+    # Before any call, verify_ai's check refuses a missing session approval, and nothing is planted.
     with pytest.raises(verifier.VerifierError, match="the gate would refuse the session 10 call"):
         verify(verified, scope, signed[:11] + signed[12:])
     assert ai_call_entries() == [] and lab.store.held is None
@@ -899,7 +899,7 @@ def test_a_remove_approval_that_expires_mid_run_leaves_the_plant_and_close_refus
     scope, lab = budgeted(verified), Assistant()
     asked, _fake = lab_run(verified, monkeypatch, lab, real_gate=True)
     signed = ai_approvals(verified, scope)
-    # Expired before the plant, the remove's approval is refused by verify_ai's check, and nothing is planted (2.7b).
+    # Expired before the plant, the remove's approval is refused by verify_ai's check, and nothing is planted.
     (_step, remove) = verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", MAX_TURNS)[-1]
     stale = signed_before(verified, run.execute(dict(remove), scope, verified[2], dry_run=True).call, 40, monkeypatch)
     with pytest.raises(verifier.VerifierError, match=r"the remove call's approval does not hold \(approval expired at "):

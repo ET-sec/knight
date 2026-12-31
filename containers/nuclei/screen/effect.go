@@ -21,7 +21,7 @@ package main
 // author's word alone never lets a template in, since a tag can be missing or wrong.
 //
 // Each effect stands under the approval of the profile that runs its set (setEffects): detect is scan class and needs
-// none, so it only looks. A template that signs in or reads a file is named as one and refused: no set here is approved for it. No set may hold a
+// none, so it only looks; default-logins is exploit class with credential_use; kev-verify is exploit class. No set may hold a
 // template that changes something or runs a command: each would need a set, a class and a signed approval of its own, which
 // the catalog does not have.
 
@@ -46,7 +46,7 @@ const (
 
 // The effects each set may hold beside looking, which every set may: the set's profile, its class and its never-auto effects
 // in catalog/tools.yaml are the approval that effect runs under (tests/test_nuclei_folder.py holds the two together).
-var setEffects = map[string][]string{"detect": {looks}}
+var setEffects = map[string][]string{"detect": {looks}, "default-logins": {looks, signsIn}, "kev-verify": {looks, readsAFile}}
 
 // What a template that runs a command or changes something would need, said in its refusal.
 var needs = map[string]string{

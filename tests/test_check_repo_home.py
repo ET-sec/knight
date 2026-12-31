@@ -753,7 +753,7 @@ def test_the_repository_starts_every_python_child_shimmed_and_keeps_the_tripwire
 
 
 def test_the_halt_child_before_its_fix_is_refused(tmp_path):
-    # Commit 1's failing-first proof: tests/live/test_halt_live.py as main had it, before its child took child_env.
+    # The failing-first proof: tests/live/test_halt_live.py as main had it, before its child took child_env.
     before = ('import os, subprocess, sys\n'
               'def test_halt(shell, home, eng):\n'
               '    env = {**shell, "KNIGHT_HOME": str(home), "PYTHONPATH": str(ROOT / "src"), **({"LIMA_HOME":'

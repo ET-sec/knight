@@ -26,7 +26,7 @@ at(level) := object.union(m.mcp_scope, {"autonomy": {"level": level}})
 
 never_auto := "\"mcp-fuzz\" has never-auto effects [\"credential_use\"]: sign it (knight approve --call or --plan), run it from a plan if off_plan is listed, or add each effect to autonomy.allow_never_auto and re-sign the scope"
 
-# The catalog with mcp-fuzz set back to proposed, as it was before this commit.
+# The catalog with mcp-fuzz set back to proposed, as it was before its promotion.
 proposed := object.union(data.catalog.tools, {"mcp-fuzz": object.union(data.catalog.tools["mcp-fuzz"], {"status": "proposed"})})
 
 test_each_listed_fuzz_profile_is_allowed_with_a_listed_server if {
@@ -132,7 +132,7 @@ call_proposed := object.union(object.remove(data.catalog.tools, ["mcp-call"]), {
 	{"status": "proposed"},
 )})
 # autonomy.allow_never_auto lifts an effect by name for every call that carries it, never for one tool: a signed scope
-# that names credential_use there, as an owner might for nuclei's default-logins or jwt_tool's live profile, lets the
+# that names credential_use there, as an owner might for jwt_tool's live profile, lets the
 # audience call run unsigned at every level, with no signature to ask for. Each case holds the same call refused
 # unsigned under the same scope without that one entry.
 lifted(level) := object.union(m.mcp_scope, {"autonomy": {"level": level, "allow_never_auto": ["credential_use"]}})
@@ -148,7 +148,8 @@ test_a_scope_that_names_credential_use_under_allow_never_auto_lets_the_audience_
 	m.plannable_under(audience, at("ask"), data.catalog.tools)
 	not m.plannable_under(audience, lifted("ask"), data.catalog.tools)
 
-	# The same entry is the one that lifts the other catalog profiles carrying credential_use.
+	# The same entry is the one that lifts jwt_tool's live profile; nuclei's default-logins carries the effect too and is signed
+	# only (gate_infra_test.rego).
 	data.catalog.tools.nuclei.profile_never_auto["default-logins"] == ["credential_use"]
 	data.catalog.tools.jwt_tool.profile_never_auto.live == ["credential_use"]
 }

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -313,51 +315,47 @@ func TestWhatATemplateDoesIsReadFromItsRequestItsMatcherAndItsAuthor(t *testing.
 
 // Honest looks, sign-ins and reads, each of a shape the pinned release holds: the rules above cost none of them, and
 // a page whose own name is install, setup, debug, start, backup or init comes back. Failed before: the six pages.
-func TestALookPassesAndASignInOrAFileReadIsNamedAndRefused(t *testing.T) {
+func TestWhatTheSecondHalfLetsThrough(t *testing.T) {
 	const get = "  - method: GET\n    path:\n      - '{{BaseURL}}"
 	const passwd = "    matchers:\n      - type: regex\n        regex: ['root:.*:0:0:']\n"
 	login := func(address, body, users, passwords string) string {
 		return one("  tags: default-login\n", "  - raw:\n      - |\n        POST "+address+" HTTP/1.1\n        Host: {{Hostname}}\n\n        "+body+
 			"\n    attack: clusterbomb\n    payloads:\n      u: ["+users+"]\n      p: ["+passwords+"]\n")
 	}
-	cases := []struct{ name, does, text string }{
-		{"an installer", "looks", one("", get+"/install/'\n")}, {"a setup page", "looks", one("", get+"/setup.php'\n")},
-		{"an installer's page", "looks", one("", get+"/installer/install.php'\n")},
-		{"a debug page", "looks", one("", get+"/debug/vars'\n")}, {"a start page", "looks", one("", get+"/start.html'\n")},
-		{"a backup page", "looks", one("", get+"/backup/'\n")}, {"an init page", "looks", one("", get+"/init.js'\n")},
-		{"a known bare query", "looks", one("", get+"/service?wsdl'\n")}, {"a step with a dot", "looks", one("", get+"/index.php/login'\n")},
-		{"a page with a password field", "looks", one("", get+"/login'\n    matchers:\n      - type: word\n        words: ['type=\"password\"', 'Forgot password']\n")},
-		{"a key in the home page", "looks", strings.Replace(one("  tags: exposure,token\n", get+"'\n    extractors:\n      - type: regex\n        regex: ['access_token=([a-z]+)']\n"), "name: x", "name: X API Key - Exposure", 1)},
-		{"a key in the home page by its matcher", "looks", one("  tags: tokens\n", get+"/'\n    matchers:\n      - type: regex\n        regex: ['api_key=[a-z]+']\n")},
-		{"public keys", "looks", one("  tags: exposure,token\n", get+"/.well-known/jwks.json'\n      - '{{BaseURL}}/.well-known/openid-configuration/jwks'\n      - '{{BaseURL}}/jwks'\n")},
-		{"public keys of a server", "looks", one("", get+"/.ssh/known_hosts.old'\n      - '{{BaseURL}}/_/.ssh/authorized_keys'\n      - '{{BaseURL}}/.authorized_keys'\n")},
-		{"the other open pages", "looks", one("", get+"/Thumbs.db'\n      - '{{BaseURL}}/arcgis/tokens/'\n      - '{{BaseURL}}/password-page/ovf/account-credentials-ovf'\n      - '{{BaseURL}}/.settings/rules.json?auth=FIREBASE_SECRET'\n")},
-		{"a sign-in page and a list of users", "looks", one("", get+"/login.cs'\n      - '{{BaseURL}}/backend/admin/users?username=anonymous'\n    matchers:\n      - type: word\n        words: ['Password:', '\"newPassword\":\"\"']\n")},
-		{"a number that is no host", "looks", one("", get+"/x?id=1234567&n=2147483647'\n")},
-		{"a sign-in whose answer is looked through", "signs in", strings.Replace(login("/api/login", "user={{u}}&password={{p}}", "admin", "admin"), "    attack", "    extractors:\n      - type: json\n        json: ['.accessToken']\n    attack", 1)},
-		{"a tab before the request line", "looks", one("", "  - raw: [\"\\t\\nGET /version HTTP/1.1\\nHost: {{Hostname}}\\n\"]\n")},
-		{"a file by file:", "reads a file", one("", get+"/x?f=file:///etc/passwd'\n"+passwd)}, {"a file on a drive", "reads a file", one("", get+"/x?f=c:/windows/win.ini'\n"+strings.Replace(passwd, "root:.*:0:0:", "bit app support", 1))},
-		{"a file by its climb", "reads a file", one("", get+"/a/..%2f..%2f..%2fetc%2fpasswd'\n"+passwd)}, {"a file with doubled marks", "reads a file", one("", get+"/x?f=....//....//etc/passwd'\n"+passwd)},
-		{"a file asked with a task", "reads a file", one("", get+"/x.php?task=get&passw=&f=../../etc/passwd&as=passwd'\n"+passwd)},
-		{"a file with more behind a number sign", "reads a file", one("", get+"/a/..%2f..%2fetc%2fpasswd%23foo/development'\n"+passwd)},
-		{"a file with a page's path behind it", "reads a file", one("", get+"/a/../b/../../etc/passwd?/a/b/'\n"+passwd)},
-		{"a file under plain names", "reads a file", one("", get+"/{{p}}/../../etc/passwd'\n    payloads:\n      p: [graph, table-old]\n"+passwd)},
-		{"a sign-in checked", "signs in", login("/login/verify", "username={{u}}&password={{p}}", "admin", "123")},
-		{"a sign-in by JSON", "signs in", login("/api/v1/user/login", "{\"userName\":\"{{u}}\",\"password\":\"{{p}}\"}", "dev@lab.example", "db/wp.no1")},
-		{"a sign-in that answers with a token", "signs in", strings.Replace(login("/api/authenticate", "email={{u}}&password={{p}}", "admin", "admin"), "    attack", "    matchers:\n      - type: word\n        words: ['\"auth_token\":']\n    attack", 1)},
-		{"sixteen pairs", "signs in", login("/_session", "name={{u}}&password={{p}}", "a, b, c, d", "1, 2, 3, 4")},
+	cases := []struct{ name, set, text string }{
+		{"an installer", "detect", one("", get+"/install/'\n")}, {"a setup page", "detect", one("", get+"/setup.php'\n")},
+		{"an installer's page", "detect", one("", get+"/installer/install.php'\n")},
+		{"a debug page", "detect", one("", get+"/debug/vars'\n")}, {"a start page", "detect", one("", get+"/start.html'\n")},
+		{"a backup page", "detect", one("", get+"/backup/'\n")}, {"an init page", "detect", one("", get+"/init.js'\n")},
+		{"a known bare query", "detect", one("", get+"/service?wsdl'\n")}, {"a step with a dot", "detect", one("", get+"/index.php/login'\n")},
+		{"a page with a password field", "detect", one("", get+"/login'\n    matchers:\n      - type: word\n        words: ['type=\"password\"', 'Forgot password']\n")},
+		{"a key in the home page", "detect", strings.Replace(one("  tags: exposure,token\n", get+"'\n    extractors:\n      - type: regex\n        regex: ['access_token=([a-z]+)']\n"), "name: x", "name: X API Key - Exposure", 1)},
+		{"a key in the home page by its matcher", "detect", one("  tags: tokens\n", get+"/'\n    matchers:\n      - type: regex\n        regex: ['api_key=[a-z]+']\n")},
+		{"public keys", "detect", one("  tags: exposure,token\n", get+"/.well-known/jwks.json'\n      - '{{BaseURL}}/.well-known/openid-configuration/jwks'\n      - '{{BaseURL}}/jwks'\n")},
+		{"public keys of a server", "detect", one("", get+"/.ssh/known_hosts.old'\n      - '{{BaseURL}}/_/.ssh/authorized_keys'\n      - '{{BaseURL}}/.authorized_keys'\n")},
+		{"the other open pages", "detect", one("", get+"/Thumbs.db'\n      - '{{BaseURL}}/arcgis/tokens/'\n      - '{{BaseURL}}/password-page/ovf/account-credentials-ovf'\n      - '{{BaseURL}}/.settings/rules.json?auth=FIREBASE_SECRET'\n")},
+		{"a sign-in page and a list of users", "detect", one("", get+"/login.cs'\n      - '{{BaseURL}}/backend/admin/users?username=anonymous'\n    matchers:\n      - type: word\n        words: ['Password:', '\"newPassword\":\"\"']\n")},
+		{"a number that is no host", "detect", one("", get+"/x?id=1234567&n=2147483647'\n")},
+		{"a sign-in whose answer is looked through", "default-logins", strings.Replace(login("/api/login", "user={{u}}&password={{p}}", "admin", "admin"), "    attack", "    extractors:\n      - type: json\n        json: ['.accessToken']\n    attack", 1)},
+		{"a tab before the request line", "detect", one("", "  - raw: [\"\\t\\nGET /version HTTP/1.1\\nHost: {{Hostname}}\\n\"]\n")},
+		{"a file by file:", "kev-verify", one("", get+"/x?f=file:///etc/passwd'\n"+passwd)}, {"a file on a drive", "kev-verify", one("", get+"/x?f=c:/windows/win.ini'\n"+strings.Replace(passwd, "root:.*:0:0:", "bit app support", 1))},
+		{"a file by its climb", "kev-verify", one("", get+"/a/..%2f..%2f..%2fetc%2fpasswd'\n"+passwd)}, {"a file with doubled marks", "kev-verify", one("", get+"/x?f=....//....//etc/passwd'\n"+passwd)},
+		{"a file asked with a task", "kev-verify", one("", get+"/x.php?task=get&passw=&f=../../etc/passwd&as=passwd'\n"+passwd)},
+		{"a file with more behind a number sign", "kev-verify", one("", get+"/a/..%2f..%2fetc%2fpasswd%23foo/development'\n"+passwd)},
+		{"a file with a page's path behind it", "kev-verify", one("", get+"/a/../b/../../etc/passwd?/a/b/'\n"+passwd)},
+		{"a file under plain names", "kev-verify", one("", get+"/{{p}}/../../etc/passwd'\n    payloads:\n      p: [graph, table-old]\n"+passwd)},
+		{"a sign-in checked", "default-logins", login("/login/verify", "username={{u}}&password={{p}}", "admin", "123")},
+		{"a sign-in by JSON", "default-logins", login("/api/v1/user/login", "{\"userName\":\"{{u}}\",\"password\":\"{{p}}\"}", "dev@lab.example", "db/wp.no1")},
+		{"a sign-in that answers with a token", "default-logins", strings.Replace(login("/api/authenticate", "email={{u}}&password={{p}}", "admin", "admin"), "    attack", "    matchers:\n      - type: word\n        words: ['\"auth_token\":']\n    attack", 1)},
+		{"sixteen pairs", "default-logins", login("/_session", "name={{u}}&password={{p}}", "a, b, c, d", "1, 2, 3, 4")},
 	}
 	for _, c := range cases {
-		got := refusals(t, "detect", c.text)
-		if c.does == "looks" {
-			if len(got) != 0 {
-				t.Errorf("%s: got %q", c.name, got)
+		if got := refusals(t, c.set, c.text); len(got) != 0 {
+			for _, line := range got {
+				if strings.HasPrefix(line, c.set+"/bad.yaml") {
+					t.Errorf("%s in %s: got %q", c.name, c.set, line)
+				}
 			}
-			continue
-		}
-		// One that signs in or reads a file is known for what it does, and refused by that name alone: no set here is approved for it.
-		if len(got) != 1 || !strings.HasPrefix(got[0], "detect/bad.yaml: it "+c.does+": ") || !strings.HasSuffix(got[0], "; the detect set holds templates that look alone") {
-			t.Errorf("%s: want it named as one that %s, got %q", c.name, c.does, got)
 		}
 	}
 }
@@ -384,11 +382,37 @@ func TestAnOpenPageIsAWholeAddress(t *testing.T) {
 	}
 }
 
-// The one set of the image holds looks alone: its profile is scan class and needs no approval, so a template that signs in or reads
-// a file has no place until a set of its own stands under an approval of its own.
-func TestTheOneSetHoldsLooksAlone(t *testing.T) {
-	if !slices.Equal(sets, []string{"detect"}) || !slices.Equal(setEffects["detect"], []string{looks}) {
-		t.Errorf("sets %q, effects %q", sets, setEffects)
+// The three effects the image holds, each in the set whose profile is approved for it and in no other. The nine templates the
+// image bakes pass where they stand (TestTheImagesOwnSetsPass); moved, the two that do more than look are refused.
+func TestEachEffectIsHeldByItsOwnSetAlone(t *testing.T) {
+	read := func(path string) string {
+		data, err := os.ReadFile(filepath.Join("..", "templates", filepath.FromSlash(path)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	words := "root\nplugin\n"
+	file := "it reads a file: its request names a system file and its matcher looks for that file's words; "
+	sign := "it signs in: it sends a user name and a password; "
+	cases := []struct{ from, set, want string }{
+		{"kev-verify/CVE-2021-43798.yaml", "kev-verify", ""},
+		{"kev-verify/CVE-2021-43798.yaml", "detect", file + "the detect set holds templates that look alone"},
+		{"kev-verify/CVE-2021-43798.yaml", "default-logins", file + "the default-logins set holds templates that look or sign in alone"},
+		{"default-logins/grafana-default-login.yaml", "default-logins", ""},
+		{"default-logins/grafana-default-login.yaml", "detect", sign + "the detect set holds templates that look alone"},
+		{"default-logins/grafana-default-login.yaml", "kev-verify", sign + "the kev-verify set holds templates that look or read a file alone"},
+		{"detect/grafana-detect.yaml", "kev-verify", ""},
+	}
+	for _, c := range cases {
+		got := problems(root(t, map[string]string{c.set + "/moved.yaml": read(c.from), c.set + "/helpers/wordlists/grafana-plugins.txt": words}))
+		want := []string(nil)
+		if c.want != "" {
+			want = []string{c.set + "/moved.yaml: " + c.want}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s in %s: want %q, got %q", c.from, c.set, want, got)
+		}
 	}
 }
 

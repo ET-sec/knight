@@ -176,7 +176,9 @@ def test_an_unsigned_zone_proof_never_opens_exploit_or_capture(tmp_path, monkeyp
     # The tier test: a record in an unsigned zone is something anyone on the path can forge, so it opens recon and scan
     # only. The same calls on a DNSSEC validated zone's proof are allowed, so the strength is the one difference.
     targets = ("app.example.test", "unsigned.test")
-    sc = {**letter(targets=targets), "capture": list(targets)}
+    sc = {**letter(targets=targets), "capture": list(targets),
+          "capture_sensors": [{"name": "sensor-a", "host": "192.0.2.9", "daemon_id": "sensor-1", "interface": "eth1", "segments": list(targets)}],
+          "capture_consent": [{"segment": t, "owner_consent_ref": "consent-1"} for t in targets]}
     checked_scope, pub = confirmed(tmp_path, sc)
     world = World({rec(t): [value(sc)] for t in targets})
     on_the_clock(monkeypatch, lambda: world.clock[0])
@@ -187,8 +189,9 @@ def test_an_unsigned_zone_proof_never_opens_exploit_or_capture(tmp_path, monkeyp
         assert strength == ("unsigned" if target == "unsigned.test" else "validated")
         assert gate.ask(nmap(target), checked).allow, target
         risky = {
-            "exploit": signed_for({**nmap(target), "lane": "infra", "tool": "metasploit", "profile": "check", "inputs": {}, "args_sha256": "a" * 64, "exec_sha256": "e" * 64}),
-            "capture": signed_for({**nmap(target), "lane": "capture", "tool": "tshark", "inputs": {}, "args_sha256": "b" * 64, "exec_sha256": "f" * 64}),
+            "exploit": signed_for({**nmap(target), "lane": "infra", "tool": "nuclei", "profile": "kev-verify", "egress_port": 8080, "inputs": {"port": 8080}, "args_sha256": "a" * 64, "exec_sha256": "e" * 64}),
+            "capture": signed_for({**nmap(target), "lane": "capture", "tool": "tshark", "inputs": {}, "args_sha256": "b" * 64, "exec_sha256": "f" * 64,
+                                   "sensor_ref": "sensor-a", "keep": "first_128_bytes", "daemon": "sensor-a"}),
         }
         for cls, call in risky.items():
             decision = gate.ask(call, checked)

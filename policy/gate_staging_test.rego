@@ -29,7 +29,7 @@ marked(tool, key) := object.union(data.catalog.tools, {tool: object.union(data.c
 
 nmap_marked := marked("nmap", {"reason": why})
 
-msf_marked := marked("metasploit", {"reason": why})
+msf_marked := marked("nuclei", {"reason": why})
 
 zap_marked := marked("zap", {"reason": why, "profiles": ["active"]})
 
@@ -109,12 +109,12 @@ test_a_staging_only_tool_runs_on_a_staging_row_and_still_needs_every_other_check
 
 	# Exploit work on a staging row still needs its signed approval.
 	not A(g.exploit, staged, msf_marked)
-	D(g.exploit, staged, msf_marked) == {"\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"}
+	D(g.exploit, staged, msf_marked) == {"\"nuclei\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"}
 	A(g.with_approval(g.signoff), staged, msf_marked)
 
 	# A signed approval does not reach a target that is not staging.
 	not A(g.with_approval(g.signoff), recorded_scope, msf_marked)
-	D(g.with_approval(g.signoff), recorded_scope, msf_marked) == {target_msg("metasploit", "juice-shop", "juice-shop")}
+	D(g.with_approval(g.signoff), recorded_scope, msf_marked) == {target_msg("nuclei", "juice-shop", "juice-shop")}
 }
 
 # Both ZAP profiles reach one port (catalog single_port), so each call carries egress_port.

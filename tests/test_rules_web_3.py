@@ -80,6 +80,7 @@ def test_web_3_is_registered_after_the_sets_it_reads_with_common_v2s_ranking_and
     # its id, so a set registered after web-3, such as re-1, changes nothing of web-3's plan.
     order = list(rules.RULE_SETS)
     assert order.index("web-1") < order.index("web-2") < order.index("web-3")
+    assert [name for name in rules.RULE_SETS if name.startswith("web-")][-1] == "web-3"
     assert web.modules == ("knight.rules.web_3_set", "knight.rules.web_3", "knight.rules.common_v2", "knight.rules.web_1_set",
                            "knight.rules.web_1", "knight.rules.common", "knight.naming", "knight.addresses")
     assert web.jobs is web_3._rule_jobs and web.rank is common_v2._rank and web.score is web_1._score

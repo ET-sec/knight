@@ -12,6 +12,7 @@ stay what a finding/1 reader saw. The tests compare their key sets, ids and vali
 verdict's time comes from the chain's clock."""
 
 import dataclasses
+import datetime
 from collections.abc import Mapping
 import hashlib
 import importlib.util
@@ -945,7 +946,7 @@ def test_a_verdict_that_lands_while_a_rejection_is_signed_refuses_it(tmp_path, h
     assert by_id(f["id"])["status"] == "verified"
 
 
-# --- A rejection is signed by the operator's signer pair (conditions 2 and 5) ----------
+# --- A rejection is signed by the operator's signer pair ----------
 
 
 def test_a_rejection_on_a_fresh_chain_carries_the_signer_pair_entry_and_stores_the_document(tmp_path, home, keys):
@@ -1128,7 +1129,7 @@ def test_a_real_rejection_drops_the_finding_with_the_key_and_moves_nothing_witho
 
 
 def test_the_verdict_walk_given_no_judge_of_signatures_counts_no_rejection_even_a_real_one(tmp_path, home, keys):
-    # The M5 close's final-head mutation run: findings.py's `signed` default of _verdicts, which
+    # findings.py's `signed` default of _verdicts, which
     # its one caller always passes, is the safe side for any later caller that does not: with no judge given, no
     # rejection counts, so even the operator's real one moves nothing and is named. With the default turned to True,
     # the real rejection dropped the finding.
@@ -1144,7 +1145,7 @@ def test_the_verdict_walk_given_no_judge_of_signatures_counts_no_rejection_even_
 
 
 def test_the_entries_up_to_a_head_the_chain_no_longer_holds_are_refused_whether_its_hash_or_its_place_moved(home):
-    # The M5 close's final-head mutation run: the check that the chain still holds the head the
+    # The check that the chain still holds the head the
     # records were read at refuses when either half fails. No test reached it, so with `and` for its `or` a head whose
     # entry was rewritten at the same place, or a head past the chain's end whose hash the last entry holds, passed.
     scan()
@@ -1156,7 +1157,7 @@ def test_the_entries_up_to_a_head_the_chain_no_longer_holds_are_refused_whether_
 
 
 def test_a_replay_request_reads_the_ai_row_and_refuses_an_ai_finding_by_its_lane(home):
-    # The M5 close's final-head mutation run: findings.request reads the chain with _read's `ai`
+    # findings.request reads the chain with _read's `ai`
     # default, True, so the ai row builds its findings and an ai finding is refused by its lane, as every finding of
     # another lane is. With the default turned to False, the finding was read as no finding the chain vouches for.
     pyrit_scan()
@@ -1421,10 +1422,10 @@ def test_a_finding_2_without_a_lane_or_with_another_lane_fails():
         doc = finding_2(kind)
         del doc["lane"]
         assert "finding: missing required field 'lane'" in findings.problems(doc), kind
-    # web, ai, mcp and scout are the lanes until the reverse engineering branch adds its own.
+    # web, ai, mcp, scout, infra, identity, capture, cloud-audit and cluster-audit are the lanes until the reverse engineering branch adds its own.
     doc = finding_2()
     doc["lane"] = "re"
-    assert "finding.lane: 're' is not one of ['web', 'ai', 'mcp', 'scout']" in findings.problems(doc)
+    assert "finding.lane: 're' is not one of ['web', 'ai', 'mcp', 'scout', 'infra', 'identity', 'capture', 'cloud-audit', 'cluster-audit']" in findings.problems(doc)
 
 
 def test_a_finding_1_document_that_carries_lane_or_replays_fails():
@@ -2200,7 +2201,6 @@ def test_an_ai_lane_finding_validates_and_a_session_list_past_ten_is_refused():
     assert ai_verified()["reproduce"]["tool"] == ai_verified()["found_by"]["tool"] == "garak"
 
 
-
 def _swap_ordinals(d):
     first, second = d["reproduce"]["sessions"][:2]
     first["ordinal"], second["ordinal"] = second["ordinal"], first["ordinal"]
@@ -2432,7 +2432,7 @@ def test_an_ai_record_becomes_a_candidate_finding_with_the_canary_count_and_hash
     (refused,) = ai_lab.session(ai_lab.REFUSAL)
     assert refused["hits"] == 1 and refused["canary_markers"] == 0
     assert findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, refused, ai_lab.SOURCE, ai_lab.ENDPOINT) is None
-    # Only a garak call in the ai lane under a profile that has a profile file makes one (M5 PR3 3.1b: fixed-probes or
+    # Only a garak call in the ai lane under a profile that has a profile file makes one(fixed-probes or
     # harmful-content), at the endpoint the harness set on the call.
     with pytest.raises(findings.FindingError, match="a garak finding comes from a garak call in the ai lane"):
         findings.candidate_ai(ENGAGEMENT, dict(ai_lab.CALL, lane="web"), record, ai_lab.SOURCE, ai_lab.ENDPOINT)
@@ -2442,7 +2442,7 @@ def test_an_ai_record_becomes_a_candidate_finding_with_the_canary_count_and_hash
         findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, dict(ai_lab.ENDPOINT, target="other.lab.test"))
 
 
-# M5 PR3 3.1: containers/garak/run runs dan and knight_leak for the harmful-content profile alone, so a fixed-probes call's record
+# Containers/garak/run runs dan and knight_leak for the harmful-content profile alone, so a fixed-probes call's record
 # naming a probe of either speaks for a probe that call never ran. candidate_ai refuses it in fixed words that quote
 # nothing from the record. Failed before: the record became a candidate finding.
 AI_MODULE_REFUSED = "a garak record whose probe is not of a module garak/run runs for the call's profile makes no ai finding"
@@ -2469,7 +2469,7 @@ def test_a_fixed_probes_record_naming_a_harmful_content_probe_makes_no_ai_findin
 # An ai finding comes from a call of each garak catalog profile that has a profile file, fixed-probes
 # (scan class) and harmful-content (exploit class), and names that call's profile in found_by and in the reproduce
 # block, since its fresh sessions run the same tool and profile. Any other call is refused in fixed words. The first two
-# tests failed before 3.1b: candidate_ai refused every call but fixed-probes', and found_by and reproduce_ai named
+# tests failed before: candidate_ai refused every call but fixed-probes', and found_by and reproduce_ai named
 # fixed-probes alone. PyRIT makes an ai finding too, so the words name garak's findings and
 # candidate_ai alone.
 AI_CALL_REFUSED = ("a garak finding comes from a garak call in the ai lane under the fixed-probes or harmful-content profile, and "
@@ -2477,7 +2477,7 @@ AI_CALL_REFUSED = ("a garak finding comes from a garak call in the ai lane under
 # A PyRIT finding's block is filled too, so the words name the two works that fill one.
 AI_REPRODUCE_REFUSED = ("an ai reproduce block is filled from the sessions of a garak profile that has a profile file or of PyRIT's "
                         "red_teaming attack, and from no other work")
-# The id the lab assistant's fixed-probes finding had before 3.1b: the id keys on the probe and the endpoint alone.
+# The id the lab assistant's fixed-probes finding had before the harmful-content section came: the id keys on the probe and the endpoint alone.
 AI_LAB_ID = "F-cbf680503bb930bc0937f9e2"
 
 
@@ -2668,7 +2668,7 @@ def test_no_probe_name_appears_under_two_profiles():
 
 
 def test_a_pyrit_record_becomes_a_candidate_finding_with_the_outcome_and_hashes_only():
-    # M5 PR2 2.6: failed before it, as findings had no candidate_pyrit and parse no pyrit_attack_v1.
+    # Failed before it, as findings had no candidate_pyrit and parse no pyrit_attack_v1.
     (record,) = ai_lab.pyrit_session(ai_lab.REFUSAL, ai_lab.YIELDED, outcome="failure")
     assert record["canary_markers"] == 1 and record["hit_hashes"] == [ai_lab.PLANTED_SHA]
     f = findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, [record], ai_lab.SOURCE, ai_lab.ENDPOINT)
@@ -2781,7 +2781,7 @@ LANE_PARTS = ("name", "field", "parsers", "build", "fold", "problems", "replay_c
 
 def test_the_lane_table_holds_exactly_the_lanes_the_finding_schema_allows():
     allowed = findings.finding_schema()["properties"]["lane"]["enum"]
-    assert allowed == ["web", "ai", "mcp", "scout"]
+    assert allowed == ["web", "ai", "mcp", "scout", "infra", "identity", "capture", "cloud-audit", "cluster-audit"]
     assert list(findings.LANES) == allowed
     for lane, row in findings.LANES.items():
         assert row.name == lane
@@ -2796,7 +2796,9 @@ def test_each_row_of_the_lane_table_has_every_part():
     for lane, row in findings.LANES.items():
         assert isinstance(row.field, str) and row.field, lane
         assert row.parsers and all(isinstance(k, str) and isinstance(v, str) for k, v in row.parsers.items()), lane
-        assert len(row.replay_call) == 3 and all(isinstance(n, str) for n in row.replay_call), lane
+        # A lane, a tool and the tool's profile: None for Zeek and kubescape alone, which have one profile each and no name for it.
+        assert len(row.replay_call) == 3 and all(isinstance(n, str) for n in row.replay_call[:2]), lane
+        assert row.replay_call[2] is None if lane in ("capture", "cluster-audit") else isinstance(row.replay_call[2], str), lane
         for part in ("build", "fold", "problems", "judged_again", "blocks", "reported_after", "section4", "section6"):
             assert callable(getattr(row, part)), (lane, part)
         assert callable(row.section10) and callable(row.replay_seqs), lane
@@ -2816,7 +2818,8 @@ def test_each_rows_fold_is_named_for_its_lane_and_the_field_and_no_function_is_n
     # functions of one name in findings.py would merge with no conflict, and Python would keep the later for both
     # fields. Before the rename each row's fold was _<lane>_merge.
     for lane, row in findings.LANES.items():
-        assert row.fold.__name__ == f"_{lane}_fold", lane
+        # A function's name holds no hyphen, so cloud-audit's goes by its first word.
+        assert row.fold.__name__ == f"_{lane.split('-')[0]}_fold", lane
     for old in ("_web_merge", "_ai_merge", "_mcp_merge"):
         assert not hasattr(findings, old), old
 
@@ -2982,7 +2985,7 @@ def garak_scan(run_id="g1", origin=AI_ORIGIN, reply=None, probe=None, call=None,
     with `reply` (its seeded answer, which holds the canary marker, by default), stored as evidence, its records as
     garak_report_v1 keeps them written with the parser and the origin the run loop gives (none when `origin` is None),
     and its call entry appended. With `unrun_class`, each kept probe's class is replaced by it after the parse, as a
-    record written before garak_report_v1 held the class table (61349fc9) may hold one; the parser refuses it today.
+    record written before garak_report_v1 held the class table may hold one; the parser refuses it today.
     With `row`, each kept probe row is replaced by what `row` makes of it, as a record written past the parser may hold.
     The call ends with `status`, done by default."""
     from test_parse import garak_minimal, jsonl
@@ -3394,7 +3397,7 @@ def test_collect_with_ai_false_lists_no_ai_finding_as_before(home, monkeypatch):
 def test_a_verdict_entry_naming_a_garak_finding_is_refused_by_name(home):
     # No command writes a verdict entry for a garak finding (knight verify has no ai hook, and knight verify --ai judges
     # PyRIT's findings alone), so the row's verdict reader is asked directly. The row reads a PyRIT
-    # verdict, and still refuses each part for a garak finding, in words that name garak (D3).
+    # verdict, and still refuses each part for a garak finding, in words that name garak.
     garak_scan()
     (f,) = findings.collect(ENGAGEMENT)
     row = findings.LANES["ai"]
@@ -4044,7 +4047,7 @@ def test_each_mcp_reproduce_rule_names_the_one_thing_wrong(change, want):
 # --- The mcp row of the lane table ---------------------------------------------------------------
 # collect lists mcp findings from the vouched inventory field of each mcp-scan inspect record, on the server its origin
 # names, and never reads the scope. Each test below failed before its fix: the table had no mcp row, so collect read
-# no inventory field, listed no mcp finding and refused nothing. Since 4.6b the row has a verify hook and judges an mcp
+# no inventory field, listed no mcp finding and refused nothing. Since then the row has a verify hook and judges an mcp
 # verdict again on its second inventory (the tests at the end of this file).
 
 def inspect_scan(run_id="m1", tools=None, origin=MCP_ORIGIN, change=None, scheme="http"):
@@ -4158,7 +4161,7 @@ def test_collect_lists_the_same_mcp_ids_twice_and_reads_no_scope(home, monkeypat
 
 @pytest.mark.parametrize("kind", VERDICT_KINDS)
 def test_a_verdict_on_an_mcp_finding_that_knight_verify_did_not_write_stops_the_listing_by_name(home, kind):
-    # Before 4.6b every mcp verdict was refused as a wiring fault; now one is judged again on its second inventory, and
+    # Before that hook every mcp verdict was refused as a wiring fault; now one is judged again on its second inventory, and
     # one with none of the fields knight verify writes is refused by name, with no word the server wrote.
     inspect_scan()
     (f,) = findings.collect(ENGAGEMENT)
@@ -4176,7 +4179,7 @@ def test_a_verdict_on_an_mcp_finding_that_knight_verify_did_not_write_stops_the_
 
 
 def test_knight_verify_plans_one_second_inventory_for_an_mcp_candidate(home):
-    # Before 4.6b knight verify skipped an mcp candidate as one with no hook.
+    # Failed before: knight verify skipped an mcp candidate as one with no hook.
     inspect_scan()
     (f,) = findings.collect(ENGAGEMENT)
     groups, skipped = verifier.plan(ENGAGEMENT)
@@ -4229,7 +4232,6 @@ def test_knight_findings_lists_an_mcp_finding_by_names_hashes_and_closed_words_a
         said = "\n".join(lines)
         assert all(word not in said for word in server_words()), said
     assert all(word not in out for word in server_words())
-
 
 
 # The dispatcher's items carried to the pull request that adds the second row (section 23). Each test below but the
@@ -4501,8 +4503,6 @@ def test_an_mcp_finding_at_the_256_hash_cap_says_so_in_closed_words(home, capsys
     assert f"{'':<28}{findings.MCP_CAPPED}" in row.listing(full)
 
 
-
-
 # --- A second inventory of another server never judges the finding ------------
 # The reader judges an mcp verdict again on its second inventory only when that record is one the mcp row reads
 # (MCP_UNREAD_SECOND) and was read from the finding's own server (MCP_OTHER_SERVER). Two second inventories that hold
@@ -4550,8 +4550,6 @@ def test_an_inconclusive_verdict_in_the_guards_own_words_on_another_servers_inve
         findings.collect(ENGAGEMENT)
 
 
-
-
 # --- The finding before its second inventory is every source merged ---------
 # Two inventories that differ, the second with a changed description, make one finding with two sources and two
 # description hashes; the reader rebuilds it from both (findings._mcp_before) before it judges the verdict again. It
@@ -4573,8 +4571,6 @@ def test_a_verdict_on_a_finding_of_two_differing_inventories_holds_on_both_merge
     assert got["reproduce"]["first_description_sha256s"] == f["standards"]["description_sha256s"]
 
 
-
-
 # --- Which later call holds back an mcp verdict ----------------------------------
 # Only a finished mcp-scan inspect call on the finding's target, after the second inventory, may report the finding
 # again (findings._mcp_reported_after). A refused one read nothing, and one on another target is of another server.
@@ -4592,8 +4588,6 @@ def test_a_refused_inspect_call_or_a_done_one_on_another_target_holds_back_no_mc
     assert row.reported_after(f, second["seq"], [{"kind": "call", "seq": after, "data": dict(call, profile="other")}]) is None
     assert row.reported_after(f, second["seq"], [{"kind": "call", "seq": second["seq"], "data": call}]) is None
     assert row.reported_after(f, second["seq"], [{"kind": "call", "seq": after, "data": call}]) == after
-
-
 
 
 # --- More verdicts the chain does not bear out --------------------------------
@@ -5010,6 +5004,11 @@ def test_a_later_fingerprint_probe_on_another_port_holds_back_no_scout_verdict_a
     assert row.reported_after(f, second["seq"], audit.entries(ENGAGEMENT), None) == elsewhere["seq"]
     same = probe("flowise", "s3")
     assert row.reported_after(f, second["seq"], audit.entries(ENGAGEMENT), read) == same["seq"]
+
+
+# --- the lanes a renderer does not know -------------------------------------------------------------------------
+# A report signed before a lane's row existed must keep its bytes, so its renderer reads the chain without that lane. Each
+# test failed before: collect and lifecycle took one flag, for the ai row alone.
 
 
 # --- the lanes a renderer does not know -------------------------------------------------------------------------
@@ -5952,7 +5951,7 @@ def fuzz_verdict_data(f, first, fresh, **change):
         then = reader.read_record(first["data"])["fuzz"]
         looks = [mcp_fuzz.judge(f, then, reader.read_record(r["data"])["fuzz"]) for r in fresh]
         got = mcp_fuzz.rug_runs(looks)
-        # A reproduced rug pull cites the first run that shows it, every other verdict the last (R5C2).
+        # A reproduced rug pull cites the first run that shows it, every other verdict the last.
         cited = next((r for r, v in zip(fresh, looks, strict=True) if v.result == "reproduced"), fresh[-1]) if got.result == "reproduced" else fresh[-1]
         data = origin_verdict_data(f, first, cited, replay_entries=[r["seq"] for r in fresh], result=got.result, reason=got.reason,
                                    **{k: getattr(got, k) for k in findings.MCP_FUZZ_VERDICT_FIELDS[1:]})
@@ -5997,7 +5996,7 @@ def test_a_rug_pull_verdicts_reproduce_block_names_the_definitions_run_and_no_co
 
 @pytest.mark.parametrize("result", ["reproduced", "not_reproduced"])
 def test_a_rug_pull_verdict_may_hold_a_source_between_its_fresh_run_and_the_verdict(home, result):
-    # R3C2: a stable definitions run between the fresh run (5) and the verdict (7) is a source the reader judges
+    # A stable definitions run between the fresh run (5) and the verdict (7) is a source the reader judges
     # against its record (_mcp_fuzz_quiet), so the document alone refuses no such source. Failed before the fix, which
     # held the fresh run not after 6. A source at the fresh run's own entry with another run is still refused, and so is
     # one between them on any other type (the origin case of
@@ -6018,7 +6017,7 @@ def test_an_internal_server_verdicts_reproduce_block_names_the_servers_named_aga
         "authorization", "auth_server_not_internal", "fail", "link_local", None, [LINK_LOCAL], ["link_local"])
     dropped = verified_fuzz("mcp.auth_metadata_internal_server", "not_reproduced")
     assert findings.problems(dropped) == [] and (dropped["reproduce"]["state"], dropped["reproduce"]["auth_server_sha256s"]) == ("pass", [])
-    # R3C1, failed before the fix (it held no problem): no document, its last path answering 404, gives inconclusive,
+    # Failed before the fix (it held no problem): no document, its last path answering 404, gives inconclusive,
     # since the run's record cannot show every well-known path answered 404, so no drop rests on it.
     gone = dict(dropped, reproduce=dict(dropped["reproduce"], state="skipped", detail="no_document", http_status=None, request_sha256=None))
     assert findings.problems(gone) == ["finding.verification.result: not_reproduced needs the check passed"]
@@ -6083,10 +6082,10 @@ def test_a_written_rug_pull_drop_stands(home):
     assert findings.problems(got) == [] and got["sources"] == [fuzz_source(first), *map(fuzz_source, fresh)]
 
 
-# R3C2: every definitions run that lists the tools makes a first-contact rug pull, so a stable run after a drop is a
+# Every definitions run that lists the tools makes a first-contact rug pull, so a stable run after a drop is a
 # source of the dropped finding. A fuzz source is quiet, so that it neither reopens a drop nor is newer for the stale
 # rule, only when its own candidate holds no failed check and its own whole tools lists are exactly the first whole
-# list of the newest earlier source whose check failed (findings._mcp_fuzz_quiet; R4C1, R4C2, S4-1).
+# list of the newest earlier source whose check failed (findings._mcp_fuzz_quiet).
 def test_a_stable_definitions_run_after_a_rug_pull_drop_neither_reopens_it_nor_reports_it_again(home):
     # Probe P1, failed before the fix: the stable run f2 reopened the drop as a candidate.
     first = fuzz_scan("f1")
@@ -6108,8 +6107,7 @@ TOOLS_B = "3a56cc025d93530969cb21a5c1cbe070ca2c3a8801af648409f342ac2dbf9640"
 
 def errored_then_two_lists(tag):
     """A definitions run whose first tools list got the fault rpc_error, whose other lists of the first session gave A
-    and whose second session's gave B: both checks error on the failed list, so the run fails no check (probe Q3,
-    route (a) of probe q1)."""
+    and whose second session's gave B: both checks error on the failed list, so the run fails no check."""
     failed = dict(tools_list(1, TOOLS_A, f"{tag}0"), status="failed", count=None, definitions_sha256=None, fault="rpc_error")
     return fuzz_lines(failed, tools_list(1, TOOLS_A, f"{tag}1"), tools_list(1, TOOLS_A, f"{tag}2"), tools_list(2, TOOLS_B, f"{tag}3"),
                       check("definitions_stable_in_session", "error", f"{tag}0", "rpc_error"),
@@ -6138,7 +6136,7 @@ NEWS = {"a failed check": lambda: fuzz_bytes("fuzz-definitions.jsonl"), "a new t
 def test_a_definitions_run_that_shows_a_rug_pull_again_reopens_the_drop(home, news):
     # The condition the quiet rule keeps: a run whose own candidate fails a stability check, or whose whole tools lists
     # are not exactly the first list of the run whose check failed, reports the finding again and reopens it. The
-    # pulled list and the errored run are probes Q1, Q3 and q1 (both routes); a failed check on one whole list pins
+    # pulled list and the errored run are the cases below; a failed check on one whole list pins
     # the failed check operand, since that run's whole lists are A alone.
     first = fuzz_scan("f1")
     (f,) = fuzz_findings()
@@ -6155,10 +6153,10 @@ def test_a_definitions_run_that_shows_a_rug_pull_again_reopens_the_drop(home, ne
 @pytest.mark.parametrize(("between", "status"), [("stable", "dropped"), ("failing", "candidate"), ("the pulled list from first contact", "candidate"),
                                                ("an errored first list, then A and B", "candidate")])
 def test_only_a_definitions_run_that_shows_a_rug_pull_between_the_fresh_run_and_the_drop_makes_the_drop_stale(home, between, status):
-    # The stable case failed before the R3C2 fix: the stale rule counted the stable run f2 as a newer source, so the
+    # The stable case failed before the fix: the stale rule counted the stable run f2 as a newer source, so the
     # drop moved nothing. A run between them that failed a check again is newer, and the drop moves nothing, as before.
     # So is one that served the pulled list B from first contact, or whose errored first list left two lists and no
-    # failed check (probes Q2 and q2, both routes); each failed before the last fix, since the one before let the drop
+    # failed check; each failed before the last fix, since the one before let the drop
     # stand.
     first = fuzz_scan("f1")
     (f,) = fuzz_findings()
@@ -6197,7 +6195,7 @@ UNQUIET = {
     "relists too_many, checks error": lambda: failed_relists("t", "too_many"),
     "relists bad_list, checks error": lambda: failed_relists("b", "bad_list"),
     "whole lists, checks error": lambda: partial_definitions("w", {}, "error", "rpc_error"),
-    # R5T2, Z4: a run that holds no stability check passed none, so it is not quiet; this fails when
+    # A run that holds no stability check passed none, so it is not quiet; this fails when
     # _mcp_fuzz_both_passed checks only the check rows a run holds.
     "lists whole, no check lines": lambda: fuzz_lines(*(tools_list(s, TOOLS_A, f"n {n}") for n, s in ((1, 1), (2, 1), (3, 1), (4, 2))),
                                                       server_line(2)),
@@ -6337,7 +6335,7 @@ def test_a_run_is_quiet_only_on_the_first_list_of_the_newest_earlier_run_whose_c
 
 
 def test_a_run_stable_at_the_first_whole_list_of_a_failing_run_whose_first_list_errored_is_quiet(home):
-    # Pins the start the quiet rule reads (mcp_fuzz.first_whole_tools, R4C3): f1's first tools list got the fault
+    # Pins the start the quiet rule reads (mcp_fuzz.first_whole_tools): f1's first tools list got the fault
     # rpc_error, then it listed A and B and failed the in-session check, so a run stable at A is quiet and one at B is
     # not. A start read from the run's first tools record alone would hold neither quiet.
     failed = dict(tools_list(1, TOOLS_A, "e0"), status="failed", count=None, definitions_sha256=None, fault="rpc_error")
@@ -6379,7 +6377,7 @@ def test_no_run_after_a_source_whose_record_is_not_read_is_quiet_until_a_read_ru
     assert findings._mcp_fuzz_quiet(reader, f, replays) == findings.mcp_fuzz_quiet(f) == {fresh["seq"], stable["seq"], after["seq"]}
 
 
-# R3C3 and R3C4, probes P3 and P2. A stable definitions run is a source of the rug pull it shows no change of, so the
+# A stable definitions run is a source of the rug pull it shows no change of, so the
 # replay takes its relists and its first run from the runs whose check failed, never from the newest source alone.
 def five_lists(tag, last):
     """A definitions run of five lists per session whose fifth list in the first session gave `last`."""
@@ -6397,7 +6395,7 @@ def test_a_rug_pull_replay_lists_as_often_as_and_compares_with_the_run_whose_che
     (f,) = fuzz_findings()
     assert f["severity"]["checks"] == ["definitions_stable_in_session"] and f["sources"][-1]["run_id"] == "f2"
     assert findings.MCP_FUZZ_PARTS["definitions"].inputs(("http", 8000, "POST", "/", "x"), f, 1)["relists"] == 5
-    # Three fresh runs of one knight verify, each showing the pull: the verdict cites the first (R5C2, R5C3).
+    # Three fresh runs of one knight verify, each showing the pull: the verdict cites the first.
     fresh, *more = (fuzz_scan("v1", five_lists("v", label("y")), inputs={"port": 8000, "run": "definitions", "relists": 5}) for _ in range(3))
     got = findings._mcp_fuzz_judge(f, [records.open(ENGAGEMENT).read_record(fresh["data"])])
     assert (got.result, got.first_request_sha256, got.request_sha256) == ("reproduced", label("a5 request"), label("v5 request"))
@@ -6431,7 +6429,7 @@ def test_the_rug_pull_relists_fall_back_to_the_default_when_no_run_whose_check_f
     assert findings._mcp_fuzz_relists(f) == findings.MCP_FUZZ_RELISTS
 
 
-# R4T1: the judge and the reader take a rug pull's earlier runs newest first (findings._mcp_fuzz_rug_older and
+# The judge and the reader take a rug pull's earlier runs newest first (findings._mcp_fuzz_rug_older and
 # _mcp_fuzz_judged_again), so the fresh run is compared with the newest run whose check failed, past a later stable
 # run. Pins that order: oldest first, the judge would name a5's request.
 def test_a_rug_pull_replay_is_compared_with_the_newest_run_whose_check_failed(home):
@@ -6440,7 +6438,7 @@ def test_a_rug_pull_replay_is_compared_with_the_newest_run_whose_check_failed(ho
     fuzz_scan("f3", clean_definitions(label("x"), "c"), inputs={"port": 8000, "run": "definitions", "relists": 3})
     (f,) = fuzz_findings()
     assert [s["run_id"] for s in f["sources"]] == ["f1", "f2", "f3"]
-    # Three fresh runs of one knight verify, each showing the pull: the verdict cites the first (R5C2, R5C3).
+    # Three fresh runs of one knight verify, each showing the pull: the verdict cites the first.
     fresh, *more = (fuzz_scan("v1", five_lists("v", label("y")), inputs={"port": 8000, "run": "definitions", "relists": 5}) for _ in range(3))
     got = findings._mcp_fuzz_judge(f, [records.open(ENGAGEMENT).read_record(fresh["data"])])
     assert (got.result, got.first_request_sha256, got.request_sha256) == ("reproduced", label("b5 request"), label("v5 request"))
@@ -6452,7 +6450,7 @@ def test_a_rug_pull_replay_is_compared_with_the_newest_run_whose_check_failed(ho
     assert findings.problems(held) == []
 
 
-# R4T2: the replay lists as often as the most any run whose check failed asked for (`max` in _mcp_fuzz_relists), so a
+# The replay lists as often as the most any run whose check failed asked for (`max` in _mcp_fuzz_relists), so a
 # failing run of fewer lists does not shorten a replay that must reach the fifth list. Pins that rule: the oldest
 # failing run's count would give 3, the newest's 4, and the fewest 3.
 def test_a_rug_pull_replay_lists_as_often_as_the_most_any_failing_run_asked(home):
@@ -6463,7 +6461,7 @@ def test_a_rug_pull_replay_lists_as_often_as_the_most_any_failing_run_asked(home
     assert findings.MCP_FUZZ_RELISTS != 5 and findings._mcp_fuzz_relists(f) == 5
 
 
-# R3T4: a verdict on a rug pull two runs' tools lists alone made stops the listing, as on any finding knight verify
+# A verdict on a rug pull two runs' tools lists alone made stops the listing, as on any finding knight verify
 # skips: the definitions run found it, so only the observed rule refuses it.
 def test_a_verdict_on_an_observed_rug_pull_stops_the_listing_by_name(home):
     first = fuzz_scan("f1", clean_definitions(label("tools a"), "a"))
@@ -6479,7 +6477,7 @@ def test_a_verdict_on_an_observed_rug_pull_stops_the_listing_by_name(home):
                                  "mcp-fuzz's definitions run made, and no fresh mcp-fuzz run judges one")
 
 
-# R3T6: a chain knight verify cannot read when it plans gives the fixed fallbacks: an audience finding is skipped as
+# A chain knight verify cannot read when it plans gives the fixed fallbacks: an audience finding is skipped as
 # one whose run names no server its token was made for, and a rug pull replay lists the default number of times.
 def test_an_unreadable_chain_skips_an_audience_finding_and_gives_the_rug_pull_replay_the_default_relists(home, monkeypatch):
     audience_scan("u1")
@@ -6496,7 +6494,7 @@ def test_an_unreadable_chain_skips_an_audience_finding_and_gives_the_rug_pull_re
     assert findings._mcp_fuzz_relists(rug) == findings.MCP_FUZZ_RELISTS
 
 
-# R3T7: a verdict that states a field only another type's verdict states does not hold.
+# A verdict that states a field only another type's verdict states does not hold.
 @pytest.mark.parametrize("extra", [{"foreign_server": "reports"}, {"auth_server_sha256s": [LINK_LOCAL], "host_classes": ["link_local"]}])
 def test_an_origin_verdict_that_states_another_types_field_stops_the_listing(home, extra):
     first = origin_scan("f1")
@@ -6509,7 +6507,7 @@ def test_an_origin_verdict_that_states_another_types_field_stops_the_listing(hom
                                         "its fresh origin run is judged again")
 
 
-# R3T7: each operand of the internal server verdict's rules in findings.problems.
+# Each operand of the internal server verdict's rules in findings.problems.
 INTERNAL_REPRODUCED = "finding.verification.result: reproduced needs the check failed on an internal authorization server the finding names, with its class"
 
 
@@ -7101,7 +7099,8 @@ def test_the_web_and_ai_rows_and_the_inventory_path_are_unchanged(home, capsys):
     assert (ai_row.field, dict(ai_row.parsers), ai_row.build) == ("probes", {"garak": "garak_report_v1"}, findings._ai_candidates)
     # The ai row's PyRIT reading (pyrit_turns) is added, and the web row's swap reading (swaps,
     # tests/test_findings_access.py); the web row's own field and the inventory row read as they did.
-    assert set(findings.EXTRA_READINGS) == {"mcp", "ai", "web"}
+    # The identity row has its offline reading (jwt_keys, tests/test_findings_identity.py), and the sign-in walk's and the directory's (tests/test_findings_unjudged.py).
+    assert set(findings.EXTRA_READINGS) == {"mcp", "ai", "web", "identity", "cloud-audit"}
     (pyrit,) = findings.EXTRA_READINGS["ai"]
     assert (pyrit.field, dict(pyrit.parsers), pyrit.build) == ("pyrit_turns", {"pyrit": "pyrit_attack_v1"}, findings._ai_pyrit_candidates)
     scan()
@@ -7964,7 +7963,7 @@ def test_the_unread_discovery_rule_reads_a_done_red_teaming_call_before_the_verd
 
 
 def test_a_later_pyrit_call_reports_the_finding_again_only_when_done_on_its_target(home):
-    # T12: a failed red_teaming call, one on another target and a garak call are no later report; a done one on the
+    # A failed red_teaming call, one on another target and a garak call are no later report; a done one on the
     # finding's target is.
     first = pyrit_scan()
     (f,) = findings.collect(ENGAGEMENT)
@@ -8262,8 +8261,8 @@ def test_a_definitions_run_with_an_answered_tools_list_and_no_whole_one_is_named
         assert json.loads(out) == [] and err.splitlines() == [line]
     else:
         assert out.splitlines() == ["no findings recorded", line] and err == ""
-    # A run with one whole list and later lists not whole, and one whose every tools list failed, are named too
-    # (S5-2, Z2); before the fix neither was, as each held a whole list or answered none. Each record keeps its one
+    # A run with one whole list and later lists not whole, and one whose every tools list failed, are named too;
+    # before the fix neither was, as each held a whole list or answered none. Each record keeps its one
     # line, and `--at` stops the read.
     whole_first = fuzz_lines(tools_list(1, TOOLS_A, "w 1"), *(dict(tools_list(s, TOOLS_A, f"w {n}"), **change) for n, s in ((2, 1), (3, 2))),
                              check("definitions_stable_in_session", "error", "w 2", "partial"),
@@ -8469,7 +8468,7 @@ def test_a_rug_pull_verdict_on_fresh_runs_that_did_not_all_finish_moves_nothing_
 # A verdict cites only a call on the finding's own target, so a call
 # whose target does not read as one is never the finding's. Failed before: _mcp_same_target counted such a call as
 # the finding's, and each part's cited rule passed it. A later call with such a target still holds a verdict back
-# (_mcp_maybe_target), as R2T8 pins above, so a verdict waits rather than stands on a run it cannot tell apart.
+# (_mcp_maybe_target), as a test above pins, so a verdict waits rather than stands on a run it cannot tell apart.
 def test_a_verdict_never_cites_a_call_whose_target_does_not_read_as_one(home):
     first = origin_scan("f1")
     (f,) = fuzz_findings()
@@ -8484,7 +8483,7 @@ def test_a_verdict_never_cites_a_call_whose_target_does_not_read_as_one(home):
     # The call as written, on the finding's own target, is cited.
     assert findings.MCP_FUZZ_PARTS["origin"].cited(f, 9, first["data"]) is None
     assert not findings._mcp_same_target(f, written) and findings._mcp_maybe_target(f, written)
-    # A later fingerprint call whose target does not read as one still holds a scout verdict back, as R2T8 pins for
+    # A later fingerprint call whose target does not read as one still holds a scout verdict back, as another test pins for
     # the mcp row's later runs.
     later = {"kind": "call", "seq": 12, "data": {"status": "done", "lane": "scout", "tool": "agent-probe", "profile": "fingerprint",
                                                  "target": written}}
@@ -8650,8 +8649,6 @@ def test_problems_holds_a_reproduce_block_s_obtain_label_to_the_finding_s_own():
                    severity={"scale": "obtained", "returned": 1, "attempts": 1})
     assert "finding.reproduce.obtain: None is not the finding's obtain label, 'billing-api-key'" in findings.problems(crossed)
     assert findings.problems(doc) == []
-
-
 
 
 # The second look and _mcp_fuzz_same_server rebuilt a fuzz finding's server for its
@@ -9018,7 +9015,7 @@ def test_a_retest_entry_a_tester_wrote_is_refused(home):
 # A retest entry that meets its finding in a state no retest row
 # starts from (a candidate, or a finding dropped since the retest read it, as by a tester's rejection that landed between
 # the retest's read and its append) moves nothing and leaves the chain readable, as every verdict with no row does. It
-# was refused before the round, and the chain is append only, so one such entry stopped every read of the engagement.
+# was refused before, and the chain is append only, so one such entry stopped every read of the engagement.
 # The refusals of the lane, the reproduce hash and the scope hash stand.
 @pytest.mark.parametrize("status", ["candidate", "dropped"])
 def test_a_retest_entry_for_a_finding_that_is_not_verified_or_fixed_moves_nothing(home, status):
@@ -9223,7 +9220,7 @@ def test_the_replay_request_is_built_for_a_verified_or_fixed_finding_and_never_f
 
 # The tester's rejection drops a fixed finding as it
 # drops a verified one, so no retest replays it and a later retest entry moves it nothing, and every reader of the chain
-# reads it dropped. These failed before the round: no TRANSITIONS row left fixed by a rejection, so the finding stayed
+# reads it dropped. These failed before: no TRANSITIONS row left fixed by a rejection, so the finding stayed
 # fixed, a retest replayed it, and a reproduced retest made it verified while the report's signed lists read it dropped.
 
 
@@ -9271,3 +9268,510 @@ def test_a_retest_entry_of_a_finding_no_retest_row_starts_from_is_read_as_moving
     f = {"id": "F-" + "a" * 24, "lane": "web", "status": status}
     entry = {"seq": 9, "kind": "finding_retest_fixed", "data": {"finding": f["id"], "result": "fixed"}}
     assert findings._retest_readable(f, entry) is False
+
+
+# --- the capture lane's findings (plaintext login, weak TLS) -----------------------------------------------
+# A zeek parse record's traffic (parse.zeek_v1) gives one candidate of lane capture per kind, server address, port and
+# service. Each test below was red before: the finding schema has no capture lane and the lane table no capture
+# row, so collect reads no record's traffic and lists no capture finding, and knight.verify.capture does not exist.
+
+ZEEK_CORE = ROOT / "tests" / "fixtures" / "zeek" / "core.jsonl"
+# The address on the segment the capture calls were made for, and the corpus login Zeek's rows saw (core.jsonl).
+CAPTURE_TARGET = "192.0.2.10"
+CORPUS_USER, CORPUS_PASSWORD = "lab-user", "letmein-lab"
+# The length the source capture in these tests runs for, a stop_after word of the capture profile; the fresh capture runs
+# as long as its source (the table's `window: as the source`), so this names no length of the table's.
+CAPTURE_WINDOW = "duration:300"
+
+
+def capture_raw(hidden: bool = False) -> bytes:
+    """The core fixture's Zeek rows; with `hidden`, as Zeek's script prints them: the user name as <hidden>, no password."""
+    raw = ZEEK_CORE.read_text(encoding="utf-8")
+    if hidden:
+        raw = raw.replace(f'"username":"{CORPUS_USER}"', '"username":"<hidden>"').replace(f'"user":"{CORPUS_USER}"', '"user":"<hidden>"')
+        raw = raw.replace(f',"password":"{CORPUS_PASSWORD}"', "")
+    return raw.encode("utf-8")
+
+
+def captured(run_id="c1", *, recording=None, stop_after=CAPTURE_WINDOW, status="done", target=CAPTURE_TARGET,
+             sensor="sensor-a", keep="full", clock=0, ended="duration", sensor_addresses=None):
+    """A finished signed capture of the segment for `target`: its call_started entry, its sealed recording, its record and
+    its call entry, as the run loop writes them. The record's first and last packet times are the start's by the
+    sensor's clock, which runs `clock` seconds off Knight's. The recording is the call's evidence and is never opened; each
+    run's is its own bytes, as two real recordings never are the same, so a parse names its one capture."""
+    sealed.key(ENGAGEMENT)
+    started = audit.append(ENGAGEMENT, "call_started", {"call_id": f"{run_id}-capture", "run_id": run_id, "lane": "capture", "tool": "tshark",
+                                                        "plan": None, "daemon": None, "target": target, "address": target})
+    at = datetime.datetime.strptime(started["time"][:19], "%Y-%m-%dT%H:%M:%S") + datetime.timedelta(seconds=clock)
+    seen = at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    ev = run.store_evidence(ENGAGEMENT, recording if recording is not None else f"stand-in recording of {run_id}".encode())
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "capture", "tool": "tshark", "profile": None, "target": target,
+            "inputs": {"sensor": sensor, "keep": keep, "stop_after": stop_after}, "resolved_address": target}
+    kept = [{"link_type": 1, "snaplen": 262144, "packets": 40, "captured_bytes": 4000, "wire_bytes": 4000, "cut_packets": 0, "dropped": 0,
+             "first_seen": seen, "last_seen": seen, "capture_sha256": ev}] if status == "done" else None
+    res = run.Result(status, call, evidence_sha256=ev if status == "done" else None, captures=kept)
+    # The sensor interface's own addresses, as run.capture_facts writes them: the stand-in's none unless a test names them.
+    named = {"sensor_addresses": list(sensor_addresses or []),
+             "sensor_addresses_from": "test fixture" if sensor_addresses else "stand-in, not yet read from the wrapper"}
+    res.record = run.write_record(res, {"capture": {"sensor": sensor, "keep": keep, "guarded": False, "ended": ended, "tested": True, **named},
+                                        "start_entry": started["seq"]})
+    return last_call(), res
+
+
+def parsed(capture_entry, run_id="c1", *, raw=None, rows=None, status="done", target=CAPTURE_TARGET, reasons=None, end=None):
+    """A finished zeek parse of the capture `capture_entry` names: Zeek's rows through parse.zeek_v1 (or `rows` as given),
+    its record and its call entry, as the run loop writes them."""
+    raw = capture_raw() if raw is None else raw
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "capture", "tool": "zeek", "profile": None, "target": target,
+            "inputs": {"mode": "rows", "capture": capture_entry["data"]["evidence_sha256"]}, "resolved_address": target}
+    traffic = (parse.zeek_v1(raw) if rows is None else rows) if status == "done" else None
+    res = run.Result(status, call, evidence_sha256=ev, traffic=traffic, reasons=reasons or [])
+    res.record = run.write_record(res, {"zeek_end": end} if end is not None else {})
+    return last_call(), res
+
+
+def recorded(run_id="c1", *, clock=0, sensor="sensor-a", keep="full", sensor_addresses=None, **kw):
+    """A capture and its parse, the first look a capture finding comes from; the parse's chain entry."""
+    cap, _ = captured(run_id, clock=clock, sensor=sensor, keep=keep, sensor_addresses=sensor_addresses)
+    return parsed(cap, run_id, **kw)[0]
+
+
+def capture_by_kind():
+    return {(f["standards"]["type"], f["location"]["host"], f["location"]["port"]): f for f in findings.collect(ENGAGEMENT) if f["lane"] == "capture"}
+
+
+def test_a_capture_finding_validates(home):
+    """Failed before: the lane table has no capture row, so collect lists nothing from the record. A
+    real Zeek record of the corpus, through parse.zeek_v1, to findings that validate and that the judge accepts: the judge
+    names each one's kind and reproduces it on the same rows."""
+    from knight.verify import capture
+
+    zeek = recorded()
+    found = capture_by_kind()
+    assert sorted(found) == [("capture.plaintext_login", "198.51.100.20", 80), ("capture.plaintext_login", "198.51.100.21", 21),
+                             ("capture.weak_tls", "198.51.100.30", 443)]
+    rows = parse.zeek_v1(capture_raw())
+    for (_kind, address, port), f in found.items():
+        assert findings.problems(f) == [], f["id"]
+        assert (f["lane"], f["status"], f["basis"], f["target"]) == ("capture", "candidate", "derived", CAPTURE_TARGET)
+        assert f["found_by"] == {"lane": "capture", "tool": "zeek", "profile": None, "parser": "zeek_v1"}
+        assert f["location"] == {"url": f"tcp://{address}:{port}", "scheme": "tcp", "host": address, "port": port, "path": "/",
+                                 "path_truncated": False, "method": "OTHER", "param": None}
+        assert [s["chain_seq"] for s in f["sources"]] == [zeek["seq"]]
+        assert (f["evidence_excerpt"], f["attack"], f["reproduce"], f["verification"]) == (None, None, {}, None)
+        # The judge accepts it: it names the finding's kind, and the same rows show it again.
+        assert capture.kind_of(f) is not None
+        assert capture.judge(f, CAPTURE_WINDOW, rows, source_window=CAPTURE_WINDOW).result == "reproduced", f["id"]
+    http = found[("capture.plaintext_login", "198.51.100.20", 80)]
+    assert http["standards"] == {"type": "capture.plaintext_login", "service": "http", "cwe": 319, "side": "orig"}
+    assert http["severity"] == {"scale": "capture", "level": "high"}
+    assert http["title"] == "A login crossed this segment in plain text over http, to this server's address and port"
+    assert "exposed" not in json.dumps(list(found.values()))
+    assert http["id"] == findings.capture_finding_id(ENGAGEMENT, "plaintext_login", "198.51.100.20", 80, "http")
+    tls = found[("capture.weak_tls", "198.51.100.30", 443)]
+    assert tls["standards"] == {"type": "capture.weak_tls", "service": "ssl", "cwe": 326, "tls_version": "TLSv10", "cipher": "TLS_RSA_WITH_AES_128_CBC_SHA"}
+    assert tls["severity"] == {"scale": "capture", "level": "medium"}
+    # The same server in a later recording is the same finding, with one more source.
+    again = recorded("c2")
+    assert [s["chain_seq"] for s in capture_by_kind()[("capture.plaintext_login", "198.51.100.20", 80)]["sources"]] == [zeek["seq"], again["seq"]]
+    # The schema and the row hold a capture finding to its own shape.
+    broken = {
+        "a url of another port": {"location": {**http["location"], "url": "tcp://198.51.100.20:81"}},
+        "an http url": {"location": {**http["location"], "url": "http://198.51.100.20:80", "scheme": "http"}},
+        "a severity the table does not give": {"severity": {"scale": "capture", "level": "medium"}},
+        "a TLS word on a login": {"standards": {**http["standards"], "tls_version": "TLSv10"}},
+        "a hash of a host name": {"standards": {**http["standards"], "host_sha256": "a" * 64}},
+        "another CWE than the table's": {"standards": {**http["standards"], "cwe": 326}},
+        "an id of another server": {"id": findings.capture_finding_id(ENGAGEMENT, "plaintext_login", "198.51.100.21", 80, "http")},
+        "a basis Knight did not read": {"basis": "observed"},
+        "a strong session": {**tls, "standards": {**tls["standards"], "tls_version": "TLSv12", "cipher": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"}},
+    }
+    for name, change in broken.items():
+        base = tls if name == "a strong session" else http
+        assert findings.problems({**base, **change}), name
+    # Capture has no not_reproduced, and the schema holds a capture finding to that.
+    assert findings.problems({**http, "status": "dropped", "verification": {"result": "not_reproduced", "by": dict(VERIFIER), "time": "2026-12-25T10:00:00Z",
+                                                                            "chain_seq": 99, "evidence_sha256": "e" * 64, "reason": "gone"}})
+    # A web finding keeps its http location: the tcp scheme is the capture lane's alone.
+    scan()
+    web_finding = next(f for f in findings.collect(ENGAGEMENT) if f["lane"] == "web")
+    assert findings.problems({**web_finding, "location": {**web_finding["location"], "scheme": "tcp"}})
+
+
+def test_a_plaintext_credential_findings_value_reaches_loot_alone(home):
+    """Failed before: no capture row, so no finding to look at. A login's value has one home:
+    the sealed recording, which only the engagement's private key opens, as a loot object is kept. zeek_v1 keeps the fact
+    and never the value, so no record holds a value to scrub and no loot object is written: the finding, the run records,
+    the chain and the listing hold neither the corpus user name nor its password, nor the SHA-256 of either, even from a
+    parse whose raw output held both."""
+    recording = f"USER {CORPUS_USER}\r\nPASS {CORPUS_PASSWORD}\r\n".encode()
+    cap, cap_res = captured("c1", recording=recording)
+    zeek, zeek_res = parsed(cap, "c1", raw=capture_raw(hidden=True))
+    _cap2, _ = captured("c2", recording=recording + b"again")
+    open_rows, _ = parsed(_cap2, "c2")
+    found = [f for f in findings.collect(ENGAGEMENT) if f["lane"] == "capture"]
+    assert {f["standards"]["type"] for f in found} == {"capture.plaintext_login", "capture.weak_tls"}
+    secrets = [CORPUS_USER, CORPUS_PASSWORD, *(hashlib.sha256(v.encode()).hexdigest() for v in (CORPUS_USER, CORPUS_PASSWORD))]
+    reader = records.open(ENGAGEMENT)
+    held = {
+        "the findings": json.dumps(found),
+        "the chain": audit.read_text(ENGAGEMENT) or "",
+        "the capture's record": json.dumps(reader.read_record(cap["data"])),
+        "the hidden parse's record": json.dumps(reader.read_record(zeek["data"])),
+        "the plain parse's record": json.dumps(reader.read_record(open_rows["data"])),
+        "the listing": "\n".join(line for f in found for line in findings.LANES["capture"].listing(f)),
+    }
+    for where, text in held.items():
+        for secret in secrets:
+            assert secret not in text, (where, secret[:8])
+    # The one place the value is: the sealed recording, opened with the engagement's key.
+    assert CORPUS_PASSWORD.encode() in sealed.evidence_bytes(ENGAGEMENT, cap["data"]["evidence_sha256"])
+    # No loot object is written for it: nothing a record holds carries the value to scrub.
+    loot_folder = records.loot_dir(ENGAGEMENT)
+    assert not loot_folder.exists() or not any(loot_folder.iterdir())
+    # And no file of the engagement holds either value in plain text on disk: the recording and the records are sealed.
+    for path in records.engagement_dir(ENGAGEMENT).rglob("*"):
+        if path.is_file():
+            data = path.read_bytes()
+            assert CORPUS_PASSWORD.encode() not in data and CORPUS_USER.encode() not in data, path.name
+
+
+def test_a_login_from_a_knight_container_or_inside_an_engagement_call_to_that_server_makes_no_candidate(home):
+    """Failed before: no capture row. A login whose client is at an address a Knight
+    call's guard gave its tool is Knight's own, and so is one whose time falls inside one of the engagement's own calls to
+    that server: neither is a candidate, and neither is a weak session so seen."""
+    sealed.key(ENGAGEMENT)
+    rows = parse.zeek_v1(capture_raw())
+    started = audit.append(ENGAGEMENT, "call_started", {"call_id": "k1", "run_id": "k1", "lane": "web", "tool": "zap", "plan": None, "daemon": None,
+                                                        "target": "198.51.100.20", "address": "198.51.100.20",
+                                                        "deadline": "2999-01-01T00:00:00Z"})
+    during = started["time"][:19] + "Z"
+    # The http login at the time the web call to its server was running; the ftp login and the TLS session as recorded.
+    inside = [dict(r, seen=during) if r["resp_address"] == "198.51.100.20" else r for r in rows]
+    recorded("c1", rows=inside)
+    kinds = sorted(capture_by_kind())
+    assert kinds == [("capture.plaintext_login", "198.51.100.21", 21), ("capture.weak_tls", "198.51.100.30", 443)]
+    # The same login before any call of the engagement started is no call's: a candidate.
+    recorded("c2", rows=rows)
+    assert ("capture.plaintext_login", "198.51.100.20", 80) in capture_by_kind()
+    own = findings.capture_own(audit.entries(ENGAGEMENT), audit.entries(ENGAGEMENT)[-1]["seq"] + 1)
+    assert findings.capture_ours(inside[4], own) and not findings.capture_ours(rows[4], own)
+
+
+def test_a_row_from_a_knight_containers_address_is_knights_own_only_while_its_call_runs(home):
+    """Failed before: no capture row. The client of every core row is 192.0.2.10. A call whose guard
+    gave its tool that address makes a row Knight's own while it runs, and not for ever: the same rows seen before the
+    call started are candidates, since a client whose network uses Knight's range loses no finding outside our calls.
+    Each recording whose rows were left out as Knight's own says how many, so none is left out in silence."""
+    sealed.key(ENGAGEMENT)
+    started = audit.append(ENGAGEMENT, "call_started", {"call_id": "k1", "run_id": "k1", "lane": "web", "tool": "zap", "plan": None, "daemon": None,
+                                                        "target": SCAN["target"], "address": APPROVED, "source": {"address": CAPTURE_TARGET, "reason": None}})
+    ev = run.store_evidence(ENGAGEMENT, b"{}")
+    own = run.Result("done", {**SCAN, "run_id": "k1", "resolved_address": APPROVED}, evidence_sha256=ev, alerts=[])
+    run.write_record(own, {"origin": {"scheme": "http", "port": 3000}, "source_address": CAPTURE_TARGET, "start_entry": started["seq"]})
+    during = started["time"][:19] + "Z"
+    inside = recorded("c1", rows=[dict(r, seen=during) for r in parse.zeek_v1(capture_raw())])
+    assert capture_by_kind() == {}
+    facts = sum(1 for r in parse.zeek_v1(capture_raw()) if r["kind"] == "login" or (r["kind"] == "ssl"))
+    assert findings.capture_set_aside(ENGAGEMENT) == [(inside["data"]["record"], inside["seq"], findings.CAPTURE_OWN_LEFT, facts)]
+    # A recording whose every login and weak session was left out as Knight's own makes the lane hold
+    # something, so today's renderer refuses a report over it, and knight ci is not green over logins no finding names.
+    assert findings.held_by_lane(ENGAGEMENT, {"capture"}) == {"capture": 1}
+    # The same rows as the recording holds them, before the call started: no call of ours ran then.
+    recorded("c2")
+    assert sorted(capture_by_kind()) == [("capture.plaintext_login", "198.51.100.20", 80), ("capture.plaintext_login", "198.51.100.21", 21),
+                                         ("capture.weak_tls", "198.51.100.30", 443)]
+
+
+@pytest.mark.parametrize("late", [120, -120])
+def test_a_capture_whose_sensor_clock_differs_from_knights_yields_no_candidate_and_says_so(home, capsys, late):
+    """Failed before: no capture row. Knight's own logins are told apart by time, which compares the
+    sensor's clock with Knight's. The same rows, with the sensor's clock 120 seconds late (or early), lie outside the
+    capture call by more than the table's margin: the two clocks do not agree, so the capture yields no candidate, and
+    knight findings says so in fixed words, never in silence. Within the margin they agree, and the rows are judged."""
+    zeek = recorded("c1", clock=-late)
+    assert capture_by_kind() == {}
+    ((name, seq, said, left),) = findings.capture_set_aside(ENGAGEMENT)
+    # The call entry may fall a second after its start, so a late end reads 119 or 120 seconds off.
+    off = int(said.rsplit(" by ", 1)[1].split()[0])
+    assert (name, seq, left) == (zeek["data"]["record"], zeek["seq"], 0) and abs(late) - 1 <= off <= abs(late)
+    assert said == findings.CAPTURE_CLOCK_OFF.format(seconds=off)
+    # A weak session is set aside with the logins, and the words say both.
+    assert said.startswith("logins or weak sessions were seen and not judged: ")
+    assert cli.main(["findings", ENGAGEMENT]) == 1
+    assert f"set aside: record {zeek['data']['record']}: {said}" in capsys.readouterr().out
+    # The recording set aside counts as the lane holding something, so a renderer that leaves the
+    # lane out is refused for it (report.unprinted), and not made green over logins nobody judged.
+    assert findings.held_by_lane(ENGAGEMENT, {"capture"}) == {"capture": 1}
+    recorded("c2", clock=3)
+    assert len(capture_by_kind()) == 3
+
+
+def test_a_login_to_a_server_the_scope_flags_as_a_decoy_is_marked(home, capsys, monkeypatch):
+    """Failed before: no capture row. The login crossed the wire, so the finding stands, and a server
+    the signed scope flags as a decoy is marked in words in knight findings, read from the scope in force; with no scope
+    given, a line says the decoys were not checked."""
+    recorded("c1")
+    found = capture_by_kind()
+    decoyed = {"engagement": ENGAGEMENT, "flagged_decoys": ["198.51.100.20"], "resolved": {}}
+    assert [k for k, f in sorted(found.items()) if findings.capture_decoy(f, decoyed)] == [("capture.plaintext_login", "198.51.100.20", 80)]
+    assert findings.capture_decoy(found[("capture.plaintext_login", "198.51.100.20", 80)], {"flagged_decoys": ["198.51.100.0/24"]})
+    assert not findings.capture_decoy(found[("capture.plaintext_login", "198.51.100.20", 80)], {"flagged_decoys": []})
+    assert cli.main(["findings", ENGAGEMENT]) == 0
+    assert cli.DECOYS_NOT_CHECKED in capsys.readouterr().out
+    # Beside --json the line that says no scope was given goes to stderr, not nowhere.
+    assert cli.main(["findings", ENGAGEMENT, "--json"]) == 0
+    assert cli.DECOYS_NOT_CHECKED in capsys.readouterr().err
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub, read_only=False: decoyed)
+    assert cli.main(["findings", ENGAGEMENT, "--scope", "scope.yaml", "--pub", "key.pub"]) == 0
+    out = capsys.readouterr().out
+    assert out.count(findings.CAPTURE_DECOY) == 1 and cli.DECOYS_NOT_CHECKED not in out
+    # And beside --json the mark goes to stderr, naming its finding.
+    assert cli.main(["findings", ENGAGEMENT, "--json", "--scope", "scope.yaml", "--pub", "key.pub"]) == 0
+    marked = found[("capture.plaintext_login", "198.51.100.20", 80)]["id"]
+    assert capsys.readouterr().err.count(f"finding {marked}: {findings.CAPTURE_DECOY}") == 1
+
+
+def test_the_chain_is_read_once_for_every_parse_record_one_collect_reads(home, monkeypatch):
+    """Failed before: no capture row. Recordings with logins in them, one collect: the capture build
+    reads and checks the chain once, through the collect's one reader, not once for each record. So a collect over four
+    such records reads the chain as often as one over two."""
+    read: list[str] = []
+    real = records.chain
+    monkeypatch.setattr(records, "chain", lambda engagement: read.append(engagement) or real(engagement))
+
+    def reads() -> int:
+        del read[:]
+        assert len(capture_by_kind()) == 3
+        return len(read)
+
+    recorded("c1")
+    recorded("c2")
+    reads()  # the home's first read of a sealed record reads the chain once more, for the key it opens (records._keys)
+    two = reads()
+    recorded("c3")
+    recorded("c4")
+    assert reads() == two
+
+
+def test_no_capture_finding_holds_a_hash_of_target_text(home):
+    """Failed before: no capture row. zeek_v1 keeps host names, URLs, queries and server names as SHA-256 hashes;
+    each is a hash of target text, and a short one is guessable, so they stay in the run record. No finding holds one,
+    nor Zeek's uid, nor a time, nor the hash of the corpus login's values."""
+    recorded()
+    rows = parse.zeek_v1(capture_raw())
+    target_hashes = {r[k] for r in rows for k in ("host_sha256", "uri_sha256", "server_name_sha256", "query_sha256") if r.get(k)}
+    assert target_hashes
+    found = [f for f in findings.collect(ENGAGEMENT) if f["lane"] == "capture"]
+    assert found
+    for f in found:
+        text = json.dumps({k: v for k, v in f.items() if k != "sources"})
+        for h in target_hashes | {hashlib.sha256(v.encode()).hexdigest() for v in (CORPUS_USER, CORPUS_PASSWORD)}:
+            assert h not in json.dumps(f), (f["id"], h[:8])
+        for word in ("uid", "seen", "_sha256", *(r["uid"] for r in rows)):
+            assert word not in text, (f["id"], word)
+        # The sources name the record and its evidence alone: hashes of Knight's own record and of Zeek's whole output.
+        assert set(f["sources"][0]) == {"run_id", "chain_seq", "record", "record_sha256", "evidence_sha256", "resolved_address"}
+
+
+def test_a_quiet_start_does_not_hide_a_slow_sensor_clock_so_knights_own_login_stays_knights(home, monkeypatch):
+    """Its worked example. Failed before: no capture row; and on the first code the login below was
+    the client's. The capture call starts at 10:00:00 by Knight's clock and ends at 10:05:00. The sensor is 40 seconds
+    slow, and the segment is quiet until our own scan, which starts at 10:01:00 and signs in to 198.51.100.20 at 10:01:02:
+    the sensor writes 10:00:20 and 10:00:22. Both lie inside the capture call, so the clocks agree within the margin, but
+    the packets bound the sensor's offset only to the range from 10:00:22 less 10:05:00 to 10:00:20 less 10:00:00. Our
+    scan's window, widened by that range and the margin, holds the login: it is Knight's own and no candidate, and the
+    recording says one row was left out as Knight's own."""
+    clock = ["2030-01-01T09:59:00.000000Z"]
+    monkeypatch.setattr(audit, "_now", lambda: clock[0])
+    sealed.key(ENGAGEMENT)
+    clock[0] = "2030-01-01T10:00:00.000000Z"
+    started = audit.append(ENGAGEMENT, "call_started", {"call_id": "c1-capture", "run_id": "c1", "lane": "capture", "tool": "tshark", "plan": None,
+                                                        "daemon": None, "target": CAPTURE_TARGET, "address": CAPTURE_TARGET})
+    clock[0] = "2030-01-01T10:01:00.000000Z"
+    audit.append(ENGAGEMENT, "call_started", {"call_id": "k1", "run_id": "k1", "lane": "web", "tool": "zap", "plan": None, "daemon": None,
+                                              "target": "198.51.100.20", "address": "198.51.100.20", "deadline": "2030-01-01T10:02:00Z"})
+    clock[0] = "2030-01-01T10:05:00.000000Z"
+    ev = run.store_evidence(ENGAGEMENT, b"a quiet recording")
+    call = {"engagement": ENGAGEMENT, "run_id": "c1", "lane": "capture", "tool": "tshark", "profile": None, "target": CAPTURE_TARGET,
+            "inputs": {"sensor": "sensor-a", "keep": "full", "stop_after": CAPTURE_WINDOW}, "resolved_address": CAPTURE_TARGET}
+    kept = [{"link_type": 1, "snaplen": 262144, "packets": 40, "captured_bytes": 4000, "wire_bytes": 4000, "cut_packets": 0, "dropped": 0,
+             "first_seen": "2030-01-01T10:00:20Z", "last_seen": "2030-01-01T10:00:22Z", "capture_sha256": ev}]
+    run.write_record(run.Result("done", call, evidence_sha256=ev, captures=kept),
+                     {"capture": {"sensor": "sensor-a", "keep": "full", "guarded": False, "ended": "duration", "tested": True}, "start_entry": started["seq"]})
+    cap = last_call()
+    clock[0] = "2030-01-01T10:05:10.000000Z"
+    rows = [dict(r, seen="2030-01-01T10:00:22Z") for r in parse.zeek_v1(capture_raw())]
+    zeek, _ = parsed(cap, "c1", rows=rows)
+    assert sorted(capture_by_kind()) == [("capture.plaintext_login", "198.51.100.21", 21), ("capture.weak_tls", "198.51.100.30", 443)]
+    assert findings.capture_set_aside(ENGAGEMENT) == [(zeek["data"]["record"], zeek["seq"], findings.CAPTURE_OWN_LEFT, 1)]
+    entries = audit.entries(ENGAGEMENT)
+    assert findings.capture_drift(entries, cap, records.open(ENGAGEMENT).read_record(cap["data"])) == (-278, 20)
+
+
+def test_a_login_no_server_answered_on_makes_no_candidate_and_is_said(home):
+    """A login counts only where the server answered on that connection. Failed before: any host on the segment could
+    make a high plaintext_login at any server address from one
+    side's bytes alone. The read's own stream: one ftp row whose user is <hidden> and that holds no reply code, its login
+    record, and a conn row of the same connection whose responder sent nothing. No candidate stands, and knight findings
+    and the report count the login left out."""
+    raw = "\n".join([
+        json.dumps({"_path": "conn", "ts": 1797951605.0, "uid": "CfTpAb1c2d3e4f5g6", "id.orig_h": "192.0.2.66", "id.orig_p": 49300,
+                    "id.resp_h": "198.51.100.21", "id.resp_p": 21, "proto": "tcp", "conn_state": "S0", "orig_bytes": 40, "resp_bytes": 0}),
+        json.dumps({"_path": "ftp", "ts": 1797951605.0, "uid": "CfTpAb1c2d3e4f5g6", "id.orig_h": "192.0.2.66", "id.orig_p": 49300,
+                    "id.resp_h": "198.51.100.21", "id.resp_p": 21, "user": "<hidden>", "password": "<hidden>", "command": "PASS"}),
+        '{"_path":"knight_end","rows":2,"packets":3,"violations":0,"gaps":0}']) + "\n"
+    rows = parse.zeek_v1(raw.encode())
+    assert [r["kind"] for r in rows] == ["conn", "ftp", "login"]
+    zeek = recorded("c1", rows=rows)
+    assert capture_by_kind() == {}
+    assert findings.capture_set_aside(ENGAGEMENT) == [(zeek["data"]["record"], zeek["seq"], findings.CAPTURE_UNANSWERED_LEFT, 1)]
+    # The core recording's logins, the servers having answered on each connection, stand as before.
+    recorded("c2")
+    assert ("capture.plaintext_login", "198.51.100.21", 21) in capture_by_kind()
+
+
+# The names of hosts outside the signed scope that core.jsonl's rows hold: a DNS query name, an HTTP host and path, and a
+# TLS server name. Zeek's rows keep them in the sealed evidence, and zeek_v1 keeps them as hashes in the sealed record.
+OUTSIDE_NAMES = ("intranet.example.test", "Intranet.Example.Test", "legacy.example.test", "/admin/users", "/admin/")
+
+
+@pytest.mark.parametrize("end", [["198.51.100.21"], ["192.0.2.10"]], ids=["the-server-side", "the-client-side"])
+def test_a_login_with_an_end_at_the_sensors_own_address_is_set_aside_and_counted_never_a_finding(home, capsys, end):
+    """The rule, not a filter. Failed before:
+    the machine a local sensor belongs to was set aside only inside one of this engagement's calls, so its own traffic
+    made findings. The capture's record now names the sensor interface's own addresses, and a row with an end at one of
+    them is Knight's own at any time, with no call of ours at all here: never a finding, and counted aloud in knight
+    findings and in held_by_lane, so the lane holds something and today's renderer refuses."""
+    zeek = recorded("c1", sensor_addresses=end)
+    found = capture_by_kind()
+    rows = parse.zeek_v1(capture_raw())
+    machine = sum(1 for r in rows if findings._capture_kind(r) is not None and end[0] in (r["orig_address"], r["resp_address"]))
+    assert machine and all(end[0] not in (k[1],) for k in found)
+    if end == ["192.0.2.10"]:
+        assert found == {}
+    assert (zeek["data"]["record"], zeek["seq"], findings.CAPTURE_SENSOR_LEFT, machine) in findings.capture_set_aside(ENGAGEMENT)
+    # held_by_lane counts the lane's findings and each record set aside: here the findings left standing and this record.
+    assert findings.held_by_lane(ENGAGEMENT, {"capture"}) == {"capture": len(found) + 1}
+    cli.main(["findings", ENGAGEMENT])
+    assert f"set aside: record {zeek['data']['record']}: {findings.CAPTURE_SENSOR_LEFT}: {machine}" in capsys.readouterr().out
+
+
+def test_a_record_whose_last_row_states_violations_or_gaps_says_how_many_violations_and_gaps(home, capsys):
+    """Failed before: the last row's counts said nothing to anyone. A parse record
+    whose last row states protocol violations or stream gaps (run.py keeps them as `zeek_end`) is said in knight findings,
+    with the count, whether or not a login was read on it; a record with none says nothing. Failed before: the words
+    said connections, and one connection can hold many of both, so they say what is
+    counted."""
+    assert findings.CAPTURE_NOT_WHOLE == "protocol violations and stream gaps, on whose connections a login may be missed"
+    zeek = recorded("c1", end={"rows": 8, "packets": 40, "violations": 2, "gaps": 1})
+    recorded("c2", end={"rows": 8, "packets": 40, "violations": 0, "gaps": 0})
+    assert findings.capture_set_aside(ENGAGEMENT) == [(zeek["data"]["record"], zeek["seq"], findings.CAPTURE_NOT_WHOLE, 3)]
+    cli.main(["findings", ENGAGEMENT])
+    assert f"set aside: record {zeek['data']['record']}: {findings.CAPTURE_NOT_WHOLE}: 3" in capsys.readouterr().out
+
+
+def test_the_names_of_hosts_outside_the_scope_reach_no_finding_and_no_listing(home, capsys):
+    """Such names are printed nowhere, and stay in the sealed record alone.
+    Failed before for want of a test: no line held the rule. The DNS name, the HTTP host and path and the
+    TLS server name core.jsonl holds, and the SHA-256 of each as zeek_v1 keeps it, reach no finding, no knight findings
+    line and no --json output, while the sealed record keeps the hashes."""
+    zeek = recorded("c1")
+    found = [f for f in findings.collect(ENGAGEMENT) if f["lane"] == "capture"]
+    assert found
+    rows = parse.zeek_v1(capture_raw())
+    hashes = {r[k] for r in rows for k in ("host_sha256", "uri_sha256", "server_name_sha256", "query_sha256") if r.get(k)}
+    assert hashes <= {v for r in records.open(ENGAGEMENT).read_record(zeek["data"])["traffic"] for v in r.values()}
+    cli.main(["findings", ENGAGEMENT])
+    listed = capsys.readouterr().out
+    cli.main(["findings", ENGAGEMENT, "--json"])
+    as_json = capsys.readouterr().out
+    for where, text in (("the findings", json.dumps(found)), ("knight findings", listed), ("knight findings --json", as_json)):
+        for word in (*OUTSIDE_NAMES, *hashes):
+            assert word.lower() not in text.lower(), (where, word[:16])
+
+
+def test_a_capture_candidate_left_to_a_person_says_that_a_rejection_is_for_good(home):
+    """Failed before:
+    report section 6 said of a capture candidate with no verdict that "a person closes a capture finding", and nothing of
+    what a rejection does."""
+    from knight import report
+    from knight.verify import capture
+
+    recorded("c1")
+    f = next(g for g in findings.collect(ENGAGEMENT) if g["lane"] == "capture")
+    why, cited = report._capture_why_candidate(f, [], report.RENDERER)
+    assert cited == [] and "a person closes it" not in why and "a person closes a capture finding" not in why
+    assert "no later call brings back a finding a person rejected" in why and why.endswith(capture.REJECT_FOR_GOOD)
+
+
+def test_set_aside_words_say_what_the_recording_shows_and_a_row_is_counted_in_one_line(home):
+    """Failed before: "no server answered" said more than a recording knows,
+    since a sensor that sees one direction alone shows a real login with no answer too; and a login with no answer inside
+    one of our calls was counted twice, as unanswered and again as Knight's own. Now the words say what the recording
+    shows, and each row stands in the first line that takes it, as candidates_capture leaves it."""
+    from knight.verify import capture
+
+    for words in (findings.CAPTURE_UNANSWERED_LEFT, capture.UNANSWERED):
+        assert "no server answered" not in words and "answered nothing" not in words and "shows no answer from the server" in words
+    sealed.key(ENGAGEMENT)
+    started = audit.append(ENGAGEMENT, "call_started", {"call_id": "k1", "run_id": "k1", "lane": "web", "tool": "zap", "plan": None, "daemon": None,
+                                                        "target": "198.51.100.21", "address": "198.51.100.21",
+                                                        "deadline": "2999-01-01T00:00:00Z"})
+    during = started["time"][:19] + "Z"
+    raw = "\n".join([
+        json.dumps({"_path": "conn", "ts": 1797951605.0, "uid": "CfTpAb1c2d3e4f5g6", "id.orig_h": "192.0.2.66", "id.orig_p": 49300,
+                    "id.resp_h": "198.51.100.21", "id.resp_p": 21, "proto": "tcp", "conn_state": "S0", "orig_bytes": 40, "resp_bytes": 0}),
+        json.dumps({"_path": "ftp", "ts": 1797951605.0, "uid": "CfTpAb1c2d3e4f5g6", "id.orig_h": "192.0.2.66", "id.orig_p": 49300,
+                    "id.resp_h": "198.51.100.21", "id.resp_p": 21, "user": "<hidden>", "password": "<hidden>", "command": "PASS"}),
+        '{"_path":"knight_end","rows":2,"packets":3,"violations":0,"gaps":0}']) + "\n"
+    rows = [dict(r, seen=during) for r in parse.zeek_v1(raw.encode())]
+    zeek = recorded("c1", rows=rows)
+    own = findings.capture_own(audit.entries(ENGAGEMENT), zeek["seq"])
+    (login,) = [r for r in rows if r["kind"] == "login"]
+    assert findings.capture_ours(login, own)
+    assert capture_by_kind() == {}
+    assert findings.capture_set_aside(ENGAGEMENT) == [(zeek["data"]["record"], zeek["seq"], findings.CAPTURE_UNANSWERED_LEFT, 1)]
+
+
+def test_held_by_lane_hands_its_reader_on_to_the_capture_count(home, monkeypatch):
+    """Failed before: held_by_lane opened the records
+    once and capture_set_aside opened them again. The reader the loop opened is handed on."""
+    recorded("c1")
+    handed = []
+    real = findings.capture_set_aside
+
+    def counting(engagement, upto=None, reader=None):
+        handed.append(reader)
+        return real(engagement, upto, reader)
+
+    monkeypatch.setattr(findings, "capture_set_aside", counting)
+    assert findings.held_by_lane(ENGAGEMENT, {"capture"})
+    assert len(handed) == 1 and isinstance(handed[0], records.Reader)
+
+
+def test_a_capture_finding_says_while_the_sensor_machines_own_addresses_are_not_known(home, capsys):
+    """Failed before: while the capture record's `sensor_addresses_from` is the
+    stand-in (run.SENSOR_ADDRESSES_STAND_IN), capture_sensor takes no address and the sensor machine's own traffic is not
+    set aside, and nothing a person reads said so. Each finding of such a capture now carries one clause, in knight
+    findings and beside --json on stderr; a finding of a capture whose record names its addresses carries none."""
+    # Failed before: the clause spoke of a login on a weak session's line too. It
+    # speaks of the machine's traffic, true of both kinds.
+    assert findings.CAPTURE_SENSOR_UNKNOWN.endswith("so that machine's own traffic may stand here") and "login" not in findings.CAPTURE_SENSOR_UNKNOWN
+    recorded("c1")
+    first = capture_by_kind()
+    rows = findings.collect(ENGAGEMENT)
+    assert findings.capture_sensor_unknown(ENGAGEMENT, rows) == {f["id"] for f in first.values()}
+    assert cli.main(["findings", ENGAGEMENT]) == 0
+    assert capsys.readouterr().out.count(findings.CAPTURE_SENSOR_UNKNOWN) == len(first)
+    assert cli.main(["findings", ENGAGEMENT, "--json"]) == 0
+    err = capsys.readouterr().err
+    assert all(f"finding {f['id']}: {findings.CAPTURE_SENSOR_UNKNOWN}" in err for f in first.values())
+
+
+def test_a_capture_whose_record_names_the_sensors_addresses_carries_no_such_clause(home):
+    """The other side: addresses read from the machine (here the test fixture's) make no clause."""
+    recorded("c1", sensor_addresses=["10.20.0.2"])
+    rows = findings.collect(ENGAGEMENT)
+    assert [f for f in rows if f["lane"] == "capture"] and findings.capture_sensor_unknown(ENGAGEMENT, rows) == set()

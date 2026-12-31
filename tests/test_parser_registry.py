@@ -8,6 +8,11 @@ import json
 import re
 from pathlib import Path
 
+import directoryline
+import githuborg
+import githubrepos
+import jwtline
+import kubescapeout
 import pytest
 import reapieces
 import yaml
@@ -42,6 +47,8 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
         "pyrit_attack_v1": "pyrit_turns",
         "invoke_atomic_v1": "atomic_runs",
         "signin_v1": "signins",
+        "oidcflow_v1": "sign_in_walks",
+        "directory_paths_v1": "directory_paths",
         "confirm_v1": "confirm_results",
         "api_map_v1": "api_endpoints",
         "swap_v1": "swaps",
@@ -59,6 +66,14 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
         "ghidra_json_v1": "re_functions",
         "rea_evidence_v1": "re_overviews",
         "rea_pieces_v1": "re_pieces",
+        "caldera_import_v1": "caldera_steps",
+        "jwt_tool_v1": "jwt_checks",
+        "jwt_offline_v1": "jwt_keys",
+        "tshark_v1": "captures",
+        "zeek_v1": "traffic",
+        "github_org_v1": "cloud_settings",
+        "github_repos_v1": "cloud_repositories",
+        "kubescape_json_v1": "cluster_controls",
     }
     entries = parsers.REGISTRY.items()
     assert all(e.kind in ("tool", "osint", "sensor") and e.name == n for n, e in entries)
@@ -71,10 +86,10 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
     # existed: the registry named eight tool parsers.
     agent = parsers.REGISTRY["agent_platform_v1"]
     assert (agent.kind, agent.function, agent.record_field, agent.family) == ("tool", parse.agent_platform_v1, "platforms", "platforms")
-    # PyRIT's records go to their own field as well (M5 PR2 2.6), which failed before the parser existed.
+    # PyRIT's records go to their own field as well, which failed before the parser existed.
     pyrit = parsers.REGISTRY["pyrit_attack_v1"]
     assert (pyrit.kind, pyrit.function, pyrit.record_field, pyrit.family) == ("tool", parse.pyrit_attack_v1, "pyrit_turns", "pyrit")
-    # The invoke-atomic execution log's row goes to its own field too (M6 PR1 1.4), which failed before the parser existed.
+    # The invoke-atomic execution log's row goes to its own field too, which failed before the parser existed.
     atomic = parsers.REGISTRY["invoke_atomic_v1"]
     assert (atomic.kind, atomic.function, atomic.record_field, atomic.family) == ("tool", parse.invoke_atomic_v1, "atomic_runs", "atomic_runs")
     # The re-identify tool's one object goes to its own field as well, which failed before the parser existed.
@@ -86,6 +101,64 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
     # REA's overview goes to its own field as well, which failed before the parser existed.
     rea = parsers.REGISTRY["rea_evidence_v1"]
     assert (rea.kind, rea.function, rea.record_field, rea.family) == ("tool", parse.rea_evidence_v1, "re_overviews", "rea")
+    # A Caldera operation's event logs go to their own field, which failed before the parser existed.
+    caldera = parsers.REGISTRY["caldera_import_v1"]
+    assert (caldera.kind, caldera.function, caldera.record_field, caldera.family) == ("tool", parse.caldera_import_v1, "caldera_steps", "caldera")
+    # nuclei's matches go to their own field, which failed before the parser existed.
+    nuclei = parsers.REGISTRY["nuclei_jsonl_v1"]
+    assert (nuclei.kind, nuclei.function, nuclei.record_field, nuclei.family) == ("tool", parse.nuclei_jsonl_v1, "nuclei_matches", "nuclei")
+    # What a cloud provider said of an account goes to its own field, which failed before the parser existed.
+    cloud = parsers.REGISTRY["github_org_v1"]
+    assert (cloud.kind, cloud.function, cloud.record_field, cloud.family) == ("tool", parse.github_org_v1, "cloud_settings", "github_org")
+    # And what it said of the account's repositories to another, so no list of one kind is read as the other's.
+    each = parsers.REGISTRY["github_repos_v1"]
+    assert (each.kind, each.function, each.record_field, each.family) == ("tool", parse.github_repos_v1, "cloud_repositories", "github_repos")
+    # What Knight's jwt_tool wrapper reports goes to its own field as well, which failed before the parser
+    # existed: never assets, which the port inventory and the graph read.
+    jwt = parsers.REGISTRY["jwt_tool_v1"]
+    assert (jwt.kind, jwt.function, jwt.record_field, jwt.family) == ("tool", parse.jwt_tool_v1, "jwt_checks", "jwt_tool")
+    # The one line of the wrapper's offline mode goes to a field of its own, which failed before the parser
+    # existed: it holds no request, so no reader of jwt_checks may meet it.
+    offline = parsers.REGISTRY["jwt_offline_v1"]
+    assert (offline.kind, offline.function, offline.record_field, offline.family) == ("tool", parse.jwt_offline_v1, "jwt_keys", "jwt_tool")
+
+
+def test_jwt_tool_v1_declares_its_attack_as_tight_as_the_closed_words_and_its_hashes_to_their_shape():
+    # The parent holds a jwt record to its declaration as well as the parser, so an attack one character
+    # past the longest word, or a hash that is empty or 64 characters of anything, is Knight's own fault and refused.
+    from knight import parsers
+
+    fields = parsers.FIELDS["jwt_tool_v1"]
+    assert fields["attack"].cap == max(len(word) for word in parse.JWT_ATTACKS)
+    assert fields["response_sha256"].hex64 and fields["forged_jwt_sha256"].hex64
+    record = parse.jwt_tool_v1((FIXTURES / "jwt_tool" / "written.jsonl").read_bytes())[0]
+    parsers.check_records("jwt_tool_v1", [record])
+    longest = max(len(word) for word in parse.JWT_ATTACKS)
+    for key, value, words in (("attack", "x" * (longest + 1), "longer than its cap"),
+                              ("response_sha256", "z" * 64, "not 64 lower-case hexadecimal"),
+                              ("forged_jwt_sha256", "", "not 64 lower-case hexadecimal")):
+        with pytest.raises(parsers.FieldError, match=words):
+            parsers.check_records("jwt_tool_v1", [{**record, key: value}])
+
+
+def test_jwt_offline_v1_declares_an_algorithm_word_and_true_false_or_null_and_has_no_place_for_the_word():
+    # The declaration is the parent's own hold on the record, so a word, its hash or any other
+    # key a changed parser added is Knight's own fault and refused, and the algorithm is no longer than the closed words.
+    from knight import parsers
+
+    fields = parsers.FIELDS["jwt_offline_v1"]
+    assert set(fields) == {"alg", "found", "basis"}
+    longest = max(len(word) for word in parse.JWT_OFFLINE_ALGS)
+    assert fields["alg"].cap == longest
+    (record,) = parse.jwt_offline_v1(jwtline.line("HS256", "secret"))
+    parsers.check_records("jwt_offline_v1", [record])
+    # Null is said of a token no key was tried for, which failed before: found was true or false alone.
+    parsers.check_records("jwt_offline_v1", parse.jwt_offline_v1(jwtline.line("other")))
+    for changed in ({**record, "word": "secret"}, {**record, "word_sha256": hashlib.sha256(b"secret").hexdigest()}, {**record, "salt": jwtline.SALT},
+                    {**record, "alg": "x" * (longest + 1)}, {**record, "found": "secret"}, {**record, "found": 1}):
+        with pytest.raises(parsers.FieldError) as refused:
+            parsers.check_records("jwt_offline_v1", [changed])
+        assert "secret" not in str(refused.value)
 
 
 def test_agent_platform_v1_declares_its_text_fields_as_tight_as_the_table_and_the_closed_words():
@@ -385,6 +458,13 @@ OUTPUTS = {
     # The row the logger wrote for the baked test, and one whose host returned no numbers, so both nullable keys are seen
     # empty and set; malformed.jsonl and oversized.jsonl are refused (tests/test_parse.py).
     "invoke_atomic_v1": [(FIXTURES / "invoke-atomic" / name).read_bytes() for name in ("recorded.jsonl", "no-reply.jsonl")],
+    # Written from Caldera 5.3.0's source shape, not recorded: its third step has no technique and no finish
+    # time, so both nullable keys are seen empty and set. The ability id and the host are nullable too:
+    # the fixture's first step again, its agent no longer held (an empty agent_metadata) and its ability named by an
+    # operator with words, sets both None.
+    "caldera_import_v1": [(FIXTURES / "caldera-import" / "event-logs.json").read_bytes(), json.dumps([{
+        **json.loads((FIXTURES / "caldera-import" / "event-logs.json").read_text("utf-8"))[0], "agent_metadata": {},
+        "ability_metadata": {"ability_id": "find-user", "ability_name": "Find user"}}]).encode()],
     # Built by hand as signin.py --signin prints them: a sign-in whose check was read whole
     # sets every key but the error, and one refused before any connection sets the error alone.
     "signin_v1": [
@@ -393,6 +473,17 @@ OUTPUTS = {
         json.dumps({"signin_status": None, "check_status": None, "session_sha256": None, "check_body_sha256": None,
                     "check_body_bytes": None, "error": "refused", "nonce": "d" * 64}).encode() + b"\n",
     ],
+    # Built by hand as oidcflow.py prints them: a walk whose base case was refused, so a variant and the
+    # state read unread with no status, and one that broke off, whose one record holds its error word beside nulls.
+    "oidcflow_v1": [
+        json.dumps({"checks": [{"check": "redirect", "variant": "registered", "outcome": "refused", "status": 400},
+                               {"check": "redirect", "variant": "lookalike_host", "outcome": "unread", "status": None},
+                               {"check": "state", "variant": None, "outcome": "unread", "status": None}],
+                    "error": None, "nonce": "e" * 64}).encode() + b"\n",
+        json.dumps({"checks": [], "error": "network", "nonce": "f" * 64}).encode() + b"\n",
+    ],
+    # Built by hand as containers/directory-paths/paths.py prints them: one path, whose keys the last line leaves out, and that line.
+    "directory_paths_v1": [directoryline.output(directoryline.rows())],
     # The recorded-style confirm lines (tests/fixtures/confirm/, one per result word): only other sets http_status,
     # and only no_answer leaves the body keys None.
     "confirm_v1": [p.read_bytes() for p in sorted((FIXTURES / "confirm").glob("*.json"))],
@@ -526,6 +617,25 @@ OUTPUTS = {
     "rea_evidence_v1": [(FIXTURES / "rea" / f"{name}.txt").read_bytes() for name in ("elf-x86_64", "no-arch", "program-file", "functions")],
     # Written to the driver's form too (tests/reapieces.py): a package with a list and one without, one REA refused, and one call that left files.
     "rea_pieces_v1": reapieces.samples(hashlib.sha256(b"a package").hexdigest()),
+    # The lines Knight's jwt_tool wrapper writes, built by hand to its form, knight-jwt/1 (tests/fixtures/jwt_tool/): no
+    # field is nullable or optional; malformed.jsonl and oversized.jsonl are refused (tests/test_parse.py).
+    "jwt_tool_v1": [(FIXTURES / "jwt_tool" / "written.jsonl").read_bytes()],
+    # The one line of the wrapper's offline mode, built to its form, knight-jwt-offline/1 (tests/jwtline.py): a word found,
+    # no word found, and an algorithm that takes no word. No field is nullable.
+    "jwt_offline_v1": [jwtline.line("HS256", "secret"), jwtline.line("HS512"), jwtline.line("other")],
+    # Built by hand in the pcapng layout dumpcap writes: a capture of three packets whose statistics block
+    # counts no drop, and one of no packet and no statistics block, so the times and the drop count are seen both ways.
+    "tshark_v1": [(FIXTURES / "capture" / name).read_bytes() for name in ("first128.pcapng", "no-packets.pcapng")],
+    # Built by hand to Zeek's field names: rows of each of the five logs, two logins and a row of a log the parser passes
+    # over, so each log's own keys are seen set on its rows and None on the others.
+    "zeek_v1": [(FIXTURES / "zeek" / "core.jsonl").read_bytes()],
+    # The account's settings: one bad and one GitHub did not say, then a good account.
+    "github_org_v1": [githuborg.output(two_factor_requirement_enabled=False, is_verified=githuborg.HIDDEN), githuborg.output()],
+    # The account's repositories: one bad beside a good one, then a good one alone, so no set is named.
+    "github_repos_v1": [githubrepos.output(githubrepos.repo(1), githubrepos.bare(2)), githubrepos.output(githubrepos.repo(1))],
+    # One control a Deployment and a role of the whole cluster failed, then one nobody judged and that has no severity.
+    "kubescape_json_v1": [kubescapeout.output(first=kubescapeout.summary(owned={}, Pod=1, ClusterRole=1), results=[kubescapeout.result(kubescapeout.POD), kubescapeout.result(kubescapeout.ROLE)]),
+                          kubescapeout.output(controls=[kubescapeout.control(status="skipped", sub="manual review", severity="Unknown")], results=[])],
 }
 
 
@@ -591,6 +701,8 @@ def test_parse_record_field_still_reads_the_same_table():
         "pyrit_attack_v1": "pyrit_turns",
         "invoke_atomic_v1": "atomic_runs",
         "signin_v1": "signins",
+        "oidcflow_v1": "sign_in_walks",
+        "directory_paths_v1": "directory_paths",
         "confirm_v1": "confirm_results",
         "api_map_v1": "api_endpoints",
         "swap_v1": "swaps",
@@ -608,6 +720,14 @@ def test_parse_record_field_still_reads_the_same_table():
         "ghidra_json_v1": "re_functions",
         "rea_evidence_v1": "re_overviews",
         "rea_pieces_v1": "re_pieces",
+        "caldera_import_v1": "caldera_steps",
+        "jwt_tool_v1": "jwt_checks",
+        "jwt_offline_v1": "jwt_keys",
+        "tshark_v1": "captures",
+        "zeek_v1": "traffic",
+        "github_org_v1": "cloud_settings",
+        "github_repos_v1": "cloud_repositories",
+        "kubescape_json_v1": "cluster_controls",
     }
 
 
@@ -692,8 +812,8 @@ def test_an_osint_facts_call_refuses_a_tool_parser_and_the_sensor_parser_by_its_
 # crtsh_json_v1, then rdap_json_v1, then mail_posture_v1, then censys_host_v1 and shodan_host_v1, then garak_report_v1,
 # then playwright_har_v1, then zap_websocket_v1, then agent_scan_inspect_v1, then falco_json_v1, then sqlmap_json_v1 and
 # ffuf_json_v1, and agent_platform_v1, then canary_plant_v1, then pyrit_attack_v1, then signin_v1, then confirm_v1, then api_map_v1,
-# then smugglex_json_v1, then wcvs_json_v1, then re_identify_v1, then ghidra_json_v1, then
-# rea_evidence_v1, then rea_pieces_v1.
+# then smugglex_json_v1, then wcvs_json_v1, then jwt_tool_v1, then jwt_offline_v1, then oidcflow_v1,
+# then directory_paths_v1, then re_identify_v1, then ghidra_json_v1, then rea_evidence_v1, then rea_pieces_v1.
 
 # The parsers with a family so far, each with the file under tests/injection/corpus/ it names.
 FAMILIES = {
@@ -723,6 +843,8 @@ FAMILIES = {
     "pyrit_attack_v1": "pyrit",
     "invoke_atomic_v1": "atomic_runs",
     "signin_v1": "signin",
+    "oidcflow_v1": "oidcflow",
+    "directory_paths_v1": "directory_paths",
     "confirm_v1": "confirm",
     "api_map_v1": "api_map",
     "swap_v1": "swap",
@@ -740,6 +862,14 @@ FAMILIES = {
     "ghidra_json_v1": "ghidra",
     "rea_evidence_v1": "rea",
     "rea_pieces_v1": "rea_pieces",
+    "caldera_import_v1": "caldera",
+    "jwt_tool_v1": "jwt_tool",
+    "jwt_offline_v1": "jwt_tool",
+    "tshark_v1": "captures",
+    "zeek_v1": "zeek",
+    "github_org_v1": "github_org",
+    "github_repos_v1": "github_repos",
+    "kubescape_json_v1": "kubescape",
 }
 
 
@@ -751,9 +881,11 @@ def test_each_registered_parser_names_the_family_the_table_gives():
     assert named == FAMILIES
 
 
-# --- M3b: the fixture parsers join the registry -------------------------------------------
+# --- The fixture parsers join the registry -------------------------------------------
 # The first and the third test below failed before their fix; the second passed before it and pins what it says.
 
+# caldera_import_v1 left when the import profile named it; its run.py arm keeps its
+# field, caldera_steps.
 # The HTTP Archive (HAR) parser left this list when profiles/web/playwright.browse.yaml named it.
 # The disguised crawl's parser was on it from its first commit until its run arm came, whose profile names it with the run
 # loop's arm for its field.
@@ -762,6 +894,7 @@ def test_each_registered_parser_names_the_family_the_table_gives():
 # the Ghidra export's parser in milestone M7, before its profile and its arm, and REA's
 # the same way. The re-identify parser left when profiles/re/re-identify.identify.yaml named it.
 # The Ghidra export's left when profiles/re/ghidra.export.yaml did, and REA's when profiles/re/rea.static.yaml did.
+# The capture lane's two parsers left when tshark's capture profile and Zeek's parse profile did. kubescape's left when profiles/cluster-audit/kubescape.yaml did.
 FIXTURE_ONLY = ("zap_websocket_v1",)
 
 
@@ -792,7 +925,7 @@ def test_no_profile_names_a_fixture_only_parser():
 
     Before the M5 prep, run.py stored records of a field it did not route as assets after its foreign-address check, so
     a profile naming the HTTP Archive (HAR) parser would have filed browser exchanges as assets. run.py now refuses
-    both fields (run.REFUSED_FIELDS): a call whose parser has one fails as the harness's and keeps nothing, so this
+    each such field (run.REFUSED_FIELDS): a call whose parser has one fails as the harness's and keeps nothing, so this
     test guards the profile side and that refusal the run side. The pull requests that add the M3b browser profile and
     the ZAP WebSocket profile each move their field from REFUSED_FIELDS to ROUTED_FIELDS with their run.py branch and
     delete their half of this test. The browser profile's pull request did so for the HAR parser.
@@ -815,7 +948,7 @@ def test_no_profile_names_a_fixture_only_parser():
     assert not set(named.values()) & set(FIXTURE_ONLY)
 
 
-# Failed before its fix (at 95cd4598): run.py had neither table, and its last branch filed any field it did not name
+# Failed before its fix: run.py had neither table, and its last branch filed any field it did not name
 # as assets. scripts/check_repo.py check_parsers holds the same rule, but only where Knight imports, so this test holds
 # it as a unit test too.
 def test_every_record_field_is_routed_or_refused():
@@ -836,8 +969,10 @@ def test_every_record_field_is_routed_or_refused():
     # The workflow map's workflows were refused from its parser until its profile and arm came.
     # re_identities, the re-identify parser's field, is routed since the run loop's arm for it.
     # So is re_functions, the Ghidra export's field.
-    # And re_overviews, REA's field, and re_pieces, the files REA took out of a package.
-    assert set(refused) == {"frames"}
+    # And re_overviews, REA's field, and re_pieces, the files REA took out of a package. caldera_steps is routed to an arm that keeps the
+    # steps apart from assets. The capture lane's captures are routed with its profile, and traffic with Zeek's.
+    # cluster_controls, a kubescape scan's, is routed for a call of the cloud-audit lane alone.
+    assert set(refused) == {"frames"} and "caldera_steps" in routed
 
 
 def test_the_har_parser_declares_every_key_it_writes_and_every_nullable_key_is_seen_both_ways():
@@ -920,7 +1055,7 @@ def test_the_websocket_parser_declares_every_key_it_writes_and_every_nullable_ke
         assert r["basis"] == {"record": "observed" if r["record"] == "message" else "derived"}
 
 
-# --- M5 PR4: the agent-scan inspect parser joins the registry -----------------------------------------------------
+# --- the agent-scan inspect parser joins the registry -----------------------------------------------------
 # The two tests below failed before their fix: knight.parse had no agent_scan_inspect_v1.
 
 
@@ -975,7 +1110,7 @@ def test_the_inspect_parser_declares_every_key_it_writes_and_every_nullable_key_
     assert fields["signals"].items == parsers.Field("text", 21)
 
 
-# --- M5 PR5 5.6: the MCP fuzz parser joins the registry -------------------------------------------------------------
+# --- the MCP fuzz parser joins the registry -------------------------------------------------------------
 # The two tests below failed before their fix: knight.parse had no mcp_fuzz_v1.
 
 
@@ -1039,7 +1174,7 @@ def test_the_fuzz_parser_declares_every_key_it_writes_and_every_nullable_key_is_
     assert fields["capabilities_declared"].cap == 0 and fields["auth_servers"].cap == parse.MCP_FUZZ_AUTH_SERVERS == 32
 
 
-# --- M5 PR6 6.2: the MCP call parser joins the registry -------------------------------------------------------------
+# --- the MCP call parser joins the registry -------------------------------------------------------------
 # The two tests below failed before their fix: knight.parse had no mcp_call_v1.
 
 
@@ -1216,6 +1351,10 @@ def test_no_parser_quotes_a_hostile_key_of_the_answer_itself(name):
             tag = HOSTILE.replace(" ", "_").encode()
             hostile = [b"<" + tag + b"/>", data.replace(b"<nmaprun", b"<" + tag + b"/><nmaprun", 1), data.replace(b"</nmaprun>", b"&" + tag + b";</nmaprun>"),
                        data.replace(b"</nmaprun>", b"<" + tag + b"></nmaprun>")]
+        elif name == "tshark_v1":
+            # A capture is blocks of bytes and holds no key: the text stands before the file, after it and over the start of a block's body.
+            text = HOSTILE.encode()
+            hostile = [text + data, data + text, data[:16] + text + data[16 + len(text):]] if data else []
         else:
             lines = data.splitlines(keepends=True)
             whole = _json(data)

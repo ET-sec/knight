@@ -397,7 +397,7 @@ def test_metrics_reads_the_chain_only_up_to_the_head_it_is_given(home, tmp_path)
     assert head["seq"] > at
     # The entry after the head moves nothing at that head, and it moves the numbers at its own.
     assert metrics.compute(demo_build.ENGAGEMENT, key, at, public_key=pub) == before
-    # The rejection moves the finding when it is read with the operator's key (B-L1).
+    # The rejection moves the finding when it is read with the operator's key.
     after = metrics.compute(demo_build.ENGAGEMENT, key, head["seq"], public_key=pub)
     assert after["findings"] == {**before["findings"], "verified": before["findings"]["verified"] - 1, "dropped": before["findings"]["dropped"] + 1}
     assert after["chain_head"] == {"seq": head["seq"], "hash": head["hash"]}
@@ -636,7 +636,7 @@ def test_the_metrics_read_the_chain_only_up_to_the_head_they_are_given_for_verdi
 
 
 @pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6",
-                                      "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10", "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/14", "knight.report/15", "knight.report/16", "knight.report/17", "knight.report/18"])
+                                      "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10", "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/14", "knight.report/15", "knight.report/16", "knight.report/17", "knight.report/18", "knight.report/19"])
 def test_compute_reads_a_drop_a_later_scan_reported_again_as_the_renderer_it_is_given_does(home, renderer):  # noqa: F811 - a fixture
     from test_findings import ENGAGEMENT, csp_at_root, replay, scan, verdict
 

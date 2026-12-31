@@ -3,8 +3,8 @@
 The sections run in step order. Those before "knight anchor init" are step 3B/2: each test there failed before it,
 when the module `knight.anchor` did not exist. From "knight anchor init" on, each section header names the step whose
 tests failed before it, 3B/3 to 3B/7, and its opening comment says why they failed. A test whose own comment names
-another baseline keeps it: "a pin" held before and after its step, and "round 1" failed before the first round of
-fixes, as its comment says.
+another baseline keeps it: "a pin" held before and after its step, and a comment that names an earlier fix failed
+before that one.
 """
 
 from __future__ import annotations
@@ -1075,7 +1075,9 @@ def test_only_the_choke_point_loads_an_operator_key():
     # fingerprint_file reads a public key to print or pin it, and never decides what verifies. keystore._keys loads
     # an engagement's evidence key from the bytes its own root derives (decision 0022), never an operator key.
     # ci._private_key loads a file only to tell whether it holds a private key and refuse the run; it returns a bool,
-    # keeps no key and signs nothing.
+    # keeps no key and signs nothing. accounts._ssh_key_problem loads a test account's SSH key once at knight account key
+    # add, only to tell whether it is an unencrypted Ed25519 key, and keeps no key and signs nothing;
+    # it is never an operator key.
     import ast
 
     loaders = {"load_pem_private_key", "load_pem_public_key", "load_der_private_key", "load_der_public_key",
@@ -1088,7 +1090,8 @@ def test_only_the_choke_point_loads_an_operator_key():
                 for node in ast.walk(fn):
                     if isinstance(node, ast.Attribute) and node.attr in loaders:
                         found.append(f"{path.name}:{fn.name}:{node.attr}")
-    assert found == ["ci.py:_private_key:load_der_private_key", "ci.py:_private_key:load_ssh_private_key",
+    assert found == ["accounts.py:_ssh_key_problem:load_ssh_private_key",
+                     "ci.py:_private_key:load_der_private_key", "ci.py:_private_key:load_ssh_private_key",
                      "ci.py:_private_key:from_private_bytes", "ci.py:_private_key:from_seed_bytes",
                      "keystore.py:_keys:from_private_bytes", "keystore.py:_keys:from_seed_bytes",
                      "scope.py:upgrade_key:load_pem_private_key", "scope.py:read_public_pair:load_pem_public_key",
@@ -1140,7 +1143,7 @@ def test_the_anchor_pins_the_signer_pair_and_an_ed25519_pin_admits_no_pair(tmp_p
 
 
 def test_doctor_reads_the_signing_key_as_the_pair_and_fails_a_key_alone(tmp_path, monkeypatch, owner_and_agent):
-    # Failing before W1 (P5, condition 1): doctor read the signing key as Ed25519 alone, so a key file holding only
+    # Failing before: doctor read the signing key as Ed25519 alone, so a key file holding only
     # the old Ed25519 key passed under an anchor pinning it. It reads the pair whole now and says what is wrong.
     from cryptography.hazmat.primitives import serialization as ser
 
@@ -1337,7 +1340,7 @@ GATED = {
     "autonomous": {"autonomy": {"level": "autonomous"}},
     "allow_never_auto": {"autonomy": {"level": "ask", "allow_never_auto": ["data_change"]}},
 }
-CALL = {"engagement": "lab-001", "run_id": "r1", "lane": "infra", "tool": "metasploit", "profile": "check",
+CALL = {"engagement": "lab-001", "run_id": "r1", "lane": "infra", "tool": "stock-exploit", "profile": "check",
         "target": "juice-shop.lab.test", "args_sha256": "a" * 64, "exec_sha256": "e" * 64}
 
 

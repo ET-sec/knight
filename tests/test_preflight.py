@@ -3,6 +3,7 @@ import shutil
 
 import gitrepo
 import pytest
+import stockexploit
 from opabin import needs_opa
 
 from knight import binding, cli, gate, plan, scope, tools
@@ -24,19 +25,36 @@ def made(tmp_path, keys, **changes):
     return plan.make("lab-001", path, keys[1]), scope.verify(path, keys[1])
 
 
-def test_exploit_work_nobody_has_signed_is_planned_and_listed(home, tmp_path, keys):
+def test_exploit_work_nobody_has_signed_is_planned_and_listed(home, tmp_path, keys, monkeypatch):
+    stockexploit.in_catalog(monkeypatch, tmp_path)
     doc, verified = made(tmp_path, keys)
-    more = with_candidate(doc, lane="infra", tool="metasploit", profile="check")
+    more = with_candidate(doc, **stockexploit.CALL)
     checked = plan.preflight(more, verified)
     assert checked["needs_signature"] == [2] and checked["candidates_allowed"] == 1
 
 
-def test_capture_in_a_listed_segment_is_planned_and_listed(home, tmp_path, keys):
-    doc, verified = made(tmp_path, keys, capture=[TARGET])
-    assert plan.preflight(with_candidate(doc, lane="capture", tool="tshark"), verified)["needs_signature"] == [2]
+SENSOR = {"name": "sensor-a", "host": "192.0.2.9", "daemon_id": "sensor-1", "interface": "eth1", "segments": [TARGET]}
+CONSENT = {"segment": TARGET, "owner_consent_ref": "consent-1"}
 
 
-def test_work_a_signature_could_not_save_still_stops_planning(home, tmp_path, keys):
+def test_capture_in_a_listed_segment_on_its_sensor_is_planned_and_listed(home, tmp_path, keys):
+    # Failed before: the preflight named the lanes daemon and no sensor, so no capture could be planned.
+    doc, verified = made(tmp_path, keys, capture=[TARGET], capture_sensors=[SENSOR], capture_consent=[CONSENT])
+    asked = {"sensor": "sensor-a", "keep": "first_128_bytes"}
+    assert plan.preflight(with_candidate(doc, lane="capture", tool="tshark", inputs=asked), verified)["needs_signature"] == [2]
+    with pytest.raises(plan.PlanError, match="the gate refuses candidate capture/tshark"):
+        plan.preflight(with_candidate(doc, lane="capture", tool="tshark", inputs={**asked, "keep": "full"}), verified)
+
+
+def test_a_capture_in_a_listed_segment_with_no_sensor_named_stops_planning(home, tmp_path, keys):
+    # A listed segment alone was enough before; the gate now also asks for the sensor and the owner's consent.
+    doc, verified = made(tmp_path, keys, capture=[TARGET], capture_sensors=[SENSOR], capture_consent=[CONSENT])
+    with pytest.raises(plan.PlanError, match="the gate refuses candidate capture/tshark"):
+        plan.preflight(with_candidate(doc, lane="capture", tool="tshark"), verified)
+
+
+def test_work_a_signature_could_not_save_still_stops_planning(home, tmp_path, keys, monkeypatch):
+    stockexploit.in_catalog(monkeypatch, tmp_path)
     doc, verified = made(tmp_path, keys)
     # Capture with no segment listed: signing alone would not let it through.
     with pytest.raises(plan.PlanError, match="the gate refuses candidate capture/tshark"):
@@ -45,13 +63,14 @@ def test_work_a_signature_could_not_save_still_stops_planning(home, tmp_path, ke
     with pytest.raises(plan.PlanError, match="the gate refuses candidate scout/dnsx"):
         plan.preflight(with_candidate(doc, lane="scout", tool="dnsx"), verified)
     # Exploit work against a target the scope does not name.
-    with pytest.raises(plan.PlanError, match="the gate refuses candidate infra/metasploit"):
-        plan.preflight(with_candidate(doc, lane="infra", tool="metasploit", profile="check", target="other.lab.test"), verified)
+    with pytest.raises(plan.PlanError, match="the gate refuses candidate infra/stock-exploit"):
+        plan.preflight(with_candidate(doc, **stockexploit.CALL, target="other.lab.test"), verified)
 
 
-def test_the_gate_reports_a_missing_signature_and_nothing_else(home, tmp_path, keys):
+def test_the_gate_reports_a_missing_signature_and_nothing_else(home, tmp_path, keys, monkeypatch):
+    stockexploit.in_catalog(monkeypatch, tmp_path)
     _, verified = made(tmp_path, keys)
-    call = {"engagement": "lab-001", "run_id": "r1", "lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET, "planned": True}
+    call = {"engagement": "lab-001", "run_id": "r1", **stockexploit.CALL, "target": TARGET, "planned": True}
     unsigned = gate.ask(call, verified)
     assert not unsigned.allow and unsigned.needs_signature
     recon = gate.ask({"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": TARGET}, verified)
@@ -265,3 +284,34 @@ def test_a_batch_dry_run_names_a_rank_waiting_for_a_signature_before_the_gate(ho
     assert "  refused before the gate:\n    - plan " in shown and " rank 1 waits for your signature: sign it with knight approve --plan and run it with --batch\n" in shown
     assert shown.endswith(f"dry run: {len(calls)} calls, 0 allowed, {len(calls)} refused; nothing ran and nothing was written\n")
     assert audit.read("lab-001") == entries
+
+
+# --- Identity exploit work is planned on knight-net under a knight-net scope alone --
+# jwt_tool live runs only on knight-net, which a call reaches only when the signed scope names it as its web_daemon, and
+# the planner places it there by the candidate's class. Each test failed before: the
+# preflight named no class, and the gate allowed identity exploit work on lanes.
+def test_preflight_names_each_candidates_class_to_the_planner(home, tmp_path, keys, monkeypatch):
+    from knight import daemons
+
+    stockexploit.in_catalog(monkeypatch, tmp_path)
+    seen = set()
+    planned = daemons.planned_role
+    monkeypatch.setattr(daemons, "planned_role", lambda lane, s, cls="": seen.add((lane, cls)) or planned(lane, s, cls))
+    doc, verified = made(tmp_path, keys)
+    seen.clear()
+    plan.preflight(with_candidate(doc, **stockexploit.CALL), verified)
+    assert ("infra", "exploit") in seen and all(cls for _, cls in seen), seen
+
+
+def test_identity_exploit_work_is_planned_under_a_knight_net_scope_alone(home, tmp_path, keys):
+    # Under a scope that names no knight-net no signature saves it, so planning stops, in the gate's identity words.
+    doc, verified = made(tmp_path, keys)
+    with pytest.raises(plan.PlanError, match="the gate refuses candidate identity/jwt_tool") as refused:
+        plan.preflight(with_candidate(doc, lane="identity", tool="jwt_tool", profile="live"), verified)
+    assert "exploit class identity work, which runs only on knight-net" in str(refused.value)
+    # Under a knight-net scope it is planned there and listed for a signature.
+    (tmp_path / "net").mkdir()
+    doc, verified = made(tmp_path / "net", keys, web_daemon="knight-net")
+    inputs = {"scheme": "http", "port": 3000, "attack": "alg_none", "check": "whoami"}
+    more = with_candidate(doc, lane="identity", tool="jwt_tool", profile="live", inputs=inputs)
+    assert plan.preflight(more, verified)["needs_signature"] == [more["candidates"][-1]["rank"]]

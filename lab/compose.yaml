@@ -772,6 +772,34 @@ services:
       retries: 3
       start_period: 10s
 
+  # The identity profile's stand-in identity provider (lab/identity/server.py): idp, an
+  # OpenID Connect stand-in with three planted weaknesses, a weak signing key, a redirect checked by its prefix and a
+  # path that takes an unsigned token (lab/answers/identity.yaml). It starts only with the `identity` profile: `knight lab up --identity`. Built here from
+  # lab/identity (base pinned by digest, the lure's) and run under the lure's rules, as apishop is: internal network, no
+  # published ports, no capabilities, read-only root, a non-root user. It opens no connection and keeps its codes in
+  # memory, so it needs no writable layer. The BloodHound-shaped dataset in lab/identity/bloodhound is files in the
+  # repository, read by tests and, zipped, by Knight's directory reader; no service serves it.
+  idp:
+    profiles: [identity]
+    build: identity
+    image: knight-lab-identity:local
+    pull_policy: build
+    networks:
+      lab:
+        aliases: [idp.lab.test]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
   # The oast profile's two services (lab/oast/README.md): Knight's own out-of-band application
   # security testing (OAST) callback listener and a blind fixture that calls back to it. They start only with the
   # `oast` profile: `knight lab up --oast`. Both share the one internal lab network, knight-lab. One image,
@@ -905,6 +933,240 @@ services:
       retries: 3
       start_period: 10s
 
+  # The emulate profile's test host (lab/emulate-host/README.md): an SSH server with
+  # PowerShell 7 as its powershell subsystem, at emulate.lab.test on port 22, for the emulate lane. emulate-keys is the
+  # one-shot service that writes the host key and the one authorized key lab.up(emulate=True) makes at each start into
+  # the emulate-keys volume from its standard input; the host mounts that volume read only, and `knight lab down
+  # --emulate` and `knight lab down` remove it. Both start only with their own profile, which lab.up(emulate=True)
+  # alone names, for `knight lab up --emulate` and the live tests. The server runs as its
+  # image's user, not root, opens port 22 through the per-container sysctl the lure takes, drops every capability and
+  # keeps no-new-privileges. Like the oast listener it has no read-only root: a test acts on its host, and the
+  # container is new at each start.
+  emulate-host:
+    profiles: [emulate]
+    build: emulate-host
+    image: knight-lab-emulate-host:local
+    pull_policy: build
+    networks:
+      lab:
+        aliases: [emulate.lab.test]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+    read_only: false
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 128
+    restart: "no"
+    volumes:
+      - emulate-keys:/run/emulate:ro
+    healthcheck:
+      # A connection with no SSH exchange in it, from the host's own address, which the lab's Falco rule skips.
+      test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/22"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  emulate-keys:
+    profiles: [emulate-keys]
+    build: emulate-host
+    image: knight-lab-emulate-host:local
+    pull_policy: build
+    command: [/opt/knight-lab/keys.sh]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 64m
+    pids_limit: 32
+    restart: "no"
+    volumes:
+      - emulate-keys:/run/emulate
+
+  # The infra profile (lab/infra/README.md): the infra lane's three targets,
+  # each a third-party image by its index digest; change tag and digest together. Each is deliberately vulnerable, so
+  # it sits on the internal lab network alone: no published or exposed port, no second network, no egress. Every root
+  # is read only, with tmpfs where the service writes; no capability and no new privileges. Only `knight lab up
+  # --infra` starts them. Each healthcheck connects from the service's own address, which the Falco rules skip.
+  grafana-kev:
+    profiles: [infra]
+    # Grafana 8.2.6, inside the range of CVE-2021-43798 (Common Vulnerabilities and Exposures), 8.0.0-beta1 to 8.3.0:
+    # kev-verify's target. Its admin password is off Grafana's default, so default-logins finds nothing here: that
+    # set's control.
+    image: grafana/grafana:8.2.6@sha256:1b1e4d15793790d628008086fca2e420eba8bdffdf0cafc9e35abe9e1579752c
+    networks:
+      lab:
+        aliases: [grafana-kev.lab.test]
+    environment:
+      GF_SERVER_HTTP_PORT: "3301"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_SECURITY_ADMIN_PASSWORD: lab-kev-only-not-the-default
+    read_only: true
+    tmpfs:
+      - /var/lib/grafana:size=64m,mode=1777
+      - /var/log/grafana:size=16m,mode=1777
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 128
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3301/api/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  grafana-login:
+    profiles: [infra]
+    # Grafana 8.2.7, the 8.2 line's fix for CVE-2021-43798, with Grafana's default admin login: default-logins' target,
+    # and kev-verify finds nothing here: that set's control.
+    image: grafana/grafana:8.2.7@sha256:7b09d835de16a9cc2bb392ddfd10561e477f6580c3c39564394e691a675b6a56
+    networks:
+      lab:
+        aliases: [grafana-login.lab.test]
+    environment:
+      GF_SERVER_HTTP_PORT: "3302"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    read_only: true
+    tmpfs:
+      - /var/lib/grafana:size=64m,mode=1777
+      - /var/log/grafana:size=16m,mode=1777
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 128
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3302/api/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  couchdb:
+    profiles: [infra]
+    # CouchDB 3.2.1 (CVE-2022-24706): its Erlang distribution takes the former default cookie, with which Metasploit's
+    # apache_couchdb_erlang_rce check completes a handshake, its check alone. As its own user: as root
+    # its entrypoint chowns and drops through gosu, which needs capabilities. Set by its environment alone: NODENAME or
+    # COUCHDB_ERLANG_COOKIE would make the entrypoint write vm.args or the cookie file, which the read-only root
+    # refuses, so ERL_FLAGS, which erlexec reads, names the node and the cookie. The image will not start with no admin.
+    image: couchdb:3.2.1@sha256:37a7a9aab050c8c376b012d9c52da58e2c94d221b0eb5567edb88d8ceca096ee
+    user: "5984:5984"
+    networks:
+      lab:
+        aliases: [couchdb.lab.test]
+    environment:
+      COUCHDB_USER: lab-admin
+      COUCHDB_PASSWORD: lab-couch-only
+      ERL_FLAGS: "-name couchdb@couchdb.lab.test -setcookie monster"
+    read_only: true
+    tmpfs:
+      - /opt/couchdb/data:size=64m,mode=1777
+      - /opt/couchdb/etc/local.d:size=1m,mode=1777
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 256
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/5984"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # The capture profile's traffic (lab/capture/server.py): what the capture lane's findings are
+  # checked against (lab/answers/capture.yaml). `login` takes a login in plain text over HTTP and an anonymous File
+  # Transfer Protocol (FTP) visit, `weak-tls` speaks Transport Layer Security (TLS) 1.0 with an anonymous cipher suite
+  # and no certificate, and `login-client` logs in to the first and opens a session to the second every two seconds.
+  # They start only with the `capture` profile: `knight lab up --capture`. One image, built here from lab/capture (base
+  # pinned by digest, the lure's) by login, which starts first; the client waits for the other two, and is healthy only
+  # once a whole round of its traffic has succeeded. No sensor runs in the lab, and none of the three holds a
+  # capability: a capture call records the lab network from outside them. All three run under the lure's rules: no
+  # published or exposed port, no capabilities, read-only root, a non-root user.
+  login:
+    profiles: [capture]
+    build: capture
+    image: knight-lab-capture:local
+    pull_policy: build
+    command: [login]
+    networks:
+      lab:
+        aliases: [login.lab.test]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 80), 2); socket.create_connection(('127.0.0.1', 21), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  weak-tls:
+    profiles: [capture]
+    image: knight-lab-capture:local
+    pull_policy: never
+    command: [weak-tls]
+    networks:
+      lab:
+        aliases: [weak-tls.lab.test]
+    depends_on:
+      login:
+        condition: service_healthy
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 443), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  login-client:
+    profiles: [capture]
+    image: knight-lab-capture:local
+    pull_policy: never
+    command: [login-client]
+    networks:
+      lab:
+        aliases: [login-client.lab.test]
+    depends_on:
+      login:
+        condition: service_healthy
+      weak-tls:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
   # The Joust's sensor: Falco, watching the kernel the lab shares through its eBPF probe. It starts only
   # with the `joust` profile, which lab.up(joust=True) names for the live Joust test alone; `knight lab up` never
   # starts it, and lab.up refuses the profile on a rootless daemon. Its settings are the load test's run 3 set and
@@ -955,3 +1217,5 @@ volumes:
     name: knight-lab-retest
   https-pairs:
     name: knight-lab-https
+  emulate-keys:
+    name: knight-lab-emulate

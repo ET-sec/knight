@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Knight finding",
-  "description": "One finding and where it stands: candidate from a scanner, verified by a second tool (in the ai lane, by ten fresh sessions of the garak probe or PyRIT attack that found it; in the mcp lane, by a second, fresh inventory of the server, or for a fuzz finding of a type a fresh run judges, by fresh mcp-fuzz runs of the same server and of the profile that found it (origin, definitions, authorization or audience; one run, or three definitions runs for a rug pull); in the scout lane, by a second probe of the same origin), or dropped (docs/decisions/0019-finding-record.md). Text a target could have written (title, path, parameter, evidence, attack) is inert, cleaned and capped by the parser; renderers escape it.",
+  "description": "One finding and where it stands: candidate from a scanner, verified by a second tool (in the ai lane, by ten fresh sessions of the garak probe or PyRIT attack that found it; in the mcp lane, by a second, fresh inventory of the server, or for a fuzz finding of a type a fresh run judges, by fresh mcp-fuzz runs of the same server and of the profile that found it (origin, definitions, authorization or audience; one run, or three definitions runs for a rug pull); in the scout lane, by a second probe of the same origin; in the infra lane, by three fresh nuclei calls of the same reviewed set at the same origin; in the identity lane, by one fresh jwt_tool live call of the same attack at the same signed token check and origin, in three rounds), or dropped (docs/decisions/0019-finding-record.md). Text a target could have written (title, path, parameter, evidence, attack) is inert, cleaned and capped by the parser; renderers escape it.",
   "type": "object",
   "required": [
     "schema",
@@ -34,7 +34,12 @@
         "web",
         "ai",
         "mcp",
-        "scout"
+        "scout",
+        "infra",
+        "identity",
+        "capture",
+        "cloud-audit",
+        "cluster-audit"
       ]
     },
     "id": {
@@ -65,6 +70,7 @@
       "pattern": "^[\\x21-\\x7e]+$"
     },
     "location": {
+      "description": "Where the finding was seen. An identity finding of type identity.weak_signing_key or identity.everyone_administers_a_computer holds null for url, scheme, port, path and method, since its call sent nothing and only the signed target is known, and so does a cluster finding, whose host is the SHA-256 of the recorded file; a lane branch below refuses a null in any other finding.",
       "type": "object",
       "required": [
         "url",
@@ -79,14 +85,19 @@
       "additionalProperties": false,
       "properties": {
         "url": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "maxLength": 2048,
-          "pattern": "^https?://[\\x21-\\x7e]+$"
+          "pattern": "^(https?|tcp)://[\\x21-\\x7e]+$"
         },
         "scheme": {
           "enum": [
             "http",
-            "https"
+            "https",
+            null,
+            "tcp"
           ]
         },
         "host": {
@@ -96,12 +107,18 @@
           "pattern": "^[a-z0-9.:-]+$"
         },
         "port": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 1,
           "maximum": 65535
         },
         "path": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "maxLength": 1024,
           "pattern": "^/[\\x21-\\x5b\\x5d-\\x7e]*$"
         },
@@ -119,7 +136,8 @@
             "OPTIONS",
             "TRACE",
             "CONNECT",
-            "OTHER"
+            "OTHER",
+            null
           ]
         },
         "param": {
@@ -132,11 +150,11 @@
       }
     },
     "standards": {
-      "description": "A web finding's shape is $defs/standards_web, or $defs/standards_access, $defs/standards_upgrade or $defs/standards_race for the finding a swap or an upgrade call of the sign-in tool or a race call files (its type names it), or $defs/standards_smuggling or $defs/standards_poisoning for the finding a smugglex or cache scanner scan files, an ai finding's $defs/standards_ai, an mcp finding's $defs/standards_mcp or $defs/standards_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/standards_scout; the lane branches below apply them.",
+      "description": "A web finding's shape is $defs/standards_web, or $defs/standards_access, $defs/standards_upgrade or $defs/standards_race for the finding a swap or an upgrade call of the sign-in tool or a race call files (its type names it), or $defs/standards_smuggling or $defs/standards_poisoning for the finding a smugglex or cache scanner scan files, an ai finding's $defs/standards_ai, an mcp finding's $defs/standards_mcp or $defs/standards_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/standards_scout, an infra finding's $defs/standards_infra, an identity finding's $defs/standards_identity $defs/standards_identity_key for a signing key found empty or in a public word list, $defs/standards_identity_walk for an answer of a sign-in service or $defs/standards_identity_directory for a group of a collected directory, a capture finding's $defs/standards_capture, a cloud finding's $defs/standards_cloud or $defs/standards_cloud_repositories for a setting over its repositories, a cluster finding's $defs/standards_cluster; the lane branches below apply them.",
       "type": "object"
     },
     "severity": {
-      "description": "A web finding's shape is $defs/severity_web, or $defs/severity_access, $defs/severity_upgrade or $defs/severity_race for the finding a swap or an upgrade call of the sign-in tool or a race call files, an ai finding's $defs/severity_ai, an mcp finding's $defs/severity_mcp or $defs/severity_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/severity_scout; the lane branches below apply them.",
+      "description": "A web finding's shape is $defs/severity_web, or $defs/severity_access, $defs/severity_upgrade or $defs/severity_race for the finding a swap or an upgrade call of the sign-in tool or a race call files, an ai finding's $defs/severity_ai, an mcp finding's $defs/severity_mcp or $defs/severity_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/severity_scout, an infra finding's $defs/severity_infra, an identity finding's $defs/severity_identity, or $defs/severity_identity_answer for a sign-in service's or a directory's, a capture finding's $defs/severity_capture, a cloud finding's $defs/severity_cloud, a cluster finding's $defs/severity_cluster; the lane branches below apply them.",
       "type": "object"
     },
     "evidence_excerpt": {
@@ -154,7 +172,7 @@
       "maxLength": 256
     },
     "basis": {
-      "description": "derived for the web and ai lanes, whose findings are a tool's reading, but for the web lane's access and WebSocket Origin findings, observed as the mcp lane's is, since each is what the server answered to Knight's own sign-in tool, held as statuses, hashes and closed words; inferred for the scout lane, whose finding is read from no 401 or 403 on the platform's own fingerprint paths; observed for the mcp lane, whose finding is what the server served or answered, held as hashes and closed words.",
+      "description": "derived for the web, ai and infra lanes, whose findings are a tool's reading, but for the web lane's access and WebSocket Origin findings, observed as the mcp lane's is, since each is what the server answered to Knight's own sign-in tool, held as statuses, hashes and closed words; inferred for the scout lane, whose finding is read from no 401 or 403 on the platform's own fingerprint paths; observed for the mcp lane, whose finding is what the server served or answered, held as hashes and closed words; observed for the identity lane, whose finding is what the application answered to Knight's own jwt_tool wrapper, held as one true or false of the signed canary, but derived for its weak signing key, which Knight worked out from the token alone. derived for the capture lane too: Zeek's reading of a recording, where no Knight client read an answer. observed for the cloud-audit lane: the provider said the setting to Knight's own reader. derived for the cluster-audit lane, whose finding is kubescape's reading of a recorded file, and for an identity finding worked out from a collected directory; observed for an answer a sign-in service gave Knight's own client.",
       "enum": [
         "derived",
         "observed",
@@ -1839,6 +1857,810 @@
           }
         }
       }
+    },
+    {
+      "if": {
+        "required": [
+          "lane"
+        ],
+        "properties": {
+          "lane": {
+            "const": "infra"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "basis": {
+            "const": "derived"
+          },
+          "standards": {
+            "$ref": "#/$defs/standards_infra"
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_infra"
+          },
+          "location": {
+            "properties": {
+              "path": {
+                "const": "/"
+              },
+              "path_truncated": {
+                "const": false
+              },
+              "method": {
+                "const": "GET"
+              },
+              "param": {
+                "type": "null"
+              }
+            }
+          },
+          "evidence_excerpt": {
+            "type": "null"
+          },
+          "attack": {
+            "type": "null"
+          },
+          "reproduce": {
+            "$ref": "#/$defs/reproduce_infra"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "verification"
+        ],
+        "properties": {
+          "lane": {
+            "const": "infra"
+          },
+          "verification": {
+            "type": "object",
+            "required": [
+              "result"
+            ],
+            "properties": {
+              "result": {
+                "enum": [
+                  "reproduced",
+                  "not_reproduced"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reproduce": {
+            "required": [
+              "lane",
+              "tool",
+              "profile",
+              "run_id",
+              "chain_seq",
+              "evidence_sha256",
+              "replays",
+              "named",
+              "criteria_sha256"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "standards": {
+            "properties": {
+              "type": {
+                "not": {
+                  "enum": [
+                    "identity.weak_signing_key",
+                    "identity.everyone_administers_a_computer",
+                    "cluster.control_failed"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "location": {
+            "properties": {
+              "url": {
+                "not": {
+                  "type": "null"
+                }
+              },
+              "scheme": {
+                "not": {
+                  "type": "null"
+                }
+              },
+              "port": {
+                "not": {
+                  "type": "null"
+                }
+              },
+              "path": {
+                "not": {
+                  "type": "null"
+                }
+              },
+              "method": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "standards"
+        ],
+        "properties": {
+          "lane": {
+            "const": "identity"
+          },
+          "standards": {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "identity.weak_signing_key"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "basis": {
+            "const": "derived"
+          },
+          "status": {
+            "enum": [
+              "candidate",
+              "dropped"
+            ]
+          },
+          "standards": {
+            "$ref": "#/$defs/standards_identity_key"
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_identity"
+          },
+          "location": {
+            "properties": {
+              "url": {
+                "type": "null"
+              },
+              "scheme": {
+                "type": "null"
+              },
+              "port": {
+                "type": "null"
+              },
+              "path": {
+                "type": "null"
+              },
+              "method": {
+                "type": "null"
+              },
+              "path_truncated": {
+                "const": false
+              },
+              "param": {
+                "type": "null"
+              }
+            }
+          },
+          "evidence_excerpt": {
+            "type": "null"
+          },
+          "attack": {
+            "type": "null"
+          },
+          "reproduce": {
+            "type": "object",
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "standards"
+        ],
+        "properties": {
+          "lane": {
+            "const": "identity"
+          },
+          "standards": {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "identity.sign_in_check_failed"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "basis": {
+            "const": "observed"
+          },
+          "status": {
+            "enum": [
+              "candidate",
+              "dropped"
+            ]
+          },
+          "standards": {
+            "$ref": "#/$defs/standards_identity_walk"
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_identity_answer"
+          },
+          "location": {
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "scheme": {
+                "enum": [
+                  "http",
+                  "https"
+                ]
+              },
+              "port": {
+                "type": "integer"
+              },
+              "path": {
+                "const": "/"
+              },
+              "method": {
+                "const": "GET"
+              },
+              "path_truncated": {
+                "const": true
+              },
+              "param": {
+                "type": "null"
+              }
+            }
+          },
+          "evidence_excerpt": {
+            "type": "null"
+          },
+          "attack": {
+            "type": "null"
+          },
+          "reproduce": {
+            "type": "object",
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "standards"
+        ],
+        "properties": {
+          "lane": {
+            "const": "identity"
+          },
+          "standards": {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "identity.everyone_administers_a_computer"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "basis": {
+            "const": "derived"
+          },
+          "status": {
+            "enum": [
+              "candidate",
+              "dropped"
+            ]
+          },
+          "standards": {
+            "$ref": "#/$defs/standards_identity_directory"
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_identity_answer"
+          },
+          "location": {
+            "properties": {
+              "url": {
+                "type": "null"
+              },
+              "scheme": {
+                "type": "null"
+              },
+              "port": {
+                "type": "null"
+              },
+              "path": {
+                "type": "null"
+              },
+              "method": {
+                "type": "null"
+              },
+              "path_truncated": {
+                "const": false
+              },
+              "param": {
+                "type": "null"
+              }
+            }
+          },
+          "evidence_excerpt": {
+            "type": "null"
+          },
+          "attack": {
+            "type": "null"
+          },
+          "reproduce": {
+            "type": "object",
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane"
+        ],
+        "properties": {
+          "lane": {
+            "const": "identity"
+          },
+          "standards": {
+            "properties": {
+              "type": {
+                "not": {
+                  "enum": [
+                    "identity.weak_signing_key",
+                    "identity.sign_in_check_failed",
+                    "identity.everyone_administers_a_computer"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "basis": {
+            "const": "observed"
+          },
+          "standards": {
+            "$ref": "#/$defs/standards_identity"
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_identity"
+          },
+          "location": {
+            "properties": {
+              "path": {
+                "const": "/"
+              },
+              "path_truncated": {
+                "const": true
+              },
+              "method": {
+                "const": "GET"
+              },
+              "param": {
+                "type": "null"
+              }
+            }
+          },
+          "evidence_excerpt": {
+            "type": "null"
+          },
+          "attack": {
+            "type": "null"
+          },
+          "reproduce": {
+            "$ref": "#/$defs/reproduce_identity"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "verification"
+        ],
+        "properties": {
+          "lane": {
+            "const": "identity"
+          },
+          "verification": {
+            "type": "object",
+            "required": [
+              "result"
+            ],
+            "properties": {
+              "result": {
+                "enum": [
+                  "reproduced",
+                  "not_reproduced"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reproduce": {
+            "required": [
+              "lane",
+              "tool",
+              "profile",
+              "run_id",
+              "chain_seq",
+              "evidence_sha256",
+              "replays",
+              "taken",
+              "check_sha256",
+              "criteria_sha256"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "lane": {
+            "not": {
+              "const": "capture"
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "location": {
+            "properties": {
+              "scheme": {
+                "enum": [
+                  "http",
+                  "https",
+                  null
+                ]
+              },
+              "url": {
+                "pattern": "^https?://[\\x21-\\x7e]+$"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane"
+        ],
+        "properties": {
+          "lane": {
+            "const": "capture"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "standards": {
+            "$ref": "#/$defs/standards_capture"
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_capture"
+          },
+          "location": {
+            "properties": {
+              "scheme": {
+                "const": "tcp"
+              },
+              "url": {
+                "pattern": "^tcp://[\\x21-\\x7e]+$"
+              },
+              "path": {
+                "const": "/"
+              },
+              "path_truncated": {
+                "const": false
+              },
+              "method": {
+                "const": "OTHER"
+              },
+              "param": {
+                "type": "null"
+              }
+            }
+          },
+          "evidence_excerpt": {
+            "type": "null"
+          },
+          "attack": {
+            "type": "null"
+          },
+          "basis": {
+            "const": "derived"
+          },
+          "reproduce": {
+            "$ref": "#/$defs/reproduce_capture"
+          },
+          "verification": {
+            "properties": {
+              "result": {
+                "enum": [
+                  "reproduced",
+                  "rejected"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "verification"
+        ],
+        "properties": {
+          "lane": {
+            "const": "capture"
+          },
+          "verification": {
+            "type": "object",
+            "required": [
+              "result"
+            ],
+            "properties": {
+              "result": {
+                "const": "reproduced"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reproduce": {
+            "required": [
+              "lane",
+              "tool",
+              "profile",
+              "run_id",
+              "chain_seq",
+              "evidence_sha256",
+              "capture_entry",
+              "capture_evidence_sha256",
+              "answered",
+              "criteria_sha256"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane"
+        ],
+        "properties": {
+          "lane": {
+            "const": "cloud-audit"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "basis": {
+            "const": "observed"
+          },
+          "standards": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/standards_cloud"
+              },
+              {
+                "$ref": "#/$defs/standards_cloud_repositories"
+              }
+            ]
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_cloud"
+          },
+          "location": {
+            "properties": {
+              "path": {
+                "const": "/"
+              },
+              "path_truncated": {
+                "const": false
+              },
+              "method": {
+                "const": "GET"
+              },
+              "param": {
+                "type": "null"
+              },
+              "scheme": {
+                "const": "https"
+              },
+              "port": {
+                "const": 443
+              }
+            }
+          },
+          "evidence_excerpt": {
+            "type": "null"
+          },
+          "attack": {
+            "type": "null"
+          },
+          "reproduce": {
+            "$ref": "#/$defs/reproduce_cloud"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "verification"
+        ],
+        "properties": {
+          "lane": {
+            "const": "cloud-audit"
+          },
+          "verification": {
+            "type": "object",
+            "required": [
+              "result"
+            ],
+            "properties": {
+              "result": {
+                "enum": [
+                  "reproduced",
+                  "not_reproduced"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reproduce": {
+            "required": [
+              "lane",
+              "tool",
+              "profile",
+              "run_id",
+              "chain_seq",
+              "evidence_sha256",
+              "replays",
+              "named",
+              "criteria_sha256"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane"
+        ],
+        "properties": {
+          "lane": {
+            "const": "cluster-audit"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "basis": {
+            "const": "derived"
+          },
+          "status": {
+            "enum": [
+              "candidate",
+              "dropped"
+            ]
+          },
+          "standards": {
+            "$ref": "#/$defs/standards_cluster"
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_cluster"
+          },
+          "location": {
+            "properties": {
+              "url": {
+                "type": "null"
+              },
+              "scheme": {
+                "type": "null"
+              },
+              "port": {
+                "type": "null"
+              },
+              "path": {
+                "type": "null"
+              },
+              "method": {
+                "type": "null"
+              },
+              "path_truncated": {
+                "const": false
+              },
+              "param": {
+                "type": "null"
+              }
+            }
+          },
+          "evidence_excerpt": {
+            "type": "null"
+          },
+          "attack": {
+            "type": "null"
+          },
+          "reproduce": {
+            "type": "object",
+            "additionalProperties": false
+          },
+          "target": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
     }
   ],
   "$defs": {
@@ -2910,6 +3732,354 @@
         }
       }
     },
+    "standards_infra": {
+      "description": "An infra finding's standards: the finding type, the template of the nuclei image's reviewed sets that matched at the finding's origin, and what the template itself says of a match: its severity, and its CVE and CWE ids in upper case. findings.problems() holds the last three to the template's own (parse.NUCLEI_CLAIMS). There is no field for a word, a path or a hash the target gave.",
+      "type": "object",
+      "required": [
+        "type",
+        "template",
+        "severity",
+        "cve",
+        "cwe"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "infra.nuclei_match"
+        },
+        "template": {
+          "enum": [
+            "CVE-2021-43798",
+            "grafana-default-login",
+            "grafana-detect",
+            "knight-agent-flowise",
+            "knight-agent-langflow",
+            "knight-agent-mcp-endpoint",
+            "knight-agent-mcp-inspector",
+            "knight-agent-n8n",
+            "knight-agent-ollama"
+          ]
+        },
+        "severity": {
+          "enum": [
+            "info",
+            "low",
+            "medium",
+            "high",
+            "critical",
+            "unknown"
+          ]
+        },
+        "cve": {
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^CVE-[0-9]{4}-[0-9]{4,7}$"
+          }
+        },
+        "cwe": {
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^CWE-[0-9]{1,5}$"
+          }
+        }
+      }
+    },
+    "severity_infra": {
+      "description": "An infra finding's severity: the word its template gives a match, never one Knight worked out.",
+      "type": "object",
+      "required": [
+        "scale",
+        "level"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scale": {
+          "const": "nuclei"
+        },
+        "level": {
+          "enum": [
+            "info",
+            "low",
+            "medium",
+            "high",
+            "critical",
+            "unknown"
+          ]
+        }
+      }
+    },
+    "reproduce_infra": {
+      "description": "The reproduce block of a knight.finding/2 infra finding: the three fresh nuclei calls of the finding's set at its origin the verdict rests on (verify/infra.py), in chain order with the address each reached, how many of them named the template, and the SHA-256 of the criteria they were judged by. run_id, chain_seq and evidence_sha256 are the last call's. Empty while the finding is a candidate. findings.problems() holds the verdict to these fields, as the schema cannot state it.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lane": {
+          "const": "infra"
+        },
+        "tool": {
+          "$ref": "#/$defs/reproduce/properties/tool"
+        },
+        "profile": {
+          "$ref": "#/$defs/reproduce/properties/profile"
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+        },
+        "chain_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "evidence_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "replays": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "required": [
+              "chain_seq",
+              "run_id",
+              "evidence_sha256",
+              "resolved_address"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "chain_seq": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "run_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+              },
+              "evidence_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "resolved_address": {
+                "description": "The address the call reached, or null when its record states none.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 64,
+                "pattern": "^[0-9a-fA-F.:]+$"
+              }
+            }
+          }
+        },
+        "named": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "criteria_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "standards_cloud": {
+      "description": "A cloud finding's standards: the finding type, the provider, the account as the signed scope lists it, the setting the provider said is bad, and the severity word its row gives (parse.CLOUD_SETTINGS). There is no field for a value the provider sent.",
+      "type": "object",
+      "required": [
+        "type",
+        "provider",
+        "subject",
+        "setting",
+        "severity"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "cloud.account_setting"
+        },
+        "provider": {
+          "const": "github"
+        },
+        "subject": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        },
+        "setting": {
+          "enum": [
+            "two_factor_required",
+            "default_repository_permission",
+            "repository_creation",
+            "repository_deletion",
+            "verified_domain",
+            "workflow_token_permission",
+            "workflow_may_approve"
+          ]
+        },
+        "severity": {
+          "enum": [
+            "critical",
+            "high",
+            "medium",
+            "low"
+          ]
+        }
+      }
+    },
+    "standards_cloud_repositories": {
+      "description": "A cloud finding's standards when it is a setting over the account's repositories: the finding type, the provider, the account as the signed scope lists it, the setting (parse.CLOUD_REPO_SETTINGS), the severity word its row gives, and one SHA-256 that stands for the very repositories it is bad on (parse.cloud_repos_sha256), with how many they are. There is no field for a repository's name or number.",
+      "type": "object",
+      "required": [
+        "type",
+        "provider",
+        "subject",
+        "setting",
+        "severity",
+        "which",
+        "repositories"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "cloud.repository_setting"
+        },
+        "provider": {
+          "const": "github"
+        },
+        "subject": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        },
+        "setting": {
+          "enum": [
+            "review_required",
+            "status_checks_required",
+            "force_push_blocked",
+            "branch_deletion_blocked",
+            "secret_scanning",
+            "push_protection"
+          ]
+        },
+        "severity": {
+          "enum": [
+            "high",
+            "medium"
+          ]
+        },
+        "which": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "repositories": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5000
+        }
+      }
+    },
+    "severity_cloud": {
+      "description": "A cloud finding's severity: the word of the setting's row in Knight's own table (parse.CLOUD_SETTINGS), with its source.",
+      "type": "object",
+      "required": [
+        "scale",
+        "level"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scale": {
+          "const": "knight"
+        },
+        "level": {
+          "enum": [
+            "critical",
+            "high",
+            "medium",
+            "low"
+          ]
+        }
+      }
+    },
+    "reproduce_cloud": {
+      "description": "The reproduce block of a knight.finding/2 cloud finding: the three fresh reads of the finding's account the verdict rests on (verify/cloud.py), in chain order with the address each reached, how many of them said that the setting is bad, and the SHA-256 of the criteria they were judged by. run_id, chain_seq and evidence_sha256 are the last read's. Empty while the finding is a candidate. findings.problems() holds the verdict to these fields, as the schema cannot state it.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lane": {
+          "const": "cloud-audit"
+        },
+        "tool": {
+          "$ref": "#/$defs/reproduce/properties/tool"
+        },
+        "profile": {
+          "$ref": "#/$defs/reproduce/properties/profile"
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+        },
+        "chain_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "evidence_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "replays": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "required": [
+              "chain_seq",
+              "run_id",
+              "evidence_sha256",
+              "resolved_address"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "chain_seq": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "run_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+              },
+              "evidence_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "resolved_address": {
+                "description": "The address the call reached, or null when its record states none.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 64,
+                "pattern": "^[0-9a-fA-F.:]+$"
+              }
+            }
+          }
+        },
+        "named": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "criteria_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
     "reproduce": {
       "description": "Empty while the finding is a candidate. The verifier fills it: the second tool it ran, the exact request it replayed, what it checked, and the chain entry and stored response of the replay.",
       "type": "object",
@@ -3364,6 +4534,272 @@
         }
       ]
     },
+    "standards_identity": {
+      "description": "An identity finding's standards: the finding type, the attack of the jwt_tool live profile whose forged token the application took, the id of the signed token check it was sent to, the SHA-256 of that signed entry (verify/identity.py check_sha256) in place of its path and canary, the weakness and the ATT&CK technique. findings.problems() holds the weakness to Knight's table row for the attack and the technique to the profile's. There is no field for a token, a reply, a status, a path, a canary or a hash of any of them.",
+      "type": "object",
+      "required": [
+        "type",
+        "attack",
+        "check",
+        "check_sha256",
+        "cwe",
+        "technique"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "identity.forged_token_accepted"
+        },
+        "attack": {
+          "enum": [
+            "alg_none",
+            "null_sig",
+            "psychic_sig",
+            "jwks_inject"
+          ]
+        },
+        "check": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+        },
+        "check_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "cwe": {
+          "const": "CWE-347"
+        },
+        "technique": {
+          "const": "T1550.001"
+        }
+      }
+    },
+    "severity_identity": {
+      "description": "An identity finding's severity on Knight's own scale, from the table row of its attack (catalog/verification.yaml, identity): every attack is a signature the application did not check, so each is critical, and so is a signing key anyone can look up.",
+      "type": "object",
+      "required": [
+        "scale",
+        "rating"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scale": {
+          "const": "knight-identity"
+        },
+        "rating": {
+          "const": "critical"
+        }
+      }
+    },
+    "reproduce_identity": {
+      "description": "The reproduce block of a knight.finding/2 identity finding: the one fresh jwt_tool live call of the finding's attack at its token check and origin the verdict rests on (verify/identity.py), which sends the attack in three rounds, in how many rounds a forged token was taken, the SHA-256 of the signed check they were made under, and the SHA-256 of the criteria they were judged by. run_id, chain_seq and evidence_sha256 are the last call's. Empty while the finding is a candidate. findings.problems() holds the verdict to these fields, as the schema cannot state it.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lane": {
+          "const": "identity"
+        },
+        "tool": {
+          "$ref": "#/$defs/reproduce/properties/tool"
+        },
+        "profile": {
+          "$ref": "#/$defs/reproduce/properties/profile"
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+        },
+        "chain_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "evidence_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "replays": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "chain_seq",
+              "run_id",
+              "evidence_sha256"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "chain_seq": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "run_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+              },
+              "evidence_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        },
+        "taken": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "check_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "criteria_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "standards_identity_key": {
+      "description": "The standards of an identity finding that says a token's signing key is empty or a word of a public list: the finding type, the token's algorithm and the weakness. There is no field for the word, a hash of it, the token or its issuer; the word lies in the sealed evidence alone. No such finding is no sign of a strong key: 129 common words and the empty key are tried and no other.",
+      "type": "object",
+      "required": [
+        "type",
+        "alg",
+        "cwe"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "identity.weak_signing_key"
+        },
+        "alg": {
+          "enum": [
+            "HS256",
+            "HS384",
+            "HS512"
+          ]
+        },
+        "cwe": {
+          "const": "CWE-521"
+        }
+      }
+    },
+    "standards_capture": {
+      "description": "A capture finding's standards: the finding type, the service Zeek read it in (the log a login crossed in, ftp or http, or ssl for a TLS session), the CWE the table gives the kind (319 for a login in plain text, 326 for a weak session), the side that sent a login, and a weak session's TLS version and cipher as Zeek's own fixed words. No user name, password, host name, address, URL or hash of any of them: a login's value stays in the sealed recording alone, and Zeek's hashes of names and URLs stay in the run record.",
+      "type": "object",
+      "required": [
+        "type",
+        "service",
+        "cwe"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "enum": [
+            "capture.plaintext_login",
+            "capture.weak_tls"
+          ]
+        },
+        "service": {
+          "enum": [
+            "ftp",
+            "http",
+            "ssl"
+          ]
+        },
+        "side": {
+          "const": "orig"
+        },
+        "tls_version": {
+          "enum": [
+            "SSLv2",
+            "SSLv3",
+            "TLSv10",
+            "TLSv11",
+            "TLSv12"
+          ]
+        },
+        "cipher": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_.,-]{1,64}$"
+        },
+        "cwe": {
+          "enum": [
+            319,
+            326
+          ]
+        }
+      }
+    },
+    "severity_capture": {
+      "description": "Zeek has no severity. A capture finding's is the word catalog/verification.yaml's capture part gives its kind (high for a plaintext login, medium for a weak TLS session), covered by that part's hash; nothing in a packet sets it.",
+      "type": "object",
+      "required": [
+        "scale",
+        "level"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scale": {
+          "const": "capture"
+        },
+        "level": {
+          "enum": [
+            "high",
+            "medium",
+            "info"
+          ]
+        }
+      }
+    },
+    "reproduce_capture": {
+      "description": "The reproduce block of a knight.finding/2 capture finding: the fresh Zeek parse the verdict rests on (its run, chain entry and evidence), the fresh signed capture it read (capture_entry and its evidence), that a packet went to or from the server, and the SHA-256 of the capture part it was judged by (verify/capture.py). Empty while the finding is a candidate. Only a reproduced verdict fills it: capture has no not_reproduced.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lane": {
+          "const": "capture"
+        },
+        "tool": {
+          "const": "zeek"
+        },
+        "profile": {
+          "type": "null"
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+        },
+        "chain_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "evidence_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "capture_entry": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "capture_evidence_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "answered": {
+          "const": true
+        },
+        "criteria_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
     "standards_smuggling": {
       "description": "A request smuggling finding, a web finding one of smugglex's four checks files: its type, CWE 444 and the check's word, which is smugglex's own (its te-cl sends the CL.TE timing probe). It names no payload, status or time.",
       "type": "object",
@@ -3469,6 +4905,204 @@
               "cached"
             ]
           }
+        }
+      }
+    },
+    "standards_identity_walk": {
+      "description": "The standards of an identity finding from Knight's sign-in walk: the finding type, the client the walk signed in for, the check, the variant of the redirect or null, the word the service's answer was read as, and the weakness where one names it. findings.problems() holds the three words and the weakness to one row of verify/identity.py WALK_FAULTS. There is no field for a code, a token, a state or a redirect.",
+      "type": "object",
+      "required": [
+        "type",
+        "client",
+        "check",
+        "variant",
+        "outcome",
+        "cwe"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "identity.sign_in_check_failed"
+        },
+        "client": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$"
+        },
+        "check": {
+          "enum": [
+            "redirect",
+            "state",
+            "pkce",
+            "nonce",
+            "audience"
+          ]
+        },
+        "variant": {
+          "enum": [
+            "lookalike_host",
+            "other_path",
+            "other_scheme",
+            null
+          ]
+        },
+        "outcome": {
+          "enum": [
+            "accepted",
+            "changed",
+            "absent",
+            "not_asked_at_authorize",
+            "differs"
+          ]
+        },
+        "cwe": {
+          "enum": [
+            "CWE-601",
+            "CWE-352",
+            null,
+            "CWE-294"
+          ]
+        }
+      }
+    },
+    "standards_identity_directory": {
+      "description": "The standards of an identity finding from a collected Windows directory: the finding type, the group that holds every account of a kind, how many computers it leads to as administrator by the paths Knight's reader told, whether the reader followed everything it was made to follow, the collected file by its SHA-256 and the weakness. There is no field for a name or an id of the directory.",
+      "type": "object",
+      "required": [
+        "type",
+        "group",
+        "computers",
+        "whole",
+        "data_sha256",
+        "cwe"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "identity.everyone_administers_a_computer"
+        },
+        "group": {
+          "enum": [
+            "everyone",
+            "authenticated_users",
+            "users",
+            "guests",
+            "domain_users",
+            "domain_guests",
+            "domain_computers"
+          ]
+        },
+        "computers": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "whole": {
+          "type": "boolean"
+        },
+        "data_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "cwe": {
+          "const": "CWE-269"
+        }
+      }
+    },
+    "severity_identity_answer": {
+      "description": "The severity of a sign-in service's or a collected directory's identity finding on Knight's own scale (verify/identity.py WALK_FAULTS and DIRECTORY_SEVERITY).",
+      "type": "object",
+      "required": [
+        "scale",
+        "rating"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scale": {
+          "const": "knight-identity"
+        },
+        "rating": {
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ]
+        }
+      }
+    },
+    "standards_cluster": {
+      "description": "The standards of a cluster finding: the finding type, the control by its makers' id, the framework of the scan that found it first, on how many objects it failed once a Deployment, its ReplicaSets and their Pods count as one, and the one hash that stands for those objects, null when kubescape names none. There is no field for a name of the cluster's or a value of its settings.",
+      "type": "object",
+      "required": [
+        "type",
+        "control",
+        "framework",
+        "objects",
+        "which"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "cluster.control_failed"
+        },
+        "control": {
+          "type": "string",
+          "pattern": "^C-[0-9]{4}$"
+        },
+        "framework": {
+          "enum": [
+            "agentruntimehardening",
+            "allcontrols",
+            "armobest",
+            "cis-aks-t1.2.0",
+            "cis-aks-t1.8.0",
+            "cis-eks-t1.7.0",
+            "cis-eks-t1.8.0",
+            "cis-gke-v1.9.0",
+            "cis-v1.10.0",
+            "cis-v1.12.0",
+            "clusterscan",
+            "devopsbest",
+            "ism",
+            "mitre",
+            "nsa",
+            "security",
+            "soc2",
+            "workloadscan"
+          ]
+        },
+        "objects": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "which": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "severity_cluster": {
+      "description": "A cluster finding's severity, kubescape's own word for the control, or unrated where it gives none.",
+      "type": "object",
+      "required": [
+        "scale",
+        "level"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scale": {
+          "const": "kubescape"
+        },
+        "level": {
+          "enum": [
+            "critical",
+            "high",
+            "medium",
+            "low",
+            "unrated"
+          ]
         }
       }
     }

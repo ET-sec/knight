@@ -1003,8 +1003,8 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
     tool_state_untrusted. A tool not installed is a warning, as are an installed tag the daemon holds no image under
     (after a prune or a Docker reset; its calls refuse tool_not_installed, uncounted), a daemon that does not answer, an install record left behind (supply.install_record_path), which names a pending
     install, and a machine lock row the checkout's lock moved past (supply.moved_locks); a tool whose trust row pins
-    no identity and that is not exempt by name (supply.exempt), or whose status in the catalog keeps it
-    out (supply.refusal), is named as not installable yet.
+    no identity and that is not exempt by name (supply.exempt), that waits for the maintainer (supply.unasked), or
+    whose status in the catalog keeps it out (supply.refusal), is named as not installable yet, with which it is.
     """
     failing, warning, notes = [], [], []
     record = supply.install_record_path()
@@ -1080,12 +1080,16 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
                        "install to build it here")
     if here:
         notes.append(f"{', '.join(here)} installed")
-    if unpinned := [tool for tool in later if tool not in rows or supply.unfetchable(rows[tool]) is not None]:
+    waits = [tool for tool in later if tool in rows and supply.unasked(rows[tool])]
+    unpinned = [tool for tool in later if tool not in waits and (tool not in rows or supply.unfetchable(rows[tool]) is not None)]
+    if unpinned:
         notes.append(f"not installable yet: {', '.join(unpinned)}, whose trust row pins no identity Knight verifies")
+    if waits:
+        notes.append(f"not installable yet: {', '.join(waits)}, until the maintainer agrees to how each is taken")
     if named := [tool for tool in later if tool in apart]:
         notes.append(f"left out of the install: {', '.join(named)}, which no call can use {'on this machine' if all(supply.not_for_here(catalog.get(tool)) for tool in named) else 'yet'}; "
                      "knight tools install --also NAME takes one")
-    if asked := [tool for tool in later if tool not in unpinned and tool not in apart]:
+    if asked := [tool for tool in later if tool not in waits and tool not in unpinned and tool not in apart]:
         notes.append(f"not installable yet: {', '.join(asked)}, whose install Knight's maintainer has not agreed to yet")
     detail = "; ".join([*failing, *warning, *notes])
     return Check("tools", FAIL if failing else WARN if warning else OK, detail or "no third-party tool to install")

@@ -646,7 +646,7 @@ def test_a_source_record_that_cannot_be_read_gives_no_access_verdict(home, monke
     monkeypatch.setattr(records.Reader, "read_record", unreadable)
     (out,) = judge_now([f])
     assert out.result == "unrecorded" and "cannot be read, so no verdict is written: a record the pin refuses" in out.reason
-    # Commit 4's mutation: it is named as the swap call's record, since the choice of source reads a seed call's alone.
+    # It is named as the swap call's record, since the choice of source reads a seed call's alone.
     assert out.reason.startswith(f"the record of the swap call that reported finding {f['id']} cannot be read"), out.reason
     assert verdicts() == []
 
@@ -1122,7 +1122,7 @@ def test_a_call_that_names_no_marker_is_judged_on_body_hashes_by_both_callers(ho
 # profile names. Once a seeded read planted its canary on a finding, the
 # verdict rests on the newest such read and no swap call decides it (findings.access_source).
 # Each test below failed before 4c: the reader filed no candidate from a seed call, and the
-# judge had no seed table; those marked round 1 failed on the fix before as well.
+# judge had no seed table; some failed on the first fix as well.
 
 SEED_CALL = dict(SWAP_CALL, run_id="d1", profile="seed",
                  inputs={"scheme": "http", "port": 8080, "object": OBJECT, "seed_field": "knight_seed"})
@@ -1466,7 +1466,7 @@ def test_a_report_of_a_swap_verdict_names_a_seeded_read_after_it_that_planted_no
         assert text.count("planted no canary") == 1 and "so it decided nothing" not in text
 
 
-# Commit 4's mutation (each test below failed on a mutant that no test fed): a seeded read whose record cannot be read
+# (Each test below failed on a mutant that no test fed.) A seeded read whose record cannot be read
 # is named as one, and no verdict is judged past it.
 def test_a_seeded_read_whose_record_cannot_be_read_gives_no_access_verdict(home, monkeypatch):
     seed_scan()

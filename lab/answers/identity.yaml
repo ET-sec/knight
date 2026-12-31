@@ -1,0 +1,36 @@
+# The answer key for the bundled lab's identity profile (`knight lab up --identity`): what the stand-in identity
+# provider idp.lab.test and the BloodHound-shaped dataset in lab/identity/bloodhound hold, and which findings the
+# identity lane must report there. Version 1, every value tied by tests/test_lab.py to the one place it comes from: the
+# host from the network alias in lab/compose.yaml, the port from its healthcheck and lab/identity/server.py, the client
+# and its redirect from the server's constants, the signing word by its SHA-256 from the server's own, and the path
+# from the dataset's files.
+#
+# The provider holds three planted weaknesses and no other. Its tokens are `HS256` under one dictionary word, on
+# jwt_tool's own word list, so jwt_tool's offline profile recovers the word from any token it is given; the word is
+# named here by its SHA-256 alone, never in clear. Its /authorize takes any redirect that starts with
+# http://app.lab.test, so a look-alike host such as app.lab.test.evil.test receives the code; that row is for oidcflow's
+# flow profile, Knight's own sign-in walk, which drives no browser, so decision 0044
+# keeps Playwright in the web lane. Its /legacy/userinfo takes an access token whose header says `alg` is `none`, in that
+# spelling, with no signature; /userinfo refuses the same token. jwt_tool's live profile shows that one in its record today, given an
+# access token from /token: of the four tokens its alg_none attack sends, one is accepted. The dataset's one path is derived: Knight's own reader
+# (directory-paths) finds it, and a path is no finding until an edge is proven. BloodHound itself does not run.
+#
+# It is a regression key for this lab. idp is a script with planted weaknesses and the dataset is made up; the key
+# makes no claim about any real provider or directory.
+version: 1
+host: idp.lab.test
+port: 8080
+scheme: http
+client: {id: lab-app, redirect: http://app.lab.test/callback}
+dataset: lab/identity/bloodhound
+findings:
+  # The offline profile. Its record says alg and found alone; the word is read back from the call's sealed
+  # evidence, and its SHA-256 is held to this row's.
+  - {lane: identity, tool: jwt_tool, profile: offline, weakness: weak signing key, alg: HS256, hmac_word_sha256: 2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b}
+  # oidcflow's flow profile: the accepted redirect is the look-alike the tool builds from the registered one
+  # (oidcflow.variants), which keeps its path and changes its host alone.
+  - {lane: identity, tool: oidcflow, profile: flow, weakness: redirect checked by prefix, registered: http://app.lab.test/callback, accepted: http://app.lab.test.evil.test/callback}
+  - {lane: identity, tool: jwt_tool, profile: live, weakness: unsigned token accepted, attack: alg_none, spelling: none, path: /legacy/userinfo, canary: lab-record-7311, refused_at: /userinfo}
+paths:
+  # A path is a candidate, not a finding, until an edge is proven (docs/tools/identity.md).
+  - {lane: identity, tool: directory-paths, basis: derived, from: svc-backup@lab.test, member_of: backup operators@lab.test, edge: AdminTo, to: dc01.lab.test}

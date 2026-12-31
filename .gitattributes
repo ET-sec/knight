@@ -15,6 +15,9 @@ sandbox/seccomp/** -text
 tests/fixtures/demo-v1/** -text
 # The Atomic Red Team technique file is held to the SHA-256 containers/invoke-atomic/tool.lock pins, so no checkout may change it.
 tests/fixtures/invoke-atomic/** -text
+# The image looks each reviewed YAML text up by its SHA-256, so no checkout may change the allowlist or a stored tree.
+containers/invoke-atomic/allowlist.yaml -text
+invoke-atomic/yaml/** -text
 # METRICS.md is compared byte for byte with what scripts/make_metrics.py writes, so no checkout may change its line endings.
 docs/METRICS.md text eol=lf
 # scripts/make_metrics.py holds the golden's answer key digest to these bytes, so no checkout may change their line endings.

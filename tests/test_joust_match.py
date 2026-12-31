@@ -24,7 +24,7 @@ import fakebackend
 from test_reconcile import _dies, _dying_append
 from test_run import (NMAP_XML, ROOT, SCAN, WORDS, ZAP_SCAN, ZAP_SESSION_VALUES, _hashed_nmap, _seconds_before_the_window_end, _slow_commit,  # noqa: F401 - fixtures
                       _tools_run, docker, home, replay, replies, verified, zap_findings)
-from knight import audit, cli, credential, decision, findings, joust, loot, osint, parse, parsers, plan, reconcile, run
+from knight import audit, cli, credential, decision, findings, joust, loot, osint, parse, parsers, plan, profile, reconcile, run
 
 FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 BASE = datetime(2026, 11, 9, 10, 0, 0, tzinfo=UTC)
@@ -341,6 +341,23 @@ def test_a_call_refused_before_its_commit_and_a_start_with_no_outcome_are_not_ju
     assert len(not_judged_after) == len(not_judged) + 1
     for reason in (joust.NOT_COMMITTED, joust.NO_OUTCOME, joust.UNSTOPPED, joust.NO_SOURCE, joust.NO_ADDRESS):
         assert isinstance(reason, str) and reason
+
+
+@pytest.mark.parametrize("tool", ["caldera-import", "invoke-atomic"])
+def test_an_import_of_another_teams_log_is_no_step_however_it_ends_and_an_atomic_test_beside_it_is(tool):
+    # Failed before: the finished import was a step waiting for a verdict, so the next pull would have told
+    # the client that the defender missed, or saw, an attack nobody made with it.
+    named = {"lane": "emulate", "tool": tool, "run_id": "r1", "target": "caldera.lab.test"}
+    held = {**named, "resolved_address": DEST, "source_address": SOURCE}
+    entries = [{"seq": n, "kind": kind, "time": f"2026-12-25T10:00:{n:02d}.000000Z", "data": data} for n, (kind, data) in enumerate([
+        (audit.CALL_STARTED, {**named, "call_id": "c-done"}), ("call", {**held, "call_id": "c-done", "status": "done", "start_entry": 1}),
+        (audit.CALL_STARTED, {**named, "call_id": "c-failed"}), ("call", {**held, "call_id": "c-failed", "status": "failed", "start_entry": 3}),
+        ("call", {**named, "call_id": "c-refused", "status": "refused"}),
+        (audit.CALL_STARTED, {**named, "call_id": "c-lost"})], start=1)]
+    judged, unjudged = joust.steps(entries)
+    listed = ([row["call_id"] for row in judged], [row["call_id"] for row in unjudged])
+    assert listed == (([], []) if tool == "caldera-import" else (["c-done"], ["c-failed", "c-refused", "c-lost"]))
+    assert joust.LOG_IMPORT == profile.CALDERA_TOOL
 
 
 @needs_opa
@@ -957,7 +974,7 @@ def unreadable(step) -> dict:
                                  # A match count, at a lower status and at the highest.
                                  {"matched": "3"}, {"matched": -1}, {"status": "alerted", "highest_priority": "Critical", "matched": "3"}])
 def test_no_verdict_is_written_over_an_older_one_whose_status_priority_or_count_this_knight_cannot_read(step, odd):
-    # The mutation run of the fix round pinned the other answer: a status Knight does not write ranked nowhere and a
+    # The mutation run over the fixes pinned the other answer: a status Knight does not write ranked nowhere and a
     # priority Falco does not name counted as none, so any verdict was written over such an entry. A
     # later Knight may write a status this one cannot read, and the chain takes an entry `write` would refuse
     # from a direct append, so no verdict of any status is written over one, and the step is listed UNREADABLE_OLDER.
@@ -1173,7 +1190,7 @@ def test_a_bad_alert_is_refused_in_the_same_words_by_judge_and_ingest_before_any
 
 @needs_opa
 def test_alerts_that_can_be_read_only_once_are_never_judged_as_no_alert(step):
-    # The mutation run of the fix round: prepare reads the alerts twice, their times first and then the rest, and pairs
+    # The mutation run over the fixes: prepare reads the alerts twice, their times first and then the rest, and pairs
     # the two strictly. Alerts handed as an iterator are used up by the first reading, and without the strict pairing
     # the step would be judged as if the pull held no alert: `invisible`, from alerts that held a Critical match.
     # Today the strict pairing stops the call with an error of its own. A prepare that read such alerts into a list
@@ -1373,7 +1390,7 @@ def test_an_engagement_with_a_closed_marker_alone_takes_no_pull_entry(step):
 
 @needs_opa
 def test_a_pull_entry_is_refused_for_a_threshold_a_hash_or_alerts_out_of_shape_and_nothing_is_written(step):
-    # The mutation run of the fix round: `ingest` and the command line check each of these before `record_pull` is
+    # The mutation run over the fixes: `ingest` and the command line check each of these before `record_pull` is
     # reached, so nothing held that the pull entry's own writer refuses them. An entry read for ever takes no threshold
     # Falco does not name, no hash that is not a SHA-256, and no alerts that `prepare` did not read.
     read = joust.prepare(alerts(line(inside(step), "Debug", cip=SOURCE, sip="192.0.2.20")))
@@ -1633,7 +1650,7 @@ def test_a_pull_whose_alerts_all_carry_another_source_address_judges_no_step_and
 
 @needs_opa
 def test_only_a_call_entrys_source_address_makes_an_alert_one_from_a_known_source(step):
-    # The mutation run of the fix round: every test's source addresses came from call entries, so nothing held that a
+    # The mutation run over the fixes: every test's source addresses came from call entries, so nothing held that a
     # source address an entry of another kind names is not a known one. Only a call entry records the address a guard
     # gave its tool.
     translated = "192.0.2.10"
@@ -1645,7 +1662,7 @@ def test_only_a_call_entrys_source_address_makes_an_alert_one_from_a_known_sourc
 
 @needs_opa
 def test_a_step_with_no_verdict_is_listed_under_no_known_source_only_when_a_pull_entry_that_counts_none_covered_it(step):
-    # The mutation run of the fix round: `not_judged` names NO_KNOWN_SOURCE for a step inside the span of a pull entry
+    # The mutation run over the fixes: `not_judged` names NO_KNOWN_SOURCE for a step inside the span of a pull entry
     # that counts no alert from a known source address, and nothing held that no other entry does that.
     around = (shifted(step["start"], -1), shifted(step["end"], 1))
 
@@ -1976,7 +1993,7 @@ def held_at(monkeypatch, at: str, microseconds: int) -> None:
     """The chain's clock held from the chain time `at` on, each entry written `microseconds` after the one before.
 
     Moved back inside an earlier step's window, it writes a second call's entries as they are written when that call
-    runs while the first one's window is still open, as with `knight run --per-target 2` (question 1)."""
+    runs while the first one's window is still open, as with `knight run --per-target 2`."""
     origin = datetime.strptime(at, FORMAT).replace(tzinfo=UTC)
     ticks = itertools.count()
     monkeypatch.setattr(audit, "_now", lambda: (origin + timedelta(microseconds=microseconds * next(ticks))).strftime(FORMAT))

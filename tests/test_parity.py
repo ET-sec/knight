@@ -67,7 +67,7 @@ def test_the_writer_never_runs_without_the_variable(fixtures):
 ROOT = Path(__file__).resolve().parent.parent
 # The files of the writers' folders that no writer writes: the four knight.report/1 renders the `golden` helper only
 # compares, and the inputs the golden tests read.
-READ_ONLY = {f"tests/fixtures/report/{name}" for name in (*MAIN_RENDERS, "hostile-alert.json", "notes-lab.yaml", "notes-lab-bare.yaml", "notes-m5-lab.yaml", "notes-m3b-lab.yaml", "notes-m7-lab.yaml",
+READ_ONLY = {f"tests/fixtures/report/{name}" for name in (*MAIN_RENDERS, "hostile-alert.json", "notes-lab.yaml", "notes-lab-bare.yaml", "notes-m5-lab.yaml", "notes-m3b-lab.yaml", "notes-m6-lab.yaml", "notes-m7-lab.yaml",
                                                          "reason-sites.json", "verification-95cd4598.yaml")}
 # Main 99da4d804's knight.report/8 render of the demo chain on the relay's chain hashes, which no writer writes.
 READ_ONLY |= {f"tests/fixtures/demo/golden-demo-8-{tier}.md" for tier in ("full", "sanitized")}

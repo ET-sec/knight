@@ -361,3 +361,74 @@ def test_the_list_is_never_written_outside_internal_mode(admin):
 def test_a_changed_list_makes_a_plan_stale():
     # A changed list changes what is authorized, so the kind is a fact a plan stands on.
     assert ranges.KIND not in decision.NO_FACT
+
+
+# --- The cloud subjects internal mode reads ----------------------------
+# Each test below failed before: the administrator's file took a ranges list alone, and nothing listed a cloud subject.
+def subjects_listing(*entries: str, ranges_too: tuple[str, ...] = ()) -> str:
+    text = "[internal]\ncloud_subjects = [" + ", ".join(f'"{e}"' for e in entries) + "]\n"
+    return text + ("ranges = [" + ", ".join(f'"{e}"' for e in ranges_too) + "]\n" if ranges_too else "")
+
+
+def test_the_administrators_file_lists_cloud_subjects_beside_its_ranges(admin):
+    admin.write_text(subjects_listing("github:Example-Org", "github:other.org", ranges_too=("198.51.100.0/24",)))
+    assert ranges.admin_cloud_subjects() == ["github:example-org", "github:other.org"]
+    assert ranges.admin_ranges() == ["198.51.100.0/24"]
+    admin.write_text(listing("198.51.100.0/24"))
+    assert ranges.admin_cloud_subjects() == []
+
+
+@pytest.mark.parametrize("entry", ["aws:123456789012", "github", "github:", "github:a b", ":org", "GitHub org"])
+def test_a_cloud_subject_entry_of_another_form_refuses_the_whole_list(admin, entry):
+    admin.write_text(subjects_listing("github:example-org", entry))
+    with pytest.raises(ranges.RangesError, match="cloud_subjects is a list of provider:id"):
+        ranges.admin_cloud_subjects()
+
+
+def test_a_cloud_subjects_list_in_a_file_others_can_write_is_refused(admin):
+    admin.write_text(subjects_listing("github:example-org"))
+    admin.parent.chmod(0o777)
+    try:
+        with pytest.raises(ranges.RangesError, match="refusing the administrator's cloud subjects"):
+            ranges.admin_cloud_subjects()
+    finally:
+        admin.parent.chmod(0o755)
+
+
+def test_attach_cloud_writes_the_listed_subjects_in_internal_mode_alone_and_no_proof(admin):
+    admin.write_text(subjects_listing("github:example-org"))
+    prover = World().prover()
+    planted = {"domain_proofs": {"x": 1}, "address_proofs": {"y": 2}, "admin_ranges": ["0.0.0.0/0"], "admin_cloud_subjects": ["github:*"]}
+    got = prover.attach_cloud(internal(**planted))
+    assert got["authorization"]["admin_cloud_subjects"] == ["github:example-org"]
+    assert not set(planted) - {"admin_cloud_subjects"} & set(got["authorization"])
+    letter_mode = letter()
+    letter_mode["authorization"] = {**letter_mode["authorization"], **planted}
+    assert "admin_cloud_subjects" not in prover.attach_cloud(letter_mode)["authorization"]
+    # A file that cannot be trusted gives no list, so the gate refuses every subject.
+    admin.parent.chmod(0o777)
+    try:
+        assert prover.attach_cloud(internal())["authorization"]["admin_cloud_subjects"] == []
+    finally:
+        admin.parent.chmod(0o755)
+
+
+# Verify no longer reads the administrator's list, so the gate is what holds a signed
+# subject to it, and it reads the list as it is when each call is asked. The same call, under the same signed scope,
+# carries no list reason while the file lists its subject and carries it once the subject leaves the list.
+def test_the_gate_refuses_a_cloud_call_once_its_subject_leaves_the_administrators_list(admin):
+    from knight import gate
+
+    reason = ("a cloud-audit call's subject is not in the administrator's [internal] cloud_subjects list, which internal mode "
+              "needs before it reads a public service")
+    sc = internal()
+    sc["accounts"] = [{"id": "gh-reader", "provider": "github", "role": "reader", "credential_ref": "gh-reader-key", "credential_kind": "cloud_token"}]
+    sc["cloud_subjects"] = [{"provider": "github", "id": "example-org", "host": "api.github.com", "account": "gh-reader"}]
+    call = {"engagement": "eng-1", "run_id": "r1", "lane": "cloud-audit", "tool": "prowler", "subject_kind": "cloud_subject",
+            "subject": "example-org", "target": "api.github.com", "cloud_account": "gh-reader"}
+    prover = World().prover()
+    admin.write_text(subjects_listing("github:example-org"))
+    assert reason not in gate.ask(call, prover.attach_cloud(sc)).reasons
+    admin.write_text(subjects_listing("github:another-org"))
+    refused = gate.ask(call, prover.attach_cloud(sc))
+    assert not refused.allow and reason in refused.reasons

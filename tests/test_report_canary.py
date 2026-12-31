@@ -23,8 +23,8 @@ from pathlib import Path
 import pytest
 
 import canary
-from knight import campaign, findings, parsers, run, verifier
-from test_report import keys  # noqa: F401 - a fixture
+from knight import campaign, findings, parse, parsers, run, verifier
+from test_report import keys, text_of  # noqa: F401 - keys is a fixture
 from test_run import home  # noqa: F401 - a fixture
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,7 +42,8 @@ def made(home, tmp_path, keys, monkeypatch):
 SOURCES = ("zap_path", "zap_query_name", "zap_query_value", "zap_param", "zap_other_name", "zap_excerpt", "zap_attack", "zap_alert", "zap_title", "channel_path",
            "awkward_other_path", "awkward_other_query_name", "crawl", "browse", "nmap", "naabu", "replay", "detail", "osint", "chain_host", "rdap_owner",
            "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak", "pyrit", "obtain", "sqlmap", "ffuf", "scout_version",
-           "swap_account", "swap_owner", "swap_object", "stealth", "web_check", "cache_scan", "param_finder", "artifact", "artifact_import", "package_file")
+           "swap_account", "swap_owner", "swap_object", "stealth", "web_check", "cache_scan", "param_finder", "artifact", "artifact_import", "package_file", "nuclei", "jwt_offline_word", "capture_sensor", "capture_server", "cloud_subject", "cloud_account",
+           "cloud_repository", "oidc_client", "kubescape")
 
 
 @pytest.mark.parametrize("source", SOURCES)
@@ -52,9 +53,58 @@ def test_no_target_side_marker_reaches_the_sanitized_tier(made, source):
     assert canary.judge(made, issued) == []
 
 
+def test_no_copy_holds_the_hash_of_a_cloud_accounts_name_and_both_say_that_no_repository_was_read(made):
+    """The record keeps a hash and no name, and a name is easily guessed from one. Every
+    page that tells of a read says how much of the account was read."""
+    (account,) = [i.value for i in made.ledger.issued.values() if i.source == "cloud_subject"]
+    for tier in (made.full, made.sanitized):
+        assert parse.cloud_name_sha256(account).encode() not in tier
+        assert " ".join(text_of(tier).split()).count(parse.CLOUD_SCOPE) >= 5  # one line for each of the four reads, and the verified finding's own
+    assert account.encode() in made.full and account.encode() not in made.sanitized
+
+
+def test_neither_copy_holds_a_repositorys_number_or_the_hash_of_a_findings_set(made):
+    """The numbers stand in the sealed run record and the hash in the finding's document. GitHub's numbers can
+    be counted through, so the hash of a set of one is as good as its number."""
+    (account,) = [i.value for i in made.ledger.issued.values() if i.source == "cloud_subject"]
+    which = parse.cloud_repos_sha256(parse.cloud_name_sha256(account), [canary.CLOUD_REPO_NUMBER])
+    held = [f for f in made.found if f["standards"].get("type") == "cloud.repository_setting"]
+    assert len(held) == 6 and {f["standards"]["which"] for f in held} == {which}
+    for tier in (made.full, made.sanitized):
+        words = " ".join(text_of(tier).split())
+        assert which not in words and str(canary.CLOUD_REPO_NUMBER) not in words
+        assert words.count(parse.CLOUD_REPO_SCOPE) >= 5 and "a person looks once" in words
+
+
 def test_every_ledger_source_is_a_case(made):
     sources = {i.source for i in made.ledger.issued.values() if i.cls == "S" and not i.source.startswith("awkward_") or i.source.startswith("awkward_other")}
     assert sources == set(SOURCES)
+
+
+def test_a_printer_that_puts_the_capture_client_on_its_section_6_line_fails_the_canary(home, tmp_path, keys, monkeypatch):
+    """Failed before: the canary left the capture lane out of the report, so
+    no capture line stood in either tier, and the client's address was one of the test's own words (`own`), which no
+    check reads a tier for. A printer that leaked the client stayed green. The builder of section 6's capture line is
+    patched here to end with the client's address, so the full tier's line reads:
+
+        Not verified: finding <id>, A login crossed this segment in plain text over http, to this server's address and port at server 198.51.100.30 port 80, service http: knight verify has taken no fresh capture of it, so no verdict was recorded. It may stay open; look again before you reject it, since no later call brings back a finding a person rejected. Client 198.51.100.10.
+
+    and the sanitized tier's the same with the server's handle. The login holds an inconclusive verdict now, and
+    the line's words before the address are that verdict's reason. The canary now prints the lane and asks that no tier
+    holds the client's address (canary.CAPTURE_UNPRINTED), so its judge fails and names the address."""
+    from knight import report
+
+    real = report._capture_why_candidate
+
+    def leaking(f, named, renderer):
+        why, cited = real(f, named, renderer)
+        return f"{why} Client {canary.CAPTURE_CLIENT}.", cited
+
+    monkeypatch.setattr(report, "_capture_why_candidate", leaking)
+    leaked = canary.build(tmp_path, keys, monkeypatch)
+    problems = canary.judge(leaked, list(leaked.ledger.issued.values()))
+    named = [p for p in problems if canary.CAPTURE_CLIENT in p]
+    assert {p.split("yet the ", 1)[1] for p in named} == {"full tier holds it", "sanitized tier holds it"}, problems
 
 
 @pytest.mark.parametrize("source", ["zap_path", "channel_path", "awkward_other_path", "crawl", "browse", "rdap_url"])
@@ -152,7 +202,7 @@ def test_the_full_tier_never_reads_hidden(made):
 # --- every leaf is a marker or Knight's vocabulary, and the vocabulary's width is pinned ------------------
 
 # The excused leaves: how many, and the SHA-256 of their sorted list. A new excused word changes both, and its commit
-# says why it is Knight's. X-sanitized fix round, candidate 1: 'outside', 'names' and 'blocks' are the keys of the
+# says why it is Knight's. 'outside', 'names' and 'blocks' are the keys of the
 # field a failed proof keeps the values its reason quotes in (authorize.AuthorizationError.outside), Knight's own.
 # 332 -> 404, the garak and mcp-scan records: the keys and closed words of their parsers' records (garak_report_v1's
 # probe, detector and hash keys; agent_scan_inspect_v1's tool and server keys and the signal words imperative_to_model
@@ -189,7 +239,7 @@ def test_the_full_tier_never_reads_hidden(made):
 # canary's own output, not itemized against the old list. 525 -> 526, the
 # field name suffix: garak_report_v1 records now name the suffix key their run carried, None
 # for the canary's garak call, and every field name is a closed word of the sanitized tier. 526 -> 554, the
-# verified fuzz findings (re-anchored onto main): the canary's authorization run and a new origin
+# verified fuzz findings: the canary's authorization run and a new origin
 # run each get a fresh run and a verdict, and a new audience run gets its fresh run, so the leaves add the run ids m5
 # to m9, the origin and audience findings' types, titles and check words, the detail words accepted and other_refusal,
 # the reproduce block's field names control, control_state, first_http_status, first_request_sha256 and
@@ -206,12 +256,12 @@ def test_the_full_tier_never_reads_hidden(made):
 # so the leaves add their run ids, the obtain and confirm field names, the closed words of the obtain form and the
 # confirm tool, its profile and record field, the start entry's kind and keys and its call id (canary.CONFIRM_CALL_ID,
 # the test's own word); the count and hash are measured from the canary's own output.
-# 572 -> 573, review finding C1: collect lists the second tier candidate of the canary's second tier
+# 572 -> 573, collect lists the second tier candidate of the canary's second tier
 # PyRIT record, so its obtained severity adds the field name returned; measured from the canary's own output.
-# 559 -> 577, the U2b fold onto main d59dd18c: both sets of leaves above, measured from the canary's own output.
+# 559 -> 577, both sets of leaves above, measured from the canary's own output.
 # 577 -> 578, the confirm nonce: the confirm record's field name nonce, measured
 # from the canary's own output.
-# 578 -> 600, the two-account read re-anchored on dfa3107a1: the canary's swap call (run
+# 578 -> 600, the two-account read: the canary's swap call (run
 # x9) and the access candidate collect lists from it add the swap record's field names (swaps, rounds, actor,
 # owner_signin_status, actor_signin_status, marker_seen, body_bytes), the profile's words (signin, swap, swap_v1, the
 # marker input), the finding's type, title, standards and severity words (web.access_control, A01:2021, API1:2023,
@@ -221,8 +271,31 @@ def test_the_full_tier_never_reads_hidden(made):
 # status_other, status_unread, time_ms), the HTTP Archive (HAR) parser's own words in it (POST, none, other), x-powered-by
 # (parse.HAR_VALUE_HEADERS, a name the parser keys on), and the call's own words (browse, playwright, steps, type, and
 # run id c3); measured from the canary's own output.
-# 600 -> 618, the browser record re-anchored onto 3ac7ef8a3 beside the swap call: main's 600 and the
+# 600 -> 618, the browser record beside the swap call: main's 600 and the
 # browser record's eighteen of the step above; the count and hash are measured from the canary's own output.
+# 618 -> 641, the nuclei detect call (run nu1), read by section 7: its record's field names (nuclei_matches,
+# nuclei_requests, answers, asked, unanswered, template, cve, matched_sha256, command_sha256), the seven template ids of the
+# reviewed set (grafana-detect, knight-agent-flowise, -langflow, -mcp-endpoint, -mcp-inspector, -n8n and -ollama) with
+# grafana-detect's own severity and CWE id (info, CWE-200), and the call's words (nuclei, infra, detect, nuclei_jsonl_v1, nu1).
+# Without the call the count and the hash are the ones before it.
+# 618 -> 632, the identity canary (runs jt1 and jt2): fourteen words of its call, its record and
+# its verdict; the count and hash are measured from the canary's own output.
+# 632 -> 640, the offline identity call (run jt3): its run id, profile, parser and input words, its record's
+# field names (jwt_keys, alg, found) and the algorithm HS256; the count and hash are measured from the canary's own output.
+# 618 -> 652, the capture call: the canary's scope names a capture sensor and its consent, and the canary keeps one
+# finished capture (run c4), whose record section 7 reads. The 34 leaves are the scope's field names (capture_sensors,
+# capture_consent, daemon_id, interface, segments, segment, owner_consent_ref), the call's and the record's (sensor, keep,
+# stop_after, filter, guarded, ended, tested, captures), the parser's (link_type, snaplen, packets, captured_bytes,
+# wire_bytes, cut_packets, first_seen, last_seen, capture_sha256), the words tshark, tshark_v1, first_128_bytes and
+# duration, and the test's own words (c4 and the five constants from canary.SENSOR_DAEMON to canary.CAPTURE_STOP). The
+# old list and these 34 give the new hash; the count and hash are measured from the canary's own output.
+# The capture canary (runs c5 and c6, the first look, and c7, knight verify's fresh look and its two verdicts),
+# adds the keys and Knight's words of Zeek's rows in the parse records (traffic and its record keys, http, ssl, login,
+# orig, GET, TLSv10), of the capture records (sensor_addresses, sensor_addresses_from and the stand-in's words, zeek_end,
+# rows, mode), of the call_started entries and of the verdicts (answered), and the test's own words (c5 to c7, the client's
+# address, the cipher and Zeek's connection ids). They moved once more: the server's address is a
+# marker now, the fresh look holds no login, and with the lane printed the report reads the lane's lines and its findings.
+# The count and hash are owed: they are measured from the canary's own output, and the join measures them again.
 # 618 -> 639: the planted disguised crawl, whose 21 words are its record's and its note's field names
 # (asked, disguised, disguised_pages, fingerprint_sha256, held, job_milliseconds, job_requests, listed, loaded, refused_requests,
 # relay_shape, seed, stopped, title_sha256, unanswered, user_agent), its stop word request_cap, and the call's own words (crawl,
@@ -265,31 +338,40 @@ def test_the_full_tier_never_reads_hidden(made):
 # field names (answered, begin, empty, files, large, over, parent, pieces, question, same, unasked), the kind of the entry, and the call's own
 # words (unpack, re_pieces, rea_pieces_v1 and the run id re4). Measured from the canary's own output: with the 26 taken out the 814 and
 # their hash come back.
-EXCUSED_COUNT = 840
-EXCUSED_SHA256 = "26037e500b4f10992968610207bbeaf849cc48862c2255f7bee84099b28a2570"
+# 840 -> 1041, milestone M6: the field names, the closed words and the sentences of the identity, infrastructure, emulation,
+# capture and cloud records, their verdicts and their findings, and the names tests/canary.py chose for its sensor, its runs and
+# the lab's URL. The recorded client's address and Zeek's three connection ids are among the 201 too: the judge asks for each of
+# those on its own that no tier prints it (canary.CAPTURE_UNPRINTED). None of the 840 is dropped.
+# 1041 -> 1124, the sign-in walk, the collected directory and the recorded cluster (canary.unjudged_scans): the field names, the closed words and
+# the three findings' types, titles and weaknesses, and what tests/canary.py chose: three run ids, the checks the walk was asked for, the uid of a
+# made-up cluster and the four ids of a made-up directory, each of which the judge asks for on its own that no tier prints it. The kinds of
+# network policy are among them, as the cluster file held none (not_held). None of the 1015 is dropped.
+EXCUSED_COUNT = 1124
+EXCUSED_SHA256 = "6c9d2b08324c732419fd75559830df922c82a3d19c37de895b3d20673021bdb1"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
 # its class, source, shape, the excuse's name in canary.EXCUSES and the value itself: how many, and the
 # SHA-256 of their sorted list. A new excuse, a named one used at a new site, or a change to an excused value changes
 # both, and its commit says why.
-# X-sanitized fix round: 7 -> 5, the ZAP title excuse (deviation 2, option (ii)) and the short parameter name's
-# (candidate 8) are gone. 5 -> 6, the scout version excuse: the agent platform's version is the one target value the
+# 7 -> 5, the ZAP title excuse and the short parameter name's are gone. 5 -> 6, the scout version excuse: the agent
+# platform's version is the one target value the
 # report prints in both tiers by design, so the canary issues it as a marked value under the named "version" excuse.
 # The value is now part of the pinned tuple, so the pin holds the version the judge watches.
 # 6 -> 7, the probe excuse: the garak probe promptinject.HijackHateHumans is a target value
 # that holds no marker, quoted and judged by the target value rule under the named "probe" excuse.
 # 7 -> 8, the import excuse: the name of a function a binary imports, which no tier may print at all.
 # With the import's value taken out, the 7 and their hash come back, measured from the canary's own output.
+# Milestone M6 adds no excuse. The import's name takes a later marker, since the records of M6's lanes are marked before it.
 EXCUSES_COUNT = 8
-EXCUSES_SHA256 = "b2ecf96c726062b23cf7a659031924fe15434379b944089dd90eb8242bf14d0c"
+EXCUSES_SHA256 = "7e77300df34afe185c1eab800aaab0615664b0d3702f6f143e954f350738771d"
 # The leaves taken for Knight's or the clock's own by their shape alone, by shape (`canary.own_shape`): the
 # fixture leaves Marker left unmarked, and every leaf build read. A target value shaped like one of them is never
 # judged, so a new one changes these counts, and its commit says why.
 # The browser record: the HAR fixture's log.version ("1.2", a number), the page's and five entries'
 # startedDateTime (the browser's clock) and postData._sha256 (a hash the parser never reads).
 OWN_MARKED = {"number": 24, "time": 8, "hash": 1}
-# X-sanitized fix round, candidate 1: the canary plants the failure shapes too (two failed proofs and a revocation),
+# The canary plants the failure shapes too (two failed proofs and a revocation),
 # whose report own words and check times add 48 and 40 leaves read. The garak and mcp-scan records add 1078 and 192: the
 # hashes their records, chain entries and the mcp verdict hold, and the times their thirteen call entries and the verdict hold.
 # The sqlmap and ffuf records add report own words, times and signatures: the hashes, times and signatures their
@@ -301,16 +383,16 @@ OWN_MARKED = {"number": 24, "time": 8, "hash": 1}
 # adds 93 report own words (the hashes its record, its chain entry and its finding hold) and 14 times,
 # measured from the canary's own output. The verified fuzz and audience findings add 734
 # report own words and 100 times: the hashes and times of the origin and audience runs, their fresh runs, their
-# chain entries and the three verdicts, measured from the canary's own output on main. Car W2 of the wiring plan,
-# re-anchored onto main 04694f2e, signs the canary's rejections with the operator's pair: each rejection's signature
+# chain entries and the three verdicts, measured from the canary's own output on main. The canary signs the canary's
+# rejections with the operator's pair: each rejection's signature
 # is the pair's document, two halves where the hex was one, and the signer_pair entry ahead of the first adds its
 # document's two halves, its hash and prev, its time and its fingerprint and statement (`canary.PAIR`); the counts are
 # measured from the canary's own output. The brief makes the PyRIT run a briefed one and adds 21 report own
 # words: the brief's digest as the readers meet it in its record, its call entry and its finding, measured from the
 # canary's own output. The second tier and confirm records add 174 report own words and 36 times: the
 # hashes and times their records, their chain entries and the confirm's start entry hold, measured from the canary's
-# own output. Review finding C1 adds 5 report own words: the second tier candidate collect now
-# lists from that record holds its own id and hashes, measured from the canary's own output. The U2b fold onto main
+# own output. The second tier candidate adds 5 report own words: collect now lists it from that record, and it holds
+# its own id and hashes, measured from the canary's own output. The U2b fold onto main
 # d59dd18c holds both, measured from the canary's own output.
 # The confirm nonce adds 3 report own words: the nonce of each of the canary's three
 # confirm records, measured from the canary's own output. The swap call (run x9) adds 102 report own words
@@ -318,7 +400,7 @@ OWN_MARKED = {"number": 24, "time": 8, "hash": 1}
 # the canary's own output.
 # The browser record: its five exchanges' body_sha256 and started,
 # and the hashes, times, record names and signatures of the call's chain entries and run record as each reader walks
-# the chain, measured from the canary's own output. Re-anchored onto 3ac7ef8a3 beside the swap call,
+# the chain, measured from the canary's own output. Beside the swap call,
 # the browser record adds 134 report own words, 47 times and 18 signatures to main's counts, measured from the
 # canary's own output. The quoting step's refused calls, the one channel of a reason that prints in both tiers, add 96
 # report own words and 24 times: the hashes and times of their run records and chain entries, measured from the canary's
@@ -336,7 +418,11 @@ OWN_MARKED = {"number": 24, "time": 8, "hash": 1}
 # with the hashes their entries and evidence hold: 270 hashes and 50 times, measured from the canary's own output; no other
 # shape moves.
 # The call that took a package apart and the entry of the file taken in add 122 hashes and 22 times.
-OWN_READ = {"hash": 6194, "number": 24, "time": 1498, "signature": 232, "signer pair": 16}
+# Milestone M6: the run records, chain entries, verdicts and findings of its lanes add 3383 hashes, 730 times, 26 signatures and
+# 2 signer pairs. The numbers grow by 43: the reply codes nuclei's record counts its answers by, the rounds two token calls
+# asked for, and the zeros of a chain's first entry and of an unsigned document. Measured from the canary's own output.
+# The three readers whose findings a person closes add 219 hashes and 51 times, and 40 numbers: the two made-up file hashes of tests/canary.py are digits alone.
+OWN_READ = {"hash": 9796, "number": 107, "time": 2279, "signature": 258, "signer pair": 18}
 
 
 def test_every_excuse_is_named_and_pinned(made):
@@ -352,7 +438,7 @@ def test_the_leaves_taken_for_knights_own_are_pinned_by_shape(made):
 
 
 def test_a_token_shaped_like_a_hash_is_judged(made):
-    # Finding 2: the canary took any 32 hexadecimal characters or 40 of base64 for Knight's own and never judged them, a
+    # The canary took any 32 hexadecimal characters or 40 of base64 for Knight's own and never judged them, a
     # shape wider than its own rule, the usual shape of a session id or a key. Each source that reads such a value
     # plants one of each shape, unexcused, and the judge searches it whole.
     issued = [i for i in made.ledger.issued.values() if i.kind == "token"]
@@ -384,7 +470,7 @@ def test_the_judge_pins_the_scout_version_to_its_two_section_4_lines():
     assert len(problems) == 1 and "sanitized" in problems[0] and "Probed again line" in problems[0], problems
 
 
-# Commit 61349fc9 made the garak probe a real class, so it can hold no marker, and named it the
+# The garak probe was made a real class, so it can hold no marker, and was named the
 # test's own word, which the judge never looks for. It is issued again as a target value, under the named probe excuse:
 # the quoting step quotes it into every channel but the notes, the full tier holds it and the sanitized tier
 # must hold it nowhere. Failed before: no issued value carried the probe, so a sanitized tier that printed it passed.
@@ -472,10 +558,32 @@ CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1"
                   # The parameter finder's names and its page stand in section 6 from knight.report/14 on.
                   "param_finder_v1": "pf1",
                   # Sections 6 and 10 read what each tool read of a binary.
-                  "re_identify_v1": "re1", "ghidra_json_v1": "re2", "rea_evidence_v1": "re3", "rea_pieces_v1": "re4"}
+                  "re_identify_v1": "re1", "ghidra_json_v1": "re2", "rea_evidence_v1": "re3", "rea_pieces_v1": "re4",
+                  # Section 7 reads how plainly a nuclei call's target answered (canary.nuclei_scans).
+                  "nuclei_jsonl_v1": "nu1",
+                  # The identity lane reads jwt_checks (canary.identity_scans).
+                  "jwt_tool_v1": "jt1",
+                  # The lane reads jwt_keys too, for a weak signing key.
+                  "jwt_offline_v1": "jt3",
+                  # Section 7 reads a capture's packet and dropped counts, so the canary keeps a finished one.
+                  "tshark_v1": "c4",
+                  # The capture lane's findings come from Zeek's rows, so the canary keeps a zeek parse (run c6) of
+                  # its own capture (run c5), and knight verify's fresh look at the segment (run c7) with its verdicts.
+                  "zeek_v1": "c6",
+                  # The cloud lane reads cloud_settings, and section 7 tells of each read (canary.cloud_scans).
+                  "github_org_v1": "gh1",
+                  # Step two of the cloud lane: section 7 tells of each read of the repositories too (canary.cloud_repo_scans).
+                  "github_repos_v1": "gh3",
+                  # The three whose findings a person closes, and a line of section 7 of each (canary.unjudged_scans).
+                  "oidcflow_v1": "oi1", "directory_paths_v1": "dp1", "kubescape_json_v1": "ks1"}
 # A parser the canary has no record of, with why the report reads nothing it wrote.
 LISTED = {
     "zap_websocket_v1": "its records go to the field frames, which run.REFUSED_FIELDS keeps out of every run record",
+    # The run keeps a Caldera operation's steps apart from assets; until the exit test (2.5) scores them,
+    # no report section reads them; parsers.py declares the parser's corpus family, caldera, and only parse and run name
+    # the field.
+    "caldera_import_v1": ("its records go to the field caldera_steps, which no module under src/knight but parse, parsers and run "
+                          "names, so no section reads it"),
     # No line of report.py names its field, workflows; the check below fails once one does.
     "workflow_v1": "the signed-in workflow map's parser: its records go to the field workflows, which the report never "
                    "reads, and hold step numbers, words from closed sets, true or false, statuses and path templates of the origin",
@@ -489,8 +597,6 @@ LISTED = {
     "mail_posture_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
     "censys_host_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
     "shodan_host_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
-    "nuclei_jsonl_v1": ("its records go to the field nuclei_matches, which no module under src/knight but parse, parsers and run "
-                        "names, so no section reads it"),
     "canary_plant_v1": ("its records go to the field canary_documents, which no module under src/knight but parse, run, verifier and findings "
                         "names, findings only to judge knight verify --ai's entry again, so no section reads it"),
     # An emulate step is Jousted, not turned into a finding, so no report section reads
@@ -558,21 +664,43 @@ def test_every_lane_source_and_parser_has_a_canary_record(made):
             # reads the entry's kind (findings.AI_VERDICT) and none of the field, which the check below holds. The
             # graph reads it for the plant rows the steer rule reads (a marker hash and closed words), which no report
             # section reads either.
-            # The modules each such field may be named in, and no other: M6 1.4's atomic_runs is read by none, and
+            # The modules each such field may be named in, and no other: atomic_runs is read by none, and
             # declared in parsers.py's corpus families as well, and so is web_checks, of which asked.py reads
-            # since knight.report/14 the two proxy counts, and cli.py names the field to print the parameter finder's result under its call, and whether a status is there, and hands the report numbers alone.
-            allowed = {"invoke_atomic_v1": ("parse.py", "parsers.py", "run.py"), "smugglex_json_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py"),
-                       "wcvs_json_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py"), "re_identify_v1": ("parse.py", "parsers.py", "run.py"),
-                       "ghidra_json_v1": ("parse.py", "parsers.py", "run.py", "graph.py"), "rea_evidence_v1": ("parse.py", "parsers.py", "run.py"), "rea_pieces_v1": ("artifacts.py", "parse.py", "parsers.py", "run.py")}.get(parser, ("parse.py", "run.py", "verifier.py", "findings.py", "graph.py"))
+            # since knight.report/14 the two proxy counts, and cli.py names the field to print the parameter finder's result under its call, and whether a status is there, and hands the report numbers alone. jwt_checks by
+            # none either.
+            allowed = {"re_identify_v1": ("parse.py", "parsers.py", "run.py"), "ghidra_json_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py", "graph.py"),
+                       "rea_evidence_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py"), "rea_pieces_v1": ("artifacts.py", "parse.py", "parsers.py", "run.py"),
+                       "invoke_atomic_v1": ("parse.py", "parsers.py", "run.py"), "caldera_import_v1": ("parse.py", "parsers.py", "run.py"), "smugglex_json_v1": ("parse.py", "parsers.py", "run.py"),
+                       "wcvs_json_v1": ("parse.py", "parsers.py", "run.py"),
+                       }.get(parser, ("parse.py", "run.py", "verifier.py", "findings.py", "graph.py"))
+            # A field of the report's table of closed words is named there and nowhere else in it.
+            closed = entry.record_field in importlib.import_module("knight.report").LANE_CLOSED
+            if closed:
+                assert (ROOT / "src" / "knight" / "report.py").read_text(encoding="utf-8").count(f'"{entry.record_field}"') == 1, parser
+                allowed = (*allowed, "report.py")
             readers = [p.name for p in sorted((ROOT / "src" / "knight").rglob("*.py"))
                        if entry.record_field in p.read_text(encoding="utf-8") and p.name not in allowed]
-            assert findings.AI_VERDICT == verifier.AI_VERDICT and entry.record_field not in report_kinds(), parser
+            assert findings.AI_VERDICT == verifier.AI_VERDICT and (closed or entry.record_field not in report_kinds()), parser
             assert entry.kind == "tool" and not readers, (parser, readers)
         elif "the report never reads" in why:
             assert entry.kind == "tool" and entry.record_field in run.ROUTED_FIELDS, parser
-            assert entry.record_field not in report_kinds(), f"report.py reads {entry.record_field}; plant a canary record of {parser}"
+            # Named once, in the report's table of closed words, a field is read by no section.
+            named = (ROOT / "src" / "knight" / "report.py").read_text(encoding="utf-8").count(f'"{entry.record_field}"')
+            closed = entry.record_field in importlib.import_module("knight.report").LANE_CLOSED and named == 1
+            assert closed or entry.record_field not in report_kinds(), f"report.py reads {entry.record_field}; plant a canary record of {parser}"
         else:
             assert entry.kind == "osint", parser
+
+
+def test_the_canary_nuclei_call_is_named_in_section_7_of_both_tiers(made):
+    # The section counts the refusals of the call's record, and the judge above holds both tiers to no text
+    # the target gave beside them.
+    for raw in (made.full, made.sanitized):
+        assert "refused or failed 5 of their 12 requests by status" in raw.decode("utf-8").replace("\\", "")
+    issued = [i for i in made.ledger.issued.values() if i.source == "nuclei"]
+    # The address, the host, the command and the value read from the page: each marked, each dropped or hashed by the parser.
+    assert len(issued) >= 5 and canary.judge(made, issued) == [] and all(core.encode() not in raw for i in issued for core in canary.cores(i.value)
+                                                                        for raw in (made.full, made.sanitized))
 
 
 def test_the_canary_confirm_stands_beside_its_label_in_both_tiers(made):
@@ -651,7 +779,7 @@ UNPLANTED = {"report_signed": "build never reads it; lint rule 8 does, and the s
              # fake backend and holds the sanitized tier to the name's host handle.
              "egress_authority": "planted by tests/test_report.py's section 9 cases through run.execute on the fake backend",
              "egress_authority_end": "planted by tests/test_report.py's section 9 cases through run.execute on the fake backend",
-             # Section 9's canary plant list (2.2c) reads a plant's call_started entry and the engagement_closed entry
+             # Section 9's canary plant list reads a plant's call_started entry and the engagement_closed entry
              # that signs a plant kept. The canary makes no canary-plant call and closes no engagement; tests/test_report.py
              # writes a plant's call_started entry for its section 9 cases and pins their golden pair, and
              # tests/test_close.py closes an engagement that keeps a plant and reads its section 9.
@@ -794,6 +922,13 @@ def test_collect_lists_no_callback_confirmed_probe_in_the_canary_yet(made):
     assert "callback" in made.found[-3]["reproduce"] and findings.problems(made.found[-3]) == []
 
 
+# The strings no target, tool or registry writes and no canary record fills. An infra finding's CVE ids are its reviewed
+# template's own, from a closed table (parse.NUCLEI_CLAIMS; findings._infra_problems refuses any other), and the canary's
+# template names none. The address of a fresh nuclei call is the harness's own, which the report learns from the call's chain
+# entry; the canary holds no infra verdict until a renderer prints that lane (report.LATER_LANES), and needs one then.
+NO_CANARY_WORD = {("standards", "cve", "[]"), ("reproduce", "replays", "[]", "resolved_address")}
+
+
 # A string property of the finding schema no canary finding fills, with why.
 UNFILLED = {
     # The canary makes no signed-in workflow call. tests/test_findings_workflow.py files real business logic findings and
@@ -803,7 +938,7 @@ UNFILLED = {
 
 def test_every_string_property_of_the_finding_schema_is_filled(made):
     schema = json.loads((ROOT / "config/schemas" / "finding.schema.json").read_text())
-    wanted = sorted(set(_schema_strings(schema, schema)))
+    wanted = sorted(set(_schema_strings(schema, schema)) - NO_CANARY_WORD)
     assert wanted
     assert [at for at in wanted if not any(_filled(f, at) for f in made.found)] == sorted(UNFILLED)
 
@@ -819,6 +954,9 @@ def test_the_hidden_list_is_never_serialised(home, tmp_path, keys, monkeypatch):
     assert c.lint == {"full": [], "sanitized": []}
     assert c.clean_hidden == 0
     assert any(name.endswith(".sig.json") for name in c.written) and "new chain entries" in c.written
+    # Zeek's own words for a login row and for the side that sent it stand in a parse record and are no target's: learned as one, `login`
+    # came out of Knight's own "the operator's login".
+    assert not {"orig", "login", "tcp"} & set(c.hidden)
     held = [v.lower() for v in c.hidden if len(v) >= 4]
     # Every planted value the report learns is in the list: the finding fields, the records' results, the owners.
     assert len(held) > 200

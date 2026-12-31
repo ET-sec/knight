@@ -1,4 +1,4 @@
-"""The model pipe (M5 PR2 2.3): a tool's model calls leave its container on its standard streams, and the harness
+"""The model pipe: a tool's model calls leave its container on its standard streams, and the harness
 makes them through providers.send, under the signed scope's model budgets, to a local model pinned by digest.
 
 Each test failed before 2.3: src/knight/modelpipe.py and src/knight/modelshim.py did not exist. Waits end on an event
@@ -1037,7 +1037,7 @@ def loaded_by(module: str, tmp_path: Path) -> set[str]:
 
 
 def test_the_sandbox_child_that_decodes_a_request_imports_only_knight_parse_never_ctypes(tmp_path):
-    # The macOS triage of main 04694f2e, row 1: the parser sandbox's child imports the module that holds the parser
+    # The parser sandbox's child imports the module that holds the parser
     # it runs (sandbox.spec). That was all of knight.modelpipe, which pulls in ctypes through daemons and confine, and
     # ctypes asks for os.uname, which the macOS sandbox profile denies, so the child answered denied and every model
     # pipe request was refused. The decode lives in a module whose imports are knight.parse's alone.

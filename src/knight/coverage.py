@@ -37,7 +37,7 @@ import json
 from collections.abc import Iterable
 from typing import Any
 
-from knight import asked, audit, decision, findings, graph, output, records, report, sarif
+from knight import asked, audit, decision, findings, graph, output, profile, records, report, sarif
 from knight.naming import GraphError
 
 SCHEMA = "knight.coverage/1"
@@ -72,6 +72,7 @@ OF_NO_CALL = ("osint_unfinished", PLANNERS)
 # one. A tool in no row only finds out what is there, or does the one thing it was asked, so a new one never makes a place read
 # as tested before somebody has judged it.
 SEEKS: asked.Table = frozenset({
+    ("identity", "jwt_tool", "live"), ("identity", "oidcflow", "flow"), ("infra", "nuclei", "default-logins"), ("infra", "nuclei", "kev-verify"),
     ("ai", "garak"), ("ai", "pyrit"), ("mcp", "mcp-fuzz"), ("mcp", "mcp-scan", "inspect"), ("web", "smugglex", "scan"),
     ("web", "playwright", "variant"),
     ("web", "web-cache-vulnerability-scanner", "scan"), ("web", "zap", "active"), ("web", "zap", "api"), ("web", "zap", "baseline"),
@@ -227,7 +228,8 @@ def _word(calls: list[_Call], gaps: dict[int, list[int]]) -> str:
         return "not_finished" if looked or any(not c.done for c in calls) else "found_not_tested"
     if not any(asked.answered(c.data, c.body or {}) for c in done):
         return "no_answer"
-    if not all(c.done and not gaps.get(c.seq) for c in calls):
+    # The line of a call that tests nothing of its target says what that call left open, and nothing of the place's other calls.
+    if not all(c.done and not gaps.get(c.seq) for c in calls if not asked.tests_nothing(c.data)):
         return _in_part(_sought(calls))
     return "tested" if any(_seeks(c.data) and asked.answered(c.data, c.body or {}) for c in done) else "scanned"
 
@@ -243,12 +245,19 @@ def _place_word(port: int | None, calls: list[_Call], gaps: dict[int, list[int]]
     return "tested_in_part" if untried and word == "tested" else word
 
 
+def _tried(calls: list[_Call]) -> bool:
+    """Whether a place's word says something of its target's tests: not where every call that stands there tests nothing of it (asked.TESTS_NOTHING)."""
+    return not calls or not all(asked.tests_nothing(c.data) for c in calls)
+
+
 def _folded(calls: list[_Call], words: list[str], whole: bool) -> str:
     """The word of a scope target from all its calls and its places' words. `whole` is False when an address signed there was
-    not called or a line of section 7 speaks of the target itself."""
+    not called or a line of section 7 speaks of the target itself. A call that is no test of the target (asked.TESTS_NOTHING) is not among them."""
+    beside = any(asked.tests_nothing(c.data) for c in calls)
+    calls = [c for c in calls if not asked.tests_nothing(c.data)]
     done = [c for c in calls if c.done]
     if not done:
-        return "not_finished" if calls else "not_tried"
+        return "not_finished" if calls else "found_not_tested" if beside else "not_tried"
     if not any(asked.answered(c.data, c.body or {}) for c in done):
         return "no_answer"
     if not whole or not set(words) <= {"tested", "scanned"}:
@@ -310,9 +319,9 @@ def _places(calls: list[_Call], nodes: list[dict[str, Any]]) -> tuple[dict[Place
     for node in nodes:
         if node["kind"] in STANDS:
             stands.setdefault((node["host"].removeprefix("host:"), node["address"], node["port"], TCP), []).append(node)
-    # A call on a binary names an artifact and no target, so it stands at no place.
+    # A call on a binary or on a recorded cluster file names no target, so it stands at no place.
     raw = [(c, _canonical(c.data.get("target")), c.data.get("resolved_address") or c.data.get("address")) for c in calls
-           if not isinstance(c.data.get("artifact"), str)]
+           if not _of_a_file(c.data)]
     known: dict[str, set[str]] = {}
     for name, address in [(name, _canonical(address)) for _c, name, address in raw if address] + [(p[0], str(p[1])) for p in stands]:
         known.setdefault(name, set()).add(address)
@@ -354,15 +363,19 @@ def _tests(calls: list[_Call], gaps: dict[int, list[int]], labels: _Labels) -> t
                       tuple(sorted({n for c in group for n in gaps.get(c.seq, ())})), count(group)) for group in rows.values())
 
 
-def _marks(model: report.Model, found: list[dict[str, Any]], older: list[str], at: dict[int, Place]) -> dict[Place, list[int]]:
+def _marks(model: report.Model, found: list[dict[str, Any]], older: list[str], at: dict[int, Place]) -> dict[Place | None, list[int]]:
     """How many verified findings, findings called fixed and not shown fixed, and candidates each place holds, counted as
-    the report's sections 4 and 6 count them. A finding stands where the first call that saw it does."""
+    the report's sections 4 and 6 count them. A finding stands where the first call that saw it does. One of a recorded cluster file stands at no
+    place, as its call does, so it counts under None, in the engagement's own numbers alone; the map holds the line that says the file was read."""
     verified = set(sarif.listed(model))
-    out: dict[Place, list[int]] = {}
+    out: dict[Place | None, list[int]] = {}
     for f in found:
         kind = (0 if f["id"] in verified else 1 if f["status"] == "fixed" and f["id"] in older else
                 2 if f["status"] == "candidate" and not report._unconfirmed_probe(f) else None)
         if kind is None:
+            continue
+        if f.get("lane") == profile.CLUSTER_LANE:
+            out.setdefault(None, [0, 0, 0])[kind] += 1
             continue
         seqs = sorted(s["chain_seq"] for s in f["sources"] if s.get("chain_seq") in at)
         if not seqs:
@@ -371,13 +384,18 @@ def _marks(model: report.Model, found: list[dict[str, Any]], older: list[str], a
     return out
 
 
+def _of_a_file(data: dict[str, Any]) -> bool:
+    """Whether a call read a file, a binary or a recorded cluster file, and so has no target and stands at no place."""
+    return isinstance(data.get("artifact"), str) or data.get("target") is None and data.get("lane") == profile.CLUSTER_LANE
+
+
 def make(model: report.Model, verified_scope: dict[str, Any]) -> Map:
     """The full map of `model`, the report model built under `verified_scope`, at the model's head."""
     _refuse(model, verified_scope)
     calls, nodes, found, older = _read(model)
     labels, ids = _Labels(), report.claim_ids(model)
-    # A call on a binary stands at no place (_places), so a line that cites no other call goes to `elsewhere`.
-    seqs = {c.seq for c in calls if not isinstance(c.data.get("artifact"), str)}
+    # A call on a file stands at no place (_places), so a line that cites no other call goes to `elsewhere`.
+    seqs = {c.seq for c in calls if not _of_a_file(c.data)}
     gaps: list[tuple[str, int]] = []
     of_call: dict[int, list[int]] = {}
     of_target: dict[str, list[int]] = {}
@@ -426,13 +444,13 @@ def make(model: report.Model, verified_scope: dict[str, Any]) -> Map:
         mine = [place for place in boxes if report._covers(entry, place[0])]
         called = report.address_counts(verified_scope, entry, [report.called_at(c.data) for p in mine for c in held[p]])
         whole = called is None or called[0] >= called[1]
-        targets.append(Target(labels.add(report._v(entry, "host")), _folded([c for p in mine for c in held[p]], [boxes[p].word for p in mine],
+        targets.append(Target(labels.add(report._v(entry, "host")), _folded([c for p in mine for c in held[p]], [boxes[p].word for p in mine if _tried(held[p])],
                                                                                          whole and entry not in of_target),
                               called, tuple(of_target.get(entry, ())),
                               tuple(boxes[place] for place in mine if owner[place] == entry)))
     apart = [place for place in boxes if owner[place] is None]
     if apart:
-        targets.append(Target(None, _folded([c for p in apart for c in held[p]], [boxes[p].word for p in apart], True), None, (),
+        targets.append(Target(None, _folded([c for p in apart for c in held[p]], [boxes[p].word for p in apart if _tried(held[p])], True), None, (),
                               tuple(boxes[place] for place in apart)))
     excluded = tuple(labels.add(report._v(e, "host")) for e in verified_scope.get("excluded") or [] if isinstance(e, str))
     totals = [sum(three[kind] for three in marks.values()) for kind in range(3)]

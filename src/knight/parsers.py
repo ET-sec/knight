@@ -71,6 +71,30 @@ rea_evidence_v1's record holds no text of REA or of the binary: closed words, th
 the digest and length of REA's own answers.
 rea_pieces_v1's record holds no text of REA or of the package either, and no name of a file in it: closed words, counts,
 and the digest and size of the package's files that were handed back.
+tshark_v1's
+record holds no byte of a packet: a link type, lengths and counts, two UTC times and the capture's digest. zeek_v1's
+records hold no text a host wrote but a method or command word of a fixed shape: Zeek's uid and its own words of
+fixed shapes, a time, addresses Knight parsed, whole numbers, and digests of host names and URLs; a login is a record
+of the fact alone, with no user name, password or digest of either.
+caldera_import_v1's records keep one name a Caldera agent wrote, the host it reported, folded to lower case and only
+in a strict DNS name or address shape. Beside it they hold a technique id or None, a UUID or None as the ability id,
+the status as a whole number, two UTC times, the body's digest and the basis word, and nothing else a server or agent
+wrote: no command, output or user. nuclei_jsonl_v1's records hold no text a target wrote: a template id of the
+image's reviewed sets and a severity, each from a closed set, CVE and CWE ids of fixed shapes, two digests and the
+basis word, and never a URL, an extracted value or a payload.
+jwt_tool_v1's records hold no text a target or jwt_tool wrote and never a token or a claim: an attack word from a
+closed set, a status code and a length as whole numbers, true or false, and two digests. jwt_offline_v1's records hold
+an algorithm word from a closed set and true, false or null, and never the word that signs the token nor a digest of it: the
+word stands in a public list, so its digest would give it back. False means only that neither the empty key nor any of
+the 129 common words of that one list signs the token: it says nothing about how strong the key is. Null means that no
+key was tried at all, since the token is not signed with HS256, HS384 or HS512.
+github_org_v1's records hold no name and no text the provider wrote: a setting, a state and a severity from closed sets, the
+digest of the account's name, and the one host Knight wrote. github_repos_v1's hold the same of settings over the
+account's repositories, with counts, GitHub's own numbers of them and true or false beside them, and no repository's name or rule.
+kubescape_json_v1's name an object of the cluster by its namespace, kind and name, in Kubernetes' own letters, and hold
+no value of its settings.
+directory_paths_v1's records hold Windows security identifiers of one fixed shape, step words, counts and closed words,
+and never a name.
 
 An OSINT parser returns facts of several kinds and a set of counts, which
 OSINT_FACTS and OSINT_COUNTS declare in the same style, and check_facts holds
@@ -103,6 +127,16 @@ from typing import Any, Literal
 
 from knight import osint_parse
 from knight.parse import (
+    CALDERA_HOST_UNREAD,
+    KUBE_FRAMEWORKS,
+    KUBE_KINDS,
+    KUBE_NAMED,
+    KUBE_SEVERITY,
+    KUBE_STATES,
+    KUBE_LEFT_OUT,
+    KUBE_NETWORK,
+    KUBE_NOT_RECORDED,
+    KUBE_WHY,
     BLOCKS,
     TLS_FAULT_WORDS,
     TLS_GROUP_WORDS,
@@ -132,13 +166,31 @@ from knight.parse import (
     CALLBACK_TOKEN_CHARS,
     CANARY_PLANT_OPS,
     CANARY_PLANT_STATES,
+    CLOUD_HOST,
+    CLOUD_REPO_SETTINGS,
+    CLOUD_REPOS_COUNTS,
+    CLOUD_SETTINGS,
+    CLOUD_STATES,
+    GITHUB_REPOS_MOST,
     CONFIRM_OPS,
     CONFIRM_RESULTS,
     CONTROL,
+    DIRECTORY_COUNTS,
+    DIRECTORY_CUTS,
+    DIRECTORY_EDGES,
+    DIRECTORY_HOPS_MAX,
+    DIRECTORY_ID_MAX,
+    DIRECTORY_NOT_READ,
     INSPECT_MAX_HOST,
     INSPECT_MAX_PATH,
+    JWT_ATTACKS,
+    JWT_OFFLINE_ALGS,
     SCAN_ERRORS,
     SIGNIN_ERRORS,
+    OIDCFLOW_CHECKS,
+    OIDCFLOW_ERRORS,
+    OIDCFLOW_VARIANTS,
+    OIDCFLOW_WORDS,
     PARAM_CHANGES,
     SEED_ERRORS,
     SWAP_CHECKS,
@@ -194,6 +246,11 @@ from knight.parse import (
     UPGRADE_ROUNDS,
     UPGRADE_SAMESITE,
     UPGRADE_WHO,
+    ZEEK_CONN_STATES,
+    ZEEK_KINDS,
+    ZEEK_PROTOS,
+    ZEEK_UID_MAX,
+    ZEEK_WORD_MAX,
     SIGNAL_MAX,
     SIGNALS,
     TOOL_NAME_MAX,
@@ -801,6 +858,19 @@ FIELDS["signin_v1"] = {
     "nonce": _SHA256,
 }
 
+# One record for each check the sign-in walk printed (parse.oidcflow_v1): a check, a variant and an
+# outcome, each a word of its closed list, and a status, or a record of those four None beside the error word of a walk
+# that printed none; and the run's random nonce, 64 characters, never None. No key holds a code, a token, a state, a
+# nonce the walk sent, a header or a byte of any reply.
+FIELDS["oidcflow_v1"] = {
+    "check": _words(OIDCFLOW_CHECKS),
+    "variant": _words(OIDCFLOW_VARIANTS),
+    "outcome": _words(OIDCFLOW_WORDS),
+    "status": _COUNT,
+    "error": _words(OIDCFLOW_ERRORS),
+    "nonce": _SHA256,
+}
+
 # One record for the one request of a confirm call: its op and result word, the reply's status code for the result
 # other alone (None for every other word), and for every result but no_answer the SHA-256 of the reply's body, its
 # length in bytes, at most parse.CONFIRM_BODY_MAX, and whether it was read whole (each None for no_answer). No key
@@ -1160,6 +1230,169 @@ FIELDS["rea_pieces_v1"] = {
     "answer_bytes": INT,
 }
 
+# One record for each request Knight's jwt_tool wrapper reports (parse.jwt_tool_v1): the attack, the reply's status
+# code and length in bytes, whether the reply was a 2xx one that held the signed canary, and the SHA-256 of the reply and
+# of the forged token, each held to its shape here too. No key holds a token, a claim, a header or a byte of the reply.
+FIELDS["jwt_tool_v1"] = {
+    "attack": _text(max(len(attack) for attack in JWT_ATTACKS)),
+    "status": INT,
+    "bytes": INT,
+    "matches_baseline": BOOL,
+    "response_sha256": _hex64(),
+    "forged_jwt_sha256": _hex64(),
+    "basis": _basis("matches_baseline"),
+}
+
+# The one record of the wrapper's offline mode (parse.jwt_offline_v1): the token header's algorithm and whether the empty
+# key or a word of the public list signs the token, null when nothing was tried. No key holds the word, its length, its
+# place in the list or a digest of it. A false `found` is said of the empty key and parse.JWT_OFFLINE_WORDS common words
+# alone, never of the key's strength.
+FIELDS["jwt_offline_v1"] = {
+    "alg": _text(max(len(alg) for alg in JWT_OFFLINE_ALGS)),
+    "found": Field("bool", nullable=True),
+    "basis": _basis("found"),
+}
+
+
+# Knight's own reader of a collected Windows directory (parse.directory_paths_v1): one record for each path and, last, one
+# of what was read. A key of the other kind of line is None. Every text is a security identifier or a closed word.
+FIELDS["directory_paths_v1"] = {
+    "line": _words(("path", "read"), nullable=False),
+    "nodes": Field("list", DIRECTORY_HOPS_MAX + 1, nullable=True, items=_text(DIRECTORY_ID_MAX)),
+    "edges": Field("list", DIRECTORY_HOPS_MAX, nullable=True, items=_words(DIRECTORY_EDGES, nullable=False)),
+    "paths": Field("int", nullable=True),
+    "cut": Field("list", len(DIRECTORY_CUTS), nullable=True, items=_words(DIRECTORY_CUTS, nullable=False)),
+    **{key: Field("int", nullable=True) for key in DIRECTORY_COUNTS},
+    "not_read": Field("list", len(DIRECTORY_NOT_READ), nullable=True, items=_words(DIRECTORY_NOT_READ, nullable=False)),
+    "basis": _basis("nodes"),
+}
+
+
+# One record for each link of a Caldera operation's event logs (parse.caldera_import_v1):
+# the technique id (None for an ability with no ATT&CK mapping or an id off its shape), the ability id (None unless a
+# UUID), the agent's host folded to lower case (None when Caldera no longer holds the agent), the status Caldera
+# reports, the time the link was handed to an agent and the time it finished (None while unfinished), and the SHA-256
+# of the whole body. No key holds a command, its output, the agent's user or paw, or a name other than the host.
+FIELDS["caldera_import_v1"] = {
+    "technique": _text(9, nullable=True),
+    "ability_id": _text(36, nullable=True),
+    "host": _text(253, nullable=True),
+    "host_unread": _words(CALDERA_HOST_UNREAD),
+    "status": INT,
+    "started_at": _text(20),
+    "finished_at": _text(20, nullable=True),
+    "log_sha256": _SHA256,
+    "basis": _basis("record"),
+}
+
+
+# One record for each setting Knight's reader asks of a GitHub organization (parse.github_org_v1): the setting, its state,
+# a severity word when it failed, the SHA-256 of the account's name and the host whose certificate was checked. No key
+# holds the account's name or a setting's value.
+FIELDS["github_org_v1"] = {
+    "setting": _words(tuple(CLOUD_SETTINGS), nullable=False),
+    "state": _words(CLOUD_STATES, nullable=False),
+    "severity": _words(tuple(sorted({word for setting in CLOUD_SETTINGS.values() for word in setting.severities}))),
+    "owner": _hex64(),
+    "host": _text(len(CLOUD_HOST)),
+    "basis": _basis("record"),
+}
+
+# One record for each setting Knight's reader asks of an organization's repositories (parse.github_repos_v1): the
+# setting over the whole account, on how many repositories it is bad, good or not said, how many of the last
+# GitHub hides from a token without a right, how many the read did not reach and how many it refused, how many are archived, whether GitHub's own counts bear the list out, and a hash of
+# the very repositories it is bad on, null when there is none. Then GitHub's own number of each that is bad, good or not said.
+FIELDS["github_repos_v1"] = {
+    "setting": _words(tuple(CLOUD_REPO_SETTINGS), nullable=False),
+    "state": _words(CLOUD_STATES, nullable=False),
+    "severity": _words(tuple(sorted({word for setting in CLOUD_REPO_SETTINGS.values() for word in setting.severities}))),
+    **{key: INT for key in CLOUD_REPOS_COUNTS},
+    "whole": BOOL,
+    "which": Field("text", 64, nullable=True, hex64=True),
+    **{f"{state}_ids": _list(INT, GITHUB_REPOS_MOST) for state in CLOUD_STATES},
+    "owner": _hex64(),
+    "host": _text(len(CLOUD_HOST)),
+    "basis": _basis("record"),
+}
+
+# One record for each control of a kubescape scan of one recorded cluster file (parse.kubescape_json_v1): ids, closed
+# words, counts, a hash, and of at most KUBE_NAMED objects that failed it the namespace, the kind and the name, each in
+# Kubernetes' own letters. No title, rule, path or value of the result.
+FIELDS["kubescape_json_v1"] = {
+    "control_id": _text(6),
+    "framework": _words(KUBE_FRAMEWORKS, nullable=False),
+    "state": _words(KUBE_STATES, nullable=False),
+    "why": _words((*KUBE_WHY, KUBE_LEFT_OUT, KUBE_NOT_RECORDED, KUBE_NETWORK)),
+    "severity": _words(tuple(word for word in KUBE_SEVERITY.values() if word is not None)),
+    **{key: INT for key in (*KUBE_STATES, "counted", "other")},
+    "matched": BOOL,
+    "objects": _list(_map({"namespace": _text(253, nullable=True), "kind": _words(tuple(KUBE_KINDS), nullable=False), "name": _text(253), "failed": INT}), KUBE_NAMED),
+    "which": Field("text", 64, nullable=True, hex64=True),
+    "read": INT,
+    "judged": INT,
+    "passed_over": INT,
+    "not_held": _list(_words(tuple(KUBE_KINDS), nullable=False), len(KUBE_KINDS)),
+    "system_uid": _text(36),
+    "basis": _basis("record"),
+}
+
+# The one record of the pcapng file dumpcap wrote on the capture profile (parse.tshark_v1): the interface's
+# link type and snapshot length, the packet count, the bytes kept and the bytes on the wire, how many packets the
+# snapshot length cut, the packets the interface dropped (None when no statistics block counts them), the first and
+# last packet's time in UTC (None for a capture of no packet), and the file's
+# SHA-256. No key holds a byte of a packet.
+FIELDS["tshark_v1"] = {
+    "link_type": INT,
+    "snaplen": INT,
+    "packets": INT,
+    "captured_bytes": INT,
+    "wire_bytes": INT,
+    "cut_packets": INT,
+    "dropped": _COUNT,
+    "first_seen": _text(20, nullable=True),
+    "last_seen": _text(20, nullable=True),
+    "capture_sha256": _hex64(),
+}
+
+# One record for each kept row of the Zeek logs the parse profile writes (parse.zeek_v1), and one login
+# record per connection and protocol a login crossed in plain text: the log's kind, Zeek's connection uid, the time in
+# UTC, the two addresses and ports, then each log's own keys, None where a kind has none. Zeek's own words are held to a
+# fixed shape, host names and URLs are kept as SHA-256 digests, a URL's only of its part before a query, with whether a
+# query stood there, and a client's method or command word only in its fixed shape. A login record names its protocol in service and the side that sent it. No key holds a user name or a
+# password, or a digest of either.
+FIELDS["zeek_v1"] = {
+    "kind": _words(ZEEK_KINDS, nullable=False),
+    "uid": _text(ZEEK_UID_MAX),
+    "seen": _text(20),
+    "proto": _words(ZEEK_PROTOS),
+    "orig_address": _text(39),
+    "orig_port": INT,
+    "resp_address": _text(39),
+    "resp_port": INT,
+    "service": _text(ZEEK_WORD_MAX, nullable=True),
+    "side": _words(("orig",)),
+    "duration_ms": _COUNT,
+    "orig_bytes": _COUNT,
+    "resp_bytes": _COUNT,
+    "conn_state": _words(ZEEK_CONN_STATES),
+    "query_sha256": _HASH,
+    "qtype_name": _text(ZEEK_WORD_MAX, nullable=True),
+    "rcode_name": _text(ZEEK_WORD_MAX, nullable=True),
+    "method": _text(16, nullable=True),
+    "host_sha256": _HASH,
+    "uri_sha256": _HASH,
+    # Whether a query stood in the web address, whose part before it alone the script prints and uri_sha256
+    # hashes.
+    "uri_query": Field("bool", nullable=True),
+    "status_code": _COUNT,
+    "tls_version": _text(ZEEK_WORD_MAX, nullable=True),
+    "cipher": _text(ZEEK_WORD_MAX, nullable=True),
+    "server_name_sha256": _HASH,
+    "established": Field("bool", nullable=True),
+    "command": _text(4, nullable=True),
+    "reply_code": _COUNT,
+}
+
 
 def _fact(**keys: Field) -> dict[str, Field]:
     """A fact kind's keys: every fact has a kind, the value it is about and a basis, then its own keys."""
@@ -1391,6 +1624,10 @@ _FAMILIES = {
     "pyrit_attack_v1": "pyrit",
     "invoke_atomic_v1": "atomic_runs",
     "confirm_v1": "confirm",
+    "caldera_import_v1": "caldera",
+    "jwt_tool_v1": "jwt_tool",
+    "jwt_offline_v1": "jwt_tool",
+    "directory_paths_v1": "directory_paths",
     "crtsh_json_v1": "crtsh",
     "rdap_json_v1": "rdap",
     "mail_posture_v1": "mail_posture",
@@ -1400,6 +1637,7 @@ _FAMILIES = {
     "sqlmap_json_v1": "exploits",
     "ffuf_json_v1": "content_discovery",
     "signin_v1": "signin",
+    "oidcflow_v1": "oidcflow",
     "api_map_v1": "api_map",
     "swap_v1": "swap",
     # The list's reads are the swap's, so the swap's family sends its corpora.
@@ -1418,6 +1656,11 @@ _FAMILIES = {
     "ghidra_json_v1": "ghidra",
     "rea_evidence_v1": "rea",
     "rea_pieces_v1": "rea_pieces",
+    "tshark_v1": "captures",
+    "zeek_v1": "zeek",
+    "github_org_v1": "github_org",
+    "github_repos_v1": "github_repos",
+    "kubescape_json_v1": "kubescape",
 }
 
 # The OSINT parsers, after the tool ones. Each returns facts of several kinds where a tool parser returns records of

@@ -1,0 +1,18 @@
+# Knight's sign-in walk: one small script (oidcflow.py) that walks one OpenID Connect
+# authorization code flow on the one address and port the gate approved, follows no redirect, and prints closed words
+# alone. It drives no browser. containers/signin/ is its model. Standard library only, so nothing is installed. Base pinned by
+# digest: python:3.15-slim-trixie as the registry served it on 2026-12-10 (Python 3.15.3), the digest the sign-in tool,
+# the replay tool, the crawler and the MCP call client pin too. It takes plain http alone, so it keeps no trust bundle;
+# an https issuer waits for one. Knight builds this locally and tags it by the hash of this folder. pip, ensurepip and
+# every shell are removed, and the build fails if pip or ensurepip is left.
+FROM python:3.15-slim-trixie@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
+RUN std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
+    && pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+    && python -m compileall -q "$std" \
+    && rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" \
+    && python -c "import importlib.util, os, sys; left = [m for m in ('pip', 'ensurepip') if importlib.util.find_spec(m)] + sorted(os.path.join(d, f) for d, ds, fs in os.walk('/') if d.split('/')[1] not in ('dev', 'proc', 'sys') for f in fs + ds if (f.startswith('pip-') and f.endswith(('.whl', '.dist-info'))) or (d == '/usr/local/bin' and f.startswith('pip'))); sys.exit('pip remains in the image: ' + ', '.join(left) if left else 0)" \
+    && rm -f /usr/bin/sh /usr/bin/bash /usr/bin/dash /usr/bin/rbash /bin/sh /bin/bash /bin/dash
+COPY --chmod=0555 oidcflow.py /opt/knight/
+USER 65534:65534
+ENTRYPOINT ["/opt/knight/oidcflow.py"]

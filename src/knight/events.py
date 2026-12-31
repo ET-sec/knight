@@ -353,7 +353,7 @@ def encode(event: Mapping[str, Any]) -> bytes:
     return _dumps(event) + b"\n"
 
 
-# The one table of event kinds; each kind is a row once. Slice 2.5, PR2 adds its rows commit by commit.
+# The one table of event kinds; each kind is a row once.
 TABLE: tuple[Kind, ...] = (
     # knightd's own health (knightd.py): its loop's heartbeat; its dead man's switch's state as it starts, a code and
     # never the address or the fault's words; and the slots it runs calls in, with the engagements of unfinished rows.

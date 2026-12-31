@@ -1,9 +1,9 @@
-"""Token slots: one sealed, single-use token for one tool of the token table and one MCP server the signed scope lists.
+"""Token slots: one sealed, single-use token for one tool of the token table and one MCP server or target the signed scope lists.
 
-Architecture decision record (ADR) 0043 item 11 hands a tool its credential as one frame on standard input, and two
-profiles alone get that frame, the rows of PROFILES: `mcp-fuzz` `audience` and `mcp-call`
-`call_token`. Each takes a token the operator supplies for one call, and its slot is bound to the server the token
-was made for: the mcp_servers entry the profile's one mcp_server_ref input, foreign_server, names. For an `audience`
+Architecture decision record (ADR) 0043 item 11 hands a tool its credential as one frame on standard input, and
+the rows of PROFILES alone take that frame: `mcp-fuzz` `audience` and `mcp-call` `call_token`, and
+`jwt_tool` `live` and `offline`, whose slot is bound to the call's own target (TARGET_BOUND). Each takes a token the
+operator supplies for one call, and an MCP tool's slot is bound to the server the token was made for: the mcp_servers entry the profile's one mcp_server_ref input, foreign_server, names. For an `audience`
 token that is a server other than the one the call reaches. This module keeps that token on the sealed tool key
 store that `knight osint key` uses (records.write_tool_key and the three functions beside it), under a slot name
 `<tool>--<server id>` as the store's source name, so the sealed blob's associated data binds it to one engagement, one
@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import contextlib
 import hmac
+import ipaddress
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -68,8 +69,16 @@ SEPARATOR = "--"
 # A server id that can name a slot: runs of lower-case letters and digits joined by single hyphens, so the slot name
 # splits back into its tool and its server at the one doubled hyphen.
 SERVER = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+# A target that can name a target-bound tool's slot (TARGET_BOUND): a hostname in lower case with no trailing dot, its
+# labels runs of lower-case letters and digits joined by single hyphens; _is_host also wants a letter in its last label,
+# so no IP address is one, and a range or an IPv6 address never matches. An IPv4 address in its one spelling can name a
+# slot too (_is_address), and no hostname's slot has an address's name.
+HOST = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*(?:\.[a-z0-9]+(?:-[a-z0-9]+)*)*")
 ADD = "knight mcp key add"
 REMOVE = "knight mcp key remove"
+# A target-bound tool's slot is filled and cleared by the identity lane's own command.
+TARGET_ADD = "knight identity key add"
+TARGET_REMOVE = "knight identity key remove"
 # The tool part of the slot a second tier call seals the first value it obtained into, `obtain--<label>`:
 # no row of PROFILES, so no profile of the token table takes it on standard input, `knight mcp key add` cannot
 # fill it, and slot, ready, open_for_call and spend never name it. CONFIRM's profile alone takes it, through
@@ -92,11 +101,20 @@ class Row:
     profile: str
 
 
-# The token table: exactly the two profiles that get a token. An empty table refuses every add and every open.
+# The token table: the four profiles that may open a token. jwt_tool's offline one takes its token from
+# the live one's slot, so each token is spent by one call of either. An empty table refuses every add and every open.
 PROFILES: tuple[Row, ...] = (
     Row("mcp", "mcp-fuzz", "audience"),
     Row("mcp", "mcp-call", "call_token"),
+    Row("identity", "jwt_tool", "live"),
+    Row("identity", "jwt_tool", "offline"),
 )
+# The tools of the table whose slot is bound to the call's target, a hostname or an IPv4 address the signed scope lists
+# once, where an MCP tool's is bound to one mcp_servers entry. The slot is `<tool>--<host>` with the host's dots
+# written as underscores: a slot name is a source name of the sealed store (records.SOURCE), which holds no dot, and
+# no hostname or address holds an underscore, so the name still gives the target back. An IPv6 address or a range
+# target holds no slot in this version (docs/engineering/known-gaps.md).
+TARGET_BOUND = ("jwt_tool",)
 
 # The one profile an obtained value opens for, outside PROFILES as OBTAIN is, so the token table,
 # is_slot and scripts/check_repo.py STDIN_KEY_PROFILES do not change for it. open_obtained and spend_obtained
@@ -112,7 +130,8 @@ PATH: tuple[str, ...] = (
     "toolkey.add checks the slot, the scope and the token",
     "records.write_tool_key seals the token under the slot name",
     "audit.append the tool_key added entry",
-    "run.token_route finds the call's table row and the server its mcp_server_ref input names",
+    "run.token_route finds the call's table row and the server its mcp_server_ref input names, or for a target-bound "
+    "tool the call's own target, as the gate judged it",
     "toolkey.open_for_call checks the table row, the chain's key id and the age cap",
     "records.open_tool_key opens the token into a broker.Credential",
     "run.token_watch keeps the harness's one copy of the token, which the output is searched for",
@@ -150,20 +169,81 @@ def _engagement(verified_scope: dict[str, Any]) -> str:
 
 
 def _name(engagement: str, tool: object, server: object) -> str:
-    """The slot name of `tool` and `server`, refused for a tool outside the table and a server id the slug cannot hold."""
-    tools = [each.tool for each in PROFILES]
+    """The slot name of `tool` and `server`, refused for a tool outside the table, a server id the slug cannot hold and,
+    for a target-bound tool, a `server` that is no hostname _is_host takes and no address _is_address takes."""
+    tools = list(dict.fromkeys(each.tool for each in PROFILES))
     if not isinstance(tool, str) or tool not in tools:
         named = ", ".join(tools) or "none, as the table is empty"
         raise ToolKeyError(f"engagement {engagement} keeps no token slot for the tool given: a slot is for a tool of the "
                            f"token table ({named})")
-    if not isinstance(server, str) or not SERVER.fullmatch(server):
-        raise ToolKeyError(f"engagement {engagement} tool {tool}: the server id given is not runs of lower-case letters "
-                           "and digits joined by single hyphens, so it can name no token slot")
-    name = f"{tool}{SEPARATOR}{server}"
+    if tool in TARGET_BOUND:
+        if not (_is_host(server) or _is_address(server)):
+            raise ToolKeyError(f"engagement {engagement} tool {tool}: the target given is no hostname in lower case with "
+                               "no trailing dot, its labels runs of letters and digits joined by single hyphens and its "
+                               "last label holding a letter, and no IPv4 address in its plain form, so it can name no "
+                               "token slot; an IPv6 address or a range target takes no slot in this version")
+        name, what = target_slot(tool, str(server)), "target"
+    else:
+        if not isinstance(server, str) or not SERVER.fullmatch(server):
+            raise ToolKeyError(f"engagement {engagement} tool {tool}: the server id given is not runs of lower-case "
+                               "letters and digits joined by single hyphens, so it can name no token slot")
+        name, what = f"{tool}{SEPARATOR}{server}", "server id"
     if len(name) > SLOT_MAX:
         raise ToolKeyError(f"engagement {engagement} tool {tool}: a slot name is at most {SLOT_MAX} characters, and the "
-                           "server id given makes it longer, so it can name no token slot")
+                           f"{what} given makes it longer, so it can name no token slot")
     return name
+
+
+def _is_host(value: object) -> bool:
+    """Whether `value` is a hostname a target-bound tool's slot can name: HOST, with a letter in its last label."""
+    return isinstance(value, str) and HOST.fullmatch(value) is not None and re.search("[a-z]", value.rsplit(".", 1)[-1]) is not None
+
+
+def _is_address(value: object) -> bool:
+    """Whether `value` is one IPv4 address in its one spelling, four numbers with no leading zero."""
+    try:
+        return isinstance(value, str) and str(ipaddress.IPv4Address(value)) == value
+    except ValueError:
+        return False
+
+
+def _target_host(entry: object) -> str | None:
+    """A scope target as gate.rego's matches and canonical read it: in lower case, with one trailing dot taken off;
+    None for an entry that is no text or not ASCII, which matches no target there (a letter such as the Kelvin sign
+    would lower to an ASCII one here)."""
+    if not isinstance(entry, str) or not entry.isascii():
+        return None
+    lowered = entry.lower()
+    lowered = lowered[:-1] if lowered.endswith(".") else lowered
+    if "%" in lowered:
+        # An address with a zone, which the gate folds no further; ipaddress would read it as the address without one.
+        return lowered
+    try:
+        network = ipaddress.ip_network(lowered, strict=False)
+    except ValueError:
+        return lowered
+    if network.num_addresses != 1:
+        return lowered
+    # The gate reads an address in its canonical form, and an IPv4-mapped IPv6 one as its IPv4 address; a range of one
+    # address is that address.
+    address = network.network_address
+    return (getattr(address, "ipv4_mapped", None) or address).compressed
+
+
+def target_slot(tool: str, host: str) -> str:
+    """The slot name of a target-bound `tool` and `host`, unchecked: `<tool>--<host>` with the host's dots written as
+    underscores. _name writes every such slot with it after its checks; knight identity key remove prints it."""
+    return f"{tool}{SEPARATOR}{host.replace('.', '_')}"
+
+
+def _adder(name: str) -> str:
+    """The command that fills slot `name`: the identity lane's for a target-bound tool's slot, ADD for any other."""
+    return TARGET_ADD if name.partition(SEPARATOR)[0] in TARGET_BOUND else ADD
+
+
+def _remover(name: str) -> str:
+    """The command that clears slot `name`: the identity lane's for a target-bound tool's slot, REMOVE for any other."""
+    return TARGET_REMOVE if name.partition(SEPARATOR)[0] in TARGET_BOUND else REMOVE
 
 
 def slot(tool: object, server: object, verified_scope: dict[str, Any]) -> str:
@@ -171,10 +251,22 @@ def slot(tool: object, server: object, verified_scope: dict[str, Any]) -> str:
 
     Refused for a tool outside the table, a server id that is not lower-case letters and digits in runs joined by
     single hyphens, a slot name longer than SLOT_MAX, and a server id the scope's mcp_servers lists no time or more than
-    once, since a slot is bound to one server.
+    once, since a slot is bound to one server. For a target-bound tool (TARGET_BOUND) `server` is a hostname or an IPv4
+    address the scope's targets list once, as the gate reads a target (_target_host), and the slot name writes its dots
+    as underscores; an IPv6 address or a range target takes no slot.
     """
     engagement = _engagement(verified_scope)
     name = _name(engagement, tool, server)
+    if tool in TARGET_BOUND:
+        targets = verified_scope.get("targets")
+        hosts = [e for e in targets if _target_host(e) == server] if isinstance(targets, list) else []
+        if not hosts:
+            raise ToolKeyError(f"engagement {engagement} slot {name}: the signed scope does not list this target itself "
+                               "under targets, so it takes no token")
+        if len(hosts) > 1:
+            raise ToolKeyError(f"engagement {engagement} slot {name}: the signed scope lists this target more than one "
+                               "time under targets, so it names no one target and takes no token")
+        return name
     entries = verified_scope.get("mcp_servers")
     listed = [e for e in entries if isinstance(e, dict) and e.get("id") == server] if isinstance(entries, list) else []
     if not listed:
@@ -187,11 +279,17 @@ def slot(tool: object, server: object, verified_scope: dict[str, Any]) -> str:
 
 
 def is_slot(name: object) -> bool:
-    """Whether `name` is a slot name of a tool of the token table: the tool, the separator and a server id."""
+    """Whether `name` is a slot name of a tool of the token table: the tool, the separator and a server id, or for a
+    target-bound tool a hostname or an IPv4 address with its dots written as underscores."""
     if not isinstance(name, str) or len(name) > SLOT_MAX:
         return False
     tool, sep, server = name.partition(SEPARATOR)
-    return bool(sep) and tool in [each.tool for each in PROFILES] and SERVER.fullmatch(server) is not None
+    if not sep or tool not in [each.tool for each in PROFILES]:
+        return False
+    if tool in TARGET_BOUND:
+        target = server.replace("_", ".")
+        return "." not in server and (_is_host(target) or _is_address(target))
+    return SERVER.fullmatch(server) is not None
 
 
 def slot_name(label: str) -> str:
@@ -498,13 +596,13 @@ def ready(engagement: str, verified_scope: dict[str, Any], table_row: object, se
     live = live_keys(entries).get(name)
     filed = _file_id(engagement, name)
     if live is None and filed is None:
-        raise ToolKeyError(f"engagement {engagement} keeps no token in slot {name}; add one with {ADD}")
+        raise ToolKeyError(f"engagement {engagement} keeps no token in slot {name}; add one with {_adder(name)}")
     if live is None:
         raise ToolKeyError(f"engagement {engagement} slot {name} holds key file {filed}, and no tool_key entry in the "
                            "audit chain names it, so it is never used")
     if filed is None:
         raise ToolKeyError(f"the audit chain names key {live} for slot {name} of engagement {engagement}, and no key file "
-                           f"holds it; add a new token with {ADD}")
+                           f"holds it; add a new token with {_adder(name)}")
     if filed != live:
         raise ToolKeyError(f"the audit chain names key {live} for slot {name} of engagement {engagement}, and its key file "
                            f"holds key {filed}, so it is not used")
@@ -513,10 +611,11 @@ def ready(engagement: str, verified_scope: dict[str, Any], table_row: object, se
 
 
 def _check_age(engagement: str, name: str, live: str, entries: list[dict[str, Any]], now: datetime,
-               again: str = f"add a new one with {ADD}") -> None:
+               again: str | None = None) -> None:
     """Refuse key `live` of slot `name` when `entries` give no time it was added, `now` has no time zone or is before
     that time, or its age at `now` is MAX_AGE_SECONDS or more. ready and obtained_ready ask this at the open and _take
-    at the spend; `again` ends the age's refusal, the token table's ADD or an obtain slot's OBTAIN_AGAIN."""
+    at the spend; `again` ends the age's refusal: an obtain slot's OBTAIN_AGAIN, or by default the slot's add
+    command (_adder)."""
     added = key_added_at(entries, name, live)
     if added is None:
         raise ToolKeyError(f"the audit chain gives no time key {live} of slot {name} in engagement {engagement} was added, "
@@ -531,7 +630,7 @@ def _check_age(engagement: str, name: str, live: str, entries: list[dict[str, An
     if age >= timedelta(seconds=MAX_AGE_SECONDS):
         raise ToolKeyError(f"key {live} of slot {name} in engagement {engagement} was added {int(age.total_seconds())} "
                            f"seconds ago, and a token is used for at most {MAX_AGE_SECONDS} seconds, so it is not used; "
-                           f"{again}")
+                           f"{again if again is not None else f'add a new one with {_adder(name)}'}")
 
 
 def open_for_call(engagement: str, verified_scope: dict[str, Any], table_row: object, server: object,
@@ -647,7 +746,7 @@ def _spend_name(engagement: str, slot_name: object, key_id: object, obtained: bo
 
 
 def _take(engagement: str, name: str, key_id: str, now: datetime, entries: list[dict[str, Any]],
-          again: str = f"add a new one with {ADD}") -> None:
+          again: str | None = None) -> None:
     """The checks of the token's single use, run under the chain's write lock with its verified `entries`: the slot's
     file must hold `key_id`, the chain's last entry for the slot must name it live, and its age at `now` must be under
     MAX_AGE_SECONDS (_check_age). Nothing is removed here, and a refusal here removes nothing: the caller writes the
@@ -705,7 +804,7 @@ def _append_then_unlink(engagement: str, name: str, key_id: str,
     _append(engagement, name, {"op": "removed", "source": name, "key_id": key_id}, then=check, after=unlink)
     if stayed:
         raise ToolKeyError(f"engagement {engagement} slot {name}: key {key_id} is named removed in the audit chain, and its "
-                           f"file was not removed: {stayed[0]}; that file opens for no call, and {REMOVE} clears it")
+                           f"file was not removed: {stayed[0]}; that file opens for no call, and {_remover(name)} clears it")
 
 
 def spend_at_commit(engagement: str, slot_name: object, key_id: object, now: datetime,

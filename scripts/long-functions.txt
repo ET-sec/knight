@@ -8,4 +8,5 @@ src/knight/osint.py _execute 562
 src/knight/profile.py validate 192
 src/knight/pump.py Pump.run_submission 277
 src/knight/report.py lint 164
-src/knight/run.py _execute 1918
+src/knight/run.py _execute 1656
+src/knight/run.py _route_records 284

@@ -40,5 +40,5 @@ Two more packages are installed first, `ca-certificates=20250419+deb13u1` and `o
 
 ## What is owed
 
-- **The rebuild in CI** is owed to pull request 5, on an arm64 runner: one kind of machine builds, since an amd64 host may link another build of the C library into every program.
+- **The rebuild in CI** is still owed, on an arm64 runner: one kind of machine builds, since an amd64 host may link another build of the C library into every program.
 - **The live run.** `examples/scope-re/lab-re.yaml` lists these hashes, and a test holds it equal to `manifest.json`. It stands in a folder of its own because one folder holds one scope. The tests of `tests/live/test_m7_exit.py` that read the programs run only on a Mac with knight-re, and none has run yet.

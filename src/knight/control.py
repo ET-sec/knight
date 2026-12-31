@@ -107,8 +107,7 @@ FLAG_MAX = 64 * 1024
 NONCE = re.compile(r"[0-9a-f]{32}")
 # The lanes a decoy stopped under knightd, one flag per engagement (`lane_path`), held until knight continue.
 LANE_FOLDER = "lanestop"
-# The reason a held lane carries. Slice 2.5 raises an alert of the same code for it: reserved here, raised by nothing
-# yet.
+# The reason a held lane carries. An alert of the same code is reserved here for it, and nothing raises one yet.
 DECOY_STOP = "decoy_stop"
 # A lane name a lane flag and a continue entry hold: a catalog folder name.
 LANE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")

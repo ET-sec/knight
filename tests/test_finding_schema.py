@@ -1,4 +1,4 @@
-"""config/schemas/finding.schema.json's scout lane, mcp-fuzz branch (M5 PR5 5.6b) and PyRIT reproduce block of knight.finding/2.
+"""config/schemas/finding.schema.json's scout lane, mcp-fuzz branch, and PyRIT reproduce block of knight.finding/2.
 
 The schema gains the scout lane as a branch of knight.finding/2, with no new finding version: a
 document of lane scout validates, candidate and verified, and one out of shape does not. The test below failed before

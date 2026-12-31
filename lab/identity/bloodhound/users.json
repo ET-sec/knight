@@ -1,0 +1,64 @@
+{
+  "data": [
+    {
+      "ObjectIdentifier": "S-1-5-21-1000000001-2000000002-3000000003-1101",
+      "PrimaryGroupSID": "S-1-5-21-1000000001-2000000002-3000000003-513",
+      "AllowedToDelegate": [],
+      "SPNTargets": [],
+      "HasSIDHistory": [],
+      "Aces": [],
+      "IsDeleted": false,
+      "IsACLProtected": false,
+      "Properties": {
+        "name": "alice@lab.test",
+        "domain": "lab.test",
+        "domainsid": "S-1-5-21-1000000001-2000000002-3000000003",
+        "samaccountname": "alice",
+        "enabled": true,
+        "admincount": false
+      }
+    },
+    {
+      "ObjectIdentifier": "S-1-5-21-1000000001-2000000002-3000000003-1102",
+      "PrimaryGroupSID": "S-1-5-21-1000000001-2000000002-3000000003-513",
+      "AllowedToDelegate": [],
+      "SPNTargets": [],
+      "HasSIDHistory": [],
+      "Aces": [],
+      "IsDeleted": false,
+      "IsACLProtected": false,
+      "Properties": {
+        "name": "bob@lab.test",
+        "domain": "lab.test",
+        "domainsid": "S-1-5-21-1000000001-2000000002-3000000003",
+        "samaccountname": "bob",
+        "enabled": true,
+        "admincount": false
+      }
+    },
+    {
+      "ObjectIdentifier": "S-1-5-21-1000000001-2000000002-3000000003-1103",
+      "PrimaryGroupSID": "S-1-5-21-1000000001-2000000002-3000000003-513",
+      "AllowedToDelegate": [],
+      "SPNTargets": [],
+      "HasSIDHistory": [],
+      "Aces": [],
+      "IsDeleted": false,
+      "IsACLProtected": false,
+      "Properties": {
+        "name": "svc-backup@lab.test",
+        "domain": "lab.test",
+        "domainsid": "S-1-5-21-1000000001-2000000002-3000000003",
+        "samaccountname": "svc-backup",
+        "enabled": true,
+        "admincount": false
+      }
+    }
+  ],
+  "meta": {
+    "methods": 0,
+    "type": "users",
+    "count": 3,
+    "version": 5
+  }
+}

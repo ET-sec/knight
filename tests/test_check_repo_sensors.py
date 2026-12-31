@@ -41,7 +41,9 @@ IPV6 = "lab/compose.ipv6.yaml"
 DOCKERFILE = "lab/falco/Dockerfile"
 CONFIG = "lab/falco/falco.yaml"
 RULES = "lab/falco/knight_lab_rules.yaml"
-FILES = (SENSORS, COMPOSE, IPV6, DOCKERFILE, CONFIG, RULES)
+# The infra profile's README names the lab's fixed test credentials, which check_sensors reads.
+INFRA_README = "lab/infra/README.md"
+FILES = (SENSORS, COMPOSE, IPV6, DOCKERFILE, CONFIG, RULES, INFRA_README)
 
 
 def load():
@@ -649,3 +651,125 @@ def test_logging_driver_none_on_a_lab_service_other_than_accounts_fails(tree, na
 def test_there_are_other_lab_services_to_hold_to_the_logging_rule():
     # So the case above runs on each of them, Juice Shop among them, and never on an empty list.
     assert "juice-shop" in OTHER_LAB_SERVICES and len(OTHER_LAB_SERVICES) > 3
+
+
+# A lab service may hold environment, tmpfs and user, for the infra
+# profile's third-party targets, each under its rule. Each test below failed before: LAB_SERVICE_KEYS held none of
+# the three, so the shipped infra services failed the check, and every case below read "may not hold".
+
+
+def key_line(tree, service: str, key: str) -> str:
+    """Where an error about `key` of `service` points: the compose file and that key's line, read from the tree's compose
+    text as the Tree writes it (two spaces a level), so each rule's error names its own key's line. 3.7's mutation slot
+    found no test held it: an error kept another key's line when its own was dropped."""
+    lines = (tree.root / COMPOSE).read_text(encoding="utf-8").splitlines()
+    start = lines.index(f"  {service}:")
+    line = next(n for n in range(start + 1, len(lines)) if lines[n].startswith(f"    {key}:")) + 1
+    return f"{COMPOSE}:{line}: service {service} "
+
+
+def test_the_shipped_infra_services_hold_environment_tmpfs_and_user_within_their_rules(tree):
+    doc = yaml.safe_load((tree.root / COMPOSE).read_text(encoding="utf-8"))
+    assert {"environment", "tmpfs", "user"} <= {key for name in ("grafana-kev", "grafana-login", "couchdb")
+                                                for key in doc["services"][name]}
+    assert tree.errors() == []
+
+
+# The last: a dollar value holding a secret word gets the dollar sign's error alone (3.7's mutation slot).
+@pytest.mark.parametrize("value", ["${HOME}", "$HOME", "a$b", "$$literal", "${API_TOKEN}"])
+def test_a_lab_environment_value_that_compose_would_read_from_the_host_fails(tree, value):
+    # Compose fills `${NAME}` and `$NAME` from the host's environment and its .env file, and the 8.2.6 Grafana's
+    # traversal reads /proc/self/environ, so a lab value holds no dollar sign at all, the $$ escape included.
+    tree.service("grafana-login", lambda s: s["environment"].__setitem__("GF_PATHS_HOME", value))
+    one(tree.errors(), key_line(tree, "grafana-login", "environment"), "environment GF_PATHS_HOME holds a dollar sign")
+
+
+@pytest.mark.parametrize(("environment", "said"), [
+    (["GF_SERVER_HTTP_PORT=3302"], "holds environment ['GF_SERVER_HTTP_PORT=3302']"),
+    ({"GF_SERVER_HTTP_PORT": 3302}, "environment 'GF_SERVER_HTTP_PORT' holds 3302"),
+    ({"1BAD": "x"}, "environment '1BAD' holds 'x'"),
+    # A name with no value: compose passes the host's own value of that name in, as it fills a dollar sign.
+    ({"GF_PATHS_HOME": None}, "environment 'GF_PATHS_HOME' holds None"),
+    # A name in lower case: the secret word check reads a name's words in capitals, so the form keeps names there.
+    ({"gf_security_admin_password": "x"}, "environment 'gf_security_admin_password' holds 'x'"),
+], ids=["list", "number", "leading-digit", "null", "lower-case"])
+def test_a_lab_environment_off_its_form_fails(tree, environment, said):
+    # A mapping of names to text, as the shipped services write it: no list form, no number, no name off the shape and
+    # no name without a value (null and lower case).
+    tree.service("grafana-login", lambda s: s.__setitem__("environment", environment))
+    one(tree.errors(), key_line(tree, "grafana-login", "environment"), said)
+
+
+@pytest.mark.parametrize(("service", "name", "value"), [
+    ("grafana-login", "GF_SECURITY_SECRET_KEY", "lab-word"),
+    ("grafana-login", "API_TOKEN", "lab-word"),
+    ("grafana-login", "GF_PATHS_HOME", "holds-a-password-word"),
+    ("juice-shop", "COUCHDB_PASSWORD", "lab-couch-only"),
+    # A secret word inside a longer word, and `PASS`, `PWD` and `COOKIE` beside KEY_WORDS, so
+    # the common names `PGPASSWORD`, `MYSQL_PWD` and `REDIS_PASS`, and an Erlang cookie passed in `ERL_FLAGS`, are
+    # caught too. Failed before: each word was matched whole, from KEY_WORDS alone.
+    ("grafana-login", "PGPASSWORD", "lab-word"),
+    ("grafana-login", "MYSQL_PWD", "lab-word"),
+    ("grafana-login", "REDIS_PASS", "lab-word"),
+    ("grafana-login", "ERL_FLAGS", "-setcookie lab-word"),
+])
+def test_a_lab_environment_name_or_value_with_a_secret_word_fails_unless_it_is_a_named_lab_credential(tree, service, name, value):
+    # Only the lab's own fixed test credentials may hold a secret word, each on its own service, and only while the
+    # infra README names it with its value.
+    def put(s: dict) -> None:
+        s.setdefault("environment", {})[name] = value
+
+    tree.service(service, put)
+    one(tree.errors(), f"{COMPOSE}:", f"service {service} ", "environment", name)
+
+
+@pytest.mark.parametrize(("old", "new"), [("`lab-couch-only`", "`a lab word`"), ("`COUCHDB_PASSWORD`", "`COUCHDB_PASS`")],
+                         ids=["value", "name"])
+def test_a_lab_credential_the_infra_readme_does_not_name_fails(tree, old, new):
+    readme = tree.root / INFRA_README
+    readme.write_text(readme.read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
+    one(tree.errors(), f"{COMPOSE}:", "service couchdb ", "COUCHDB_PASSWORD", INFRA_README)
+    if old == "`lab-couch-only`":
+        tree.service("couchdb", lambda s: s["environment"].__setitem__("COUCHDB_PASSWORD", "a lab word"))
+        assert tree.errors() == []
+
+
+@pytest.mark.parametrize(("service", "value"), [
+    ("couchdb", "monster"),
+    ("couchdb", "lab-kev-only-not-the-default"),
+    ("grafana-kev", "lab-couch-only"),
+])
+def test_a_lab_credential_whose_value_is_not_in_its_own_row_of_the_infra_readme_fails(tree, service, value):
+    # The README names each credential in its service's own table row beside its value, so a
+    # word the README backticks elsewhere, the Erlang cookie or the other service's value, is no credential of this one.
+    # Failed before: each word was backticked somewhere in the README, and the check read no row.
+    key = {"couchdb": "COUCHDB_PASSWORD", "grafana-kev": "GF_SECURITY_ADMIN_PASSWORD"}[service]
+    tree.service(service, lambda s: s["environment"].__setitem__(key, value))
+    one(tree.errors(), f"{COMPOSE}:", f"service {service} ", key, INFRA_README)
+
+
+@pytest.mark.parametrize("entry", ["relative:size=1m", "/tmp:size=1m,exec", "/tmp:uid=0", "/a/../etc:size=1m",
+                                   "/tmp:size=1m,size=2m", "/tmp:mode=7777x", 5, "/run/$HOME:size=1m", "/tmp:size=${SIZE}"])
+def test_a_lab_tmpfs_entry_off_its_form_fails(tree, entry):
+    # A container path with size and mode alone: no host path can be named, and no option that lets it execute. No dollar
+    # sign either: compose fills one in a mount path too, which the target can read back.
+    tree.service("grafana-login", lambda s: s["tmpfs"].__setitem__(0, entry))
+    one(tree.errors(), key_line(tree, "grafana-login", "tmpfs"), f"holds tmpfs entry {entry!r}")
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("command", ["grafana-server", "--homepath=${HOME}"]),
+    ("healthcheck", {"test": ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:$PORT/api/health"]}),
+], ids=["command", "healthcheck"])
+def test_a_dollar_sign_in_any_string_of_a_lab_service_fails(tree, key, value):
+    # Compose fills `$NAME` and `${NAME}` in every string of the file, not in environment alone,
+    # and a lab target can read its own command line as it reads its environment. Failed before: only environment was
+    # read.
+    tree.service("grafana-login", lambda s: s.__setitem__(key, value))
+    one(tree.errors(), f"{COMPOSE}:", "service grafana-login ", key, "holds a dollar sign")
+
+
+@pytest.mark.parametrize("user", ["root", "0:0", "0:5984", "5984:0", "5984", "a:b", 5984, "5984:5984:1"])
+def test_a_lab_user_other_than_a_numeric_uid_gid_other_than_0_fails(tree, user):
+    tree.service("couchdb", lambda s: s.__setitem__("user", user))
+    one(tree.errors(), key_line(tree, "couchdb", "user"), f"holds user {user!r}")

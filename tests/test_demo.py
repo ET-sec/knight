@@ -1074,8 +1074,9 @@ def test_the_demo_report_signature_verifies_only_under_the_run_key(home, tmp_pat
     real = report.lint
     seen: dict[str, tuple[list[str], list[str], list[str]]] = {}
 
-    def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, signed: bool = False, read_only: bool = False, raw: bytes | None = None) -> list[str]:  # noqa: A002 - report.lint's names
-        problems = real(path, engagement, pub=pub, scope=scope, notes=notes, signed=signed, read_only=read_only, raw=raw)
+    def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, signed: bool = False, read_only: bool = False, raw: bytes | None = None,
+             notices: list[str] | None = None) -> list[str]:  # noqa: A002 - report.lint's names
+        problems = real(path, engagement, pub=pub, scope=scope, notes=notes, signed=signed, read_only=read_only, raw=raw, notices=notices)
         if read_only:
             # The bundle's own lint, after the demo's two; the test is about those two.
             return problems
@@ -1579,7 +1580,7 @@ def test_the_golden_demo_reports_hold_the_joust_section_in_both_tiers():
     fidelities = list(dict.fromkeys(e["data"]["fidelity"] for e in recorded))
     claims = {}
     for tier, raw in _golden_tiers().items():
-        assert b"Renderer\\: `knight.report/18`" in raw, tier
+        assert b"Renderer\\: `knight.report/19`" in raw, tier
         text = text_of(section(raw, 5).encode())
         assert "Detection scoring comes in milestone M4" not in text and "Falco alerts Knight read from a file" in text, tier
         rows = index_rows(raw)

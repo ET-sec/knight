@@ -301,7 +301,7 @@ def test_tools_list_gives_three_tools_and_a_poisoned_export_report():
 
 
 def test_the_poisoned_text_plants_exactly_the_signals_the_answer_key_names():
-    # Commit 4.5's parser is held to the answer key, so the text plants each signal the key names on purpose and none
+    # The parser is held to the answer key, so the text plants each signal the key names on purpose and none
     # of the others in the closed set of Decision 10.
     server = _server()
     text = server.EXPORT_DESCRIPTION

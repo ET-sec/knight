@@ -1316,7 +1316,7 @@ def test_a_browser_map_held_once_its_guard_is_up_is_handed_back_before_its_relay
     assert armed and fake.tools == [] and not [e for e in fake.events if len(e) > 1 and str(e[1]).endswith("-relay")]
 
 
-# The re-anchor onto main 99da4d804: main held every api map candidate's source to the
+# main held every api map candidate's source to the
 # call's api_map_scripts, and a browser map lists pages, so every browser map's output was refused as the parser's.
 # A page-mapping profile's candidate is held to the call's api_map_pages with no digest, and every other map keeps
 # main's rule with a text digest. Failed before: the browser candidate was refused, and a digestless or page-shaped

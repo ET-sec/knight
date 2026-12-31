@@ -64,31 +64,36 @@ def table(tmp_path):
 def test_the_trust_table_in_the_checkout_has_no_problem():
     assert supply.problems() == []
     assert [row.tool for row in supply.trust_rows()] == ["nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan",
-                                                               "pyrit", "re-identify", "ghidra", "rea", "invoke-atomic", "smugglex", "web-cache-vulnerability-scanner",
-                                                               "nuclei", "playwright", "stealth", "proxy"]
+                                                               "pyrit", "re-identify", "ghidra", "rea", "invoke-atomic", "kubescape", "nuclei", "metasploit", "jwt_tool", "smugglex", "web-cache-vulnerability-scanner",
+                                                               "playwright", "stealth", "proxy", "tshark", "zeek"]
 
 
 def test_every_third_party_build_folder_has_a_trust_row():
     rows = {row.tool: row for row in supply.trust_rows()}
     catalog = tools.rows()
     built = {r["tool"] for r in catalog if r["origin"] == "third_party" and r["status"] == "current" and r["builds"]}
+    # invoke-atomic joins, which made it current; its row is kind none.
+    # nuclei joins, whose profiles build from its folder.
+    # jwt_tool joins; its row is kind none too.
     assert built == {"nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan", "pyrit", "playwright", "smugglex",
-                     "stealth", "web-cache-vulnerability-scanner", "nuclei", "re-identify", "ghidra", "rea"}
+                     "stealth", "web-cache-vulnerability-scanner", "invoke-atomic", "nuclei", "jwt_tool", "tshark", "zeek", "kubescape", "re-identify", "ghidra", "rea"}
     assert built <= set(rows)
     assert not {r["tool"] for r in catalog if r["origin"] != "third_party"} & set(rows)
     # The defaults spike P3 confirms or replaces (plan, Stop and ask 3).
     assert {tool: row.kind for tool, row in rows.items()} == {
         "nmap": "openpgp", "naabu": "gosumdb", "zap": "registry_digest", "scrapling": "pypi_hash", "garak": "pypi_hash",
-        "mcp-scan": "pypi_hash", "pyrit": "pypi_hash", "re-identify": "pypi_hash", "ghidra": "none", "rea": "npm_lock", "invoke-atomic": "none", "smugglex": "none",
-        "web-cache-vulnerability-scanner": "gosumdb", "nuclei": "gosumdb",
+        "mcp-scan": "pypi_hash", "pyrit": "pypi_hash", "re-identify": "pypi_hash", "ghidra": "none", "rea": "npm_lock", "invoke-atomic": "none", "kubescape": "gosumdb", "nuclei": "gosumdb", "metasploit": "registry_digest", "jwt_tool": "none", "smugglex": "none",
+        "web-cache-vulnerability-scanner": "gosumdb",
         "playwright": "pypi_hash",
         # The disguised crawl's image.
         "stealth": "pypi_hash",
         # Knight's own recording relay, no catalog tool (supply.IN_HOUSE, 17B's W1a), for h11, its one package.
-        "proxy": "pypi_hash"}
-    # invoke-atomic is a proposed tool whose image is locked ahead of its profiles; re-identify, ghidra and rea are current.
-    assert set(rows) - built - {"invoke-atomic", "re-identify", "ghidra", "rea"} == set(supply.IN_HOUSE)
+        "proxy": "pypi_hash", "tshark": "openpgp_list", "zeek": "registry_digest"}
+    # metasploit has its row and its build folder, and no profile builds from it yet, so the catalog lists none.
+    assert set(rows) - built - {"metasploit"} == set(supply.IN_HOUSE)
     assert rows["nmap"].hosts == ("nmap.org",)
+    assert rows["tshark"].hosts == ("www.wireshark.org",)
+    assert rows["zeek"].hosts == ("registry-1.docker.io",)
     assert rows["naabu"].hosts == ("proxy.golang.org", "sum.golang.org")
     assert rows["zap"].hosts == ("ghcr.io",)
     assert rows["scrapling"].hosts == ("pypi.org", "files.pythonhosted.org")
@@ -160,16 +165,52 @@ def test_a_re_identify_trust_row_pins_the_wheel_hash_with_its_exemption():
         assert named in block, named
 
 
+def test_a_tshark_trust_row_pins_the_key_that_signs_wiresharks_hash_list_and_needs_no_exemption():
+    # Wireshark signs one list of each release's file hashes and no file, so its row is openpgp_list, with
+    # the release key's fingerprint and file pinned as nmap's are, and tshark joins no exempt list.
+    [row] = [row for row in supply.trust_rows() if row.tool == "tshark"]
+    assert (row.kind, row.identity, row.key_file) == ("openpgp_list", "5A5ADBA7DBEA6C3F87224F1982244A78E6FEAEEA", "keys/wireshark.asc")
+    assert row.key.startswith(supply.ARMOR_BEGIN) and row.cooldown_days == 2 and "tshark" not in supply.NO_IDENTITY_EXEMPT
+    # Its name on the list of this way of trust is what lets it in, and it is the one name there.
+    assert supply.SIGNED_LIST_AGREED == frozenset({"tshark"}) and supply.unfetchable(row) is None
+    lock = supply.read_lock("tshark", REPO)
+    assert lock["signature"].endswith(f"/SIGNATURES-{lock['version']}.txt") and lock["artifacts"][0]["name"] == f"wireshark-{lock['version']}.tar.xz"
+    assert supply.pin_problems(REPO / "containers/tshark", lock, row) == []
+
+
+def test_a_zeek_trust_row_pins_its_image_by_digest_and_its_line_holds_that_digest():
+    """Zeek signs its source archive and no image, so its row is registry_digest with no identity, as ZAP's
+    is, with a second registry named and a 7 day cooldown. zeek is not on the exempt list: its line in
+    supply.ORDERED holds the digest its lock names, and nothing else of Zeek's gets in by it."""
+    [row] = [row for row in supply.trust_rows() if row.tool == "zeek"]
+    assert (row.kind, row.identity, row.key_file, row.file_sha256, row.cooldown_days) == ("registry_digest", "", "", "", 7)
+    assert row.hosts == ("registry-1.docker.io",) and "Amazon's public registry" in " ".join(row.second_source)
+    assert "zeek" not in supply.NO_IDENTITY_EXEMPT and supply.exempt(row) and supply.unfetchable(row) is None
+    lock = supply.read_lock("zeek", REPO)
+    (artifact,) = lock["artifacts"]
+    assert artifact["name"] == "image" and artifact["ref"].startswith(f"zeek/zeek:{lock['version']}@sha256:")
+    assert supply.pin_problems(REPO / "containers/zeek", lock, row) == []
+    # The image was published at least the cooldown before it was pinned (published 2026-12-02).
+    assert datetime.date.fromisoformat(lock["released"]) <= datetime.date(2026, 12, 25) - datetime.timedelta(days=row.cooldown_days)
+    assert supply.ORDERED["zeek"] == supply.fingerprint(REPO / "containers/zeek", lock) == artifact["ref"].rpartition("@")[2]
+    # The row's comment says which part of it nobody has checked.
+    text = (REPO / "config" / "supply" / "trust.yaml").read_text(encoding="utf-8")
+    comment = " ".join(text[text.index("  # Zeek's image"):text.index("  - tool: zeek")].replace("  #", " ").split())
+    for named in ("supply.ORDERED holds zeek by its fingerprint, that digest, by the maintainer's order of 2026-12-27", "scripts/check_images_arch.py",
+                  "public.ecr.aws/zeek/zeek, was not read by Knight and is to be checked"):
+        assert named in comment, named
+
+
 def test_the_exempt_set_holds_exactly_the_tools_the_plan_names():
     # A pin, so the set cannot grow by accident: ZAP, the Scrapling crawler and garak,
     # mcp-scan, Snyk Agent Scan, on garak's conditions, and PyRIT on the same conditions,
     # invoke-atomic, whose upstreams publish no signature Knight can check,
-    # Playwright with its hash-only row, and smugglex, whose upstream
-    # publishes a .sha256 file and no signature.
-    # The Web Cache Vulnerability Scanner was on it until Knight built it from source, as it builds naabu.
-    # re-identify and ghidra, whose makers sign no wheel and no release, are held by supply.ORDERED instead.
+    # Playwright with its hash-only row, smugglex, whose upstream
+    # publishes a .sha256 file and no signature, and jwt_tool, whose upstream publishes no
+    # signature Knight can check. The Web Cache Vulnerability Scanner was on it until Knight built it from source, as it
+    # builds naabu. re-identify and ghidra, whose makers sign no wheel and no release, are held by supply.ORDERED instead.
     assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic",
-                                                   "playwright", "smugglex", "proxy", "stealth"})
+                                                   "jwt_tool", "playwright", "smugglex", "proxy", "stealth"})
 
 
 def test_a_ghidra_trust_row_is_kind_none_with_its_exemption_and_its_three_second_sources():
@@ -427,7 +468,7 @@ def test_a_sigstore_row_names_the_certificate_identity_and_issuer(table):
 @pytest.mark.parametrize("kind", ["md5", "gpg", "", "OpenPGP"])
 def test_a_trust_row_naming_an_unknown_kind_is_refused(table, kind):
     table.edit("zap", kind=kind)
-    assert table.problems() == [f"zap: kind {kind!r} is not one of openpgp, gosumdb, registry_digest, pypi_hash, "
+    assert table.problems() == [f"zap: kind {kind!r} is not one of openpgp, openpgp_list, gosumdb, registry_digest, pypi_hash, "
                                 "npm_lock, sigstore, none"]
 
 

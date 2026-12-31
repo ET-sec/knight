@@ -17,7 +17,8 @@ with `knight reconcile`, reading the audit chain with `knight
 audit verify`, `show`, `decisions` and `attempts`, judging each finished call against a host sensor's alerts with
 `knight joust ingest`, which reads a Falco output file and records a pull entry and a verdict for each call the pull can judge, and listing the newest
 verdicts with `knight joust show`, writing them as a MITRE Adversarial Tactics, Techniques, and Common Knowledge
-(ATT&CK) Navigator layer with `knight joust navigator`, writing the calls as a comma separated values (CSV) activity
+(ATT&CK) Navigator layer with `knight joust navigator`, scoring one adversary profile's techniques against them with
+`knight joust score`, writing the calls as a comma separated values (CSV) activity
 log with `knight audit attempts --format csv`, reading the scheduler's records of one call with `knight sched
 explain` and `replay`, and the osint lane's
 passive lookups with `knight osint run`, `list` and `queries`, with the sealed
@@ -333,9 +334,10 @@ def _anchor_init(args: argparse.Namespace) -> int:
 def _steps_shown(job: Any) -> str:
     """`  steps <word>` for each step list a call or a plan candidate carries, and `  pages <word>` for each typed page
     list a disguised crawl carries, in the one ASCII form its argv passes and its hashes bind
-    (profile.steps_word, profile.paths_word), or "" for a job with none or one its profile refuses, which never runs."""
+    (profile.steps_word, profile.paths_word), and `  <name> <value>` for each of a sign-in walk's three job inputs, or "" for a job with none or one its profile refuses, which never runs. Each is
+    bound by hash alone, so it is shown whole before anything is signed."""
     # A workflow's step list is shown as a browse job's is (profile.STEPS_TYPES).
-    return _typed_shown(job, (*profile.STEPS_TYPES, "paths"))
+    return _typed_shown(job, (*profile.STEPS_TYPES, "paths", *profile.FLOW_TYPES))
 
 
 def _signed_shown(job: Any) -> str:
@@ -434,11 +436,8 @@ def _sign_checked(path: Path, key: Path, signer: Callable[[], Any], change_appro
     The file is read once into a copy in an owner-only temporary folder, and every step runs on the copy, which no
     other process can swap: the canonical bytes, which refuse a value that is not plain JSON with verify's words; the
     schema check, so the command never signs what verify would refuse, such as a file made of exactly a callback
-    statement's seven keys, which the same key signs with no domain prefix (docs/engineering/known-gaps.md); verify's check of the
-    ai_endpoints targets, an entry whose target names no one host or two entries for one host
-    (scope.ai_endpoint_problem), its check of the mcp_servers entries (scope.mcp_server_problem), its check of the
-    campaign block (scope.campaign_problem) and its check of the briefs (scope.brief_problem) and of the obtain block (scope.obtain_problem), for the same reason, and sign's own check that no value the summary
-    prints holds the summary's separator (scope.separator_problem), all of which scope.sign repeats; `before`, which may print the summary
+    statement's seven keys, which the same key signs with no domain prefix (docs/engineering/known-gaps.md); every check scope.sign makes of what the
+    scope says (scope.sign_problem), all of which scope.sign repeats; `before`, which may print the summary
     or refuse; and scope.sign, which reads the copy again and is called as it is for any file. `signer` is
     asked for the passkey signer only then. After sign returns, the file at `path` is read again: its canonical bytes
     must be the ones checked, and the signature sign wrote must verify over them, both halves, with the public pair of `key`. Only
@@ -462,9 +461,7 @@ def _sign_checked(path: Path, key: Path, signer: Callable[[], Any], change_appro
             if problems:
                 listed = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
                 raise scope.ScopeError(f"{copy} does not match the scope schema: {listed}")
-            duplicate = (scope.ai_endpoint_problem(doc) or scope.mcp_server_problem(doc) or scope.api_definition_problem(doc)
-                         or scope.account_problem(doc) or scope.access_control_problem(doc) or scope.campaign_problem(doc)
-                         or scope.brief_problem(doc) or scope.obtain_problem(doc) or scope.separator_problem(doc))
+            duplicate = scope.sign_problem(doc)
             if duplicate is not None:
                 raise scope.ScopeError(f"{copy}: {duplicate}")
             if before is not None:
@@ -682,6 +679,29 @@ def _ranks(text: str) -> list[int]:
     return ranks
 
 
+def _logins_shown(doc: dict[str, Any], verified: dict[str, Any], ranks: list[int]) -> list[str]:
+    """One line for each test account the chosen ranks sign in over SSH as, with its login name from the signed scope: a
+    plan names the account by id alone."""
+    lines = []
+    for c in doc.get("candidates") or []:
+        login = accounts.ssh_user(verified, c.get("account")) if isinstance(c, dict) and c.get("rank") in ranks else None
+        if login is not None:
+            lines.append(f"account {t(str(c['account']))} signs in to {t(str(c.get('target')))} over SSH as {t(login)}")
+    return list(dict.fromkeys(lines))
+
+
+def _bound_shown(doc: dict[str, Any], ranks: list[int]) -> list[str]:
+    """One line for the Atomic test, and for the Caldera operation, that each chosen rank names: both are bound by the
+    argument hash alone, so a person is shown them before the signature."""
+    lines = []
+    for c in doc.get("candidates") or []:
+        if isinstance(c, dict) and c.get("rank") in ranks:
+            for word, value in (("test", approval.atomic_test(c)), ("operation", approval.caldera_operation(c))):
+                if value is not None:
+                    lines.append(f"rank {c['rank']}: {word} {t(value)}")
+    return lines
+
+
 def _resent(dry: run.Result) -> str | None:
     """What a signed send or race puts on the wire, in words, from the command line its dry run built: the method, the URL's
     path, how many copies, the body's length, type and hash, and whether the staging mark is asked for. None for any other call. The call names its finding by id and its
@@ -696,6 +716,31 @@ def _resent(dry: run.Result) -> str | None:
     return (f"sends {given['--method']} {given['--scheme']}://{given['--host-header']}{given['--path']} "
             f"{'once' if copies == 1 else f'{copies} times at once'}, with {held}"
             + ("; a destructive API scan found it, so it runs only on a target the scope marks staging" if staging else ""))
+
+
+def _bound_named(signed: dict[str, Any]) -> None:
+    """Prints who and what a signature just made is bound to beside its target: accounts, and a cloud call's subject."""
+    # The test account the call signs in as is bound in the signature just made, so it is named here too.
+    if "account" in signed:
+        print(f"  account {t(str(signed['account']))}")
+    # A two-account read's owner is bound the same way, so it is named on its own line after the account.
+    if "owner_account" in signed:
+        print(f"  owner account {t(str(signed['owner_account']))}")
+    # A cloud-audit call's subject and account are bound too, and its host is the same for every subject.
+    if "subject" in signed:
+        print(f"  subject {t(str(signed['subject']))}")
+    if "cloud_account" in signed:
+        print(f"  cloud account {t(str(signed['cloud_account']))}")
+
+
+def _refuse_unnamed_file(call: dict) -> None:
+    """Stop knight approve on a call that reads a file no approval can name (approval.BOUND), before anything is signed."""
+    if call.get("lane") == profile.ARTIFACT_LANE:
+        # An approval names no artifact (approval.BOUND), so a signature on such a call would not say which file it is for.
+        raise approval.ApprovalError("the call reads an artifact, and an approval names none, so nothing was signed; a call that only reads an artifact needs no signature")
+    if call.get("lane") == profile.CLUSTER_LANE:
+        # Nor does it name a recorded cluster file, and the gate opens no call on one by a signature.
+        raise approval.ApprovalError("the call reads a recorded cluster file, and an approval names none, so nothing was signed; the signed scope alone opens such a call")
 
 
 def _approve(args: argparse.Namespace) -> int:
@@ -722,6 +767,8 @@ def _approve(args: argparse.Namespace) -> int:
                 shown = [f"estimate unavailable: {exc}"]
             for line in shown:
                 print(t(line))
+            for line in (*_logins_shown(doc, verified, ranks), *_bound_shown(doc, ranks)):
+                print(f"  {line}")
             # A step list and each path a call asks are shown whole before anything is signed: hashes alone tell a person nothing.
             for c in doc.get("candidates") or []:
                 if isinstance(c, dict) and c.get("rank") in ranks and _signed_shown(c):
@@ -752,6 +799,10 @@ def _approve(args: argparse.Namespace) -> int:
             named += f"  account {i['account']}" if "account" in i else ""
             # A two-account read's owner is bound the same way, so it follows, worded as batch.summary words it.
             named += f", reading what account {i['owner_account']} owns" if "owner_account" in i else ""
+            # An emulate item's Atomic test is bound the same way, so it follows, worded as batch.summary words it.
+            named += f", test {i['test']}" if "test" in i else ""
+            named += f"  subject {i['subject']}" if "subject" in i else ""
+            named += f"  cloud account {i['cloud_account']}" if "cloud_account" in i else ""
             named += _steps_shown(planned.get(i["rank"]))
             print(f"  rank {i['rank']}: {t(i['lane'])}/{t(i['tool'])}{'/' + t(i['profile']) if i.get('profile') else ''} on {t(i['target'])}  args {i['args_sha256'][:12]}  exec {i['exec_sha256'][:12]}{t(named)}")
         print(f"approved plan {signed['plan_sha256'][:12]} (record {signed['plan_entry']}) ranks {ranks} for run {t(args.run_id)} until {signed['expires']}; wrote {out}")
@@ -771,10 +822,13 @@ def _approve(args: argparse.Namespace) -> int:
             raise approval.ApprovalError("the scope lists no passkey approver, and on a host with an anchor every approval needs a passkey signature; add one with knight approver add")
         if args.no_passkey:
             raise approval.ApprovalError("on a host with an anchor every approval needs a passkey signature, so this approval needs one; drop --no-passkey")
-    call = approval.load_json(Path(args.call), "call")
-    if call.get("lane") == profile.ARTIFACT_LANE:
-        # An approval names no artifact (approval.BOUND), so a signature on such a call would not say which file it is for.
-        raise approval.ApprovalError("the call reads an artifact, and an approval names none, so nothing was signed; a call that only reads an artifact needs no signature")
+    # A cloud-audit call is signed as knight run will run it: the host and the account its subject's row names, which the
+    # approval binds (run.cloud_target), so the documented call with no target is signed too.
+    call = run.cloud_target(approval.load_json(Path(args.call), "call"), doc)
+    _refuse_unnamed_file(call)
+    # A subject the scope does not list once can only be refused, so no touch is spent on it.
+    if call.get("lane") == "cloud-audit" and call.get("target") == run.CLOUD_UNLISTED:
+        raise approval.ApprovalError("the call's cloud subject is not one the scope lists once in cloud_subjects, so it can only be refused; nothing was signed")
     # The exec hash is the harness's: a dry run sets it the way knight run will, as batch.sign does for a plan. A dry
     # run returns before the gate and reads no key, so the scope as loaded serves. A value in the file must be the same.
     # Signing runs nothing, so a retest's call file, which knight verify --retest --emit-calls wrote for a verified or
@@ -795,7 +849,7 @@ def _approve(args: argparse.Namespace) -> int:
         print(f"{t(call['tool'])}/{t(call['profile'])} on {t(call['target'])}: this call {t(writes)}")
     # The whole command line, before anything is signed, with the accounts and the seeds: the approval binds each by hash or by
     # id, and a hash tells a person nothing.
-    family, members = run.call_family(dry.call)[0], approval.member_lines(call)
+    family, members = run.call_family(dry.call)[0], [*approval.member_lines(call), *run.sensor_lines(call, doc)]
     print(f"{t(call['tool'])} on {t(call['target'])}{t(_accounts_shown(call))}:")
     for line in approval.command(dry.argv, family, members):
         print(f"  {t(line)}")
@@ -804,20 +858,38 @@ def _approve(args: argparse.Namespace) -> int:
     seeds = (call.get("inputs") or {}).get("seeds") if isinstance(call.get("inputs"), dict) else None
     for seed in sorted(seeds) if isinstance(seeds, list) else []:
         print(f"  seed {t(str(seed))}")
+    # The login name an emulate call's test runs as, from the scope and shown before the signature: the call names its
+    # account by id alone.
+    login = accounts.ssh_user(doc, call.get("account"))
+    if login is not None:
+        print(f"{t(call['tool'])} on {t(call['target'])}: account {t(str(call['account']))} signs in over SSH as {t(login)}")
     # And so is the request a send or a race puts on the wire, which the call names by its finding's id and a hash.
     if resent := _resent(dry):
         print(f"{t(call['tool'])}/{t(call['profile'])} on {t(call['target'])}: this call {t(resent)}")
     listed = None if args.no_passkey else passkey.approvers(doc)
-    signed = approval.sign(call, operator, Path(args.key), args.ttl, listed, _signer(args) if listed else None, argv=dry.argv, family=family, members=members)
+    # An emulate call's Atomic test and an import's Caldera operation are in the argument hash alone, so each is shown before
+    # anything is signed: a key file asks for no touch, and a passkey signer reads it again on the line they touch for
+    # (approval.summary).
+    test = approval.atomic_test(call)
+    if test is not None:
+        print(f"  test {t(test)}")
+    operation = approval.caldera_operation(call)
+    if operation is not None:
+        print(f"  operation {t(operation)}")
+    # What the call will ask of its target, last before the signature, as a plan's signer is shown it (show, above): a
+    # cloud read is in no plan, and one may ask hundreds of times.
+    try:
+        asked = estimate.call_lines(call, doc.get("limits"))
+    except Exception as exc:  # noqa: BLE001 - the estimate informs the signature and never stops one the checks allowed
+        asked = [f"estimate unavailable: {exc}"]
+    for line in asked:
+        print(f"  {t(line)}")
+    signed = approval.sign(call, operator, Path(args.key), args.ttl, listed, _signer(args) if listed else None, argv=dry.argv, family=family, members=members,
+                           sensor=run.capture_sensor(call, doc))
     out = Path(args.out)
     out.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
     print(f"approved {t(call['tool'])} on {t(call['target'])} for run {t(call['run_id'])} until {signed['expires']}; wrote {out}")
-    # The test account the call signs in as is bound in the signature just made, so it is named here too.
-    if "account" in signed:
-        print(f"  account {t(str(signed['account']))}")
-    # A two-account read's owner is bound the same way, so it is named on its own line after the account.
-    if "owner_account" in signed:
-        print(f"  owner account {t(str(signed['owner_account']))}")
+    _bound_named(signed)
     return 0
 
 
@@ -855,12 +927,14 @@ def _flow_lines(job: Any, indent: str) -> list[str]:
 
 def _check(args: argparse.Namespace) -> int:
     verified = audit.apply_halt(scope.verify(Path(args.scope), Path(args.pub)))
-    call = approval.load_json(Path(args.call), "call")
+    # A cloud-audit call is judged at the host the scope lists for its subject, as knight run judges it (run.cloud_target).
+    call = run.cloud_target(approval.load_json(Path(args.call), "call"), verified)
     # An approval only reaches the gate through --approval, after its signature
     # checks out. Anything under `approval` in the call file is discarded, and
     # so is `planned`, which only `knight run` sets for a claimed plan call.
     call.pop("approval", None)
     call.pop("planned", None)
+    call.pop("actor_step", None)
     # The egress port is the harness's to read from the profile, as `knight run` does.
     call.pop("egress_port", None)
     # The catalog is read once before the profile's port and the hash read it, so a call the hash never reads (an osint
@@ -891,11 +965,12 @@ def _check(args: argparse.Namespace) -> int:
     endpoint = profile.ai_endpoint(call, verified)
     if endpoint is not None:
         call["ai_endpoint"] = endpoint
-    # So is the MCP server, from the call's target and the egress_port read above, as knight run names it.
+    # So are the MCP server and the Caldera server, from the call's target and the egress_port read above, and a module
+    # check's family, from the reviewed allowlist, as knight run names them.
     call.pop("mcp_server", None)
-    server = profile.mcp_server(call, verified)
-    if server is not None:
-        call["mcp_server"] = server
+    call.pop("caldera_server", None)
+    call.pop("module_family", None)
+    call |= profile.scope_servers(call, verified)
     # So is the API definition a web API scan reads, as knight run names it.
     for key in profile.API_FIELDS:
         call.pop(key, None)
@@ -934,12 +1009,19 @@ def _check(args: argparse.Namespace) -> int:
             ledger.close()
     # The owner's proof for the target, checked now, as the run loop would.
     prover = authorize.Prover(Path(args.scope), public_key=Path(args.pub))
-    verified = prover.attach(verified, call.get("target"), call.get("artifact"))
-    if isinstance(call.get("resolved_address"), str):
+    # A cloud-audit call's host is the provider's, and the gate asks no owner's proof of it, so none is looked for.
+    verified = prover.attach(verified, call.get("target"), call.get("artifact")) if call.get("lane") != "cloud-audit" else prover.attach_cloud(verified)
+    if isinstance(call.get("resolved_address"), str) and call.get("lane") != "cloud-audit":
         verified = prover.attach_address(verified, call["resolved_address"], call.get("target"))
-    # The daemon the signed scope plans for the call's lane, as the run loop's first ask names it; an open source intelligence (OSINT) ask names none.
+    # The daemon the signed scope plans for the call's lane and class, as the run loop's first ask names it; an open source intelligence (OSINT) ask names none.
     if call.get("lane") != "osint":
-        call["daemon"] = daemons.planned_role(call.get("lane"), verified)
+        call |= {**daemons.capture_fields(call), "daemon": daemons.planned_daemon(call, verified, profile.planned_class(call.get("tool"), call.get("profile")))}
+    # An emulate call knight run would refuse from the signed scope and the allowlist alone is refused here in the same
+    # words, so an allow here is never one knight run refuses unasked.
+    unasked = run.emulate_refusal(call, verified)
+    if unasked is not None:
+        print(f"refuse\n  - {t(unasked)}")
+        return 2
     decision = gate.ask(call, verified)
     if decision.allow:
         print("allow")
@@ -1018,10 +1100,12 @@ DRY_SHOWN = 256
 
 def _about(call: dict[str, Any], none: str | None = None) -> Any:
     """What a call or its chain entry is about, for a line a person reads: its target, or for a call on a binary, which has
-    none, "binary" and the first 12 characters of its hash, as a plan's own list names it. `none` when it names neither.
+    none, "binary" and the first 12 characters of its hash, as a plan's own list names it, and "cluster file" with its hash alike. `none` when it names neither.
     Untrusted as the call is: every caller cleans it for the terminal."""
     if call.get("target") is None and isinstance(call.get("artifact"), str):
         return f"binary {call['artifact'][:12]}"
+    if call.get("target") is None and isinstance(call.get("cluster_file"), str):
+        return f"cluster file {call['cluster_file'][:12]}"
     return call.get("target", none)
 
 
@@ -1062,13 +1146,13 @@ def _dry_result(call: dict[str, Any], verified: dict[str, Any], pub: Path, per_t
 
 
 def _dry_ask(call: dict[str, Any], halted: dict[str, Any], prover: authorize.Prover) -> gate.Decision:
-    """The gate's answer before the name lookup about a call a dry run built, with the class its profile names and the
-    daemon the scope plans for its lane, as the run loop hands them to the gate. `halted` is the verified scope with the
-    halt file applied."""
+    """The gate's answer before the name lookup about a call a dry run built, with what its profile and inputs name
+    (run.gate_fields: the class, and a capture call's sensor and keep word) and the daemon the scope plans for its lane and class,
+    as the run loop hands them to the gate. `halted` is the verified scope with the halt file applied."""
     prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile"))
-    gate_class = profile.gate_fields(call, prof)
-    # The daemon the signed scope plans for the call's lane, as the run loop's first ask names it.
-    daemon = {"daemon": daemons.planned_role(call["lane"], halted)}
+    gate_class = run.gate_fields(prof, call)
+    # The daemon the signed scope plans for the call's lane and class, a capture call's own sensor, as the run loop's first ask names it.
+    daemon = {"daemon": daemons.planned_daemon(call, halted, prof.tool_class)}
     return gate.ask({**call, **gate_class, **daemon}, prover.attach(halted, call.get("target"), call.get("artifact")))
 
 
@@ -1078,8 +1162,8 @@ DRY_NET_UNCHECKED = "  daemon: knight-net; the daemon and its confinement are ch
 
 
 def _dry_net_note(call: dict[str, Any], halted: dict[str, Any]) -> None:
-    """Print DRY_NET_UNCHECKED when the scope plans knight-net for the call's lane, as _dry_ask names the daemon."""
-    if daemons.planned_role(call["lane"], halted) == daemons.KNIGHT_NET:
+    """Print DRY_NET_UNCHECKED when the scope plans knight-net for the call's lane and class, as _dry_ask names the daemon."""
+    if daemons.planned_role(call["lane"], halted, profile.planned_class(call.get("tool"), call.get("profile"))) == daemons.KNIGHT_NET:
         print(DRY_NET_UNCHECKED)
 
 
@@ -1203,7 +1287,7 @@ def _dry_blocks(calls: list[dict], verified: dict[str, Any], pub: Path, prover: 
             print(DRY_NOT_ASKED)
             unchecked += 1
             continue
-        verdict = _dry_ask({**dry.call, "planned": True} if planned else dry.call, halted, prover)
+        verdict = _dry_ask({**dry.call, **run.planned_as(dry.call["engagement"], decision.plan_ref(call))} if planned else dry.call, halted, prover)
         claimed = _dry_plan_claim(call, dry.call, verified) if planned and verdict.allow else None
         if claimed is not None:
             print(DRY_CLAIM_REFUSED)
@@ -1480,7 +1564,7 @@ def _run(args: argparse.Namespace) -> int:
                 continue
             cut = failure.partial(getattr(r, "partial", None)) if r.status == "done" else None
             print(f"{n:>3}  {PARTIAL if cut else r.status:<8} {t(r.call.get('tool', '?'))} {t(_about(r.call, '?'))}  {cut or t('; '.join(r.reasons))}")
-            for line in [*_note_lines(r), *_finder_lines(r), *_cleanup_lines(r), *_earlier_left_lines(r, chains)]:
+            for line in [*run.key_lines(r), *_note_lines(r), *_finder_lines(r), *_cleanup_lines(r), *_earlier_left_lines(r, chains)]:
                 print(f"       {line}")
             # A call that ended unstopped on knight-net's daemon: what may still stand there, beneath its row and the
             # cleanup lines above, in their indent. An osint lookup's result has no standing, since it runs no container.
@@ -1544,7 +1628,7 @@ def _run(args: argparse.Namespace) -> int:
         print(f"  - {t(reason)}")
     if gate.down(result.gate_no_answer):
         print(gate.DOWN_LINE)
-    for line in [*_note_lines(result), *_finder_lines(result), *_cleanup_lines(result), *_earlier_left_lines(result)]:
+    for line in [*run.key_lines(result), *_note_lines(result), *_finder_lines(result), *_cleanup_lines(result), *_earlier_left_lines(result)]:
         print(f"  - {line}")
     # A call that ended unstopped on knight-net's daemon: after the cleanup text above, the daemon, and that the daemon
     # takes no further call until it is recreated, in the same list. The status and the exit below are the call's as before.
@@ -1602,6 +1686,9 @@ def _authorize_record(args: argparse.Namespace) -> int:
     print(f"  autonomy: {bound('autonomy', 'left out, so every exploit and capture call needs a signed approval')}")
     print(f"  standing_approvals: {bound('standing_approvals', 'none')}")
     print(f"  capture: {bound('capture', 'none')}")
+    for field, words in (("capture_sensors", "which machine records each segment"), ("capture_consent", "how much of each packet each owner agreed to")):
+        if field in roe:
+            print(f"  {field}, {words}: {bound(field, '')}")
     if "disguise_accepted" in roe:
         # The targets whose client accepted a disguised crawl, which the gate reads, printed only
         # for a scope that has the key, so the output for every other scope is unchanged.
@@ -3185,6 +3272,14 @@ def _started_says(start: dict[str, Any]) -> str:
     return audit.NO_OUTCOME_LOOKUP_WORDS if audit.is_lookup(start) else audit.NO_OUTCOME_WORDS
 
 
+def _cloud_named(d: dict) -> str:
+    """What a cloud-audit entry names beside its target, the provider's one host: its subject and its test account. Empty
+    for any other lane's entry, and for a `call` entry written before it held them."""
+    if d.get("lane") != "cloud-audit":
+        return ""
+    return "".join(f"  {word} {t(d[key])}" for word, key in (("subject", "subject"), ("cloud account", "cloud_account")) if isinstance(d.get(key), str))
+
+
 def _audit_attempts(args: argparse.Namespace) -> int:
     if args.format == "csv":
         if args.out is None:
@@ -3219,7 +3314,7 @@ def _audit_attempts(args: argparse.Namespace) -> int:
             continue
         if e["seq"] in started:
             # Listed, never refused: the tool started and may have reached the target, and no entry says how it ended.
-            print(f"{e['seq']:>4}  {t(e['time'])}  {ATTEMPTS_STARTED}  {t(d.get('lane'))}/{t(d.get('tool'))} {t(_about(d))}  address {t(d.get('address'))}"
+            print(f"{e['seq']:>4}  {t(e['time'])}  {ATTEMPTS_STARTED}  {t(d.get('lane'))}/{t(d.get('tool'))} {t(_about(d))}{_cloud_named(d)}  address {t(d.get('address'))}"
                   f"  call {t(d.get('call_id'))}  run {t(d.get('run_id'))}  {_plan_ref(d)}")
             print(f"{'':>6}- {_started_says(e)}")
             continue
@@ -3241,7 +3336,7 @@ def _audit_attempts(args: argparse.Namespace) -> int:
         cls = failure.of(d) if d.get("status") != "done" else None
         why = f"[{t(cls)}] " if cls else ""
         cut = failure.partial(d.get("partial"))
-        print(f"{e['seq']:>4}  {t(e['time'])}  {PARTIAL if cut else t(d.get('status')):<8} {why}{t(d.get('lane'))}/{t(d.get('tool'))} {t(_about(d))}  run {t(d.get('run_id'))}  {_plan_ref(d)}{how}")
+        print(f"{e['seq']:>4}  {t(e['time'])}  {PARTIAL if cut else t(d.get('status')):<8} {why}{t(d.get('lane'))}/{t(d.get('tool'))} {t(_about(d))}{_cloud_named(d)}  run {t(d.get('run_id'))}  {_plan_ref(d)}{how}")
         if cut:
             print(f"{'':>6}- {cut}")
         for reason in d.get("reasons") or []:
@@ -3462,6 +3557,23 @@ def _joust_navigator(args: argparse.Namespace) -> int:
         raise defender.DefenderError(str(exc)) from exc
     print(f"wrote the ATT&CK Navigator layer at audit chain entry {pinned['seq']} to {t(args.out)}, "
           f"SHA-256 {sha256}: {defender.summary(built)}")
+    return 0
+
+
+def _joust_score(args: argparse.Namespace) -> int:
+    # Reads the verified chain alone, as `navigator` does, and writes nothing: no file and no chain entry. The profile is
+    # the list of --technique ids, or with --actor the actor this chain's plans recorded, never the file under actors/.
+    entries = _verified_chain(args.engagement)
+    pinned = defender.head(entries, args.at)
+    actor = defender.recorded_actor(entries, pinned, args.actor) if args.actor is not None else None
+    # With --actor, only the steps of the plans that recorded it count: a call run by hand shows nothing of that profile's run.
+    built = (defender.score(entries, pinned, list(args.technique)) if actor is None
+             else defender.score(entries, pinned, list(actor.techniques), actor.plans))
+    if args.json:
+        print(json.dumps(defender.score_document(built, actor), indent=2, sort_keys=True))
+        return 0
+    for line in defender.score_lines(built, actor):
+        print(line)
     return 0
 
 
@@ -3723,6 +3835,25 @@ UNJUDGED_PYRIT = {
 }
 
 
+# The line knight findings prints when capture findings are listed and no scope was given to check them against the decoys.
+DECOYS_NOT_CHECKED = ("decoys not checked: give --scope with --pub, and a capture finding whose server the signed scope flags as a "
+                      "decoy is marked")
+
+
+def _capture_decoys(args: argparse.Namespace, rows: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """The mark line under each capture finding whose server the signed scope flags as a decoy
+    (findings.capture_decoy), by finding id; with no --scope, one line under the first capture finding says none was checked."""
+    held = [f for f in rows if f.get("lane") == findings.CAPTURE_LANE]
+    if not held:
+        return {}
+    if not args.scope:
+        return {held[0]["id"]: [DECOYS_NOT_CHECKED]}
+    if not args.pub:
+        raise findings.FindingError("--scope goes with --pub, the key its signature is checked with")
+    verified = scope.verify(Path(args.scope), Path(args.pub), read_only=True)
+    return {f["id"]: [f"{'':<28}{findings.CAPTURE_DECOY}"] for f in held if findings.capture_decoy(f, verified)}
+
+
 def _unjudged_why(kind: str, key: str) -> str:
     if kind == "probes_unread":
         return UNJUDGED_AI[key]
@@ -3772,6 +3903,44 @@ def _older_lines(rows: list[dict[str, Any]], older: list[str]) -> list[str]:
             for f in rows if f["id"] in older]
 
 
+def _cloud_notes(engagement: str, at: int | None, rows: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """findings.cloud_notes on the chain and the run records it vouches for, read once more and only when a cloud finding is listed."""
+    if not any(f.get("lane") == findings.CLOUD_LANE for f in rows):
+        return {}
+    _head, entries = records.counted(engagement, at)
+    _at, vouched = records.open(engagement).vouched_records(at)
+    return findings.cloud_notes(rows, entries, {entry["seq"]: body for entry, _data, body in vouched})
+
+
+def _findings_repositories(args: argparse.Namespace) -> int:
+    """`knight findings repositories`: where a person who is sent to look goes. GitHub's own number of each repository the
+    finding speaks of, from the sealed run record, at a terminal alone: no file, no other program and no report gets one."""
+    if not _at_a_terminal():
+        raise findings.FindingError("the numbers of a finding's repositories are printed at a terminal alone, never into a file or another program")
+    f = next((f for f in findings.collect(args.engagement, unverified=[]) if f["id"] == args.finding), None)
+    if f is None:
+        raise findings.FindingError(f"engagement {args.engagement!r} lists no finding {args.finding!r}")
+    seq, numbers = findings.cloud_numbers(args.engagement, f)
+    print(f"finding {f['id']}: {t(f['standards']['setting'])} on {len(numbers)} {'repository' if len(numbers) == 1 else 'repositories'}, by the read in audit chain entry {seq}")
+    for number in numbers:
+        print(f"  repositories/{number}")
+    for note in _cloud_notes(args.engagement, None, [f]).get(f["id"], []):
+        print(f"Mind: {note}.")
+    print("GitHub's own interface takes each as a path (GET /repositories/NUMBER) and answers with its name, for whoever may see it.")
+    print("No report holds them. Mind the notes file: write no name there. Knight never writes it over, and report lint refuses the shareable copy that holds it.")
+    return 0
+
+
+def _findings_repositories_parser() -> argparse.ArgumentParser:
+    """`knight findings repositories`, parsed on its own, as `knight findings reject` is."""
+    p = argparse.ArgumentParser(prog="knight findings repositories", description="print, at a terminal alone, GitHub's own number of each repository a cloud finding speaks of")
+    p.add_argument("engagement")
+    p.add_argument("finding", metavar="FINDING_ID")
+    _passphrase_option(p)
+    p.set_defaults(command="findings", func=_findings_repositories)
+    return p
+
+
 def _findings(args: argparse.Namespace) -> int:
     goal = args.goal_check is not None
     # The goal check is asked whole or not at all, and prints its own object: refused here, before any record is read.
@@ -3791,6 +3960,7 @@ def _findings(args: argparse.Namespace) -> int:
     if held_to is not None and held_to.get("engagement") != args.engagement:
         raise findings.FindingError(f"{args.scope} is for {held_to.get('engagement')!r}, not {args.engagement!r}")
     rows = findings.collect(args.engagement, args.at, capped=capped, public_key=public_key, unverified=unverified, older=older, verified_scope=held_to)
+    every = rows
     chain = audit.entries(args.engagement)
     newer = findings.newer_kind(rows)
     stands, aside = findings.not_by_scope(chain, public_key, held_to, newer), findings.set_aside(chain, public_key, held_to, newer)
@@ -3811,6 +3981,10 @@ def _findings(args: argparse.Namespace) -> int:
     # --json they go to stderr, so stdout stays the finding records alone.
     unjudged = [f"not judged: record {t(name)}: {UNJUDGED[kind]}: {_unjudged_why(kind, key)}" for name, kind, key in findings.unjudged(args.engagement, args.at)]
     unjudged += [f"not judged: record {t(name)}: secrets capped" for name in capped]
+    # One line per zeek parse record whose capture rows were set aside, so a login set aside is never silent: the sensor's
+    # clock and Knight's do not agree, or rows were left out as logins the recording shows no answer to, as the sensor
+    # machine's own or as Knight's own, or the parse states violations and gaps (findings.capture_set_aside).
+    unjudged += [f"set aside: record {t(name)}: {why}" + (f": {left}" if left else "") for name, _seq, why, left in findings.capture_set_aside(args.engagement, args.at)]
     # And one per finding rejection that hides nothing, whatever its finding's state. The finding is named
     # only when it is one the chain reported.
     for e in chain:
@@ -3824,13 +3998,32 @@ def _findings(args: argparse.Namespace) -> int:
                  else f"audit chain entry {n} is a finding rejection this listing did not count, whose signature does not hold with the operator's key"
                  for n in unverified]
     uncounted += _older_lines(rows, older)
+    # What named each finding is read for a retest's line, and for what a change of Knight's rules did to one (findings.outdated),
+    # which is said whatever --status asks for: a finding that was verified until the change is a candidate now.
+    life = findings.lifecycle(args.engagement, args.at) if any(f["status"] in findings.RETESTED or f.get("lane") in findings.TABLE_LANES or findings.judged_kind(f) is findings.WORKFLOW_KIND for f in every) else {}
+    # A listed cloud finding says it beside its own lines (findings.cloud_notes, below), so it is not said twice.
+    beside_it = {f["id"] for f in rows if f.get("lane") == findings.CLOUD_LANE}
+    uncounted += [f"finding {f['id']}: {said}" for f in every if f["id"] not in beside_it and (said := findings.outdated(f, life.get(f["id"], []))) is not None]
+    # The decoy marks, or the line that says no scope was given to check them; beside --json they go to
+    # stderr as one line each that names its finding, so --json drops none of them.
+    decoys = _capture_decoys(args, rows)
+    # While a capture's record names no sensor address read from the machine, its findings say so.
+    for fid in findings.capture_sensor_unknown(args.engagement, rows):
+        decoys.setdefault(fid, []).append(f"{'':<28}{findings.CAPTURE_SENSOR_UNKNOWN}")
+    # What a cloud finding's own document cannot say: that a newer read names another set, or that another table made its verdict.
+    beside = _cloud_notes(args.engagement, args.at, rows)
+    for fid, said in beside.items():
+        decoys.setdefault(fid, []).extend(f"{'':<28}{note}" for note in said)
+    named = {findings.CAPTURE_DECOY, findings.CAPTURE_SENSOR_UNKNOWN, *(note for said in beside.values() for note in said)}
     # With a key and no scope a rejection is held to the operator's pair alone, so the listing says what it did not ask.
     if public_key is not None and held_to is None:
         uncounted += [f"audit chain entry {f['verification']['chain_seq']} is a finding rejection held to the operator's key alone: give --scope to check who signed it"
                       for f in rows if f["verification"] is not None and f["verification"]["result"] == "rejected"]
     if args.json:
         print(json.dumps(rows, indent=2, sort_keys=True))
-        for line in [*unjudged, *uncounted]:
+        marks = [f"finding {fid}: {line.strip()}" if line.strip() in named else line.strip()
+                 for fid, lines in decoys.items() for line in lines]
+        for line in [*unjudged, *uncounted, *marks]:
             print(line, file=sys.stderr)
         return 0 if rows else 1
     if not rows:
@@ -3840,15 +4033,16 @@ def _findings(args: argparse.Namespace) -> int:
         for line in uncounted:
             print(line, file=sys.stderr)
         return 1
+    # The findings of one set of a cloud account's repositories stand side by side; --json keeps the order of the ids.
+    rows = findings.side_by_side(rows)
+    held = [findings.lane_row(f.get("lane"), f"finding {f['id']}") for f in rows]
     # Each finding's lane row gives its lines, and a verified or fixed finding a retest named its latest retest's line;
     # every line is printed before any.
-    told = any(f["status"] in findings.RETESTED or findings.judged_kind(f) is findings.WORKFLOW_KIND for f in rows)
-    life = findings.lifecycle(args.engagement, args.at) if told else {}
     lines = []
     for f, row in zip(rows, held, strict=True):
-        named = life.get(f["id"], [])
-        waits = findings.waiting(f, named)
-        lines += [*row.listing(f), *_retest_line(f, named), *([f"{'':<28}{t(waits)}"] if waits is not None else []),
+        moves = life.get(f["id"], [])
+        waits = findings.waiting(f, moves)
+        lines += [*row.listing(f), *_retest_line(f, moves), *decoys.get(f["id"], []), *([f"{'':<28}{t(waits)}"] if waits is not None else []),
                   *([f"{'':<28}rejected in entry {f['verification']['chain_seq']}: {findings.STANDS_WORDS[stands[f['verification']['chain_seq']]]}"]
                     if f["verification"] is not None and f["verification"]["chain_seq"] in stands else [])]
     for line in [*lines, *unjudged]:
@@ -3963,7 +4157,7 @@ def _report_render(args: argparse.Namespace) -> int:
     # Both tiers come from the one model and are rendered before either is written, so a tier that fails writes nothing.
     # One refusal is the exception: past the token table's bound, --tier both writes the full tier, refuses only the
     # sanitized one with the bound and the count, and exits 2, since writing neither would discard the operator's own
-    # output (X-sanitized fix round, condition 5).
+    # output.
     tiers = report.TIERS if args.tier == "both" else (args.tier,)
     made: list[tuple[str, report.Model]] = []
     refused: report.TableTooLarge | None = None
@@ -4241,12 +4435,15 @@ def _verify_findings(args: argparse.Namespace) -> int:
         if verified.get("engagement") != args.engagement:
             raise verifier.VerifierError(f"the scope is for engagement {verified.get('engagement')!r}, not {args.engagement!r}")
         one_road: list[tuple[dict[str, Any], str]] = []
+        reads: list[Path] = []
         written = verifier.emit_calls(args.engagement, args.run_id, verified, Path(args.pub), Path(args.emit_calls), only=args.finding,
-                                      retest=args.retest, skipped=one_road)
+                                      retest=args.retest, skipped=one_road, reads=reads)
         for f, why in one_road:
             print(f"skip {f['id']}: {t(why)}")
         for path in written:
             print(f"wrote {t(str(path))}")
+        if reads:
+            print(f"{len(reads)} of them read an account with a test account's credential; {verifier.SIGN_READS}")
         # A retest's next step is the whole retest command, --retest included, since knight verify without it plans
         # candidates alone and would leave the signed approvals unused. A retest
         # that wrote no file may still have a call that needs a signature, skipped for its reason (an unreadable
@@ -4304,7 +4501,7 @@ def _verify_findings(args: argparse.Namespace) -> int:
         return campaign.VERIFY_DONE
     if args.dry_run:
         for n, g in enumerate(report.groups, 1):
-            print(f"call {n} {g.key[2]} {t(g.url)}  covers {len(g.findings)}: {' '.join(f['id'] for f in g.findings)}")
+            print(f"call {n} {g.key[2]} {t(g.url)}{' over IPv6' if g.family == 6 else ''}  covers {len(g.findings)}: {' '.join(f['id'] for f in g.findings)}")
         for line in _judged_lines(report):
             print(line)
     for f, why in report.skipped:
@@ -4506,6 +4703,13 @@ def _read_plan(path: str) -> dict:
     return records.read_plan(path)
 
 
+def _no_jobs(doc: dict[str, Any]) -> str:
+    """The line of a plan with no candidate. An adversary profile's plan with none planned no step, and its skips say why."""
+    if plan.EMULATION in doc["recorded"]:
+        return "  no candidate jobs: no step of the actor is planned; the skipped lines above say why"
+    return "  no candidate jobs: every rule in this version is satisfied"
+
+
 def _dry_candidates(doc: dict[str, Any], verified: dict[str, Any], pub: Path) -> tuple[int, int, int, int]:
     """knight plan --dry-run's block for each candidate, in rank order: what the gate says and, for each one it allows,
     the command, the argument hash and the exec_sha256 it would run with. Nothing runs and nothing is written.
@@ -4519,7 +4723,7 @@ def _dry_candidates(doc: dict[str, Any], verified: dict[str, Any], pub: Path) ->
     as there. Returns the counts allowed, waiting for a signature, refused and not checked.
     """
     engagement = doc["engagement"]
-    calls = [{"engagement": engagement, "run_id": "plan-dry-run", "lane": c["lane"], "tool": c["tool"], **plan._subject(c), "inputs": c["inputs"]} | ({"profile": c["profile"]} if c.get("profile") else {}) | plan._accounts(c) for c in doc["candidates"]]
+    calls = [{"engagement": engagement, "run_id": "plan-dry-run", "lane": c["lane"], "tool": c["tool"], **plan._subject(c), "inputs": c["inputs"]} | ({"profile": c["profile"]} if c.get("profile") else {}) | ({"account": c["account"]} if "account" in c else {}) | plan._accounts(c) for c in doc["candidates"]]
     halted = audit.apply_halt(verified)
     prover = authorize.Prover(public_key=pub)
     allowed = needs = refused = unchecked = 0
@@ -4536,7 +4740,8 @@ def _dry_candidates(doc: dict[str, Any], verified: dict[str, Any], pub: Path) ->
             print(DRY_NOT_ASKED)
             unchecked += 1
             continue
-        decision = _dry_ask({**dry.call, "planned": True}, halted, prover)
+        actors = {"actor_step": True} if plan.EMULATION in (doc.get("inputs") or {}) else {}
+        decision = _dry_ask({**dry.call, "planned": True, **actors}, halted, prover)
         if decision.allow:
             print("  gate, before the name lookup: allow")
             _dry_net_note(dry.call, halted)
@@ -4574,19 +4779,34 @@ def _dry_plan(args: argparse.Namespace) -> int:
     allowed or waits only for a signature, as a plan would be made, and 2 otherwise.
     """
     expected = _expect_scope(args)
-    doc = plan.make(args.engagement, Path(args.scope), Path(args.pub), Path(args.config) if args.config else None, dry_run=True, rules=plan.RULES if args.rules is None else args.rules,
-                    expect_scope=expected)
+    rules, emulate = _plan_rules(args)
+    doc = plan.make(args.engagement, Path(args.scope), Path(args.pub), Path(args.config) if args.config else None, dry_run=True, rules=rules,
+                    expect_scope=expected, emulate=emulate)
     # The gate is asked under a second read of the scope file, held to the same hash as the planner's own. Checked
     # before the first line is printed, so a dry run refused for another scope prints no candidate of either.
     verified = _verify_expected(Path(args.scope), Path(args.pub), expected, read_only=True)
     print(f"dry run of a plan for {t(doc['engagement'])}: rules {doc['rules']}; the advisor is not asked, since asking it writes to the audit chain")
     counts = _dry_candidates(doc, verified, Path(args.pub))
     if not doc["candidates"]:
-        print("  no candidate jobs: every rule in this version is satisfied")
+        if plan.EMULATION in doc["recorded"]:
+            for s in doc["skipped"]:
+                print(f"  skipped {_dry_shown(s['entry'])}: {_dry_shown(s['why'])}")
+        print(_no_jobs(doc))
     print(_dry_counts(doc, counts, "nothing ran and nothing was written"))
     if not doc["candidates"]:
         return 1
     return 0 if counts[2] == counts[3] == 0 else 2
+
+
+def _plan_rules(args: argparse.Namespace) -> tuple[str, str | None]:
+    """The rule set and the actor a plan is made with: --emulate names an actor and plans it with emulate-1, or with
+    actor-1 when --rules names it, the two sets that take one, and is refused beside any other; otherwise --rules, or web-1."""
+    emulate = getattr(args, "emulate", None)
+    if emulate is None:
+        return (plan.RULES if args.rules is None else args.rules), None
+    if args.rules is not None and args.rules not in plan.EMULATION_RULES:
+        raise plan.PlanError(f"--emulate plans with rule set {' or '.join(plan.EMULATION_RULES)}; give no other --rules with it")
+    return plan.EMULATE_RULES if args.rules is None else args.rules, emulate
 
 
 def _make_plan(args: argparse.Namespace, consult: Any) -> dict[str, Any]:
@@ -4595,7 +4815,7 @@ def _make_plan(args: argparse.Namespace, consult: Any) -> dict[str, Any]:
     read or asked, so a plan never runs without the advisor the configuration names."""
     config_path = Path(args.config) if args.config else None
     # An empty --rules is a given id, as the --check and --estimate guard reads it, so the registry refuses it.
-    rules = plan.RULES if args.rules is None else args.rules
+    rules, emulate = _plan_rules(args)
     expected = _expect_scope(args)
     if rules == plan.ADVISOR_RULES:
         return consult.make_plan(args.engagement, Path(args.scope), Path(args.pub), config_path, expect_scope=expected)
@@ -4612,7 +4832,14 @@ def _make_plan(args: argparse.Namespace, consult: Any) -> dict[str, Any]:
         raise plan.PlanError(str(exc)) from exc
     if config["provider"] != "off":
         raise plan.PlanError(f"{plan.advisor_refused(rules)}, with provider = \"off\" in the [advisor] table")
-    return plan.make(args.engagement, Path(args.scope), Path(args.pub), config_path, rules=rules, expect_scope=expected)
+    return plan.make(args.engagement, Path(args.scope), Path(args.pub), config_path, rules=rules, expect_scope=expected, emulate=emulate)
+
+
+def _weighed(f: dict[str, Any]) -> str:
+    """What gave a candidate its priority: the factors web-1 weighs it by, or the fixed order of a set that weighs none."""
+    if "reach" not in f:
+        return str(f.get("order"))
+    return f"{f['reach']} reach ({f['tier']}, {f['hops']} hops) x {f['impact']} x {f['likelihood']} x {f['confidence']}"
 
 
 def _hypothesis_line(h: dict[str, Any]) -> str:
@@ -4629,6 +4856,8 @@ def _plan(args: argparse.Namespace) -> int:
         raise plan.PlanError("give --pub, the operator's public key")
     if args.rules is not None and (args.check or args.estimate):
         raise plan.PlanError("--check and --estimate read the rule set from the plan file; give --rules only when making a plan")
+    if getattr(args, "emulate", None) is not None and (args.check or args.estimate):
+        raise plan.PlanError("--check and --estimate read the actor from the plan file; give --emulate only when making a plan")
     if args.estimate:
         if args.check or args.engagement or args.scope or args.calls_out or args.run_id or args.dry_run:
             raise plan.PlanError("--estimate reads everything from the plan file and the advisor configuration; give only --pub, --config, --workers, --per-target and --json with it")
@@ -4723,15 +4952,12 @@ def _plan(args: argparse.Namespace) -> int:
     else:
         print(f"plan {t(doc['engagement'])}  sha256 {doc['sha256']}  rules {doc['rules']}  advisor {doc['advisor']}")
         for c in doc["candidates"]:
-            f = c["factors"]
             ports = (c.get("inputs") or {}).get("ports")
             listed = f"  ports {','.join(str(p) for p in ports)}" if isinstance(ports, list) and ports else ""
             listed += _steps_shown(c)
             origin = f"advisor proposal {c['proposal']}" if c.get("origin") == "advisor" else c["rule"]
             print(f"  {c['rank']:>3}  {c['priority']}  cost {c['cost']:<3} {t(c['key'])}{t(listed)}")
-            # A set that ranks every job alike says its order in place of a score's factors (rules/re_1.py).
-            scored = t(f["order"]) if "order" in f else f"{f['reach']} reach ({f['tier']}, {f['hops']} hops) x {f['impact']} x {f['likelihood']} x {f['confidence']}"
-            print(f"       {scored}; {t(origin)}: {t(c['why'])}")
+            print(f"       {t(_weighed(c['factors']))}; {t(origin)}: {t(c['why'])}")
             if isinstance(c.get("hypothesis"), dict):
                 print(f"       {t(_hypothesis_line(c['hypothesis']))}")
             for line in notes.lines(review, c["rank"]):
@@ -4749,7 +4975,7 @@ def _plan(args: argparse.Namespace) -> int:
         for line in advisor.lines(doc["recorded"].get("advisor")):
             print(t(line))
         if not doc["candidates"]:
-            print("  no candidate jobs: every rule in this version is satisfied")
+            print(_no_jobs(doc))
         needs = doc["recorded"]["gate_preflight"]["needs_signature"]
         if needs:
             listed = ",".join(str(r) for r in needs)
@@ -4905,7 +5131,7 @@ def _osint_key_add(args: argparse.Namespace) -> int:
     return 0
 
 
-SLOTS_ELSEWHERE = "the engagement also keeps token slots of the mcp lane, which are no osint sources; knight mcp key list lists them"
+SLOTS_ELSEWHERE = "the engagement also keeps token slots of the mcp and identity lanes, which are no osint sources; knight mcp key list and knight identity key list list them"
 ACCOUNTS_ELSEWHERE = "the engagement also keeps test account passwords, which are no osint sources; knight account key list lists them"
 
 
@@ -4936,7 +5162,15 @@ def _osint_key_remove(args: argparse.Namespace) -> int:
     return 0
 
 
+def _not_target_bound(tool: object, command: str) -> None:
+    """Refuse a target-bound tool of the token table under knight mcp key, naming the identity lane's own `command`."""
+    if tool in toolkey.TARGET_BOUND:
+        raise toolkey.ToolKeyError(f"{tool}'s token slot is bound to a target: {command} keeps it")
+
+
 def _mcp_key_add(args: argparse.Namespace) -> int:
+    # jwt_tool's slot is a target's, never an MCP server's, so it is refused before the token is asked for.
+    _not_target_bound(args.tool, toolkey.TARGET_ADD)
     verified = scope.verify(Path(args.scope), Path(args.pub))
     engagement = str(verified.get("engagement"))
     # A tool outside the token table, a bad server id and a server the scope does not list are refused before the
@@ -4971,6 +5205,7 @@ def _mcp_key_list(args: argparse.Namespace) -> int:
 
 
 def _mcp_key_remove(args: argparse.Namespace) -> int:
+    _not_target_bound(args.tool, toolkey.TARGET_REMOVE)
     verified = scope.verify(Path(args.scope), Path(args.pub))
     engagement = str(verified.get("engagement"))
     key_id = toolkey.remove(engagement, args.tool, args.server, verified)
@@ -4979,14 +5214,70 @@ def _mcp_key_remove(args: argparse.Namespace) -> int:
     return 0
 
 
+# The form `knight account key add` asks for on a terminal, by the kind of credential the scope's entry names: a
+# caldera_key is the key alone, so its prompt shows no user name.
+ACCOUNT_KEY_FORMS = {accounts.PASSWORD: "<user name>:<password>",
+                     accounts.SSH_KEY: "<user name>:<the Ed25519 private key in base64url, one line>",
+                     accounts.CALDERA_KEY: "<the Caldera API key alone>",
+                     accounts.CLOUD_TOKEN: "<a stand-in alone, knight-stand-in- and 16 to 64 of a-z and 0-9>"}
+
+
+# jwt_tool's token slot is bound to a hostname or IPv4 address target the signed scope lists once,
+# filled and cleared here as an MCP tool's is under knight mcp key; knight mcp key list names every slot of both.
+IDENTITY_TOOL = toolkey.TARGET_BOUND[0]
+
+
+def _identity_key_add(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    engagement = str(verified.get("engagement"))
+    # A range, an IPv6 address and a target the scope does not list itself are refused before the token is asked for.
+    name = toolkey.slot(IDENTITY_TOOL, args.target, verified)
+    key = _tool_key_input(name, args.key_fd)
+    try:
+        key_id = toolkey.add(engagement, IDENTITY_TOOL, args.target, key, verified)
+    finally:
+        key[:] = bytes(len(key))
+    print(f"stored token {key_id} in slot {t(name)} of {t(engagement)}")
+    # Both profiles read the one slot, and an offline call needs no signature, so it can leave a signed live call with none.
+    print("one call spends it, a live or an offline one: after an offline call, add it again for the live call")
+    return 0
+
+
+def _identity_key_remove(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    engagement = str(verified.get("engagement"))
+    key_id = toolkey.remove(engagement, IDENTITY_TOOL, args.target, verified)
+    print(f"removed token {key_id} from slot {t(toolkey.target_slot(IDENTITY_TOOL, args.target))} of {t(engagement)}")
+    return 0
+
+
+def _emulate_key_fits(verified: dict[str, Any], account: str) -> None:
+    """Refuse, before the lab's key is read, a scope that names another host key for the account's host than the lab's emulate
+    host shows now. Each start makes new keys, so a call signed under an earlier start's scope would end in no session. An
+    account that holds no ssh_key is left to accounts.add, which refuses it in its own words."""
+    entry = next((one for one in verified.get("accounts") or [] if one.get("id") == account), {})
+    if accounts.kind_of(entry) != accounts.SSH_KEY:
+        return
+    if run._emulation_host_body(entry.get("target"), verified.get("emulation_hosts")) != lab.emulate_host_key():
+        raise accounts.AccountError(f"the signed scope does not name the SSH host key the lab's emulate host shows now, as the host of account {account}; each "
+                                    "start makes new keys, so put the lines the last knight lab up --emulate printed in the scope and sign it again")
+
+
 def _account_key_add(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     engagement = str(verified.get("engagement"))
     # An account the scope does not list is refused before the password is asked for.
     accounts.sealed_source(engagement, args.account, verified)
-    secret = _tool_key_input(f"account {args.account}", args.key_fd, what="<user name>:<password>")
+    kind = args.kind
+    if args.lab_emulate:
+        if args.key_fd is not None:
+            raise accounts.AccountError("--lab-emulate reads the key knight lab up --emulate made, so it takes no --key-fd")
+        _emulate_key_fits(verified, args.account)
+        kind, secret = accounts.SSH_KEY, lab.emulate_secret()
+    else:
+        secret = _tool_key_input(f"account {args.account}", args.key_fd, what=ACCOUNT_KEY_FORMS[kind])
     try:
-        key_id = accounts.add(engagement, args.account, secret, verified)
+        key_id = accounts.add(engagement, args.account, secret, verified, kind=kind)
     finally:
         secret[:] = bytes(len(secret))
     print(f"stored key {key_id} for account {t(args.account)} in {t(engagement)}")
@@ -5010,12 +5301,15 @@ def _account_key_remove(args: argparse.Namespace) -> int:
 
 def _lab_up(args: argparse.Namespace) -> int:
     if args.net:
-        # D-new 11: the other services are compose builds from lab/lure, and knight-net builds no image.
+        # The other services are compose's, on the lab network (builds from lab/lure among them, and the infra
+        # profile's pulled images), and knight-net starts Juice Shop alone.
         asked = [name for name, on in (("injection", args.injection), ("verify", args.verify), ("ai", args.ai), ("mcp", args.mcp),
-                                       ("tls", args.tls), ("agents", args.agents), ("oast", args.oast), ("https", args.https), ("api", args.api),
-                                       ("staging", args.staging)) if on]
+                                       ("tls", args.tls), ("agents", args.agents), ("infra", args.infra), ("oast", args.oast), ("https", args.https),
+                                       ("api", args.api),
+                                       ("staging", args.staging), ("identity", args.identity), ("capture", args.capture),
+                                       ("emulate", args.emulate)) if on]
         if asked:
-            raise lab.LabError(f"knight lab up --net starts Juice Shop alone; the {' and '.join(asked)} services are built by compose, and no image is built on knight-net")
+            raise lab.LabError(f"knight lab up --net starts Juice Shop alone; the {' and '.join(asked)} services are compose's, on the lab network, and knight-net starts no other")
         net = lab.net_daemon()
         ipv4_only = lab.up_net(net)
         # The subnets as the lab was made, which a knight-net call holds its daemon to.
@@ -5024,8 +5318,8 @@ def _lab_up(args: argparse.Namespace) -> int:
         if ipv4_only is not None:
             print(f"the lab carries IPv4 only: {t(ipv4_only)}")
         return 0
-    ipv4_only = lab.up(injection=args.injection, verify=args.verify, ai=args.ai, mcp=args.mcp, tls=args.tls, agents=args.agents, oast=args.oast,
-                       https=args.https, api=args.api, staging=args.staging)
+    ipv4_only = lab.up(injection=args.injection, verify=args.verify, ai=args.ai, mcp=args.mcp, tls=args.tls, agents=args.agents, infra=args.infra, oast=args.oast,
+                       https=args.https, api=args.api, staging=args.staging, identity=args.identity, capture=args.capture, emulate=args.emulate)
     print(f"lab is up: juice-shop.lab.test:3000 on the {lab.NETWORK} network (internal, no internet)")
     if ipv4_only is not None:
         print(f"the lab carries IPv4 only: {t(ipv4_only)}")
@@ -5046,6 +5340,9 @@ def _lab_up(args: argparse.Namespace) -> int:
               "whose key is gone and which no production image trusts")
     if args.agents:
         print("agent platform responders up: n8n, flowise, langflow, ollama, mcp-inspector and mcp-endpoint, each .lab.test:8080, static stand-ins that answer GET only")
+    if args.infra:
+        named = ", ".join(f"{host}:{ports[0]}" for host, ports in lab.INFRA_SERVICES.values())
+        print(f"infra targets up, deliberately vulnerable, on the internal lab network alone: {named} (lab/infra/README.md)")
     if args.oast:
         print("oast services up: knight-oast.lab.test:8888, Knight's own callback listener, and beacon.lab.test:8080, a blind fixture that calls back to it only when its weakness is reached")
     if args.api:
@@ -5053,10 +5350,40 @@ def _lab_up(args: argparse.Namespace) -> int:
     if args.staging:
         print("staging services up: edge.lab.test:8080 (weak) and edge.lab.test:8081 (clean), a front end with a cache and an origin behind it "
               "that are never targets, with planted request smuggling and cache weaknesses (lab/answers/staging.yaml)")
+    if args.identity:
+        print("identity service up: idp.lab.test:8080, a stand-in identity provider with a weak signing key, a redirect checked by its "
+              "prefix and a path that takes an unsigned token, beside the BloodHound-shaped dataset in lab/identity/bloodhound (lab/answers/identity.yaml)")
+    if args.capture:
+        print("capture services up: login.lab.test:80 and :21, weak-tls.lab.test:443 and login-client.lab.test, which logs in to the first in plain text "
+              "and opens a TLS 1.0 session to the second every two seconds (lab/answers/capture.yaml); no sensor runs in the lab")
+    if args.emulate:
+        _emulate_said(lab.emulate_scope())
     return 0
 
 
+def _emulate_said(entry: dict[str, Any]) -> None:
+    """What `knight lab up --emulate` prints for a person to go on with: the host, its lines for the scope, and the
+    command that seals its key once that scope is signed."""
+    account = entry["accounts"][0]["id"]
+    print(f"emulate host up: {t(entry['targets'][0])} port {lab.EMULATE_PORT}, an SSH server with PowerShell that lets in {t(account)} alone; "
+          "its keys are new at this start, so an earlier scope and stored key no longer fit")
+    print(f"in the scope file, under scope:, put these {len(entry)} keys in place of its own {', '.join(entry)}; then add your other "
+          "targets, accounts and proofs to these lists, and write no key twice:")
+    for one in lab.scope_lines(entry):
+        print(t(one))
+    print("the host stays up until you stop it: knight lab down --emulate")
+    print("with the scope signed, store the key the host lets in:")
+    print(f"  knight account key add --lab-emulate --scope <signed scope> --pub <your public key> --account {t(account)}")
+
+
 def _lab_down(args: argparse.Namespace) -> int:
+    if args.emulate:
+        if args.net:
+            raise lab.LabError("knight-net holds no emulate host; give --emulate without --net")
+        lab.stop_emulate()
+        print("the emulate host is down, and the lab's copies of its keys are gone; a key stored in an engagement opens nothing now, and "
+              "stays sealed there until knight account key remove or the engagement's close; the rest of the lab is as it was")
+        return 0
     if args.net:
         lab.down_net(lab.net_daemon())
         print("lab is down on knight-net")
@@ -5233,6 +5560,35 @@ def _artifact_parser(sub: "argparse._SubParsersAction[argparse.ArgumentParser]")
     artifact_take.set_defaults(func=_artifact_take)
 
 
+def _identity_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> argparse.ArgumentParser:
+    """Add `knight identity key add`, `list` and `remove` to the top-level subparsers `sub`; returns the identity parser."""
+    # jwt_tool's token slot is bound to one target; every parser here refuses without repeating a
+    # word, as under knight mcp, since the token is a key too.
+    identity_cmd = sub.add_parser("identity", help="keep one sealed single-use token per identity tool and hostname or IPv4 address target the signed scope lists")
+    identity_cmd.__class__ = _OsintParser
+    identity_sub = identity_cmd.add_subparsers(dest="identity_cmd", required=True, parser_class=_OsintParser)
+    ikey = identity_sub.add_parser("key", help=f"add, list and remove the token slots of {IDENTITY_TOOL}, one per hostname or IPv4 address target")
+    ikey_sub = ikey.add_subparsers(dest="key_cmd", required=True, parser_class=_OsintParser)
+    iadd = ikey_sub.add_parser("add", allow_abbrev=False, help=f"store a token sealed in {IDENTITY_TOOL}'s slot of one hostname or IPv4 address target of the "
+                               "engagement the scope names, replacing an earlier one; read on a terminal with echo off, or from --key-fd")
+    iadd.add_argument("--scope", required=True)
+    iadd.add_argument("--pub", required=True, help="the operator's public key")
+    iadd.add_argument("--target", required=True, help="the hostname or IPv4 address target the token was made for, in lower case, as the signed scope lists it; "
+                      "an IPv6 address or a range target takes no slot")
+    iadd.add_argument("--key-fd", type=_descriptor_number, metavar="N",
+                      help="with no terminal, read the token from this open file descriptor, which is then closed; one trailing line feed is taken off")
+    iadd.set_defaults(func=_identity_key_add)
+    ilist = ikey_sub.add_parser("list", help="list each token slot's key id and age, as the audit chain names them; no token is opened")
+    ilist.add_argument("engagement")
+    ilist.set_defaults(func=_mcp_key_list)
+    iremove = ikey_sub.add_parser("remove", help=f"remove the token of {IDENTITY_TOOL}'s slot of one hostname or IPv4 address target from the engagement the scope names")
+    iremove.add_argument("--scope", required=True)
+    iremove.add_argument("--pub", required=True, help="the operator's public key")
+    iremove.add_argument("--target", required=True)
+    iremove.set_defaults(func=_identity_key_remove)
+    return identity_cmd
+
+
 def _account_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> argparse.ArgumentParser:
     """Add `knight account key add`, `list` and `remove` to the top-level subparsers `sub`; returns the account parser."""
     account_cmd = sub.add_parser("account", help="keep the password of each test account the signed scope lists, sealed in the engagement's key store")
@@ -5247,8 +5603,15 @@ def _account_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
     aadd.add_argument("--scope", required=True)
     aadd.add_argument("--pub", required=True, help="the operator's public key")
     aadd.add_argument("--account", required=True, help="the id of an entry of the scope's accounts block")
+    aadd.add_argument("--kind", choices=accounts.KINDS, default=accounts.PASSWORD,
+                      help="the kind of credential the scope's entry names: password (the default); ssh_key, a user "
+                      "name and an unencrypted Ed25519 private key in OpenSSH form, base64url on one line; "
+                      "caldera_key, a Caldera server's API key alone; or cloud_token, a stand-in for a cloud "
+                      "provider's token, since Knight keeps no real one")
     aadd.add_argument("--key-fd", type=_descriptor_number, metavar="N",
                       help="with no terminal, read the password from this open file descriptor, which is then closed; one trailing line feed is taken off")
+    aadd.add_argument("--lab-emulate", action="store_true", help="store the key the lab's SSH test host lets in, as knight lab up --emulate made it "
+                      "at its last start, as an ssh_key; no key is typed or printed")
     aadd.set_defaults(func=_account_key_add)
     alist = akey_sub.add_parser("list", help="list each account source's stored key id, as the audit chain names it; no password is opened")
     alist.add_argument("engagement")
@@ -5272,12 +5635,38 @@ def _lab_up_parser(lab_sub: argparse._SubParsersAction[argparse.ArgumentParser])
     lab_up.add_argument("--https", action="store_true", help=f"also serve https on port {lab.HTTPS_PORT} beside each mcp or ai service started, and tlsbad.lab.test's four fail-closed cases, under leaves of a lab authority made at this start (lab/lure/README.md)")
     lab_up.add_argument("--tls", action="store_true", help="also start the egress proxy's TLS responder, tls.lab.test:443, under a lab certificate made at this start (lab/lure/README.md)")
     lab_up.add_argument("--agents", action="store_true", help="also start the scout lane's static agent platform responders, n8n.lab.test and five more (lab/agents/server.py)")
+    lab_up.add_argument("--infra", action="store_true", help="also start the infra lane's three deliberately vulnerable targets, grafana-kev.lab.test and two more, on the internal lab network alone (lab/infra/README.md)")
     lab_up.add_argument("--api", action="store_true", help="also start apishop.lab.test, the practice API ZAP's API scan reads lab/definitions for (lab/answers/api.yaml)")
     lab_up.add_argument("--staging", action="store_true", help="also start edge.lab.test, a front end with planted request smuggling and cache weaknesses, and the cache and origin behind it (lab/answers/staging.yaml)")
+    lab_up.add_argument("--identity", action="store_true", help="also start idp.lab.test, a stand-in identity provider with a weak signing key, "
+                        "a redirect checked by its prefix and a path that takes an unsigned token (lab/answers/identity.yaml)")
+    lab_up.add_argument("--capture", action="store_true", help="also start the capture lane's traffic: login.lab.test, which takes a login in plain text, the client that logs in to it, and weak-tls.lab.test (lab/answers/capture.yaml)")
     lab_up.add_argument("--oast", action="store_true", help="also start Knight's callback listener, knight-oast.lab.test, and the blind fixture that calls back to it, beacon.lab.test (lab/oast/README.md)")
+    lab_up.add_argument("--emulate", action="store_true", help="also start emulate.lab.test, the emulate lane's SSH test host with PowerShell, under keys made at this start, and print its lines for the scope (lab/emulate-host/README.md)")
     lab_up.add_argument("--net", action="store_true", help="start Juice Shop alone inside knight-net, from the same compose file, with plain docker commands")
     lab_up.set_defaults(func=_lab_up)
     return lab_up
+
+
+def _joust_score_parser(joust_sub: Any) -> None:
+    """Add `knight joust score` to the joust subcommands, kept out of build_parser's length."""
+    said = ("score one adversary profile's techniques against the newest verdict of each step: per technique, in the order "
+            "given, its least detected status among the steps whose call entry names it, or no_verdict; the count of each "
+            "status over the steps that name a listed technique; reads the chain alone and appends nothing to it")
+    # The lab's port 22 rule fires on the emulate step's own connection.
+    jsc = joust_sub.add_parser("score", help=said, description=f"{said}. In the bundled lab an emulate step's alerted shows "
+                               "its SSH connection was seen, never that its technique was detected.")
+    jsc.add_argument("engagement")
+    profile_from = jsc.add_mutually_exclusive_group(required=True)
+    profile_from.add_argument("--technique", action="append", metavar="ID",
+                              help="a technique id of the profile, as T1082 or T1059.004; give one per technique, in the profile's order")
+    profile_from.add_argument("--actor", metavar="ID",
+                              help="the adversary profile a knight plan --emulate of this engagement recorded: its techniques in its own "
+                                   "order, read from the audit chain and never from its file, counting only the calls of the plans "
+                                   "that recorded it, with the steps counted by lane")
+    jsc.add_argument("--at", type=int, metavar="SEQ", help="the audit chain entry the score is read at (default: the current head)")
+    jsc.add_argument("--json", action="store_true", help="print the score as data")
+    jsc.set_defaults(func=_joust_score)
 
 
 def _campaign_watch_parser(campaign_sub: Any) -> None:
@@ -5463,7 +5852,8 @@ def build_parser() -> argparse.ArgumentParser:
     findings_cmd.add_argument("--since", type=int, metavar="SEQ", help="with --goal-check: count only a verdict entry after this chain entry")
     findings_cmd.add_argument("--scope", help="the signed scope, with --pub: a confirmation counts only when that scope takes "
                               "the one who signed, and so does a rejection that carries a signer policy, which is named when it does not count; "
-                              "without it no confirmation is counted and a rejection is held to the key alone")
+                              "without it no confirmation is counted and a rejection is held to the key alone; a capture finding whose server the scope "
+                              "flags as a decoy is marked, and without it a line says none was checked")
     findings_cmd.add_argument("--pub", help="the operator's public key: a finding rejection counts only when its signature holds with it, "
                               "and without it none counts and each is named on stderr")
     _passphrase_option(findings_cmd)
@@ -5605,6 +5995,9 @@ def build_parser() -> argparse.ArgumentParser:
     plan_cmd.add_argument("--workers", type=int, help=f"with --estimate: the workers knight run --calls would use (default {dispatch.DEFAULT_WORKERS})")
     plan_cmd.add_argument("--per-target", type=int, help=f"with --estimate: the calls at once against one target knight run would allow (default {dispatch.DEFAULT_PER_TARGET})")
     plan_cmd.add_argument("--rules", metavar="ID", help=f"the rule set to plan with (default {plan.RULES}); ai-1 and mcp-1 add the agent fingerprint probe and the ai or mcp lane's calls on what the signed scope lists, and plan with the advisor off; --check and --estimate read the set from the plan")
+    plan_cmd.add_argument("--emulate", metavar="ACTOR", help="plan an adversary profile's steps with rule set emulate-1, or with --rules actor-1 "
+                          "each step in its own lane, which a profile in format knight-actor/2 needs: the id of a file under actors/, "
+                          "never a path; a step whose test the emulate image does not hold is listed unknown")
     plan_cmd.add_argument("--expect-scope", metavar="HASH", help=EXPECT_SCOPE_HELP + "; the planner compares it where it reads the scope file, "
                           "before the plan's key, any entry the plan writes or an advisor round")
     _passphrase_option(plan_cmd)
@@ -5729,6 +6122,7 @@ def build_parser() -> argparse.ArgumentParser:
     jnav.add_argument("--at", type=int, metavar="SEQ", help="the audit chain entry the layer is pinned at (default: the current head)")
     jnav.add_argument("--out", required=True, metavar="FILE", help="the layer file to write, in a folder only you can write, outside the Knight home")
     jnav.set_defaults(func=_joust_navigator)
+    _joust_score_parser(joust_sub)
 
     sched_cmd = sub.add_parser("sched", help="read the scheduler's records of one call from the audit chain and the scheduler journal; asks knightd nothing and writes no record, though explain leaves queue.db-shm and an empty queue.db-wal beside queue.db when they are not there")
     sched_sub = sched_cmd.add_subparsers(dest="action", required=True)
@@ -5827,7 +6221,7 @@ def build_parser() -> argparse.ArgumentParser:
                                "scope names, replacing an earlier one; read on a terminal with echo off, or from --key-fd")
     madd.add_argument("--scope", required=True)
     madd.add_argument("--pub", required=True, help="the operator's public key")
-    madd.add_argument("--tool", required=True, help="a tool of the token table: " + " or ".join(dict.fromkeys(each.tool for each in toolkey.PROFILES)))
+    madd.add_argument("--tool", required=True, help="a tool of the token table bound to an MCP server: " + " or ".join(dict.fromkeys(each.tool for each in toolkey.PROFILES if each.tool not in toolkey.TARGET_BOUND)))
     madd.add_argument("--server", required=True, help="the mcp_servers id the token was made for, as the call's foreign_server input will name it")
     madd.add_argument("--key-fd", type=_descriptor_number, metavar="N",
                       help="with no terminal, read the token from this open file descriptor, which is then closed; one trailing line feed is taken off")
@@ -5842,6 +6236,7 @@ def build_parser() -> argparse.ArgumentParser:
     mremove.add_argument("--server", required=True)
     mremove.set_defaults(func=_mcp_key_remove)
 
+    _identity_commands(sub)
     _account_commands(sub)
     doc = sub.add_parser("doctor", help="check that this machine is ready to run Knight")
     doc.add_argument("--key", help="also check that this private signing key is owner-only")
@@ -5860,6 +6255,7 @@ def build_parser() -> argparse.ArgumentParser:
     _lab_up_parser(lab_sub)
     lab_down = lab_sub.add_parser("down", help="stop the lab and remove its containers")
     lab_down.add_argument("--net", action="store_true", help="stop the lab inside knight-net")
+    lab_down.add_argument("--emulate", action="store_true", help="stop the emulate lane's SSH test host alone and remove its keys")
     lab_down.set_defaults(func=_lab_down)
     lab_status = lab_sub.add_parser("status", help="show each lab service's health")
     lab_status.add_argument("--net", action="store_true", help="show the health of the lab inside knight-net")
@@ -5889,29 +6285,8 @@ def build_parser() -> argparse.ArgumentParser:
     ev_migrate.add_argument("--pub", required=True, help="the operator's public key")
     ev_migrate.add_argument("--passphrase-fd", type=int, help="under passphrase custody, read the passphrase from this file descriptor (its first line) instead of asking on the terminal")
     ev_migrate.set_defaults(func=_evidence_migrate)
-    engagement_cmd = sub.add_parser("engagement", help="an engagement's legal hold and its close")
-    engagement_sub = engagement_cmd.add_subparsers(dest="action", required=True)
-    hold_cmd = engagement_sub.add_parser("hold", help="the legal hold the audit chain sets on an engagement")
-    hold_sub = hold_cmd.add_subparsers(dest="hold_action", required=True)
-    hold_release = hold_sub.add_parser("release", help="lift the legal hold standing, naming its triggers and a reason; needs the operator's key, and a passkey when the scope lists approvers")
-    hold_release.add_argument("engagement")
-    hold_release.add_argument("--reason", required=True, help="why the hold may be lifted; it is kept in the audit chain, which a bundle hands to the client")
-    hold_release.add_argument("--scope", required=True)
-    hold_release.add_argument("--key", required=True, help="the operator's private key")
-    hold_release.add_argument("--pub", required=True, help="the operator's public key")
-    hold_release.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
-    hold_release.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes pair")
-    hold_release.set_defaults(func=_engagement_hold_release)
-    close_cmd = engagement_sub.add_parser("close", help="shred a halted engagement's evidence for good and keep its audit chain; needs the operator's key, and a passkey when the scope lists approvers; run it again to finish a close cut short")
-    close_cmd.add_argument("engagement")
-    close_cmd.add_argument("--scope", required=True)
-    close_cmd.add_argument("--key", required=True, help="the operator's private key")
-    close_cmd.add_argument("--pub", required=True, help="the operator's public key")
-    close_cmd.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
-    close_cmd.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes pair")
-    close_cmd.add_argument("--keep-planted", action="append", default=[], metavar="CALL_ID",
-                           help="sign that the canary plant this plant call id started stays on the target, so close does not refuse it as not removed; give it once per plant")
-    close_cmd.set_defaults(func=_engagement_close)
+    _record_check_parser(evidence_sub)
+    _engagement_parser(sub)
     data_cmd = sub.add_parser("data", help="what Knight keeps on this machine, by engagement and by data class")
     data_sub = data_cmd.add_subparsers(dest="action", required=True)
     data_status = data_sub.add_parser("status", help="count, per engagement and per data class of the data map, the files Knight keeps and "
@@ -5996,6 +6371,60 @@ def _data_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _engagement_parser(sub: Any) -> None:
+    """`knight engagement hold` and `knight engagement close`, in a function of their own so build_parser keeps its length."""
+    engagement_cmd = sub.add_parser("engagement", help="an engagement's legal hold and its close")
+    engagement_sub = engagement_cmd.add_subparsers(dest="action", required=True)
+    hold_cmd = engagement_sub.add_parser("hold", help="the legal hold the audit chain sets on an engagement")
+    hold_sub = hold_cmd.add_subparsers(dest="hold_action", required=True)
+    hold_release = hold_sub.add_parser("release", help="lift the legal hold standing, naming its triggers and a reason; needs the operator's key, and a passkey when the scope lists approvers")
+    hold_release.add_argument("engagement")
+    hold_release.add_argument("--reason", required=True, help="why the hold may be lifted; it is kept in the audit chain, which a bundle hands to the client")
+    hold_release.add_argument("--scope", required=True)
+    hold_release.add_argument("--key", required=True, help="the operator's private key")
+    hold_release.add_argument("--pub", required=True, help="the operator's public key")
+    hold_release.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
+    hold_release.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes pair")
+    hold_release.set_defaults(func=_engagement_hold_release)
+    close_cmd = engagement_sub.add_parser("close", help="shred a halted engagement's evidence for good and keep its audit chain; needs the operator's key, and a passkey when the scope lists approvers; run it again to finish a close cut short")
+    close_cmd.add_argument("engagement")
+    close_cmd.add_argument("--scope", required=True)
+    close_cmd.add_argument("--key", required=True, help="the operator's private key")
+    close_cmd.add_argument("--pub", required=True, help="the operator's public key")
+    close_cmd.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
+    close_cmd.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes pair")
+    close_cmd.add_argument("--keep-planted", action="append", default=[], metavar="CALL_ID",
+                           help="sign that the canary plant this plant call id started stays on the target, so close does not refuse it as not removed; give it once per plant")
+    close_cmd.set_defaults(func=_engagement_close)
+
+
+def _record_check_parser(evidence_sub: Any) -> None:
+    """`knight evidence record-check`, in a function of its own so build_parser keeps its length."""
+    check = evidence_sub.add_parser("record-check", help="seal a process check the operator filled in as the engagement's evidence, with one audit chain entry naming its template and hash")
+    check.add_argument("engagement")
+    check.add_argument("template", help="the process check template's id, as templates/process-check-<id>.md names it")
+    check.add_argument("file", help="the filled-in check; a file that is empty, not the template's or still holds a blank is refused")
+    check.add_argument("--scope", required=True, help="the engagement's signed scope")
+    check.add_argument("--pub", required=True, help="the operator's public key")
+    check.set_defaults(func=_evidence_record_check)
+
+
+def _evidence_record_check(args: argparse.Namespace) -> int:
+    from knight import processcheck
+
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    if verified.get("engagement") != args.engagement:
+        raise scope.ScopeError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
+    try:
+        entry = processcheck.record(args.engagement, args.template, Path(args.file))
+    except (processcheck.ProcessCheckError, OSError) as exc:
+        print(f"refuse: {t(exc)}", file=sys.stderr)
+        return 2
+    print(f"sealed the {t(args.template)} process check {entry['data']['evidence_sha256'][:16]} at audit chain entry {entry['seq']}")
+    print("plans recorded before this entry are stale; plan again")
+    return 0
+
+
 def _evidence_migrate(args: argparse.Namespace) -> int:
     import shlex
 
@@ -6070,10 +6499,13 @@ REFUSALS: tuple[type[Exception], ...] = (anchor.AnchorError, scope.ScopeError, a
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
-    # `knight findings ENGAGEMENT` lists; `knight findings reject ...` rejects, `knight findings confirm ...` confirms, and
+    # `knight findings ENGAGEMENT` lists; `knight findings reject ...` rejects and `knight findings repositories ...` says
+    # where to look, `knight findings confirm ...` confirms, and
     # `knight findings -- reject` lists an engagement named reject.
     if argv[:2] == ["findings", "reject"]:
         args = _findings_reject_parser().parse_args(argv[2:])
+    elif argv[:2] == ["findings", "repositories"]:
+        args = _findings_repositories_parser().parse_args(argv[2:])
     elif argv[:2] == ["findings", "confirm"]:
         args = _findings_confirm_parser().parse_args(argv[2:])
     else:

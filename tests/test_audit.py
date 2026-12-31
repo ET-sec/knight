@@ -1592,7 +1592,7 @@ def test_an_out_of_scope_refusal_sets_a_legal_hold(home, keys):
     ],
 )
 def test_each_trigger_sets_a_legal_hold(home, keys, kind, data):
-    # Failed before its fix: no legal_hold. The triggers of map 2.1 question 9.
+    # Failed before its fix: no legal_hold. The triggers of a legal hold.
     audit.append("lab-001", "credential_issue", {"run_id": "r1", "token_id": "abcdefgh"})
     audit.append("lab-001", kind, data)
     hold = audit.legal_hold(audit.entries("lab-001"), keys[1])
@@ -2927,6 +2927,22 @@ def test_a_lane_stop_on_a_machine_with_no_thread_left_still_kills_its_lane(home,
     assert here.state == there.state == "killed" and other.state == "running"
 
 
+def test_a_halt_and_a_lane_stop_reach_a_capture_sensors_daemon_by_its_calls_start(home, real_stop_containers, monkeypatch):
+    # No guard holds a capture container, so the kill by its labels is the one stop it has. Its daemon is no
+    # daemon a sweep knows by itself; the call's start entry names it, and that is what leads the kill there.
+    desktop, _ = two_daemons(monkeypatch, re_configured=False)
+    sensor = fakebackend.FakeBackend(daemon=daemons.Daemon("sensor-a", "unix:///run/sensor-a.sock"), daemon_id="sensor-1")
+    route = container.backend
+    monkeypatch.setattr(container, "backend", lambda daemon=None: sensor if daemon is not None and daemon.host == sensor.daemon.host else route(daemon))
+    first = sensor.place("lab-001", "capture")
+    assert audit.stop_containers("lab-001", "capture") == [] and first.state == "running"  # no start, so nothing leads there
+    started("sensor-a", sensor.daemon.host, "sensor-1")
+    assert list(audit.stop_containers("lab-001", "capture")) == [first.id] and first.state == "killed"
+    second = sensor.place("lab-001", "capture")
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 0
+    assert second.state == "killed"
+
+
 def test_audit_verify_and_show_read_the_new_kinds(home, real_stop_containers, monkeypatch, capsys):
     # Verification checks only seq, prev and hash, so the two new kinds verify; `audit show` printed nothing for a
     # call start, and now names the daemon it started on beside an incomplete halt's reason.
@@ -4197,7 +4213,7 @@ def test_sweep_leaves_out_knight_net_when_its_socket_cannot_be_read(home, real_s
 
 
 # --- marker_there and halt_there ---------------------------------------------
-# A5: each helper tested alone, as the plan's review ruled. Each looks at its file with os.lstat and never follows it, so
+# Each helper is tested alone. Each looks at its file with os.lstat and never follows it, so
 # only the file's absence reads as not there; a link to nowhere, a link loop, a folder at the path and a file that
 # cannot be looked at all read as there. Each failed first: neither helper existed before A5.
 
@@ -4734,7 +4750,7 @@ def test_resume_refuses_a_halt_file_it_cannot_read(home, keys, tmp_path, idle_da
 
 
 # --- A5: who may call closed_path and halt_path -----------------------------------------------------------------------
-# T13 of the plan, an allow-list of callers, as the plan's review ruled, and not a search for method names. A reader
+# An allow-list of callers, and not a search for method names. A reader
 # that binds the path to a name first (p = closed_path(e); p.exists()), or reads it by stat, os.access or open, slips
 # past a search for `.exists()`; here it is a caller the list does not hold. Every reference to either builder under
 # src/knight counts: a call, a bare name, an attribute, a name imported from audit, and the builder's name as a string
@@ -4922,7 +4938,7 @@ def test_only_the_listed_callers_reach_the_closed_marker_or_the_halt_file():
 
 
 def test_resume_reads_the_whole_halt_file_it_compares(home, idle_daemons):
-    # A5's mutation rerun at fe0a9c90, survivors audit.py 660@422f0420 (the read loop's condition negated),
+    # A mutation run's survivors: audit.py 660@422f0420 (the read loop's condition negated),
     # 661@53ebd37a (its append deleted) and 666@140575ee (its return deleted): with any of them _halt_bytes gave the
     # same b"" or None for every halt file, so resume's two reads always matched and no test saw it. Failed first on
     # each. The second file is three reads and a bit long. Each read closes its descriptor (665, os.close).

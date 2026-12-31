@@ -1,4 +1,4 @@
-"""M4 part 3, Falco live in the lab: a scout call and a web call on Juice Shop, with Falco up under the lab's joust
+"""Falco live in the lab: a scout call and a web call on Juice Shop, with Falco up under the lab's joust
 profile, each get one newest verdict through the real `knight joust ingest`, and one of them reads alerted.
 
 The live test signs the lab scope with `joust.alert_priority` Notice, starts Falco through `lab.up(joust=True)`, makes
@@ -265,12 +265,12 @@ def falco_service() -> dict[str, Any]:
 # --- helpers local to the live tests -----------------------------------------------------------------------------------
 
 
-def _compose(*args: str) -> None:
+def _compose(*args: str, profile: str = lab.JOUST) -> None:
     # The same files lab.up named: with the IPv6 override when the lab network carries IPv6, so compose finds the
     # network as it was made and does not try to change it.
     six = any(net.version == 6 for net in container.backend(daemons.lanes()).lab_subnets())
     files = ["-f", str(lab.compose_file()), *(["-f", str(lab.ipv6_file())] if six else [])]
-    out = livelab.docker("compose", "-p", lab.PROJECT, *files, "--profile", lab.JOUST, *args, timeout=lab.WAIT_SECONDS + 60)
+    out = livelab.docker("compose", "-p", lab.PROJECT, *files, "--profile", profile, *args, timeout=lab.WAIT_SECONDS + 60)
     assert out.returncode == 0, f"docker compose {' '.join(args[:1])} failed: {out.stderr.strip()[-500:]}"
 
 
@@ -817,3 +817,122 @@ def test_the_joust_adds_no_required_check():
     # The live Joust runs in the existing lab job: the required checks stay the ten of AGENTS.md.
     assert sorted(set(jobs) - needed) == ["lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "policy", "repo-checks",
                                           "secrets", "workflow-audit"]
+
+
+# --- The emulate profile's SSH test host, with the lab's Falco watching it --------------
+# One live test, behind its own switch as well: KNIGHT_EMULATE_TESTS=1 beside KNIGHT_LAB_TESTS and KNIGHT_JOUST_TESTS.
+# No CI step sets it: the M6 exit test (tests/live/test_m6_exit.py) starts the same host in lab-5 and runs a
+# test on it, so a second job does not build the host's image. It starts the lab with the host and Falco through lab.up(emulate=True,
+# joust=True), after the walls canary; opens one PowerShell remoting session over SSH to the host, as the invoke-atomic
+# image does, from a container of the host's own image with the client key lab.up kept (never the invoke-atomic image:
+# running an Atomic test is the exit test's); checks a key the host never saw is refused; and waits for Falco's alert
+# for the session's connection, under the emulate rule, at Notice, to the host's address from another. It runs no
+# Atomic test and writes no engagement.
+
+EMULATE_SWITCH = "KNIGHT_EMULATE_TESTS"
+EMULATE_UNSET = ("set KNIGHT_EMULATE_TESTS=1 as well to build and start the emulate profile's SSH test host; no CI step "
+                 "sets it, and tests/live/test_m6_exit.py starts the same host in lab-5")
+EMULATE_IMAGE = "knight-lab-emulate-host:local"
+EMULATE_CONTAINER = f"{lab.PROJECT}-{lab.EMULATE_SERVICE}-1"
+EMULATE_RULE = "Knight lab connection accepted on the emulate host"
+PWSH = "/opt/microsoft/powershell/7/pwsh"
+# One remote command, in the client's own PowerShell: the session's PowerShell version, the user id and the kernel name.
+REMOTE = ('$ErrorActionPreference = "Stop"; '
+          '$o = @{ StrictHostKeyChecking = "yes"; UserKnownHostsFile = "/keys/known_hosts"; BatchMode = "yes" }; '
+          '$r = Invoke-Command -HostName ' + lab.EMULATE_HOST + ' -UserName ' + lab.EMULATE_USER + ' -KeyFilePath /keys/{key} '
+          '-Options $o -ScriptBlock { "$($PSVersionTable.PSVersion) $(id -u) $(uname -s)" }; '
+          'Write-Output "remote: $r"')
+
+
+@pytest.fixture
+def emulate_falco(tmp_path, monkeypatch):
+    """A private home, the walls canary, then the lab with the emulate host and Falco up; afterwards, whatever the test
+    did, the alert file kept in the test's folder, Falco removed, and the host and the volume that holds its key
+    removed. Either switch unset skips before anything starts."""
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    if os.environ.get(SWITCH) != "1":
+        pytest.skip(UNSET)
+    if os.environ.get(EMULATE_SWITCH) != "1":
+        pytest.skip(EMULATE_UNSET)
+    walls_hold()
+    try:
+        try:
+            lab.up(emulate=True, joust=True)
+            states = lab.status()
+        except lab.LabError as exc:
+            pytest.fail(f"the emulate host and Falco did not come up: {exc}")
+        for service in (lab.EMULATE_SERVICE, lab.FALCO):
+            if states.get(service) != "healthy":
+                pytest.fail(f"{service} did not come up: its container is {states.get(service) or 'not there'}")
+        yield
+    finally:
+        remove_falco(tmp_path / KEPT)
+        _compose("rm", "--stop", "--force", lab.EMULATE_SERVICE, profile=lab.EMULATE)
+        gone = livelab.docker("volume", "rm", "--force", lab.EMULATE_VOLUME_NAME)
+        assert gone.returncode == 0, f"the volume {lab.EMULATE_VOLUME_NAME} was not removed: {gone.stderr.strip()[-300:]}"
+
+
+def _emulate_addresses() -> list[str]:
+    """The emulate host's addresses on the lab network, from docker inspect: its IPv4 address and its IPv6 one when the
+    network carries IPv6. The session reaches the host by name, which resolves to either (the first live run on a
+    Linux machine went over IPv6), so an alert to either is the session's."""
+    out = livelab.docker("inspect", "--format", "{{ json .NetworkSettings.Networks }}", EMULATE_CONTAINER)
+    assert out.returncode == 0, f"docker inspect {EMULATE_CONTAINER} failed: {out.stderr.strip()[-300:]}"
+    network = json.loads(out.stdout)[lab.NETWORK]
+    found = [network.get(key) for key in ("IPAddress", "GlobalIPv6Address")]
+    assert found[0], f"{EMULATE_CONTAINER} has no IPv4 address on {lab.NETWORK}"
+    return [a for a in found if a]
+
+
+def _remote(keys: Path, key: str) -> subprocess.CompletedProcess[str]:
+    """One PowerShell remoting session over SSH to the emulate host from a container of its own image on the lab
+    network, as its user, with no capability and no way to gain a privilege, signing in with `key` from `keys`."""
+    return livelab.docker("run", "--rm", "--network", lab.NETWORK, "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+                          "--pids-limit", "64", "--memory", "256m", "--volume", f"{keys}:/keys:ro", "--entrypoint", PWSH,
+                          EMULATE_IMAGE, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", REMOTE.replace("{key}", key),
+                          timeout=180)
+
+
+def _session_alerts(path: Path, addresses: list[str], after: datetime) -> list[dict[str, Any]]:
+    """Copy Falco's alert file until it holds an emulate rule alert to one of `addresses` dated at or after `after`; those
+    alerts then. Fails when that takes longer than FALCO_SECONDS."""
+    deadline = time.monotonic() + FALCO_SECONDS
+    while True:
+        try:
+            records, why = parse.falco_json_v1(lab.alerts(path).read_bytes()), ""
+        except lab.LabError as exc:
+            records, why = [], f" ({exc})"
+        found = [r for r in records if r.get("rule") == EMULATE_RULE and any(_same(r.get("dest_ip"), a) for a in addresses)
+                 and after <= _at(r["time"])]
+        if found:
+            return found
+        assert time.monotonic() < deadline, f"Falco wrote no emulate rule alert to {', '.join(addresses)} in {FALCO_SECONDS} seconds{why}"
+        time.sleep(POLL_SECONDS)
+
+
+@live
+def test_lab_up_emulate_starts_an_ssh_host_and_the_joust_sensor(emulate_falco, tmp_path):
+    # The container runs as the host image's user, so it gets a readable copy of the lab's client key in a folder of
+    # the test's own; it is a lab key for a host that lets in no other, made at this start. The fixture removes the host and
+    # the volume that authorize it; the copy stays in the test's tmp folder.
+    folder = lab.emulate_folder()
+    keys = tmp_path / "keys"
+    keys.mkdir()
+    keys.chmod(0o755)
+    (keys / "id_ed25519").write_bytes((folder / lab.EMULATE_CLIENT_KEY).read_bytes())
+    (keys / "stranger").write_bytes(lab.make_ssh_keys()[2])
+    kind, key, _ = (folder / lab.EMULATE_HOST_KEY).read_text().split()
+    (keys / "known_hosts").write_text(f"{lab.EMULATE_HOST} {kind} {key}\n")
+    for path in keys.iterdir():
+        path.chmod(0o644)
+    addresses = _emulate_addresses()
+    started = datetime.now(UTC).replace(microsecond=0)
+    out = _remote(keys, "id_ed25519")
+    assert out.returncode == 0, f"the remoting session failed: {out.stderr.strip()[-500:]}"
+    assert out.stdout.strip().splitlines()[-1] == f"remote: 7.7.1 {lab.EMULATE_UID} Linux"
+    # A key the host never saw is refused, so the session above came in by the lab's key alone.
+    stranger = _remote(keys, "stranger")
+    assert stranger.returncode != 0 and "remote:" not in stranger.stdout
+    alerts = _session_alerts(tmp_path / "alerts.json", addresses, started)
+    assert all(r["priority"] == "Notice" for r in alerts)
+    assert all(r.get("source_ip") and not any(_same(r["source_ip"], a) for a in addresses) for r in alerts)

@@ -4,3 +4,7 @@ tests/fixtures/binding/exec_sha256.json:generic-api-key:42
 tests/fixtures/binding/exec_sha256.json:generic-api-key:41
 tests/fixtures/binding/exec_sha256.json:generic-api-key:33
 tests/fixtures/binding/exec_sha256.json:generic-api-key:32
+# containers/nuclei/templates/kev-verify/CVE-2021-43798.yaml line 13, rule local-home-path: a reference link on nosec.org whose path starts with a home segment, in a template vendored byte for byte from nuclei-templates; no personal path
+containers/nuclei/templates/kev-verify/CVE-2021-43798.yaml:local-home-path:13
+# containers/kubescape/rules/cis-gke-v1.9.0.json line 3514, rule email-address: a made-up group name at DOMAIN.com in the published Kubernetes rules, a file held to its makers' signed hash list; nobody's address
+containers/kubescape/rules/cis-gke-v1.9.0.json:email-address:3514

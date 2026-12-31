@@ -385,7 +385,10 @@ def _done_job(call: dict[str, Any], name: str, prof: str | None) -> dict[str, An
         raise GraphError(f"record {name} holds inputs that are not plain text, whole numbers or lists of them")
     # Only a job whose call named a catalog profile carries one, so every other job keeps the shape plans recorded.
     # A job of lane re read an artifact, so it names that in place of a target.
-    subject = {"artifact": _artifact_name(call.get("artifact"), name)} if lane == profile.ARTIFACT_LANE else {"target": canonical_target(call["target"])}
+    if lane == profile.CLUSTER_LANE:
+        subject = {"cluster_file": _artifact_name(call.get("cluster_file"), name)}
+    else:
+        subject = {"artifact": _artifact_name(call.get("artifact"), name)} if lane == profile.ARTIFACT_LANE else {"target": canonical_target(call["target"])}
     job = {"lane": lane, "tool": tool, **({"profile": prof} if prof else {}), **subject, "inputs": dict(sorted(inputs.items()))}
     if (lane, tool, prof) in ACCOUNT_JOBS:
         for field in ACCOUNT_FIELDS:
@@ -399,8 +402,8 @@ def _done_job(call: dict[str, Any], name: str, prof: str | None) -> dict[str, An
 
 
 def _about(job: dict[str, Any]) -> str:
-    """What a job was about, to sort by: its target, or the artifact it read."""
-    return str(job["target"] if "target" in job else job["artifact"])
+    """What a job was about, to sort by: its target, or the artifact or the recorded cluster file it read."""
+    return str(next(job[key] for key in ("target", "artifact", "cluster_file") if key in job))
 
 
 # The two-account read's list, whose finished objects are each the job a swap of that object would do.

@@ -1,0 +1,65 @@
+# kubescape's scan of one recorded cluster file for the cluster-audit lane (scan class). Field reference:
+# docs/tools/cicd-and-cloud.md.
+#
+# It asks no cluster anything. The operator records a cluster they own with their own kubectl, puts the file in Knight's inputs folder
+# under its SHA-256 (knight input add) and lists it under cluster_files in the signed scope. A call names it by that hash twice: as
+# what the call is about, which the gate judges, and as this input, which the run loop holds to the same hash. The in-image wrapper takes
+# the file as input frames, holds it to the hash and hands it to Knight's script (containers/kubescape/scan.py) on standard input. The
+# script holds it to the hash again and to a list of kinds, so a file with a Secret or a ConfigMap is refused, and runs kubescape on it
+# once. `network: none` runs the container with no network at all and no guard, so nothing is fetched and nothing leaves it.
+#
+# A control about a node, the API server's own settings or a kind left out is one kubescape skips on a file, and is not judged.
+id: kubescape.scan
+tool: kubescape
+lane: cluster-audit
+class: scan
+build: kubescape
+binary: /opt/knight/scan.py
+version: "4.0.23"
+upstream: https://github.com/kubescape/kubescape
+license: Apache-2.0
+# Container and Resource Discovery: the objects read are what that technique lists. The call itself asks no cluster.
+attack: [T1613]
+network: none
+mode_input: framework
+inputs:
+  framework: {type: enum, values: [agentruntimehardening, allcontrols, armobest, cis-aks-t1.2.0, cis-aks-t1.8.0, cis-eks-t1.7.0, cis-eks-t1.8.0, cis-gke-v1.9.0, cis-v1.10.0, cis-v1.12.0, clusterscan, devopsbest, ism, mitre, nsa, security, soc2, workloadscan], default: nsa}
+  # The SHA-256 of the recorded cluster file, what kubectl get -A -o json prints for the kinds the script takes.
+  cluster: {type: sha256, max_bytes: 16777216}
+argv_by_profile:
+  agentruntimehardening: [kubescape, --framework, agentruntimehardening, --cluster, "{inputs.cluster}"]
+  allcontrols: [kubescape, --framework, allcontrols, --cluster, "{inputs.cluster}"]
+  armobest: [kubescape, --framework, armobest, --cluster, "{inputs.cluster}"]
+  cis-aks-t1.2.0: [kubescape, --framework, cis-aks-t1.2.0, --cluster, "{inputs.cluster}"]
+  cis-aks-t1.8.0: [kubescape, --framework, cis-aks-t1.8.0, --cluster, "{inputs.cluster}"]
+  cis-eks-t1.7.0: [kubescape, --framework, cis-eks-t1.7.0, --cluster, "{inputs.cluster}"]
+  cis-eks-t1.8.0: [kubescape, --framework, cis-eks-t1.8.0, --cluster, "{inputs.cluster}"]
+  cis-gke-v1.9.0: [kubescape, --framework, cis-gke-v1.9.0, --cluster, "{inputs.cluster}"]
+  cis-v1.10.0: [kubescape, --framework, cis-v1.10.0, --cluster, "{inputs.cluster}"]
+  cis-v1.12.0: [kubescape, --framework, cis-v1.12.0, --cluster, "{inputs.cluster}"]
+  clusterscan: [kubescape, --framework, clusterscan, --cluster, "{inputs.cluster}"]
+  devopsbest: [kubescape, --framework, devopsbest, --cluster, "{inputs.cluster}"]
+  ism: [kubescape, --framework, ism, --cluster, "{inputs.cluster}"]
+  mitre: [kubescape, --framework, mitre, --cluster, "{inputs.cluster}"]
+  nsa: [kubescape, --framework, nsa, --cluster, "{inputs.cluster}"]
+  security: [kubescape, --framework, security, --cluster, "{inputs.cluster}"]
+  soc2: [kubescape, --framework, soc2, --cluster, "{inputs.cluster}"]
+  workloadscan: [kubescape, --framework, workloadscan, --cluster, "{inputs.cluster}"]
+# kubescape's own flags that name a cluster, an account or a server. The script takes none of them; no template may either.
+forbidden_flags: [--kubeconfig, --kube-context, --server, --submit, --account, --access-key, --enable-host-scan, --exceptions, --controls-config]
+capabilities: []
+# The script gives kubescape 540 seconds, then ends it and says so.
+timeout_seconds: 600
+memory: 1024m
+tmp_mb: 256
+pids: 256
+parser: kubescape_json_v1
+evidence: [stdout_jsonl, stderr_summary]
+# The one member the in-image wrapper fills from the script's two lines: what was read, then kubescape's result, which the script holds
+# to 15 MiB.
+output:
+  kubescape.json: {max_bytes: 16777216}
+cleanup: nothing to undo; the call reads one stored file and sends nothing
+# What `knight plan --estimate` counts (decision 0017): a scan of a file sends nothing.
+estimate:
+  requests_at_least: {agentruntimehardening: 0, allcontrols: 0, armobest: 0, cis-aks-t1.2.0: 0, cis-aks-t1.8.0: 0, cis-eks-t1.7.0: 0, cis-eks-t1.8.0: 0, cis-gke-v1.9.0: 0, cis-v1.10.0: 0, cis-v1.12.0: 0, clusterscan: 0, devopsbest: 0, ism: 0, mitre: 0, nsa: 0, security: 0, soc2: 0, workloadscan: 0}

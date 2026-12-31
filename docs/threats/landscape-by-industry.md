@@ -16,7 +16,7 @@ The five recommended profiles, referenced below by number:
 | # | Profile | Base plan |
 |---|---------|-----------|
 | P1 | Scattered Spider and ShinyHunters (identity and software as a service (SaaS)) | ATT&CK Evaluations Library (AEL) Enterprise 2025 Scattered Spider ([AEL](https://attackevals.github.io/ael/)), Cybersecurity and Infrastructure Security Agency (CISA) AA23-320A |
-| P2 | Cl0p (mass exploitation and data extortion, no encryption) | AEL Enterprise 2024 CL0P ([AEL](https://attackevals.github.io/ael/)) |
+| P2 | Cl0p (mass exploitation and data extortion; the 2025 campaign's report describes no encryption) | The 2025 campaign as [Google Threat Intelligence Group (GTIG)](https://cloud.google.com/blog/topics/threat-intelligence/oracle-ebusiness-suite-zero-day-exploitation) reported it. AEL Enterprise 2024 CL0P ([AEL](https://attackevals.github.io/ael/)) is a different operation, on Windows and with encryption, and adds its other techniques |
 | P3 | China-nexus edge espionage (UNC5221 and Salt Typhoon composite) | CISA AA25-239A, Google Threat Intelligence Group (GTIG) BRICKSTORM reporting |
 | P4 | Ransomware affiliate (Akira) | CISA AA24-109A |
 | P5 | Developer supply chain and artificial intelligence (AI) agent attacker (TeamPCP, Shai-Hulud, Clinejection) | No public emulation plan; built from CISA, Datadog and Cloud Security Alliance write-ups |
@@ -210,7 +210,7 @@ Regulatory note: FedRAMP guidance asks for testing beyond automated scanning, wi
 | T1199, T1078 | identity, cloud-audit (SaaS configuration, proposed tools) | P1 | Contractor account review is read-only; access is tested from an assumed-breach contractor test identity |
 | T1528 | cloud-audit (SaaS configuration, proposed tools) | P1 | Connected-app inventory and who may authorize new apps |
 | T1190 on enterprise resource planning | scout, infra, web | P2 | Detection in the client environment; exploitation only on an approved replica |
-| T1213, T1567 | By hand | P2 | Cl0p steals without encrypting, so the whole chain can be emulated with synthetic records and nothing destructive ([../research/02-threats.md](../research/02-threats.md)) |
+| T1213, T1041 | By hand | P2 | The report of Cl0p's 2025 campaign describes theft and no encryption, so its theft steps can be emulated with synthetic records and nothing destructive once that design is built; its other steps are listed in [actors/cl0p.yaml](../../actors/cl0p.yaml) ([../research/02-threats.md](../research/02-threats.md)) |
 
 Regulatory note: retailers that take cards fall under Payment Card Industry Data Security Standard (PCI DSS) v4 requirement 11.4, which asks for methodology-driven testing including segmentation tests ([../standards.md](../standards.md)).
 

@@ -950,7 +950,7 @@ def verified_finding(entries: list[dict[str, Any]], said: Any, severity: Any, *,
     return Goal(FOUND, tuple(numbers))
 
 
-# --- the supervisor: the loop lock and `knight campaign start` (the plan's commits 10 to 12) ----------------------
+# --- the supervisor: the loop lock and `knight campaign start` -------------------------------------------------
 #
 # The loop is a small parent process over today's commands. Each step of a turn is one of them started as a child
 # with a fixed argument list, a fixed environment and no shell (Runner, real_runner). The supervisor trusts no child's

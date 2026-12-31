@@ -1542,7 +1542,7 @@ def test_ci_refuses_with_no_anchor_installed_and_makes_no_key(verified, home, do
 
 @needs_opa
 def test_ci_dry_run_checks_the_file_and_writes_no_sarif(verified, home, docker, monkeypatch, tmp_path, capsys):
-    # M4 PR7: knight ci could not check a calls file without making a key, running every job and writing its Static
+    # knight ci could not check a calls file without making a key, running every job and writing its Static
     # Analysis Results Interchange Format (SARIF) file.
     marker = "planted-" + secrets.token_hex(8)
     jobs = write_jobs(tmp_path, ZAP, {**NAABU, "focus": ["infra/*"]}, {**NAABU, "focus": ["frontend/*"]})
@@ -1769,7 +1769,7 @@ def test_ci_dry_run_names_a_gate_that_could_not_answer_and_exits_1(verified, hom
 
 
 # --- An engagement that holds a verified ZAP active finding -----------------------
-# SARIF names rules for ZAP's baseline alone (reanchor Q8), so the document leaves the active finding out with a coverage
+# SARIF names rules for ZAP's baseline alone, so the document leaves the active finding out with a coverage
 # note, and knight ci's document and its highest risk still read. This test failed against the first round's fix, which
 # gave the active scan rule ids of its own.
 

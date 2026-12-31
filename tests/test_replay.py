@@ -2078,7 +2078,7 @@ def test_a_uses_read_that_gets_no_reply_in_its_seconds_or_no_connection_is_null_
     assert r.read_uses(_uses_namespace(port)) is None
 
 
-# Commit 5's mutation survivors at replay.py 480, 482 and 484: a read that breaks after bytes that
+# Mutation survivors at replay.py 480, 482 and 484: a read that breaks after bytes that
 # parse is still null, and every read, whatever its reply, cancels its watchdog and closes its socket before it
 # returns, so no timer outlives it and no descriptor stays open through the burst.
 BROKEN_CHUNKS = b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n{"uses": 4}\r\nzz\r\n'
@@ -2326,7 +2326,7 @@ def _uses_in_a_flag_list(data: dict) -> None:
 
 
 def _uses_flag_alone_in_a_flag_list(data: dict) -> None:
-    # Commit 5's mutation survivor at profile.py 1603: a flag list that adds the flag without its
+    # A mutation survivor at profile.py 1603: a flag list that adds the flag without its
     # slot, or the slot without its flag, is refused as well as one that adds both.
     data["argv_when_set"]["controls"] += ["--uses", "none"]
 

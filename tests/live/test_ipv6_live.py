@@ -1,4 +1,4 @@
-"""3.7a PR2 exit, live: a family 6 call reaches the lab's IPv6 half behind a guard open to one address.
+"""Live: a family 6 call reaches the lab's IPv6 half behind a guard open to one address.
 
 Runs in CI's lab job with KNIGHT_LAB_TESTS=1, on the networks Knight's own code
 made: knight-egress from guard.ensure_egress_network and the lab from

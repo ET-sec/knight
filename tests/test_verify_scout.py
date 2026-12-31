@@ -126,7 +126,7 @@ def test_a_platforms_other_paths_do_not_hold_it():
 
 
 def test_a_403_with_no_challenge_does_not_show_a_platform_that_asks_for_credentials():
-    # absence-audit.md row 5: the parser says yes on it, and a filter answers it too.
+    # The parser says yes on it, and a filter answers it too.
     f = exposed("flowise")
     (second,) = platforms("flowise")
     v = scout.judge(f, [asking(second, status=403)])

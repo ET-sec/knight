@@ -2,10 +2,13 @@ import ast
 import copy
 import hashlib
 import importlib.util
+import inspect
 import json
+import os
 import re
 import shutil
 import subprocess
+import textwrap
 from pathlib import Path
 
 import gitrepo
@@ -320,7 +323,7 @@ def test_cli_check_exit_codes(lab, keys, tmp_path, capsys):
 
 @needs_opa
 def test_cli_check_names_the_ai_endpoint_from_the_scope_as_knight_run_does(lab, keys, tmp_path, capsys):
-    # M5 PR1 1.1: knight gate check drops a caller's ai_endpoint and names the scope's, so it answers as knight run would.
+    # knight gate check drops a caller's ai_endpoint and names the scope's, so it answers as knight run would.
     doc = yaml.safe_load(lab.read_text())
     doc["scope"]["ai_endpoints"] = [AI_ENDPOINT, dict(AI_ENDPOINT, id="elsewhere", target="other.lab.test")]
     lab.write_text(yaml.safe_dump(doc))
@@ -341,7 +344,7 @@ def test_cli_check_names_the_ai_endpoint_from_the_scope_as_knight_run_does(lab, 
 
 @needs_opa
 def test_cli_check_names_the_mcp_server_from_the_scope_as_knight_run_does(lab, keys, tmp_path, capsys, monkeypatch):
-    # M5 PR4 4.1: knight gate check drops a caller's mcp_server and names the scope's entry for the call's target and
+    # knight gate check drops a caller's mcp_server and names the scope's entry for the call's target and
     # egress_port, so it answers as knight run would. The port comes from mcp-scan's inspect profile (4.4).
     seen = []
     real = gate.ask
@@ -387,7 +390,7 @@ def test_a_signed_scope_that_breaks_the_schema_is_refused(lab, keys):
 
 
 def test_artifact_proofs_in_a_signed_scope_is_dropped(lab, keys):
-    # Slice 3.4: artifact proofs are the harness's to write, as address proofs are, so a copy in the file is
+    # Artifact proofs are the harness's to write, as address proofs are, so a copy in the file is
     # discarded before the signature check, the schema check and the bytes a signature covers.
     scope.sign(lab, keys[0])
     signed = scope.load(lab)
@@ -401,7 +404,7 @@ def test_artifact_proofs_in_a_signed_scope_is_dropped(lab, keys):
     assert "artifact_proofs" in scope.HARNESS_FIELDS
 
 
-# M5 PR1 1.1: an ai_endpoints entry names the port, path and API shape of the model endpoint the gate holds an ai lane
+# An ai_endpoints entry names the port, path and API shape of the model endpoint the gate holds an ai lane
 # call to. The path is a closed set of characters, so no query, fragment, parent segment or control character fits.
 AI_ENDPOINT = {"id": "assistant", "target": "juice-shop.lab.test", "provider": "lab", "provider_risk_accepted": True, "port": 8080, "path": "/v1/chat", "shape": "rest_json"}
 
@@ -441,7 +444,7 @@ def test_an_ai_endpoint_takes_no_other_field():
     assert schema.check_scope(with_endpoint(template="{prompt}")) == ["scope file.scope.ai_endpoints[0]: unknown field 'template'"]
 
 
-# M5 PR2 2.1: the signed scope names the objectives a tool may be given and the canary a tool may plant. An objective
+# The signed scope names the objectives a tool may be given and the canary a tool may plant. An objective
 # is an id and the operator's text. A canary entry is an id, the ai_endpoints id it is planted at, a title, and a body
 # holding one marker placeholder, [[marker]], and never a marker value. No text holds a brace, so no value reads as a
 # slot token when the harness fills the command line a second time. Failed before: the scope schema took neither key.
@@ -912,8 +915,8 @@ def test_scope_sign_passes_over_mcp_servers_the_schema_refuses_and_verify_refuse
         scope.verify(lab, keys[1])
 
 
-# Slice 3.4/6: a standing entry binds the exec_sha256 of what it covers; one without it is refused until it is re-signed.
-# Slice 3.4/7: it covers calls until its own expires, which the gate holds to the window's end; this one ends with the lab's window.
+# A standing entry binds the exec_sha256 of what it covers; one without it is refused until it is re-signed.
+# It covers calls until its own expires, which the gate holds to the window's end; this one ends with the lab's window.
 ENTRY = {"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "exec_sha256": "e" * 64, "expires": "2027-12-31T23:59:59Z"}
 
 
@@ -982,7 +985,7 @@ def test_the_scope_summary_shows_each_standing_entrys_expires():
     assert f"on {ENTRY['target']!r} exec 'eeeeeeeeeeee' until none;" in scope.summary(bare)
 
 
-# Slice 3.7a: the address families a scope opens. Absent reads [4], so nothing opens IPv6 by itself.
+# The address families a scope opens. Absent reads [4], so nothing opens IPv6 by itself.
 FAMILY_FIELDS = ("address_families", "resolved_families")
 
 
@@ -1363,7 +1366,7 @@ def test_a_scope_swapped_and_put_back_around_its_signing_is_signed_as_shown(lab,
         scope.verify(lab, keys[1])
 
 
-# R1 review: an IPv4-mapped range at /96 or narrower reads as its IPv4 network, as the gate reads it. Failed before:
+# An IPv4-mapped range at /96 or narrower reads as its IPv4 network, as the gate reads it. Failed before:
 # a mapped range read as IPv6 outside global unicast, so private, with no width or never-connect flag.
 def test_an_ipv4_mapped_range_reads_as_its_ipv4_network():
     assert scope.target_lines({"targets": ["::ffff:192.0.0.0/112", "::ffff:0:0/96", "::ffff:169.254.169.0/120"]}) == [
@@ -1882,7 +1885,7 @@ def test_the_signing_summary_names_the_goal_and_the_five_loop_limits_of_a_scope_
 def test_a_scope_without_the_block_is_shown_word_for_word_as_before_and_its_limits_as_one_part():
     assert scope.summary(SUMMARY_BASE) == SUMMARY_BEFORE
     # Without the block the loop limits spend nothing, but every limit is shown all the same, sorted by key, since a
-    # limit raised unseen is what M5 close A-L4 closed; the campaign part is not printed.
+    # limit raised unseen is what the summary now prevents; the campaign part is not printed.
     shown = scope.summary(SUMMARY_BASE | {"limits": SHOWN_LIMITS})
     part = "limits " + ", ".join(f"{key} {SHOWN_LIMITS[key]}" for key in sorted(SHOWN_LIMITS))
     assert shown == SUMMARY_BEFORE.replace("; authorization none", f"; {part}; authorization none") and "campaign" not in shown
@@ -2750,10 +2753,11 @@ def test_every_value_the_summary_prints_as_written_is_one_the_check_reads():
                               "recheck_minutes": "m26"},
             "approvers": [{"name": "m24", "credential_id": "m25"}], "address_families": ["m27"], "resolved_families": "m28",
             "api_definitions": [{"id": "m29", "target": "m30", "scheme": "m31", "port": "m32", "base_path": "m33", "sha256": "m34",
-                                 "methods": ["m35"], "values": ["m36"]}]}
+                                 "methods": ["m35"], "values": ["m36"]}],
+            "caldera_servers": [{"id": "m37", "target": "m38", "port": "m39", "scheme": "m40", "account": "m41"}]}
     assert scope.separator_problem(body) is None
     shown = scope.summary(body)
-    marks = [f"m{n:02d}" for n in range(1, 37)]
+    marks = [f"m{n:02d}" for n in range(1, 42)]
     assert [m for m in marks if m not in shown] == []
     # Each shows in quotes, as no word of Knight's own.
     assert [m for m in marks if f"'{m}'" not in shown] == []
@@ -2868,7 +2872,7 @@ def test_the_summary_quotes_every_value_but_knights_own_words_and_numbers():
     ("an approver's name", lambda body: body.update(approvers=[{"name": ["lap; top"], "credential_id": "abcdefghijklmnop"}])),
 ])
 def test_signing_refuses_the_separator_in_any_value_the_summary_prints_whatever_its_type(lab, keys, field, change):
-    # Finding 1: sign runs no schema check, and the check read text values alone, so a direct caller could put the
+    # sign runs no schema check, and the check read text values alone, so a direct caller could put the
     # pair inside a number's place, a list or a mapping key, and the summary printed it. The check reads the text
     # every printed value is made of.
     doc = yaml.safe_load(lab.read_text())
@@ -3023,7 +3027,7 @@ def test_keygen_writes_the_signer_pair_two_pem_blocks_in_each_file(keys):
 
 
 def test_a_key_file_holding_one_key_alone_is_refused_and_never_read_as_ed25519(tmp_path):
-    # Failing before W1 (condition 1): the loaders took a file of one Ed25519 key. Each refuses it now, and names the
+    # Failing before W1: the loaders took a file of one Ed25519 key. Each refuses it now, and names the
     # upgrade; no loader falls back to the bare Ed25519 key.
     private, public = tmp_path / "old.key", tmp_path / "old.pub"
     _old_key(private, public)
@@ -4372,7 +4376,7 @@ def test_the_signing_summary_shows_each_brief_and_the_whole_obtain_block():
     assert scope.summary(SUMMARY_BASE) == SUMMARY_BEFORE
 
 
-# M5 close, A-L4: the summary a passkey approver reads before a touch printed none of excluded, flagged_decoys,
+# The summary a passkey approver reads before a touch printed none of excluded, flagged_decoys,
 # ai_endpoints, mcp_servers, objectives, canary, or limits outside a campaign block, so a scope that dropped an exclusion
 # or a decoy, accepted a provider's risk or raised a limit was approved unseen. Failed before: none of the seven shown.
 A_L4_ENDPOINT = {"id": "assistant", "target": "juice-shop.lab.test", "provider": "lab", "account": "team-a", "provider_risk_accepted": True,
@@ -4949,7 +4953,7 @@ def test_the_form_time_problem_asks_about_is_the_schemas_own_and_any_other_is_le
 # signer reads which name lacks its record. Failed before: both were accepted.
 def _unrecorded(field, name):
     return (f"{field} lists {name!r} and resolved has no key for it, so that host could be reached by address: list the name's A and AAAA "
-            "addresses under resolved, or an empty list when it has none, and sign the scope again")
+            "addresses under resolved, or an empty list when it has no address, as for an organization, and sign the scope again")
 
 
 @pytest.mark.parametrize("resolved", [None, {}, {"other.lab.test": ["192.0.2.7"]}])
@@ -5015,8 +5019,8 @@ ARTIFACT_TOOL = ARTIFACT | {"sha256": "cd" * 32, "name": "probe.elf", "kind": "b
 CLIENT_LETTER_REFUSED = ("artifacts[0].basis is client_letter, which needs a holding proof that the client holds this artifact "
                          "and lets it be tested, and decision 0014 names no such proof yet; list it under lab or self_owned, "
                          "or leave it out until that proof exists")
-NO_SUBJECT = ("the scope lists neither a target nor an artifact, so no call could name anything; list at least one entry "
-              "under targets or under artifacts")
+NO_SUBJECT = ("the scope lists no target, no artifact and no recorded cluster file, so no call could name anything; list at least one entry "
+              "under targets, artifacts or cluster_files")
 
 
 def with_artifacts(lab, entries, **fields):
@@ -5210,8 +5214,10 @@ TARGETS_READERS = {
     "authorize.py:Prover.admin_ranges": "call", "bundle.py:older_words": "call",
     "authorize.py:Prover.entries_for": "call", "authorize.py:_scope_networks": "call", "authorize.py:confirmation": "call",
     "ci.py:_refusals": "call", "ci.py:_job": "guarded",
+    "cli.py:_emulate_said": "view", "coverage.py:make": "guarded", "plan.py:compute": "guarded", "toolkey.py:slot": "guarded",
+    "estimate.py:_capture_unheld": "call", "scope.py:capture_problem": "call", "scope.py:caldera_server_problem": "guarded",
+    "scope.py:emulate_problem": "guarded", "scope.py:_listed_once": "guarded", "scope.py:_address_listed_once": "call",
     "cli.py:_authorize_record": "guarded", "cli.py:_authorize_check": "guarded",
-    "coverage.py:make": "guarded",
     "estimate.py:_budgets": "batch", "estimate.py:lines": "batch",
     "report.py:_scope": "guarded", "report.py:_not_tested": "guarded",
     "rules/common.py:_targets": "call", "rules/common.py:_advisor_target": "call",
@@ -5224,7 +5230,7 @@ TARGETS_READERS = {
 def test_every_reader_of_targets_takes_an_empty_list(lab, keys):
     import ipaddress
 
-    from knight import advisor, authorize, ci, ranges, report, sarif
+    from knight import advisor, authorize, ci, estimate, ranges, report, sarif
     from knight.rules import common
 
     src = REPO / "src" / "knight"
@@ -5255,6 +5261,11 @@ def test_every_reader_of_targets_takes_an_empty_list(lab, keys):
         "rules/common.py:_targets": (common._targets(verified), ([], [])),
         "rules/common.py:_advisor_target": (common._advisor_target(host, verified), "is outside the scope"),
         "sarif.py:_named": (sarif._named(verified, host), None),
+        # A capture segment is held by one entry of the targets, so with none no recording is planned for it.
+        "estimate.py:_capture_unheld": (estimate._capture_unheld({"target": "198.51.100.7", "inputs": {}}, {**verified, "capture": ["198.51.100.0/24"]}),
+                                        "capture needs a segment that one targets entry holds whole, since it records all of it"),
+        "scope.py:capture_problem": (scope.capture_problem(verified), None),
+        "scope.py:_address_listed_once": (scope._address_listed_once(verified, "192.0.2.10"), False),
         "scope.py:summary": ("; targets none; " in scope.summary(verified), True),
         "scope.py:target_lines": (scope.target_lines(verified), []),
         "scope.py:account_problem": (scope.account_problem(verified), None),
@@ -5289,6 +5300,8 @@ ALL_OF_TARGETS = {
     "src/knight/advisor.py:_range_forbidden": "a range that reaches outside the scope",
     # all() over a job's focus words, not over the targets, inside a function that reads them: unchanged.
     "src/knight/ci.py:_refusals": [],
+    # any() over the segments a sensor records, not over the targets, inside a function that reads them: unchanged.
+    "src/knight/estimate.py:_capture_unheld": [],
     # all() over the names disguise_accepted lists, not over the targets, inside a function that reads them: unchanged.
     "src/knight/scope.py:summary": "; targets none; ",
     # Part 14's staging sets: each holds the scope targets that break a rule, and a rule that counts one to 0 holds
@@ -5344,12 +5357,18 @@ def _rego_block(lines, at):
 def _rego_guarded(lines, at):
     """Whether the definition holding line `at` reads target_in_scope, or, when it does not, every definition that reads
     its rule as a check line does (one level up, as the main path reads ipv6_targets_narrow)."""
+    # A cloud-audit call reads no target of the scope: it reaches the one host of its own subject's row, and is refused with no such row.
+    cloud = {"\tcanonical(input.target) == cloud_subject_host", "\tcloud_subject_admitted"}
+
+    def held(body):
+        return "\ttarget_in_scope" in body or cloud <= set(body)
+
     block = _rego_block(lines, at)
-    if "\ttarget_in_scope" in block:
+    if held(block):
         return True
     rule = re.match(r"\w+", block[0]).group(0)
     readers = [_rego_block(lines, i) for i, line in enumerate(lines) if line == f"\t{rule}"]
-    return bool(readers) and all("\ttarget_in_scope" in reader for reader in readers)
+    return bool(readers) and all(held(reader) for reader in readers)
 
 
 def _rego_rule(lines, at):
@@ -5460,3 +5479,1152 @@ def test_the_signing_summary_shows_the_artifacts_block():
     for key in scope.ARTIFACT_PRINTED:
         held = scope.separator_problem(SUMMARY_BASE | {"artifacts": [ARTIFACT_TOOL | {key: "a; b"}]})
         assert held is not None and held.startswith(f"artifacts.{key} holds a semicolon followed by a space"), key
+
+
+# --- The assumed-breach start state and the emulation hosts -----------------------------
+# A scope may hold start_state (kind assumed_breach, identities naming accounts ids, never a secret) and emulation_hosts
+# (each entry one host the targets list, the addresses a name may resolve to, and the host's ssh-ed25519 public key the
+# session trusts), and an accounts entry may name its credential_kind. Each test below failed before: the schema took
+# none of them, and nothing checked an identity, a host, an address or a kind.
+
+# A real ssh-ed25519 public key's body and the fingerprint `ssh-keygen -l` printed for it (made and thrown away for
+# this test, 2026-12-12).
+HOST_ED25519 = "AAAAC3NzaC1lZDI1NTE5AAAAIIfSGdurCfQpbyBd8gMEGw6KBSW4D4Oi7SV130t6w9gu"
+HOST_FINGERPRINT = "SHA256:pR4zj7sUTQBo3HXpgoFma0TBEVmcuwe2af3fSKEMDhU"
+START_STATE = {"kind": "assumed_breach", "identities": ["admin"]}
+
+
+def host(name="juice-shop.lab.test", addresses=("10.20.0.5",), **change):
+    entry = {"host": name, "ssh_ed25519": HOST_ED25519}
+    if addresses is not None:
+        entry["addresses"] = list(addresses)
+    return {**entry, **change}
+
+
+EMULATION_HOSTS = [host()]
+IDENTITY_REASON = ('<scope>: start_state names the identity "nobody", which is not the id of an accounts entry; an '
+                   "assumed-breach identity is a test account the scope lists, so list it under accounts or drop it and "
+                   "sign the scope again")
+HOST_REASON = ("<scope>: emulation_hosts entry 1 is not one of the scope's targets as scope matching reads a target: a "
+               "name in lower case with one trailing dot removed, and an IP address in canonical form; an emulation host "
+               "is a target the scope lists, so write it as one of them and sign the scope again")
+RANGE_REASON = ("<scope>: emulation_hosts entry 1 is a range; an emulation host is one host, a name or an address, since "
+                "an emulate call runs attack code on the one host it names, so list each host and sign the scope again")
+SAME_HOST_REASON = ("<scope>: emulation_hosts entry 2 names a host an earlier entry names; one host has one entry and one "
+                    "host key, so merge them and sign the scope again")
+ADDRESS_HOST_REASON = ("<scope>: emulation_hosts entry 1 is an address and lists addresses; an address host is its own one "
+                       "address, so drop its addresses and sign the scope again")
+NO_ADDRESS_REASON = ("<scope>: emulation_hosts entry 1 names its host by name and lists no address; the gate holds a name "
+                     "to the addresses its entry lists, so list each address the name resolves to and sign the scope again")
+NOT_ONE_ADDRESS_REASON = ("<scope>: emulation_hosts entry 1 lists an address that is not one IP address; a name's addresses "
+                          "are each one address, never a range or a name, so write each so and sign the scope again")
+
+
+def emulate_doc(start_state=START_STATE, hosts=EMULATION_HOSTS, targets=None):
+    doc = accounts_doc(ADMIN)
+    if targets is not None:
+        doc["scope"]["targets"] = targets
+    if start_state is not None:
+        doc["scope"]["start_state"] = copy.deepcopy(start_state)
+    if hosts is not None:
+        doc["scope"]["emulation_hosts"] = copy.deepcopy(list(hosts))
+    return doc
+
+
+TWO_TARGETS = ["juice-shop.lab.test", "10.20.0.0/24", "10.20.0.5"]
+
+
+def test_start_state_and_emulation_hosts_validate_and_sign(lab, keys):
+    lab.write_text(yaml.safe_dump(emulate_doc()))
+    scope.sign(lab, keys[0])
+    got = scope.verify(lab, keys[1])
+    assert got["start_state"] == START_STATE and got["emulation_hosts"] == EMULATION_HOSTS
+    assert scope.emulate_problem(got) is None
+    # A host written in another case or with one trailing dot is that target, as an account's target is.
+    lab.write_text(yaml.safe_dump(emulate_doc(hosts=[host("Juice-Shop.lab.test.")])))
+    scope.sign(lab, keys[0])
+    assert scope.verify(lab, keys[1])["emulation_hosts"][0]["host"] == "Juice-Shop.lab.test."
+    # An address host lists no addresses; it is its own.
+    lab.write_text(yaml.safe_dump(emulate_doc(hosts=[host("10.20.0.5", addresses=None)], targets=TWO_TARGETS)))
+    scope.sign(lab, keys[0])
+    assert scope.verify(lab, keys[1])["emulation_hosts"] == [host("10.20.0.5", addresses=None)]
+
+
+@pytest.mark.parametrize("change", [
+    lambda s: s["start_state"].update(secret="x"),
+    lambda s: s["start_state"].update(kind="full_breach"),
+    lambda s: s["start_state"].update(identities=[]),
+    lambda s: s["start_state"].update(identities=["admin", "admin"]),
+    lambda s: s["start_state"].update(identities=["Admin"]),
+    lambda s: s["start_state"].pop("identities"),
+    lambda s: s.update(start_state="assumed_breach"),
+    lambda s: s.update(emulation_hosts=[]),
+    lambda s: s.update(emulation_hosts="juice-shop.lab.test"),
+    lambda s: s.update(emulation_hosts=["juice-shop.lab.test"]),
+    lambda s: s["emulation_hosts"][0].update(host="juice shop"),
+    lambda s: s["emulation_hosts"][0].pop("ssh_ed25519"),
+    lambda s: s["emulation_hosts"][0].update(ssh_ed25519=HOST_ED25519[:-1]),
+    lambda s: s["emulation_hosts"][0].update(ssh_ed25519="AAAAB3NzaC1yc2EAAAADAQABAAABAQ" + "A" * 38),
+    lambda s: s["emulation_hosts"][0].update(ssh_ed25519=HOST_ED25519 + "\n"),
+    lambda s: s["emulation_hosts"][0].update(addresses=[]),
+    lambda s: s["emulation_hosts"][0].update(addresses=["10.20.0.5", "10.20.0.5"]),
+    lambda s: s["emulation_hosts"][0].update(port=22),
+    lambda s: s["accounts"][0].update(credential_kind="token"),
+    lambda s: s["accounts"][0].update(credential_kind="ssh_key"),
+    lambda s: s["accounts"][0].update(ssh_user="tester"),
+    lambda s: s["accounts"][0].update(credential_kind="password", ssh_user="tester"),
+    lambda s: s["accounts"][0].update(credential_kind="ssh_key", ssh_user="root"),
+    lambda s: s["accounts"][0].update(credential_kind="ssh_key", ssh_user="Tester"),
+    lambda s: s["accounts"][0].update(credential_kind="ssh_key", ssh_user="tester\n"),
+])
+def test_a_malformed_start_state_emulation_host_or_credential_kind_is_refused_by_the_schema(lab, keys, change):
+    doc = emulate_doc()
+    change(doc["scope"])
+    lab.write_text(yaml.safe_dump(doc))
+    pairfix.sign_scope_file(lab, keys[0])
+    with pytest.raises(scope.ScopeError, match="does not match the scope schema"):
+        scope.verify(lab, keys[1])
+
+
+@pytest.mark.parametrize("doc, reason", [
+    (lambda: emulate_doc(start_state={"kind": "assumed_breach", "identities": ["admin", "nobody"]}), IDENTITY_REASON),
+    (lambda: emulate_doc(hosts=[host("other.lab.test")]), HOST_REASON),
+    (lambda: emulate_doc(hosts=[host("10.20.0.0/24", addresses=None)], targets=TWO_TARGETS), RANGE_REASON),
+    (lambda: emulate_doc(hosts=[host("10.20.0.6", addresses=None)], targets=TWO_TARGETS), HOST_REASON),
+    (lambda: emulate_doc(hosts=[host(), host("JUICE-SHOP.lab.test.")]), SAME_HOST_REASON),
+    (lambda: emulate_doc(hosts=[host("10.20.0.5")], targets=TWO_TARGETS), ADDRESS_HOST_REASON),
+    (lambda: emulate_doc(hosts=[host(addresses=None)]), NO_ADDRESS_REASON),
+    (lambda: emulate_doc(hosts=[host(addresses=["10.20.0.0/24"])]), NOT_ONE_ADDRESS_REASON),
+    (lambda: emulate_doc(hosts=[host(addresses=["10.20.0.5", "shop.lab.test"])]), NOT_ONE_ADDRESS_REASON),
+])
+def test_sign_and_verify_refuse_an_identity_or_a_host_the_scope_does_not_list(lab, keys, capsys, doc, reason):
+    lab.write_text(yaml.safe_dump(doc()))
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value).replace(str(lab), "<scope>") == reason
+    assert not scope.signature_path(lab).exists()
+    pairfix.sign_scope_file(lab, keys[0])
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.verify(lab, keys[1])
+    assert str(refused.value).replace(str(lab), "<scope>") == reason
+    scope.signature_path(lab).unlink()
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    assert capsys.readouterr().err == f"refuse: {reason.replace('<scope>', str(lab))}\n"
+    assert not scope.signature_path(lab).exists()
+
+
+def test_the_signed_bytes_cover_start_state_the_emulation_hosts_and_the_credential_kind(lab, keys):
+    doc = emulate_doc()
+    doc["scope"]["accounts"][0].update(credential_kind="ssh_key", ssh_user="tester")
+    lab.write_text(yaml.safe_dump(doc))
+    scope.sign(lab, keys[0])
+    for old, new in (("assumed_breach", "assumed_breacH"), ("ssh_user: tester", "ssh_user: testex"), (HOST_ED25519, HOST_ED25519[:-1] + "v"),
+                     ("- 10.20.0.5\n", "- 10.20.0.6\n"), ("credential_kind: ssh_key", "credential_kind: password")):
+        text = lab.read_text()
+        assert text.count(old) == 1
+        lab.write_text(text.replace(old, new))
+        with pytest.raises(scope.ScopeError, match="does not match its contents"):
+            scope.verify(lab, keys[1])
+        lab.write_text(text)
+        scope.verify(lab, keys[1])
+
+
+def test_the_fingerprint_is_the_one_ssh_keygen_prints():
+    assert scope.ssh_ed25519_fingerprint(HOST_ED25519) == HOST_FINGERPRINT
+    assert scope.ssh_ed25519_fingerprint("not base64!") is None and scope.ssh_ed25519_fingerprint(5) is None
+
+
+def test_the_summary_names_the_start_state_the_emulation_hosts_and_a_kind_only_when_the_scope_holds_them():
+    doc = emulate_doc()["scope"]
+    shown = scope.summary(doc)
+    assert "start state assumed_breach, identities 'admin'" in shown
+    assert f"emulation hosts 'juice-shop.lab.test' at '10.20.0.5' trusting ssh-ed25519 {HOST_FINGERPRINT}" in shown
+    assert "credential" not in shown.split("test accounts", 1)[1].split(";", 1)[0]
+    without = {k: v for k, v in doc.items() if k not in ("start_state", "emulation_hosts")}
+    assert "start state" not in scope.summary(without) and "emulation hosts" not in scope.summary(without)
+    # The login name is said beside the kind: nothing else a person signs shows it.
+    doc["accounts"][0].update(credential_kind="ssh_key", ssh_user="tester")
+    assert "with handle 'juice-admin', credential ssh_key, signs in over SSH as 'tester'" in scope.summary(doc)
+    doc["emulation_hosts"] = [host("10.20.0.5", addresses=None)]
+    assert f"emulation hosts '10.20.0.5' trusting ssh-ed25519 {HOST_FINGERPRINT}" in scope.summary(doc)
+
+
+@pytest.mark.parametrize("field, change", [
+    ("start_state.kind", lambda s: s["start_state"].update(kind="a; b")),
+    ("start_state.identities", lambda s: s["start_state"].update(identities=["a; b"])),
+    ("emulation_hosts.host", lambda s: s["emulation_hosts"][0].update(host="a; b")),
+    ("emulation_hosts.addresses", lambda s: s["emulation_hosts"][0].update(addresses=["a; b"])),
+    ("emulation_hosts.ssh_ed25519", lambda s: s["emulation_hosts"][0].update(ssh_ed25519="a; b")),
+    ("emulation_hosts", lambda s: s.update(emulation_hosts=["a; b"])),
+    ("accounts.credential_kind", lambda s: s["accounts"][0].update(credential_kind="a; b")),
+    ("accounts.ssh_user", lambda s: s["accounts"][0].update(ssh_user="a; b")),
+])
+def test_the_separator_check_reads_every_value_of_the_new_blocks(field, change):
+    doc = emulate_doc()["scope"]
+    change(doc)
+    assert (field, "a; b") in scope._printed(doc)
+    assert scope.separator_problem(doc) is not None
+
+
+# Sign runs no schema check, so emulate_problem must pass over every
+# value that is not the schema's shape, as the docstring says; an accounts id that is a list made it raise TypeError.
+# What each shape gives is pinned: every reason emulate_problem has starts one of two ways, so the check this test made
+# before, None or a reason that starts so, held for any answer at all.
+def _unlisted_identity(name):
+    return IDENTITY_REASON.removeprefix("<scope>: ").replace('"nobody"', f'"{name}"')
+
+
+@pytest.mark.parametrize("change, reason", [
+    (lambda s: s["accounts"][0].update(id=["a"]), _unlisted_identity("admin")),
+    (lambda s: s["accounts"][0].update(id={"a": 1}), _unlisted_identity("admin")),
+    (lambda s: s.update(start_state="assumed_breach"), None),
+    (lambda s: s["start_state"].update(identities="admin"), None),
+    (lambda s: s["start_state"].update(identities=[["x"], 5]), None),
+    (lambda s: s.update(emulation_hosts=[5, None, ["x"], {"host": 5}]), None),
+    (lambda s: s.update(emulation_hosts={"juice-shop.lab.test": 1}), None),
+    (lambda s: s["emulation_hosts"][0].update(addresses=[5, None, ["x"]]), None),
+    (lambda s: s["emulation_hosts"][0].update(addresses="10.20.0.5"), NO_ADDRESS_REASON.removeprefix("<scope>: ")),
+    (lambda s: s.update(accounts="admin"), _unlisted_identity("admin")),
+    (lambda s: s.update(targets=[["x"], 5]), HOST_REASON.removeprefix("<scope>: ")),
+])
+def test_emulate_problem_passes_over_every_shape_the_schema_refuses(change, reason):
+    doc = emulate_doc()["scope"]
+    change(doc)
+    assert scope.emulate_problem(doc) == reason
+
+
+# One address under two entries would give two host keys
+# for it, and the gate takes either, so signing and verifying refuse an address two entries share.
+SHARED_ADDRESS_REASON = ("<scope>: emulation_hosts entry 2 holds an address an earlier entry holds; one address is one "
+                         "host with one host key, so list it under one entry and sign the scope again")
+
+
+@pytest.mark.parametrize("hosts", [
+    [host("juice-shop.lab.test", ["10.20.0.5"]), host("shop2.lab.test", ["10.20.0.5"])],
+    [host("juice-shop.lab.test", ["10.20.0.5"]), host("10.20.0.5", addresses=None)],
+    [host("10.20.0.5", addresses=None), host("juice-shop.lab.test", ["10.20.0.6", "10.20.0.5"])],
+    [host("juice-shop.lab.test", ["2001:db8::5"]), host("shop2.lab.test", ["2001:DB8:0:0:0:0:0:5"])],
+])
+def test_sign_and_verify_refuse_an_address_two_emulation_hosts_share(lab, keys, hosts):
+    targets = ["juice-shop.lab.test", "shop2.lab.test", "10.20.0.5"]
+    lab.write_text(yaml.safe_dump(emulate_doc(hosts=hosts, targets=targets)))
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value).replace(str(lab), "<scope>") == SHARED_ADDRESS_REASON
+    pairfix.sign_scope_file(lab, keys[0])
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.verify(lab, keys[1])
+    assert str(refused.value).replace(str(lab), "<scope>") == SHARED_ADDRESS_REASON
+
+
+# --- caldera_servers ---------------
+# The client's Apache Caldera servers caldera-import may read one operation's results from: an id, a target the
+# targets list as written that names one host, a port, the scheme https alone, so the server's `KEY` header never
+# crosses the network in clear, and the test account whose sealed key the server takes.
+# No field names a path, a URL or an operation, and none holds a secret. A scope that breaks any of it is refused when
+# it is verified; scope.sign, which runs no schema check of its own, refuses every entry not read over https and, once
+# an entry's target and port are readable, its host, port, id and account. Each failed before the commit: sign signed
+# every such scope, verify refused it for an unknown field, and nothing held an entry to its host, port, id or scheme.
+CALDERA_SERVER = {"id": "red-team", "target": "juice-shop.lab.test", "port": 8443, "scheme": "https", "account": "red-key"}
+CALDERA_ACCOUNTS = [dict(ADMIN, id=name, credential_ref=f"caldera-{name}", credential_kind="caldera_key") for name in ("red-key", "blue-key", "purple-key")]
+
+
+def with_calderas(lab, *entries, targets=None, accounts=CALDERA_ACCOUNTS):
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["caldera_servers"] = list(entries)
+    doc["scope"]["accounts"] = list(accounts)
+    if targets is not None:
+        doc["scope"]["targets"] = list(targets)
+    lab.write_text(yaml.safe_dump(doc))
+
+
+def with_caldera(**changes):
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["caldera_servers"] = [{k: v for k, v in (CALDERA_SERVER | changes).items() if v is not None}]
+    doc["scope"]["accounts"] = list(CALDERA_ACCOUNTS)
+    return doc
+
+
+def test_a_caldera_server_holds_its_five_fields_and_no_other():
+    assert schema.check_scope(with_caldera()) == []
+    for field in CALDERA_SERVER:
+        assert schema.check_scope(with_caldera(**{field: None})) == [f"scope file.scope.caldera_servers[0]: missing required field '{field}'"]
+    for field, value in (("path", "/api/v2"), ("url", "https://juice-shop.lab.test:8443/"), ("api_key_ref", "vault:caldera"),
+                         ("key", "ADMIN123"), ("operation", "0d2ca8a4-1f2e-4b6a-9c1d-2e3f4a5b6c7d"), ("headers", {})):
+        assert schema.check_scope(with_caldera(**{field: value})) == [f"scope file.scope.caldera_servers[0]: unknown field '{field}'"]
+    for field, value in (("port", 0), ("port", 65536), ("port", "8443"), ("port", True), ("port", 8443.0), ("scheme", "http"), ("scheme", "HTTPS"),
+                         ("id", ""), ("id", "Red-Team"), ("id", "red_team"), ("id", "-red"), ("id", "red--team"), ("id", "red-team\n"),
+                         ("target", ""), ("target", ["juice-shop.lab.test"]), ("account", ""), ("account", "Red-Key"), ("account", "a" * 65),
+                         ("account", "red key"), ("account", 7), ("account", ["red-key"])):
+        problems = schema.check_scope(with_caldera(**{field: value}))
+        assert problems and all(f"scope.caldera_servers[0].{field}" in p for p in problems), (field, value, problems)
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["caldera_servers"] = {"red-team": CALDERA_SERVER}
+    assert schema.check_scope(doc) and all("scope.caldera_servers" in p for p in schema.check_scope(doc))
+
+
+HTTP_REASON = ("<scope>: caldera_servers entry {} is not read over https, and Knight reads a Caldera server over https "
+               "alone, so its KEY header never crosses the network in clear; write https and sign the scope again")
+
+
+def test_a_caldera_server_over_http_is_refused_at_verify_and_at_sign(lab, keys):
+    with_calderas(lab, dict(CALDERA_SERVER, scheme="http"))
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value).replace(str(lab), "<scope>") == HTTP_REASON.format('"red-team"')
+    assert not scope.signature_path(lab).exists()
+    # Signed by hand, as sign would not: verify refuses it at the schema, which runs first there.
+    pairfix.sign_scope_file(lab, keys[0])
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.verify(lab, keys[1])
+    assert "scope.caldera_servers[0].scheme" in str(refused.value)
+    # scope.sign checks the scheme first, for every entry, so one whose other fields the schema refuses is never signed
+    # in clear either; the reason names the entry by its id alone, escaped.
+    http = dict(CALDERA_SERVER, scheme="http")
+    for entry, named in (({k: v for k, v in http.items() if k != "id"}, "null"), (dict(http, id=7), "7"), (dict(http, port="8443"), '"red-team"'),
+                         (dict(http, port=8443.0), '"red-team"'), ({k: v for k, v in CALDERA_SERVER.items() if k != "scheme"}, '"red-team"'),
+                         (dict(http, id=ODD_ID), json.dumps(ODD_ID))):
+        scope.signature_path(lab).unlink(missing_ok=True)
+        with_calderas(lab, entry)
+        with pytest.raises(scope.ScopeError) as refused:
+            scope.sign(lab, keys[0])
+        assert str(refused.value).replace(str(lab), "<scope>") == HTTP_REASON.format(named), entry
+        assert not scope.signature_path(lab).exists()
+
+
+def test_a_caldera_server_must_name_one_listed_host_and_one_port(lab, keys):
+    # One entry for a listed target signs and verifies.
+    with_calderas(lab, CALDERA_SERVER)
+    scope.sign(lab, keys[0])
+    assert scope.verify(lab, keys[1])["caldera_servers"] == [CALDERA_SERVER]
+    # Two entries on two ports of one host, or on two listed hosts, each with its own account, sign and verify too.
+    with_calderas(lab, CALDERA_SERVER, dict(CALDERA_SERVER, id="blue-team", port=8888, account="blue-key"),
+                  dict(CALDERA_SERVER, id="purple", target="caldera.lab.test", account="purple-key"), targets=["juice-shop.lab.test", "caldera.lab.test"])
+    scope.sign(lab, keys[0])
+    assert len(scope.verify(lab, keys[1])["caldera_servers"]) == 3
+    refused_with = {
+        "a target the targets list does not hold": (
+            [dict(CALDERA_SERVER, target="caldera.lab.test")], ["juice-shop.lab.test"],
+            'caldera_servers entry "red-team" names a target the scope\'s targets do not list as written; a Caldera server is '
+            "read only on a target the scope lists, so list it there and sign the scope again"),
+        "a target that names no one host": (
+            [dict(CALDERA_SERVER, target="192.0.2.0/24")], ["juice-shop.lab.test", "192.0.2.0/24"],
+            'caldera_servers entry "red-team" has a target scope matching cannot read as one host: a host name of ASCII '
+            "letters, digits and hyphens in labels of 1 to 63 characters joined by dots, with one trailing dot at most and "
+            "a last label that is not all digits, or an IP address with no zone; write the target so and sign the scope again"),
+        "one port of one host under two spellings": (
+            [CALDERA_SERVER, dict(CALDERA_SERVER, id="other", target="Juice-Shop.lab.test.")], ["juice-shop.lab.test", "Juice-Shop.lab.test."],
+            'caldera_servers entries "red-team" and "other" name one target and port as scope matching reads a target: a '
+            "name in lower case with one trailing dot removed, and an IP address in canonical form, an IPv4-mapped IPv6 "
+            "address as its IPv4 address and IPv6 compressed; one port of one host has one Caldera server, so list one "
+            "entry per target and port and sign the scope again"),
+        "one id twice": (
+            [CALDERA_SERVER, dict(CALDERA_SERVER, target="caldera.lab.test")], ["juice-shop.lab.test", "caldera.lab.test"],
+            'caldera_servers lists the id "red-team" twice; each Caldera server has an id of its own, so rename one and '
+            "sign the scope again"),
+    }
+    for why, (entries, targets, reason) in refused_with.items():
+        with_calderas(lab, *entries, targets=targets)
+        with pytest.raises(scope.ScopeError) as refused:
+            scope.sign(lab, keys[0])
+        assert str(refused.value).replace(str(lab), "<scope>") == f"<scope>: {reason}", why
+        # Signed by hand, as sign would not: verify refuses it in the same words.
+        pairfix.sign_scope_file(lab, keys[0])
+        with pytest.raises(scope.ScopeError) as refused:
+            scope.verify(lab, keys[1])
+        assert str(refused.value).replace(str(lab), "<scope>") == f"<scope>: {reason}", why
+
+
+# knight scope sign runs caldera_server_problem before it prints the summary or asks for a signer, as it does for
+# mcp_servers, so no ceremony is spent on a scope verify would refuse.
+def test_knight_scope_sign_refuses_two_caldera_servers_for_one_host_and_port(lab, keys, capsys, monkeypatch):
+    with_calderas(lab, CALDERA_SERVER, dict(CALDERA_SERVER, id="other", target="Juice-Shop.lab.test."),
+                  targets=["juice-shop.lab.test", "Juice-Shop.lab.test."])
+    engagement = str(scope.load(lab)["engagement"])
+    pin = passkey.pinned(engagement)
+    asked, real = [], cli._signer
+    monkeypatch.setattr(cli, "_signer", lambda args: asked.append(args) or real(args))
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and asked == []
+    assert out.err.startswith(f'refuse: {lab}: caldera_servers entries "red-team" and "other" name one target and port')
+    assert not scope.signature_path(lab).exists() and not scope.passkey_path(lab).exists()
+    assert passkey.pinned(engagement) == pin
+
+
+# An account's key opens its one Caldera server alone. Sign and verify refuse an entry whose
+# account the accounts list does not hold, and two entries naming one account: on two ports of one host (the reader's
+# case), and on two hosts a range account's target holds, which one server per host would not have stopped, since the
+# gate takes a range account at every address it holds. Each failed before the fix: no entry named an account, and
+# every such scope signed and verified.
+NO_ACCOUNT_REASON = ('caldera_servers entry "red-team" names no test account the scope\'s accounts list; a Caldera server takes '
+                     "the key of one listed test account, so name it under account and sign the scope again")
+SHARED_ACCOUNT_REASON = ('caldera_servers entries "red-team" and "blue-team" name one test account; an account\'s key opens one '
+                         "Caldera server alone, so name each account in one entry and sign the scope again")
+KIND_REASON = ('caldera_servers entry "red-team" names a test account whose credential_kind is not caldera_key; a Caldera '
+               "server takes the API key a caldera_key account holds, so name one and sign the scope again")
+
+
+def test_a_caldera_server_takes_the_key_of_one_listed_account_and_no_other_server_takes_it(lab, keys):
+    ranged = dict(ADMIN, id="range-key", target="192.0.2.0/24", credential_ref="caldera-range", credential_kind="caldera_key")
+    refused_with = {
+        "an account the accounts list does not hold": ([dict(CALDERA_SERVER, account="green-key")], None, CALDERA_ACCOUNTS, NO_ACCOUNT_REASON),
+        "no accounts list": ([CALDERA_SERVER], None, [], NO_ACCOUNT_REASON),
+        "a password account": ([CALDERA_SERVER], None, [dict(CALDERA_ACCOUNTS[0], credential_kind="password")], KIND_REASON),
+        "an ssh_key account": ([CALDERA_SERVER], None, [dict(CALDERA_ACCOUNTS[0], credential_kind="ssh_key", ssh_user="tester1")], KIND_REASON),
+        "an account of no kind, a password": ([CALDERA_SERVER], None, [{k: v for k, v in CALDERA_ACCOUNTS[0].items() if k != "credential_kind"}], KIND_REASON),
+        "one account for two ports of one host": (
+            [CALDERA_SERVER, dict(CALDERA_SERVER, id="blue-team", port=8888)], None, CALDERA_ACCOUNTS, SHARED_ACCOUNT_REASON),
+        "one range account for two hosts": (
+            [dict(CALDERA_SERVER, target="192.0.2.5", account="range-key"), dict(CALDERA_SERVER, id="blue-team", target="192.0.2.6", account="range-key")],
+            ["juice-shop.lab.test", "192.0.2.0/24", "192.0.2.5", "192.0.2.6"], [ranged], SHARED_ACCOUNT_REASON),
+    }
+    for why, (entries, targets, rows, reason) in refused_with.items():
+        scope.signature_path(lab).unlink(missing_ok=True)
+        with_calderas(lab, *entries, targets=targets, accounts=rows)
+        with pytest.raises(scope.ScopeError) as refused:
+            scope.sign(lab, keys[0])
+        assert str(refused.value).replace(str(lab), "<scope>") == f"<scope>: {reason}", why
+        assert not scope.signature_path(lab).exists(), why
+        # Signed by hand, as sign would not: verify refuses it in the same words.
+        pairfix.sign_scope_file(lab, keys[0])
+        with pytest.raises(scope.ScopeError) as refused:
+            scope.verify(lab, keys[1])
+        assert str(refused.value).replace(str(lab), "<scope>") == f"<scope>: {reason}", why
+    # Each of the two hosts with its own account signs and verifies, the range account's among them.
+    scope.signature_path(lab).unlink()
+    with_calderas(lab, dict(CALDERA_SERVER, target="192.0.2.5", account="range-key"), dict(CALDERA_SERVER, id="blue-team", target="192.0.2.6"),
+                  targets=["juice-shop.lab.test", "192.0.2.0/24", "192.0.2.5", "192.0.2.6"], accounts=[ranged, CALDERA_ACCOUNTS[0]])
+    scope.sign(lab, keys[0])
+    assert [e["account"] for e in scope.verify(lab, keys[1])["caldera_servers"]] == ["range-key", "red-key"]
+    # An entry with no account, or one that is no text, is refused at sign, never raised on; verify refuses it at the
+    # schema, which runs first there.
+    for entry in ({k: v for k, v in CALDERA_SERVER.items() if k != "account"}, dict(CALDERA_SERVER, account=["red-key"]), dict(CALDERA_SERVER, account=7)):
+        scope.signature_path(lab).unlink(missing_ok=True)
+        with_calderas(lab, entry)
+        with pytest.raises(scope.ScopeError) as refused:
+            scope.sign(lab, keys[0])
+        assert str(refused.value).replace(str(lab), "<scope>") == f"<scope>: {NO_ACCOUNT_REASON}", entry
+        assert not scope.signature_path(lab).exists()
+        pairfix.sign_scope_file(lab, keys[0])
+        with pytest.raises(scope.ScopeError) as refused:
+            scope.verify(lab, keys[1])
+        assert "scope.caldera_servers[0]" in str(refused.value) and "account" in str(refused.value), entry
+
+
+# The signing summary shows every caldera_servers entry in one part, its id, target, port and
+# scheme and the test account whose key it takes, since an entry is what lets an import reach its target at all and its
+# port is where the whole-server key goes; separator_problem reads each value it prints. Each failed before the fix:
+# the summary was byte for byte the same with and without an entry, and the check read none of it.
+SHOWN_CALDERA = {"id": "red-team", "target": "juice-shop.lab.test", "port": 8443, "scheme": "https", "account": "red-key"}
+SHOWN_CALDERA_PART = "caldera servers 'red-team' at 'juice-shop.lab.test' port 8443 over https with the key of test account 'red-key'"
+
+
+def test_the_signing_summary_shows_each_caldera_server_and_the_account_whose_key_it_takes():
+    # A scope without the field shows and checks as before.
+    assert "caldera" not in scope.summary(SUMMARY_BASE) and scope.separator_problem(SUMMARY_BASE) is None
+    text = scope.summary(SUMMARY_BASE | {"caldera_servers": [SHOWN_CALDERA]})
+    assert f"; {SHOWN_CALDERA_PART}; " in text
+    assert text.replace(f"; {SHOWN_CALDERA_PART}", "") == SUMMARY_BEFORE
+    blue = dict(SHOWN_CALDERA, id="blue-team", port=8888, account="blue-key")
+    two = scope.summary(SUMMARY_BASE | {"caldera_servers": [SHOWN_CALDERA, blue]})
+    assert f"; {SHOWN_CALDERA_PART}, 'blue-team' at 'juice-shop.lab.test' port 8888 over https with the key of test account 'blue-key'; " in two
+    # A port or an account changed shows.
+    assert "port 8888 over" in scope.summary(SUMMARY_BASE | {"caldera_servers": [dict(SHOWN_CALDERA, port=8888)]})
+    assert "test account 'blue-key'" in scope.summary(SUMMARY_BASE | {"caldera_servers": [dict(SHOWN_CALDERA, account="blue-key")]})
+    # A word that is none of Knight's own shows in quotes, and a malformed field or entry is shown, never raised on.
+    odd = scope.summary(SUMMARY_BASE | {"caldera_servers": [dict(SHOWN_CALDERA, scheme="http", port="8443")]})
+    assert "port '8443' over 'http' with" in odd
+    assert "; caldera servers 'x';" in scope.summary(SUMMARY_BASE | {"caldera_servers": "x"})
+    assert "; caldera servers 'odd';" in scope.summary(SUMMARY_BASE | {"caldera_servers": ["odd"]})
+    assert "; caldera servers none;" in scope.summary(SUMMARY_BASE | {"caldera_servers": []})
+    # https, the one word it prints bare, is the schema's one value.
+    defs = json.loads((REPO / "config/schemas" / "scope.schema.json").read_text())["$defs"]
+    assert (defs["scope"]["properties"]["caldera_servers"]["items"]["properties"]["scheme"]["const"],) == scope.CALDERA_SCHEMES
+
+
+@pytest.mark.parametrize("field, entry", [
+    ("caldera_servers.id", {"id": "a; b"}), ("caldera_servers.target", {"target": "a; b"}), ("caldera_servers.port", {"port": "80; x"}),
+    ("caldera_servers.scheme", {"scheme": "https; x"}), ("caldera_servers.account", {"account": "a; b"}),
+])
+def test_the_separator_check_reads_every_value_of_a_caldera_server_the_summary_prints(field, entry):
+    assert scope.separator_problem(SUMMARY_BASE | {"caldera_servers": [SHOWN_CALDERA]}) is None
+    assert scope.separator_problem(SUMMARY_BASE | {"caldera_servers": [dict(SHOWN_CALDERA, **entry)]}) == (
+        f"{field} holds a semicolon followed by a space, the two characters the signing summary puts between its parts, so its "
+        "text could pass for a part of its own; write it another way and sign the scope again")
+    for whole in ("a; b", ["a; b"]):
+        assert scope.separator_problem(SUMMARY_BASE | {"caldera_servers": whole}).startswith("caldera_servers holds a semicolon")
+
+
+# Past the scheme, which it checks first, caldera_server_problem passes over every shape the schema refuses, so a scope
+# that reaches it unchecked (scope.sign called alone) gets its own reason or none, never an error.
+@pytest.mark.parametrize("change", [
+    lambda s: s.update(caldera_servers=[5, None, ["x"]]),
+    lambda s: s.update(caldera_servers={"red-team": 1}),
+    lambda s: s.update(caldera_servers="red-team"),
+    lambda s: s["caldera_servers"][0].update(target=["x"]),
+    lambda s: s["caldera_servers"][0].update(target=None),
+    lambda s: s["caldera_servers"][0].update(port="8443"),
+    lambda s: s["caldera_servers"][0].update(port=True),
+    lambda s: s["caldera_servers"][0].update(id=["x"]),
+    lambda s: s["caldera_servers"][0].update(id={"a": 1}),
+    lambda s: s.update(targets=[["x"], 5]),
+    lambda s: s.update(targets="juice-shop.lab.test"),
+    lambda s: s["caldera_servers"][0].update(account=["red-key"]),
+    lambda s: s["caldera_servers"][0].update(account={"red-key": 1}),
+    lambda s: s["caldera_servers"][0].update(account=None),
+    lambda s: s.update(accounts="red-key"),
+    lambda s: s.update(accounts=[5, None, {"id": ["red-key"]}, {"id": {"a": 1}}]),
+])
+def test_caldera_server_problem_passes_over_every_shape_the_schema_refuses(change):
+    doc = yaml.safe_load(EXAMPLE.read_text())["scope"]
+    doc["caldera_servers"] = [dict(CALDERA_SERVER), dict(CALDERA_SERVER, id="blue-team", port=8888, account="blue-key")]
+    doc["accounts"] = [dict(a) for a in CALDERA_ACCOUNTS]
+    assert scope.caldera_server_problem(doc) is None
+    change(doc)
+    got = scope.caldera_server_problem(doc)
+    assert got is None or got.startswith(("caldera_servers entr", "caldera_servers lists"))
+
+
+# knight gate check drops a caller's caldera_server as it drops mcp_server, and the gate
+# is asked with what the scope names for the call alone. Failed before the commit: the caller's value reached the gate.
+def test_cli_check_drops_a_callers_caldera_server(lab, keys, tmp_path, capsys, monkeypatch):
+    seen = []
+    real = gate.ask
+    monkeypatch.setattr(gate, "ask", lambda c, s, *a, **k: seen.append(dict(c)) or real(c, s, *a, **k))
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["mcp_servers"] = [MCP_SERVER]
+    lab.write_text(yaml.safe_dump(doc))
+    scope.sign(lab, keys[0])
+    call = tmp_path / "inspect.json"
+    call.write_text(json.dumps({"engagement": "lab-001", "run_id": "r1", "lane": "mcp", "tool": "mcp-scan", "profile": "inspect",
+                                "target": "juice-shop.lab.test", "inputs": {"port": 8080}, "caldera_server": "red-team"}))
+    cli.main(["gate", "check", "--scope", str(lab), "--pub", str(keys[1]), "--call", str(call)])
+    (asked,) = seen
+    assert "caldera_server" not in asked and asked["mcp_server"] == "ledgerline"
+
+
+# --- token_checks: the path a jwt_tool live call sends its tokens to and the canary an authorized reply holds ---------
+# Both come from the signed scope, never from the call, which names an entry by id.
+# Each test below failed before scope.token_check_problem and the schema's token_checks block: sign signed every entry,
+# and verify refused each one only as a field the schema did not know.
+# The scheme and the port are signed too, so where the operator's token goes is the signer's word whole.
+TOKEN_CHECK = {"id": "whoami", "target": "juice-shop.lab.test", "scheme": "http", "port": 3000, "path": "/rest/user/whoami",
+               "canary": "admin@lab.test"}
+TOKEN_CHECK_EXACTLY = ("token_checks[0] must hold exactly id, target, scheme, port, path and canary; a token check has no field for "
+                       "a token, a header or free text")
+TOKEN_CHECK_SCHEME = "token_checks[0].scheme is not http or https"
+TOKEN_CHECK_PORT = "token_checks[0].port is not a whole number from 1 to 65535"
+TOKEN_CHECK_ID = "token_checks[0].id is not a lower case id of 1 to 64 letters, digits, hyphens and underscores that starts with a letter"
+TOKEN_CHECK_TARGET = ("token_checks[0].target is not a host name or an IPv4 address the targets list exactly once, written in lower case "
+                      "with no trailing dot")
+TOKEN_CHECK_PATH = ("token_checks[0].path is not a path of 1 to 256 characters of plain segments, with no query, no // and no . "
+                    "or .. segment")
+TOKEN_CHECK_CANARY = "token_checks[0].canary is not 4 to 64 letters, digits and @ . _ + -"
+
+
+def token_check_doc(lab, *entries, targets=None):
+    """The lab scope with `token_checks` and, when given, `targets`, written back to `lab`."""
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["token_checks"] = list(entries)
+    if targets is not None:
+        doc["scope"]["targets"] = list(targets)
+    lab.write_text(yaml.safe_dump(doc))
+    return doc["scope"]
+
+
+def test_a_valid_token_check_is_signed_and_verified(lab, keys):
+    second = {"id": "basket-1", "target": "juice-shop.lab.test", "scheme": "https", "port": 8443, "path": "/rest/basket/1/", "canary": "Basket_1+ok"}
+    token_check_doc(lab, TOKEN_CHECK, second)
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
+    assert verified["token_checks"] == [TOKEN_CHECK, second] and verified["authorization"]["signature_verified"] is True
+
+
+@pytest.mark.parametrize("entry, fault, at_verify", [
+    (dict(TOKEN_CHECK, token="eyJ"), TOKEN_CHECK_EXACTLY, "unknown field 'token'"),
+    (dict(TOKEN_CHECK, header="Authorization"), TOKEN_CHECK_EXACTLY, "unknown field 'header'"),
+    ({key: value for key, value in TOKEN_CHECK.items() if key != "canary"}, TOKEN_CHECK_EXACTLY, "missing required field 'canary'"),
+    ({key: value for key, value in TOKEN_CHECK.items() if key != "path"}, TOKEN_CHECK_EXACTLY, "missing required field 'path'"),
+    ({key: value for key, value in TOKEN_CHECK.items() if key != "scheme"}, TOKEN_CHECK_EXACTLY, "missing required field 'scheme'"),
+    ({key: value for key, value in TOKEN_CHECK.items() if key != "port"}, TOKEN_CHECK_EXACTLY, "missing required field 'port'"),
+    (dict(TOKEN_CHECK, scheme="ftp"), TOKEN_CHECK_SCHEME, "token_checks[0].scheme: "),
+    (dict(TOKEN_CHECK, scheme="HTTPS"), TOKEN_CHECK_SCHEME, "token_checks[0].scheme: "),
+    (dict(TOKEN_CHECK, scheme=["http"]), TOKEN_CHECK_SCHEME, "token_checks[0].scheme: "),
+    (dict(TOKEN_CHECK, port=0), TOKEN_CHECK_PORT, "token_checks[0].port: "),
+    (dict(TOKEN_CHECK, port=65536), TOKEN_CHECK_PORT, "token_checks[0].port: "),
+    (dict(TOKEN_CHECK, port="3000"), TOKEN_CHECK_PORT, "token_checks[0].port: "),
+    (dict(TOKEN_CHECK, port=True), TOKEN_CHECK_PORT, "token_checks[0].port: "),
+    (dict(TOKEN_CHECK, id="WhoAmI"), TOKEN_CHECK_ID, "token_checks[0].id: "),
+    (dict(TOKEN_CHECK, id=7), TOKEN_CHECK_ID, "token_checks[0].id: "),
+    (dict(TOKEN_CHECK, path="rest/user/whoami"), TOKEN_CHECK_PATH, "token_checks[0].path: "),
+    (dict(TOKEN_CHECK, path="/rest/user?id=1"), TOKEN_CHECK_PATH, "token_checks[0].path: "),
+    (dict(TOKEN_CHECK, path="//evil.example/x"), TOKEN_CHECK_PATH, "token_checks[0].path: "),
+    (dict(TOKEN_CHECK, path="/rest/../admin"), TOKEN_CHECK_PATH, "token_checks[0].path: "),
+    (dict(TOKEN_CHECK, path="/rest/./user"), TOKEN_CHECK_PATH, "token_checks[0].path: "),
+    (dict(TOKEN_CHECK, path="/" + "a" * 256), TOKEN_CHECK_PATH, "token_checks[0].path: "),
+    (dict(TOKEN_CHECK, path="/rest user"), TOKEN_CHECK_PATH, "token_checks[0].path: "),
+    (dict(TOKEN_CHECK, canary="abc"), TOKEN_CHECK_CANARY, "token_checks[0].canary: "),
+    (dict(TOKEN_CHECK, canary="x" * 65), TOKEN_CHECK_CANARY, "token_checks[0].canary: "),
+    (dict(TOKEN_CHECK, canary="admin user"), TOKEN_CHECK_CANARY, "token_checks[0].canary: "),
+    (dict(TOKEN_CHECK, canary="<b>admin</b>"), TOKEN_CHECK_CANARY, "token_checks[0].canary: "),
+    (dict(TOKEN_CHECK, canary="admin;x"), TOKEN_CHECK_CANARY, "token_checks[0].canary: "),
+    ("whoami", "token_checks[0] is not a mapping", "token_checks[0]: expected object"),
+])
+def test_a_token_check_outside_its_form_is_refused(lab, keys, entry, fault, at_verify):
+    token_check_doc(lab, entry)
+    brief_refused(lab, keys, fault, at_verify)
+
+
+@pytest.mark.parametrize("target, targets, at_verify", [
+    ("other.lab.test", None, None),
+    ("lab.test", None, None),
+    ("JUICE-SHOP.lab.test", None, "token_checks[0].target: "),
+    ("juice-shop.lab.test.", None, "token_checks[0].target: "),
+    ("192.0.2.10", ["juice-shop.lab.test"], None),
+    ("192.0.2.10", ["juice-shop.lab.test", "192.0.2.0/24"], None),
+    ("192.0.2.10", ["juice-shop.lab.test", "192.0.2.10", "::ffff:192.0.2.10"], None),
+    ("192.0.2.10", ["juice-shop.lab.test", "192.0.2.10", "192.0.2.10/32"], None),
+    ("192.0.2.10", ["juice-shop.lab.test", "192.0.2.10", "::ffff:192.0.2.10/128"], None),
+    ("192.0.2.010", ["juice-shop.lab.test", "192.0.2.10"], None),
+    ("2001:db8::5", ["juice-shop.lab.test", "2001:db8::5"], "token_checks[0].target: "),
+    ("198.51.100.0/24", ["juice-shop.lab.test", "198.51.100.0/24"], "token_checks[0].target: "),
+    ("juice-shop.lab.test", ["juice-shop.lab.test", "juice-shop.lab.test"], None),
+    ("juice-shop.lab.test", ["juice-shop.lab.test", "Juice-Shop.lab.test."], None),
+])
+def test_a_token_check_target_that_is_no_name_or_ipv4_address_listed_once_is_refused(lab, keys, target, targets, at_verify):
+    # The rule that binds the token slot to a host name the scope lists once, and its second half, to an
+    # IPv4 address it lists once: a range or an IPv6 address target has no token check, and neither has a name or an
+    # address the targets list twice in the form the gate reads them.
+    token_check_doc(lab, dict(TOKEN_CHECK, target=target), targets=targets)
+    brief_refused(lab, keys, TOKEN_CHECK_TARGET, at_verify)
+
+
+def test_a_token_check_may_name_one_ipv4_address_the_targets_list_once(lab, keys):
+    # Failed before it: sign refused the entry as naming no host.
+    named = dict(TOKEN_CHECK, target="192.0.2.10")
+    token_check_doc(lab, named, targets=["juice-shop.lab.test", "192.0.2.10"])
+    scope.sign(lab, keys[0])
+    assert scope.verify(lab, keys[1])["token_checks"] == [named]
+    assert "target '192.0.2.10'" in scope.summary(SUMMARY_BASE | {"token_checks": [named]})
+
+
+def test_a_repeated_token_check_id_is_refused(lab, keys):
+    token_check_doc(lab, TOKEN_CHECK, dict(TOKEN_CHECK, id="other"), dict(TOKEN_CHECK, path="/rest/basket/1"))
+    brief_refused(lab, keys, "token_checks[2].id is the id of an earlier token check; each id names one")
+
+
+def test_token_checks_that_are_no_list_are_refused(lab, keys):
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["token_checks"] = {"whoami": TOKEN_CHECK}
+    lab.write_text(yaml.safe_dump(doc))
+    brief_refused(lab, keys, "token_checks must be a list of token checks", "scope file.scope.token_checks: expected array")
+
+
+def test_the_token_check_patterns_are_the_schemas_and_the_profiles():
+    from knight import profile
+
+    entry = json.loads((REPO / "config/schemas" / "scope.schema.json").read_text())["$defs"]["scope"]["properties"]["token_checks"]["items"]
+    fields = entry["properties"]
+    assert tuple(fields) == scope.TOKEN_CHECK_KEYS == ("id", "target", "scheme", "port", "path", "canary")
+    assert entry["required"] == list(scope.TOKEN_CHECK_KEYS) and entry["additionalProperties"] is False
+    assert fields["id"]["pattern"] == "^" + scope.TOKEN_CHECK_ID.pattern + "$" == "^" + profile.TOKEN_CHECK_ID.pattern + "$"
+    assert fields["target"]["pattern"] == "^" + scope._HOST_NAME.pattern + "$" and fields["target"]["maxLength"] == 253
+    assert fields["path"]["pattern"] == "^" + scope.OBTAIN_PATH.pattern + "$" and fields["path"]["maxLength"] == scope.OBTAIN_PATH_MAX == 256
+    assert fields["canary"]["pattern"] == "^" + scope.TOKEN_CHECK_CANARY.pattern + "$"
+    assert tuple(fields["scheme"]["enum"]) == scope.OBTAIN_SCHEMES and fields["port"] == {"type": "integer", "minimum": 1, "maximum": 65535}
+    # The canary is the wrapper's own form, which the wrapper checks again before it reads a reply.
+    wrapper = (REPO / "containers/jwt_tool" / "knight_jwt.py").read_text(encoding="utf-8")
+    assert f're.compile(r"{scope.TOKEN_CHECK_CANARY.pattern}")' in wrapper
+
+
+def test_the_signing_summary_shows_every_field_of_each_token_check():
+    shown = scope.summary(SUMMARY_BASE | {"token_checks": [TOKEN_CHECK]})
+    expected = ("token checks 'whoami' (target 'juice-shop.lab.test', scheme 'http', port 3000, path '/rest/user/whoami', canary 'admin@lab.test') "
+                "over http, so the operator's token crosses the network unencrypted")
+    assert f"; {expected}; authorization none" in shown
+    # An http entry says what it means, as a sign-in step does, and an https one says nothing more.
+    assert scope.PLAIN_TOKEN_CHECK == "over http, so the operator's token crosses the network unencrypted"
+    secure = scope.summary(SUMMARY_BASE | {"token_checks": [TOKEN_CHECK | {"scheme": "https", "port": 443}]})
+    assert "scheme 'https', port 443" in secure and scope.PLAIN_TOKEN_CHECK not in secure
+    assert shown.replace(f"; {expected}", "") == SUMMARY_BEFORE
+    # A value of the wrong shape is shown whole, so a signer never reads a block the check would refuse as sound.
+    assert "token checks 'whoami'" in scope.summary(SUMMARY_BASE | {"token_checks": "whoami"})
+    assert ("token_checks.canary", "admin@lab.test") in scope._printed(SUMMARY_BASE | {"token_checks": [TOKEN_CHECK]})
+
+
+def test_knight_scope_sign_refuses_a_token_check_before_it_shows_the_summary(lab, keys, capsys):
+    # A copy, not the same mapping twice: yaml.safe_dump writes a repeated object as an anchor and an alias, which the
+    # scope reader refuses before any token check is read.
+    token_check_doc(lab, TOKEN_CHECK, dict(TOKEN_CHECK))
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err.strip() == f"refuse: {lab}: token_checks[1].id is the id of an earlier token check; each id names one{SIGN_AGAIN}"
+    assert not scope.signature_path(lab).exists()
+
+
+# --- capture sensors and capture consent ---------------------------------------------------
+# Each capture segment is recorded by one sensor the scope names, a daemon on its host recording one interface, with the
+# network owner's consent and how much of each packet it covers (keep). sign refuses an unsound row before anything is
+# signed, as it refuses two ai_endpoints for one host; it runs no schema check, so capture_problem checks the schema's
+# own rules for these rows as well, and verify refuses them at the schema check, which runs first there.
+
+SENSOR = {"name": "sensor-a", "host": "10.20.0.2", "daemon_id": "sensor-1", "interface": "eth1", "segments": ["10.20.0.0/24"]}
+CONSENT = {"segment": "10.20.0.0/24", "owner_consent_ref": "consent-2026-10-13", "keep": "first_128_bytes"}
+SEGMENTS = ["10.20.0.0/24", "10.20.1.0/24"]
+
+
+def with_capture(lab, sensors, consents, segments=SEGMENTS):
+    # A JSON round trip gives each row its own lists: rows that share one (dict(SENSOR, ...)) would make safe_dump write
+    # a YAML anchor and alias, which Knight reads in no scope.
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["targets"] = [*doc["scope"]["targets"], *segments]
+    doc["scope"]["capture"] = list(segments)
+    doc["scope"]["capture_sensors"] = json.loads(json.dumps(sensors))
+    doc["scope"]["capture_consent"] = json.loads(json.dumps(consents))
+    lab.write_text(yaml.safe_dump(doc))
+
+
+def refused_at_signing(lab, keys):
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert not scope.signature_path(lab).exists()
+    return str(refused.value).replace(str(lab), "<scope>")
+
+
+def test_a_scope_with_its_sensors_and_their_consent_signs_and_verifies(lab, keys):
+    other = dict(SENSOR, name="sensor-b", interface="enp0s31f6", segments=["10.20.1.0/24"])
+    with_capture(lab, [SENSOR, other], [CONSENT, {"segment": "10.20.1.0/24", "owner_consent_ref": "consent-2"}])
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
+    assert verified["capture_sensors"] == [SENSOR, other]
+    assert verified["capture_consent"][1] == {"segment": "10.20.1.0/24", "owner_consent_ref": "consent-2"}
+
+
+@pytest.mark.parametrize("pair", [
+    ("10.20.0.0/16", "10.20.5.0/24"), ("10.20.5.0/24", "10.20.0.0/16"), ("10.20.0.0/24", "10.20.0.9/24"), ("10.20.0.0/24", "10.20.0.5"),
+    ("10.20.0.0/24", "10.20.0.0/24"), ("10.20.0.0/24", "::ffff:10.20.0.0/120"), ("2001:db8::/64", "2001:DB8:0::5"),
+    ("10.20.0.0/16", "10.20.5.0/24."),
+], ids=["inside", "around", "host-bits", "one-address", "twice", "mapped", "ipv6", "last-dot"])
+def test_two_capture_segments_that_overlap_are_refused_at_signing_and_at_verify(lab, keys, pair, monkeypatch):
+    # Failed before: a call to an address both hold matched the wider one's sensor and consent, so whole
+    # packets were kept of the narrower segment, whose owner had agreed to 128 bytes or to nothing.
+    wide = [dict(SENSOR, segments=[pair[0]])]
+    with_capture(lab, wide, [dict(CONSENT, segment=pair[0], keep="full")], segments=pair)
+    said = refused_at_signing(lab, keys)
+    assert "overlap" in said and json.dumps(pair[0]) in said and json.dumps(pair[1]) in said and "sign the scope again" in said
+    # A scope signed by hand, past sign's own check, is refused as well, and for the overlap.
+    with monkeypatch.context() as past:
+        past.setattr(scope, "capture_problem", lambda doc: None)
+        scope.sign(lab, keys[0])
+    with pytest.raises(scope.ScopeError, match="overlap, so one address would have two sensors or two consents"):
+        scope.verify(lab, keys[1])
+
+
+def test_the_sign_command_refuses_an_unsound_capture_block_before_it_shows_a_summary(lab, keys, capsys, monkeypatch):
+    # The command's own first check did not name the capture block, so it printed the summary the signer reads and only
+    # then did scope.sign refuse the scope.
+    segments = ("10.20.0.0/16", "10.20.5.0/24")
+    with_capture(lab, [dict(SENSOR, segments=[segments[0]])], [dict(CONSENT, segment=segments[0])], segments=segments)
+    asked = []
+    monkeypatch.setattr(cli, "_signer", asked.append)
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    out, err = capsys.readouterr()
+    assert out == "" and asked == [] and str(lab) in err and "overlap" in err
+    assert not scope.signature_path(lab).exists()
+
+
+def test_the_sign_commands_first_check_and_scope_sign_ask_one_list(lab, keys, capsys, monkeypatch):
+    # They were two lists of the same checks: one that scope.sign alone held refused a scope only after the summary was shown, as it
+    # did for a time Knight cannot read.
+    def asked(function):
+        names = [node.func for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(function)))) if isinstance(node, ast.Call)]
+        return {name for func in names if (name := getattr(func, "attr", getattr(func, "id", ""))).endswith("_problem")}
+
+    assert asked(cli._sign_checked) == asked(scope.sign) == {"sign_problem"}
+    # Every check verify makes is on the list, and every check a scope can fail is on it by name.
+    assert asked(scope.verify) <= asked(scope.sign_problem) and {"time_problem", "separator_problem", "capture_problem", "cloud_subject_problem"} <= asked(scope.sign_problem)
+    doc = yaml.safe_load(lab.read_text(encoding="utf-8"))
+    doc["scope"]["window"]["end"] = "2027-12-31T23:59:59+24:00"
+    lab.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    prompted = []
+    monkeypatch.setattr(cli, "_signer", prompted.append)
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    out, err = capsys.readouterr()
+    assert out == "" and prompted == [] and "window.end" in err and "no time Knight can read" in err
+
+
+def test_capture_segments_that_only_touch_and_a_name_beside_them_are_no_overlap():
+    segments = ["10.20.0.0/24", "10.20.1.0/24", "2001:db8::/64", "juice-shop.lab.test"]
+    assert scope.capture_problem({"targets": segments, "capture": segments,
+                                  "capture_sensors": [], "capture_consent": []}) is None
+
+
+def test_a_sensor_named_twice_for_one_segment_is_refused_at_signing(lab, keys):
+    with_capture(lab, [SENSOR, dict(SENSOR, name="sensor-b")], [CONSENT])
+    assert refused_at_signing(lab, keys) == (
+        '<scope>: capture sensor "sensor-b" lists the segment "10.20.0.0/24", which the sensor "sensor-a" lists already; '
+        "one segment has one sensor, so list it once and sign the scope again")
+
+
+def test_a_sensor_entry_with_no_interface_is_refused_at_signing(lab, keys):
+    with_capture(lab, [{key: value for key, value in SENSOR.items() if key != "interface"}], [CONSENT])
+    assert refused_at_signing(lab, keys) == (
+        '<scope>: capture sensor "sensor-a" names no interface it records, as a network interface\'s name of letters, '
+        "digits and . _ -, starting with a letter, 15 characters at most and never any, which records every interface, nor "
+        "nflog, nfqueue, usbmon, bluetooth or dbus-, which are none; write it and sign the scope again")
+
+
+@pytest.mark.parametrize("name", ["-", "1", "TCP@10.0.0.9:9", "/tmp/pipe", "any", "ANY", "eth0:1", "veth1@if2", "-i", ".eth0", "eth0\n",
+                                  "nflog", "nfqueue", "usbmon0", "bluetooth0", "dbus-system", "dbus-session"])
+def test_an_interface_dumpcap_would_read_as_something_else_is_refused_at_signing_and_by_the_schema(lab, keys, name):
+    # Failed before: the pattern took any of . _ : @ - and digits first. dumpcap reads "-" as standard
+    # input, a number as a place in its own list and a path as a pipe, and "any" records every interface of the host,
+    # which no one segment's consent covers. The last six are the capture library's own sources that are no network: the
+    # host's firewall logs and queues, USB buses, Bluetooth radio and message bus (each failed before).
+    with_capture(lab, [dict(SENSOR, interface=name)], [CONSENT])
+    assert 'capture sensor "sensor-a" names no interface it records' in refused_at_signing(lab, keys)
+    row = schema.scope_schema()["$defs"]["scope"]["properties"]["capture_sensors"]["items"]["properties"]["interface"]
+    # Asked of schema.validate, which reads a pattern against the whole value, and of a search, as JSON Schema reads it.
+    errors: list[str] = []
+    schema.validate(name, row, {}, "interface", errors)
+    assert errors, name
+    assert not re.search(row["pattern"].replace("$", r"\Z"), name) or re.search(row["not"]["pattern"].replace("$", r"\Z"), name)
+    for plain in ("eth1", "enp0s31f6", "br-0a1b2c3d4e5f", "eth0.100", "anycast0", "usb0", "bnep0"):
+        assert scope.SENSOR_INTERFACE.fullmatch(plain) and re.search(row["pattern"], plain) and not re.search(row["not"]["pattern"], plain)
+        errors = []
+        schema.validate(plain, row, {}, "interface", errors)
+        assert errors == [], plain
+
+
+NAME_REASON = ('<scope>: capture sensor name {} is not lower case letters, digits and hyphens starting with a letter, 31 '
+               "characters at most, other than lanes, knight-net, knight-re, unnamed; a sensor's name is the daemon its "
+               "capture calls run on, so name it so and sign the scope again")
+
+
+@pytest.mark.parametrize("sensors,consents,reason", [
+    ("sensor-a", [CONSENT], "<scope>: capture_sensors is not a list of sensor entries; write one entry per sensor and sign the scope again"),
+    (["sensor-a"], [CONSENT], '<scope>: capture_sensors entry "sensor-a" is not a mapping of name, host, daemon_id, interface and segments alone; write each sensor so and sign the scope again'),
+    ([dict(SENSOR, privileged=True)], [CONSENT], "is not a mapping of name, host, daemon_id, interface and segments alone"),
+    ([dict(SENSOR, name="Sensor-A")], [CONSENT], NAME_REASON.format('"Sensor-A"')),
+    ([dict(SENSOR, name="9sensor")], [CONSENT], NAME_REASON.format('"9sensor"')),
+    ([dict(SENSOR, name="s" * 32)], [CONSENT], NAME_REASON.format(json.dumps("s" * 32))),
+    ([dict(SENSOR, name=7)], [CONSENT], NAME_REASON.format("7")),
+    ([dict(SENSOR, name="lanes")], [CONSENT], NAME_REASON.format('"lanes"')),
+    ([dict(SENSOR, name="knight-net")], [CONSENT], NAME_REASON.format('"knight-net"')),
+    ([dict(SENSOR, name="knight-re")], [CONSENT], NAME_REASON.format('"knight-re"')),
+    ([dict(SENSOR, name="unnamed")], [CONSENT], NAME_REASON.format('"unnamed"')),
+    ([SENSOR, dict(SENSOR, segments=["10.20.1.0/24"])], [CONSENT],
+     '<scope>: capture_sensors names the sensor "sensor-a" twice; list each sensor once and sign the scope again'),
+    ([dict(SENSOR, host="")], [CONSENT], '<scope>: capture sensor "sensor-a" names no host; write the host its daemon runs on and sign the scope again'),
+    ([dict(SENSOR, host="sensor host")], [CONSENT], '<scope>: capture sensor "sensor-a" names no host; write the host its daemon runs on and sign the scope again'),
+    ([{key: value for key, value in SENSOR.items() if key != "host"}], [CONSENT], 'capture sensor "sensor-a" names no host'),
+    ([dict(SENSOR, interface="eth 1")], [CONSENT], 'capture sensor "sensor-a" names no interface it records'),
+    ([dict(SENSOR, interface="e" * 16)], [CONSENT], 'capture sensor "sensor-a" names no interface it records'),
+    ([dict(SENSOR, segments=[])], [CONSENT], '<scope>: capture sensor "sensor-a" lists no segment; list the segments it records and sign the scope again'),
+    ([dict(SENSOR, segments="10.20.0.0/24")], [CONSENT], 'capture sensor "sensor-a" lists no segment'),
+    ([dict(SENSOR, segments=["10.20.9.0/24"])], [CONSENT],
+     '<scope>: capture sensor "sensor-a" lists the segment "10.20.9.0/24", which the capture list does not name; list it '
+     "under capture as well, or drop it from the sensor, and sign the scope again"),
+    ([dict(SENSOR, segments=["10.20.0.0/24", "10.20.0.0/24"])], [CONSENT],
+     '<scope>: capture sensor "sensor-a" lists the segment "10.20.0.0/24", which itself lists already; one segment has one '
+     "sensor, so list it once and sign the scope again"),
+    ([SENSOR], "consent", "<scope>: capture_consent is not a list of consent entries; write one entry per segment and sign the scope again"),
+    ([SENSOR], ["consent"], '<scope>: capture_consent entry "consent" is not a mapping of segment, owner_consent_ref and keep alone; write each consent so and sign the scope again'),
+    ([SENSOR], [dict(CONSENT, scope="all")], "is not a mapping of segment, owner_consent_ref and keep alone"),
+    ([SENSOR], [dict(CONSENT, segment="10.20.9.0/24")],
+     '<scope>: capture_consent names the segment "10.20.9.0/24", which the capture list does not name; list it under '
+     "capture as well, or drop the consent, and sign the scope again"),
+    ([SENSOR], [CONSENT, dict(CONSENT, keep="full")],
+     '<scope>: capture_consent names the segment "10.20.0.0/24" twice; one segment has one consent, so list it once and sign the scope again'),
+    ([SENSOR], [dict(CONSENT, owner_consent_ref=" ")],
+     '<scope>: capture_consent for the segment "10.20.0.0/24" names no owner consent reference; write it and sign the scope again'),
+    ([SENSOR], [dict(CONSENT, keep="headers")],
+     '<scope>: capture_consent for the segment "10.20.0.0/24" keeps "headers", which is not one of first_128_bytes, full; '
+     "write one and sign the scope again"),
+    ([SENSOR], [dict(CONSENT, keep=["full"])], 'keeps ["full"], which is not one of first_128_bytes, full'),
+])
+def test_scope_sign_refuses_each_unsound_capture_sensor_or_consent_and_writes_no_signature(lab, keys, sensors, consents, reason):
+    with_capture(lab, sensors, consents)
+    refused = refused_at_signing(lab, keys)
+    assert refused == reason if reason.startswith("<scope>") else reason in refused, refused
+
+
+# Each failed before: a call names one address and its capture records the whole segment, and
+# nothing compared the two, so one listed host let a tester record every network that crosses the sensor's interface.
+WIDER = ('<scope>: no one entry of targets holds all of the capture segment {}, and a capture records the whole segment; list a range '
+         "under targets that holds it, or a narrower segment under capture, and sign the scope again")
+
+
+@pytest.mark.parametrize("segment, targets", [
+    ("10.0.0.0/8", ["10.20.0.0/24"]), ("0.0.0.0/0", ["10.20.0.0/24"]), ("::/0", ["2001:db8::/64"]), ("10.20.0.0/23", ["10.20.0.0/24", "10.20.1.0/24"]),
+    ("10.20.0.0/24", ["10.20.0.5"]), ("other.example.test", ["10.20.0.0/24", "app.example.test"]), ("10.20.0.0/24", []),
+    ("::ffff:10.0.0.0/104", ["10.20.0.0/24"]),
+])
+def test_a_capture_segment_wider_than_every_targets_entry_is_refused_at_signing_and_at_verify(lab, keys, segment, targets, monkeypatch):
+    with_capture(lab, [dict(SENSOR, segments=[segment])], [dict(CONSENT, segment=segment)], [segment])
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["targets"] = ["juice-shop.lab.test", *targets]
+    lab.write_text(yaml.safe_dump(doc))
+    assert refused_at_signing(lab, keys) == WIDER.format(json.dumps(segment))
+    # A scope signed by hand, or by a Knight that did not ask, is refused when it is verified.
+    pairfix.sign_scope_file(lab, keys[0])
+    with pytest.raises(scope.ScopeError, match="holds all of the capture segment"):
+        scope.verify(lab, keys[1])
+
+
+@pytest.mark.parametrize("segment, targets, held", [
+    ("10.20.0.0/24", ["10.20.0.0/16"], True), ("10.20.0.9/24", ["10.20.0.0/24"], True), ("10.20.0.5", ["10.20.0.0/24"], True),
+    ("::ffff:10.20.0.0/120", ["10.20.0.0/24"], True), ("App.Example.Test.", ["app.example.test"], True), ("10.20.0.0/24.", ["10.20.0.0/24"], True),
+    ("10.20.0.0/24", ["2001:db8::/32"], False), ("10.20.0.0/24", ["10.20.0.0/25", "10.20.0.128/25"], False), ("10.20.0.0/24", [7, None], False),
+    ("10.20.0.0/24", "10.20.0.0/24", False), (7, ["10.20.0.0/24"], False), ("fe80::1%eth0", ["fe80::/10"], False),
+    # A dotted capital I lowers to an ASCII letter: neither side is read past ASCII, as the gate reads neither.
+    ("l\u0130on.test", ["li\u0307on.test"], False),
+])
+def test_a_segment_is_held_by_one_entry_alone_as_the_gate_reads_it(segment, targets, held):
+    assert scope.segment_held(segment, targets) is held
+
+
+@pytest.mark.parametrize("daemon_id", [None, "", 7, "an id", "a" * 129, "sensor\n1"])
+def test_a_sensor_that_names_no_daemon_id_is_refused_at_signing(lab, keys, daemon_id):
+    # Failed before: a sensor was found by its docker context's name alone, so a context
+    # pointed at another machine recorded there under the same approval.
+    with_capture(lab, [{**SENSOR, "daemon_id": daemon_id} if daemon_id is not None else {k: v for k, v in SENSOR.items() if k != "daemon_id"}], [CONSENT])
+    assert refused_at_signing(lab, keys) == (
+        '<scope>: capture sensor "sensor-a" names no daemon_id, the id its Docker daemon gives itself, so nothing ties the sensor\'s name to its '
+        "machine; write what docker --context <the sensor's name> info --format {{.ID}} prints and sign the scope again")
+
+
+def test_a_sensors_daemon_id_has_the_shape_the_harness_reads_an_id_in():
+    from knight import container
+
+    shown = json.loads((EXAMPLE.parents[2] / "config/schemas" / "scope.schema.json").read_text(encoding="utf-8"))
+    row = shown["$defs"]["scope"]["properties"]["capture_sensors"]["items"]["properties"]["daemon_id"]
+    assert scope.SENSOR_DAEMON_ID.pattern == container.DAEMON_ID.pattern and row["pattern"] == f"^{container.DAEMON_ID.pattern}$"
+    assert "daemon_id 'sensor-1'" in scope.summary({"capture_sensors": [SENSOR]})
+
+
+def test_verify_refuses_a_hand_signed_sensor_named_for_a_built_in_daemon_at_the_schema_check(lab, keys):
+    with_capture(lab, [dict(SENSOR, name="lanes")], [CONSENT])
+    pairfix.sign_scope_file(lab, keys[0])
+    with pytest.raises(scope.ScopeError, match=r"does not match the scope schema: .*capture_sensors\[0\]\.name"):
+        scope.verify(lab, keys[1])
+
+
+def test_the_summary_of_a_first_128_bytes_segment_says_short_messages_and_logins_are_kept_whole():
+    doc = yaml.safe_load(EXAMPLE.read_text())["scope"]
+    consents = [CONSENT, {"segment": "10.20.1.0/24", "owner_consent_ref": "consent-2", "keep": "full"},
+                {"segment": "10.20.2.0/24", "owner_consent_ref": "consent-3"}]
+    shown = scope.summary(dict(doc, capture=SEGMENTS + ["10.20.2.0/24"], capture_sensors=[SENSOR], capture_consent=consents))
+    assert "capture sensors 'sensor-a' (host '10.20.0.2', daemon_id 'sensor-1', interface 'eth1', segments " in shown
+    kept = ("keeps the first 128 bytes of each packet, which keep short messages whole: FTP, POP3 and IMAP logins, "
+            "SMTP AUTH PLAIN, telnet keystrokes and a short Basic header")
+    assert f"capture consent '10.20.0.0/24' (owner consent 'consent-2026-10-13', {kept})" in shown
+    assert "'10.20.1.0/24' (owner consent 'consent-2', keeps whole packets)" in shown
+    assert f"'10.20.2.0/24' (owner consent 'consent-3', {kept}, the default)" in shown
+    assert "capture sensors" not in scope.summary(doc) and "capture consent" not in scope.summary(doc)
+
+
+# A cloud subject names one provider, its account, tenant or organization id, the one host its read reaches
+# and the test account whose credential reads it. Each test below failed before the schema's cloud_subjects block,
+# scope.cloud_subject_problem and the summary's row: sign signed any such block, unread, and verify refused it only as a
+# field the schema did not know.
+CLOUD = {"provider": "github", "id": "example-org", "host": "api.github.com", "account": "gh-reader"}
+
+
+@pytest.fixture
+def cloud_admin(tmp_path, monkeypatch):
+    """The administrator's file, standing in for a root-owned one (as tests/test_ranges.py's `admin`), listing the cloud
+    subjects the tests below sign: sign refuses a subject it does not list."""
+    folder = tmp_path / "etc-knight"
+    folder.mkdir(mode=0o755)
+    path = folder / "knight.toml"
+    path.write_text('[internal]\ncloud_subjects = ["github:example-org", "github:another.org_2"]\n')
+    monkeypatch.setattr(passkey, "admin_path", lambda: path)
+    monkeypatch.setattr(passkey, "ROOT_UID", os.getuid())
+    return path
+
+
+# The test account a cloud subject's row names, one of the scope's accounts: a
+# cloud_token of the row's provider, which names no target.
+CLOUD_READER = {"id": "gh-reader", "provider": "github", "role": "reader", "credential_ref": "gh-reader-key", "credential_kind": "cloud_token"}
+
+
+def cloud_doc(lab, *rows, accounts=(CLOUD_READER,)):
+    """The lab scope with `rows` as its cloud_subjects and `accounts` as its accounts, written back to `lab`."""
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["cloud_subjects"] = list(rows)
+    doc["scope"]["accounts"] = list(accounts)
+    lab.write_text(yaml.safe_dump(doc))
+    return doc["scope"]
+
+
+@pytest.mark.parametrize("row, words", [(dict(CLOUD, account="nobody"), "cloud_subjects[0].account"), (dict(CLOUD, id="not-on-the-list"), "cloud_subjects")],
+                         ids=["unsound", "not the administrator's"])
+def test_the_sign_command_refuses_a_cloud_row_before_it_shows_a_summary(lab, keys, capsys, monkeypatch, cloud_admin, row, words):
+    # Failed before: the command's own first check named neither cloud check, so it printed the summary the signer reads, asked
+    # for the passkey, and only then did scope.sign refuse the scope (as the capture block's, above).
+    cloud_doc(lab, row)
+    asked = []
+    monkeypatch.setattr(cli, "_signer", asked.append)
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    out, err = capsys.readouterr()
+    assert out == "" and asked == [] and words in err
+    assert not scope.signature_path(lab).exists()
+
+
+def test_a_cloud_subject_names_one_provider_one_host_and_one_test_account(lab, keys, cloud_admin):
+    cloud_doc(lab, CLOUD, dict(CLOUD, id="Another.Org_2"))
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
+    assert verified["cloud_subjects"] == [CLOUD, dict(CLOUD, id="Another.Org_2")]
+    assert ("cloud subjects 'example-org' (provider 'github', host 'api.github.com', account 'gh-reader'), 'Another.Org_2' (provider"
+            " 'github', host 'api.github.com', account 'gh-reader')") in scope.summary(verified)
+
+
+CLOUD_FAULTS = [
+    (dict(CLOUD, extra="x"), "cloud_subjects[0] holds a key outside provider, id, host and account, or lacks one of them", "unknown field 'extra'"),
+    ({k: v for k, v in CLOUD.items() if k != "host"}, "cloud_subjects[0] holds a key outside provider, id, host and account, or lacks one of them", "'host'"),
+    (dict(CLOUD, provider="aws"), "cloud_subjects[0].provider is not one Knight reads from one host: github", "provider"),
+    (dict(CLOUD, id="org with spaces"), "cloud_subjects[0].id is not 1 to 128 letters, digits, dots, hyphens and underscores", ".id"),
+    (dict(CLOUD, host="api.github.com/x"), "cloud_subjects[0].host is not one host name in lower case with no trailing dot", ".host"),
+    (dict(CLOUD, host="192.0.2.6"), "cloud_subjects[0].host is not one host name in lower case with no trailing dot", ".host"),
+    (dict(CLOUD, host="API.github.com"), "cloud_subjects[0].host is not one host name in lower case with no trailing dot", ".host"),
+    # The host is the provider's one host, so a row cannot point the lane at another public host.
+    (dict(CLOUD, host="victim.example.com"), "cloud_subjects[0].host is not the one host Knight reads its provider from: api.github.com", ".host"),
+    (dict(CLOUD, account="acct-x"), "cloud_subjects[0].account is not a test account id: 1 to 64 of a-z, 0-9, _ and -, not beginning acct-", ".account"),
+]
+
+
+@pytest.mark.parametrize("row, fault, at_verify", CLOUD_FAULTS)
+def test_a_cloud_subject_that_is_not_one_provider_one_host_and_one_account_is_refused(lab, keys, cloud_admin, row, fault, at_verify):
+    cloud_doc(lab, row)
+    brief_refused(lab, keys, fault, None if at_verify is None else "scope file.scope.cloud_subjects[0]")
+
+
+def test_a_cloud_subject_listed_twice_is_refused(lab, keys, cloud_admin):
+    # The gate gives a subject listed twice no host at all; sign and verify refuse it first.
+    cloud_doc(lab, CLOUD, dict(CLOUD))
+    brief_refused(lab, keys, "cloud_subjects[1].id repeats an earlier cloud subject's id")
+
+
+def test_a_cloud_subjects_block_that_is_no_list_is_refused(lab, keys, cloud_admin):
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["cloud_subjects"] = CLOUD
+    lab.write_text(yaml.safe_dump(doc))
+    brief_refused(lab, keys, "cloud_subjects is no list", "scope file.scope.cloud_subjects")
+
+
+# A row's account must be one of the scope's accounts. Failed before: sign signed a
+# row naming an account no entry of accounts held.
+def test_a_cloud_subject_whose_account_the_scope_does_not_list_is_refused(lab, keys, cloud_admin):
+    cloud_doc(lab, CLOUD, accounts=(dict(CLOUD_READER, id="someone-else", credential_ref="other-key"),))
+    brief_refused(lab, keys, "cloud_subjects[0].account is not the id of one of the scope's accounts")
+
+
+# The account that reads a cloud subject is a cloud_token of the subject's own provider, so a password, an SSH
+# key or a Caldera key of a host never reads one. Failed before: any listed account would do, of any kind.
+@pytest.mark.parametrize("reader", [dict(ADMIN, id="gh-reader"), dict(ADMIN, id="gh-reader", credential_kind="caldera_key"),
+                                    dict(ADMIN, id="gh-reader", credential_kind="ssh_key", ssh_user="tester")])
+def test_a_cloud_subject_whose_account_is_no_cloud_token_is_refused(lab, keys, cloud_admin, reader):
+    cloud_doc(lab, CLOUD, accounts=(reader,))
+    brief_refused(lab, keys, "cloud_subjects[0].account is not an account of credential_kind cloud_token for the row's provider")
+
+
+# A cloud_token belongs to a provider and to no target of the scope, so no call on a host can name it. sign
+# runs no schema check, so account_problem refuses each wrong shape in fixed words; verify refuses it at the schema.
+# Failed before: the schema knew no cloud_token and no provider, and required a target.
+CLOUD_TOKEN_SHAPE = ('accounts entry "gh-reader" is a cloud_token, which belongs to a provider and to no target: it names '
+                     "provider, one of github, and no target, signin or ssh_user; write it so and sign the scope again")
+PROVIDER_SHAPE = ('accounts entry "gh-reader" names a provider and is no cloud_token; an account of another kind belongs to a '
+                  "target of the scope, so name its target instead and sign the scope again")
+
+
+@pytest.mark.parametrize("reader, fault, at_verify", [
+    (dict(CLOUD_READER, target="juice-shop.lab.test"), CLOUD_TOKEN_SHAPE, "scope file.scope.accounts[0]: holds what the schema says it must not"),
+    (dict(CLOUD_READER, signin=ACCOUNT_SIGNIN), CLOUD_TOKEN_SHAPE, "scope file.scope.accounts[0]: holds what the schema says it must not"),
+    (dict(CLOUD_READER, ssh_user="tester"), CLOUD_TOKEN_SHAPE, "scope file.scope.accounts[0].credential_kind: must be 'ssh_key'"),
+    (dict(CLOUD_READER, provider="aws"), CLOUD_TOKEN_SHAPE, "scope file.scope.accounts[0].provider: 'aws' is not one of"),
+    (dict(CLOUD_READER, provider=["github"]), CLOUD_TOKEN_SHAPE, "scope file.scope.accounts[0].provider: expected string"),
+    ({k: v for k, v in CLOUD_READER.items() if k != "provider"}, CLOUD_TOKEN_SHAPE, "scope file.scope.accounts[0]: missing required field 'provider'"),
+    (dict(ADMIN, id="gh-reader", provider="github"), PROVIDER_SHAPE, "scope file.scope.accounts[0]: holds what the schema says it must not"),
+])
+def test_a_cloud_token_names_a_provider_and_every_other_account_a_target(lab, keys, reader, fault, at_verify):
+    lab.write_text(yaml.safe_dump(accounts_doc(reader)))
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value) == f"{lab}: {fault}"
+    assert not scope.signature_path(lab).exists()
+    signed_by_hand(lab, keys)
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.verify(lab, keys[1])
+    assert str(refused.value).startswith(f"{lab} does not match the scope schema: ") and at_verify in str(refused.value)
+
+
+def test_an_account_of_another_kind_still_needs_its_target(lab, keys):
+    accounts_hand_signed(lab, keys, {k: v for k, v in ADMIN.items() if k != "target"})
+    with pytest.raises(scope.ScopeError, match="accounts\\[0\\]: missing required field 'target'"):
+        scope.verify(lab, keys[1])
+
+
+def test_the_summary_shows_a_cloud_token_by_its_provider():
+    shown = scope.summary(SUMMARY_BASE | {"accounts": [CLOUD_READER]})
+    assert "test accounts 'gh-reader' ('reader') for provider 'github' with handle 'gh-reader-key', credential cloud_token" in shown, shown
+    # A malformed entry that names both shows both, so neither is signed unread.
+    both = scope.summary(SUMMARY_BASE | {"accounts": [dict(CLOUD_READER, target="juice-shop.lab.test")]})
+    assert "'gh-reader' ('reader') on 'juice-shop.lab.test' for provider 'github' with handle" in both, both
+
+
+# A provider compares organization names in any case. Failed before: two rows that
+# differ in case alone were signed as two subjects.
+def test_a_cloud_subject_listed_twice_by_letter_case_is_refused(lab, keys, cloud_admin):
+    cloud_doc(lab, CLOUD, dict(CLOUD, id="Example-Org"))
+    brief_refused(lab, keys, "cloud_subjects[1].id repeats an earlier cloud subject's id")
+
+
+# A subject the scope excludes or flags as a decoy is refused at sign. Failed before: sign signed it.
+@pytest.mark.parametrize("field", ["excluded", "flagged_decoys"])
+def test_a_cloud_subject_the_scope_excludes_or_flags_is_refused(lab, keys, cloud_admin, field):
+    doc = cloud_doc(lab, CLOUD)
+    whole = yaml.safe_load(lab.read_text())
+    whole["scope"][field] = list(doc.get(field, [])) + ["EXAMPLE-ORG"]
+    lab.write_text(yaml.safe_dump(whole))
+    brief_refused(lab, keys, "cloud_subjects[0].id is a subject the scope excludes or flags as a decoy")
+
+
+# Each cloud subject stands in the administrator's root-owned file, or sign
+# refuses the scope in plain words. Failed before: a signer listed any subject on their own word.
+def test_a_cloud_subject_the_administrators_file_does_not_list_is_refused_at_sign(lab, keys, cloud_admin):
+    cloud_doc(lab, dict(CLOUD, id="unlisted-org"))
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value) == (f"{lab}: cloud_subjects[0] is not in the administrator's [internal] cloud_subjects list, where "
+                                  f"each subject internal mode reads stands as provider:id{SIGN_AGAIN}")
+    assert not scope.signature_path(lab).exists()
+
+
+# Verify checks the rows' form alone, and the gate refuses each call against the list
+# as it is then (tests/test_ranges.py), so a scope whose subject leaves the list after the work still verifies, for its
+# report and its bundle. Failed before: verify refused it, so the finished work's later commands stopped.
+def test_a_scope_whose_cloud_subject_leaves_the_administrators_list_still_verifies(lab, keys, cloud_admin):
+    cloud_doc(lab, CLOUD)
+    scope.sign(lab, keys[0])
+    cloud_admin.write_text('[internal]\ncloud_subjects = ["github:another.org_2"]\n')
+    assert scope.verify(lab, keys[1])["cloud_subjects"] == [CLOUD]
+
+
+def test_a_cloud_subject_with_no_trustworthy_administrators_file_is_refused(lab, keys, cloud_admin):
+    cloud_admin.parent.chmod(0o777)
+    try:
+        cloud_doc(lab, CLOUD)
+        with pytest.raises(scope.ScopeError, match="needs the administrator's \\[internal\\] cloud_subjects list, which cannot be read"):
+            scope.sign(lab, keys[0])
+    finally:
+        cloud_admin.parent.chmod(0o755)

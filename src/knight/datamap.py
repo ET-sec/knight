@@ -63,7 +63,7 @@ ROWS: tuple[Row, ...] = (
         id='sealed-evidence',
         cls='A',
         where='H/engagements/<engagement>.noindex/evidence/<keyed name>, with .stream.*.part files beside it while a stream is written',
-        holds="tool output and standard error, framed members, the egress proxy's decrypted exchange log, ingested sensor alert files, the artifacts knight artifact add takes and the files knight artifact take brings in, OSINT detail and callback personal fields, sealed to the engagement's key",
+        holds="tool output and standard error, framed members, the egress proxy's decrypted exchange log, ingested sensor alert files, the artifacts knight artifact add takes and the files knight artifact take brings in, OSINT detail, callback personal fields and filled process checks, which name the people interviewed, sealed to the engagement's key",
         cap="container.MAX_OUTPUT per call for tool output, and the profile's proxy max_log_bytes (egress.MAX_LOG_BYTES at most) for a proxied call's exchange log, which bounds the framed Q and A bytes but not the 5 bytes of framing the Handle keeps per chunk, so the sealed object can run a few KiB over it; no total",
         lifetime='destroyed at close with the sealed store',
         gap='method 5',
@@ -349,7 +349,7 @@ ROWS: tuple[Row, ...] = (
         cls='C',
         where='operator path, outside the Knight home, from knight audit attempts --format csv --out',
         holds=('one row per call entry of the verified audit chain up to the pinned entry: time, lane, tool, profile,'
-               ' target, resolved and source address, technique ids, status, failure class and verdict, in plaintext'),
+               ' target, resolved and source address, technique ids, status, failure class, verdict and cloud subject, in plaintext'),
         cap='none',
         lifetime='kept by the operator; close cannot reach it',
         gap='method 11',
@@ -750,11 +750,12 @@ ROWS: tuple[Row, ...] = (
         id='gpgv-temp',
         cls='D',
         where='temp: a knight-gpgv- folder',
-        holds='a pinned keyring and a detached signature for gpgv',
+        holds='a pinned keyring and a detached signature, or a signed hash list and its text, for gpgv',
         cap='supply.MAX_ARTIFACT',
         lifetime='removed when the check ends',
         sites=(
             ('src/knight/supply.py', 'verify_openpgp'),
+            ('src/knight/supply.py', 'verify_openpgp_list'),
         ),
     ),
     Row(
@@ -818,8 +819,10 @@ ROWS: tuple[Row, ...] = (
         id='falco-alerts-temp',
         cls='D',
         where='temp: a knight-falco- folder, then the path lab.alerts is given, written owner only',
-        holds=("the lab's Falco alert file, copied out of its container: one record for each connection the lab target"
-               " accepted, with both addresses and the port, in plaintext"),
+        holds=("the lab's Falco alert file, copied out of its container: one record for each TCP connection a server on the lanes"
+               " daemon's kernel accepted on a port its five rules watch, 3000 (Juice Shop), 22 (the emulate host's and the Docker"
+               " host's own SSH server's among them), 3301 and 3302 (the two Grafanas) and 4369, 9100 and 5984 (CouchDB), with both"
+               " addresses and the port, in plaintext"),
         cap=('none on the temp copy, which docker compose cp writes whole before its size is checked; then'
              ' parse.FALCO_MAX_INPUT at the given path'),
         lifetime='the temp folder is removed when the copy ends; the copy at the given path is the caller\'s to remove',
@@ -979,6 +982,17 @@ ROWS: tuple[Row, ...] = (
         lifetime='removed by knight lab down, and by a knight lab up --https whose filler or services fail (lab._drop_https); replaced at each knight lab up --https',
         sites=(
             ('src/knight/lab.py', '_start_https'),
+        ),
+    ),
+    Row(
+        id='lab-emulate-keys',
+        cls='E',
+        where="ssh_host_ed25519_key and authorized_keys, 0600, in the Docker volume knight-lab-emulate (lab.EMULATE_VOLUME_NAME), a folder on the lanes daemon host's disk that the emulate-keys filler writes from the pipe _start_emulate gives it; and H/lab-emulate/id_ed25519 and host_ed25519.pub, 0600, in an owner-only folder",
+        holds="the lab emulate host's Ed25519 host key and the one authorized key line, made at knight lab up --emulate or a live test's lab.up(emulate=True), and the client's private key that line lets in with the host's public key line; lab keys only, for a test host that lets in no other key",
+        cap="one Ed25519 key in OpenSSH form and one key line each; lab/emulate-host/keys.sh reads 4096 bytes at most",
+        lifetime="removed by knight lab down --emulate (lab.stop_emulate) and by knight lab down, and by a start whose filler or host fails or is interrupted (lab._drop_emulate); replaced at each start",
+        sites=(
+            ('src/knight/lab.py', '_start_emulate'),
         ),
     ),
     Row(

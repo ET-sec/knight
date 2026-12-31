@@ -556,7 +556,7 @@ def test_a_function_the_decompiler_gave_no_answer_for_makes_the_export_say_in_pa
     for wrong in ("if (!decompiler.openProgram(currentProgram)) {", "if (System.nanoTime() - began > LOOK_SECONDS * 1_000_000_000L) {",
                   "if (!answer.decompileCompleted() || lost(function, answer)) {"):
         assert re.search(re.escape(wrong) + r"\n +return false;", answered), wrong
-    # The clock is asked before the search for the function around a jump, which takes time too (the same read).
+    # The clock is asked before the search for the function around a jump, which takes time too.
     assert answered.index("System.nanoTime() - began") < answered.index("UndefinedFunction.findFunctionUsingSimpleBlockModel(")
     assert answered.count("return false;") == 3 and answered.count("return true;") == 1 and "decompiler.dispose();" in answered
     # The mark is made in one place, behind that answer alone, and a script that failed made none.
@@ -624,7 +624,7 @@ def test_an_error_at_the_import_takes_the_mark_away_and_what_an_honest_file_has_
 
 
 def test_an_analyzer_with_a_dot_in_its_name_is_turned_off_like_any_other():
-    # The same read, F3. A dotted name is a setting only when what stands before a dot is a switch itself.
+    # A dotted name is a setting only when what stands before a dot is a switch itself.
     source = (EXPORT / "KnightAnalyzers.java").read_text(encoding="utf-8")
     assert "if (setting(name, names) || options.getType(name) != OptionType.BOOLEAN_TYPE) {" in source and 'name.contains(".")' not in source
     assert "if (names.contains(name.substring(0, dot))) {" in source

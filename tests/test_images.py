@@ -262,14 +262,14 @@ def _hash_before_the_wrapper(path):
     return digest.hexdigest()
 
 
-@pytest.mark.parametrize("folder", ["nmap", "naabu"])
+@pytest.mark.parametrize("folder", ["directory-paths", "kubescape", "nmap", "naabu", "tshark", "zeek"])
 def test_a_wrapper_change_changes_the_tag_of_an_opted_in_folder(tmp_path, folder):
     # zap-active joined for ZAP's API scan; test_zap_active_hashes_with_zaps_harden_py_staged
     # holds it to both the wrapper tree and its staged harden.py. re-identify joined to be handed its binary;
     # test_re_identify_is_wrapped_and_its_entrypoint_stays_the_tool holds its Dockerfile. ghidra
     # joined the same way; tests/test_ghidra_folder.py holds its Dockerfile. rea joined with its
     # profile; tests/test_rea_folder.py holds its Dockerfile to ghidra's.
-    assert set(images.WRAPPED) == {"nmap", "naabu", "zap-active", "re-identify", "ghidra", "rea"}
+    assert set(images.WRAPPED) == {"nmap", "naabu", "zap-active", "re-identify", "ghidra", "directory-paths", "tshark", "zeek", "rea", "kubescape"}
     _wrapped_repo(tmp_path, folder)
     before, tag = images.source_sha256(folder, tmp_path), images.tag(folder, tmp_path)
     # The wrapper's files hash as paths under wrapper/ in the folder's own encoding: the bytes of a folder that held
@@ -1791,7 +1791,7 @@ NET_REFUSED = (r"^image builds on knight-net are refused: its images come from k
 def test_every_build_on_knight_net_is_refused_and_names_the_export(tmp_path, monkeypatch):
     # knight-net runs under the run profile with no internet, and BuildKit fetches what a hostile registry names, so no
     # image is ever built there: neither one a call finds missing, nor an install, nor a bake. An image the build
-    # phase loaded, under its tag and label, is used as it is (D-new 3).
+    # phase loaded, under its tag and label, is used as it is.
     _bake_box(tmp_path)
     full = images.source_sha256("box", tmp_path)
     net = daemons.Daemon("knight-net", NET_DAEMON)
@@ -2402,7 +2402,14 @@ def test_the_wrapper_probe_builds_the_wrapper_as_nmap_and_naabu_do_and_the_raise
     alpine = next(line for line in scout.splitlines() if line.startswith("- **Alpine packages.**"))
     for bullet in (builder, alpine):
         assert "`tests/live/images/wrapper-probe/Dockerfile`" in bullet, f"the raise step {bullet[:40]!r} does not name the wrapper probe's Dockerfile"
-    assert "the eight `FROM` lines name one image" in builder
+    assert "the fifteen `FROM` lines that [maintenance.md](../maintenance.md#refreshing-the-builder-digest) lists name one image" in builder
+    # The page lists every one of them, counted from the files, and all name one image by its digest.
+    page = (REPO / "docs" / "maintenance.md").read_text(encoding="utf-8")
+    (listed,) = [line for line in page.splitlines() if line.startswith("One `golang` builder image, pinned by digest,")]
+    files = [*sorted((REPO / "containers").glob("*/Dockerfile")), REPO / "tests/live/images/wrapper-probe/Dockerfile"]
+    froms = [(f, line) for f in files for line in f.read_text(encoding="utf-8").splitlines() if line.startswith("FROM golang:")]
+    assert len(froms) == 15 and "fifteen `FROM` lines" in listed and len({line.split(" AS ")[0] for _f, line in froms}) == 1
+    assert not [f for f, _line in froms if f"`{f.relative_to(REPO).as_posix()}`" not in listed]
     assert "`containers/zap-active/Dockerfile`" in builder and "`containers/re-identify/Dockerfile`" in builder
     assert "`containers/ghidra/Dockerfile`" in builder and "`containers/rea/Dockerfile`" in builder
 
@@ -2612,14 +2619,16 @@ def test_the_build_and_the_image_id_inspect_keep_their_options_inside_the_wrappe
                                                                                    "check", "env"}
 
 
-# --- The images knight-net loads, exported from the lanes daemon (D-new 3) ---------------------
+# --- The images knight-net loads, exported from the lanes daemon ---------------------
 # Both tests below failed before their change: images.py had no net_images and no export_net, and knight net took no
 # images export.
 
 def _net_profile_images():
-    """What the profiles name, read straight from the files: each web profile's image, and the resolver's."""
+    """What the profiles name, read straight from the files: each web profile's image, each identity exploit class
+    profile's, and the resolver's."""
     named = []
-    for path in sorted((REPO / "profiles" / "web").glob("*.yaml")) + [REPO / "profiles" / "scout" / "nmap.yaml"]:
+    identity = [p for p in sorted((REPO / "profiles" / "identity").glob("*.yaml")) if yaml.safe_load(p.read_text())["class"] == "exploit"]
+    for path in sorted((REPO / "profiles" / "web").glob("*.yaml")) + identity + [REPO / "profiles" / "scout" / "nmap.yaml"]:
         doc = yaml.safe_load(path.read_text())
         named.append(("build", doc["build"]) if "build" in doc else ("image", doc["image"]))
     return named
@@ -2635,8 +2644,11 @@ def test_the_net_image_list_is_every_web_profiles_image_the_guard_and_the_resolv
     # The debut web tools, the replay that confirms a finding, nmap that resolves a lab name, the egress guard, and the
     # out-of-memory (OOM) holder (OOM-FC) every call that carries an id runs its tool under.
     assert {name for kind, name in listed if kind == "build"} >= {"zap", "crawler", "replay", "nmap", "guard"}
-    # No scout or osint image reaches knight-net: only web calls run there.
+    # No scout or osint image reaches knight-net: only web calls and identity exploit calls run there.
     assert not {name for _, name in listed} & {"naabu", "osint"}
+    # jwt_tool's live profile runs on knight-net alone, so its image is loaded
+    # there. Failed before: the list read profiles/web alone.
+    assert ("build", "jwt_tool") in listed
 
 
 def _lanes_holds(monkeypatch, names, saved):
@@ -3768,8 +3780,7 @@ def test_a_folder_that_moved_after_the_call_was_bound_is_refused_on_knight_re_be
 
 def test_a_third_party_image_on_knight_re_is_held_to_its_install_record_too(tmp_path, monkeypatch):
     # The manifest and knight-re agree, but this machine never installed the tool at this hash, so nothing runs.
-    _bake_box(tmp_path)
-    (tmp_path / "containers/box" / "tool.lock").write_text("tool: box\n")
+    (_bake_box(tmp_path) / "tool.lock").write_text("tool: box\n")
     assert images.third_party("box", tmp_path)
     full, wanted = _re_box(monkeypatch, tmp_path)
     _re_holds(monkeypatch, wanted, held=IMAGE_ID, label=full)

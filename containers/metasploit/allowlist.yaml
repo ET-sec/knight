@@ -1,0 +1,36 @@
+# The Metasploit modules Knight's driver may check. The driver sends module.check
+# alone: no module here is ever run, and the driver has no way to run one.
+#
+# The entry rule. A module enters only with the line that its check reads the target and changes nothing on
+# it, written against the module's source at the hash below; the driver refuses to start when the image's source
+# differs. A module whose check changes the target does not enter, whatever its family.
+#
+# Families are a closed set: `families` is the fixed list the driver holds, with the one family in use,
+# and each module names one of them. A family joins the list only with a module that needs it, in its own commit.
+#
+# The ports. rport is where the check connects first; dist_port is the one further port the check may reach. The
+# module has no option for the second port and connects to every port the target's port mapper names, so the call's
+# network pin, in the later half, admits exactly these two ports and a reply naming any other is refused at connect.
+#
+# source_sha256 is the module file's SHA-256 at the upstream release tag 6.5.14, the same line as in upstream.sha256;
+# it never comes from the image.
+format: knight-metasploit-allowlist/1
+families:
+  - default_credential
+modules:
+  # The lab's CouchDB service: CouchDB 3.2.1, CVE-2022-24706 (on the Known Exploited Vulnerabilities list).
+  - ref: exploit/multi/http/apache_couchdb_erlang_rce
+    mode: check
+    family: default_credential
+    source_sha256: 5cc187043cffddae85e6d5b7af03da30f8403889c408ae20256d2a5763b72472
+    ports:
+      rport: the Erlang port mapper (EPMD, 4369 by default); the check asks it for couchdb's node and reads its port
+      dist_port: the Erlang distribution port the port mapper names (9100 in the lab); the check completes the handshake there
+    reviewer: >-
+      Read in 6.5.14 at the release tag: check only completes the Erlang distribution handshake with the former
+      default cookie 'monster' and sends no command. It sends the port mapper (RPORT) one name request, then connects
+      to every port the port mapper names, in turn. On each, retry_until_truthy resends the name message with a
+      doubling backoff for up to 60 s until a challenge comes back, then the check sends one challenge reply.
+      compile_cmd and execute_command, which send a command, are reached from exploit alone. A Vulnerable check holds
+      a signed-in distribution channel open until the container ends. The module has no option for the distribution
+      port, so the later network pin admits only RPORT and the typed distribution port (plan-r3, L1).

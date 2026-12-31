@@ -73,9 +73,12 @@ def test_a_key_file_no_row_names_fails(check):
     assert check() == ["config/supply/keys/extra.asc: no row in config/supply/trust.yaml names it"]
 
 
-def test_a_third_party_tool_with_a_build_folder_and_no_row_fails(check):
-    rows(check.root, lambda r: r.remove(next(row for row in r if row["tool"] == "naabu")))
-    assert check() == [f"{TABLE}: naabu is a third-party tool Knight builds from containers/naabu/ and has no trust row"]
+# nuclei names its build folder containers/nuclei/, so its gosumdb row is held
+# as naabu's is.
+@pytest.mark.parametrize("tool", ["naabu", "nuclei"])
+def test_a_third_party_tool_with_a_build_folder_and_no_row_fails(check, tool):
+    rows(check.root, lambda r: r.remove(next(row for row in r if row["tool"] == tool)))
+    assert check() == [f"{TABLE}: {tool} is a third-party tool Knight builds from containers/{tool}/ and has no trust row"]
 
 
 def test_a_row_for_a_tool_the_catalog_does_not_list_as_third_party_fails(check):
@@ -116,8 +119,8 @@ def test_a_proposed_tools_install_without_a_day_or_the_words_of_its_yes_fails(ch
         return [e for e in errors if "PROPOSED_AGREED" in e]
 
     assert said() == []
-    monkeypatch.setattr(check.mod.supply, "PROPOSED_AGREED", {"invoke-atomic": ("", "", ""), "nmap": ("2026-12-22", "the owner said yes", "a test")})
-    assert len(said()) == 2 and [sum(tool in e for e in said()) for tool in ("nmap", "invoke-atomic")] == [1, 1]
+    monkeypatch.setattr(check.mod.supply, "PROPOSED_AGREED", {"ffuf": ("", "", ""), "nmap": ("2026-12-22", "the owner said yes", "a test")})
+    assert len(said()) == 2 and [sum(tool in e for e in said()) for tool in ("nmap", "ffuf")] == [1, 1]
 
 
 def test_a_line_of_the_maintainers_order_that_opens_nothing_or_holds_other_bytes_fails(check, monkeypatch):
@@ -420,7 +423,7 @@ def before_entry(step: str) -> str:
     ("jwt_tool", JWT_SHAPE.replace("RUN --network=none mkdir", "COPY --parents src/abc.tar.gz /tmp/\nRUN --network=none mkdir"), "or --parents"),
     ("ghidra", GHIDRA_SHAPE.replace("ADD --checksum=sha256:" + "a" * 64 + " https://github.com/example/ghidra.zip", "COPY --from=docker.io/lab/zips@sha256:" + "b" * 64 + " /ghidra.zip")
      .replace("COPY gradle", "COPY ghidra.zip /tmp/\nCOPY gradle", 1), "COPY puts ghidra.zip of the folder at /tmp/ghidra.zip"),
-    # M5: upstream's source stood under /opt/knight, where a file of the folder may always land.
+    # Upstream's source stood under /opt/knight, where a file of the folder may always land.
     ("jwt_tool", JWT_SHAPE.replace("-C /opt/jwt_tool", "-C /opt/knight/jwt").replace("ENTRYPOINT", "COPY fix.py /opt/knight/jwt/jwt_tool.py\nENTRYPOINT"), "RUN hands a file of the folder to tar"),
     ("jwt_tool", JWT_SHAPE.replace("-C /opt/jwt_tool", "-C/opt/knight/jwt"), "RUN hands a file of the folder to tar"),
     ("jwt_tool", before_entry("RUN --network=none mkdir /opt/knight/jwt && cd /opt/knight/jwt && jar xf /tmp/abc.zip"), "RUN hands a file of the folder to jar"),

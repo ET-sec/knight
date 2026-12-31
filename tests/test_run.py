@@ -1,4 +1,5 @@
 import ast
+import contextlib
 import copy
 import dataclasses
 import errno
@@ -34,6 +35,7 @@ import dns.rcode
 import dns.rdatatype
 import pytest
 import yaml
+import stockexploit
 from opabin import needs_opa
 
 import conftest
@@ -41,6 +43,7 @@ import dockerargv
 import dockercli
 import dockerinfo
 import fakebackend
+import jwtline
 import sealed
 from fakedns import R1, R2, World
 from test_binding import read_from, reclassed, set_entry
@@ -48,6 +51,7 @@ from test_images import as_subprocess_gives
 from flushes import Flushes
 from sandbox_fixtures import probes, reports
 from knight import approval, audit, authorize, binding, cli, container, credential, daemons, dispatch, doctor, failure, findings, graph, guard, observe, osint, output, parse, parsers, profile, records, run, scope, keystore, frames, loot, modelpipe, sandbox, toolkey, wire, egress, lab, layout, paths
+from knight.verify import identity
 from test_observe import inflight_writes
 from test_records import MARKER_NOTES, PLAIN_NOTES
 
@@ -413,7 +417,7 @@ def test_the_fake_docker_fails_the_test_on_a_command_it_does_not_know():
 
 
 def test_the_fake_docker_reads_a_kill_past_a_daemon_flag():
-    # Slice 3.2 names the daemon before every subcommand, so the fake reads the subcommand where docker does.
+    # Knight names the daemon before every subcommand, so the fake reads the subcommand where docker does.
     killed = FakeDocker()(["/usr/bin/docker", "--host", "unix:///knight-test/docker.sock", "kill", "knight-000000000003"])
     assert killed.returncode == 0 and killed.stdout == b""
 
@@ -953,7 +957,7 @@ def test_a_caller_cannot_set_replay_of(verified, home, docker, monkeypatch):
     assert "replay_of" not in scan.call
 
 
-# Slice 3.4/2: the harness sets exec_sha256 and drops a caller's value for every field only it may set.
+# The harness sets exec_sha256 and drops a caller's value for every field only it may set.
 FORGED = {"exec_sha256": "f" * 64, "isolation": "none", "network_mode": "host", "effective_class": "free", "artifact_proofs": [{"sha256": "0" * 64}]}
 
 
@@ -1012,7 +1016,7 @@ def test_the_gate_is_asked_with_profile_gate_fields_and_the_artifacts_proofs(ver
     assert "artifact" not in result.call and "artifact" not in sealed.body(result.record)["call"]
 
 
-# Slice 3.7a: gate.ask works out the IPv4 addresses an IPv6 address carries, so the harness drops a caller's value
+# Gate.ask works out the IPv4 addresses an IPv6 address carries, so the harness drops a caller's value
 # before the gate, the run record or a dry run sees it.
 def test_a_callers_embedded_field_never_reaches_the_record(verified, home, docker, monkeypatch):
     asked = []
@@ -1027,7 +1031,7 @@ def test_a_callers_embedded_field_never_reaches_the_record(verified, home, docke
     assert dry.status == "dry_run" and not forged.keys() & dry.call.keys()
 
 
-# M5 PR1 1.1: the model endpoint an ai lane call reaches is the signed scope's, named by the harness, never by the call
+# The model endpoint an ai lane call reaches is the signed scope's, named by the harness, never by the call
 # author. The gate allows an endpoint-bound tool's call only with that id.
 ENDPOINT = {"id": "assistant", "target": "juice-shop.lab.test", "provider": "lab", "provider_risk_accepted": True, "port": 8080, "path": "/v1/chat", "shape": "rest_json"}
 GARAK = {"engagement": "lab-001", "run_id": "g1", "lane": "ai", "tool": "garak", "profile": "fixed-probes", "target": "juice-shop.lab.test", "inputs": {}}
@@ -1063,7 +1067,7 @@ def test_zero_or_several_matching_endpoints_leave_the_id_unset(verified, home, d
     assert "ai_endpoint" not in result.call
 
 
-# M5 PR4 4.1: the MCP server a lane mcp call reaches is the signed scope's, named by the harness from the call's target
+# The MCP server a lane mcp call reaches is the signed scope's, named by the harness from the call's target
 # and egress_port, never by the call author. The gate allows a lane mcp call only with that id.
 MCP_SERVER = {"id": "ledgerline", "target": "juice-shop.lab.test", "scheme": "http", "port": 8080, "path": "/mcp", "transport": "streamable_http"}
 INSPECT = {"engagement": "lab-001", "run_id": "m1", "lane": "mcp", "tool": "mcp-scan", "profile": "inspect", "target": "juice-shop.lab.test", "inputs": {"port": 8080}}
@@ -1130,6 +1134,76 @@ def test_zero_or_several_matching_servers_leave_the_id_unset(verified, home, doc
     assert result.status == "refused" and "mcp_server" not in result.call and result.reasons == [run.NO_MCP_SERVER]
 
 
+# The gate is told a call is an adversary profile's step by the plan the chain records
+# and by nothing a caller sends. Failed before: there was no planned_as and no actor_step.
+@needs_opa
+def test_actor_step_is_set_from_the_recorded_plan_and_a_callers_value_is_dropped(verified, home, docker, monkeypatch):
+    from knight import decision, gate, plan
+
+    doc = plan.make("lab-001", verified[3], verified[2])
+    entry = decision.record_plan(doc, "p.json")
+    ordinary, actors_plan = doc["sha256"], "c" * 64
+    held = entry["data"] | {"sha256": actors_plan, "inputs": entry["data"]["inputs"] | {"emulation": {"actor": {}, "allowlist": []}}}
+    audit.append("lab-001", decision.PLAN, held)
+    asked = []
+    monkeypatch.setattr(gate, "ask", lambda call, *a, **k: asked.append(call) or gate.Decision(False, ["stop here"]))
+
+    def marks(**call):
+        asked.clear()
+        run.execute({**SCAN, **call}, verified[0], verified[2])
+        ((seen),) = asked
+        return seen.get("planned"), seen.get("actor_step")
+
+    assert marks(run_id="r1", actor_step=True) == (None, None)
+    assert marks(run_id="r2", plan_sha256=ordinary, rank=1, actor_step=True) == (True, None)
+    assert marks(run_id="r3", plan_sha256=actors_plan, rank=1) == (True, True)
+    assert marks(run_id="r4", plan_sha256=actors_plan, rank=1, actor_step=False) == (True, True)
+
+
+# The mark run.py sets and the rule gate.rego holds are one word: the real gate answers a call the run loop marked.
+@needs_opa
+@pytest.mark.parametrize("actors_plan", [True, False])
+def test_the_real_gate_refuses_an_actors_planned_exploit_call_that_level_autonomous_would_run(verified, home, docker, monkeypatch, actors_plan):
+    from knight import decision
+
+    sealed.key("lab-001")
+    inputs = {"scope_sha256": "a" * 64} | ({"emulation": {"actor": {}, "allowlist": []}} if actors_plan else {})
+    audit.append("lab-001", decision.PLAN, {"sha256": "c" * 64, "inputs": inputs, "candidates": []})
+    signed = dict(verified[0], ai_endpoints=[ENDPOINT], autonomy={"level": "autonomous"})
+    call = dict(GARAK, profile="harmful-content", inputs={"port": 8080, "probes": "dan"}, plan_sha256="c" * 64, rank=1)
+    result = run.execute(call, signed, verified[2])
+    said = [r for r in result.reasons if "runs an exploit step of an adversary profile" in r]
+    assert result.status == "refused"
+    # The marked call is refused at the gate, before anything starts. The control's plan is no profile's: the gate has
+    # nothing to say of an actor, and another check refuses the call.
+    if actors_plan:
+        assert docker.calls == []
+    assert bool(said) is actors_plan and result.gate_refused is actors_plan, result.reasons
+
+
+def test_a_plan_the_chain_cannot_vouch_for_or_does_not_hold_reads_as_an_actors(home, monkeypatch):
+    ref = {"sha256": "c" * 64, "rank": 1}
+
+    def chain(*entries):
+        monkeypatch.setattr(audit, "entries", lambda engagement: list(entries))
+        return run.planned_as("lab-001", ref)
+
+    def recorded(data):
+        return {"kind": "plan", "data": {"sha256": ref["sha256"]} | data}
+
+    # A plan no entry records yet: it may be recorded before the claim is checked, and the mark is read once, here.
+    assert chain() == {"planned": True, "actor_step": True}
+    assert chain(recorded({"inputs": {"scope_sha256": "a" * 64}})) == {"planned": True}
+    for data in ({}, {"inputs": None}, {"inputs": {"emulation": {}}}, {"inputs": {"emulation": {"actor": {"id": "x"}}}}):
+        assert chain(recorded(data)) == {"planned": True, "actor_step": True}, data
+    for error in (audit.AuditError("broken"), OSError("gone")):
+        def unreadable(engagement, error=error):
+            raise error
+
+        monkeypatch.setattr(audit, "entries", unreadable)
+        assert run.planned_as("lab-001", ref) == {"planned": True, "actor_step": True}
+
+
 def test_run_and_admission_drop_the_same_harness_fields():
     # One tuple in run.py names the fields only the harness sets; run._execute drops a caller's value of each and the
     # queue drops the same ones, so a field added for one cannot be missed by the other.
@@ -1137,10 +1211,10 @@ def test_run_and_admission_drop_the_same_harness_fields():
 
     from knight import admission
 
-    assert run.HARNESS_ONLY == ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy",
-                                "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach", "canary",
-                                "api_definition", "api_methods", "api_values", "api_sha256", "api_scheme", "api_map_scripts", "api_map_pages",
-                                "host_platform")
+    assert run.HARNESS_ONLY == ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "caldera_server", "daemon",
+                                "egress_proxy",
+                                "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach", "canary", "host_platform",
+                                "api_definition", "api_methods", "api_values", "api_sha256", "api_scheme", "api_map_scripts", "api_map_pages", "actor_step", "module_family")
     assert admission.HARNESS_FIELDS == (*run.HARNESS_ONLY, *run.gate.EMBEDDED_FIELDS, *run.EXEC_FIELDS)
     # run._execute's one discard reads the tuple by name and spells out no field of it.
     (dropped,) = [n for n in ast.walk(ast.parse(inspect.getsource(run._execute))) if isinstance(n, ast.DictComp) and ast.unparse(n.generators[0].iter) == "call.items()"]
@@ -1149,7 +1223,7 @@ def test_run_and_admission_drop_the_same_harness_fields():
     assert not {n.value for n in names if isinstance(n, ast.Constant)} & set(run.HARNESS_ONLY)
 
 
-# M5 PR2 2.1: an objective_ref input names an objectives entry of the signed scope by id, and the harness fills
+# An objective_ref input names an objectives entry of the signed scope by id, and the harness fills
 # {ai.objective} with that entry's text as one whole argument; a profile that plants fills its title and body from the
 # scope's one canary entry for the call's endpoint, and the call carries that entry's id in a field only the harness
 # sets. Failed before: no objective_ref type, no such slot, and nothing that resolved an id.
@@ -1400,7 +1474,7 @@ def test_a_callers_daemon_never_reaches_the_record(verified, home, docker, monke
 
 
 def test_the_profiles_isolation_class_reaches_the_gate(verified, home, docker, tmp_path, monkeypatch):
-    # Slice 3.3: the gate judges the class the profile names against the catalog minimum, so both asks, before and
+    # The gate judges the class the profile names against the catalog minimum, so both asks, before and
     # after the name lookup, carry it; the caller's value is still replaced, and the call, the record and the claim
     # keep no class of their own.
     root = tmp_path / "repo"
@@ -1430,6 +1504,835 @@ def test_the_profiles_isolation_class_reaches_the_gate(verified, home, docker, t
     assert result.reasons == [container.UNGUARDED_GVISOR], result.reasons
 
 
+def test_a_capture_calls_sensor_and_keep_reach_the_gate(verified, home, docker, monkeypatch):
+    # The gate runs a capture call only on the sensor the signed scope names for its segment, with a consent
+    # covering its keep word, so both asks carry the sensor the call's inputs name and its keep word, as sensor_ref and
+    # keep. They come from the inputs alone: a field beside them never stands in, and one that is missing or no text is
+    # None, which the gate refuses. A call outside the capture lane carries neither.
+    plain = SimpleNamespace(data={}, isolation=None)
+    call = {"lane": "capture", "tool": "tshark", "inputs": {"sensor": "sensor-a", "keep": "first_128_bytes"},
+            "sensor_ref": "sensor-z", "keep": "full"}
+    assert run.gate_fields(plain, call) == {"sensor_ref": "sensor-a", "keep": "first_128_bytes"}
+    for inputs in ({}, {"sensor": 7, "keep": ["full"]}, "sensor-a", None):
+        assert run.gate_fields(plain, dict(call, inputs=inputs)) == {"sensor_ref": None, "keep": None}, inputs
+    assert run.gate_fields(plain, {k: v for k, v in call.items() if k != "inputs"}) == {"sensor_ref": None, "keep": None}
+    assert run.gate_fields(plain, dict(call, lane="scout", tool="nmap")) == {}
+    isolated = SimpleNamespace(data={"isolation": "gvisor"}, isolation="gvisor")
+    assert run.gate_fields(isolated, call) == {"isolation": "gvisor", "sensor_ref": "sensor-a", "keep": "first_128_bytes"}
+    assert run.gate_fields(isolated, dict(call, lane="scout")) == {"isolation": "gvisor"}
+    # Both asks, before and after the name lookup, carry what gate_fields gives for the call.
+    asked = []
+    monkeypatch.setattr(run, "gate_fields", lambda prof, call: {"sensor_ref": "sensor-y", "keep": "full"})
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: asked.append(dict(call)) or run.gate.Decision(True, []))
+    run.execute(dict(SCAN), verified[0], verified[2])
+    assert len(asked) == 2 and "resolved_address" in asked[1], asked
+    assert [(seen["sensor_ref"], seen["keep"]) for seen in asked] == [("sensor-y", "full")] * 2
+
+
+def test_a_dry_runs_own_ask_carries_a_capture_calls_sensor_and_keep(monkeypatch):
+    # Failed before its fix: knight run --dry-run and the verifier's check before a plant each built the
+    # question by hand with the class alone, so the gate read a capture call as naming no sensor and the dry run printed
+    # a refusal the run itself would not meet. Both now ask with run.gate_fields, as the run loop does.
+    from knight import verifier
+
+    prover = SimpleNamespace(attach=lambda scope, target, artifact=None: scope)
+    for data, more in (({}, {}), ({"isolation": "gvisor"}, {"isolation": "gvisor"})):
+        monkeypatch.setattr(profile, "load", lambda lane, tool, data=data, **k: SimpleNamespace(
+            data=data, isolation=data.get("isolation"), tool_class="capture" if lane == "capture" else "scan"))
+        for ask in (cli._dry_ask, verifier._dry_gate):
+            asked = []
+            monkeypatch.setattr(run.gate, "ask", lambda call, s, asked=asked, **k: asked.append(dict(call)) or run.gate.Decision(True, []))
+            ask({"lane": "capture", "tool": "tshark", "target": "10.20.0.5", "inputs": {"sensor": "sensor-a", "keep": "full"}}, {}, prover)
+            (seen,) = asked
+            assert {k: seen.get(k) for k in ("sensor_ref", "keep", *more)} == {"sensor_ref": "sensor-a", "keep": "full", **more}, ask
+            asked.clear()
+            ask({"lane": "scout", "tool": "nmap", "target": "10.20.0.5", "inputs": {}}, {}, prover)
+            assert "sensor_ref" not in asked[0] and "keep" not in asked[0], ask
+
+
+# --- The run loop sends a capture call to its sensor -----------------------------------------------------
+# Each test below failed before: nothing filled a sensor's interface or a filter, every call ran on the lanes
+# daemon behind a guard, and a capture call was refused by the gate's daemon rule on every scope. These hold each helper
+# the loop calls; the whole call, from the scope to its record, is held once the capture profile is there (5.3).
+RECORDS = profile.Profile({**profile.load("scout", "nmap").data, "id": "tshark.capture", "lane": "capture", "tool": "tshark", "class": "capture"})
+CAPTURE_CALL = {"engagement": "lab-001", "run_id": "c1", "lane": "capture", "tool": "tshark", "target": "10.20.0.5",
+                "inputs": {"sensor": "sensor-a", "keep": "first_128_bytes"}}
+CAPTURE_SCOPE = {
+    "capture": ["10.20.0.0/24", "10.20.1.0/24"],
+    "capture_sensors": [{"name": "sensor-a", "host": "10.20.0.2", "daemon_id": "sensor-1", "interface": "eth1", "segments": ["10.20.0.0/24", "10.20.1.0/24"]}],
+    "capture_consent": [{"segment": "10.20.0.0/24", "owner_consent_ref": "c-1"}, {"segment": "10.20.1.0/24", "owner_consent_ref": "c-2", "keep": "full"}],
+    "excluded": [],
+}
+
+
+def _slots(call=CAPTURE_CALL, **change):
+    return run.capture_slots(RECORDS, call["inputs"], call, {**CAPTURE_SCOPE, **change})
+
+
+def test_a_capture_calls_interface_and_filter_come_from_the_signed_scope():
+    # The filter names the call's own segment alone: the sensor's second segment, whose owner agreed to more, is no part
+    # of this call. Neither word is read from the call, and any other profile gets neither.
+    assert _slots() == {"sensor.interface": "eth1", "sensor.filter": "(net 10.20.0.0/24) and not vlan"}
+    loud = dict(CAPTURE_CALL, interface="eth9", filter="tcp", sensor_ref="sensor-z")
+    assert _slots(loud) == _slots()
+    assert run.capture_slots(profile.load("scout", "nmap"), {}, SCAN, CAPTURE_SCOPE) == {}
+    # A segment written as one address, a range with host bits set, and an IPv6 one, each in the filter's one spelling.
+    for entry, target, want in (("10.20.0.5", "10.20.0.5", "net 10.20.0.5/32"), ("10.20.0.9/24", "10.20.0.5", "net 10.20.0.0/24"),
+                                ("2001:db8::/64", "2001:DB8::5", "net 2001:db8::/64")):
+        got = _slots(dict(CAPTURE_CALL, target=target), capture=[entry], capture_consent=[{"segment": entry}],
+                     capture_sensors=[dict(CAPTURE_SCOPE["capture_sensors"][0], segments=[entry])])
+        assert got["sensor.filter"] == f"({want}) and not vlan", entry
+
+
+def test_a_capture_leaves_out_the_traffic_of_an_excluded_address_wherever_it_lies():
+    # This test pinned the opposite, that an excluded address outside the segment needs no words, so
+    # every packet between such a host and one of the segment was recorded. An address of the other family crosses none. A
+    # range written as the IPv6 addresses that stand for IPv4 ones is the IPv4 range it stands for, as the gate reads it.
+    got = _slots(excluded=["10.20.0.7", "10.20.0.64/28", "192.0.2.0/24", "::ffff:10.20.0.32/125", "2001:db8::/32"])["sensor.filter"]
+    assert got == "(net 10.20.0.0/24) and not (net 10.20.0.32/29 or net 10.20.0.64/28 or net 10.20.0.7/32 or net 192.0.2.0/24) and not vlan"
+
+
+def test_a_capture_leaves_out_its_traffic_with_a_segment_whose_owner_agreed_to_less():
+    # Failed before: a packet between two segments was kept at the called one's word, so whole
+    # packets were kept of an owner who had agreed to 128 bytes, or to nothing.
+    a, b = CAPTURE_SCOPE["capture"]
+    whole = dict(CAPTURE_CALL, target="10.20.1.5", inputs={"sensor": "sensor-a", "keep": "full"})
+    left_out = f"(net {b}) and not (net {a}) and not vlan"
+    assert _slots(whole)["sensor.filter"] == left_out
+    none = [c for c in CAPTURE_SCOPE["capture_consent"] if c["segment"] == b]
+    assert _slots(whole, capture_consent=none)["sensor.filter"] == left_out
+    assert _slots(dict(whole, inputs=CAPTURE_CALL["inputs"]), capture_consent=none)["sensor.filter"] == left_out
+    # Both owners agreed to what this call keeps, so nothing is left out; a segment of the other address family crosses none.
+    assert _slots()["sensor.filter"] == f"(net {a}) and not vlan"
+    six = _slots(whole, capture=[b, "2001:db8::/64"], capture_consent=none)["sensor.filter"]
+    assert six == f"(net {b}) and not vlan"
+    # A listed name has no address to leave out, so the capture is refused while its consent is less.
+    with pytest.raises(profile.ProfileError) as refused:
+        _slots(whole, capture=[b, "host.example.com"], capture_consent=none)
+    assert str(refused.value) == run.CAPTURE_LESS_NAME.format(entry='"host.example.com"')
+
+
+def test_every_capture_filter_ends_by_leaving_out_tagged_frames():
+    # Failed before: on a port that carries several networks the kernel lifts a frame's tag before it
+    # filters, so the addresses alone would match another network that uses the same range. `vlan` moves where every later
+    # word reads, so it stands last, after the words in brackets it must not change.
+    for change in ({}, {"excluded": ["10.20.0.7"]}, {"capture_consent": CAPTURE_SCOPE["capture_consent"][:1]}):
+        said = _slots(**change)["sensor.filter"]
+        assert said.startswith("(") and said.endswith(") and not vlan") and said.count("vlan") == 1, said
+
+
+@pytest.mark.parametrize("entry", ["payments.example.com", "10.20.0.0/99", "10.20.0.7.", 7, None])
+def test_a_capture_is_refused_while_an_excluded_entry_has_no_address_to_leave_out(entry):
+    # Failed before: an excluded name was skipped, so that host's traffic, logins among it, was recorded.
+    with pytest.raises(profile.ProfileError) as refused:
+        _slots(excluded=["10.20.0.7", entry])
+    assert str(refused.value) == run.CAPTURE_EXCLUDED_NAME.format(entry=json.dumps(entry))
+    # The words name the entry and what to do about it, and no other profile is held to them.
+    assert "sign a scope for the capture alone, which excludes the host's addresses" in run.CAPTURE_EXCLUDED_NAME
+    assert run.capture_slots(profile.load("scout", "nmap"), {}, SCAN, {**CAPTURE_SCOPE, "excluded": [entry]}) == {}
+
+
+@pytest.mark.parametrize(("call", "change", "why"), [
+    ({"target": "host.example.com"}, {}, "CAPTURE_BY_NAME"),
+    ({"target": "10.99.0.5"}, {}, "NO_CAPTURE_SEGMENT"),
+    ({}, {"capture": ["10.20.1.0/24"]}, "NO_CAPTURE_SEGMENT"),
+    ({}, {"capture_consent": []}, "NO_CAPTURE_SEGMENT"),
+    ({}, {"capture_consent": None}, "NO_CAPTURE_SEGMENT"),
+    ({"inputs": {"sensor": "sensor-a", "keep": "full"}}, {}, "NO_CAPTURE_SEGMENT"),
+    ({}, {"capture_sensors": [dict(CAPTURE_SCOPE["capture_sensors"][0], segments=["10.20.1.0/24"])]}, "NO_CAPTURE_SEGMENT"),
+    ({}, {"capture_sensors": []}, "the capture sensor the call names is not one entry of the signed scope's capture_sensors, so it reaches no daemon"),
+    ({}, {"capture_sensors": [dict(CAPTURE_SCOPE["capture_sensors"][0], interface="any")]}, "CAPTURE_INTERFACE"),
+    ({}, {"capture_sensors": [dict(CAPTURE_SCOPE["capture_sensors"][0], interface="-")]}, "CAPTURE_INTERFACE"),
+], ids=["name", "off-segment", "unlisted", "no-consent", "null-consent", "keep-past-consent", "not-this-sensors", "no-sensor", "any", "dash"])
+def test_a_capture_call_the_scope_does_not_cover_gets_no_filter(call, change, why):
+    with pytest.raises(profile.ProfileError) as refused:
+        _slots(dict(CAPTURE_CALL, **call), **change)
+    assert str(refused.value) == getattr(run, why, why)
+
+
+@pytest.mark.parametrize("entry", ["10.20.0.0/24 or tcp", "fe80::1%eth0/64", "10.20.0.0/99", "net.example.com", "*", "", 7, None])
+def test_no_text_of_a_scope_entry_but_a_range_reaches_a_filter(entry):
+    assert run._range(entry) is None
+
+
+def test_whole_packets_are_kept_only_where_the_consent_says_full():
+    call = dict(CAPTURE_CALL, target="10.20.1.5", inputs={"sensor": "sensor-a", "keep": "full"})
+    # The other segment's owner agreed to the first 128 bytes alone, so its traffic with this one is left out.
+    assert _slots(call)["sensor.filter"] == "(net 10.20.1.0/24) and not (net 10.20.0.0/24) and not vlan"
+    # A consent for whole packets covers the first 128 bytes of each as well.
+    assert _slots(dict(call, inputs={"sensor": "sensor-a", "keep": "first_128_bytes"}))["sensor.filter"] == "(net 10.20.1.0/24) and not vlan"
+
+
+def test_a_capture_calls_record_says_it_ran_unguarded():
+    values = {**CAPTURE_CALL["inputs"], "stop_after": "duration:60"}
+    assert run.capture_facts(_slots(), values) == {"capture": {"sensor": "sensor-a", "interface": "eth1", "filter": "(net 10.20.0.0/24) and not vlan",
+                                                               "keep": "first_128_bytes", "guarded": False, "sensor_addresses": [],
+                                                               "sensor_addresses_from": run.SENSOR_ADDRESSES_STAND_IN}}
+    assert run.capture_facts({"target": "10.20.0.5"}, {}) == {}
+
+
+@pytest.fixture
+def sensor_addresses_read(monkeypatch):
+    """A stand-in, for tests only, for what the wrapper is to read at 4c: the sensor interface's own addresses, as a probe would
+    give them. Production names none until that probe (run.SENSOR_ADDRESSES_STAND_IN)."""
+    monkeypatch.setattr(run, "sensor_addresses", lambda slots, values: (["10.20.0.2", "fd00::2"], "test fixture"))
+
+
+def test_a_capture_record_names_the_sensor_interfaces_own_addresses_and_where_they_came_from(sensor_addresses_read):
+    """Failed before: the record named no address of the sensor. The capture record holds the sensor interface's own
+    addresses, so the capture lane sets
+    aside and counts every login with an end at one of them: the machine a local sensor belongs to is never a client's
+    server or client. Until the wrapper reads them, the list is a stand-in that names none and says so; this test fills it
+    through its own fixture."""
+    values = {**CAPTURE_CALL["inputs"], "stop_after": "duration:60"}
+    held = run.capture_facts(_slots(), values)["capture"]
+    assert (held["sensor_addresses"], held["sensor_addresses_from"]) == (["10.20.0.2", "fd00::2"], "test fixture")
+
+
+def test_the_production_sensor_address_list_is_a_marked_stand_in_until_the_wrapper_probe():
+    """Failed before: no place held the sensor's own addresses. Until 4c the place is filled by a
+    stand-in that names none and says, in the record, that it was not read from the wrapper."""
+    assert run.sensor_addresses({}, {}) == ([], run.SENSOR_ADDRESSES_STAND_IN)
+    assert "not yet read from the wrapper" in run.SENSOR_ADDRESSES_STAND_IN
+
+
+def test_the_zeek_end_rows_counts_go_into_the_record_with_its_violations_and_gaps(monkeypatch):
+    """Failed before: the last row's counts were read for the packets alone and
+    kept nowhere. Now the parse step keeps every count the last row states in the record's `zeek_end`, the protocol
+    violations and stream gaps among them, so the capture lane can say how many of each Zeek met. Failed before: a
+    last row without the two counts was kept as rows and packets alone. Every last row the
+    script prints states both, so one without them is refused and nothing goes into the record."""
+    monkeypatch.setattr(run, "traffic_held", lambda *args: None)
+    prof = profile.load("capture", "zeek")
+    extra: dict = {}
+    run._hold_to_call("traffic", [], {"target": "10.20.0.5"}, prof, {}, {}, {}, extra, {},
+                      output=b'{"_path":"knight_end","rows":0,"packets":5,"violations":2,"gaps":1}\n')
+    assert extra["zeek_end"] == {"rows": 0, "packets": 5, "violations": 2, "gaps": 1}
+    bare: dict = {}
+    with pytest.raises(parse.ParseError, match="does not end with Knight's last row"):
+        run._hold_to_call("traffic", [], {"target": "10.20.0.5"}, prof, {}, {}, {}, bare, {}, output=b'{"_path":"knight_end","rows":0,"packets":5}\n')
+    assert "zeek_end" not in bare
+
+
+def _sensor_world(monkeypatch, sensor="unix:///run/sensor-a.sock", lanes="unix:///run/lanes.sock"):
+    monkeypatch.setattr(daemons, "_inspect", lambda name, env, failure: daemons.Daemon(name, sensor))
+    monkeypatch.setattr(daemons, "_lab_refusal", lambda daemon, interface, segments: None)  # the lab wall is tests/test_daemons.py's
+    monkeypatch.setattr(daemons, "lanes", lambda path=None: daemons.Daemon("lanes-context", lanes))
+
+
+def test_a_capture_call_runs_on_its_sensors_daemon_and_never_on_the_lanes(monkeypatch, tmp_path):
+    _sensor_world(monkeypatch)
+    _ci_marker(monkeypatch, tmp_path, "absent")
+    assert run.call_daemon(RECORDS, CAPTURE_CALL, CAPTURE_SCOPE) == daemons.Daemon("sensor-a", "unix:///run/sensor-a.sock")
+    assert run.call_daemon(profile.load("scout", "nmap"), SCAN, CAPTURE_SCOPE).name == "lanes-context"
+    with pytest.raises(daemons.DaemonError, match="is not one entry of the signed scope's capture_sensors"):
+        run.call_daemon(RECORDS, dict(CAPTURE_CALL, inputs={"sensor": "sensor-b"}), CAPTURE_SCOPE)
+    # A lanes daemon that cannot be named cannot be told from the sensor's, so the call is refused.
+    monkeypatch.setattr(daemons, "lanes", lambda path=None: (_ for _ in ()).throw(daemons.DaemonError("no lanes")))
+    with pytest.raises(daemons.DaemonError, match="^no lanes$"):
+        run.call_daemon(RECORDS, CAPTURE_CALL, CAPTURE_SCOPE)
+
+
+@pytest.mark.parametrize(("marker", "runs"), [("absent", False), ("user", False), ("root", True)])
+def test_the_lanes_daemon_is_a_sensor_only_beside_the_ci_runners_marker(monkeypatch, tmp_path, marker, runs):
+    _sensor_world(monkeypatch, sensor="unix:///run/lanes.sock")
+    _ci_marker(monkeypatch, tmp_path, marker)
+    if runs:
+        assert run.call_daemon(RECORDS, CAPTURE_CALL, CAPTURE_SCOPE).host == "unix:///run/lanes.sock"
+        return
+    with pytest.raises(daemons.DaemonError) as refused:
+        run.call_daemon(RECORDS, CAPTURE_CALL, CAPTURE_SCOPE)
+    assert str(refused.value) == run.SENSOR_IS_LANES
+
+
+def test_two_sockets_that_lead_to_one_daemon_are_no_sensor_at_either_ask(monkeypatch, tmp_path):
+    # Failed before: the two sockets alone were compared, so a second socket of the lanes daemon passed.
+    _sensor_world(monkeypatch)
+    said = {"unix:///run/sensor-a.sock": "sensor-1", "unix:///run/lanes.sock": "sensor-1"}
+    monkeypatch.setattr(container, "backend", lambda daemon: SimpleNamespace(daemon=daemon, identity=lambda: {**DAEMON, "id": said[daemon.host]}))
+    _ci_marker(monkeypatch, tmp_path, "absent")
+    with pytest.raises(daemons.DaemonError) as refused:
+        run.call_backend(RECORDS, CAPTURE_CALL, CAPTURE_SCOPE)
+    assert str(refused.value) == run.SENSOR_IS_LANES
+    said["unix:///run/lanes.sock"] = "lanes-1"
+    box = run.call_backend(RECORDS, CAPTURE_CALL, CAPTURE_SCOPE)
+    assert box.daemon.name == "sensor-a"
+    # Failed before: only the ask before the builds compared the two, and the builds can take minutes.
+    said["unix:///run/lanes.sock"] = "sensor-1"
+    with pytest.raises(daemons.DaemonError) as moved:
+        run.sensor_identity(RECORDS, CAPTURE_CALL, CAPTURE_SCOPE, box)
+    assert str(moved.value) == run.SENSOR_IS_LANES
+    # Docker's program gone, or a settings file that cannot be opened, is a refusal too, and quotes no path.
+    def gone(path=None):
+        raise FileNotFoundError(2, "No such file or directory", "/usr/bin/docker")
+
+    monkeypatch.setattr(daemons, "lanes", gone)
+    for ask in (lambda: run.call_daemon(RECORDS, CAPTURE_CALL, CAPTURE_SCOPE), lambda: run.sensor_identity(RECORDS, CAPTURE_CALL, CAPTURE_SCOPE, box)):
+        with pytest.raises(daemons.DaemonError, match=r"^the lanes daemon cannot be asked who it is \(No such file or directory\)") as unread:
+            ask()
+        assert "/usr/bin" not in str(unread.value)
+
+
+def test_an_approval_for_one_sensors_machine_covers_no_other_under_the_same_name():
+    # Failed before: args_sha256 held the command line alone, which names the sensor and not its
+    # machine, so an approval not yet spent stayed good when the scope was signed again with another daemon_id.
+    argv = ["tshark", "-i", "eth1"]
+    moved = {**CAPTURE_SCOPE, "capture_sensors": [dict(CAPTURE_SCOPE["capture_sensors"][0], daemon_id="sensor-2")]}
+    one, other = (run.call_digest(RECORDS, CAPTURE_CALL, sc, argv, 4) for sc in (CAPTURE_SCOPE, moved))
+    assert one != other and one != profile.args_sha256(argv) and "args_sha256" in approval.BOUND
+    assert len({one, other, run.call_digest(RECORDS, CAPTURE_CALL, CAPTURE_SCOPE, argv, 6)}) == 3
+    # Every other call hashes what it hashed.
+    assert run.call_digest(profile.load("scout", "nmap"), SCAN, CAPTURE_SCOPE, argv, 4) == profile.args_sha256(argv)
+
+
+def test_the_second_ask_names_the_sensor_only_for_a_capture_call_on_its_daemon():
+    here = {"name": "sensor-a", "host": "unix:///run/sensor-a.sock"}
+    assert run.running_daemon(RECORDS, CAPTURE_CALL, here) == "sensor-a"
+    assert run.running_daemon(RECORDS, CAPTURE_CALL, dict(here, name="sensor-b")) == "lanes"
+    assert run.running_daemon(profile.load("scout", "nmap"), SCAN, here) == "lanes"
+    # A VM's daemon is that VM's whatever a sensor is called, so no sensor name hides one from the gate.
+    named = dict(CAPTURE_CALL, inputs={"sensor": "knight-net", "keep": "full"})
+    assert run.running_daemon(RECORDS, named, {"name": "knight-net", "host": "unix:///run/x.sock"}) == "knight-net"
+
+
+def test_a_sensors_daemon_must_answer_with_the_id_the_scope_gives_it_and_no_other_call_is_held_to_one(monkeypatch, tmp_path):
+    # Failed before: the sensor was found by its docker context's name alone.
+    _sensor_world(monkeypatch)
+    _ci_marker(monkeypatch, tmp_path, "absent")
+    monkeypatch.setattr(container, "backend", lambda daemon: SimpleNamespace(daemon=daemon, identity=lambda: {**DAEMON, "id": "lanes-1"}))
+    right = SimpleNamespace(identity=lambda: {**DAEMON, "id": "sensor-1"})
+    assert run.sensor_identity(RECORDS, CAPTURE_CALL, CAPTURE_SCOPE, right)["id"] == "sensor-1"
+    for said in ("sensor-2", "SENSOR-1", ""):
+        other = SimpleNamespace(identity=lambda said=said: {**DAEMON, "id": said})
+        with pytest.raises(daemons.DaemonError) as refused:
+            run.sensor_identity(RECORDS, CAPTURE_CALL, CAPTURE_SCOPE, other)
+        assert str(refused.value) == run.SENSOR_ANOTHER.format(name="sensor-a")
+        assert run.sensor_identity(profile.load("scout", "nmap"), SCAN, CAPTURE_SCOPE, other)["id"] == said
+
+
+def test_a_capture_calls_container_joins_its_hosts_network_with_no_guard_and_keeps_its_labels():
+    spec = container.Isolation("knight-egress", "c1", "lab-001", "capture", allowed="10.20.0.5", port=None, guard_image="knight-guard:x", call_id="a" * 32,
+                               attempt=1, deadline=credential._now(), until=credential._now(), isolation="runc", max_output=9, holder_image="knight-holder:x", seccomp_sha256="b" * 64)
+    assert run.call_isolation(profile.load("scout", "nmap"), spec) is spec
+    held = run.call_isolation(RECORDS, spec)
+    container.check_isolation(held)
+    assert (held.network, held.mode, held.allowed, held.port, held.guard_image, held.until) == ("host", "sensor", None, None, None, None)
+    for name in ("run_id", "engagement", "lane", "call_id", "attempt", "deadline", "isolation", "max_output", "holder_image", "seccomp_sha256"):
+        assert getattr(held, name) == getattr(spec, name), name
+
+
+@pytest.mark.parametrize("allow", [False, True])
+@pytest.mark.parametrize("rootless", [True, None])
+def test_a_capture_call_is_refused_on_a_rootless_daemon_whatever_the_override(rootless, allow):
+    # Decision 0007, the note of 2026-12-22: a rootless daemon's host network is its own, so the capture would record
+    # nothing and look clean. A reply that does not say reads the same way.
+    refused, overridden = run.rootless_refusal(RECORDS, {**DAEMON, "rootless": rootless}, allow)
+    assert refused == run.SENSOR_ROOTLESS.format(name=DAEMON["name"], host=DAEMON["host"]) and overridden is False
+
+
+def test_a_capture_call_on_a_rootful_daemon_still_needs_the_operators_override():
+    ident = {**DAEMON, "rootless": False}
+    assert run.rootless_refusal(RECORDS, ident, True) == (None, True)
+    refused, overridden = run.rootless_refusal(RECORDS, ident, False)
+    assert refused == f"capture class work needs a rootless runtime: the Docker daemon {DAEMON['name']} at {DAEMON['host']} is rootful" and overridden is False
+
+
+# --- The capture profile, from the signed scope to the sealed record --------------------------------------
+# Each test below failed before: tshark was on the grandfather list with no profile file, so knight run refused every
+# capture call before anything here was asked. The gate is the real one.
+PCAPNG = ROOT / "tests" / "fixtures" / "capture"
+
+
+@pytest.fixture
+def capture_world(tmp_path, home, monkeypatch):
+    """A signed scope whose capture segment 10.20.0.0/24 sensor-a records, and two fake daemons: the lanes', and the
+    sensor's, rootful as a real sensor is and answering with a recorded capture."""
+    path = tmp_path / "capture.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["targets"] = [*doc["scope"]["targets"], "10.20.0.0/24"]
+    doc["scope"]["authorization"]["owned"] = [{"range": "10.20.0.0/24", "statement": "the mirrored segment"}]
+    doc["scope"].update(capture=["10.20.0.0/24"], excluded=["10.20.0.7"],
+                        capture_sensors=[{"name": "sensor-a", "host": "10.20.0.2", "daemon_id": "sensor-1", "interface": "eth1", "segments": ["10.20.0.0/24"]}],
+                        capture_consent=[{"segment": "10.20.0.0/24", "owner_consent_ref": "consent-1", "keep": "full"}])
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "capture.key", tmp_path / "capture.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    lanes = fakebackend.FakeBackend()
+    sensor = fakebackend.FakeBackend(daemon=daemons.Daemon("sensor-a", "unix:///knight-test/sensor-a.sock"), daemon_id="sensor-1")
+    sensor.answers["tshark.capture"] = lambda r: (PCAPNG / "first128.pcapng").read_bytes()
+    fakebackend.install(monkeypatch, lanes, sensor)
+    monkeypatch.setattr(daemons, "lanes", lambda path=None: lanes.daemon)
+    monkeypatch.setattr(daemons, "_inspect", lambda name, env, failure: sensor.daemon)
+    monkeypatch.setattr(daemons, "_lab_refusal", lambda daemon, interface, segments: None)  # the lab wall is tests/test_daemons.py's
+    monkeypatch.setattr(authorize, "host_networks", lambda: [authorize.OwnNetwork(ipaddress.ip_network("10.20.0.2/32"), "address"),
+                                                             authorize.OwnNetwork(ipaddress.ip_network("10.20.0.0/24"), "prefix")])
+    _ci_marker(monkeypatch, tmp_path, "absent")
+    verified = scope.verify(path, public)
+
+    def captured(allow_rootful=True, **change):
+        call = {**CAPTURE_CALL, "inputs": {**CAPTURE_CALL["inputs"], "stop_after": "duration:60"}, **change}
+        dry = run.execute(dict(call), verified, public, dry_run=True)
+        if dry.status != "dry_run":
+            return dry
+        return run.execute(dict(call), verified, public, approval_doc=approval.sign(dry.call, "operator-1", private), allow_rootful=allow_rootful)
+
+    return SimpleNamespace(run=captured, lanes=lanes, sensor=sensor, scope=verified, public=public)
+
+
+@needs_opa
+def test_a_capture_call_runs_end_to_end_on_its_sensor(capture_world):
+    result = capture_world.run()
+    assert result.status == "done", result.reasons
+    # One container, on the sensor's daemon alone, on its host's network, with no guard and no name lookup beside it.
+    assert capture_world.lanes.runs == [] and capture_world.lanes.events == []
+    (tool,) = capture_world.sensor.runs
+    assert (tool.isolation.mode, tool.isolation.network, tool.isolation.allowed, tool.isolation.guard_image) == ("sensor", "host", None, None)
+    assert not any("-guard" in str(event) for event in capture_world.sensor.events)
+    # The interface and the filter are the scope's, the excluded host left out, and the frames go to standard output.
+    assert tool.argv[1:] == ["-q", "-i", "eth1", "-f", "(net 10.20.0.0/24) and not (net 10.20.0.7/32) and not vlan", "-s", "128", "-a", "duration:60",
+                             "-a", "filesize:16000", "--capture-comment", "sensor-a", "-w", "-"]
+    body = sealed.body(result.record)
+    data = (PCAPNG / "first128.pcapng").read_bytes()
+    assert body["captures"] == result.captures == [{"target": "10.20.0.5", **r} for r in parse.tshark_v1(data)]
+    assert body["captures"][0]["capture_sha256"] == result.evidence_sha256 and sealed.evidence_bytes("lab-001", result.evidence_sha256) == data
+    # The fake tool answered at once, so the recording covers less than the minute asked for, and the record says so.
+    assert body["capture"] == {"sensor": "sensor-a", "interface": "eth1", "filter": "(net 10.20.0.0/24) and not (net 10.20.0.7/32) and not vlan",
+                               "keep": "first_128_bytes", "guarded": False, "sensor_addresses": [],
+                               "sensor_addresses_from": run.SENSOR_ADDRESSES_STAND_IN, "ended": "early", "tested": True}
+    assert body["rootful_override"] is True and "egress" not in body and body["attack_ids"] == ["T1040"] and body["assets"] is None
+    started = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call_started"]
+    assert [(s["daemon"]["name"], s["source"]) for s in started] == [("sensor-a", {"address": None, "reason": container.SENSOR_SOURCE})]
+
+
+def test_a_capture_is_signed_as_a_person_signs_it_with_its_sensor_shown(capture_world, tmp_path):
+    # Failed before: the hash covers the sensor's daemon and the check of the command line did not, so knight approve and a plan batch refused each
+    # capture there is. The tests signed with no command line, which skips the check.
+    call = {**CAPTURE_CALL, "inputs": {**CAPTURE_CALL["inputs"], "stop_after": "duration:60"}}
+    dry = run.execute(dict(call), capture_world.scope, capture_world.public, dry_run=True)
+    sensor, shown = run.capture_sensor(call, capture_world.scope), run.sensor_lines(call, capture_world.scope)
+    assert sensor == "sensor-1" and shown == ['it records on sensor "sensor-a", whose daemon is "sensor-1", the traffic of ["10.20.0.0/24"]']
+    signed = approval.sign(dry.call, "operator-1", tmp_path / "capture.key", argv=dry.argv, members=shown, sensor=sensor)
+    assert signed["args_sha256"] == dry.call["args_sha256"]
+    for other in (None, "sensor-2"):
+        with pytest.raises(approval.ApprovalError, match="not the one the call's args_sha256 binds"):
+            approval.sign(dry.call, "operator-1", tmp_path / "capture.key", argv=dry.argv, sensor=other)
+    # A call that records nothing has no sensor.
+    assert run.capture_sensor(SCAN, capture_world.scope) is None and run.sensor_lines(SCAN, capture_world.scope) == []
+
+
+@needs_opa
+def test_a_context_that_reaches_another_daemon_than_the_scopes_sensor_starts_nothing_there(capture_world, monkeypatch):
+    # Failed before: a context pointed at another machine recorded there, under the same approval.
+    capture_world.sensor.daemon_id = "another-1"
+    refused = capture_world.run()
+    assert refused.status == "refused" and refused.reasons == [run.SENSOR_ANOTHER.format(name="sensor-a")], refused.reasons
+    assert refused.failure_class == failure.INFRA_TRANSIENT and capture_world.sensor.runs == [] and capture_world.sensor.events == []
+    # It is asked again after the images are made ready, so a context moved in those minutes is refused too.
+    said = ["sensor-1"]
+    real = type(capture_world.sensor).identity
+    monkeypatch.setattr(capture_world.sensor, "identity", lambda: {**real(capture_world.sensor), "id": said.pop() if said else "another-1"})
+    moved = capture_world.run(run_id="c2")
+    assert said == [] and moved.status == "refused" and moved.reasons == [run.SENSOR_ANOTHER.format(name="sensor-a")] and capture_world.sensor.runs == [], moved.reasons
+
+
+@needs_opa
+def test_no_guard_image_is_made_ready_on_a_sensor(capture_world, monkeypatch):
+    # Failed before: the guard image was built on the sensor's daemon for a call no guard holds.
+    def none(*a, **k):
+        raise AssertionError("the guard image was made ready on a sensor")
+
+    monkeypatch.setattr(capture_world.sensor, "guard_image", none)
+    result = capture_world.run()
+    assert result.status == "done", result.reasons
+    body = sealed.body(result.record)
+    assert "guard_image_id" not in body and body["image_id"] is not None
+
+
+@needs_opa
+def test_a_capture_that_saw_no_packet_says_it_tested_nothing(capture_world):
+    # Failed before: the filter leaves out every frame with a virtual network tag, so on a port that carries
+    # nothing else the capture is empty, and its record read like that of a quiet segment.
+    assert sealed.body(capture_world.run().record)["capture"]["tested"] is True
+    capture_world.sensor.answers["tshark.capture"] = lambda r: (PCAPNG / "no-packets.pcapng").read_bytes()
+    # The fixture's file names whole packets, so the call asks for them.
+    result = capture_world.run(run_id="c2", inputs={"sensor": "sensor-a", "keep": "full", "stop_after": "duration:60"})
+    assert result.status == "done", result.reasons
+    body = sealed.body(result.record)
+    assert body["captures"][0]["packets"] == 0 and body["capture"]["tested"] is False
+
+
+@needs_opa
+def test_a_capture_call_needs_the_rootful_override_and_an_address_that_is_not_the_operators_own(capture_world):
+    refused = capture_world.run(allow_rootful=False)
+    assert refused.status == "refused" and "capture class work needs a rootless runtime" in refused.reasons[0], refused.reasons
+    # The checks of every literal target stand for a capture too: the machine Knight runs on is still refused.
+    own = capture_world.run(target="10.20.0.2")
+    assert own.status == "refused" and own.failure_class == failure.TARGET_CAUSED and "Knight does not connect to it" in own.reasons[0], own.reasons
+    capture_world.sensor.rootless = True
+    rootless = capture_world.run()
+    assert rootless.status == "refused" and "would record nothing and look clean" in rootless.reasons[0], rootless.reasons
+    assert capture_world.sensor.runs == [] and capture_world.lanes.runs == []
+
+
+@needs_opa
+def test_a_capture_call_with_no_approval_is_refused_by_the_gate(capture_world):
+    call = {**CAPTURE_CALL, "inputs": {**CAPTURE_CALL["inputs"], "stop_after": "duration:60"}}
+    refused = run.execute(call, capture_world.scope, capture_world.public, allow_rootful=True)
+    assert refused.status == "refused" and refused.gate_refused, refused.reasons
+    assert '"tshark" captures traffic and needs its own signed approval and a segment listed under capture' in refused.reasons, refused.reasons
+    assert capture_world.sensor.runs == []
+
+
+@needs_opa
+def test_a_recording_that_kept_more_than_the_call_asked_for_is_neither_used_nor_kept(capture_world):
+    # The fixture was made at 262144 bytes a packet, and the call asked for the first 128.
+    capture_world.sensor.answers["tshark.capture"] = lambda r: (PCAPNG / "big-endian.pcapng").read_bytes()
+    result = capture_world.run()
+    assert result.status == "failed" and result.reasons == [run.NOT_THE_KEEP_WORDS_LENGTH] and result.captures is None
+    assert result.failure_class == failure.TOOL and _failure(result) == "parser"
+    # Failed before: the sealed store kept it, more of each packet than the owner agreed to.
+    folder = records.engagement_dir("lab-001") / "evidence"
+    data = (PCAPNG / "big-endian.pcapng").read_bytes()
+    assert result.evidence_sha256 is None and "members" not in sealed.body(result.record)
+    assert [p.name for p in folder.glob("*") if p.stat().st_size >= len(data)] == []
+    # So is one the parser cannot read, since nothing shows how much of each packet it holds.
+    capture_world.sensor.answers["tshark.capture"] = lambda r: (PCAPNG / "over-snaplen.pcapng").read_bytes()
+    unread = capture_world.run(run_id="c3")
+    assert unread.status == "failed" and unread.evidence_sha256 is None and unread.captures is None, unread.reasons
+    capture_world.sensor.answers["tshark.capture"] = lambda r: data
+    # Whole packets are the call's own word on this segment, whose consent says full, and then the same file is kept.
+    kept = capture_world.run(run_id="c2", inputs={"sensor": "sensor-a", "keep": "full", "stop_after": "duration:60"})
+    assert kept.status == "done" and kept.captures[0]["snaplen"] == 262144, kept.reasons
+
+
+@pytest.mark.parametrize(("size", "seconds", "stop", "ended"), [
+    (16_000_000, 5.0, "duration:60", "size"), (16_300_000, 90.0, "duration:60", "size"), (15_999_999, 60.4, "duration:60", "duration"),
+    (400, 60.0, "duration:60", "duration"), (400, 59.9, "duration:60", "early"), (400, None, "duration:60", "early"), (400, 61.0, None, "early"),
+])
+def test_a_capture_that_size_ended_or_that_stopped_early_says_so_in_its_record(size, seconds, stop, ended):
+    # A recording that covers less time than its call asked for never reads as one that covered it all.
+    assert run.capture_end(size, seconds, {"stop_after": stop}) == ended and ended in run.CAPTURE_ENDS
+
+
+def test_a_capture_with_no_record_fails_and_files_nothing():
+    result, extra = run.Result("done", {}), {"capture": {"guarded": False}}
+    run.file_capture(result, extra, [], {"keep": "full", "stop_after": "duration:60"}, 0)
+    assert (result.status, result.reasons, result.captures, result.failure_class) == ("failed", [run.NO_RECORDING], None, failure.TOOL)
+    assert extra == {"capture": {"guarded": False}, "failure": "parser"}
+
+
+# --- Zeek reads a stored capture, with no network and no approval -----------------------------------------
+# Each test below failed before: zeek was on the grandfather list with no image folder and no profile, so knight run
+# refused every call to it before anything here was asked, and run.py refused its field, traffic, as unrouted. The
+# fake lanes daemon stands in for Zeek's container, as the fake sensor stands in for dumpcap's; the gate is the real one.
+# The rows are in the shape containers/zeek/knight_rows.zeek prints, a user name and a password already <hidden>.
+ZEEK_ROWS = b"".join(json.dumps(row, separators=(",", ":")).encode() + b"\n" for row in (
+    {"_path": "http", "ts": 1797951603.0, "uid": "CHhAvVGS1DHFjwGM9", "id.orig_h": "10.20.0.5", "id.orig_p": 49152,
+     "id.resp_h": "198.51.100.20", "id.resp_p": 80, "method": "GET", "host": "intranet.example.test", "uri": "/admin/",
+     "uri_query": False, "status_code": 200, "username": "<hidden>", "password": "<hidden>"},
+    {"_path": "conn", "ts": 1797951600.5, "uid": "CHhAvVGS1DHFjwGM9", "id.orig_h": "10.20.0.5", "id.orig_p": 49152,
+     "id.resp_h": "198.51.100.20", "id.resp_p": 80, "proto": "tcp", "service": "http", "duration": 1.5, "orig_bytes": 420,
+     "resp_bytes": 1380, "conn_state": "SF"},
+    {"_path": "dns", "ts": 1797951602.25, "uid": "CdNsQrYk0fxw4xE9a", "id.orig_h": "10.20.0.5", "id.orig_p": 53001,
+     "id.resp_h": "192.0.2.53", "id.resp_p": 53, "proto": "udp", "query": "intranet.example.test", "qtype_name": "A",
+     "rcode_name": "NOERROR"},
+))
+# The packets the capture fixture holds, which the script's last row must count, as the capture's own record does.
+FIRST128_PACKETS = parse.tshark_v1((PCAPNG / "first128.pcapng").read_bytes())[0]["packets"]
+
+
+def _ended(rows: bytes, packets: int = FIRST128_PACKETS) -> bytes:
+    """The rows, then the script's last row stating how many stand before it, the packets Zeek read, and
+    the protocol violations and stream gaps it met, none here."""
+    count = rows.count(b"\n")
+    return rows + f'{{"_path":"knight_end","rows":{count},"packets":{packets},"violations":0,"gaps":0}}\n'.encode()
+
+
+def _zeek_after_capture(capture_world, answer=None, **change):
+    """A finished capture on sensor-a, then Zeek's parse call that reads its recording: no approval, no rootful override,
+    on the lanes daemon, with the reader knight run unlocks. Returns the capture's result and Zeek's."""
+    captured = capture_world.run()
+    assert captured.status == "done", captured.reasons
+    capture_world.lanes.answers["zeek.parse"] = answer or (lambda r: _ended(ZEEK_ROWS))
+    call = {"engagement": "lab-001", "run_id": "z1", "lane": "capture", "tool": "zeek", "target": "10.20.0.5",
+            "inputs": {"capture": captured.evidence_sha256}, **change}
+    return captured, run.execute(call, capture_world.scope, capture_world.public, reader=records.open("lab-001").unlock())
+
+
+@needs_opa
+def test_zeek_parses_a_stored_capture_with_no_approval(capture_world):
+    """Failed before: zeek carried `grandfathered: M6` and had no profile, so the call was refused as grandfathered
+    before the gate, and REFUSED_FIELDS held traffic, so no record could have kept a row."""
+    captured, result = _zeek_after_capture(capture_world)
+    assert result.status == "done" and result.failure_class is None, result.reasons
+    # One container, on the lanes daemon, with no network at all and no guard; the sensor ran the capture alone.
+    (tool,) = capture_world.lanes.runs
+    assert [r.profile_id for r in capture_world.sensor.runs] == ["tshark.capture"]
+    assert (tool.isolation.mode, tool.isolation.network, tool.isolation.allowed, tool.isolation.guard_image) == ("none", "none", None, None)
+    # Zeek is handed the recording itself, from the sealed store, and its one command line binds the recording's hash.
+    data = (PCAPNG / "first128.pcapng").read_bytes()
+    assert tool.handed == data and captured.evidence_sha256 == hashlib.sha256(data).hexdigest()
+    assert tool.argv[1:] == ["-C", "-r", "-", "/opt/knight/knight_rows.zeek", f"KnightRows::capture={captured.evidence_sha256}"]
+    # The rows land in traffic, each held to the segment, with the login a fact alone.
+    body = sealed.body(result.record)
+    assert body["traffic"] == result.traffic == [{"target": "10.20.0.5", **r} for r in parse.zeek_v1(_ended(ZEEK_ROWS))]
+    assert [r["kind"] for r in result.traffic] == ["http", "login", "conn", "dns"] and body["assets"] is None
+    assert "<hidden>" not in sealed.text(result.record) and "guard_image_id" not in body
+    # No signature was asked for or used: analyze class work the scope's consent for the segment lets through.
+    entry = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call" and e["data"]["tool"] == "zeek"]
+    assert [(e["status"], e["approval_basis"], e["rootful_override"]) for e in entry] == [("done", "none", False)]
+
+
+def test_the_zeek_profile_pins_password_capture_off():
+    """Failed before: there was no Zeek profile, no image folder and no script, so nothing pinned Zeek's capture of
+    passwords off. The profile runs the one script its image copies in; that script sets each of the three password
+    capture options Zeek 9.0.2 has off and none on, for the File Transfer Protocol (FTP), HTTP and Socket Secure (SOCKS),
+    read in base/protocols/*/main.zeek, and writes a password, when Zeek saw one, as <hidden>. The image's build runs Zeek
+    on the script with --parse-only, so a name Zeek does not have fails the build."""
+    prof = profile.load("capture", "zeek")
+    (argv,) = prof.data["argv_by_profile"].values()
+    script_at = "/opt/knight/knight_rows.zeek"
+    assert prof.data["build"] == "zeek" and script_at in argv
+    lines = [line for line in supply_lines(ROOT / "containers/zeek" / "Dockerfile") if not line.startswith("#")]
+    assert "COPY --chmod=0555 knight_rows.zeek harden.py /opt/knight/" in lines
+    assert f'RUN ["/usr/local/zeek/bin/zeek", "--parse-only", "{script_at}"]' in lines
+    script = (ROOT / "containers/zeek" / "knight_rows.zeek").read_text(encoding="utf-8")
+    assert re.findall(r"^redef (\w+)::default_capture_password = ([TF]);$", script, re.M) == [("FTP", "F"), ("HTTP", "F"), ("SOCKS", "F")]
+    assert not re.search(r"capture_password\s*=\s*T", script)
+    # Every write of a password into a row writes the one word <hidden>, never what Zeek read.
+    assert re.findall(r"row\$password = (\w+);", script) == ["hidden", "hidden"] and 'const hidden = "<hidden>";' in script
+    # Zeek writes no log file of its own: what leaves the container is the rows the script prints.
+    assert "redef Log::enable_local_logging = F;" in script
+    # Nor does a password in a web address's query or before its host: the address is printed as web_address gives it,
+    # up to its first ?, or hidden whole when written with its host and holding an @, and a host with none before it.
+    assert "row$uri = rec$uri;" not in script and "row$host = rec$host;" not in script
+    assert "row$uri = web_address(rec$uri);" in script and "row$uri_query = /\\?/ in rec$uri;" in script
+
+
+def supply_lines(path):
+    """A Dockerfile's instructions, each joined onto one line as the supply checks read them."""
+    from knight import supply
+
+    return supply._logical_lines(path.read_text(encoding="utf-8"))
+
+
+@needs_opa
+@pytest.mark.parametrize("code", [40, 41])
+def test_a_zeek_run_that_ends_itself_says_why_and_never_blames_the_parser(capture_world, code):
+    """Failed before: run.py had no READ_EXITS and no read_exit, so exit 40 read as a bare tool exit, and the call
+    was refused as grandfathered before Zeek ran at all. 40 is the script's own stop before its rows pass what zeek_v1
+    reads (too_much_exit), 41 its stop on a connection seen inside a tunnel (tunnel_exit)."""
+    rows = ZEEK_ROWS if code == run.ZEEK_TOO_MUCH_EXIT else b""
+    _, result = _zeek_after_capture(capture_world, answer=lambda r: (code, rows, b""))
+    assert result.status == "failed" and result.reasons == [f"tool exited with {code} ({run.READ_EXITS[code]})"], result.reasons
+    assert result.failure_class == failure.TOOL and _failure(result) == "tool_exit" and result.reason_code != run.PARSER_REFUSED
+    assert result.traffic is None and "traffic" not in sealed.body(result.record)
+    words = {run.ZEEK_TOO_MUCH_EXIT: "the recording holds more than Knight reads", run.ZEEK_TUNNEL_EXIT: "a tunnel wall ended the run"}
+    assert result.reasons[0].startswith(f"tool exited with {code} ({words[code]}") and "parser" not in result.reasons[0]
+    # The numbers are the script's own.
+    script = (ROOT / "containers/zeek" / "knight_rows.zeek").read_text(encoding="utf-8")
+    assert re.search(r"const too_much_exit = (\d+) &redef;", script).group(1) == str(run.ZEEK_TOO_MUCH_EXIT)
+    assert re.search(r"const tunnel_exit = (\d+) &redef;", script).group(1) == str(run.ZEEK_TUNNEL_EXIT)
+
+
+def test_only_a_call_that_reads_a_recording_gets_zeeks_exit_words():
+    """Failed before: there was no read_exit and _exit_reason took no `reads`. Another profile's exit 40 keeps
+    _exit_reason's words, and so does a Zeek exit the frames do not show Zeek chose, such as one under a kill frame."""
+    chose = SimpleNamespace(fault=None, error=None, end=SimpleNamespace(status=40, kill=None))
+    killed = SimpleNamespace(fault=None, error=None, end=SimpleNamespace(status=40, kill="term"))
+    assert run._exit_reason(40, chose, {}, None, {}, True, reads=True) == (f"tool exited with 40 ({run.READ_EXITS[40]})", "tool_exit")
+    assert run._exit_reason(40, chose, {}, None, {}, True) == ("tool exited with 40", "tool_exit")
+    assert run.read_exit(40, killed) is None and run.read_exit(40, None) is None
+    assert run.read_exit(1, SimpleNamespace(fault=None, error=None, end=SimpleNamespace(status=1, kill=None))) is None
+    # The run loop asks it for a call whose profile takes a capture_ref input, and for no other.
+    assert profile.reads_recording(profile.load("capture", "zeek").data) and not profile.reads_recording(profile.load("scout", "nmap").data)
+
+
+@needs_opa
+@pytest.mark.parametrize(("orig", "resp"), [("192.0.2.10", "198.51.100.20"), ("10.20.0.5", "10.20.0.7"), ("10.20.0.7", "198.51.100.20")],
+                         ids=["no-end-on-the-segment", "one-end-excluded", "the-excluded-host-alone"])
+def test_a_zeek_row_with_no_end_on_the_segment_or_an_end_on_an_excluded_host_files_nothing(capture_world, orig, resp):
+    """Failed before: traffic was refused whole as unrouted, and nothing held a row's two addresses to the segment.
+    A row needs one end on the call's capture segment, 10.20.0.0/24 here, since the capture's filter keeps any packet with
+    one end there, and no end on an address the scope excludes, 10.20.0.7, which the filter left out. A row
+    with no end on the segment is the target's to cause, a parser refusal; one with an end on the excluded host can come
+    only from a scope signed anew since the capture, never from a packet, so its refusal is the operator's in its own
+    words. Failed before: it was filed as the target's."""
+    stray = ZEEK_ROWS.replace(b'"id.orig_h":"10.20.0.5","id.orig_p":53001', f'"id.orig_h":"{orig}","id.orig_p":53001'.encode())
+    stray = stray.replace(b'"id.resp_h":"192.0.2.53"', f'"id.resp_h":"{resp}"'.encode())
+    _, result = _zeek_after_capture(capture_world, answer=lambda r: _ended(stray))
+    assert result.status == "failed" and result.traffic is None, result.reasons
+    if "10.20.0.7" not in (orig, resp):
+        assert result.reason_code == run.PARSER_REFUSED
+        assert result.detail == [f"parser refused the output: {run.TRAFFIC_OFF_SEGMENT}"] and result.failure_class == failure.TARGET_CAUSED
+    else:
+        assert result.reasons == [run.TRAFFIC_EXCLUDED_ROW] and result.reason_code != run.PARSER_REFUSED
+        assert result.failure_class == failure.OPERATOR and _failure(result) == "harness"
+    for words in (run.TRAFFIC_OFF_SEGMENT, run.TRAFFIC_EXCLUDED_ROW):
+        assert orig not in words and resp not in words
+
+
+@needs_opa
+@pytest.mark.parametrize(("change", "words"), [
+    (lambda rows: _ended(rows, FIRST128_PACKETS + 1), "ZEEK_PACKETS_DIFFER"),
+    (lambda rows: _ended(rows, 0), "ZEEK_PACKETS_DIFFER"),
+    (lambda rows: rows, "the last row"),
+    (lambda rows: _ended(rows).replace(b'"rows":3', b'"rows":4'), "the count of rows"),
+], ids=["one-packet-more", "no-packet", "no-last-row", "another-count-of-rows"])
+def test_a_zeek_answer_that_did_not_read_the_whole_recording_files_nothing(capture_world, change, words):
+    """Failed before: an answer that lost rows, or read less of the recording than the capture holds,
+    read as done. The script's last row states the rows it began and the packets Zeek read; zeek_v1 refuses a stream
+    without it or with another count of rows, and the run loop one whose packets are not the capture record's own.
+
+    Failed before: packets that differ were filed as target_caused, which the
+    injection pause counts, though no packet a stranger sends is known to move the count. They are filed as Knight's own
+    (infra_fatal); a stream that breaks the script's shape stays the target's.
+
+    Failed before: the class moved, but the reason a person sees stayed
+    "parser refused the output" and the record's failure stayed `parser`, which the graph counts against the job. The
+    words are now the refusal's own, and the failure `harness`, as for every other fault of Knight's there."""
+    _, result = _zeek_after_capture(capture_world, answer=lambda r: change(ZEEK_ROWS))
+    assert result.status == "failed" and result.traffic is None, result.reasons
+    assert "traffic" not in sealed.body(result.record)
+    if words == "ZEEK_PACKETS_DIFFER":
+        assert result.reasons == [run.ZEEK_PACKETS_DIFFER] and result.reason_code != run.PARSER_REFUSED, result.reasons
+        assert result.failure_class == failure.INFRA_FATAL and _failure(result) == "harness"
+    else:
+        assert result.reason_code == run.PARSER_REFUSED, result.reasons
+        assert result.detail[0].startswith("parser refused the output: Zeek log"), result.detail
+        assert result.failure_class == failure.TARGET_CAUSED and _failure(result) == "parser"
+
+
+@needs_opa
+def test_a_zeek_run_that_exits_0_with_words_on_its_standard_error_files_nothing(capture_world):
+    """Failed before: Zeek reports a fault of its script on standard error, drops that row and
+    exits 0, and the harness kept only the hash of what it wrote there. A call that reads a recording and writes to its
+    standard error now fails as the tool's, keeps no row and never names the parser, whatever its rows say."""
+    said = b"1797951603.0 error in /opt/knight/knight_rows.zeek, line 160: field value missing (HTTP::rec$uri)\n"
+    _, result = _zeek_after_capture(capture_world, answer=lambda r: (0, _ended(ZEEK_ROWS), said))
+    assert result.status == "failed" and result.reasons == [f"tool exited with 0 ({run.READ_SPOKE})"], result.reasons
+    assert result.failure_class == failure.TOOL and _failure(result) == "tool_exit" and result.traffic is None
+    body = sealed.body(result.record)
+    assert "traffic" not in body and "members" not in body and body["stderr_sha256"]
+    # Any other profile's words on its standard error still fail nothing.
+    assert run._exit_reason(0, None, {}, None, {}, True, reads=False, spoke=False)[0] == "tool exited with 0"
+
+
+def test_the_traffic_rule_asks_the_scope_in_force_again_for_names_and_segments_that_agreed_to_less():
+    """Failed before: no rule held Zeek's rows at all. The capture call obeys two exclusions the
+    rows must obey too, under a scope signed anew between the two calls. An exclusion that is a name refuses the rows
+    whole, and a listed segment whose owner agreed to less than the recording keeps joins the exclusions, as in
+    capture_slots; one of those that is a name refuses the rows whole too."""
+    call = {"target": "10.20.0.5"}
+    rows = [{"orig_address": "10.20.0.5", "resp_address": "198.51.100.20"}]
+    scope_now = {"capture": ["10.20.0.0/24", "10.20.1.0/24"], "excluded": ["10.20.0.7"],
+                 "capture_consent": [{"segment": "10.20.0.0/24", "owner_consent_ref": "c-1", "keep": "full"},
+                                     {"segment": "10.20.1.0/24", "owner_consent_ref": "c-2"}]}
+    run.traffic_on_segment(rows, call, scope_now, "full")
+    with pytest.raises(parse.ParseError, match=re.escape(run.TRAFFIC_EXCLUDED_NAME)):
+        run.traffic_on_segment(rows, call, {**scope_now, "excluded": ["10.20.0.7", "printer.lab.test"]}, "full")
+    # 10.20.1.0/24 agreed to the first 128 bytes alone, so whole packets with a host there are not kept; at the first
+    # 128 bytes they are.
+    across = [{"orig_address": "10.20.0.5", "resp_address": "10.20.1.9"}]
+    with pytest.raises(run.OwnRefusal, match=re.escape(run.TRAFFIC_EXCLUDED_ROW)):
+        run.traffic_on_segment(across, call, scope_now, "full")
+    run.traffic_on_segment(across, call, scope_now, "first_128_bytes")
+    # A segment listed by no consent at all is excluded at either keep word.
+    unconsented = {**scope_now, "capture_consent": scope_now["capture_consent"][:1]}
+    with pytest.raises(run.OwnRefusal, match=re.escape(run.TRAFFIC_EXCLUDED_ROW)):
+        run.traffic_on_segment(across, call, unconsented, "first_128_bytes")
+    with pytest.raises(parse.ParseError, match=re.escape(run.TRAFFIC_LESS_NAME)):
+        run.traffic_on_segment(rows, call, {**scope_now, "capture": [*scope_now["capture"], "branch-office"]}, "full")
+
+
+def test_zeeks_own_refusals_are_knights_or_the_operators_and_a_row_off_the_segment_stays_the_targets():
+    """Failed before: a scope in force that names an excluded host or a segment
+    by a name, and a missing capture record, were plain parser refusals, filed as target_caused, which the injection
+    pause counts. Each is now an OwnRefusal carrying the operator's class or Knight's, which _execute's parse step writes;
+    a row off the segment is the one the target's packets can cause, and stays a plain ParseError. With no record, the
+    rows were held to the segment at no keep word first and refused as off it; the record is now asked first."""
+    call = {"target": "10.20.0.5"}
+    rows = [{"orig_address": "10.20.0.5", "resp_address": "198.51.100.20"}]
+    scope_now = {"capture": ["10.20.0.0/24"], "excluded": [],
+                 "capture_consent": [{"segment": "10.20.0.0/24", "owner_consent_ref": "c-1", "keep": "full"}]}
+    for scope_then, words in (({**scope_now, "excluded": ["printer.lab.test"]}, run.TRAFFIC_EXCLUDED_NAME),
+                              ({**scope_now, "capture": ["10.20.0.0/24", "branch-office"]}, run.TRAFFIC_LESS_NAME)):
+        with pytest.raises(run.OwnRefusal, match=re.escape(words)) as caught:
+            run.traffic_on_segment(rows, call, scope_then, "full")
+        assert caught.value.failure_class == failure.OPERATOR
+    with pytest.raises(parse.ParseError, match=re.escape(run.TRAFFIC_OFF_SEGMENT)) as caught:
+        run.traffic_on_segment([{"orig_address": "192.0.2.10", "resp_address": "198.51.100.20"}], call, scope_now, "full")
+    assert type(caught.value) is parse.ParseError and not hasattr(caught.value, "failure_class")
+    # Failed before: a row with an end on an address the scope in force now
+    # excludes was a plain parser refusal, filed as the target's. The capture's filter left that address out, so only a
+    # scope signed anew since the capture can name it: the refusal is the operator's, and the target's stays the row with
+    # no end on the segment.
+    with pytest.raises(run.OwnRefusal, match=re.escape(run.TRAFFIC_EXCLUDED_ROW)) as caught:
+        run.traffic_on_segment([{"orig_address": "10.20.0.5", "resp_address": "10.20.0.7"}], call, {**scope_now, "excluded": ["10.20.0.7"]}, "full")
+    assert caught.value.failure_class == failure.OPERATOR
+    prof = profile.load("capture", "zeek")
+    with pytest.raises(run.OwnRefusal, match=re.escape(run.ZEEK_NO_CAPTURE)) as caught:
+        run.traffic_held(rows, call, prof, {"capture": "a" * 64}, scope_now, _ended(b"", 0), None)
+    assert caught.value.failure_class == failure.INFRA_FATAL
+    assert {failure.OPERATOR, failure.INFRA_FATAL}.isdisjoint(failure.COUNTED)
+
+
+@pytest.mark.parametrize("link_type", [113, 101, 0])
+def test_a_recording_of_a_link_type_zeek_is_not_shown_to_read_keeps_no_row(monkeypatch, link_type):
+    """Failed before: Zeek counts the packets of a link type it does not open and
+    prints no row and no error, so its last row agrees with the capture's record and an empty answer read as nothing
+    found. The record names the link type; rows are taken only for a type the probe has shown, Ethernet (1), and any
+    other refuses them as the operator's (the sensor's interface), never the target's. 113 is Linux cooked capture, 101
+    raw IP, 0 the loopback's."""
+    found = {"capture": {"keep": "full"}, "captures": [{"link_type": link_type, "packets": 7}]}
+    monkeypatch.setattr(run, "stored_capture", lambda call, pin, reader: ({}, found))
+    scope_now = {"capture": ["10.20.0.0/24"], "excluded": [],
+                 "capture_consent": [{"segment": "10.20.0.0/24", "owner_consent_ref": "c-1", "keep": "full"}]}
+    args = ({"target": "10.20.0.5"}, profile.load("capture", "zeek"), {"capture": "a" * 64}, scope_now, _ended(b"", 7), object())
+    with pytest.raises(run.OwnRefusal, match=re.escape(run.ZEEK_LINK_TYPE)) as caught:
+        run.traffic_held([], *args)
+    assert caught.value.failure_class == failure.OPERATOR
+    found["captures"][0]["link_type"] = 1
+    run.traffic_held([], *args)
+    assert run.ZEEK_LINK_TYPES == {1}
+    # The capture fixture the run tests read is Ethernet, as the sensor's recordings are.
+    assert parse.tshark_v1((PCAPNG / "first128.pcapng").read_bytes())[0]["link_type"] == 1
+
+
+@needs_opa
+@pytest.mark.parametrize("which", ["excluded-name", "less-name", "link-type"])
+def test_an_operator_refusal_of_zeeks_rows_is_no_fault_of_the_job(capture_world, monkeypatch, which):
+    """Failed before: a refusal of the operator's class, a scope in force that excludes a host by a
+    name, one that lists a segment by a name whose owner agreed to less, and a recording of a link type Zeek is not
+    shown to read, kept the failure word `parser`, which graph.COUNTED_FAILURES counts against the job as the target's
+    doing, so a signed scope's own rule or the sensor's interface made the job read as failing. Each now carries
+    `harness`, which the graph and rules/caps.py leave out, and stays of class operator. The real rule runs each time:
+    the scope Zeek's rows are held to gains the name, or the capture record its other link type."""
+    from knight.rules import caps
+
+    on_segment, stored = run.traffic_on_segment, run.stored_capture
+    if which == "link-type":
+        def other_type(call, pin, reader):
+            found = stored(call, pin, reader)
+            if found is not None:
+                found[1]["captures"][0]["link_type"] = 113
+            return found
+
+        monkeypatch.setattr(run, "stored_capture", other_type)
+    else:
+        key, name = ("excluded", "printer.lab.test") if which == "excluded-name" else ("capture", "branch-office")
+        monkeypatch.setattr(run, "traffic_on_segment", lambda kept, call, scope_now, keep: on_segment(
+            kept, call, {**scope_now, key: [*scope_now.get(key, []), name]}, keep))
+    words = {"excluded-name": run.TRAFFIC_EXCLUDED_NAME, "less-name": run.TRAFFIC_LESS_NAME, "link-type": run.ZEEK_LINK_TYPE}[which]
+    _, result = _zeek_after_capture(capture_world)
+    assert result.status == "failed" and result.reasons == [words] and result.traffic is None, result.reasons
+    assert result.failure_class == failure.OPERATOR and _failure(result) == "harness" and result.reason_code != run.PARSER_REFUSED
+    assert "harness" not in graph.COUNTED_FAILURES and "harness" not in caps.COUNTED
+    # The graph lists no job as failing for it, in any lane: its count against the job does not move.
+    assert graph.build("lab-001", lanes=None)["failed"] == []
+
+
 def test_a_call_the_hash_cannot_read_is_refused_before_the_gate(verified, home, docker, monkeypatch):
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: pytest.fail("a call with no exec_sha256 never reaches the gate"))
 
@@ -1443,29 +2346,28 @@ def test_a_call_the_hash_cannot_read_is_refused_before_the_gate(verified, home, 
     assert sealed.body(result.record)["status"] == "refused"
 
 
-# Slice 3.4/6: a standing approval binds the exec_sha256 of what it covers, so an edit to the profile, the catalog
+# A standing approval binds the exec_sha256 of what it covers, so an edit to the profile, the catalog
 # entry, the images or the limits after the scope was signed leaves the entry covering nothing.
-CHECK = {"engagement": "lab-001", "run_id": "s1", "lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "inputs": {}}
+CHECK = {"engagement": "lab-001", "run_id": "s1", "lane": "infra", "tool": "stock-exploit", "profile": "check", "target": "juice-shop.lab.test", "inputs": {}}
 # The lab scope's window end, where a standing entry here expires unless the test says otherwise.
 LAB_END = "2027-12-31T23:59:59Z"
 
 
 @pytest.fixture
-def check_profile(monkeypatch):
-    """A test-only exploit profile for metasploit's check profile, which the repository does not ship: nmap's, held as
-    a mapping the test edits, read back as the bytes a file of it would hold. knight run refuses a tool on the
-    catalog's grandfather list, metasploit among them, so the list is emptied too. It takes the exploit class the
-    catalog gives the check profile, since binding.members refuses a profile whose class is not the catalog's."""
+def check_profile(monkeypatch, tmp_path):
+    """A test-only exploit profile for the check of the tests' own exploit tool (stockexploit.py), whose row this puts in the
+    catalog: nmap's, held as a mapping the test edits, read back as the bytes a file of it would hold. It takes the exploit class
+    the row gives the check profile, since binding.members refuses a profile whose class is not the catalog's."""
+    stockexploit.in_catalog(monkeypatch, tmp_path)
     data = dict(profile.load("scout", "nmap").data, **{"class": "exploit"})
     real = profile.read
 
     def read(lane, tool, root=None, catalog_profile=None):
-        if (lane, tool, catalog_profile) == ("infra", "metasploit", "check"):
-            return profile.Profile(dict(data)), "profiles/infra/metasploit.check.yaml", yaml.safe_dump(data).encode()
+        if (lane, tool, catalog_profile) == ("infra", "stock-exploit", "check"):
+            return profile.Profile(dict(data)), "profiles/infra/stock-exploit.check.yaml", yaml.safe_dump(data).encode()
         return real(lane, tool, root, catalog_profile)
 
     monkeypatch.setattr(profile, "read", read)
-    monkeypatch.setattr(run.tools, "grandfathered", frozenset)
     return data
 
 
@@ -1473,8 +2375,8 @@ def check_profile(monkeypatch):
 def test_a_standing_approval_stops_covering_its_call_once_a_memory_edit_lands_after_the_plan_record(tmp_path, home, docker, check_profile, rootless_daemon):
     from knight import decision
 
-    signed_hash = binding.exec_sha256("infra", "metasploit", "check", {})
-    entry = {"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "exec_sha256": signed_hash, "expires": LAB_END}
+    signed_hash = binding.exec_sha256("infra", "stock-exploit", "check", {})
+    entry = {"lane": "infra", "tool": "stock-exploit", "profile": "check", "target": "juice-shop.lab.test", "exec_sha256": signed_hash, "expires": LAB_END}
     path = tmp_path / "standing.yaml"
     doc = yaml.safe_load(EXAMPLE.read_text())
     doc["scope"] |= {"autonomy": {"level": "standing"}, "standing_approvals": [entry]}
@@ -1484,15 +2386,15 @@ def test_a_standing_approval_stops_covering_its_call_once_a_memory_edit_lands_af
     scope.sign(path, private)
     verified = scope.verify(path, public)
     # The plan record: one candidate, the check, with the hash the plan bound.
-    candidate = {"rank": 1, "key": f"infra/metasploit/check/{CHECK['target']}", **{k: CHECK[k] for k in ("lane", "tool", "profile", "target", "inputs")}, "exec_sha256": signed_hash}
+    candidate = {"rank": 1, "key": f"infra/stock-exploit/check/{CHECK['target']}", **{k: CHECK[k] for k in ("lane", "tool", "profile", "target", "inputs")}, "exec_sha256": signed_hash}
     sha = "5" * 64
-    audit.append("lab-001", "plan", {"sha256": sha, "scope_sha256": decision.scope_sha256(verified), "chain_head": None, "candidates": [candidate]})
+    audit.append("lab-001", "plan", {"sha256": sha, "scope_sha256": decision.scope_sha256(verified), "chain_head": None, "inputs": {"scope_sha256": decision.scope_sha256(verified)}, "candidates": [candidate]})
     ran = run.execute(dict(CHECK, plan_sha256=sha, rank=1), verified, public)
     assert ran.status == "done", ran.reasons
     assert sealed.body(ran.record)["approval_basis"] == "standing"
     # The profile's memory changes after the plan record: the harness's hash for the call moves, and the entry names the old one.
     check_profile["memory"] = "2g"
-    assert binding.exec_sha256("infra", "metasploit", "check", {}) != signed_hash
+    assert binding.exec_sha256("infra", "stock-exploit", "check", {}) != signed_hash
     started = len(docker.calls)
     refused = run.execute(dict(CHECK, run_id="s2", plan_sha256=sha, rank=1), verified, public)
     # The claim's refusal, given before the gate, so no injection pause or run credential counts it.
@@ -1502,18 +2404,18 @@ def test_a_standing_approval_stops_covering_its_call_once_a_memory_edit_lands_af
     # Off the plan, the same call reaches the gate, and the entry naming the old hash no longer covers it.
     off_plan = run.execute(dict(CHECK, run_id="s3"), verified, public)
     assert off_plan.status == "refused" and off_plan.gate_refused
-    assert "\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan" in off_plan.reasons
+    assert "\"stock-exploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan" in off_plan.reasons
     assert len(docker.calls) == started
 
 
-# Slice 3.4/7: past its own expires a standing entry stops covering, and the planned call needs a signature like any
+# Past its own expires a standing entry stops covering, and the planned call needs a signature like any
 # other. The entry expired on 2026-10-20, before this test can run, inside a lab window that is still open.
 @needs_opa
 def test_a_standing_approval_past_its_expires_needs_a_signature(tmp_path, home, docker, check_profile, rootless_daemon):
     from knight import decision
 
-    signed_hash = binding.exec_sha256("infra", "metasploit", "check", {})
-    entry = {"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "exec_sha256": signed_hash, "expires": "2026-10-20T00:00:00Z"}
+    signed_hash = binding.exec_sha256("infra", "stock-exploit", "check", {})
+    entry = {"lane": "infra", "tool": "stock-exploit", "profile": "check", "target": "juice-shop.lab.test", "exec_sha256": signed_hash, "expires": "2026-10-20T00:00:00Z"}
     path = tmp_path / "standing.yaml"
     doc = yaml.safe_load(EXAMPLE.read_text())
     assert doc["scope"]["window"] == {"start": "2026-10-13T00:00:00Z", "end": LAB_END}
@@ -1523,13 +2425,13 @@ def test_a_standing_approval_past_its_expires_needs_a_signature(tmp_path, home, 
     scope.generate_key(private, public)
     scope.sign(path, private)
     verified = scope.verify(path, public)
-    candidate = {"rank": 1, "key": f"infra/metasploit/check/{CHECK['target']}", **{k: CHECK[k] for k in ("lane", "tool", "profile", "target", "inputs")}, "exec_sha256": signed_hash}
+    candidate = {"rank": 1, "key": f"infra/stock-exploit/check/{CHECK['target']}", **{k: CHECK[k] for k in ("lane", "tool", "profile", "target", "inputs")}, "exec_sha256": signed_hash}
     sha = "5" * 64
-    audit.append("lab-001", "plan", {"sha256": sha, "scope_sha256": decision.scope_sha256(verified), "chain_head": None, "candidates": [candidate]})
+    audit.append("lab-001", "plan", {"sha256": sha, "scope_sha256": decision.scope_sha256(verified), "chain_head": None, "inputs": {"scope_sha256": decision.scope_sha256(verified)}, "candidates": [candidate]})
     started = len(docker.calls)
     refused = run.execute(dict(CHECK, plan_sha256=sha, rank=1), verified, public)
     assert refused.status == "refused" and refused.gate_refused, refused.reasons
-    assert refused.reasons == ["\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"]
+    assert refused.reasons == ["\"stock-exploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"]
     assert len(docker.calls) == started
 
 
@@ -1543,16 +2445,16 @@ def test_the_hash_covers_the_profile_read_that_runs(verified, home, docker, chec
     real = profile.read
 
     def read(lane, tool, root=None, catalog_profile=None):
-        if (lane, tool, catalog_profile) == ("infra", "metasploit", "check"):
+        if (lane, tool, catalog_profile) == ("infra", "stock-exploit", "check"):
             reads.append(1)
             if len(reads) == 1:
-                return profile.Profile(dict(swapped)), "profiles/infra/metasploit.check.yaml", yaml.safe_dump(swapped).encode()
+                return profile.Profile(dict(swapped)), "profiles/infra/stock-exploit.check.yaml", yaml.safe_dump(swapped).encode()
         return real(lane, tool, root, catalog_profile)
 
     monkeypatch.setattr(profile, "read", read)
     refused = run.execute(dict(CHECK), verified[0], verified[2], approval_doc=signed)
     assert refused.status == "refused" and any("approval exec_sha256" in r for r in refused.reasons), refused.reasons
-    assert refused.call["exec_sha256"] == binding.digest(binding.members("infra", "metasploit", "check", {}, read=(profile.Profile(dict(swapped)), yaml.safe_dump(swapped).encode())))
+    assert refused.call["exec_sha256"] == binding.digest(binding.members("infra", "stock-exploit", "check", {}, read=(profile.Profile(dict(swapped)), yaml.safe_dump(swapped).encode())))
     assert docker.calls == []
 
 
@@ -1686,7 +2588,7 @@ def test_output_the_parser_refuses_fails_the_call(verified, home, docker):
     assert result.assets is None
 
 
-# Slice 2.1 (each failed before its fix): the audit chain outlives the shred of an engagement's evidence, so no text
+# Each failed before its fix: the audit chain outlives the shred of an engagement's evidence, so no text
 # the tool wrote reaches it. The chain holds a fixed reason and its code; the full text is in the sealed run record.
 def test_a_parser_refusal_writes_no_output_text_to_the_chain(verified, home, docker, monkeypatch, capsys):
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
@@ -2398,7 +3300,7 @@ def _dry_batch(verified, tmp_path, calls, *extra):
 
 @needs_opa
 def test_run_calls_dry_run_prints_each_call_and_writes_nothing(verified, home, docker, tmp_path, capsys, monkeypatch):
-    # M4 PR7: knight run refused --calls with --dry-run, so a batch could not be seen before it ran.
+    # knight run refused --calls with --dry-run, so a batch could not be seen before it ran.
     from knight import supply
 
     before = sorted(home.rglob("*"))
@@ -2740,7 +3642,7 @@ def test_run_calls_dry_run_shows_a_call_naming_no_recorded_plan_rank_as_not_chec
 @needs_opa
 @pytest.mark.parametrize("why", ["stale", "claimed"])
 def test_run_calls_dry_run_refuses_a_recorded_plan_rank_its_plan_claim_refuses(verified, home, docker, tmp_path, monkeypatch, capsys, why):
-    # Fix on M4 PR7, failed before it: a call whose plan and rank match a recorded candidate passed every check the
+    # Failed before: a call whose plan and rank match a recorded candidate passed every check the
     # dry run asked, so it printed the gate's allow, while the run loop's plan claim (commit.check, asked read only
     # before the call's first container) refuses it for another reason: its plan went stale, or its rank was already
     # claimed. The dry run now asks that same check once the gate allows the call and prints its refusal, in the words
@@ -2798,7 +3700,7 @@ def test_run_calls_still_refuses_call_and_approval(verified, home, docker, tmp_p
     assert audit.entries("lab-001") == [] and docker.calls == []
 
 
-# --- a dry run of each path writes nothing and starts nothing (M4 PR7, decision D2) ------------------------------------
+# --- a dry run of each path writes nothing and starts nothing ------------------------------------
 
 
 def watch_for_writes(monkeypatch, folder):
@@ -3698,22 +4600,34 @@ def test_the_routed_fields_still_land_where_they_did(verified, home, monkeypatch
     # inventory arm by its branch test and test_inventory_records_are_stored_in_their_own_field_and_never_as_assets.
     # The platforms arm runs with its real parser in
     # test_agent_platform_records_are_stored_in_their_own_field_with_the_origin.
-    # The canary_documents arm (M5 PR2 2.2b) runs with its real parser in
+    # The canary_documents arm runs with its real parser in
     # test_a_canary_plant_record_is_stored_in_its_own_field_and_never_as_assets.
-    # The pyrit_turns arm (M5 PR2 2.6) runs with its real parser in
-    # test_pyrit_records_are_stored_in_their_own_field_and_never_as_assets, and the atomic_runs arm (M6 PR1 1.4) in
+    # The pyrit_turns arm runs with its real parser in
+    # test_pyrit_records_are_stored_in_their_own_field_and_never_as_assets, and the atomic_runs arm in
     # test_an_invoke_atomic_record_is_stored_in_its_own_field_and_never_as_assets. The signins arm
     # runs with its real parser in tests/test_run_signin.py, and so do the swaps arm and the
-    # upgrades arm. The confirm_results arm (plan commits 19 and 20 of the brief plan) runs with its real parser in
+    # upgrades arm. The confirm_results arm runs with its real parser in
     # test_an_obtained_value_reaches_the_confirm_tool_on_its_standard_input_alone. The api_endpoints arm
     # runs in test_every_routed_field_has_a_branch_of_its_own; no profile names its parser here.
     # Exchanges in test_a_browse_call_files_its_exchanges_on_the_origin_in_the_record below.
+    # The nuclei_matches arm runs with its real parser in test_a_nuclei_record_is_never_stored_as_assets.
+    # The jwt_checks arm runs with its real parser on the live call's own lines in
+    # test_live_needs_a_signature_unless_scope_names_credential_use, and the jwt_keys arm on the offline
+    # call's one line in test_an_offline_call_runs_with_no_network_and_its_record_says_the_algorithm_and_found_alone.
     assert run.ROUTED_FIELDS == ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms",
                                  "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints",
-                                 "exchanges", "web_checks", "disguised_pages", "workflows", "workflow_variants", "nuclei_matches",
-                                 "re_identities", "re_functions", "re_overviews", "re_pieces")
-    # The re_identities arm (2.5's arm) runs with its real parser in tests/test_artifact.py
-    # test_a_re_identify_record_is_filed_in_its_own_field_under_the_artifact, and the re_functions arm (3.3's arm) in
+                                 "exchanges", "web_checks", "disguised_pages", "workflows", "workflow_variants",
+                                 "re_identities", "re_functions", "re_overviews", "caldera_steps", "nuclei_matches", "jwt_checks", "jwt_keys", "directory_paths", "captures", "traffic",
+                                 "cloud_settings", "cloud_repositories", "cluster_controls", "sign_in_walks", "re_pieces")
+    # The sign-in walk's field has an arm of its own, the sign-in arm, which runs with the walk's real parser in
+    # test_a_walk_line_with_an_error_word_fails_the_call_and_files_no_walk.
+    # Of the capture lane's two fields, the captures arm runs with its real parser in
+    # test_a_capture_call_runs_end_to_end_on_its_sensor, and the traffic arm with its real parser in
+    # test_zeek_parses_a_stored_capture_with_no_approval.
+    # cluster_controls, kubescape's field, is routed for a call of the cloud-audit lane alone,
+    # held in tests/test_kubescape_parser.py; no profile names its parser yet.
+    # The re_identities arm runs with its real parser in tests/test_artifact.py
+    # test_a_re_identify_record_is_filed_in_its_own_field_under_the_artifact, and the re_functions arm in
     # test_a_ghidra_export_is_filed_in_its_own_field_under_the_artifact, and the re_overviews arm in
     # test_reas_overview_is_filed_in_its_own_field_under_the_artifact, and the re_pieces arm in
     # test_the_files_of_a_package_are_filed_by_their_hashes_and_sealed_with_the_output; ARTIFACT_FIELDS routes the four, never _BRANCHED.
@@ -3748,13 +4662,22 @@ CONFIRM_NOT_THE_OP = "parser refused the output: confirm output: op is not the c
 # The words the check ahead of the api_endpoints arm refuses a candidate of a script the call did not list in
 # (parse.api_map_check).
 API_MAP_NOT_LISTED = "parser refused the output: the api map output names a script the harness did not list for the call"
+# The words the check ahead of the atomic_runs arm refuses a call that names no Atomic test in (parse.atomic_check).
+ATOMIC_NO_TEST = "parser refused the output: invoke-atomic execution log: the call names no test"
+# The words the check ahead of the nuclei_matches arm refuses a match of a template outside the call's set in
+# (parse.nuclei_check).
+NUCLEI_NOT_THE_SET = "parser refused the output: nuclei output: a match names a template outside the set this call ran"
+# And the words it refuses a call of no reviewed set in, whatever its output holds.
+NUCLEI_NO_SET = "parser refused the output: nuclei output: the call ran none of the image's reviewed template sets"
+# An nmap record routed as cloud_settings, in a call that names no cloud account (parse.cloud_check).
+CLOUD_NO_SUBJECT = "parser refused the output: github-org output: the call names no cloud subject"
+# And one routed as cluster_controls, in a call of another lane (parse.kube_check).
+KUBE_NOT_THE_LANE = "parser refused the output: kubescape's output: the call is not one of the cluster-audit lane"
+# An nmap record routed as jwt_checks, in a call that names no attack (parse.jwt_check).
+JWT_NO_ATTACK = "parser refused the output: jwt_tool output: the call names no attack"
 # An nmap call types no pages, so parse.stealth_check refuses its records ahead of the arm.
 STEALTH_NOT_TYPED = ("parser refused the output: stealth crawl output: the page lines are not the pages the operator typed "
                      "for the call, in the order typed")
-
-# The words the check ahead of the nuclei_matches arm refuses a call of no reviewed set in, whatever its output holds
-# (parse.nuclei_check).
-NUCLEI_NO_SET = "parser refused the output: nuclei output: the call ran none of the image's reviewed template sets"
 
 
 # Every field in ROUTED_FIELDS and every field in run._BRANCHED, the list execute routes by, in a fixed order so each
@@ -3768,8 +4691,9 @@ def test_every_routed_field_has_a_branch_of_its_own(verified, home, monkeypatch,
     _routed_as(monkeypatch, field)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     record = sealed.body(result.record)
-    # The call got as far as the parse, so a call that failed before the branch chain proves nothing here.
-    assert record["parser"] == "nmap_xml_v1" and _failure(result) != "harness", result.reasons
+    # The call got as far as the parse, so a call that failed before the branch chain proves nothing here. The refusal of the
+    # check ahead of the traffic arm is Knight's (`harness`), and the branch below asks for its very words.
+    assert record["parser"] == "nmap_xml_v1" and (_failure(result) != "harness" or field == "traffic"), result.reasons
     assert result.reason_code != run.UNROUTED_FIELD and result.reasons != [UNROUTED], result.reasons
     misfiled = [name for name in run.ROUTED_FIELDS if name != field and (getattr(result, name) is not None or record.get(name) is not None)]
     assert not misfiled, f"the {field} records landed in {misfiled}"
@@ -3795,6 +4719,18 @@ def test_every_routed_field_has_a_branch_of_its_own(verified, home, monkeypatch,
         # another server (row 24); no other branch says so. Its keeping side runs through the loop on an inspect call's
         # own records in test_inventory_records_are_stored_in_their_own_field_and_never_as_assets.
         assert result.status == "failed" and result.reasons == [run.INVENTORY_NOT_THE_CALLS_SERVER] and result.inventory is None, result.reasons
+    elif field == "captures":
+        # An nmap record names no snapshot length, and the scan's call no keep word, so the captures arm refuses it in
+        # its own words; no other field says so.
+        assert result.status == "failed" and result.reasons == [run.NOT_THE_KEEP_WORDS_LENGTH] and result.captures is None, result.reasons
+    elif field == "traffic":
+        # The scan's profile reads no recording, so no capture record stands behind its rows, and the check ahead of the
+        # traffic arm refuses them as Knight's own (the record is asked for first, so this is not the target's
+        # TRAFFIC_OFF_SEGMENT); no other field says so. Its keeping side runs through the loop on
+        # Zeek's own rows in test_zeek_parses_a_stored_capture_with_no_approval. Its reason is the refusal's own words,
+        # and its failure harness, not the parser's.
+        assert result.status == "failed" and result.reasons == [run.ZEEK_NO_CAPTURE] and result.traffic is None, result.reasons
+        assert result.failure_class == failure.INFRA_FATAL and _failure(result) == "harness" and result.reason_code != run.PARSER_REFUSED
     elif field == "atomic_runs":
         # The scan's call names no Atomic Red Team test, so the check ahead of the atomic_runs arm refuses its records
         # as the parser's; its keeping side runs through the loop on the logger's own row in
@@ -3803,7 +4739,7 @@ def test_every_routed_field_has_a_branch_of_its_own(verified, home, monkeypatch,
         assert result.detail == ["parser refused the output: invoke-atomic execution log: the call names no test"], result.detail
     elif field == "canary_documents":
         # An nmap record is no canary-plant record of the call's op, so the check ahead of the canary_documents arm
-        # refuses it as the parser's (M5 PR2 2.2b); no other field says so. Its keeping side runs through the loop on
+        # refuses it as the parser's; no other field says so. Its keeping side runs through the loop on
         # canary-plant's own records in test_a_canary_plant_record_is_stored_in_its_own_field_and_never_as_assets.
         assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.canary_documents is None, result.reasons
         assert result.detail == [CANARY_NOT_THE_OP], result.detail
@@ -3842,9 +4778,94 @@ def test_every_routed_field_has_a_branch_of_its_own(verified, home, monkeypatch,
         # _BRANCHED, which routes a call on a target, does not name the field. Its keeping side is in tests/test_artifact.py.
         assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and getattr(result, field) is None, result.reasons
         assert "the call names no artifact" in result.detail[0], result.detail
+    elif field == "nuclei_matches":
+        # The scan's call runs none of nuclei's reviewed template sets, so the check ahead of the nuclei_matches arm
+        # refuses its records as the parser's; no other field says so. Its keeping side runs through the
+        # loop on nuclei's own lines in test_a_nuclei_record_is_never_stored_as_assets.
+        assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.nuclei_matches is None, result.reasons
+        assert result.detail == [NUCLEI_NO_SET], result.detail
+    elif field == "jwt_checks":
+        # An nmap record is no line of an attack the scan's call names, so the check ahead of the jwt_checks arm refuses it
+        # as the parser's; no other field says so. Failed before: the field had no check and kept the
+        # record. Its keeping side runs through the loop on the live call's own lines in
+        # test_live_needs_a_signature_unless_scope_names_credential_use.
+        assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.jwt_checks is None, result.reasons
+        assert result.detail == [JWT_NO_ATTACK], result.detail
+    elif field in ("cloud_settings", "cloud_repositories"):
+        # The scan's call names no cloud account, so the check ahead of the cloud_settings arm refuses its records as the
+        # parser's; no other field says so. Its keeping side runs on the reader's own form in tests/test_github_org.py.
+        assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.cloud_settings is result.cloud_repositories is None, result.reasons
+        assert result.detail == [CLOUD_NO_SUBJECT], result.detail
+    elif field == "cluster_controls":
+        # The scan's call is of the scout lane, so the check ahead of the arm refuses its records as the parser's. Its keeping side is
+        # tests/test_kubescape_parser.py's.
+        assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.cluster_controls is None, result.reasons
+        assert result.detail == [KUBE_NOT_THE_LANE], result.detail
     else:
         assert result.status == "done", result.reasons
         assert getattr(result, field) and record[field] == getattr(result, field)
+
+
+# NMAP_XML with a second host at an address the gate never approved for the call, so every record set names one.
+NMAP_FOREIGN = NMAP_XML.replace(
+    b"</nmaprun>", NMAP_XML.removeprefix(b"<nmaprun>").removesuffix(b"</nmaprun>").replace(b"172.18.0.2", b"172.18.0.9") + b"</nmaprun>")
+# The arms that hold no address, so they keep records that name another, and the arms that hold every record to the
+# call's origin, so they refuse an nmap record whatever address it names. Every other arm keeps only records that name
+# no other address, so the chain's foreign refusal takes them.
+KEPT_WHATEVER_THE_ADDRESS = ("pages", "responses", "caldera_steps")
+HELD_TO_THE_ORIGIN = ("alerts", "injections", "paths", "exchanges", "web_checks")
+
+
+# The pin of every arm of the routing chain, written before the chain moved out of
+# _execute into run._route_records and green on either side of the move. With records that
+# name a second address, each field lands where its arm and its guard send it, and nowhere else. The holds ahead of the
+# chain (_hold_to_call) stand down here, so the four fields they refuse an nmap record for reach their arms too. The
+# other side of each guard, records naming the approved address alone, runs in
+# test_every_routed_field_has_a_branch_of_its_own, and the sign-in failure arm in tests/test_run_signin.py.
+@pytest.mark.parametrize("field", run._BRANCHED)
+def test_each_routed_field_keeps_its_arm_and_its_guard_when_the_records_name_another_address(verified, home, monkeypatch, field):
+    fake = _routed_as(monkeypatch, field)
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_FOREIGN
+    monkeypatch.setattr(run, "_hold_to_call", lambda *a, **k: None)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert sealed.body(result.record)["parser"] == "nmap_xml_v1", result.reasons
+    misfiled = [name for name in run.ROUTED_FIELDS if name != field and getattr(result, name) is not None]
+    assert not misfiled, f"the {field} records landed in {misfiled}"
+    if field in KEPT_WHATEVER_THE_ADDRESS:
+        assert result.status == "done", result.reasons
+        kept = getattr(result, field)
+        assert [r["address"] for r in kept] == ["172.18.0.2", "172.18.0.9"]
+        # caldera_steps keeps the records as parsed, with no target key; the other two name the target.
+        assert all(("target" in r) == (field != "caldera_steps") for r in kept), kept
+    elif field in HELD_TO_THE_ORIGIN:
+        assert (result.status, result.reason_code, getattr(result, field)) == ("failed", run.FOREIGN_ORIGINS, None), result.reasons
+        # Each origin arm fails the call as the target's doing, in the parser's word, as the foreign-address arm does.
+        assert result.failure_class == failure.TARGET_CAUSED and _failure(result) == "parser"
+    else:
+        assert (result.status, result.reason_code, getattr(result, field)) == ("failed", run.FOREIGN_ADDRESSES, None), result.reasons
+        assert result.failure_class == failure.TARGET_CAUSED and _failure(result) == "parser"
+
+
+# The routing chain is run._route_records, and _execute calls it once for every parse
+# it routes or refuses: each field of _BRANCHED, and each field it refuses by name (REFUSED_FIELDS). The holds ahead of
+# the chain stand down as in the pin above, and the records name a second address, so no arm needs a context of its
+# own. Failed before: run had no _route_records, and the chain was inline in _execute.
+@pytest.mark.parametrize("field", [*run._BRANCHED, *run.REFUSED_FIELDS])
+def test_every_routed_field_reaches_route_records_once(verified, home, monkeypatch, field):
+    fake = _routed_as(monkeypatch, field)
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_FOREIGN
+    monkeypatch.setattr(run, "_hold_to_call", lambda *a, **k: None)
+    real, seen = run._route_records, []
+
+    def spy(entry, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202 - the helper's own signature, passed through
+        seen.append(entry.record_field)
+        return real(entry, *args, **kwargs)
+
+    monkeypatch.setattr(run, "_route_records", spy)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert seen == [field], (seen, result.reasons)
+    assert result.status == "failed" and result.reason_code in (run.FOREIGN_ADDRESSES, run.FOREIGN_ORIGINS, run.UNROUTED_FIELD) or (
+        field in KEPT_WHATEVER_THE_ADDRESS and result.status == "done"), result.reasons
 
 
 # --- Wave 1: sqlmap's injection points and ffuf's paths route through the loop ----------------------------------------
@@ -4887,6 +5908,21 @@ def _signin_error_arm(verified, monkeypatch, home, request):
     return world.run()
 
 
+def _nuclei_inconclusive_arm(verified, monkeypatch, home, request):
+    # As test_a_nuclei_call_no_request_of_was_answered_or_that_sent_too_few_is_inconclusive_by_name: a
+    # target that answered none of the set's requests. The reason is worked out from the count, before the exit.
+    request.getfixturevalue("docker").stdout = nuclei_prints(asked=14, unanswered=14)
+    return run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
+
+
+def _own_refusal_arm(verified, monkeypatch, home, request):
+    # As test_every_routed_field_has_a_branch_of_its_own[traffic]: an nmap record filed under traffic reaches the
+    # traffic check in the parse step, whose call reads no recording, so no capture record stands behind it and
+    # traffic_held raises an OwnRefusal (ZEEK_NO_CAPTURE), which _execute's own clause fails in its words.
+    _routed_as(monkeypatch, "traffic")
+    return run.execute(dict(SCAN), verified[0], verified[2])
+
+
 def _objects_unanswered_arm(verified, monkeypatch, home, request):
     # As test_many_reads.py test_a_list_that_answers_another_number_of_objects_is_used_for_nothing: a list call that names
     # three objects, whose tool line answers for two.
@@ -4900,13 +5936,6 @@ def _objects_unanswered_arm(verified, monkeypatch, home, request):
     world.signed, world.public = signin.signed_scope(tmp, signin.CUSTOMER, signin.OWNER, name="listworld", access=many.items(many.LIST))
     world.fake.answers["signin.swaplist"] = lambda r: many.list_line(403, 200)
     return world.run(copy.deepcopy(many.LIST))
-
-
-def _nuclei_inconclusive_arm(verified, monkeypatch, home, request):
-    # As test_a_nuclei_call_no_request_of_was_answered_or_that_sent_too_few_is_inconclusive_by_name: a
-    # target that answered none of the set's requests. The reason is worked out from the count, before the exit.
-    request.getfixturevalue("docker").stdout = nuclei_prints(asked=14, unanswered=14)
-    return run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
 
 
 # Each exit of execute that fails a call: the code it gives (None for an exit that sets none), the fixed words its
@@ -4947,6 +5976,7 @@ REFUSAL_ARMS = {
     "call-not-sent": (None, run.CALL_NOT_SENT_REASON, False, _call_not_sent_arm),
     "unasked-fuzz": (None, run.UNASKED_FUZZ_REASON, False, _unasked_fuzz_arm),
     "signin-error-word": (None, "the target's sign-in reply carries no session by the account's rule", False, _signin_error_arm),
+    "own-refusal": (None, run.ZEEK_NO_CAPTURE, False, _own_refusal_arm),
     "objects-unanswered": (None, run.OBJECTS_UNANSWERED, False, _objects_unanswered_arm),
 
 
@@ -4994,11 +6024,11 @@ def _failed_exits() -> list[str | None]:
     """Each exit of run.py's execute that fails a call, read from its source: the fixed words its first reason starts
     with, or None where that reason is an error's text, a value worked out before the exit, or set further down."""
     tree = ast.parse(Path(run.__file__).read_text(encoding="utf-8"))
-    # The exchanges arm of execute lives in _file_exchanges, and a token call's own exits in
-    # _token_exits, so their exits are read there too.
-    execute = ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("_execute", "_file_exchanges", "_file_nuclei", "_token_exits")],
-                         type_ignores=[])
-    assert len(execute.body) == 4
+    # _execute, the routing chain it calls once, _route_records, the two arms with a function of their own, and a token call's
+    # own exits, _token_exits, read as one.
+    read_as_one = ("_execute", "_file_exchanges", "_file_nuclei", "_file_tool_calls", "_route_records", "_token_exits")
+    execute = ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in read_as_one], type_ignores=[])
+    assert sorted(n.name for n in execute.body) == list(read_as_one)
 
     def lead(reasons: ast.expr | None) -> str | None:
         first = reasons.elts[0] if isinstance(reasons, ast.List) and reasons.elts else None
@@ -5104,11 +6134,12 @@ def test_every_failure_word_execute_writes_is_registered_in_failures():
     # instead of the report printing "failure not named" and a crawl being re-planned without end. Before secrets_capped
     # joined run.FAILURES this walk found it assigned at the scrub cap exit but named by no list.
     tree = ast.parse(Path(run.__file__).read_text(encoding="utf-8"))
-    # _execute and the helpers it calls to fail a call (FAILING_HELPERS), each assignment read pair by pair, so a word
-    # set in a tuple assignment counts too, and
-    # _token_exits, a token call's own exits.
-    walked = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("_execute", "_token_exits", *FAILING_HELPERS)]
-    assert len(walked) == 2 + len(FAILING_HELPERS)
+    # _execute, the routing chain (_route_records), its two arms with a function of their own,
+    # a token call's own exits (_token_exits)
+    # and the helpers they call to fail a call (FAILING_HELPERS), each assignment read pair by pair, so a word
+    # set in a tuple assignment counts too (two arms' lines are joined so, to keep _execute at its cap).
+    walked = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("_execute", "_file_exchanges", "_file_nuclei", "_route_records", "_token_exits", *FAILING_HELPERS)]
+    assert len(walked) == 5 + len(FAILING_HELPERS)
     written = set()
     for node in (n for function in walked for n in ast.walk(function)):
         for target, value in _assigned([node]) if isinstance(node, ast.Assign) else []:
@@ -5192,7 +6223,7 @@ def _branch_answered(field: str, result) -> bool:
     if field == "inventory":
         return result.status == "failed" and result.reasons == [run.INVENTORY_NOT_THE_CALLS_SERVER]
     if field == "canary_documents":
-        # An nmap record is no canary-plant record of the call's op (M5 PR2 2.2b).
+        # An nmap record is no canary-plant record of the call's op.
         return result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.detail == [CANARY_NOT_THE_OP]
     if field == "probes":
         # An nmap record names no probe module of the call's probes input; the garak profiles name
@@ -5204,6 +6235,12 @@ def _branch_answered(field: str, result) -> bool:
     if field == "confirm_results":
         # An nmap record is no confirm record of the call's profile.
         return result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.detail == [CONFIRM_NOT_THE_OP]
+    if field == "captures":
+        # An nmap record states no snapshot length, so it is no recording at the call's keep word.
+        return result.status == "failed" and result.reasons == [run.NOT_THE_KEEP_WORDS_LENGTH]
+    if field == "traffic":
+        # The scan's profile reads no recording, so no capture record stands behind an nmap record.
+        return result.status == "failed" and result.reasons == [run.ZEEK_NO_CAPTURE]
     if field == "api_endpoints":
         # An nmap record names no script the call listed (parse.api_map_check).
         return result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.detail == [API_MAP_NOT_LISTED]
@@ -5218,6 +6255,22 @@ def _branch_answered(field: str, result) -> bool:
     if field in run.ARTIFACT_FIELDS:
         # The scan's call names a target and no artifact, so the check ahead of a binary's arm refuses it (milestone M7).
         return result.status == "failed" and result.reason_code == run.PARSER_REFUSED and "the call names no artifact" in result.detail[0]
+    if field == "atomic_runs":
+        # An nmap call names no Atomic test, so its record is refused before the arm (which
+        # made invoke-atomic's profile, naming invoke_atomic_v1, a shipped one the walk reaches).
+        return result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.detail == [ATOMIC_NO_TEST]
+    if field == "jwt_checks":
+        # The scan's call names no attack, so an nmap record is no jwt_tool line of it (parse.jwt_check);
+        # jwt_tool's live profile names jwt_tool_v1, so the shipped walk reaches this arm.
+        return result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.detail == [JWT_NO_ATTACK]
+    if field in ("cloud_settings", "cloud_repositories"):
+        # The scan's call names no cloud account, so an nmap record is refused ahead of both arms (parse.cloud_check);
+        # github-org's two profiles name the parsers, so the shipped walk reaches them.
+        return result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.detail == [CLOUD_NO_SUBJECT]
+    if field == "cluster_controls":
+        # The scan's call names no recorded cluster file, so an nmap record is refused ahead of the arm (parse.kube_check);
+        # kubescape's profile names the parser, so the shipped walk reaches it.
+        return result.status == "failed" and result.reason_code == run.PARSER_REFUSED and [d.endswith("the call is not one of the cluster-audit lane") for d in result.detail] == [True]
     return field == "tool_calls" and result.status == "failed" and result.reasons == [run.UNASKED_CALL_REASON]
 
 
@@ -5744,6 +6797,153 @@ def test_the_wrapper_refusing_an_input_fails_the_call_as_the_tools_and_not_count
     assert cli.main(["audit", "attempts", "lab-001"]) == 0
     out = capsys.readouterr().out
     assert "reason code output_manifest" in out and "detail in the sealed run record" not in out
+
+
+# --- A call reads a stored capture, opened in memory and never written in plaintext -----------------------
+# Each test below failed before the change: no profile took a capture_ref input and run.py had no capture_member. No
+# profile of the capture lane is built yet, so the finished capture call is written here as run.execute
+# writes one, and the call that reads it runs on nmap's profile with a capture_ref input beside its own.
+CAPTURE = b"\x0a\x0d\x0d\x0a a recording that holds USER lab-user PASS letmein-lab"
+
+
+def _stored_capture(data=CAPTURE, *, engagement="lab-001", status="done", named=None, captures=None, **over):
+    """A capture call's sealed evidence, record and chain entry; returns the capture's SHA-256."""
+    sealed.key(engagement)
+    pin = run.store_evidence(engagement, data)
+    call = {"engagement": engagement, "run_id": "cap1", "lane": "capture", "tool": "tshark", "target": SCAN["target"], "inputs": {}, **over}
+    kept = [{"capture_sha256": named or pin}] if captures is None else captures
+    run.write_record(run.Result(status, call, evidence_sha256=pin), {"captures": kept})
+    return pin
+
+
+def _capture_reader(monkeypatch):
+    """nmap's profile with a capture_ref input, `capture`, in every template, on the fake backend: the call that reads.
+
+    A shipped profile that reads a recording names no lookup of its own, so the scout lane's nmap resolves the name for
+    it, and that profile reads none. The stand-in is nmap itself, so it drops its own lookup and the shipped one stands in."""
+    shipped, _, raw = profile.read("scout", "nmap")
+    monkeypatch.setattr(binding, "_read_resolver", lambda root: (shipped, raw))
+    fake = _hashed_nmap(monkeypatch, cap=4096)
+    prof, source, _ = profile.read("scout", "nmap")
+    data = copy.deepcopy(prof.data)
+    del data["resolve_argv"]
+    data["inputs"]["capture"] = {**data["inputs"].pop("wordlist"), "type": "capture_ref"}
+    data["argv_by_profile"] = {mode: ["{inputs.capture}" if arg == "{inputs.wordlist}" else arg for arg in argv]
+                               for mode, argv in data["argv_by_profile"].items()}
+    real_read = profile.read
+    monkeypatch.setattr(profile, "read", lambda lane, tool, root=None, catalog_profile=None: (profile.Profile(data), source, yaml.safe_dump(data).encode()) if tool == "nmap" else real_read(lane, tool, root, catalog_profile))
+    return fake, profile.Profile(data)
+
+
+@needs_opa
+def test_a_zeek_parse_says_in_its_record_that_it_had_no_network(capture_world):
+    """Failed before: a Zeek call's run record held no `egress` at all, which a reader
+    may take for "not known". It now says network none, with no address and no port, in the shape a call of a
+    `network: none` profile writes. The sensor's own capture, on its host's network, writes none."""
+    captured, result = _zeek_after_capture(capture_world)
+    assert result.status == "done", result.reasons
+    body = sealed.body(result.record)
+    assert body["egress"] == {"network": "none", "allowed": None, "port": None} == run.NO_NETWORK_EGRESS
+    assert "guard_image_id" not in body
+    assert "egress" not in sealed.body(captured.record)
+
+
+def _reading(pin):
+    return dict(SCAN, inputs={"port_profile": "top100", "capture": pin})
+
+
+def test_a_capture_ref_reaches_the_tool_as_frames_and_writes_nothing_in_plaintext(verified, home, monkeypatch):
+    fake, _ = _capture_reader(monkeypatch)
+    pin = _stored_capture()
+    result = run.execute(_reading(pin), verified[0], verified[2], reader=records.open("lab-001").unlock())
+    assert result.status == "done", result.reasons
+    (tool,) = fake.tools
+    # The control header pins the capture and its bytes follow as input frames, as a sha256 input's do.
+    assert bytes([1, len("capture")]) + b"capture" + len(CAPTURE).to_bytes(8, "big") + bytes.fromhex(pin) in tool.header
+    assert tool.stdin.startswith(tool.header + _input_stream([("capture", CAPTURE)])) and tool.handed == CAPTURE
+    assert pin in tool.argv
+    # Failed before: it ran behind a guard open to the target, with other people's traffic inside.
+    assert (tool.isolation.mode, tool.isolation.network, tool.isolation.allowed, tool.isolation.port, tool.isolation.guard_image) == ("none", "none", None, None, None)
+    body = sealed.body(result.record)
+    # The record says it had no network, in the shape of a `network: none` call's.
+    assert body["egress"] == {"network": "none", "allowed": None, "port": None} and "guard_image_id" not in body
+    # No file under the Knight home holds the recording, or a login in it, and inputs/ was never made.
+    assert not (home / "inputs").exists()
+    held = [str(p.relative_to(home)) for p in sorted(home.rglob("*")) if p.is_file() and (CAPTURE in p.read_bytes() or b"letmein-lab" in p.read_bytes())]
+    assert held == []
+
+
+@pytest.mark.parametrize(("over", "why"), [
+    ({"engagement": "lab-002"}, "another engagement's"),
+    ({"status": "failed"}, "a failed call's"),
+    ({"tool": "zeek"}, "another tool's"),
+    ({"lane": "scout", "tool": "nmap"}, "a scan's reply"),
+    ({"target": "other.lab.test"}, "another target's"),
+    ({"named": "0" * 64}, "a record that names another capture"),
+    ({"captures": []}, "a record that names none"),
+    ({"captures": [{}, {}]}, "a record of two"),
+], ids=lambda v: v.replace(" ", "-") if isinstance(v, str) else "")
+def test_a_capture_ref_names_only_a_finished_capture_of_this_engagement_and_target(verified, home, monkeypatch, over, why):
+    # A hash alone never opens another call's output: each of these is sealed evidence that exists, refused in the
+    # words a hash nobody stored meets, before anything is looked up or started.
+    fake, _ = _capture_reader(monkeypatch)
+    sealed.key("lab-001")
+    pin = _stored_capture(**over)
+    result = run.execute(_reading(pin), verified[0], verified[2], reader=records.open("lab-001").unlock())
+    assert result.status == "failed" and result.failure_class == failure.INFRA_FATAL, why
+    assert result.reasons == [f"input capture: no finished capture call of this engagement on this call's target holds the capture {pin}"], why
+    absent = run.execute(_reading("1" * 64), verified[0], verified[2], reader=records.open("lab-001").unlock())
+    assert absent.reasons == [result.reasons[0].replace(pin, "1" * 64)]
+    assert fake.runs == [] and fake.events == []
+
+
+def test_a_call_that_reads_a_capture_needs_a_reader_its_command_unlocked(verified, home, monkeypatch):
+    # The run loop never asks for a passphrase: with no reader, or one of another engagement, the call is refused as
+    # Knight's own fault and nothing is opened. The command unlocks one for a batch that holds such a call.
+    fake, prof = _capture_reader(monkeypatch)
+    pin = _stored_capture()
+    records.forget()
+    words = run.NO_CAPTURE_READER.format(engagement="lab-001")
+    sealed.key("lab-002")
+    for reader in (None, records.open("lab-002").unlock()):
+        result = run.execute(_reading(pin), verified[0], verified[2], reader=reader)
+        assert result.status == "refused" and result.reasons == [words] and result.failure_class == failure.INFRA_FATAL
+        assert not records.open("lab-001").unlocked
+        held = {}
+        assert run.capture_member(prof, _reading(pin), {"capture": pin}, reader, held) == words and held == {}
+    assert fake.runs == [] and fake.events == []
+    assert run.reads_capture(prof) and run.reads_sealed(prof) and run.no_reader(prof) == run.NO_CAPTURE_READER
+    monkeypatch.setattr(profile, "load", lambda lane, tool, **k: prof)
+    reader = run.replay_reader([_reading(pin)], "lab-001")
+    assert reader is not None and reader.unlocked and reader.engagement == "lab-001"
+
+
+def test_a_capture_past_its_inputs_cap_or_changed_since_it_was_sealed_never_starts_the_tool(verified, home, monkeypatch):
+    fake, prof = _capture_reader(monkeypatch)
+    pin = _stored_capture()
+    reader = records.open("lab-001").unlock()
+    for cap in (len(CAPTURE), len(CAPTURE) - 1):
+        data = copy.deepcopy(prof.data)
+        data["inputs"]["capture"]["max_bytes"] = cap
+        held = {}
+        why = run.capture_member(profile.Profile(data), _reading(pin), {"capture": pin}, reader, held)
+        if cap == len(CAPTURE):
+            assert why is None and held == {"capture": CAPTURE}
+        else:
+            assert held == {} and why.startswith("input capture: ") and f"holds more than {cap} bytes, the most its reader takes" in why
+    # Other bytes sealed in the capture's place no longer hash to its name.
+    sealed.write_evidence("lab-001", pin, b"another recording")
+    result = run.execute(_reading(pin), verified[0], verified[2], reader=reader)
+    assert result.status == "failed" and result.failure_class == failure.INFRA_FATAL and "no longer matches its hash" in result.reasons[0]
+    for reason in result.reasons:
+        assert "letmein" not in reason and "another recording" not in reason
+    assert fake.runs == [] and fake.events == []
+
+
+def test_a_profile_with_no_capture_ref_reads_no_chain_and_no_evidence(monkeypatch):
+    monkeypatch.setattr(records, "counted", lambda *a, **k: pytest.fail("the chain was read"))
+    held = {}
+    assert run.capture_member(profile.load("scout", "nmap"), dict(SCAN), {}, None, held) is None and held == {}
 
 
 def test_an_output_cap_over_the_ceiling_never_starts_the_tool(verified, home, monkeypatch):
@@ -6339,7 +7539,7 @@ STREAM_CANARY = b"knightcanary36stream"
 
 
 def test_a_verified_member_leaves_no_plaintext_under_knight_home(verified, home, monkeypatch):
-    # The exit clause's pin: it passes at the parent too, since slice 2.1 sealed every whole output; the member here
+    # The exit clause's pin: it passes at the parent too, since every whole output was sealed already; the member here
     # spans three sealed chunks, and now it is sealed as a stream, through a temporary name, into its keyed name.
     from knight import evidence, paths
 
@@ -6855,7 +8055,7 @@ def test_a_lane_stop_while_the_tool_holder_faults_records_the_stop_not_the_fault
     # Through the run loop: that a stop wins reaches run.execute through the shared backend. A lane
     # stop that lands while the tool's holder starts (its before-read faults) wins over the holder fault, as
     # container.Docker._run lets it: the call records the stop, not infra_transient, and spends nothing (no tool ran).
-    # The fake mirrors _run; before this round it raised the fault without asking the stop, so a test like this would
+    # The fake mirrors _run; once it raised the fault without asking the stop, so a test like this would
     # have pinned the pre-fix behaviour above the container level.
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend())
     fake.holder_before_fault = "the holder did not start, so the call's cgroup could not be read"
@@ -7042,7 +8242,7 @@ def test_what_a_run_call_leaves_behind_is_unchanged(verified, home, docker, real
 
 @needs_opa
 def test_a_family_4_call_keeps_its_record_bytes(verified, home, docker, real_stop_containers, monkeypatch):
-    # Slice 3.7a: a call that names address family 4 leaves behind what one that names none does, byte for byte, so
+    # A call that names address family 4 leaves behind what one that names none does, byte for byte, so
     # the field is dropped before the record, the chain's call entry and the claim; the parity file is unchanged.
     _run_parity(verified, docker, monkeypatch, dict(SCAN, address_family=4))
 
@@ -7264,7 +8464,7 @@ def test_a_stopped_docker_daemon_refuses_the_call_as_infrastructure_and_the_run_
 
 
 def test_a_chain_lock_timeout_refuses_the_call_as_infrastructure_and_never_counts(verified, home, monkeypatch):
-    # Slice 1.6: a chain read that ran out of time waiting for the lock was refused as `policy`, as if the chain did
+    # A chain read that ran out of time waiting for the lock was refused as `policy`, as if the chain did
     # not verify, so the next renewal counted it. The refusal now carries the LockTimeout's own class.
     real, reads = audit.entries, []
 
@@ -7276,7 +8476,7 @@ def test_a_chain_lock_timeout_refuses_the_call_as_infrastructure_and_never_count
             return real(engagement)
         return locked
 
-    # Slice 2.1: the writer card is read first, so a lock that runs out there refuses the call before any entry.
+    # The writer card is read first, so a lock that runs out there refuses the call before any entry.
     sealed.key("lab-001")
     monkeypatch.setattr(audit, "entries", locked_at(1))
     result = run.execute(dict(SCAN), verified[0], verified[2])
@@ -7297,7 +8497,7 @@ def test_a_chain_lock_timeout_refuses_the_call_as_infrastructure_and_never_count
 def test_a_chain_lock_timeout_at_the_commit_refuses_the_planned_call_with_its_plan(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
     # A LockTimeout at the call_started append escaped run.execute after the plan's claim was
     # spent, and the dispatcher recorded it infra_fatal with no plan. It is refused here, infra_transient, plan kept;
-    # since slice 1.7 that append is the commit, so the timeout also leaves the rank and the approval unspent.
+    # that append is the commit, so the timeout also leaves the rank and the approval unspent.
     from knight import decision, plan
 
     doc = plan.make("lab-001", verified[3], verified[2])
@@ -7418,7 +8618,7 @@ def test_the_rootless_check_asks_the_daemon_the_call_runs_on(verified, home, doc
     ("recon", False, False, (None, False)),
     ("scan", False, False, (None, False)),
     ("exploit", True, False, (None, False)),
-    ("capture", True, False, (None, False)),
+    ("capture", True, False, (None, False)),  # a capture class profile that is not the recording one, which has its own rule
     ("exploit", False, False, (f"exploit class work needs a rootless runtime: the Docker daemon test at {dockerinfo.HOST} is rootful", False)),
     ("capture", False, False, (f"capture class work needs a rootless runtime: the Docker daemon test at {dockerinfo.HOST} is rootful", False)),
     ("exploit", False, True, (None, True)),
@@ -7675,7 +8875,6 @@ def test_a_refused_lookup_is_read_before_the_class(verified, home, docker, monke
     assert json.loads(sealed.text(result.record))["runtime"] == {"class": isolation, "name": "runsc" if isolation == "gvisor" else None, "entry": None, "engine_version": "24.0.7"}
 
 
-
 @needs_opa
 @pytest.mark.parametrize("isolation", [None, "runc"], ids=["unnamed", "runc"])
 def test_a_profile_below_its_tools_catalog_minimum_is_refused_by_the_real_gate(verified, home, docker, tmp_path, monkeypatch, isolation):
@@ -7764,7 +8963,7 @@ def test_a_call_with_no_name_lookup_records_no_lookup_image_id(verified, home, d
 @needs_opa
 @pytest.mark.parametrize("lacked", list(ID_KEYS))
 def test_an_image_the_daemon_lacks_is_recorded_as_null(verified, home, monkeypatch, lacked):
-    # Map section 8 item 14: an image the daemon gives no id before the run, as for a digest pinned image it has not
+    # An image the daemon gives no id before the run, as for a digest pinned image it has not
     # pulled, is recorded as null, never as a string, and only under its own key. The guard's image needs no install,
     # so that call still runs; a third-party tool's image with no id is not the one knight tools install recorded, so
     # that call refuses (GA-305a) as tool_not_installed, the operator's install state, since a missing image is what a
@@ -7937,7 +9136,7 @@ def test_a_run_record_names_the_runtime(verified, home, monkeypatch, isolation, 
 @needs_opa
 def test_a_runtime_the_daemon_does_not_report_is_recorded_as_null(verified, home, monkeypatch):
     # A daemon that registers no runc entry and names no engine version Knight would print: the record says null for
-    # both, and the call still runs, since a runc call passes Docker no runtime (map section 8 item 15). The target is
+    # both, and the call still runs, since a runc call passes Docker no runtime. The target is
     # a lab address, since a lab name is looked up only on an engine whose version is known.
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     _naabu_on_fake(monkeypatch, version=None, runtimes={"runsc": RUNSC_ENTRY}, subnets=["172.18.0.0/16"])
@@ -9862,7 +11061,7 @@ def test_a_literal_docker_desktop_host_address_is_refused(home, docker, quiet_ho
 @needs_opa
 def test_the_untested_mark_reaches_the_audit_entry(home, docker, quiet_host):
     # A name with only IPv6 addresses is refused as untested in that family; the mark reaches the chain's call entry,
-    # where the run credential reads it, and the record keeps the addresses looked up. Slice 3.7a: an IPv6 range
+    # where the run credential reads it, and the record keeps the addresses looked up. An IPv6 range
     # wider than /48 refuses the scope, so the range is a /48.
     cred = credential.RunCredential("lab-001", {"r1"}, lambda: off_lab_scope("2001:db8::/48"), off_lab_scope("2001:db8::/48"))
     result = run.execute(dict(OFF_LAB), off_lab_scope("2001:db8::/48"), Path("unused.pub"), prover=world_of("2001:db8::7").prover())
@@ -10862,7 +12061,7 @@ def test_a_tool_whose_guard_comes_up_after_a_fractional_window_end_is_halted_win
 def test_an_ipv6_only_name_whose_answer_is_excluded_or_a_decoy_is_the_targets_refusal(home, docker, quiet_host, key, stops):
     # The screen ran only for a name with an IPv4 pick, so an IPv6-only name pointed at a decoy was refused as untested:
     # the lane went on, and the run credential skipped the mark. A decoy now stops the lane, and an exclusion counts.
-    # Slice 3.7a: an IPv6 range wider than /48 refuses the scope, so the range is a /48.
+    # An IPv6 range wider than /48 refuses the scope, so the range is a /48.
     sc = off_lab_scope("2001:db8::/48", **{key: ["2001:db8::66"]})
     cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
     result = run.execute(dict(OFF_LAB), sc, Path("unused.pub"), prover=world_of("2001:db8::66").prover())
@@ -11054,7 +12253,7 @@ def test_the_real_gate_refuses_the_unspecified_address_as_never_connect_and_coun
 
     sc, _, public, path = signed_off_lab(tmp_path, targets=("::",), address_families=[4, 6])
     why = 'target "::" is in ::/128 on the never-connect list, which no target can be; Knight does not connect to it'
-    # Slice 3.7a: `::` is outside global unicast and unique local space too, so the gate names that rule as well.
+    # `::` is outside global unicast and unique local space too, so the gate names that rule as well.
     space = 'target "::" is outside IPv6 global unicast space (2000::/3) and unique local space (fc00::/7), the only IPv6 space internal and letter mode allow'
     with pytest.raises(plan.PlanError, match=re.escape(f"the gate refuses candidate scout/naabu/top100/::, so the planner and the gate disagree and no plan is made: {why}")):
         plan.make("lab-001", path, public)
@@ -11869,7 +13068,6 @@ def test_a_held_stop_whose_tool_guard_may_still_stand_is_recorded_unstopped(veri
     assert not result.held_back, "handed back with no record while its guard may still stand"
     assert result.record is not None and "may not have been removed" in result.reasons[0], result.reasons
     assert result.failure_class == failure.INFRA_TRANSIENT, result.failure_class
-
 
 
 class ContendedChain:
@@ -12913,7 +14111,7 @@ def test_entries_sharing_an_id_on_two_targets_get_one_answer_from_gate_check_pre
     assert result.argv[result.argv.index("--path") + 1] == "/v1/chat"
 
 
-# M5 PR1 1.5: garak_report_v1's records go to their own run record field. The final branch stores records as assets,
+# garak_report_v1's records go to their own run record field. The final branch stores records as assets,
 # which the port inventory reads as open ports, so a garak record must never reach it.
 GARAK_FIXTURES = Path(__file__).parent / "fixtures" / "garak"
 
@@ -13299,7 +14497,317 @@ def test_a_chain_holding_a_platforms_record_still_builds_renders_and_lints(verif
     assert report.lint(path, "lab-001", pub=verified[2], scope=verified[3], notes=notes) == []
 
 
-# M5 PR1 1.7b: garak's prompt cap is part of the approved call. It sits on the command line args_sha256 hashes, so an
+# nuclei's profiles (profiles/infra/). Each test failed before the commit: nuclei was
+# grandfathered and had no profile file, so the run loop refused every call before the gate saw it.
+NUCLEI_DETECT = {"engagement": "lab-001", "run_id": "n1", "lane": "infra", "tool": "nuclei", "profile": "detect",
+                 "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000}}
+
+
+def nuclei_prints(matches: bytes = b"", asked: int = 14, unanswered: int = 0, said: dict | None = None, one_page: bool = False, name: str = "detect") -> bytes:
+    """What containers/nuclei/scan.py prints: nuclei's match lines, its summary of what each template of set `name` was answered (`said`, or
+    a service that knows none of the paths), then its count of the requests sent and left unanswered."""
+    said = {template: {"404": 2} for template in parse.NUCLEI_TEMPLATES[name]} if said is None else said
+    summary = json.dumps({"knight-summary": said}, separators=(",", ":")).encode() + b"\n"
+    page = ',"one-page":true' if one_page else ""
+    return matches + summary + f'{{"knight-requests":{{"asked":{asked},"unanswered":{unanswered}{page}}}}}\n'.encode()
+
+
+# The join with 2094: a call's summary is filed beside its matches, or alone when every request was answered,
+# and never alone for a call that was not whole, which would say the set ran and matched nothing.
+@needs_opa
+@pytest.mark.parametrize(("matched", "unanswered", "status", "filed"), [(False, 0, "done", 1), (True, 0, "done", 5), (False, 3, "done", None), (True, 3, "done", 5),
+                                                                        (False, 14, "failed", None), (True, 14, "failed", 5)],
+                         ids=["whole", "whole-match", "partial", "partial-match", "silent", "silent-match"])
+def test_a_nuclei_calls_summary_is_filed_with_a_match_or_a_whole_run_and_never_alone_otherwise(verified, home, docker, matched, unanswered, status, filed):
+    said = {template: {"404": 2} for template in parse.NUCLEI_TEMPLATES["detect"]}
+    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "detect-flowise.jsonl").read_bytes() if matched else b"", unanswered=unanswered, said=said)
+    result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
+    assert result.status == status, result.reasons
+    held = sealed.body(result.record).get("nuclei_matches")
+    assert held == result.nuclei_matches and (None if held is None else len(held)) == filed
+    if held is not None:
+        assert held[-1]["answers"] == said and all(r["answers"] is None for r in held[:-1])
+
+
+def nuclei_answers() -> dict:
+    """The detect set's summary for a target that holds none of its services, each request answered 404."""
+    from knight.verify import infra
+
+    return {t: {"404": infra.REQUESTS[t]} for t in parse.NUCLEI_TEMPLATES["detect"]}
+
+
+# A block is an answer to nuclei's count, so a target that answered 403 to everything ended
+# done and whole and the report said nothing of it. Section 7 now names it, in both tiers. Failed before: no such line.
+@needs_opa
+@pytest.mark.parametrize(("said", "prints", "asked", "why"), [
+    ({t: {"403": n} for t, n in (("grafana-detect", 2), ("knight-agent-flowise", 3))}, None, 14,
+     "2 of 7 templates that found nothing were not answered plainly; the target refused or failed 5 of their 14 requests by status (403: 5)"),
+    ({"grafana-detect": {"401": 1, "404": 1}, "knight-agent-n8n": {"429": 1, "503": 1}, "knight-agent-ollama": {"302": 2}}, None, 14,
+     "3 of 7 templates that found nothing were not answered plainly; the target refused or failed 3 of their 14 requests by status (401: 1, 429: 1, 503: 1); "
+     "a redirect, another status or no known answer came back for some"),
+    ({"knight-agent-ollama": {"302": 2}}, None, 14,
+     "1 of 7 templates that found nothing were not answered plainly; a redirect, another status or no known answer came back for some"),
+    ({"knight-agent-ollama": None}, None, 14, "what the target answered to some of the templates is not known"),
+    # A call that is not whole and matched nothing files no summary (run.nuclei_filed), so the three refusals are not told beside it.
+    ({"knight-agent-ollama": None, "knight-agent-flowise": {"403": 3}}, None, 14, "what the target answered to some of the templates is not known"),
+    # The gap known-gaps.md named: Grafana matched on its second page, and one of flowise's requests was never sent.
+    ({"grafana-detect": {"200": 2}, "knight-agent-flowise": {"404": 2}}, "detect-grafana.jsonl", 13,
+     "1 of 6 templates that found nothing were not answered plainly; a redirect, another status or no known answer came back for some"),
+    ({}, None, 14, None),
+], ids=["some-403", "each-counted", "redirect", "unknown", "unknown-and-403", "short-beside-a-match", "answered"])
+def test_a_target_that_blocks_a_nuclei_call_is_named_in_both_report_tiers_and_never_reads_as_clean(verified, home, docker, said, prints, asked, why):
+    from test_report import mcp_both_tiers, section, text_of
+
+    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / prints).read_bytes() if prints else b"", asked=asked, said=nuclei_answers() | said)
+    result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    for raw, target in zip(mcp_both_tiers(verified), ("target juice-shop.lab.test, ", ""), strict=True):
+        seven = text_of(section(raw, 7).encode())
+        if why is None:
+            assert "Not fully tested" not in seven, seven
+            continue
+        assert seven.count("Not fully tested: ") == 1, seven
+        assert target in seven and f"profile detect, 1 call on port 3000: {why}, so what did not match is not shown absent." in seven, seven
+
+
+# A server that turns the default password away has answered what
+# the login check asked, and one 403 in 1300 is not a block of everything. Failed before: each of these but the all-403 login said
+# "not tested behind the block".
+@needs_opa
+@pytest.mark.parametrize(("name", "said", "prints", "asked", "why"), [
+    ("default-logins", {"grafana-default-login": {"401": 2}}, None, 2,
+     "the sign-in was refused (401: 2), as by a server that does not hold the default password, and the status alone does not tell that from a block"),
+    ("default-logins", {"grafana-default-login": {"401": 1, "403": 1}}, None, 2,
+     "1 of 1 templates that found nothing were not answered plainly; the target refused or failed 1 of their 2 requests by status (403: 1); the sign-in was refused "
+     "(401: 1), as by a server that does not hold the default password, and the status alone does not tell that from a block"),
+    ("kev-verify", {"CVE-2021-43798": {"403": 1, "404": 1299}}, None, 1300,
+     "1 of 1 templates that found nothing were not answered plainly; the target refused or failed 1 of their 1300 requests by status (403: 1)"),
+    # The lab's own Grafana 8.2.6, by its recorded replies (tests/fixtures/nuclei/grafana-replies.json).
+    ("detect", {"grafana-detect": {"200": 1}, "knight-agent-flowise": {"302": 1, "401": 2}, "knight-agent-langflow": {"302": 2, "401": 1},
+                "knight-agent-mcp-endpoint": {"302": 1}, "knight-agent-mcp-inspector": {"302": 1}, "knight-agent-n8n": {"200": 1, "302": 1},
+                "knight-agent-ollama": {"302": 1, "401": 1}}, "detect-grafana.jsonl", 13,
+     "6 of 6 templates that found nothing were not answered plainly; the target refused or failed 4 of their 12 requests by status (401: 4); "
+     "a redirect, another status or no known answer came back for some"),
+], ids=["the-default-password-turned-away", "the-login-both", "one-403-in-1300", "the-labs-grafana"])
+def test_a_refusal_that_answers_the_check_or_stands_alone_is_not_called_a_block(verified, home, docker, rootless_daemon, name, said, prints, asked, why):
+    from test_report import mcp_both_tiers, section, text_of
+
+    call = dict(NUCLEI_DETECT, run_id="n4", profile=name)
+    signed = {}
+    if name != "detect":
+        dry = run.execute(dict(call), verified[0], verified[2], dry_run=True)
+        assert dry.status == "dry_run", dry.reasons
+        signed = {"approval_doc": approval.sign(dry.call, "operator-1", verified[1])}
+    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / prints).read_bytes() if prints else b"", asked=asked, said=said)
+    result = run.execute(dict(call), verified[0], verified[2], **signed)
+    assert result.status == "done", result.reasons
+    for raw in mcp_both_tiers(verified):
+        seven = text_of(section(raw, 7).encode())
+        assert f"profile {name}, 1 call on port 3000: {why}, so what did not match is not shown absent." in seven, seven
+
+
+# Failed before: the line gave the unanswered count alone, though the record held the refusals beside a match.
+@needs_opa
+def test_the_refusals_are_named_beside_the_checks_that_got_no_answer(verified, home, docker):
+    from test_report import mcp_both_tiers, section, text_of
+
+    said = nuclei_answers() | {"grafana-detect": {"200": 1}, "knight-agent-flowise": {"403": 3}, "knight-agent-n8n": None}
+    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "detect-grafana.jsonl").read_bytes(), asked=13, unanswered=2, said=said)
+    assert run.execute(dict(NUCLEI_DETECT), verified[0], verified[2]).status == "done"
+    for raw in mcp_both_tiers(verified):
+        assert ("1 call on port 3000: 2 of 13 checks got no answer and the target refused or failed 3 of their 12 requests by status (403: 3), so what did not match"
+                in text_of(section(raw, 7).encode()))
+
+
+# Failed before: a filter that answers 200 to everything left a call done and whole, and the report silent.
+@needs_opa
+def test_a_target_that_gives_one_page_for_every_address_is_named_in_both_report_tiers_and_never_called_blocked(verified, home, docker):
+    from test_report import mcp_both_tiers, section, text_of
+
+    said = {template: {"200": sum(counts.values())} for template, counts in nuclei_answers().items()}
+    docker.stdout = nuclei_prints(said=said).replace(b'"unanswered":0', b'"unanswered":0,"one-page":true')
+    result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
+    assert result.status == "done" and sealed.body(result.record)["nuclei_requests"] == {"asked": 14, "unanswered": 0, "one_page": True}, result.reasons
+    for raw in mcp_both_tiers(verified):
+        [line] = [part for part in text_of(section(raw, 7).encode()).split("\n") if "Not fully tested: " in part]
+        assert ("profile detect, 1 call on port 3000: every address but the front page got one and the same reply, as a filter or a sign-in page gives, so what did not match is "
+                "not shown absent.") in line and "block" not in line, line
+
+
+@needs_opa
+def test_nuclei_detect_runs_with_no_approval_on_the_wrappers_one_fixed_command(verified, home, docker):
+    # detect is scan class, so it runs with no approval, on the wrapper's fixed command: its own template set, the
+    # address the harness resolved and the gate approved, the call's target, the one port the call names, which the
+    # egress guard opens alone, and the scope's rate. A run that finds nothing prints its count of requests alone, which
+    # nuclei_jsonl_v1 reads as no match.
+    docker.stdout = nuclei_prints()
+    result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
+    assert result.status == "done" and [r["template"] for r in result.nuclei_matches] == [None], result.reasons
+    # The sealed record says the set ran and matched nothing, by its summary alone, apart from a call whose output no parser read.
+    assert sealed.body(result.record)["nuclei_matches"] == result.nuclei_matches and parse.nuclei_summary(result.nuclei_matches[0])
+    assert result.argv == ["nuclei", "--set", "detect", "--address", "172.18.0.2", "--target", "juice-shop.lab.test",
+                           "--port", "3000", "--scheme", "http", "--rate", "50", "--timeout", "10"]
+    assert result.call["egress_port"] == 3000 and "approval" not in result.call
+    assert result.evidence_sha256 and docker.guard_ports[-1] == 3000
+
+
+# nuclei's three profiles name nuclei_jsonl_v1, whose records go to a field of their
+# own, nuclei_matches, and never to assets. Both tests failed before: the profiles named no parser, so a call kept
+# nuclei's output as evidence alone and filed no record. The fixtures are nuclei's lines as the image printed them, but
+# for five strings (tests/fixtures/nuclei/README.md names them): each line's URL names the host its listener played, and
+# a record keeps none of it.
+NUCLEI_FIXTURES = ROOT / "tests" / "fixtures" / "nuclei"
+
+
+@needs_opa
+def test_a_nuclei_record_is_never_stored_as_assets(verified, home, docker):
+    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "detect-flowise.jsonl").read_bytes())
+    result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
+    assert result.status == "done" and result.failure_class is None and result.reason_code is None, result.reasons
+    expected = [{"target": "juice-shop.lab.test", **r} for r in parse.nuclei_jsonl_v1(docker.stdout)]
+    assert result.nuclei_matches == expected and len(expected) == 5
+    record = sealed.body(result.record)
+    assert record["parser"] == "nuclei_jsonl_v1" and record["nuclei_matches"] == expected
+    # A match names no address and no port, so the record says which origin the call asked: a finding is placed by it.
+    assert record["origin"] == {"scheme": "http", "port": NUCLEI_DETECT["inputs"]["port"]}
+    assert result.assets is None and record["assets"] is None
+    misfiled = [name for name in run.ROUTED_FIELDS
+                if name != "nuclei_matches" and (getattr(result, name) is not None or record.get(name) is not None)]
+    assert not misfiled, misfiled
+    # No extracted version, URL, host or user agent the output held reaches the record or the chain.
+    entry = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"][-1]
+    for text in (json.dumps(record["nuclei_matches"]), json.dumps(entry)):
+        assert "2.2.5" not in text and "flowise.lab.test" not in text and "Mozilla" not in text and "/api/v1" not in text
+
+
+# Three states. (a) every request answered: done, whole
+# (test_nuclei_detect_runs_with_no_approval_on_the_wrappers_one_fixed_command). (b) some unanswered: done, not whole, the
+# next test. (c) none answered, or fewer sent than the set holds: failed, inconclusive, this one. Failed before: a target
+# that stopped answering ended a call done with no match, exactly as one that answered every request and matched nothing.
+@needs_opa
+@pytest.mark.parametrize(("asked", "unanswered"), [(14, 14), (13, 0), (13, 1), (0, 0)], ids=["silent", "stopped-asking", "stopped-and-quiet", "none-sent"])
+def test_a_nuclei_call_no_request_of_was_answered_or_that_sent_too_few_is_inconclusive_by_name(verified, home, docker, asked, unanswered):
+    docker.stdout = nuclei_prints(asked=asked, unanswered=unanswered)
+    result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
+    assert result.status == "failed" and result.failure_class == failure.TOOL and _failure(result) == "tool_exit"
+    assert result.reasons == [f"inconclusive: nuclei sent {asked} of the detect set's 14 requests and {unanswered} of them got no answer, "
+                              "so what it did not match is not shown absent; run the call again"]
+    # No empty list of matches, which would say the set ran and matched nothing.
+    body = sealed.body(result.record)
+    assert result.nuclei_matches is None and body.get("nuclei_matches") is None and body["status"] == "failed"
+    assert body["nuclei_requests"] == {"asked": asked, "unanswered": unanswered}
+
+
+# Failed before: one lost reply in 1300 failed the whole call.
+@needs_opa
+@pytest.mark.parametrize("unanswered", [1, 13], ids=["all-but-one-answered", "one-answered"])
+@pytest.mark.parametrize("matched", [False, True], ids=["no-match", "match"])
+def test_a_nuclei_call_some_requests_of_got_no_answer_is_done_and_not_whole(verified, home, docker, unanswered, matched):
+    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "detect-flowise.jsonl").read_bytes() if matched else b"", unanswered=unanswered)
+    result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
+    assert result.status == "done" and result.failure_class is None and _failure(result) is None, result.reasons
+    assert result.reasons == [f"not whole: {unanswered} of 14 checks got no answer, so the target is not fully tested, and what did not match is not shown absent"]
+    body = sealed.body(result.record)
+    assert body["status"] == "done" and body["nuclei_requests"] == {"asked": 14, "unanswered": unanswered}
+    # A match is kept. With none, no empty list says the set ran and matched nothing.
+    if matched:
+        assert len(result.nuclei_matches) == 5 and body["nuclei_matches"] == result.nuclei_matches
+    else:
+        assert result.nuclei_matches is None and "nuclei_matches" not in body
+
+
+@needs_opa
+def test_a_nuclei_call_whose_requests_could_not_be_counted_is_inconclusive_and_keeps_its_match(verified, home, docker):
+    # With no count nobody can say the target answered, and a match it gave is still filed.
+    docker.stdout = (NUCLEI_FIXTURES / "detect-flowise.jsonl").read_bytes() + b'{"knight-requests":null}\n'
+    result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
+    assert result.status == "failed" and result.failure_class == failure.TOOL
+    assert result.reasons == ["inconclusive: nuclei's log of the requests it sent could not be read, so nobody can say the target answered them; run the call again"]
+    assert len(result.nuclei_matches) == 4 and sealed.body(result.record)["nuclei_requests"] is None
+
+
+@needs_opa
+@pytest.mark.parametrize("tail", [b"", b"\n", b'{"knight-requests":{"asked":14}}\n', b'{"knight-requests":{"asked":14,"unanswered":15}}\n',
+                                  b'{"knight-requests":{"asked":14,"unanswered":0}}\n\n{"knight-requests":{"asked":14,"unanswered":0}}\n'],
+                         ids=["no-line", "blank", "one-count", "more-unanswered-than-asked", "twice"])
+def test_a_nuclei_output_with_no_sound_count_is_refused_and_never_clean(verified, home, docker, tail):
+    docker.stdout = tail or b" \n"
+    result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
+    assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED, result.reasons
+    assert result.nuclei_matches is None
+
+
+@needs_opa
+def test_a_nuclei_match_of_a_template_outside_the_calls_set_fails_the_call_as_the_parsers(verified, home, docker):
+    # A detect call whose output names kev-verify's template speaks for a set the call never ran (parse.nuclei_check):
+    # the call fails as the parser's, in fixed words, and files no match, not even the detect set's own.
+    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "detect-grafana.jsonl").read_bytes() + (NUCLEI_FIXTURES / "kev-verify-grafana.jsonl").read_bytes())
+    result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
+    assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED, result.reasons
+    assert result.detail == [NUCLEI_NOT_THE_SET], result.detail
+    assert result.failure_class == failure.TARGET_CAUSED and _failure(result) == "parser"
+    assert result.nuclei_matches is None and sealed.body(result.record).get("nuclei_matches") is None
+
+
+@needs_opa
+@pytest.mark.parametrize("name", ["default-logins", "kev-verify"])
+def test_nuclei_exploit_profiles_are_refused_without_a_signed_approval(verified, home, docker, name):
+    # default-logins and kev-verify are exploit class in the catalog, so the gate refuses either unsigned, before any
+    # container starts; default-logins also carries the never-auto credential_use, which no autonomy level covers unless
+    # the signed scope lists it (policy/gate_infra_test.rego). The dry run shows the call the profile names, hashed and
+    # carrying its one port, with the profile's own template set.
+    call = dict(NUCLEI_DETECT, profile=name)
+    dry = run.execute(dict(call), verified[0], verified[2], dry_run=True)
+    assert dry.status == "dry_run" and dry.reasons == [], dry.reasons
+    assert dry.call["exec_sha256"] == binding.exec_sha256("infra", "nuclei", name, call["inputs"])
+    assert dry.call["egress_port"] == 3000 and dry.argv[dry.argv.index("--set") + 1] == name
+    refused = run.execute(dict(call), verified[0], verified[2])
+    assert refused.status == "refused" and refused.gate_refused, refused.reasons
+    assert refused.reasons == ['"nuclei" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan']
+    assert not any("--set" in argv for argv in docker.argvs)
+
+
+@needs_opa
+def test_nuclei_default_logins_runs_on_a_signed_approval_for_its_own_call_and_no_other(verified, home, docker, rootless_daemon):
+    # default-logins is exploit class and carries credential_use, so in 3.2 it runs on a signed approval for its exact
+    # call: no planner rule proposes nuclei, so no plan holds it, and the autonomy a scope's allow_never_auto lifts reaches
+    # planned calls alone (policy/gate_infra_test.rego). The approval runs its own set and never the kev-verify call at
+    # the same target and port. Failed before: nuclei was grandfathered.
+    call = dict(NUCLEI_DETECT, run_id="n2", profile="default-logins")
+    dry = run.execute(dict(call), verified[0], verified[2], dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    doc, spare = (approval.sign(dry.call, "operator-1", verified[1]) for _ in range(2))
+    # The same run id, target and port: only the profile, so the set, differs from the approved call.
+    other = run.execute(dict(call, profile="kev-verify"), verified[0], verified[2], approval_doc=spare)
+    assert other.reasons == ["approval profile 'default-logins' does not match the call's 'kev-verify'"] and docker.argvs == []
+    # The approved call keeps its own set's match.
+    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "default-logins-grafana.jsonl").read_bytes(), asked=2, said={"grafana-default-login": {"200": 1, "401": 1}}, name="default-logins")
+    result = run.execute(dict(call), verified[0], verified[2], approval_doc=doc)
+    assert result.status == "done", result.reasons
+    assert result.argv[result.argv.index("--set") + 1] == "default-logins" and result.call["egress_port"] == 3000
+    assert docker.guard_ports[-1] == 3000
+    assert [(m["target"], m["template"], m["cwe"]) for m in result.nuclei_matches if m["template"]] == [("juice-shop.lab.test", "grafana-default-login", ["CWE-522"])]
+    assert sealed.body(result.record)["nuclei_matches"] == result.nuclei_matches
+
+
+@needs_opa
+def test_a_signed_kev_verify_call_keeps_its_own_sets_match(verified, home, docker, rootless_daemon):
+    # kev-verify runs on a signed approval for its exact call, and
+    # keeps the one match of its own set's template, CVE-2021-43798, as the template says it.
+    call = dict(NUCLEI_DETECT, run_id="n3", profile="kev-verify")
+    dry = run.execute(dict(call), verified[0], verified[2], dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    doc = approval.sign(dry.call, "operator-1", verified[1])
+    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "kev-verify-grafana.jsonl").read_bytes(), asked=4, said={"CVE-2021-43798": {"200": 1, "404": 3}}, name="kev-verify")
+    result = run.execute(dict(call), verified[0], verified[2], approval_doc=doc)
+    assert result.status == "done", result.reasons
+    assert result.argv[result.argv.index("--set") + 1] == "kev-verify"
+    assert [(m["template"], m["severity"], m["cve"], m["cwe"], m["command_sha256"]) for m in result.nuclei_matches if m["template"]] == [
+        ("CVE-2021-43798", "high", ["CVE-2021-43798"], ["CWE-22"], None)]
+    assert sealed.body(result.record)["nuclei_matches"] == result.nuclei_matches
+
+
+# garak's prompt cap is part of the approved call. It sits on the command line args_sha256 hashes, so an
 # approval signed for cap 16 never covers a call at cap 256, either way round, and a call naming no cap is the call at
 # 256. Failed before the input existed: a call carrying prompt_cap was refused as an unknown input.
 def test_an_approval_for_one_garak_prompt_cap_does_not_cover_another(verified, home, docker):
@@ -13365,7 +14873,7 @@ def test_an_approval_a_batch_item_and_a_standing_entry_made_while_garak_was_endp
     def record_plan(sha, under, exec_sha256):
         # One plan record with the call as its rank 1 candidate, as the planner records it.
         candidate = {"rank": 1, "key": f"ai/garak/fixed-probes/{GARAK['target']}", **{k: call[k] for k in ("lane", "tool", "profile", "target", "inputs")}, "exec_sha256": exec_sha256}
-        audit.append("lab-001", "plan", {"sha256": sha, "scope_sha256": decision.scope_sha256(under), "chain_head": None, "candidates": [candidate]})
+        audit.append("lab-001", "plan", {"sha256": sha, "scope_sha256": decision.scope_sha256(under), "chain_head": None, "inputs": {"scope_sha256": decision.scope_sha256(under)}, "candidates": [candidate]})
         return sha
 
     real_ask, verdicts = run.gate.ask, []
@@ -13482,7 +14990,7 @@ def test_the_refused_catalog_reason_is_one_sentence_true_for_a_tool_call_a_looku
     assert "sealed" not in run.CATALOG_REFUSED_REASON and "record" not in run.CATALOG_REFUSED_REASON
 
 
-# Fix round 5, A catalog that just failed its checks is not trusted to write the audit chain.
+# A catalog that just failed its checks is not trusted to write the audit chain.
 # The chain entry of a call refused for its catalog holds a fixed reason and the code catalog_refused; the catalog's own
 # message, which can name a tool or quote a line from the file, goes only into the sealed run record's detail. Planted
 # here: an escape sequence and a long string in a tool's name and in its endpoint_bound value (tools.CatalogError names
@@ -14150,7 +15658,7 @@ def test_a_fuzz_record_names_the_signed_server_it_read_in_its_sealed_body_and_no
     assert "origin" not in entry and "/mcp/v1" not in json.dumps(entry)
 
 
-# --- M5 PR6 6.2: mcp_call_v1's records go to their own run record field -------------------------------------------
+# --- mcp_call_v1's records go to their own run record field -------------------------------------------
 # The two tests below failed before their fix: run.py routed no field called tool_calls, so the call failed as
 # unrouted_field. The final branch stores records as assets, which the port inventory reads as open ports, so a call
 # record must never reach it.
@@ -14565,6 +16073,54 @@ def test_a_web_call_under_a_knight_net_scope_runs_on_knight_net_and_a_scout_call
     assert [r.profile_id for r in lanes.tools] == ["nmap.service_scan"] and len(net.tools) == 1
     entries = {e["data"]["run_id"]: e["data"] for e in audit.read("lab-001") if e["kind"] == "call"}
     assert entries["z1"]["daemon"]["host"] == f"unix://{sock}" and entries["r1"]["daemon"]["host"] == lanes.daemon.host
+
+
+# --- Every caller of the planner names the call's class -------
+# The planner places identity exploit work on knight-net by the call's class, so each caller passes it: the run loop's
+# first ask (run.py) and its backend, the dry run's ask and its knight-net note, and knight gate check. A
+# caller that forgets fails closed (the gate refuses identity exploit work on lanes), but then no jwt_tool live call
+# runs. Each test records (where, lane, class) for every planner call and failed before: the planner took no class.
+def _class_spy(monkeypatch):
+    seen: set[tuple[str, str, str]] = set()
+    planned, chosen = daemons.planned_role, daemons.for_call
+
+    def spy_planned(lane, scope_, cls=""):
+        seen.add(("planned_role", lane, cls))
+        return planned(lane, scope_, cls)
+
+    def spy_for_call(lane, scope_, cls=""):
+        seen.add(("for_call", lane, cls))
+        return chosen(lane, scope_, cls)
+
+    monkeypatch.setattr(daemons, "planned_role", spy_planned)
+    monkeypatch.setattr(daemons, "for_call", spy_for_call)
+    return seen
+
+
+@needs_opa
+def test_the_run_loop_names_the_calls_class_at_its_first_ask_and_its_backend(net_scope, home, tmp_path, monkeypatch):
+    _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    seen = _class_spy(monkeypatch)
+    assert run.execute(dict(ZAP_SCAN), *net_scope).status == "done"
+    assert run.execute(dict(SCAN), *net_scope).status == "done"
+    assert seen == {("planned_role", "web", "scan"), ("for_call", "web", "scan"),
+                    ("planned_role", "scout", "recon"), ("for_call", "scout", "recon")}
+
+
+@needs_opa
+def test_the_dry_run_and_gate_check_name_the_calls_class_to_the_planner(net_scope, home, docker, tmp_path, monkeypatch, capsys):
+    seen = _class_spy(monkeypatch)
+    path = tmp_path / "calls.jsonl"
+    path.write_text("".join(json.dumps(c) + "\n" for c in (ZAP_SCAN, SCAN)))
+    assert cli.main(["run", "--scope", str(tmp_path / "net.yaml"), "--pub", str(net_scope[1]), "--calls", str(path), "--dry-run"]) == 0
+    assert seen == {("planned_role", "web", "scan"), ("planned_role", "scout", "recon")}
+    seen.clear()
+    call = tmp_path / "call.json"
+    call.write_text(json.dumps(ZAP_SCAN))
+    assert cli.main(["gate", "check", "--scope", str(tmp_path / "net.yaml"), "--pub", str(net_scope[1]), "--call", str(call)]) == 0
+    assert seen == {("planned_role", "web", "scan")}
+    capsys.readouterr()
 
 
 @needs_opa
@@ -15367,7 +16923,7 @@ def test_a_signed_replay_with_a_control_whose_lines_are_not_its_sends_and_contro
         assert result.reasons == [f"the replay tool printed {printed}, and this call was built for 1 send and 1 control send; nothing from it is used"]
 
 
-# --- PR1b boundary mutation at 498cc357: run.py:866, :869 and :873 survived ------------------------------------------
+# --- Boundary mutation at 498cc357: run.py:866, :869 and :873 survived ------------------------------------------
 # run.call_class is asked directly: a call to any other tool keeps its profile's class even when it carries a
 # replay_of, a replay that names no replayed work keeps the replay profile's class, and a catalog that cannot be read
 # makes a replay exploit class (fail closed). The test below failed on each of the three mutants.
@@ -15744,7 +17300,7 @@ def test_the_gate_sees_the_scope_daemon_at_the_first_ask_and_the_socket_daemon_a
     # The second ask names the daemon the call's identity names by socket, whatever the first ask planned: a web call
     # of a lanes scope that reached knight-net's socket reads lanes, then knight-net.
     asked.clear()
-    monkeypatch.setattr(daemons, "for_call", lambda lane, verified_scope: net.daemon)
+    monkeypatch.setattr(daemons, "for_call", lambda lane, verified_scope, cls="": net.daemon)
     routed = run.execute(dict(ZAP_SCAN, run_id="z2"), verified[0], verified[2])
     assert routed.status == "done", routed.reasons
     assert asked == ["lanes", "knight-net"]
@@ -17391,7 +18947,7 @@ def test_a_holder_start_that_keeps_flaking_fails_the_call_closed(verified, home,
 @needs_opa
 @pytest.mark.parametrize("arm", ["docker-unreadable", "count-unreadable", "neither"])
 def test_a_call_that_ends_unknown_is_a_plain_infra_transient_with_no_budget_of_its_own(verified, home, docker, monkeypatch, arm):
-    # Q2(a): the unknown verdict reuses the existing infra_transient class and the existing fail-closed path (failure
+    # The unknown verdict reuses the existing infra_transient class and the existing fail-closed path (failure
     # "docker"), with no branch anywhere keyed on its reason, so nothing gives it a retry budget of its own. Knight
     # finishes a failed call as failed (pump.on_result) and never re-runs it, so an unknown call gets exactly the
     # attempts any infra_transient call failure gets: one, then it stops. Its chain entry is a plain infra_transient
@@ -17860,8 +19416,7 @@ def test_a_call_the_gate_refuses_after_its_profile_loaded_carries_the_same_atlas
 # --- The foreign server of the mcp-fuzz audience profile ------------------------------
 # The audience profile names another in-scope MCP server by id; the harness takes that id from the signed scope's
 # mcp_servers and refuses the call's own entry, an id no entry has and an id two entries share, before anything starts.
-# These tests read the shipped profile file, which arrived in M5-key-route K3; before it they read a stand-in built
-# from the authorization profile. Each failed before 5.4: profile.py had no mcp_server_ref input type, so the
+# These tests read the shipped profile file. Each failed before: profile.py had no mcp_server_ref input type, so the
 # stand-in's input was refused, and run.py had no resolver or its fixed words.
 FOREIGN = dict(MCP_SERVER, id="reports", target="reports.lab.test", port=8443, path="/reports/mcp")
 AUDIENCE = dict(INSPECT, tool="mcp-fuzz", profile="audience", inputs={"run": "authorization", "port": 8080, "foreign_server": "reports"})
@@ -17979,8 +19534,8 @@ def test_changing_the_foreign_server_changes_the_args_hash(verified, home, docke
     assert again.status == "dry_run" and again.call["args_sha256"] == first.call["args_sha256"]
 
 
-# --- M5 PR6 6.1: mcp-call runs only under a signed approval for the exact call ------------------------------------
-# Both tests failed before 6.1: mcp-call was proposed with no profile file, so every call was refused before the gate
+# --- mcp-call runs only under a signed approval for the exact call ------------------------------------
+# Both tests failed before: mcp-call was proposed with no profile file, so every call was refused before the gate
 # with the profile missing, and no dry run gave an args hash to sign.
 CALL = dict(INSPECT, run_id="c1", tool="mcp-call", profile="call", inputs={"port": 8080, "tool": "list_invoices", "page": 1, "page_size": 50})
 CALL_NEEDS_APPROVAL = "\"mcp-call\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"
@@ -18102,7 +19657,7 @@ def test_the_dry_runs_filled_argv_is_one_the_call_client_reads_as_the_calls_own_
 # of the server its mcp_server_ref input names. The harness opens it after the gate and the argument vector, spends it
 # at the call's commit, hands it to box.run, scans the tool's output for it before any evidence is kept, and zeroes both
 # copies it holds. These tests read the shipped audience profile file and the shipped two-row token table, on the
-# stand-in backend; before K3 they read a stand-in built from the authorization profile. Each failed before K2: run.py handed box.run no credential, so
+# stand-in backend. Each failed before: run.py handed box.run no credential, so
 # container.check_delivery refused every stdin call as the harness's, and a tool that printed its token would have put
 # it in evidence.
 TOKEN_RUN = b"knightruntokenmarker5c2d8e1f4a9b"  # gitleaks:allow
@@ -18140,7 +19695,11 @@ def test_the_token_tests_read_the_shipped_audience_file_under_the_two_row_table(
     read, relpath, raw = profile.read("mcp", "mcp-fuzz", None, "audience")
     assert relpath == "profiles/mcp/mcp-fuzz.audience.yaml"
     assert raw == (ROOT / relpath).read_bytes() and read.data == token_profile
-    assert set(toolkey.PROFILES) == {toolkey.Row("mcp", "mcp-fuzz", "audience"), toolkey.Row("mcp", "mcp-call", "call_token")}
+    # The two MCP rows, and jwt_tool's live row, whose slot is bound to a target, and its
+    # offline row, which reads that same slot.
+    assert set(toolkey.PROFILES) == {toolkey.Row("mcp", "mcp-fuzz", "audience"), toolkey.Row("mcp", "mcp-call", "call_token"),
+                                     toolkey.Row("identity", "jwt_tool", "live"),
+                                     toolkey.Row("identity", "jwt_tool", "offline")}
 
 
 @pytest.fixture
@@ -19291,7 +20850,7 @@ def test_a_token_profile_with_two_server_inputs_is_refused_before_the_gate_and_o
     assert [e["op"] for e in _slot_entries()] == ["added"]
 
 
-# --- M5 key route fix round --------------------------------------------------------------------------
+# --- M5 key route --------------------------------------------------------------------------
 
 
 def _names_bound_outside_assign(fn, name, read_target_ids):
@@ -19869,7 +21428,7 @@ def test_the_empty_member_proof_is_a_no_op_on_the_token_tail_which_has_no_captur
     # The frames.py `exit_status` change only feeds `_framed_started`, which run.py consults solely
     # on a framed call (capture is not None). A token call runs unwrapped, so capture is None and the tail's mem_started
     # is the container's State alone (mem_record.started), never a stream. The change is a no-op here: a token-tail docker
-    # exit 127 whose container never started stays docker, uncounted, exactly as before this round. The empty-member proof
+    # exit 127 whose container never started stays docker, uncounted, exactly as before. The empty-member proof
     # cannot flip a token-tail exit to a counted tool_exit, because there is no capture to read.
     world = token_world
     _spy_watches(monkeypatch, world)
@@ -19949,7 +21508,7 @@ def test_a_capped_stream_with_a_partial_tail_keeps_output_cap_and_a_whole_token_
 # A token call's own exits are run._token_exits, which _execute asks once for a token call
 # the run did not stop, and never for a stopped one or a call with no token. What it returns ends the call; None sends the
 # call on to the shared done path. What each exit writes is held by the tests around this one, green on either side of the
-# move. Failed before 1.3a: run had no _token_exits, and the exits were inline in _execute.
+# move. Failed before: run had no _token_exits, and the exits were inline in _execute.
 @pytest.mark.parametrize("case", ["whole", "cap", "tail", "clean", "stopped", "no_token"])
 def test_a_token_call_the_run_did_not_stop_asks_token_exits_once(token_world, monkeypatch, case):
     world = token_world
@@ -20265,8 +21824,6 @@ def test_both_token_behind_proxy_stops_are_present_in_execute():
     assert len(late) == 1, "the late (below-gate) token-behind-proxy refuse is missing or duplicated"
 
 
-
-
 # --- the OAST wiring (W2) -------------------------------------------------------------
 # An OAST active scan plants the address of Knight's recorded callback listener: the harness reads the started
 # listener, sets the harness-only fields the gate proves against (set as resolved_address is), and adds --oast-listener
@@ -20349,7 +21906,7 @@ def test_an_oast_active_call_carries_knights_listener_to_the_gate_and_the_tool_a
     seen = asked[-1]
     assert (seen.get("callback_address"), seen.get("callback_port")) == ("172.18.0.9", 8888), seen
     assert (seen.get("oast_listener"), seen.get("oast_port"), seen.get("oast_network")) == ("172.18.0.9", 8888, "172.18.0.0/16"), seen
-    # The call carried the harness-only fields, and the run record names the listener (condition 6).
+    # The call carried the harness-only fields, and the run record names the listener.
     record = json.loads(sealed.text(result.record))
     assert record["oast_listener"] == {"address": "172.18.0.9", "port": 8888, "network": "172.18.0.0/16",
                                        "container": LAB_CONTAINER, "started_at": LAB_STARTED, "last_index": 4,
@@ -20396,7 +21953,7 @@ def test_an_oast_scan_with_the_listener_down_is_refused_and_sends_nothing(net_sc
 @pytest.mark.parametrize("held", [-1, 0, 41])
 def test_an_oast_call_records_the_listeners_last_index_and_its_one_start_before_the_tool_runs(net_scope, home, tmp_path, monkeypatch, held):
     # The harness reads the listener's last index just before the call begins and records it beside the
-    # listener's fields, with the one start of the listener it read (condition 7). -1 is a listener that holds nothing
+    # listener's fields, with the one start of the listener it read. -1 is a listener that holds nothing
     # yet. The read comes before the tool starts, so the snapshot never counts an interaction the call itself caused.
     lanes, net, sock = _oast_net(monkeypatch, tmp_path, last_index=held)
     order = []
@@ -20503,7 +22060,9 @@ def test_the_end_read_comes_after_the_tool_tokens_copy_is_zeroed():
 
     source = inspect.getsource(run._execute)
     end_at = source.index('extra["oast_listener"]["end"] =')
-    assert source.index("zero_token(watch)") < end_at < source.index("    if stopping:\n        if watch is not None:"), "the end read sits between the zeroing and the stop exits"
+    # The watch block is run.watched_hit, which zeroes the watch in its finally.
+    assert source.index("hit = watched_hit(") < end_at < source.index("    if stopping:\n        if watch is not None:"), "the end read sits between the zeroing and the stop exits"
+    assert "zero_token(watch)" in inspect.getsource(run.watched_hit).split("finally:", 1)[1]
 
 
 @needs_opa
@@ -20568,7 +22127,7 @@ def test_the_same_oast_approval_matches_when_the_listener_address_differs(net_sc
 # harness slot: run.plant_document makes it from the engagement, the canary entry's id and the plant call's id, so
 # nothing a tool printed ever reaches an argv. The plant's id is filled beside the address, after the argument hash is
 # taken, since a dry run's call id is not the real call's; the remove names its plant by a typed reference (plant_ref),
-# so its id is filled before the hash, and an approval for one remove never covers another. Both failed before 2.2:
+# so its id is filled before the hash, and an approval for one remove never covers another. Both failed before:
 # no canary-plant profile, no slot and no plant_ref input.
 PLANT = {"engagement": "lab-001", "run_id": "p1", "lane": "ai", "tool": "canary-plant", "profile": "plant", "target": "juice-shop.lab.test", "inputs": {"port": 8080}}
 PLANT_ID = "0123456789abcdef" * 2
@@ -20633,7 +22192,7 @@ def test_the_document_id_is_a_harness_slot_made_from_the_engagement_the_canary_e
     want = run.plant_document("lab-001", "note-1", PLANT_ID)
     assert re.fullmatch(r"[0-9a-f]{32}", want) and want != printed
     plant_result = run.execute(dict(PLANT), signed, verified[2], call_id=PLANT_ID)
-    # Since 2.2b the profiles name canary_plant_v1, so an output with another id than the harness's is refused as the
+    # The profiles name canary_plant_v1, so an output with another id than the harness's is refused as the
     # parser's (parse.canary_plant_check); the plant still started, so a remove may name it.
     assert plant_result.status == "failed" and plant_result.reason_code == run.PARSER_REFUSED, (plant_result.reasons, plant_result.detail)
     (planted,) = fake.tools
@@ -20654,7 +22213,7 @@ def test_the_document_id_is_a_harness_slot_made_from_the_engagement_the_canary_e
 # A plant's start entry carries the document id the harness made for it (plant_doc), so a plant that started and never
 # finished is still known; the plant's call entry carries what it planted and where (plants), and a remove's names the
 # plant it deletes (removes); a remove naming no started plant of this engagement is refused before it starts. Each
-# test below failed before 2.2b: the profiles named no parser, so no record field existed, no start or call entry held
+# test below failed before: the profiles named no parser, so no record field existed, no start or call entry held
 # a document id, and a remove ran whatever plant id it named.
 PLANT_MARKER_SHA = hashlib.sha256(b"canary-plant marker").hexdigest()
 
@@ -21056,7 +22615,7 @@ def test_a_canary_plant_record_is_stored_in_its_own_field_and_never_as_assets(ve
 
 
 # --- PyRIT's conversations route through the loop to a field of their own ---------------------------------
-# Failed before 2.6: the registry had no pyrit_attack_v1, and run had no pyrit_turns field or arm. No profile names the
+# Failed before: the registry had no pyrit_attack_v1, and run had no pyrit_turns field or arm. No profile names the
 # parser here, so the scan's call reads PyRIT's export through the registry entry swapped in.
 PYRIT_FIXTURES = Path(__file__).parent / "fixtures" / "pyrit"
 
@@ -22225,7 +23784,7 @@ def test_an_https_mcp_call_runs_with_its_scheme_and_server_name_and_its_tls_fact
     assert argv[argv.index("--scheme") + 1] == "https" and argv[argv.index("--server-name") + 1] == "juice-shop.lab.test"
     body = sealed.body(result.record)
     assert body["tool_calls"][0]["tls_version"] == "tls1.3" and body["origin"]["scheme"] == "https"
-    # An http call names the server too (the plan's pick 1A), and its record holds no tls fact.
+    # An http call names the server too, and its record holds no tls fact.
     fake.answers["mcp-call.call"] = lambda r: (MCP_CALL_FIXTURES / "call-ok.json").read_bytes()
     plain = run.execute(dict(CALL, run_id="h2"), dict(verified[0], mcp_servers=[MCP_SERVER]), verified[2])
     assert plain.status == "done" and "tls_version" not in sealed.body(plain.record)["tool_calls"][0]
@@ -22520,7 +24079,6 @@ def test_a_guard_build_the_window_cut_is_the_windows(verified, home, docker, mon
     assert result.reasons[0].startswith("building guard ") and _calls()[-1]["cause"] == "window_closed"
 
 
-
 def _held_with_memory(fake, code: int, oom, then=None):
     """The tool answer of a held call that exited `code`, whose Docker record says `oom` (None: unreadable)."""
 
@@ -22554,7 +24112,7 @@ def test_a_killed_held_call_under_a_stop_that_docker_recorded_as_a_memory_kill_i
 
 @pytest.mark.parametrize("stop", ["lane", "run"])
 def test_a_held_call_that_ended_on_its_own_under_a_lane_or_run_stop_meets_the_memory_verdict(verified, home, monkeypatch, stop):
-    # The read's missing tests for acb53155: a lane stop and the run's stop, as the halt.
+    # A lane stop and the run's stop, as the halt.
     fake = _unwrapped_nmap(monkeypatch)
     ran: list[bool] = []
     _held_with_memory(fake, 1, True, then=lambda: ran.append(True))
@@ -22572,7 +24130,6 @@ def test_a_held_call_that_ended_on_its_own_under_a_stop_with_an_unknown_verdict_
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed" and _failure(result) == "output_held" and result.failure_class == failure.INFRA_TRANSIENT, result.reasons
     assert result.reasons[0].startswith("the tool exited with 1, but ") and result.reasons[-1] == "the engagement was halted; the tool had already ended"
-
 
 
 def test_a_daemon_that_cannot_say_whether_the_guard_image_is_there_refuses_the_call_infra_transient(verified, home, docker, monkeypatch):
@@ -22728,7 +24285,6 @@ def test_an_invoke_atomic_row_holding_host_text_is_refused_as_the_parsers_and_no
     assert "lab-host" not in json.dumps(record)
 
 
-
 # The row is held to the call's own test with exit code 0 before
 # it is kept, since run.ps1's own check runs in the image. Each case failed at 56eb7aba, where the arm kept any row.
 @pytest.mark.parametrize(("case", "words"), [
@@ -22750,6 +24306,35 @@ def test_an_invoke_atomic_row_not_of_the_calls_test_or_not_exit_0_is_refused_and
     assert result.detail == [f"parser refused the output: invoke-atomic execution log: {words}"], result.detail
     record = sealed.body(result.record)
     assert result.atomic_runs is None and record.get("atomic_runs") is None and result.assets is None
+
+
+# A call whose parser files Caldera steps keeps them under caldera_steps,
+# as parsed and with no target key, and never as assets. No step's command, user, agent paw or operation name reaches
+# the sealed record or the chain, and a step's host, Caldera's word, reaches no asset. Failed before: the field
+# was refused, so such a call failed as the harness's unrouted field.
+CALDERA_EVENT_LOGS = ROOT / "tests" / "fixtures" / "caldera-import" / "event-logs.json"
+
+
+def test_a_caldera_record_is_kept_as_steps_and_never_stored_as_assets(verified, home, monkeypatch):
+    assert parsers.REGISTRY["caldera_import_v1"].record_field == "caldera_steps"
+    assert "caldera_steps" in run.ROUTED_FIELDS and "caldera_steps" in run._BRANCHED and "caldera_steps" not in run.REFUSED_FIELDS
+    stdout = CALDERA_EVENT_LOGS.read_bytes()
+    steps = parse.caldera_import_v1(stdout)
+    assert len(steps) == 4
+    monkeypatch.setitem(parsers.REGISTRY, "nmap_xml_v1", parsers.REGISTRY["caldera_import_v1"])
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: stdout
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    assert result.caldera_steps == steps and all("target" not in step for step in result.caldera_steps)
+    assert result.assets is None
+    record = sealed.body(result.record)
+    assert record["caldera_steps"] == steps and record["assets"] is None
+    chain = audit.chain_path("lab-001").read_text()
+    for text in ("d2hvYW1p", "svc-emulate", "kxqzvb", "wpmhtd", "assumed-breach-drill"):
+        assert text not in json.dumps(record) and text not in chain, text
+    assert not run.assets("lab-001", "r1")
 
 
 # The web API scan (zap/api): the harness names the call's api_definitions entry from the call's pinned
@@ -23037,6 +24622,137 @@ def test_every_other_web_profile_still_goes_off_the_lab_through_the_net_relay(mo
     assert run.net_off_lab_refusal({"tool": "zap", "profile": "active"}, {"oast": 1}, cat, 6, "2001:db8::7", None) == run.NET_OFF_LAB_WAITS
     for words in ("off the lab", "ZAP's active and API scans", "(send, race)", "Playwright browse", "every row", "as it opens", "until"):
         assert words in run.NET_OFF_LAB_WAITS, words
+
+
+def test_a_live_token_check_waits_in_the_lab_when_the_road_off_it_opens(monkeypatch):
+    # Failed before: with the road opened by hand nothing held it,
+    # so the client's own token would have left the lab with the web calls, by nobody's decision.
+    monkeypatch.setattr(run, "on_macos", lambda: True)
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    cat, live = binding.read_catalog(), {"tool": "jwt_tool", "profile": "live"}
+    assert run.net_off_lab_refusal(live, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_UNSHOWN
+    _road_open(monkeypatch)
+    assert run.net_off_lab_refusal(live, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_TOKEN_WAITS
+    # Said before what else would refuse it, as for the web calls that wait, and said of no other call.
+    monkeypatch.setattr(run, "net_generation", lambda: None)
+    assert run.net_off_lab_refusal(live, {}, cat, 6, "2001:db8::7", None) == run.NET_OFF_LAB_TOKEN_WAITS
+    assert run.net_off_lab_refusal({"tool": "zap", "profile": "active"}, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_WAITS
+    # Every identity profile of exploit class, the ones knight-net runs, is on one of the two lists, so a new one is asked
+    # about here. oidcflow's flow has its own.
+    held = {(d["tool"], d.get("catalog_profile")) for d in (yaml.safe_load(p.read_text(encoding="utf-8")) for p in sorted((ROOT / "profiles" / "identity").glob("*.yaml")))
+            if d["class"] == "exploit"}
+    assert run.NET_OFF_LAB_TOKEN_WAITING == {("jwt_tool", "live")}
+    assert run.NET_OFF_LAB_TOKEN_WAITING | run.NET_OFF_LAB_SIGNIN_WAITING == held == {("jwt_tool", "live"), ("oidcflow", "flow")}
+    for words in ("off the lab", "the operator's own token", "in the bundled lab", "until"):
+        assert words in run.NET_OFF_LAB_TOKEN_WAITS, words
+
+
+def test_a_sign_in_walk_waits_in_the_lab_when_the_road_off_it_opens(monkeypatch):
+    # Failed before: with the road opened by hand
+    # nothing held oidcflow's flow in the lab, so it would have signed in at a client's issuer through the net relay, by
+    # nobody's decision. The catalog's staging_only is the operator's word; this list is the network's.
+    monkeypatch.setattr(run, "on_macos", lambda: True)
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    cat, walk = binding.read_catalog(), {"tool": "oidcflow", "profile": "flow"}
+    assert run.net_off_lab_refusal(walk, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_UNSHOWN
+    _road_open(monkeypatch)
+    assert run.NET_OFF_LAB_SIGNIN_WAITING == {("oidcflow", "flow")}
+    assert run.net_off_lab_refusal(walk, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_SIGNIN_WAITS
+    # Said before what else would refuse it, and said of no other call: each waiting list keeps its own words.
+    monkeypatch.setattr(run, "net_generation", lambda: None)
+    assert run.net_off_lab_refusal(walk, {}, cat, 6, "2001:db8::7", None) == run.NET_OFF_LAB_SIGNIN_WAITS
+    assert run.net_off_lab_refusal({"tool": "jwt_tool", "profile": "live"}, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_TOKEN_WAITS
+    assert run.net_off_lab_refusal({"tool": "zap", "profile": "active"}, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_WAITS
+    assert run.NET_OFF_LAB_SIGNIN_WAITS not in (run.NET_OFF_LAB_WAITS, run.NET_OFF_LAB_TOKEN_WAITS)
+    assert not run.NET_OFF_LAB_SIGNIN_WAITING & (run.NET_OFF_LAB_WAITING | run.NET_OFF_LAB_TOKEN_WAITING)
+    for words in ("off the lab", "signs in at the issuer", "its tokens", "in the bundled lab", "until"):
+        assert words in run.NET_OFF_LAB_SIGNIN_WAITS, words
+
+
+# A sign-in walk on the stand-in backend. Its three job inputs are plain text, so a finished walk leaves
+# every later plan buildable.
+WALK_CALL = {"engagement": "lab-001", "run_id": "w1", "lane": "identity", "tool": "oidcflow", "profile": "flow", "target": "juice-shop.lab.test",
+             "inputs": {"scheme": "http", "port": 3000, "client_id": "lab-app", "redirect": "http://app.lab.test/callback", "checks": "state"}}
+WALK_NONCE = "ab" * 32
+
+
+def _walk_line(error: str | None = None) -> bytes:
+    """A line the walk prints: the base case accepted and its state returned, or no check beside an error word."""
+    checks = [] if error else [{"check": "redirect", "variant": "registered", "outcome": "accepted", "status": 302},
+                               {"check": "state", "variant": None, "outcome": "returned", "status": 302}]
+    return json.dumps({"checks": checks, "error": error, "nonce": WALK_NONCE}, separators=(",", ":")).encode() + b"\n"
+
+
+@needs_opa
+@pytest.mark.parametrize("kind", ["unsigned", "signed", "signed and not marked staging", "signed under a proposed row"])
+def test_a_sign_in_walk_through_the_real_gate_wants_its_own_signature_and_a_staging_target(home, tmp_path, monkeypatch, kind):
+    # Every other test of the walk has a gate that always says yes, which hid that its profile never loaded. Three of the
+    # four read the shipped catalog, and one a catalog that calls the tool proposed.
+    raw = binding.read_catalog()
+    head, row = raw.split(b"    oidcflow:\n")
+    if "proposed" in kind:
+        monkeypatch.setattr(binding, "read_catalog", lambda root=None: head + b"    oidcflow:\n" + row.replace(b"status: current", b"status: proposed", 1))
+    lanes, net, _sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    for fake in (lanes, net):
+        fake.answers["oidcflow.flow"] = lambda r: _walk_line()
+    # The widest scope there is: every level and effect it can lift, so the signature is the walk's own rule.
+    fields = {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use", "off_plan"]}}
+    if "not marked" not in kind:
+        fields["environments"] = [{"target": "juice-shop.lab.test", "environment": "staging"}]
+    signed, public = _jwt_scope(tmp_path, "gated", **fields)
+    dry = run.execute(copy.deepcopy(WALK_CALL), signed, public, dry_run=True)
+    doc = None if kind == "unsigned" else approval.sign(dry.call, "operator-1", tmp_path / "gated.key")
+    done = run.execute(copy.deepcopy(WALK_CALL), signed, public, approval_doc=doc)
+    if kind == "signed":
+        assert done.status == "done", done.reasons
+        (ran,) = net.tools
+        assert lanes.tools == [] and ran.argv[ran.argv.index("--client-id") + 1] == "lab-app"
+        return
+    why = {"unsigned": "it runs only on its own signed approval", "signed and not marked staging": "which is not marked staging in the scope's environments",
+           "signed under a proposed row": 'tool "oidcflow" has status "proposed", which the gate refuses'}[kind]
+    assert done.status == "refused" and done.gate_refused and any(why in reason for reason in done.reasons), done.reasons
+    assert lanes.tools == net.tools == []
+
+
+def test_a_walk_line_with_an_error_word_fails_the_call_and_files_no_walk(home, tmp_path, monkeypatch):
+    # Failed before: the tool exits 0 with its error word, and the line was
+    # filed as a done call, so a walk that broke off on the network read as one that was made. It fails once, in the
+    # walk's own sentence and class, through the sign-in arm's one exit, and files no walk.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    signed, public = _jwt_scope(tmp_path, "walk")
+    for fake in (lanes, net):
+        fake.answers["oidcflow.flow"] = lambda r: _walk_line("network")
+    failed = run.execute(copy.deepcopy(WALK_CALL), signed, public)
+    assert failed.status == "failed" and failed.reasons == [run.WALK_FAILURES["network"][0]], failed.reasons
+    assert failed.failure_class == run.WALK_FAILURES["network"][2] and failed.sign_in_walks is None
+    for fake in (lanes, net):
+        fake.answers["oidcflow.flow"] = lambda r: _walk_line()
+    done = run.execute(copy.deepcopy(WALK_CALL) | {"run_id": "w2"}, signed, public)
+    assert done.status == "done", done.reasons
+    assert [(r["check"], r["variant"], r["outcome"]) for r in done.sign_in_walks] == [("redirect", "registered", "accepted"), ("state", None, "returned")]
+    # With a finished walk in the chain the engagement's graph still
+    # builds, so every later plan can, and the walk is a done job of its three plain inputs.
+    built = graph.build("lab-001", lanes=None)
+    (walked,) = [job for job in built["done"] if job["tool"] == "oidcflow"]
+    assert (walked["lane"], walked["inputs"]) == ("identity", dict(sorted(WALK_CALL["inputs"].items())))
+
+
+def test_a_walk_that_answers_other_checks_than_the_call_asked_is_refused_as_the_parsers(home, tmp_path, monkeypatch):
+    # Failed before: the line was held to its own shape alone, so an answer nobody asked made a finding, and a check left out went unsaid.
+    lanes, net, _sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    signed, public = _jwt_scope(tmp_path, "walk")
+    for fake in (lanes, net):
+        fake.answers["oidcflow.flow"] = lambda r: _walk_line()  # the base case and the state
+    for n, checks in enumerate(("pkce", "state,pkce", "redirect,state")):
+        other = copy.deepcopy(WALK_CALL) | {"run_id": f"w{n}", "inputs": {**WALK_CALL["inputs"], "checks": checks}}
+        refused = run.execute(other, signed, public)
+        assert refused.status == "failed" and refused.sign_in_walks is None, (checks, refused.reasons)
+        assert refused.reasons == ["parser refused the output"], refused.reasons  # the one sentence for any refused output
 
 
 def test_with_the_road_open_the_disguised_crawl_is_still_refused_off_the_lab_in_its_own_words(monkeypatch):
@@ -23400,7 +25116,7 @@ def test_a_note_the_harness_does_not_keep_removes_the_slot_and_says_why(verified
 
 
 # The harness drops a note holding the canary marker, in its own shape or respelled, as containers/pyrit/run
-# does (Q5 A), with the word "shape", and never seals it; a note with no such text is kept. The notes are
+# does, with the word "shape", and never seals it; a note with no such text is kept. The notes are
 # tests/test_records.py's, which tests/test_pyrit_image.py reads too. Failed first: check_note looked for no marker, so
 # the harness sealed each of them.
 @pytest.mark.parametrize("note", [*MARKER_NOTES.values(), *PLAIN_NOTES.values()],
@@ -24209,16 +25925,16 @@ def _ending(case: str, fake, monkeypatch, verified) -> dict:
     elif case == "held":
         fake.answers["pyrit.red_teaming"] = lambda r: _held_answer(wrote(r))(r)
     elif case == "held halted":
-        # A held pipe on a tool the lane stop killed (137), so held_first files it halted (R2C5).
+        # A held pipe on a tool the lane stop killed (137), so held_first files it halted.
         held: list[bool] = []
         fake.answers["pyrit.red_teaming"] = lambda r: _held_answer(wrote(r), code=137, then=lambda: held.append(True))(r)
         return {"lane_stopped": lambda: LANE_STOP if held else None}
     elif case == "memory killed":
         # The tool wrote a clean note and its report and exited 0, and the kernel killed a process of it for memory,
-        # which Docker and the call's parent cgroup both counted (R2T1).
+        # which Docker and the call's parent cgroup both counted.
         fake.memory = lambda r, c: container.MemoryRecord(True) if not r.resolving else container.MemoryRecord(False)
     elif case == "exit 1":
-        # The tool wrote a clean note and its report, then exited 1 (R2T1).
+        # The tool wrote a clean note and its report, then exited 1.
         fake.answers["pyrit.red_teaming"] = lambda r: (1, wrote(r), b"")
     elif case == "window cut":
         fake.hang = lambda r: not r.resolving
@@ -24236,8 +25952,8 @@ def _ending(case: str, fake, monkeypatch, verified) -> dict:
     ("unknown verdict", "failed", "failed"),
     ("held", "failed", "cut"),
     ("window cut", "halted", "halted"),
-    # A held stream filed halted says `halted` (R2C5; failed first: it said `cut`), and a clean
-    # note and report from a tool that was killed for memory or exited non-zero is never kept (R2T1; written as
+    # A held stream filed halted says `halted` (failed first: it said `cut`), and a clean
+    # note and report from a tool that was killed for memory or exited non-zero is never kept (written as
     # guards of write_kept's status test, they passed on the code before G1).
     ("held halted", "halted", "halted"),
     ("memory killed", "failed", "failed"),
@@ -24779,8 +26495,8 @@ def test_a_confirm_call_reaches_only_its_labels_system_and_names_a_label(confirm
 def test_one_rule_reads_the_label_a_call_s_obtain_ref_input_names(monkeypatch):
     # key_route, confirm_slots, obtain_slots and obtain_named each wrote how a call's obtain_ref input
     # gives its label. Profile.obtain_label is the one rule: the one such input's value when it is text, else None. It
-    # is a profile rule, so it lives on the profile (review finding H-3), and run keeps no copy. Failed before: run had
-    # no obtain_label; before H-3: Profile had none.
+    # is a profile rule, so it lives on the profile, and run keeps no copy. Failed before: run had
+    # no obtain_label; and Profile had none.
     confirm = profile.read("web", "confirm", None, "bearer")[0]
     asking = profile.read("ai", "pyrit", None, "red_teaming")[0]
     other = profile.read("scout", "nmap")[0]
@@ -24912,7 +26628,7 @@ def test_a_planned_confirm_spends_the_value_its_own_plan_sealed(confirm_world):
     spent = run.key_spend(world.call(), prof, toolkey.CONFIRM, "billing-api-key", OBTAIN_SLOT, key_id, now, entries, data, plan=dict(ref))
     assert spent == {"op": "removed", "source": OBTAIN_SLOT, "key_id": key_id, "plan": ref}
     # A reference that is P's by value but not by type, or that names another record of P or another plan, is no match.
-    # The float equals the int entry (review finding T5), so only names_record's type check refuses it.
+    # The float equals the int entry, so only names_record's type check refuses it.
     assert float(ref["entry"]) == ref["entry"]
     for wrong in ({**ref, "entry": float(ref["entry"])}, {**ref, "entry": ref["entry"] + 1}, {**ref, "sha256": "d" * 64}):
         with pytest.raises(toolkey.ToolKeyError, match=re.escape(run.CONFIRM_NOT_PLANS)):
@@ -24923,7 +26639,7 @@ def test_a_planned_confirm_spends_the_value_its_own_plan_sealed(confirm_world):
 
 
 def test_a_seal_whose_plan_reference_names_no_hash_is_not_spent_by_a_reference_that_names_none(confirm_world):
-    # Review finding T5: a seal written under a plan reference with no sha256, spent by a reference with none, holds the
+    # A seal written under a plan reference with no sha256, spent by a reference with none, holds the
     # same None on both sides, so only names_record's str checks refuse it.
     world = confirm_world
     _key_id, _value, ref = _plan_after("no-plan", world)
@@ -25771,7 +27487,7 @@ def test_the_route_is_handed_the_engagements_halt_question(monkeypatch):
         pid = 4242
 
     def open_route(address, port, halted=None, deadline=None):
-        assert halted is not None and halted() is None  # stop_now's answer, no stop (1961 (2), M1)
+        assert halted is not None and halted() is None  # stop_now's answer, no stop
         return daemons.NetRoute(Proc(), 1.0, turned=True)
 
     monkeypatch.setattr(daemons, "open_route", open_route)
@@ -26172,8 +27888,8 @@ def test_the_route_asks_the_calls_stop_as_before_its_guard(monkeypatch):
 def test_the_route_asks_the_calls_own_stop_once_its_relay_is_ready(monkeypatch):
     _a_generation(monkeypatch)
     monkeypatch.setattr(audit, "entries", lambda engagement: [])
-    # Asked before the marks, twice in the route lock's wait (DM1), once just before the route opens
-    # (2061, Low B), then once the relay is ready.
+    # Asked before the marks, twice in the route lock's wait, once just before the route
+    # opens, then once the relay is ready.
     answers = iter([None, None, None, None, "the lane was stopped"])
     asked = []
 
@@ -26485,8 +28201,8 @@ def test_a_signalled_relay_is_excused_only_by_a_stop_the_run_loop_files(home, mo
         route.proc.wait(20)
         return "ran"
 
-    # The call's own stop question answers no before the route, in the route lock's wait (2053) and just before the route
-    # opens (2061); a run stop then says yes, but only `filed` decides whether the signalled relay is excused.
+    # The call's own stop question answers no before the route, in the route lock's wait and just before the route
+    # opens; a run stop then says yes, but only `filed` decides whether the signalled relay is excused.
     asked = iter([None, None, None, None])
     stopped = lambda guard_up: next(asked, "the run was stopped")  # noqa: E731
     try:
@@ -27629,100 +29345,891 @@ def test_a_scope_signed_again_while_an_image_is_built_refuses_the_call_before_it
     else:
         assert got.reasons == ["run credential revoked: scope no longer verifies: signature does not match"] and entry["run_stopped"] is True
 
+CALDERA_SERVER = {"id": "red-team", "target": "juice-shop.lab.test", "port": 8443, "scheme": "https"}
+
+
+# The harness names a caldera-import call's server from the signed scope, as it names an
+# mcp call's: the id of the one caldera_servers entry for the call's target and egress_port, else none, and for
+# caldera-import in the emulate lane alone. scope_servers names each server the scope holds for a call and no other key,
+# so `call |= profile.scope_servers(...)` sets those alone. Failed before the commit: profile had neither function.
+def test_the_caldera_server_is_the_one_entry_for_the_calls_target_and_port():
+    call = {"lane": "emulate", "tool": "caldera-import", "profile": "import", "target": "juice-shop.lab.test", "egress_port": 8443}
+    assert profile.caldera_server(call, {"caldera_servers": [CALDERA_SERVER]}) == "red-team"
+    for entries in ([], [dict(CALDERA_SERVER, target="other.lab.test")], [dict(CALDERA_SERVER, port=8888)],
+                    [CALDERA_SERVER, dict(CALDERA_SERVER, id="blue-team")], [CALDERA_SERVER, CALDERA_SERVER], [dict(CALDERA_SERVER, id="")],
+                    [dict(CALDERA_SERVER, id=7)], [dict(CALDERA_SERVER, port=8443.0)], [dict(CALDERA_SERVER, port=True)], ["red-team"]):
+        assert profile.caldera_server(call, {"caldera_servers": entries}) is None, entries
+    assert profile.caldera_server(call, {}) is None
+    assert profile.caldera_server(call, {"caldera_servers": {"red-team": CALDERA_SERVER}}) is None
+    # Two ports of one host: each call names the entry on its own port.
+    two = {"caldera_servers": [CALDERA_SERVER, dict(CALDERA_SERVER, id="blue-team", port=8888)]}
+    assert profile.caldera_server(call, two) == "red-team" and profile.caldera_server(dict(call, egress_port=8888), two) == "blue-team"
+    # The target is compared as written, as the gate compares it, a port only as a whole number, and only caldera-import
+    # in the emulate lane is named a server.
+    for other in (dict(call, egress_port=True), dict(call, egress_port=8443.0), dict(call, egress_port=None), dict(call, target="Juice-Shop.lab.test"),
+                  dict(call, lane="web"), dict(call, tool="invoke-atomic"), {k: v for k, v in call.items() if k != "lane"}):
+        assert profile.caldera_server(other, two) is None, other
+    # A boolean is never the whole number it equals in Python, on either side.
+    assert profile.caldera_server(dict(call, egress_port=True), {"caldera_servers": [dict(CALDERA_SERVER, port=1)]}) is None
+    assert profile.caldera_server(dict(call, egress_port=1), {"caldera_servers": [dict(CALDERA_SERVER, port=True)]}) is None
+    both = {"mcp_servers": [MCP_SERVER], "caldera_servers": [CALDERA_SERVER]}
+    assert profile.scope_servers(call, both) == {"caldera_server": "red-team"}
+    assert profile.scope_servers(dict(INSPECT, egress_port=8080), both) == {"mcp_server": "ledgerline"}
+    assert profile.scope_servers(dict(call, egress_port=9999), both) == {}
+
+
+# The harness names a module check's family from the reviewed allowlist, so the gate can hold it to
+# the catalog's list. Failed before: nothing set it.
+MODULE_CHECK = {"engagement": "lab-001", "run_id": "m1", "lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop",
+                "inputs": {"module": "exploit/multi/http/apache_couchdb_erlang_rce"}}
+
+
+def test_module_ref_resolves_to_a_family_passed_to_the_gate():
+    assert profile.module_family(MODULE_CHECK) == "default_credential"
+    # By the one line that names the servers, so the run loop, knight gate check and the planner's preflight name the same one.
+    assert profile.scope_servers(MODULE_CHECK, {}) == {"module_family": "default_credential"}
+    for change in ({"lane": "web"}, {"tool": "nuclei"}, {"profile": "exploit"}, {"inputs": None}, {"inputs": {}}, {"inputs": {"module": 7}},
+                   {"inputs": {"module": "exploit/multi/http/apache_couchdb_erlang_rce "}}, {"inputs": {"module": "auxiliary/dos/tcp/synflood"}}):
+        assert profile.module_family({**MODULE_CHECK, **change}) is None and profile.scope_servers({**MODULE_CHECK, **change}, {}) == {}, change
+
+
+@pytest.mark.parametrize("text", [None, "", "- a", "format: another/1", "same ref twice", "a family of no closed set", "a key written twice"])
+def test_an_allowlist_that_does_not_read_names_no_family(tmp_path, text):
+    real = (Path(__file__).resolve().parents[1] / "containers/metasploit" / "allowlist.yaml").read_text(encoding="utf-8")
+    entry = real[real.index("  # The lab's CouchDB service"):]
+    text = {"same ref twice": real + entry, "a family of no closed set": real.replace("family: default_credential", "family: remote_code_execution"),
+            "a key written twice": real + "families: [default_credential]\n"}.get(text, text)
+    if text is not None:
+        (tmp_path / "metasploit").mkdir()
+        (tmp_path / "metasploit" / "allowlist.yaml").write_text(text, encoding="utf-8")
+    assert profile.module_family(MODULE_CHECK, tmp_path) is None
+
+
+def test_a_callers_module_family_never_reaches_the_gate(verified, home, docker):
+    result = run.execute(dict(INSPECT, module_family="default_credential"), dict(verified[0], mcp_servers=[MCP_SERVER]), verified[2], dry_run=True)
+    assert result.status == "dry_run" and "module_family" not in result.call
+
+
+# A caller's caldera_server is gone from the call the run loop builds, as a
+# caller's mcp_server is, on a call of any lane; the scope's mcp_server is still named.
+def test_a_callers_caldera_server_is_gone_from_the_call_the_run_loop_builds(verified, home, docker):
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER], caldera_servers=[CALDERA_SERVER])
+    result = run.execute(dict(INSPECT, caldera_server="red-team"), signed, verified[2], dry_run=True)
+    assert result.status == "dry_run" and "caldera_server" not in result.call and result.call["mcp_server"] == "ledgerline"
+
+
+# --- what Knight's jwt_tool wrapper reports routes to a field of its own ----------------------------------
+# The live profile holds each line to the attack the call names (parse.jwt_check), so the keeping side runs through the
+# loop on
+# the live call's own lines (test_live_needs_a_signature_unless_scope_names_credential_use), and the stand-in (the ZAP
+# profile, as for sqlmap and ffuf in _parsed_by) holds the other side below. Failed before: the stand-in call kept the
+# four lines.
+
+JWT_WRITTEN = ROOT / "tests" / "fixtures" / "jwt_tool" / "written.jsonl"
+
+
+def test_jwt_tool_lines_through_a_call_that_names_no_attack_are_refused_and_kept_nowhere(verified, home, monkeypatch):
+    stdout = JWT_WRITTEN.read_bytes()
+    assert [r["attack"] for r in parse.jwt_tool_v1(stdout)] == ["alg_none"] * 4
+    _parsed_by(monkeypatch, "jwt_tool_v1", stdout)
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.detail == [JWT_NO_ATTACK], result.reasons
+    record = sealed.body(result.record)
+    assert result.jwt_checks is None and record.get("jwt_checks") is None
+    assert result.assets is None and record.get("assets") is None
+
+
+# --- jwt_tool live through the run loop -----------------------------------------
+# The plan row's test: jwt_tool live is exploit class with credential_use never-auto, so the real gate asks a signed
+# approval of a call under a scope that lifts nothing; at autonomy autonomous with credential_use lifted it runs, on
+# knight-net alone, with the operator's token from its hostname target's slot as the one frame on its standard input,
+# spent at the commit, and the wrapper's lines held to its attack. Failed before: no live profile, no target slot.
+
+JWT_LIVE_CALL = {"engagement": "lab-001", "run_id": "j1", "lane": "identity", "tool": "jwt_tool", "profile": "live",
+                 "target": "juice-shop.lab.test",
+                 "inputs": {"scheme": "http", "port": 3000, "attack": "alg_none", "check": "whoami"}}
+# The signed token check the call names by id: where its tokens go, whole, and the canary.
+JWT_TOKEN_CHECK = {"id": "whoami", "target": "juice-shop.lab.test", "scheme": "http", "port": 3000, "path": "/rest/user/whoami",
+                   "canary": "alice@lab.test"}
+# The operator's token, made of parts so no secret scanner reads a whole token in this file.
+JWT_OPERATOR_TOKEN = b"eyJhbGciOiJIUzI1NiJ9" + b".eyJzdWIiOiJhbGljZSJ9" + b".c2lnbmF0dXJlLWJ5dGVz"
+
+
+def _jwt_scope(tmp_path, name: str, **fields):
+    """The lab scope naming knight-net as its web daemon and signing JWT_TOKEN_CHECK, with `fields` set over both, signed
+    and verified: (scope, public key)."""
+    path = tmp_path / f"{name}.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"].update({"web_daemon": "knight-net", "token_checks": [JWT_TOKEN_CHECK], **fields})
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / f"{name}.key", tmp_path / f"{name}.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return scope.verify(path, public), public
+
+
+@needs_opa
+def test_live_needs_a_signature_unless_scope_names_credential_use(home, tmp_path, monkeypatch):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    net.answers["jwt_tool.live"] = lambda r: JWT_WRITTEN.read_bytes()
+    plain, plain_pub = _jwt_scope(tmp_path, "plain")
+    toolkey.add("lab-001", "jwt_tool", "juice-shop.lab.test", bytearray(JWT_OPERATOR_TOKEN), plain)
+    # A scope that lifts nothing: the gate asks a signed approval, and nothing runs or spends the token.
+    refused = run.execute(copy.deepcopy(JWT_LIVE_CALL), plain, plain_pub)
+    assert refused.status == "refused", refused.reasons
+    assert any('"jwt_tool" is exploit class and needs a signed approval' in reason for reason in refused.reasons), refused.reasons
+    assert net.tools == [] and lanes.tools == []
+    # Autonomy autonomous with credential_use lifted, and off_plan, since this call names no plan: it runs on knight-net alone.
+    lifted, lifted_pub = _jwt_scope(tmp_path, "lifted", autonomy={"level": "autonomous", "allow_never_auto": ["credential_use", "off_plan"]})
+    done = run.execute(copy.deepcopy(JWT_LIVE_CALL) | {"run_id": "j2"}, lifted, lifted_pub)
+    assert done.status == "done", done.reasons
+    (ran,) = net.tools
+    assert ran.profile_id == "jwt_tool.live" and lanes.tools == []
+    assert json.loads(sealed.text(done.record))["daemon"]["host"] == f"unix://{sock}"
+    # The token reached the tool as its one standard input frame and nowhere else, and was spent at the commit.
+    assert ran.key_stdin == _frame(JWT_OPERATOR_TOKEN)
+    assert JWT_OPERATOR_TOKEN.decode() not in " ".join(ran.argv)
+    # The path and the canary are the signed entry's, and the id the call named is no argument.
+    assert [ran.argv[ran.argv.index(flag) + 1] for flag in ("--path", "--canary")] == ["/rest/user/whoami", "alice@lab.test"]
+    assert "whoami" not in ran.argv
+    assert [e["data"]["op"] for e in audit.read("lab-001") if e["kind"] == "tool_key"] == ["added", "removed"]
+    # The wrapper's four lines, held to the call's attack, are the call's jwt_checks, kept in their own field alone and
+    # never as assets, as the 4.3 stand-in kept them before this profile came.
+    assert [r["attack"] for r in done.jwt_checks] == ["alg_none"] * 4
+    assert done.jwt_checks == [{"target": "juice-shop.lab.test", **r} for r in parse.jwt_tool_v1(JWT_WRITTEN.read_bytes())]
+    record = sealed.body(done.record)
+    assert record["parser"] == "jwt_tool_v1" and record["jwt_checks"] == done.jwt_checks
+    # A jwt record names no port and no check, so the record says which origin and signed check the call used, the check
+    # as a digest of the whole entry and never its path or canary (findings.candidate_identity).
+    assert record["origin"] == {"scheme": "http", "port": 3000, "check": "whoami", "check_sha256": identity.check_sha256(JWT_TOKEN_CHECK)}
+    assert "/rest/user/whoami" not in json.dumps(record["origin"]) and "alice@lab.test" not in json.dumps(record["origin"])
+    misfiled = [name for name in run.ROUTED_FIELDS if name != "jwt_checks" and (getattr(done, name) is not None or record.get(name) is not None)]
+    assert not misfiled and done.assets is None, misfiled
+
+
+def test_token_check_slots_fill_the_signed_path_and_canary_for_the_calls_own_target_alone():
+    # The one token_checks entry with the id the call names, for the call's target as the gate reads
+    # it, gives {identity.path} and {identity.canary}; anything else is refused in fixed words that quote none of it.
+    prof = profile.load("identity", "jwt_tool", catalog_profile="live")
+    values = prof.values(JWT_LIVE_CALL["inputs"])
+    signed = {"targets": ["juice-shop.lab.test"], "token_checks": [JWT_TOKEN_CHECK]}
+    want = {"identity.path": "/rest/user/whoami", "identity.canary": "alice@lab.test"}
+    assert run.token_check_slots(prof, values, {"target": "juice-shop.lab.test"}, 3000, signed) == want
+    # A target off the spelling the gate reads is refused here. Failed before: it passed, spent its
+    # token at the commit and was then refused by the wrapper as bad_argument, with nothing sent.
+    for off in ("Juice-Shop.lab.test", "juice-shop.lab.test.", "juice-shop.lab.test.."):
+        with pytest.raises(profile.ProfileError) as caught:
+            run.token_check_slots(prof, values, {"target": off}, 3000, signed)
+        assert str(caught.value) == run.TOKEN_CHECK_SPELLING and off not in run.TOKEN_CHECK_SPELLING, off
+    two = dict(JWT_TOKEN_CHECK, id="basket", path="/rest/basket/1")
+    assert run.token_check_slots(prof, prof.values(JWT_LIVE_CALL["inputs"] | {"check": "basket"}), {"target": "juice-shop.lab.test"}, 3000,
+                                 signed | {"token_checks": [JWT_TOKEN_CHECK, two]})["identity.path"] == "/rest/basket/1"
+    refused = [
+        ({"target": "juice-shop.lab.test"}, {"targets": ["juice-shop.lab.test"]}),
+        ({"target": "juice-shop.lab.test"}, signed | {"token_checks": []}),
+        ({"target": "juice-shop.lab.test"}, signed | {"token_checks": "whoami"}),
+        ({"target": "juice-shop.lab.test"}, signed | {"token_checks": [JWT_TOKEN_CHECK, JWT_TOKEN_CHECK]}),
+        ({"target": "juice-shop.lab.test"}, signed | {"token_checks": [dict(JWT_TOKEN_CHECK, canary="alice smith")]}),
+        ({"target": "juice-shop.lab.test"}, signed | {"targets": ["juice-shop.lab.test", "juice-shop.lab.test"]}),
+        ({"target": "other.lab.test"}, signed | {"targets": ["juice-shop.lab.test", "other.lab.test"]}),
+        ({"target": None}, signed),
+        ({}, signed),
+    ]
+    for call, scope_ in refused:
+        with pytest.raises(profile.ProfileError) as caught:
+            run.token_check_slots(prof, values, call, 3000, scope_)
+        assert str(caught.value) == run.NO_TOKEN_CHECK, (call, scope_)
+    with pytest.raises(profile.ProfileError) as caught:
+        run.token_check_slots(prof, prof.values(JWT_LIVE_CALL["inputs"] | {"check": "basket"}), {"target": "juice-shop.lab.test"}, 3000, signed)
+    assert str(caught.value) == run.NO_TOKEN_CHECK
+    # The operator's token goes out before anything about the reply is checked, so the entry's own scheme
+    # and port are the only ones it goes to. Failed before: a call could send it in clear text to another port of the host.
+    for inputs, port in (({"port": 8081}, 8081), ({"scheme": "https"}, 3000), ({"scheme": "https", "port": 8443}, 8443), ({}, None), ({}, True)):
+        with pytest.raises(profile.ProfileError) as caught:
+            run.token_check_slots(prof, prof.values(JWT_LIVE_CALL["inputs"] | inputs), {"target": "juice-shop.lab.test"}, port, signed)
+        assert str(caught.value) == run.TOKEN_CHECK_ELSEWHERE, (inputs, port)
+    secure = signed | {"token_checks": [dict(JWT_TOKEN_CHECK, scheme="https", port=8443)]}
+    assert run.token_check_slots(prof, prof.values(JWT_LIVE_CALL["inputs"] | {"scheme": "https", "port": 8443}), {"target": "juice-shop.lab.test"}, 8443, secure) == want
+    # The backstop, should either slot ever be left: the container never sees the slot's own braces.
+    for slot in ("{identity.path}", "{identity.canary}"):
+        assert run.unfilled_slot_reason(["jwt_tool", "live", slot], {}, {}, {}) == run.NO_TOKEN_CHECK, slot
+    for word in ("whoami", "/rest", "alice", "juice-shop", "3000"):
+        assert word not in run.NO_TOKEN_CHECK + run.TOKEN_CHECK_ELSEWHERE
+    # A profile with no token_check_ref input fills neither slot.
+    assert run.token_check_slots(profile.load("web", "signin", catalog_profile="account"), {}, {}, None, {}) == {}
+
+
+def test_a_live_call_is_refused_before_anything_starts_unless_the_scope_signs_its_token_check_for_its_target(home, tmp_path, monkeypatch):
+    # Through the run loop: a call whose scope signs no entry with its id for its target is refused
+    # in NO_TOKEN_CHECK before the token's slot is read or any container starts, so the token is still unspent, and so is
+    # one whose port or scheme is not the entry's, in TOKEN_CHECK_ELSEWHERE.
+    # Failed before: the call named the path and the canary itself.
+    lanes, net, _sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    lifted = {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}}
+    other = dict(JWT_TOKEN_CHECK, target="other.lab.test")
+    def asks(**inputs):
+        return dict(JWT_LIVE_CALL, inputs=dict(JWT_LIVE_CALL["inputs"], **inputs))
+
+    cases = [("none", {"token_checks": []}, JWT_LIVE_CALL, run.NO_TOKEN_CHECK),
+             ("unnamed", {}, asks(check="basket"), run.NO_TOKEN_CHECK),
+             ("elsewhere", {"targets": ["juice-shop.lab.test", "other.lab.test"], "token_checks": [other]}, JWT_LIVE_CALL, run.NO_TOKEN_CHECK),
+             ("port", {}, asks(port=8081), run.TOKEN_CHECK_ELSEWHERE),
+             ("scheme", {}, asks(scheme="https"), run.TOKEN_CHECK_ELSEWHERE),
+             ("spelling", {}, dict(JWT_LIVE_CALL, target="Juice-Shop.lab.test."), run.TOKEN_CHECK_SPELLING)]
+    for n, (name, fields, call, why) in enumerate(cases):
+        verified, public = _jwt_scope(tmp_path, name, **lifted, **fields)
+        if n == 0:
+            toolkey.add("lab-001", "jwt_tool", "juice-shop.lab.test", bytearray(JWT_OPERATOR_TOKEN), verified)
+        result = run.execute(copy.deepcopy(call) | {"run_id": f"jr{n}"}, verified, public)
+        assert result.status == "refused" and result.reasons == [why], (name, result.reasons)
+    assert net.tools == [] and lanes.tools == []
+    assert [e["data"]["op"] for e in audit.read("lab-001") if e["kind"] == "tool_key"] == ["added"]
+
+
+def _jwt_lifted(tmp_path, name: str, **fields):
+    """_jwt_scope's scope at autonomy autonomous with both effects of an unplanned live call lifted, holding a token."""
+    verified, public = _jwt_scope(tmp_path, name, autonomy={"level": "autonomous", "allow_never_auto": ["credential_use", "off_plan"]}, **fields)
+    toolkey.add("lab-001", "jwt_tool", "juice-shop.lab.test", bytearray(JWT_OPERATOR_TOKEN), verified)
+    return verified, public
+
+
+@needs_opa
+@pytest.mark.parametrize("kept, word, said", [
+    # The first written line is a taken token, so the reason says to run it again: the call stays failed and makes no
+    # finding.
+    (2, b"bad_reply\n", "2 of the 4 forged tokens were answered before it stopped, and those lines stand; "
+                         "a forged token was taken before it stopped; run it again for a finding"),
+    (0, b"no_canary\n", "no forged token was answered"),
+    (0, b"open_page\n", "no forged token was answered")])
+def test_a_live_run_that_stops_says_why_and_keeps_the_lines_it_printed(home, tmp_path, monkeypatch, kept, word, said):
+    # The wrapper stops with one word on standard error and says its printed lines stand. Failed
+    # before: the call was "tool exited with 1", with neither the word nor a forged token the application had accepted.
+    _lanes, net, _sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    printed = b"".join(JWT_WRITTEN.read_bytes().splitlines(keepends=True)[:kept])
+    net.answers["jwt_tool.live"] = lambda r: (1, printed, word)
+    verified, public = _jwt_lifted(tmp_path, "stopped")
+    result = run.execute(copy.deepcopy(JWT_LIVE_CALL), verified, public)
+    assert result.status == "failed" and result.failure_class == failure.TOOL, result.reasons
+    assert result.reasons == [f"tool exited with 1: {run.JWT_STOPS[word.decode().strip()]}; {said}"]
+    wanted = [{"target": "juice-shop.lab.test", **r} for r in parse.jwt_tool_v1(printed)] or None
+    record = sealed.body(result.record)
+    assert result.jwt_checks == wanted and record.get("jwt_checks") == wanted
+    # The record says its output was parsed, and where, as a done call's does.
+    assert (record["parser"], record["parser_sandbox"]) == ("jwt_tool_v1", run.sandbox.backend())
+
+
+@needs_opa
+def test_a_memory_killed_live_run_has_nothing_it_wrote_parsed_whatever_word_it_stopped_with(home, tmp_path, monkeypatch):
+    _lanes, net, _sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    net.answers["jwt_tool.live"] = lambda r: (1, JWT_WRITTEN.read_bytes(), b"fault\n")
+    net.memory = lambda r, c: container.MemoryRecord(not r.resolving, started=True)
+    verified, public = _jwt_lifted(tmp_path, "killed")
+    result = run.execute(copy.deepcopy(JWT_LIVE_CALL), verified, public)
+    record = sealed.body(result.record)
+    assert result.status == "failed" and result.reasons == [run.memory_verdict(True, True).reason], result.reasons
+    assert result.jwt_checks is None and "jwt_checks" not in record and "parser" not in record
+
+
+def test_a_stopped_live_run_quotes_no_text_the_image_wrote_and_keeps_no_line_that_is_not_the_calls(monkeypatch):
+    import subprocess as sp
+
+    prof = profile.load("identity", "jwt_tool", catalog_profile="live")
+    call, values = {"target": "juice-shop.lab.test"}, prof.values(JWT_LIVE_CALL["inputs"])
+    lines = JWT_WRITTEN.read_bytes()
+    for err, out, code in ((b"see http://203.0.113.9/\n", lines, 1), (b"no_canary and more\n", lines, 1),
+                           (b"no_canary\n", lines, 2), (b"\xff\n", lines, 1)):
+        result = run.Result("failed", call)
+        assert run.jwt_stopped(result, "why", prof, sp.CompletedProcess([], code, out, err), values, {}) == ["why"] and result.jwt_checks is None, err
+    for out in (b"not the wrapper's form\n", lines + lines, lines.replace(b"alg_none", b"null_sig")):
+        result = run.Result("failed", call)
+        (said,) = run.jwt_stopped(result, "why", prof, sp.CompletedProcess([], 1, out, b"timeout\n"), values, {})
+        assert said == f"why: {run.JWT_STOPS['timeout']}; what it printed before it stopped is not in its form, so none of it is kept as a record"
+        assert result.jwt_checks is None
+    # A word the wrapper says only before its first forged request takes no line, and no word follows the last line: the
+    # record never says that no forged token was sent beside a line of one. The wrapper's own order is read from its file.
+    source = (ROOT / "containers/jwt_tool" / "knight_jwt.py").read_text(encoding="utf-8")
+    steps = ("a = arguments(argv)", "frame = read_frame(stdin)", "= parts(frame)", 'raise Stop("no_canary")', "tokens = forge(", "for token in tokens:")
+    assert [source.index(step) for step in steps] == sorted(source.index(step) for step in steps)
+    # And no function the loop calls says one of those words.
+    loop = [part for part in source.split("\ndef ") if part.startswith(("send(", "connect(", "line(", "authorized("))]
+    assert len(loop) == 4 and not [w for w in run.JWT_UNSENT for part in loop if f'Stop("{w}")' in part]
+    first = lines.splitlines(keepends=True)[0]
+    for word, out in (*((w, first) for w in run.JWT_UNSENT), ("bad_reply", lines)):
+        result = run.Result("failed", call)
+        (said,) = run.jwt_stopped(result, "why", prof, sp.CompletedProcess([], 1, out, word.encode() + b"\n"), values, {})
+        assert said == f"why: {run.JWT_STOPS[word]}; what it printed before it stopped is not in its form, so none of it is kept as a record"
+        assert result.jwt_checks is None, word
+    # A fault of Knight's own sandbox is Knight's, never said of the output, whose lines may be sound.
+    def broken(entry, data):
+        raise run.sandbox.SandboxError("the sandbox failed its self-test")
+
+    monkeypatch.setattr(run.sandbox, "parse", broken)
+    result = run.Result("failed", call)
+    (said,) = run.jwt_stopped(result, "why", prof, sp.CompletedProcess([], 1, lines, b"timeout\n"), values, {})
+    assert said == f"why: {run.JWT_STOPS['timeout']}; Knight could not parse what it printed before it stopped, so it is kept as evidence alone"
+    assert result.jwt_checks is None
+    # Any other tool's exit is as it was.
+    nmap = run.Result("failed", call)
+    assert run.jwt_stopped(nmap, "why", profile.load("scout", "nmap"), sp.CompletedProcess([], 1, lines, b"timeout\n"), {}, {}) == ["why"]
+    # One sentence for each word the wrapper can stop with, and no other.
+    wrapper = (ROOT / "containers/jwt_tool" / "knight_jwt.py").read_text(encoding="utf-8")
+    words = re.search(r"JWT_ERRORS = \(([^)]*)\)", wrapper)
+    assert words is not None and tuple(re.findall(r'"([a-z_]+)"', words.group(1))) == tuple(run.JWT_STOPS)
+
+
+@needs_opa
+def test_an_https_live_call_to_the_lab_reads_the_labs_own_bundle(home, tmp_path, monkeypatch):
+    # The scheme of an identity call is its signed token check's, so the lab's bundle is mounted for an https one. Failed
+    # before: the scheme read was the ai lane's default, http, so the wrapper refused the lab's certificate, token spent.
+    _keep_a_lab_authority()
+    # The continuous integration stand-in for knight-net, whose daemon sees the host's files as a Mac's VM does not.
+    _lanes, net, _sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch, macos=False)
+    _ci_marker(monkeypatch, tmp_path, "root")
+    net.answers["jwt_tool.live"] = lambda r: JWT_WRITTEN.read_bytes()
+    verified, public = _jwt_lifted(tmp_path, "secure", token_checks=[dict(JWT_TOKEN_CHECK, scheme="https")])
+    secure = dict(JWT_LIVE_CALL, inputs=dict(JWT_LIVE_CALL["inputs"], scheme="https"))
+    result = run.execute(copy.deepcopy(secure), verified, public, allow_rootful=True)
+    assert result.status == "done", result.reasons
+    (ran,) = net.tools
+    assert ran.bundle == lab.bundle() and sealed.body(result.record)["lab_bundle_sha256"] == hashlib.sha256(lab.bundle()).hexdigest()
+
+
+@needs_opa
+def test_an_https_live_call_to_the_lab_on_a_macs_knight_net_is_refused_with_its_token_unspent(home, tmp_path, monkeypatch):
+    # known-gaps.md says so: the refusal comes before the commit, so the slot still holds the token and no tool started.
+    _keep_a_lab_authority()
+    _lanes, net, _sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    verified, public = _jwt_lifted(tmp_path, "macnet", token_checks=[dict(JWT_TOKEN_CHECK, scheme="https")])
+    secure = dict(JWT_LIVE_CALL, inputs=dict(JWT_LIVE_CALL["inputs"], scheme="https"))
+    result = run.execute(copy.deepcopy(secure), verified, public)
+    assert result.status == "refused" and result.failure_class == failure.INFRA_FATAL, result.reasons
+    assert result.reasons == [run.LAB_BUNDLE_KNIGHT_NET] and net.tools == []
+    assert [e["data"]["op"] for e in audit.read("lab-001") if e["kind"] == "tool_key"] == ["added"]
+
+
+def test_the_labs_bundle_is_refused_on_a_macs_knight_net_whose_vm_cannot_see_it(home, monkeypatch):
+    # Refused where box.run's arguments are built, so before the commit that spends a token.
+    _keep_a_lab_authority()
+    prof = profile.load("identity", "jwt_tool", catalog_profile="live")
+    here = {"daemon": {"name": "knight-net", "host": "unix:///x/knight-net/sock/docker.sock", "id": "net-1"}}
+    monkeypatch.setattr(run, "on_macos", lambda: True)
+    with pytest.raises(container.RunError) as caught:
+        run._lab_bundle(prof, lab.NETWORK, dict(here), "https")
+    assert str(caught.value) == run.LAB_BUNDLE_KNIGHT_NET and caught.value.fatal is True
+    assert run._lab_bundle(prof, lab.NETWORK, dict(here), "http") == {}
+    lanes = {"daemon": {"name": "lanes", "host": "unix:///var/run/docker.sock", "id": "lanes-1"}}
+    assert run._lab_bundle(prof, lab.NETWORK, lanes, "https") == {"bundle": lab.bundle()}
+    monkeypatch.setattr(run, "on_macos", lambda: False)
+    assert run._lab_bundle(prof, lab.NETWORK, dict(here), "https") == {"bundle": lab.bundle()}
+
+
+def test_the_output_scan_withholds_a_forged_token_that_keeps_the_real_tokens_payload():
+    # A null_sig or alg_none token the application takes holds the real token's payload segment, and
+    # the scan looked for the whole real token alone. Failed before: stderr holding `<header>.<payload>.` was no hit.
+    import subprocess as sp
+
+    header, payload, signature = JWT_OPERATOR_TOKEN.split(b".")
+    for stream in ("stdout", "stderr"):
+        proc = sp.CompletedProcess([], 0, **{"stdout": b"", "stderr": b"", stream: header + b"." + payload + b"."})
+        assert run.watched_hit(bytearray(JWT_OPERATOR_TOKEN), None, None, proc, 1 << 20, False, False) == run.TOKEN_WHOLE, stream
+    clean = sp.CompletedProcess([], 0, b'{"format":"knight-jwt/1"}\n', b"")
+    assert run.watched_hit(bytearray(JWT_OPERATOR_TOKEN), None, None, clean, 1 << 20, False, False) is None
+    # A watch that is no token with a payload of PAYLOAD_MIN bytes or more is searched whole alone.
+    short = sp.CompletedProcess([], 0, b"a.bc.", b"")
+    assert run.payload_hit(bytearray(b"x.bc.y"), short, (False, False)) is None
+
+
+# --- jwt_tool offline through the run loop ---------------------------------------
+# Failed before: jwt_tool had no offline profile, so each call below was refused before anything started. The point is
+# the third test: a word that signs the token is the client's key, so it stands in the sealed evidence and
+# nowhere else, neither as it is nor as a hash, since a word out of a public list is guessed back from its hash at once.
+
+JWT_OFFLINE_CALL = {"engagement": "lab-001", "run_id": "o1", "lane": "identity", "tool": "jwt_tool", "profile": "offline",
+                    "target": "juice-shop.lab.test", "inputs": {"list": "common"}}
+# A made-up word no other text of a test holds, so a search for it finds only what the answer below put there.
+JWT_FOUND_WORD = "zq-Found9word"
+
+
+def _word_forms(word: str) -> list[str]:
+    """The word as text someone could keep it in: plain, base64, hexadecimal, and each hash a guess is checked by."""
+    import base64
+
+    raw = word.encode()
+    return [word, base64.b64encode(raw).decode().rstrip("="), base64.urlsafe_b64encode(raw).decode().rstrip("="), raw.hex(),
+            *(hashlib.new(name, raw + end).hexdigest() for name in ("md5", "sha1", "sha256", "sha384", "sha512") for end in (b"", b"\n"))]
+
+
+def _held_in(text: str, word: str = JWT_FOUND_WORD) -> list[str]:
+    return [form for form in _word_forms(word) if form.lower() in text.lower()]
+
+
+def _offline(tmp_path, monkeypatch, answer, name="offline"):
+    """An offline call's world with `answer` as the wrapper's output: (lanes, net, scope, public key), the token added."""
+    lanes, net, _sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    lanes.answers["jwt_tool.offline"] = net.answers["jwt_tool.offline"] = answer
+    verified, public = _jwt_scope(tmp_path, name)
+    toolkey.add("lab-001", "jwt_tool", "juice-shop.lab.test", bytearray(JWT_OPERATOR_TOKEN), verified)
+    return lanes, net, verified, public
+
+
+@needs_opa
+def test_an_offline_call_runs_with_no_network_and_its_record_says_the_algorithm_and_found_alone(home, tmp_path, monkeypatch):
+    lanes, net, verified, public = _offline(tmp_path, monkeypatch, lambda r: jwtline.line("HS256", JWT_FOUND_WORD))
+    # Analyze class: a scope that lifts nothing runs it with no signature, on the lanes daemon, since it reaches nothing.
+    result = run.execute(copy.deepcopy(JWT_OFFLINE_CALL), verified, public)
+    assert result.status == "done", (result.reasons, result.detail)
+    (ran,) = lanes.tools
+    assert ran.profile_id == "jwt_tool.offline" and net.tools == []
+    # No network, no guard, no address and no port: the container has nothing to send with.
+    spec = ran.isolation
+    assert (spec.mode, spec.network, spec.allowed, spec.port, spec.guard_image) == (container.NONE, container.NONE, None, None, None)
+    assert ran.guard_box is None and "172.18.0.2" not in " ".join(ran.argv)
+    # The token came from the slot the live profile reads, as the one frame on standard input, and was spent.
+    assert ran.key_stdin == _frame(JWT_OPERATOR_TOKEN) and JWT_OPERATOR_TOKEN.decode() not in " ".join(ran.argv)
+    assert ran.argv[-3:] == ["offline", "--list", "common"]
+    assert [e["data"]["op"] for e in audit.read("lab-001") if e["kind"] == "tool_key"] == ["added", "removed"]
+    # The record: the algorithm, found and what found rests on, with the call's own target, in the field of its own.
+    assert result.jwt_keys == [{"target": "juice-shop.lab.test", "alg": "HS256", "found": True, "basis": {"found": "derived"}}]
+    record = sealed.body(result.record)
+    assert record["parser"] == "jwt_offline_v1" and record["jwt_keys"] == result.jwt_keys
+    # A call with no network says so in its record (failed before: no guard, so no `egress` was written).
+    assert record["egress"] == run.NO_NETWORK_EGRESS
+    misfiled = [name for name in run.ROUTED_FIELDS if name != "jwt_keys" and (getattr(result, name) is not None or record.get(name) is not None)]
+    assert not misfiled, misfiled
+    # A second call needs a second token: the slot is spent whichever profile read it.
+    again = run.execute(copy.deepcopy(JWT_OFFLINE_CALL) | {"run_id": "o2"}, verified, public)
+    assert again.status == "refused" and len(lanes.tools) == 1, again.reasons
+
+
+@needs_opa
+def test_an_offline_call_that_finds_no_word_says_so_and_is_done(home, tmp_path, monkeypatch):
+    _lanes, _net, verified, public = _offline(tmp_path, monkeypatch, lambda r: jwtline.line("HS256"))
+    result = run.execute(copy.deepcopy(JWT_OFFLINE_CALL), verified, public)
+    assert result.status == "done", (result.reasons, result.detail)
+    assert result.jwt_keys == [{"target": "juice-shop.lab.test", "alg": "HS256", "found": False, "basis": {"found": "derived"}}]
+
+
+# `network: none` is the container's. Knight itself still looks the call's target up before it, as docs/tools/identity.md
+# says, and the two tests below show both halves of that: what leaves this machine, and what the lookup refuses.
+def _offline_off_lab(monkeypatch, sc):
+    """An offline call on a name off the lab, its token added: (the one backend's fake, the call)."""
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend())
+    fake.answers["jwt_tool.offline"] = lambda r: jwtline.line("HS256")
+    toolkey.add("lab-001", "jwt_tool", NAME, bytearray(JWT_OPERATOR_TOKEN), sc)
+    return fake, copy.deepcopy(JWT_OFFLINE_CALL) | {"target": NAME}
+
+
+@needs_opa
+def test_an_offline_call_still_asks_the_resolvers_for_its_targets_name_though_its_container_has_no_network(
+        home, monkeypatch, quiet_host, listed_documentation_range):
+    sc, world = off_lab_scope(), world_of("203.0.113.7")
+    fake, call = _offline_off_lab(monkeypatch, sc)
+    result = run.execute(call, sc, Path("unused.pub"), prover=world.prover())
+    assert result.status == "done", (result.reasons, result.detail)
+    (ran,) = fake.runs
+    assert ran.isolation.mode == container.NONE and ran.guard_box is None
+    # The name went to both resolvers, for its A and its AAAA records, and the record says so beside "no network".
+    assert {(f"{NAME}.", "A"), (f"{NAME}.", "AAAA")} <= set(world.resolvers[0].queries) & set(world.resolvers[1].queries)
+    record = json.loads(sealed.text(result.record))
+    assert record["egress"] == run.NO_NETWORK_EGRESS
+    assert (record["resolve"]["via"], record["resolve"]["name"], record["resolve"]["address"]) == ("doh", NAME, "203.0.113.7")
+    assert record["call"]["resolved_address"] == "203.0.113.7"
+
+
+@needs_opa
+def test_an_offline_call_on_a_lab_name_starts_a_lookup_container_before_its_own(home, tmp_path, monkeypatch):
+    lanes, _net, verified, public = _offline(tmp_path, monkeypatch, lambda r: jwtline.line("HS256"))
+    result = run.execute(copy.deepcopy(JWT_OFFLINE_CALL), verified, public)
+    assert result.status == "done", (result.reasons, result.detail)
+    assert [r.resolving for r in lanes.runs] == [True, False] and lanes.runs[0].guard_box is not None
+
+
+# What the lookup is for: in internal mode a name is judged at the address it resolves to and nowhere else. The gate's first look,
+# which has no address yet, lets each of these three calls through, so the lookup alone refuses them. The token is not spent.
+@needs_opa
+@pytest.mark.parametrize("lists, listed, said", [
+    ({"decoys": ["203.0.113.7"]}, True, "decoy"),
+    ({"excluded": ["203.0.113.7"]}, True, "exclude"),
+    ({}, False, 'internal mode needs the address "203.0.113.7"'),
+], ids=["decoy", "excluded", "not-the-owners"])
+def test_the_lookup_refuses_an_offline_call_whose_name_leads_where_the_scope_does_not(home, monkeypatch, request, quiet_host, lists, listed, said):
+    if listed:
+        request.getfixturevalue("listed_documentation_range")
+    sc, world = off_lab_scope(**lists), world_of("203.0.113.7")
+    fake, call = _offline_off_lab(monkeypatch, sc)
+    real, looks = run.gate.ask, []
+    monkeypatch.setattr(run.gate, "ask", lambda c, s, **k: [looks.append((c.get("resolved_address"), got := real(c, s, **k))), got][1])
+    result = run.execute(call, sc, Path("unused.pub"), prover=world.prover())
+    assert looks[0][0] is None and looks[0][1].allow, looks[0]
+    assert result.status == "refused" and any(said in reason for reason in result.reasons), result.reasons
+    assert fake.runs == [] and world.queries() > 0
+    assert [e["data"]["op"] for e in audit.read("lab-001") if e["kind"] == "tool_key"] == ["added"]
+
+
+# What `knight run` prints beneath each of the three answers.
+KEY_LINES = {
+    "a word": ("HS256", JWT_FOUND_WORD, True, "the empty key or a word of the list signs this token, so anyone can sign one like it"),
+    "the empty key": ("HS384", "", True, "the empty key or a word of the list signs this token, so anyone can sign one like it"),
+    "no word": ("HS256", None, False, "no word of the list signs this token, and the empty key does not either; 129 common words were tried, which says nothing of how strong the key is"),
+    "nothing tried": ("other", None, None, "nothing was tried: the token is not signed with HS256, HS384 or HS512, so this says nothing of its key"),
+}
+
+
+@needs_opa
+@pytest.mark.parametrize("batch", [False, True], ids=["one-call", "calls-file"])
+@pytest.mark.parametrize("case", KEY_LINES)
+def test_knight_run_says_in_one_line_which_of_the_three_answers_an_offline_call_gave(home, tmp_path, monkeypatch, capsys, case, batch):
+    # Failed before: a done offline call printed its status and no more, which reads as a good key.
+    alg, word, found, said = KEY_LINES[case]
+    _lanes, _net, _verified, public = _offline(tmp_path, monkeypatch, lambda r: jwtline.line(alg, word))
+    path = tmp_path / "call.json"
+    path.write_text(json.dumps(JWT_OFFLINE_CALL) + "\n")
+    argv = ["run", "--scope", str(tmp_path / "offline.yaml"), "--pub", str(public), "--calls" if batch else "--call", str(path)]
+    assert cli.main(argv) == 0
+    out = capsys.readouterr().out
+    assert [line for line in out.splitlines() if said in line and line.startswith("       " if batch else "  - ")], out
+    assert [text for text in {row[3] for row in KEY_LINES.values()} if text in out] == [said] and _held_in(out) == []
+    # The record says the same answer, and every other call prints none of the three.
+    (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
+    (key,) = records.open("lab-001").read_record(entry)["jwt_keys"]
+    assert (key["alg"], key["found"]) == (alg, found)
+    assert run.key_lines(run.Result("done", {})) == run.key_lines(object()) == []
+
+
+def _word_places(lanes, result, tmp_path, capsys) -> list[str]:
+    """Every place the harness could have put the found word in any form of _word_forms, the sealed evidence left out: the
+    result with its reasons and detail, the run record, the audit chain, the argv, the docker command the process list
+    shows, the isolation, `knight findings`, and every file under the test's own folder."""
+    found = []
+    for r in lanes.runs:
+        found += [f"argv: {x}" for x in _held_in(" ".join(r.argv))] + [f"isolation: {x}" for x in _held_in(repr(r.isolation))]
+        with unittest.mock.patch.object(daemons, "docker", lambda: "docker"):
+            docker = container.container_argv(
+                r.prof, r.argv, f"container:{r.name}-guard" if r.isolation.mode != container.NONE else container.NONE, r.name, r.isolation.run_id,
+                r.isolation.engagement, r.isolation.lane, r.image, daemon=lanes.daemon, call_id=r.isolation.call_id, attempt=r.isolation.attempt,
+                deadline=r.isolation.deadline, wrapped=container.wrapped(r.prof, r.isolation), stdin=r.key_stdin is not None,
+                seccomp=container._seccomp_copy(r.prof, r.isolation.seccomp_sha256) if r.prof.seccomp is not None else None,
+            )
+        found += [f"process list: {x}" for x in _held_in(" ".join(docker))]
+    found += [f"result: {x}" for x in _held_in(repr(result))]
+    found += [f"record: {x}" for x in _held_in(sealed.text(result.record))]
+    found += [f"chain: {x}" for x in _held_in(json.dumps(audit.read("lab-001")))]
+    capsys.readouterr()
+    for argv in (["findings", "lab-001"], ["findings", "lab-001", "--json"]):
+        cli.main(argv)
+        said = capsys.readouterr()
+        found += [f"knight {' '.join(argv)}: {x}" for x in _held_in(said.out + said.err)]
+    for f in sorted(p for p in tmp_path.rglob("*") if p.is_file()):
+        found += [f"file {f.relative_to(tmp_path)}: {x}" for x in _held_in(f.read_bytes().decode("latin-1"))]
+    return found
+
+
+@needs_opa
+@pytest.mark.parametrize("answer, status", [
+    (lambda r: jwtline.line("HS256", JWT_FOUND_WORD), "done"),
+    # The parser refuses each of these, with the word in the line it refuses: another key, a word beside found false, an
+    # algorithm that takes none, a line that is not JSON, and a second line.
+    (lambda r: jwtline.line("HS256", JWT_FOUND_WORD, note=JWT_FOUND_WORD), "failed"),
+    (lambda r: jwtline.line("HS256", JWT_FOUND_WORD, found=False), "failed"),
+    (lambda r: jwtline.line("none", JWT_FOUND_WORD), "failed"),
+    (lambda r: jwtline.line(JWT_FOUND_WORD, JWT_FOUND_WORD), "failed"),
+    (lambda r: jwtline.line("HS256", JWT_FOUND_WORD).replace(b'"found":true', b'"found":trux'), "failed"),
+    (lambda r: jwtline.line("HS256", JWT_FOUND_WORD) * 2, "failed"),
+    # The wrapper stopped after it printed: its word is said and nothing it printed is read.
+    (lambda r: (1, jwtline.line("HS256", JWT_FOUND_WORD), b"fault\n"), "failed"),
+], ids=["found", "another-key", "found-false", "no-algorithm", "word-as-algorithm", "not-json", "two-lines", "stopped"])
+def test_a_found_word_stands_in_the_sealed_evidence_and_nowhere_else_plain_or_hashed(home, tmp_path, monkeypatch, capsys, answer, status):
+    # The record holds no hash of the word. Every place Knight writes is searched for the word in
+    # each form it could be kept or guessed back from.
+    lanes, _net, verified, public = _offline(tmp_path, monkeypatch, answer)
+    result = run.execute(copy.deepcopy(JWT_OFFLINE_CALL), verified, public)
+    assert result.status == status, (result.reasons, result.detail)
+    assert _word_places(lanes, result, tmp_path, capsys) == []
+    if status == "failed":
+        assert result.jwt_keys is None and "jwt_keys" not in sealed.body(result.record)
+    # The control: the search finds the word where it is, in the evidence once opened with the engagement's key.
+    assert _held_in(sealed.evidence_bytes("lab-001", result.evidence_sha256).decode())[0] == JWT_FOUND_WORD
+
+
+@needs_opa
+def test_the_report_of_an_offline_call_holds_no_found_word_in_either_tier(home, tmp_path, monkeypatch):
+    lanes, _net, verified, public = _offline(tmp_path, monkeypatch, lambda r: jwtline.line("HS256", JWT_FOUND_WORD))
+    result = run.execute(copy.deepcopy(JWT_OFFLINE_CALL), verified, public)
+    assert result.status == "done", (result.reasons, result.detail)
+    report = importlib.import_module("knight.report")
+    notes = report.load_notes(ROOT / "tests" / "fixtures" / "report" / "notes-lab.yaml")
+    model = report.build("lab-001", verified, None, notes, renderer="knight.report/7")
+    for made, tier in ((model, "full"), (report.sanitize(model, "lab-001"), "sanitized")):
+        raw = report.render(made, tier).decode()
+        assert _held_in(raw) == [] and _held_in(repr(made)) == [], tier
+        # The control: the report names this call, so it read the record the word could have been in.
+        assert "jwt_tool" in raw, tier
+    # Today's renderer prints the finding the word made, and neither tier holds the word in any form.
+    model = report.build("lab-001", verified, None, notes)
+    for made, tier in ((model, "full"), (report.sanitize(model, "lab-001"), "sanitized")):
+        raw = report.render(made, tier).decode()
+        assert _held_in(raw) == [] and _held_in(repr(made)) == [] and "identity" in raw, tier
+
+
+@needs_opa
+def test_the_labs_answer_key_is_held_against_the_word_read_back_from_the_sealed_evidence(home, tmp_path, monkeypatch):
+    # The lab's provider signs under one word, and its answer key names that word by its SHA-256 alone. The real
+    # wrapper reads the real token here, with a short list that holds the provider's word standing in for the image's own
+    # (that the pinned list holds it is LAB-ANSWERS, not this test), and the one place the word can be read back from is
+    # the call's sealed evidence.
+    import contextlib
+
+    import test_jwt_tool_folder
+    import test_lab
+
+    server, key = test_lab._identity_server(), test_lab._identity_key()
+    (row,) = [f for f in key["findings"] if f["profile"] == "offline"]
+    token = test_lab._identity_token(server, test_lab._identity_code(server)).body["access_token"].encode()
+    wrapper = test_jwt_tool_folder._wrapper()
+    words = tmp_path / "words.txt"
+    words.write_bytes(b"not-it\n" + server.SIGNING_KEY + b"\nnor this\n")
+    wrapper.WORDS, wrapper.WORDS_SHA256, wrapper.WORDS_COUNT = str(words), hashlib.sha256(words.read_bytes()).hexdigest(), 3
+
+    def answer(r):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert wrapper.offline(r.argv[-3:], io.BytesIO(r.key_stdin)) == 0
+        return out.getvalue().encode()
+
+    lanes, _net, _sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    lanes.answers["jwt_tool.offline"] = answer
+    verified, public = _jwt_scope(tmp_path, "answers")
+    toolkey.add("lab-001", "jwt_tool", "juice-shop.lab.test", bytearray(token), verified)
+    result = run.execute(copy.deepcopy(JWT_OFFLINE_CALL), verified, public)
+    assert result.status == "done", (result.reasons, result.detail)
+    assert [(r["alg"], r["found"]) for r in result.jwt_keys] == [(row["alg"], True)]
+    word = json.loads(sealed.evidence_bytes("lab-001", result.evidence_sha256))["word"]
+    assert hashlib.sha256(word.encode()).hexdigest() == row["hmac_word_sha256"]
+    assert row["hmac_word_sha256"] not in sealed.text(result.record) + json.dumps(audit.read("lab-001"))
+
+
+@needs_opa
+@pytest.mark.parametrize("word", ["bad_frame", "not_a_jwt", "bad_argument", "fault"])
+def test_an_offline_run_that_stops_says_its_word_and_makes_no_record(home, tmp_path, monkeypatch, word):
+    _lanes, _net, verified, public = _offline(tmp_path, monkeypatch, lambda r: (1, b"", word.encode() + b"\n"))
+    result = run.execute(copy.deepcopy(JWT_OFFLINE_CALL), verified, public)
+    assert result.status == "failed" and result.reasons == [f"tool exited with 1: {run.JWT_STOPS[word]}"], result.reasons
+    record = sealed.body(result.record)
+    assert result.jwt_keys is None and "jwt_keys" not in record and "parser" not in record
+
+
+# A cloud-audit call's target is the one host the signed scope lists for its subject, set by run.execute
+# before either of its calls of _execute, so where the call goes is the scope's and never the caller's; a caller's own
+# target is dropped. Each test below failed before run.cloud_target: the caller's target, or none, went to _execute as
+# sent.
+CLOUD_ROW = {"provider": "github", "id": "example-org", "host": "api.github.com", "account": "gh-reader"}
+CLOUD_CALL = {"engagement": "lab-001", "run_id": "r1", "lane": "cloud-audit", "tool": "prowler", "subject_kind": "cloud_subject",
+              "subject": "example-org"}
+
+
+def _execute_sees(monkeypatch, tmp_path, call, verified_scope, dry_run):
+    """The call each _execute call is handed when run.execute runs `call`; the install hold and the lease stand in."""
+    seen: list[dict] = []
+
+    def stand_in(call, *args, **kwargs):
+        seen.append(dict(call))
+        return run.Result("refused", call, reasons=["stand-in"])
+
+    monkeypatch.setattr(run, "_execute", stand_in)
+    monkeypatch.setattr(run.supply, "call_hold", contextlib.nullcontext)
+    monkeypatch.setattr(run.reconcile, "lease", lambda *args: contextlib.nullcontext())
+    run.execute(call, verified_scope, tmp_path / "op.pub", dry_run=dry_run)
+    return seen
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("sent", [None, "evil.example.com", "API.GitHub.com", "api.github.com"])
+def test_a_cloud_audit_calls_target_is_its_subjects_listed_host_and_a_callers_target_is_dropped(monkeypatch, tmp_path, dry_run, sent):
+    call = dict(CLOUD_CALL) if sent is None else dict(CLOUD_CALL, target=sent)
+    sent_call = dict(call)
+    seen = _execute_sees(monkeypatch, tmp_path, call, {"cloud_subjects": [CLOUD_ROW]}, dry_run)
+    assert seen == [dict(CLOUD_CALL, target="api.github.com", cloud_account="gh-reader")]
+    assert call == sent_call
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("subjects", [None, "not a list", [CLOUD_ROW, dict(CLOUD_ROW, host="api.example.com")],
+                                      [dict(CLOUD_ROW, id="another-org")], [dict(CLOUD_ROW, host=7)], ["not a row"]])
+def test_a_cloud_audit_call_whose_subject_has_no_one_listed_host_goes_on_to_a_name_that_never_resolves(monkeypatch, tmp_path, dry_run, subjects):
+    # So it reaches the gate, which refuses it as the target's own refusal, never a missing field.
+    verified_scope = {} if subjects is None else {"cloud_subjects": subjects}
+    seen = _execute_sees(monkeypatch, tmp_path, dict(CLOUD_CALL, target="evil.example.com"), verified_scope, dry_run)
+    assert seen == [dict(CLOUD_CALL, target=run.CLOUD_UNLISTED)]
+    assert run.CLOUD_UNLISTED.endswith(".invalid")
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_a_call_in_another_lane_keeps_its_own_target(monkeypatch, tmp_path, dry_run):
+    call = dict(CLOUD_CALL, lane="scout", tool="nmap", target="juice-shop.lab.test")
+    assert _execute_sees(monkeypatch, tmp_path, dict(call), {"cloud_subjects": [CLOUD_ROW]}, dry_run) == [call]
+
+
+@needs_opa
+def test_a_cloud_audit_call_in_letter_mode_fails_closed(verified):
+    # A letter-mode scope has no proof yet that a client owns a cloud subject, so the gate refuses the call in fixed
+    # words, whatever the subject's host.
+    letter = dict(copy.deepcopy(verified[0]), cloud_subjects=[CLOUD_ROW],
+                  authorization={"signature_verified": True, "mode": "letter", "letter_sha256": "f00d"})
+    decision = run.gate.ask(run.cloud_target(dict(CLOUD_CALL, target="evil.example.com"), letter), letter)
+    assert not decision.allow
+    assert ("a cloud-audit call runs in internal mode alone: letter mode has no proof yet that a client owns a subject, and a"
+            " self_owned scope reaches no public address") in decision.reasons
+
+
+def test_an_unlisted_cloud_subject_is_refused_with_its_unresolvable_target_never_raised(verified):
+    # Failed before: the call lost its target and _execute raised "call is missing target", a
+    # fault the injection pause and the run credential never count. With no prowler profile file yet, _execute refuses
+    # the call at its profile; once the file lands the gate refuses it, as the target's own refusal (owed then: a test up to
+    # gate.ask).
+    scoped = dict(copy.deepcopy(verified[0]), cloud_subjects=[CLOUD_ROW])
+    result = run.execute(dict(CLOUD_CALL, subject="another-org"), scoped, verified[2], dry_run=True)
+    assert result.status == "refused"
+    assert result.call["target"] == run.CLOUD_UNLISTED
+    assert not any("missing" in reason for reason in result.reasons), result.reasons
+
+
+# Every cloud-audit call reaches the provider's one host, or
+# the one name an unlisted subject gets, and a refused call has no start entry, so the subject it asked for stands in its
+# call entry, and knight audit attempts shows it: that listing is what a person reads after a suspected injection. Failed
+# before: the entry held no subject, and three calls for three organizations read alike.
+def test_a_refused_cloud_calls_entry_and_the_listing_name_its_subject_and_account(verified, home, docker, capsys):
+    scoped = dict(copy.deepcopy(verified[0]), cloud_subjects=[CLOUD_ROW])
+    for sent in (dict(CLOUD_CALL, subject="another-org"), dict(CLOUD_CALL)):
+        assert run.execute(sent, scoped, verified[2]).status == "refused"
+    unlisted, listed = _calls()
+    assert (unlisted["target"], unlisted["subject"], unlisted["cloud_account"]) == (run.CLOUD_UNLISTED, "another-org", None)
+    assert (listed["target"], listed["subject"], listed["cloud_account"]) == ("api.github.com", "example-org", "gh-reader")
+    capsys.readouterr()
+    assert cli.main(["audit", "attempts", "lab-001"]) == 0
+    text = capsys.readouterr().out
+    assert f"cloud-audit/prowler {run.CLOUD_UNLISTED}  subject another-org  run r1" in text
+    assert "cloud-audit/prowler api.github.com  subject example-org  cloud account gh-reader  run r1" in text
+
+
+# The chain is kept in plaintext, and the subject of an unlisted call is the caller's own words, so one that is no cloud
+# subject id reaches the entry as fixed words; the sealed run record keeps what was sent. Failed before: no subject.
+@pytest.mark.parametrize("sent", ["mailto:someone at example", "x" * 129, "another\x1b[31m-org", "", 7, None, {"MARK-2505": 1}, ["MARK-2505"]])
+def test_a_cloud_subject_that_is_no_id_is_named_in_fixed_words_in_the_chain(verified, home, docker, capsys, sent):
+    scoped = dict(copy.deepcopy(verified[0]), cloud_subjects=[CLOUD_ROW])
+    assert run.execute(dict(CLOUD_CALL, subject=sent), scoped, verified[2]).status == "refused"
+    (entry,) = _calls()
+    assert (entry["subject"], entry["cloud_account"]) == (run.CLOUD_SUBJECT_NO_ID, None)
+    chain = audit.chain_path("lab-001").read_text()
+    assert not any(part in chain for part in ("mailto", "x" * 129, "[31m", "MARK-2505"))
+    capsys.readouterr()
+    assert cli.main(["audit", "attempts", "lab-001"]) == 0
+    assert f"  subject {run.CLOUD_SUBJECT_NO_ID}  run r1" in capsys.readouterr().out
+
+
+def test_a_started_cloud_call_with_no_outcome_is_listed_with_its_subject_and_account(home, capsys):
+    # Its start entry held both already (commit.entry_data); the listing showed the host alone.
+    started = run.cloud_target(dict(CLOUD_CALL), {"cloud_subjects": [CLOUD_ROW]})
+    audit.append("lab-001", "call_started", run.commit.entry_data(started, daemon={"name": "test", "host": "unix:///knight-test/none.sock"},
+                                                                  plan=None, address="140.82.112.6", call_id="c" * 32))  # gitleaks:allow
+    assert cli.main(["audit", "attempts", "lab-001"]) == 0
+    assert "cloud-audit/prowler api.github.com  subject example-org  cloud account gh-reader  address " in capsys.readouterr().out
+
+
+def test_a_call_entry_of_another_lane_holds_no_subject_and_no_cloud_account(home):
+    # A pin: only the cloud-audit lane's entry gains the two keys, so every other entry keeps its shape.
+    sealed.key("lab-001")
+    run.write_record(run.Result("refused", dict(SCAN, subject="x", cloud_account="y"), reasons=["stand-in"]), {})
+    (entry,) = _calls()
+    assert not {"subject", "cloud_account"} & set(entry)
+
+
+# A row with no host gives no host, never a KeyError, and the subject matches
+# its row in any case, as the gate and scope.py compare ids. Failed before: row["host"] raised, and "EXAMPLE-org" got
+# no host.
+def test_cloud_target_reads_a_row_with_no_host_and_matches_ids_in_any_case():
+    no_host = {k: v for k, v in CLOUD_ROW.items() if k != "host"}
+    assert run.cloud_target(dict(CLOUD_CALL), {"cloud_subjects": [no_host]})["target"] == run.CLOUD_UNLISTED
+    assert run.cloud_target(dict(CLOUD_CALL, subject="EXAMPLE-org"), {"cloud_subjects": [CLOUD_ROW]})["target"] == "api.github.com"
+    assert run.cloud_target(dict(CLOUD_CALL, subject=7), {"cloud_subjects": [CLOUD_ROW]})["target"] == run.CLOUD_UNLISTED
+
+
+# Knight gate check looks for no owner's proof of a cloud-audit call's address,
+# which is the provider's and which the gate asks no proof of. Failed before: Prover.attach_address queried the reverse
+# zone of the provider's address for each cloud call.
+def test_knight_gate_check_looks_for_no_owners_proof_of_a_cloud_calls_address(tmp_path, verified, monkeypatch):
+    asked: list = []
+
+    def attach_address(self, scope_doc, address, host=None):
+        asked.append(address)
+        return scope_doc
+
+    monkeypatch.setattr(run.authorize.Prover, "attach_address", attach_address)
+    monkeypatch.setattr(run.gate, "ask", lambda call, *args, **kwargs: run.gate.Decision(allow=False, reasons=["stand-in"]))
+    file = tmp_path / "call.json"
+    file.write_text(json.dumps(dict(CLOUD_CALL, target="api.github.com", resolved_address="140.82.112.6")), encoding="utf-8")  # gitleaks:allow
+    cli.main(["gate", "check", "--scope", str(verified[3]), "--pub", str(verified[2]), "--call", str(file)])
+    assert asked == []
+
+
+# The harness sets the call's account from the subject's row, as it sets the
+# host, and drops any the caller sent; an unlisted subject gets neither. Failed before: cloud_target set the target alone.
+def test_cloud_target_sets_the_rows_account_and_drops_the_callers():
+    scoped = {"cloud_subjects": [CLOUD_ROW]}
+    assert run.cloud_target(dict(CLOUD_CALL, cloud_account="someone-else"), scoped) == dict(CLOUD_CALL, target="api.github.com",
+                                                                                             cloud_account="gh-reader")
+    assert "cloud_account" not in run.cloud_target(dict(CLOUD_CALL, subject="another-org", cloud_account="someone-else"), scoped)
+
+
+# A cloud-audit call has one kind of subject, so the harness sets it. Failed before: cloud_target passed the
+# caller's subject_kind on, or none, so a call file that left the key out was refused by the gate whatever it named.
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("sent", [{}, {"subject_kind": "domain"}, {"subject_kind": None}, {"subject_kind": 7}])
+def test_a_cloud_audit_calls_subject_kind_is_the_harnesss(monkeypatch, tmp_path, dry_run, sent):
+    call = {key: value for key, value in CLOUD_CALL.items() if key != "subject_kind"} | sent
+    seen = _execute_sees(monkeypatch, tmp_path, dict(call), {"cloud_subjects": [CLOUD_ROW]}, dry_run)
+    assert seen == [dict(CLOUD_CALL, target="api.github.com", cloud_account="gh-reader")]
+    unlisted = _execute_sees(monkeypatch, tmp_path, dict(call), {"cloud_subjects": []}, dry_run)
+    assert unlisted == [dict(CLOUD_CALL, target=run.CLOUD_UNLISTED)]
+
+
+@pytest.mark.parametrize("sent", [{}, {"subject_kind": "domain"}])
+def test_knight_gate_check_asks_about_a_cloud_calls_one_kind_of_subject(tmp_path, verified, monkeypatch, sent):
+    # knight gate check drops a caller's word as the run loop does, so it must set this lane's too. It fails where
+    # the drop stands and the lane is left out.
+    asked: list[dict] = []
+    monkeypatch.setattr(run.gate, "ask", lambda call, *args, **kwargs: asked.append(dict(call)) or run.gate.Decision(allow=False, reasons=["stand-in"]))
+    call = {key: value for key, value in CLOUD_CALL.items() if key != "subject_kind"}
+    file = tmp_path / "call.json"
+    file.write_text(json.dumps(call | {"tool": "github-org", "profile": "settings", "inputs": {"port": 443}} | sent), encoding="utf-8")
+    cli.main(["gate", "check", "--scope", str(verified[3]), "--pub", str(verified[2]), "--call", str(file)])
+    assert [a.get("subject_kind") for a in asked] == ["cloud_subject"]
+
+
+def test_a_call_in_another_lane_keeps_its_own_subject_kind():
+    # An osint call names its own kind, so only a cloud-audit call's is set.
+    call = {"engagement": "lab-001", "run_id": "r1", "lane": "osint", "tool": "crtsh", "subject_kind": "domain", "subject": "example.com"}
+    assert run.cloud_target(dict(call), {"cloud_subjects": [CLOUD_ROW]}) == call
+
+
+@needs_opa
+def test_the_gate_never_refuses_a_cloud_call_for_a_subject_kind_the_harness_sets(verified):
+    # The letter-mode scope refuses the call for its mode; the kind is no longer a reason beside it.
+    letter = dict(copy.deepcopy(verified[0]), cloud_subjects=[CLOUD_ROW])
+    call = {key: value for key, value in CLOUD_CALL.items() if key != "subject_kind"}
+    reasons = run.gate.ask(run.cloud_target(call, letter), letter).reasons
+    assert reasons
+    assert "a cloud-audit call names a subject of kind cloud_subject that the scope lists once in cloud_subjects" not in reasons
+
 
 # --- nuclei's detect set through the run loop -----------------------------------------------------------------------
-
-NUCLEI_DETECT = {"engagement": "lab-001", "run_id": "n1", "lane": "infra", "tool": "nuclei", "profile": "detect",
-                 "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000}}
-
-
-def nuclei_prints(matches: bytes = b"", asked: int = 14, unanswered: int = 0, said: dict | None = None, one_page: bool = False) -> bytes:
-    """What containers/nuclei/scan.py prints: nuclei's match lines, its summary of what each template was answered (`said`, or
-    a service that knows none of the paths), then its count of the requests sent and left unanswered."""
-    said = {template: {"404": 2} for template in parse.NUCLEI_TEMPLATES["detect"]} if said is None else said
-    summary = json.dumps({"knight-summary": said}, separators=(",", ":")).encode() + b"\n"
-    page = ',"one-page":true' if one_page else ""
-    return matches + summary + f'{{"knight-requests":{{"asked":{asked},"unanswered":{unanswered}{page}}}}}\n'.encode()
-
-
-@needs_opa
-def test_nuclei_detect_runs_with_no_approval_on_the_wrappers_one_fixed_command(verified, home, docker):
-    # detect is scan class, so it runs with no approval, on the wrapper's fixed command: its own template set, the
-    # address the harness resolved and the gate approved, the call's target, the one port the call names, which the
-    # egress guard opens alone, and the scope's rate. A run that finds nothing prints its summary and its count of requests,
-    # and neither is a match.
-    docker.stdout = nuclei_prints()
-    result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
-    assert result.status == "done" and result.reasons == [] and [m["template"] for m in result.nuclei_matches] == [None], result.reasons
-    # The sealed record says the set ran and matched nothing, apart from a call whose output no parser read.
-    assert sealed.body(result.record)["nuclei_matches"] == result.nuclei_matches
-    assert result.argv == ["nuclei", "--set", "detect", "--address", "172.18.0.2", "--target", "juice-shop.lab.test",
-                           "--port", "3000", "--scheme", "http", "--rate", "50", "--timeout", "10"]
-    assert result.call["egress_port"] == 3000 and "approval" not in result.call
-    assert result.evidence_sha256 and docker.guard_ports[-1] == 3000
-
-
-# nuclei's detect profile names nuclei_jsonl_v1, whose records go to a field of their own, nuclei_matches, and never
-# to assets. The fixtures are nuclei's lines as the image printed them, but for three strings
-# (tests/fixtures/nuclei/README.md names them): each line's URL names the host its listener played, and a record keeps
-# none of it.
-NUCLEI_FIXTURES = ROOT / "tests" / "fixtures" / "nuclei"
-
-
-@needs_opa
-def test_a_nuclei_record_is_never_stored_as_assets(verified, home, docker):
-    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "detect-flowise.jsonl").read_bytes())
-    result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
-    assert result.status == "done" and result.failure_class is None and result.reason_code is None, result.reasons
-    expected = [{"target": "juice-shop.lab.test", **r} for r in parse.nuclei_jsonl_v1(docker.stdout)]
-    assert result.nuclei_matches == expected and len(expected) == 5
-    record = sealed.body(result.record)
-    assert record["parser"] == "nuclei_jsonl_v1" and record["nuclei_matches"] == expected
-    # A match names no address and no port, so the record says which origin the call asked: a finding is placed by it.
-    assert record["origin"] == {"scheme": "http", "port": NUCLEI_DETECT["inputs"]["port"]}
-    assert result.assets is None and record["assets"] is None
-    misfiled = [name for name in run.ROUTED_FIELDS
-                if name != "nuclei_matches" and (getattr(result, name) is not None or record.get(name) is not None)]
-    assert not misfiled, misfiled
-    # No extracted version, URL, host or user agent the output held reaches the record or the chain.
-    entry = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"][-1]
-    for text in (json.dumps(record["nuclei_matches"]), json.dumps(entry)):
-        assert "2.2.5" not in text and "flowise.lab.test" not in text and "Mozilla" not in text and "/api/v1" not in text
-
-
-# Three states. (a) every request answered: done, whole
-# (test_nuclei_detect_runs_with_no_approval_on_the_wrappers_one_fixed_command). (b) some unanswered: done, not whole,
-# the next test. (c) none answered, or fewer sent than the set holds: failed, inconclusive, this one.
-@needs_opa
-@pytest.mark.parametrize(("asked", "unanswered"), [(14, 14), (13, 0), (13, 1), (0, 0)], ids=["silent", "stopped-asking", "stopped-and-quiet", "none-sent"])
-def test_a_nuclei_call_no_request_of_was_answered_or_that_sent_too_few_is_inconclusive_by_name(verified, home, docker, asked, unanswered):
-    docker.stdout = nuclei_prints(asked=asked, unanswered=unanswered)
-    result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
-    assert result.status == "failed" and result.failure_class == failure.TOOL and _failure(result) == "tool_exit"
-    assert result.reasons == [f"inconclusive: nuclei sent {asked} of the detect set's 14 requests and {unanswered} of them got no answer, "
-                              "so what it did not match is not shown absent; run the call again"]
-    # No empty list of matches, which would say the set ran and matched nothing.
-    body = sealed.body(result.record)
-    assert result.nuclei_matches is None and body.get("nuclei_matches") is None and body["status"] == "failed"
-    assert body["nuclei_requests"] == {"asked": asked, "unanswered": unanswered}
-
-
-# One lost reply does not fail the whole call.
-@needs_opa
-@pytest.mark.parametrize("unanswered", [1, 13], ids=["all-but-one-answered", "one-answered"])
-@pytest.mark.parametrize("matched", [False, True], ids=["no-match", "match"])
-def test_a_nuclei_call_some_requests_of_got_no_answer_is_done_and_not_whole(verified, home, docker, unanswered, matched):
-    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "detect-flowise.jsonl").read_bytes() if matched else b"", unanswered=unanswered)
-    result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
-    assert result.status == "done" and result.failure_class is None and _failure(result) is None, result.reasons
-    assert result.reasons == [f"not whole: {unanswered} of 14 checks got no answer, so the target is not fully tested, and what did not match is not shown absent"]
-    body = sealed.body(result.record)
-    assert body["status"] == "done" and body["nuclei_requests"] == {"asked": 14, "unanswered": unanswered}
-    # A match is kept. With none, no empty list says the set ran and matched nothing.
-    if matched:
-        assert len(result.nuclei_matches) == 5 and body["nuclei_matches"] == result.nuclei_matches
-    else:
-        assert result.nuclei_matches is None and "nuclei_matches" not in body
 
 
 # A filter, a rate limit or a sign-in page in front answers every check with a refusal, and each refusal counts as
@@ -27759,40 +30266,6 @@ def test_a_nuclei_call_says_what_its_answers_leave_open(verified, home, docker, 
     assert result.status == status and result.failure_class == (failure.TOOL if status == "failed" else None), result.reasons
     assert [r.startswith(words) for r in result.reasons] == [True] if words else result.reasons == []
     assert (result.nuclei_matches is None) is (words is not None)
-
-
-@needs_opa
-def test_a_nuclei_call_whose_requests_could_not_be_counted_is_inconclusive_and_keeps_its_match(verified, home, docker):
-    # With no count nobody can say the target answered, and a match it gave is still filed.
-    docker.stdout = (NUCLEI_FIXTURES / "detect-flowise.jsonl").read_bytes() + b'{"knight-requests":null}\n'
-    result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
-    assert result.status == "failed" and result.failure_class == failure.TOOL
-    assert result.reasons == ["inconclusive: nuclei's log of the requests it sent could not be read, so nobody can say the target answered them; run the call again"]
-    assert len(result.nuclei_matches) == 4 and sealed.body(result.record)["nuclei_requests"] is None
-
-
-@needs_opa
-@pytest.mark.parametrize("tail", [b"", b"\n", b'{"knight-requests":{"asked":14}}\n', b'{"knight-requests":{"asked":14,"unanswered":15}}\n',
-                                  b'{"knight-requests":{"asked":14,"unanswered":0}}\n\n{"knight-requests":{"asked":14,"unanswered":0}}\n'],
-                         ids=["no-line", "blank", "one-count", "more-unanswered-than-asked", "twice"])
-def test_a_nuclei_output_with_no_sound_count_is_refused_and_never_clean(verified, home, docker, tail):
-    docker.stdout = tail or b" \n"
-    result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
-    assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED, result.reasons
-    assert result.nuclei_matches is None
-
-
-@needs_opa
-def test_a_nuclei_match_of_a_template_outside_the_calls_set_fails_the_call_as_the_parsers(verified, home, docker):
-    # A detect call whose output names a template the image does not hold, such as one of the CVE templates of nuclei's own library, speaks
-    # for checks the call never ran: it fails as the parser's, in fixed words, and files no match, not even the detect set's own.
-    line = (NUCLEI_FIXTURES / "detect-grafana.jsonl").read_bytes()
-    docker.stdout = nuclei_prints(line + line.replace(b'"template-id":"grafana-detect"', b'"template-id":"CVE-2021-43798"'))
-    result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
-    assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED, result.reasons
-    assert result.detail == ["parser refused the output: nuclei output line 2: template-id is not a template of the image's reviewed sets"], result.detail
-    assert result.failure_class == failure.TARGET_CAUSED and _failure(result) == "parser"
-    assert result.nuclei_matches is None and sealed.body(result.record).get("nuclei_matches") is None
 
 
 # The run record keeps how much of what nmap asked got an answer. Each test failed before.

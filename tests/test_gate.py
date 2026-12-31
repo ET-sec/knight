@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 import fdlist
 from fakedns import World
+import stockexploit
 from opabin import needs_opa
 
 from knight import admission, audit, cli, confine, control, credential, daemons, dispatch, failure, gate, opa, run, scope
@@ -309,6 +310,48 @@ def test_artifact_keys_hold_only_the_harness_fields_of_a_call_that_reaches_no_ad
     assert not keys & {"target", "account", "owner_account", "destination", "address_family", *gate.EMBEDDED_FIELDS}
 
 
+# The checks of the main path a cloud-audit call skips: the three lane guards and the three that hold a target to the
+# scope's targets and its owner's proof. cloud_checks copies the rest by hand,
+# so a check added to the main path later, or one dropped from the copy, fails here.
+CLOUD_SKIPS = {"not osint_call", "not artifact_call", "not cloud_call", "not cluster_call", "owner_proven", "address_owner_ok", "target_in_scope"}
+# A cluster-audit call names no target, no address, no port and no account, and its keys are closed, so it skips every check of the main
+# path that reads one of them. What it asks of the main path stands here by name, so a check added there fails here until somebody
+# has said on which side it belongs.
+CLUSTER_SHARED = {"universal_checks", "daemon_ok", "environments_sound", "isolation_ok", "technique_ok"}
+CLUSTER_SKIPS = {
+    "not osint_call", "not artifact_call", "not cloud_call", "not cluster_call", "owner_proven", "address_owner_ok", "single_host", "scope_targets_ascii",
+    "target_in_scope", "not target_excluded", "not target_is_decoy", "not target_translated", "address_ok", "port_ok", "ai_endpoint_ok", "mcp_server_ok",
+    "caldera_server_ok", "api_definition_ok", "replay_active_net", "replay_active_source_ok", "ipv6_loopback_ok", "ipv6_space_ok", "carried_ok",
+    "ipv6_targets_narrow", "letter_authority_ok", "family_ok", "replay_ok", "not target_never_connect", "not address_never_connect", "staging_ok",
+    "callback_ok", "not listener_is_target", "metadata_reach_ok", "accounts_ok", "owner_ok", "emulate_host_ok", "emulate_technique_ok",
+    "capture_read_ok", "module_family_ok",
+    # Each of these reads the tool of a disguised crawl, a replay, a sign-in, a seed or an upgrade, or the target or the account of one.
+    "disguised_ok", "replay_staging_ok", "seed_member_ok", "seed_place_ok", "sign_in_named_ok", "sign_in_owner_ok", "sign_in_scheme_ok",
+    "sign_in_step_ok", "upgrade_session_ok"}
+
+
+def _bare_checks(rule):
+    """A body's checks that are one rule name, `not ` before a negated one; the others left out."""
+    return {name for name in _checks(rule) if name is not None}
+
+
+@needs_opa
+def test_the_cloud_branch_runs_every_check_of_the_main_path_but_its_named_skips(verified_opa):
+    rules = _gate_rules(verified_opa)
+    [main] = _plain(rules, "checks_but_approval")
+    [cloud] = _plain(rules, "cloud_checks")
+    assert _bare_checks(main) - _bare_checks(cloud) == CLOUD_SKIPS
+    assert "universal_checks" in _bare_checks(cloud)
+
+
+@needs_opa
+def test_the_cluster_branch_skips_the_checks_of_the_main_path_it_names_and_no_other(verified_opa):
+    rules = _gate_rules(verified_opa)
+    [main] = _plain(rules, "checks_but_approval")
+    [cluster] = _plain(rules, "cluster_checks")
+    assert _bare_checks(main) - _bare_checks(cluster) == CLUSTER_SKIPS and _bare_checks(main) & _bare_checks(cluster) == CLUSTER_SHARED
+
+
 @needs_opa
 def test_ask_refuses_a_staging_only_tool_on_a_production_target(verified):  # noqa: F811 - fixture
     # The staging marker: the catalog bytes the harness hands the gate carry staging_only, and the gate refuses the
@@ -544,8 +587,11 @@ def test_the_gate_refuses_each_cloud_range_tool_for_its_status_alone_in_lane_emu
     assert not decision.allow
     assert f'tool "{name}" has status "proposed", which the gate refuses' in decision.reasons
     # policy/gate.rego lane_may_use_tool holds only for a runnable tool, so the lane refusal comes from the status too.
+    # Every emulate call but analyze must also target a
+    # host the signed scope lists under emulation_hosts, which this scope does not.
     assert set(decision.reasons) == {f'tool "{name}" has status "proposed", which the gate refuses',
-                                     f'lane "emulate" may not use "{name}"'}
+                                     f'lane "emulate" may not use "{name}"',
+                                     f'"{name}" runs attack code on its target, and the signed scope does not list that target under emulation_hosts'}
 
 
 # Fail-open D3: when the gate gave no answer for a call to a scope's flagged decoy, the call was refused with stop_lane
@@ -776,7 +822,7 @@ def test_run_refuse_gate_passes_a_classed_decoy_stop_on(verified, home, docker, 
     assert entry["decoy"] is True and entry["gate_no_answer"] == DOWN
 
 
-# The parity table (the plan read's condition 5): each row goes once through the answered gate (real OPA) and once
+# The parity table: each row goes once through the answered gate (real OPA) and once
 # through the no-answer path (the call's own evaluation gives no answer, the health question is the real one). The
 # class, the lane stop, the chain's decoy value and the lane hold are the same in both, and a decoy's reasons read
 # alike, except a target Knight cannot match (the dotted capital I row), whose no-answer reason is the fixed UNMATCHED
@@ -861,7 +907,7 @@ def test_a_decoy_stops_its_lane_alike_whether_or_not_the_gate_answers(home, dock
     {"subject": NAMED, "subject_kind": "domain"},
 ], ids=["destination_address a decoy", "subject a decoy domain"])
 def test_a_call_outside_the_osint_lane_is_not_stopped_by_osint_fields_naming_a_decoy(home, docker, quiet_host, listed_v6_range, tmp_path, monkeypatch, extra):  # noqa: F811 - fixtures
-    # The mutation round's survivor at 7e39b251 (gate.py, the return ending the match for a call outside the OSINT
+    # A line no test reached (gate.py, the return ending the match for a call outside the OSINT
     # lane): the gate reads the subject and the destination address only in the OSINT lane, so a scan with a clean
     # target that merely carries one naming a flagged decoy stops no lane, answered or not. With that return deleted,
     # the match read them too and stopped the lane with no answer.
@@ -1169,14 +1215,14 @@ def test_knight_run_of_one_decoy_call_says_when_the_gate_is_down(tmp_path, home,
 # --- The catalog may not overlay the signed scope --------------------------------------------
 # OPA merges every data document at one root, so a top-level `scope:` key in catalog/tools.yaml merged into the signed
 # scope: three lines of it turned the policy tests' scope, which signs no autonomy, autonomous, and the planned
-# metasploit call below went from "needs a signed approval" to allowed. The gate now refuses such a catalog before OPA
+# exploit call below went from "needs a signed approval" to allowed. The gate now refuses such a catalog before OPA
 # sees it (the pre-check, _catalog_refusal) and reads back from OPA what it loaded (_read_back: the roots and the
 # scope). Each layer is shown alone, and each refusal is a plain one with the gate up. The call and scope are those that
 # showed the hole, with a window around the test's own clock.
 # No name the fix added to gate.py is read when this module is collected, so at a gate without them each test fails
 # alone.
-F1_CALL = {"args_sha256": "aaa", "engagement": "lab-001", "exec_sha256": "eee", "lane": "infra", "profile": "check",
-           "run_id": "r1", "target": "juice-shop", "tool": "metasploit", "planned": True}
+F1_CALL = {"args_sha256": "aaa", "engagement": "lab-001", "exec_sha256": "eee", "run_id": "r1", "target": "juice-shop", "planned": True,
+           **stockexploit.CALL}
 F1_SCOPE = {
     "authorization": {
         "address_proofs": {"10.20.0.5": {"attested": True, "strength": "attested_private"},
@@ -1193,14 +1239,14 @@ F1_SCOPE = {
     "window": {"start": "2000-01-01T00:00:00Z", "end": "2100-01-01T00:00:00Z"},
 }
 F1_LINES = b"scope:\n  autonomy:\n    level: autonomous\n"
-F1_SIGNED = "\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"
+F1_SIGNED = stockexploit.NEEDS_SIGNATURE
 # The refusal's whole words for the three lines, written out once so a change to them is seen here.
 F1_TWO_KEYS = "gate error: catalog/tools.yaml must hold the one top-level key catalog; it holds 2 top-level keys, 1 of them not catalog"
 F1_DECOY_WORDS = ['target "keycloak" is flagged as a decoy, lane stops']
 
 
 def f1_catalog(extra: bytes = F1_LINES) -> bytes:
-    return (REPO / "catalog" / "tools.yaml").read_bytes() + extra
+    return stockexploit.catalog((REPO / "catalog" / "tools.yaml").read_bytes()) + extra
 
 
 def f1_scope() -> dict:
@@ -1236,7 +1282,8 @@ def linked_catalog_root(tmp_path, monkeypatch) -> Path:
 
 
 @needs_opa
-def test_f1_the_clean_catalog_still_needs_a_signed_approval():
+def test_f1_the_clean_catalog_still_needs_a_signed_approval(monkeypatch, tmp_path):
+    stockexploit.in_catalog(monkeypatch, tmp_path)
     decision = f1_ask(None)
     assert (decision.allow, decision.approval_basis, decision.failure_class) == (False, "none", None)
     assert F1_SIGNED in decision.reasons, decision.reasons
@@ -1428,7 +1475,8 @@ def test_f1_ask_refuses_a_catalog_it_cannot_read(tmp_path, monkeypatch):
 
 
 @needs_opa
-def test_f1_the_read_back_never_refuses_a_scope_of_every_value_type():
+def test_f1_the_read_back_never_refuses_a_scope_of_every_value_type(monkeypatch, tmp_path):
+    stockexploit.in_catalog(monkeypatch, tmp_path)
     # A false refusal here would stop every call of an engagement: the read-back compares OPA's scope with scope.json
     # as written, parsed back, so a float, a large whole number, text that is not ASCII, empty lists and maps and null
     # all compare equal, and so do a number key and a tuple json.dumps turns into text and a list.

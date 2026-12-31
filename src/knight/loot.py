@@ -37,8 +37,8 @@ handle inside an engagement and to nothing outside it.
 The raw tool output in the evidence store is never changed: the audit chain
 hashes exactly what the tool printed. The store is written and never read
 here: only the engagement's private key opens it. Nothing reads the store yet
-(LOOT-02 to LOOT-04 belong to a later slice), and the surface is kept to
-`scrub`, `handle`, `detect` and the field tables so that slice can replace
+(the steps that read it back belong to a later version), and the surface is kept to
+`scrub`, `handle`, `detect` and the field tables so that version can replace
 the store.
 """
 
@@ -84,6 +84,8 @@ FIELDS: dict[str, dict[str, int]] = {
     # (SCRUB_DROP), so the stored record still holds only names of the pattern.
     "ghidra_json_v1": {"functions[].imports[].name": 64},
 }
+# Two fields of a name are left out on purpose: the objects a kubescape result names and the host of a Caldera step. A key written there as a
+# name stays in the sealed run record alone, since no finding, chain entry or report holds either.
 # The fields that get the kind alone: the ones findings.finding_id hashes (path, param), so the id holds across session
 # values, a crawl page's links (its redirect target, form actions and script URLs), which the graph reads as URLs, and
 # the API mapper's script path and endpoint template, which name places on the origin, and a browser candidate's header
@@ -334,8 +336,8 @@ def _finds(kind: str, pattern: re.Pattern[str], text: str) -> Iterator[re.Match[
 
 def _shape(kind: str, pattern: re.Pattern[str]) -> Callable[[str], Found]:
     # A shape whose character class can run into handle text (a JWT or Slack token swallows a trailing `L-<hex>`) is split
-    # at the boundary so the real token before it is isolated and redacted, not rejected whole as handle-bearing (row 12
-    # M1). A leading fragment whose last character is a word character (an `L-<hex>`) is not split out: the shape's `\b`
+    # at the boundary so the real token before it is isolated and redacted, not rejected whole as handle-bearing. A
+    # leading fragment whose last character is a word character (an `L-<hex>`) is not split out: the shape's `\b`
     # anchor fails against those trailing word characters, so the shape does not match and the token stays bare, exactly as
     # a plain prefix of word characters would leave it. A leading `loot:` or `{loot:...}` fragment ends in a non-word
     # character, so the boundary does form and the token is detected and redacted (a word-boundary property of

@@ -1,6 +1,6 @@
 """scripts/check_repo.py keeps knightd's writes in its commit service.
 
-In pull request 1 of slice 2.3, src/knight/commitsvc.py is the only writer of queue.db and of every chain entry
+src/knight/commitsvc.py is the only writer of queue.db and of every chain entry
 knightd writes itself. `check_knightd_writers` holds that rule: knightd's own modules (knightd.py, intake.py,
 control.py, admission.py, tokens.py and pump.py) never reach `audit.append`, `audit.halt` or `sqlite3.connect`, by
 a call, a reference, an import of the name or an alias of the module, and no module but commitsvc.py opens

@@ -369,6 +369,9 @@ def compute(engagement: str, key: Key, at: int, renderer: str = report.RENDERER,
         silent = report.unprinted(engagement, renderer, at)
         if silent is not None:
             raise MetricsError(silent)
+        silent = report.unprinted(engagement, renderer, at)
+        if silent is not None:
+            raise MetricsError(silent)
         _now, whole = records.counted(engagement)
         found = findings.collect_complete(engagement, at, reopen=renderer not in report.DROPS_FINAL, ai=renderer not in report.NO_AI, races=renderer not in report.NO_RACES,
                                           public_key=public_key, verified_scope=verified_scope, resettle=renderer not in report.DROP_STANDS,

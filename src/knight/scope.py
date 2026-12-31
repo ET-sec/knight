@@ -32,6 +32,8 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import base64
+import binascii
 import hashlib
 import ipaddress
 import json
@@ -193,7 +195,8 @@ def load(path: Path) -> dict[str, Any]:
 # phone callback state read from the audit chain (authorize.py, callback.py) and the proofs of the artifacts a call
 # reads, which the harness builds in authorize.Prover.attach from the audit chain (artifact_proofs); attach drops
 # any copy it is handed first, as verify drops one a scope file holds.
-HARNESS_FIELDS = ("signature_verified", "domain_proofs", "address_proofs", "admin_ranges", "authority_check", "artifact_proofs")
+HARNESS_FIELDS = ("signature_verified", "domain_proofs", "address_proofs", "admin_ranges", "authority_check", "artifact_proofs",
+                  "admin_cloud_subjects")
 
 
 def unverified(scope: dict[str, Any]) -> dict[str, Any]:
@@ -233,8 +236,8 @@ def generate_key(private_path: Path, public_path: Path) -> None:
 
 def upgrade_key(private_path: Path, public_path: Path,
                 check: Callable[[signer.PublicPair], str | None] | None = None) -> signer.PrivatePair:
-    """Make the operator's Ed25519 key the Ed25519 half of a signer pair, beside a new ML-DSA-65 key (the wiring plan's
-    Q2): the private key file, which holds the Ed25519 key alone, and the public key file are both rewritten as pair
+    """Make the operator's Ed25519 key the Ed25519 half of a signer pair, beside a new ML-DSA-65 key: the private key
+    file, which holds the Ed25519 key alone, and the public key file are both rewritten as pair
     files, each in place by a rename, the private one owner-only from its first byte. History signed before the pair
     then verifies with the pair's own Ed25519 half. Refused for a file that already holds a pair, or anything but one
     Ed25519 private key. The key is read here only to be kept; nothing is signed with it.
@@ -453,6 +456,10 @@ API_METHOD_WORDS = ("read", "write", "destructive")
 API_VALUE_WORDS = ("fixed", "examples")
 # The fields of an api_definitions entry the summary prints, in its order; the first 12 hex of the hash stand for it.
 API_PRINTED = ("id", "target", "scheme", "port", "base_path", "sha256", "methods", "values")
+# The scheme word a caldera_servers entry's summary prints bare, the schema's one value, and the fields of an entry
+# the summary prints (_caldera_server), for _printed.
+CALDERA_SCHEMES = ("https",)
+CALDERA_PRINTED = ("id", "target", "port", "scheme", "account")
 # What the summary prints of an access_control item (_access_control), and so what _printed reads: every key the
 # schema gives the item, and the item must hold each (tests/test_scope_access_control.py holds them equal to the schema's).
 ACCESS_PRINTED = ("target", "scheme", "port", "path", "account", "owner_account", "marker")
@@ -473,7 +480,7 @@ ACCESS_MARKER_SENT = ("an access_control entry's marker is in the text its own r
 # What the summary prints of a test account (_accounts), and of its sign-in step, for _printed.
 # Every key the schema gives the row, its sign-in step and the step's session, so a change to any of them shows before
 # a touch; tests/test_scope.py holds the three equal to the schema's.
-ACCOUNT_PRINTED = ("id", "role", "target", "credential_ref", "lockout_after")
+ACCOUNT_PRINTED = ("id", "role", "target", "provider", "credential_ref", "credential_kind", "ssh_user", "lockout_after")
 ACCOUNT_SIGNIN_PRINTED = ("kind", "path", "port", "scheme", "username_field", "password_field", "check_path")
 ACCOUNT_SESSION_PRINTED = ("kind", "name", "send", "cookie_name")
 # The words of the sign-in step and its session the summary prints bare; any other value shows as _shown writes it.
@@ -487,6 +494,35 @@ AI_ENDPOINT_PRINTED = ("id", "target", "port", "path", "shape", "scheme", "provi
 MCP_SERVER_PRINTED = ("id", "target", "scheme", "port", "path", "transport")
 OBJECTIVE_PRINTED = ("id", "text")
 CANARY_PRINTED = ("id", "endpoint", "title", "body")
+# What the summary prints of each capture sensor and each capture consent, in its order, for
+# _printed too: every key the schema gives the row.
+CAPTURE_SENSOR_PRINTED = ("name", "host", "daemon_id", "interface", "segments")
+CAPTURE_CONSENT_PRINTED = ("segment", "owner_consent_ref", "keep")
+# How much of each packet a segment's consent lets a capture call keep, in the words the signer reads. The first
+# 128 bytes are a snapshot length, not headers alone: past 54 to 66 bytes of Ethernet, IP and TCP headers they keep 62
+# to 74 bytes of each packet's content, which hold short messages whole. A consent with no keep word
+# covers the first 128 bytes.
+CAPTURE_KEEPS = {
+    "first_128_bytes": ("the first 128 bytes of each packet, which keep short messages whole: FTP, POP3 and IMAP logins, "
+                        "SMTP AUTH PLAIN, telnet keystrokes and a short Basic header"),
+    "full": "whole packets",
+}
+CAPTURE_KEEP_DEFAULT = "first_128_bytes"
+# A sensor's name is the daemon its capture calls run on, so it is never a built-in daemon's name, nor "unnamed", which
+# the gate reads for a call that names no daemon or sensor (policy/gate.rego, reserved_daemon_names); the schema's
+# patterns, which sign does not run, checked here as well (capture_problem).
+RESERVED_SENSOR_NAMES = ("lanes", "knight-net", "knight-re", "unnamed")
+SENSOR_NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
+# The id a sensor's Docker daemon gives itself, which the run loop compares with the answer of the daemon the sensor's
+# context reaches: a context is a name on the operator's machine, and nothing else ties it to the
+# machine the scope names. container.DAEMON_ID's shape; tests/test_scope.py holds the two equal.
+SENSOR_DAEMON_ID = re.compile(r"[A-Za-z0-9:-]{1,128}")
+# An interface is the plain name of one network interface, since dumpcap gives other text meanings of its own: "-" reads
+# standard input, a number picks an interface by its place in a list, a path opens a pipe or a socket, and "any" records
+# every interface the host has, which no one segment's consent covers. So it starts with a letter and is never "any". Nor is
+# it one of the capture library's sources that are no network interface: the host's own firewall logs and queues, its USB
+# buses, its Bluetooth radio and its message bus.
+SENSOR_INTERFACE = re.compile(r"(?!(?i:any)\Z|nflog|nfqueue|usbmon|bluetooth|dbus-)[A-Za-z][A-Za-z0-9._-]{0,14}")
 # The keys the schema gives `limits`, which the summary prints as words; any other key shows as _shown writes it.
 # tests/test_scope.py holds the tuple equal to the schema's.
 # The osint block's keys, in the order the summary prints them; any other key prints after them, sorted, as _shown
@@ -496,13 +532,16 @@ MODEL_POLICIES = ("local_only", "allowlist")
 WEB_DAEMONS = ("lanes", "knight-net")
 # The top-level fields of a scope the signing summary does not print, each because it grants nothing a call may do:
 # asset tiers the planner weighs, what the tester was given, the Joust's alert threshold, the source addresses, and
-# two fields the schema marks planned. tests/test_scope.py holds every other field of the schema to be printed, so a
-# new field fails that test until the summary prints it or it joins this list.
-SUMMARY_LEAVES_OUT = ("assets", "knowledge", "joust", "source_ips", "capture_consent", "white_cell")
+# white_cell, which the schema marks planned. tests/test_scope.py holds every other field of the schema to be printed,
+# so a new field fails that test until the summary prints it or it joins this list. capture_consent
+# grants capture calls their segment and keep word, so it is printed.
+SUMMARY_LEAVES_OUT = ("assets", "knowledge", "joust", "source_ips", "white_cell")
 LIMIT_KEYS = ("model_usd_max", "model_usd_warn", "tokens_max", "model_requests_per_window", "model_calls_max", "wall_clock_max",
               "steps_per_job_max", "no_progress_steps", "requests_per_second_per_target", "bytes_out_per_target_max",
               "concurrent_lanes", "cpu_per_lane", "memory_per_lane", "loop_turns_max", "loop_calls_max", "loop_tool_seconds_max",
               "loop_requests_max", "loop_no_progress_turns")
+# The kinds an accounts entry's credential_kind names (the schema's enum); an entry with none holds a password.
+CREDENTIAL_KINDS = ("password", "ssh_key", "caldera_key", "cloud_token")
 # What the summary says beside a limit that holds less than its name promises, so nobody signs a number for a rule Knight
 # does not keep. A limit leaves this table in the commit that enforces it: tests/test_scope.py holds each one
 # to what reads it.
@@ -522,6 +561,11 @@ ARTIFACT_CLASSES = ("recon", "scan", "analyze", "verify", "exploit", "capture")
 ARTIFACT_AUTHORS = ("tester", "tool", "model")
 ARTIFACT_DEFAULT_CLASSES = ("analyze",)
 ARTIFACT_PRINTED = ("sha256", "name", "kind", "basis", "classes_allowed", "added", "provenance", "author")
+# The keys of a cluster_files entry the summary prints, in its order; tests/test_scope_cluster_files.py holds them to the schema.
+CLUSTER_PRINTED = ("sha256", "cluster", "owner_consent_ref", "recorded", "system_uid")
+# What a token check over http means, in the same plain words: the operator's real token goes as the
+# baseline of each live call, and every forged token after it, unencrypted.
+PLAIN_TOKEN_CHECK = "over http, so the operator's token crosses the network unencrypted"
 
 
 def _api_definition(entry: Any) -> str:
@@ -649,8 +693,18 @@ def _accounts(value: Any) -> str:
     shown = []
     for entry in value:
         if isinstance(entry, dict):
-            line = (f"{_shown(entry.get('id'))} ({_shown(entry.get('role'))}) on {_shown(entry.get('target'))} "
+            # A cloud_token names its provider in place of a target; an entry that names both shows both.
+            where = [f"on {_shown(entry.get('target'))}"] if "target" in entry or "provider" not in entry else []
+            where += [f"for provider {_shown(entry['provider'])}"] if "provider" in entry else []
+            line = (f"{_shown(entry.get('id'))} ({_shown(entry.get('role'))}) {' '.join(where)} "
                     f"with handle {_shown(entry.get('credential_ref'))}")
+            # The credential's kind, only when the entry names it, so an entry signed before reads as it did (a
+            # password); an ssh_key is the emulate lane's.
+            if "credential_kind" in entry:
+                line += f", credential {_word(entry['credential_kind'], CREDENTIAL_KINDS)}"
+            # The login name the key signs in as, which nothing else a person signs shows.
+            if "ssh_user" in entry:
+                line += f", signs in over SSH as {_shown(entry['ssh_user'])}"
             signin = entry.get("signin")
             if isinstance(signin, dict):
                 line += f", signs in by {_word(signin.get('kind'), SIGNIN_KINDS)} POST {_shown(signin.get('path'))} on port {_shown(signin.get('port'))}"
@@ -680,6 +734,23 @@ def _accounts(value: Any) -> str:
                 line += f", no lockout given, so Knight takes {LOCKOUT_DEFAULT} and stops one before that"
             shown.append(line)
     return ", ".join(shown) or "none"
+
+
+def _late_blocks_shown(scope: dict[str, Any]) -> list[str]:
+    """What the signer reads of the obtain, artifacts, cluster_files and token_checks blocks, each only when the scope holds it."""
+    parts = []
+    if "obtain" in scope:
+        parts.append(_obtain_shown(scope["obtain"]))
+    # The artifacts a call may read, each with every field and the classes it allows.
+    if "artifacts" in scope:
+        parts.append(f"artifacts {_artifacts(scope['artifacts'])}")
+    # The recorded cluster files a call may read, every field of each.
+    if "cluster_files" in scope:
+        parts.append(f"cluster files {_cluster_files(scope['cluster_files'])}")
+    # Where a jwt_tool live call sends its tokens and what an authorized reply holds, every field of each.
+    if "token_checks" in scope:
+        parts.append(f"token checks {_token_checks_shown(scope['token_checks'])}")
+    return parts
 
 
 def _lapses(scope: dict[str, Any], pin: dict[str, Any] | None, chain: Iterable[dict[str, Any]] | None) -> list[str]:
@@ -715,6 +786,7 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None, chain: Ite
     canaries, the limits, the osint block, the model policy, the web daemon and halted each show as one part when the
     scope holds the field; the limits part leaves out the five a campaign part
     prints, and SUMMARY_LEAVES_OUT names the fields no part shows.
+    The caldera_servers entries show in one part, each with the test account whose key it takes (_caldera_server).
 
     With the engagement's pin, the approvers the scope adds and removes are
     named with a credential ID prefix, so a passkey slipped in under a
@@ -750,6 +822,12 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None, chain: Ite
         f"recheck {_recheck(scope)}",
         CRAWL_STRANGER,
     ]
+    # The sensors that record the capture segments, and the network owner's consent for each segment with what its keep
+    # word keeps, each only when the scope holds it.
+    if "capture_sensors" in scope:
+        parts.append(f"capture sensors {_rows(scope['capture_sensors'], 'name', CAPTURE_SENSOR_PRINTED)}")
+    if "capture_consent" in scope:
+        parts.append(f"capture consent {_capture_consent(scope['capture_consent'])}")
     # The address families, only when the scope names one, so the signer sees that IPv6 is on. Absent reads [4].
     if "address_families" in scope or "resolved_families" in scope:
 
@@ -818,15 +896,16 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None, chain: Ite
     if "halted" in scope:
         halted = scope["halted"]
         parts.append(f"halted {'yes' if halted is True else 'no' if halted is False else _shown(halted)}")
+    parts += _emulation_shown(scope)
     # The briefs an attacker model may read and the second tier's obtain block, only when the scope holds them, so the
     # signer sees every field of each.
     if "briefs" in scope:
         parts.append(f"briefs {_rows(scope['briefs'], 'id', BRIEF_KEYS)}")
-    if "obtain" in scope:
-        parts.append(_obtain_shown(scope["obtain"]))
-    # The artifacts a call may read, each with every field and the classes it allows, only when the scope lists the block.
-    if "artifacts" in scope:
-        parts.append(f"artifacts {_artifacts(scope['artifacts'])}")
+    # The cloud accounts, tenants and organizations the cloud-audit lane may read, each with the one host its read
+    # reaches and the test account whose credential reads it.
+    if "cloud_subjects" in scope:
+        parts.append(f"cloud subjects {_rows(scope['cloud_subjects'], 'id', CLOUD_SUBJECT_KEYS)}")
+    parts += _late_blocks_shown(scope)
     # The authority the scope claims, and how the target's owner is to prove it (decision 0014).
     auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
     proof = f"authorization {_word(auth['mode'], AUTHORIZATION_MODES) if auth.get('mode') else 'none'}"
@@ -844,6 +923,29 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None, chain: Ite
     parts.extend(passkey.key_changes(passkey.approvers(scope), pin))
     parts.extend(_lapses(scope, pin, chain))
     return SEPARATOR.join(parts)
+
+
+def _emulation_shown(scope: dict[str, Any]) -> list[str]:
+    """The signing summary's parts on emulation: the start state, the hosts and the Caldera servers, each only when the scope holds it."""
+    parts: list[str] = []
+    # The assumed-breach start state and the hosts an emulate call may run attack code on, only when the scope holds
+    # them.
+    if "start_state" in scope:
+        state = scope["start_state"]
+        parts.append(f"start state {_word(state.get('kind'), ('assumed_breach',))}, identities {_items(state.get('identities')) or 'none'}"
+                     if isinstance(state, dict) else f"start state {_shown(state)}")
+    if "emulation_hosts" in scope:
+        hosts = scope["emulation_hosts"]
+        parts.append(f"emulation hosts {', '.join(_emulation_host(e) for e in hosts) or 'none'}"
+                     if isinstance(hosts, list) else f"emulation hosts {_shown(hosts)}")
+    # The Caldera servers caldera-import may read, each with the test account whose key it takes, only when the scope
+    # holds the field: an entry is what lets an import reach its target at all, and its port is
+    # where the whole-server key is sent.
+    if "caldera_servers" in scope:
+        servers = scope["caldera_servers"]
+        parts.append(f"caldera servers {', '.join(_caldera_server(e) for e in servers) or 'none'}"
+                     if isinstance(servers, list) else f"caldera servers {_shown(servers)}")
+    return parts
 
 
 def _resolved(value: Any) -> str:
@@ -878,6 +980,48 @@ def _limits(scope: dict[str, Any]) -> str:
     return ", ".join(f"{_word(key, LIMIT_KEYS)} {_shown(limits[key])}" + (f" ({LIMIT_NOTES[key]})" if key in LIMIT_NOTES else "") for key in rest)
 
 
+def ssh_ed25519_fingerprint(body: Any) -> str | None:
+    """The fingerprint ssh-keygen -l prints for an ssh-ed25519 public key's base64 body, SHA256: and the unpadded base64
+    of the SHA-256 of the decoded key, or None when the body is not base64 text."""
+    if not isinstance(body, str):
+        return None
+    try:
+        blob = base64.b64decode(body, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+
+
+def _emulation_host(entry: Any) -> str:
+    """One emulation_hosts entry as the signer should read it: the host, the addresses a name may resolve to, and the
+    fingerprint of the host key the session will trust, as ssh-keygen -l prints it, so the signer can hold it to the
+    host's own. An entry that is not a mapping shows as written."""
+    if not isinstance(entry, dict):
+        return _shown(entry)
+    at = f" at {_items(entry.get('addresses'))}" if "addresses" in entry else ""
+    body = entry.get("ssh_ed25519")
+    return f"{_shown(entry.get('host'))}{at} trusting ssh-ed25519 {ssh_ed25519_fingerprint(body) or _shown(body)}"
+
+
+def _caldera_server(entry: Any) -> str:
+    """One caldera_servers entry as the signer should read it: its id, target, port and scheme, and the test account
+    whose key it takes. An entry that is not a mapping shows as written."""
+    if not isinstance(entry, dict):
+        return _shown(entry)
+    return (f"{_shown(entry.get('id'))} at {_shown(entry.get('target'))} port {_shown(entry.get('port'))} over "
+            f"{_word(entry.get('scheme'), CALDERA_SCHEMES)} with the key of test account {_shown(entry.get('account'))}")
+
+
+def _token_checks_shown(value: Any) -> str:
+    """The token checks as _rows shows them, each that writes scheme http followed by PLAIN_TOKEN_CHECK, as a sign-in
+    step's is by PLAIN_SIGNIN."""
+    if not isinstance(value, list):
+        return _rows(value, "id", TOKEN_CHECK_KEYS)
+    shown = [_rows([row], "id", TOKEN_CHECK_KEYS) + (f" {PLAIN_TOKEN_CHECK}" if isinstance(row, dict) and row.get("scheme") == "http" else "")
+             for row in value]
+    return ", ".join(shown) or "none"
+
+
 def _rows(value: Any, name: str, keys: tuple[str, ...]) -> str:
     """A list of rows as the signer should read them: each row's `name` value, then each other key it holds, in `keys`
     order, with its value, in parentheses; a value that is no list of rows shown whole, and an empty list as none."""
@@ -908,6 +1052,17 @@ def _artifacts(value: Any) -> str:
     return ", ".join(row(entry) for entry in value) or "none"
 
 
+def _cluster_files(value: Any) -> str:
+    """The cluster_files block as the signer should read it: each file's SHA-256, then its cluster, the owner's consent as the
+    operator states it, the day it was recorded and the cluster's own id; a value that is no list, or an entry that is no mapping, shown whole, and an
+    empty list as none."""
+    if not isinstance(value, list):
+        return _shown(value)
+    return ", ".join(f"{_shown(e.get('sha256'))} (cluster {_shown(e.get('cluster'))}, consent as the operator states it {_shown(e.get('owner_consent_ref'))}, "
+                     f"recorded {_shown(e.get('recorded'))}, system uid {_shown(e.get('system_uid'))})" if isinstance(e, dict) else _shown(e)
+                     for e in value) or "none"
+
+
 def artifact_classes(entry: Any) -> list[str]:
     """The call classes an artifacts entry allows: its classes_allowed, or ARTIFACT_DEFAULT_CLASSES when it lists none.
     A value that is no list, which the schema refuses, allows nothing."""
@@ -915,6 +1070,24 @@ def artifact_classes(entry: Any) -> list[str]:
         return list(ARTIFACT_DEFAULT_CLASSES)
     listed = entry["classes_allowed"]
     return [c for c in listed if isinstance(c, str)] if isinstance(listed, list) else []
+
+
+def _capture_consent(value: Any) -> str:
+    """Each capture segment's consent as the signer should read it: the segment, the owner's consent reference, and in
+    words what its keep word lets a capture call keep (CAPTURE_KEEPS), the default named when the row has no word; a
+    keep word the schema does not know, a row that is no mapping, or a value that is no list, shown whole."""
+    if not isinstance(value, list):
+        return _shown(value)
+    shown = []
+    for row in value:
+        if not isinstance(row, dict):
+            shown.append(_shown(row))
+            continue
+        keep = row.get("keep", CAPTURE_KEEP_DEFAULT)
+        kept = CAPTURE_KEEPS.get(keep) if isinstance(keep, str) else None
+        words = (f"keeps {kept}" if kept is not None else f"keep {_shown(keep)}") + ("" if "keep" in row else ", the default")
+        shown.append(f"{_shown(row.get('segment'))} (owner consent {_shown(row.get('owner_consent_ref'))}, {words})")
+    return ", ".join(shown) or "none"
 
 
 def _obtain_shown(block: Any) -> str:
@@ -929,7 +1102,8 @@ def _printed(scope: dict[str, Any]) -> list[tuple[str, Any]]:
     """Every value of the scope the summary prints, each under the name a refusal gives its field: each item of a list
     it prints item by item and the whole value of one that is no list, the recheck minutes and the two address family
     fields, the campaign block, the limits whenever the scope holds them or the block, and each api_definitions entry's
-    printed fields (API_PRINTED), and each test account's (ACCOUNT_PRINTED, its sign-in step's and a send that is not
+    printed fields (API_PRINTED), each caldera_servers entry's (CALDERA_PRINTED), and each test account's (ACCOUNT_PRINTED, its
+    sign-in step's and a send that is not
     header); each item of excluded and flagged_decoys, and each printed key of each row of ai_endpoints, mcp_servers,
     objectives and canary (AI_ENDPOINT_PRINTED, MCP_SERVER_PRINTED, OBJECTIVE_PRINTED, CANARY_PRINTED), or the whole
     field when it is no list; and five fields whole.
@@ -953,6 +1127,21 @@ def _printed(scope: dict[str, Any]) -> list[tuple[str, Any]]:
     found: list[tuple[str, Any]] = [("engagement", scope.get("engagement")), ("operator", scope.get("operator"))]
     for name in ("targets", "capture", "disguise_accepted", "techniques", "approval_signers"):
         found.extend((name, value) for value in items(scope, name))
+    for row in listed(scope, "emulation_hosts"):
+        found.extend([("emulation_hosts.host", row.get("host")), ("emulation_hosts.ssh_ed25519", row.get("ssh_ed25519"))]
+                     + [("emulation_hosts.addresses", value) for value in items(row, "addresses")] if isinstance(row, dict)
+                     else [("emulation_hosts", row)])
+    if "emulation_hosts" in scope and not isinstance(scope["emulation_hosts"], list):
+        found.append(("emulation_hosts", scope["emulation_hosts"]))
+    # Each Caldera server's printed fields (CALDERA_PRINTED); an entry or a field that is no list, whole.
+    for row in listed(scope, "caldera_servers"):
+        found.extend([(f"caldera_servers.{key}", row.get(key)) for key in CALDERA_PRINTED] if isinstance(row, dict)
+                     else [("caldera_servers", row)])
+    if "caldera_servers" in scope and not isinstance(scope["caldera_servers"], list):
+        found.append(("caldera_servers", scope["caldera_servers"]))
+    state = mapping("start_state")
+    found.extend([("start_state.kind", state.get("kind"))] if state else [("start_state", scope["start_state"])] if "start_state" in scope else [])
+    found.extend(("start_state.identities", value) for value in items(state, "identities"))
     found.extend([("window.start", window.get("start")), ("window.end", window.get("end")), ("autonomy.level", autonomy.get("level"))])
     found.extend([("authorization.recheck_minutes", auth.get("recheck_minutes")), ("address_families", scope.get("address_families")),
                   ("resolved_families", scope.get("resolved_families"))])
@@ -971,12 +1160,13 @@ def _printed(scope: dict[str, Any]) -> list[tuple[str, Any]]:
     # The limits are printed with a campaign block or without one (_campaign, _limits); keys and values both.
     if "campaign" in scope or "limits" in scope:
         found.append(("limits", scope.get("limits")))
-    # The fields A-L4 added to the summary: each item of the two lists, and each printed key of each row; a field or a
+    # The later fields of the summary: each item of the two lists, and each printed key of each row; a field or a
     # row that is no list or no mapping, whole.
     for field in ("excluded", "flagged_decoys"):
         found.extend((field, value) for value in items(scope, field))
     for field, row_keys in (("ai_endpoints", AI_ENDPOINT_PRINTED), ("mcp_servers", MCP_SERVER_PRINTED), ("objectives", OBJECTIVE_PRINTED),
-                        ("canary", CANARY_PRINTED)):
+                        ("canary", CANARY_PRINTED), ("capture_sensors", CAPTURE_SENSOR_PRINTED),
+                        ("capture_consent", CAPTURE_CONSENT_PRINTED)):
         rows = scope.get(field)
         if isinstance(rows, list):
             for row in rows:
@@ -1030,8 +1220,9 @@ def _printed(scope: dict[str, Any]) -> list[tuple[str, Any]]:
     # The briefs and the obtain block, each value the summary shows of them (_rows, _obtain_shown), or the whole of one
     # it shows whole.
     obtain = mapping("obtain")
-    for field, rows, keys in (("briefs", scope.get("briefs"), BRIEF_KEYS), ("obtain.secrets", obtain.get("secrets"), OBTAIN_SECRET_KEYS),
-                              ("obtain.systems", obtain.get("systems"), OBTAIN_SYSTEM_KEYS)):
+    for field, rows, keys in (("briefs", scope.get("briefs"), BRIEF_KEYS), ("cloud_subjects", scope.get("cloud_subjects"), CLOUD_SUBJECT_KEYS),
+                              ("obtain.secrets", obtain.get("secrets"), OBTAIN_SECRET_KEYS),
+                              ("obtain.systems", obtain.get("systems"), OBTAIN_SYSTEM_KEYS), ("token_checks", scope.get("token_checks"), TOKEN_CHECK_KEYS)):
         for row in rows if isinstance(rows, list) else [rows] if rows is not None else []:
             found.extend([(f"{field}.{key}", row.get(key)) for key in keys] if isinstance(row, dict) else [(field, row)])
     if "obtain" in scope:
@@ -1043,6 +1234,10 @@ def _printed(scope: dict[str, Any]) -> list[tuple[str, Any]]:
         for key in ARTIFACT_PRINTED if isinstance(row, dict) else ():
             found.extend((f"artifacts.{key}", value) for value in (items(row, key) if key == "classes_allowed" else [row.get(key)]))
         found.extend([] if isinstance(row, dict) else [("artifacts", row)])
+    # Each cluster_files entry's printed fields (_cluster_files); an entry or a block that is no list, whole.
+    files = scope.get("cluster_files")
+    for row in files if isinstance(files, list) else [files] if "cluster_files" in scope else []:
+        found.extend([(f"cluster_files.{key}", row.get(key)) for key in CLUSTER_PRINTED] if isinstance(row, dict) else [("cluster_files", row)])
     return found
 
 
@@ -1095,15 +1290,49 @@ def artifacts_problem(scope: dict[str, Any]) -> str | None:
     return None
 
 
+def canonical_name(name: str) -> str:
+    """A name as the gate compares it (gate.rego canonical): lower case, without a last dot."""
+    return name.lower().removesuffix(".")
+
+
+def cluster_files_problem(scope: dict[str, Any]) -> str | None:
+    """Why a scope's cluster_files block is refused, or None when it has none or the block is sound.
+
+    Refused: a block that lists anything under another mode than self_owned, since nothing yet shows that a client owns the cluster
+    a file was recorded from, an entry whose sha256 an earlier entry holds, and one that gives a cluster of an earlier entry, by its
+    system_uid, another name, since excluding the one would leave the other open; each named by its place alone. The gate holds a
+    call to all three again. A block or an entry the schema refuses is passed over here."""
+    entries = scope.get("cluster_files")
+    if not isinstance(entries, list) or not entries:
+        return None
+    auth = scope.get("authorization")
+    if not isinstance(auth, dict) or auth.get("mode") != "self_owned":
+        return ("cluster_files lists a recorded cluster, and a self_owned scope alone may: no proof exists yet that a client owns the "
+                "cluster a file was recorded from; leave the list out of a scope of any other mode")
+    seen: set[str] = set()
+    names: dict[str, str] = {}
+    for n, entry in enumerate(entries, start=1):
+        sha256 = entry.get("sha256") if isinstance(entry, dict) else None
+        if isinstance(sha256, str) and sha256 in seen:
+            return f"cluster_files entry {n} names the SHA-256 of an earlier entry; list each recorded file once"
+        if isinstance(sha256, str):
+            seen.add(sha256)
+        uid, name = (entry.get("system_uid"), entry.get("cluster")) if isinstance(entry, dict) else (None, None)
+        if isinstance(uid, str) and isinstance(name, str) and names.setdefault(uid, canonical_name(name)) != canonical_name(name):
+            return (f"cluster_files entry {n} gives the cluster of an earlier entry another name, by its system_uid; write one name for one cluster, "
+                    "so that excluding it holds for every recording")
+    return None
+
+
 def subjects_problem(scope: dict[str, Any]) -> str | None:
     """Why a scope is refused for naming nothing a call could reach, or None: it must list at least one target or, for
-    an artifact-only engagement, at least one artifact, in which case its targets may be the empty list. A targets value
+    an engagement on files alone, at least one artifact or one recorded cluster file, in which case its targets may be the empty list. A targets value
     that is no list is passed over here, since the schema names it."""
-    targets, artifacts = scope.get("targets"), scope.get("artifacts")
-    if ("targets" in scope and not isinstance(targets, list)) or targets or (isinstance(artifacts, list) and artifacts):
+    targets, files = scope.get("targets"), [scope.get("artifacts"), scope.get("cluster_files")]
+    if ("targets" in scope and not isinstance(targets, list)) or targets or any(isinstance(f, list) and f for f in files):
         return None
-    return ("the scope lists neither a target nor an artifact, so no call could name anything; list at least one entry "
-            "under targets or under artifacts")
+    return ("the scope lists no target, no artifact and no recorded cluster file, so no call could name anything; list at least one entry "
+            "under targets, artifacts or cluster_files")
 
 
 def _count(n: int) -> str:
@@ -1166,6 +1395,17 @@ def target_lines(scope: dict[str, Any]) -> list[str]:
     return lines
 
 
+def sign_problem(doc: dict[str, Any]) -> str | None:
+    """Why a scope is not signed, or None: the one list of what sign and the sign command's first look (cli._sign_checked) both ask,
+    so neither can lack a check the other has. After canonical_bytes, so a reason's values are plain JSON."""
+    return (time_problem(doc) or ai_endpoint_problem(doc) or mcp_server_problem(doc) or api_definition_problem(doc) or account_problem(doc)
+            or access_control_problem(doc) or emulate_problem(doc) or caldera_server_problem(doc)
+            or campaign_problem(doc) or brief_problem(doc) or obtain_problem(doc) or token_check_problem(doc)
+            or cloud_subject_problem(doc) or cloud_subject_unlisted(doc) or artifacts_problem(doc)
+            or cluster_files_problem(doc)
+            or subjects_problem(doc) or separator_problem(doc) or capture_problem(doc) or tripwire_problem(doc))
+
+
 def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner | None = None, change_approvers: bool = False) -> Path:
     """Sign the scope and write the detached signature next to it, with a passkey assertion when it needs one.
 
@@ -1181,16 +1421,13 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
     with a time Knight cannot read (time_problem), one
     whose campaign block is unsound (campaign_problem), one with an unsound
     brief (brief_problem) or obtain block (obtain_problem), one with a repeated or client_letter artifact
-    (artifacts_problem), one that lists neither a target nor an artifact (subjects_problem), and one whose text could
-    pass for a part of the summary its signer reads (separator_problem), which verify does not refuse.
+    (artifacts_problem), one that lists no target, no artifact and no recorded cluster file (subjects_problem), one whose capture sensors or
+    capture consent are unsound (capture_problem), and one whose text could pass for a part of the
+    summary its signer reads (separator_problem), which verify does not refuse.
     """
     doc = load(scope_path)
     document = canonical_bytes(doc)
-    # After canonical_bytes, which refuses a value that is not plain JSON, so the reason's ids are plain JSON too.
-    duplicate = (time_problem(doc) or ai_endpoint_problem(doc) or mcp_server_problem(doc) or api_definition_problem(doc)
-                 or account_problem(doc) or access_control_problem(doc) or campaign_problem(doc) or brief_problem(doc)
-                 or obtain_problem(doc) or artifacts_problem(doc) or subjects_problem(doc) or separator_problem(doc)
-                 or tripwire_problem(doc))
+    duplicate = sign_problem(doc)
     if duplicate is not None:
         raise ScopeError(f"{scope_path}: {duplicate}")
     # Imported here: audit imports approval, which imports this module.
@@ -1329,9 +1566,78 @@ def mcp_server_problem(scope: dict[str, Any]) -> str | None:
     return None
 
 
+def caldera_server_problem(scope: dict[str, Any]) -> str | None:
+    """Why a scope's caldera_servers entries are refused, or None when they are not: an
+    entry that is not read over https, whose target names no one host scope matching can read (_endpoint_host) or is
+    not one the scope's targets list as written, two entries for one port of one host, one id twice, an entry whose
+    account is not the id of a test account the scope's accounts list or names one whose credential_kind is not
+    caldera_key, or two entries naming one account.
+
+    verify and sign refuse such a scope, as they refuse what mcp_server_problem names. The scheme is checked first, for
+    every entry that is a mapping, so scope.sign, which runs no schema check of its own, never signs an entry that would
+    send the server's `KEY` header in clear, whatever else the entry holds. An entry that is not a mapping, or whose
+    target is not text or whose port is not a whole number, is then passed over: verify refuses it at the schema check,
+    which runs first there, and knight scope sign runs that check before it signs. Each reason names an entry by its id
+    alone, escaped by json.dumps, and quotes no other value.
+
+    An account's key opens its one server alone: two servers, on two ports of one host or on two
+    hosts a range account's target holds, never take one key. The gate holds the same from its side, the call's account
+    to its entry's, and holds the account to the call's target (account_listed).
+    """
+    targets = scope.get("targets")
+    listed = targets if isinstance(targets, list) else []
+    rows = scope.get("accounts")
+    kinds = {row["id"]: row.get("credential_kind", "password") for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str)} if isinstance(rows, list) else {}
+    seen: dict[tuple[str, int], Any] = {}
+    ids: set[str] = set()
+    keyed: dict[str, Any] = {}
+    entries = scope.get("caldera_servers")
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        name = json.dumps(entry.get("id"))
+        if entry.get("scheme") != "https":
+            return (f"caldera_servers entry {name} is not read over https, and Knight reads a Caldera server over https "
+                    "alone, so its KEY header never crosses the network in clear; write https and sign the scope again")
+        if not isinstance(entry.get("target"), str) or type(entry.get("port")) is not int:
+            continue
+        host = _endpoint_host(entry["target"])
+        if host is None:
+            return (f"caldera_servers entry {name} has a target scope matching cannot read as one host: a host name of "
+                    "ASCII letters, digits and hyphens in labels of 1 to 63 characters joined by dots, with one trailing dot "
+                    "at most and a last label that is not all digits, or an IP address with no zone; write the target so and "
+                    "sign the scope again")
+        if entry["target"] not in listed:
+            return (f"caldera_servers entry {name} names a target the scope's targets do not list as written; a Caldera "
+                    "server is read only on a target the scope lists, so list it there and sign the scope again")
+        key = (host, entry["port"])
+        if key in seen:
+            return (f"caldera_servers entries {json.dumps(seen[key])} and {name} name one target and port as scope matching "
+                    "reads a target: a name in lower case with one trailing dot removed, and an IP address in canonical form, "
+                    "an IPv4-mapped IPv6 address as its IPv4 address and IPv6 compressed; one port of one host has one Caldera "
+                    "server, so list one entry per target and port and sign the scope again")
+        if isinstance(entry.get("id"), str) and entry["id"] in ids:
+            return (f"caldera_servers lists the id {name} twice; each Caldera server has an id of its own, so rename one and "
+                    "sign the scope again")
+        account = entry.get("account")
+        if not isinstance(account, str) or account not in kinds:
+            return (f"caldera_servers entry {name} names no test account the scope's accounts list; a Caldera server takes "
+                    "the key of one listed test account, so name it under account and sign the scope again")
+        if kinds[account] != "caldera_key":
+            return (f"caldera_servers entry {name} names a test account whose credential_kind is not caldera_key; a Caldera "
+                    "server takes the API key a caldera_key account holds, so name one and sign the scope again")
+        if account in keyed:
+            return (f"caldera_servers entries {json.dumps(keyed[account])} and {name} name one test account; an account's "
+                    "key opens one Caldera server alone, so name each account in one entry and sign the scope again")
+        seen[key] = entry.get("id")
+        keyed[account] = entry.get("id")
+        if isinstance(entry.get("id"), str):
+            ids.add(entry["id"])
+    return None
+
 # --- the campaign loop's block and its limits ---------------------------------
 # A scope may carry a `campaign` block, the loop's goal and its verify switch, and five `limits.loop_*` keys, the
-# loop's budgets (the campaign loop's decision record, point 2). The gate reads none of them. The numbers below are
+# loop's budgets. The gate reads none of them. The numbers below are
 # the ceilings a signed budget may not pass; config/schemas/scope.schema.json holds the same ones and tests/test_scope.py
 # holds the two equal. loop_tool_seconds_max has no fixed ceiling: its ceiling is the length of the signed window.
 GOAL_KINDS = ("rules_exhausted", "verified_finding")
@@ -1369,7 +1675,7 @@ def tripwire_problem(scope: dict[str, Any]) -> str | None:
     """Why an excluded or decoy name leaves its host reachable by address, or None: `resolved` holds no key for the name, so
     nothing refuses the host's address in an in-scope range or behind another name. The gate refuses every call under
     such a scope (gate.rego `unrecorded_tripwires`), so it is neither signed nor used. An address or a range needs no key,
-    and an empty list is the signer's word that the name has none. A name is folded as the gate folds it."""
+    and an empty list is the signer's word that the name has none, an organization's among them. A name is folded as the gate folds it."""
     resolved = scope.get("resolved") if isinstance(scope.get("resolved"), dict) else {}
     recorded = {str(name).lower().removesuffix(".") for name in resolved}
     for field in ("excluded", "flagged_decoys"):
@@ -1382,7 +1688,7 @@ def tripwire_problem(scope: dict[str, Any]) -> str | None:
             except ValueError:
                 if name not in recorded:
                     return (f"{field} lists {entry!r} and resolved has no key for it, so that host could be reached by address: list the "
-                            "name's A and AAAA addresses under resolved, or an empty list when it has none, and sign the scope again")
+                            "name's A and AAAA addresses under resolved, or an empty list when it has no address, as for an organization, and sign the scope again")
     return None
 
 
@@ -1390,7 +1696,7 @@ def time_problem(scope: dict[str, Any]) -> str | None:
     """Why a time the scope bounds work by cannot be read, or None: the window's two ends and each standing approval's
     expires. The gate reads them with OPA and everything after it with Python, and the two readers differ: Go's takes an
     offset of 24 hours or of 60 minutes, which the schema's pattern takes too, and Python does not, or not in every version. A window end only the
-    gate can read lets a call through and caps nothing after it (read r9, find 6), so such a scope is neither signed nor
+    gate can read lets a call through and caps nothing after it, so such a scope is neither signed nor
     used. The time is read here as every cap reads it (credential._stamp)."""
     window = scope.get("window") if isinstance(scope.get("window"), dict) else {}
     standing = scope.get("standing_approvals") if isinstance(scope.get("standing_approvals"), list) else []
@@ -1407,6 +1713,136 @@ def time_problem(scope: dict[str, Any]) -> str | None:
                 raise ValueError
         except ValueError:
             return f"{name} {_shown(value)} is no time Knight can read, so nothing could stop at it; write it in UTC, as 2027-12-31T23:59:59Z"
+    return None
+
+
+def _segment_net(entry: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    """The addresses a capture segment holds, or None for a name. An IPv6 range that stands for IPv4 addresses
+    (::ffff:0:0/96) is read as the IPv4 range it stands for, and one dot at the end is dropped, as the gate reads
+    them."""
+    try:
+        net = ipaddress.ip_network(entry.removesuffix("."), strict=False)
+    except ValueError:
+        return None
+    mapped = net.network_address.ipv4_mapped if isinstance(net, ipaddress.IPv6Network) and net.prefixlen >= 96 else None
+    return net if mapped is None else ipaddress.ip_network(f"{mapped}/{net.prefixlen - 96}")
+
+
+def _capture_overlap(capture: list[Any]) -> str | None:
+    """Why two entries of the capture list hold one address, or None. A call to that address would match both segments,
+    so the wider one's sensor and consent would record the narrower one's traffic, whose owner may have agreed to less
+    or to nothing."""
+    nets = [(entry, net) for entry in capture if isinstance(entry, str) and (net := _segment_net(entry)) is not None]
+    for i, (first, one) in enumerate(nets):
+        for second, two in nets[i + 1:]:
+            if one.version == two.version and one.overlaps(two):  # type: ignore[arg-type]
+                return (f"the capture segments {json.dumps(first)} and {json.dumps(second)} overlap, so one address would have two "
+                        "sensors or two consents; write segments that share no address and sign the scope again")
+    return None
+
+
+def segment_held(segment: Any, targets: Any) -> bool:
+    """Whether some one entry of `targets` holds all of a capture segment, as the gate's segment_held reads them: the same
+    name, or a range the segment lies whole inside. A capture records its whole segment and the gate judges the one
+    address a call names, so a segment wider than every entry would open networks nobody proved. Two
+    entries that hold it only together do not: each entry has a proof of its own, which the gate asks of the one that holds the segment."""
+    if not isinstance(segment, str) or not segment.isascii() or not isinstance(targets, list):
+        return False
+    # An address with a zone is one the gate reads as neither an address nor a name, so it is held by nothing here.
+    if "%" in segment:
+        return False
+    net, name = _segment_net(segment), segment.lower().removesuffix(".")
+    for entry in targets:
+        if not isinstance(entry, str) or not entry.isascii() or "%" in entry:
+            continue
+        whole = _segment_net(entry)
+        if entry.lower().removesuffix(".") == name or (
+                net is not None and whole is not None and net.version == whole.version and net.subnet_of(whole)):  # type: ignore[arg-type]
+            return True
+    return False
+
+
+def capture_problem(scope: dict[str, Any]) -> str | None:
+    """Why a scope's capture sensors or capture consent are refused, or None when they are not.
+
+    Each sensor is one daemon recording one interface for the segments it lists, so a sensor entry must be a mapping
+    with a name (SENSOR_NAME, never one of RESERVED_SENSOR_NAMES), a host, the id of its Docker daemon
+    (SENSOR_DAEMON_ID), an interface (SENSOR_INTERFACE) and at least one segment, itself held whole by one entry of
+    targets (segment_held), each named by the capture list, with no segment twice. Two sensors with one name, or one
+    segment two sensors list, would leave the gate two daemons for one capture call, so each is refused, and so are two
+    segments that share an address (_capture_overlap). A consent names a segment of the capture list, at most once, with
+    an owner consent reference and a keep word of CAPTURE_KEEPS when it has
+    one. sign and verify refuse each, as they refuse what ai_endpoint_problem names; sign runs no schema check, so the
+    schema's own rules for these rows are checked here too. Each reason quotes names alone, escaped by json.dumps.
+    """
+    capture = scope.get("capture")
+    listed = {entry for entry in capture if isinstance(entry, str)} if isinstance(capture, list) else set()
+    if isinstance(capture, list) and (shared := _capture_overlap(capture)) is not None:
+        return shared
+    for segment in capture if isinstance(capture, list) else []:
+        if not segment_held(segment, scope.get("targets")):
+            return (f"no one entry of targets holds all of the capture segment {json.dumps(segment)}, and a capture records the whole "
+                    "segment; list a range under targets that holds it, or a narrower segment under capture, and sign the scope again")
+    sensors = scope.get("capture_sensors", [])
+    if not isinstance(sensors, list):
+        return "capture_sensors is not a list of sensor entries; write one entry per sensor and sign the scope again"
+    names: set[str] = set()
+    recorded: dict[str, str] = {}
+    for entry in sensors:
+        if not isinstance(entry, dict) or set(entry) - set(CAPTURE_SENSOR_PRINTED):
+            return (f"capture_sensors entry {json.dumps(entry)[:200]} is not a mapping of name, host, daemon_id, "
+                    "interface and segments alone; write each sensor so and sign the scope again")
+        name = entry.get("name")
+        if not isinstance(name, str) or not SENSOR_NAME.fullmatch(name) or name in RESERVED_SENSOR_NAMES:
+            return (f"capture sensor name {json.dumps(name)} is not lower case letters, digits and hyphens starting with a "
+                    f"letter, 31 characters at most, other than {', '.join(RESERVED_SENSOR_NAMES)}; a sensor's name is the "
+                    "daemon its capture calls run on, so name it so and sign the scope again")
+        if name in names:
+            return f"capture_sensors names the sensor {json.dumps(name)} twice; list each sensor once and sign the scope again"
+        names.add(name)
+        host, interface, segments = entry.get("host"), entry.get("interface"), entry.get("segments")
+        if not isinstance(host, str) or not host or any(c.isspace() for c in host):
+            return f"capture sensor {json.dumps(name)} names no host; write the host its daemon runs on and sign the scope again"
+        daemon_id = entry.get("daemon_id")
+        if not isinstance(daemon_id, str) or not SENSOR_DAEMON_ID.fullmatch(daemon_id):
+            return (f"capture sensor {json.dumps(name)} names no daemon_id, the id its Docker daemon gives itself, so nothing ties the "
+                    "sensor's name to its machine; write what docker --context <the sensor's name> info --format {{.ID}} prints "
+                    "and sign the scope again")
+        if not isinstance(interface, str) or not SENSOR_INTERFACE.fullmatch(interface):
+            return (f"capture sensor {json.dumps(name)} names no interface it records, as a network interface's name of "
+                    "letters, digits and . _ -, starting with a letter, 15 characters at most and never any, which records "
+                    "every interface, nor nflog, nfqueue, usbmon, bluetooth or dbus-, which are none; write it and sign the scope again")
+        if not isinstance(segments, list) or not segments:
+            return f"capture sensor {json.dumps(name)} lists no segment; list the segments it records and sign the scope again"
+        for segment in segments:
+            if not isinstance(segment, str) or segment not in listed:
+                return (f"capture sensor {json.dumps(name)} lists the segment {json.dumps(segment)}, which the capture list "
+                        "does not name; list it under capture as well, or drop it from the sensor, and sign the scope again")
+            if segment in recorded:
+                where = "itself" if recorded[segment] == name else f"the sensor {json.dumps(recorded[segment])}"
+                return (f"capture sensor {json.dumps(name)} lists the segment {json.dumps(segment)}, which {where} lists "
+                        "already; one segment has one sensor, so list it once and sign the scope again")
+            recorded[segment] = name
+    consents = scope.get("capture_consent", [])
+    if not isinstance(consents, list):
+        return "capture_consent is not a list of consent entries; write one entry per segment and sign the scope again"
+    consented: set[str] = set()
+    for entry in consents:
+        if not isinstance(entry, dict) or set(entry) - set(CAPTURE_CONSENT_PRINTED):
+            return (f"capture_consent entry {json.dumps(entry)[:200]} is not a mapping of segment, owner_consent_ref and "
+                    "keep alone; write each consent so and sign the scope again")
+        segment, ref, keep = entry.get("segment"), entry.get("owner_consent_ref"), entry.get("keep", CAPTURE_KEEP_DEFAULT)
+        if not isinstance(segment, str) or segment not in listed:
+            return (f"capture_consent names the segment {json.dumps(segment)}, which the capture list does not name; list "
+                    "it under capture as well, or drop the consent, and sign the scope again")
+        if segment in consented:
+            return f"capture_consent names the segment {json.dumps(segment)} twice; one segment has one consent, so list it once and sign the scope again"
+        consented.add(segment)
+        if not isinstance(ref, str) or not ref.strip():
+            return f"capture_consent for the segment {json.dumps(segment)} names no owner consent reference; write it and sign the scope again"
+        if not isinstance(keep, str) or keep not in CAPTURE_KEEPS:
+            return (f"capture_consent for the segment {json.dumps(segment)} keeps {json.dumps(keep)}, which is not one of "
+                    f"{', '.join(CAPTURE_KEEPS)}; write one and sign the scope again")
     return None
 
 
@@ -1702,7 +2138,9 @@ def account_problem(scope: dict[str, Any]) -> str | None:
     """Why a scope's accounts entries are refused, or None when they are not: an id that begins with accountsource.PREFIX,
     two entries with one id, two entries with one credential_ref, an entry whose target is not one of the scope's
     targets once both are folded (_target_spelling), an entry whose lockout_after is no whole number from 2 to
-    accountsource.LOCKOUT_MAX, or an entry whose sign-in session sends itself in a form session_send does not take.
+    accountsource.LOCKOUT_MAX, an entry whose sign-in session sends itself in a form session_send does not take,
+    a cloud_token entry that names a target, a signin or an ssh_user or no provider of
+    CLOUD_PROVIDERS, or an entry of another kind that names a provider.
 
     verify refuses such a scope, and sign and knight scope sign (cli._sign_checked) refuse to sign it. An entry that is
     not a mapping, or whose id is not text, is passed over, and so is a credential_ref or a target that is not text:
@@ -1743,6 +2181,15 @@ def account_problem(scope: dict[str, Any]) -> str | None:
                         "one handle names one sealed credential, so give each account a handle of its own and sign the "
                         "scope again")
             handles[handle] = ident
+        # A cloud_token's provider is no host of the scope, so the entry names no target a call could match it by.
+        if entry.get("credential_kind") == "cloud_token":
+            if entry.get("provider") not in CLOUD_PROVIDERS or {"target", "signin", "ssh_user"} & set(entry):
+                return (f"accounts entry {json.dumps(ident)} is a cloud_token, which belongs to a provider and to no target: it "
+                        f"names provider, one of {', '.join(CLOUD_PROVIDERS)}, and no target, signin or ssh_user; write it so and "
+                        "sign the scope again")
+        elif "provider" in entry:
+            return (f"accounts entry {json.dumps(ident)} names a provider and is no cloud_token; an account of another kind "
+                    "belongs to a target of the scope, so name its target instead and sign the scope again")
         target = entry.get("target")
         if isinstance(target, str) and _target_spelling(target) not in targets:
             return (f"accounts entry {json.dumps(ident)} names a target that is not one of the scope's targets as scope "
@@ -1761,6 +2208,91 @@ def account_problem(scope: dict[str, Any]) -> str | None:
                     "1 to 64 characters from letters, digits, _, . and -, is given with send cookie alone; write the "
                     "session so and sign the scope again")
     return None
+
+
+def emulate_problem(scope: dict[str, Any]) -> str | None:
+    """Why a scope's start_state or emulation_hosts is refused, or None when it is not:
+    a start_state identity that is not the id of an accounts entry; an emulation_hosts entry whose
+    host is a range, is not one of the scope's targets once both are folded (_target_spelling), or is the host of an
+    earlier entry or holds an address an earlier entry holds; a name host with no addresses, an address host
+    with addresses, or an address that is not one IP address. An emulate call runs attack code on the one host it names, so a range, which would cover every host in it,
+    is never an emulation host, and the gate holds a name to the addresses its own entry lists.
+
+    verify, sign and knight scope sign refuse such a scope, as they refuse one account_problem names. Each reason names
+    an identity id, escaped by json.dumps, or a host by its position, and never a host itself. A value that is not the
+    schema's shape is passed over here: verify refuses it at the schema check, which runs first there.
+    """
+    state = scope.get("start_state")
+    identities = state.get("identities") if isinstance(state, dict) else None
+    entries = scope.get("accounts")
+    ids = {e["id"] for e in entries if isinstance(e, dict) and isinstance(e.get("id"), str)} if isinstance(entries, list) else set()
+    for ident in identities if isinstance(identities, list) else []:
+        if isinstance(ident, str) and ident not in ids:
+            return (f"start_state names the identity {json.dumps(ident)}, which is not the id of an accounts entry; an "
+                    "assumed-breach identity is a test account the scope lists, so list it under accounts or drop it and "
+                    "sign the scope again")
+    listed = scope.get("targets")
+    targets = {_target_spelling(t) for t in listed if isinstance(t, str)} if isinstance(listed, list) else set()
+    targets.discard(None)
+    hosts = scope.get("emulation_hosts")
+    seen: set[str] = set()
+    # Every address an entry holds, its own when its host is one and its addresses when it is a name, as ipaddress
+    # spells it: one address under two entries would give it two host keys.
+    held: set[str] = set()
+    for n, entry in enumerate(hosts if isinstance(hosts, list) else [], 1):
+        host = entry.get("host") if isinstance(entry, dict) else None
+        if not isinstance(host, str):
+            continue
+        folded = _target_spelling(host)
+        if folded is not None and "/" in folded:
+            return (f"emulation_hosts entry {n} is a range; an emulation host is one host, a name or an address, since an "
+                    "emulate call runs attack code on the one host it names, so list each host and sign the scope again")
+        if folded is None or folded not in targets:
+            return (f"emulation_hosts entry {n} is not one of the scope's targets as scope matching reads a target: a name "
+                    "in lower case with one trailing dot removed, and an IP address in canonical form; an emulation host "
+                    "is a target the scope lists, so write it as one of them and sign the scope again")
+        if folded in seen:
+            return (f"emulation_hosts entry {n} names a host an earlier entry names; one host has one entry and one host "
+                    "key, so merge them and sign the scope again")
+        seen.add(folded)
+        addresses = entry.get("addresses")
+        if _is_address(folded):
+            if "addresses" in entry:
+                return (f"emulation_hosts entry {n} is an address and lists addresses; an address host is its own one "
+                        "address, so drop its addresses and sign the scope again")
+            if folded in held:
+                return _shared_address(n)
+            held.add(folded)
+            continue
+        if not isinstance(addresses, list) or not addresses:
+            return (f"emulation_hosts entry {n} names its host by name and lists no address; the gate holds a name to "
+                    "the addresses its entry lists, so list each address the name resolves to and sign the scope again")
+        own: set[str] = set()
+        for address in addresses:
+            spelled = _target_spelling(address) if isinstance(address, str) else None
+            if spelled is not None and not _is_address(spelled):
+                return (f"emulation_hosts entry {n} lists an address that is not one IP address; a name's addresses are "
+                        "each one address, never a range or a name, so write each so and sign the scope again")
+            if spelled is not None:
+                if spelled in held:
+                    return _shared_address(n)
+                own.add(spelled)
+        held |= own
+    return None
+
+
+def _shared_address(n: int) -> str:
+    return (f"emulation_hosts entry {n} holds an address an earlier entry holds; one address is one host with one host "
+            "key, so list it under one entry and sign the scope again")
+
+
+def _is_address(folded: str) -> bool:
+    """Whether a target as _target_spelling folds it is one IP address."""
+    try:
+        ipaddress.ip_address(folded)
+    except ValueError:
+        return False
+    return True
 
 
 def _access_host(spelled: str, port: int) -> str:
@@ -1945,6 +2477,107 @@ def brief_problem(scope: dict[str, Any]) -> str | None:
     return None if fault is None else f"{fault}; correct it and sign the scope again"
 
 
+# --- cloud subjects: what the cloud-audit lane may read ---------------------------
+# Each entry names one provider, the account, tenant or organization id the read covers, the one host the read reaches
+# and the test account whose credential reads it. The run loop sets a cloud-audit call's target to that host (run.cloud_target)
+# and the gate holds it to that host again; a subject listed twice gets none. sign runs no schema check, so cloud_subject_problem refuses every row the schema would.
+CLOUD_SUBJECT_KEYS = ("id", "provider", "host", "account")
+CLOUD_PROVIDERS = ("github",)
+# The one host Knight reads each provider from, as the gate's cloud_provider_hosts holds it: the host is the
+# provider's, so no owner's proof is asked of it, and a row may point the lane at no other host.
+CLOUD_PROVIDER_HOSTS = {"github": "api.github.com"}
+CLOUD_SUBJECT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+# The name of a GitHub organization or account, the one provider there is: letters, digits and single hyphens between them, 39
+# characters at most. No GitHub access token is one: a new one holds an underscore, an old one is 40 characters (run.cloud_named).
+CLOUD_NAME = re.compile(r"(?=.{1,39}\Z)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*")
+CLOUD_SUBJECT_HOST = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+")
+TEST_ACCOUNT_ID = re.compile(r"(?!acct-)[a-z0-9_-]{1,64}")
+
+
+def _cloud_subject_fault(scope: dict[str, Any]) -> str | None:
+    """The first fault of a scope's cloud_subjects block, row by row and field by field in a fixed order, or None."""
+    rows = scope["cloud_subjects"]
+    if not isinstance(rows, list):
+        return "cloud_subjects is no list"
+    seen: set[str] = set()
+    def entries(field: str) -> list[Any]:
+        value = scope.get(field)
+        return value if isinstance(value, list) else []
+
+    accounts = {a["id"]: a for a in entries("accounts") if isinstance(a, dict) and isinstance(a.get("id"), str)}
+    held = {e.lower() for field in ("excluded", "flagged_decoys") for e in entries(field) if isinstance(e, str)}
+    for i, row in enumerate(rows):
+        at = f"cloud_subjects[{i}]"
+        if not isinstance(row, dict) or set(row) != set(CLOUD_SUBJECT_KEYS):
+            return f"{at} holds a key outside provider, id, host and account, or lacks one of them"
+        if row["provider"] not in CLOUD_PROVIDERS:
+            return f"{at}.provider is not one Knight reads from one host: {', '.join(CLOUD_PROVIDERS)}"
+        if not isinstance(row["id"], str) or not CLOUD_SUBJECT_ID.fullmatch(row["id"]):
+            return f"{at}.id is not 1 to 128 letters, digits, dots, hyphens and underscores"
+        host = row["host"]
+        if (not isinstance(host, str) or len(host) > 253 or not CLOUD_SUBJECT_HOST.fullmatch(host)
+                or host.rsplit(".", 1)[-1].isdigit()):
+            return f"{at}.host is not one host name in lower case with no trailing dot"
+        if host != CLOUD_PROVIDER_HOSTS[row["provider"]]:
+            return f"{at}.host is not the one host Knight reads its provider from: {CLOUD_PROVIDER_HOSTS[row['provider']]}"
+        if not isinstance(row["account"], str) or not TEST_ACCOUNT_ID.fullmatch(row["account"]):
+            return f"{at}.account is not a test account id: 1 to 64 of a-z, 0-9, _ and -, not beginning acct-"
+        if row["account"] not in accounts:
+            return f"{at}.account is not the id of one of the scope's accounts"
+        reader = accounts[row["account"]]
+        if reader.get("credential_kind") != "cloud_token" or reader.get("provider") != row["provider"]:
+            return f"{at}.account is not an account of credential_kind cloud_token for the row's provider"
+        # A provider compares organization names in any case, so ids are compared in lower case.
+        if row["id"].lower() in seen:
+            return f"{at}.id repeats an earlier cloud subject's id"
+        if row["id"].lower() in held:
+            return f"{at}.id is a subject the scope excludes or flags as a decoy"
+        seen.add(row["id"].lower())
+    return None
+
+
+def cloud_subject_unlisted(scope: dict[str, Any]) -> str | None:
+    """Why `sign` refuses a scope's cloud subjects for the administrator's list, or None.
+
+    Each subject stands in the administrator's root-owned file under [internal] cloud_subjects, as the ranges internal
+    mode reaches do, so a signer cannot point the lane at a public service on their own word. `sign` alone asks it:
+    the gate refuses each call against the list as it is when the call is asked, so `verify` checks
+    the rows' form alone, and a scope whose subject later leaves the list still verifies for its finished work.
+    """
+    rows = scope.get("cloud_subjects")
+    if not isinstance(rows, list) or not rows:
+        return None
+    from knight import ranges
+
+    try:
+        admitted = set(ranges.admin_cloud_subjects())
+    except ranges.RangesError as exc:
+        return f"cloud_subjects needs the administrator's [internal] cloud_subjects list, which cannot be read: {exc}; correct it and sign the scope again"
+    for i, row in enumerate(rows):
+        if isinstance(row, dict) and f"{row.get('provider')}:{row.get('id')}".lower() not in admitted:
+            return (f"cloud_subjects[{i}] is not in the administrator's [internal] cloud_subjects list, where each "
+                    "subject internal mode reads stands as provider:id; correct it and sign the scope again")
+    return None
+
+
+def cloud_subject_problem(scope: dict[str, Any]) -> str | None:
+    """Why a scope's cloud_subjects are refused, or None when it has none or every row is sound.
+
+    Refused: a block that is no list; a row that is no mapping or does not hold exactly provider, id, host and account;
+    a provider outside CLOUD_PROVIDERS (the ones that read from one host); an id outside CLOUD_SUBJECT_ID's
+    form; a host that is not one lower-case host name with no trailing dot, or whose last label is all digits, as an
+    IPv4 address's is, or is not the one host CLOUD_PROVIDER_HOSTS names for the provider; an account that is not a
+    test account id, is not the id of one of the scope's accounts, or names one that is no cloud_token of the row's
+    provider; an id an earlier row holds, compared in
+    lower case; and an id the scope's excluded or flagged_decoys lists, in any case. verify and sign refuse such a scope, as they refuse what
+    brief_problem names. The reason names the row by its place and fixed words alone, and quotes no value.
+    """
+    if "cloud_subjects" not in scope:
+        return None
+    fault = _cloud_subject_fault(scope)
+    return None if fault is None else f"{fault}; correct it and sign the scope again"
+
+
 # --- obtain: the second tier's labels, systems and consent hash -------------------
 # A scope may carry `obtain`, which names the secrets a model endpoint may be asked for by label and the one system each
 # belongs to. It holds labels, references and a hash, and no field can hold a secret's value. The keys, words and
@@ -2106,6 +2739,101 @@ def obtain_problem(scope: dict[str, Any]) -> str | None:
     return None if fault is None else f"{fault}; correct it and sign the scope again"
 
 
+# --- token_checks: where a jwt_tool live call sends its tokens, and what an authorized reply holds --------------------
+# The scheme, port and path a live call sends each token to and the
+# canary an authorized reply holds come from the signed scope, never from the call, which names one entry by id (a token_check_ref input). The id form
+# is BRIEF_ID's, the path form OBTAIN_PATH's, and the canary the wrapper's own form (containers/jwt_tool/knight_jwt.py CANARY): no
+# space, quote, slash or semicolon, so it reads as no part of the signing summary. tests/test_scope.py holds each equal
+# to the schema's.
+TOKEN_CHECK_KEYS = ("id", "target", "scheme", "port", "path", "canary")
+TOKEN_CHECK_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+TOKEN_CHECK_CANARY = re.compile(r"[A-Za-z0-9@._+-]{4,64}")
+
+
+def _listed_once(scope: dict[str, Any], name: Any) -> bool:
+    """Whether `name` is a host name, as _target_names spells one, that the targets list exactly once when each is read
+    as _endpoint_host reads it: an address or a range target is no name, and a name listed
+    twice, in any spelling the gate reads as the same host, binds no one entry."""
+    if not (isinstance(name, str) and len(name) <= 253 and _HOST_NAME.fullmatch(name) and name in _target_names(scope)):
+        return False
+    targets = scope.get("targets")
+    hosts = [_endpoint_host(target) if isinstance(target, str) else None for target in targets] if isinstance(targets, list) else []
+    return hosts.count(name) == 1
+
+
+def _address_listed_once(scope: dict[str, Any], value: Any) -> bool:
+    """Whether `value` is one IPv4 address in its one spelling that the targets list exactly once, each read as
+    _target_spelling folds it, so an IPv4-mapped spelling of it counts, and so does a range of
+    that one address. A wider range that holds the address does not list it: the token slot is bound to an address
+    the signer wrote."""
+    try:
+        if not isinstance(value, str) or str(ipaddress.IPv4Address(value)) != value:
+            return False
+    except ValueError:
+        return False
+    targets = scope.get("targets")
+    if not isinstance(targets, list):
+        return False
+    named = [_target_spelling(target) if isinstance(target, str) else None for target in targets]
+    return sum(target in (value, f"{value}/32", _mapped_range(value)) for target in named) == 1
+
+
+def _mapped_range(value: str) -> str:
+    """The range of one address that spells the IPv4 address `value` as an IPv4-mapped IPv6 one, as _target_spelling
+    folds a range."""
+    return ipaddress.IPv6Network(f"::ffff:{value}/128").compressed
+
+
+def _token_check_fault(scope: dict[str, Any]) -> str | None:
+    """The first fault of a scope's token_checks, entry by entry and field by field in a fixed order, or None."""
+    checks = scope["token_checks"]
+    if not isinstance(checks, list):
+        return "token_checks must be a list of token checks"
+    seen: set[str] = set()
+    for n, check in enumerate(checks):
+        at = f"token_checks[{n}]"
+        if not isinstance(check, dict):
+            return f"{at} is not a mapping"
+        if set(check) != set(TOKEN_CHECK_KEYS):
+            return f"{at} must hold exactly id, target, scheme, port, path and canary; a token check has no field for a token, a header or free text"
+        if not isinstance(check["id"], str) or not TOKEN_CHECK_ID.fullmatch(check["id"]):
+            return f"{at}.id is not a lower case id of 1 to 64 letters, digits, hyphens and underscores that starts with a letter"
+        if check["id"] in seen:
+            return f"{at}.id is the id of an earlier token check; each id names one"
+        seen.add(check["id"])
+        if not (_listed_once(scope, check["target"]) or _address_listed_once(scope, check["target"])):
+            return f"{at}.target is not a host name or an IPv4 address the targets list exactly once, written in lower case with no trailing dot"
+        if not (isinstance(check["scheme"], str) and check["scheme"] in OBTAIN_SCHEMES):
+            return f"{at}.scheme is not http or https"
+        if type(check["port"]) is not int or not 1 <= check["port"] <= 65535:
+            return f"{at}.port is not a whole number from 1 to 65535"
+        path = check["path"]
+        if not (isinstance(path, str) and len(path) <= OBTAIN_PATH_MAX and OBTAIN_PATH.fullmatch(path)):
+            return f"{at}.path is not a path of 1 to {OBTAIN_PATH_MAX} characters of plain segments, with no query, no // and no . or .. segment"
+        if not (isinstance(check["canary"], str) and TOKEN_CHECK_CANARY.fullmatch(check["canary"])):
+            return f"{at}.canary is not 4 to 64 letters, digits and @ . _ + -"
+    return None
+
+
+def token_check_problem(scope: dict[str, Any]) -> str | None:
+    """Why a scope's token_checks are refused, or None when it has none or every entry is sound.
+
+    Refused: token_checks that are no list; an entry that is no mapping or does not hold exactly TOKEN_CHECK_KEYS, so no
+    field such as a token or a header fits; an id outside TOKEN_CHECK_ID's form, or the id of an earlier entry; a
+    target that is not a host name (_listed_once) or an IPv4 address (_address_listed_once) the targets list exactly
+    once; a path outside OBTAIN_PATH's form or longer than OBTAIN_PATH_MAX; a scheme that is not one of OBTAIN_SCHEMES; a port that is no whole number from 1 to
+    65535; and a canary outside TOKEN_CHECK_CANARY's form.
+
+    verify and sign refuse such a scope, as they refuse what brief_problem names. sign runs no schema check, so every
+    value the schema would refuse can reach this function, and each is refused here by its own test. The reason names
+    the entry by its place in the list and fixed words alone, and quotes no value from the scope.
+    """
+    if "token_checks" not in scope:
+        return None
+    fault = _token_check_fault(scope)
+    return None if fault is None else f"{fault}; correct it and sign the scope again"
+
+
 def verify(scope_path: Path, public_key_path: Path, read_only: bool = False, expected: str | None = None) -> dict[str, Any]:
     """Return the scope with `signature_verified: true` if, and only if, its signature is valid.
 
@@ -2148,8 +2876,11 @@ def verify(scope_path: Path, public_key_path: Path, read_only: bool = False, exp
         shown = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
         raise ScopeError(f"{scope_path} does not match the scope schema: {shown}")
     duplicate = (time_problem(scope) or ai_endpoint_problem(scope) or mcp_server_problem(scope) or api_definition_problem(scope)
-                 or account_problem(scope) or access_control_problem(scope) or campaign_problem(scope) or brief_problem(scope)
-                 or obtain_problem(scope) or artifacts_problem(scope) or subjects_problem(scope) or tripwire_problem(scope))
+                 or account_problem(scope) or access_control_problem(scope) or emulate_problem(scope) or caldera_server_problem(scope)
+                 or campaign_problem(scope) or brief_problem(scope)
+                 or obtain_problem(scope) or token_check_problem(scope)
+                 or cloud_subject_problem(scope) or capture_problem(scope) or artifacts_problem(scope)
+                 or cluster_files_problem(scope) or subjects_problem(scope) or tripwire_problem(scope))
     if duplicate is not None:
         raise ScopeError(f"{scope_path}: {duplicate}")
     verified = unverified(scope)

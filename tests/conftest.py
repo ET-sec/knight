@@ -239,7 +239,7 @@ LIVE_SWITCHES = ("KNIGHT_LAB_TESTS", "KNIGHT_RE_TESTS", "KNIGHT_NET_TESTS")
 LIVE = any(os.environ.get(name) == "1" for name in LIVE_SWITCHES)
 LIVE_DNS = "KNIGHT_LIVE_DNS"
 REAL_ANCHOR = "KNIGHT_REAL_ANCHOR_TESTS"
-# Every test runs under umask 022, the mask the locked whole suite on the build box sets (pipeline-rules row 54). At
+# Every test runs under umask 022, the mask the locked whole suite on the build box sets. At
 # the shell's default 002 the files a test writes come out group writable, and Knight rightly refuses a stand-in
 # administrator's file or anchor folder like that, so a one-test rerun failed where the whole suite passed (four tests
 # on 2026-11-14 looked broken on main for it). Set when this file is imported: in the main process and in every xdist

@@ -10,7 +10,7 @@ Every other call writes neither key, and its entries keep their bytes.
 
 `change` holds a fixed set of keys (KEYS), each always present, taken from the
 call's hashed members and the request the harness built, never from a reply:
-the effect, the kind of call (KINDS: replay, scan, call, canary, seed or workflow), lane, tool,
+the effect, the kind of call (KINDS: replay, scan, call, canary, seed, workflow or emulate), lane, tool,
 profile, target, scheme and port, and for a replay the finding, its source, the method, the path, the
 content type when a body was sent, the body's SHA-256 and length, and the
 request's SHA-256. `undo` is a word from a fixed table (UNDO); Knight undoes
@@ -22,7 +22,10 @@ finder's scan adds one key, `page`, the one page it asks hundreds of times, with
 its query, as the argument hash binds it. A race call (the
 replay tool's race profile) adds one key, `burst`, the count of
 copies of its one request it sends together; every other replay writes
-exactly KEYS. The path is the one value a target chose: it is written only
+exactly KEYS. An emulate change adds two keys: `atomic`, the technique and
+guid of the one test it runs, from the slots the harness filled, and
+`account`, the id of the test account it runs as, the call's own top-level id.
+The path is the one value a target chose: it is written only
 as the slot the argument hash binds, held here to origin form and 1,024
 characters, and the change is refused otherwise.
 
@@ -95,6 +98,9 @@ KINDS = {
     # The sign-in tool's seeded read writes one JSON member of the owner's object
     # with one PATCH before it reads: one change, its canary made inside the container after this entry is written.
     ("signin", "seed"): "seed",
+    # invoke-atomic's run runs one Atomic test, then its cleanup, on one emulation host;
+    # the change names the test. With no row here every call is refused.
+    ("invoke-atomic", "run"): "emulate",
     # The signed-in workflow map runs the operator's typed steps through one flow, whose clicks
     # and fills can place an order or change an account: one change, the steps' count and the fill steps' indexes named,
     # never a fill's value; what each request was, the evidence says.
@@ -124,6 +130,8 @@ API_REFUSED = ("this API scan's change log entry cannot name the definition it r
                "the scope entry the harness named and the call's typed inputs, so the call is refused")
 # A web API scan's api key: the scope entry's id, the definition's hash, and the slots and words of the call.
 API_SLOT_KEYS = {"kind": "api.kind", "format": "api.format", "base_path": "api.base_path"}
+EMULATE_REFUSED = ("this emulate call's change log entry cannot name the test it runs, from the slots the harness filled, "
+                   "and the test account it runs as, so the call is refused")
 METHOD_REFUSED = ("this send's method is not one the change log has an undo word for (POST, PUT, PATCH or DELETE), so "
                   "the call is refused")
 # A race call's copies (profile.BURST_MIN to profile.BURST_MAX), which profile.validate and the tool hold too.
@@ -193,6 +201,13 @@ def change(call: dict[str, Any], bound: dict[str, Any], slots: dict[str, str], v
                     or api["values"] != values.get("values")):
                 return None, API_REFUSED
             entry["api"] = api
+        if kind == "emulate":
+            atomic = {"technique": slots.get("atomic.technique"), "guid": slots.get("atomic.guid")}
+            account = call.get("account")
+            if not all(isinstance(v, str) and v for v in (*atomic.values(), account)):
+                return None, EMULATE_REFUSED
+            entry["atomic"] = atomic
+            entry["account"] = account
         return entry, None
     path = slots.get("replay.path")
     if not isinstance(path, str) or len(path) > web.MAX_PATH or web.ORIGIN_FORM.fullmatch(path) is None:

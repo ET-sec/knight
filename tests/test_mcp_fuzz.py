@@ -2629,7 +2629,7 @@ def test_the_audience_profiles_estimate_floor_and_total_are_what_the_client_send
     # as the other three profiles' are, so knight plan --estimate never under-counts an audience call.
     _, fuzz = mods
     estimate = estimate_of("audience")
-    # The floor: a server that takes any token, so the frame's token is sent to nobody (C-L2). The audience check's two
+    # The floor: a server that takes any token, so the frame's token is sent to nobody. The audience check's two
     # initialize requests, then the authorization run's initialize and the one metadata read the first well-known path
     # answers; the query check sends nothing.
     floor = Query(standin, lambda token: True, query=True, open_=True,
@@ -3060,7 +3060,7 @@ def test_the_query_probe_is_skipped_when_the_server_refuses_the_token_in_the_hea
     assert result(check) == ("skipped", "open") and check["http_status"] is None and check["request_sha256"] is None
     assert open_server.query_lines() == []
     assert [BEARER.search(r) is not None for r in open_server.s.requests].count(True) == 2
-    # One that takes the garbage token too was never sent the foreign one (C-L2), so the query check holds no token:
+    # One that takes the garbage token too was never sent the foreign one, so the query check holds no token:
     # skipped with no_token, and the garbage token's is the one request that carried a token.
     any_server = Query(standin, lambda token: True, query=True, open_=True)
     code, out, err = audience_run(fuzz, capsys, monkeypatch, any_server.s.port, frame(FOREIGN))
@@ -3545,7 +3545,7 @@ def test_the_origin_run_on_each_lab_role_in_process_gives_the_answer_key_and_the
 
 
 def test_intake_takes_every_request_with_no_token_and_publishes_no_metadata(mods, capsys):
-    # Commit 7: intake has no authorization at all, so the authorization run finds no challenge and no document.
+    # Intake has no authorization at all, so the authorization run finds no challenge and no document.
     _, fuzz = mods
     lab = Lab("intake", present=None)
     try:

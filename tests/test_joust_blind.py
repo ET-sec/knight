@@ -27,7 +27,7 @@ from opabin import needs_opa
 import gitrepo
 from test_joust_match import alerts, clock, committed, inside, line, pulled  # noqa: F401 - the clock fixture
 from test_run import SCAN, docker, home, verified  # noqa: F401 - fixtures
-from knight import advisor, audit, decision, joust, plan
+from knight import advisor, audit, cli, decision, joust, plan
 
 REPO = Path(__file__).resolve().parents[1]
 ENGAGEMENT = "lab-001"
@@ -143,6 +143,36 @@ def test_a_plan_made_before_verdicts_still_checks_and_is_not_stale_after_them(pl
     assert entry["seq"] == written[-1]["seq"] + 1
 
 
+# The per-profile Joust score reads every verdict of the chain, so it must be as far from
+# planning as the Joust itself. Failed before: there was no `knight joust score`.
+@needs_opa
+def test_the_advisor_and_planner_read_no_pull_or_verdict_and_the_profile_score_moves_no_plan(planned, capsys):
+    verified, before = planned
+    write_verdicts()
+    after = plan.make(ENGAGEMENT, verified[3], verified[2])
+    capsys.readouterr()
+    assert cli.main(["joust", "score", ENGAGEMENT, "--technique", "T1046", "--technique", "T1595.001", "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    # The score did read the verdicts: both techniques have one.
+    assert shown["with_verdict"] == 2 and shown["counts"] == {"alerted": 1, "logged_silent": 1, "invisible": 0}
+    # And it moved nothing a plan or the advisor reads: the plan made after it is the plan made before it, at the same
+    # chain head, since the score appends nothing, and the advisor's view is the view of the plan made before any verdict.
+    again = plan.make(ENGAGEMENT, verified[3], verified[2])
+    assert serial(again) == serial(after)
+    assert serial(plan.advisor_view(again["recorded"])) == serial(plan.advisor_view(before["recorded"]))
+    # No planning module imports the module that holds the score, or the Joust, in any form: each import is read with
+    # check_repo's own reader, which resolves a relative import from the module's package, and the
+    # checker itself, which holds both modules, names none.
+    mod = load()
+    names = [*mod.PLANNING_MODULES, *sorted(p.relative_to(REPO).as_posix() for p in (REPO / "src" / "knight" / "rules").glob("*.py"))]
+    held = ("knight.defender", "knight.joust")
+    for name in names:
+        imported = [full for node in ast.walk(ast.parse((REPO / name).read_text(encoding="utf-8")))
+                    if isinstance(node, (ast.Import, ast.ImportFrom)) for full in mod._imports_of(node, name)]
+        assert not [full for full in imported if any(full == m or full.startswith(f"{m}.") for m in held)], name
+    assert errors_of(mod) == []
+
+
 # --- the repository check ---------------------------------------------------------------------------------------
 
 
@@ -161,9 +191,10 @@ def errors_of(mod) -> list[str]:
 
 @pytest.fixture
 def tree(tmp_path, monkeypatch):
-    """A tracked copy of the planning modules and decision.py; `plant(name, text)` appends text to one and checks."""
+    """A tracked copy of every module under src/knight; `plant(name, text)` appends text to one, or makes it, and checks.
+    The whole package is copied: the checker reads every module's imports to find the blind ones."""
     mod = load()
-    names = [*mod.PLANNING_MODULES, mod.NO_FACT_MODULE, *mod.tracked.matching(REPO, mod.PLANNING_RULES)]
+    names = [n for n in mod.tracked.files(REPO) if n.startswith("src/knight/") and n.endswith(".py")]
     for name in names:
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(REPO / name, tmp_path / name)
@@ -173,7 +204,7 @@ def tree(tmp_path, monkeypatch):
 
     def plant(name: str, text: str) -> tuple[list[str], int]:
         path = tmp_path / name
-        held = path.read_text(encoding="utf-8")
+        held = path.read_text(encoding="utf-8") if path.exists() else ""
         path.write_text(held + text, encoding="utf-8")
         gitrepo.stage(tmp_path, name)
         return errors_of(mod), len(held.splitlines())
@@ -200,6 +231,67 @@ def test_the_checker_names_a_planning_module_that_imports_the_joust(tree, name, 
     assert errors_of(tree.mod) == []
     errors, held = tree(name, text)
     assert errors == [f"{name}:{held + at}: {what} in a planning module; {BLIND}"]
+
+
+# The per-profile score lives in knight.defender and reads
+# every verdict, so the checker holds that module as it holds knight.joust. Failed before: an import of
+# knight.defender in a planning module passed check_repo.
+@pytest.mark.parametrize(("name", "text", "at", "what"), [
+    ("src/knight/plan.py", "from knight import defender\n", 1, "imports knight.defender"),
+    ("src/knight/estimate.py", "from .defender import score\n", 1, "imports knight.defender.score"),
+    ("src/knight/naming.py", "from . import defender\n", 1, "imports knight.defender"),
+    ("src/knight/consult.py", "import knight\nS = knight.defender.score\n", 2, "reaches knight.defender"),
+    ("src/knight/notes.py", "import importlib\nD = importlib.import_module('knight.defender')\n", 2, "names knight.defender in a string"),
+    ("src/knight/rules/common.py", "from ..defender import ATTACK_ID\n", 1, "imports knight.defender.ATTACK_ID"),
+], ids=["from_knight", "relative_from_module", "relative", "attribute", "by_name", "relative_up"])
+def test_the_checker_names_a_planning_module_that_imports_the_module_that_holds_the_profile_score(tree, name, text, at, what):
+    assert errors_of(tree.mod) == []
+    errors, held = tree(name, text)
+    assert errors == [f"{name}:{held + at}: {what} in a planning module; {BLIND}"]
+
+
+# The blind modules are derived, not listed: the Joust, the module
+# that holds the profile score, and every module under src/knight that imports one of them. Today that holds
+# knight.metrics, knight.demo and knight.report, which read verdicts. Failed before: an import of any of the
+# three in a planning module passed check_repo.
+@pytest.mark.parametrize(("name", "text", "at", "what"), [
+    ("src/knight/plan.py", "from knight import metrics\n", 1, "imports knight.metrics"),
+    ("src/knight/advisor.py", "from .demo import run\n", 1, "imports knight.demo.run"),
+    ("src/knight/rules/common.py", "from .. import report\n", 1, "imports knight.report"),
+    ("src/knight/consult.py", "import knight\nR = knight.report.build\n", 2, "reaches knight.report"),
+], ids=["metrics", "demo", "report", "attribute"])
+def test_the_checker_names_a_planning_module_that_imports_a_module_that_reads_verdicts(tree, name, text, at, what):
+    assert errors_of(tree.mod) == []
+    errors, held = tree(name, text)
+    assert errors == [f"{name}:{held + at}: {what} in a planning module; {BLIND}"]
+
+
+@pytest.mark.parametrize("reader", [
+    "from knight import joust\n",
+    "import knight.joust as j\n",
+    "def later():\n    from .defender import score\n    return score\n",
+    "from knight.defender import layer\n",
+], ids=["from_knight", "import_dotted", "defender_in_a_function", "from_module"])
+def test_a_new_module_that_imports_the_joust_or_the_score_is_caught_with_no_list_edited(tree, reader):
+    # A new module that imports a root is blind, so a planning module that imports it is named, though no line of
+    # check_repo.py names the new module. One hop only (blind_modules says why): a module that imports the new one is
+    # not blind.
+    tree("src/knight/fresh_reader.py", reader)
+    tree("src/knight/fresh_hop.py", "from knight import fresh_reader\n")
+    derived = set(tree.mod.blind_modules(tree.mod.tracked.files(tree.mod.ROOT)))
+    assert "knight.fresh_reader" in derived and "knight.fresh_hop" not in derived
+    assert "fresh_reader" not in (REPO / "scripts" / "check_repo.py").read_text(encoding="utf-8")
+    errors, held = tree("src/knight/graph.py", "from knight import fresh_reader\n")
+    assert errors == [f"src/knight/graph.py:{held + 1}: imports knight.fresh_reader in a planning module; {BLIND}"]
+
+
+def test_the_derived_blind_modules_hold_every_verdict_reader_and_no_planning_module():
+    mod = load()
+    blind = set(mod.blind_modules(mod.tracked.files(mod.ROOT)))
+    assert {"knight.joust", "knight.defender", "knight.metrics", "knight.demo", "knight.report", "knight.cli"} <= blind
+    planning = {n.removeprefix("src/").removesuffix(".py").removesuffix("/__init__").replace("/", ".")
+                for n in [*mod.PLANNING_MODULES, mod.NO_FACT_MODULE, *mod.tracked.matching(mod.ROOT, mod.PLANNING_RULES)]}
+    assert blind.isdisjoint(planning), blind & planning
 
 
 @pytest.mark.parametrize(("name", "text", "at", "outside"), [

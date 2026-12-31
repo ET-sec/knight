@@ -413,7 +413,7 @@ def test_a_key_that_is_not_the_bundles_operator_key_signs_no_bundle(made, tmp_pa
 
 
 def test_the_register_holds_the_bundles_witness_alone_and_the_operators_signature_is_the_pairs():
-    # Car K2 (Q6): the operator signs a bundle with the pair and the checker verifies both halves, so t1-22 narrows to
+    # The operator signs a bundle with the pair and the checker verifies both halves, so t1-22 narrows to
     # the client's witness, the one classical-only signature a bundle holds: OpenSSH has no post-quantum key for the
     # client to choose. Failed before: the register's row was t1-22-bundle, over bundle.sign and the checker's
     # ed25519_verify, and bundle.py asked it before each sign.
@@ -1055,7 +1055,7 @@ def test_a_witness_folder_that_is_a_link_or_holds_a_file_is_refused(exported, cl
     assert "already holds a witness" in capsys.readouterr().err
 
 
-# --- the mutation round of commits 8 to 11: every refusal arm is reached and named --------------------------------
+# --- every refusal arm is reached and named --------------------------------
 
 
 def _ssh_string(data: bytes) -> bytes:
@@ -1308,7 +1308,7 @@ def test_a_checker_that_cannot_be_run_is_said(exported, monkeypatch):
 
 
 def test_ssh_keygen_missing_failing_to_start_or_silent_is_said(monkeypatch):
-    # false is /bin/false on Linux and /usr/bin/false on macOS (the macOS triage of main 04694f2e, row 10).
+    # false is /bin/false on Linux and /usr/bin/false on macOS.
     false = shutil.which("false")
     assert false is not None
     monkeypatch.setattr(authorize, "SSH_KEYGEN_PATHS", ("/nonexistent/ssh-keygen",), raising=False)
@@ -1806,7 +1806,7 @@ def test_the_last_ways_to_a_traceback_are_refusals(exported, made, tmp_path, mon
     assert bundle._ssh_verify("ssh-ed25519 AAAA", b"", b"").startswith("a temporary folder for ssh-keygen cannot be made: ")
 
 
-# --- mutation round of row 2: the arms no test reached ---------------------------------------------------------
+# --- the arms no test reached ---------------------------------------------------------
 
 def test_a_passkey_that_refuses_to_sign_the_bundle_is_refused_in_its_own_words(made):
     got = contents(made)
@@ -1936,7 +1936,7 @@ def _named_everywhere(start: dict, again: Made, tmp_path, capsys) -> None:
     report = importlib.import_module("knight.report")
     for path in (again.full, again.sanitized):
         raw = path.read_text(encoding="utf-8")
-        assert "Renderer\\: `knight.report/18`" in raw
+        assert "Renderer\\: `knight.report/19`" in raw
         said = [ln for ln in _section7(raw) if STARTED in ln]
         assert len(said) == 1 and STARTED_WORDS in said[0] and "1 call\\:" in said[0] and "`zap`" in said[0], said
     assert "`juice-shop.lab.test`" in [ln for ln in _section7(again.full.read_text(encoding="utf-8")) if STARTED in ln][0]
@@ -2365,3 +2365,23 @@ def test_render_warns_of_a_comment_in_either_file_and_writes_the_report(home, si
     assert len(list((tmp_path / "one").iterdir())) == 2
     assert cli.main([*common, "--notes", str(NOTES), "-o", str(tmp_path / "two")]) == 0
     assert "warning: the" not in capsys.readouterr().err
+
+
+# A report of finished work still signs once its cloud subject has left the
+# administrator's list, since verify checks the rows' form alone. Failed before: report.sign verified the scope, which
+# refused the unlisted subject, so the finished work's report could not be signed until the list was put back.
+def test_a_report_still_signs_after_its_cloud_subject_leaves_the_administrators_list(home, signed, keys, tmp_path, monkeypatch):
+    from test_scope import CLOUD, cloud_doc
+
+    folder = tmp_path / "etc-knight"
+    folder.mkdir(mode=0o755)
+    admin = folder / "knight.toml"
+    admin.write_text('[internal]\ncloud_subjects = ["github:example-org"]\n')
+    monkeypatch.setattr(passkey, "admin_path", lambda: admin)
+    monkeypatch.setattr(passkey, "ROOT_UID", os.getuid())
+    path, _pub = signed
+    cloud_doc(path, CLOUD)
+    scope.sign(path, keys[0])
+    admin.write_text('[internal]\ncloud_subjects = ["github:another-org"]\n')
+    made = _made(signed, keys)
+    assert made.full.exists() and made.sanitized.exists()

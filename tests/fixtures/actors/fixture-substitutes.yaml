@@ -1,0 +1,43 @@
+# A test fixture, not an adversary profile Knight ships: format 2, one step for each way a step may be stood in for.
+# Its sources are placeholders of the right shape.
+format: knight-actor/2
+id: fixture-substitutes
+name: Fixture substitutes micro-plan
+sources:
+  - title: Fixture source
+    url: https://example.test/fixture-plan
+    date: "2026-12-22"
+steps:
+  - technique: T1078
+    lane: emulate
+    tool: invoke-atomic
+    substitute: start_state
+    prediction: invisible
+  - technique: T1621
+    lane: emulate
+    tool: invoke-atomic
+    substitute: process_check:helpdesk
+    prediction: invisible
+  - technique: T1033
+    lane: emulate
+    tool: invoke-atomic
+    substitute: T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c
+    prediction: alerted
+  - technique: T1082
+    lane: emulate
+    tool: invoke-atomic
+    test: T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c
+    prediction: alerted
+not_run:
+  - technique: T1486
+    reason: impact
+    prediction: alerted
+  - technique: T1685
+    reason: defense_impairment
+    prediction: logged_silent
+  - technique: T1572
+    reason: command_and_control
+    prediction: invisible
+  - technique: T1070.001
+    reason: indicator_removal
+    prediction: invisible

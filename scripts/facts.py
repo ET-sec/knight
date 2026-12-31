@@ -112,7 +112,7 @@ def load_yaml(text: str, name: str):
 CI_FILE = ".github/workflows/ci.yml"
 GITHUB = ".github/"
 # The workflow GitHub runs from main on every pull request, and the check it reports (scripts/audit_workflows.py, CI
-# from main, F1b). scripts/check_repo.py GUARD_WORKFLOW holds the file byte for byte.
+# from main). scripts/check_repo.py GUARD_WORKFLOW holds the file byte for byte.
 GUARD = "workflow-guard"
 GUARD_FILE = ".github/workflows/workflow-guard.yml"
 
@@ -829,7 +829,7 @@ def other_workflow_errors(ci: dict, tree: Tree | None = None) -> list[str]:
 
 # The triggers that run a workflow from the default branch's copy with that branch's token, whatever the pull
 # request, comment, check or status that started it brings. Only GUARD_FILE, held byte for byte, may use one, and it
-# uses pull_request_target alone (ruled 2026-11-05).
+# uses pull_request_target alone.
 MAIN_TRIGGERS = ("pull_request_target", "workflow_run", "issue_comment", "check_run", "check_suite", "status")
 
 

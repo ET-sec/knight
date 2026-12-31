@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 import knightd_fixtures as kf
 from knight import (admission, approval, audit, batch, cli, commitsvc, dispatch, gate, keystore, osint, passkey, paths, profile,
@@ -291,7 +292,7 @@ def test_an_api_map_call_is_refused_needs_reader(service, signed):
 
 def admitted_without_a_reader(catalog: dict[str, Any]) -> list[str]:
     """The catalog profiles whose call reads the engagement's sealed evidence through the run's reader (a replay's
-    finding, an API map's script or page list), under a tool that is not proposed, that admission
+    finding, an API map's script or page list, a stored capture), under a tool that is not proposed, that admission
     would admit: knightd holds no key, so the run loop would refuse each one after it was queued."""
     found = []
     for name, entry in sorted(catalog.items()):
@@ -299,7 +300,7 @@ def admitted_without_a_reader(catalog: dict[str, Any]) -> list[str]:
             continue
         for prof in tools.runnable(name, entry):
             call = {"lane": prof.data["lane"], "tool": name, "profile": prof.data.get("catalog_profile")}
-            if (run.replays(prof) or run.maps_origin(prof)) and not admission.needs_reader(call, {}):
+            if run.reads_sealed(prof) and not admission.needs_reader(call, {}):
                 found.append("/".join(part for part in call.values() if part))
     return found
 
@@ -307,10 +308,16 @@ def admitted_without_a_reader(catalog: dict[str, Any]) -> list[str]:
 def test_no_call_that_needs_the_runs_reader_is_admitted():
     """Every profile of a tool past proposed that reads sealed evidence through the run's reader is refused by
     admission, a replay and an API map alike.
-    Admission asks run.replays and run.maps_origin, as this test does, so a third way to read it needs a test of its own."""
+    Admission asks what the run loop asks (run.reads_sealed): a replay, an API map and a parse of a stored capture. Failed before:
+    knightd queued a Zeek call it could never run."""
     catalog = tools.catalog()
     assert catalog["api-map"]["status"] == "current"
     assert admitted_without_a_reader(catalog) == []
+    promoted = {**catalog, "api-map": {**catalog["api-map"], "status": "current"}}
+    assert admitted_without_a_reader(promoted) == []
+    read = [{"lane": "capture", "tool": "zeek"}, {"lane": "web", "tool": "api-map", "profile": "static"}, {"lane": "web", "tool": "api-map", "profile": "browser"},
+            {"lane": "web", "tool": "replay", "profile": "request"}]
+    assert all(admission.needs_reader(call, {}) for call in read) and not admission.needs_reader({"lane": "capture", "tool": "tshark"}, {})
 
 
 def test_allow_rootful_is_refused(service, signed):
@@ -383,7 +390,8 @@ def _held_to_the_queue(lane: str | None, dropped: list[str]) -> None:
     assert sorted((*admission.HARNESS_FIELDS, "approval", "subject_kind", *profile.dropped_fields(lane))) == sorted(dropped), lane
     assert ("artifact" in dropped) is (lane != profile.ARTIFACT_LANE), lane
     # The whole of what a lane drops, by hand: both sides above ask one function, so a field it dropped too much would pass there.
-    assert tuple(profile.dropped_fields(lane)) == (() if lane == profile.ARTIFACT_LANE else ("artifact",)), lane
+    assert tuple(profile.dropped_fields(lane)) == {profile.ARTIFACT_LANE: ("cluster_file",), profile.CLUSTER_LANE: ("artifact",)}.get(lane, ("artifact", "cluster_file")), lane
+    assert ("cluster_file" in dropped) is (lane != profile.CLUSTER_LANE), lane
 
 
 def test_the_harness_fields_and_approval_are_what_run_execute_drops():
@@ -442,7 +450,7 @@ def test_a_callers_mcp_server_is_dropped_from_the_sealed_document_and_the_dedup_
 
 
 def test_a_callers_callback_fields_are_what_the_harness_sets():
-    # Commit 3 of the out-of-band application security testing (OAST) slice: the callback fields callback_address and
+    # The out-of-band application security testing (OAST) slice: the callback fields callback_address and
     # callback_port, and the listener record oast_listener, oast_port and oast_network, are the harness's to set from the
     # started listener (run._execute), never a caller's, so run._execute drops a caller's value and the queue drops the
     # same fields. This keeps the listener record harness-only, as resolved_address is, so no operator or outside caller
@@ -469,7 +477,7 @@ def test_a_callers_callback_address_is_dropped_from_the_sealed_document_and_the_
 
 
 def test_a_callers_metadata_reach_is_dropped_from_the_sealed_document_and_the_dedup_key(service, signed):
-    # Commit 6 of the out-of-band application security testing slice (GA-132): metadata_reach names the cloud metadata
+    # The out-of-band application security testing slice (GA-132): metadata_reach names the cloud metadata
     # address a finding's evidence shows a request reached, which the gate reads to carry never-auto credential_use. It
     # is the harness's to set from the evidence, never a caller's, so run._execute drops a caller's value and the queue
     # drops the same field: the sealed document holds no reach, and two calls that differ only in it are one call.
@@ -1385,7 +1393,7 @@ def test_a_chain_that_cannot_be_read_at_admission_is_refused_for_what_it_is(serv
 
 
 # --- A5: a closed marker that is a link to nowhere ------------------------------------------------------------------
-# T3 of the plan. Failed first: admission's three reads asked closed_path(...).exists(), which follows a link, so a
+# Failed first: admission's three reads asked closed_path(...).exists(), which follows a link, so a
 # marker that is a link to nowhere read as an open engagement.
 
 
@@ -1448,3 +1456,58 @@ def test_the_field_is_dropped_in_both_hand_kept_lists():
         dropped = _execute_drops(lane)
         assert "egress_proxy" in run.HARNESS_ONLY and "egress_proxy" in admission.HARNESS_FIELDS and "egress_proxy" in dropped, lane
         _held_to_the_queue(lane, dropped)
+
+
+# The Caldera server a caldera-import call reads is the harness's to name from the signed
+# scope (profile.caldera_server), never a caller's, so run._execute and the queue drop a caller's value as they drop
+# mcp_server. Failed before the commit: caldera_server was in neither.
+def test_a_callers_caldera_server_is_dropped_as_the_mcp_server_is():
+    for lane in _call_lanes():
+        dropped = _execute_drops(lane)
+        for field in ("mcp_server", "caldera_server"):
+            assert field in run.HARNESS_ONLY and field in admission.HARNESS_FIELDS and field in dropped, lane
+
+
+# A cloud-audit call's queue row keys its per-host slot, its dedup key and the document
+# the scheduler reads by the host the scope lists for its subject, never the target its caller made up. Failed before
+# admission applied run.cloud_target: each made-up target had a slot of its own, so knightd ran them side by side.
+def admit_cloud_subjects(tmp_path, monkeypatch, *listed: str) -> None:
+    """An administrator's file listing `listed` under [internal] cloud_subjects, standing in for a root-owned one,
+    as tests/test_ranges.py's fixture stands one in."""
+    folder = tmp_path / "etc-knight"
+    folder.mkdir(mode=0o755, exist_ok=True)
+    path = folder / "knight.toml"
+    path.write_text("[internal]\ncloud_subjects = [" + ", ".join(f'"{e}"' for e in listed) + "]\n")
+    monkeypatch.setattr(passkey, "admin_path", lambda: path)
+    monkeypatch.setattr(passkey, "ROOT_UID", os.getuid())
+
+
+def test_a_cloud_audit_rows_document_alias_and_dedup_name_its_subjects_host(service, tmp_path, monkeypatch):
+    admit_cloud_subjects(tmp_path, monkeypatch, "github:example-org")
+    doc = yaml.safe_load(kf.EXAMPLE.read_text())
+    doc["scope"]["accounts"] = [{"id": "gh-reader", "provider": "github", "role": "reader", "credential_ref": "gh-reader-key",
+                                 "credential_kind": "cloud_token"}]
+    doc["scope"]["cloud_subjects"] = [{"provider": "github", "id": "example-org", "host": "api.github.com", "account": "gh-reader"}]
+    path = tmp_path / "cloud.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    # The administrator's file makes the passkey settings other than the default, so an ordinary verify records them
+    # before knightd's read-only one reads them.
+    scope.verify(path, public)
+    kf.evidence_key(path, public)
+    cloud = {"engagement": kf.ENGAGEMENT, "lane": "cloud-audit", "tool": "prowler", "subject_kind": "cloud_subject", "subject": "example-org"}
+    # A cloud-audit call as docs/scope.md writes it, with no target, is admitted too.
+    batch = [dict(cloud, run_id="r1", target="made-up-1.example.com"), dict(cloud, run_id="r2", target="made-up-2.example.com"),
+             dict(cloud, run_id="r3")]
+    found = admission.submit({"scope": str(path), "pub": str(public), "calls": batch}, CLIENT, service)
+    assert found["refused"] == [] and len(found["admitted"]) == 3
+    rows = {r.call_id: r for r in stored()}
+    got = [rows[i] for i in found["admitted"]]
+    card = records.queue_card(kf.ENGAGEMENT)
+    assert [(opened(row)["target"], opened(row)["cloud_account"]) for row in got] == [("api.github.com", "gh-reader")] * 3
+    assert {row.target_alias for row in got} == {records.queue_alias(card, "api.github.com")}
+    # The dedup key is that of the call with the subject's host, whatever target its caller made up.
+    for row, sent in zip(got, batch, strict=True):
+        assert row.dedup_key == records.queue_dedup(card, admission.dedup_identity(dict(sent, target="api.github.com", cloud_account="gh-reader")))

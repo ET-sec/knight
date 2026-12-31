@@ -41,6 +41,8 @@ for Comments (RFC).
 from __future__ import annotations
 
 import ipaddress
+import re
+from pathlib import Path
 from typing import Any
 
 from knight import addresses, audit, mac_ranges, passkey
@@ -117,15 +119,48 @@ def admin_ranges() -> list[str]:
         raise RangesError(f"cannot read {path}: {exc}") from exc
     if why:
         raise RangesError(f"refusing the administrator's internal ranges: {why}")
-    if "internal" not in doc:
-        return []
-    table = doc["internal"]
-    if not isinstance(table, dict) or set(table) - {"ranges"}:
-        raise RangesError(f"{path}: [internal] takes only a ranges list")
+    table = _internal_table(path, doc)
     listed = table.get("ranges", [])
     if not isinstance(listed, list):
         raise RangesError(f"{path}: [internal] ranges is a list of IPv4 and IPv6 ranges")
     return [parse(value, f"{path}: [internal] ranges") for value in listed]
+
+
+def _internal_table(path: Path, doc: dict[str, Any]) -> dict[str, Any]:
+    """The [internal] table of the administrator's file, {} when there is none; RangesError for a table of another shape."""
+    if "internal" not in doc:
+        return {}
+    table = doc["internal"]
+    if not isinstance(table, dict) or set(table) - {"ranges", "cloud_subjects"}:
+        raise RangesError(f"{path}: [internal] takes only a ranges list and a cloud_subjects list")
+    return table
+
+
+# A cloud subject the administrator lists: `provider:id`, as scope.CLOUD_PROVIDERS and scope.CLOUD_SUBJECT_ID spell them.
+CLOUD_SUBJECT = re.compile(r"(github):([A-Za-z0-9][A-Za-z0-9._-]{0,127})")
+
+
+def admin_cloud_subjects() -> list[str]:
+    """The cloud subjects the administrator lists under [internal] cloud_subjects, each `provider:id` in lower case, []
+    when there is no file or it lists none. Raises RangesError when the file cannot be
+    trusted, or for an entry of another form, so a typo never widens what internal mode reads."""
+    path = passkey.admin_path()
+    try:
+        doc = passkey._read_toml(path)
+    except passkey.PasskeyError as exc:
+        raise RangesError(str(exc)) from exc
+    if doc is None:
+        return []
+    try:
+        why = passkey._admin_secure(path)
+    except OSError as exc:
+        raise RangesError(f"cannot read {path}: {exc}") from exc
+    if why:
+        raise RangesError(f"refusing the administrator's cloud subjects: {why}")
+    listed = _internal_table(path, doc).get("cloud_subjects", [])
+    if not isinstance(listed, list) or not all(isinstance(v, str) and CLOUD_SUBJECT.fullmatch(v) for v in listed):
+        raise RangesError(f"{path}: [internal] cloud_subjects is a list of provider:id, github the one provider")
+    return sorted({v.lower() for v in listed})
 
 
 def _within(net: addresses.Network, admin: list[str]) -> bool:

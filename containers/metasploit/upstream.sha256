@@ -1,0 +1,5 @@
+5cc187043cffddae85e6d5b7af03da30f8403889c408ae20256d2a5763b72472  modules/exploits/multi/http/apache_couchdb_erlang_rce.rb
+193133adf664ea3e420ca62d043e7268cb047be7a6e817ee8db6417de8b18165  lib/msf/core/rpc/v10/rpc_module.rb
+8666a0af542d7198e1cd421b74266ee58dba5e50acef9444cf7ffc8f9b84d92b  lib/msf/core/rpc/v10/service.rb
+53f32b78e573768ca1b671efc668028b3585f49241bee2704e22391fda0e9bca  msfrpcd
+14efffeca592916fd6df0eeddfef72be0a8efab1681ecf17cba4ff824bf1f7c4  plugins/msgrpc.rb

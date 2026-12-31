@@ -407,6 +407,65 @@ verification:
     ollama: {same: [platform, auth_required], same_when_both_read: [version]}
     mcp-inspector: {same: [platform, auth_required], same_when_both_read: [version]}
     mcp-endpoint: {same: [platform, auth_required], same_when_both_read: [version]}
+  # The identity lane (verify/identity.py)
+  # judges a forged token the application took, found by a jwt_tool live call
+  # and parsed by parse.jwt_tool_v1, on one fresh live call of the same
+  # target, scheme, port, token check and attack, signed by a person, which
+  # sends the operator's token once, a request with no token once, and the
+  # attack's forged tokens in three rounds, seconds apart. One
+  # row for each attack the live profile names, each the same rule. The
+  # finding is reproduced when the call is done under the finding's signed
+  # check and had a forged token taken in each round, a 2xx reply holding
+  # the check's canary. There is no not_reproduced: the live profile is
+  # exploit class, so a finding is never dropped by itself and a person
+  # closes it. Every forged token refused in all three rounds
+  # at the address of the finding's newest source is said in the reason of
+  # an inconclusive verdict. It is inconclusive otherwise too.
+  identity:
+    alg_none: {same: [attack, check], calls: 1, rounds: 3, severity: {scale: knight-identity, rating: critical}, cwe: CWE-347}
+    null_sig: {same: [attack, check], calls: 1, rounds: 3, severity: {scale: knight-identity, rating: critical}, cwe: CWE-347}
+    psychic_sig: {same: [attack, check], calls: 1, rounds: 3, severity: {scale: knight-identity, rating: critical}, cwe: CWE-347}
+    jwks_inject: {same: [attack, check], calls: 1, rounds: 3, severity: {scale: knight-identity, rating: critical}, cwe: CWE-347}
+  # The capture lane (verify/capture.py) judges a capture finding on one
+  # fresh, signed capture of the same segment, on the same sensor, at the
+  # same keep word and as long as the capture the finding came from, then one
+  # fresh Zeek parse of that new recording, parsed by
+  # parse.zeek_v1. A second read of the first recording would always agree and
+  # show nothing of the network, so the fresh capture is the look. The part is
+  # held whole to verify/capture.py's RULE, and its hash covers every number
+  # and word the judge and the lane's row decide by: one fresh capture
+  # (fresh_captures), the rule for its length in words (window: as the
+  # source, so the length is the source call's own stop_after and no number
+  # of this table's), the margin in seconds by which the sensor's clock and
+  # Knight's may differ before a capture's rows are set aside and said to be
+  # (clock_margin_seconds), the severity and the CWE of each kind (Zeek has
+  # none of its own, and no packet sets them), the services each kind is read
+  # in, the TLS and SSL version words Zeek writes for a session over TCP, and
+  # the closed lists a weak TLS session is read by: a version, or a word of
+  # the cipher's name between underscores. A TLS 1.3
+  # session is never weak, and a weak TLS finding whose server agreed 1.3 in
+  # the fresh capture is recorded as not tested. cross_boundary has its
+  # severity here already, so the hash does not move when that kind comes; no
+  # code builds it while the signed scope names no zones. The judge says
+  # reproduced when the fresh recording shows the same kind at the same server
+  # address, in its address family, port and service, in a row that is not
+  # Knight's own, and inconclusive for everything else: silence, a failed or
+  # refused capture or parse (Zeek's exit 40 or 41 among them), a length
+  # other than the source capture's, a capture that stopped before its
+  # length ran out and does not show it, the kind only at another address, and an absent login, since
+  # nobody may have logged in. There is no not_reproduced: a person closes a
+  # capture finding. web.table().sha256 and every other part's hash cover
+  # their own part, so this part moves none of them.
+  capture:
+    fresh_captures: 1
+    window: as the source
+    clock_margin_seconds: 5
+    severity: {plaintext_login: high, weak_tls: medium, cross_boundary: info}
+    cwe: {plaintext_login: 319, weak_tls: 326}
+    services: {plaintext_login: [ftp, http], weak_tls: [ssl]}
+    tls_versions: [SSLv2, SSLv3, TLSv10, TLSv11, TLSv12, TLSv13]
+    weak_versions: [SSLv2, SSLv3, TLSv10, TLSv11]
+    weak_cipher_words: [3DES, DES, DES40, EXPORT, EXPORT1024, IDEA, "NULL", RC2, RC4, anon]
   # The web_checks rows: what fresh scans must show of a request
   # smuggling finding (smugglex) and a cache poisoning one (the Web Cache
   # Vulnerability Scanner), judged by verify/web_checks.py. `scans` is how many
@@ -470,3 +529,45 @@ verification:
       success: {status_is: "200", marker: '"redeemed": true'}
       refused: ["409"]
       uses: {path: /api/gift-cards/uses, member: uses}
+  # The infra rows: what three fresh nuclei calls must show to reproduce an
+  # infra finding, judged by verify/infra.py. One row per template of the image's reviewed sets
+  # (parse.NUCLEI_TEMPLATE_IDS, in sorted order), each the same rule: each call names the template, with the
+  # finding's severity, which the parser already holds to the template's own word; a run is counted once
+  # however many of its requests matched. Three of three is reproduced; none of three is a drop only for the
+  # detect set, and only when every request nuclei sent for the template got a plain answer in each run, from the address the
+  # finding was last seen at; anything else is inconclusive. A verdict rests on nuclei's word (derived), never on a reply Knight read. The part is hashed on its own with the version, so it
+  # moves no other lane's verdict hash; verify/web.py's list of parts names it.
+  infra:
+    CVE-2021-43798: {same: [template, severity], calls: 3}
+    grafana-default-login: {same: [template, severity], calls: 3}
+    grafana-detect: {same: [template, severity], calls: 3}
+    knight-agent-flowise: {same: [template, severity], calls: 3}
+    knight-agent-langflow: {same: [template, severity], calls: 3}
+    knight-agent-mcp-endpoint: {same: [template, severity], calls: 3}
+    knight-agent-mcp-inspector: {same: [template, severity], calls: 3}
+    knight-agent-n8n: {same: [template, severity], calls: 3}
+    knight-agent-ollama: {same: [template, severity], calls: 3}
+  # The cloud rows: what three fresh reads of an account must show to reproduce a cloud-audit
+  # finding, judged by verify/cloud.py. One row for each setting of parse.CLOUD_SETTINGS, in its order, each the same rule and the
+  # page and key it is read from: three reads that say the setting is bad, with the finding's severity, reproduce it; three
+  # that say plainly it is good, or bad in a lesser way alone (which is a finding of its own), drop it; a read in which the provider did not say does neither.
+  # Each read is of the finding's own account behind the provider's checked certificate. A verdict rests on the
+  # provider's own reply (observed). The part is hashed on its own with the version, so it moves no other lane's verdict hash.
+  cloud:
+    two_factor_required: {same: [setting, severity], calls: 3, source: "GitHub's REST reference, Get an organization: two_factor_requirement_enabled"}
+    default_repository_permission: {same: [setting, severity], calls: 3, source: "GitHub's REST reference, Get an organization: default_repository_permission"}
+    repository_creation: {same: [setting, severity], calls: 3, source: "GitHub's REST reference, Get an organization: members_can_create_public_repositories, members_can_create_private_repositories, members_can_create_internal_repositories, members_can_create_repositories"}
+    repository_deletion: {same: [setting, severity], calls: 3, source: "GitHub's REST reference, Get an organization: members_can_delete_repositories"}
+    verified_domain: {same: [setting, severity], calls: 3, source: "GitHub's REST reference, Get an organization: is_verified"}
+    workflow_token_permission: {same: [setting, severity], calls: 3, source: "GitHub's REST reference, Get default workflow permissions for an organization: default_workflow_permissions"}
+    workflow_may_approve: {same: [setting, severity], calls: 3, source: "GitHub's REST reference, Get default workflow permissions for an organization: can_approve_pull_request_reviews"}
+    # The settings of the account's repositories (step two). A finding names its very repositories by one hash, and each read is asked what
+    # became of each of them: bad on each in three reads reproduces it, and each on the list, not archived and
+    # good in three reads drops it. The first four say no more than that no ruleset holds the branch, and no older rule by its
+    # own name, so three reads that say so stay inconclusive, and a person looks once.
+    review_required: {same: [setting, severity], calls: 3, source: "GitHub's REST reference, Get rules for a branch: pull_request, required_approving_review_count; Get branch protection: required_pull_request_reviews"}
+    status_checks_required: {same: [setting, severity], calls: 3, source: "GitHub's REST reference, Get rules for a branch: required_status_checks; Get branch protection: required_status_checks"}
+    force_push_blocked: {same: [setting, severity], calls: 3, source: "GitHub's REST reference, Get rules for a branch: non_fast_forward; Get branch protection: allow_force_pushes"}
+    branch_deletion_blocked: {same: [setting, severity], calls: 3, source: "GitHub's REST reference, Get rules for a branch: deletion; Get branch protection: allow_deletions"}
+    secret_scanning: {same: [setting, severity], calls: 3, source: "GitHub's REST reference, List organization repositories: security_and_analysis.secret_scanning"}
+    push_protection: {same: [setting, severity], calls: 3, source: "GitHub's REST reference, List organization repositories: security_and_analysis.secret_scanning_push_protection"}

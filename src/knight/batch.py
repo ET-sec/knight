@@ -58,13 +58,16 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
-from knight import anchor, approval, audit, decision, passkey, plan, signer
+from knight import anchor, approval, audit, daemons, decision, passkey, plan, signer
 from knight.scope import PasskeySigner, private_pair, public_pair
 
 FORMAT = "knight-batch-approval/2"
 # An item holds a bound field only when the call does; expand holds the call to the same absence.
-ITEM_FIELDS = ("rank", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account", "owner_account")
-BOUND = ("lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account", "owner_account")
+# `test`: an emulate call's Atomic test, which the signing line names and
+# expand holds the call's own inputs to; an item of any other call holds none.
+ITEM_FIELDS = ("rank", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account", "owner_account", "subject",
+               "cloud_account", "test")
+BOUND = ("lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account", "owner_account", "subject", "cloud_account")
 
 
 class BatchError(Exception):
@@ -152,6 +155,8 @@ def sign(
     items, calls = [], {}
     lines: dict[int, list[str]] = {}
     for c in _ranks(doc, ranks):
+        if "cluster_file" in c:
+            raise BatchError(f"rank {c['rank']}: it reads a recorded cluster file, and a batch item names none, so nothing was signed; such a call needs no signature")
         if "artifact" in c:
             # BOUND holds no artifact, so a signature over such an item would not say which file it is for.
             raise BatchError(f"rank {c['rank']}: it reads an artifact, and a batch item names none, so nothing was signed; a call that only reads an artifact needs no signature")
@@ -174,13 +179,17 @@ def sign(
             held = f"{recorded[:12]} in the plan" if isinstance(recorded, str) and recorded else "none in the plan"
             raise BatchError(f"rank {c['rank']}: what the call runs changed since the plan was made (exec_sha256 {str(now)[:12]} now, {held}); plan again")
         item = {"rank": c["rank"], **{f: dry.call[f] for f in BOUND if f in dry.call}}
+        # An emulate call's test, so the line the person signs says which test runs on the host.
+        test = (dry.call.get("inputs") or {}).get("test") if dry.call.get("lane") == "emulate" else None
+        if isinstance(test, str):
+            item["test"] = test
         items.append(item)
         calls[c["rank"]] = call
         family = run.call_family(dry.call)[0]
         try:
-            approval.held_to(dry.argv, item["args_sha256"], family)
-            lines[c["rank"]] = approval.command(dry.argv, family, approval.member_lines(call))
-        except approval.ApprovalError as exc:
+            approval.held_to(dry.argv, item["args_sha256"], family, run.capture_sensor(call, verified_scope))
+            lines[c["rank"]] = approval.command(dry.argv, family, [*approval.member_lines(call), *run.sensor_lines(call, verified_scope)])
+        except (approval.ApprovalError, daemons.DaemonError) as exc:
             raise BatchError(f"rank {c['rank']}: {exc}") from exc
         if on_item is not None:
             on_item(item, lines[c["rank"]])
@@ -222,12 +231,17 @@ def _writes(item: dict[str, Any], calls: dict[int, dict[str, Any]] | None) -> st
 
 
 def summary(batch: dict[str, Any], calls: dict[int, dict[str, Any]] | None = None) -> str:
-    """What a person sees before touching an authenticator for a batch: every job it covers, with its test account, and for a
+    """What a person sees before touching an authenticator for a batch: every job it covers, with its test account and,
+    for an emulate call, the Atomic test it runs on its host, so two steps on one host read as two, and for a
     seeded read that it writes, and where, from `calls`, the calls by rank."""
     jobs = "; ".join(
         f"rank {i['rank']} {i['lane']}/{i['tool']}{'/' + i['profile'] if i.get('profile') else ''} on {i['target']}"
         f"{' as account ' + str(i['account']) if 'account' in i else ''}"
         f"{', reading what account ' + str(i['owner_account']) + ' owns' if 'owner_account' in i else ''}"
+        f"{', test ' + str(i['test']) if 'test' in i else ''}"
+        # A cloud-audit item's subject and account: the host is the same for every subject.
+        f"{', reading subject ' + str(i['subject']) if 'subject' in i else ''}"
+        f"{' as cloud account ' + str(i['cloud_account']) if 'cloud_account' in i else ''}"
         f"{_writes(i, calls)}"
         for i in batch["items"]
     )
@@ -301,6 +315,13 @@ def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | No
     for field in BOUND:
         if item.get(field) != call.get(field):
             raise BatchError(approval.mismatch(f"batch rank {ref['rank']}", field, item.get(field), call.get(field)))
+    # The test the signing line named is the one the call runs; the argument hash binds it too, and this says so in words.
+    # Both ways for an emulate call that runs one: an item that names no test approves none, so one call
+    # has one test on the line the person signed. A read of a Caldera operation runs no test, and names none.
+    if call.get("lane") == "emulate" and "test" not in item and call.get("tool") != "caldera-import":
+        raise BatchError(f"batch rank {ref['rank']} names no test for this emulate call, so it approves none")
+    if "test" in item and item["test"] != (call.get("inputs") or {}).get("test"):
+        raise BatchError(f"batch rank {ref['rank']} test {item['test']!r} does not match the call's test")
     one = {f: call[f] for f in approval.BOUND if f in call}
     one.update(
         signed_by=batch["signed_by"],

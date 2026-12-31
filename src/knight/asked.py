@@ -31,13 +31,16 @@ from knight import parse
 STATES = ("whole", "partial", "inconclusive", "not_known")
 # A row of the three tables below is a lane and a tool, or a lane, a tool and one of its catalog profiles, for a tool whose
 # profiles differ: ZAP scans, and a profile of it may look for nothing.
-Table = frozenset[tuple[str, ...]]
+Table = frozenset[tuple[str | None, ...]]
 # The tools whose run fails when one of its checks gets no answer, so a finished call was answered in full: containers/garak/run
 # ends with UNANSWERED_EXIT, containers/pyrit/run with STOPPED_EXIT. That speaks of the target alone: an attack whose own model
 # stopped finishes too, and its record says so (attack_short). Both keep what was answered now, and a count of the rest, so this
 # is read only for a record that holds no count, one written before that. The parameter finder keeps no count: its run fails at the
-# first request that goes unanswered (containers/param-finder/find.py ask).
-FAILS_ON_ONE_SILENCE: Table = frozenset({("ai", "garak"), ("ai", "pyrit"), ("web", "param-finder", "guess")})
+# first request that goes unanswered (containers/param-finder/find.py ask), and so do jwt_tool's live check (containers/jwt_tool/knight_jwt.py Stop) and the sign-in walk
+# (containers/oidcflow/oidcflow.py main, whose error word fails the call). A gateway's status is a reply all the same, so a finished walk is read
+# by its own rows as well (walk_word).
+FAILS_ON_ONE_SILENCE: Table = frozenset({("ai", "garak"), ("ai", "pyrit"), ("web", "param-finder", "guess"), ("identity", "jwt_tool", "live"),
+                                         ("identity", "oidcflow", "flow")})
 # The tools section 7 already names each unread target of in a line of its own: agent-scan, with Knight's patch, gives a
 # tool list that got no answer as the server's error (report._not_judged), so a count would say it twice.
 NAMED_APART: Table = frozenset({("mcp", "mcp-scan")})
@@ -52,6 +55,18 @@ LOOKS_FOR_NOTHING: Table = frozenset({
     ("web", "confirm", "bearer"), ("mcp", "mcp-call", "call"), ("mcp", "mcp-call", "call_token"),
     ("ai", "canary-plant", "plant"), ("ai", "canary-plant", "remove"),
     ("re", "re-identify", "identify"), ("re", "ghidra", "export"), ("re", "rea", "static"), ("re", "rea", "unpack"),
+    # These send the scope's target nothing, or run a step on a host of the operator's own to see whether it is noticed, or read what somebody
+    # else recorded: a silence in one says nothing of the target, and section 7 has words of its own for a recording and a cloud read.
+    ("capture", "tshark", None), ("capture", "zeek", None), ("emulate", "invoke-atomic", "run"), ("emulate", "caldera-import", "import"),
+    ("identity", "jwt_tool", "offline"), ("identity", "directory-paths", None), ("cloud-audit", "github-org", "settings"),
+    ("cloud-audit", "github-org", "repositories"), ("cluster-audit", "kubescape", None),
+})
+# The calls that are no test of the target they name, whatever they brought: a recording and the reading of one, a look at a token the operator
+# already holds, a directory somebody collected, and the results Caldera keeps of an operation. Each asks the target nothing, or asks it what somebody else
+# did, so none takes a target off section 7's list or stands for an answer of it.
+TESTS_NOTHING: Table = frozenset({
+    ("capture", "tshark", None), ("capture", "zeek", None), ("identity", "jwt_tool", "offline"), ("identity", "directory-paths", None),
+    ("emulate", "caldera-import", "import"),
 })
 # The profiles whose run fails when nothing at all came back, by lane, tool and profile (None for a tool with no catalog
 # profile): the call finished, so the target answered at least once, whatever it did later. ZAP's active profile is one
@@ -157,6 +172,18 @@ def looks(data: dict[str, Any]) -> bool:
     return not _stands_in(data, LOOKS_FOR_NOTHING | NAMED_APART)
 
 
+def tests_nothing(data: dict[str, Any]) -> bool:
+    """Whether a call is no test of the target it names (TESTS_NOTHING)."""
+    return _stands_in(data, TESTS_NOTHING)
+
+
+def tokens_left(body: dict[str, Any]) -> bool:
+    """Whether a finished live token check met an answer to a forged token that says nothing of it, a gateway's or a limit's
+    (parse.no_word_of_the_targets), as the verifier reads one: such a token was not judged."""
+    rows = body.get(parse.RECORD_FIELD["jwt_tool_v1"])
+    return isinstance(rows, list) and any(isinstance(row, dict) and type(row.get("status")) is int and parse.no_word_of_the_targets(row["status"]) for row in rows)
+
+
 def lost(body: dict[str, Any]) -> dict[str, int]:
     """How many of a call's connections Knight's net relay did not carry to the target, by whose side lost them:
     `relay`, those it refused, `machine`, the dials this machine had no route, network or source address
@@ -172,11 +199,25 @@ def lost(body: dict[str, Any]) -> dict[str, int]:
     return {side: n for side, n in (("relay", refused), ("machine", local), ("target", failed - local)) if n}
 
 
+def walk_word(body: dict[str, Any]) -> str | None:
+    """What a finished sign-in walk's own rows say of it, one of STATES, or None for a record that holds none: `inconclusive` when a gateway alone
+    answered for the service's description (parse.GATEWAY), so the service itself may never have been reached, `partial` when a check is unread or the walk
+    stopped at addresses off the service's own, and `whole` otherwise. A row of any other check says that the description was read, so the service answered
+    whatever a gateway said later. Every check after a first request that was handed no code is unread."""
+    held = body.get(parse.RECORD_FIELD["oidcflow_v1"])
+    rows = [row for row in held if isinstance(row, dict)] if isinstance(held, list) else []
+    if not rows:
+        return None
+    if all(row.get("check") == "discovery" and (type(row.get("status")) is not int or _gateways(row)) for row in rows):
+        return "inconclusive"
+    return "partial" if any(row.get("outcome") in ("unread", "off_origin") for row in rows) else "whole"
+
+
 def counted(data: dict[str, Any], body: dict[str, Any]) -> str:
     """What a finished call's own count says of it, one of STATES, whatever its relay lost."""
     says, pair = held(body)
     if not says:
-        return "whole" if _stands_in(data, FAILS_ON_ONE_SILENCE) else "not_known"
+        return walk_word(body) or "whole" if _stands_in(data, FAILS_ON_ONE_SILENCE) else "not_known"
     # A refused turn beside a count that names none: the two came from one tally, so neither is believed.
     if pair is not None and not pair.get("refused") and _refusals(_pyrit_rows(body)):
         return "inconclusive"
@@ -186,14 +227,15 @@ def counted(data: dict[str, Any], body: dict[str, Any]) -> str:
     return "partial" if missed else "whole"
 
 
-def state(data: dict[str, Any], body: dict[str, Any], attacks: bool = True) -> str:
+def state(data: dict[str, Any], body: dict[str, Any], attacks: bool = True, later: bool = True) -> str:
     """What is known of a finished call, one of STATES: its own count's word, and never `whole` when its relay lost a
     connection, when its target refused a check by status (refusals) or answered all alike (alike), for a disguised crawl that stopped or whose pages' own requests the relay refused, for
-    an API map handed only the first of its scripts or with a script its reader left part of (map_short), or for a nuclei call whose answers
-    leave something open (nuclei_left); nor, with `attacks`, for an attack that stopped early
-    (attack_short) or a cache scan whose requests Knight's own proxy refused in part (held_back), which knight.report/15 is the first to read, so a report of version 14 renders again as it was."""
+    an API map handed only the first of its scripts or with a script its reader left part of (map_short), for a nuclei call whose answers
+    leave something open (nuclei_left), or for a token check with a token nobody judged (tokens_left); nor, with `attacks`, for an attack that stopped early
+    (attack_short) or a cache scan whose requests Knight's own proxy refused in part (held_back), which knight.report/15 is the first to read, so a report of version 14 renders again as it was. `later` is true from
+    knight.report/19 on, the first to read tokens_left."""
     word = counted(data, body)
-    short = lost(body) or refusals(body)[0] or alike(body) or crawl_short(body) or map_short(body) or nuclei_left(body) or (attacks and (attack_short(data, body) or held_back(body)))
+    short = lost(body) or refusals(body)[0] or alike(body) or crawl_short(body) or map_short(body) or nuclei_left(body) or (later and tokens_left(body)) or (attacks and (attack_short(data, body) or held_back(body)))
     return "partial" if word == "whole" and short else word
 
 
@@ -320,22 +362,26 @@ def _came_back(body: dict[str, Any]) -> bool:
             "exchanges": lambda r: met(r, "status"),
             "web_checks": lambda r: met(r, "normal_status") or met(r, "status"),
             "confirm_results": lambda r: r.get("state") != "no_answer",
+            "sign_in_walks": lambda r: met(r, "status"),
             "inventory": lambda r: r.get("record") == "tool" or (r.get("record") == "server" and r.get("error") is None),
             "fuzz": lambda r: r.get("status") == "ok" or r.get("state") in ("pass", "fail") or met(r, "http_status")}
     return any(not _gateways(row) and (field not in told or told[field](row)) for field, row in _rows(body))
 
 
-def answered(data: dict[str, Any], body: dict[str, Any]) -> bool:
+def answered(data: dict[str, Any], body: dict[str, Any], later: bool = True) -> bool:
     """Whether a finished call shows that its target answered at least once, or is one section 7 names by itself. A count
     that says every check went unanswered wins over every row and over FAILS_WHEN_DEAD, and so do rows a gateway alone
     answered for over the latter: a run whose every reply was a gateway's finishes too. The disguised crawl alone counts a page
-    it did not read as unanswered, a bot wall's 403 among them, so its rows speak for it."""
+    it did not read as unanswered, a bot wall's 403 among them, so its rows speak for it. A call that tests nothing of its target shows no answer of it, for a
+    renderer of knight.report/19 on (`later`)."""
+    if later and tests_nothing(data):
+        return False
     if _stands_in(data, NAMED_APART):
         return True
     _says, pair = held(body)
     if pair is not None and 0 < pair["asked"] == pair["unanswered"]:
         return isinstance(body.get("stealth"), dict) and _came_back(body)
-    if state(data, body) in ("whole", "partial") or _came_back(body):
+    if state(data, body, later=later) in ("whole", "partial") or _came_back(body):
         return True
     known = FAILS_WHEN_DEAD if pair is None else FAILS_WHEN_DEAD | FAILS_WHEN_DEAD_BY_COUNT
     return (data.get("lane"), data.get("tool"), data.get("profile")) in known and not any(_gateways(row) for _field, row in _rows(body))
@@ -399,13 +445,13 @@ def nmap_owed(group: list[tuple[dict[str, Any], dict[str, Any]]], calls: list[tu
     return any((data.get("target"), (body.get("call") or {}).get("resolved_address")) not in swept for data, body in group)
 
 
-def left_open(calls: list[tuple[int, dict[str, Any], dict[str, Any]]], attacks: bool = True) -> list[int]:
+def left_open(calls: list[tuple[int, dict[str, Any], dict[str, Any]]], attacks: bool = True, later: bool = True) -> list[int]:
     """The chain entries of the finished calls, each given as its entry's number, its entry's data and its record, that
     looked for something and were not answered in full, or that lost a connection at Knight's relay whatever they did
     (`lost`), less every one a later call of the same job was answered in full for (`job`). A call that looks for nothing
-    keeps no count, so a later one clears it when its own relay lost nothing. `attacks` is state's."""
+    keeps no count, so a later one clears it when its own relay lost nothing. `attacks` and `later` are state's."""
     def is_open(data: dict[str, Any], body: dict[str, Any]) -> bool:
-        return state(data, body, attacks) != "whole" if looks(data) else bool(lost(body))
+        return state(data, body, attacks, later) != "whole" if looks(data) else bool(lost(body))
 
     last_whole: dict[tuple[str, ...], int] = {}
     for seq, data, body in calls:

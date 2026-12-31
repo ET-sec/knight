@@ -50,7 +50,7 @@ needs_ssh_keygen = pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason
 
 # Every lane/class pair the catalog has: a letter mode scope lists the pairs the client's rules of engagement allow.
 TECHNIQUES = [
-    "ai/exploit", "ai/scan", "capture/analyze", "capture/capture", "cicd/analyze", "cicd/recon", "cloud-audit/scan", "emulate/analyze",
+    "ai/exploit", "ai/scan", "capture/analyze", "capture/capture", "cicd/analyze", "cicd/recon", "cloud-audit/analyze", "cloud-audit/scan", "cluster-audit/scan", "emulate/analyze",
     "emulate/exploit", "identity/analyze", "identity/exploit", "infra/exploit", "infra/scan", "mcp/exploit", "mcp/scan", "osint/recon",
     "re/analyze", "scout/recon", "scout/scan", "web/exploit", "web/recon", "web/scan", "web/verify",
 ]
@@ -158,6 +158,33 @@ def test_the_client_choices_in_the_roe_change_the_summary():
         assert authorize.summary_sha256({**sc, "authorization": {**sc["authorization"], key: new}}) != base
     # The harness's own results never change it.
     assert authorize.summary_sha256({**sc, "authorization": {**sc["authorization"], "domain_proofs": {"x": 1}, "signature_verified": True}}) == base
+
+
+# What the capture blocks say of whose traffic is kept, how much of it and where.
+# One targets entry holds the whole segment, as signing asks.
+CAPTURED = {"targets": ["app.example.test", "10.20.0.0/24"], "capture": ["10.20.0.0/24"],
+            "capture_sensors": [{"name": "sensor-a", "host": "10.20.0.2", "daemon_id": "sensor-1", "interface": "eth1", "segments": ["10.20.0.0/24"]}],
+            "capture_consent": [{"segment": "10.20.0.0/24", "owner_consent_ref": "letter 7", "keep": "first_128_bytes"}]}
+
+
+@pytest.mark.parametrize("block, change", [
+    ("capture_consent", {"keep": "full"}), ("capture_consent", {"owner_consent_ref": "another"}), ("capture_consent", None),
+    ("capture_sensors", {"host": "10.20.0.9"}), ("capture_sensors", {"interface": "eth9"}), ("capture_sensors", {"daemon_id": "sensor-2"}), ("capture_sensors", None),
+])
+def test_a_change_to_a_capture_sensor_or_consent_moves_the_owners_record(block, change):
+    # Failed before: the record covered the capture list alone, so a tester could go from 128 bytes of each packet to
+    # whole packets, or to another machine, while the owner's old record still proved the scope.
+    sc = letter() | CAPTURED
+    changed = sc | {block: [{**CAPTURED[block][0], **change}] if change else []}
+    assert authorize.summary(sc)[block] == CAPTURED[block]
+    assert authorize.summary_sha256(changed) != authorize.summary_sha256(sc)
+
+
+def test_a_scope_with_neither_capture_block_keeps_its_summary_hash():
+    sc = letter() | {"capture": ["10.20.0.0/24"]}
+    assert not {"capture_sensors", "capture_consent"} & set(authorize.summary(sc))
+    without = {k: v for k, v in letter().items() if k != "techniques"}
+    assert authorize.summary_sha256(without) == "507ef3f5b6509bed500ec3dca65f390622a73e1c7a64206034efca534be94df5"
 
 
 def test_a_scope_without_the_roe_fields_keeps_its_summary_hash():
@@ -2059,7 +2086,7 @@ def test_a_sustained_outage_stops_running_work_at_recheck_plus_one_renewal(monke
 
 
 
-# R1 review: the signed interval rules the renewal path when knight.toml says nothing. A scope signs 3 minutes and the
+# The signed interval rules the renewal path when knight.toml says nothing. A scope signs 3 minutes and the
 # config leaves the default 5; the stop lands within the signed 3 minutes plus one renewal, never at the config's 5.
 # Failed before (as a mutant): Prover.recheck's window from recheck_after, and _stale_at from recheck_after, each
 # moved the stop to 5 or 6 minutes and every test still passed, since each one signed what the config allowed.
@@ -2623,7 +2650,7 @@ def test_a_platform_owner_is_named_in_the_refusal():
     )
 
 
-# --- X-sanitized fix round, candidate 1, and row X14: what a failed attestation's `outside` field holds ---------------
+# --- what a failed attestation's `outside` field holds ---------------
 # The refusal's reason gives RDAP's blocks in Knight's canonical form, so they stand in a field the report's sanitized
 # tier learns. The registry's names stood in that field too, as the registry wrote them, and so in the audit chain (row
 # X14): the reason names each by its length and SHA-256, and the field holds none.
@@ -3240,7 +3267,7 @@ def test_the_strength_lists_equal_the_gates():
     assert sorted(authorize.WEAK_CLASSES) == sorted(gate_list("weak_classes"))
 
 
-# R1 review: the lane/class pairs a scope may list come from catalog/tools.yaml, and every hand-written copy is held to
+# The lane/class pairs a scope may list come from catalog/tools.yaml, and every hand-written copy is held to
 # it. A class or lane the catalog gains that the schema's pattern refuses, the template omits or a copy leaves out
 # would otherwise leave every test green while letter mode refuses that pair.
 def test_the_technique_pairs_follow_the_catalog():
@@ -3274,7 +3301,7 @@ def test_cli_check_says_what_each_proof_opens(tmp_path, capsys, world_cli):
     assert "  strength attested_private: opens every class" in out
 
 
-# R1 review: knight authorize check says whether a confirmed phone callback for this summary stands. Failed before (as
+# knight authorize check says whether a confirmed phone callback for this summary stands. Failed before (as
 # a mutant): dropping the callback line left every test green, so the command could stop saying it or say the wrong one.
 def test_cli_check_says_whether_a_confirmed_callback_stands(tmp_path, capsys, world_cli):
     sc = letter()
@@ -3291,7 +3318,7 @@ def test_cli_check_says_whether_a_confirmed_callback_stands(tmp_path, capsys, wo
     assert "NOT confirmed" not in out
 
 
-# 3A PR3: knight authorize check says, without opening anything, whether the personal details of the phone callback
+# knight authorize check says, without opening anything, whether the personal details of the phone callback
 # that decides are sealed, missing or erased, and that the record still decides. Each test below failed before: the
 # command printed the callback line and nothing about the details.
 SEALED_LINE = ("  the personal details of that record (who confirmed, their title, who called, the number and where it is published) "
@@ -3538,7 +3565,7 @@ def test_cli_check_names_no_old_record_the_operator_key_did_not_sign(tmp_path, c
 
 def test_cli_check_says_the_details_could_not_be_looked_for_when_the_writer_card_cannot_be_read(tmp_path, capsys, monkeypatch, world_cli):
     # Killed the mutant of `callback.personal_state` that says "sealed" when the writer card or the store cannot be read.
-    # Correctness review 2 (C1): it said "missing", though nothing was looked for. Failed before: the missing line.
+    # Before, it said "missing", though nothing was looked for. Failed before: the missing line.
     from knight import callback, keystore
 
     path, pub, _, entry = _checked(tmp_path, world_cli)
@@ -3578,7 +3605,7 @@ def test_cli_check_says_the_details_could_not_be_looked_for_once_the_writer_card
 
 
 def test_cli_check_prints_no_details_line_without_a_callback_record(tmp_path, capsys, monkeypatch, world_cli):
-    # Tests review 2 (T8): killed the mutant of `cli._authorize_check` that prints the details line with no record to
+    # Killed the mutant of `cli._authorize_check` that prints the details line with no record to
     # describe, which printed "None".
     path, pub, verified = _letter_checked(tmp_path, world_cli)
     out = _check(path, pub, capsys, monkeypatch)
@@ -3890,7 +3917,7 @@ def test_cli_record_names_the_campaign_goal_and_the_loop_limits_it_binds(tmp_pat
 
 
 def test_cli_record_names_the_obtain_block_and_each_accepted_provider_risk_it_binds(tmp_path, capsys):
-    # M5 close, A-L1: the record command reads the scope file unsigned, as an owner checking the summary would.
+    # The record command reads the scope file unsigned, as an owner checking the summary would.
     other = {**ACCEPTED, "id": "helper", "target": "other.example.test", "provider_risk_accepted": False}
     sc = letter() | {"obtain": OBTAIN_BLOCK, "ai_endpoints": [other, ACCEPTED]}
     path = tmp_path / "scope.yaml"
@@ -3926,7 +3953,7 @@ def test_cli_record_names_the_targets_that_accept_a_disguised_crawl(tmp_path, ca
 
 
 def test_cli_record_names_the_client_choices_it_binds(tmp_path, capsys):
-    sc = letter(recheck_minutes=3) | {"capture": ["10.20.0.0/24"], "techniques": ["scout/recon", "web/scan"]}
+    sc = letter(CAPTURED["targets"], recheck_minutes=3) | {"capture": ["10.20.0.0/24"], "techniques": ["scout/recon", "web/scan"]}
     path, _ = write_scope(tmp_path, sc)
     assert cli.main(["authorize", "record", str(path)]) == 0
     out = capsys.readouterr().out
@@ -3936,6 +3963,19 @@ def test_cli_record_names_the_client_choices_it_binds(tmp_path, capsys):
     assert '  capture: ["10.20.0.0/24"]' in out
     assert '  techniques: ["scout/recon", "web/scan"]' in out
     assert "  authorization.recheck_minutes: 3" in out
+
+
+def test_cli_record_prints_the_capture_blocks_it_binds_and_nothing_for_a_scope_without_them(tmp_path, capsys):
+    path, _ = write_scope(tmp_path, letter() | CAPTURED)
+    assert cli.main(["authorize", "record", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert f"  capture_sensors, which machine records each segment: {json.dumps(CAPTURED['capture_sensors'], sort_keys=True)}\n" in out
+    assert f"  capture_consent, how much of each packet each owner agreed to: {json.dumps(CAPTURED['capture_consent'], sort_keys=True)}\n" in out
+    (tmp_path / "without").mkdir()
+    path, _ = write_scope(tmp_path / "without", letter(CAPTURED["targets"]) | {"capture": ["10.20.0.0/24"]})
+    assert cli.main(["authorize", "record", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "capture_sensors" not in out and "capture_consent" not in out
 
 
 def test_cli_record_with_an_expiry(tmp_path, capsys):
@@ -4450,7 +4490,7 @@ def test_a_chain_that_does_not_verify_refuses_calls_without_revoking(tmp_path, m
     assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is True
 
 
-# R1 review: a chain that cannot be read for any reason refuses the calls through the gate and never raises out of
+# A chain that cannot be read for any reason refuses the calls through the gate and never raises out of
 # attach or the recheck. Failed before (as a mutant): narrowing _read_authority's catch to audit.AuditError let each of
 # these escape attach mid-run, and only the AuditError case had a test.
 @pytest.mark.parametrize("error", [OSError(28, "No space left on device"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), ValueError("bad line")], ids=["os", "unicode", "value"])
@@ -4473,7 +4513,7 @@ def test_a_chain_read_that_fails_otherwise_refuses_calls_and_never_raises(tmp_pa
     assert revoked == []
 
 
-# R1 review fixes for the callback recheck. Each test below failed before its fix, but the one that pins `ended`,
+# The callback recheck. Each test below failed before its fix, but the one that pins `ended`,
 # which killed the mutant `if not withdrawn:`.
 
 
@@ -4524,7 +4564,7 @@ def test_a_withdrawal_recorded_after_the_scope_is_signed_again_stops_the_run(tmp
     (stop,) = _kinds("authorization_revoked")
     assert stop["entry"] == "authority_check" and stop["reason"] == withdrawn
     assert audit.legal_hold(audit.entries("eng-1"), pub)["kind"] == "authorization_revoked"
-    # The calls read the chain's own reason, never the stop's wording (R2 review: killed the mutant that writes the stop's).
+    # The calls read the chain's own reason, never the stop's wording (this killed the mutant that writes the stop's).
     assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"] == {"confirmed": False, "reason": withdrawn}
     # The run is stopped once.
     prover.recheck(scope.verify(path, pub))
@@ -4768,7 +4808,7 @@ def test_an_owners_side_that_cannot_be_asked_behind_a_revocation_is_said_on_the_
 
 
 def test_a_withdrawal_whose_revocation_entry_cannot_be_written_still_revokes_the_run_and_sets_the_hold(tmp_path, monkeypatch):
-    # R2 review: the pages said a stop whose authorization_revoked entry the chain refused is made again at the next
+    # The pages said a stop whose authorization_revoked entry the chain refused is made again at the next
     # recheck, and this test drove that recheck by hand. A run never does: the stop revokes the run credential first,
     # and a revoked credential is never renewed again, so the hold rests on the credential's own entry. Killed the
     # mutant that revokes the credential after the entry is written.
@@ -4819,7 +4859,7 @@ def test_a_withdrawal_or_a_change_found_after_the_run_ended_revokes_nothing(tmp_
     assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False
 
 
-# R2 review: a renewal that comes before the run's first letter mode call. The first two tests failed before their fix:
+# A renewal that comes before the run's first letter mode call. The first two tests failed before their fix:
 # that renewal kept the callback state for the scope's summary, the first call took it from memory and never kept the
 # summary as the run's, so neither a re-signed scope nor a later withdrawal stopped the run.
 
@@ -4861,7 +4901,7 @@ def test_a_withdrawal_found_before_the_first_call_stops_the_run(tmp_path, monkey
     assert stop["entry"] == "authority_check" and stop["reason"] == withdrawn
 
 
-# R2 review, tests: each test below pins what the code already does and killed the mutant its comment names.
+# Each test below pins what the code already does and killed the mutant its comment names.
 
 
 def test_a_scope_signed_again_out_of_letter_mode_stops_the_run(tmp_path, monkeypatch):

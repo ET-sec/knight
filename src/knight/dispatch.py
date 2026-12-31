@@ -176,13 +176,24 @@ MAX_RANK = 1_000_000
 UNRANKED = MAX_RANK + 1
 
 
+def _asked_for(call: dict[str, Any]) -> dict[str, Any]:
+    """What a pause's entry names of a cloud-audit call beside its target, the provider's one host: the subject, as its own `call`
+    entry holds it (run.cloud_named), so never the caller's own words. Nothing for any other lane's call."""
+    return {"subject": run.cloud_named(call)["subject"]} if call.get("lane") == "cloud-audit" else {}
+
+
 def _rank(call: dict[str, Any]) -> int:
     """A plan rank from 1 to MAX_RANK; anything else counts as unranked."""
     rank = call.get("rank")
     return rank if type(rank) is int and 1 <= rank <= MAX_RANK else UNRANKED
 
 
-def _key(call: dict[str, Any]) -> str:
+def _key(call: dict[str, Any], verified_scope: dict[str, Any] | None = None) -> str:
+    """The per-target slot a call waits for. Given the verified scope, as execute_many gives it, a cloud-audit call's
+    is the host the scope lists for its subject, the one run.execute sets as its target (run.cloud_target), never the
+    target its caller sent."""
+    if verified_scope is not None:
+        call = run.cloud_target(call, verified_scope)
     if call.get("lane") == osint.LANE:
         # A lookup has no target, and its lane's lock lets one holder ask a source at a time, so its slot is per source.
         return f"osint:{call.get('tool', '')}"
@@ -221,12 +232,13 @@ def _name_missing(result: run.Result) -> None:
     """Fill what a raised call leaves out of the three words run.write_record's chain entry names, so the entry is
     written. Failed before: with no target or no lane the record was sealed, the entry raised KeyError and `raised`
     swallowed it, so a sealed record stood with no `call` entry, in every lane but osint; with no tool neither was
-    written. A word that is there but is no text stays as the call gave it, so what was asked is not lost. A call of the
-    lane that reads binaries names one by its SHA-256 and has no target to leave out: its entry names the binary."""
-    named = result.call.get("artifact")
-    binary = result.call.get("lane") == profile.ARTIFACT_LANE and isinstance(named, str) and artifacts.SHA256.fullmatch(named) is not None
+    written. A word that is there but is no text stays as the call gave it, so what was asked is not lost. A call of a
+    lane that reads a listed file (profile.FILE_LANES) names it by its SHA-256 and has no target to leave out: its entry names the file."""
+    lane = result.call.get("lane")
+    named = result.call.get(profile.FILE_LANES[lane]) if isinstance(lane, str) and lane in profile.FILE_LANES else None
+    on_a_file = isinstance(named, str) and artifacts.SHA256.fullmatch(named) is not None
     for part, word in MISSING_PARTS.items():
-        if part == "target" and binary and "target" not in result.call:
+        if part == "target" and on_a_file and "target" not in result.call:
             continue
         if result.call.get(part) in (None, ""):
             result.call[part] = word
@@ -660,12 +672,13 @@ def execute_many(
         return _raised(call, exc, latest())
 
     def one(call: dict[str, Any], n: int, call_id: str | None) -> run.Result | osint.Result:
+        call = run.cloud_target(call, verified_scope)  # a cloud call's subject's host from here on: its slot, result, record and chain entry
         # An id is passed on only when the caller gave one, so a run without call_ids calls each lane as it always did.
         given: dict[str, Any] = {"at_decoy": lambda: at_decoy(str(call.get("lane", "")), n), **({} if call_id is None else {"call_id": call_id})}
         if _sound_run(call) is None:
             return run.Result("refused", dict(call), reasons=[MALFORMED_RUN_REASON], failure_class=failure.INFRA_FATAL)
         with guard:
-            slot = limits[_key(call)]
+            slot = limits[_key(call, verified_scope)]
         approval_doc = call.get("approval")
         check = lane_stopped(str(call.get("lane", "")))
         # With a hold given, a call that finds its target's slot taken notes that it waited; with none, it waits as before.
@@ -782,7 +795,7 @@ def execute_many(
             # The run already stopped for another reason; what follows is not a target's doing.
             return
         with guard:
-            refusals.append({"call": n, "lane": result.call.get("lane"), "tool": result.call.get("tool"), "target": loot.entry_text(result.call, "target"), "reasons": loot.withhold(result.reasons, result.call)})
+            refusals.append({"call": n, "lane": result.call.get("lane"), "tool": result.call.get("tool"), "target": loot.entry_text(result.call, "target"), "reasons": loot.withhold(result.reasons, result.call), **_asked_for(result.call)})
             if len(refusals) < PAUSE_AFTER_REFUSALS or paused:
                 return
             why = f"{PAUSED}: the gate refused or withheld {len(refusals)} of this run's calls; read the reasons with knight audit attempts, then acknowledge the pause with knight audit acknowledge or start a new run"

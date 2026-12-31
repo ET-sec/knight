@@ -292,7 +292,7 @@ def test_sarif_reads_the_by_design_table_of_the_models_renderer(home, signed):
     # table /1 to /4 printed for a model of one of them.
     scan()
     for renderer in ("knight.report/3", "knight.report/5", "knight.report/6", "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10",
-                     "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/14", "knight.report/15", "knight.report/16", "knight.report/17", "knight.report/18"):
+                     "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/14", "knight.report/15", "knight.report/16", "knight.report/17", "knight.report/18", "knight.report/19"):
         model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer)
         rows, sha = report.by_design(renderer)
         design = [r for r in coverage_results(sarif().document(model, scope.verify(*signed))) if r["kind"] == "notApplicable"]
@@ -754,7 +754,7 @@ def test_the_vendored_schema_carries_its_license():
 
 
 # --- A finding ZAP's active scan reported -----------------------------------------
-# SARIF names rules for ZAP's baseline alone (reanchor Q8), so a verified or inconclusive active finding is left out of the
+# SARIF names rules for ZAP's baseline alone, so a verified or inconclusive active finding is left out of the
 # document, and one coverage result in fixed text says findings were left out; document() and knight ci still run. The
 # first round gave the active scan rule ids of its own; these tests failed against that.
 
@@ -1227,6 +1227,34 @@ def test_an_mcp_not_judged_fingerprint_holds_fixed_identifiers_and_no_error_cate
     text = json.dumps(doc)
     for value in ("server_startup", "server_http_error", "the server answered inspect with an error", "the server lists no tools"):
         assert value not in text and hashlib.sha256(value.encode()).hexdigest() not in text, value
+
+
+# A nuclei call whose target left some checks unanswered is a coverage result of its own that names the scope
+# target. Failed before: section 7 held no such line.
+def test_a_target_not_fully_tested_is_a_coverage_result_that_names_it_and_no_count(verified, home):
+    from test_report import nuclei_scan
+
+    entry = nuclei_scan("n1", {"asked": 1300, "unanswered": 1}, profile="kev-verify")
+    doc = mcp_document(verified)
+    (r,) = mcp_results(doc, entry)
+    assert r["ruleId"] == "knight/coverage/not_whole" and (r["kind"], r["level"]) == ("open", "none")
+    assert r["locations"] == [{"logicalLocations": [{"fullyQualifiedName": "juice-shop.lab.test", "kind": "resource"}]}]
+    assert r["message"]["text"] == sarif().COVERAGE_TEXT["not_whole"]
+    # The same gap whatever the count, so a second run with another is the same alert.
+    gap = {"rule": "knight/coverage/not_whole", "target": "juice-shop.lab.test", "names": ["infra", "nuclei", "kev-verify"],
+           "status": "Not fully tested: ", "reason_codes": []}
+    assert r["partialFingerprints"]["knight/primary/v1"] == sarif()._sha256(gap)
+    assert [f"{list(e.absolute_path)}: {e.message}" for e in validator().iter_errors(doc)] == []
+
+
+def test_a_recording_is_filed_as_no_test_of_its_target_and_never_as_an_open_gap():
+    # Failed before, since section 7 had no such line. The target's own line says what is still open.
+    design = report.by_design(report.RENDERER)
+    d = {"status": "done", "lane": "capture", "tool": "tshark", "target": "10.20.0.5", "record_sha256": "a" * 64}
+    entry = {"seq": 3, "hash": "c" * 64, "kind": "call", "data": d}
+    (line,) = report._recorded(report._Chain([entry]), [(entry, d, {"capture": {"ended": "duration"}, "captures": [{"packets": 0}]})])
+    got = sarif()._coverage({"targets": ["10.20.0.0/24"]}, line, {3: d}, design)
+    assert (got["ruleId"], got["kind"]) == ("knight/coverage/recorded", "notApplicable"), got
 
 
 # --- An AI endpoint's "Not judged" line is a coverage result of its own ---

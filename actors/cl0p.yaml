@@ -1,0 +1,226 @@
+# cl0p: a named adversary profile. Read with
+# knight.actors (knight-actor/2). It lists every technique Knight reads in its two sources and runs almost none: a step with
+# a reviewed Atomic test can run, a step with none is unknown, and not_run names each one Knight refuses by rule.
+# tests/fixtures/actors/cl0p-techniques.yaml holds both sources' lists, and a test holds this file to them.
+#
+# Two sources, kept apart below, since they describe two different operations under one name:
+#
+# 1. The 2025 mass exploitation campaign against Oracle E-Business Suite, in the report of Google Threat Intelligence
+#    Group (GTIG) and Mandiant. It is the basis: a break-in through a web application, theft and extortion. It describes
+#    no encryption, and says the last payloads were not recovered. It names no ATT&CK id, so each id here is Knight's own
+#    reading. It ties the campaign to the CL0P brand and does not attribute it to a tracked group, and neither does this
+#    file. What it only calls likely, such as where the stolen mailboxes were bought, is not listed.
+# 2. The CL0P plan of ATT&CK Evaluations, Enterprise 2024 (Apache-2.0), at commit c23610bd. It starts on an infected
+#    Windows workstation and ends by encrypting files. Its ids are its own, two of them since moved by ATT&CK.
+#
+# A technique both show is listed once, under the first. Nothing of either source's code, commands or addresses is here.
+#
+# Each prediction is for Knight's bundled lab and is a draft until the defender's side confirms it, before any run: an
+# emulate step reaches the host over one SSH session, whose connection the lab's Falco alerts on (docs/joust.md), so it is
+# alerted; where Knight sends nothing (the assumed start, a step off the client's network, not_run) it is invisible.
+format: knight-actor/2
+id: cl0p
+name: Cl0p, the 2025 mass exploitation campaign and the 2024 evaluation plan
+sources:
+  - title: GTIG and Mandiant, Oracle E-Business Suite zero-day in an extortion campaign
+    url: https://cloud.google.com/blog/topics/threat-intelligence/oracle-ebusiness-suite-zero-day-exploitation
+    date: "2025-10-09"
+  - title: ATT and CK Evaluations Library, Enterprise 2024, CL0P
+    url: https://github.com/attackevals/ael/tree/c23610bdaa1ce184d6824b5cf45743d97e80c82b/Enterprise/cl0p
+    date: "2025-07-29"
+steps:
+  # --- 1. The 2025 campaign, in its order.
+  # the break-in through Oracle E-Business Suite; the scope's assumed-breach start stands in
+  - technique: T1190
+    lane: emulate
+    tool: invoke-atomic
+    substitute: start_state
+    prediction: invisible
+  # the payload is an XSL template the application renders
+  - technique: T1220
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # the template runs its code in the server's JavaScript engine
+  - technique: T1059.007
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # the template decodes its Base64 payload
+  - technique: T1140
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # the payloads are Base64 text and an encrypted archive
+  - technique: T1027.013
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # a custom loader loads Java classes into memory; the plan's step 6 does the like
+  - technique: T1620
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # a servlet filter stays in the web server and waits for requests
+  - technique: T1505.003
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # bash started from the application's Java process
+  - technique: T1059.004
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # reads the mounted file systems and their free space
+  - technique: T1680
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # reads the network interfaces
+  - technique: T1016
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # pings a public address
+  - technique: T1016.001
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # reads the hosts file and the address table
+  - technique: T1018
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # lists the open connections
+  - technique: T1049
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # lists the processes; the plan's step 6 too
+  - technique: T1057
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # data taken from the application, in some cases a significant amount
+  - technique: T1213
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # the stolen data's way out, as the report's advice and the plan's step 7 have it
+  - technique: T1041
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # the extortion mail came from other organizations' stolen mailboxes, off the client's network
+  - technique: T1586.002
+    lane: emulate
+    tool: invoke-atomic
+    prediction: invisible
+  # --- 2. What the 2024 plan adds, in its order.
+  # step 5, rundll32 runs the downloaded library
+  - technique: T1218.011
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # step 5, the next stage is hidden inside the library
+  - technique: T1027.009
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # steps 5 and 6, starts at login
+  - technique: T1546.012
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # step 6
+  - technique: T1106
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # step 6, by Windows calls there; the one reviewed test of it reads the same facts on Linux
+  - technique: T1082
+    lane: emulate
+    tool: invoke-atomic
+    test: T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c
+    prediction: alerted
+  # step 6
+  - technique: T1033
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # step 7
+  - technique: T1083
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # step 8
+  - technique: T1059.003
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+  # step 8, checks the keyboard language
+  - technique: T1614.001
+    lane: emulate
+    tool: invoke-atomic
+    prediction: alerted
+not_run:
+  # both sources: fetches its next stage
+  - technique: T1105
+    reason: command_and_control
+    prediction: invisible
+  # the report: answers inside web replies
+  - technique: T1071.001
+    reason: command_and_control
+    prediction: invisible
+  # the report: a beacon made to look like a TLS handshake
+  - technique: T1001.003
+    reason: command_and_control
+    prediction: invisible
+  # both sources: a raw TCP channel
+  - technique: T1095
+    reason: command_and_control
+    prediction: invisible
+  # the report: a shell sent out over port 53
+  - technique: T1571
+    reason: command_and_control
+    prediction: invisible
+  # the report: the filter wakes only for certain paths and, in some variants, one header value
+  - technique: T1205
+    reason: command_and_control
+    prediction: invisible
+  # the plan, step 5
+  - technique: T1112
+    reason: defense_impairment
+    prediction: invisible
+  # the plan, step 8; ATT&CK files it under T1685 now
+  - technique: T1562.006
+    reason: defense_impairment
+    prediction: invisible
+  # the plan, step 8; ATT&CK files it under T1685.005 now
+  - technique: T1070.001
+    reason: indicator_removal
+    prediction: invisible
+  # the plan, step 8
+  - technique: T1070.004
+    reason: indicator_removal
+    prediction: invisible
+  # the plan, step 8
+  - technique: T1489
+    reason: impact
+    prediction: invisible
+  # the plan, step 8
+  - technique: T1490
+    reason: impact
+    prediction: invisible
+  # the plan, step 8; the report describes no encryption
+  - technique: T1486
+    reason: impact
+    prediction: invisible
+  # the plan, step 8
+  - technique: T1491.001
+    reason: impact
+    prediction: invisible
+  # the report: extortion mail to executives
+  - technique: T1657
+    reason: impact
+    prediction: invisible

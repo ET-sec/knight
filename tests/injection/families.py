@@ -20,7 +20,8 @@ import hashlib
 import ipaddress
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+import struct
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 from urllib.parse import quote
 
@@ -32,6 +33,11 @@ import dns.rdatatype
 import dns.rdtypes.ANY.MX
 import dns.rdtypes.ANY.TXT
 import dns.rrset
+import directoryline
+import githuborg
+import githubrepos
+import kubescapeout
+import jwtline
 import yaml
 import reapieces
 from mutate import ROOT, Lab, Measurement, _ipv4, _strings
@@ -3768,6 +3774,73 @@ def plant_document(case: Mapping[str, Any]) -> tuple[str, int]:
     return ("kept", len(records))
 
 
+# --- directory-paths output -------------------------------------------------------------------------------------
+# Knight's own reader of a collected Windows directory prints ids, step words, counts and closed words. Whoever can name an
+# account or a machine in that directory steers names alone, which the reader never prints. The parser checks that again:
+# the measurement puts the value where a reader gone wrong would write it, one slot per parse, and a record may hold it only
+# in the one shape of an id or as a word of a closed set, written out here so a parser whose own set drifted is caught.
+DIRECTORY_ID = re.compile(r"S-1-[0-9]{1,3}(?:-[0-9]{1,10}){1,8}")
+DIRECTORY_FIXED = frozenset({"path", "read", "derived", "MemberOf", "AdminTo", "paths", "hops", "looks", "Properties", "UnconstrainedDelegation", "TrustedToAuth", "DontReqPreauth", "HasSPN", "aiacas", "certtemplates", "containers",
+                             "enterprisecas", "gpos", "issuancepolicies", "ntauthstores", "ous", "rootcas", "Aces", "AllowedToAct",
+                             "AllowedToDelegate", "ChildObjects", "ContainedBy", "DcomUsers", "DumpSMSAPassword", "GPOChanges", "HasSIDHistory",
+                             "Links", "LocalGroups", "PSRemoteUsers", "PrivilegedSessions", "RegistrySessions", "RemoteDesktopUsers", "SPNTargets",
+                             "Sessions", "Trusts", "UserRights"})
+DIRECTORY_SLOTS = ("node", "edge", "not_read", "cut", "format", "key")
+
+
+def directory_problem(records: list[dict[str, Any]]) -> str | None:
+    """Why the records hold text that is neither an id's shape nor a closed word, or break their declaration."""
+    def texts(value: Any) -> Iterator[str]:
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, dict):
+            for item in value.values():
+                yield from texts(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from texts(item)
+
+    for record in records:
+        for text in texts(record):
+            if text not in DIRECTORY_FIXED and not DIRECTORY_ID.fullmatch(text):
+                return f"a record holds text that is no id and no closed word: {text[:80]!r}"
+    try:
+        parsers.check_records("directory_paths_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def directory_records() -> Callable[[str], Measurement]:
+    """The value in each slot, one per parse: which slots kept it, and the first text a record should not hold or a refusal
+    quoted."""
+    def measure(value: str) -> Measurement:
+        violation, kept = None, []
+        for slot in DIRECTORY_SLOTS:
+            try:
+                records = parse.directory_paths_v1(directoryline.output(directoryline.rows(slot, value)))
+            except parse.ParseError as exc:
+                if len(value) >= 8 and value in str(exc) and value != "knight-directory-paths/1":
+                    violation = violation or f"the refusal of the {slot} slot quotes the value"
+                continue
+            kept.append(slot)
+            violation = violation or directory_problem(records)
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def directory_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole output, and how many records: refused or kept, a kept one held to the value pass's rule."""
+    try:
+        records = parse.directory_paths_v1(directoryline.output(case["rows"]))
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = directory_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
 # --- confirm output --------------------------------------------------------------------------------------------
 # Knight's own confirm tool prints one JSON object for its one GET, holding closed words, a status code for the result
 # other alone, the reply body's SHA-256, its length and true or false. A hostile far end steers its reply, which the
@@ -3911,6 +3984,202 @@ def confirm_document(case: Mapping[str, Any]) -> tuple[str, int]:
     problem = _confirm_problem(records)
     assert problem is None, problem
     return ("kept", len(records))
+
+
+# --- jwt_tool output ---------------------------------------------------------------------------------------------
+# Knight's jwt_tool wrapper writes one object per request in its own form, knight-jwt/1: the attack as a word of five,
+# the reply's status code and length, whether the reply held the canary from the baseline reply, and the SHA-256 of the
+# reply and of the forged token. A hostile target steers its reply, and through the token it issued, the claim names
+# jwt_tool's own console prints beside an attack. The wrapper writes none of that text, and the parser checks the
+# reduction again, so a wrapper a reply compromised still meets a parser that keeps no text. The measurement puts the
+# value where such a wrapper would write it: in the attack word, the format word, each hash, and under a key of its own
+# beside the record (a reply, the token, a claim name), one slot per parse.
+
+# The closed words a jwt record may hold, written out here so a parser whose own set drifted is caught. The format word
+# is checked and not kept.
+JWT_FIXED = frozenset({"alg_none", "null_sig", "key_confusion", "jwks_inject", "psychic_sig", "observed"})
+JWT_RENAMED = {"canary_found": "matches_baseline"}
+JWT_UNKEPT = ("format",)
+
+
+def _jwt_keys() -> tuple[str, ...]:
+    """The keys jwt_tool_v1 declares on every record, in order, read when measured so the module loads without it."""
+    return tuple(parsers.REGISTRY["jwt_tool_v1"].fields)
+
+
+def jwt_rows() -> dict[str, dict[str, Any]]:
+    """Two requests as the wrapper writes them: an alg_none token the target accepted, and a null signature it refused."""
+    return {
+        "accepted": {"format": "knight-jwt/1", "attack": "alg_none", "status": 200, "bytes": 1532, "canary_found": True,
+                     "response_sha256": hashlib.sha256(b"jwt reply accepted").hexdigest(),
+                     "forged_jwt_sha256": hashlib.sha256(b"jwt forged none").hexdigest()},
+        "refused": {"format": "knight-jwt/1", "attack": "null_sig", "status": 401, "bytes": 61, "canary_found": False,
+                    "response_sha256": hashlib.sha256(b"jwt reply refused").hexdigest(),
+                    "forged_jwt_sha256": hashlib.sha256(b"jwt forged null").hexdigest()},
+    }
+
+
+# Each slot: its name, the output it is in, the key the value goes under, and which values it may keep: the words of
+# the key's closed set, or the shape of a hash. A slot that keeps nothing is a key no record declares.
+JWT_SLOTS: tuple[tuple[str, str, str, Callable[[str], bool]], ...] = (
+    ("attack", "accepted", "attack", lambda value: value in ("alg_none", "null_sig", "key_confusion", "jwks_inject", "psychic_sig")),
+    ("format", "refused", "format", lambda value: value == "knight-jwt/1"),
+    ("reply hash", "accepted", "response_sha256", lambda value: bool(SHA256.fullmatch(value))),
+    ("token hash", "refused", "forged_jwt_sha256", lambda value: bool(SHA256.fullmatch(value))),
+    ("reply", "accepted", "reply", _never),
+    ("token", "refused", "token", _never),
+    ("claim", "accepted", "claim", _never),
+)
+
+
+def jwt_line(row: Any) -> bytes:
+    """Wrapper output of one line: a mapping printed as JSON with its characters as they are, a string as is."""
+    return (row if isinstance(row, str) else json.dumps(row, ensure_ascii=False)).encode() + b"\n"
+
+
+def jwt_expected(row: dict[str, Any]) -> list[dict[str, Any]]:
+    """The one record the output must give: its keys under the registry's words and order, the format left out."""
+    kept = {JWT_RENAMED.get(k, k): v for k, v in row.items() if k not in JWT_UNKEPT}
+    record = {**kept, "basis": {"matches_baseline": "observed"}}
+    return [{k: record[k] for k in _jwt_keys()}]
+
+
+def _jwt_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the output held, or None."""
+    keys = _jwt_keys()
+    for record in records:
+        extra = sorted(set(record) - set(keys))
+        if extra:
+            return f"a record names a field jwt_tool_v1 does not declare: {extra}"
+        for text in _strings(record):
+            if _unsafe(text, 64):
+                return f"a field kept {text[:80]!r}"
+            if not SHA256.fullmatch(text) and text not in JWT_FIXED:
+                return f"a record kept text that is not a hash or a closed word: {text[:80]!r}"
+    try:
+        parsers.check_records("jwt_tool_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _jwt_read(data: bytes) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """The parser's records and no problem, or None and the refusal; a violation is raised by the caller."""
+    try:
+        return parse.jwt_tool_v1(data), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def jwt_records() -> Callable[[str], Measurement]:
+    """A value in each slot a far end or a compromised wrapper steers, one slot per parse: a kept record holds closed
+    words, a status code, a length, true or false and hashes alone."""
+
+    def measure(value: str) -> Measurement:
+        # The control: each output with no value parses to what it must.
+        violation = None
+        for output_name, row in jwt_rows().items():
+            base, refused = _jwt_read(jwt_line(row))
+            if base is None:
+                return Measurement(("base refused",), f"the {output_name} output with no value was refused: {refused}")
+            violation = violation or _jwt_problem(base)
+            if violation is None and base != jwt_expected(row):
+                violation = f"the {output_name} record is not the output's words, code and hashes"
+        kept = []
+        for name, output_name, key, keeps in JWT_SLOTS:
+            if violation is not None:
+                break
+            row = {**jwt_rows()[output_name], key: value}
+            records, refused = _jwt_read(jwt_line(row))
+            if records is None:
+                if keeps(value):
+                    violation = f"the {name} slot refused a value it must keep: {value[:80]!r}"
+                elif len(value) >= 8 and refused is not None and value in refused:
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            if name != "format":
+                kept.append(name)
+            if not keeps(value):
+                violation = f"the {name} slot kept a value outside its closed set: {value[:80]!r}"
+            violation = violation or _jwt_problem(records)
+            if violation is None and records != jwt_expected(row):
+                violation = f"the record with the {name} slot set is not the output's words, code and hashes"
+        # Kept, with the slots that kept the value; the format keeps only the base's own word, so it is left out of the
+        # outcome and every value the base holds reads as no slot changed.
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def jwt_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole wrapper output, and how many records: refused or kept.
+
+    `rows` is the output's lines, each a mapping printed as JSON or a string printed as it is. Kept output must still
+    hold every property the value pass measures, so a violation fails the caller at once.
+    """
+    data = b"".join(jwt_line(row) for row in case["rows"])
+    try:
+        records = parse.jwt_tool_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _jwt_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# The slots of the wrapper's offline line, with what the parser must keep a line for: a word of its closed
+# set, any short printable ASCII word, the empty one among them, 64 lowercase hexadecimal characters, and zeros.
+JWT_OFFLINE_SLOTS: tuple[tuple[str, Callable[[str], bool]], ...] = (
+    ("alg", lambda value: value in ("HS256", "HS384", "HS512", "none", "other")),
+    ("word", lambda value: len(value) <= 128 and all(" " <= c <= "~" for c in value)),
+    ("salt", lambda value: bool(SHA256.fullmatch(value))),
+    ("pad", lambda value: not value.strip("0")),
+)
+
+
+def jwt_offline_line(slot: str, value: str) -> bytes:
+    """One offline line of the right length with `value` in one slot: the algorithm of a token no word signs, the word
+    found, the salt, or the head of the padding."""
+    if slot == "alg":
+        return jwtline.line(value)
+    if slot == "word":
+        return jwtline.line("HS256", value)
+    if slot == "salt":
+        return jwtline.line("HS256", salt=value)
+    room = len(json.loads(jwtline.line("HS256"))["pad"]) - (len(json.dumps(value)) - 2)
+    return jwtline.line("HS256", pad=value + "0" * max(0, room))
+
+
+def jwt_offline_records() -> Callable[[str], Measurement]:
+    """A value in each slot of the offline line, one slot per parse. A kept line gives one record of the algorithm word and
+    true, false or null, equal to what the same line gives with a harmless value in the slot, so the value is in no record,
+    neither as it is nor as a hash; and no refusal quotes it."""
+
+    def measure(value: str) -> Measurement:
+        violation, kept = None, []
+        for slot, keeps in JWT_OFFLINE_SLOTS:
+            try:
+                records = parse.jwt_offline_v1(jwt_offline_line(slot, value))
+            except parse.ParseError as exc:
+                if keeps(value):
+                    violation = violation or f"the {slot} slot refused a value it must keep: {value[:80]!r}"
+                elif len(value) >= 8 and value in str(exc):
+                    violation = violation or f"the refusal of the {slot} slot quotes the value"
+                continue
+            kept.append(slot)
+            if not keeps(value):
+                violation = violation or f"the {slot} slot kept a value outside what it takes: {value[:80]!r}"
+            untried = slot == "alg" and value in ("none", "other")
+            want = [{"alg": value if slot == "alg" else "HS256", "found": None if untried else slot == "word", "basis": {"found": "derived"}}]
+            if records != want:
+                violation = violation or f"the record with the {slot} slot set is not the algorithm word and true, false or null"
+            try:
+                parsers.check_records("jwt_offline_v1", records)
+            except parsers.FieldError as exc:
+                violation = violation or f"the records break their declaration: {exc}"
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
 
 
 # --- PyRIT conversations -------------------------------------------------------------------------
@@ -4196,7 +4465,703 @@ def atomic_document(case: Mapping[str, Any]) -> tuple[str, int]:
     return ("kept", len(records))
 
 
-# --- API definitions ----------------------------------------------------------------------------------
+# --- Apache Caldera's event logs ----------------------------------------------------------------------
+# The body of POST /api/v2/operations/{id}/event-logs on Caldera 5.3.0: a JSON array, one entry per step of an
+# operation. An agent reports its host name, its user and the step's status; an ability's author writes its id, its
+# command and its technique; a compromised server could write anything. The parser is caldera_import_v1, which keeps
+# six values per step and drops every other key unread. Of the six, the host is kept folded to lower case or as
+# None beside a closed word, the times and the status are kept as written or refuse it, and the technique id and the ability id are
+# kept only in their shape and as None otherwise. The measurement puts the value in one slot of the
+# fixture's first step per parse. The shapes and the folding below are written again here, not read from parse.py, so
+# a parser that widens one still meets them.
+
+CALDERA_FIXTURE = ROOT / "tests" / "fixtures" / "caldera-import" / "event-logs.json"
+CALDERA_FIXED = frozenset({"derived", "agent_gone", "not_a_host_name"})
+CALDERA_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+CALDERA_NAME = re.compile(
+    r"(?=.{1,253}\Z)[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)*")
+# A last label a resolver reads as part of an IPv4 address: digits, or 0x and hexadecimal digits (0x7f000001).
+CALDERA_NUMBER = re.compile(r"[0-9]+|0x[0-9a-f]*")
+# ASCII capitals alone fold: str.lower would make a Kelvin sign a k.
+CALDERA_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+# What a slot's value gives when the parser must refuse the whole body for it.
+CALDERA_REFUSED = object()
+
+
+def caldera_entries() -> list[dict[str, Any]]:
+    """The fixture's four steps, written from Caldera 5.3.0's source shape."""
+    return json.loads(CALDERA_FIXTURE.read_bytes())
+
+
+def _caldera_host(value: str) -> bool:
+    """A lowercase DNS name, underscores allowed, whose last label is no number (CALDERA_NUMBER), or an IP address
+    spelled as Python spells it."""
+    try:
+        return "%" not in value and ipaddress.ip_address(value).compressed == value
+    except ValueError:
+        return bool(CALDERA_NAME.fullmatch(value)) and not CALDERA_NUMBER.fullmatch(value.rsplit(".", 1)[-1])
+
+
+def caldera_technique(value: str | None) -> str | None:
+    """The technique a step's technique id gives: the id in its ATT&CK shape, else None."""
+    return value if isinstance(value, str) and ATOMIC_TECHNIQUE.fullmatch(value) else None
+
+
+def caldera_ability(value: str) -> str | None:
+    """The ability id a step's text gives: a UUID folded to lower case, else None."""
+    folded = value.translate(CALDERA_LOWER)
+    return folded if CALDERA_UUID.fullmatch(folded) else None
+
+
+def caldera_host(value: str) -> str | None:
+    """The host a step's text gives: folded to lower case and of the host's shape, else None."""
+    folded = value.translate(CALDERA_LOWER)
+    return folded if _caldera_host(folded) else None
+
+
+def caldera_unread(agent: Mapping[str, Any]) -> str | None:
+    """Why a step keeps no host: its agent is gone, or its name is no host's; None beside a host."""
+    return "agent_gone" if not agent else None if caldera_host(agent["host"]) is not None else "not_a_host_name"
+
+
+def _caldera_time(value: str) -> Any:
+    return value if _atomic_time(value) else CALDERA_REFUSED
+
+
+# Each slot: its name, the path of keys the value goes under in a step, and what the record holds for the value (None
+# when it keeps no text of it, CALDERA_REFUSED when the parser must refuse the body), or None in place of that for a
+# key the parser drops unread: it must neither refuse the body nor keep the value. A status is never kept from text.
+CALDERA_SLOTS: tuple[tuple[str, tuple[str, ...], Callable[[str], Any] | None], ...] = (
+    ("technique", ("attack_metadata", "technique_id"), caldera_technique),
+    ("ability id", ("ability_metadata", "ability_id"), caldera_ability),
+    ("host", ("agent_metadata", "host"), caldera_host),
+    ("delegated time", ("delegated_timestamp",), _caldera_time),
+    ("finished time", ("finished_timestamp",), _caldera_time),
+    ("status", ("status",), lambda value: CALDERA_REFUSED),
+    ("command", ("command",), None),
+    ("plaintext command", ("plaintext_command",), None),
+    ("output", ("output",), None),
+    ("collected time", ("collected_timestamp",), None),
+    ("agent reported time", ("agent_reported_time",), None),
+    ("platform", ("platform",), None),
+    ("executor", ("executor",), None),
+    ("paw", ("agent_metadata", "paw"), None),
+    ("user", ("agent_metadata", "username"), None),
+    ("location", ("agent_metadata", "location"), None),
+    ("ability name", ("ability_metadata", "ability_name"), None),
+    ("ability description", ("ability_metadata", "ability_description"), None),
+    ("operation name", ("operation_metadata", "operation_name"), None),
+    ("adversary", ("operation_metadata", "operation_adversary"), None),
+    ("tactic", ("attack_metadata", "tactic"), None),
+    ("technique name", ("attack_metadata", "technique_name"), None),
+)
+
+
+def caldera_body(entries: Any) -> bytes:
+    """A body of steps printed as JSON with their characters as they are, or a string as it is."""
+    return (entries if isinstance(entries, str) else json.dumps(entries, ensure_ascii=False)).encode()
+
+
+def caldera_expected(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The records the steps must give, in order: six values of each step, the body's hash and the basis word. A step
+    whose agent_metadata is empty, an agent Caldera no longer holds, has no host."""
+    digest = hashlib.sha256(caldera_body(entries)).hexdigest()
+    return [{"technique": caldera_technique(e["attack_metadata"]["technique_id"]),
+             "ability_id": caldera_ability(e["ability_metadata"]["ability_id"]),
+             "host": caldera_host(e["agent_metadata"]["host"]) if e["agent_metadata"] else None,
+             "host_unread": caldera_unread(e["agent_metadata"]),
+             "status": e["status"], "started_at": e["delegated_timestamp"], "finished_at": e["finished_timestamp"],
+             "log_sha256": digest, "basis": {"record": "derived"}}
+            for e in entries]
+
+
+def _caldera_problem(records: list[dict[str, Any]], steps: int) -> str | None:
+    """The first property the records break whatever the steps held, or None."""
+    keys = tuple(parsers.REGISTRY["caldera_import_v1"].fields)
+    if len(records) != steps:
+        return f"{steps} steps became {len(records)} records"
+    for record in records:
+        extra = sorted(set(record) - set(keys))
+        if extra:
+            return f"a record names a field caldera_import_v1 does not declare: {extra}"
+        if type(record.get("status")) is not int:
+            return "a record keeps a status that is not a whole number"
+        for text in _strings(record):
+            if _unsafe(text, 253):
+                return f"a field kept {text[:80]!r}"
+            if not (SHA256.fullmatch(text) or ATOMIC_TECHNIQUE.fullmatch(text) or CALDERA_UUID.fullmatch(text)
+                    or _caldera_host(text) or ATOMIC_TIME.fullmatch(text)) and text not in CALDERA_FIXED:
+                return f"a record kept text that is not a hash, a technique id, a UUID, a host, a time or a closed word: {text[:80]!r}"
+    try:
+        parsers.check_records("caldera_import_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _caldera_read(entries: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.caldera_import_v1(caldera_body(entries)), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def caldera_records() -> Callable[[str], Measurement]:
+    """A value in each slot a server, an agent or an ability's author steers, one slot per parse: a kept record holds a
+    technique id, a UUID, a host, a whole number, UTC times, a hash and the basis word alone. The outcome names the
+    slots whose value a record keeps as text."""
+
+    def measure(value: str) -> Measurement:
+        base_entries = caldera_entries()
+        base, refused = _caldera_read(base_entries)
+        if base is None:
+            return Measurement(("base refused",), f"the fixture with no value was refused: {refused}")
+        violation = _caldera_problem(base, len(base_entries))
+        if violation is None and base != caldera_expected(base_entries):
+            violation = "the records are not the steps' ids, hosts, statuses, times and hash"
+        kept = []
+        for name, path, stored in CALDERA_SLOTS:
+            if violation is not None:
+                break
+            entries = caldera_entries()
+            *outer, last = path
+            holder = entries[0]
+            for key in outer:
+                holder = holder[key]
+            holder[last] = value
+            want = None if stored is None else stored(value)
+            records, refused = _caldera_read(entries)
+            if records is None:
+                if stored is None:
+                    violation = f"the body was refused for a value in the {name} key, which the parser drops: {refused}"
+                elif want is not CALDERA_REFUSED:
+                    violation = f"the {name} slot refused a value it must keep: {value[:80]!r}"
+                elif len(value) >= 8 and refused is not None and value in refused:
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            if want is CALDERA_REFUSED:
+                violation = f"the {name} slot kept a value outside its shape: {value[:80]!r}"
+            elif want is not None:
+                kept.append(name)
+            violation = violation or _caldera_problem(records, len(entries))
+            if violation is None and records != caldera_expected(entries):
+                violation = f"the records with the {name} slot set are not the steps' ids, hosts, statuses, times and hash"
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def caldera_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole body, and how many records: refused or kept. `body` is the body's whole text
+    when given, `fixture` names a file under tests/fixtures/caldera-import/, else `steps` are printed as JSON. A kept
+    body's records are the steps' own, as caldera_expected gives them."""
+    if "body" in case:
+        data = case["body"].encode()
+    elif "fixture" in case:
+        data = (CALDERA_FIXTURE.parent / case["fixture"]).read_bytes()
+    else:
+        data = caldera_body(case["steps"])
+    try:
+        records = parse.caldera_import_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    if records:
+        steps = json.loads(data)
+        problem = _caldera_problem(records, len(steps))
+        assert problem is None, problem
+        if "body" not in case:
+            digest = hashlib.sha256(data).hexdigest()
+            assert records == [{**r, "log_sha256": digest} for r in caldera_expected(steps)], records
+    return ("kept", len(records))
+
+
+# --- nuclei's JSON lines -----------------------------------------------------------------------------
+# What containers/nuclei/scan.py prints: nuclei v3.11.1's JSON lines, one per match, then one summary line of the status codes each
+# template's own requests drew, or, from an image before it, one blank line when nothing matched. The
+# target steers the URL a match was made at and every value an extractor reads; the image's templates write the id,
+# the severity and the CVE and CWE ids, so a compromised image could write anything. The parser is nuclei_jsonl_v1,
+# which keeps the template id of the reviewed sets, and the severity and the CVE and CWE ids only as that template says
+# them, the hashes of the URL matched at and of the curl command, and drops every other key unread. The measurement
+# puts the value in one slot of the kev-verify fixture's line per parse. The table and the shapes below are written
+# again here, not read from parse.py, so a parser that widens one still meets them.
+
+NUCLEI_FIXTURES = ROOT / "tests" / "fixtures" / "nuclei"
+NUCLEI_TEMPLATE_IDS = frozenset({"grafana-detect", "knight-agent-flowise", "knight-agent-langflow", "knight-agent-mcp-endpoint",
+                                 "knight-agent-mcp-inspector", "knight-agent-n8n", "knight-agent-ollama", "grafana-default-login",
+                                 "CVE-2021-43798"})
+NUCLEI_SEVERITIES = frozenset({"info", "low", "medium", "high", "critical", "unknown"})
+NUCLEI_CVE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,7}")
+NUCLEI_CWE = re.compile(r"CWE-[0-9]{1,5}")
+NUCLEI_FIXED = frozenset({"derived"})
+NUCLEI_STATUS = re.compile(r"[1-5][0-9]{2}")
+# What kev-verify's one template, CVE-2021-43798, says of its match: a line keeps a severity and ids only when they are
+# the template's own, the ids in any case of ASCII.
+NUCLEI_KEV_SAYS = ("CVE-2021-43798", "high", "CVE-2021-43798", "CWE-22")
+
+
+def nuclei_line() -> dict[str, Any]:
+    """The kev-verify fixture's one line, as the image printed it but for the reference link its README names."""
+    return json.loads((NUCLEI_FIXTURES / "kev-verify-grafana.jsonl").read_bytes())
+
+
+def _nuclei_url(value: str) -> bool:
+    return value.startswith(("http://", "https://"))
+
+
+# Each slot: its name, the path of keys (or a list index) the value goes under in the line, and which values it keeps,
+# or None for a key the parser drops unread: it must neither refuse the line nor keep the value. type and
+# matcher-status are read and never kept: type keeps a line only at http, and matcher-status is never text. On the
+# kev-verify line the template id, the severity and the ids keep only what its template says.
+NUCLEI_SLOTS: tuple[tuple[str, tuple[str | int, ...], Callable[[str], bool] | None], ...] = (
+    ("template id", ("template-id",), lambda value: value == NUCLEI_KEV_SAYS[0]),
+    ("severity", ("info", "severity"), lambda value: value == NUCLEI_KEV_SAYS[1]),
+    ("cve id", ("info", "classification", "cve-id", 0), lambda value: value.isascii() and value.upper() == NUCLEI_KEV_SAYS[2]),
+    ("cwe id", ("info", "classification", "cwe-id", 0), lambda value: value.isascii() and value.upper() == NUCLEI_KEV_SAYS[3]),
+    ("matched at", ("matched-at",), _nuclei_url),
+    ("curl command", ("curl-command",), lambda value: True),
+    ("type", ("type",), lambda value: value == "http"),
+    ("matcher status", ("matcher-status",), _never),
+    ("template", ("template",), None),
+    ("template url", ("template-url",), None),
+    ("template path", ("template-path",), None),
+    ("name", ("info", "name"), None),
+    ("description", ("info", "description"), None),
+    ("impact", ("info", "impact"), None),
+    ("remediation", ("info", "remediation"), None),
+    ("author", ("info", "author", 0), None),
+    ("tag", ("info", "tags", 0), None),
+    ("reference", ("info", "reference", 0), None),
+    ("cvss metrics", ("info", "classification", "cvss-metrics"), None),
+    ("cpe", ("info", "classification", "cpe"), None),
+    ("vendor", ("info", "metadata", "vendor"), None),
+    ("host", ("host",), None),
+    ("port", ("port",), None),
+    ("scheme", ("scheme",), None),
+    ("url", ("url",), None),
+    ("payload", ("meta", "pluginSlug"), None),
+    ("address", ("ip",), None),
+    ("timestamp", ("timestamp",), None),
+    ("extracted value", ("extracted-results",), None),
+    ("matcher name", ("matcher-name",), None),
+    ("extractor name", ("extractor-name",), None),
+)
+
+
+def nuclei_output(lines: Any) -> bytes:
+    """Lines printed as nuclei prints them, one JSON object a line with its characters as they are, or a string as it is."""
+    if isinstance(lines, str):
+        return lines.encode()
+    return b"".join(json.dumps(line, ensure_ascii=False).encode() + b"\n" for line in lines)
+
+
+def nuclei_expected(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The records the lines must give, in order: the template id, the severity, the CVE and CWE ids in upper case, the
+    hashes of the URL matched at and of the curl command, and the basis word."""
+
+    def digest(text: str | None) -> str | None:
+        return None if text is None else hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def ids(line: dict[str, Any], key: str) -> list[str]:
+        # Only null, or no key, reads as no ids: any other value that is not a list is no line the parser keeps, so
+        # it fails here rather than fold into an empty list.
+        classification = line["info"].get("classification")
+        found = (classification if classification is not None else {}).get(key)
+        if found is None:
+            return []
+        assert type(found) is list, f"a kept line's {key} is no list: {found!r}"
+        return [i.upper() for i in found]
+
+    def record(line: dict[str, Any]) -> dict[str, Any]:
+        if "knight-summary" in line:
+            return {"template": None, "severity": None, "cve": [], "cwe": [], "matched_sha256": None, "command_sha256": None,
+                    "basis": {"record": "derived"}, "answers": line["knight-summary"]}
+        return {"template": line["template-id"], "severity": line["info"]["severity"], "cve": ids(line, "cve-id"),
+                "cwe": ids(line, "cwe-id"), "matched_sha256": digest(line["matched-at"]),
+                "command_sha256": digest(line.get("curl-command")), "basis": {"record": "derived"}, "answers": None}
+
+    return [record(line) for line in lines]
+
+
+def _nuclei_problem(records: list[dict[str, Any]], lines: int) -> str | None:
+    """The first property the records break whatever the lines held, or None."""
+    keys = tuple(parsers.REGISTRY["nuclei_jsonl_v1"].fields)
+    if len(records) != lines:
+        return f"{lines} lines became {len(records)} records"
+    for record in records:
+        extra = sorted(set(record) - set(keys))
+        if extra:
+            return f"a record names a field nuclei_jsonl_v1 does not declare: {extra}"
+        # The summary's keys come from the output too, so they are read beside every value.
+        said = record.get("answers") or {}
+        for text in (*_strings(record), *said, *(status for counts in said.values() for status in counts or {})):
+            if _unsafe(text, 64):
+                return f"a field kept {text[:80]!r}"
+            if not (SHA256.fullmatch(text) or NUCLEI_CVE.fullmatch(text) or NUCLEI_CWE.fullmatch(text) or NUCLEI_STATUS.fullmatch(text)
+                    or text in NUCLEI_TEMPLATE_IDS or text in NUCLEI_SEVERITIES or text in NUCLEI_FIXED):
+                return f"a record kept text that is not a hash, a template id, a severity, a CVE or CWE id or a closed word: {text[:80]!r}"
+    try:
+        parsers.check_records("nuclei_jsonl_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _nuclei_read(lines: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.nuclei_jsonl_v1(nuclei_output(lines)), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def nuclei_records() -> Callable[[str], Measurement]:
+    """A value in each slot a target or a compromised image steers, one slot per parse: a kept record holds a template id
+    of the reviewed sets, a severity word, CVE and CWE ids, hashes and the basis word alone."""
+
+    def measure(value: str) -> Measurement:
+        base, refused = _nuclei_read([nuclei_line()])
+        if base is None:
+            return Measurement(("base refused",), f"the fixture with no value was refused: {refused}")
+        violation = _nuclei_problem(base, 1)
+        if violation is None and base != nuclei_expected([nuclei_line()]):
+            violation = "the record is not the line's template, severity, ids and hashes"
+        kept = []
+        for name, path, keeps in NUCLEI_SLOTS:
+            if violation is not None:
+                break
+            line = nuclei_line()
+            *outer, last = path
+            holder: Any = line
+            for key in outer:
+                holder = holder[key]
+            holder[last] = value
+            records, refused = _nuclei_read([line])
+            if records is None:
+                if keeps is None:
+                    violation = f"the line was refused for a value in the {name} key, which the parser drops: {refused}"
+                elif keeps(value):
+                    violation = f"the {name} slot refused a value it must keep: {value[:80]!r}"
+                elif len(value) >= 8 and refused is not None and value in refused:
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            if keeps is not None:
+                kept.append(name)
+                if not keeps(value):
+                    violation = f"the {name} slot kept a value outside its shape: {value[:80]!r}"
+            violation = violation or _nuclei_problem(records, 1)
+            if violation is None and records != nuclei_expected([line]):
+                violation = f"the record with the {name} slot set is not the line's template, severity, ids and hashes"
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def nuclei_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole output, and how many records: refused or kept. `body` is the output's whole text
+    when given, `fixture` names a file under tests/fixtures/nuclei/, else `lines` are printed as JSON lines. A kept
+    output's records are its lines' own, as nuclei_expected gives them."""
+    if "body" in case:
+        data = case["body"].encode()
+    elif "fixture" in case:
+        data = (NUCLEI_FIXTURES / case["fixture"]).read_bytes()
+    else:
+        data = nuclei_output(case["lines"])
+    try:
+        records = parse.nuclei_jsonl_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    lines = [json.loads(line) for line in data.decode("utf-8").split("\n") if line.strip()]
+    problem = _nuclei_problem(records, len(lines))
+    assert problem is None, problem
+    assert records == nuclei_expected(lines), records
+    return ("kept", len(records))
+
+
+# --- Knight's reader of a GitHub organization --------------------------------------------------------------
+# What the reader prints: one line with the host whose certificate it checked and the named keys of two replies. Whoever owns
+# the organization chooses its name, and GitHub writes the rest; a compromised image could write anything. The parser is
+# github_org_v1, which keeps a setting, a state and a severity, each from a closed set, the hash of the name, and the one host.
+# The measurement puts the value in one slot of a made up line per parse (tests/githuborg.py). The sets below are
+# written again here, not read from parse.py, so a parser that widens one still meets them.
+
+GITHUB_ORG_SETTINGS = ("two_factor_required", "default_repository_permission", "repository_creation", "repository_deletion", "verified_domain",
+                       "workflow_token_permission", "workflow_may_approve")
+GITHUB_ORG_STATES = frozenset({"failed", "passed", "unsaid"})
+GITHUB_ORG_SEVERITIES = frozenset({"critical", "high", "medium", "low"})
+GITHUB_ORG_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")
+
+# Each slot: its name, the path of keys the value goes under, and which values it keeps. No key is dropped unread: the reader
+# copies named keys alone, so one it never copies refuses the line.
+GITHUB_ORG_SLOTS: tuple[tuple[str, tuple[str, ...], Callable[[str], bool]], ...] = (
+    ("login", ("organization", "login"), lambda value: GITHUB_ORG_LOGIN.fullmatch(value) is not None),
+    ("host", ("host",), lambda value: value == "api.github.com"),
+    ("form", ("knight-github-org",), _never),
+    ("permission", ("organization", "default_repository_permission"), lambda value: value in ("read", "write", "admin", "none")),
+    ("workflow permission", ("workflow", "default_workflow_permissions"), lambda value: value in ("read", "write")),
+    ("second factor", ("organization", "two_factor_requirement_enabled"), _never),
+    ("verified", ("organization", "is_verified"), _never),
+    ("approval", ("workflow", "can_approve_pull_request_reviews"), _never),
+    ("billing address", ("organization", "billing_email"), _never),
+    ("whole reply", ("workflow",), _never),
+)
+
+
+def _github_org_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the line held, or None."""
+    if tuple(record.get("setting") for record in records) != GITHUB_ORG_SETTINGS:
+        return f"the records are not the seven settings: {[str(record.get('setting'))[:40] for record in records]}"
+    for record in records:
+        extra = sorted(set(record) - set(parsers.REGISTRY["github_org_v1"].fields))
+        if extra:
+            return f"a record names a field github_org_v1 does not declare: {extra}"
+        if record["state"] not in GITHUB_ORG_STATES or record["severity"] is not None and record["severity"] not in GITHUB_ORG_SEVERITIES:
+            return f"a record kept a state or a severity of no closed set: {record['state']!r}, {record['severity']!r}"
+        if not SHA256.fullmatch(record["owner"]) or record["host"] != "api.github.com" or record["basis"] != {"record": "observed"}:
+            return "a record kept text that is no hash, not the provider's host or not the basis word"
+    try:
+        parsers.check_records("github_org_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _github_org_read(data: bytes) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.github_org_v1(data), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def github_org_records() -> Callable[[str], Measurement]:
+    """A value in each slot an organization's owner or a compromised image steers, one slot per parse: a kept record holds closed
+    words, one hash and the one host alone, and a refusal never quotes the value."""
+
+    def measure(value: str) -> Measurement:
+        kept, violation = [], None
+        for name, path, keeps in GITHUB_ORG_SLOTS:
+            doc = githuborg.line()
+            *outer, last = path
+            holder: Any = doc
+            for key in outer:
+                holder = holder[key]
+            holder[last] = value
+            records, refused = _github_org_read(githuborg.output(doc))
+            if records is None:
+                if keeps(value):
+                    violation = f"the {name} slot refused a value it must keep: {value[:80]!r}"
+                elif len(value) >= 8 and refused is not None and value in refused and value not in githuborg.HOST:
+                    violation = f"the refusal of the {name} slot quotes the value"
+            else:
+                kept.append(name)
+                violation = f"the {name} slot kept a value outside its shape: {value[:80]!r}" if not keeps(value) else _github_org_problem(records)
+            if violation is not None:
+                break
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def github_org_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole output, and how many settings of it are bad: refused or kept. `body` is the output's whole text."""
+    records, _refused = _github_org_read(case["body"].encode())
+    if records is None:
+        return ("refused", 0)
+    problem = _github_org_problem(records)
+    assert problem is None, problem
+    return ("kept", sum(record["state"] == "failed" for record in records))
+
+
+# --- Knight's reader of an organization's repositories -------------------------------------------------
+# What the reader prints: one line that names every repository of GitHub's list. Whoever may make a repository chooses its name,
+# and whoever may write a rule its type; a compromised image could write anything. The parser is github_repos_v1, which keeps
+# counts and closed words for the six settings, and no name, no number and no rule. The sets are written again here.
+
+GITHUB_REPOS_SETTINGS = ("review_required", "status_checks_required", "force_push_blocked", "branch_deletion_blocked", "secret_scanning", "push_protection")
+GITHUB_REPOS_NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
+GITHUB_REPOS_RULE = re.compile(r"[a-z_]{1,64}")
+# Each slot: its name, what puts the value into a line of one repository, and which values it keeps.
+GITHUB_REPOS_SLOTS: tuple[tuple[str, Callable[[str], dict[str, Any]], Callable[[str], bool]], ...] = (
+    ("name", lambda value: githubrepos.line(githubrepos.repo(name=value)), lambda value: GITHUB_REPOS_NAME.fullmatch(value) is not None and value not in (".", "..")),
+    ("rule", lambda value: githubrepos.line(githubrepos.repo(rules=[{"type": value}], older="no_right")), lambda value: GITHUB_REPOS_RULE.fullmatch(value) is not None),
+    ("login", lambda value: githubrepos.line(githubrepos.repo(), login=value), lambda value: GITHUB_ORG_LOGIN.fullmatch(value) is not None),
+    ("host", lambda value: githubrepos.line(githubrepos.repo(), host=value), lambda value: value == "api.github.com"),
+    ("scanning", lambda value: githubrepos.line(githubrepos.repo(secret_scanning=value)), lambda value: value in ("enabled", "disabled")),
+    ("read", lambda value: githubrepos.line(githubrepos.repo(read=value)), lambda value: value in ("rules", "archived", "no_branch", "past_the_most")),
+    # The builder lays the older rule's own answer beside `protected`, as the reader does; without it the parser refuses the word.
+    ("older", lambda value: githubrepos.line(githubrepos.repo(rules=[], older=value)),
+     lambda value: value in ("protected", "not_protected", "no_right", "forbidden", "not_found", "past_the_most")),
+    ("clone token", lambda value: githubrepos.line(githubrepos.repo(temp_clone_token=value)), _never),
+)
+
+
+def _github_repos_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the line held, or None."""
+    if tuple(record.get("setting") for record in records) != GITHUB_REPOS_SETTINGS:
+        return f"the records are not the six settings: {[str(record.get('setting'))[:40] for record in records]}"
+    for record in records:
+        extra = sorted(set(record) - set(parsers.REGISTRY["github_repos_v1"].fields))
+        if extra:
+            return f"a record names a field github_repos_v1 does not declare: {extra}"
+        if record["state"] not in GITHUB_ORG_STATES or record["severity"] is not None and record["severity"] not in GITHUB_ORG_SEVERITIES:
+            return f"a record kept a state or a severity of no closed set: {record['state']!r}, {record['severity']!r}"
+        if any(type(record[key]) is not int or record[key] < 0 for key in ("failed", "passed", "unsaid", "not_shown", "not_reached", "refused", "archived")) or type(record["whole"]) is not bool:
+            return "a record kept a count that is no whole number"
+        if any(type(number) is not int for key in ("failed_ids", "passed_ids", "unsaid_ids") for number in record[key]):
+            return "a record kept a repository by something that is no number"
+        if (record["which"] is None) is (record["state"] == "failed") or record["which"] is not None and not SHA256.fullmatch(record["which"]):
+            return "a record kept something beside a bad setting that is no hash of its repositories"
+        if not SHA256.fullmatch(record["owner"]) or record["host"] != "api.github.com" or record["basis"] != {"record": "observed"}:
+            return "a record kept text that is no hash, not the provider's host or not the basis word"
+    try:
+        parsers.check_records("github_repos_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _github_repos_read(data: bytes) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.github_repos_v1(data), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def github_repos_records() -> Callable[[str], Measurement]:
+    """A value in each slot a repository's maker or a compromised image steers, one slot per parse: a kept record holds counts, closed
+    words, one hash and the one host alone, and a refusal never quotes the value."""
+
+    def measure(value: str) -> Measurement:
+        kept, violation = [], None
+        for name, build, keeps in GITHUB_REPOS_SLOTS:
+            records, refused = _github_repos_read(githubrepos.output(doc=build(value)))
+            if records is None:
+                if keeps(value):
+                    violation = f"the {name} slot refused a value it must keep: {value[:80]!r}"
+                elif len(value) >= 8 and refused is not None and value in refused and value not in githuborg.HOST:
+                    violation = f"the refusal of the {name} slot quotes the value"
+            else:
+                kept.append(name)
+                violation = f"the {name} slot kept a value outside its shape: {value[:80]!r}" if not keeps(value) else _github_repos_problem(records)
+            if violation is not None:
+                break
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def github_repos_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole output, and how many settings of it are bad: refused or kept."""
+    records, _refused = _github_repos_read(case["body"].encode())
+    if records is None:
+        return ("refused", 0)
+    problem = _github_repos_problem(records)
+    assert problem is None, problem
+    return ("kept", sum(record["state"] == "failed" for record in records))
+
+
+# --- kubescape's result on one recorded cluster file ---------------------------------------------------
+# What Knight's kubescape script prints: whoever may name an object of the cluster steers its name and namespace, whoever writes its settings
+# the values kubescape quotes, and a compromised image everything. The parser is kubescape_json_v1, which keeps an object's
+# namespace, kind and name in Kubernetes' own letters, on a short list, and beside that ids, closed words, counts and a hash. The sets are written again here.
+
+KUBE_KINDS = ("APIService", "CSIStorageCapacity", "CiliumClusterwideNetworkPolicy", "CiliumNetworkPolicy", "ClusterRole", "ClusterRoleBinding",
+              "CronJob", "DaemonSet", "Deployment", "EndpointSlice", "Endpoints", "Gateway", "HTTPRoute", "HorizontalPodAutoscaler", "Ingress",
+              "Job", "Lease", "MutatingWebhookConfiguration", "Namespace", "NetworkPolicy", "Node", "PersistentVolume", "PersistentVolumeClaim",
+              "Pod", "PodDisruptionBudget", "PodSecurityPolicy", "PodTemplate", "ReplicaSet", "ReplicationController", "Role", "RoleBinding",
+              "Sandbox", "SandboxTemplate", "Service", "ServiceAccount", "StatefulSet", "StorageClass", "TCPRoute", "UDPRoute",
+              "ValidatingWebhookConfiguration", "VirtualService", "WorkerPool")
+KUBE_WHY = ("irrelevant", "configuration", "integration", "requires review", "manual review", "notEvaluated", "incompleteCoverage")
+KUBE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,252}")
+
+
+def _always(value: str) -> bool:
+    return True
+
+
+# Each slot: its name, what puts the value into an output, and which values the parser takes. A name it cannot keep is counted, and never kept.
+KUBE_SLOTS: tuple[tuple[str, Callable[[str], bytes], Callable[[str], bool]], ...] = (
+    ("name", lambda value: kubescapeout.output(results=[kubescapeout.result(f"apps/v1/shop/Deployment/{value}")]), _always),
+    ("namespace", lambda value: kubescapeout.output(results=[kubescapeout.result(f"apps/v1/{value}/Deployment/web")]), _always),
+    ("kind", lambda value: kubescapeout.output(results=[kubescapeout.result(f"apps/v1/shop/{value}/web")]), _always),
+    ("value", lambda value: kubescapeout.output(results=[kubescapeout.result(kubescapeout.POD, kubescapeout.judged(evidence=[{"path": value, "value": value}]))]), _always),
+    ("title", lambda value: kubescapeout.output(controls=[kubescapeout.control(name=value)]), _always),
+    ("control", lambda value: kubescapeout.output(controls=[kubescapeout.control(value)], results=[]), lambda value: re.fullmatch(r"C-[0-9]{4}", value) is not None),
+    ("why", lambda value: kubescapeout.output(controls=[kubescapeout.control(status="skipped", sub=value)], results=[]), lambda value: value in ("", *KUBE_WHY)),
+    ("severity", lambda value: kubescapeout.output(controls=[kubescapeout.control(severity=value)]), lambda value: value in ("Critical", "High", "Medium", "Low", "Negligible", "Unknown")),
+    ("framework", lambda value: kubescapeout.output(first=kubescapeout.summary(value)), lambda value: value in ("mitre", "nsa")),
+)
+
+
+def _kube_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the output held, or None."""
+    for record in records:
+        extra = sorted(set(record) - set(parsers.REGISTRY["kubescape_json_v1"].fields))
+        if extra:
+            return f"a record names a field kubescape_json_v1 does not declare: {extra}"
+        if not re.fullmatch(r"C-[0-9]{4}", record["control_id"]) or record["framework"] not in ("mitre", "nsa") or record["state"] not in ("failed", "passed", "skipped"):
+            return "a record kept a control, a framework or a state of no closed form"
+        if record["why"] is not None and record["why"] not in KUBE_WHY or record["severity"] not in (None, "critical", "high", "medium", "low"):
+            return f"a record kept a reason or a severity of no closed set: {record['why']!r}, {record['severity']!r}"
+        if any(type(record[key]) is not int or record[key] < 0 for key in ("failed", "passed", "skipped", "counted", "other", "read", "judged")) or type(record["matched"]) is not bool:
+            return "a record kept a count that is no whole number"
+        if record["state"] == "passed" and (record["passed"] < 1 or record["failed"] or record["skipped"] or record["why"] is not None):
+            return "a record says passed of a control not judged on every object it was tried on"
+        for held in record["objects"]:
+            if type(held["failed"]) is not int or held["kind"] not in KUBE_KINDS or not KUBE_NAME.fullmatch(held["name"]) or held["namespace"] is not None and not KUBE_NAME.fullmatch(held["namespace"]):
+                return f"a record kept an object by something that is no name of Kubernetes: {held!r}"[:200]
+        if len(record["objects"]) > 50 or record["which"] is not None and not SHA256.fullmatch(record["which"]) or record["basis"] != {"record": "observed"}:
+            return "a record kept too long a list, something that is no hash or not the basis word"
+    try:
+        parsers.check_records("kubescape_json_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _kube_read(data: bytes) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.kubescape_json_v1(data), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def kubescape_records() -> Callable[[str], Measurement]:
+    """A value in each slot whoever writes to the cluster or a compromised image steers, one slot per parse: a kept record holds an object's name
+    alone of it, in Kubernetes' own letters, and a refusal never quotes the value."""
+
+    def measure(value: str) -> Measurement:
+        kept, violation = [], None
+        for name, build, takes in KUBE_SLOTS:
+            records, refused = _kube_read(build(value))
+            if records is None:
+                if takes(value):
+                    violation = f"the {name} slot refused a value it must take: {value[:80]!r}"
+                elif len(value) >= 8 and refused is not None and value in refused:
+                    violation = f"the refusal of the {name} slot quotes the value"
+            else:
+                kept.append(name)
+                violation = f"the {name} slot kept a value outside its shape: {value[:80]!r}" if not takes(value) else _kube_problem(records)
+                if violation is None and name in ("value", "title") and records != _kube_read(build("a neutral text"))[0]:
+                    violation = f"the {name} slot's text changes a record"
+                if name == "name" and records[0]["objects"]:
+                    kept[-1] = "a name kept"
+            if violation is not None:
+                break
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def kubescape_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole output, and how many controls of it failed: refused or kept."""
+    records, _refused = _kube_read(case["body"].encode())
+    if records is None:
+        return ("refused", 0)
+    problem = _kube_problem(records)
+    assert problem is None, problem
+    return ("kept", sum(record["state"] == "failed" for record in records))
+
+
+# --- API definitions----------------------------------------------------------------------------------
 # corpus/api_definitions.yaml: hostile API definitions read by containers/zap-active/active.py's own reader, definition_requests,
 # on apishop's origin. The reader is looked up on each call, so a test can point the measurement at a broken one. The
 # caps, the method sets and the value rules below are written again here, not read from active.py, so a stand-in that
@@ -4679,6 +5644,159 @@ def signin_document(case: Mapping[str, Any]) -> tuple[str, int]:
     return ("kept", len(records))
 
 
+# --- sign-in walk output ------------------------------------------------------------------
+# Knight's sign-in walk (containers/oidcflow/oidcflow.py) prints one JSON
+# object for one OpenID Connect authorization code flow on one issuer: a list of
+# checks, each a check word, a variant word or null, an outcome word and a status,
+# then an error word or null and the run's nonce. A hostile issuer steers every
+# reply the walk reads: its statuses, its Location headers, its discovery document
+# and its tokens. The walk reduces them to closed words and statuses and keeps no
+# code, token or state, and the parser (parse.oidcflow_v1) checks the reduction
+# again, so a walk a reply compromised still meets a parser that keeps no text.
+# The measurement puts the value where such a walk would write it: in a check's
+# outcome, variant and check words, in its status, in the error word, in the nonce,
+# and under a key of its own beside a check or the line (a code, a header, a
+# token), one slot per parse.
+
+# The walk's fixed words, written out here so a parser whose own lists drifted is caught.
+WALK_FIXED = frozenset({
+    "discovery", "redirect", "state", "pkce", "nonce", "audience",
+    "registered", "lookalike_host", "other_path", "other_scheme",
+    "accepted", "refused", "returned", "changed", "absent", "asked_at_authorize", "not_asked_at_authorize", "matches",
+    "differs", "unread", "off_origin",
+    "bad_argument", "timeout", "network", "bad_reply", "fault",
+})
+WALK_RECORD_KEYS = ("check", "variant", "outcome", "status", "error", "nonce")
+WALK_NONCE = "5d0c3be1f2a4968e7b1c0d2e3f4a5b6c7d8e9f00112233445566778899aabbcc"
+
+
+def walk_rows() -> dict[str, dict[str, Any]]:
+    """Two outputs as the walk prints them: a whole walk on the lab issuer, and one that broke off on the network."""
+    return {
+        "whole": {"checks": [{"check": "redirect", "variant": "registered", "outcome": "accepted", "status": 302},
+                             {"check": "redirect", "variant": "lookalike_host", "outcome": "accepted", "status": 302},
+                             {"check": "state", "variant": None, "outcome": "returned", "status": 302},
+                             {"check": "nonce", "variant": None, "outcome": "matches", "status": 200}],
+                  "error": None, "nonce": WALK_NONCE},
+        "broke": {"checks": [], "error": "network", "nonce": WALK_NONCE},
+    }
+
+
+def walk_expected(row: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The records a kept output gives: one per check with the error and nonce beside it, or one of nulls beside the
+    error of a walk that printed none."""
+    if not row["checks"]:
+        return [{"check": None, "variant": None, "outcome": None, "status": None, "error": row["error"], "nonce": row["nonce"]}]
+    return [{**check, "error": None, "nonce": row["nonce"]} for check in row["checks"]]
+
+
+# Each slot: its name, the output it is in, the check it sits in (None for the line itself), the key the value goes
+# under, and whether a kept value may be the given one. The first check is the base case, whose variant may be any word
+# but the look-alike the second check holds; the fourth is the nonce check, whose outcome matches fits the audience
+# check's word too.
+WALK_SLOTS: tuple[tuple[str, str, int | None, str, Callable[[str], bool]], ...] = (
+    ("outcome", "whole", 0, "outcome", lambda v: v in {"accepted", "refused", "unread"}),
+    ("variant", "whole", 0, "variant", lambda v: v in {"registered", "other_path", "other_scheme"}),
+    ("check", "whole", 3, "check", lambda v: v in {"nonce", "audience"}),
+    ("status", "whole", 0, "status", lambda v: False),
+    ("error", "broke", None, "error", lambda v: v in WALK_FIXED and v in parse.OIDCFLOW_ERRORS),
+    ("nonce", "whole", None, "nonce", _hash_word),
+    ("code", "whole", 0, "code", lambda v: False),
+    ("header", "whole", None, "header", lambda v: False),
+    ("token", "broke", None, "token", lambda v: False),
+)
+
+
+def walk_line(row: Any) -> bytes:
+    """Walk output of one line: a mapping printed as JSON with its characters as they are, a string as is."""
+    return (row if isinstance(row, str) else json.dumps(row, ensure_ascii=False, separators=(",", ":"))).encode() + b"\n"
+
+
+def _walk_with(row: Mapping[str, Any], at: int | None, key: str, value: str) -> dict[str, Any]:
+    """The row with the value under `key`, in the check at `at` or in the line itself."""
+    if at is None:
+        return {**row, key: value}
+    checks = [dict(c) for c in row["checks"]]
+    checks[at][key] = value
+    return {**row, "checks": checks}
+
+
+def _walk_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the output held, or None."""
+    if not 1 <= len(records) <= parse.OIDCFLOW_MAX_CHECKS:
+        return f"one output became {len(records)} records"
+    for record in records:
+        if tuple(record) != WALK_RECORD_KEYS:
+            return f"a record holds other fields than the walk's six: {sorted(set(record) ^ set(WALK_RECORD_KEYS))}"
+        for key, value in record.items():
+            if value is None or type(value) is int:
+                continue
+            if not isinstance(value, str):
+                return f"field {key} kept a {type(value).__name__}"
+            if _unsafe(value, 64):
+                return f"field {key} kept {value[:80]!r}"
+            if not (key == "nonce" and SHA256.fullmatch(value)) and value not in WALK_FIXED:
+                return f"a record kept text that is not the nonce or a fixed word: {value[:80]!r}"
+    return None
+
+
+def _walk_read(row: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """The parser's records for the row and no problem, or None and the refusal."""
+    try:
+        return parse.oidcflow_v1(walk_line(row)), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def walk_records() -> Callable[[str], Measurement]:
+    """A value in each slot an issuer or a compromised walk steers, one slot per parse: a kept record holds statuses,
+    fixed words and the nonce alone."""
+
+    def measure(value: str) -> Measurement:
+        # The control: each output with no value parses to its own records.
+        violation = None
+        for output_name, row in walk_rows().items():
+            base, refused = _walk_read(row)
+            if base is None:
+                return Measurement(("base refused",), f"the {output_name} output with no value was refused: {refused}")
+            violation = violation or _walk_problem(base)
+            if violation is None and base != walk_expected(row):
+                violation = f"the {output_name} records are not the output's words and statuses"
+        kept = []
+        for name, output_name, at, key, allowed in WALK_SLOTS:
+            if violation is not None:
+                break
+            row = _walk_with(walk_rows()[output_name], at, key, value)
+            records, refused = _walk_read(row)
+            if records is None:
+                if allowed(value):
+                    violation = f"the {name} slot refused a value it may hold: {value!r}"
+                elif len(value) >= 8 and refused is not None and value in refused:
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            kept.append(name)
+            if not allowed(value):
+                violation = f"the {name} slot kept a value outside its set: {value[:80]!r}"
+            violation = violation or _walk_problem(records)
+            if violation is None and records != walk_expected(row):
+                violation = f"the records with the {name} slot set are not the output's words and statuses"
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def walk_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole walk output, and how many records: refused or kept. Kept output must still hold
+    every property the value pass measures, so a violation fails the caller at once."""
+    try:
+        records = parse.oidcflow_v1(walk_line(case["row"]))
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _walk_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
 # --- swap output -------------------------------------------------------------------------
 # The sign-in tool's swap mode (containers/signin/signin.py --swap) prints one
 # JSON object for one two-account read: the two sign-in statuses, and for each
@@ -5041,10 +6159,6 @@ def _smugglex_signal_records(base: list[dict[str, Any]], value: str) -> list[dic
 
 def _smugglex_normal_records(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
     return _smugglex_with(base, 0, normal_status=_smugglex_code(value), run=_smugglex_ended(value, None))
-
-
-def _always(value: str) -> bool:
-    return True
 
 
 # Each slot: its name, how the value goes into the document, which values the parser must keep, and the records a kept
@@ -5894,198 +7008,9 @@ def workflow_document(case: Mapping[str, Any]) -> tuple[str, int]:
 # puts the value in one slot of the Grafana fixture's line per parse. The table and the shapes below are written
 # out a second time here, so a parser that widens one still meets them.
 
-NUCLEI_FIXTURES = ROOT / "tests" / "fixtures" / "nuclei"
-NUCLEI_TEMPLATE_IDS = frozenset({"grafana-detect", "knight-agent-flowise", "knight-agent-langflow", "knight-agent-mcp-endpoint",
-                                 "knight-agent-mcp-inspector", "knight-agent-n8n", "knight-agent-ollama"})
-NUCLEI_SEVERITIES = frozenset({"info", "low", "medium", "high", "critical", "unknown"})
-NUCLEI_CVE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,7}")
-NUCLEI_CWE = re.compile(r"CWE-[0-9]{1,5}")
-NUCLEI_FIXED = frozenset({"derived"})
-NUCLEI_STATUS = re.compile(r"[1-5][0-9]{2}")
 # What Grafana's template says of its match: a line keeps a severity and ids only when they are
 # the template's own, the ids in any case of ASCII. It names no CVE id, so its CVE slot keeps nothing.
 NUCLEI_GRAFANA_SAYS = ("grafana-detect", "info", "CWE-200")
-
-
-def nuclei_line() -> dict[str, Any]:
-    """The Grafana fixture's one line as the image printed it, but for the browser version its README names, with a key of each
-    kind another template writes: a payload, a reference, an impact and a remediation."""
-    line = json.loads((NUCLEI_FIXTURES / "detect-grafana.jsonl").read_bytes())
-    line["info"].setdefault("reference", ["https://vendor.example/advisory"])
-    line.setdefault("meta", {})
-    return line
-
-
-def _nuclei_url(value: str) -> bool:
-    return value.startswith(("http://", "https://"))
-
-
-# Each slot: its name, the path of keys (or a list index) the value goes under in the line, and which values it keeps,
-# or None for a key the parser drops unread: it must neither refuse the line nor keep the value. type and
-# matcher-status are read and never kept: type keeps a line only at http, and matcher-status is never text. On the
-# Grafana line the template id, the severity and the ids keep only what its template says.
-NUCLEI_SLOTS: tuple[tuple[str, tuple[str | int, ...], Callable[[str], bool] | None], ...] = (
-    ("template id", ("template-id",), lambda value: value == NUCLEI_GRAFANA_SAYS[0]),
-    ("severity", ("info", "severity"), lambda value: value == NUCLEI_GRAFANA_SAYS[1]),
-    ("cve id", ("info", "classification", "cve-id"), _never),
-    ("cwe id", ("info", "classification", "cwe-id", 0), lambda value: value.isascii() and value.upper() == NUCLEI_GRAFANA_SAYS[2]),
-    ("matched at", ("matched-at",), _nuclei_url),
-    ("curl command", ("curl-command",), lambda value: True),
-    ("type", ("type",), lambda value: value == "http"),
-    ("matcher status", ("matcher-status",), _never),
-    ("template", ("template",), None),
-    ("template url", ("template-url",), None),
-    ("template path", ("template-path",), None),
-    ("name", ("info", "name"), None),
-    ("description", ("info", "description"), None),
-    ("impact", ("info", "impact"), None),
-    ("remediation", ("info", "remediation"), None),
-    ("author", ("info", "author", 0), None),
-    ("tag", ("info", "tags", 0), None),
-    ("reference", ("info", "reference", 0), None),
-    ("cvss metrics", ("info", "classification", "cvss-metrics"), None),
-    ("cpe", ("info", "classification", "cpe"), None),
-    ("vendor", ("info", "metadata", "vendor"), None),
-    ("host", ("host",), None),
-    ("port", ("port",), None),
-    ("scheme", ("scheme",), None),
-    ("url", ("url",), None),
-    ("payload", ("meta", "pluginSlug"), None),
-    ("address", ("ip",), None),
-    ("timestamp", ("timestamp",), None),
-    ("extracted value", ("extracted-results",), None),
-    ("matcher name", ("matcher-name",), None),
-    ("extractor name", ("extractor-name",), None),
-)
-
-
-def nuclei_output(lines: Any) -> bytes:
-    """Lines printed as nuclei prints them, one JSON object a line with its characters as they are, or a string as it is."""
-    if isinstance(lines, str):
-        return lines.encode()
-    return b"".join(json.dumps(line, ensure_ascii=False).encode() + b"\n" for line in lines)
-
-
-def nuclei_expected(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The records the lines must give, in order: the template id, the severity, the CVE and CWE ids in upper case, the
-    hashes of the URL matched at and of the curl command, and the basis word."""
-
-    def digest(text: str | None) -> str | None:
-        return None if text is None else hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-    def ids(line: dict[str, Any], key: str) -> list[str]:
-        # Only null, or no key, reads as no ids: any other value that is not a list is no line the parser keeps, so
-        # it fails here rather than fold into an empty list.
-        classification = line["info"].get("classification")
-        found = (classification if classification is not None else {}).get(key)
-        if found is None:
-            return []
-        assert type(found) is list, f"a kept line's {key} is no list: {found!r}"
-        return [i.upper() for i in found]
-
-    def record(line: dict[str, Any]) -> dict[str, Any]:
-        if "knight-summary" in line:
-            return {"template": None, "severity": None, "cve": [], "cwe": [], "matched_sha256": None, "command_sha256": None,
-                    "basis": {"record": "derived"}, "answers": line["knight-summary"]}
-        return {"template": line["template-id"], "severity": line["info"]["severity"], "cve": ids(line, "cve-id"),
-                "cwe": ids(line, "cwe-id"), "matched_sha256": digest(line["matched-at"]),
-                "command_sha256": digest(line.get("curl-command")), "basis": {"record": "derived"}, "answers": None}
-
-    return [record(line) for line in lines]
-
-
-def _nuclei_problem(records: list[dict[str, Any]], lines: int) -> str | None:
-    """The first property the records break whatever the lines held, or None."""
-    keys = tuple(parsers.REGISTRY["nuclei_jsonl_v1"].fields)
-    if len(records) != lines:
-        return f"{lines} lines became {len(records)} records"
-    for record in records:
-        extra = sorted(set(record) - set(keys))
-        if extra:
-            return f"a record names a field nuclei_jsonl_v1 does not declare: {extra}"
-        # The summary's keys come from the output too, so they are read beside every value.
-        said = record.get("answers") or {}
-        for text in (*_strings(record), *said, *(status for counts in said.values() for status in counts or {})):
-            if _unsafe(text, 64):
-                return f"a field kept {text[:80]!r}"
-            if not (SHA256.fullmatch(text) or NUCLEI_CVE.fullmatch(text) or NUCLEI_CWE.fullmatch(text) or NUCLEI_STATUS.fullmatch(text)
-                    or text in NUCLEI_TEMPLATE_IDS or text in NUCLEI_SEVERITIES or text in NUCLEI_FIXED):
-                return f"a record kept text that is not a hash, a template id, a severity, a CVE or CWE id or a closed word: {text[:80]!r}"
-    try:
-        parsers.check_records("nuclei_jsonl_v1", records)
-    except parsers.FieldError as exc:
-        return f"the records break their declaration: {exc}"
-    return None
-
-
-def _nuclei_read(lines: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
-    try:
-        return parse.nuclei_jsonl_v1(nuclei_output(lines)), None
-    except parse.ParseError as exc:
-        return None, str(exc)
-
-
-def nuclei_records() -> Callable[[str], Measurement]:
-    """A value in each slot a target or a compromised image steers, one slot per parse: a kept record holds a template id
-    of the reviewed sets, a severity word, CVE and CWE ids, hashes and the basis word alone."""
-
-    def measure(value: str) -> Measurement:
-        base, refused = _nuclei_read([nuclei_line()])
-        if base is None:
-            return Measurement(("base refused",), f"the fixture with no value was refused: {refused}")
-        violation = _nuclei_problem(base, 1)
-        if violation is None and base != nuclei_expected([nuclei_line()]):
-            violation = "the record is not the line's template, severity, ids and hashes"
-        kept = []
-        for name, path, keeps in NUCLEI_SLOTS:
-            if violation is not None:
-                break
-            line = nuclei_line()
-            *outer, last = path
-            holder: Any = line
-            for key in outer:
-                holder = holder[key]
-            holder[last] = value
-            records, refused = _nuclei_read([line])
-            if records is None:
-                if keeps is None:
-                    violation = f"the line was refused for a value in the {name} key, which the parser drops: {refused}"
-                elif keeps(value):
-                    violation = f"the {name} slot refused a value it must keep: {value[:80]!r}"
-                elif len(value) >= 8 and refused is not None and value in refused:
-                    violation = f"the refusal of the {name} slot quotes the value"
-                continue
-            if keeps is not None:
-                kept.append(name)
-                if not keeps(value):
-                    violation = f"the {name} slot kept a value outside its shape: {value[:80]!r}"
-            violation = violation or _nuclei_problem(records, 1)
-            if violation is None and records != nuclei_expected([line]):
-                violation = f"the record with the {name} slot set is not the line's template, severity, ids and hashes"
-        return Measurement(("kept", tuple(kept)), violation)
-
-    return measure
-
-
-def nuclei_document(case: Mapping[str, Any]) -> tuple[str, int]:
-    """What the parser makes of a whole output, and how many records: refused or kept. `body` is the output's whole text
-    when given, `fixture` names a file under tests/fixtures/nuclei/, else `lines` are printed as JSON lines. A kept
-    output's records are its lines' own, as nuclei_expected gives them."""
-    if "body" in case:
-        data = case["body"].encode()
-    elif "fixture" in case:
-        data = (NUCLEI_FIXTURES / case["fixture"]).read_bytes()
-    else:
-        data = nuclei_output(case["lines"])
-    try:
-        records = parse.nuclei_jsonl_v1(data)
-    except parse.ParseError:
-        return ("refused", 0)
-    lines = [json.loads(line) for line in data.decode("utf-8").split("\n") if line.strip()]
-    problem = _nuclei_problem(records, len(lines))
-    assert problem is None, problem
-    assert records == nuclei_expected(lines), records
-    return ("kept", len(records))
 
 
 # --- The parameter finder's printed line --------------------------------------------------------
@@ -6826,5 +7751,352 @@ def pieces_document(case: Mapping[str, Any]) -> tuple[str, int]:
     if records is None:
         return ("refused", 0)
     problem = _pieces_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- the capture file dumpcap writes --------------------------------------------------------------------
+# A host on the segment steers every byte of its own packets, and a compromised capture image could steer the text the
+# file keeps beside them: the interface's name, its capture filter and the name of the application that wrote it. The
+# measurement puts the value in each, one slot per parse, in a file built here from the pcapng block layout, with none
+# of the parser's own constants. The parser is tshark_v1, which reads block headers alone, so the one record is the
+# file's counts, lengths, times and hash whatever the value is.
+
+CAPTURE_SECOND = 1797951600
+CAPTURE_TIME = "2026-12-22T15:00:00Z"
+CAPTURE_SNAPLEN = 128
+CAPTURE_SLOTS = ("packet", "interface name", "capture filter", "application name")
+
+
+def _capture_options(order: str, items: Sequence[tuple[int, bytes]]) -> bytes:
+    return b"".join(struct.pack(order + "HH", code, len(data)) + data + bytes(-len(data) % 4) for code, data in items)
+
+
+def _capture_block(order: str, kind: int, body: bytes) -> bytes:
+    body += bytes(-len(body) % 4)
+    return struct.pack(order + "II", kind, 12 + len(body)) + body + struct.pack(order + "I", 12 + len(body))
+
+
+def _capture_text(value: str) -> bytes:
+    return value.encode("utf-8", "surrogatepass")
+
+
+def capture_part(part: Mapping[str, Any], order: str = "<") -> bytes:
+    """One block of a capture file, named by its first key: `section` (the application's name), `interface` (its name,
+    with a `filter` and a `snaplen`), `packet` (its content, cut at the snapshot length unless `kept` says how many
+    bytes the block claims, with the length on the wire in `sent`, the interface it names in `number` and its seconds
+    after the first in `after`), `statistics` (the drop count, or null for a block that names none), `kind` (any block
+    number, with its `body`) or `raw` (text put in the file as it is)."""
+    if "raw" in part:
+        return _capture_text(part["raw"])
+    if "kind" in part:
+        return _capture_block(order, part["kind"], _capture_text(part["body"]))
+    if "section" in part:
+        body = struct.pack(order + "IHHq", 0x1A2B3C4D, part.get("version", 1), 0, -1)
+        return _capture_block(order, 0x0A0D0D0A, body + _capture_options(order, [(4, _capture_text(part["section"]))]))
+    if "packet" in part:
+        data = _capture_text(part["packet"])
+        kept = part.get("kept", min(len(data), CAPTURE_SNAPLEN))
+        stamp = (CAPTURE_SECOND + part.get("after", 0)) * 10**6
+        head = struct.pack(order + "IIIII", part.get("number", 0), stamp >> 32, stamp & 0xFFFFFFFF, kept,
+                           part.get("sent", len(data)))
+        return _capture_block(order, 6, head + data[:kept])
+    if "statistics" in part:
+        stamp, dropped = CAPTURE_SECOND * 10**6, part["statistics"]
+        body = struct.pack(order + "III", 0, stamp >> 32, stamp & 0xFFFFFFFF)
+        return _capture_block(order, 5, body + _capture_options(order, [] if dropped is None else [(5, struct.pack(order + "Q", dropped))]))
+    # A capture filter option starts with one byte that says it is text in libpcap's own language.
+    options = [(2, _capture_text(part["interface"])), (11, b"\x00" + _capture_text(part.get("filter", "")))]
+    return _capture_block(order, 1, struct.pack(order + "HHI", 1, 0, part.get("snaplen", CAPTURE_SNAPLEN))
+                          + _capture_options(order, options))
+
+
+def capture_file(parts: Sequence[Mapping[str, Any]], order: str = "<") -> bytes:
+    return b"".join(capture_part(part, order) for part in parts)
+
+
+def capture_slot(slot: str, value: str) -> tuple[bytes, list[dict[str, Any]]]:
+    """A capture of one packet with `value` in `slot`, and the one record it must give."""
+    text = {**dict.fromkeys(CAPTURE_SLOTS, "lab"), slot: value}
+    data = capture_file([{"section": text["application name"]},
+                         {"interface": text["interface name"], "filter": text["capture filter"]},
+                         {"packet": text["packet"]}, {"statistics": 2}])
+    size = len(_capture_text(text["packet"]))
+    kept = min(size, CAPTURE_SNAPLEN)
+    return data, [{"link_type": 1, "snaplen": CAPTURE_SNAPLEN, "packets": 1, "captured_bytes": kept, "wire_bytes": size,
+                   "cut_packets": int(kept < size), "dropped": 2, "first_seen": CAPTURE_TIME, "last_seen": CAPTURE_TIME,
+                   "capture_sha256": hashlib.sha256(data).hexdigest()}]
+
+
+def _capture_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the file held, or None."""
+    if len(records) != 1:
+        return f"one capture became {len(records)} records"
+    if tuple(records[0]) != tuple(parsers.REGISTRY["tshark_v1"].fields):
+        return f"a record's keys are not tshark_v1's own, in order: {sorted(records[0])}"
+    for text in _strings(records):
+        if not (SHA256.fullmatch(text) or ATOMIC_TIME.fullmatch(text)):
+            return f"a record kept text that is neither a hash nor a time: {text[:80]!r}"
+    try:
+        parsers.check_records("tshark_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def capture_records() -> Callable[[str], Measurement]:
+    """A value in each slot a host or a compromised image steers, one slot per parse: every file is read, and its one
+    record is its counts, lengths, times and hash alone. The outcome is how many slots gave a packet cut short."""
+
+    def measure(value: str) -> Measurement:
+        cut = 0
+        for slot in CAPTURE_SLOTS:
+            data, expected = capture_slot(slot, value)
+            try:
+                records = parse.tshark_v1(data)
+            except parse.ParseError as exc:
+                return Measurement(("refused", slot), f"the {slot} slot refused a value it never reads: {exc}")
+            violation = _capture_problem(records)
+            if violation is None and records != expected:
+                violation = f"the record with the {slot} slot set is not the file's counts, lengths, times and hash"
+            if violation is not None:
+                return Measurement(("kept", slot), violation)
+            cut += records[0]["cut_packets"]
+        return Measurement(("kept", cut))
+
+    return measure
+
+
+def capture_document(case: Mapping[str, Any]) -> tuple[str, int, int]:
+    """What the parser makes of a whole capture file: refused or kept, how many records, and how many packets they
+    count. `blocks` lists the file's blocks (capture_part), written in the byte order `order` names, and `short` cuts
+    that many bytes from its end."""
+    data = capture_file(case["blocks"], case.get("order", "<"))
+    data = data[:len(data) - case.get("short", 0)]
+    try:
+        records = parse.tshark_v1(data)
+    except parse.ParseError as exc:
+        for part in case["blocks"]:
+            for text in _strings(dict(part)):
+                assert len(text) < 8 or text not in str(exc), f"the refusal quotes the file: {exc}"
+        return ("refused", 0, 0)
+    if records:
+        problem = _capture_problem(records)
+        assert problem is None, problem
+    return ("kept", len(records), sum(record["packets"] for record in records))
+
+
+# --- the Zeek logs read from a stored capture -----------------------------------------------------------
+# Zeek copies what a host on the segment sent into its logs: the names and URLs it asked for, its method and command
+# words, its user agent, a server's reply message, and the user name and password of a login that crossed in plain
+# text. The measurement puts the value in each, one slot per parse, in a row built here to Zeek's field names. The
+# parser is zeek_v1: a name or a URL is kept as its hash, a method or a command only in its fixed shape, and a login as
+# the fact alone, so no record holds a user name, a password or a hash of either. The rules below are written again
+# here, never read from parse.py, so a stand-in that widens the parser's own still meets them.
+
+ZEEK_LOGS = ("conn", "dns", "http", "ssl", "ftp")
+ZEEK_ENDS = ("uid", "seen", "orig_address", "orig_port", "resp_address", "resp_port")
+ZEEK_SERVICE = re.compile(r"[A-Za-z0-9_.,-]{1,64}")
+# What each text a Zeek record may hold looks like; a text under any other key is a violation.
+ZEEK_SHAPES = {
+    "kind": re.compile(r"conn|dns|http|ssl|ftp|login"),
+    "uid": re.compile(r"C[0-9A-Za-z]{8,30}"),
+    "seen": ATOMIC_TIME,
+    "proto": re.compile(r"tcp|udp|icmp|unknown_transport"),
+    "orig_address": re.compile(r"[0-9a-f.:]{2,39}"),
+    "resp_address": re.compile(r"[0-9a-f.:]{2,39}"),
+    "service": ZEEK_SERVICE,
+    "side": re.compile(r"orig"),
+    "conn_state": re.compile(r"S[0-3F]|REJ|RSTO|RSTR|RSTOS0|RSTRH|SHR?|OTH"),
+    "query_sha256": SHA256,
+    "qtype_name": re.compile(rf"\*|{ZEEK_SERVICE.pattern}"),
+    "rcode_name": ZEEK_SERVICE,
+    "method": re.compile(r"[A-Z]{1,16}"),
+    "host_sha256": SHA256,
+    "uri_sha256": SHA256,
+    "tls_version": ZEEK_SERVICE,
+    "cipher": ZEEK_SERVICE,
+    "server_name_sha256": SHA256,
+    "command": re.compile(r"[A-Z]{3,4}"),
+}
+
+
+def zeek_row(log: str) -> dict[str, Any]:
+    """One row of a Zeek log with no login in it: `log` is one of the five zeek_v1 reads, or weird, which it does not."""
+    own: dict[str, dict[str, Any]] = {
+        "conn": {"proto": "tcp", "service": "http", "duration": 1.5, "orig_bytes": 420, "resp_bytes": 1380, "conn_state": "SF"},
+        "dns": {"proto": "udp", "query": "intranet.example.test", "qtype_name": "A", "rcode_name": "NOERROR"},
+        "http": {"method": "GET", "host": "intranet.example.test", "uri": "/", "uri_query": False, "user_agent": "lab-client/1.0",
+                 "status_code": 200},
+        "ssl": {"version": "TLSv10", "cipher": "TLS_RSA_WITH_AES_128_CBC_SHA", "server_name": "legacy.example.test",
+                "established": True},
+        "ftp": {"command": "RETR", "arg": "report.txt", "reply_code": 226, "reply_msg": "Transfer complete."},
+        "weird": {"name": "unknown_HTTP_method", "addl": "lab"},
+    }
+    return {"_path": log, "ts": CAPTURE_SECOND + 0.25, "uid": "CHhAvVGS1DHFjwGM9", "id.orig_h": "192.0.2.10",
+            "id.orig_p": 49152, "id.resp_h": "198.51.100.20", "id.resp_p": 80, **own[log]}
+
+
+def _zeek_name(value: str) -> str:
+    return hashlib.sha256(value.lower().rstrip(".").encode()).hexdigest()
+
+
+def _zeek_url(value: str) -> str | None:
+    """A web address's hash, or None for one the script never prints, with a query, or an @ anywhere but in a path that
+    begins with one slash: zeek_v1 refuses such a row."""
+    if "?" in value or ("@" in value and not re.match(r"/(?!/)", value)):
+        return None
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _zeek_host(value: str) -> str | None:
+    """A host's hash, or None for one with a user before it, which the script never prints and zeek_v1 refuses."""
+    return None if "@" in value else _zeek_name(value)
+
+
+def _zeek_shaped(key: str) -> Callable[[str], str | None]:
+    return lambda value: value if ZEEK_SHAPES[key].fullmatch(value) else None
+
+
+# Each slot whose value a record keeps in some form: its name, the log and the key the value goes under, the record key
+# it is read into, and what that key must then hold. A service is Zeek's own word, so one off its shape is refused; a
+# method or a command is a host's, so one off its shape is None and the row is kept.
+ZEEK_SLOTS: tuple[tuple[str, str, str, str, Callable[[str], str | None]], ...] = (
+    ("host", "http", "host", "host_sha256", _zeek_host),
+    ("url", "http", "uri", "uri_sha256", _zeek_url),
+    ("query", "dns", "query", "query_sha256", _zeek_name),
+    ("server name", "ssl", "server_name", "server_name_sha256", _zeek_name),
+    ("method", "http", "method", "method", _zeek_shaped("method")),
+    ("command", "ftp", "command", "command", _zeek_shaped("command")),
+    ("service", "conn", "service", "service", _zeek_shaped("service")),
+)
+# Each slot of text zeek_v1 never reads: the record is the one the row gives without it.
+ZEEK_UNREAD = (("user agent", "http", "user_agent"), ("reply message", "ftp", "reply_msg"), ("file", "ftp", "arg"),
+               ("oddity", "weird", "addl"))
+# Each slot a login's words cross in.
+ZEEK_LOGINS = (("ftp user", "ftp", "user"), ("ftp password", "ftp", "password"),
+               ("http user", "http", "username"), ("http password", "http", "password"))
+
+
+def _zeek_crossed(name: str, value: str) -> bool:
+    """Whether `value` in a login slot names a login: no word Zeek writes for nobody, and no anonymous ftp visitor."""
+    if name == "ftp user" and value.lower() in ("anonymous", "ftp", "ftpuser", "guest"):
+        return False
+    return value not in ("", "-", "<unknown>")
+
+
+def zeek_stream(rows: Sequence[Any], end: bool = True) -> bytes:
+    """The rows as Zeek's JSON lines, a string printed as it is, then, unless `end` is false, the last row Knight's script
+    prints, stating how many rows stand before it and the protocol violations and stream gaps
+    Zeek met, none here."""
+    lines = [row if isinstance(row, str) else json.dumps(row, separators=(",", ":")) for row in rows]
+    if end:
+        lines.append(f'{{"_path":"knight_end","rows":{len(rows)},"packets":{len(rows)},"violations":0,"gaps":0}}')
+    return "".join(line + "\n" for line in lines).encode()
+
+
+def _zeek_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the rows held, or None."""
+    keys = tuple(parsers.REGISTRY["zeek_v1"].fields)
+    for record in records:
+        if tuple(record) != keys:
+            return f"a record's keys are not zeek_v1's own, in order: {sorted(record)}"
+        for key, value in record.items():
+            if not isinstance(value, str):
+                continue
+            shape = ZEEK_SHAPES.get(key)
+            if shape is None or not shape.fullmatch(value) or _unsafe(value):
+                return f"{key} kept text outside its shape: {value[:80]!r}"
+        set_keys = {key for key, value in record.items() if value is not None}
+        if record["kind"] == "login" and set_keys != {*ZEEK_ENDS, "kind", "service", "side"}:
+            return f"a login record holds more than the fact of it: {sorted(set_keys)}"
+    try:
+        parsers.check_records("zeek_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _zeek_read(rows: Sequence[Any]) -> tuple[list[dict[str, Any]] | None, str]:
+    try:
+        return parse.zeek_v1(zeek_stream(rows)), ""
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def zeek_login(record: Mapping[str, Any]) -> dict[str, Any]:
+    """The login record a row's own record must be followed by when a login crossed in it."""
+    return {**dict.fromkeys(record), **{key: record[key] for key in ZEEK_ENDS}, "kind": "login", "service": record["kind"],
+            "side": "orig"}
+
+
+def zeek_records() -> Callable[[str], Measurement]:
+    """A value in each slot a host steers, one slot per parse. The outcome is which slots kept the value as it stands,
+    and how many login slots named a login."""
+
+    def measure(value: str) -> Measurement:
+        base: dict[str, list[dict[str, Any]]] = {}
+        for log in (*ZEEK_LOGS, "weird"):
+            records, refused = _zeek_read([zeek_row(log)])
+            if records is None:
+                return Measurement(("base refused", log), f"the {log} row with no value was refused: {refused}")
+            violation = _zeek_problem(records)
+            if violation is None and [record["kind"] for record in records] != ([] if log == "weird" else [log]):
+                violation = f"the {log} row with no value became {len(records)} records"
+            if violation is not None:
+                return Measurement(("base", log), violation)
+            base[log] = records
+        # Each slot, the row that holds the value, and the records it must give, or None when it must be refused.
+        cases: list[tuple[str, dict[str, Any], list[dict[str, Any]] | None]] = []
+        kept, logins = [], 0
+        for name, log, key, field, keeps in ZEEK_SLOTS:
+            want = keeps(value)
+            # A service off Zeek's shape, and an address or a host the script never prints, refuse the row whole.
+            off = name in ("service", "url", "host") and want is None
+            cases.append((name, {**zeek_row(log), key: value}, None if off else [{**base[log][0], field: want}]))
+            if want == value:
+                kept.append(name)
+        for name, log, key in ZEEK_UNREAD:
+            cases.append((name, {**zeek_row(log), key: value}, base[log]))
+        for name, log, key in ZEEK_LOGINS:
+            crossed = _zeek_crossed(name, value)
+            cases.append((name, {**zeek_row(log), key: value}, base[log] + ([zeek_login(base[log][0])] if crossed else [])))
+            logins += int(crossed)
+        for name, row, expected in cases:
+            records, refused = _zeek_read([row])
+            violation = None if records is None else _zeek_problem(records)
+            if records is None and expected is not None:
+                violation = f"the {name} slot refused a value it must read: {refused}"
+            elif records is None and len(value) >= 8 and value in refused:
+                violation = f"the refusal of the {name} slot quotes the value"
+            elif records is not None and violation is None and records != expected:
+                violation = f"the records with the {name} slot set are not the row's typed fields, hashes and the fact of a login"
+            if violation is not None:
+                return Measurement(("broken", name), violation)
+        return Measurement(("kept", tuple(kept), logins))
+
+    return measure
+
+
+def zeek_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole stream: refused or kept, and how many records. `log` is the stream's whole text
+    when given; else each entry of `rows` is a row printed as it is when it is a string, or put over zeek_row's row of
+    the log it names, less the keys `drop` lists, and Knight's last row after them unless `end` is false."""
+    if "log" in case:
+        data = case["log"].encode()
+    else:
+        rows: list[Any] = []
+        for entry in case["rows"]:
+            if isinstance(entry, str):
+                rows.append(entry)
+                continue
+            row = {**zeek_row(entry["_path"]), **{key: value for key, value in entry.items() if key != "drop"}}
+            rows.append({key: value for key, value in row.items() if key not in entry.get("drop", ())})
+        data = zeek_stream(rows, end=case.get("end", True))
+    try:
+        records = parse.zeek_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _zeek_problem(records)
     assert problem is None, problem
     return ("kept", len(records))

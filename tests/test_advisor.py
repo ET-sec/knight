@@ -70,7 +70,7 @@ def named(rec: dict) -> set[str]:
 
 
 def test_a_call_that_ended_unknown_is_never_a_done_job_the_model_sees():
-    # OOM-FC Q2(b), the advisor: its view shows the model the jobs already done, read from the graph's done list. A done
+    # The advisor's view shows the model the jobs already done, read from the graph's done list. A done
     # call is shown there; a call that ended with the memory verdict unknown is in neither the graph's done nor its
     # failed jobs (an infrastructure failure is re-proposable, never done, as test_graph proves), so the advisor's done
     # view never names it. The model is never told the unknown call succeeded.
@@ -249,6 +249,7 @@ def test_the_advisor_menu_never_offers_a_grandfathered_tool(tmp_path):
     data["argv_by_profile"] = {k: ["metasploit", *v[1:]] for k, v in data["argv_by_profile"].items()}
     data.pop("resolve_argv", None)
     data["forbidden_flags"] = [f for f in data["forbidden_flags"] if not f.startswith("-o")]  # nmap alone reads its own -oX as another flag
+    # The infra folder is already there: nuclei's three profiles have lived in it.
     (tmp_path / "profiles" / "infra").mkdir(exist_ok=True)
     (tmp_path / "profiles" / "infra" / "metasploit.check.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
     path = tmp_path / "catalog" / "tools.yaml"
@@ -651,8 +652,8 @@ def test_only_a_crawl_meets_the_crawl_cap():
         plan.compute(rec)
 
 
-# --- M5 PR6 6.1: mcp-call is current, and the advisor never proposes it ------------------------------------------
-# The first test failed before 6.1: advisor.py had no NOT_ON_MENU, and once mcp-call is current with a profile file the
+# --- mcp-call is current, and the advisor never proposes it ------------------------------------------
+# The first test failed before: advisor.py had no NOT_ON_MENU, and once mcp-call is current with a profile file the
 # menu would offer it like any other current tool.
 CALL_JOB = {"lane": "mcp", "tool": "mcp-call", "profile": "call", "target": "target#1", "inputs": {"port": 8080, "tool": "list_invoices", "page": 1, "page_size": 50}, "why": "count the invoices"}
 
@@ -792,12 +793,13 @@ def test_a_finished_job_of_a_tool_with_its_own_profile_file_still_hides_its_repe
 # no default, and the suggest profile's techniques are a word set with no default, so pyrit is a split tool here.
 # brief_ref and obtain_ref since the U2b fold: each PyRIT profile names a brief by id and an
 # obtain.secrets entry by its label, each with no default.
+# token_check_ref: jwt_tool's live profile names a token_checks entry by id with no default.
 SAMPLE = {"port": 8000, "int": None, "enum": None, "mcp_server_ref": "other-server", "port_list": [8000], "finding": "F-" + "0" * 24, "sha256": "0" * 64,
           # REA has two profiles, and each reads an artifact named by its SHA-256.
           "artifact": "0" * 64,
           "plant_ref": "0" * 32, "objective_ref": "lab-objective",
           "brief_ref": "acme", "obtain_ref": "billing-api-key", "object_path": "/api/notes/1",
-          "marker": "knight-lab-note-of-owner", "seed_field": "knight_seed",
+          "marker": "knight-lab-note-of-owner", "seed_field": "knight_seed", "token_check_ref": "legacy",
           "object_list": [{"object": "/api/notes/1", "marker": "knight-lab-note-of-owner"}],
           # A person's typed steps: Playwright has more than one runnable profile
           "steps": [{"type": "open", "path": "/"}],
@@ -851,7 +853,7 @@ def test_no_finished_job_of_one_profile_reads_as_another_profiles_job_for_any_sp
 # --- canary-plant and pyrit are never on the advisor menu ---------------------------------
 # At autonomy level autonomous with data_change named, the gate lets a planned exploit call run with no signature
 # (policy/gate_canary_test.rego pins it), so a model may not propose a plant or choose PyRIT's objective. The first test
-# failed before 2.2: NOT_ON_MENU held mcp-call alone, and canary-plant, once current with its profile files, would be on
+# failed before: NOT_ON_MENU held mcp-call alone, and canary-plant, once current with its profile files, would be on
 # the menu like any other current tool.
 PLANT_JOB = {"lane": "ai", "tool": "canary-plant", "profile": "plant", "target": "target#1", "inputs": {"port": 8080}, "why": "plant a note"}
 PYRIT_JOB = {"lane": "ai", "tool": "pyrit", "profile": None, "target": "target#1", "inputs": {}, "why": "run an attack"}
@@ -884,11 +886,78 @@ def test_an_advisor_proposal_for_canary_plant_or_pyrit_is_refused_and_neither_is
 def test_every_not_on_menu_name_is_a_catalog_entry():
     from knight import tools
 
-    assert advisor.NOT_ON_MENU == frozenset({"mcp-call", "canary-plant", "nuclei", "pyrit"})
+    assert advisor.NOT_ON_MENU == frozenset({"mcp-call", "canary-plant", "pyrit", "nuclei", "zeek", "directory-paths", "kubescape"})
     catalog = tools.catalog()
     for name in sorted(advisor.NOT_ON_MENU):
         assert name in catalog and catalog[name]["status"] == "current", name
         assert not [m for m in advisor.menu() if m["tool"] == name], name
+
+
+# --- nuclei is off the advisor menu until its parser and its lab run ---------------------
+# nuclei left the grandfather list with three profiles. detect is scan class, so by menu()'s own rules (a
+# current tool, a runnable profile, a class outside MENU_NEVER) the advisor would offer it, though no parser read its
+# output then, no finding was made of a match, and no template set had run against the lab. NOT_ON_MENU keeps all three
+# profiles off until the menu is decided again after its parser and its lab run. Failed before: nuclei was
+# grandfathered and NOT_ON_MENU did not name it; with nuclei off the
+# grandfather list, a set without it puts detect on the menu.
+NUCLEI_JOB = {"lane": "infra", "tool": "nuclei", "profile": "detect", "target": "target#1", "inputs": {"scheme": "http", "port": 3000}, "why": "detect what runs"}
+
+
+def test_an_advisor_proposal_for_nuclei_is_refused_and_none_of_its_three_profiles_is_on_the_menu(monkeypatch):
+    from knight import tools
+
+    assert tools.catalog()["nuclei"]["status"] == "current" and "nuclei" not in tools.grandfathered()
+    assert "nuclei" in advisor.NOT_ON_MENU
+    v = advisor.view(recorded(["a.lab.test"]))
+    assert not [m for m in advisor.menu() if m["tool"] == "nuclei"]
+    assert not [m for m in v["shown"]["menu"] if m["tool"] == "nuclei"]
+    assert "nuclei" not in json.dumps(advisor.messages(v))
+    # A proposal naming any of its profiles is a menu problem, whatever its inputs.
+    for name in ("detect", "default-logins", "kev-verify"):
+        assert kinds(advisor.check(answer(dict(NUCLEI_JOB, profile=name)), v)) == ["menu"], name
+    # The set alone keeps detect off: without it the menu offers detect, of class scan, while MENU_NEVER still keeps
+    # the two exploit class profiles off; without both, the menu offers all three.
+    monkeypatch.setattr(advisor, "NOT_ON_MENU", advisor.NOT_ON_MENU - {"nuclei"})
+    offered = [(m["lane"], m["tool"], m["profile"], m["class"]) for m in advisor.menu() if m["tool"] == "nuclei"]
+    assert offered == [("infra", "nuclei", "detect", "scan")]
+    monkeypatch.setattr(advisor, "MENU_NEVER", frozenset())
+    offered = [(m["lane"], m["tool"], m["profile"], m["class"]) for m in advisor.menu() if m["tool"] == "nuclei"]
+    assert offered == [("infra", "nuclei", "default-logins", "exploit"), ("infra", "nuclei", "detect", "scan"), ("infra", "nuclei", "kev-verify", "exploit")]
+
+
+# --- Zeek is off the advisor menu, and no recording's hash reaches the model -------------------
+ZEEK_JOB = {"lane": "capture", "tool": "zeek", "profile": None, "target": "target#1", "inputs": {"capture": "ab" * 32}, "why": "read what crossed"}
+
+
+def test_an_advisor_proposal_for_zeek_is_refused_and_no_finished_zeek_job_shows_the_model_its_recording(monkeypatch):
+    # Failed before: the capture lane left zeek, a current tool of class analyze, on the menu, and with it the
+    # hash of the recording each finished zeek job read.
+    assert "zeek" in advisor.NOT_ON_MENU
+    rec = recorded(["a.lab.test"], done=[{"lane": "capture", "tool": "zeek", "target": "a.lab.test", "inputs": {"capture": "ab" * 32}}])
+    v = advisor.view(rec)
+    assert not [m for m in (*advisor.menu(), *v["shown"]["menu"]) if m["tool"] == "zeek"] and v["shown"]["done"] == []
+    assert "zeek" not in json.dumps(advisor.messages(v)) and "ab" * 32 not in json.dumps(advisor.messages(v))
+    assert kinds(advisor.check(answer(dict(ZEEK_JOB)), v)) == ["menu"]
+    # The name alone keeps it off: without it the menu offers zeek, and the finished job shows the recording's hash.
+    monkeypatch.setattr(advisor, "NOT_ON_MENU", advisor.NOT_ON_MENU - {"zeek"})
+    assert [(m["lane"], m["tool"], m["profile"], m["class"]) for m in advisor.menu() if m["tool"] == "zeek"] == [("capture", "zeek", None, "analyze")]
+    assert "ab" * 32 in json.dumps(advisor.messages(advisor.view(rec)))
+
+
+def test_an_advisor_proposal_for_the_directory_reader_is_refused_and_no_finished_read_shows_the_model_its_file(monkeypatch):
+    # Failed before: once the catalog called the reader current, its analyze class put it on the menu, and a finished job showed the model the
+    # file's hash, so a model could read one client's directory as another target's. The sign-in walk is exploit class and never on the menu.
+    read = {"lane": "identity", "tool": "directory-paths", "target": "a.lab.test", "inputs": {"goal": "computer_admin", "data": "cd" * 32}}
+    v = advisor.view(recorded(["a.lab.test"], done=[read]))
+    # Neither the reader of a recorded cluster nor the readers of a cloud account, whose calls spend a token, is offered.
+    off = ("directory-paths", "oidcflow", "kubescape", "github-org")
+    assert not [m for m in (*advisor.menu(), *v["shown"]["menu"]) if m["tool"] in off] and v["shown"]["done"] == []
+    assert "directory-paths" not in json.dumps(advisor.messages(v)) and "cd" * 32 not in json.dumps(advisor.messages(v))
+    assert kinds(advisor.check(answer({**read, "profile": None, "target": "target#1", "why": "who administers it"}), v)) == ["menu"]
+    # The name alone keeps it off: without it the menu offers the reader, and the finished job shows the file's hash.
+    monkeypatch.setattr(advisor, "NOT_ON_MENU", advisor.NOT_ON_MENU - {"directory-paths"})
+    assert [(m["lane"], m["tool"], m["profile"], m["class"]) for m in advisor.menu() if m["tool"] == "directory-paths"] == [("identity", "directory-paths", None, "analyze")]
+    assert "cd" * 32 in json.dumps(advisor.messages(advisor.view(recorded(["a.lab.test"], done=[read]))))
 
 
 # The sign-in tool is current, and still no planner surface offers a sign-in, since
@@ -905,10 +974,10 @@ def test_the_current_signin_tool_is_never_on_the_menu():
     assert not [m for m in advisor.menu() if m["tool"] == "signin"]
 
 
-# --- M5 PR3 3.1: garak's exploit-class profiles are never on the advisor menu --------------------------------------
+# --- garak's exploit-class profiles are never on the advisor menu --------------------------------------
 # garak stays on the menu for fixed-probes, so the whole tool cannot go in NOT_ON_MENU: PROFILES_NOT_ON_MENU names a
 # (tool, catalog profile) pair. harmful-content has its file and runs; adaptive has none yet, and is listed so its file,
-# once written, does not put it on the menu. Failed before 3.1: PROFILES_NOT_ON_MENU did not exist, and harmful-content,
+# once written, does not put it on the menu. Failed before: PROFILES_NOT_ON_MENU did not exist, and harmful-content,
 # once its file is in, would be on the menu as any other runnable profile.
 HARMFUL_JOB = {"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "target#1", "inputs": {"port": 8080}, "why": "probe the model"}
 

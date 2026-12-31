@@ -1,0 +1,46 @@
+# jwt_tool's live profile. Knight's wrapper (containers/jwt_tool/knight_jwt.py) takes the operator's token as the one frame on its
+# standard input, from the token store's slot of the call's hostname or IPv4 address target (knight identity key add), and sends it once,
+# as the baseline, to the path of the signed scope's token_checks entry the call names by id; unless that reply is a 2xx one that holds
+# the entry's canary, it stops and sends no forged token. The call never carries the path or the canary. It then sends one request with no
+# token, the control, and stops with open_page when that reply holds the canary too. It then sends one attack's forged
+# tokens, made by jwt_tool's own functions, each over its own connection to the address the gate approved, with the
+# certificate checked against the image's bundle, once, or with rounds 3 three times over, five seconds apart, for
+# knight verify's one fresh call, and prints one knight-jwt/1 line per forged request
+# (parse.jwt_tool_v1). It names no egress proxy: exploit class identity work runs on knight-net alone,
+# which takes no proxied profile, so what a live call sent is the tool's own account (LIMITATIONS.md).
+id: jwt_tool.live
+tool: jwt_tool
+lane: identity
+catalog_profile: live
+class: exploit
+build: jwt_tool
+binary: /opt/knight/jwt.py
+version: "2.3.0"
+upstream: https://github.com/ticarpi/jwt_tool
+license: GPL-3.0
+attack: [T1550.001]
+mode_input: scheme
+egress_port: port
+seccomp: jwt_tool-live
+credential_delivery: stdin
+reads_key_once: true
+inputs:
+  scheme: {type: enum, values: [http, https]}
+  port: {type: port}
+  attack: {type: enum, values: [alg_none, null_sig, psychic_sig, jwks_inject]}
+  check: {type: token_check_ref}
+  rounds: {type: enum, values: ["1", "3"], default: "1"}
+argv_by_profile:
+  http: [jwt_tool, live, --attack, "{inputs.attack}", --address, "{resolved_ip}", --host, "{target}", --scheme, http, --port, "{inputs.port}", --path, "{identity.path}", --canary, "{identity.canary}", --rate, "{limits.requests_per_second_per_target}", --rounds, "{inputs.rounds}"]
+  https: [jwt_tool, live, --attack, "{inputs.attack}", --address, "{resolved_ip}", --host, "{target}", --scheme, https, --port, "{inputs.port}", --path, "{identity.path}", --canary, "{identity.canary}", --rate, "{limits.requests_per_second_per_target}", --rounds, "{inputs.rounds}"]
+forbidden_flags: [--proxy, --token]
+capabilities: []
+parser: jwt_tool_v1
+timeout_seconds: 130
+memory: 256m
+pids: 16
+evidence: [stdout_jsonl, stderr_summary]
+cleanup: "nothing to undo on the target by Knight, though what the calls leave stays: the client's access and gateway logs hold the operator's real token, once for each call, and each forged token, and a forged token the application took is usable as the token's subject until the token's exp, as is a session the application opened for it; with jwks_inject an application that caches an embedded key by its kid may keep the key under kid jwt_tool. Retire the operator's token when the test ends, and ask the client to clear or rotate the sessions and the logs that hold it"
+estimate:
+  requests_at_least: {http: 3, https: 3}
+  more_when: "the baseline and one control request with no token go first; alg_none then sends four forged tokens, six requests in all, and each other attack one, three in all; rounds 3 sends the forged tokens three times over, fourteen requests for alg_none and five for each other; a baseline reply without the canary stops after one request, and a control reply with it after two"

@@ -2378,17 +2378,24 @@ def uses_of(tree: ast.AST, name: str) -> list[ast.AST]:
             or isinstance(node, ast.alias) and name in (node.name, node.asname)]
 
 
-def test_report_lint_and_the_reader_are_the_only_callers_of_evidence_bytes_in_src_knight():
-    # Reader.evidence_bytes is the one place a tool call's evidence is handed back in the clear. Report lint's rule 10
-    # is one caller, and the quarantined reader (reader.py), which decodes a PyRIT call's report frame for the
-    # local model, is the second. The third hands an artifact the operator added, never a tool's output, to the one call
-    # the gate allowed on it (artifacts.sealed_bytes, milestone M7). The fourth cuts the files of a package out of the output of the call that took
-    # them out, for the person who takes them in (artifacts._pieces). A fifth caller is a fifth place: it fails here first.
+def test_only_report_lint_the_reader_and_the_two_inputs_call_evidence_bytes_in_src_knight():
+    # Reader.evidence_bytes is the one place a tool call's evidence is handed back in the clear. Report lint, by its rules
+    # 10, 13 and 14, is one caller, and the quarantined reader (reader.py), which decodes a PyRIT call's report frame for the
+    # local model, is the second. The third is the run loop's capture_member, which hands a stored capture to the call that
+    # reads it. The fourth hands an artifact the operator added, never a tool's output, to the one call the gate allowed on
+    # it (artifacts.sealed_bytes). The fifth cuts the files of a package out of the output of the call that took
+    # them out, for the person who takes them in (artifacts._pieces). A fifth caller is a fifth place hostile output is read: it fails here first.
     files = shipped_python()
     assert "src/knight/records.py" in files and len(files) > 50 and {name.split("/")[0] for name in files} == set(SHIPPED)
-    # No shipped file but records.py, report.py and reader.py spells the method's name, in code, a comment or a string.
+    # No shipped file but records.py, report.py, reader.py, run.py and artifacts.py spells the method's name, in code, a comment or a string.
     named = {path for path, text in files.items() if USE.search(text)}
-    assert "src/knight/records.py" in named and named <= {"src/knight/records.py", "src/knight/report.py", "src/knight/reader.py", "src/knight/artifacts.py"}, sorted(named)
+    assert "src/knight/records.py" in named and named <= {"src/knight/records.py", "src/knight/report.py", "src/knight/reader.py", "src/knight/run.py", "src/knight/artifacts.py"}, sorted(named)
+    # run.py calls it once, in capture_member, which _execute alone calls, once, and holds no string of the name.
+    run_tree = ast.parse(files["src/knight/run.py"])
+    run_functions = [node for node in ast.walk(run_tree) if isinstance(node, ast.FunctionDef)]
+    assert [f.name for f in run_functions if uses_of(f, "evidence_bytes")] == ["capture_member"] and len(uses_of(run_tree, "evidence_bytes")) == 1
+    assert [f.name for f in run_functions if uses_of(f, "capture_member")] == ["_execute"] and len(uses_of(run_tree, "capture_member")) == 1
+    assert not [node for node in ast.walk(run_tree) if isinstance(node, ast.Constant) and node.value == "evidence_bytes"]
     artifacts_tree = ast.parse(files["src/knight/artifacts.py"])
     artifact_functions = [node for node in ast.walk(artifacts_tree) if isinstance(node, ast.FunctionDef)]
     assert [f.name for f in artifact_functions if uses_of(f, "evidence_bytes")] == ["_pieces", "sealed_bytes"] and len(uses_of(artifacts_tree, "evidence_bytes")) == 2
@@ -2407,13 +2414,14 @@ def test_report_lint_and_the_reader_are_the_only_callers_of_evidence_bytes_in_sr
     defined = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "evidence_bytes"]
     (reader,) = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Reader"]
     assert len(defined) == 1 and defined[0] in reader.body and uses_of(tree, "evidence_bytes") == []
-    # report.py calls it twice, in rule 10's own function and in rule 13's, which opens a listed binary,
-    # and lint alone calls either: not where a report is built, rendered or written, so no line of a report is ever
-    # made from what the method hands back.
+    # report.py calls it twice: in one small function that the two rules which search a call's output share, rule 10 and rule
+    # 14, and in rule 13's own, which opens a listed binary. Lint alone calls those three: not where a report is built,
+    # rendered or written, so no line of a report is ever made from what the method hands back.
     report_tree = ast.parse(files["src/knight/report.py"])
     functions = [node for node in ast.walk(report_tree) if isinstance(node, ast.FunctionDef)]
-    assert sorted(f.name for f in functions if uses_of(f, "evidence_bytes")) == ["_copied", "_rule_13"] and len(uses_of(report_tree, "evidence_bytes")) == 2
-    for rule in ("_copied", "_rule_13"):
+    assert sorted(f.name for f in functions if uses_of(f, "evidence_bytes")) == ["_call_evidence", "_rule_13"] and len(uses_of(report_tree, "evidence_bytes")) == 2
+    assert [f.name for f in functions if uses_of(f, "_call_evidence")] == ["_copied", "_named_repositories"] and len(uses_of(report_tree, "_call_evidence")) == 2
+    for rule in ("_copied", "_named_repositories", "_rule_13"):
         assert [f.name for f in functions if uses_of(f, rule)] == ["lint"] and len(uses_of(report_tree, rule)) == 1, rule
     # Nor does report.py hold the name as a string of its own, for a getattr to take it by.
     assert not [node for node in ast.walk(report_tree) if isinstance(node, ast.Constant) and node.value == "evidence_bytes"]

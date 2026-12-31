@@ -616,15 +616,16 @@ def test_the_table_is_hashed_and_one_key_holds_it():
 
 
 def test_the_web_rows_take_a_table_that_also_holds_the_mcp_part():
-    # The table file holds the web, ai, mcp, mcp_fuzz, scout and race parts; the web check takes the mcp, mcp_fuzz and scout
-    # parts (verify/mcp.py, verify/mcp_fuzz.py and verify/scout.py check them) and still refuses a part no judge reads.
+    # The table file holds the web, ai, mcp, mcp_fuzz, scout, infra, identity and race parts; the web check takes the mcp,
+    # mcp_fuzz, scout, infra and identity parts (verify/mcp.py, verify/mcp_fuzz.py, verify/scout.py, verify/infra.py and
+    # verify/identity.py check them) and still refuses a part no judge reads.
     full = yaml.safe_load((ROOT / web.TABLE_PATH).read_text(encoding="utf-8"))
-    assert {"version", "web", "ai", "mcp", "mcp_fuzz", "scout", "web_checks", "race"} == set(full["verification"])
+    assert {"version", "web", "ai", "mcp", "mcp_fuzz", "scout", "infra", "identity", "capture", "cloud", "web_checks", "race"} == set(full["verification"])
     assert web.table_problems(full, web.table().kinds) == []
     full["verification"]["re"] = {}
     assert web.table_problems(full, web.table().kinds) == [
-        f"{web.TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai, mcp, mcp_fuzz, scout, web_checks and race "
-        "(verify/ai.py, verify/mcp.py, verify/mcp_fuzz.py, verify/scout.py and verify/web_checks.py check the first five, race_problems below the last)"]
+        f"{web.TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai, mcp, mcp_fuzz, scout, web_checks, infra, identity, capture, cloud and race "
+        "(verify/ai.py, verify/mcp.py, verify/mcp_fuzz.py, verify/scout.py, verify/web_checks.py, verify/infra.py, verify/identity.py, verify/capture.py and verify/cloud.py check the first nine, race_problems below the last)"]
 
 
 def test_a_table_that_does_not_load_leaves_every_module_importable(tmp_path):
@@ -1755,7 +1756,7 @@ def test_request_bytes_with_a_body_bind_the_content_type_and_length():
 # confirmed verdict cites the audit chain entry that recorded the interaction. An interaction whose token matches no live
 # call, a stray or a spoofed callback, is recorded by the listener and never confirms a finding (hazard C). The real
 # wiring of ZAP's correlation id into Knight's per-call token, and the harness that hands the listener's interactions to
-# the verifier, are deferred (commits 7/8); these tests supply the call token and the interaction records, parsed by
+# the verifier, are deferred; these tests supply the call token and the interaction records, parsed by
 # parse.callback_v1, directly, through the real record and chain writers.
 CALLBACK_FIXTURES = ROOT / "tests" / "fixtures" / "verify"
 CALLBACK_ROWS = {40046}
@@ -1769,7 +1770,7 @@ def callback_finding(plugin=40046, ref=None, profile="active", tool="zap"):
 
 def interactions(name, chain_seq=0):
     """A callback fixture as the listener printed it, read through callback_v1, each record tagged with the audit chain
-    entry the harness would record it in (the tests supply that seq; commits 7/8 wire the harness)."""
+    entry the harness would record it in (the tests supply that seq; the harness is wired elsewhere)."""
     records = parse.callback_v1((CALLBACK_FIXTURES / name).read_bytes())
     return [{**r, "chain_seq": chain_seq} for r in records]
 
@@ -1921,7 +1922,7 @@ def test_a_callback_never_confirms_when_the_listener_was_not_observed():
 
 
 def test_an_interaction_carrying_another_calls_token_never_confirms_and_holds_no_caller_text():
-    # Across calls (condition 8): an interaction carrying call A's token never confirms call B, whose own token differs,
+    # Across calls: an interaction carrying call A's token never confirms call B, whose own token differs,
     # so a token that leaked or was replayed to another call's finding confirms nothing. And the record the judge reads
     # holds only its closed fields (index, protocol, method, the hexadecimal token, the hash and the length): no header,
     # path tail or body the caller wrote, so interaction text is untrusted and scrubbed to its shape before it is judged.

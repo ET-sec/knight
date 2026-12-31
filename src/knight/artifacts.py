@@ -45,7 +45,7 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 MODEL = "model"
 # The three words an artifact's author may be, the scope schema's and the gate's (policy/gate.rego artifact_authors).
 AUTHORS = ("tester", "tool", MODEL)
-# The most bytes of an artifact Knight takes: 64 MiB (mebibytes), the cap of any input member (plan-r3, Q5).
+# The most bytes of an artifact Knight takes: 64 MiB (mebibytes), the cap of any input member.
 MAX_BYTES = profile.MAX_INPUT_BYTES
 # How the file is opened: never through a link, never waiting on a first-in, first-out pipe, never taking a terminal.
 OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC

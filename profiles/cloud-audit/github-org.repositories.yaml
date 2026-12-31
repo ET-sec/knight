@@ -1,0 +1,43 @@
+# github-org's second profile. The other program of the same image,
+# containers/github-org/github_repos.py, reads what protects the default branch of each repository of the one GitHub organization the
+# call's subject names, with the same token, read once on standard input, and on the same arguments as the settings
+# profile's. It sends fixed GETs to api.github.com alone, at the one address the gate approved: the organization, its own
+# list of repositories, read twice, and for each repository not archived the rules in force on its default branch and,
+# where no rule answers for all four settings, that branch's older protection. The command line holds no host, no path
+# and no word of a key; a repository's name comes from GitHub's own list, held to a fixed pattern before it stands in a
+# path. The class is analyze: it reads settings and tries no technique, so it names no ATT&CK id
+# (scripts/check_repo.py NO_ATTACK_PROFILES). It prints one line, never a reply whole, and that line holds each
+# repository's name beside its number and its settings, so the call's sealed evidence holds the names; github_repos_v1
+# reads the line and drops them, so the run record holds the numbers alone. The bound on a call is the client's: 500
+# requests and 600 seconds, which end before the container's own time, whatever the token itself may do. It sends one
+# request at a time, waits for each answer, and starts each no sooner than the signed scope's rate allows, within this one
+# call (LIMITATIONS.md, "The scope's rate holds one read of an organization alone, and GitHub's hourly limit not at all").
+id: github-org.repositories
+tool: github-org
+lane: cloud-audit
+catalog_profile: repositories
+class: analyze
+build: github-org
+binary: /opt/knight/github_repos.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+mode_input: scheme
+egress_port: port
+credential_delivery: stdin
+reads_key_once: true
+inputs:
+  scheme: {type: enum, values: [https], default: https}
+  port: {type: port, default: 443}
+argv_by_profile:
+  https: [github-org, --address, "{resolved_ip}", --port, "{inputs.port}", --organization, "{subject}", --rate, "{limits.requests_per_second_per_target}"]
+forbidden_flags: [--token, --key, --host, --cafile, --bundle, --insecure, --header, --url, --path]
+capabilities: []
+timeout_seconds: 660
+memory: 128m
+pids: 16
+evidence: [stdout_json, stderr_summary]
+parser: github_repos_v1
+cleanup: nothing to undo; the GETs read an organization's repositories and what protects their default branches, and change nothing
+estimate:
+  requests_at_least: {https: 3}
+  more_when: the organization has repositories; one request for each 50 of its list, which is read twice, then up to two for each repository, so an organization with one repository that is not archived takes at least 4, and none takes more than 500 in one call. They start one after another, no faster than the scope's rate, and at 1 a second 500 take more than eight minutes; a read not done in ten ends with nothing kept. A finding's check reads three times more, each a call of its own, so up to 1,500 more. A read may take ten minutes and those three go one after another, so for an organization of hundreds of repositories sign with --ttl 30 and check one organization at a time (one knight verify run, with --finding once for each finding of that organization). The client follows no redirect

@@ -71,12 +71,18 @@ FORMAT = "knight-trust/1"
 TABLE = "trust.yaml"
 KEYS = "keys"
 # What an upstream signs. Order is the order error messages list them in.
-TRUST_KINDS = ("openpgp", "gosumdb", "registry_digest", "pypi_hash", "npm_lock", "sigstore", "none")
-# Kinds whose signature Knight does not check, so a version is checked against a second source (GA-305a PR2).
-# Sigstore is one until a verifier is approved (plan, Stop and ask 5).
+TRUST_KINDS = ("openpgp", "openpgp_list", "gosumdb", "registry_digest", "pypi_hash", "npm_lock", "sigstore", "none")
+# Kinds whose signature Knight does not check, so a version is checked against a second source.
+# Sigstore is one until a verifier is approved.
 NEEDS_SECOND_SOURCE = frozenset({"registry_digest", "pypi_hash", "npm_lock", "sigstore", "none"})
 # Kinds that pin a key file.
-KEYED = frozenset({"openpgp"})
+KEYED = frozenset({"openpgp", "openpgp_list"})
+# The kind of an upstream that signs no release file itself, only one list of its release's file hashes, as Wireshark
+# does: the list is an OpenPGP cleartext signed message, and a file is taken only when that list names its SHA-256
+# (verify_openpgp_list).
+SIGNED_LIST = "openpgp_list"
+# What an upstream calls its release file, for a catalog tool that is not named as its upstream's release is.
+RELEASE_NAMES = {"tshark": "wireshark"}
 # Kinds whose identity is empty: the lock's own hashes are what Knight checks.
 NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "npm_lock", "none"})
 # The tools knight tools install and the daily scan (scripts/tool_freshness.py) take with no pinned signer identity,
@@ -103,16 +109,23 @@ NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "npm_lock", "none"})
 # is the hash-locked containers/pyrit/requirements.txt, which pip --require-hashes checks the same way. The exemption is looked at
 # again at each PyRIT version bump: that commit repeats the provenance check, and pyrit leaves this set in it once
 # the release has provenance.
-# invoke-atomic joined on 2026-12-05 because none of its four upstreams
-# publishes a signature Knight can check, as checked that day: the PowerShell 7.7.0 release carries hashes.sha256 and no
-# .asc or .sig; Invoke-AtomicRedTeam 2.3.0 and powershell-yaml 0.4.12 carry only the PowerShell Gallery's package hash
+# invoke-atomic joined on 2026-12-05 because none of its upstreams
+# publishes a signature Knight can check, as checked that day, and on 2026-12-24 for the PowerShell 7.7.1 release that is
+# pinned now: it carries hashes.sha256 and no .asc or .sig; Invoke-AtomicRedTeam 2.3.0 carries only the PowerShell Gallery's package hash
 # (no signature block in any script or manifest, no .signature.p7s, no release files on GitHub); atomic-red-team has
 # no releases at all and is pinned by commit; the Ubuntu packages behind its ssh client are pinned from the snapshot
 # archive. Its control is containers/invoke-atomic/tool.lock, which pins every artifact by SHA-256, and containers/invoke-atomic/Dockerfile,
 # which fetches each one by an ADD --checksum line the Docker build checks (`_checked_adds`), fetches nothing else at
 # build and nothing at run time. invoke-atomic leaves this set in the commit that pins a release whose upstream signs
 # it in a form Knight checks; PowerShell from Microsoft's signed apt repository, which needs a supply kind Knight does
-# not have, is still open. playwright joined on the date in its trust row: containers/browser/ builds from Microsoft's
+# not have, is still open. jwt_tool joined on 2026-12-14 because its upstream signs nothing:
+# ticarpi/jwt_tool publishes no release file and no signature, and its tag v2.3.0 names a commit alone. Its control is
+# containers/jwt_tool/tool.lock, which pins the source archive of that commit and each Python requirement's file from PyPI by
+# SHA-256, and containers/jwt_tool/Dockerfile, which fetches each by an ADD --checksum line the Docker build checks
+# (`_checked_adds`), installs the requirements offline from those files by pip --require-hashes, and fetches nothing
+# else at build and nothing at run time. jwt_tool leaves this set in the commit that pins a release its upstream signs
+# in a form Knight checks.
+# playwright joined on the date in its trust row: containers/browser/ builds from Microsoft's
 # Playwright image pinned by digest and installs its wheels pinned by hash, and containers/browser/tool.lock names the two
 # Linux wheels by those hashes.
 # smugglex joined on 2026-12-07 because its upstream publishes no signature Knight can
@@ -165,8 +178,19 @@ NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "npm_lock", "none"})
 # and containers/rea/tool.lock, which pins REA's own package by that SHA-512 and the four files Ghidra's build takes as
 # containers/ghidra/tool.lock does. rea leaves that list in the commit that pins its signer, once Knight has a Sigstore verifier.
 # None of the three is on this set: ORDERED holds each by its fingerprint, by the maintainer's order of 2026-12-27.
-NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic", "playwright", "smugglex",
+NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic", "jwt_tool", "playwright", "smugglex",
                                 "proxy", "stealth"})
+# The tools Knight may build here from their makers' Go source (trust kind gosumdb), by name. A tool of that kind that is
+# not named waits for the maintainer: the consent screen says so, the install and the daily freshness scan fetch and
+# build nothing for it, and knight doctor names it, though its modules verify against its go.sum. So nothing but a name
+# written here opens one: a new tool, a lost line and a no all leave it shut. naabu and the Web Cache Vulnerability
+# Scanner stood here first; nuclei and kubescape came with the maintainer's yes of 2026-12-27.
+GO_SOURCE_AGREED = frozenset({"kubescape", "naabu", "nuclei", "web-cache-vulnerability-scanner"})
+# The tools Knight may take by a list of hashes their makers sign and no signature on the file itself (trust kind
+# openpgp_list), by name, under the same rule. tshark stands here since the maintainer's yes of 2026-12-27 to packet capture in the
+# practice lab, which decision 0007's note says (tests/test_livelab.py holds the two together); src/knight/daemons.py refuses a
+# capture anywhere else.
+SIGNED_LIST_AGREED = frozenset({"tshark"})
 # The statuses the gate lets run (policy/gate.rego `runnable`, held equal by a test); a tool of either installs.
 RUNNABLE = frozenset({"current", "deprecated"})
 # The proposed tools the install takes all the same, each with the day of the maintainer's yes, its words or the order it stands on, and
@@ -199,12 +223,16 @@ ORDERED: dict[str, str] = {
     "re-identify": ("41ff868f5328fc8e5237a9e1f4718590e0ee9180c1422b3e4948b7116ba4517c, "
                     "a9e4b9e165bde0163624e159c8c7a096e3d6f671371c70d008baac7ac1f04f0d, "
                     "packages:00d61e5ca275ffeb9f42cc1026288a7e3f1bc73430e2a474953d4c02f45cce7f"),
+    "zeek": "sha256:3e411089767bdcb3c5e6c07c1326d8bbad95a7a5515c7fc345ca48373ca66366",
 }
 # rea's line was written anew on 2026-12-31 for ws 8.23.4 (NPM_OVERRULED), under the maintainer's general permission; the maintainer has not
 # looked at that fingerprint. So the consent screen says it beside the order (`_exempt_words`). The words go out once the maintainer has.
 ORDERED_ANEW = {"rea": "its fingerprint was written anew on 2026-12-31 for a mend, and the maintainer has not looked at it"}
 # What the tools chain's tool_installed entry for such a tool says, under "exempt".
 EXEMPT_BY_NAME = "no signer identity, exempt by name"
+# Why a tool that waits for the maintainer (`unasked`) is refused, in the screen's and the fetch's words, by trust kind.
+UNASKED = {"gosumdb": "the maintainer has not agreed yet to a tool built here from its makers' Go source",
+           SIGNED_LIST: "the maintainer has not agreed yet to take a download by its makers' signed list of hashes"}
 # What the consent screen says after the tool's name of why it installs with no signer identity, as its trust row
 # says: garak, mcp-scan and pyrit have no signer to check, ZAP and Scrapling wait until somebody confirms what their
 # upstreams sign, and Playwright's wheels carry an attestation Knight has no Sigstore verifier to check.
@@ -221,7 +249,7 @@ _NO_VERIFIER = ("installs by pinned hash only: PyPI attests its wheels, but Knig
 _RELAY_NO_ATTESTATION = ("installs h11 0.16.0 by pinned hash only: PyPI publishes no attestation for that release, so "
                          "there is no signer to check")
 EXEMPT_WORDS = {"zap": _UNTIL_P3, "scrapling": _UNTIL_P3, "garak": _NO_ATTESTATION, "mcp-scan": _NO_ATTESTATION,
-                "pyrit": _NO_ATTESTATION, "invoke-atomic": _NO_SIGNATURE, "playwright": _NO_VERIFIER,
+                "pyrit": _NO_ATTESTATION, "invoke-atomic": _NO_SIGNATURE, "jwt_tool": _NO_SIGNATURE, "playwright": _NO_VERIFIER,
                 "smugglex": _NO_SIGNATURE, "proxy": _RELAY_NO_ATTESTATION, "stealth": _NO_VERIFIER}
 # The build folders that take a tool lock and a trust row and are no
 # catalog tool, each with what a catalog entry would carry for the consent screen: its build folder, what it is, its
@@ -392,9 +420,9 @@ def _identity(tool: str, kind: str, identity: str, found: list[str]) -> None:
     if kind in NO_IDENTITY:
         if identity:
             found.append(f"{tool}: kind {kind} pins no identity, so identity must be empty")
-    elif kind == "openpgp":
+    elif kind in KEYED:
         if not FINGERPRINT.fullmatch(identity):
-            found.append(f"{tool}: kind openpgp needs identity to be the key's fingerprint, 40 upper-case hexadecimal "
+            found.append(f"{tool}: kind {kind} needs identity to be the key's fingerprint, 40 upper-case hexadecimal "
                          "digits")
     elif kind == "gosumdb":
         if not _verifier_key(identity):
@@ -489,7 +517,7 @@ def _hosts(tool: str, raw: object, found: list[str]) -> tuple[str, ...]:
 LOCK_FORMAT = "knight-tool-lock/1"
 LOCK = "tool.lock"
 # `repo`: the lock committed in a build folder, the version Knight's CI tested. `latest`: a machine lock row, the
-# user's latest verified version (GA-305a PR2).
+# user's latest verified version.
 TIERS = ("repo", "latest")
 LOCK_KEYS = ("format", "tool", "version", "tier", "artifacts", "signer", "signature", "released", "folder")
 # What a lock's artifacts are, by the kind of its trust row: a file fetched by address (a tarball, a wheel), a Go
@@ -501,7 +529,7 @@ IMAGE_KEYS = frozenset({"name", "ref"})
 # step of the build would check one, and the consent screen would show it as checked.
 PACKAGE_KEYS = frozenset({"name", "url", "integrity"})
 # `package`: one npm package, the tool's own, and beside it any file the build fetches by a checked ADD line.
-ARTIFACT_SHAPE = {"openpgp": "file", "gosumdb": "module", "registry_digest": "image", "pypi_hash": "file",
+ARTIFACT_SHAPE = {"openpgp": "file", "openpgp_list": "file", "gosumdb": "module", "registry_digest": "image", "pypi_hash": "file",
                   "npm_lock": "package", "sigstore": "file", "none": "file"}
 # A build folder's name, as images.FOLDER reads it.
 FOLDER = re.compile(r"[a-z0-9_-]+")
@@ -648,8 +676,9 @@ def _lock_shape(entry: dict[str, Any]) -> list[str]:
     signature = entry["signature"]
     if not isinstance(signature, str):
         found.append("signature must be a string")
-    elif kind == "openpgp" and not signature:
-        found.append("signer kind openpgp needs a signature address, the detached signature's https:// address")
+    elif kind in KEYED and not signature:
+        what = "signed hash list" if kind == SIGNED_LIST else "detached signature"
+        found.append(f"signer kind {kind} needs a signature address, the {what}'s https:// address")
     elif signature and not URL.fullmatch(signature):
         found.append(f"signature {signature!r} must be https://<host name>/<path>, with no port, user or query")
     artifacts = entry["artifacts"]
@@ -790,7 +819,7 @@ def lock_problems(root: Path | None = None, today: datetime.date | None = None) 
     """Every problem with the tool locks in the checkout; empty when each folder that takes a lock holds one that
     reads, names its trust row's tool and signer and the pins its folder builds from, and no other folder holds one.
     Given `today`, any lock that came out inside its row's cooldown is one too (`cooldown`): a tool exempt by name's, an
-    openpgp tool's and a Go build's from source (kind gosumdb) alike."""
+    openpgp or openpgp_list tool's and a Go build's from source (kind gosumdb) alike."""
     repo = _repo(root)
     try:
         locked = locked_folders(repo)
@@ -839,8 +868,8 @@ def pin_problems(path: packed.Tree, entry: dict[str, Any], row: TrustRow) -> lis
     """Where a committed lock disagrees with its trust row or with the pins its build folder `path` builds from.
 
     The lock names its row's tool and signer, every address it names is on one of the row's hosts, and each artifact
-    is the one the folder builds today: for openpgp a file the Dockerfile copies from the verified artifacts, with no
-    ADD fetching anything during the build; for gosumdb the module line of go.sum and go.mod, with one download from the
+    is the one the folder builds today: for openpgp and openpgp_list a file the Dockerfile copies from the verified
+    artifacts, with no ADD fetching anything during the build; for gosumdb the module line of go.sum and go.mod, with one download from the
     Go module proxy alone, go.sum held unchanged across it, every other RUN sealed but a pinned Alpine package install
     (`_go_runs`), every base pinned by digest (`_digest_bases`) and nothing else fetched (`_fetches`); for registry_digest the
     Dockerfile's base; for pypi_hash a hash requirements.txt pins for the same version; and for none, an upstream that
@@ -865,7 +894,7 @@ def pin_problems(path: packed.Tree, entry: dict[str, Any], row: TrustRow) -> lis
     if entry["signer"] != want:
         found.append(f"{shown}: signer is {_sorted(entry['signer'])}, and {row.tool}'s trust row pins {_sorted(want)}")
         return found
-    if row.kind != "openpgp" and entry["signature"]:
+    if row.kind not in KEYED and entry["signature"]:
         found.append(f"{shown}: signer kind {row.kind} has no detached signature, so signature must be empty")
     addresses = [a["url"] for a in entry["artifacts"] if "url" in a] + ([entry["signature"]] if entry["signature"] else [])
     for address in addresses:
@@ -876,7 +905,7 @@ def pin_problems(path: packed.Tree, entry: dict[str, Any], row: TrustRow) -> lis
     try:
         if row.tool in ORDERED and not row.identity and (held := fingerprint(path, entry)) != ORDERED[row.tool]:
             found.append(f"{shown}: its fingerprint is {held}, and supply.ORDERED holds {row.tool} by {ORDERED[row.tool] or 'none'}")
-        if row.kind == "openpgp":
+        if row.kind in KEYED:
             found.extend(_copied(path, shown, entry) + _file_versions(shown, entry))
         elif row.kind == "gosumdb":
             found.extend(_modules(path, shown, entry) + _go_runs(path) + _digest_bases(path) + _fetches(path, go=True))
@@ -1050,17 +1079,22 @@ def _names_version(name: str, tool: str, version: str) -> bool:
 
 
 def _file_versions(shown: str, entry: dict[str, Any]) -> list[str]:
-    """For an openpgp lock, each artifact and the detached signature must carry the lock's version in its file name,
-    as `_wheels` and `_bases` hold their kinds to the version, so the version the operator consents to on the screen
+    """For an openpgp or openpgp_list lock, each artifact and the signature must carry the lock's version in its file
+    name, as `_wheels` and `_bases` hold their kinds to the version, so the version the operator consents to on the screen
     is the one that is fetched, built and named in the manifest, every tool_set entry and the report (findings-C row
-    14)."""
-    tool, version = entry["tool"], entry["version"]
+    14). A tool its upstream releases under another name carries that name (RELEASE_NAMES), and a signed hash list is
+    named for the release alone, as `SIGNATURES-<version>.txt` is."""
+    tool, version = RELEASE_NAMES.get(entry["tool"], entry["tool"]), entry["version"]
     found = [f"{shown}: artifact {a['name']} does not carry the lock's version {version} in its file name"
              for a in entry["artifacts"] if not _names_version(a["name"], tool, version)]
-    signature = entry["signature"]
-    if signature and not _names_version(signature.rsplit("/", 1)[-1], tool, version):
-        found.append(f"{shown}: the detached signature {signature.rsplit('/', 1)[-1]} does not carry the lock's "
-                     f"version {version} in its file name")
+    signature = entry["signature"].rsplit("/", 1)[-1]
+    if entry["signer"].get("kind") == SIGNED_LIST:
+        if re.fullmatch(rf"[A-Za-z]+-{re.escape(version)}\.[a-z]+", signature) is None:
+            found.append(f"{shown}: the signed hash list {signature} does not carry the lock's version {version} in its "
+                         "file name")
+    elif signature and not _names_version(signature, tool, version):
+        found.append(f"{shown}: the detached signature {signature} does not carry the lock's version {version} in its "
+                     "file name")
     return found
 
 
@@ -1891,7 +1925,7 @@ def _wheels(path: packed.Tree, shown: str, entry: dict[str, Any]) -> list[str]:
 # --- the machine lock ----------------------------------------------------------------------------------------------
 #
 # The committed tool.lock is the repository tier, the version Knight's CI tested. A machine lock row names the version
-# installed on this machine instead (GA-305a PR2 writes the latest verified one there). The machine lock is one file in
+# installed on this machine instead, the latest verified one. The machine lock is one file in
 # the pinned Knight home, `machine_lock_path`, a JSON object of tool to lock entry, owner-only in an owner-only folder.
 # `effective_lock` gives a folder's row as canonical lock bytes, and images.source_sha256 hashes and builds the folder
 # as if its tool.lock held them, so `build:<folder>@<hash>`, and with it exec_sha256, names the installed version and
@@ -2185,9 +2219,14 @@ def _verified(files: list[dict[str, Any]], entry: dict[str, Any], row: TrustRow,
     temps: list[Path] = []
     try:
         for artifact in files:
+            if row.kind == SIGNED_LIST:
+                # The list names the file's hash or it does not, whatever the bytes are: asked before they are fetched,
+                # and verify_sha256 below holds the bytes to that same hash.
+                verify_openpgp_list(signature, artifact, row)
             temp = _download_file(opener, artifact, folder, row.tool)
             temps.append(temp)
-            verify_openpgp(signature, temp, row)
+            if row.kind != SIGNED_LIST:
+                verify_openpgp(signature, temp, row)
             verify_sha256(temp, artifact["sha256"], f"{row.tool} artifact {artifact['name']}")
         kept: dict[str, Path] = {}
         for artifact, temp in zip(files, temps, strict=True):
@@ -2276,7 +2315,7 @@ def stage(folder: str, lock: bytes, workdir: Path, *, root: Path | None = None,
 
 def cooldown(entry: dict[str, Any], row: TrustRow, today: datetime.date) -> str | None:
     """Why lock `entry` came out too recently on `today` for its trust row's cooldown, or None. fetch refuses such a
-    lock, of kind openpgp or gosumdb, and so do the install of a tool exempt by name, which fetches nothing, and
+    lock, of kind openpgp, openpgp_list or gosumdb, and so do the install of a tool exempt by name, which fetches nothing, and
     scripts/check_repo.py for every lock."""
     released = datetime.date.fromisoformat(entry["released"])
     if (today - released).days < row.cooldown_days:
@@ -2296,6 +2335,8 @@ def _fetchable(entry: dict[str, Any], row: TrustRow, today: datetime.date) -> li
     if entry["signer"] != want:
         raise FetchError(f"{row.tool}: the lock's signer is {_sorted(entry['signer'])}, and the trust row pins "
                          f"{_sorted(want)}")
+    if unasked(row):
+        raise FetchError(f"{row.tool}: {UNASKED[row.kind]}, so Knight fetches nothing for it")
     if not row.identity:
         raise FetchError(f"{row.tool}: the trust row pins no identity (kind {row.kind}); nobody has confirmed "
                          "what its upstream signs, so Knight fetches nothing for it")
@@ -2305,13 +2346,14 @@ def _fetchable(entry: dict[str, Any], row: TrustRow, today: datetime.date) -> li
         if (early := cooldown(entry, row, today)) is not None:
             raise FetchError(early)
         return []
-    if row.kind != "openpgp":
+    if row.kind not in KEYED:
         raise FetchError(f"{row.tool}: Knight has no verifier for kind {row.kind}, so it fetches nothing for it")
     if (early := cooldown(entry, row, today)) is not None:
         raise FetchError(early)
     files = entry["artifacts"]
     if len(files) != 1:
-        raise FetchError(f"{row.tool}: an openpgp lock names one artifact, the file its detached signature signs, and "
+        signs = "signed hash list names" if row.kind == SIGNED_LIST else "detached signature signs"
+        raise FetchError(f"{row.tool}: an {row.kind} lock names one artifact, the file its {signs}, and "
                          f"this one names {len(files)}")
     mismatch = _file_versions(row.tool, entry)
     if mismatch:
@@ -2521,21 +2563,79 @@ def verify_openpgp(signature: bytes, path: Path, row: TrustRow) -> None:
         (folder / "artifact.sig").write_bytes(signature)
         argv = [gpgv, "--homedir", str(home), "--status-fd", "1", "--keyring", str(folder / "pinned.gpg"),
                 str(folder / "artifact.sig"), str(path)]
-        try:
-            run = subprocess.run(argv, capture_output=True, timeout=FETCH_SECONDS, check=False,
-                                 env={"LC_ALL": "C", "PATH": os.defpath})
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise VerifyError(f"{row.tool}: gpgv did not run to its end: {exc}") from exc
+        run = _gpgv(argv, row.tool)
     problem = _signature_problem(run.stdout.decode("utf-8", "replace"), run.returncode, row.identity)
     if problem is not None:
         raise VerifyError(f"{row.tool}: the signature on {path.name} does not verify against the pinned key "
                          f"{row.identity}: {problem}")
 
 
-def _signature_problem(status: str, code: int, identity: str) -> str | None:
-    """Why gpgv's status lines and exit code do not show a good signature from primary key `identity`, or None."""
+def _gpgv(argv: list[str], tool: str) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(argv, capture_output=True, timeout=FETCH_SECONDS, check=False,
+                              env={"LC_ALL": "C", "PATH": os.defpath})
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise VerifyError(f"{tool}: gpgv did not run to its end: {exc}") from exc
+
+
+# How an OpenPGP cleartext signed message starts. Only this form is read, since a binary message can be compressed and
+# grow far past the cap its own bytes were held to.
+CLEARTEXT_BEGIN = b"-----BEGIN PGP SIGNED MESSAGE-----"
+
+
+def verify_openpgp_list(signed: bytes, artifact: dict[str, Any], row: TrustRow) -> None:
+    """Refuse `artifact` unless `signed` is a hash list the row's pinned key signed that names the lock's SHA-256 for it.
+
+    `signed` is one OpenPGP cleartext signed message, checked by gpgv as verify_openpgp checks a detached signature: the
+    pinned key alone in the keyring, an empty home, a zero exit, a good signature whose primary key is the row's
+    identity and no refusing status, but for the one `PLAINTEXT` status such a message always has. The list is read only
+    from what gpgv writes out as the signed text, never from `signed`, so words before, after or between the armor are
+    never read as signed. It must hold exactly one line for the artifact's name, `SHA256(<name>)=<hash>`, and that hash
+    must be the lock's; the fetched bytes are then held to the lock's hash (verify_sha256).
+    """
+    name = artifact["name"]
+    gpgv = gpgv_path()
+    if gpgv is None:
+        raise VerifyError(f"{row.tool}: gpgv is not installed at any of {', '.join(GPGV_PATHS)}, so the signed hash list "
+                         "cannot be checked; install GnuPG's gpgv and run knight doctor")
+    if not signed.startswith(CLEARTEXT_BEGIN):
+        raise VerifyError(f"{row.tool}: the signed hash list is not an OpenPGP cleartext signed message")
+    keyring = _keyring(row.key)
+    with tempfile.TemporaryDirectory(prefix="knight-gpgv-") as work:
+        folder = Path(work)
+        home, text = folder / "home", folder / "list.txt"
+        home.mkdir(mode=0o700)
+        (folder / "pinned.gpg").write_bytes(keyring)
+        (folder / "list.asc").write_bytes(signed)
+        run = _gpgv([gpgv, "--homedir", str(home), "--status-fd", "1", "--keyring", str(folder / "pinned.gpg"),
+                     "--output", str(text), str(folder / "list.asc")], row.tool)
+        problem = _signature_problem(run.stdout.decode("utf-8", "replace"), run.returncode, row.identity, cleartext=True)
+        if problem is None:
+            try:
+                lines = text.read_bytes().decode("utf-8", "replace").splitlines()
+            except OSError as exc:
+                raise VerifyError(f"{row.tool}: gpgv wrote no signed text: {exc}") from exc
+    if problem is not None:
+        raise VerifyError(f"{row.tool}: the signed hash list does not verify against the pinned key {row.identity}: {problem}")
+    named = [line for line in lines if line.startswith(f"SHA256({name})=")]
+    if len(named) != 1:
+        raise VerifyError(f"{row.tool}: the signed hash list names the SHA-256 of {name} {len(named)} times, and it must once")
+    if named[0] != f"SHA256({name})={artifact['sha256']}":
+        raise VerifyError(f"{row.tool}: the signed hash list names another SHA-256 for {name} than the lock does")
+
+
+def _signature_problem(status: str, code: int, identity: str, *, cleartext: bool = False) -> str | None:
+    """Why gpgv's status lines and exit code do not show a good signature from primary key `identity`, or None.
+
+    `cleartext` is for a cleartext signed message, whose text gpgv reports with one `PLAINTEXT` status; anything but one is
+    refused, and for a detached signature any is (REFUSING_STATUS)."""
     lines = [line.split() for line in status.splitlines() if line.startswith("[GNUPG:] ")]
     words = [line[1:] for line in lines if len(line) > 1]
+    if cleartext:
+        texts = sum(1 for w in words if w[0] == "PLAINTEXT")
+        if texts != 1:
+            return f"gpgv read {texts} signed texts, and a hash list is one"
+        words = [w for w in words if w[0] != "PLAINTEXT"]
     refusing = sorted({w[0] for w in words if w[0] in REFUSING_STATUS})
     if refusing:
         return "gpgv reported " + ", ".join(refusing)
@@ -2575,7 +2675,7 @@ def _keyring(key: bytes) -> bytes:
 # official source, its license, what its upstream signs and the identity Knight pins for it, its build folder and every
 # artifact the lock names. The screen ends with the lock hash, the SHA-256 of the canonical map of every lock entry it
 # shows, and its own SHA-256. At a terminal the answer is a typed yes; without one, only `--accept-lock` naming the lock
-# hash shown consents (plan, Stop and ask 8). The flag consents only in CI mode, as knight ci detects its job
+# hash shown consents. The flag consents only in CI mode, as knight ci detects its job
 # (ci.mode_refusal: a GitHub Actions job named by GITHUB_EVENT_NAME, for an event knight ci runs under and from no
 # fork, under an installed anchor with admin mode off and the root-owned CI runner marker beside it, ci.marker_path),
 # only with the current lock hash exactly, which the marker must hold too (ci.marker_lock), and only from an operator
@@ -2600,7 +2700,7 @@ CONSENT, DECLINED = "tool_consent", "tool_declined"
 INSTALLED, INSTALL_FAILED = "tool_installed", "tool_install_failed"
 ANSWERS = (CONSENT, DECLINED)
 QUESTION = "Install these tools from their official sources and build their images on this machine?"
-# Tools whose catalog notes line is about their license, so the screen shows it (plan, Stop and ask 13).
+# Tools whose catalog notes line is about their license, so the screen shows it.
 LICENSE_NOTED = frozenset({"nmap"})
 # A third-party tool's second image, by its build folder, with the folder that holds the tool's lock. It
 # holds no lock of its own and installs the same packages, so it builds and runs only while the operator's newest answer is a
@@ -2678,10 +2778,11 @@ def screen(root: Path | None = None, also: Sequence[str] = ()) -> Screen:
     for tool in order:
         lines.extend(_block(tool, entries[tool], rows[tool], IN_HOUSE[tool] if tool in IN_HOUSE else catalog[tool], refused.get(tool)))
         lines.append("")
+    # A tool with a trust row whose catalog entry names no build folder (no `wrapper:`); its folder may already exist.
     unbuilt = [row.tool for row in rows.values() if row.tool not in folder_of]
     if unbuilt:
-        lines.extend([f"Also not installed by this command: {', '.join(unbuilt)}, which "
-                      f"{'has' if len(unbuilt) == 1 else 'have'} no build folder yet.", ""])
+        lines.extend([f"Also not installed by this command: {', '.join(unbuilt)}, which the catalog names no build "
+                      "folder for yet.", ""])
     lock_hash = hashlib.sha256(canonical_lock_bytes(entries)).hexdigest()
     lines.append(f"Lock hash: {lock_hash}")
     body = "".join(terminal(line) + "\n" for line in lines)
@@ -2733,6 +2834,9 @@ def _block(tool: str, entry: dict[str, Any], row: TrustRow, listed: dict[str, An
 
 
 def _signs(row: TrustRow) -> str:
+    if row.kind == SIGNED_LIST:
+        return ("one list of each release's file hashes with OpenPGP; Knight checks the list with gpgv against the key it "
+                f"pins, fingerprint {row.identity}, and the file against the hash the list names")
     if row.kind == "openpgp":
         return ("each release with OpenPGP; Knight checks the signature with gpgv against the key it pins, fingerprint "
                 f"{row.identity}")
@@ -2795,15 +2899,25 @@ def ordered_problems(root: Path | None = None) -> list[str]:
     return found
 
 
+def unasked(row: TrustRow) -> bool:
+    """Whether `row`'s tool waits for the maintainer's yes: it is built here from Go source or taken by a signed list of
+    hashes, and the list of its kind, GO_SOURCE_AGREED or SIGNED_LIST_AGREED, does not name it."""
+    agreed = {"gosumdb": GO_SOURCE_AGREED, SIGNED_LIST: SIGNED_LIST_AGREED}
+    return row.kind in agreed and row.tool not in agreed[row.kind]
+
+
 def unfetchable(row: TrustRow) -> str | None:
     """Why the install refuses a tool whatever its lock says, as the verified fetch refuses it, or None. A tool exempt
-    by name (`exempt`) is checked against its folder's pins instead, and is not refused here."""
+    by name (`exempt`) is checked against its folder's pins instead, and is not refused here. One that waits for the
+    maintainer (`unasked`) is refused first, whatever its row pins."""
+    if unasked(row):
+        return f"{UNASKED[row.kind]}, so this install refuses {row.tool} and fetches nothing for it"
     if exempt(row):
         return None
     if not row.identity:
         return (f"Knight pins no identity for {row.tool}'s upstream, so this install refuses {row.tool} and fetches "
                 "nothing for it")
-    if row.kind not in ("openpgp", "gosumdb"):
+    if row.kind not in (*KEYED, "gosumdb"):
         return (f"Knight has no verifier for kind {row.kind}, so this install refuses {row.tool} and fetches nothing "
                 "for it")
     return None

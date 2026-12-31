@@ -475,7 +475,7 @@ test_an_artifact_call_on_any_daemon_but_knight_re_is_refused if {
 	not allowed(unnamed, art_scope)
 	reasons(unnamed, art_scope) == {off_knight_re("unnamed")}
 	run_wide(unnamed, art_scope)
-	"lane re never runs on knight-net, which runs web work only" in reasons(object.union(identify, {"daemon": "knight-net"}), art_scope)
+	"lane re never runs on knight-net, which runs web work and identity exploit work only" in reasons(object.union(identify, {"daemon": "knight-net"}), art_scope)
 }
 
 # Before the artifact branch, a call of any other lane that named knight-re was allowed there (the daemon rule wanted

@@ -1,0 +1,62 @@
+# nuclei checks of known exploited vulnerabilities for the infra lane: the reviewed kev-verify set and nothing else.
+# Field reference: docs/tools/infra.md.
+#
+# Exploit class: the gate runs a call only on a signed approval for it, or a signed plan batch. It reads a file of the
+# target's server, so no standing approval and no autonomy level covers it (policy/gate.rego nuclei_exploit). The set's one template, CVE-2021-43798 (tagged kev in the catalog of known
+# exploited vulnerabilities), reads a fixed file through Grafana's plugin path and needs no out-of-band callback
+# (Decision 5): scan.py runs nuclei with no interactsh client, so no template of this set can ask for one.
+#
+# The image is Knight's build of nuclei v3.11.1 from source (containers/nuclei/), its entrypoint the wrapper containers/nuclei/scan.py. The
+# harness fills only the {slots} below, each as a whole argument: {resolved_ip} is the address the harness resolved and
+# the gate approved, {target} the call's target, which an https call sends as its TLS server name, and {inputs.port}
+# the one port the call names, which the egress guard opens and nothing else. scan.py takes these seven flags alone,
+# checks each value, and runs one fixed nuclei command for each template of the set, so nothing is fetched at run
+# time; the template's plugin wordlist is in the set's folder, which scan.py makes nuclei's templates directory (-ud).
+#
+# --set is this profile's own catalog profile, and profile.py holds every nuclei profile to that (NUCLEI_SETS).
+# --timeout is the seconds nuclei waits on one request.
+id: nuclei.kev-verify
+tool: nuclei
+lane: infra
+catalog_profile: kev-verify
+class: exploit
+build: nuclei
+binary: /opt/knight/scan.py
+version: "3.11.1"
+license: MIT
+upstream: https://github.com/projectdiscovery/nuclei
+attack: [T1190]
+mode_input: scheme
+egress_port: port
+inputs:
+  scheme: {type: enum, values: [http, https], default: http}
+  port: {type: port}
+argv_by_profile:
+  http: [nuclei, --set, kev-verify, --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, http, --rate, "{limits.requests_per_second_per_target}", --timeout, "10"]
+  https: [nuclei, --set, kev-verify, --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, https, --rate, "{limits.requests_per_second_per_target}", --timeout, "10"]
+# scan.py writes the bracketed address of a family 6 call into the URL itself, so family 6 adds no argument.
+family_args: {"6": []}
+# nuclei flags no call may reach, as in nuclei.detect.yaml: scan.py refuses every argument but its seven flags.
+forbidden_flags: [-dast, -fuzz, -code, -headless, -file, -ai, -ut, -update-templates, -up, -update, -config, -o, -output, -lfa, -allow-local-file-access, -t, -templates, -w, -workflows, -u, -l, -list, -H, -header, -var, -ev, -env-vars, -sf, -secret-file, -ud, -update-template-dir, -iserver, -interactsh-server, -itoken, -interactsh-token, -proxy, -r, -resolvers, -sr, -system-resolvers, -sip, -source-ip, -dashboard, -pd, -cloud-upload, -tc, -template-condition]
+capabilities: []
+# The image runs under sandbox/seccomp/nuclei.json, Docker's default with the five calls that read, write or measure another
+# process's memory taken out (sandbox/seccomp/README.md): every exploit class profile must name one, and detect runs the same
+# image under the same one.
+seccomp: nuclei
+# On a Grafana without the flaw the template sends all 1300 requests, one second apart at the lowest rate a scope can
+# set, so the call has 1800 seconds; at 600 it would end failed at any rate under 3 a second.
+timeout_seconds: 1800
+memory: 512m
+pids: 128
+evidence: [stdout_jsonl]
+# nuclei's JSON lines as scan.py prints them, read by nuclei_jsonl_v1 into the nuclei_matches field: each match's
+# template id, held to this set's own, its severity and CVE and CWE ids as its template says them, and the SHA-256 of
+# the URL matched at, never a URL or the plugin id a request carried as text, though a hash over the wordlist's 325
+# ids tells a reader who knows the template which one matched, as the stored output does in full. A raw request's
+# line has no curl command, so its hash is None.
+parser: nuclei_jsonl_v1
+# What `knight plan --estimate` counts (decision 0017): CVE-2021-43798 stops at its first match, so one request is
+# the least; it tries four paths for each of the 325 plugin names in its wordlist, up to 1300 requests.
+estimate:
+  requests_at_least: {http: 1, https: 1}
+  more_when: CVE-2021-43798 tries four paths for each of the 325 plugin names in its wordlist until one matches, up to 1300 requests

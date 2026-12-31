@@ -22,7 +22,8 @@ What becomes a result:
 - Each fact line of section 7, "Not tested and why", is one coverage result of
   kind `open` (a target or call that did not finish, or a Model Context
   Protocol (MCP) server whose tools were not judged or that lists no tools),
-  or `notApplicable` for what the planner skipped; each fixed by-design row is
+  or `notApplicable` for what the planner skipped and for a recording of a
+  target's traffic, which is no test of it; each fixed by-design row is
   one `notApplicable` result carrying the by-design table's SHA-256. The
   tester's own rows are prose from the notes file, rest on no chain entry, and
   are left out.
@@ -137,15 +138,24 @@ COVERAGE: tuple[tuple[str, str, str, bool], ...] = (
     ("Not judged: ", "mcp_not_judged", "open", True),
     ("No tool listed: ", "mcp_no_tools", "open", True),
     ("The site refused the crawl: ", "target_refused", "open", True),
+    ("Recorded and not tested: ", "recorded", "notApplicable", True),
     ("Not fully tested: ", "not_whole", "open", True),
     ("Not mapped whole: ", "not_whole", "open", True),
     ("Not crawled whole: ", "not_whole", "open", True),
     ("Not looked at: ", "not_looked_at", "open", True),
     ("Login not known: ", "login_not_known", "open", True),
     ("Skipped by the planner", "planner_skipped", "notApplicable", True),
+    ("Adversary profile ", "profile_no_verdict", "open", True),
+    # A finished read of these lanes, each with what it did not look at. A cloud account and a recorded cluster are no target of the scope.
+    ("Cloud account read: ", "read_in_part", "notApplicable", False),
+    ("Cloud repositories read: ", "read_in_part", "notApplicable", False),
+    ("Recorded cluster file read: ", "read_in_part", "notApplicable", False),
+    ("Sign-in walk: ", "read_in_part", "notApplicable", True),
+    ("Collected directory read: ", "read_in_part", "notApplicable", True),
+    ("Offline token check: ", "read_in_part", "notApplicable", True),
 )
 COVERAGE_TEXT = {
-    "target_not_finished": "No call ran to completion on this scope target.",
+    "target_not_finished": "No call that tests this scope target ran to completion.",
     "target_unanswered": "Calls finished on this scope target, and none of them shows that it answered.",
     "called_in_part": "Some addresses of this scope target are shown to have answered, and not all; section 7 of the report says how many.",
     "refused": "A call was refused, so it tested nothing.",
@@ -158,10 +168,13 @@ COVERAGE_TEXT = {
     "mcp_no_tools": "A Model Context Protocol (MCP) server lists no tools, so Knight had no tool of it to judge.",
     "target_refused": "The site refused a crawl, so finding nothing there does not mean that it is clean; section 7 says more.",
     "ai_not_judged": "An artificial intelligence (AI) endpoint's garak probes or PyRIT conversations were not judged; section 7 says why.",
+    "recorded": "A capture recorded this target's traffic, which is no test of it.",
     "not_whole": "A call here is not shown to have tested its target in full; section 7 of the report says why.",
     "not_looked_at": "A target or a port here gave Knight's scans nothing to go on, so no rule looked further; section 7 of the report says which.",
     "login_not_known": "An agent platform is there, and whether it asks for credentials is not known.",
     "planner_skipped": "The planner skipped this area.",
+    "read_in_part": "A read finished; section 7 of the report says what it did not look at.",
+    "profile_no_verdict": "Techniques of an adversary profile a plan recorded have no detection verdict; section 5 lists each.",
     "by_design": "Knight does not test this area by design.",
     "not_tested": "The report's section 7 lists this as not tested.",
     OTHER_SOURCE: ("Findings from work other than ZAP's baseline, ZAP's active scan among them, are left out of this document; "

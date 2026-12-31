@@ -221,7 +221,7 @@ def _or_condition(doc):
 
 
 def _condition_absent(doc):
-    # nuclei's default is or, so an absent key reads as or.
+    # nuclei's default is or: failed before, since an absent key read as and.
     del doc["http"][0]["matchers-condition"]
 
 
@@ -404,8 +404,9 @@ SUPPORTS_REPLIES = {
 
 
 def test_no_knight_template_reports_on_a_reply_of_a_supports_rows_shape():
-    # nuclei prints a match under the template's id whatever row it came from, so no row may name its platform from
-    # such a reply.
+    # Failed before: n8n's and MCP Inspector's /healthz rows, flowise's ping row, langflow's health check row and MCP
+    # Inspector's sandbox row each named its platform from such a reply, since nuclei prints a match under the template's
+    # id whatever row it came from.
     assert set(SUPPORTS_REPLIES) == {row.path for p in parse.AGENT_PLATFORMS for row in p.paths if row.role == "supports"}
     for name, doc in _templates().items():
         sent = [(req["path"][0][len(BASE):], req) for req in doc["http"]]

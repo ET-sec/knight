@@ -81,9 +81,11 @@ def _set_live_modules(job, modules):
 def _live_run(modules, durations):
     """The live step's run over `modules` in the hang dump form, the one form check_lab_list takes,
     built from constants."""
-    # A step that runs a module which signs in to the lab's seeded accounts carries --tb=short (check_repo.py SHORT_TRACEBACK_MODULES).
+    # A step that runs a module which signs in to the lab's seeded accounts or the M6 exit test, which runs in lab-6, or its identity half, which runs in lab-2, carries
+    # --tb=short (check_repo.py SHORT_TRACEBACK_MODULES).
     signs_in = {"tests/live/test_accounts_live.py", "tests/live/test_swap_live.py", "tests/live/test_websocket_live.py",
-                "tests/live/test_workflow_live.py", "tests/live/test_seed_live.py"}
+                "tests/live/test_m6_exit.py",
+                              IDENTITY_EXIT, "tests/live/test_workflow_live.py", "tests/live/test_seed_live.py"}
     short = "--tb=short " if signs_in & set(modules) else ""
     return DUMP_OPEN + short + " ".join(modules) + f" --durations={durations}" + DUMP_CLOSE
 
@@ -323,7 +325,7 @@ def test_a_lab_job_with_two_live_test_steps_is_reported(lab_list):
 
 
 def test_each_lab_job_runs_the_capture_around_the_live_tests():
-    # Slice 1.8: the capture witness is a tcpdump each lab job starts on the runner host before its live tests and
+    # The capture witness is a tcpdump each lab job starts on the runner host before its live tests and
     # stops after them, whatever their result. A capture deleted, or moved after the tests, would leave the witness
     # tests with nothing to read, so the order and the flags the witness reader relies on are pinned here, for every
     # lab job (lab and any lab-N), so a new lab job cannot run the live tests without the witness around them.
@@ -403,10 +405,10 @@ def test_the_shipped_lab_account_test_runs_with_short_tracebacks_and_a_step_with
         step["run"] = str(step["run"]).replace(" --tb=short", "")
 
     errors = lab_list.edit(drop)
-    # One error per module of SHORT_TRACEBACK_MODULES the step runs: the account test, and the swap test beside it.
+    # One error per module of SHORT_TRACEBACK_MODULES the step runs: the account test, and the swap test and the identity half of M6's exit test beside it.
     assert errors == [f"{CI}: the {job} job's live step runs {module} without --tb=short; pytest's long"
                       " traceback prints each frame's arguments, which hold the lab's seeded accounts there"
-                      for module in ("tests/live/test_accounts_live.py", "tests/live/test_swap_live.py")], errors
+                      for module in ("tests/live/test_accounts_live.py", "tests/live/test_swap_live.py", IDENTITY_EXIT)], errors
     # The WebSocket test, whose frames hold a seeded account too, runs in lab-3, where it stood beside the account and
     # swap tests before those two moved to lab-2. It stays there, and lab-3's live step has --tb=short. Failed before:
     # lab-3's step had no --tb=short.
@@ -424,6 +426,33 @@ def test_the_shipped_lab_account_test_runs_with_short_tracebacks_and_a_step_with
     assert lab_list.edit(drop_websocket) == [
         f"{CI}: the lab-3 job's live step runs tests/live/test_websocket_live.py without --tb=short; pytest's long"
         " traceback prints each frame's arguments, which hold the lab's seeded accounts there"]
+
+
+# The M6 exit test's identity half: its frames hold a token the lab's provider issued.
+IDENTITY_EXIT = "tests/live/test_m6_identity_exit.py"
+
+
+def test_the_identity_half_of_the_m6_exit_test_runs_in_lab_2_with_short_tracebacks(lab_list):
+    # Its projected 330 s go to lab-2, which has room for them; the M6 exit test itself runs in lab-6. toolkey.add takes the provider's
+    # token as an argument, so the step prints short tracebacks as the account test's does. Failed before: no job ran
+    # it and no rule named it.
+    assert IDENTITY_EXIT in _module(REPO).SHORT_TRACEBACK_MODULES
+    doc = yaml.safe_load((REPO / CI).read_text())
+    holding = [(n, str(_live_step(doc["jobs"][n]["steps"])["run"])) for n in _lab_jobs(doc) if IDENTITY_EXIT in _lab_modules(doc, n)]
+    assert [n for n, _run in holding] == ["lab-2"] and [n for n in _lab_jobs(doc) if "tests/live/test_m6_exit.py" in _lab_modules(doc, n)] == ["lab-6"], holding
+    assert " -m pytest -q -rs -v --tb=short tests/" in holding[0][1], holding
+
+    def drop(d):
+        step = _live_step(d["jobs"]["lab-6"]["steps"])
+        step["run"] = str(step["run"]).replace(" --tb=short", "")
+
+    assert lab_list.edit(drop) == [f"{CI}: the lab-6 job's live step runs tests/live/test_m6_exit.py without --tb=short; pytest's long"
+                                   " traceback prints each frame's arguments, which hold the lab's seeded accounts there"]
+    # Short tracebacks tell less of a red, so a job prints them only while it runs a module that needs them. Failed before: lab-4
+    # kept the words when this module went to lab-5.
+    needs = set(_module(REPO).SHORT_TRACEBACK_MODULES)
+    for name in _lab_jobs(doc):
+        assert ("--tb=short" in str(_live_step(doc["jobs"][name]["steps"])["run"])) == bool(needs & set(_lab_modules(doc, name))), name
 
 
 def test_the_seed_profiles_live_test_runs_in_lab_5_with_short_tracebacks_and_a_step_without_them_is_refused(lab_list):
@@ -910,8 +939,14 @@ def lab_minutes(tmp_path, tests_template):
     return check
 
 
+# Every lab job is under the warning line, the fullest lab-6 at 2143 s with the M6 exit test projected at 420 s. The measured numbers of the
+# first run replace M6's projections. The real record gives no warning and no error: any fails here.
+REAL_LAB_WARNINGS: list[str] = []
+
+
 def test_the_real_lab_minutes_pass(lab_minutes):
-    assert lab_minutes() == ([], [])
+    errors, warnings = lab_minutes()
+    assert errors == [] and sorted(warnings) == REAL_LAB_WARNINGS, (errors, warnings)
 
 
 def test_a_lab_job_over_the_stop_line_is_an_error(lab_minutes):
@@ -1456,7 +1491,7 @@ def test_the_new_address_step_off_a_hosted_runner_with_no_pool_fails(body_run, r
 @pytest.mark.parametrize("pools", ["172.25.16.0/20 172.26.0.0/20 ", "172.25.16.0/20 10.9.0.0/16 172.26.0.0/20 "],
                          ids=["two", "three"])
 def test_the_new_address_step_off_a_hosted_runner_needs_exactly_one_pool(body_run, runner, pools):
-    # Low L-A of the read at 95fe7c4b: with the spaces taken out, two pools became one garbled range and the step
+    # Failed before: with the spaces taken out, two pools became one garbled range and the step
     # passed (case A10). Off a hosted runner the step now counts the pools and refuses unless there is exactly one.
     code, out, calls, github_env, _ = body_run(_module(REPO).LAB_RUN_7_NEW, runner, POOLS=pools)
     assert code == 1, (out, calls)

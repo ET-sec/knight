@@ -647,8 +647,8 @@ def test_a_later_observation_replaces_an_earlier_one_and_keeps_both_evidence_has
     assert [e["evidence"] for e in g["edges"] if e["to"] == AI] == [ai["evidence"], ai["evidence"]]
 
 
-# Row 5, the garak suffix (C5): two things docs/engineering/known-gaps.md says of the graph and the suffix field, held here. They passed
-# when written, since they hold what C4 built; the rows that name them are the failing-first tests in
+# The garak suffix: two things docs/engineering/known-gaps.md says of the graph and the suffix field, held here. They passed
+# when written, since they hold what was built before; the rows that name them are the failing-first tests in
 # tests/test_limitations.py.
 def test_the_ai_endpoint_node_keeps_no_suffix_so_a_suffixed_call_and_one_with_none_give_one_probe_entry(home):
     garak()

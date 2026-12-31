@@ -2,7 +2,7 @@
 
 A call whose bound catalog row carries the never-auto effect data_change writes one `change` object in its
 `call_started` entry, the commit written before its tool starts, and one `change_outcome` in its closing `call` entry.
-Every other call's entries keep the bytes they had. M3b pull request 2, the change log commit; each test below failed
+Every other call's entries keep the bytes they had. Each test below failed
 before src/knight/changelog.py existed, except the byte-for-byte tests, which pin what every other entry already was.
 """
 
@@ -456,7 +456,7 @@ def test_a_send_whose_tool_printed_a_line_with_no_request_hash_does_not_read_as_
 
 @pytest.mark.parametrize("encoded", ["", "AAAA", "b64:@@@", "b64:QQ", "B64:QQ=="])
 def test_a_body_slot_that_is_not_the_prefix_and_base64_is_refused(encoded):
-    # Tests M2: the change re-reads the body from the slot the argument hash binds, and refuses any other spelling.
+    # The change re-reads the body from the slot the argument hash binds, and refuses any other spelling.
     call, bound, slots, values = send_call_data()
     slots["replay.body_encoded"] = encoded
     assert changelog.change(call, bound, slots, values, 3000) == (None, changelog.BODY_REFUSED)
@@ -464,7 +464,7 @@ def test_a_body_slot_that_is_not_the_prefix_and_base64_is_refused(encoded):
 
 @needs_opa
 def test_a_refused_change_stops_the_call_in_the_run_loop(net_scope, home, tmp_path, monkeypatch):
-    # Tests M1: a change the change log refuses refuses the call before the dry run returns, so it is never signed and
+    # A change the change log refuses refuses the call before the dry run returns, so it is never signed and
     # never runs unlogged: a data_change profile with no kind, and a path the change log will not name.
     lanes, net, f, call, sha256 = lab_send(monkeypatch, tmp_path, home)
     reader = loop.replay_reader([call], "lab-001")
@@ -488,7 +488,7 @@ def stop_before_commit(monkeypatch, fake, why="a stop that landed before the com
 
 @needs_opa
 def test_each_refused_call_says_why_and_writes_no_change(net_scope, verified, home, tmp_path, monkeypatch):
-    # Tests M3: each refusal named with its own reason, the approval's second use among them (the commit's check
+    # Each refusal named with its own reason, the approval's second use among them (the commit's check
     # refuses it at its spent nonce, before entry_data fills anything), and a call stopped before its commit.
     lanes, net, f, call, sha256 = lab_send(monkeypatch, tmp_path, home)
     net.answers["replay.send"] = lambda r: run_lab.replies(sha256, sends=1)
@@ -521,7 +521,7 @@ def test_each_refused_call_says_why_and_writes_no_change(net_scope, verified, ho
     ({"status": None, "headers": [], "error": "the connection was reset after the request was written"}, {"sent": True, "status": None, "replied": False}),
 ])
 def test_sent_reads_the_request_hash_and_not_the_reply_status(net_scope, home, tmp_path, monkeypatch, line, outcome):
-    # Tests M4: a reply with no request hash is not a send, and a request written whole with no reply is one.
+    # A reply with no request hash is not a send, and a request written whole with no reply is one.
     lanes, net, f, call, sha256 = lab_send(monkeypatch, tmp_path, home)
 
     def printed(r):
@@ -535,7 +535,7 @@ def test_sent_reads_the_request_hash_and_not_the_reply_status(net_scope, home, t
 
 
 def test_the_reader_names_the_closing_entry_of_an_abandoned_change_and_no_outcome(home):
-    # Tests M5: a commit with a change whose call never closed is shown with no closing entry; once reconcile closes it
+    # A commit with a change whose call never closed is shown with no closing entry; once reconcile closes it
     # as abandoned, with no change_outcome, the reader pairs that entry, with no outcome, and never fails on it. Both
     # entries are written by the real chain writer, the commit by commit.entry_data and the closer in the shape
     # reconcile writes (status abandoned, its start_entry).
@@ -815,16 +815,17 @@ def test_a_signed_param_finder_call_runs_the_whole_loop_and_its_page_stands_in_i
     assert calls()[-1]["data"]["status"] == "done" and calls()[-1]["data"]["change_outcome"] == {"sent": None, "status": None, "replied": None}
 
 
-def test_every_catalog_profile_with_data_change_has_a_kind_or_is_refused_and_the_table_names_four_kinds():
+def test_every_catalog_profile_with_data_change_has_a_kind_or_is_refused_and_the_table_names_its_kinds():
     # The guard stands: a profile whose catalog row carries data_change and that KINDS does not name is refused, so a
     # canary row is no exemption. The catalog's proposed sqlmap profiles are the ones refused today.
-    # The seeded read's kind is a fifth, and the workflow map's, a sixth; the
+    # The seeded read's kind is a fifth, and the emulate
+    # kind, a sixth, and the workflow map's, a sixth; the
     # test keeps its name.
     assert changelog.KINDS == {("replay", "send"): "replay", ("replay", "race"): "replay", ("zap", "active"): "scan", ("zap", "api"): "scan", ("smugglex", "scan"): "scan",
                                ("web-cache-vulnerability-scanner", "scan"): "scan", ("param-finder", "guess"): "scan", ("mcp-call", "call"): "call",
                                ("mcp-call", "call_token"): "call", ("canary-plant", "plant"): "canary", ("canary-plant", "remove"): "canary",
-                               ("signin", "seed"): "seed", ("playwright", "workflow"): "workflow", ("playwright", "variant"): "workflow"}
-    assert sorted(set(changelog.KINDS.values())) == ["call", "canary", "replay", "scan", "seed", "workflow"]
+                               ("signin", "seed"): "seed", ("invoke-atomic", "run"): "emulate", ("playwright", "workflow"): "workflow", ("playwright", "variant"): "workflow"}
+    assert sorted(set(changelog.KINDS.values())) == ["call", "canary", "emulate", "replay", "scan", "seed", "workflow"]
     refused = []
     for tool in tools.catalog():
         entry = tools.catalog()[tool]
@@ -1018,6 +1019,43 @@ def test_a_seeded_reads_outcome_is_the_write_status_its_record_names():
     # A tool that never started sent nothing; a replay's reply records are never the seed's.
     assert changelog.outcome({**state, "started": False}, None, None) == {"sent": False, "status": None, "replied": False}
     assert changelog.outcome(state, [{"status": 204, "request_sha256": None}], None)["sent"] is None
+
+
+def test_an_emulate_change_names_the_test_it_runs_and_is_refused_without_it():
+    # invoke-atomic's run carries data_change, and with no KINDS row every call was
+    # refused as unlogged. Its change is of the kind emulate and adds `atomic`, from the slots the harness filled.
+    entry = tools.catalog()["invoke-atomic"]
+    bound = {"catalog": binding.projection("invoke-atomic", entry, "run")}
+    assert changelog.EFFECT in changelog.effects(bound)
+    call = {"lane": "emulate", "tool": "invoke-atomic", "profile": "run", "target": "juice-shop.lab.test", "account": "atomic"}
+    slots = {"atomic.technique": "T1082", "atomic.guid": "cccb070c-df86-4216-a5bc-9fb60c74e27c"}
+    got, why = changelog.change(call, bound, slots, {"port": 22}, 22)
+    assert why is None and got["kind"] == "emulate" and got["undo"] == changelog.SEE_EVIDENCE and got["scheme"] is None
+    assert got["atomic"] == {"technique": "T1082", "guid": "cccb070c-df86-4216-a5bc-9fb60c74e27c"}
+    # The change names the test account the test runs as, the call's own id.
+    assert got["account"] == "atomic" and set(got) == set(changelog.KEYS) | {"atomic", "account"}
+    for missing in ("atomic.technique", "atomic.guid"):
+        assert changelog.change(call, bound, {k: v for k, v in slots.items() if k != missing}, {}, 22) == (None, changelog.EMULATE_REFUSED)
+    for account in (None, "", 7):
+        bad = {k: v for k, v in call.items() if k != "account"} | ({} if account is None else {"account": account})
+        assert changelog.change(bad, bound, slots, {}, 22) == (None, changelog.EMULATE_REFUSED), account
+    # Every other kind's entry keeps its bytes: no atomic key.
+    replay = {"lane": "web", "tool": "zap", "profile": "active", "target": "juice-shop.lab.test"}
+    zap = {"catalog": binding.projection("zap", tools.catalog()["zap"], "active")}
+    assert not {"atomic", "account"} & set(changelog.change(dict(replay, account="atomic"), zap, slots, {}, 80)[0])
+
+
+# A cloud-audit call's start entry names the subject it read and the
+# account it read with, beside the provider's host; every other call's entry keeps its bytes. Failed before: the chain
+# named the host alone, which is the same for every subject of a provider.
+def test_a_cloud_audit_calls_start_entry_names_its_subject_and_account():
+    daemon = {"name": "test", "host": "unix:///knight-test/none.sock"}
+    cloud = {"run_id": "r1", "lane": "cloud-audit", "tool": "prowler", "target": "api.github.com", "subject": "example-org",
+             "cloud_account": "gh-reader"}
+    data = commit.entry_data(cloud, daemon=daemon, plan=None, address="140.82.112.6")  # gitleaks:allow
+    assert (data["subject"], data["cloud_account"], data["target"]) == ("example-org", "gh-reader", "api.github.com")
+    scan = {"run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "subject": "x", "cloud_account": "y"}
+    assert not {"subject", "cloud_account"} & set(commit.entry_data(scan, daemon=daemon, plan=None, address="172.18.0.2"))
 
 
 def test_a_signed_in_workflow_calls_outcome_is_counted_from_the_browsers_own_record():

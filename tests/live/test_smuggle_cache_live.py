@@ -46,11 +46,12 @@ Each raw report is written to the test's own temporary folder, reports/, so a ru
 fixtures tests/fixtures/smugglex/lab.json and tests/fixtures/wcvs/lab.json are recorded from.
 
 Opt in with KNIGHT_LAB_TESTS=1; the capture test also needs KNIGHT_WITNESS_PCAP, which each of CI's lab jobs records
-(this module runs in lab-6, and ran in lab-5 until that job came).
+(this module runs in lab-4, and ran in lab-6, and ran in lab-5 and lab-3 before until that job came).
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -139,9 +140,23 @@ def address_of(container: str) -> str:
 
 
 @pytest.fixture(scope="module")
-def staging() -> Iterator[Staging]:
-    with livelab.staging_profile():
-        yield Staging(*(address_of(f"{lab.PROJECT}-{role}-1") for role in ("edge", "cache", "origin")))
+def staging(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Staging]:
+    """The staging profile up once for the module, and its services removed after it. The start and the removal each run
+    under a home of their own (livelab.module_home), since pytest sets this fixture up before tests/conftest.py's
+    private home, and the tests run under theirs."""
+    started = contextlib.ExitStack()
+    with livelab.module_home(tmp_path_factory, "staging"):
+        started.enter_context(livelab.staging_profile())
+        try:
+            found = Staging(*(address_of(f"{lab.PROJECT}-{role}-1") for role in ("edge", "cache", "origin")))
+        except BaseException:
+            started.close()
+            raise
+    try:
+        yield found
+    finally:
+        with livelab.module_home(tmp_path_factory, "staging-down"):
+            started.close()
 
 
 @pytest.fixture(scope="module")

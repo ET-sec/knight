@@ -42,7 +42,7 @@ from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab t
 
 ROOT = Path(__file__).resolve().parents[1]
 # The reason a test of code that only ever runs inside a Linux container (its image is Linux) is skipped elsewhere,
-# as on macOS, where it fails for want of what only Linux has (the macOS triage of main 04694f2e, rows 3, 4 and 6).
+# as on macOS, where it fails for want of what only Linux has.
 CONTAINER_ONLY = "container-only code, runs on Linux"
 FIXTURE = ROOT / "tests" / "fixtures" / "zap" / "juice-shop-baseline.json"
 # A synthetic report whose session values are canaries (LOOT-01); no value in it is a real secret.
@@ -4753,10 +4753,10 @@ def test_values_examples_falls_back_to_the_fixed_word_for_anything_url_host_or_p
     ("integer", 2130706433, "1"), ("integer", 0, "1"), ("integer", 16777215, "16777215"), ("integer", 16777216, "1"),
     ("number", 127.1, "1"), ("number", "169.16689662", "1"), ("number", "0.5", "0.5"), ("number", "0.0", "1"), ("number", "2.5", "1"),
     ("integer", "-2130706433", "-2130706433"),
-    # T2-2, T2-3: the digit bounds at their edges, the number's leading zero and its minus.
+    # The digit bounds at their edges, the number's leading zero and its minus.
     ("integer", "-1" + "0" * 17, "-1" + "0" * 17), ("integer", "-1" + "0" * 18, "1"),
     ("number", "-0." + "1" * 17, "-0." + "1" * 17), ("number", "-0." + "1" * 18, "1"), ("number", "010", "1"), ("number", "-2.5", "-2.5"),
-    # C2-2: a string of digits alone is held to the number rule, so an id is sent and an address number is not.
+    # A string of digits alone is held to the number rule, so an id is sent and an address number is not.
     ("string", "12345", "12345"), ("string", "2130706433", "knight"), ("string", "0", "knight"), ("string", "012", "knight"),
 ])
 def test_values_examples_hold_each_example_to_the_form_of_its_schemas_type(kind, example, sent):
@@ -4836,7 +4836,7 @@ def test_a_body_counts_its_nulls_and_the_work_of_its_objects(monkeypatch):
     monkeypatch.setattr(w, "MAX_BODY_VALUES", 4)
     assert api_read(w, nulls, methods="write")[1]["skipped"] == {"over_body_cap": 1}
     monkeypatch.setattr(w, "MAX_BODY_VALUES", 1024)
-    # S2-2, C2-3: each schema's own part, each allOf part and each property entry looked at, of a valid name or not, is
+    # Each schema's own part, each allOf part and each property entry looked at, of a valid name or not, is
     # work. An object of three properties, one of a name Knight does not send, is its part and three entries, and two
     # scalars of one part each: six, so built at six and skipped at five.
     three = openapi_doc({"/s": {"post": {"requestBody": {"content": {"application/json": {"schema": {

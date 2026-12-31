@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 from opabin import needs_opa
 
-from knight import gate, run
+from knight import daemons, gate, run
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -198,7 +198,7 @@ def test_a_callback_call_whose_target_is_off_the_listeners_network_is_refused():
 
 @needs_opa
 def test_a_scope_name_with_no_resolved_record_does_not_cover_the_listener():
-    # Finding 1's gap: the gate cannot place a bare name, so a callback call whose scope lists a name (with
+    # A known gap: the gate cannot place a bare name, so a callback call whose scope lists a name (with
     # no resolved record) that would resolve to the listener runs today. knight verify catches the plant that follows.
     scope = {**SCOPE, "targets": [*SCOPE["targets"], "knight-oast.lab.test"]}
     decision = ask(with_cb(with_oast(BASE), "10.20.1.9", 8888), scope)
@@ -278,7 +278,8 @@ OSINT_CALL = {"engagement": "lab-001", "run_id": "r1", "lane": "osint", "tool": 
 # path ignores; resolved_address the osint path already forbids by name; host_platform is what gate.ask
 # writes on every call, the caller's dropped, for the never-connect rows; the rest belong to other
 # target lanes. Every other harness-only field is one only the main allow path reads.
-OSINT_MAY_HOLD = {"resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy", "host_platform"}
+OSINT_MAY_HOLD = {"resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "caldera_server", "daemon",
+                  "egress_proxy", "host_platform"}
 
 # A value for each main-path-only harness field that would sail through on the main path; the default
 # covers any field added to run.HARNESS_ONLY later, which is then denied by default.
@@ -301,7 +302,9 @@ def test_no_main_path_only_harness_field_rides_an_osint_call():
 def test_the_osint_rule_names_every_main_path_only_harness_field_and_no_other():
     # api_map_pages joined run.HARNESS_ONLY (60f4ac1cd) without joining the gate's osint rule, so an
     # osint call could carry it. The rule's own field list must be the main-path-only harness fields exactly, so a field
-    # added to either list without the other fails here, read from the policy text without needing OPA.
+    # added to either list without the other fails here, read from the policy text without needing OPA. A capture call's two
+    # fields stand in the rule beside them: the harness fills both from the call's inputs
+    # (daemons.capture_fields), run.HARNESS_ONLY leaves them out on purpose, and so the rule refuses a caller's own.
     text = (REPO / "policy" / "gate.rego").read_text(encoding="utf-8")
     body = re.search(r"^osint_no_listener_fields if \{\n(.*?)^\}", text, re.M | re.S)
     assert body, "gate.rego has no osint_no_listener_fields rule"
@@ -310,4 +313,6 @@ def test_the_osint_rule_names_every_main_path_only_harness_field_and_no_other():
     assert all(named), [line for line, m in zip(lines, named, strict=True) if not m]
     fields = [m.group(1) for m in named if m]
     assert len(fields) == len(set(fields)), fields
-    assert sorted(fields) == sorted(f for f in run.HARNESS_ONLY if f not in OSINT_MAY_HOLD)
+    capture = set(daemons.capture_fields({"lane": "capture"}))
+    assert capture == {"sensor_ref", "keep"} and not capture & set(run.HARNESS_ONLY)
+    assert sorted(fields) == sorted({f for f in run.HARNESS_ONLY if f not in OSINT_MAY_HOLD} | capture)

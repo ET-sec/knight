@@ -85,7 +85,7 @@ def test_a_new_raise_that_quotes_a_value_is_caught(tmp_path):
 
 
 def test_the_listing_covers_the_count_the_fix_round_found():
-    # At the fix round's count (2026-11-16): 94 raises quoting 188 values across the two modules. A listing that
+    # As counted on 2026-11-16: 94 raises quoting 188 values across the two modules. A listing that
     # shrank to nothing would pass the test above with no site in either module; this pins that it did not.
     listed = json.loads(LISTING.read_text(encoding="utf-8"))
     assert len(listed) >= 80 and sum(len(r["values"]) for r in listed) >= 160, (len(listed), sum(len(r["values"]) for r in listed))

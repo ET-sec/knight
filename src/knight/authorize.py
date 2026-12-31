@@ -219,11 +219,13 @@ COSIGN_RSA_MIN_BITS = 2048
 # standing_approvals, capture, techniques, disguise_accepted and authorization.recheck_minutes) join only when present
 # (summary), since the gate reads each absence as the narrow choice: autonomy ask, no standing approval, no capture, no
 # technique in letter mode, no target that accepts a disguised crawl, and the default recheck. A scope that sets none
-# keeps the record its owner already published.
+# keeps the record its owner already published. The capture
+# sensors and consent join beside the capture list, since they say how much of whose traffic is kept and which machine
+# records it: before, whole packets could stand on a record its owner published for 128 bytes.
 SUMMARY_FIELDS = ("engagement", "targets", "excluded", "flagged_decoys", "resolved", "window")
 # The client's choices that join the owner's record when the scope has them, and the one inside authorization.
 # disguise_accepted joined: the gate runs a disguised call only on a target it names.
-ROE_FIELDS = ("autonomy", "standing_approvals", "capture", "techniques", "disguise_accepted")
+ROE_FIELDS = ("autonomy", "standing_approvals", "capture", "capture_sensors", "capture_consent", "techniques", "disguise_accepted")
 ROE_AUTH_FIELDS = ("recheck_minutes",)
 # The widest range an attestation may cover in letter mode, as a prefix length.
 ATTEST_MIN_PREFIX_V4 = 16
@@ -897,6 +899,7 @@ class Prover:
         auth.pop("artifact_proofs", None)
         if artifact is not None:
             auth["artifact_proofs"] = self.artifact_proofs(scope, artifact)
+        auth.pop("admin_cloud_subjects", None)
         if self.required(scope):
             auth["authority_check"] = self.authority(scope)
         if not self.wanted(scope):
@@ -925,6 +928,24 @@ class Prover:
             return artifacts.proofs(str(scope.get("engagement")), artifact)
         except (audit.AuditError, UnicodeDecodeError, OSError, ValueError):
             return {}
+
+    def attach_cloud(self, scope: dict[str, Any]) -> dict[str, Any]:
+        """The scope as a cloud-audit call's gate reads it: no owner's proof of any kind, since the provider's
+        host is the provider's and the gate asks none, and `authorization.admin_cloud_subjects`, the cloud subjects the
+        administrator's root-owned file lists (ranges.admin_cloud_subjects), in internal mode alone. A file that cannot
+        be trusted gives no list, so the gate refuses every cloud subject. Never raises."""
+        out = copy.deepcopy(scope)
+        auth = out.get("authorization")
+        if not isinstance(auth, dict):
+            return out
+        for harness_field in ("domain_proofs", "address_proofs", "admin_ranges", "authority_check", "admin_cloud_subjects"):
+            auth.pop(harness_field, None)
+        if self.internal(scope):
+            try:
+                auth["admin_cloud_subjects"] = internal_ranges.admin_cloud_subjects()
+            except (internal_ranges.RangesError, OSError, ValueError):
+                auth["admin_cloud_subjects"] = []
+        return out
 
     def attach_address(self, scope: dict[str, Any], address: str, host: Any = None) -> dict[str, Any]:
         """The scope with `authorization.address_proofs` for the address a call will reach. Never raises.

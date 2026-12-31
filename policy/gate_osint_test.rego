@@ -894,10 +894,31 @@ test_an_osint_call_carrying_an_api_field_is_refused if {
 	A(ct)
 }
 
+# A capture call's two harness fields never ride the osint path either. Failed before.
+test_an_osint_call_carrying_a_capture_field_is_refused if {
+	every f in [{"sensor_ref": "sensor-a"}, {"keep": "full"}] {
+		i := object.union(ct, f)
+		not gate.osint_no_listener_fields with input as i with data.scope as scope with time.now_ns as g.noon
+		not A(i)
+	}
+	gate.osint_no_listener_fields with input as ct with data.scope as scope with time.now_ns as g.noon
+	A(ct)
+}
+
 # api_map_scripts, the static API mapper's harness field, never rides the osint path either:
 # the run loop sets it on an api-map call alone, the script paths it listed from crawl records the chain vouches for,
 # and an osint call fetches no script of a target. It fails osint_no_listener_fields, and allow with it, while the same
 # call without the field passes.
+# module_family, the family of the module a Metasploit check names: the harness sets it on that check
+# alone, and an osint call checks no module. Failed before: no line of osint_no_listener_fields named it.
+test_an_osint_call_carrying_a_module_family_is_refused if {
+	i := object.union(ct, {"module_family": "default_credential"})
+	not gate.osint_no_listener_fields with input as i with data.scope as scope with time.now_ns as g.noon
+	gate.osint_no_listener_fields with input as ct with data.scope as scope with time.now_ns as g.noon
+	not A(i)
+	A(ct)
+}
+
 test_an_osint_call_carrying_api_map_scripts_is_refused if {
 	i := object.union(ct, {"api_map_scripts": ["/main.js"]})
 	not gate.osint_no_listener_fields with input as i with data.scope as scope with time.now_ns as g.noon

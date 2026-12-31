@@ -1,7 +1,7 @@
 """The descriptors this process holds open, for tests that check a file was closed.
 
-Linux lists them in /proc/self/fd; macOS has no /proc and lists them in /dev/fd (the macOS triage of main 04694f2e,
-row 5). Either listing holds its own descriptor while it is read.
+Linux lists them in /proc/self/fd; macOS has no /proc and lists them in /dev/fd. Either listing holds its own
+descriptor while it is read.
 """
 
 from __future__ import annotations

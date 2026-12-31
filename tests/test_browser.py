@@ -453,7 +453,7 @@ def test_the_browser_launch_enables_chromium_sandbox_and_passes_no_sandbox_switc
                                                   "--remote-debugging", "--single-process", "--no-zygote"))]
     # The in-scope name maps to the approved address and nothing else resolves, as containers/crawler/ connects to the address
     # and sends the name as the Host header. The resolver rule stays `MAP * ~NOTFOUND`, though the live proxy test
-    # swaps it for one that names its listener (M2). Then the egress switches, each set where page script cannot
+    # swaps it for one that names its listener. Then the egress switches, each set where page script cannot
     # reach it.
     assert argv == [ARGV_RULES, *switches(ORIGIN)]
     origin = browse.Origin(scheme="https", host="shop.lab.test", address="2001:db8::5", port=8443)

@@ -211,7 +211,7 @@ def test_guard_that_cannot_start_is_reported(fake):
 
 
 def test_the_egress_network_is_created_with_both_families(fake):
-    # 3.7a PR2: knight-egress was created IPv4 only, so no call on it had an IPv6 path. A missing network is now
+    # knight-egress was created IPv4 only, so no call on it had an IPv6 path. A missing network is now
     # created with --ipv6 and no IPv6 subnet, so Docker picks a unique local address (ULA) /64, and nothing else runs.
     f = fake(inspect_ok=False)
     guard.ensure_egress_network(daemon=daemons.lanes())
@@ -288,7 +288,7 @@ FALLBACK = {"knight.egress": "ipv4-only"}
 
 
 def test_an_ipv4_only_egress_network_nothing_uses_is_recreated_dual_stack(fake, monkeypatch):
-    # A knight-egress made before 3.7a PR2 carries IPv4 only for as long as it stands, and no fallback label. With no
+    # A knight-egress made before Knight asked for both families carries IPv4 only for as long as it stands, and no fallback label. With no
     # container on it, it is removed and created again with --ipv6, read once more first, since another run may have
     # made it meanwhile. An unrelated label does not keep it.
     net = egress_net(fake, monkeypatch, exists=True, labels={"com.example.owner": "ops"})
@@ -758,7 +758,7 @@ def _guard_sh(tmp_path: Path, *args: str, clock: list[int] | None = None, route:
     given --until; a rule set after the ready file is then logged with " after ready", as the drop at its deadline is.
 
     The `ip` stand-in logs its words to the same log, prints `route`'s text with `{addr}` filled by its last word, and
-    exits with `route`'s code (3.7a PR2: the route check of an IPv6 guard).
+    exits with `route`'s code(the route check of an IPv6 guard).
     """
     log = tmp_path / "rules.log"
     ready = _ready_file(tmp_path)
@@ -799,7 +799,7 @@ def test_a_resolve_guard_leaves_dockers_resolver_reachable_and_opens_no_address(
         assert {f"{t} -P OUTPUT DROP", f"{t} -P INPUT DROP", f"{t} -P FORWARD DROP", f"{t} -F"} <= set(rules)
     accepts = [r for r in rules if " -A " in r and not r.endswith(" -j DROP")]
     assert accepts == ["iptables -A OUTPUT -o lo -j ACCEPT", "iptables -A INPUT -i lo -j ACCEPT", "ip6tables -A OUTPUT -o lo -j ACCEPT", "ip6tables -A INPUT -i lo -j ACCEPT"]
-    # 3.7a PR2: its only other rules drop routed and source routed packets, as every guard's do.
+    # Its only other rules drop routed and source routed packets, as every guard's do.
     assert [r for r in rules if r.endswith(" -j DROP") and " -A " in r] == [V6_RT_DROP, V4_OPTIONS_DROP]
 
 
@@ -967,7 +967,7 @@ def test_a_guards_docker_commands_wait_only_for_what_is_left_of_the_call_budget(
 @live
 def test_real_guard_cuts_its_tool_off_at_its_deadline_and_stays_cut():
     # Written for CI's lab job; the five minute release of a call whose kill was not confirmed waits on
-    # it (question 4). A tool behind a guard given --until a few seconds ahead reaches its address before the deadline
+    # it. A tool behind a guard given --until a few seconds ahead reaches its address before the deadline
     # and not after it, and the guard, its drop done, exits, leaving the tool's namespace with no rule but DROP. The
     # tool here is the guard image's own busybox, which has the sleep and wget the test needs and nmap's image may not.
     from knight import lab, run
@@ -1655,7 +1655,7 @@ OWNER = "65533"
 OWNER_MATCH = f"-m owner --uid-owner {OWNER}"
 
 # Every rule a guard wrote before --owner existed, in order, as the stand-ins log them, written out in full from the
-# guard of PR1's head (3d0a6ebc): the pin that every guard given no --owner still writes these bytes.
+# guard before it (3d0a6ebc): the pin that every guard given no --owner still writes these bytes.
 BEFORE = {
     "ipv4": """\
 iptables -P OUTPUT DROP
@@ -2155,7 +2155,7 @@ RELAY_NOT = [str(ipaddress.ip_network("192.88.99.0/24")[0] - 1), str(ipaddress.i
 
 
 # Every form the guard refuses by name, with the form it names. The four texts runs/S8.md opened come first. The C
-# library's forms (condition 3 of the plan read) are here because iptables itself would take them; upper case, the
+# library's formsare here because iptables itself would take them; upper case, the
 # one the gate accepts, is in SPELLINGS, since guard.start hands it on in its canonical lower case.
 REFUSED = [
     ("10.0.0.0/24", "prefix"), ("10.0.0.1,10.0.0.2", "comma"), ("0.0.0.0/0", "prefix"), ("localhost", "name"),
@@ -2316,7 +2316,7 @@ def test_every_spelling_the_gate_refuses_the_guard_refuses_too(fake):
 # Each test below failed before its change, with two exceptions. The one that every canonical form still comes up
 # holds the accepted side of the same parse. And twelve cases of the refusal table passed before it: the four dotted
 # spellings ::ffff:203.0.113.7, 2001:db8::192.0.2.7, 64:ff9b::192.0.2.7 and ::192.0.2.7, each alone, with a port and
-# with an owner, which the *:*.* arm held over from 3.7a PR2 already refused with the same line. Later rows that
+# with an owner, which the *:*.* arm already refused with the same line. Later rows that
 # passed at their parent are held as mutant or regression rows: 64:FF9B::C000:207 and 2001:0000:c000:201::34ff:8ef8
 # in SH_REFUSED (six cases), which the parse already refused as text; 1::2:0:0:0:3, 2001:db8::1:0:0:0:0 and
 # 1:0000:2:3:4:5:6:7 (nine cases), which hold the :: rule and a lone zero group against mutants; and the spellings
@@ -2348,7 +2348,7 @@ def _sh_why(kind: str, address: str) -> str:
 
 # Every form guard.sh refuses, with the line it names. The four texts runs/S8.md opened come first. guard.start hands
 # down only canonical text, so every other spelling, upper case and written-out zeros among them, is refused here
-# too; so are the C library's forms (condition 3 of the plan read), since iptables itself would take them.
+# too; so are the C library's forms, since iptables itself would take them.
 SH_REFUSED = [
     ("10.0.0.0/24", "literal"), ("10.0.0.1,10.0.0.2", "literal"), ("0.0.0.0/0", "literal"), ("localhost", "literal"),
     ("203.0.113.7/32", "literal"), ("2001:db8::7/128", "literal"), ("10.0.0.0/255.255.255.0", "literal"), ("::/0", "literal"),
@@ -2723,7 +2723,7 @@ def test_a_counting_rule_missing_at_the_check_means_no_ready_file(tmp_path, fami
     assert " -C OUTPUT " in rules[-1]
 
 
-# Pins, not failing-first tests; they pass at the round's base. A brokered guard's first rule with the
+# Pins, not failing-first tests; they pass on the code before them as well. A brokered guard's first rule with the
 # owner match, and every address guard's first with the conntrack match, is a counting rule, so a kernel without
 # either match stops the guard in its count, with the iptables line that names the match and then the fixed one.
 @pytest.mark.parametrize("family", ["ipv4", "ipv6"])

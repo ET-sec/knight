@@ -29,8 +29,10 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import yaml
 from opabin import needs_opa
 
 import childenv
@@ -141,7 +143,7 @@ class FakeDaemon:
         self.calls.append((list(cmd), kwargs.get("env")))
         if dockerargv.args(cmd)[0] == "info":
             # Each call asks its daemon who it is, through the same bounded reader a tool container uses. The
-            # default-runtime read (OOM-FC M1, _default_runtime) is answered runc, so a holder-path call is not refused
+            # default-runtime read (OOM-FC, _default_runtime) is answered runc, so a holder-path call is not refused
             # on this daemon, as every other info fake answers it (dockerinfo, test_run, test_reconcile).
             return Container(cmd, b"runc\n" if "{{.DefaultRuntime}}" in cmd else INFO, False)
         if dockerargv.args(cmd)[0] in ("inspect", "rm"):
@@ -465,6 +467,217 @@ def re_socket(monkeypatch, tmp_path):
     return sock, tmp_path / "alias" / "knight-re" / "sock" / "docker.sock"
 
 
+# --- a capture sensor's daemon, from the signed scope --------------------------------------------------
+# Each test below failed before: daemons.py knew no sensor.
+LAB_ID = "0a1b2c3d4e5f" + "6" * 52
+LAB_BRIDGE = f"br-{LAB_ID[:12]}"
+SENSOR = {"name": "sensor-a", "host": "localhost", "daemon_id": "sensor-1", "interface": LAB_BRIDGE, "segments": ["172.18.0.0/24"]}
+# What docker prints of the bundled lab's network for daemons.LAB_FORMAT, field by field.
+LAB = {"name": "knight-lab", "id": LAB_ID, "driver": "bridge", "internal": True,
+       "labels": {"com.docker.compose.project": "knight-lab", "com.docker.compose.network": "lab"}, "options": {},
+       "config": [{"Subnet": "172.18.0.0/16", "Gateway": "172.18.0.1"}, {"Subnet": "fd7c:25d:384a:1::/64", "Gateway": "fd7c:25d:384a:1::1"}]}
+
+
+class LabNetwork:
+    """Answers the one bounded `docker network inspect` a sensor's daemon is asked, and keeps each command with its environment."""
+
+    def __init__(self, reply: object = None, code: int = 0, raises: Exception | None = None, **change: object) -> None:
+        self.reply = json.dumps(list({**LAB, **change}.values())) if reply is None else reply
+        self.code, self.raises = code, raises
+        self.calls: list[tuple[list[str], dict | None]] = []
+
+    def __call__(self, cmd, timeout, limits, env):
+        self.calls.append((list(cmd), env))
+        assert dockerargv.args(cmd)[:2] == ["network", "inspect"] and timeout <= 10 and max(limits) <= daemons.MAX_REPLY + 1, cmd
+        if self.raises:
+            raise self.raises
+        return subprocess.CompletedProcess(cmd, self.code, str(self.reply).encode(), b"" if self.code == 0 else b"Error response from daemon: network knight-lab not found")
+
+
+@pytest.fixture
+def practice(monkeypatch, tmp_path, operator):
+    """A sensor whose daemon says what the test gives it of the lab's network, on a machine that has the lab's bridge."""
+    links = tmp_path / "links"
+    (links / LAB_BRIDGE / "bridge").mkdir(parents=True)
+    (links / "eth1").mkdir()
+    monkeypatch.setattr(daemons, "HOST_LINKS", links, raising=False)
+    operator(None, Inspect("sensor-a", "unix:///run/sensor-a.sock"))
+
+    def answer(network: LabNetwork | None = None) -> LabNetwork:
+        network = network or LabNetwork()
+        monkeypatch.setattr(daemons, "short", network)
+        return network
+
+    answer()
+    return SimpleNamespace(answer=answer, links=links)
+
+
+def refused_off_the_lab(entry: dict) -> str:
+    with pytest.raises(daemons.DaemonError, match="^packet capture runs in the bundled practice lab alone for now, since it has not been proven anywhere else") as refused:
+        daemons.sensor("sensor-a", {"capture_sensors": [entry]})
+    return str(refused.value)
+
+
+def test_a_sensors_daemon_and_interface_come_from_its_one_scope_entry(operator, practice):
+    asked, lab_asked = operator(None, Inspect("sensor-a", "unix:///run/sensor-a.sock")), practice.answer()
+    found = daemons.sensor("sensor-a", {"capture_sensors": [dict(SENSOR, name="sensor-b", interface="eth9"), SENSOR]})
+    assert found == daemons.Sensor("sensor-a", daemons.Daemon("sensor-a", "unix:///run/sensor-a.sock"), LAB_BRIDGE, ("172.18.0.0/24",), "sensor-1")
+    ((cmd, env),) = asked.calls
+    assert dockerargv.args(cmd)[:3] == ["context", "inspect", "sensor-a"] and env == daemons.lanes_env()
+    # The sensor's own daemon is the one asked about the lab, by its socket, and it is asked once.
+    ((cmd, env),) = lab_asked.calls
+    assert cmd == ["/usr/bin/docker", "--host", "unix:///run/sensor-a.sock", "network", "inspect", "--format", daemons.LAB_FORMAT, "knight-lab"]
+    assert env == daemons.lanes_env()
+
+
+# --- packet capture in the bundled practice lab alone ----------------------------------------------------------------
+# Each refusal below failed before the wall: daemons.sensor asked for a signed entry and handed any network's sensor on.
+
+
+@pytest.mark.parametrize("segments", [
+    ["172.18.0.0/16"], ["172.18.4.0/24"], ["172.18.0.5/32"], ["fd7c:25d:384a:1::/64"], ["172.18.0.0/24", "fd7c:25d:384a:1::/120"],
+], ids=["whole", "part", "one-address", "ipv6", "both"])
+def test_a_sensor_on_the_labs_own_bridge_and_ranges_is_taken(practice, segments):
+    assert daemons.sensor("sensor-a", {"capture_sensors": [dict(SENSOR, segments=segments)]}).segments == tuple(segments)
+
+
+@pytest.mark.parametrize("segments", [
+    ["10.20.0.0/24"], ["172.18.0.0/15"], ["172.16.0.0/12"], ["0.0.0.0/0"], ["172.18.0.0/24", "10.20.0.0/24"], ["2001:db8::/64"], ["fd7c:25d:384a::/48"], ["::/0"],
+    ["segment-a.example"], ["172.18.0.9/24"], [""], ["::ffff:172.18.0.0/112"],
+], ids=["another", "wider", "wider-still", "everything", "one-of-two", "ipv6-another", "ipv6-wider", "ipv6-everything", "a-name", "host-bits", "blank", "mapped"])
+def test_a_segment_that_is_not_wholly_the_labs_own_is_refused(practice, segments):
+    assert "is not wholly inside the lab network's own ranges" in refused_off_the_lab(dict(SENSOR, segments=segments))
+
+
+@pytest.mark.parametrize("interface", ["eth1", "any", "br-ffffffffffff", "docker0", LAB_BRIDGE + "0", LAB_BRIDGE.upper()])
+def test_an_interface_that_is_not_the_labs_own_bridge_is_refused(practice, interface):
+    # A client's port may carry a range that reads like the lab's, since private ranges repeat between networks.
+    assert f"is not the lab network's own bridge {LAB_BRIDGE!r}" in refused_off_the_lab(dict(SENSOR, interface=interface))
+
+
+@pytest.mark.parametrize("network", [
+    lambda: LabNetwork(code=1), lambda: LabNetwork(raises=subprocess.TimeoutExpired("docker", 10)), lambda: LabNetwork(raises=OSError(2, "gone")),
+    lambda: LabNetwork(raises=daemons.DaemonError("held")), lambda: LabNetwork(reply=""), lambda: LabNetwork(reply="null"), lambda: LabNetwork(reply="[]"),
+    lambda: LabNetwork(reply="{" * 70000), lambda: LabNetwork(reply=json.dumps(list(LAB.values())) + " " * 70000),
+], ids=["absent", "timeout", "no-docker", "held", "empty", "null", "short-list", "broken", "too-long"])
+def test_a_lab_network_that_cannot_be_read_is_refused(practice, network):
+    practice.answer(network())
+    assert "its daemon does not say it carries the lab's network" in refused_off_the_lab(SENSOR)
+
+
+@pytest.mark.parametrize("change", [
+    {"name": "knight-lab-2"}, {"id": LAB_ID[:12]}, {"id": None}, {"driver": "macvlan"}, {"internal": False}, {"internal": "true"}, {"labels": None}, {"labels": {}},
+    {"labels": {**LAB["labels"], "com.docker.compose.project": "other"}}, {"labels": {**LAB["labels"], "com.docker.compose.network": "other"}},
+    {"options": {"com.docker.network.bridge.name": "eth1"}}, {"options": "x"}, {"config": None}, {"config": []}, {"config": [{"Subnet": "none"}]}, {"config": [{}]}, {"config": ["172.18.0.0/16"]},
+], ids=repr)
+def test_a_network_that_is_not_the_one_the_labs_compose_file_makes_is_refused(practice, change):
+    practice.answer(LabNetwork(**change))
+    assert "its daemon does not say it carries the lab's network" in refused_off_the_lab(SENSOR)
+
+
+def test_a_daemon_whose_lab_bridge_is_not_on_this_machine_is_refused(practice):
+    # A socket forwarded from another machine answers as a local one does, and its lab is not this one's.
+    (practice.links / LAB_BRIDGE / "bridge").rmdir()
+    assert "is not on this machine" in refused_off_the_lab(SENSOR)
+    (practice.links / LAB_BRIDGE).rmdir()
+    assert "is not on this machine" in refused_off_the_lab(SENSOR)
+
+
+def test_nothing_an_operator_sets_opens_capture_off_the_lab(practice, monkeypatch):
+    client = dict(SENSOR, interface="eth1", segments=["10.20.0.0/24"])
+    daemons.config_path().parent.mkdir(parents=True, exist_ok=True)
+    daemons.config_path().write_text('mode = "solo"\n\n[docker]\ncontext = "sensor-a"\n\n[capture]\nlab_only = false\nallow = true\n')
+    for name in ("KNIGHT_CAPTURE", "KNIGHT_LAB_TESTS", "KNIGHT_CAPTURE_ALLOW", "COMPOSE_PROJECT_NAME", "KNIGHT_LAB_NETWORK"):
+        monkeypatch.setenv(name, "1")
+    fields = {"lab": True, "practice": True, "network": "knight-lab", "allow_off_lab": True}
+    with pytest.raises(daemons.DaemonError, match="^packet capture runs in the bundled practice lab alone for now"):
+        daemons.sensor("sensor-a", {**fields, "capture_sensors": [{**client, **fields}], "capture": ["10.20.0.0/24"]})
+
+
+def test_the_pages_say_a_capture_runs_in_the_bundled_practice_lab_alone():
+    """The tool page and decision 0007's note say what sensor() holds a capture to, and the maintainer's yes there is for that lab alone."""
+    page = (ROOT / "docs" / "tools" / "capture.md").read_text(encoding="utf-8")
+    assert "A capture runs in the bundled practice lab alone for now" in page and "no setting, flag, scope field or environment variable opens it" in page
+    (note,) = [line for line in (ROOT / "docs" / "decisions" / "0007-rootless-containers.md").read_text(encoding="utf-8").splitlines()
+               if line.startswith("- Note, 2026-12-22,")]
+    assert note.startswith("- Note, 2026-12-22, confirmed by the maintainer on 2026-12-27. The yes is for the bundled practice lab alone; a capture at a client is asked again")
+    assert "It runs in that lab alone" in note and "no setting, flag, scope field or environment variable opens it" in note
+
+
+def test_the_names_the_capture_wall_knows_the_lab_by_are_the_labs_own():
+    # daemons.py cannot import lab.py, which imports it, so the two hold the names apart and this holds them together.
+    assert (daemons.LAB_NETWORK, daemons.LAB_PROJECT) == (lab.NETWORK, lab.PROJECT)
+    made = yaml.safe_load((ROOT / "lab" / "compose.yaml").read_text(encoding="utf-8"))
+    # One network, internal, with no driver and no option of its own: Docker's bridge, its interface named by its id.
+    assert made["name"] == daemons.LAB_PROJECT and made["networks"] == {daemons.LAB_KEY: {"name": daemons.LAB_NETWORK, "internal": True}}
+    six = yaml.safe_load((ROOT / "lab" / "compose.ipv6.yaml").read_text(encoding="utf-8"))["networks"]
+    assert set(six) == {daemons.LAB_KEY} and set(six[daemons.LAB_KEY]) == {"internal", "enable_ipv6", "ipam"}
+    assert Path("/sys/class/net") == daemons.HOST_LINKS
+
+
+@pytest.mark.parametrize("scope", [
+    {}, {"capture_sensors": []}, {"capture_sensors": None}, {"capture_sensors": [dict(SENSOR, name="sensor-b")]},
+    {"capture_sensors": [SENSOR, dict(SENSOR, interface="eth2")]},
+], ids=["no-list", "empty", "null", "another-name", "twice"])
+def test_a_sensor_the_scope_does_not_name_once_reaches_no_daemon(operator, scope):
+    # There is no fallback: no other daemon, the lanes daemon least of all, stands in for a sensor.
+    asked = operator(None, Inspect("sensor-a"))
+    with pytest.raises(daemons.DaemonError, match="is not one entry of the signed scope's capture_sensors"):
+        daemons.sensor("sensor-a", scope)
+    for name in (None, 7, ["sensor-a"]):
+        with pytest.raises(daemons.DaemonError, match="is not one entry of the signed scope's capture_sensors"):
+            daemons.sensor(name, {"capture_sensors": [SENSOR]})
+    assert asked.calls == []
+
+
+@pytest.mark.parametrize("change", [{"interface": ""}, {"interface": None}, {"segments": []}, {"segments": "172.18.0.0/24"}, {"segments": [7]}])
+def test_a_sensor_with_no_interface_or_segment_records_nothing(operator, change):
+    asked = operator(None, Inspect("sensor-a"))
+    with pytest.raises(daemons.DaemonError, match="names no interface or no segment"):
+        daemons.sensor("sensor-a", {"capture_sensors": [dict(SENSOR, **change)]})
+    assert asked.calls == []
+
+
+@pytest.mark.parametrize("daemon_id", [None, "", 7])
+def test_a_sensor_whose_entry_names_no_daemon_id_reaches_no_daemon(operator, daemon_id):
+    # Signing refuses such an entry too (scope.capture_problem).
+    asked = operator(None, Inspect("sensor-a"))
+    with pytest.raises(daemons.DaemonError, match="names no daemon_id, so nothing says which machine it is"):
+        daemons.sensor("sensor-a", {"capture_sensors": [dict(SENSOR, daemon_id=daemon_id)]})
+    assert asked.calls == []
+
+
+def test_the_first_ask_names_a_capture_calls_sensor_and_every_other_calls_planned_daemon():
+    # Failed before: every first ask named planned_role's daemon, so a capture call read "lanes" and the
+    # gate refused it on every scope.
+    call = {"lane": "capture", "tool": "tshark", "inputs": {"sensor": "sensor-a"}}
+    assert daemons.planned_daemon(call, {}) == "sensor-a"
+    for inputs in ({}, None, {"sensor": 7}, "sensor-a"):
+        assert daemons.planned_daemon(dict(call, inputs=inputs), {}) == "lanes", inputs
+    for other in (dict(call, tool="zeek"), dict(call, lane="scout")):
+        assert daemons.planned_daemon(other, {}) == "lanes", other
+    assert daemons.planned_daemon({"lane": "web", "tool": "zap"}, {"web_daemon": "knight-net"}) == "knight-net"
+
+
+def test_two_endpoints_are_one_socket_however_they_are_spelt(re_socket):
+    sock, alias = re_socket
+    assert daemons.one_socket(f"unix://{sock}", f"unix://{alias}") and not daemons.one_socket(f"unix://{sock}", "unix:///run/other.sock")
+    assert not daemons.one_socket(f"unix://{sock}", "tcp://198.51.100.7:2375")
+
+
+def test_a_sensors_context_must_be_a_local_socket_and_never_a_vms(operator, re_socket):
+    scope = {"capture_sensors": [SENSOR]}
+    operator(None, Inspect("sensor-a", "ssh://root@10.20.0.2"))
+    with pytest.raises(daemons.DaemonError, match="is not a unix:// socket"):
+        daemons.sensor("sensor-a", scope)
+    operator(None, Inspect("sensor-a", f"unix://{re_socket[0]}"))
+    with pytest.raises(daemons.DaemonError, match="reaches knight-re's daemon, which is no sensor"):
+        daemons.sensor("sensor-a", scope)
+    operator(None, Inspect("sensor-a", code=1, stderr="context not found"))
+    with pytest.raises(daemons.DaemonError, match="the docker context 'sensor-a' of the capture sensor cannot be read"):
+        daemons.sensor("sensor-a", scope)
+
+
 @pytest.mark.parametrize("spelling", ["same", "alias"])
 @pytest.mark.parametrize("named", [True, False])
 def test_a_lanes_context_that_reaches_knight_res_socket_is_refused(operator, re_socket, spelling, named):
@@ -611,8 +824,9 @@ def test_a_sweep_reaches_knight_net_and_drops_its_guards(net_socket, monkeypatch
 
 
 def test_planned_role_reads_the_signed_scope_alone_and_only_a_web_call_goes_to_knight_net(monkeypatch):
-    # The gate's first ask needs the daemon before any Docker command runs, so the role comes from the signed scope and
-    # the lane alone. An absent web_daemon reads lanes, and no lane but web ever reads knight-net.
+    # The gate's first ask needs the daemon before any Docker command runs, so the role comes from the signed scope, the
+    # lane and, for identity work, the class alone. An absent web_daemon reads lanes, and with no class
+    # named no lane but web ever reads knight-net.
     monkeypatch.setattr(subprocess, "run", lambda cmd, **k: pytest.fail(f"a docker command ran: {cmd!r}"))
     monkeypatch.setattr(daemons, "lanes", lambda path=None: pytest.fail("planned_role asked for the lanes daemon"))
     net, plain = {"engagement": "lab-001", "web_daemon": "knight-net"}, {"engagement": "lab-001"}
@@ -664,6 +878,51 @@ def test_for_call_refuses_a_knight_net_scope_when_knight_nets_socket_is_not_ther
     sock = tmp_path / "vms" / "knight-net" / "sock" / "docker.sock"
     with pytest.raises(daemons.DaemonError) as refused:
         daemons.for_call("web", {"engagement": "lab-001", "web_daemon": "knight-net"})
+    assert str(refused.value) == f"knight-net is not running: its socket {sock} is not there; sandbox/vm/knight-net.sh start"
+
+
+# --- Identity exploit work is planned on knight-net under a knight-net scope ------
+# The gate wants knight-net for identity exploit work as for web exploit work. The planner takes the call's class and
+# plans identity exploit work on knight-net when the signed scope names knight-net as its web_daemon, the operator's
+# signed word that the engagement uses the VM; under any other scope it plans lanes, where the gate
+# refuses the call. Each test below failed before: planned_role and for_call took no class.
+def test_planned_role_plans_identity_exploit_work_on_knight_net_under_a_knight_net_scope_alone(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: pytest.fail(f"a docker command ran: {cmd!r}"))
+    monkeypatch.setattr(daemons, "lanes", lambda path=None: pytest.fail("planned_role asked for the lanes daemon"))
+    net, plain = {"engagement": "lab-001", "web_daemon": "knight-net"}, {"engagement": "lab-001"}
+    assert daemons.planned_role("identity", net, "exploit") == "knight-net"
+    # Identity work below exploit stays on lanes, and a caller that names no class gets lanes: the gate then refuses
+    # identity exploit work there, so a planner slip fails closed.
+    for cls in ("analyze", "scan", "recon", "verify", ""):
+        assert daemons.planned_role("identity", net, cls) == "lanes"
+    assert daemons.planned_role("identity", net) == "lanes"
+    for other in (plain, {**plain, "web_daemon": "lanes"}):
+        assert daemons.planned_role("identity", other, "exploit") == "lanes"
+    # The class moves identity work alone: web keeps its rule whatever the class, and no other lane moves.
+    for cls in ("exploit", "scan", ""):
+        assert daemons.planned_role("web", net, cls) == "knight-net"
+        assert daemons.planned_role("web", plain, cls) == "lanes"
+    for lane in ("scout", "osint", "infra", "artifact", "mcp", "ai", "capture"):
+        assert daemons.planned_role(lane, net, "exploit") == "lanes"
+
+
+def test_for_call_gives_knight_net_for_identity_exploit_work_under_its_scope_and_lanes_below_exploit(net_socket, monkeypatch, real_knight_net):
+    lanes = daemons.Daemon("desktop-linux", "unix:///knight-test/desktop.sock")
+    monkeypatch.setattr(daemons, "lanes", lambda path=None: lanes)
+    net = {"engagement": "lab-001", "web_daemon": "knight-net"}
+    assert daemons.for_call("identity", net, "exploit") == daemons.Daemon("knight-net", f"unix://{net_socket[0]}")
+    assert daemons.for_call("identity", net, "analyze") == lanes
+    assert daemons.for_call("identity", net) == lanes
+    assert daemons.for_call("identity", {"engagement": "lab-001"}, "exploit") == lanes
+
+
+def test_for_call_refuses_identity_exploit_work_of_a_knight_net_scope_when_knight_nets_socket_is_not_there(monkeypatch, tmp_path, real_knight_net):
+    # Never the lanes daemon in its place, as for a web call.
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    monkeypatch.setattr(daemons, "lanes", lambda path=None: pytest.fail("a knight-net call fell back to the lanes daemon"))
+    sock = tmp_path / "vms" / "knight-net" / "sock" / "docker.sock"
+    with pytest.raises(daemons.DaemonError) as refused:
+        daemons.for_call("identity", {"engagement": "lab-001", "web_daemon": "knight-net"}, "exploit")
     assert str(refused.value) == f"knight-net is not running: its socket {sock} is not there; sandbox/vm/knight-net.sh start"
 
 
@@ -1674,7 +1933,7 @@ def test_userns_from_info_reads_the_daemons_own_word_and_a_list_that_says_nothin
 
 
 # An off-lab knight-net call's route out, the net relay on the Mac and the turn in the
-# guest, built and started here and nowhere else (plan r2). The relay and the wrapper are stood in by small programs
+# guest, built and started here and nowhere else. The relay and the wrapper are stood in by small programs
 # that speak their protocols: the relay's ready, refused and closed lines on its standard output, its close line on
 # its standard input, and the wrapper's exit code; each writes what it did to one log, in order.
 REAL_RELAY_COMMAND = daemons.relay_command
@@ -2062,7 +2321,7 @@ def test_a_stop_landing_while_the_real_route_opens_keeps_its_own_words(route, wo
     monkeypatch.setattr(run, "mark_generation_spent", lambda generation, why: None)
     monkeypatch.setattr(run, "mark_generation_touched", lambda why: None)
 
-    # Asked before the marks, twice in the route lock's wait, once before the route opens (2053, 2061), then at the ready line.
+    # Asked before the marks, twice in the route lock's wait, once before the route opens, then at the ready line.
     answers = iter([None, None, None, None, words])
     out = run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: pytest.fail("no tool"), stopped=lambda guard_up: next(answers), daemon_id="net-1")
     assert out.stopped == words and route() == ["relay 203.0.113.7 443", "relay closed"]

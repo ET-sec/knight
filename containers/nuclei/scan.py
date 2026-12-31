@@ -3,7 +3,7 @@
 
 Knight's nuclei profiles hand this script seven flags, each exactly once and each as two arguments, in any order:
 
-    --set       detect: the one reviewed template set the image holds, and any other name is refused
+    --set       detect, default-logins or kev-verify: the one reviewed template set the call runs
     --address   the IP address the gate approved, IPv4 or IPv6
     --target    the call's target, a host name or an IP address
     --port      the one port the call names, 1 to 65535
@@ -34,7 +34,7 @@ them could pass the signed rate. -duc keeps nuclei from asking for a newer nucle
 starting an interactsh client. -t names a file of the image's own read-only copy of the reviewed templates vendored in
 containers/nuclei/templates/ and screened in the build (screen/, with nuclei's own YAML reader), so nothing is fetched at run time.
 -ud makes the set's folder nuclei's templates directory, and sets nothing else: without -lfa, which no call can pass, nuclei opens a
-template's helper file, such as a wordlist, only from under that directory or the user's home (v3.11.1,
+template's helper file, such as kev-verify's wordlist, only from under that directory or the user's home (v3.11.1,
 pkg/types/types.go GetValidAbsPath), and -duc keeps it from installing or updating anything there. -or and -ot keep
 request and response pairs and the template's own bytes out of the JSON lines.
 
@@ -46,7 +46,7 @@ header, a raw request's {{Hostname}} and the name the TLS handshake sends are th
 target connects to the approved address alone; the egress guard holds every other. A target given as an IP address is
 asked by the approved address itself, with no hosts file. The URL keeps the port even at 80 or 443 (Call.url says
 why), so one Host header differs from Knight's other HTTP tools, which send the bare name at the scheme's own port: a
-raw request marked unsafe, which no template of the set is, sends {{Hostname}} as nuclei renders it, the name and its port, while
+raw request marked unsafe, kev-verify's, sends {{Hostname}} as nuclei renders it, the name and its port, while
 nuclei's other requests drop :80 and :443.
 
 A target that stops answering is counted, never taken for one with no match. By default nuclei drops
@@ -120,7 +120,7 @@ from typing import NamedTuple
 BINARY = "/opt/knight/bin/nuclei"
 TEMPLATES = "/opt/knight/templates"
 PATH = "/usr/local/bin:/usr/bin:/bin"
-SETS = ("detect",)
+SETS = ("detect", "default-logins", "kev-verify")
 SCHEMES = ("http", "https")
 USER_AGENT = "knight-nuclei (authorized security test)"
 FLAGS = ("set", "address", "target", "port", "scheme", "rate", "timeout")
@@ -132,16 +132,16 @@ MAX_OUTPUT = 16 * 1024 * 1024
 # The one kind of value an extractor may take out of the container, and the most digits it may hold.
 VERSION = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,4}){1,3}")
 VERSION_DIGITS = 11
-# Every key of the lines nuclei v3.11.1 printed for Knight's templates (tests/fixtures/nuclei/).
+# Every key of the lines nuclei v3.11.1 printed for Knight's three sets (tests/fixtures/nuclei/).
 LINE_KEYS = frozenset((
-    "curl-command", "extracted-results", "extractor-name", "host", "info", "ip", "matched-at", "matcher-status", "port",
+    "curl-command", "extracted-results", "extractor-name", "host", "info", "ip", "matched-at", "matcher-status", "meta", "port",
     "scheme", "template", "template-id", "template-path", "template-url", "timestamp", "type", "url"))
 UNREAD = '{"knight-unread-line":true}'
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 REFUSED = "nuclei-run: refused: "
 # Between two templates' commands, the window nuclei's rate limiter counts in: it opens each run with a full one.
 PAUSE_SECONDS = 1
-# The most bytes read of one run's request log: a template of the set sends three requests at most, whose log is far under it.
+# The most bytes read of one run's request log: kev-verify's 1300 requests write well under a quarter of it.
 MAX_LOG = 4 * 1024 * 1024
 SUMMARY = "knight-summary"
 TEMPLATE_ID = re.compile(r"id: ([A-Za-z0-9-]{1,64})")

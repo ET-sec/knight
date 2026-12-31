@@ -16,6 +16,8 @@ import base64
 import copy
 import hashlib
 import json
+import re
+import random
 import secrets
 import subprocess
 import sys
@@ -28,12 +30,13 @@ import yaml
 from opabin import needs_opa
 
 import childenv
+import dockerinfo
 import fakebackend
 import sealed
-from knight import accounts, approval, audit, broker, container, daemons, estimate, failure, parse, parsers, profile, records, run, scope, tools
+from knight import accounts, approval, audit, broker, container, daemons, estimate, failure, joust, lab, parse, parsers, profile, records, run, scope, tools
 from knight.verify import web
 from test_signin import NONCE, SCRIPT, WORD_RUNS, Account, Lab, argv, word_run
-from test_run import _token_places, _tools, _zeroed, home  # noqa: F401 (home is a fixture)
+from test_run import _keep_a_lab_authority, _token_places, _tools, _zeroed, home  # noqa: F401 (home is a fixture)
 from test_scope import ACCOUNT_SIGNIN as BARE_SIGNIN, ADMIN, CUSTOMER as BARE_CUSTOMER, accounts_doc
 
 # The lab shop signs in over http, which its scope writes, so these tests' step names http. A step
@@ -568,8 +571,9 @@ def test_another_tools_call_that_names_a_listed_account_is_refused_before_the_ga
             "inputs": {"scheme": "http", "port": 3000, "spider_minutes": 1, "max_depth": 3}}
     result = world.run(call, dry_run=dry_run)
     assert (result.status, result.failure_class, result.reasons) == ("refused", failure.POLICY, [run.ACCOUNT_NOT_SIGNIN])
-    assert run.ACCOUNT_NOT_SIGNIN == ("this profile does not sign in, and no profile but the sign-in profile uses a test "
-                                      "account yet, so its call names no account")
+    assert run.ACCOUNT_NOT_SIGNIN == ("this profile uses no test account: only the profiles of the account route's table, the "
+                                      "sign-in, the invoke-atomic run and the caldera-import import, do, so its call names no "
+                                      "account")
     assert world.opened == [] and _tools(world.fake) == []
 
 
@@ -675,7 +679,7 @@ def test_the_real_tools_line_and_exit_code_fail_the_call_in_the_words_class(worl
 # --- A password's form, its handle and the account it belongs to ---------------------------------------------------------------
 
 
-# Finding 2: the real tool's line for a check the target refused fails the call once, as tool_exit, class tool, and
+# The real tool's line for a check the target refused fails the call once, as tool_exit, class tool, and
 # files no sign-in. Failed before: the tool printed no word for it and the call was done.
 def test_a_check_the_target_refused_fails_the_call_once_as_the_tools_result(world, tmp_path):
     acct = Account()
@@ -723,7 +727,7 @@ def test_a_range_entry_takes_its_own_port_alone(world, monkeypatch, tmp_path, po
     assert world.opened == []
 
 
-# Finding 7: a password removed or replaced between its opening and the commit is refused at the commit, under the
+# A password removed or replaced between its opening and the commit is refused at the commit, under the
 # chain's lock, as a token is: no start entry is written and no frame reaches the tool. Failed before: the call
 # committed and signed in with the key the chain had just removed.
 @pytest.mark.parametrize("change", ["removed", "replaced"])
@@ -751,7 +755,7 @@ def test_a_password_removed_or_replaced_after_it_was_opened_is_refused_at_the_co
 
 
 # Guards no test reached before. Each of these passed against the code as it stood; each fails with its
-# guard taken out (the planted breaks are in the round's log).
+# guard taken out.
 def test_a_target_that_gives_no_host_header_is_refused_before_the_gate(world, monkeypatch, tmp_path):
     monkeypatch.setattr(run.gate, "ask", _never("the gate"))
     signed, public = signed_targets(tmp_path, ["shop_two.lab.test"], dict(CUSTOMER, target="shop_two.lab.test"), name="host")
@@ -1275,7 +1279,7 @@ def test_two_handles_sealing_one_user_name_are_refused_before_any_container_and_
 # --- A swap reads only -------------------------------------------------------------------------
 # The method is a closed input of GET and HEAD, so a call naming a state method, or any other, is refused by the run
 # loop before the gate is asked, before either password is opened and before any container: the same request goes out
-# nine times, so it never changes data (plan Q7 A). Failed before: no swap profile existed.
+# nine times, so it never changes data. Failed before: no swap profile existed.
 
 
 @pytest.mark.parametrize("method", [*web.STATE_METHODS, "OPTIONS", "TRACE", "CONNECT", "get"])
@@ -1452,7 +1456,7 @@ def test_a_seed_line_with_an_error_word_fails_the_call_and_its_outcome_says_to_t
 
 
 # A write answered before a later read failed is
-# named in the change log with its status, though the call fails and files no record. Failed before the round: the
+# named in the change log with its status, though the call fails and files no record. Failed before: the
 # failure arm left the records unread, so the outcome said nothing was known to be sent.
 def test_a_seed_whose_read_failed_after_its_write_was_answered_logs_the_writes_status(swap_world):
     w = swap_world
@@ -1688,6 +1692,1347 @@ def test_an_upgrade_call_is_estimated_at_thirteen_requests():
         inputs = dict(UPGRADE["inputs"], scheme=scheme)
         job = estimate._job({"rank": 1, "key": "k", "target": "juice-shop.lab.test", "inputs": inputs}, prof, prof.values(inputs), 1)
         assert (job["requests"], job["requests_bound"], job["seconds"]) == (13, "at_least", 12)
+
+
+# --- Part 3 --------------------------- An invoke-atomic call takes the emulate slots from the signed scope and the
+# image's allowlist alone, opens its account's credential as an ssh_key and nothing else, and its output is watched for
+# the key in both of its forms. Each test here failed before the fix: account_slots filled sign-in slots for every row,
+# and nothing opened a kind.
+
+HOST_BODY = "AAAAC3NzaC1lZDI1NTE5AAAAIIfSGdurCfQpbyBd8gMEGw6KBSW4D4Oi7SV130t6w9gu"
+ATOMIC_ACCOUNT = {"id": "atomic", "target": "emulate.lab.test", "role": "tester", "credential_ref": "lab-atomic",
+                  "credential_kind": "ssh_key", "ssh_user": "atomic"}
+EMULATE_SCOPE = {"accounts": [ATOMIC_ACCOUNT], "start_state": {"kind": "assumed_breach", "identities": ["atomic"]},
+                 "emulation_hosts": [{"host": "emulate.lab.test", "addresses": ["172.31.9.5"], "ssh_ed25519": HOST_BODY}]}
+EMULATE_CALL = {"engagement": ENGAGEMENT, "run_id": "e1", "lane": "emulate", "tool": "invoke-atomic", "profile": "run",
+                "target": "emulate.lab.test", "account": "atomic", "egress_port": 22,
+                "inputs": {"port": 22, "test": "T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c"}}
+
+
+def _atomic_prof():
+    return profile.load("emulate", "invoke-atomic", catalog_profile="run")
+
+
+def test_an_emulate_call_takes_its_slots_from_the_signed_scope_and_the_allowlist_alone():
+    slots = run.account_slots(_atomic_prof(), copy.deepcopy(EMULATE_CALL), 22, copy.deepcopy(EMULATE_SCOPE))
+    assert slots == {"emulate.ssh_host": HOST_BODY, "atomic.technique": "T1082",
+                     "atomic.guid": "cccb070c-df86-4216-a5bc-9fb60c74e27c"}
+    # The call may name the host by one of its entry's addresses.
+    by_address = dict(copy.deepcopy(EMULATE_CALL), target="172.31.9.5")
+    scope_doc = copy.deepcopy(EMULATE_SCOPE)
+    scope_doc["accounts"][0]["target"] = "172.31.9.5"
+    assert run.account_slots(_atomic_prof(), by_address, 22, scope_doc)["emulate.ssh_host"] == HOST_BODY
+
+
+@pytest.mark.parametrize("change, words", [
+    (lambda c, s: c.pop("account"), run.NO_ACCOUNT),
+    (lambda c, s: c.update(account="nobody"), run.ACCOUNT_UNLISTED),
+    (lambda c, s: s["accounts"][0].pop("credential_kind"), run.EMULATE_KIND),
+    (lambda c, s: s["accounts"][0].update(credential_kind="password"), run.EMULATE_KIND),
+    (lambda c, s: s.pop("start_state"), run.EMULATE_NOT_IDENTITY),
+    (lambda c, s: s["start_state"].update(identities=["other"]), run.EMULATE_NOT_IDENTITY),
+    (lambda c, s: s.pop("emulation_hosts"), run.EMULATE_NO_HOST),
+    (lambda c, s: s["emulation_hosts"][0].update(host="other.lab.test", addresses=["172.31.9.6"]), run.EMULATE_NO_HOST),
+    (lambda c, s: s["emulation_hosts"][0].update(ssh_ed25519=HOST_BODY[:-1]), run.EMULATE_NO_HOST),
+    (lambda c, s: s["emulation_hosts"].append(dict(s["emulation_hosts"][0])), run.EMULATE_NO_HOST),
+    (lambda c, s: c["inputs"].update(test="T1070/cccb070c-df86-4216-a5bc-9fb60c74e27c"), run.EMULATE_TEST_UNLISTED),
+    (lambda c, s: c["inputs"].update(test="T1082/00000000-0000-0000-0000-000000000000"), run.EMULATE_TEST_UNLISTED),
+    (lambda c, s: c["inputs"].pop("test"), run.EMULATE_TEST_UNLISTED),
+])
+def test_an_emulate_call_outside_the_signed_scope_or_the_allowlist_fills_no_slot(change, words):
+    call, scope_doc = copy.deepcopy(EMULATE_CALL), copy.deepcopy(EMULATE_SCOPE)
+    change(call, scope_doc)
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(_atomic_prof(), call, 22, scope_doc)
+    assert str(refused.value) == words
+
+
+def test_the_sign_in_profile_never_takes_the_emulate_slots_and_the_emulate_profile_never_the_sign_in_ones():
+    signin_prof = profile.load("web", "signin", catalog_profile="account")
+    slots = run.account_slots(signin_prof, copy.deepcopy(SIGNIN), 3000, {"accounts": [CUSTOMER]})
+    assert not set(slots) & profile.EMULATE_SLOTS
+    emulate = run.account_slots(_atomic_prof(), copy.deepcopy(EMULATE_CALL), 22, copy.deepcopy(EMULATE_SCOPE))
+    assert not set(emulate) & profile.ACCOUNT_SLOTS
+
+
+def test_open_password_opens_the_rows_kind_and_watches_an_ssh_key_in_both_forms(monkeypatch):
+    pem = b"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n"
+    frame = b"atomic:" + base64.urlsafe_b64encode(pem).rstrip(b"=")
+    asked = []
+
+    def resolve(engagement, account_id, verified_scope, kind=accounts.PASSWORD, **_):
+        asked.append(kind)
+        return broker.Credential("0123456789abcdef", bytearray(frame))
+
+    monkeypatch.setattr(accounts, "resolve", resolve)
+    import contextlib
+    with contextlib.ExitStack() as kept:
+        password, watch, unopened, decoded = run.open_password(dict(EMULATE_CALL), {}, kept, {}, accounts.SSH_KEY)
+        assert unopened is None and asked == [accounts.SSH_KEY]
+        assert bytes(watch) == frame.split(b":", 1)[1] and bytes(decoded) == pem
+        # The tool holds the decoded key: an echo of it is a hit, whole or as a cut stream's tail.
+        echoed = subprocess.CompletedProcess([], 0, stdout=b"log line\n" + pem, stderr=b"")
+        assert run.token_in_output(decoded, echoed) == run.TOKEN_WHOLE and run.token_in_output(watch, echoed) is None
+        cut = subprocess.CompletedProcess([], 137, stdout=b"log line\n" + pem[:20], stderr=b"")
+        assert run.token_in_output(decoded, cut, cut=(True, False)) == run.TOKEN_TAIL
+    assert decoded == bytearray(len(decoded)) and watch == bytearray(len(watch))
+    with contextlib.ExitStack() as kept:
+        _, _, _, none = run.open_password(dict(SIGNIN, account="customer"), {}, kept, {})
+    assert none is None and asked[-1] == accounts.PASSWORD
+
+
+# --- An emulate call's account route -------------------------------------------------------
+# An emulate call through run.execute, on the fake backend: its account route opens an ssh_key alone, hands the frame
+# to the tool, and withholds both streams when the tool echoes the key in the form it holds it, whole, line by line or
+# as a cut tail, in the SSH key's own words. Each failed before the fix: no test drove an emulate call through execute,
+# the decoded watch matched only the byte-exact key file, a tail hit hid a whole one, and the words said password.
+
+from cryptography.hazmat.primitives import serialization as _ser  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import ed25519 as _ed25519  # noqa: E402
+
+EMULATE_HOST = "juice-shop.lab.test"
+ATOMIC_ROW = (b'{"format":"knight-atomic-log/1","technique":"T1082","guid":"cccb070c-df86-4216-a5bc-9fb60c74e27c",'
+              b'"started":"2026-12-05T18:13:41Z","stopped":"2026-12-05T18:13:41Z","exit_code":0,"process_id":32}\n')
+
+
+@pytest.fixture
+def emulate(tmp_path, home, monkeypatch):  # noqa: F811 (the fixture test_run defines)
+    doc = accounts_doc(dict(ATOMIC_ACCOUNT, target=EMULATE_HOST))
+    doc["scope"]["start_state"] = {"kind": "assumed_breach", "identities": ["atomic"]}
+    doc["scope"]["emulation_hosts"] = [{"host": EMULATE_HOST, "addresses": ["10.20.0.5"], "ssh_ed25519": HOST_BODY}]
+    path = tmp_path / "emulate.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "emulate.key", tmp_path / "emulate.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    signed = scope.verify(path, public)
+    pem = _ed25519.Ed25519PrivateKey.generate().private_bytes(_ser.Encoding.PEM, _ser.PrivateFormat.OpenSSH, _ser.NoEncryption())
+    secret = b"atomic:" + base64.urlsafe_b64encode(pem).rstrip(b"=")
+    key_id = accounts.add(ENGAGEMENT, "atomic", bytearray(secret), signed, kind=accounts.SSH_KEY)
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={EMULATE_HOST: "10.20.0.5"}, rootless=True))
+    w = SimpleNamespace(signed=signed, public=public, pem=pem, secret=secret, key_id=key_id, fake=fake, kinds=[], stored=[])
+    real_resolve, real_store = accounts.resolve, run.store_evidence
+
+    def resolve(*a, **k):
+        w.kinds.append(k.get("kind"))
+        return real_resolve(*a, **k)
+
+    def stored(engagement, data):
+        w.stored.append(bytes(data))
+        return real_store(engagement, data)
+
+    monkeypatch.setattr(accounts, "resolve", resolve)
+    monkeypatch.setattr(run, "store_evidence", stored)
+    call = dict(copy.deepcopy(EMULATE_CALL), target=EMULATE_HOST)
+    w.run = lambda: run.execute(copy.deepcopy(call), signed, public)
+    return w
+
+
+def test_an_emulate_call_opens_its_ssh_key_alone_and_hands_the_tool_its_frame(emulate):
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: ATOMIC_ROW
+    result = emulate.run()
+    assert emulate.kinds == [accounts.SSH_KEY]
+    (tool,) = [r for r in _tools(emulate.fake) if r.tool_box is not None]
+    assert tool.key_stdin == frame(emulate.secret)
+    argv = tool.argv
+    assert argv[argv.index("-HostPublic") + 1] == HOST_BODY and argv[argv.index("-HostName") + 1] == "10.20.0.5"
+    assert argv[argv.index("-TestGuid") + 1] == "cccb070c-df86-4216-a5bc-9fb60c74e27c"
+    assert result.status == "done", (result.status, result.reasons, result.detail)
+
+
+# One run profile runs every allowlisted test, so a call's ATT&CK ids
+# are its test's technique, never the profile's T1082; else the Joust, the Navigator layer and the activity log credit a
+# T1087.001 step to T1082 and its own technique gets no step.
+T1087_TEST = "T1087.001/f8aab3dd-5990-4bf8-b8ab-2226c951696f"
+T1087_ROW = ATOMIC_ROW.replace(b'"T1082"', b'"T1087.001"').replace(b"cccb070c-df86-4216-a5bc-9fb60c74e27c",
+                                                                b"f8aab3dd-5990-4bf8-b8ab-2226c951696f")
+
+
+@pytest.mark.parametrize(("test", "row", "ids"), [(T1087_TEST, T1087_ROW, ["T1087.001"]),
+                                                  (EMULATE_CALL["inputs"]["test"], ATOMIC_ROW, ["T1082"])],
+                         ids=["T1087.001", "T1082"])
+def test_an_emulate_calls_attack_ids_are_its_tests_own_technique(emulate, test, row, ids):
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: row
+    call = dict(copy.deepcopy(EMULATE_CALL), target=EMULATE_HOST, inputs={"port": 22, "test": test})
+    result = run.execute(call, emulate.signed, emulate.public)
+    assert result.status == "done", (result.status, result.reasons, result.detail)
+    (entry,) = [e["data"] for e in audit.read(ENGAGEMENT) if e["kind"] == "call" and e["data"]["record"] == result.record.name]
+    assert entry["attack_ids"] == json.loads(sealed.text(result.record))["attack_ids"] == ids
+
+
+@pytest.mark.parametrize("echo", [
+    lambda pem: ATOMIC_ROW + pem,
+    lambda pem: ATOMIC_ROW + pem.replace(b"\n", b"\r\n"),
+    lambda pem: ATOMIC_ROW + pem.rstrip(b"\n"),
+    lambda pem: ATOMIC_ROW + pem.split(b"\n")[3] + b"\n",
+], ids=["whole", "crlf", "no-final-line-feed", "one-body-line"])
+def test_an_emulate_call_whose_tool_echoes_its_key_keeps_neither_stream(emulate, echo):
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: echo(emulate.pem)
+    result = emulate.run()
+    assert result.status == "failed" and run.SSH_KEY_IN_OUTPUT in result.reasons, (result.status, result.reasons)
+    assert run.PASSWORD_IN_OUTPUT not in result.reasons
+    # Neither stream is stored or hashed into the record, and the sealed record and the chain hold no line of the key.
+    # Before the whole-branch read this looked for the key in the reasons alone, which are fixed sentences.
+    _keeps_nothing_of_the_key(emulate, result)
+
+
+def _keeps_nothing_of_the_key(emulate, result):
+    assert emulate.stored == [] and result.evidence_sha256 is None
+    body = sealed.body(result.record)
+    assert not {"evidence_sha256", "stderr_sha256"} & {k for k, v in body.items() if v is not None}, body
+    kept = sealed.text(result.record).encode() + audit.chain_path(ENGAGEMENT).read_bytes()
+    lines = [line for line in emulate.pem.split(b"\n")[2:] if len(line) >= run.KEY_LINE_MIN and not line.startswith(b"-----")]
+    assert lines and all(line not in kept for line in [*lines, emulate.secret.split(b":", 1)[1]])
+
+
+def test_an_emulate_call_whose_output_holds_no_key_stores_it(emulate):
+    # The control: the same spies see the stream of a call that echoes nothing of its key.
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: ATOMIC_ROW
+    result = emulate.run()
+    assert result.status == "done" and emulate.stored == [ATOMIC_ROW] and result.evidence_sha256 is not None, (result.reasons, emulate.stored)
+
+
+def test_an_emulate_call_cut_in_its_key_is_a_tail_in_the_keys_own_words(emulate):
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: (137, ATOMIC_ROW + emulate.pem[:20], b"")
+    result = emulate.run()
+    assert run.SSH_KEY_TAIL_IN_OUTPUT in result.reasons, (result.status, result.reasons)
+    assert run.PASSWORD_TAIL_IN_OUTPUT not in result.reasons
+    _keeps_nothing_of_the_key(emulate, result)
+
+
+# Run.ps1 exits 6 when the test's own cleanup is not shown to have worked, after a test that ran and
+# after one that failed. The reason said "tool exited with 6" alone, which tells nobody the host still holds a change.
+def test_an_emulate_call_whose_cleanup_failed_says_the_host_may_still_be_changed(emulate):
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: (6, ATOMIC_ROW, b"invoke-atomic: the cleanup failed\n")
+    result = emulate.run()
+    assert (result.status, result.exit_code) == ("failed", 6)
+    assert result.reasons == ["tool exited with 6 (the Atomic test's cleanup is not shown to have worked, so what the test "
+                              "changed may still be on the host)"]
+    assert sealed.body(result.record)["failure"] == "tool_exit" and result.failure_class == failure.TOOL
+
+
+def test_an_exit_code_s_words_are_its_own_tool_s_and_give_way_to_a_kill_s():
+    plain = run._exit_reason(6, None, {}, None, {})
+    assert plain == ("tool exited with 6", "tool_exit") == run._exit_reason(6, None, {}, None, {}, tool="nmap")
+    for code, words in ((3, "nothing reached the emulation host"), (4, "the Atomic test did not run"), (5, "its cleanup says it worked")):
+        # Each was a number alone before.
+        said, failed = run._exit_reason(code, None, {}, None, {}, tool="invoke-atomic")
+        assert said.startswith(f"tool exited with {code} (") and words in said and failed == "tool_exit"
+        assert run._exit_reason(code, None, {}, None, {}, tool="nmap") == (f"tool exited with {code}", "tool_exit")
+    assert run._exit_reason(1, None, {}, None, {}, tool="invoke-atomic") == ("tool exited with 1", "tool_exit")
+    for code, words in ((7, "may still be running on the host"), (8, "the Atomic test did not run")):
+        # Neither exit was there before: a test past its time ended in 5 and another host key in 4, each a number alone.
+        said, failed = run._exit_reason(code, None, {}, None, {}, tool="invoke-atomic")
+        assert said.startswith(f"tool exited with {code} (") and words in said and failed == "tool_exit"
+        assert run._exit_reason(code, None, {}, None, {}, tool="nmap") == (f"tool exited with {code}", "tool_exit")
+    said, failed = run._exit_reason(6, None, {}, None, {}, tool="invoke-atomic")
+    assert said.startswith("tool exited with 6 (the Atomic test's cleanup") and failed == "tool_exit"
+    # A code whose container was killed keeps the kill's words, whatever tool it was.
+    killed = run._exit_reason(137, None, {}, None, {})
+    assert run._exit_reason(137, None, {}, None, {}, tool="invoke-atomic") == killed and "killed" in killed[0]
+
+
+# --- a test that never ran is never scored --------------------------------------------
+# Failed before: every one of these calls failed with class `tool`, which the Joust read as "the tool ran", so a call
+# whose session never opened was a judged step of T1082, and with no alert its verdict said the defender missed it.
+def _row(**changes) -> bytes:
+    return json.dumps({**json.loads(ATOMIC_ROW), **changes}, separators=(",", ":")).encode() + b"\n"
+
+
+OTHER_GUID = "31dad7ad-2286-4c02-ae92-274418c85fec"
+NOT_SCORED = {
+    "3 refused": ((3, b"", b"invoke-atomic: refused: key frame\n"), False),
+    "4 no session": ((4, b"", b"invoke-atomic: the SSH session could not be opened\n"), False),
+    "5 no row": ((5, b"", b"invoke-atomic: the test failed\n"), None),
+    "5 no exit code": ((5, _row(exit_code=None, process_id=None), b""), None),
+    "5 another test": ((5, _row(guid=OTHER_GUID), b""), None),
+    "5 two rows": ((5, ATOMIC_ROW + ATOMIC_ROW, b""), None),
+    "5 no log": ((5, b"not a row", b""), None),
+    "5 the shell found no command": ((5, _row(exit_code=127), b""), None),
+    "6 no row": ((6, b"", b"invoke-atomic: the cleanup failed\n"), None),
+    "4 with a row": ((4, ATOMIC_ROW, b""), None),
+    "1 no row": ((1, b"", b""), None),
+}
+SCORED = {
+    "5 the command exited 1": (5, _row(exit_code=1), b"invoke-atomic: the test did not run or its command exited non-zero\n"),
+    "6 the cleanup failed": (6, ATOMIC_ROW, b"invoke-atomic: the cleanup failed\n"),
+}
+
+
+def _call_entry() -> dict:
+    return [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call"][-1]
+
+
+@pytest.mark.parametrize("case", sorted(NOT_SCORED))
+def test_an_emulate_call_whose_test_is_not_shown_to_have_run_is_no_step(emulate, case):
+    answer, said = NOT_SCORED[case]
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: answer
+    result = emulate.run()
+    call = _call_entry()
+    # The call fails as it did: the log changes neither its reason nor its class.
+    assert (result.status, result.failure_class) == ("failed", failure.TOOL) and result.reasons[0].startswith(f"tool exited with {answer[0]}")
+    for held in (call["data"], sealed.body(result.record)):
+        assert held.get("test_ran") is said and ("test_ran" in held) == (said is not None), held
+    judged, unjudged = joust.steps(audit.entries(ENGAGEMENT))
+    assert judged == [] and [(row["call_entry"], row["reason"]) for row in unjudged] == [
+        (call["seq"], joust.TEST_NEVER_RAN if said is False else joust.TEST_NOT_SHOWN)]
+
+
+@pytest.mark.parametrize("case", sorted(SCORED))
+def test_an_emulate_call_that_failed_after_its_test_ran_is_still_a_step(emulate, case):
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: SCORED[case]
+    result = emulate.run()
+    call = _call_entry()
+    assert result.status == "failed" and call["data"]["test_ran"] is True and sealed.body(result.record)["test_ran"] is True
+    judged, unjudged = joust.steps(audit.entries(ENGAGEMENT))
+    assert [step["call_entry"] for step in judged] == [call["seq"]] and unjudged == []
+
+
+def test_a_done_emulate_call_is_a_step_and_its_entry_keeps_its_shape(emulate):
+    # The control: a done call holds its row, so it needs no word of its own.
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: ATOMIC_ROW
+    result = emulate.run()
+    call = _call_entry()
+    assert result.status == "done" and "test_ran" not in call["data"] and "test_ran" not in sealed.body(result.record)
+    judged, unjudged = joust.steps(audit.entries(ENGAGEMENT))
+    assert [step["call_entry"] for step in judged] == [call["seq"]] and unjudged == []
+
+
+def test_a_sandbox_that_fails_on_a_failed_calls_log_shows_nothing_and_keeps_the_calls_reason(emulate, monkeypatch):
+    def broken(entry, output):
+        raise run.sandbox.SandboxError("the child did not start")
+
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: SCORED["5 the command exited 1"]
+    monkeypatch.setattr(run.sandbox, "parse", broken)
+    result = emulate.run()
+    assert (result.status, result.reasons, result.failure_class) == ("failed", ["tool exited with 5" + run.TOOL_EXIT_WORDS[("invoke-atomic", 5)]], failure.TOOL)
+    assert "test_ran" not in _call_entry()["data"]
+    assert _reasons() == [joust.TEST_NOT_SHOWN]
+
+
+def test_a_parser_its_sandbox_stopped_on_a_failed_calls_log_is_named_in_the_run_record_alone(emulate, monkeypatch):
+    """The host under test wrote that log. Failed before: it read as any log that could not be read."""
+    def denied(entry, output):
+        raise run.sandbox.SandboxViolation("the parser reached for the network")
+
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: SCORED["5 the command exited 1"]
+    monkeypatch.setattr(run.sandbox, "parse", denied)
+    result = emulate.run()
+    assert (result.status, result.reasons, result.failure_class) == ("failed", ["tool exited with 5" + run.TOOL_EXIT_WORDS[("invoke-atomic", 5)]], failure.TOOL)
+    data = _call_entry()["data"]
+    assert records.open(ENGAGEMENT).read_record(data)["test_log"] == "sandbox_violation"
+    assert not {"test_log", "test_ran"} & set(data) and _reasons() == [joust.TEST_NOT_SHOWN]
+
+
+def _reasons() -> list[str]:
+    judged, unjudged = joust.steps(audit.entries(ENGAGEMENT))
+    assert judged == []
+    return [row["reason"] for row in unjudged]
+
+
+def test_an_emulate_call_that_exited_0_and_whose_log_could_not_be_read_is_no_step(emulate, monkeypatch):
+    # Failed before: the parse that broke on Knight's side is a class only a started tool gives, so the call was judged
+    # with no row to show for its test.
+    def broken(entry, output, **_):
+        raise run.sandbox.SandboxError("the child did not start")
+
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: ATOMIC_ROW
+    monkeypatch.setattr(run.sandbox, "parse", broken)
+    assert (emulate.run().failure_class, _reasons()) == (failure.INFRA_FATAL, [joust.TEST_NOT_SHOWN])
+
+
+def test_an_emulate_call_whose_output_was_withheld_for_its_key_is_no_step(emulate):
+    # Its row may be in that output, and nothing of it is read.
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: (5, _row(exit_code=1) + emulate.pem, b"")
+    result = emulate.run()
+    assert run.SSH_KEY_IN_OUTPUT in result.reasons and "test_ran" not in _call_entry()["data"]
+    assert _reasons() == [joust.TEST_NOT_SHOWN]
+
+
+def test_a_memory_kill_after_the_whole_row_was_printed_is_a_step(emulate):
+    # The row stands whatever ended the container after it.
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: (137, ATOMIC_ROW, b"")
+    emulate.fake.memory = lambda r, code: container.MemoryRecord(not r.resolving)
+    assert emulate.run().status == "failed" and _call_entry()["data"]["test_ran"] is True
+    assert len(joust.steps(audit.entries(ENGAGEMENT))[0]) == 1
+
+
+@pytest.mark.parametrize("sees", ["nothing", "the session"])
+def test_no_verdict_is_written_for_an_emulate_call_whose_session_never_opened(emulate, sees):
+    # A sensor that watched the host right through: with no alert of the call's own it read `invisible`, and with one
+    # for the connection the host accepted before it refused the key, as the lab's port 22 rule gives, `alerted`.
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: NOT_SCORED["4 no session"][0]
+    emulate.run()
+    call = _call_entry()["data"]
+    [start] = [e for e in audit.entries(ENGAGEMENT) if e["seq"] == call["start_entry"]]
+    end = _call_entry()["time"]
+
+    def alert(at, source):
+        return {"time": at, "priority": "Warning", "rule": "a connection", "source_ip": source, "dest_ip": call["resolved_address"]}
+
+    # The first and last alerts name the call's source address, so the pull is not refused as blind; both lie outside
+    # the window, which begins after the first and ends before the last.
+    first, last = "2020-01-01T00:00:00.000000Z", audit._now()
+    assert first < start["time"] <= end <= last
+    alerts = [alert(first, call["source_address"]), alert(last, call["source_address"])]
+    if sees == "the session":
+        alerts.insert(1, alert(start["time"], call["source_address"]))
+    written, unjudged, _pull = joust.ingest(ENGAGEMENT, alerts, "Warning", "a" * 64, "5" * 64)
+    assert written == [] and [row["reason"] for row in unjudged] == [joust.TEST_NEVER_RAN]
+    assert [e for e in audit.entries(ENGAGEMENT) if e["kind"] == joust.VERDICT] == []
+
+
+def test_the_exits_read_as_never_started_are_the_ones_the_image_gives_before_the_test():
+    """run.ATOMIC_NOT_STARTED against containers/invoke-atomic/run.ps1's own text: before the test is called the script ends with 3,
+    4 or 8 alone, after it with none of them, and it prints its log after all three, so none comes with output."""
+    script = (run.gate.repo_root() / "containers/invoke-atomic" / "run.ps1").read_text(encoding="utf-8")
+    code = "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
+    head, tail = code.split("Invoke-AtomicTest $Technique", 1)
+    exits = {int(word) for word in re.findall(r"\bexit ([0-9]+)", head)}
+    assert exits == set(run.ATOMIC_NOT_STARTED) == {3, 4, 8}
+    assert not re.findall(r"\bexit [0-9]|Stop-Refused", tail) and tail.count("$Out.Write(") == 1
+    assert "$Out.Write" not in head and code.count("[Console]::Out") == 1 and "[Console]::Out" not in tail
+    # Each code the script sets once the test may have started is one the harness knows.
+    assert {int(word) for word in re.findall(r"\$Code = ([0-9])", tail)} | {0} == set(run.ATOMIC_ENDED) == {0, 5, 6, 7}
+
+
+@pytest.mark.parametrize(("data", "ran"), [
+    ({"lane": "scout", "status": "failed"}, True),
+    ({"lane": "emulate", "status": "done"}, True),
+    ({"lane": "emulate", "status": "failed", "test_ran": True}, True),
+    ({"lane": "emulate", "status": "failed", "test_ran": False}, False),
+    ({"lane": "emulate", "status": "failed"}, None),
+    ({"lane": "emulate", "status": "failed", "test_ran": "true"}, None),
+    ({"lane": "emulate", "status": "failed", "test_ran": 1}, None),
+], ids=["another lane", "done", "said true", "said false", "says nothing", "a word", "a number"])
+def test_only_a_plain_true_says_a_failed_emulate_calls_test_ran(data, ran):
+    assert joust._test_ran(data) is ran
+
+
+def test_a_whole_key_wins_over_a_tail_of_its_stored_form():
+    pem = _ed25519.Ed25519PrivateKey.generate().private_bytes(_ser.Encoding.PEM, _ser.PrivateFormat.OpenSSH, _ser.NoEncryption())
+    stored = bytearray(base64.urlsafe_b64encode(pem).rstrip(b"="))
+    proc = subprocess.CompletedProcess([], 137, stdout=b"row\n" + bytes(stored[:12]), stderr=pem)
+    assert run.token_in_output(stored, proc, cut=(True, True)) == run.TOKEN_TAIL
+    assert run.ssh_key_hit(bytearray(pem), proc, (True, True)) == run.TOKEN_WHOLE
+    # The first body line is the same for every unencrypted Ed25519 key, so it alone is no hit.
+    first = subprocess.CompletedProcess([], 0, stdout=pem.split(b"\n")[1], stderr=b"")
+    assert run.ssh_key_hit(bytearray(pem), first, (False, False)) is None
+
+
+def test_an_ssh_key_that_does_not_decode_is_refused_before_the_call_runs(monkeypatch):
+    monkeypatch.setattr(accounts, "resolve", lambda *a, **k: broker.Credential("0123456789abcdef", bytearray(b"atomic:A")))
+    import contextlib
+    with contextlib.ExitStack() as kept:
+        password, watch, unopened, decoded = run.open_password(dict(EMULATE_CALL), {}, kept, {}, accounts.SSH_KEY)
+    assert (password, watch, decoded) == (None, None, None)
+    assert unopened == ([run.EMULATE_KEY_UNREAD], failure.POLICY)
+
+
+def test_leak_words_name_the_credential_the_route_opened():
+    assert run.leak_words(run.TOKEN_WHOLE, accounts.SSH_KEY) == run.SSH_KEY_IN_OUTPUT
+    assert run.leak_words(run.TOKEN_TAIL, accounts.SSH_KEY) == run.SSH_KEY_TAIL_IN_OUTPUT
+    assert run.leak_words(run.TOKEN_WHOLE, accounts.PASSWORD) == run.PASSWORD_IN_OUTPUT
+    assert run.leak_words(run.TOKEN_TAIL, accounts.PASSWORD) == run.PASSWORD_TAIL_IN_OUTPUT
+    assert run.leak_words(run.TOKEN_WHOLE, None) == run.KEY_IN_OUTPUT
+    assert run.leak_words(run.TOKEN_TAIL, None) == run.KEY_TAIL_IN_OUTPUT
+
+
+@pytest.mark.parametrize("slot", sorted(profile.ACCOUNT_SLOTS | profile.EMULATE_SLOTS))
+def test_an_account_or_emulate_slot_left_unfilled_stops_the_call(slot):
+    assert run.unfilled_slot_reason(["x", "{" + slot + "}"], {}, {}, {}) == run.ACCOUNT_SLOT_UNFILLED
+    assert run.unfilled_slot_reason(["x", "filled"], {}, {}, {}) is None
+
+
+# --- survivors of a mutation run pinned --------------------------------------------------------------------
+# Each of these survived the run: no test gave the case it holds.
+
+def test_an_emulate_call_whose_account_is_empty_text_is_refused_as_naming_no_account():
+    # run.py:3086: an empty account is named as no account, never looked up.
+    call = dict(copy.deepcopy(EMULATE_CALL), account="")
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(_atomic_prof(), call, 22, copy.deepcopy(EMULATE_SCOPE))
+    assert str(refused.value) == run.NO_ACCOUNT
+
+
+@pytest.mark.parametrize("allowlist", [None, "format: knight-atomic-allowlist/2\ntests:\n  - {technique: T1082, guid: cccb070c-df86-4216-a5bc-9fb60c74e27c}\n"],
+                         ids=["unreadable", "another format"])
+def test_an_emulate_call_whose_allowlist_cannot_be_read_as_its_format_fills_no_slot(tmp_path, monkeypatch, allowlist):
+    # run.py:3108 and 3109: an allowlist that cannot be read, or that is not of its format, lists no test.
+    (tmp_path / "containers/invoke-atomic").mkdir(parents=True)
+    if allowlist is not None:
+        (tmp_path / "containers/invoke-atomic" / "allowlist.yaml").write_text(allowlist, encoding="utf-8")
+    monkeypatch.setattr(run.gate, "repo_root", lambda: tmp_path)
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(_atomic_prof(), copy.deepcopy(EMULATE_CALL), 22, copy.deepcopy(EMULATE_SCOPE))
+    assert str(refused.value) == run.EMULATE_TEST_UNLISTED
+
+
+def test_the_emulation_host_lookup_finds_none_for_a_target_off_its_form_and_skips_an_entry_that_is_no_map():
+    # run.py:3122 and 3126.
+    hosts = copy.deepcopy(EMULATE_SCOPE["emulation_hosts"])
+    assert run._emulation_host_body("émulate.lab.test", hosts) is None
+    assert run._emulation_host_body("emulate.lab.test", ["not an entry", *hosts]) == HOST_BODY
+
+
+@pytest.mark.parametrize("fault, words, kind", [
+    (accounts.AccountError("the account names no handle"), "the account names no handle", failure.POLICY),
+    (audit.LockTimeout("the key store lock was held"), "the key store lock was held", failure.INFRA_TRANSIENT),
+], ids=["account", "lock"])
+def test_an_ssh_key_that_cannot_be_opened_refuses_the_call_in_its_own_words(monkeypatch, fault, words, kind):
+    # run.py:3338 and 3340: open_password hands back the refusal and its class, and opens nothing.
+    def resolve(engagement, account_id, verified_scope, kind=accounts.PASSWORD, **_):
+        raise fault
+
+    monkeypatch.setattr(accounts, "resolve", resolve)
+    import contextlib
+    with contextlib.ExitStack() as kept:
+        assert run.open_password(dict(EMULATE_CALL), {}, kept, {}, accounts.SSH_KEY) == (None, None, ([words], kind), None)
+
+
+# --- The key path's two lines, pinned -----------------------------------------------------------------
+# run.py:3371: ssh_key_hit splits the key text at each line feed and keeps the part after the last one too. Every
+# shape of key text that reaches that loop is here: a whole PEM, one with no final line feed, one with carriage return and line feed line ends,
+# and one with data after its last line feed (no closing line). An echo of any one body line after the first is a whole hit.
+@pytest.mark.parametrize("shape", [
+    lambda pem: pem,
+    lambda pem: pem.rstrip(b"\n"),
+    lambda pem: pem.replace(b"\n", b"\r\n"),
+    lambda pem: pem[: pem.rindex(b"\n-----END")],
+], ids=["pem", "no final line feed", "crlf", "data after the last line feed"])
+def test_an_echo_of_any_body_line_of_the_key_text_is_a_whole_hit_whatever_its_shape(shape):
+    pem = _ed25519.Ed25519PrivateKey.generate().private_bytes(_ser.Encoding.PEM, _ser.PrivateFormat.OpenSSH, _ser.NoEncryption())
+    text = shape(pem)
+    body = [s for s in text.split(b"\n") if not s.startswith(b"-----")][1:]
+    lines = [s for s in body if len(s) >= run.KEY_LINE_MIN]
+    assert lines, text
+    for line in lines:
+        proc = subprocess.CompletedProcess([], 0, stdout=b"row\n" + line + b"\n", stderr=b"")
+        assert run.ssh_key_hit(bytearray(text), proc, (False, False)) == run.TOKEN_WHOLE, line
+
+
+# A key sealed with carriage return and line feed line ends holds the return in each line's
+# span, so a tool that prints the line with a line feed alone, or a JSON row that holds it, was no hit. The return is no
+# part of the line searched for. Failed before the fix wherever the tool did not end the line with a return of its own.
+# A pasted key's trailing spaces and tabs are read the same way, since the loader takes such a key too.
+@pytest.mark.parametrize("end", [b"\r\n", b" \n", b"\t\n", b" \t\r\n"], ids=["return", "space", "tab", "all three"])
+@pytest.mark.parametrize("after", [b"\n", b"\r\n", b"", b'"}'], ids=["line feed", "both", "end of output", "inside a row"])
+def test_a_line_of_a_key_stored_with_white_space_at_its_line_ends_is_a_whole_hit_however_the_tool_ends_it(end, after):
+    pem = _ed25519.Ed25519PrivateKey.generate().private_bytes(_ser.Encoding.PEM, _ser.PrivateFormat.OpenSSH, _ser.NoEncryption())
+    body = [s for s in pem.split(b"\n") if s and not s.startswith(b"-----")]
+    lines = [s for s in body[1:] if len(s) >= run.KEY_LINE_MIN]
+    assert lines, pem
+    stored = pem.replace(b"\n", end)
+    for line in lines:
+        proc = subprocess.CompletedProcess([], 0, stdout=b"row\n" + line + after, stderr=b"")
+        assert run.ssh_key_hit(bytearray(stored), proc, (False, False)) == run.TOKEN_WHOLE, line
+    # The first body line, the same for every such key, is still no hit, its return dropped or not.
+    first = subprocess.CompletedProcess([], 0, stdout=body[0] + after, stderr=b"")
+    assert run.ssh_key_hit(bytearray(stored), first, (False, False)) is None
+
+
+# A stream cut inside the key's second secret line holds no whole line, and its tail was
+# asked of the stored bytes alone, so a tool that ends its lines another way than the stored key kept part of the key.
+# Failed before: the pairs whose two line ends differ were no hit at all, and the two that agree made no copy to zero.
+@pytest.mark.parametrize("stored_end", [b"\n", b"\r\n", b" \n"], ids=["stored-lf", "stored-crlf", "stored-space"])
+@pytest.mark.parametrize("told_end", [b"\n", b"\r\n"], ids=["told-lf", "told-crlf"])
+def test_a_stream_cut_inside_the_key_is_a_tail_whatever_ends_its_lines(monkeypatch, stored_end, told_end):
+    pem = _ed25519.Ed25519PrivateKey.generate().private_bytes(_ser.Encoding.PEM, _ser.PrivateFormat.OpenSSH, _ser.NoEncryption())
+    head = pem.split(b"\n")[:3]
+    # The header, the first body line, which every such key shares, and half of the next.
+    told = told_end.join([head[0], head[1], head[2][:40]])
+    zeroed = []
+    real = run.zero_token
+    monkeypatch.setattr(run, "zero_token", lambda buffer: (real(buffer), zeroed.append(buffer))[0])
+    stored = bytearray(pem.replace(b"\n", stored_end))
+    kept = bytes(stored)
+    cut = subprocess.CompletedProcess([], 137, stdout=b"row\n" + told, stderr=b"")
+    assert run.ssh_key_hit(stored, cut, (True, True)) == run.TOKEN_TAIL
+    # A stream written whole that ends so is chance, as token_in_output reads one.
+    assert run.ssh_key_hit(stored, cut, (False, False)) is None
+    # The copies made for the search are zero, and the key itself is left for its caller to zero.
+    assert zeroed and all(not any(buffer) for buffer in zeroed) and bytes(stored) == kept
+
+
+# run.py:5397: once the output is checked for the key, the decoded key is zeroed there, before execute's stack closes
+# (where it is zeroed again): the record is written with the buffer already zero.
+def test_the_decoded_key_is_zero_by_the_time_the_record_is_written(emulate, monkeypatch):
+    held = []
+    real_into = accounts.b64url_into
+
+    def into(view):
+        out = real_into(view)
+        held.append(out)
+        return out
+
+    monkeypatch.setattr(accounts, "b64url_into", into)
+    seen = []
+    real_write = run.write_record
+
+    def write(result, *args, **kwargs):
+        seen.append([bytes(buf) for buf in held])
+        return real_write(result, *args, **kwargs)
+
+    monkeypatch.setattr(run, "write_record", write)
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: ATOMIC_ROW
+    result = emulate.run()
+    assert result.status == "done", (result.status, result.reasons)
+    (last,) = seen[-1:]
+    assert len(held) == 1 and last and all(len(buf) and not any(buf) for buf in last), last
+
+
+# --- one emulate call held to the real gate -----------------------------------------------------
+# The emulate fixture's gate says yes to everything, so no test held one emulate call to the real gate, its own
+# signed approval and the run loop together. The host is written by its address: the run loop asks the gate about a call
+# before it looks its name up, and the gate refuses an emulate call to a name with no resolved address.
+EMULATE_ADDRESS = "172.18.0.2"
+
+
+@pytest.fixture
+def gated_emulate(tmp_path, home, monkeypatch):  # noqa: F811 (the fixture test_run defines)
+    """Two SSH key accounts on one emulation host written by its address, both keys sealed, and the real gate."""
+    other = dict(ATOMIC_ACCOUNT, id="other", target=EMULATE_ADDRESS, credential_ref="lab-other")
+    doc = accounts_doc(dict(ATOMIC_ACCOUNT, target=EMULATE_ADDRESS), other)
+    doc["scope"].update({
+        "authorization": {"mode": "self_owned", "owner_statement": "I own and operate every target in this lab.",
+                          "owned": [{"range": EMULATE_ADDRESS, "statement": "The lab's emulation host, on the lab's own network."}]},
+        "targets": [EMULATE_ADDRESS], "knowledge": {"level": "gray_box", "provided": ["accounts"]},
+        "start_state": {"kind": "assumed_breach", "identities": ["atomic", "other"]},
+        "emulation_hosts": [{"host": EMULATE_ADDRESS, "ssh_ed25519": HOST_BODY}]})
+    path = tmp_path / "gated.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    key, public = tmp_path / "gated.key", tmp_path / "gated.pub"
+    scope.generate_key(key, public)
+    scope.sign(path, key)
+    signed = scope.verify(path, public)
+    for account in ("atomic", "other"):
+        pem = _ed25519.Ed25519PrivateKey.generate().private_bytes(_ser.Encoding.PEM, _ser.PrivateFormat.OpenSSH, _ser.NoEncryption())
+        accounts.add(ENGAGEMENT, account, bytearray(b"atomic:" + base64.urlsafe_b64encode(pem).rstrip(b"=")), signed, kind=accounts.SSH_KEY)
+    # The address is one of the lab network's, as the emulate lab profile's host is.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(rootless=True, subnets=["172.18.0.0/16"]))
+    fake.answers["invoke-atomic.run"] = lambda r: ATOMIC_ROW
+    w = SimpleNamespace(signed=signed, public=public, fake=fake, key=key, opened=[])
+    real_resolve = accounts.resolve
+
+    def resolve(engagement, account_id, *a, **k):
+        w.opened.append(account_id)
+        return real_resolve(engagement, account_id, *a, **k)
+
+    monkeypatch.setattr(accounts, "resolve", resolve)
+    w.call = lambda **change: dict(copy.deepcopy(EMULATE_CALL), target=EMULATE_ADDRESS, **change)
+
+    def approve(call):
+        dry = run.execute(copy.deepcopy(call), signed, public, dry_run=True)
+        assert dry.status == "dry_run", dry.reasons
+        return approval.sign(dry.call, signed["operator"], key)
+
+    w.approve = approve
+    w.run = lambda call, signed_for=None: run.execute(copy.deepcopy(call), signed, public, approval_doc=signed_for)
+    w.ran = lambda: [t for t in _tools(fake) if t.tool_box is not None]
+    return w
+
+
+@needs_opa
+def test_the_real_gate_refuses_an_unsigned_emulate_call_and_opens_no_key(gated_emulate):
+    w = gated_emulate
+    refused = w.run(w.call())
+    assert refused.status == "refused" and refused.gate_refused, (refused.status, refused.reasons)
+    assert any("signs in as a test account" in r and "needs a signed approval" in r for r in refused.reasons), refused.reasons
+    assert w.opened == [] and w.ran() == []
+
+
+@needs_opa
+def test_an_emulate_call_runs_on_its_own_signed_approval_once(gated_emulate):
+    w = gated_emulate
+    signed_for = w.approve(w.call())
+    result = w.run(w.call(), signed_for)
+    assert result.status == "done", (result.status, result.reasons, result.detail)
+    assert w.opened == ["atomic"] and len(w.ran()) == 1
+    # The approval is spent by the call it signed.
+    again = w.run(w.call(), signed_for)
+    assert again.status == "refused" and any("already" in r for r in again.reasons), again.reasons
+    assert w.opened == ["atomic"] and len(w.ran()) == 1
+
+
+@needs_opa
+def test_an_approval_for_another_account_or_another_test_runs_no_emulate_call(gated_emulate):
+    w = gated_emulate
+    refused = w.run(w.call(), w.approve(w.call(account="other")))
+    assert refused.status == "refused", refused.reasons
+    assert any("approval account is not the one the call names" in r for r in refused.reasons), refused.reasons
+    # The allowlist holds one test, so an approval for another is one whose argument hash is another's.
+    dry = run.execute(w.call(), w.signed, w.public, dry_run=True)
+    elsewhere = approval.sign(dict(dry.call, args_sha256="b" * 64), w.signed["operator"], w.key)
+    refused = w.run(w.call(), elsewhere)
+    assert refused.status == "refused" and any("approval args_sha256" in r for r in refused.reasons), refused.reasons
+    assert w.opened == [] and w.ran() == []
+
+
+@needs_opa
+def test_an_emulate_call_to_a_host_written_as_a_name_is_refused_at_the_gate_before_its_lookup(emulate, monkeypatch):
+    # The emulate fixture's host is a name whose entry lists the address the lookup would find. The gate is asked before
+    # the lookup, and a name with no resolved address is refused there, so no container starts and no key opens
+    # (known-gaps.md, "An emulation host written as a name does not plan or run").
+    monkeypatch.setattr(run.gate, "ask", REAL_ASK)
+    refused = emulate.run()
+    assert refused.status == "refused" and refused.gate_refused, (refused.status, refused.reasons)
+    assert any("the call carries no resolved address" in r for r in refused.reasons), refused.reasons
+    assert emulate.kinds == [] and _tools(emulate.fake) == []
+
+
+# rb1 M2: the run loop hands accounts.resolve the kind it opens for every account call, so a stand-in that takes none
+# ends the call in a TypeError. tests/live/test_websocket_live.py's did, which no unit test showed, since that file
+# skips without the lab. Each stand-in the tests set is read here. Failed before for that file alone.
+def _stand_ins(path):
+    """Each function a test file sets as accounts.resolve that the file writes itself, with the line that sets it."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    defs = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+    for call in ast.walk(tree):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "setattr" and len(call.args) == 3
+                and ast.unparse(call.args[0]) == "accounts" and ast.unparse(call.args[1]) == "'resolve'"):
+            continue
+        given = call.args[2]
+        if isinstance(given, ast.Lambda):
+            yield call.lineno, given.args
+        elif isinstance(given, ast.Name):
+            # The nearest definition of that name above the line that sets it.
+            above = [d for d in defs if d.name == given.id and d.lineno < call.lineno]
+            assert above, (path.name, call.lineno, given.id)
+            yield call.lineno, max(above, key=lambda d: d.lineno).args
+
+
+def test_every_stand_in_for_accounts_resolve_takes_the_kind_the_run_loop_hands_it():
+    tests = run.gate.repo_root() / "tests"
+    seen = {}
+    for path in sorted(tests.rglob("*.py")):
+        for line, args in _stand_ins(path):
+            seen[f"{path.relative_to(tests)}:{line}"] = args.kwarg is not None or "kind" in {a.arg for a in [*args.args, *args.kwonlyargs]}
+    assert len(seen) >= 8 and any(where.startswith("live/test_websocket_live.py") for where in seen), seen
+    assert [where for where, takes in seen.items() if not takes] == []
+
+
+SSH_ENTRY = {"credential_kind": "ssh_key", "ssh_user": "shop"}
+
+
+def test_a_sign_in_whose_entry_holds_an_ssh_key_fills_no_slot():
+    # Failed before: the slots were filled and accounts.resolve refused the key late, once the approval was there.
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(profile.load("web", "signin", catalog_profile="account"), copy.deepcopy(SIGNIN), 3000,
+                          {"accounts": [dict(CUSTOMER, **SSH_ENTRY)]})
+    assert str(refused.value) == run.ACCOUNT_NOT_PASSWORD
+
+
+@pytest.mark.parametrize("who, words", [("customer", "ACCOUNT_NOT_PASSWORD"), ("owner", "OWNER_NOT_PASSWORD")])
+def test_a_dry_run_of_a_sign_in_on_an_ssh_key_entry_is_refused_so_nobody_signs_it(world, tmp_path, who, words):
+    # Failed before: the dry run gave dry_run, which is all knight approve --call asks before it signs.
+    entries = [dict(e, **(SSH_ENTRY if e["id"] == who else {})) for e in (CUSTOMER, OWNER)]
+    signed, public = signed_scope(tmp_path, *entries, name="swap")
+    result = run.execute(copy.deepcopy(SWAP), signed, public, dry_run=True)
+    assert (result.status, result.reasons) == ("refused", [getattr(run, words)])
+
+
+def _emulate_at(address):
+    scope_doc = copy.deepcopy(EMULATE_SCOPE)
+    scope_doc["accounts"][0]["target"] = address
+    scope_doc["emulation_hosts"] = [{"host": address, "ssh_ed25519": HOST_BODY}]
+    return dict(copy.deepcopy(EMULATE_CALL), target=address), scope_doc
+
+
+def test_an_emulate_call_to_an_ipv6_host_fills_no_slot_so_no_approval_is_asked_for_or_spent():
+    # Failed before: it passed here and at the gate, and the tool refused it once its approval was spent.
+    call, scope_doc = _emulate_at("fd00::5")
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(_atomic_prof(), call, 22, scope_doc)
+    assert str(refused.value) == run.EMULATE_IPV6
+    # An IPv4 address written the IPv6 way is that IPv4 host, which the image takes.
+    call, scope_doc = _emulate_at("172.31.9.5")
+    assert run.account_slots(_atomic_prof(), dict(call, target="::ffff:172.31.9.5"), 22, scope_doc)["emulate.ssh_host"] == HOST_BODY
+
+
+LISTED = "{technique: T1082, guid: cccb070c-df86-4216-a5bc-9fb60c74e27c, name: List OS Information}"
+TWO_WAYS = {
+    "a key repeated in another case": f"format: knight-atomic-allowlist/1\ntests:\n  - {LISTED}\nTests: []\n",
+    "a merge key": f"format: knight-atomic-allowlist/1\ntests:\n  - &one {LISTED}\n  - <<: *one\n    name: Another\n",
+    "a key too many": f"format: knight-atomic-allowlist/1\nnote: x\ntests:\n  - {LISTED}\n",
+    "a row with a key too many": "format: knight-atomic-allowlist/1\ntests:\n  - " + LISTED.replace("}", ", why: x}") + "\n",
+    "a name that is no text": "format: knight-atomic-allowlist/1\ntests:\n  - " + LISTED.replace("List OS Information", "7") + "\n",
+}
+
+
+@pytest.mark.parametrize("case", sorted(TWO_WAYS))
+def test_an_allowlist_two_readers_could_read_two_ways_lists_no_test(tmp_path, monkeypatch, case):
+    # Failed before: the run loop read it with PyYAML's safe loader, which takes each of these.
+    (tmp_path / "containers/invoke-atomic").mkdir(parents=True)
+    (tmp_path / "containers/invoke-atomic" / "allowlist.yaml").write_text(TWO_WAYS[case], encoding="utf-8")
+    monkeypatch.setattr(run.gate, "repo_root", lambda: tmp_path)
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(_atomic_prof(), copy.deepcopy(EMULATE_CALL), 22, copy.deepcopy(EMULATE_SCOPE))
+    assert str(refused.value) == run.EMULATE_TEST_UNLISTED
+
+
+def test_a_plain_allowlist_of_one_test_is_read(tmp_path, monkeypatch):
+    # The control of the cases above: the same row in the form the repo checker takes.
+    (tmp_path / "containers/invoke-atomic").mkdir(parents=True)
+    (tmp_path / "containers/invoke-atomic" / "allowlist.yaml").write_text(f"format: knight-atomic-allowlist/1\ntests:\n  - {LISTED}\n", encoding="utf-8")
+    monkeypatch.setattr(run.gate, "repo_root", lambda: tmp_path)
+    assert run.account_slots(_atomic_prof(), copy.deepcopy(EMULATE_CALL), 22, copy.deepcopy(EMULATE_SCOPE))["atomic.technique"] == "T1082"
+
+
+def test_an_emulate_calls_attack_id_is_its_tests_technique_and_not_the_profiles_list():
+    # Failed before: every call recorded the profile's fixed T1082, whatever test it ran.
+    prof = _atomic_prof()
+    assert run.tried(prof, {"atomic.technique": "T1033"}) == ["T1033"] and list(prof.attack) == ["T1082"]
+    assert run.tried(prof, {}) == ["T1082"]
+    nmap = profile.load("scout", "nmap")
+    assert run.tried(nmap, {}) == list(nmap.attack)
+
+
+def test_the_chain_names_the_technique_of_the_test_an_emulate_call_ran(emulate, monkeypatch):
+    slots = run.emulate_slots
+    monkeypatch.setattr(run, "emulate_slots", lambda *a: {**slots(*a), "atomic.technique": "T1033"})
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: _row(technique="T1033")
+    result = emulate.run()
+    assert result.status == "done", result.reasons
+    assert _call_entry()["data"]["attack_ids"] == ["T1033"] == sealed.body(result.record)["attack_ids"]
+
+
+@pytest.mark.parametrize("answer, said", [((137, b"", b""), True), ((1, b"", b""), True), ((143, ATOMIC_ROW, b""), True),
+                                          ((3, b"", b""), False), ((4, b"", b""), False), ((5, _row(exit_code=1), b""), False),
+                                          ((6, ATOMIC_ROW, b""), False), ((0, ATOMIC_ROW, b""), False), ((0, b"no row", b""), False)])
+def test_an_emulate_call_that_ended_with_no_word_of_its_cleanup_says_so_last(emulate, answer, said):
+    # Failed before: exit 6 alone said anything of the host.
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: answer
+    result = emulate.run()
+    assert (run.ATOMIC_CUT in result.reasons) is said, result.reasons
+    if said:
+        assert result.reasons[-1] == run.ATOMIC_CUT and len(result.reasons) == 2
+        assert _call_entry()["data"]["reasons"] == result.reasons == sealed.body(result.record)["reasons"]
+
+
+def _ended(status="halted", tool="invoke-atomic", sent=None, code=None, cls=failure.POLICY):
+    result = run.Result(status, {"tool": tool}, reasons=["why it ended"], exit_code=code, failure_class=cls)
+    run.say_atomic_cut(result, {} if sent == "no commit" else {"change_outcome": {"sent": sent, "status": None, "replied": None}})
+    return result.reasons
+
+
+def test_the_words_of_a_cut_emulate_call_are_said_once_and_only_when_its_test_may_have_run():
+    # A halt, the window's end and a time limit each end the call with no exit code of the script's own.
+    assert _ended() == _ended("failed", cls=failure.TOOL) == ["why it ended", run.ATOMIC_CUT]
+    for other in (_ended(tool="nmap"), _ended(sent=False), _ended(sent="no commit"), _ended("refused"), _ended("done"),
+                  _ended("failed", cls=failure.INFRA_FATAL), _ended(code=5), _ended("done", code=6), _ended(tool="nmap", code=6)):
+        assert other == ["why it ended"]
+    # Failed before: a halt, a leak, a cap or a memory kill filed in place of exit 6 or 7 left the failed cleanup to a bare number.
+    for code in run.ATOMIC_UNCLEAN:
+        words = run.TOOL_EXIT_WORDS[("invoke-atomic", code)].strip(" ()")
+        assert _ended(code=code) == ["why it ended", words] and "cleanup" in words
+        said = run.Result("failed", {"tool": "invoke-atomic"}, reasons=[f"exit {code} ({words})"], exit_code=code, failure_class=failure.TOOL)
+        run.say_atomic_cut(said, {"change_outcome": {"sent": None, "status": None, "replied": None}})
+        assert said.reasons == [f"exit {code} ({words})"]
+    twice = run.Result("halted", {"tool": "invoke-atomic"}, reasons=["why it ended", run.ATOMIC_CUT], failure_class=failure.POLICY)
+    run.say_atomic_cut(twice, {"change_outcome": {"sent": None, "status": None, "replied": None}})
+    assert twice.reasons == ["why it ended", run.ATOMIC_CUT]
+
+
+@pytest.mark.parametrize("change, words", [
+    (lambda c: None, None),
+    (lambda c: c.update(account="nobody"), "ACCOUNT_UNLISTED"),
+    (lambda c: c.update(target="172.31.9.77"), "ACCOUNT_UNLISTED"),
+    (lambda c: c["inputs"].update(test="T1082/00000000-0000-0000-0000-000000000000"), "EMULATE_TEST_UNLISTED"),
+    (lambda c: c.update(tool="nmap"), None),
+    (lambda c: c.update(profile="other"), None),
+    (lambda c: c.pop("target"), None),
+    (lambda c: c.update(inputs=None), None),
+])
+def test_the_refusal_gate_check_asks_for_is_the_runs_own(change, words):
+    call = copy.deepcopy(EMULATE_CALL)
+    change(call)
+    assert run.emulate_refusal(call, copy.deepcopy(EMULATE_SCOPE)) == (None if words is None else getattr(run, words))
+
+
+# What docker inspect answers after each of Docker's own exits, as a daemon gives it: the exit of the docker run, the
+# inspect's own exit, and the State's exit code and whether it holds a start time.
+@pytest.mark.parametrize("code, inspected, held, ran, sent, said", [
+    (127, 0, 127, False, False, False), (126, 0, 126, False, False, False),
+    # No image, so no container; and a start that failed, where Docker writes 128 beside its own 125.
+    (125, 1, None, False, None, True), (125, 0, 128, False, None, True),
+    (127, 0, 127, True, None, True)], ids=["127 never ran", "126 never ran", "125 no container", "125 beside 128", "127 ran"])
+def test_a_container_docker_never_started_changed_nothing_on_the_host_and_the_call_says_no_such_thing(emulate, code, inspected, held, ran, sent, said):
+    """Docker's own record says the container never ran, so nothing was sent. Failed before: the last reason sent
+    a person to look for a change that could not be there. A record that cannot say leaves it unknown."""
+    emulate.fake.answers["invoke-atomic.run"] = lambda r: (code, b"", b"docker: the container did not start\n")
+    reply = subprocess.CompletedProcess([], inspected, b"" if inspected else dockerinfo.state(held, started=ran), b"")
+    emulate.fake.memory = lambda r, exited: container.MemoryRecord(False) if r.resolving else container.memory_record(reply, exited)
+    result = emulate.run()
+    assert result.status == "failed", result.reasons
+    assert _call_entry()["data"]["change_outcome"]["sent"] is sent and (run.ATOMIC_CUT in result.reasons) is said, result.reasons
+
+
+def test_only_dockers_own_exit_from_a_container_that_never_started_says_nothing_was_sent():
+    for started, code, says in ((False, 125, True), (False, 127, True), (None, 125, False), (True, 127, False), (False, 1, False), (False, None, False)):
+        extra = {"change_outcome": {"kind": "emulate", "started": None, "request_sha256": None}}
+        assert run.told_started(started, code, extra) is started
+        assert extra["change_outcome"]["started"] is (False if says else None), (started, code)
+    assert run.told_started(False, 125, extra := {}) is False and extra == {}
+
+
+# --- A caldera-import call through run.execute, on the fake backend ---------------------
+# The import names its Caldera server from the signed scope (profile.caldera_server), opens its account's caldera_key
+# alone and hands the client the key as its one frame, and the run keeps the steps the parser reads under
+# caldera_steps, as parsed and with no target key. Each failed before the commit: the tool was proposed
+# with no profile, no route row took a caldera_key, and run.py refused the field.
+CALDERA_HOST = "juice-shop.lab.test"
+CALDERA_OPERATION = "0d2ca8a4-1f2e-4b6a-9c1d-2e3f4a5b6c7d"
+CALDERA_ACCOUNT = {"id": "red-key", "target": CALDERA_HOST, "role": "reader", "credential_ref": "lab-caldera",
+                   "credential_kind": "caldera_key"}
+CALDERA_ENTRY = {"id": "red-team", "target": CALDERA_HOST, "port": 8443, "scheme": "https", "account": "red-key"}
+CALDERA_CALL = {"engagement": ENGAGEMENT, "run_id": "c1", "lane": "emulate", "tool": "caldera-import", "profile": "import",
+                "target": CALDERA_HOST, "account": "red-key", "inputs": {"port": 8443, "operation": CALDERA_OPERATION}}
+CALDERA_LOGS = SCRIPT.parents[2] / "tests" / "fixtures" / "caldera-import" / "event-logs.json"
+
+
+CALDERA_SCOPE = {"accounts": [CALDERA_ACCOUNT], "caldera_servers": [CALDERA_ENTRY]}
+
+
+def caldera_world(tmp_path, monkeypatch, secret: bytes, more_accounts=(), extra_scope=None):
+    """The caldera_key account and its server signed, the key sealed, the gate allowing, the stand-in backend naming the
+    host, and spies on the kinds and keys the harness opens, what it zeroes and stores, and the readings caldera_key_hit
+    makes of the output (json_folded)."""
+    doc = accounts_doc(CALDERA_ACCOUNT, *more_accounts)
+    doc["scope"]["caldera_servers"] = [CALDERA_ENTRY]
+    doc["scope"].update(extra_scope or {})
+    path = tmp_path / "caldera.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "caldera.key", tmp_path / "caldera.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    signed = scope.verify(path, public)
+    accounts.add(ENGAGEMENT, "red-key", bytearray(secret), signed, kind=accounts.CALDERA_KEY)
+    w = SimpleNamespace(signed=signed, public=public, private=private, secret=secret, kinds=[], asked=[], opened=[], zeroed=[],
+                        stored=[], readings=[])
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: w.asked.append(dict(call)) or run.gate.Decision(True, []))
+    w.fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={CALDERA_HOST: "10.20.0.5"}, rootless=True))
+    real_resolve, real_zero, real_store, real_folded = accounts.resolve, run.zero_token, run.store_evidence, run.json_folded
+
+    def resolve(*a, **k):
+        w.kinds.append(k.get("kind"))
+        got = real_resolve(*a, **k)
+        w.opened.append(got)
+        return got
+
+    def zero(buffer):
+        w.zeroed.append(buffer)
+        real_zero(buffer)
+
+    def stored(engagement, data):
+        w.stored.append(bytes(data))
+        return real_store(engagement, data)
+
+    def spy(read):
+        def reading(stream):
+            made = read(stream)
+            w.readings.append(made)
+            return made
+        return reading
+
+    monkeypatch.setattr(accounts, "resolve", resolve)
+    monkeypatch.setattr(run, "zero_token", zero)
+    monkeypatch.setattr(run, "store_evidence", stored)
+    monkeypatch.setattr(run, "json_folded", spy(real_folded))
+    monkeypatch.setattr(run, "case_folded", spy(run.case_folded))
+    w.run = lambda call=None, **kw: run.execute(copy.deepcopy(call or CALDERA_CALL), signed, public, **kw)
+    return w
+
+
+@pytest.fixture
+def caldera(tmp_path, home, monkeypatch):  # noqa: F811 (the fixture test_run defines)
+    return caldera_world(tmp_path, monkeypatch, b"lab-canary-" + secrets.token_hex(16).encode())
+
+
+def _key_buffers_zero(world) -> bool:
+    """The opened key, and the two copies of the key's length the harness zeroes, its watch and its copy folded to lower
+    case, all zero by the end of the call."""
+    (opened,) = world.opened
+    keyed = {id(b): b for b in world.zeroed if len(b) == len(world.secret)}
+    return _zeroed(opened.key) and len(keyed) == 2 and all(_zeroed(b) for b in keyed.values())
+
+
+def test_knight_approve_prints_the_operation_an_import_reads(caldera, tmp_path, capsys, monkeypatch):
+    # It named the tool, the target and the account, and the operation nowhere. It stands
+    # there before the key file signs. The call signed is the one a dry run gives back, its hashes in it.
+    from knight import approval, cli
+
+    dry = caldera.run(dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    call, out = tmp_path / "import.json", tmp_path / "import.approval.json"
+    call.write_text(json.dumps(dry.call))
+    before, sign = [], approval.sign
+    monkeypatch.setattr(approval, "sign", lambda *a, **kw: (before.append(capsys.readouterr().out), sign(*a, **kw))[1])
+    assert cli.main(["approve", "--scope", str(tmp_path / "caldera.yaml"), "--key", str(caldera.private), "--call", str(call), "--out", str(out)]) == 0, capsys.readouterr().err
+    shown = before[0].splitlines()
+    assert len(before) == 1 and f"  operation {CALDERA_OPERATION}" in shown
+    assert all(any(line.startswith(word) for line in shown) for word in ("  requests   ", "  wall time  ")), shown
+    assert "\n  account red-key\n" in capsys.readouterr().out and out.is_file()
+
+
+def test_a_caldera_import_names_its_server_opens_its_key_alone_and_keeps_the_steps_apart(caldera, tmp_path):
+    body = CALDERA_LOGS.read_bytes()
+    caldera.fake.answers["caldera-import.import"] = lambda r: body
+    result = caldera.run()
+    assert result.status == "done", (result.status, result.reasons, result.detail)
+    assert caldera.kinds == [accounts.CALDERA_KEY]
+    # A name target is asked about twice, at qualify and with the address the lookup gave (test_run's pin), and each ask
+    # names the server the harness took from the signed scope, the egress port and the account.
+    assert len(caldera.asked) == 2, caldera.asked
+    for asked in caldera.asked:
+        assert asked["caldera_server"] == "red-team" and asked["egress_port"] == 8443 and asked["account"] == "red-key"
+    (tool,) = [r for r in _tools(caldera.fake) if r.tool_box is not None]
+    assert tool.key_stdin == frame(caldera.secret)
+    argv = tool.argv
+    for flag, value in (("--address", "10.20.0.5"), ("--server-name", CALDERA_HOST), ("--port", "8443"), ("--operation", CALDERA_OPERATION)):
+        assert argv[argv.index(flag) + 1] == value, flag
+    steps = parse.caldera_import_v1(body)
+    assert result.caldera_steps == steps and len(steps) == 4 and all("target" not in step for step in steps)
+    assert result.assets is None and body in caldera.stored
+    # The key, raw, percent-encoded or in base64, is in no place the harness writes, the stored evidence included.
+    for form in forms(caldera.secret):
+        assert _token_places(caldera, result, tmp_path, token=form) == [], form
+    assert _key_buffers_zero(caldera)
+    # The four readings of the output the key's search made, both streams read as JSON and as plain text, are zero too,
+    # those of standard output not empty.
+    assert len(caldera.readings) == 4 and max(len(b) for b in caldera.readings) > 0 and all(not any(b) for b in caldera.readings)
+
+
+def test_an_imports_chain_entry_counts_its_steps_by_technique_as_calderas_word_and_names_no_host(caldera):
+    # The score reads the chain alone, so the entry says what the sealed record's steps name, in counts. Failed before: no
+    # entry said that an import had read a step.
+    caldera.fake.answers["caldera-import.import"] = lambda r: CALDERA_LOGS.read_bytes()
+    assert caldera.run().status == "done"
+    held = _call_entry()["data"]["imported"]
+    assert held == {"operation": CALDERA_OPERATION, "basis": "derived", "steps": 4, "unnamed": 2, "left_out": 0, "techniques": [
+        {"technique": "T1003.001", "steps": 1, "succeeded": 0}, {"technique": "T1033", "steps": 1, "succeeded": 1}]}
+    assert "emu-win-01" not in audit.read_text(ENGAGEMENT).lower()
+    # An empty operation says that it held none, and a call that read nothing says nothing.
+    caldera.fake.answers["caldera-import.import"] = lambda r: b"[]"
+    assert caldera.run({**CALDERA_CALL, "run_id": "c2"}).status == "done"
+    assert _call_entry()["data"]["imported"] == {**held, "steps": 0, "unnamed": 0, "techniques": []}
+    caldera.fake.answers["caldera-import.import"] = lambda r: b"{}"
+    assert caldera.run({**CALDERA_CALL, "run_id": "c3"}).status == "failed" and "imported" not in _call_entry()["data"]
+
+
+def test_only_an_imports_own_entry_says_what_caldera_steps_name():
+    # A record under caldera_steps that another tool's call filed names no operation: its entry says nothing of them, and still stands. The
+    # score reads the same lane and tool. Failed before: a KeyError after the tool ran, before the outcome was written.
+    from knight import defender
+
+    assert defender.IMPORT == run.profile.CALDERA_TOOL
+    steps = [{"technique": "T1033", "status": 0}]
+    assert run.imported_steps({"lane": "scout", "tool": "nmap", "inputs": {"port_profile": "top100"}}, steps) is None
+    assert run.imported_steps({**CALDERA_CALL, "tool": "invoke-atomic"}, steps) is None
+    assert run.imported_steps(CALDERA_CALL, None) is None and run.imported_steps(CALDERA_CALL, steps)["steps"] == 1
+
+
+def test_an_import_of_more_techniques_than_an_entry_keeps_says_how_many_it_left_out():
+    steps = [{"technique": f"T{1000 + n}", "status": 0} for n in range(run.IMPORTED_MAX + 3)]
+    held = run.imported_steps(CALDERA_CALL, steps)
+    assert (len(held["techniques"]), held["left_out"], held["steps"]) == (run.IMPORTED_MAX, 3, run.IMPORTED_MAX + 3)
+
+
+def test_the_key_its_watch_and_its_folded_copy_are_zero_after_an_import_refused_once_it_was_opened(caldera, idle_daemons):
+    # A halt lands once the tool's guard is up: the key is open, the commit refuses the start, and no frame is fed, so
+    # the output is never searched and only the call's own end zeroes the folded copy.
+    caldera.fake.on_guard_start = lambda r: None if r.resolving else audit.halt(ENGAGEMENT, "stand-in halt", "operator-1")
+    result = caldera.run()
+    assert result.status in ("refused", "halted"), (result.status, result.reasons)
+    assert [t.key_stdin for t in _tools(caldera.fake)] == [None] * len(_tools(caldera.fake))
+    assert caldera.readings == [] and _key_buffers_zero(caldera)
+
+
+def test_a_dry_run_of_an_import_never_opens_the_key_and_starts_nothing(caldera, monkeypatch):
+    monkeypatch.setattr(accounts, "resolve", _never("accounts.resolve"))
+    result = caldera.run(dry_run=True)
+    assert result.status == "dry_run", result.reasons
+    assert caldera.opened == [] and _tools(caldera.fake) == []
+
+
+# The import's scheme input defaults to https, its server entry's one scheme, so the lab's authority reaches the client
+# on the lab network though the call names no scheme: the harness hands _lab_bundle the profile's values, never the
+# call's raw inputs. Failed before: the call named no scheme input, so the client read the pinned bundle alone.
+def test_an_import_on_the_lab_network_is_handed_the_lab_bundle_though_it_names_no_scheme(caldera):
+    _keep_a_lab_authority()
+    caldera.fake.answers["caldera-import.import"] = lambda r: CALDERA_LOGS.read_bytes()
+    result = caldera.run()
+    data = lab.bundle()
+    assert result.status == "done", (result.status, result.reasons, result.detail)
+    (tool,) = [r for r in _tools(caldera.fake) if r.tool_box is not None]
+    assert tool.bundle == data and tool.isolation.network == lab.NETWORK
+    assert sealed.body(result.record)["lab_bundle_sha256"] == hashlib.sha256(data).hexdigest()
+
+
+# Steps that claim an in-scope target, an out-of-scope address and a name are kept the same way: as steps, with no
+# target key, and none as an asset.
+def test_a_caldera_step_host_is_never_an_asset_a_target_or_a_scope_match(caldera):
+    body = CALDERA_LOGS.read_bytes().replace(b'"host": "emu-host-01"', b'"host": "juice-shop.lab.test"', 1)
+    body = body.replace(b'"host": "emu-host-01"', b'"host": "203.0.113.99"', 1)
+    caldera.fake.answers["caldera-import.import"] = lambda r: body
+    result = caldera.run()
+    assert result.status == "done", (result.status, result.reasons, result.detail)
+    hosts = [step["host"] for step in result.caldera_steps]
+    assert {"juice-shop.lab.test", "203.0.113.99", "emu-host-01"} <= set(hosts), hosts
+    assert all("target" not in step for step in result.caldera_steps) and result.assets is None
+    assert not run.assets(ENGAGEMENT, "c1")
+
+
+# A caldera_key is the key alone, a colon one of its bytes: the harness watches the output for the whole key, never the
+# part after a colon, which here is one byte any output holds.
+def test_a_caldera_key_holding_a_colon_is_watched_whole(tmp_path, home, monkeypatch):  # noqa: F811
+    world = caldera_world(tmp_path, monkeypatch, b"lab-canary-0123456789abcdef:s")
+    world.fake.answers["caldera-import.import"] = lambda r: CALDERA_LOGS.read_bytes()
+    result = world.run()
+    assert result.status == "done", (result.status, result.reasons, result.detail)
+
+
+def _escaped(key: bytes, upper: bool = False) -> bytes:
+    """`key` with every byte a JSON \\u escape, its hex digits in lower case or in upper case."""
+    return "".join(f"\\u{byte:04X}" if upper else f"\\u{byte:04x}" for byte in key).encode()
+
+
+# A key the server sends back escaped or in another case passes the raw watch, and the parser would read it back and
+# fold it into a step's host. Before anything is kept, the output is read as a JSON
+# reader reads it and folded, and a hit keeps neither stream, no evidence and
+# no step, as a raw hit keeps none. Failed before: the steps were refused once parsed, with the raw body already stored.
+@pytest.mark.parametrize("spell", [
+    pytest.param(lambda key: _escaped(key), id="escaped"),
+    pytest.param(lambda key: _escaped(key, upper=True), id="escaped-upper-hex"),
+    pytest.param(lambda key: key.swapcase(), id="another-case"),
+    pytest.param(lambda key: key.replace(b"/", b"\\/"), id="solidus-escaped"),
+    pytest.param(lambda key: key[:9] + _escaped(key[9:14]) + key[14:].upper(), id="mixed"),
+])
+def test_output_that_holds_the_key_escaped_or_in_another_case_keeps_neither_stream(tmp_path, home, monkeypatch, spell):  # noqa: F811
+    secret = b"Lab-Canary-Escaped/KEY-0123456789"
+    world = caldera_world(tmp_path, monkeypatch, secret)
+    spelled = spell(secret)
+    body = CALDERA_LOGS.read_bytes().replace(b'"host": "EMU-WIN-01"', b'"host": "' + spelled + b'"')
+    assert secret not in body, "the raw watch alone would find it"
+    world.fake.answers["caldera-import.import"] = lambda r: body
+    result = world.run()
+    assert result.status == "failed" and result.reasons[0] == run.CALDERA_KEY_IN_OUTPUT, (result.status, result.reasons)
+    assert sealed.body(result.record)["failure"] == "key_in_output"
+    assert world.stored == [] and result.evidence_sha256 is None and result.caldera_steps is None and result.assets is None
+
+
+@pytest.mark.parametrize("where", ["host", "stderr"])
+def test_output_that_holds_the_key_raw_keeps_neither_stream_in_the_caldera_keys_own_words(tmp_path, home, monkeypatch, where):  # noqa: F811
+    secret = b"lab-canary-" + secrets.token_hex(16).encode()
+    world = caldera_world(tmp_path, monkeypatch, secret)
+    body = CALDERA_LOGS.read_bytes()
+    if where == "host":
+        body = body.replace(b'"host": "EMU-WIN-01"', b'"host": "' + secret + b'"')
+    world.fake.answers["caldera-import.import"] = lambda r: (0, body, secret.upper() if where == "stderr" else b"")
+    result = world.run()
+    assert result.status == "failed" and result.reasons[0] == run.CALDERA_KEY_IN_OUTPUT, (result.status, result.reasons)
+    assert run.PASSWORD_IN_OUTPUT not in result.reasons
+    assert world.stored == [] and result.evidence_sha256 is None and result.caldera_steps is None
+
+
+# A stream cut on an escape's edge, inside an escape, or just after a lone backslash ends in the key's first bytes as JSON
+# reads them back; the reading stops at the last whole byte, so each is a tail (failed before, when a cut escape read
+# as a zero byte and its digits).
+@pytest.mark.parametrize("ending", [
+    pytest.param(lambda key: _escaped(key[:6]), id="on-an-edge"),
+    pytest.param(lambda key: _escaped(key[:6])[:-2], id="inside-an-escape"),
+    pytest.param(lambda key: _escaped(key[:6]) + b"\\", id="a-lone-backslash"),
+])
+def test_output_cut_in_the_escaped_key_is_a_tail_in_the_caldera_keys_own_words(tmp_path, home, monkeypatch, ending):  # noqa: F811
+    secret = b"Lab-Canary-Escaped/KEY-0123456789"
+    world = caldera_world(tmp_path, monkeypatch, secret)
+    cut = CALDERA_LOGS.read_bytes()[:200] + ending(secret)
+    world.fake.answers["caldera-import.import"] = lambda r: (137, cut, b"")
+    result = world.run()
+    assert run.CALDERA_KEY_TAIL_IN_OUTPUT in result.reasons, (result.status, result.reasons)
+    assert run.PASSWORD_TAIL_IN_OUTPUT not in result.reasons
+    assert world.stored == [] and result.evidence_sha256 is None
+
+
+def test_json_folded_reads_a_strings_text_back_as_json_does_and_folds_it_to_lower_case(monkeypatch):
+    rng = random.Random(23)
+    alphabet = [chr(c) for c in range(0x20, 0x7F)] + ["\n", "\t", "\b", "\f", "\r", "\x01"]
+
+    def every_escape(text):
+        out = []
+        for c in text:
+            choices = [f"\\u{ord(c):04x}", f"\\u{ord(c):04X}"]
+            if " " <= c and c not in '"\\':
+                choices.append(c)
+            if c == "/":
+                choices.append("\\/")
+            out.append(rng.choice(choices))
+        return '"' + "".join(out) + '"'
+
+    for _ in range(400):
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randrange(0, 40)))
+        for spelled in (json.dumps(text), every_escape(text)):
+            assert json.loads(spelled) == text
+            assert run.json_folded(spelled.encode())[1:-1] == text.lower().encode(), spelled
+    # An escape of a byte past ASCII, one that is no escape, and a \\u without four hex digits read as zero bytes, which no
+    # key holds; an escape the stream's end cuts reads as nothing, so the reading ends on its last whole byte.
+    assert run.json_folded(b"\\u00e9\\ud83d\\ude00") == bytes(3)
+    assert run.json_folded(b"\\x") == b"\x00" and run.json_folded(b"A\\u12zz B") == b"a\x0012zz b"
+    assert run.json_folded(b"A\\u12") == b"a" and run.json_folded(b"AB\\") == b"ab" and run.json_folded(b"AB\\u004") == b"ab"
+    # The parser's JSON reader takes a \\u escape of four hex digits alone, as json_folded reads it, so no spelling the
+    # reader takes as a byte reads here as another.
+    for lenient in ('"\\u+041"', '"\\u 041"', '"\\u0_41"', '"\\u041"'):
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(lenient)
+    # The one work buffer is zeroed, and is not the reading handed back.
+    zeroed = []
+    monkeypatch.setattr(run, "zero_token", lambda buffer: zeroed.append(buffer) or buffer.__setitem__(slice(None), bytes(len(buffer))))
+    reading = run.json_folded(b'"KEY\\u0041"')
+    assert reading == b'"keya"' and len(zeroed) == 1 and zeroed[0] is not reading and _zeroed(zeroed[0])
+
+
+def test_case_folded_folds_the_capitals_alone_and_zeroes_its_one_copy(monkeypatch):
+    # The reading that finds a key sent back in another case behind a backslash: every ASCII capital folded, every
+    # other byte as it was, escapes included. Its
+    # one copy is zeroed and is not the reading handed back; the mutation run found the zero deleted and
+    # nothing failing.
+    every = bytes(range(256))
+    assert run.case_folded(every) == every.lower() and run.case_folded(b"\\KEY\\u0041\xc9") == b"\\key\\u0041\xc9"
+    zeroed = []
+    monkeypatch.setattr(run, "zero_token", lambda buffer: zeroed.append(buffer) or buffer.__setitem__(slice(None), bytes(len(buffer))))
+    reading = run.case_folded(bytearray(b"KEY\\u0041"))
+    assert reading == b"key\\u0041" and len(zeroed) == 1 and zeroed[0] is not reading and _zeroed(zeroed[0])
+
+
+def test_caldera_key_hit_finds_the_key_raw_escaped_or_in_another_case_and_a_cut_tail_of_it():
+    key = b"Lab-Canary/KEY-0123456789"
+    folded = bytearray(key.lower())
+
+    def proc(out, err=b"", code=0):
+        return subprocess.CompletedProcess([], code, stdout=out, stderr=err)
+
+    escaped = _escaped(key)
+    for spelled in (key, escaped, key.swapcase(), key.replace(b"/", b"\\/")):
+        assert run.caldera_key_hit(folded, proc(b'[{"host": "' + spelled + b'"}]'), (False, False)) == run.TOKEN_WHOLE, spelled
+        assert run.caldera_key_hit(folded, proc(b"[]", spelled), (False, False)) == run.TOKEN_WHOLE, spelled
+    assert run.caldera_key_hit(folded, proc(b'[{"host": "emu-host-01"}]'), (False, False)) is None
+    cut = b'[{"host": "' + escaped[:30]
+    for ending in (cut, cut + escaped[30:33], cut + b"\\"):
+        assert run.caldera_key_hit(folded, proc(ending, code=137), (True, True)) == run.TOKEN_TAIL, ending
+        assert run.caldera_key_hit(folded, proc(ending), (False, False)) is None, ending
+    # Each stream's tail is read under that stream's own cut flag, standard output's first (a
+    # copy with the two readings swapped passed, since every test handed equal flags).
+    for start in (cut, b'[{"host": "' + key.swapcase()[:6]):
+        assert run.caldera_key_hit(folded, proc(start, b"refused"), (True, False)) == run.TOKEN_TAIL, start
+        assert run.caldera_key_hit(folded, proc(start, b"refused"), (False, True)) is None, start
+        assert run.caldera_key_hit(folded, proc(b"[]", start), (False, True)) == run.TOKEN_TAIL, start
+        assert run.caldera_key_hit(folded, proc(b"[]", start), (True, False)) is None, start
+    # A backslash just before the key in another case reads, as JSON, as an escape that takes the key's first byte; the
+    # plain reading folded to lower case still finds it.
+    assert run.caldera_key_hit(folded, proc(b'[{"host": "\\' + key.swapcase() + b'"}]'), (False, False)) == run.TOKEN_WHOLE
+    assert folded == key.lower(), "the folded key is read in place"
+
+
+def test_caldera_key_hit_zeroes_every_reading_it_made_when_a_later_one_fails(monkeypatch):
+    made, calls = [], []
+    real = run.json_folded
+
+    def folded(stream):
+        calls.append(stream)
+        if len(calls) == 2:
+            raise MemoryError("a stand-in for a reading that could not be made")
+        made.append(real(stream))
+        return made[-1]
+
+    monkeypatch.setattr(run, "json_folded", folded)
+    with pytest.raises(MemoryError):
+        run.caldera_key_hit(bytearray(b"lab-canary-key-0123"), subprocess.CompletedProcess([], 0, stdout=b"[1]", stderr=b"err"), (False, False))
+    assert len(made) == 1 and _zeroed(made[0])
+
+
+def _import_prof():
+    return profile.load("emulate", "caldera-import", catalog_profile="import")
+
+
+def test_the_account_route_is_read_from_the_row_never_from_the_slots():
+    assert run.account_route(_import_prof(), CALDERA_CALL) == (True, accounts.CALDERA_KEY)
+    assert run.account_route(_atomic_prof(), EMULATE_CALL) == (True, accounts.SSH_KEY)
+    assert run.account_route(profile.load("web", "signin", catalog_profile="account"), SIGNIN) == (True, accounts.PASSWORD)
+    other = {"lane": "web", "tool": "zap", "profile": "baseline"}
+    assert run.account_route(profile.load("web", "zap", catalog_profile="baseline"), other) == (False, None)
+
+
+# The Caldera route holds the call's account to the signed scope before the gate, as emulate_slots holds an
+# invoke-atomic call's, and fills no slot. Failed before: a caldera_key row fell
+# to the sign-in path, which refused every import with NO_SIGNIN_STEP.
+@pytest.mark.parametrize("change, words", [
+    (lambda c, s: c.pop("account"), run.NO_ACCOUNT),
+    (lambda c, s: c.update(account=""), run.NO_ACCOUNT),
+    (lambda c, s: c.update(account="nobody"), run.ACCOUNT_UNLISTED),
+    (lambda c, s: c.update(target="shop-two.lab.test"), run.ACCOUNT_UNLISTED),
+    (lambda c, s: s["accounts"].append(dict(CALDERA_ACCOUNT)), run.ACCOUNT_UNLISTED),
+    (lambda c, s: s.update(accounts={"red-key": CALDERA_ACCOUNT}), run.ACCOUNT_UNLISTED),
+    (lambda c, s: s["accounts"][0].pop("credential_kind"), run.CALDERA_KIND),
+    (lambda c, s: s["accounts"][0].update(credential_kind="ssh_key"), run.CALDERA_KIND),
+    (lambda c, s: c.pop("caldera_server"), run.CALDERA_NOT_ITS_SERVER),
+    (lambda c, s: c.update(caldera_server="blue-team"), run.CALDERA_NOT_ITS_SERVER),
+    (lambda c, s: s["caldera_servers"][0].update(account="blue-key"), run.CALDERA_NOT_ITS_SERVER),
+    (lambda c, s: s["caldera_servers"][0].pop("account"), run.CALDERA_NOT_ITS_SERVER),
+    (lambda c, s: s.pop("caldera_servers"), run.CALDERA_NOT_ITS_SERVER),
+    (lambda c, s: s.update(caldera_servers={"red-team": CALDERA_ENTRY}), run.CALDERA_NOT_ITS_SERVER),
+    (lambda c, s: s["caldera_servers"].append(dict(CALDERA_ENTRY)), run.CALDERA_NOT_ITS_SERVER),
+    # A call that names no server, or one that is not text, names none, though an entry's id is missing, null or the
+    # same non-text value (None equalled None).
+    (lambda c, s: (c.pop("caldera_server"), s["caldera_servers"][0].pop("id")), run.CALDERA_NOT_ITS_SERVER),
+    (lambda c, s: (c.pop("caldera_server"), s["caldera_servers"][0].update(id=None)), run.CALDERA_NOT_ITS_SERVER),
+    (lambda c, s: (c.update(caldera_server=7), s["caldera_servers"][0].update(id=7)), run.CALDERA_NOT_ITS_SERVER),
+])
+def test_an_import_outside_the_signed_scope_is_refused_before_the_gate_and_fills_no_slot(change, words):
+    call, scope_doc = dict(copy.deepcopy(CALDERA_CALL), caldera_server="red-team"), copy.deepcopy(CALDERA_SCOPE)
+    # A server entry that is no mapping is passed over, not read.
+    scope_doc["caldera_servers"].append("red-team")
+    assert run.account_slots(_import_prof(), call, 8443, scope_doc) == {}
+    change(call, scope_doc)
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(_import_prof(), call, 8443, scope_doc)
+    assert str(refused.value) == words
+
+
+# The binding both ways, before the gate and before any key is read: a
+# caldera-import call naming an account of another kind is refused in CALDERA_KIND, and an invoke-atomic call naming a
+# caldera_key account in EMULATE_KIND.
+def test_an_import_naming_another_kind_of_account_is_refused_before_its_key_is_read(tmp_path, home, monkeypatch):  # noqa: F811
+    atomic = dict(ATOMIC_ACCOUNT, target=CALDERA_HOST)
+    host = {"start_state": {"kind": "assumed_breach", "identities": ["atomic"]},
+            "emulation_hosts": [{"host": CALDERA_HOST, "addresses": ["10.20.0.5"], "ssh_ed25519": HOST_BODY}]}
+    world = caldera_world(tmp_path, monkeypatch, b"lab-canary-" + secrets.token_hex(16).encode(),
+                          more_accounts=(atomic, dict(BARE_CUSTOMER)), extra_scope=host)
+    for named in ("atomic", "customer"):
+        result = world.run(dict(CALDERA_CALL, account=named))
+        assert (result.status, result.reasons) == ("refused", [run.CALDERA_KIND]), (named, result.status, result.reasons)
+    result = world.run(dict(EMULATE_CALL, target=CALDERA_HOST, account="red-key"))
+    assert (result.status, result.reasons) == ("refused", [run.EMULATE_KIND]), (result.status, result.reasons)
+    assert world.kinds == [] and world.asked == [] and [r for r in _tools(world.fake) if r.tool_box is not None] == []
+
+
+# Through the real gate: a gray_box scope's import, under its own signed approval, runs
+# and opens its key once; one to a port no caldera_servers entry lists is refused before the gate and opens no key.
+@needs_opa
+def test_the_real_gate_allows_a_signed_import_and_one_to_an_unlisted_port_opens_no_key(tmp_path, home, monkeypatch):  # noqa: F811
+    world = caldera_world(tmp_path, monkeypatch, b"lab-canary-" + secrets.token_hex(16).encode(),
+                          extra_scope={"knowledge": {"level": "gray_box"}})
+    world.fake.answers["caldera-import.import"] = lambda r: CALDERA_LOGS.read_bytes()
+    monkeypatch.setattr(run.gate, "ask", REAL_ASK)
+    unsigned = world.run(dict(CALDERA_CALL, run_id="c0"))
+    assert unsigned.status == "refused" and unsigned.gate_refused and world.kinds == [], (unsigned.status, unsigned.reasons)
+    dry = world.run(dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    result = world.run(approval_doc=approval.sign(dry.call, world.signed["operator"], world.private))
+    assert result.status == "done", (result.status, result.reasons, result.detail)
+    assert world.kinds == [accounts.CALDERA_KEY] and len(result.caldera_steps) == 4
+    other = world.run(dict(CALDERA_CALL, run_id="c2", inputs=dict(CALDERA_CALL["inputs"], port=9443)))
+    assert (other.status, other.reasons) == ("refused", [run.CALDERA_NOT_ITS_SERVER]), (other.status, other.reasons)
+    assert world.kinds == [accounts.CALDERA_KEY]
 
 
 # --- Failed sign-ins are counted and stopped before the client's lock --------------------------
@@ -1936,13 +3281,13 @@ def test_a_seed_may_write_a_plain_member(member):
 def test_the_line_a_person_signs_says_that_a_seed_writes_and_where():
     fields = {"lane": "web", "tool": "signin", "target": "juice-shop.lab.test", "account": "customer", "owner_account": "owner", "run_id": "s1",
               "engagement": ENGAGEMENT, "args_sha256": "a" * 64, "exec_sha256": "e" * 64, "expires": "2026-12-23T00:00:00Z"}
-    said = approval.summary({**fields, "profile": "seed"}, copy.deepcopy(SEED))
+    said = approval.summary({**fields, "profile": "seed"}, call=copy.deepcopy(SEED))
     assert f"THIS CALL WRITES a random canary into member {SEED_FIELD} of {OBJECT_PATH} with one PATCH" in said
     assert "does not put the old value back" in said and "as account customer, reading what account owner owns" in said
     # A path or a member out of its form is never repeated, and no other profile's line changes.
-    odd = approval.summary({**fields, "profile": "seed"}, dict(SEED, inputs={"object": "x y\n", "seed_field": "a b"}))
+    odd = approval.summary({**fields, "profile": "seed"}, call=dict(SEED, inputs={"object": "x y\n", "seed_field": "a b"}))
     assert "a member out of its form of an object out of its form" in odd and "x y" not in odd
-    assert "WRITES" not in approval.summary({**fields, "profile": "swap"}, copy.deepcopy(SWAP))
+    assert "WRITES" not in approval.summary({**fields, "profile": "swap"}, call=copy.deepcopy(SWAP))
 
 
 def test_a_batch_line_says_that_a_seed_writes_and_where():

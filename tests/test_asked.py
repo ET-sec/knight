@@ -61,6 +61,29 @@ def test_a_done_garak_or_pyrit_call_was_answered_in_full_until_its_record_says_o
         assert asked().state({"lane": "ai", "tool": tool}, body({"asked": 9, "unanswered": 1})) == "partial"
 
 
+WALK = {"lane": "identity", "tool": "oidcflow", "profile": "flow"}
+
+
+def walked(*rows):
+    """A walk's rows, each a check, a variant, an answer and a status."""
+    return body(sign_in_walks=[dict(zip(("check", "variant", "outcome", "status"), row, strict=True)) for row in rows])
+
+
+@pytest.mark.parametrize(("rows", "word", "came"), [
+    ([("redirect", "registered", "accepted", 302), ("redirect", "other_scheme", "refused", 400), ("state", None, "returned", 302)], "whole", True),
+    ([("redirect", "registered", "accepted", 302), ("pkce", None, "unread", 503)], "partial", True),
+    ([("redirect", "registered", "refused", 400), ("state", None, "unread", None)], "partial", True),
+    ([("redirect", "registered", "unread", 200), ("state", None, "unread", None)], "partial", True),
+    ([("discovery", None, "off_origin", 200)], "partial", True),
+    ([("discovery", None, "unread", 502)], "inconclusive", False),
+    ([("redirect", "registered", "unread", 503), ("state", None, "unread", None)], "partial", True),
+], ids=["every-check", "one-behind-a-gateway", "an-unknown-client", "a-sign-in-page", "off-its-origin", "a-gateway-for-a-dead-service", "a-gateway-at-the-first"])
+def test_a_finished_walk_is_whole_only_when_the_service_answered_each_check(rows, word, came):
+    # Failed before for all but the first: a walk keeps no count, so each finished one read as answered in full, a proxy's 502 for a dead
+    # service among them, while section 7 said that nothing was tested.
+    assert asked().state(WALK, walked(*rows)) == word and asked().answered(WALK, walked(*rows)) is came
+
+
 def test_the_cache_scanners_own_proxy_counts_are_read_from_a_record_written_before_the_key():
     row = {"technique": "headers", "proxy_forwarded": 40, "proxy_upstream_failed": 2}
     wcvs = {"lane": "web", "tool": "web-cache-vulnerability-scanner", "profile": "scan"}
@@ -444,7 +467,7 @@ def crawl_lines(*bodies, renderer="knight.report/14"):
     """Section 7's lines on whether these done crawls, in chain order, were answered in full, as `renderer` prints them."""
     report = importlib.import_module("knight.report")
     entries = [{"seq": n, "kind": "call", "hash": "0" * 64, "data": {**CRAWL, "record_sha256": f"{n:064x}"}} for n, _b in enumerate(bodies, 1)]
-    chain = report._Chain(entries, dict(enumerate(bodies, 1)))
+    chain = report._Chain(entries, bodies=dict(enumerate(bodies, 1)))
     lines = report._answered_lines(chain, [(e, e["data"], b) for e, b in zip(entries, bodies, strict=True)], renderer)
     return ["".join(part if isinstance(part, str) else part.text for part in line.parts) for line in lines]
 
@@ -621,7 +644,7 @@ def test_report_14_says_of_an_attack_that_stopped_early_that_it_did_and_12_rende
     report = importlib.import_module("knight.report")
     entries = [{"seq": n, "kind": "call", "hash": "0" * 64, "data": {**PAIR, "record_sha256": f"{n:064x}"}} for n, _b in enumerate(bodies, 1)]
     calls = [(e, e["data"], b) for e, b in zip(entries, bodies, strict=True)]
-    lines = report._answered_lines(report._Chain(entries, dict(enumerate(bodies, 1))), calls, "knight.report/15")
+    lines = report._answered_lines(report._Chain(entries, bodies=dict(enumerate(bodies, 1))), calls, "knight.report/15")
     text = ["".join(part if isinstance(part, str) else part.text for part in line.parts) for line in lines]
     assert (text == []) if said is None else (len(text) == 1 and text[0].startswith("Not fully tested: ") and text[0].endswith(said)), text
     short = sum("undetermined" in str(b) for b in bodies)
@@ -633,5 +656,27 @@ def test_report_14_says_of_an_attack_that_stopped_early_that_it_did_and_12_rende
         assert f"{full} {'was' if full == 1 else 'were'} answered in full, {part} in part and 0 not at all" in summary, summary
     # Version 12 reads the record's own count, so it says the refusals' line too; of a stop with no count it says nothing, and 11 of neither.
     for renderer, want in (("knight.report/12", []), ("knight.report/14", text if refused else [])):
-        was = report._answered_lines(report._Chain(entries, dict(enumerate(bodies, 1))), calls, renderer)
+        was = report._answered_lines(report._Chain(entries, bodies=dict(enumerate(bodies, 1))), calls, renderer)
         assert ["".join(part if isinstance(part, str) else part.text for part in line.parts) for line in was] == want
+
+
+OFFLINE = {"lane": "identity", "tool": "jwt_tool", "profile": "offline", "target": "a.lab.test"}
+FORGED = {"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "a.lab.test"}
+
+
+@pytest.mark.parametrize(("data", "field"), [
+    (OFFLINE, "jwt_keys"), ({"lane": "identity", "tool": "directory-paths", "target": "a.lab.test"}, "directory_paths"),
+    ({"lane": "capture", "tool": "zeek", "target": "a.lab.test"}, "traffic"), ({"lane": "capture", "tool": "tshark", "target": "a.lab.test"}, "captures"),
+    ({"lane": "emulate", "tool": "caldera-import", "profile": "import", "target": "a.lab.test"}, "caldera_steps"),
+], ids=lambda v: v if isinstance(v, str) else None)
+def test_a_call_that_tests_nothing_of_its_target_shows_no_answer_of_it(data, field):
+    # Failed before: any row of a field nobody listed counted as an answer, so a look at a token nobody sent took the target off the report's list of
+    # what was not tested.
+    assert asked().tests_nothing(data) is True and asked().answered(data, body(**{field: [{"record": "row"}]})) is False
+    assert asked().tests_nothing(FORGED) is False and asked().tests_nothing(NMAP) is False
+
+
+@pytest.mark.parametrize(("status", "word"), [(200, "whole"), (401, "whole"), (408, "partial"), (429, "partial"), (502, "partial"), (503, "partial")])
+def test_a_token_check_a_gateway_answered_is_never_whole(status, word):
+    # Failed before: a run whose every forged token met a 502 was counted as answered in full, while the verifier calls the same replies busy.
+    assert asked().state(FORGED, body(jwt_checks=[{"attack": "alg_none", "status": 401}, {"attack": "alg_none", "status": status}])) == word

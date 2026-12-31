@@ -10,6 +10,7 @@ applies, MARKER_IN_REQUEST). A scope that lists objects is gray_box. The summary
 every object the plan may read.
 """
 
+import ast
 import copy
 import json
 import re
@@ -372,3 +373,25 @@ def test_the_lab_suffix_is_the_planners_own():
     from knight.rules import web_2
 
     assert scope.LAB_SUFFIX == web_2.LAB_SUFFIX == ".lab.test"
+
+
+# --- no check is lost from either list ------------------------------------------------------------
+# sign and the sign command read one list of checks (scope.sign_problem), verify another. A new check that is written and put on
+# neither, or on one alone, says nothing anywhere: a scope it refuses signs, or a scope signed before it was written runs.
+
+SIGN_ALONE = {"separator_problem", "cloud_subject_unlisted"}
+
+
+def test_every_check_of_a_scope_is_asked_at_the_signature_and_at_the_verification():
+    tree = ast.parse(Path(scope.__file__).read_text(encoding="utf-8"))
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    checks = {name for name in functions if name.endswith("_problem") and name != "sign_problem"} | {"cloud_subject_unlisted"}
+    asked = {name: [ast.unparse(call.func) for call in ast.walk(functions[name]) if isinstance(call, ast.Call)] for name in ("sign_problem", "sign", "verify")}
+    assert "access_control_problem" in checks and {name for name in asked["sign_problem"]} == checks
+    assert asked["sign"].count("sign_problem") == 1 and not checks & set(asked["sign"])
+    assert checks & set(asked["verify"]) == checks - SIGN_ALONE
+
+
+def test_the_sign_command_asks_the_same_list_and_no_check_of_its_own():
+    called = {ast.unparse(call.func) for call in ast.walk(ast.parse(Path(cli.__file__).read_text(encoding="utf-8"))) if isinstance(call, ast.Call)}
+    assert "scope.sign_problem" in called and not {name for name in called if name.startswith("scope.") and name.endswith("_problem")} - {"scope.sign_problem"}

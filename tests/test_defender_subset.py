@@ -51,6 +51,17 @@ def defender():
     return importlib.import_module("knight.defender")
 
 
+def no_attack_profiles() -> tuple[str, ...]:
+    """scripts/check_repo.py NO_ATTACK_PROFILES, read from the checker itself, so the layer test and the check that lets
+    those analyze profiles name no ATT&CK id hold one list."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("check_repo_for_the_layer", ROOT / "scripts" / "check_repo.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.NO_ATTACK_PROFILES
+
+
 def validator():
     """A JSON Schema draft 2020-12 validator over the pinned layer schema. jsonschema is a dev requirement; without it
     the test fails, never skips, so the shard count cannot drop under the floor unseen."""
@@ -187,13 +198,15 @@ def test_the_layer_validates_against_the_pinned_layer_schema(verified, home, doc
 @needs_opa
 def test_the_layer_names_only_ids_the_shipped_profiles_declare(verified, home, docker, clock, tmp_path, capsys):  # noqa: F811
     declared: dict[str, list[str]] = {}
+    unnamed = no_attack_profiles()
     for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
         # An ai or mcp profile may name MITRE ATLAS ids under atlas alone, and then declares no ATT&CK id
-        # for the layer. attack is read whenever it is there, as before, so a profile that names neither still fails.
-        # A profile of lane re reads a file and tries nothing, so it names neither (check_repo.py READING_LANES).
-        silent = "atlas" in data or path.parent.name == "re"
-        declared[f"{path.parent.name}/{path.stem}"] = data["attack"] if "attack" in data or not silent else []
+        # for the layer; so does an analyze profile of check_repo's NO_ATTACK_PROFILES, which tries no technique, and a profile
+        # of lane re, which reads a file and tries nothing (check_repo.py READING_LANES). attack is read whenever it is there,
+        # as before, so any other profile that names neither still fails.
+        exempt = "atlas" in data or path.parent.name == "re" or (path.relative_to(ROOT).as_posix() in unnamed and data.get("class") == "analyze")
+        declared[f"{path.parent.name}/{path.stem}"] = data["attack"] if "attack" in data or not exempt else []
     assert declared["scout/nmap"] and declared["scout/naabu"]
     engagement(verified)
     doc, _ = navigator(tmp_path, capsys)
@@ -293,6 +306,7 @@ FROM_CHAIN = {
     "unattributed_highest": lambda call, verdict: counted(verdict, "unattributed", "highest_priority"),
     "one_address_alerts": lambda call, verdict: counted(verdict, "one_address", "count"),
     "one_address_highest": lambda call, verdict: counted(verdict, "one_address", "highest_priority"),
+    "cloud_subject": lambda call, verdict: call["data"].get("subject") if call["data"].get("lane") == "cloud-audit" else None,
 }
 
 

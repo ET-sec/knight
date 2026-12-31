@@ -1,0 +1,13 @@
+ptrace
+process_vm_readv
+process_vm_writev
+kcmp
+perf_event_open
+connect
+listen
+accept
+accept4
+sendmmsg
+socketcall
+socketpair
+socket 16 17

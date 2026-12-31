@@ -163,7 +163,7 @@ def test_an_unpinned_operator_key_is_refused_by_the_anchor(tmp_path, monkeypatch
     assert audit.chain_path("eng-1").read_bytes() == before
     # The chain's signer_pair entry is the agent's, written just ahead of the agent's record, and an engagement's chain
     # holds one: a signer_pair entry that does not hold for the operator's pair closes everything after it, so even the
-    # owner's own record could count for nothing in this chain (W2, condition 2). It is refused with words before the
+    # owner's own record could count for nothing in this chain. It is refused with words before the
     # owner's pair signs anything, and the reason standing names the entry.
     with pytest.raises(callback.CallbackError, match=audit.ANOTHER_PAIR):
         callback.record("eng-1", "op", owner[0], owner[1], verified_scope=verified, fields=FIELDS)
@@ -382,7 +382,7 @@ def _callback_argv(path, key, pub):
 
 
 def test_the_callback_command_says_calls_are_refused_only_when_its_withdrawal_decides(tmp_path, capsys):
-    # R2 review: a not_confirmed record always printed that letter mode calls are refused from now on, though the
+    # A not_confirmed record always printed that letter mode calls are refused from now on, though the
     # record with the latest signed call time decides (callback.held). Failed before: an older call that did not
     # confirm printed it while a later confirmation still let the calls run.
     path, key, pub = signed(tmp_path, letter())
@@ -424,7 +424,7 @@ def _no_authenticator(monkeypatch):
     monkeypatch.setattr(authenticator, "signer", signer)
 
 
-# R1 review: --no-passkey on knight authorize callback, as on every other command that takes it. Failed before (as a
+# --no-passkey on knight authorize callback, as on every other command that takes it. Failed before (as a
 # mutant): the flag's own refusal replaced with `pass`, and the key-file path with approvers listed, had no test.
 def test_a_callback_with_no_passkey_is_refused_where_the_scope_needs_a_passkey(tmp_path, monkeypatch, capsys):
     path, key, pub = signed(tmp_path, letter(), SoftAuthenticator())
@@ -503,7 +503,7 @@ def test_a_scope_signature_never_reads_as_a_callback_record(tmp_path, tagged):
     assert World().prover(public_key=pub).attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False
 
 
-# R2 review, tests: each test below pins what the code already does and killed the mutant its comment names.
+# Each test below pins what the code already does and killed the mutant its comment names.
 
 
 def test_a_statement_missing_one_of_its_keys_never_reads_as_a_callback_record(tmp_path):
@@ -536,7 +536,7 @@ def test_of_two_confirmations_of_the_same_call_time_the_later_in_the_chain_decid
     assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": second["seq"], "at": FIELDS["when"]}
 
 
-# --- 3A PR3: the officer's details sealed under the engagement key (owner decision B) -----------------------------
+# --- The officer's details sealed under the engagement key -----------------------------
 # Who confirmed, their title, who called, the number and where it is published are kept only in an object sealed to the
 # engagement's evidence key; the chain keeps the salted hash of that object. Each test below failed before the change.
 
@@ -912,7 +912,7 @@ def _v1(key, verified, outcome: str, when: str) -> dict:
 
 
 def test_a_withdrawal_in_the_v1_format_still_withdraws(tmp_path):
-    # Correctness review 1: a v1 record counted for nothing, so a v1 withdrawal stopped binding once the operator
+    # A v1 record counted for nothing, so a v1 withdrawal stopped binding once the operator
     # recorded the earlier confirmation again in the current format. Failed before: the run below confirmed.
     path, key, pub = signed(tmp_path, letter())
     verified = scope.verify(path, pub)
@@ -945,7 +945,7 @@ def test_a_withdrawal_in_the_v1_format_still_withdraws(tmp_path):
 
 @pytest.mark.parametrize("error", [records.RecordError("the store refused the object"), OSError(28, "No space left on device")], ids=["record-error", "os-error"])
 def test_a_sealed_object_that_cannot_be_kept_records_nothing(tmp_path, monkeypatch, error):
-    # Correctness review 2 and tests review 1: the object is kept before the entry is appended, and a store that cannot
+    # The object is kept before the entry is appended, and a store that cannot
     # keep it refuses the record. Failed before: an OSError (a full disk) escaped as a traceback.
     path, key, pub = signed(tmp_path, letter())
     verified = scope.verify(path, pub)
@@ -961,7 +961,7 @@ def test_a_sealed_object_that_cannot_be_kept_records_nothing(tmp_path, monkeypat
 
 
 def test_nothing_is_sealed_when_the_passkey_refuses(tmp_path):
-    # Tests review 2: the object is kept only once the statement is signed and the passkey has answered.
+    # The object is kept only once the statement is signed and the passkey has answered.
     owner = SoftAuthenticator()
     path, key, pub = signed(tmp_path, letter(), owner)
     verified = scope.verify(path, pub)
@@ -1074,7 +1074,7 @@ def test_the_callback_command_names_no_migrate_step_for_a_file_custody_key(tmp_p
 
 @pytest.mark.parametrize("purpose", [callback.OLD_STATEMENT, callback.STATEMENT], ids=["v1", "v2"])
 def test_a_signed_withdrawal_whose_data_says_confirmed_never_confirms(tmp_path, purpose):
-    # Tests review 2 (T1, high): the outcome was read from the entry's unsigned data, so only the equality guard of
+    # The outcome was read from the entry's unsigned data, so only the equality guard of
     # `_old_withdrawal` and `_signed` kept a signed withdrawal, copied into an entry whose data says confirmed, from
     # confirming. Every decision now reads the signed statement. Failed before, with that guard removed: it confirmed.
     path, key, pub = signed(tmp_path, letter())
@@ -1091,7 +1091,7 @@ def test_a_signed_withdrawal_whose_data_says_confirmed_never_confirms(tmp_path, 
 
 @pytest.mark.parametrize("purpose", [callback.OLD_STATEMENT, callback.STATEMENT], ids=["v1", "v2"])
 def test_an_entry_whose_data_names_another_summary_or_none_never_changes_the_decision(tmp_path, purpose):
-    # Tests review 2 (T5): the reason read the summary hash from the entry's unsigned data, which raised KeyError on an
+    # The reason read the summary hash from the entry's unsigned data, which raised KeyError on an
     # entry without one once the guard that compares it was gone. Failed before, with that guard removed: KeyError.
     path, key, pub = signed(tmp_path, letter())
     verified = scope.verify(path, pub)
@@ -1143,7 +1143,7 @@ def test_the_callback_command_never_prints_the_officer_details(tmp_path, capsys)
 
 @pytest.mark.parametrize("fd", ["-1", str(10 ** 20), "closed"])
 def test_a_fields_descriptor_that_cannot_be_read_is_refused(tmp_path, capsys, fd):
-    # Correctness review 2 (C2) and tests review 2 (T9): a negative or huge --fields-fd escaped as a traceback with
+    # A negative or huge --fields-fd escaped as a traceback with
     # exit 1, and the refusal of a closed one was unpinned. Failed before: ValueError and OverflowError escaped.
     path, key, pub = signed(tmp_path, letter())
     argv = _callback_argv(path, key, pub)
@@ -1166,7 +1166,7 @@ def test_a_fields_descriptor_that_cannot_be_read_is_refused(tmp_path, capsys, fd
 
 
 def test_a_later_confirmation_in_the_old_format_is_named_beside_the_withdrawal_that_decides(tmp_path):
-    # Correctness review 2 (C3): a v1 withdrawal at 12:00 then a v1 confirmation at 13:00, and the reason named only the
+    # A v1 withdrawal at 12:00 then a v1 confirmation at 13:00, and the reason named only the
     # withdrawal, so the operator saw no reason the later call did not count. Failed before: the reason stopped there.
     path, key, pub = signed(tmp_path, letter())
     verified = scope.verify(path, pub)

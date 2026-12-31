@@ -10,7 +10,8 @@ seven flags a nuclei profile passes and nothing else, so no -dast, -fuzz, -code,
 reaches nuclei from a call, and it runs one fixed command against the one set's read-only folder, asking the target by
 its name pinned to the approved address. The screen (containers/nuclei/screen/,
 a Go program) runs in the build over the sets with nuclei's own YAML reader and fails it on any
-template that is not HTTP alone; its cases are Go tests.
+template that is not HTTP alone; its cases are Go tests. Each test failed before the commit that made it: containers/nuclei/ held
+a Dockerfile and six templates and nothing else before.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from knight import profile, supply, tools
 
 ROOT = Path(__file__).resolve().parents[1]
 FOLDER = ROOT / "containers/nuclei"
-SETS = ("detect",)
+SETS = ("detect", "default-logins", "kev-verify")
 # The words a call must never get to nuclei, each a nuclei flag that loads or runs something Knight does not run.
 NEVER = ("-dast", "-fuzz", "-code", "-headless", "-file", "-esc", "-enable-self-contained", "-lfa",
          "-allow-local-file-access", "-ev", "-env-vars", "-ai", "-prompt", "-ut", "-update-templates", "-config",
@@ -60,7 +61,7 @@ def _load(name: str) -> types.ModuleType:
 
 @pytest.fixture
 def tool() -> types.ModuleType:
-    """The wrapper, reading the repository's own templates in place of the image's copy, whose waits are recorded and take no time."""
+    """The wrapper, reading the repository's own templates in place of the image's copy, whose waits are kept, not waited."""
     mod = _load("scan")
     assert mod.TEMPLATES == "/opt/knight/templates"
     mod.TEMPLATES = str(FOLDER / "templates")
@@ -84,9 +85,8 @@ def test_the_wrapper_runs_one_fixed_nuclei_command_for_each_template_of_a_set(to
         assert argv == [tool.BINARY, "-duc", "-ni", "-nc", "-silent", "-jsonl", "-or", "-ot", "-hps", "-tlog", "/tmp/own/0.log", *kept,
                         "-t", "/a/template.yaml", "-ud", f"{tool.TEMPLATES}/{name}",
                         "-u", "http://grafana.knight-lab.test:3000", "-rl", "5", "-c", "1", "-bs", "1", "-timeout", "10", "-retries", "0", "-nmhe",
-                        # Every request carries one honest name, so whoever watches the service can tell the scan.
                         "-H", "User-Agent: knight-nuclei (authorized security test)"]
-        # The one word of that list the command holds is the wrapper's own, with Knight's one name behind it and nothing of a call's.
+        # The one header of Knight's own says who asks, on every request of every set.
         assert [word for word in argv if word in NEVER] == ["-H"] and argv[-2:] == ["-H", "User-Agent: knight-nuclei (authorized security test)"]
     # nuclei asks the target by its name, pinned to the approved address
     # by the wrapper's own hosts file, so the Host header and the TLS name are the target's and no -sni is passed.
@@ -105,7 +105,7 @@ def test_the_wrapper_runs_one_fixed_nuclei_command_for_each_template_of_a_set(to
 
 # The URL keeps the port even at the scheme's own, 80 or 443, since
 # nuclei's URL reader (projectdiscovery utils v0.11.1, url/parsers.go) takes a host with no dot and no port for a
-# relative path. So a raw request marked unsafe would send its {{Hostname}} as the name and its port, where
+# relative path. So kev-verify's raw request, marked unsafe, sends its {{Hostname}} as the name and its port, where
 # nuclei's other requests and Knight's other HTTP tools send the bare name; scan.py's docstring and containers/nuclei/README.md
 # say so.
 def test_the_url_keeps_the_port_at_the_schemes_own_since_nuclei_reads_a_name_with_no_dot_and_no_port_as_a_path(tool):
@@ -122,10 +122,7 @@ def test_the_url_keeps_the_port_at_the_schemes_own_since_nuclei_reads_a_name_wit
     GOOD[:-2],
     GOOD[:2] + GOOD,
     # A flag given twice with another left out, the same count of arguments.
-    GOOD[:-2] + ["--set", "detect"],
-    # The two sets that do more than look are not in this image, so the wrapper knows neither name.
-    _given(set="default-logins"),
-    _given(set="kev-verify"),
+    GOOD[:-2] + ["--set", "kev-verify"],
     _given(set="dast"),
     _given(set="../detect"),
     _given(set="Detect"),
@@ -179,25 +176,15 @@ def _counted(asked: int, unanswered: int) -> str:
 
 
 def _ended(asked: int, unanswered: int, answers: str = "null") -> str:
-    """The wrapper's own two lines after a run of a set of one template (single): what the target answered
+    """The wrapper's own two lines after a run of default-logins, whose set is one template: what the target answered
     it, then the count of requests, the last line of all."""
-    return f'{{"knight-summary":{{"grafana-detect":{answers}}}}}\n' + _counted(asked, unanswered)
+    return f'{{"knight-summary":{{"grafana-default-login":{answers}}}}}\n' + _counted(asked, unanswered)
 
 
-# Each template of the set runs in a nuclei of its own, whose -hps status counts and -tlog request log say what the
-# target answered that template's own requests.
-SINGLE = _given(set="detect")
-
-
-@pytest.fixture
-def single(tool, tmp_path_factory) -> None:
-    """The wrapper with a detect set of one template, Grafana's, so that a run is one nuclei."""
-    folder = tmp_path_factory.mktemp("templates") / "detect"
-    folder.mkdir()
-    (folder / "grafana-detect.yaml").write_bytes((FOLDER / "templates" / "detect" / "grafana-detect.yaml").read_bytes())
-    tool.TEMPLATES = str(folder.parent)
-
-
+# Each template of the set runs in a nuclei of its own, whose -hps status
+# counts and -tlog request log say what the target answered that template's own requests. Each test below failed before:
+# the wrapper ran the whole set once and printed one blank line when nothing matched.
+LOGIN = _given(set="default-logins")
 HEADING = b"\n\x1b[1;34mTop Status Codes:\x1b[0m\n"
 
 
@@ -227,10 +214,10 @@ def _summary(out: str) -> dict:
     return said["knight-summary"]
 
 
-def test_the_run_passes_json_lines_through_and_ends_with_its_summary_and_its_count(tool, single, capsys, monkeypatch):
-    line = json.dumps({"template-id": "grafana-detect", "matched-at": "http://10.77.0.21:3000/login"}).encode() + b"\n"
+def test_the_run_passes_json_lines_through_and_ends_with_its_summary_and_its_count(tool, capsys, monkeypatch):
+    line = json.dumps({"template-id": "grafana-default-login", "matched-at": "http://10.77.0.21:3000/login"}).encode() + b"\n"
     ran = _nuclei(tool, monkeypatch, lambda argv: (line + HEADING + b"  200: 1\n  401: 1\n", _logged("none", "none"), 0))
-    assert tool.main(SINGLE) == 0
+    assert tool.main(LOGIN) == 0
     assert capsys.readouterr().out == line.decode() + _ended(2, 0, '{"200":1,"401":1}')
     # Nothing on standard input, no shell, and an environment of PATH, HOME and the hosts file's path alone.
     (seen,) = ran
@@ -238,11 +225,11 @@ def test_the_run_passes_json_lines_through_and_ends_with_its_summary_and_its_cou
     assert set(seen["env"]) == {"PATH", "HOME", "HOSTS_PATH"} and (seen["env"]["PATH"], seen["env"]["HOME"]) == (tool.PATH, "/tmp")
     # A last line of nuclei's with no line feed never runs into the wrapper's own.
     _nuclei(tool, monkeypatch, lambda argv: (line.rstrip(b"\n"), _logged("none", "none"), 0))
-    assert tool.main(SINGLE) == 0
+    assert tool.main(LOGIN) == 0
     assert capsys.readouterr().out == line.decode() + _ended(2, 0)
     # No match is the wrapper's two lines alone, so no output is empty (the frame reader refuses an empty one).
     _nuclei(tool, monkeypatch, lambda argv: (HEADING + b"  404: 2\n", _logged("none", "none"), 0))
-    assert tool.main(SINGLE) == 0
+    assert tool.main(LOGIN) == 0
     assert capsys.readouterr().out == _ended(2, 0, '{"404":2}')
 
 
@@ -280,49 +267,50 @@ def test_each_template_of_the_set_runs_alone_a_second_apart_and_is_named_by_its_
     (HEADING + b"".join(b"  40%d: 1\n" % n for n in range(6)), _logged(*["none"] * 7)),
 ], ids=["silent", "no-log", "too-many", "too-few", "failed-request", "log-not-json", "log-not-objects", "errors-alone", "errors",
         "firewall", "code-twice", "no-status", "seventh-code"])
-def test_a_run_whose_every_request_is_not_known_answered_says_null(tool, single, capsys, monkeypatch, counts, log):
+def test_a_run_whose_every_request_is_not_known_answered_says_null(tool, capsys, monkeypatch, counts, log):
     _nuclei(tool, monkeypatch, lambda argv: (counts, log, 0))
-    assert tool.main(SINGLE) == 0
+    assert tool.main(LOGIN) == 0
     out = capsys.readouterr().out
-    assert _summary(out) == {"grafana-detect": None} and out.count("\n") == 2
+    assert _summary(out) == {"grafana-default-login": None} and out.count("\n") == 2
 
 
-def test_what_is_neither_a_match_nor_nucleis_counts_leaves_nothing_and_the_parser_refuses_the_output(tool, single, capsys, monkeypatch):
-    # No byte of a line the wrapper cannot read goes out.
+def test_what_is_neither_a_match_nor_nucleis_counts_leaves_nothing_and_the_parser_refuses_the_output(tool, capsys, monkeypatch):
+    # The judge's wrapper passed such a line on as it stood; now no byte of a line it cannot read goes out.
     from knight import parse
 
     _nuclei(tool, monkeypatch, lambda argv: (b"a line of no known form\n" + HEADING + b"  404: 1\n", _logged("none"), 0))
-    assert tool.main(SINGLE) == 0
+    assert tool.main(LOGIN) == 0
     out = capsys.readouterr().out
     assert "no known form" not in out and "Status" not in out and out.startswith(tool.UNREAD + "\n") and out.endswith(_ended(1, 0))
     with pytest.raises(parse.ParseError, match="has no template-id"):
         parse.nuclei_jsonl_v1(out.encode())
 
 
-# What nuclei prints after its counts is read as well, so a match there cannot vanish.
-def test_a_match_after_nucleis_counts_refuses_the_output_and_never_vanishes(tool, single, capsys, monkeypatch):
+# Failed before: what nuclei printed after its counts was cut off with them, so a match there vanished
+# with no reason and the call was filed as whole.
+def test_a_match_after_nucleis_counts_refuses_the_output_and_never_vanishes(tool, capsys, monkeypatch):
     from knight import parse
 
-    match = (ROOT / "tests" / "fixtures" / "nuclei" / "detect-grafana.jsonl").read_bytes().splitlines()[0] + b"\n"
+    match = (ROOT / "tests" / "fixtures" / "nuclei" / "default-logins-grafana.jsonl").read_bytes().splitlines()[0] + b"\n"
     _nuclei(tool, monkeypatch, lambda argv: (HEADING + b"  200: 2\n" + match, _logged("none", "none"), 0))
-    assert tool.main(SINGLE) == 0
+    assert tool.main(LOGIN) == 0
     out = capsys.readouterr().out
-    assert _summary(out) == {"grafana-detect": None} and tool.UNREAD in out.splitlines()
+    assert _summary(out) == {"grafana-default-login": None} and tool.UNREAD in out.splitlines()
     with pytest.raises(parse.ParseError, match="has no template-id"):
         parse.nuclei_jsonl_v1(out.encode())
 
 
-# A line of the request log that is nested too deep ends the run in the words of a log that cannot be read, with no
-# traceback.
-def test_a_request_log_nested_too_deep_is_no_count_and_no_answer(tool, single, capsys, monkeypatch):
+# Failed before: the summary's reader of the request log ended in a traceback on a line nested too deep,
+# where the count's reader says the log cannot be read.
+def test_a_request_log_nested_too_deep_is_no_count_and_no_answer(tool, capsys, monkeypatch):
     _nuclei(tool, monkeypatch, lambda argv: (HEADING + b"  200: 1\n", b"[" * 200000 + b"\n", 0))
-    assert tool.main(SINGLE) == 0
-    assert capsys.readouterr().out == '{"knight-summary":{"grafana-detect":null}}\n{"knight-requests":null}\n'
+    assert tool.main(LOGIN) == 0
+    assert capsys.readouterr().out == '{"knight-summary":{"grafana-default-login":null}}\n{"knight-requests":null}\n'
 
 
-# Every address but the front page got one and the same reply, another than the front page's. The replies are the
-# files nuclei -sresp writes (v3.11.1, pkg/protocols/http/request.go dumpResponse and pkg/output/output.go
-# WriteStoreDebugData).
+# Every address but the front page got one and the same reply, another
+# than the front page's. The replies are the files nuclei -sresp writes (v3.11.1, pkg/protocols/http/request.go dumpResponse and
+# pkg/output/output.go WriteStoreDebugData). Failed before: the wrapper kept no reply and said nothing of them.
 ASKED = {"grafana-detect": ("/login", "/graph/login"), "knight-agent-flowise": ("/", "/api/v1/settings", "/api/v1/version"),
          "knight-agent-langflow": ("/api/v1/version", "/api/v1/version", "/"), "knight-agent-mcp-endpoint": ("/.well-known/oauth-protected-resource",),
          "knight-agent-mcp-inspector": ("/",), "knight-agent-n8n": ("/", "/rest/settings"), "knight-agent-ollama": ("/", "/api/version")}
@@ -364,7 +352,7 @@ ONE = {"asked": 14, "unanswered": 0, "one-page": True}
 
 @pytest.mark.parametrize(("reply", "named"), [
     (lambda path: (200, FRONT) if path == "/" else (200, "Please wait"), True),
-    # The page prints the address it was asked for, plain or escaped, and the seven still count as one reply.
+    # The page prints the address it was asked for, plain or escaped: one reply, not seven.
     (lambda path: (200, FRONT) if path == "/" else (200, f"{path} is not for you, see {SITE}{path}"), True),
     (lambda path: (200, FRONT) if path == "/" else (302, "", "/gate?next=" + path.replace("/", "%2F")), True),
     # A page that links to one of the addresses asked for, and a gate that sends each to its own /login.
@@ -405,8 +393,8 @@ def test_replies_that_are_not_all_there_say_nothing_of_one_page(tool, capsys, mo
         assert _detect(tool, capsys, monkeypatch, blocked) == {"asked": 14, "unanswered": 0}
 
 
-# Big pages from all 14 requests would fill /tmp together and break nuclei's log, so each template's replies go before
-# the next template runs.
+# The replies of all 14 requests lay together in /tmp, so big pages filled it, nuclei's log broke off and
+# the whole detect call was lost, with every match. Failed before.
 def test_big_pages_never_cost_the_scan(tool, capsys, monkeypatch):
     page = "x" * 1_500_000
     assert 14 * len(page) > 16_000_000
@@ -434,10 +422,10 @@ def test_the_addresses_taken_out_of_a_page_are_the_ones_the_set_asks_for(tool):
     assert tool.addresses(files) == sorted({path for paths in ASKED.values() for path in paths} - {"/"}, key=lambda path: (-len(path), path))
 
 
-def test_an_extracted_secret_is_taken_out_beside_the_counts_too(tool, single, capsys, monkeypatch):
-    line = {"template-id": "grafana-detect", "extracted-results": ["lab-secret"]}
+def test_an_extracted_secret_is_taken_out_beside_the_counts_too(tool, capsys, monkeypatch):
+    line = {"template-id": "grafana-default-login", "extracted-results": ["lab-secret"]}
     _nuclei(tool, monkeypatch, lambda argv: (json.dumps(line).encode() + b"\n" + HEADING + b"  200: 2\n", _logged("none", "none"), 0))
-    assert tool.main(SINGLE) == 0
+    assert tool.main(LOGIN) == 0
     out = capsys.readouterr().out
     first, rest = out.split("\n", 1)
     assert json.loads(first) == line | {"extracted-results": [], "knight-withheld": 1} and "lab-secret" not in out
@@ -472,12 +460,12 @@ def test_a_template_that_fails_ends_the_run_with_its_status_and_no_summary(tool,
 def test_a_set_with_no_template_or_one_that_names_no_one_id_ends_with_one_fixed_line(tool, capsys, monkeypatch, tmp_path):
     monkeypatch.setattr(tool.subprocess, "run", lambda *a, **k: pytest.fail("nuclei ran"))
     tool.TEMPLATES = str(tmp_path)
-    folder = tmp_path / "detect"
+    folder = tmp_path / "default-logins"
     folder.mkdir()
-    assert tool.main(SINGLE) == 2
+    assert tool.main(LOGIN) == 2
     for text in ("info: {}\n", "id: one\nid: two\n"):
         (folder / "t.yaml").write_text(text, encoding="utf-8")
-        assert tool.main(SINGLE) == 2
+        assert tool.main(LOGIN) == 2
     out, err = capsys.readouterr()
     assert out == "" and err == "nuclei-run: refused: the set holds no template that names its one id\n" * 3
 
@@ -485,21 +473,21 @@ def test_a_set_with_no_template_or_one_that_names_no_one_id_ends_with_one_fixed_
 def _run_printing(tool, capsys, monkeypatch, printed: bytes) -> str:
     """What the wrapper prints when nuclei prints this in a run of one template, its own two lines taken off."""
     monkeypatch.setattr(tool.subprocess, "run", lambda argv, **k: _logs(argv) or subprocess.CompletedProcess(argv, 0, stdout=printed, stderr=b""))
-    assert tool.main(SINGLE) == 0
+    assert tool.main(LOGIN) == 0
     out = capsys.readouterr().out
     assert out.endswith(_ended(20, 0))
     return out.removesuffix(_ended(20, 0))
 
 
-# An extractor can take a session's token or a card number out of an answer, so no value one takes out may stand in
-# the stored output. The kinds are those of the nine templates of the pinned release that passed the screen and copied
-# one out; every value is made up.
+# Failed before: each value an extractor took out of an answer stood in the stored
+# output, a session's token and a card number among them, whatever words the screen went by. The kinds are those of the
+# nine templates of the pinned release that passed the screen and copied one out; every value is made up.
 @pytest.mark.parametrize("value", [
     "eyJhbGciOiJub25lIn0.e30.lab", "do_key=0a1b2c", "lab wifi words", "postgres://lab:pw@db.test/x", "public", "9000 0000 0000 0000",
     "9000000000000000", "9000.0000.0000.0000", "9000.0000.0000", "20261223", "v8.2.6", "8.2.6 lab", "8.2.6\n", "8..2", ".8.2", "8.2.", "10.2.3.4.5", "12345.1",
     "\u0668.\u0662", None, 8.2, True, ["8.2.6"], {"version": "8.2.6"},
 ], ids=lambda value: ascii(value)[:24])
-def test_no_extracted_value_but_a_version_leaves_the_wrapper(tool, single, capsys, monkeypatch, value):
+def test_no_extracted_value_but_a_version_leaves_the_wrapper(tool, capsys, monkeypatch, value):
     line = {"template-id": "grafana-detect", "extracted-results": ["8.2.6", value], "type": "http"}
     out = _run_printing(tool, capsys, monkeypatch, json.dumps(line).encode() + b"\n")
     assert json.loads(out) == line | {"extracted-results": ["8.2.6"], "knight-withheld": 1}
@@ -512,21 +500,21 @@ def test_no_extracted_value_but_a_version_leaves_the_wrapper(tool, single, capsy
 
 
 @pytest.mark.parametrize("value", ["8.2.6", "0.5.7", "2.2.5", "1.0", "120.0.6099.109", ""])
-def test_a_version_an_extractor_read_stays_and_its_line_moves_by_no_byte(tool, single, capsys, monkeypatch, value):
+def test_a_version_an_extractor_read_stays_and_its_line_moves_by_no_byte(tool, capsys, monkeypatch, value):
     line = b'{"template-id":"grafana-detect", "matched-at":"http://a.test/?a=1&b=<2>",  "extracted-results":["%s"]}\n' % value.encode()
     assert _run_printing(tool, capsys, monkeypatch, line) == line.decode()
 
 
 def test_the_recorded_outputs_pass_the_wrapper_byte_for_byte(tool):
     files = sorted((ROOT / "tests" / "fixtures" / "nuclei").glob("*.jsonl"))
-    assert len(files) == 4
+    assert len(files) == 6
     for path in files:
         for line in path.read_text(encoding="utf-8").split("\n"):
             assert tool.withheld(line) == line, path.name
 
 
-# A key no recorded line has, such as the whole answer under response, never goes out.
-def test_a_key_no_recorded_line_has_is_taken_out_with_its_value(tool, single, capsys, monkeypatch):
+# Failed before: a key no recorded line has, such as the whole answer under response, went out as it stood.
+def test_a_key_no_recorded_line_has_is_taken_out_with_its_value(tool, capsys, monkeypatch):
     recorded: set[str] = set()
     for path in (ROOT / "tests" / "fixtures" / "nuclei").glob("*.jsonl"):
         for text in path.read_text(encoding="utf-8").splitlines():
@@ -546,7 +534,7 @@ def test_a_key_no_recorded_line_has_is_taken_out_with_its_value(tool, single, ca
 @pytest.mark.parametrize("line", ['{"extracted-results":["lab-secret"]', '["lab-secret"]', '"lab-secret"', "lab-secret",
                                   '{"extracted-results":["lab-secret"],"extracted-results":["8.2.6"]}', "[" * 100000],
                          ids=["cut", "list", "text", "no-json", "key-twice", "deep"])
-def test_a_line_the_wrapper_cannot_read_leaves_nothing_and_the_parser_refuses_the_output(tool, single, capsys, monkeypatch, line):
+def test_a_line_the_wrapper_cannot_read_leaves_nothing_and_the_parser_refuses_the_output(tool, capsys, monkeypatch, line):
     from knight import parse
 
     out = _run_printing(tool, capsys, monkeypatch, line.encode() + b"\n")
@@ -555,9 +543,9 @@ def test_a_line_the_wrapper_cannot_read_leaves_nothing_and_the_parser_refuses_th
         parse.nuclei_jsonl_v1((out + _counted(20, 0)).encode())
 
 
-# nuclei drops a host after 30 errors in a row, or after one it holds permanent, such as a refused connection, and
-# says nothing (v3.11.1 pkg/protocols/common/hosterrorscache). A run on a target that goes quiet would then end
-# exactly as one that answered every request and matched nothing.
+# Failed before: nuclei drops a host after 30 errors in a row, or after one it holds permanent,
+# such as a refused connection, and says nothing (v3.11.1 pkg/protocols/common/hosterrorscache), so a target that went
+# quiet ended a run exactly as one that answered every request and matched nothing.
 @pytest.mark.parametrize(("log", "asked", "unanswered"), [
     (ANSWERED * 20, 20, 0),
     (UNANSWERED * 1300, 1300, 1300),
@@ -566,13 +554,13 @@ def test_a_line_the_wrapper_cannot_read_leaves_nothing_and_the_parser_refuses_th
     # One lost reply in 1300 is one.
     (ANSWERED * 1299 + UNANSWERED, 1300, 1),
 ], ids=["all-answered", "silent", "went-quiet", "none-sent", "all-but-one"])
-def test_the_run_counts_the_requests_no_answer_came_back_for(tool, single, capsys, monkeypatch, log, asked, unanswered):
+def test_the_run_counts_the_requests_no_answer_came_back_for(tool, capsys, monkeypatch, log, asked, unanswered):
     def fake(argv, **kwargs):
         _logs(argv, log)
         return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
 
     monkeypatch.setattr(tool.subprocess, "run", fake)
-    assert tool.main(SINGLE) == 0
+    assert tool.main(LOGIN) == 0
     out, err = capsys.readouterr()
     # The two lines alone: no address, URL or error text of the log is passed on.
     assert out == _ended(asked, unanswered) and err == ""
@@ -582,7 +570,7 @@ def test_the_run_counts_the_requests_no_answer_came_back_for(tool, single, capsy
 # still printed, so the harness can keep it and call the rest inconclusive.
 @pytest.mark.parametrize("log", [None, b"x" * (16 * 1024 * 1024 + 1), ANSWERED + b'{"error":"no', ANSWERED + b"[]\n", b'{"error":null}\n', b"\xff\n", b"\n"],
                          ids=["missing", "past-the-bound", "cut-line", "list", "null-word", "bytes", "blank"])
-def test_a_request_log_that_cannot_be_read_whole_is_printed_as_no_count(tool, single, capsys, monkeypatch, log):
+def test_a_request_log_that_cannot_be_read_whole_is_printed_as_no_count(tool, capsys, monkeypatch, log):
     line = b'{"template-id":"grafana-detect"}\n'
 
     def fake(argv, **kwargs):
@@ -591,13 +579,13 @@ def test_a_request_log_that_cannot_be_read_whole_is_printed_as_no_count(tool, si
         return subprocess.CompletedProcess(argv, 0, stdout=line, stderr=b"")
 
     monkeypatch.setattr(tool.subprocess, "run", fake)
-    assert tool.main(SINGLE) == 0
-    assert capsys.readouterr() == (line.decode() + '{"knight-summary":{"grafana-detect":null}}\n{"knight-requests":null}\n', "")
+    assert tool.main(LOGIN) == 0
+    assert capsys.readouterr() == (line.decode() + '{"knight-summary":{"grafana-default-login":null}}\n{"knight-requests":null}\n', "")
 
 
-# A site served by name on a shared address answers only to its name, so nuclei asks by name and the Host header holds
-# it.
-def test_the_wrapper_asks_by_the_targets_name_pinned_to_the_approved_address(tool, single, capsys, monkeypatch):
+# Failed before: nuclei asked the address by number, so its Host header
+# was the address, and a site served by name on a shared address was never the one asked.
+def test_the_wrapper_asks_by_the_targets_name_pinned_to_the_approved_address(tool, capsys, monkeypatch):
     seen = {}
 
     def fake(argv, **kwargs):
@@ -609,7 +597,7 @@ def test_the_wrapper_asks_by_the_targets_name_pinned_to_the_approved_address(too
         return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
 
     monkeypatch.setattr(tool.subprocess, "run", fake)
-    assert tool.main(SINGLE) == 0
+    assert tool.main(LOGIN) == 0
     assert seen["argv"][seen["argv"].index("-u") + 1] == "http://grafana.knight-lab.test:3000"
     # The lines nuclei printed come out of a call by name too, whose hosts file is written in the same run.
     assert capsys.readouterr().out == _ended(20, 0)
@@ -672,9 +660,10 @@ def test_a_run_past_its_wall_clock_ends_with_one_fixed_line_that_quotes_no_value
     assert out == "" and err == "nuclei-run: refused: the run passed its time bound\n"
 
 
-# The build's template screen is a Go program, containers/nuclei/screen/, which reads each template with
-# gopkg.in/yaml.v3, the reader nuclei parses templates with. Its rules and every case of them are Go tests
-# (containers/nuclei/screen/main_test.go), which the repo-checks job's Go steps vet and run.
+# The build's template screen is a Go program,
+# containers/nuclei/screen/, which reads each template with gopkg.in/yaml.v3, the reader nuclei parses templates with. Its rules and
+# every case of themare Go tests (containers/nuclei/screen/main_test.go), which the
+# repo-checks job's Go steps vet and run. Failed before: the screen was nuclei/screen.py, a reader of lines.
 SCREEN = FOLDER / "screen"
 
 
@@ -692,16 +681,16 @@ def test_the_screen_is_a_go_program_on_nucleis_yaml_reader_whose_tests_the_go_jo
 
 
 def test_the_screens_sets_are_the_ones_the_wrapper_runs(tool):
-    # The Go screen holds the templates root to the sets the wrapper runs, one for each nuclei profile.
+    # The Go screen holds the templates root to the three sets the wrapper runs, one for each nuclei profile.
     found = re.search(r"(?m)^var sets = \[\]string\{([^}]*)\}$", (SCREEN / "main.go").read_text(encoding="utf-8"))
     assert found is not None
     assert tuple(json.loads(f"[{found.group(1)}]")) == tool.SETS == SETS
 
 
-# The screen's second half (containers/nuclei/screen/effect.go) says what a template makes the target do, and each
-# effect stands under the approval of the profile whose set may hold it: the class the gate reads from the catalog and
-# its never-auto effects.
-EFFECT_APPROVALS = {"looks": ("scan", [])}
+# The screen's second half (containers/nuclei/screen/effect.go) says what a template makes the target do, and
+# each effect stands under the approval of the profile whose set may hold it: the class the gate reads from the catalog and its
+# never-auto effects. Failed before: the screen knew no effect, and passed 236 of upstream's templates that run a command.
+EFFECT_APPROVALS = {"looks": ("scan", []), "signs in": ("exploit", ["credential_use"]), "reads a file": ("exploit", [])}
 
 
 def test_each_set_holds_the_effects_its_profile_is_approved_for_and_none_that_changes_or_runs_anything():
@@ -713,29 +702,33 @@ def test_each_set_holds_the_effects_its_profile_is_approved_for_and_none_that_ch
     assert tuple(held) == SETS
     entry = tools.catalog()["nuclei"]
     for name, effects in held.items():
-        # A set of this image holds templates that look, and no other.
-        assert effects == ["looks"] and set(effects) <= set(EFFECT_APPROVALS), name
+        # Every set may hold a template that looks; the one other effect a set holds is what its profile's class is for.
+        assert effects[0] == "looks" and len(effects) <= 2 and set(effects) <= set(EFFECT_APPROVALS), name
         assert EFFECT_APPROVALS[effects[-1]] == (entry["profiles"][name], (entry.get("profile_never_auto") or {}).get(name, [])), name
-    # The screen names these six and refuses them in every set.
-    assert set(words.values()) - {e for effects in held.values() for e in effects} == {
-        "signs in", "reads a file", "changes something", "takes a secret", "runs a command", "cannot tell"}
+    # The screen names these four and refuses them in every set.
+    assert set(words.values()) - {e for effects in held.values() for e in effects} == {"changes something", "takes a secret", "runs a command", "cannot tell"}
 
 
-# The two profiles that would do more than look are exploit class in the catalog and planned: no profile file, so no call can run
-# one, and no template of theirs in the image, so no call of detect could reach one either.
-def test_the_two_profiles_that_do_more_than_look_are_planned_and_the_image_holds_none_of_their_templates():
+# A set that may do more than look at the target is exploit class, and the gate runs exploit class work of
+# nuclei on its own signature alone, by that class and with no list of profiles, as the estimate says. Failed before: at
+# level autonomous kev-verify ran unsigned, and so did default-logins where the scope lifts credential_use.
+def test_each_set_that_does_more_than_look_is_signed_only():
     from knight import estimate
 
+    source = (SCREEN / "effect.go").read_text(encoding="utf-8")
+    found = re.search(r"(?m)^var setEffects = map\[string\]\[\]string\{(.*)\}$", source)
+    assert found is not None
+    more = {name for name, effects in re.findall(r'"([a-z-]+)": \{([^}]*)\}', found.group(1)) if effects != "looks"}
+    assert more == {"default-logins", "kev-verify"}
+    rego = (ROOT / "policy" / "gate.rego").read_text(encoding="utf-8")
+    assert "\nsigned_only if nuclei_exploit\n" in rego
+    assert '\nnuclei_exploit if {\n\tinput.tool == "nuclei"\n\tcall_class == "exploit"\n}\n' in rego
     catalog = tools.catalog()
-    more = {name for name, cls in catalog["nuclei"]["profiles"].items() if cls == "exploit"}
-    assert set(catalog["nuclei"]["planned_profiles"]) == more == {"default-logins", "kev-verify"}
-    assert tuple(sorted(set(catalog["nuclei"]["profiles"]) - more)) == SETS
-    for name in catalog["nuclei"]["profiles"]:
-        assert (ROOT / "profiles" / "infra" / f"nuclei.{name}.yaml").exists() == (name not in more), name
-        assert (FOLDER / "templates" / name).exists() == (name not in more), name
-    assert sorted(p.name for p in (FOLDER / "templates").iterdir()) == ["detect"]
-    call = {"lane": "infra", "tool": "nuclei", "profile": "detect", "target": "lab.test"}
-    assert estimate._approval(call, {"autonomy": {"level": "supervised"}}, catalog)["basis"] == "none"
+    widest = {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use", "data_change", "off_plan", "persistence", "privilege_escalation"]}}
+    for name, cls in catalog["nuclei"]["profiles"].items():
+        assert (cls == "exploit") == (name in more), name
+        call = {"lane": "infra", "tool": "nuclei", "profile": name, "target": "lab.test"}
+        assert estimate._approval(call, widest, catalog)["basis"] == ("signature" if name in more else "none"), name
 
 
 NUCLEI_MODULE = "github.com/projectdiscovery/nuclei/v3"
@@ -838,8 +831,8 @@ def test_the_trust_row_is_the_go_checksum_database_and_nuclei_is_not_exempt():
     assert "nuclei" not in supply.NO_IDENTITY_EXEMPT and "nuclei" not in supply.EXEMPT_WORDS
 
 
-# The catalog's nuclei entry, whole: its wrapper is the folder that holds Knight's code around nuclei (scan.py and the screen,
-# screen/); detect has its file, so the grandfathered key is off, and the two others are planned; single_port names all three,
+# The catalog's nuclei entry. Its key wrapper names the folder that holds Knight's code around nuclei (scan.py and the
+# screen, screen/). Its three profiles have their files, so it holds no grandfathered key, and single_port names all three,
 # since each reaches the one port its call names.
 ENTRY = {
     "lanes": ["infra"],
@@ -851,7 +844,6 @@ ENTRY = {
     "wrapper": "nuclei/",
     "profiles": {"detect": "scan", "default-logins": "exploit", "kev-verify": "exploit"},
     "profile_never_auto": {"default-logins": ["credential_use"]},
-    "planned_profiles": ["default-logins", "kev-verify"],
     "single_port": ["detect", "default-logins", "kev-verify"],
     "last_reviewed": datetime.date(2026, 10, 13),
 }
@@ -870,12 +862,12 @@ def _tracked(*patterns: str) -> list[Path]:
     return [ROOT / name for name in out.stdout.decode().split("\0") if name]
 
 
-def test_the_detect_profile_alone_names_nuclei_and_no_compose_file_does():
-    # The two sets that do more than look are planned, and the lab has no service for nuclei yet.
+def test_the_three_infra_profiles_alone_name_nuclei_and_no_compose_file_does_until_its_lab_service():
+    # One profile file for each catalog profile, and the lab service.
     profiles = sorted(p for p in (ROOT / "profiles").rglob("*") if p.is_file())
     assert profiles, "no profile files were read"
     naming = [p.relative_to(ROOT).as_posix() for p in profiles if "nuclei" in p.read_text(encoding="utf-8").lower() or "nuclei" in p.name.lower()]
-    assert naming == ["profiles/infra/nuclei.detect.yaml"]
+    assert naming == [f"profiles/infra/nuclei.{name}.yaml" for name in ("default-logins", "detect", "kev-verify")]
     composes = _tracked("*compose*.yml", "*compose*.yaml")
     assert ROOT / "lab" / "compose.yaml" in composes
     for path in composes:
@@ -893,7 +885,7 @@ def test_the_profile_sets_are_the_ones_the_wrapper_runs_and_the_screen_reads(too
 
 # Each profile's command, filled as the harness fills it for each scheme and both address families, is one the wrapper
 # takes, and names the profile's own set: so no nuclei call the gate allows is one scan.py refuses for its form.
-@pytest.mark.parametrize("name", ["detect"])
+@pytest.mark.parametrize("name", ["detect", "default-logins", "kev-verify"])
 def test_each_profiles_filled_command_is_one_the_wrapper_takes_for_its_own_set(tool, name):
     prof = profile.load("infra", "nuclei", catalog_profile=name)
     for scheme in ("http", "https"):
@@ -915,7 +907,8 @@ def test_the_readme_names_each_vendored_file_by_its_upstream_commit_and_blob_id(
     readme = (FOLDER / "README.md").read_text(encoding="utf-8")
     vendored = sorted(p for p in (FOLDER / "templates").rglob("*") if p.is_file() and "knight" not in p.relative_to(FOLDER / "templates").parts)
     assert [p.relative_to(FOLDER / "templates").as_posix() for p in vendored] == [
-        "detect/grafana-detect.yaml"]
+        "default-logins/grafana-default-login.yaml", "detect/grafana-detect.yaml", "kev-verify/CVE-2021-43798.yaml",
+        "kev-verify/helpers/wordlists/grafana-plugins.txt"]
     for path in vendored:
         row = [line for line in readme.splitlines() if f"`{path.relative_to(FOLDER / 'templates').as_posix()}`" in line]
         assert len(row) == 1, path

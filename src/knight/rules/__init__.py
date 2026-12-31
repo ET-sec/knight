@@ -1,7 +1,9 @@
-"""The rule sets a plan can name, by id. This version holds web-1, ai-1, ai-2, mcp-1, verify-ai-1, web-2, web-3, re-1 and
-re-2, and plans with web-1 unless told otherwise. verify-ai-1 plans no choice: it holds the calls of one knight verify --ai run
+"""The rule sets a plan can name, by id. This version holds web-1, ai-1, ai-2, mcp-1, verify-ai-1, web-2, web-3, re-1, re-2, emulate-1,
+actor-1 and infra-1, and plans with web-1 unless told otherwise. verify-ai-1 plans no choice: it holds the calls of one knight verify --ai run
 (rules/verify_ai_1.py). re-1 and re-2 plan for the scope's artifacts and never for a target (rules/re_1.py,
-rules/re_2.py).
+rules/re_2.py). emulate-1 plans an adversary profile's steps (rules/emulate_1.py), and actor-1 plans each in its
+own lane and reads a profile's newer format (rules/actor_1.py). infra-1 plans web-1's jobs and
+nuclei's reviewed template sets on each HTTP origin (rules/infra_1.py).
 
 A rule set is the job rule that proposes jobs for one target, the score that ranks them, the planner weights the
 score reads and the schema that holds a weights table to them, the modules its rules read, and the SHA-256 each of
@@ -33,7 +35,7 @@ import sys
 from dataclasses import MISSING, dataclass, fields
 from typing import Any, Callable
 
-from knight.rules import ai_1_set, ai_2_set, mcp_1_set, re_1_set, re_2_set, verify_ai_1_set, web_1_set, web_2_set, web_3_set
+from knight.rules import actor_1_set, ai_1_set, ai_2_set, emulate_1_set, infra_1_set, mcp_1_set, re_1_set, re_2_set, verify_ai_1_set, web_1_set, web_2_set, web_3_set
 from knight.rules.caps import CapKey
 from knight.rules.common import JobRule, Score
 
@@ -46,6 +48,12 @@ AdvisorFilter = Callable[[dict[str, Any], list[dict[str, Any]]], dict[str, Any]]
 # A rule set's own ranking: called as common._rank is, with the recorded scope, done jobs, weights, nodes, advisor
 # proposals, failed jobs and hashes, and the set's job rule and score by keyword, it gives the ranked candidates.
 Rank = Callable[..., dict[str, Any]]
+# A rule set's account rule: called with one ranked candidate and the job rule's nodes, it gives the test account the
+# candidate's call names, or None for none (emulate-1 and actor-1 declare one).
+AccountRule = Callable[[dict[str, Any], list[dict[str, Any]]], "str | None"]
+# A rule set's unasked rule: called with the ranking, the scope's targets and the job rule's nodes, it gives the skips that
+# say why the job rule was asked about no host it answers for (actor-1 alone declares one).
+UnaskedRule = Callable[[dict[str, Any], list[Any], list[dict[str, Any]]], "list[dict[str, str]]"]
 
 
 class RuleSetError(Exception):
@@ -74,6 +82,12 @@ class RuleSet:
     # The set's own ranking, in place of common._rank, when it needs rows common does not build (web-2's accounts).
     # None ranks with common._rank. No frozen set's entry names it, so each of those holds it at None.
     rank: Rank | None = None
+    # The test account each candidate's call names, from the signed scope alone (plan.compute applies it after the
+    # ranking). A set with none names no account and keeps its entry as it was: the field is left out of the entry
+    # register compares with the set's SET when it is None, so no frozen set moves.
+    account: AccountRule | None = None
+    # The skips a plan holds when the job rule was never asked. None leaves the field out of the entry, as with `account`.
+    unasked: UnaskedRule | None = None
 
 
 RULE_SETS: dict[str, RuleSet] = {}
@@ -87,8 +101,8 @@ def register(rule_set: RuleSet) -> None:
     """Hold a rule set under its id, or RuleSetError when it could run code no plan hashes.
 
     Refused: an id a set already holds; a failure cap without a key or below 1; a capped set that does not declare
-    knight.rules.caps, and a set that declares it with no cap; a job rule, score, advisor filter, weights schema or cap
-    key from a module the set does not declare, or that is not the very object its module holds under its
+    knight.rules.caps, and a set that declares it with no cap; a job rule, score, advisor filter, weights schema, cap
+    key, account rule or unasked rule from a module the set does not declare, or that is not the very object its module holds under its
     name, such as a closure, a lambda or a function that claims another module or name; a cap number that FAILURE_CAP
     in the set's own module, the first it declares, does not hold; and a set that differs from the entry SET there.
     A ranking is code like the job rule, held to the same checks. The entry is held by `_entry_holds`.
@@ -102,7 +116,7 @@ def register(rule_set: RuleSet) -> None:
         raise RuleSetError(f"rule set {rule_set.id!r} caps failures and does not declare knight.rules.caps, the code that applies the cap")
     if cap is None and "knight.rules.caps" in rule_set.modules:
         raise RuleSetError(f"rule set {rule_set.id!r} declares knight.rules.caps and sets no failure cap; a set that caps names its cap and key in its entry")
-    for field in ("jobs", "score", "advisor_filter", "weights", "cap_key", "rank"):
+    for field in ("jobs", "score", "advisor_filter", "weights", "cap_key", "rank", "account", "unasked"):
         code = getattr(rule_set, field)
         if code is None:
             continue
@@ -301,6 +315,51 @@ register(
             "knight.rules.re_1_set": "04526df0bf850d08bcb185bafba5800275b3b2bdca8b1409c68a902aa0ce1349",
             "knight.rules.re_2": "3af9011c20344f56dc7dc5c702c416cc0329bf4e89efe7ef7db201acca6cc1f7",
             "knight.rules.re_2_set": "0b5a6f9af904641509e98bc96bfacd32d506407105b879f2b1a3a57333f3b319",
+        },
+    )
+)
+# emulate-1 plans an adversary profile's steps (rules/emulate_1.py); it reads common's
+# ranking and naming's canonical form, so its table holds web-1's hashes for those modules.
+register(
+    RuleSet(
+        **emulate_1_set.SET,
+        frozen={
+            "knight.addresses": "a2f7992fae1dfef6e6d36bbcb00a26588e5d05fe963ee99bb2254f4be0011759",
+            "knight.naming": "b1d63e4129fd0ef7c36c86e857dfcc711c8d598b2a46371bf39b94de656205c9",
+            "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
+            "knight.rules.emulate_1": "e62c678d29d1d66dff49d58b6e67fa0c3c64eec6e4136452536fc3d166678c01",
+            "knight.rules.emulate_1_set": "a3f2d0264c1054cefc26549b5a3c30215f4ec29c6ee8077eb5d658b10f8a3438",
+        },
+    )
+)
+# actor-1 plans an adversary profile's steps in their own lanes (rules/actor_1.py). It calls
+# emulate-1's helpers, so its table holds emulate-1's hash for that module.
+register(
+    RuleSet(
+        **actor_1_set.SET,
+        frozen={
+            "knight.addresses": "a2f7992fae1dfef6e6d36bbcb00a26588e5d05fe963ee99bb2254f4be0011759",
+            "knight.naming": "b1d63e4129fd0ef7c36c86e857dfcc711c8d598b2a46371bf39b94de656205c9",
+            "knight.rules.actor_1": "886371c1efc60f6373c5fef39e743814aef961d42062ac1f7cda527df4a863e2",
+            "knight.rules.actor_1_set": "e4a11f7eeee8f5c156020c90445375fe35c7bb447ec23926c9dd54111d60cffe",
+            "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
+            "knight.rules.emulate_1": "e62c678d29d1d66dff49d58b6e67fa0c3c64eec6e4136452536fc3d166678c01",
+        },
+    )
+)
+# infra-1 plans web-1's jobs and then nuclei's reviewed template sets on each HTTP origin (rules/infra_1.py). It calls web-1's rules whole, so its table holds web-1's hashes for those modules.
+register(
+    RuleSet(
+        **infra_1_set.SET,
+        frozen={
+            "knight.addresses": "a2f7992fae1dfef6e6d36bbcb00a26588e5d05fe963ee99bb2254f4be0011759",
+            "knight.naming": "b1d63e4129fd0ef7c36c86e857dfcc711c8d598b2a46371bf39b94de656205c9",
+            "knight.rules.caps": "bf63114f372b372df1a3773921313f878eb67c3db97d6d0a2ed4c9ffeff49637",
+            "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
+            "knight.rules.infra_1": "66b05d2a70638e14e7a12140f8d786beb268496c55857f9705c1743b649cf787",
+            "knight.rules.infra_1_set": "302789f5360ce8335815d1c72350066fa28cd455676c1ff0cdac3f63b7363d58",
+            "knight.rules.web_1": "17f557c208e541a7a9a9b68f3cb474d71f810dede5adc37443e1ac79ad4f26ce",
+            "knight.rules.web_1_set": "d38962c061aaafd5b4e9c2057579f1d5d93d8f7f396153672cbd738bad8bf61f",
         },
     )
 )

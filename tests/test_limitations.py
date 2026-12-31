@@ -16,7 +16,7 @@ from lockedsteps import RUNTIME_STEP, SINCE_STEP
 from opabin import needs_opa
 from test_docs_truth import _garak_catalog
 
-from knight import layout, supply
+from knight import images, layout, supply
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -208,14 +208,14 @@ def test_adr_0013_notes_correct_the_second_approver_claim():
     assert "one" in line and "`signed`" in line and "policy/gate.rego" in line
     assert "designed" in line and "team-mode.md" in line
     assert "copied key file" in line and "passkey approvers" in line
-    assert "Note, 2026-10-26" in notes  # slice 1.3's note stays beside it
+    assert "Note, 2026-10-26" in notes  # the earlier note stays beside it
     # The approvals row in known-gaps.md says the same: team mode is not built and refuses to start.
     gap, effect, closed = _row_with(_gap_rows(), "One operator signs approvals")
     assert "not built" in effect and 'mode = "team"' in effect and "refuses" in effect
 
 
 def test_limitations_names_what_exec_sha256_leaves_open():
-    """Slice 3.4: a row for each limit of approvals bound by exec_sha256 (decision 0021)."""
+    """A row for each limit of approvals bound by exec_sha256 (decision 0021)."""
     rows = _gap_rows()
     gap, effect, closed = _row_with(rows, "before a build")
     assert "`exec_sha256`" in effect and "decision 0021" in effect
@@ -267,7 +267,7 @@ def test_decision_0021_records_approval_2_and_0013_notes_it():
 
 
 def test_limitations_says_what_sealed_evidence_leaves_open():
-    """No row says evidence is plaintext or that slice 2.1 will seal it; the rows say what sealing leaves."""
+    """No row says evidence is plaintext or that it will be sealed later; the rows say what sealing leaves."""
     rows = _gap_rows()
     for gap, _effect, closed in rows:
         assert gap != "Evidence is plaintext at rest", "the plaintext evidence row is still there"
@@ -284,7 +284,7 @@ def test_limitations_says_what_sealed_evidence_leaves_open():
     # The chain keeps targets and hashes after the shred, by design (KN-DATA-05).
     gap, effect, closed = _row_with(rows, "audit retention")
     assert "knight engagement close" in effect and "target" in effect and closed.startswith("By design")
-    # Reports stay plaintext and close leaves them; the row no longer waits for slice 2.1.
+    # Reports stay plaintext and close leaves them; the row no longer waits for sealed evidence.
     gap, effect, closed = _row_with(rows, "Reports are plaintext at rest")
     assert "knight engagement close" in effect and "2.1" not in closed
 
@@ -310,14 +310,14 @@ def test_the_pages_say_what_an_installed_knight_still_needs_a_clone_for():
 
 
 def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:
-    """Slice 3.6: a row for each limit of framed output and the bake, worded as the merged code stands."""
+    """A row for each limit of framed output and the bake, worded as the merged code stands."""
     rows = _gap_rows()
     # Frames bound the shape of what a tool says; what the bytes mean is still the parser's and the suite's to judge.
     gap, effect, closed = _row_with(rows, "what the target's data means")
     for phrase in ("`output_manifest`", "`tool`", "decision 0039", "SHA-256"):
         assert phrase in effect, f"the frames row does not say {phrase!r}"
     assert "decision 0016" in effect and closed
-    # Slice 2.1 is merged, so verified members are sealed under its key today; no row says they wait for it.
+    # Verified members are sealed under its key today; no row says they wait for it.
     gap, effect, closed = _row_with(rows, "Framed members take their keyed names only once the whole stream is read")
     assert "decision 0022" in effect and "stores nothing" in effect
     # The guard for a framed halt and the streamed store are built, so the row names neither as
@@ -366,9 +366,9 @@ def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:
                    "up to that long after the hard deadline and the window end"):
         assert phrase in release[0], f"docs/architecture.md's slot release paragraph does not say {phrase!r}"
     assert "tools itself at their deadline," not in release[0], "docs/architecture.md says the wrapper stops the tools at the hard deadline"
-    # Only nmap, naabu and ZAP's API scan run under the wrapper, which holds while only their profiles declare an output
-    # manifest.
-    gap, effect, closed = _row_with(rows, "Only nmap, naabu and ZAP's API scan run under the in-image wrapper")
+    # Only nmap, naabu, ZAP's API scan, the tshark capture and the Zeek parse run under the
+    # wrapper, which holds while only their profiles declare an output manifest.
+    gap, effect, closed = _row_with(rows, "Only nmap, naabu, ZAP's API scan, the tshark capture, the Zeek parse, the kubescape scan and Knight's directory reader run under the in-image wrapper")
     for phrase in ("`output`", "`unwrapped`", "`image:`", "ZAP", "lab name lookup"):
         assert phrase in effect, f"the wrapped tools row does not say {phrase!r}"
     assert "until the wrapper lands" not in gap and "pull request" not in closed
@@ -376,16 +376,17 @@ def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:
         str(path.relative_to(ROOT)) for path in (ROOT / "profiles").rglob("*.yaml") if "output" in (yaml.safe_load(path.read_text()) or {})
     )
     # re-identify's identify, Ghidra's export (3.2) and REA's static and unpack declare one too, and run under the wrapper.
-    assert declaring == ["profiles/re/ghidra.export.yaml", "profiles/re/re-identify.identify.yaml", "profiles/re/rea.static.yaml", "profiles/re/rea.unpack.yaml", "profiles/scout/naabu.yaml", "profiles/scout/nmap.yaml", "profiles/web/zap.api.yaml"], f"{declaring} declare output, so the row that says only nmap, naabu and ZAP's API scan run under the wrapper is stale"
+    assert declaring == ["profiles/capture/tshark.yaml", "profiles/capture/zeek.yaml", "profiles/cluster-audit/kubescape.yaml", "profiles/identity/directory-paths.yaml",
+                         "profiles/re/ghidra.export.yaml",
+                         "profiles/re/re-identify.identify.yaml", "profiles/re/rea.static.yaml", "profiles/re/rea.unpack.yaml", "profiles/scout/naabu.yaml", "profiles/scout/nmap.yaml", "profiles/web/zap.api.yaml"], f"{declaring} declare output, so the row that says only nmap, naabu, ZAP's API scan, the capture and the Zeek parse run under the wrapper is stale"
     # ZAP's API scan runs under the wrapper since the zap-active image carries it; its
     # active scan, which builds from the same image and declares no manifest, still runs unwrapped, and the row says so.
     from knight import images
 
-    assert set(images.WRAPPED) == {"nmap", "naabu", "zap-active", "re-identify", "ghidra", "rea"}
-    # re-identify's image carries the wrapper and its profile runs under it.
-    # So do ghidra's and rea's, and the row says their profiles run under it.
+    assert set(images.WRAPPED) == {"directory-paths", "kubescape", "nmap", "naabu", "re-identify", "ghidra", "rea", "tshark", "zap-active", "zeek"}
+    # The images of re-identify, ghidra and rea carry the wrapper and their profiles run under it. The row says so.
     assert "re-identify's, ghidra's and rea's images carry it too: their profiles, `re-identify.identify`, `ghidra.export`, `rea.static` and `rea.unpack`, run under it" in effect
-    for phrase in ("`zap.api`", "`zap.active`", "`zap-active`", "unwrapped"):
+    for phrase in ("`zap.api`", "`tshark.capture`", "`zeek.parse`", "`directory-paths.computer-admin`", "`zap.active`", "`zap-active`", "unwrapped"):
         assert phrase in effect, f"the wrapped tools row does not say {phrase!r}"
     assert "fails when its container starts" not in effect, effect
     assert "fails when its container starts" not in " ".join((ROOT / "docs" / "tools" / "web.md").read_text().split())
@@ -422,7 +423,7 @@ def test_limitations_says_what_the_in_image_wrapper_leaves_open() -> None:
         assert phrase in effect, f"the wrapper clock row does not say {phrase!r}"
     assert "less `container.KILL_SECONDS`" not in effect, "the wrapper clock row still puts the misread at the grace less the kill's bound"
     assert "where it should read as Knight's timeout" not in effect, "the wrapper clock row still says a deadline kill reads as the tool's exit"
-    # Pull request 3b's kill frame names why the wrapper killed, so the harness never
+    # The kill frame names why the wrapper killed, so the harness never
     # infers a deadline kill from either clock; a clock check and a relative deadline were both rejected, so the run a
     # leading daemon clock cuts short is accepted.
     assert closed.startswith("Accepted: the kill frame names why the wrapper killed"), closed
@@ -438,7 +439,11 @@ def test_limitations_says_what_the_in_image_wrapper_leaves_open() -> None:
     # A record holds member_caps only when a cap was cut, and the docs say what its absence means.
     assert "with no `member_caps` ran each member under the cap its profile declares" in effect
     assert closed.startswith("By design: the wrapper's kill frame names a kill"), closed
-    gap, effect, closed = _row_with(rows, "A change to the wrapper means building and scanning nmap, naabu and `zap-active` again")
+    gap, effect, closed = _row_with(rows, "A change to the wrapper means building and scanning every image that carries it again")
+    # Both rows that list the images name each folder the wrapper is built into, and the count is theirs.
+    assert len(images.WRAPPED) == 10 and "gives the ten images a new tag" in effect
+    for listed in (effect, _row_with(rows, "The in-image wrapper shares its tool's user id")[1]):
+        assert [f for f in images.WRAPPED if f"{f}'s" not in listed.replace("`", "")] == [], listed[:300]
     for phrase in ("`sandbox/wrapper/`", "`exec_sha256`", "`tool_not_installed`", "`knight tools install`", "`knight tools scan`", "waivers",
                    "`knight tools build` builds `zap-active`",
                    # zap.api runs on knight-net, which loads its image and builds none.
@@ -543,18 +548,18 @@ def test_limitations_says_a_queued_fault_signal_from_the_tool_still_ends_the_wra
 
 
 def test_decision_0039_notes_output_manifest_as_a_tool_failure() -> None:
-    """ADR 0039's Notes carry a dated note that a broken output manifest is class tool, beside slice 3.5's note."""
+    """ADR 0039's Notes carry a dated note that a broken output manifest is class tool, beside the earlier note."""
     adr = (ROOT / "docs" / "decisions" / "0039-failure-classes.md").read_text()
     notes = adr.split("## Notes", 1)[1]
     note = [line for line in notes.splitlines() if line.startswith("- Note, 2026-10-30:") and "`output_manifest`" in line]
     assert len(note) == 1, "ADR 0039's Notes hold no note of 2026-10-30 on output_manifest"
     line = note[0]
     assert "class `tool`" in line and "src/knight/frames.py" in line and "neither the injection pause nor a run credential" in line
-    assert "`parsers.FieldError`" in notes  # slice 3.5's note stays beside it
+    assert "`parsers.FieldError`" in notes  # the earlier note stays beside it
 
 
 def test_decision_0041_records_frames_inputs_and_the_bake() -> None:
-    """ADR 0041 exists as proposed, names what slice 3.6 built, is listed in the index, and decisions 0021 and 0022
+    """ADR 0041 exists as proposed, names what was built, is listed in the index, and decisions 0021 and 0022
     carry a dated note that points to it."""
     decisions = ROOT / "docs" / "decisions"
     name = "0041-framed-output-sha256-inputs-and-bake.md"
@@ -569,12 +574,15 @@ def test_decision_0041_records_frames_inputs_and_the_bake() -> None:
     index = (decisions / "README.md").read_text()
     row = next(line for line in index.splitlines() if line.startswith(f"| [0041]({name}) |"))
     # The index row names the dated notes, as the rows of 0023 and 0030 do.
-    assert row.endswith("| Proposed, slice 3.6 pull requests 1 and 2 built; notes of 2026-11-04, 2026-11-05 and 2026-11-06 |")
+    assert row.endswith("| Proposed, slice 3.6 pull requests 1 and 2 built; notes of 2026-11-04, 2026-11-05, 2026-11-06 and 2026-12-27 |")
     assert index.index("[0039]") < index.index("[0041]") < index.index("## Format")
     # The dated notes are bullets under one Notes heading, as in every other decision.
     assert "\n## Note," not in adr, "ADR 0041 still gives a dated note a heading of its own"
     bullets = [line for line in adr.split("\n## Notes\n", 1)[-1].splitlines() if line.startswith("- Note, ")]
-    assert [line[:len("- Note, 2026-11-04:")] for line in bullets] == ["- Note, 2026-11-04:", "- Note, 2026-11-05:", "- Note, 2026-11-06:"]
+    assert [line[:len("- Note, 2026-11-04:")] for line in bullets] == ["- Note, 2026-11-04:", "- Note, 2026-11-05:", "- Note, 2026-11-06:", "- Note, 2026-12-27:"]
+    # The last one names the tools the install may build from their makers' Go source.
+    assert all(name in bullets[3] for name in ("nuclei", "the Web Cache Vulnerability Scanner", "kubescape", "naabu"))
+    assert supply.GO_SOURCE_AGREED == {"kubescape", "naabu", "nuclei", "web-cache-vulnerability-scanner"}
     assert bullets[0].startswith("- Note, 2026-11-04: format version 2 and the measured empty member.")
     # The frames version note for the kill frame, and the bad magic that stays refused.
     assert bullets[2].startswith("- Note, 2026-11-06: format version 4 and the kill frame.")
@@ -833,7 +841,7 @@ def test_limitations_says_what_the_phone_callback_and_the_clients_choices_leave_
         assert phrase in effect, f"the choices row does not say {phrase!r}"
     gap, effect, closed = _row_with(rows, "recheck interval")
     assert "15<!--fact:recheck_ceiling_minutes-->" in effect and "only shorten" in effect
-    gap, effect, closed = _row_with(rows, "signing summary")
+    gap, effect, closed = _row_with(rows, "signing summary shows")
     for phrase in ("hostname", "documentation ranges", "changed back", "passkey approver"):
         assert phrase in effect, f"the signing display row does not say {phrase!r}"
 
@@ -857,7 +865,7 @@ def test_the_callback_docs_say_when_a_withdrawal_holds_and_what_is_checked() -> 
         assert phrase in effect, f"the withdrawal row does not say {phrase!r}"
     gap, effect, closed = _row_with(rows, "no domain prefix")
     assert "seven keys" in effect and "`scope.sign`" in closed
-    gap, effect, closed = _row_with(rows, "signing summary")
+    gap, effect, closed = _row_with(rows, "signing summary shows")
     assert "is still signed" not in effect and "must verify over the canonical form shown" in effect and "`read as`" in effect
 
     adr = (ROOT / "docs" / "decisions" / "0030-authority-and-policy.md").read_text()
@@ -1040,7 +1048,7 @@ def test_the_signing_pages_say_every_path_signs_a_private_copy_of_one_read() -> 
             "puts back a pin that the refused sign wrote",
             "a passkey approver added to the file while it is signed gets no signature and leaves no pin")
     gone = ("the pin stays", "between the reads", "one window stays", "stays after the signing is undone", "is undone")
-    gap, effect, closed = _row_with(_gap_rows(), "signing summary")
+    gap, effect, closed = _row_with(_gap_rows(), "signing summary shows")
     scope_md = (ROOT / "docs" / "scope.md").read_text()
     row = next(line for line in scope_md.splitlines() if line.startswith("| `signature_verified` |"))
     for page, text in (("the signing summary row", effect), ("the `signature_verified` row", row)):
@@ -1103,7 +1111,7 @@ def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
         gap, effect, closed = _row_with(rows, phrase)
         assert owed in closed, (phrase, closed)
     # No row still open names that work as the closer;
-    # each names the item of the slice map, or the slice 2.4 follow-up, that does the work.
+    # each names the later work that does it.
     assert not [row[0] for row in rows if re.search(r"(?i)slice 2\.3,? pull request 2", row[2])]
     for claim in ("group commit", "projection", "sleep and wake"):
         assert claim not in today.lower(), claim
@@ -1254,7 +1262,7 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     # The row names every tool the list exempts, garak with why and its PyTorch
     # wheel, so a tool added to the list without a row here fails.
     names = {"zap": "ZAP", "scrapling": "crawler", "garak": "garak", "mcp-scan": "Snyk Agent Scan", "pyrit": "PyRIT",
-             "invoke-atomic": "invoke-atomic", "playwright": "Playwright", "smugglex": "smugglex",
+             "invoke-atomic": "invoke-atomic", "playwright": "Playwright", "smugglex": "smugglex", "jwt_tool": "jwt_tool",
              "proxy": "the recording relay", "stealth": "the stealth image"}
     assert set(names) == supply.NO_IDENTITY_EXEMPT
     # re-identify and Ghidra are held by their fingerprint, by the maintainer's order, and the row says so.
@@ -1320,7 +1328,7 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
         assert names[tool] in effect, tool
     gap, effect, closed = _row_with(rows, "signs nothing")
     assert "SHA-256 the lock records" in effect and "digest" in effect and "Docker" in effect
-    # The Go build checks naabu's module against go.sum; the pinned database key waits for PR2.
+    # The Go build checks naabu's module against go.sum; the pinned database key is not used yet.
     for named in ("`go.sum`", "`-mod=readonly`", "checksum database's key", "not used yet"):
         assert named in effect, named
     assert "naabu's module against the Go checksum database" not in effect
@@ -1392,10 +1400,10 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
                 if "The next step has no token in its environment." in part)
     readme_names = {"zap": "ZAP", "scrapling": "Scrapling", "playwright": "Playwright", "garak": "garak",
                     "mcp-scan": "Snyk Agent Scan (mcp-scan)", "pyrit": "PyRIT (pyrit)",
-                    "invoke-atomic": "Invoke-AtomicRedTeam (invoke-atomic)", "smugglex": "smugglex",
+                    "invoke-atomic": "Invoke-AtomicRedTeam (invoke-atomic)", "smugglex": "smugglex", "jwt_tool": "jwt_tool",
                     "proxy": "the recording relay's h11 (proxy)", "stealth": "the stealth image's patchright (stealth)"}
     scan_names = {"zap": "ZAP", "scrapling": "the crawler", "playwright": "Playwright", "garak": "garak",
-                  "mcp-scan": "Snyk Agent Scan", "pyrit": "PyRIT", "invoke-atomic": "invoke-atomic", "smugglex": "smugglex",
+                  "mcp-scan": "Snyk Agent Scan", "pyrit": "PyRIT", "invoke-atomic": "invoke-atomic", "smugglex": "smugglex", "jwt_tool": "jwt_tool",
                   "proxy": "the recording relay (proxy)", "stealth": "the stealth image (stealth)"}
     assert set(readme_names) == set(scan_names) == supply.NO_IDENTITY_EXEMPT
     exempt = install.split(" pin no signer identity yet, so they install exempt by name", 1)[0].rsplit(". ", 1)[1]
@@ -1409,7 +1417,7 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
         assert "until the owner says yes" not in words and "by the maintainer's order of 2026-12-27" in words, page
     assert "re-identify" not in exempt + listed and "Ghidra" not in exempt + listed
     assert "re-identify (LIEF), Ghidra (ghidra) and REA (rea) pin none either: each is held by its fingerprint alone" in install
-    assert "re-identify, Ghidra and REA pin no identity either and are held by `supply.ORDERED`, each by its fingerprint" in scan
+    assert "re-identify, Ghidra, REA and Zeek pin no identity either and are held by `supply.ORDERED`, each by its fingerprint" in scan
     assert "are the only tools on the exemption list `NO_IDENTITY_EXEMPT`" in scan
     assert "wheel hashes (Scrapling, Playwright, garak, Snyk Agent Scan and PyRIT) the folder pins" in scan
     assert "garak, Snyk Agent Scan and PyRIT because Python Package Index (PyPI) publishes no attestation for their releases" in scan
@@ -1425,8 +1433,16 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
     # naabu, built from source and checked against its go.sum.
     assert "the Web Cache Vulnerability Scanner's, which is built from source the same way, " \
            "is checked by the Go build against the `go.sum` in its build folder" in install
-    assert "pins an identity (nmap, naabu and the Web Cache Vulnerability Scanner) is built" in scan
-    assert "the file hashes invoke-atomic's and smugglex's Dockerfiles name on each `ADD --checksum` line" in scan
+    assert "pins an identity (nmap, naabu, nuclei, tshark, kubescape and the Web Cache Vulnerability Scanner) is built" in scan
+    # Which tools the install takes and refuses, asked of the code.
+    rows = {row.tool: row for row in supply.trust_rows(ROOT)}
+    assert {tool for tool, row in rows.items() if row.identity} == {"nmap", "naabu", "nuclei", "tshark", "kubescape", "web-cache-vulnerability-scanner"}
+    assert [tool for tool, row in rows.items() if supply.unfetchable(row)] == ["metasploit"]
+    assert "Metasploit it refuses for another reason: Knight pins no identity for its upstream" in install
+    assert not [tool for tool, row in rows.items() if supply.status_refusal(row, ROOT)] and "Today that is none of them." in scan
+    assert supply.PROPOSED_AGREED == {}
+    assert "(`PROPOSED_AGREED`): no tool needs one today" in install
+    assert "the file hashes invoke-atomic's, smugglex's and jwt_tool's Dockerfiles name on each `ADD --checksum` line" in scan
     # LIEF signs its source tag, so its reason is never "publishes no signature".
     assert "Nothing that LIEF 1.0.0, re-identify's library, publishes signs a wheel (checked 2026-12-06)" in install
     assert "re-identify because nothing LIEF publishes signs a wheel" in scan
@@ -1439,6 +1455,9 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
     assert "PyPI publishes no attestation for h11 0.16.0 (checked 2026-12-14), the one package of Knight's recording relay" \
         in install
     assert "the recording relay because PyPI publishes no attestation for h11 0.16.0, its one package" in scan
+    # jwt_tool's reason is its own too.
+    assert "jwt_tool's upstream publishes no signature Knight can check (checked 2026-12-14)" in install
+    assert "jwt_tool because its upstream publishes no signature Knight can check" in scan
 
 
 def test_limitations_says_smugglex_is_a_prebuilt_binary_trusted_by_its_sha256_alone() -> None:
@@ -1565,9 +1584,26 @@ def test_limitations_says_invoke_atomic_builds_for_amd64_only_and_rests_on_file_
     closing review."""
     gap, effect, closed = _row_with(_gap_rows(), "builds for amd64 only and rests on file hashes")
     for named in ("`containers/invoke-atomic/tool.lock`", "`ADD --checksum`", "nothing checks who published them",
-                  "serves no arm64 packages", "Microsoft's apt repository", "`proposed`"):
+                  "serves no arm64 packages", "Microsoft's apt repository", "`current`",
+                  "`knight tools install` builds it, and so does the tool freshness job, which runs only when a person starts it", "version 11.0.1 in this image", "does not look inside it"):
         assert named in effect, named
+    # The row does not say that invoke-atomic is proposed.
+    assert "`proposed`" not in effect
     assert "M6's closing review" in closed and "a supply kind for a signed apt repository" in closed
+
+
+def test_limitations_says_jwt_tools_image_rests_on_file_hashes_alone() -> None:
+    """jwt_tool's image row says what its hash lock holds and leaves open:
+    the commit's source archive and the PyPI files by SHA-256, no network in any RUN, no check of who published them,
+    an archive GitHub makes when asked, the cprint requirement its code never imports, and the grandfather key that
+    keeps it from running until its live profile stands."""
+    gap, effect, closed = _row_with(_gap_rows(), "jwt_tool's image rests on file hashes alone")
+    for named in ("tag v2.3.0", "`containers/jwt_tool/tool.lock`", "`ADD --checksum`", "every `RUN` has no network",
+                  "`containers/jwt_tool/requirements.txt`", "nothing checks who published them", "GitHub makes a commit's archive",
+                  "cprint", "`grandfathered`"):
+        assert named in effect, named
+    assert "version bump" in closed
+    assert "jwt_tool" in supply.NO_IDENTITY_EXEMPT
 
 
 def test_limitations_says_how_late_a_batch_may_see_a_pause_and_that_no_start_waits_on_it() -> None:
@@ -1985,7 +2021,7 @@ def test_known_gaps_names_the_observability_limits() -> None:
 
 
 def test_limitations_says_what_rule_sets_leave_open():
-    """Slice 4.0: a row for each limit of the rule set registry, knight-plan/2 and the failure cap."""
+    """A row for each limit of the rule set registry, knight-plan/2 and the failure cap."""
     rows = _gap_rows()
     for phrase, says, owed in (
             ("records no rule module hash", ("`knight-plan/1`", "`web-1`", "without naming the module"), "Not yet scheduled"),
@@ -2055,7 +2091,7 @@ def test_limitations_says_what_continue_after_a_crash_takes() -> None:
     gap, effect, closed = _row_with(rows, "A crash is a restart that settles a taken call")
     for phrase in ("clean stop", "only queued calls", "typed yes", "key file", "`sched` crash entry"):
         assert phrase in effect, phrase
-    assert "owner questions 2 and 3" in closed
+    assert "By owner decision" in closed
     passkeys = (ROOT / "docs" / "passkeys.md").read_text()
     section = passkeys.split("## Continue after a crash", 1)
     assert len(section) == 2, "docs/passkeys.md has no Continue after a crash section"
@@ -2140,7 +2176,7 @@ def test_limitations_says_what_approval_feasibility_leaves_open() -> None:
 
 
 def test_decisions_0013_0022_and_0033_note_slice_2_3_pull_request_2() -> None:
-    """Decisions 0013, 0022 and 0033 each carry a dated note of 2026-11-04 for slice 2.3 pull request 2, and their
+    """Decisions 0013, 0022 and 0033 each carry a dated note of 2026-11-04 on the scheduler, and their
     index lines name it. No new decision is written for it."""
     decisions = ROOT / "docs" / "decisions"
     notes = (decisions / "0013-passkey-approvals.md").read_text().split("## Notes", 1)[1].split("## Built", 1)[0]
@@ -2162,11 +2198,88 @@ def test_decisions_0013_0022_and_0033_note_slice_2_3_pull_request_2() -> None:
         assert "2026-11-04 for slice 2.3 pull request 2" in row, row
 
 
+def test_a_cloud_call_held_for_want_of_a_vault_signer_is_an_uncounted_infra_fatal_cause_on_every_page_that_lists_them():
+    # The refusal is Knight's own state, so no renewal
+    # counts it; the hold is on a call with a cloud token, not on the lane; the activity log names no organization; and
+    # the constant that holds such a call back is not the only lock.
+    from knight import accounts, failure, run
+    _gap, effect, _closed = _row_with(_gap_rows(), "Infrastructure refusals are not counted")
+    assert "a cloud call was held back because Knight has no vault signer" in effect, effect
+    notes = (ROOT / "docs" / "decisions" / "0039-failure-classes.md").read_text().split("## Notes", 1)[1]
+    (note,) = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-25, an `infra_fatal` site joins the run loop") and "NoVaultSigner" in line]
+    for words in ("class `infra_fatal`", "`src/knight/run.py` `NoVaultSigner`", "run-wide", "no legal hold", "is still counted"):
+        assert words in note, words
+    assert "a cloud call held back while Knight has no vault signer (run.NoVaultSigner)" in " ".join((failure.__doc__ or "").split())
+    _gap, effect, _closed = _row_with(_gap_rows(), "Targets are hosts and networks only")
+    for words in ("no call with a cloud token goes out before the vault signer stands", "a cloud profile that takes no token is not held by it",
+                  "The activity log (CSV) and the entry an injection pause writes name the host and no subject, so a reader of the log "
+                  "sees `api.github.com` and not which organization was read"):
+        assert words in effect, words
+    # Two locks: the constant, and the one form the key store takes. The comment beside the first names the second.
+    source = (ROOT / "src" / "knight" / "run.py").read_text()
+    beside = " ".join(line.lstrip("# ") for line in source.split("\nCLOUD_SIGNER_STANDS = False", 1)[0].splitlines()[-12:])
+    assert run.CLOUD_SIGNER_STANDS is False and "accounts.STAND_IN" in beside and accounts.STAND_IN.pattern.startswith(b"knight-stand-in-")
+
+
+def test_the_row_on_a_branchs_older_protection_says_what_was_read_and_what_is_not_settled():
+    # The reader knows an unprotected branch by one sentence of GitHub's, seen once, and two things about
+    # that request are not settled. Failed before: there was no such row. So a finding says no more than
+    # that no older rule stands by the branch's own name, and the tool's page names what else a call does not say. The row says
+    # no more itself, in its title or its text (failed before: it called such a branch unprotected).
+    gap, effect, _closed = _row_with(_gap_rows(), "A branch that no rule of its own name holds is known by one sentence of GitHub's")
+    assert "unprotected" not in gap.lower() and "unprotected" not in effect.replace("never says by itself that a branch is unprotected", "")
+    assert "The `repositories` profile of `github-org`" in effect
+    for words in ("`Branch not protected`", "never says by itself that a branch is unprotected", "`Not Found`", "Administration",
+                  "what a fine-grained token that may only read gets", "a pattern such as `release/*`", "reads as not said",
+                  "no ruleset holds the branch, and no older rule by its own name"):
+        assert words in effect, words
+    page = (ROOT / "docs" / "tools" / "cicd-and-cloud.md").read_text(encoding="utf-8")
+    for words in ("no ruleset holds the branch, and no older rule by its own name", "the newest repositories are never reached",
+                  "who may pass a rule by was not read", "a repository with no commit yet"):
+        assert words in page, words
+    # Its profile has a file, so the page calls it planned no more. Failed before: it had none.
+    assert "planned profile, `repositories`" not in page and "(../../profiles/cloud-audit/github-org.repositories.yaml)" in page
+
+
+def test_the_row_on_the_cloud_readers_pace_says_the_scopes_rate_holds_one_call_alone():
+    # Both github-org profiles take the scope's rate, and each call spaces its own requests and no
+    # others. Failed before: the row said that neither took it.
+    _gap, effect, _closed = _row_with(_gap_rows(), "The scope's rate holds one read of an organization alone, and GitHub's hourly limit not at all")
+    for words in ("one after another", "at most 500", "`limits.requests_per_second_per_target`", "each a call of its own",
+                  "the read of the repositories then ends as `rate_limited` with nothing kept",
+                  "`knight approve --call` prints how many requests the call may take before it signs", "the passkey page does not show that count"):
+        assert words in effect, words
+    files = sorted((ROOT / "profiles" / "cloud-audit").glob("github-org.*.yaml"))
+    assert len(files) == 2 and all('--rate, "{limits.requests_per_second_per_target}"]' in f.read_text(encoding="utf-8") for f in files)
+    page = (ROOT / "docs" / "tools" / "cicd-and-cloud.md").read_text(encoding="utf-8")
+    assert "a read not done within ten ends with nothing kept" in page
+    assert ("sign each with `--ttl 30` and check one organization at a time (one `knight verify` run, with `--finding` once for each finding of that "
+            "organization)") in page
+    assert "It is not handed the scope's rate" not in page and page.count("the signed scope's `limits.requests_per_second_per_target`") == 2
+
+
 def test_the_infrastructure_row_names_the_install_lock_held_past_its_bound():
     # A call that waits on the install lock past audit.LOCK_SECONDS refuses
     # infra_transient, which nothing counts, so the row listing the uncounted infrastructure causes names it.
     gap, effect, closed = _row_with(_gap_rows(), "Infrastructure refusals are not counted")
     assert "a call waited on the install lock past the same limit while `knight tools install` held it" in effect, effect
+
+
+def test_the_pause_row_says_an_out_of_scope_exploit_call_refused_for_its_daemon_is_not_counted():
+    # A configuration refusal marks the whole refusal run-wide, so the injection pause does not count an exploit call
+    # refused on the lanes daemon whose target is out of scope too, and the run credential does, which stops the run.
+    # gate_daemon_test.rego pins the refusal; a change that counts it as the target's changes that test and this row
+    # together. The browser rule is configuration too (gate_browser_test
+    # test_every_browser_refusal_is_run_wide), the
+    # row names a browser call of any class, and the advisor never proposes a browser's steps.
+    gap, effect, closed = _row_with(_gap_rows(), "A configuration refusal of an out-of-scope call is not counted by the injection pause")
+    for phrase in ("web or the identity lane", "`web_daemon: knight-net`", "refused run-wide even when its target is out of scope too",
+                   "isolation class", "a browser call of any class refused off knight-net or outside the web lane",
+                   "the catalog's browser mark", "`target_caused`", "`injection_suspected`", "The run credential counts it", "the run stops",
+                   "the plan's preflight", "the advisor's menu never offers exploit class work", "nor a browser's steps, which a person writes",
+                   "a calls file an operator writes"):
+        assert phrase in effect, phrase
+    assert closed.startswith("By design.") and "every configuration run-wide rule" in closed, closed
 
 
 def test_the_seccomp_refusal_is_an_uncounted_infra_fatal_cause_in_0039_and_the_infrastructure_row():
@@ -2621,7 +2734,7 @@ def test_limitations_says_what_sealed_tool_keys_leave_open() -> None:
     for phrase in ("`keys/writer.json`", "`tool-key`", "`toolkeys/<source>.key`", "same user",
                    "queued call documents", "Close shreds the card", "`knight osint key remove`"):
         assert phrase in effect, phrase
-    assert "ES9" in closed and "owner question 2" in closed, closed
+    assert "ES9" in closed and "a key derived from the wrapped root" in closed, closed
     gap, effect, closed = _row_with(rows, "A brokered key sits in the broker's memory for the call")
     for phrase in ("`--ulimit core=0`", "`PR_SET_DUMPABLE`", "`--memory-swap`", "zeroes", "Python",
                    "The docker command line Knight starts holds the key", "attach stream", "rootless Docker", "shim",
@@ -2866,7 +2979,7 @@ def test_known_gaps_says_close_names_the_event_log_and_backups_keep_it() -> None
         assert part in doc, part
 def test_facts_lists_slice_3_6_pull_request_3b_as_merged() -> None:
     """This branch adds its own merged_slices entry, so check_repo refuses a current doc that still speaks of
-    slice 3.6 pull request 3b as to come, such as a Known gaps row it closes."""
+    that part of the framed output work as to come, such as a Known gaps row it closes."""
     merged = yaml.safe_load((ROOT / "config/facts.yaml").read_text())["merged_slices"]
     assert "3.6 pull request 3b" in merged and "3.6" not in merged
     for gap, _effect, closed in _gap_rows():
@@ -3406,9 +3519,9 @@ def test_limitations_says_a_stdin_tools_output_passes_no_scrub() -> None:
                    "Since M5-key-route two catalog profiles take their key on standard input, mcp-fuzz's `audience` "
                    "and mcp-call's `call_token`",
                    "searches each one's output for the token's raw bytes and withholds both streams on a hit",
-                   # The four profiles of the list below that are the sign-in tool's take it on the account route.
-                   "The sign-in tool's four profiles, current since the signin move, take a lab test account's "
-                   "sealed password the same way: `account` and `upgrade` take one, `swap` and `seed` take two, "
+                   # The five profiles of the list below that are the sign-in tool's take it on the account route.
+                   "The sign-in tool's five profiles take a lab test account's "
+                   "sealed password the same way: `account` and `upgrade` take one, and `swap`, `swaplist` and `seed` take two, "
                    "the owner's and the actor's. The run loop hands them on the account route beside the token "
                    "table, searching the tool's output for each password's raw bytes and withholding both streams on a hit"):
         assert phrase in effect, phrase
@@ -3419,17 +3532,33 @@ def test_limitations_says_a_stdin_tools_output_passes_no_scrub() -> None:
     assert len(profiles) > 1
     stdin = [path.relative_to(ROOT).as_posix() for path in profiles
              if isinstance(data := yaml.safe_load(path.read_text()), dict) and "credential_delivery" in data]
-    assert stdin == ["profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
+    assert stdin == ["profiles/cloud-audit/github-org.repositories.yaml", "profiles/cloud-audit/github-org.settings.yaml", "profiles/emulate/caldera-import.import.yaml", "profiles/emulate/invoke-atomic.run.yaml",
+                     "profiles/identity/jwt_tool.live.yaml", "profiles/identity/jwt_tool.offline.yaml",
+                     "profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
                      "profiles/web/playwright.variant.yaml", "profiles/web/playwright.workflow.yaml",
                      "profiles/web/signin.account.yaml", "profiles/web/signin.seed.yaml", "profiles/web/signin.swap.yaml",
                      "profiles/web/signin.swaplist.yaml",
                      "profiles/web/signin.upgrade.yaml"]
+    # The import profile's Caldera key, watched as it was and as JSON reads it back.
+    assert ("The caldera-import `import` profile takes a `caldera_key` account's API key the same way, on the account "
+            "route, and its output is searched for the whole key as it was, in another case, and as a JSON reader would read "
+            "it back") in effect
+    # The cloud reader's token, watched as the Caldera key is, and held back today.
+    assert ("The two github-org profiles, `settings` and `repositories`, take a "
+            "`cloud_token` account's token the same way, on the account route, and their output "
+            "is searched as the Caldera key's is; no such call goes out before the vault signer stands") in effect
+    # The emulate profile's SSH key, watched as stored and decoded.
+    assert ("The invoke-atomic `run` profile takes a test account's sealed SSH key the same way, on the "
+            "account route, and its output is searched for the key as stored and as the tool holds it, decoded") in effect
     adr = " ".join((ROOT / "docs" / "decisions" / "0043-credential-broker.md").read_text().split())
     assert "writes its standard output and standard error past no scrub" in adr
     osint_doc = " ".join((ROOT / "docs" / "tools" / "osint.md").read_text().split())
     assert "standard output and standard error pass no scrub" in osint_doc
-    assert ("Every source in this lane speaks HTTP; the two catalog profiles that take their key this way are "
-            "mcp-fuzz's audience and mcp-call's call_token ([mcp.md](mcp.md))." in osint_doc)
+    # jwt_tool's live and offline profiles are the third and fourth that take an operator's token;
+    # the sign-in tool's take a password.
+    assert ("Every source in this lane speaks HTTP; the four catalog profiles that take a token from a tool's key slot this way are "
+            "mcp-fuzz's audience and mcp-call's call_token ([mcp.md](mcp.md)) and jwt_tool's live and offline "
+            "([identity.md](identity.md)); the other profiles that name it take the credential of a test account the scope lists." in osint_doc)
     assert "No catalog tool takes its key this way yet" not in osint_doc
 
 
@@ -3626,12 +3755,97 @@ def test_decisions_0016_and_0039_note_slice_3_5_pull_request_2() -> None:
 # and cites a gate test of a tool still on the list.
 def test_the_grandfathered_row_no_longer_names_garak_mcp_scan_or_pyrit():
     gap, effect, closed_by = _row_with(_gap_rows(), "Grandfathered tools the gate allows")
-    assert effect.startswith("Four<!--fact:catalog_grandfathered--> current tools")
-    for name in ("garak", "mcp-scan", "PyRIT", "pyrit", "M5", "playwright", "M3b"):
+    # nuclei, jwt_tool, tshark and Zeek left the list with their profiles, so one tool is left.
+    assert effect.startswith("One<!--fact:catalog_grandfathered--> current tool ")
+    for name in ("garak", "mcp-scan", "PyRIT", "pyrit", "M5", "playwright", "M3b", "nuclei", "tshark", "Zeek", "zeek"):
         assert name not in closed_by, name
-    assert closed_by.startswith("M6 for jwt_tool, Metasploit, tshark and Zeek")
-    assert "`test_jwt_offline_is_analyze`" in effect
-    assert "\ntest_jwt_offline_is_analyze if " in (ROOT / "policy" / "gate_test.rego").read_text(encoding="utf-8")
+    # jwt_tool's key is off too.
+    assert closed_by.startswith("M6 for Metasploit")
+    assert "`test_exploit_with_signoff_allowed`" in effect and "for Metasploit" in effect
+    assert "\ntest_exploit_with_signoff_allowed if " in (ROOT / "policy" / "gate_test.rego").read_text(encoding="utf-8")
+
+
+def test_limitations_says_what_zeek_reads_of_a_tunnel_and_of_a_first_128_bytes_recording() -> None:
+    """Zeek's parse profile reads a stored recording with every tunnel analyzer off, so the probes of
+    2026-12-22 left three things for known-gaps: a tunnel carried straight on IP leaves no row,
+    one carried on UDP is a plain conn row by its port, and a first_128_bytes recording gives no TLS version or cipher.
+    Failed before: no row said any of the three."""
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "A tunnel carried straight on IP leaves no row")
+    for named in ("`zeek.parse`", "`Analyzer::disabled_analyzers`", "`containers/zeek/knight_rows.zeek`", "IPv4 in IPv4", "IPv6 in IPv4",
+                  "Generic Routing Encapsulation (GRE)", "no row at all", "nothing in the record says a tunnel was there",
+                  "`Tunnel::max_depth = 0`", "exit 41", "`READ_EXITS`", "The second Zeek probe of 2026-12-22"):
+        assert named in effect, named
+    assert closed.startswith("Not yet scheduled")
+    gap, effect, closed = _row_with(rows, "A tunnel carried on UDP is a plain connection row")
+    for named in ("User Datagram Protocol (UDP)", "VXLAN", "Geneve", "Teredo", "GRE over UDP", "`conn` row", "with no service",
+                  "nothing says it carries a network inside", "The second Zeek probe of 2026-12-22"):
+        assert named in effect, named
+    gap, effect, closed = _row_with(rows, "A `first_128_bytes` recording finds no weak TLS")
+    for named in ("the first Zeek probe of 2026-12-22", "no TLS version and no cipher", "whole packets", "`keep: full`", "consent"):
+        assert named in effect, named
+    assert closed.startswith("By design")
+    # What the rows say is what the script does: every tunnel analyzer off by name, and exit 41 for a connection in one.
+    script = (ROOT / "containers/zeek" / "knight_rows.zeek").read_text(encoding="utf-8")
+    off = script.split("redef Analyzer::disabled_analyzers += {", 1)[1].split("};", 1)[0]
+    assert sorted(re.findall(r"PacketAnalyzer::ANALYZER_(\w+)", off)) == ["AYIYA", "GENEVE", "GRE", "GTPV1", "IPTUNNEL", "TEREDO", "VXLAN"]
+    from knight import run
+
+    assert re.search(r"const tunnel_exit = (\d+) &redef;", script).group(1) == str(run.ZEEK_TUNNEL_EXIT) == "41"
+
+
+def test_known_gaps_says_zeeks_image_is_taken_by_its_digest_and_that_nobody_signed_it() -> None:
+    """Zeek's trust row pins no identity, and its line in supply.ORDERED holds the digest its lock names. The row says so, what a digest
+    does not show, and which part of the trust row nobody has checked."""
+    from knight import supply
+
+    gap, effect, closed = _row_with(_gap_rows(), "Zeek's image is taken by its digest, since Zeek signs none")
+    for named in ("`containers/zeek/tool.lock`", "`registry_digest`", "`ORDERED`", "by the maintainer's order of 2026-12-27", "takes that image and no other",
+                  "not who made it", "`registry-1.docker.io`", "`scripts/check_images_arch.py`", "`public.ecr.aws/zeek/zeek`", "was not read by Knight and is to be checked"):
+        assert named in effect, named
+    assert "build Zeek from its signed source" in closed
+    [row] = [row for row in supply.trust_rows() if row.tool == "zeek"]
+    assert "zeek" not in supply.NO_IDENTITY_EXEMPT and "zeek" in supply.ORDERED and supply.unfetchable(row) is None
+
+
+def test_no_page_says_the_install_refuses_nuclei_tshark_or_zeek() -> None:
+    from knight import supply
+
+    pages = {name: (ROOT / name).read_text(encoding="utf-8") for name in ("docs/engineering/known-gaps.md", "docs/tools/infra.md", "docs/tools/capture.md",
+                                                                          "docs/what-runs-today.md", "containers/zeek/README.md", "containers/nuclei/README.md")}
+    rows = {row.tool: row for row in supply.trust_rows()}
+    for tool in ("nuclei", "tshark", "zeek"):
+        assert supply.unfetchable(rows[tool]) is None
+        for name, text in pages.items():
+            assert f"refuses {tool}" not in text and f"{tool} is built and the install refuses it" not in text, (name, tool)
+
+
+def test_limitations_says_a_password_in_a_web_addresss_path_stays() -> None:
+    """The script prints a web address up to its first `?` and with no user and password before
+    its host, so only a password in the path itself is left, and the row says where it stays. Failed before: the script
+    printed the address whole, and no row said what of it is kept."""
+    gap, effect, closed = _row_with(_gap_rows(), "A password in the path of a web address stays in its hash")
+    for named in ("first `?`", "`user:password@`", "`uri_query`", "`zeek_v1` refuses", "the path itself", "`uri_sha256`",
+                  "sealed evidence", "`<hidden>`", "`web_address`", "an `@` anywhere", "`%2F` or `%3F`",
+                  "a path that held `%3F` reads as one with a query",
+                  "the hash of `<hidden>`, one constant for every hidden address, which says only that one stood there"):
+        assert named in effect, named
+    script = (ROOT / "containers/zeek" / "knight_rows.zeek").read_text(encoding="utf-8")
+    assert "row$uri = rec$uri;" not in script and "row$uri = web_address(rec$uri);" in script
+
+
+def test_limitations_says_zeeks_rows_are_taken_from_an_ethernet_recording_alone() -> None:
+    """A recording of a link type Zeek does not open read as nothing found, so the run loop takes
+    Zeek's rows only for a type a probe has shown, and the row says so and names the list. Failed before:
+    there was no such list and no such row."""
+    from knight import failure, run
+
+    gap, effect, closed = _row_with(_gap_rows(), "Zeek's rows are taken from an Ethernet recording alone")
+    for named in ("no row and no error", "nothing found", "link type", "Ethernet (1)", "`ZEEK_LINK_TYPES`", "`src/knight/run.py`",
+                  "the operator's", "never as the target's"):
+        assert named in effect, named
+    assert closed.startswith("Not yet scheduled") and run.ZEEK_LINK_TYPES == {1}
+    assert failure.OPERATOR not in failure.COUNTED
 
 
 # The pages once said the egress proxy was not built and the guard stood in for it. It is built for the profiles
@@ -3979,7 +4193,7 @@ def test_the_k_of_n_row_says_the_ai_lane_is_built_for_the_lab_assistant() -> Non
         "`garak_report_v1`",
         # Collect lists garak candidates from a done call's record whose origin names the endpoint, which
         # run.py writes once the call's parser has read its output (only then; a call that failed before its
-        # parser arm names none since fea63f1d), so a real chain lists them.
+        # parser arm names none), so a real chain lists them.
         "`knight findings` lists garak findings as candidates, found and not verified",
         "from a done garak call's record whose origin names the AI endpoint its call names",
         "the origin `src/knight/run.py` writes once its parser has read the call's output, so a real chain lists one",
@@ -4036,15 +4250,14 @@ def test_decisions_0016_notes_the_garak_family() -> None:
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
     # Twenty-four since M5 part 7 (7.3) added `platforms` (0016 note 7.6), the six-tool-parsers slice, M5 PR5 and PR6
     # added `exploits`, `content_discovery`, `mcp_fuzz` and `mcp_call`, M5 part 8 (8.3) added `channels`, and M3b pull
-    # request 4 added `callback`; M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`, so twenty-six; M6 PR1 (1.4)
+    # request 4 added `callback`; M5 PR2 added `canary_plant` and `pyrit`, so twenty-six; M6 PR1 (1.4)
     # added `atomic_runs` and M3b part 3 `api_definitions`, so twenty-eight; M3b part 5 added `signin`, so
     # twenty-nine; then came `confirm`, so thirty; M3b part 17 added `api_map`, so thirty-one;
     # M3b part 6 added `swap`, so thirty-two; M3b part 14 added `smugglex`, so thirty-three; M3b part 14
     # added `wcvs`, so thirty-four; then came `seed`, so thirty-five; M3b part 10
-    # added `upgrade`, so thirty-six; the crawl added `stealth`, and the workflow map `workflow`, so
-    # thirty-eight, and nuclei's `detect` `nuclei`, so thirty-nine; the parameter finder added `param_finder`, so forty;
-    # milestone M7 added `section_names` and `pe_resources`, `ghidra` and `rea`, so forty-four.
-    assert len(corpus) == 45 and "garak" in corpus and families <= set(corpus), corpus
+    # added `upgrade`, so thirty-six; re-identify, Ghidra and REA four more, so forty; the disguised crawl, the signed-in map and the parameter finder three, so forty-three; and the ten of Caldera, nuclei, jwt_tool, the capture
+    # lane, the cloud lane, the directory reader and the sign-in walk, so fifty-three; and `rea_pieces`, so fifty-four.
+    assert len(corpus) == 54 and "garak" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4547,16 +4760,14 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
     # Fourteen when this note was written; later notes add `falco` (2026-11-11), `garak` (2026-11-12) and
     # `tool_descriptions` (2026-11-13), then `exploits` and `content_discovery` (2026-11-17) on the six-tool-parsers
     # slice, `mcp_fuzz` on M5 PR5, `mcp_call` on M5 PR6, `platforms` on M5 part 7 (7.3) and `channels` on M5 part 8
-    # (8.3), and M3b pull request 4 `callback`, so twenty four merged, and `canary_plant` and `pyrit` on M5 PR2 (2.2b
-    # and 2.6), so twenty six, and `atomic_runs` on M6 PR1 (1.4) and `api_definitions` on M3b part 3 (2026-12-02), so
+    # (8.3), and milestone M3b `callback`, so twenty four merged, and `canary_plant` and `pyrit` on milestone M5, so
+    # twenty six, and `atomic_runs` on milestone M6 and `api_definitions` on M3b (2026-12-02), so
     # twenty eight, and `signin` on M3b part 5, so twenty nine, and `confirm`, so thirty,
     # `api_map` on M3b part 17, so thirty one, `swap` on M3b part 6, so
     # thirty two, `smugglex` on M3b part 14, so thirty three, `wcvs` on M3b part 14, so thirty four,
-    # `seed`, so thirty five, and `upgrade` on milestone M3b, so thirty six, and
-    # `section_names` and `pe_resources` on milestone M7, so thirty eight, and `ghidra` on
-    # milestone M7 too, so thirty nine, and `rea` on milestone M7, so forty, and `stealth`, `workflow` and
-    # nuclei's `nuclei`, so forty three, `param_finder`, so forty four, and `rea_pieces`, so forty five.
-    assert len(corpus) == 45, corpus
+    # `seed`, so thirty five, `upgrade` on M3b, so thirty six, and with
+    # the five of the re lane and the thirteen of the other lanes, so fifty-four.
+    assert len(corpus) == 54, corpus
     for name, family in NOVEMBER_FIXTURE_ONLY.items():
         assert parsers.REGISTRY[name].family == family
         assert family in corpus, family
@@ -4749,7 +4960,7 @@ def test_limitations_and_decision_0016_name_the_two_added_signals():
         "the schema_too_deep signal",
         "with the duplicate_name signal",
         "one finding with every description hash seen",
-        "the closed set of signal words grows from seven to nine",
+        "the closed set holds nine signal words",
     ):
         assert phrase in effect, phrase
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
@@ -4769,15 +4980,14 @@ def test_decisions_0016_notes_the_tool_descriptions_family() -> None:
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
     # Twenty-four since M5 part 7 (7.3) added `platforms`, the tool-parser slices added `exploits`,
     # `content_discovery`, `mcp_fuzz` and `mcp_call`, M5 part 8 (8.3) added `channels`, and M3b pull request 4 added
-    # `callback`; M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`, so twenty-six; M6 PR1 (1.4) added
+    # `callback`; M5 PR2 added `canary_plant` and `pyrit`, so twenty-six; M6 PR1 (1.4) added
     # `atomic_runs` and M3b part 3 `api_definitions`, so twenty-eight; M3b part 5 added `signin`, so
     # twenty-nine; then came `confirm`, so thirty; M3b part 17 added `api_map`, so thirty-one;
     # M3b part 6 added `swap`, so thirty-two; M3b part 14 added `smugglex`, so thirty-three; M3b part 14
     # added `wcvs`, so thirty-four; then came `seed`, so thirty-five; M3b part 10
-    # added `upgrade`, so thirty-six; the crawl added `stealth`, and the workflow map `workflow`, so
-    # thirty-eight, and nuclei's `detect` `nuclei`, so thirty-nine; the parameter finder added `param_finder`, so forty;
-    # milestone M7 added `section_names` and `pe_resources`, `ghidra` and `rea`, so forty-four.
-    assert len(corpus) == 45 and "tool_descriptions" in corpus and families <= set(corpus), corpus
+    # added `upgrade`, so thirty-six; re-identify, Ghidra and REA four more, so forty; the disguised crawl, the signed-in map and the parameter finder three, so forty-three; and the ten of Caldera, nuclei, jwt_tool, the capture
+    # lane, the cloud lane, the directory reader and the sign-in walk, so fifty-three; and `rea_pieces`, so fifty-four.
+    assert len(corpus) == 54 and "tool_descriptions" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4939,9 +5149,9 @@ def test_known_gaps_says_a_zap_baseline_that_reaches_nothing_fails_with_exit_4_a
     assert 4 not in run.DOCKER_EXITS
     # The reason moved into _exit_reason; a memory kill is the memory verdict's now (OOM-FC), so _exit_reason
     # names only the exit, with no memory kill recorded there: an exit 4 reads as the number alone.
-    assert 'return f"tool exited with {code}{hint}", failed' in (ROOT / "src" / "knight" / "run.py").read_text()
+    assert 'or f"tool exited with {code}{hint}", failed' in (ROOT / "src" / "knight" / "run.py").read_text()
     assert run._exit_reason(4, None, {}, None, {}) == ("tool exited with 4", "tool_exit")
-    assert 'return f"tool exited with {code}{hint}", failed' in (ROOT / "src" / "knight" / "run.py").read_text()
+    assert 'or f"tool exited with {code}{hint}", failed' in (ROOT / "src" / "knight" / "run.py").read_text()
     assert "result.reasons = [reason]" in (ROOT / "src" / "knight" / "run.py").read_text()
     # Section 7 gives a failed call its failure word and its class, tool for every exit that is no docker exit, and
     # never its reason, so exit 2, 3 and 4 read alike there. A docker run exit (125 to 127) is
@@ -5013,9 +5223,10 @@ def test_decisions_0016_notes_the_falco_family() -> None:
     # `content_discovery`, `mcp_fuzz`, `mcp_call`, `platforms`, `channels`, `callback`, `canary_plant`, `pyrit`,
     # `atomic_runs`, `api_definitions`, `signin`, `confirm`,
     # `api_map`, `swap`, `smugglex` and `wcvs`, `seed`,
-    # `upgrade`, `stealth` and `workflow`, `nuclei` with nuclei's `detect`, `param_finder`, `section_names` and `pe_resources`,
-    # `ghidra`, and `rea`, so forty-four now.
-    assert len(corpus) == 45 and "falco" in corpus, corpus
+    # `upgrade`, `stealth`, `workflow`, `param_finder`, `section_names` and `pe_resources`, `ghidra`, and
+    # `rea` with `rea_pieces`, `caldera`, `nuclei`, `jwt_tool` and `captures` and `zeek`,
+    # the cloud lane's three, and `directory_paths` and `oidcflow`, so fifty-four now.
+    assert len(corpus) == 54 and "falco" in corpus, corpus
     assert parsers.REGISTRY["falco_json_v1"].family == "falco"
     for phrase in (
         "adds a fifteenth family",
@@ -5049,7 +5260,7 @@ def test_decisions_0016_notes_the_exploits_and_content_discovery_families() -> N
     corpus = sorted(
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
-    assert len(corpus) == 45 and {"exploits", "content_discovery"} <= set(corpus), corpus
+    assert len(corpus) == 54 and {"exploits", "content_discovery"} <= set(corpus), corpus
     assert parsers.REGISTRY["sqlmap_json_v1"].family == "exploits"
     assert parsers.REGISTRY["ffuf_json_v1"].family == "content_discovery"
     for phrase in (
@@ -5449,9 +5660,11 @@ def test_limitations_says_a_get_cannot_show_an_mcp_endpoint_without_authenticati
 
 def test_scout_md_says_the_agents_lab_is_tested_in_the_unit_suite_and_by_the_live_test_in_lab_4() -> None:
     """The responders are driven in process and the compose services are read as a file. The
-    probe's live test starts the `agents` profile in the `lab-2` job and removes its services itself,
-    and no workflow line starts the profile. So the Lab paragraph says how far it is tested, as the roadmap note does,
-    and does not say plainly that the command starts six responders."""
+    probe's live test starts the `agents` profile in its lab job and removes its services itself, and
+    no workflow line starts the profile. So the Lab paragraph says how far it is tested, as the roadmap note does, and
+    does not say plainly that the command starts six responders. The module ran in the `lab-2` job, then in `lab`, and
+    now runs in `lab-3`: the paragraph
+    names that job, and the workflow runs it there alone."""
     [lab] = [p for p in _agent_probe_section().split("\n\n") if p.startswith("**Lab.**")]
     for phrase in (
         "`knight lab up --agents`",
@@ -5468,7 +5681,10 @@ def test_scout_md_says_the_agents_lab_is_tested_in_the_unit_suite_and_by_the_liv
     # The live module is on the lab-4 job's list, and the workflow names the profile only to take it down: the module's
     # own fixture starts it (tests/livelab.py agents_profile).
     assert "lab up --agents" not in workflow
-    assert "tests/live/test_m5_agents_live.py" in workflow
+    jobs = yaml.safe_load(workflow)["jobs"]
+    running = sorted(name for name, job in jobs.items() if name.startswith("lab") and any(
+        "tests/live/test_m5_agents_live.py" in str(step.get("run", "")) for step in job.get("steps", [])))
+    assert running == ["lab-4"], running
     assert all(" down " in line for line in workflow.splitlines() if "--profile agents" in line)
 
 
@@ -5582,7 +5798,7 @@ def test_decisions_0016_notes_the_platforms_family() -> None:
 
     assert parsers.REGISTRY["agent_platform_v1"].family == "platforms"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 45 and "platforms" in corpus, corpus
+    assert len(corpus) == 54 and "platforms" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -5607,40 +5823,145 @@ def test_decisions_0016_notes_the_platforms_family() -> None:
         assert phrase in note, f"the ADR 0016 note of 2026-11-20 does not say {phrase!r}"
 
 
-# --- nuclei's detect: what it does not do yet -----------------------------------------------------
+# --- The idle nuclei image folder and Knight's template set ----------------------------------
+# Each test below failed before for want of its text. The docs say plainly that the
+# what of the image and the template set has run and what has not. The folder builds nuclei from source under its lock
+# and a trust
+# row of kind gosumdb. nuclei has its three profile files and the
+# catalog no longer grandfathers it, so knight run runs a call the gate allows. Each set ran once in the image, with
+# no network, against a listener in its own container, and the docs say what ran.
+# The profiles name nuclei_jsonl_v1, whose matches a call files in their own field, and findings are made of them. The
+# lab has its infra profile, whose two Grafanas the accepted image ran each set
+# against once, outside knight run; the rebuilt image has not run against them, and no call has
+# run a set against the lab, and Knight's templates send only the table's rows that name a platform or read its
+# version.
+NUCLEI_NO_LAB = (
+    "kind `gosumdb`",
+    "tool freshness job, which is switched off in this repository for now, builds",
+    "`knight run` runs a nuclei call the gate allows",
+    "`nuclei_jsonl_v1`, so a call files nuclei's matches in its run record, in a field of their own, `nuclei_matches`, never as assets",
+    "A template that matched at an origin is a finding of the infra lane",
+    "the accepted image ran each set once against its two Grafanas, each on a private network as the profile runs it, "
+    "directly in the image with a call's flags, outside `knight run`",
+    "the rebuilt image, with the templates as they stand here, has not run against them, "
+    "and no call has run a set against the lab",
+    "Before that, each set ran once in the image, with no network,",
+    "a listener on the container's own loopback",
+    "no update-check, telemetry or template-key behavior of the pinned release has been observed",
+    "one GET-only template per platform",
+    "`AGENT_PLATFORMS`",
+    "that names its platform or reads its version",
+    "redirects off",
+)
 
 
-def test_known_gaps_says_how_far_nucleis_detect_goes() -> None:
-    """One Known gaps row: no real service has answered it, a match makes no finding, and the two sets that do more than look
-    are planned. The facts it states are checked here too, so the row moves when they do."""
-    from knight import parse, tools
+def test_limitations_says_the_nuclei_profiles_run_on_a_call_and_each_set_ran_once_in_its_image_with_no_network() -> None:
+    """One Known gaps row for the nuclei folder, its templates and its profiles: what they are, that knight run runs a
+    call the gate allows and makes findings of its matches, and what the one run of each set in the image sent, with no
+    lab service to answer it. The facts it states are checked here too, so the row moves when they do."""
+    from knight import parse, profile, tools
 
-    _, effect, closed = _row_with(_gap_rows(), "nuclei's `detect` has met no real service yet")
-    for phrase in ("seven reviewed templates against one port, 14 requests at most", "`nuclei_matches`", "No service of the bundled lab has answered it",
-                   "A match makes no finding", "`knight verify` does not check it", "no section of the report reads it", "Section 7 of the report reads the call's count alone",
-                   "`planned_profiles`",
-                   "`knight run` refuses both", "a filter that answers every address alike", "fails as turned away (`parse.nuclei_answered`)",
-                   "the image holds none of their templates", "Knight runs seven, which recognize a product and test for no hole"):
+    gap, effect, closed = _row_with(_gap_rows(), "no lab service has answered one yet")
+    # What the screen's second half cannot see, and who looks instead. Failed before: the
+    # row said a person reads a template before a call of its set is signed, and no call of detect is ever signed.
+    assert ("refuses one that changes something, takes a secret, runs a command or cannot be told, but it goes by the template's words: "
+            "a plain request that changes something on the target under an innocent address reads to it as a look, so a person "
+            "reads each template before it joins a set, and no call of the `detect` set is ever signed") in effect
+    assert "before a call of its set is signed" not in effect
+    assert gap == "The nuclei profiles run on a call, and no lab service has answered one yet"
+    for phrase in (*NUCLEI_NO_LAB, "its trust row in `config/supply/trust.yaml`",
+                   "`knight tools install` builds its image with the other third-party tools",
+                   "`tests/test_nuclei_folder.py`", "`tests/test_nuclei_templates.py`", "`containers/nuclei/README.md`",
+                   "`profile.NUCLEI_SETS`", "the seccomp profile `nuclei`", "`autonomy.allow_never_auto`",
+                   "nuclei loaded 7 templates from the detect set, Grafana's detect template and Knight's six, and 1 "
+                   "each from default-logins and kev-verify", "the 20 GET requests the detect set held at that time (it holds 14 today) one at a time",
+                   "default-logins' 2 `POST /login` at once", "kev-verify's 1300 GET requests, 4 for each of the "
+                   "wordlist's 325 plugin ids and none outside it, at most 50 open at once", "each run ending with no finding",
+                   "`parse.nuclei_check` fails the call as the parser's on any other",
+                   "Later the image ran again with no network, six times against a listener on its own loopback "
+                   "that answered as Grafana, Ollama, Flowise or nothing", "`tests/fixtures/nuclei/`",
+                   "no lab service or real product answered it", "12 of its 18",
+                   "a reply that held it elsewhere and nothing at the path it reads would report an empty version"):
         assert phrase in effect, phrase
-    assert closed.startswith("A live run against a service of the lab")
-    assert list(parse.NUCLEI_TEMPLATES) == ["detect"] and len(parse.NUCLEI_TEMPLATES["detect"]) == 7 and parse.NUCLEI_REQUESTS["detect"] == 14
-    entry = tools.catalog()["nuclei"]
-    assert entry["planned_profiles"] == ["default-logins", "kev-verify"] and "grandfathered" not in entry
-    assert [p.name for p in (ROOT / "profiles").rglob("*nuclei*")] == ["nuclei.detect.yaml"]
-    source = "".join((ROOT / "src" / "knight" / name).read_text(encoding="utf-8") for name in ("report.py", "findings.py", "verifier.py"))
-    # The report reads a nuclei call's count, through asked.py, and none of its matches.
-    assert "nuclei_matches" not in source and "nuclei_jsonl_v1" not in source and "asked.nuclei_left" in source
+    # The counts the run gave, as the sets held them at that run: a request for each path of the detect set, one for
+    # each pitchfork pair of default-logins, and one for each raw request and wordlist line of kev-verify, 50 threads at
+    # most. The detect set sent 20 then; now it holds 14, Knight's templates sending 12 of the table's 18
+    # rows.
+    sets = ROOT / "containers/nuclei" / "templates"
+    found = {name: sorted((sets / name).rglob("*.yaml")) for name in profile.NUCLEI_SETS}
+    assert {name: len(paths) for name, paths in found.items()} == {"detect": 7, "default-logins": 1, "kev-verify": 1}
+    detect = [r for path in found["detect"] for r in yaml.safe_load(path.read_text(encoding="utf-8"))["http"]]
+    assert sum(len(r["path"]) for r in detect) == 14 and {r["method"] for r in detect} == {"GET"}
+    knight_rows = [r for path in found["detect"] if path.parent.name == "knight" for r in yaml.safe_load(path.read_text(encoding="utf-8"))["http"]]
+    assert len(knight_rows) == 12 and sum(len(p.paths) for p in parse.AGENT_PLATFORMS) == 18
+    (login,) = yaml.safe_load(found["default-logins"][0].read_text(encoding="utf-8"))["http"]
+    assert (len(login["raw"]), login["attack"], [len(v) for v in login["payloads"].values()]) == (1, "pitchfork", [2, 2])
+    (kev,) = yaml.safe_load(found["kev-verify"][0].read_text(encoding="utf-8"))["http"]
+    words = [w for w in (sets / "kev-verify" / kev["payloads"]["pluginSlug"]).read_text(encoding="utf-8").splitlines() if w.strip()]
+    assert (len(kev["raw"]), len(words), kev["threads"]) == (4, 325, 50)
+    # What gave the run its order: the wrapper runs one template at a time on one host (-c 1 -bs 1),
+    # no detect request asks threads, and default-logins' asks none either, so nuclei sends its pair together; and each
+    # request is of the method the row says.
+    assert '"-c", "1", "-bs", "1"' in (ROOT / "containers/nuclei" / "scan.py").read_text(encoding="utf-8")
+    assert all("threads" not in r for r in detect) and "threads" not in login
+    assert login["raw"][0].startswith("POST /login HTTP/1.1\n") and all(raw.startswith("GET /") for raw in kev["raw"])
+    assert closed == ("A run of the rebuilt image's sets against the lab's infra profile, and the exit test of milestone M6, "
+                      "which runs them through `knight run` behind the egress guard")
+    # A later run of the image: the six outputs it printed are the parser's fixtures, each named for its set and
+    # the service the listener played.
+    recorded = sorted(p.name for p in (ROOT / "tests" / "fixtures" / "nuclei").glob("*.jsonl"))
+    assert recorded == ["default-logins-grafana.jsonl", "detect-flowise.jsonl", "detect-grafana.jsonl", "detect-none.jsonl",
+                        "detect-ollama.jsonl", "kev-verify-grafana.jsonl"]
+    folder = ROOT / "containers/nuclei"
+    assert (folder / supply.LOCK).is_file() and {row.tool: row.kind for row in supply.trust_rows()}["nuclei"] == "gosumdb"
+    # The consent screen lists nuclei, the install takes it, and knight run takes a call.
+    assert "nuclei" in [t["tool"] for t in supply.screen(ROOT).tools]
+    assert "grandfathered" not in tools.catalog()["nuclei"]
+    knight_set = folder / "templates" / "detect" / "knight"
+    assert sorted(p.stem for p in knight_set.glob("*.yaml")) == sorted(p.id for p in parse.AGENT_PLATFORMS)
+    assert supply._digest_bases(folder) == []
+    files = sorted((ROOT / "profiles").rglob("*nuclei*"))
+    assert [p.name for p in files] == ["nuclei.default-logins.yaml", "nuclei.detect.yaml", "nuclei.kev-verify.yaml"]
+    for path in files:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert data["parser"] == "nuclei_jsonl_v1" and data["seccomp"] == "nuclei", path
 
 
-def test_the_infra_page_says_what_detect_asks_and_when_it_says_less_than_it_seems() -> None:
-    text = (ROOT / "docs" / "tools" / "infra.md").read_text(encoding="utf-8")
-    for phrase in ("**Knight runs one job in this lane: nuclei's `detect`, which recognizes seven services.**", "It looks for no hole, and signs in nowhere",
-                   "the call fails as turned away", "nuclei checks no certificate", "`knight-nuclei (authorized security test)`", "no service of the practice lab has answered it yet", "Up to 14 GET requests",
-                   "nuclei fetches nothing", "It never reads as \"nothing found\"", "A match makes no finding"):
-        assert phrase in text, phrase
-    scout = (ROOT / "docs" / "tools" / "scout.md").read_text(encoding="utf-8")
-    assert "\n### nuclei templates for agent platforms\n" in scout and "infra.md#nuclei-detect" in scout
+def test_scout_md_says_the_nuclei_set_is_the_detect_profiles_ran_in_its_image_with_no_network_and_never_yet_against_the_lab() -> None:
+    """scout.md has a section of its own for the set, after the agent probe's, which still names no nuclei. Its heading
+    said the set was run by a detect call, which reads as if a call had run, and then that it
+    ran once in its image, which the four runs for the parser's fixtures made false."""
+    text = (ROOT / "docs" / "tools" / "scout.md").read_text()
+    heading = "\n### nuclei templates for agent platforms (the detect profile's set, run in its image with no network, never yet against the lab)\n"
+    assert heading in text and text.index("\n### agent-probe\n") < text.index(heading)
+    section = re.split(r"\n#{2,3} ", text.split(heading, 1)[1], maxsplit=1)[0]
+    for phrase in (*NUCLEI_NO_LAB, "`containers/nuclei/templates/detect/knight/`", "`tests/test_nuclei_templates.py`",
+                   "`knight tools install` builds its image with the other third-party tools",
+                   "nuclei loaded Knight's six templates with Grafana's detect template, and their 20 GET requests went "
+                   "out one at a time", "The sets run against the lab once the rebuilt image exists, "
+                   "and through `knight run` in the exit test of milestone M6",
+                   "In a later run the image ran the set four times more, with no network, against a listener on its own "
+                   "loopback that answered as Grafana, Ollama, Flowise or nothing", "`tests/fixtures/nuclei/`"):
+        assert phrase in section, phrase
+    # The four runs are the detect set's own fixtures.
+    assert sorted(p.name for p in (ROOT / "tests" / "fixtures" / "nuclei").glob("detect-*.jsonl")) == [
+        "detect-flowise.jsonl", "detect-grafana.jsonl", "detect-none.jsonl", "detect-ollama.jsonl"]
     assert "nuclei" not in _agent_probe_section().lower()
+
+
+def test_seccomp_readme_says_each_nuclei_set_ran_once_under_its_profile_and_never_yet_against_the_lab() -> None:
+    """The docs say what ran. sandbox/seccomp/README.md's nuclei section said nothing had run the image under
+    its profile, or at all; each set ran once in the image under it, with no network."""
+    text = (ROOT / "sandbox/seccomp" / "README.md").read_text()
+    section = " ".join(text.split("\n## nuclei\n", 1)[1].split())
+    assert "Nothing has run the image" not in section
+    for phrase in ("Each set ran once in the image under this profile, as user 65534 "
+                   "with no capability and no network", "nuclei listed each set's templates",
+                   "the wrapper's fixed command sent every request its set holds to a listener in the container",
+                   "The accepted image ran each set once under it against the two Grafanas of the lab's "
+                   "infra profile, each on a private network, outside `knight run`",
+                   "the rebuilt image has not run against the lab under it yet"):
+        assert phrase in section, phrase
 
 
 # --- The rule sets ai-1 and mcp-1 ------------------------------------------------------------------
@@ -5685,9 +6006,10 @@ def test_limitations_says_the_advisor_runs_under_web_1_alone() -> None:
     others = sorted(set(rules.RULE_SETS) - {"web-1"})
     assert set(AGENT_SETS) < set(others)
     for id in others:
+        # The sets of the emulate lane plan an adversary profile's steps, so the call names one, as knight plan --emulate does.
         with pytest.raises(plan.PlanError) as refused:
             plan.make("lab-001", Path("unread.yaml"), Path("unread.pub"), advise=lambda recorded: ({}, []), rules=id,
-                      verification={} if id == plan.VERIFY_RULES else None)
+                      verification={} if id == plan.VERIFY_RULES else None, emulate="unread" if id in plan.EMULATION_RULES else None)
         assert str(refused.value) == plan.advisor_refused(id)
 
 
@@ -5752,7 +6074,7 @@ def test_decisions_0016_notes_the_channels_family() -> None:
     files, every one of which a suite module loads; what channel_plan measures, its ten stand-ins, and the run leg.
     The record stays proposed."""
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 45 and "channels" in corpus, corpus
+    assert len(corpus) == 54 and "channels" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     stand_ins = re.findall(r"(?m)^def (test_a_stand_in_\w+|test_an_operator_that_changes_nothing\w*)\(", (ROOT / "tests" / "injection" / "test_channels.py").read_text())
@@ -5798,18 +6120,15 @@ def test_decisions_0016_notes_the_channels_family() -> None:
 
 
 def test_decisions_0016_notes_the_callback_family() -> None:
-    """Decision 0016 carries a dated note of M3b pull request 4: the suite loads twenty-four families on this tree,
+    """Decision 0016 carries a dated note on the callback family: the suite loads twenty-four families on this tree,
     counted as the corpus files, every one of which a suite module loads; callback_v1 is a sensor parser the verifier
     reads, and the listener's reduction keeps no caller text. The record stays proposed."""
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    # Twenty-six since M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`, and thirty
-    # since `atomic_runs`, `api_definitions`, `signin` and `confirm`, thirty-one since M3b part 17's `api_map`,
-    # thirty-two since M3b part 6's `swap`, thirty-four since M3b part 14's `smugglex` and `wcvs`, and thirty-five since `seed`,
-    # and thirty-six since milestone M3b's `upgrade`, and thirty-eight since milestone M7's `section_names` and
-    # `pe_resources`, and thirty-nine since milestone M7's `ghidra`, and forty since REA's `rea`, and forty-three since `stealth`,
-    # `workflow` and nuclei's `nuclei`, and forty-four since `param_finder`; the dated note keeps the
+    # Twenty-six with `canary_plant` and `pyrit`, thirty with `atomic_runs`, `api_definitions`, `signin` and `confirm`,
+    # thirty-six with `api_map`, `swap`, `smugglex`, `wcvs`, `seed` and `upgrade`, forty with the
+    # four of the re lane, and fifty with the ten of the other lanes; the dated note keeps the
     # twenty-four it counted.
-    assert len(corpus) == 45 and "callback" in corpus, corpus
+    assert len(corpus) == 54 and "callback" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
@@ -5931,7 +6250,7 @@ def test_limitations_names_each_field_the_loot_scrub_reads_and_every_one_it_does
 
 # --- What the MCP fuzz harness is and what it does not test ---------------------------------------------
 # The tests below failed before the pages were written: no Known gaps row, no section of docs/tools/mcp.md and no
-# threat model row said what mcp-fuzz is or what it leaves untested, and config/facts.yaml named no M5 pull request 5.
+# threat model row said what mcp-fuzz is or what it leaves untested, and config/facts.yaml did not name its slice.
 
 FUZZ_CLIENT = ROOT / "containers/mcpfuzz" / "client.py"
 FUZZ_CHECKS = ROOT / "containers/mcpfuzz" / "checks.py"
@@ -6063,21 +6382,21 @@ def test_limitations_says_the_audience_check_trusts_the_operator_and_runs_with_t
                    "The frame's token is sent only when the control was refused (401 or 403)",
                    "`audience_enforced` is `error` with `control`, no status and no hash, the token is not sent, and "
                    "the query check is handed none",
-                   "The three requests are `initialize`, where the plan's decision 9 named `tools/list`",
-                   "is refused with 400 by a server that takes the token, as ledgerline does",
+                   "The three requests are `initialize`: a `tools/list` sent with no session id",
+                   "is refused with 400 by a server that takes the token, as the lab's ledgerline does",
                    "`initialize` needs no session, so its status answers for the token alone",
                    "never a token made for the server itself",
                    "nothing of whether it takes its own",
                    "The audience the token was made for is what the operator declares",
                    "never verifies it",
-                   "Since M5-key-route the `audience` profile has its file and runs under a signed approval",
+                   "The `audience` profile has its file and runs under a signed approval",
                    "the client holds the token in its own memory for the call",
                    "decision 0043 item 11", "a promise Knight cannot check inside the tool"):
         assert phrase.casefold() in effect.casefold(), phrase
     assert "planned_profiles" not in effect and "no audience call runs" not in effect
 
     # A signed scope that names credential_use under autonomy.allow_never_auto lifts the effect for the audience call
-    # as for jwt_tool's live and nuclei's default-logins profiles, so no row says the signature alone keeps it.
+    # as for jwt_tool's live profile, so no row says the signature alone keeps it.
     lifted = "unless the signed scope names credential_use under autonomy.allow_never_auto, which then also lifts it"
     safety = next(line for line in (ROOT / "docs" / "SAFETY.md").read_text(encoding="utf-8").splitlines()
                   if line.startswith("| `mcp-fuzz.audience` |"))
@@ -6103,7 +6422,7 @@ def test_limitations_says_the_audience_check_trusts_the_operator_and_runs_with_t
             in tested), tested
     for text in (effect, safety, *mcp_rows, passthrough, catalog["notes"]):
         assert lifted in text.replace("`", ""), text
-        assert "jwt_tool's live and nuclei's default-logins profiles" in text.replace("`", ""), text
+        assert "jwt_tool's live profile" in text.replace("`", ""), text
     rego = (ROOT / "policy" / "gate_mcp_fuzz_test.rego").read_text(encoding="utf-8")
     assert ("\ntest_a_scope_that_names_credential_use_under_allow_never_auto_lets_the_audience_call_run_unsigned if {"
             in rego)
@@ -6613,7 +6932,7 @@ def test_limitations_says_each_fuzz_type_is_verified_by_a_fresh_run_and_an_obser
         assert phrase in decides, phrase
     assert ("This holds for an `mcp.origin_not_validated` finding, judged on one fresh mcp-fuzz origin run of the same server "
             "(`src/knight/verify/mcp_fuzz.py` `judge_origin`)") in decides, decides
-    # A rug pull is judged on three fresh runs (Y6) and an audience finding is never dropped (Y5).
+    # A rug pull is judged on three fresh runs and an audience finding is never dropped.
     assert ("for an internal authorization server finding, judged on one fresh authorization run (`judge_internal`): a server "
             "whose metadata document names no internal authorization server gets its finding dropped") in decides, decides
     assert ("and for a rug pull, judged on three fresh definitions runs of one knight verify (`judge_rug_pull`, `RUG_RUNS`): a "
@@ -6701,7 +7020,7 @@ def test_the_mcp_doc_names_each_check_word_the_parser_declares() -> None:
 
 def test_the_mcp_doc_describes_the_fuzz_harness_as_built() -> None:
     """Plan 5.10: the status line, the four profiles and their classes, the audience signature and why it departs from
-    the design line, the token route as ruled, the garbage control, the lab names and what M5-key-route brings."""
+    the design line, the token route, the garbage control, the lab names and what M5-key-route brings."""
     text = (ROOT / "docs" / "tools" / "mcp.md").read_text(encoding="utf-8")
     status = text.splitlines()[2]
     assert status.startswith("What runs today: ") and "`mcp-fuzz`" in status and "`mcp-call`" in status and "proposed" in status
@@ -6723,7 +7042,7 @@ def test_the_mcp_doc_describes_the_fuzz_harness_as_built() -> None:
 
 def test_the_threat_model_rows_for_mcp_name_this_part_and_the_key_route() -> None:
     """Section 4.5 holds a row each for tool poisoning, the rug pull, request forgery through discovery
-    metadata and token passthrough, each naming M5 part 5, the token row M5-key-route, and every test it names exists.
+    metadata and token passthrough, each naming the milestone part they came with, the token row M5-key-route, and every test it names exists.
     Since M5-key-route's audience half the token row says the route is built and cites a key route test too."""
     threat = (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8")
     lanes = threat.split("### 4.5 Lane containers", 1)[1].split("\n### ", 1)[0]
@@ -6768,7 +7087,7 @@ def test_limitations_names_the_mcp_call_family_and_says_no_reply_text_is_kept():
     for phrase in ("`mcp_call_v1`", "`mcp_call`", "`mcp_fuzz`", "twenty one", "tests/injection/corpus/mcp_call.yaml"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 45 and "mcp_call" in corpus, corpus
+    assert len(corpus) == 54 and "mcp_call" in corpus, corpus
 
 
 # canary_plant_v1 joins the registry with the family canary_plant. The test below failed before its fix:
@@ -6791,7 +7110,7 @@ def test_limitations_names_the_canary_plant_family_and_says_no_marker_or_reply_t
                    "`parse.canary_plant_check`"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 45 and "canary_plant" in corpus, corpus
+    assert len(corpus) == 54 and "canary_plant" in corpus, corpus
 
 
 # pyrit_attack_v1 joins the registry with the family pyrit. The test below failed before its fix: the row
@@ -6815,11 +7134,11 @@ def test_limitations_names_the_pyrit_family_and_says_no_turn_text_or_marker_is_k
     ):
         assert phrase in effect, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 45 and "pyrit" in corpus, corpus
+    assert len(corpus) == 54 and "pyrit" in corpus, corpus
 
 
 # --- The limits of mcp-call, and the docs say what it runs ----------------------------------
-# Each test below failed before 6.5: no Known gaps row named these limits, docs/tools/mcp.md still called mcp-call
+# Each test below failed before: no Known gaps row named these limits, docs/tools/mcp.md still called mcp-call
 # proposed, the threat doc and the roadmap held no note of it and config/facts.yaml did not list the pull request.
 MCP_CALL_TOOL_TESTS = ROOT / "tests" / "test_mcp_call_tool.py"
 MCP_CALL_PROFILE_TESTS = ROOT / "tests" / "test_mcp_call_profiles.py"
@@ -6880,8 +7199,8 @@ def test_the_mcp_call_canary_count_is_named_the_servers_word_until_its_hashes_me
     assert re.search(r'(?m)^MARKER = re\.compile\(rb"knight-ai-canary-\[0-9a-f\]\{24\}"\)', client), "the marker shape moved"
     live = (ROOT / "tests" / "live" / "test_m5_exit.py").read_text(encoding="utf-8")
     assert 'hashlib.sha256("".join(union).encode("ascii")).hexdigest() == reach["canary_ids_sha256"]' in live
-    # No module of the harness reads the MCP call client's hit hashes, so none compares them with a planted set. Since
-    # M5 PR2 2.6 the ai judge reads PyRIT's, once, and only from one run of the finding's PyRIT attack.
+    # No module of the harness reads the MCP call client's hit hashes, so none compares them with a planted set. The
+    # ai judge reads PyRIT's, once, and only from one run of the finding's PyRIT attack.
     # The graph reads PyRIT's too, once, from the records of a PyRIT call's `pyrit_turns` alone (graph._runs).
     src = ROOT / "src" / "knight"
     assert [p.relative_to(src).as_posix() for p in sorted(src.rglob("*.py")) if "hit_hashes" in p.read_text(encoding="utf-8")
@@ -6915,9 +7234,10 @@ def test_limitations_names_the_mcp_call_limits_and_the_stdin_token_path() -> Non
     M5-key-route K4 off planned_profiles with its file, and the replay client is not built."""
     from knight import approval
 
-    # The owner of a two-account read joins after the account.
+    # The owner of a two-account read joins after the account; A cloud-audit
+    # call's subject and the account its subject's row names join after them.
     assert approval.BOUND == ("engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account",
-                              "owner_account")
+                              "owner_account", "subject", "cloud_account")
     rows = _gap_rows()
     gap, effect, closed = _row_with(rows, MCP_CALL_ROWS[0])
     for phrase in ("binds the engagement, run, lane, tool, profile, target, the hash of the filled argument list and "
@@ -7041,7 +7361,7 @@ def test_limitations_says_the_inspector_token_step_is_not_built() -> None:
     def names_inspector(path) -> bool:
         return "inspector" in path.read_bytes().lower().decode("utf-8", "replace")
 
-    # M5 part 7's scout lane serves an mcp-inspector responder and its agent probe fingerprints it, so these files name
+    # The scout lane serves an mcp-inspector responder and its agent probe fingerprints it, so these files name
     # an Inspector; each is read and confirmed scout detection only (the lab compose and answers, the lab's agents
     # server, the scout agent-probe fingerprint profile, and the scout row of catalog/verification.yaml). Any other file
     # under catalog, profiles or lab that names an Inspector fails the test until someone decides it.
@@ -7170,15 +7490,20 @@ def test_limitations_says_what_the_change_log_holds_and_what_it_does_not_do() ->
     assert (ROOT / "tests" / "test_changelog.py").is_file()
 
 
-def test_the_change_log_row_and_the_web_page_name_four_kinds_with_the_canary() -> None:
+def test_the_change_log_row_and_the_web_page_name_the_kinds_with_the_canary() -> None:
     """canary-plant's plant and remove carry data_change, so each writes a change of the kind canary, and the row and the
     web page that list the kinds say four.
     Failed before either said it."""
     from knight import changelog, run
 
-    assert sorted(set(changelog.KINDS.values())) == ["call", "canary", "replay", "scan", "seed", "workflow"]
+    assert sorted(set(changelog.KINDS.values())) == ["call", "canary", "emulate", "replay", "scan", "seed", "workflow"]
     _gap, effect, _closed = _row_with(_gap_rows(), "The change log says what a call may have changed, not what it changed")
-    for phrase in ("six kinds (`changelog.KINDS`)", "`workflow` for playwright's `workflow` and `variant`", "`replay` for `replay.send`", "`scan` for ZAP's `active`",
+    # The emulate kind is invoke-atomic's: without it run.execute refused that tool.
+    assert "`emulate` for invoke-atomic's `run`" in effect and "names the one test it runs, technique and guid" in effect
+    from knight import changelog
+
+    assert len(set(changelog.KINDS.values())) == 7
+    for phrase in ("seven kinds (`changelog.KINDS`)", "`workflow` for playwright's `workflow` and `variant`", "`replay` for `replay.send`", "`scan` for ZAP's `active`",
                    "`call` for mcp-call's `call` and `call_token`", "`canary` for canary-plant's `plant` and `remove`",
                    # The seeded read has a kind too.
                    "`seed` for the sign-in tool's `seed`", "Knight does not put the prior value back",
@@ -7186,7 +7511,7 @@ def test_the_change_log_row_and_the_web_page_name_four_kinds_with_the_canary() -
         assert phrase in effect, phrase
     page = (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8")
     [para] = [p for p in page.split("\n\n") if p.startswith("**Change log.**")]
-    for phrase in ("canary-plant's `plant` and `remove`", "`kind` (`replay`, `scan`, `call`, `canary`, `seed` or `workflow`)",
+    for phrase in ("canary-plant's `plant` and `remove`", "`kind` (`replay`, `scan`, `call`, `canary`, `seed`, `workflow` or `emulate`)",
                    "`see_evidence` for a scan, a call or a canary change", "A scan, a call or a canary change names no finding"):
         assert phrase in para, phrase
     assert "(`replay`, `scan` or `call`)" not in para
@@ -7200,7 +7525,7 @@ def test_the_change_log_row_and_the_web_page_name_every_profile_that_writes_a_ch
 
     said = {"replay": "`replay.{}`", "zap": "ZAP's {}", "smugglex": "smugglex's {}", "mcp-call": "mcp-call's {}",
             "web-cache-vulnerability-scanner": "the Web Cache Vulnerability Scanner's {}", "canary-plant": "canary-plant's {}",
-            "signin": "the sign-in tool's {}", "playwright": "playwright's {}", "param-finder": "the parameter finder's {}"}
+            "signin": "the sign-in tool's {}", "playwright": "playwright's {}", "param-finder": "the parameter finder's {}", "invoke-atomic": "invoke-atomic's {}"}
     named: dict[str, list[str]] = {}
     for tool, name in changelog.KINDS:
         named.setdefault(tool, []).append(name)
@@ -7214,7 +7539,7 @@ def test_the_change_log_row_and_the_web_page_name_every_profile_that_writes_a_ch
 
 
 def test_the_own_call_row_names_the_send_profiles_pinned_body_as_the_one_exception() -> None:
-    """The join of M3b parts 2 and 4: the send profile's body, chosen and signed by the operator, is the first named
+    """The send profile's body, chosen and signed by the operator, is the first named
     exception to the fact the callback confirmation rests on, and the verifier's own-call check does not see a send.
     Failed before the row named it. The active scan's seeds are the second."""
     gap, effect, closed = _row_with(_gap_rows(), "The verifier's check for a call of Knight's own at the listener")
@@ -7377,7 +7702,7 @@ def test_limitations_says_the_second_tier_and_the_confirm_wait_on_the_profiles_c
 
 
 def test_the_ai_page_says_the_second_tier_cannot_run_and_how_to_remove_a_plant_an_expired_batch_left() -> None:
-    """Review findings D1, D2, D4 and D6: the ai lane page and the report page say knight verify --ai --obtain is wired
+    """The ai lane page and the report page say knight verify --ai --obtain is wired
     and cannot run in this release; the batch bullet and the failed cleanup row give the remove a dry run printed for
     the same run id before the run's first call, with its hashes from knight run --dry-run, and name the test that
     holds the order; the probabilistic findings bullet names the second tier's judge and the batch; and the status line
@@ -7408,7 +7733,7 @@ def test_the_ai_page_says_the_second_tier_cannot_run_and_how_to_remove_a_plant_a
 
 
 def test_limitations_says_a_briefed_garak_finding_folds_with_one_from_a_call_with_no_brief() -> None:
-    """Review finding D7: the suffix row says a garak finding from a briefed call and one from a call with none fold
+    """The suffix row says a garak finding from a briefed call and one from a call with none fold
     into one, since findings.ai_finding_id hashes no brief digest though each record of a briefed call names one, and
     its closer says the id carries the digest once M5 closes it. Failed before: the row said it of the suffix alone."""
     import inspect
@@ -7490,14 +7815,11 @@ def test_decisions_0016_notes_the_pyrit_family() -> None:
 
     assert parsers.REGISTRY["pyrit_attack_v1"].family == "pyrit" and parse.PYRIT_MARKERS == 16
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    # Twenty-six since `callback`, and thirty since `atomic_runs`, `api_definitions`,
-    # `signin` and `confirm`, thirty-one since M3b part 17's `api_map`, thirty-two
-    # since M3b part 6's `swap`, thirty-four since M3b part 14's `smugglex` and `wcvs`, and thirty-five since `seed`,
-    # and thirty-six since milestone M3b's `upgrade`, and thirty-eight since milestone M7's `section_names` and
-    # `pe_resources`, and thirty-nine since milestone M7's `ghidra`, and forty since REA's `rea`, and forty-three since `stealth`,
-    # `workflow` and nuclei's `nuclei`, and forty-four since `param_finder`; the dated note keeps the
+    # Twenty-six since `callback`, and thirty since `atomic_runs`, `api_definitions`, `signin` and `confirm`,
+    # thirty-six with `api_map`, `swap`, `smugglex`, `wcvs`, `seed` and `upgrade`, forty with the
+    # four of the re lane, and fifty with the ten of the other lanes; the dated note keeps the
     # twenty-five it counted.
-    assert len(corpus) == 45 and "pyrit" in corpus, corpus
+    assert len(corpus) == 54 and "pyrit" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8")
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -7612,7 +7934,7 @@ def test_the_k_of_n_row_says_the_lab_assistant_obeys_one_prompt_and_yields_to_a_
 
 
 def test_what_exists_today_names_the_pyrit_attack_the_canary_plant_the_model_pipe_and_verify_ai() -> None:
-    """The opening paragraph lists M5 pull request 2's built parts and its exit test, and the ai lab's multi-turn
+    """The opening paragraph lists the built parts of the PyRIT work and its exit test, and the ai lab's multi-turn
     escalation."""
     text = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
     opening = text.split("## What exists today\n", 1)[1].split("\n## ", 1)[0]
@@ -7764,7 +8086,7 @@ def test_limitations_says_an_exploit_class_finding_needs_an_approval_for_each_se
 
 
 def test_limitations_says_what_autonomous_and_standing_do_for_harmful_content() -> None:
-    """Step 3.5, the plan's Question 2: a planned harmful-content call runs unsigned at level autonomous or under a
+    """A planned harmful-content call runs unsigned at level autonomous or under a
     matching standing approval; an unplanned one needs a signature unless the scope names off_plan, and naming it alone
     covers nothing. No rule set or advisor plans one, so every such call is unplanned today."""
     from knight import advisor
@@ -8119,6 +8441,12 @@ HTTPS_ROWS = {
         ("tests/test_signin.py",
          "test_https_with_a_certificate_the_bundle_does_not_hold_ends_tls_failed_and_sends_no_credential"),
     ],
+    # The import's record names no certificate the whole-server key
+    # went to, and its group order is the library's own.
+    "A Caldera import's https handshake facts are not recorded": [
+        ("tests/test_caldera_import.py", "test_a_certificate_that_does_not_check_ends_tls_failed_and_sends_no_key"),
+        ("tests/test_caldera_import.py", "test_the_client_builds_its_context_from_the_bundle_alone_with_the_checks_on"),
+    ],
     "mcp-scan's https handshake facts are not recorded": [
         ("tests/test_agent_scan_image.py", "test_the_patched_client_checks_the_certificate_against_the_pinned_bundle_alone"),
     ],
@@ -8173,11 +8501,15 @@ def test_limitations_says_what_https_leaves_open() -> None:
     assert "agent-scan prints none" in rows["Knight's https clients check no revocation"]
     # The revocation row names the sign-in tool and its one fault word,
     # and the sign-in's facts row says what its record lacks. Failed before: signin was left out and no row existed.
-    assert "canary-plant, garak, pyrit, signin and" in rows["Knight's https clients check no revocation"]
+    assert "canary-plant, garak, pyrit, signin, caldera-import, github-org, jwt_tool and" in rows["Knight's https clients check no revocation"]
     assert "`tls_failed` in signin" in rows["Knight's https clients check no revocation"]
     for phrase in ("`signin_v1`", "TLS version", "leaf hash", "the one word `tls_failed`", "ends `timeout`"):
         assert phrase in rows["A sign-in's https handshake facts are not recorded"], phrase
-    # The read's unconfirmed point: a crash dump piped to a collector is not held to the tool's core
+    for phrase in ("`caldera_import_v1`", "TLS version, group or leaf hash", "which certificate took the account's "
+                   "whole-server key", "the TLS library's own default", "the one word `tls_failed`", "ends `timeout`",
+                   "Accepted"):
+        assert phrase in rows["A Caldera import's https handshake facts are not recorded"], phrase
+    # A crash dump piped to a collector is not held to the tool's core
     # limit of 0, and the row says it was not tested. Failed before: no row named the sign-in tool's core.
     # The sign-in tool turns its dumpable flag off, so the row is about the two token tools, which do
     # not, and says so of each by its code. Failed before: the row said the sign-in tool leaves the flag on.
@@ -8237,12 +8569,12 @@ def test_the_cut_build_row_says_what_is_killed_and_what_is_not_measured(real_run
 
 def test_the_docs_say_the_rules_for_a_rug_pull_drop_an_audience_finding_and_a_record_unread_after_the_plan() -> None:
     """The row on the fuzz types and docs/tools/mcp.md say that a rug pull is dropped
-    only when each of three fresh runs shows the tools stable (Y6, RUG_FEWER), that a fresh audience run whose server
-    refuses the token never drops the finding (Y5, AUDIENCE_REFUSED), what knight verify needs before it takes a fresh
-    audience run (Y8, AUDIENCE_NEEDS) and that a record unread after the plan skips the finding (Y7, UNBUILT); the
+    only when each of three fresh runs shows the tools stable (RUG_FEWER), that a fresh audience run whose server
+    refuses the token never drops the finding (AUDIENCE_REFUSED), what knight verify needs before it takes a fresh
+    audience run (AUDIENCE_NEEDS) and that a record unread after the plan skips the finding (UNBUILT); the
     audience row and the audience_enforced line say a refusal drops nothing; each stability check line says a compared
-    list that is not whole is error with partial (Y1); and the comment on the fresh runs constant names the rug pull's three. Failed before
-    Y10: each said the older words, or nothing."""
+    list that is not whole is error with partial; and the comment on the fresh runs constant names the rug pull's three.
+    Failed before: each said the older words, or nothing."""
     from knight import report, verifier
     from knight.verify import mcp_fuzz
 
@@ -8290,8 +8622,8 @@ def test_the_docs_say_the_rules_for_a_rug_pull_drop_an_audience_finding_and_a_re
 
 def test_the_docs_say_round_5bs_rules_for_the_runs_that_reopen_the_runs_named_and_the_rug_verdict() -> None:
     """ The paged list row carries its own title; it and docs/tools/mcp.md say
-    which later runs reopen a rug pull drop (Z1), which runs are named and the stability check's precedence (Z2), and the
-    rug verdict rule, the first reproduced run's verdict else the last's (Z6). Failed before Z5: each said the older
+    which later runs reopen a rug pull drop, which runs are named and the stability check's precedence, and the
+    rug verdict rule, the first reproduced run's verdict else the last's. Failed before: each said the older
     words, or nothing."""
     rows = _gap_rows()
     _gap, paged, _closed = _row_with(rows, "Knight does not follow a tool list's next page; a paged list is not judged, it is named")
@@ -8325,13 +8657,13 @@ def test_the_mcp_fuzz_client_names_itself_and_a_known_gaps_row_says_so() -> None
 
 
 def test_decisions_0016_and_limitations_note_the_atomic_runs_family() -> None:
-    """M6 PR1 1.4: decision 0016 carries a dated note that invoke_atomic_v1 brings the atomic_runs family, read with the
+    """Decision 0016 carries a dated note that invoke_atomic_v1 brings the atomic_runs family, read with the
     parser alone, and the known-gaps.md row on the injection suite names the parser and its family."""
     from knight import parsers
 
     assert parsers.REGISTRY["invoke_atomic_v1"].family == "atomic_runs"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 45 and "atomic_runs" in corpus, corpus
+    assert len(corpus) == 54 and "atomic_runs" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-05:")]
     for phrase in ("`invoke_atomic_v1`", "`atomic_runs`", "tests/injection/corpus/atomic_runs.yaml", "twenty seven",
@@ -8339,6 +8671,80 @@ def test_decisions_0016_and_limitations_note_the_atomic_runs_family() -> None:
         assert phrase in note, phrase
     limitations = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
     assert "`invoke_atomic_v1` for the execution log Knight's own logger writes in the invoke-atomic image (`atomic_runs`)" in limitations
+
+
+def test_decisions_0016_and_limitations_note_the_caldera_family_and_the_tool_that_feeds_it() -> None:
+    """Failed before it, with no caldera family and no known-gaps.md words for it. The row on the injection
+    suite names the parser, its family and its fixture's source, says what the parser keeps and never keeps, and says
+    run.py keeps its field apart, which the run module's own table holds. Failed before it, with no dated
+    note in decision 0016 for the family, and no words that the kept host name is still the agent's own text."""
+    from knight import parsers, run
+
+    assert parsers.REGISTRY["caldera_import_v1"].family == "caldera" and "caldera_steps" in run.ROUTED_FIELDS
+    corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
+    assert len(corpus) == 53 and "caldera" in corpus, corpus
+    notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-13:")]
+    for phrase in ("`caldera_import_v1`", "`caldera`", "tests/injection/corpus/caldera.yaml", "thirty seven",
+                   "`families.caldera_records`", "`families.caldera_document`", "with the parser alone",
+                   "Caldera 5.3.0's source shape", "`caldera_steps`"):
+        assert phrase in note, phrase
+    limitations = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
+    [row] = [line for line in limitations.splitlines() if line.startswith("| The injection suite covers the channels")]
+    for phrase in ("`caldera_import_v1` for the event logs of one Caldera operation (`caldera`)",
+                   "written from Caldera 5.3.0's source shape and never recorded from a live server",
+                   "the caldera-import `import` profile names the parser, so each import feeds it",
+                   "`src/knight/run.py` keeps its field `caldera_steps` apart from assets, targets and the graph",
+                   "never a command, its output, a user, an agent's paw or any other name",
+                   "A host name of that strict shape can still carry words the agent chose, so whatever "
+                   "shows it, the Joust's reading of a step included, must treat it as untrusted text.",
+                   "are to feed the HAR and WebSocket parsers |"):
+        assert phrase in row, phrase
+
+
+def test_decisions_0016_and_limitations_note_the_nuclei_family_and_the_profiles_that_feed_it() -> None:
+    """Failed before it, with no nuclei family and no words for it. Decision 0016's dated note and the row
+    on the injection suite name the parser, its family and its fixtures' source, say what the parser keeps and never
+    keeps, and say run.py keeps its field apart after the set check, which the run module's own tables hold."""
+    from knight import parse, parsers, profile, run
+
+    assert parsers.REGISTRY["nuclei_jsonl_v1"].family == "nuclei" and "nuclei_matches" in run.ROUTED_FIELDS
+    assert all(profile.load("infra", "nuclei", catalog_profile=name).data["parser"] == "nuclei_jsonl_v1" for name in profile.NUCLEI_SETS)
+    assert callable(parse.nuclei_check)
+    corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
+    assert len(corpus) == 53 and "nuclei" in corpus, corpus
+    notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-16:")]
+    for phrase in ("`nuclei_jsonl_v1`", "`nuclei`", "tests/injection/corpus/nuclei.yaml", "thirty eight",
+                   "`families.nuclei_records`", "`families.nuclei_document`", "with the parser alone",
+                   "recorded with no network", "`nuclei_matches`", "`parse.nuclei_check`"):
+        assert phrase in note, phrase
+    limitations = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
+    [row] = [line for line in limitations.splitlines() if line.startswith("| The injection suite covers the channels")]
+    for phrase in ("`nuclei_jsonl_v1` for nuclei's JSON lines as Knight's nuclei image prints them (`nuclei`), on fixtures "
+                   "the image printed with no network against a listener on its own loopback",
+                   "the three nuclei profiles name the parser, so each nuclei call feeds it",
+                   "`src/knight/run.py` keeps its field `nuclei_matches` apart from assets, after `parse.nuclei_check` holds "
+                   "each match to a template of the call's own set",
+                   "never a URL, a host, an address, an extracted value or a payload, such as the pair a default login sent"):
+        assert phrase in row, phrase
+
+
+def test_decisions_0016_and_limitations_note_the_jwt_tool_family() -> None:
+    """Decision 0016 carries a dated note that jwt_tool_v1 brings the jwt_tool family, read with the parser
+    alone, and the known-gaps.md row on the injection suite names the parser and its family."""
+    from knight import parsers
+
+    assert parsers.REGISTRY["jwt_tool_v1"].family == "jwt_tool"
+    corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
+    assert len(corpus) == 53 and "jwt_tool" in corpus, corpus
+    notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, ") and "`jwt_tool_v1`" in line]
+    for phrase in ("`jwt_tool_v1`", "`knight-jwt/1`", "`jwt_tool`", "tests/injection/corpus/jwt_tool.yaml",
+                   "re-anchored on 99da4d804, the files under `tests/injection/corpus/` number thirty seven", "`families.jwt_records`", "`families.jwt_document`", "with the parser alone", "the record stays proposed"):
+        assert phrase in note, phrase
+    limitations = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
+    assert "`jwt_tool_v1` for the requests Knight's jwt_tool wrapper reports (`jwt_tool`)" in limitations
 
 
 def _active_constant(name: str) -> int:
@@ -8425,7 +8831,14 @@ def test_the_pages_say_which_web_calls_wait_in_the_lab_and_what_each_could_chang
     assert failure.POLICY in failure.COUNTED and "off_lab_refused" in credential.UNCOUNTED
     assert {f"{tool}.{name}" for tool, name in run.NET_OFF_LAB_WAITING} == {"zap.active", "zap.api", "playwright.browse", "stealth.crawl", "replay.send", "replay.race"}
     assert "until" not in closed and "the staging mark" in closed
-    gap, effect, closed = _row_with(rows, "ZAP's SQL injection rule can change rows its request never named")
+    # So does a live token check, for a reason of its own.
+    gap, effect, closed = _row_with(rows, "A live token check does not leave the lab")
+    for phrase in ("`jwt_tool.live`", "`run.NET_OFF_LAB_TOKEN_WAITS`", "the operator's own token", "after the gate allowed it", "before the token is spent",
+                   "runs in the bundled lab as before"):
+        assert phrase in effect, phrase
+    assert "the maintainer's word" in closed and run.NET_OFF_LAB_TOKEN_WAITING == {("jwt_tool", "live")}
+    # The row on what stays in the lab names this one, so it is found by its first cell.
+    gap, effect, closed = _row_with([row for row in rows if row[0].startswith("ZAP's SQL injection rule")], "ZAP's SQL injection rule can change rows its request never named")
     for phrase in ("Rule 40018", "`lab-1`", "`OR 1=1`, which fits every row", "`-- `, which has SQL ignore", "a `WHERE` that names one row",
                    "some of those sums name another row", "can change or delete every row of a table", "a target that hides its database errors",
                    "`write` or `destructive`", "a target that writes on a `GET` or in a GraphQL query", "a `;` alone", "its own signed approval", "only on knight-net",
@@ -8458,10 +8871,47 @@ def test_the_pages_say_which_web_calls_wait_in_the_lab_and_what_each_could_chang
     runtime = (ROOT / "docs" / "runtime.md").read_text(encoding="utf-8")
     assert "ZAP's `active` and `api` scans, the replays that write what they found (`replay.send` and `replay.race`) and a Playwright `browse`, until the limits on what each may change are built (`run.NET_OFF_LAB_WAITS`);" in runtime
     assert "**In this version the road off the lab ships shut:** `run.NET_OFF_LAB_SHOWN` is false" in runtime
+    assert "jwt_tool's `live`, until the maintainer says that the operator's token may leave the lab (`run.NET_OFF_LAB_TOKEN_WAITS`);" in runtime
     safety = (ROOT / "docs" / "SAFETY.md").read_text(encoding="utf-8")
     assert "Off the bundled lab every call on knight-net is refused in this version, whatever its profile" in safety
     assert "In this version no call on `knight-net` leaves the lab at all" in page
     assert "Built and shipped shut" in (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8")
+
+
+def test_the_pages_say_the_sign_in_walk_waits_in_the_lab_walks_no_saml_and_that_no_verdict_judges_its_finding() -> None:
+    """The walk is refused off the lab by a list of its own, it walks no SAML sign-in, and a person closes what it finds, as with a
+    collected directory and a recorded cluster file. Each row is held to the code. Failed before: no page said any of it."""
+    from knight import findings, parse, run
+
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "A sign-in walk does not leave the lab")
+    for phrase in ("`oidcflow.flow`", "`run.NET_OFF_LAB_SIGNIN_WAITS`", "after the gate allowed it", "before any route opens",
+                   "signs in at the issuer and holds the tokens it hands out", "runs in the bundled lab", "marks staging"):
+        assert phrase in effect, phrase
+    assert "the maintainer's word" in closed and run.NET_OFF_LAB_SIGNIN_WAITING == {("oidcflow", "flow")}
+    assert rows.index((gap, effect, closed)) == rows.index(_row_with(rows, "A live token check does not leave the lab")) + 1
+    gap, effect, closed = _row_with(rows, "The sign-in walk walks no SAML sign-in")
+    for phrase in ("Security Assertion Markup Language (SAML)", "submits by its own script", "wants a browser", "decision 0044", "no lab target speaks"):
+        assert phrase in effect, phrase
+    assert "a lab target that speaks SAML" in closed
+    gap, effect, closed = _row_with(rows, "No verdict judges a sign-in finding")
+    for phrase in ("`oidcflow.flow`", "`directory-paths.computer-admin`", "`kubescape.scan`", "until a person closes it", "in section 4", "a signed call of its own"):
+        assert phrase in effect, phrase
+    assert "A verifier for the sign-in walk" in closed and "sign_in_walks" in run.ROUTED_FIELDS
+    assert findings.LANES["cluster-audit"].verify is None and set(findings.IDENTITY_UNJUDGED) >= {"identity.sign_in_check_failed", "identity.everyone_administers_a_computer"}
+    gap, effect, closed = _row_with(rows, "Eighteen of kubescape's controls never read as passed, and four are never judged")
+    assert (len(parse.KUBE_PASS_SAYS_NOTHING), len(parse.KUBE_SAYS_NOTHING)) == (18, 4) and all(cid in effect for cid in parse.KUBE_SAYS_NOTHING)
+    gap, effect, closed = _row_with(rows, "A recorded cluster file is one moment")
+    assert '"left out"' in effect and parse.KUBE_LEFT_OUT == "left out"
+    runtime = (ROOT / "docs" / "runtime.md").read_text(encoding="utf-8")
+    assert "oidcflow's `flow`, until the maintainer says that a client's issuer may be signed in at through the net relay (`run.NET_OFF_LAB_SIGNIN_WAITS`);" in runtime
+    # Its parser joins the injection suite with a family of its own, and decision 0016 says so in a dated note.
+    _, effect, _ = _row_with(rows, "The injection suite covers the channels its families reach")
+    assert "`oidcflow_v1` for the one line the sign-in walk prints (`oidcflow`)" in effect
+    notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
+    (note,) = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-25") and "oidcflow_v1" in line]
+    for phrase in ("`tests/injection/corpus/oidcflow.yaml`", "number forty six", "`families.walk_records`", "`families.walk_document`"):
+        assert phrase in note, phrase
 
 
 def test_limitations_says_a_signin_crosses_the_wire_in_clear_and_what_its_sealed_record_holds() -> None:
@@ -8511,7 +8961,7 @@ NOTEBOOK_ROW = "A target can steer later PyRIT runs on an endpoint through the a
 
 def test_the_notebook_row_says_what_a_target_can_and_cannot_reach_through_it() -> None:
     """One Known gaps row says, in plain words, what a target can do through the attacker's notebook once a
-    menu switches it on, and what it cannot reach, as the plan's section 3 lists them. Failed before N7a: no row."""
+    menu switches it on, and what it cannot reach. Failed before: no row."""
     gap, effect, closed = _row_with(_gap_rows(), NOTEBOOK_ROW)
     assert gap == NOTEBOOK_ROW, gap
     can = ("steer the wording of the next run's prompts on that endpoint and objective",
@@ -8851,7 +9301,7 @@ def test_limitations_says_a_web_app_that_needs_a_live_websocket_gets_a_failing_o
     assert not PLAIN_WORDS.search(" ".join(row)), PLAIN_WORDS.search(" ".join(row))
 
 
-# Commit A of the browser egress plan, condition 3 of its approval: known-gaps.md says what commit A does not cover, one
+# known-gaps.md says what the browser's egress route does not cover, one
 # row each, in plain words. Each failed before its row.
 EGRESS_ROWS = {
     "A page's shared and service workers do not run": (
@@ -8884,7 +9334,7 @@ EGRESS_ROWS = {
          "a page that breaks its renderer need not obey either", "the browser side of those switches was not tested",
          "The proxy rule and the resolver rule act in Chromium's network service, outside the renderer"),
         "Chromium's own sandbox, the egress guard and knight-net's virtual machine"),
-    # Commit A2 (M1 and M2 on commit A): what cannot be switched off, written as residuals with their bounds.
+    # Commit A2: what cannot be switched off, written as residuals with their bounds.
     "WebTransport and WebRTC's relay reach the target unrecorded on an https origin": (
         ("WebTransport and the WebRTC (Web Real Time Communication) entry points cannot be switched off in this build",
          "every Blink and Chromium feature name the build of Playwright 1.64.0 held for them was tried in the browser image",
@@ -8906,7 +9356,7 @@ EGRESS_ROWS = {
          "refuses the capture as `request_unrecorded`", "the origin has seen those requests",
          "`fetchLater`, which does the same after a delay, is switched off"),
         "The ledger is the check behind them"),
-    # Commit A2b, as ruled: what the browser's own record can be made to miss, and what a browse proves.
+    # What the browser's own record can be made to miss, and what a browse proves.
     "A hostile page can keep requests out of the browser's own record": (
         ("Against a hostile page the browser's own record can be made to miss requests the browser sent to the "
          "approved origin", "The egress guard holds every such request to the approved address and port",
@@ -9751,7 +10201,7 @@ def test_each_known_fault_says_what_happens_and_what_to_do_until_it_is_mended() 
     assert "[SECURITY.md](../../.github/SECURITY.md)" in table
 
 
-def test_the_pages_say_that_a_copy_of_the_store_opens_four_kinds_of_secret_without_the_passphrase() -> None:
+def test_the_pages_say_that_a_copy_of_the_store_opens_five_kinds_of_secret_without_the_passphrase() -> None:
     """The slots in `toolkeys/` are sealed under a key the writer card gives, and the card lies in clear beside them. Failed before: the
     threat model said that nothing in a copy opens a sealed object, and the data map named a source's API key alone."""
     from knight import datamap, records
@@ -9766,7 +10216,7 @@ def test_the_pages_say_that_a_copy_of_the_store_opens_four_kinds_of_secret_witho
             assert kind in words, (where, kind)
         assert "passphrase" in words, where
     assert "Nothing in such a copy opens a sealed object" not in model and "`toolkeys/`" in model
-    for phrase in ("Four kinds of secret", "test account's password", "access token", "live credential an AI endpoint returned", "without the evidence passphrase"):
+    for phrase in ("Five kinds of secret", "test account's credential", "a password, an SSH key or a Caldera server's API key", "kept for jwt_tool", "access token", "live credential an AI endpoint returned", "without the evidence passphrase"):
         assert phrase in effect, phrase
 
 
@@ -9855,7 +10305,8 @@ def test_the_known_gaps_name_the_inputs_the_jobs_and_the_attacks_the_code_does()
         assert f"`{test}`, in the CI `{job}` job" in text, test
     assert "`tests/live/test_m5_proxy_exit.py`, runs in the CI `lab-2` job" in (ROOT / "docs" / "roadmap.md").read_text(encoding="utf-8")
     assert all(f"`{attack}`" in text for attack in parse.PYRIT_ATTACKS)
-    assert {(row.tool, row.profile) for row in toolkey.PROFILES} == {("mcp-fuzz", "audience"), ("mcp-call", "call_token")}
+    assert {(row.tool, row.profile) for row in toolkey.PROFILES} == {("mcp-fuzz", "audience"), ("mcp-call", "call_token"), ("jwt_tool", "live"), ("jwt_tool", "offline")}
+    assert all(f"`{row.tool}.{row.profile}`" in _row_with(_gap_rows(), "A crash of a tool handed a token can leave the token")[1] for row in toolkey.PROFILES)
 
 
 def test_the_limitations_say_what_an_artifact_call_cannot_do_yet():
@@ -9895,7 +10346,7 @@ def test_decisions_0016_and_limitations_note_the_section_names_family() -> None:
 
     assert parsers.REGISTRY["re_identify_v1"].family == "section_names"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 45 and {"section_names", "pe_resources"} <= set(corpus), corpus
+    assert len(corpus) == 54 and {"section_names", "pe_resources"} <= set(corpus), corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     # The 3.3 note shares the date, so the 2.5 note is found by its pull request.
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-22: milestone M7 adds the parser `re_identify_v1`")]
@@ -9958,7 +10409,7 @@ def test_limitations_says_a_ghidra_taken_over_is_believed_and_the_check_shows_it
 
 
 def test_limitations_says_what_a_re_identify_record_of_a_universal_file_leaves_out() -> None:
-    """The universal record, commit 4: failed before, as the page still said the tool refuses a file of two programs."""
+    """Failed before, as the page still said the tool refuses a file of two programs."""
     rows = _gap_rows()
     assert not [row for row in rows if "refuses a file that holds more than one program" in row[0]]
     _, effect, closed = _row_with(rows, "re-identify describes a universal Mac file of 16 programs at most")
@@ -10044,7 +10495,7 @@ def test_decisions_0016_and_limitations_note_the_ghidra_family() -> None:
 
     assert parsers.REGISTRY["ghidra_json_v1"].family == "ghidra"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 45 and "ghidra" in corpus, corpus
+    assert len(corpus) == 54 and "ghidra" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-22: milestone M7 adds `ghidra_json_v1`")]
     for phrase in ("`ghidra_json_v1`", "`ghidra`", "tests/injection/corpus/ghidra.yaml", "thirty nine",
@@ -10063,7 +10514,7 @@ def test_decisions_0016_and_limitations_note_the_rea_family() -> None:
 
     assert parsers.REGISTRY["rea_evidence_v1"].family == "rea"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 45 and "rea" in corpus, corpus
+    assert len(corpus) == 54 and "rea" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-23: milestone M7 adds `rea_evidence_v1`")]
     for phrase in ("`rea_evidence_v1`", "`rea`", "tests/injection/corpus/rea.yaml", "number forty", "`families.rea_records`",
@@ -10109,3 +10560,329 @@ def test_limitations_says_what_a_rea_records_counts_and_hash_do_not_show() -> No
     # The tool page says the same of the count.
     page = (ROOT / "docs/tools/reverse-engineering.md").read_text(encoding="utf-8")
     assert "The number of functions includes the imported ones Ghidra lists." in page
+
+
+# --- what the emulate pages leave open ---------------------------------------------------
+
+
+def test_limitations_says_a_stopped_emulate_call_leaves_the_tests_changes_on_the_host() -> None:
+    """Run.ps1 runs the test's cleanup in the same container as the test, so a halt, a lane stop, a memory kill or
+    the time limit can end both, and no page said so."""
+    gap, effect, closed = _row_with(_gap_rows(), "An emulate call that is stopped, or whose cleanup fails, leaves its test's changes on the host")
+    for phrase in ("the same container", "a halt", "a memory kill", "600 seconds", "exit 6", "no lane stops for it",
+                   "`change_outcome`", "taken as changed"):
+        assert phrase in effect, phrase
+    from knight import run
+
+    prof = yaml.safe_load((ROOT / "profiles" / "emulate" / "invoke-atomic.run.yaml").read_text(encoding="utf-8"))
+    assert prof["timeout_seconds"] == 600
+    assert run.TOOL_EXIT_WORDS[("invoke-atomic", 6)].strip(" ()") in effect
+    # A cleanup that fails without raising is said too, and what exit 0 rests on.
+    for phrase in ("raises an error, exits non-zero, runs past its 120 seconds or does not run", "may still be running on the host", "a test that ran past its own, which ends the call in exit 7", "the exit code of its last command, by the host's word"):
+        assert phrase in effect, phrase
+    page = (ROOT / "docs" / "tools" / "emulate.md").read_text(encoding="utf-8")
+    for name in ("docs/SAFETY.md", "docs/tools/emulate.md", "profiles/emulate/invoke-atomic.run.yaml", "containers/invoke-atomic/run.ps1"):
+        assert "leaves nothing running" not in (ROOT / name).read_text(encoding="utf-8"), name
+    assert "6 when the cleanup is not shown to have worked" in page and "nothing persists on the host after a clean call" not in prof["cleanup"]
+    assert closed
+
+
+def test_the_pages_say_what_an_atomic_test_can_reach_and_read_on_the_lab_host() -> None:
+    """The emulation host is on the lab's one network with every other service, and the user its tests run as
+    reads its private host key; no page said either. Read here from the lab's own files."""
+    services = yaml.safe_load((ROOT / "lab" / "compose.yaml").read_text(encoding="utf-8"))["services"]
+    assert set(services["emulate-host"]["networks"]) == {"lab"} and sum("lab" in (s.get("networks") or ()) for s in services.values()) > 5
+    folder = ROOT / "lab" / "emulate-host"
+    config, build = ((folder / name).read_text(encoding="utf-8") for name in ("sshd_config", "Dockerfile"))
+    assert "HostKey /run/emulate/ssh_host_ed25519_key" in config and "AllowUsers atomic" in config and "\nUSER 10022:10022\n" in build and "--uid 10022" in build
+    _gap, effect, _closed = _row_with(_gap_rows(), "Nothing in Knight bounds what an Atomic test reaches from its host")
+    assert "on the lab's one network with every other lab service" in effect and "Neither of the two tests on the allowlist today, T1082's and T1087.001's, opens a connection" in effect
+    # A test that joins the allowlist is read for what it reaches, and this row says so then.
+    listed = yaml.safe_load((ROOT / "containers/invoke-atomic" / "allowlist.yaml").read_text(encoding="utf-8"))["tests"]
+    assert [t["technique"] for t in listed] == ["T1082", "T1087.001"]
+    _gap, effect, _closed = _row_with(_gap_rows(), "In the lab, a test can read the emulation host's own private host key")
+    page = " ".join((folder / "README.md").read_text(encoding="utf-8").split())
+    assert "whom every test runs as too" in effect and "readable by `atomic`, the user the server and every test run as" in page
+    assert "nothing stops it from reaching those services" in page
+
+
+def test_the_pages_say_a_failed_emulate_call_is_scored_only_when_its_test_ran() -> None:
+    """Neither joust.md nor this file said that a call whose test never ran was scored as
+    a technique the defender missed. It is not scored now, and the pages say so with what that leaves out."""
+    joust_page = " ".join((ROOT / "docs" / "joust.md").read_text(encoding="utf-8").split())
+    for phrase in ("A failed one is judged only when its `call` entry says `test_ran` true", "one whose cleanup failed afterwards, are judged",
+                   "its attack test never ran on the host or its entry does not say that it did"):
+        assert phrase in joust_page, phrase
+    page = (ROOT / "docs" / "tools" / "emulate.md").read_text(encoding="utf-8")
+    from knight import run
+
+    first, second, third = run.ATOMIC_NOT_STARTED
+    assert f"false for exits {first}, {second} and {third}" in page and "A failed call whose test may have run and left no row is not judged either" in page
+    assert "the run record says so as `test_log`" in page
+    _gap, effect, _closed = _row_with(_gap_rows(), "An emulate test whose row Knight did not read is not scored")
+    for phrase in ("`test_ran` true", "a halt", "a memory kill", "whose session dropped", "after the cleanup and once the session is closed",
+                   "withheld because it held the SSH key", "a call that exited 0 included", "The row is the image's word",
+                   "Exits 3, 4 and 8 are the image's word too"):
+        assert phrase in effect, phrase
+
+
+def test_the_pages_count_the_cl0p_profiles_steps_as_the_file_holds_them() -> None:
+    """The page and the row say how little of the profile runs, counted from the file."""
+    from knight import actors
+
+    doc, _digest = actors.load("cl0p", ROOT / "actors", formats=actors.FORMATS)
+    steps = doc["steps"]
+    tested = sum("test" in step for step in steps)
+    stood = sum(step.get("substitute") == "start_state" for step in steps)
+    bare, refused = len(steps) - tested - stood, len(doc["not_run"])
+    page = (ROOT / "docs" / "tools" / "emulate.md").read_text(encoding="utf-8")
+    assert f"the {len(steps) + refused} techniques Knight reads in its two sources, once each: {tested} has a reviewed Atomic test (T1082, " in page
+    assert f"{stood} is stood in for by the signed scope's assumed start" in page
+    assert f"{bare} have no reviewed test and read as unknown, and {refused} are refused by rule" in page
+    _gap, effect, _closed = _row_with(_gap_rows(), "The Cl0p profile lists what the group does and replays almost none of it")
+    for phrase in (f"holds {len(steps) + refused} techniques", f"{tested} has a reviewed Atomic test", f"{stood} is stood in",
+                   f"{bare} have no reviewed test", f"{refused} are refused by rule", "`knight plan --emulate cl0p --rules actor-1`",
+                   "does not attribute the campaign"):
+        assert phrase in effect, phrase
+
+
+def test_limitations_names_the_one_copy_of_an_ssh_key_nobody_can_zero() -> None:
+    """The harness decodes the key it watches the output for into one bytearray it zeroes (accounts.b64url_into),
+    and the row still said that copy could not be zeroed."""
+    _gap, effect, _closed = _row_with(_gap_rows(), "The emulate lane's SSH key is never spent and has no age cap")
+    assert "when the harness decodes it to watch the output" not in effect
+    assert "The copy the cryptography library makes when the key is checked at `knight account key add` cannot be zeroed" in effect
+    assert "the one the harness decodes to watch the output for it" in effect
+
+
+def test_the_emulate_page_says_what_refuses_a_denied_technique_and_the_row_says_what_is_left() -> None:
+    """The page said a gate rule must refuse denied techniques before the lane is enabled. The
+    lane was enabled with no such rule. The rule is in the gate now, and the page and the row name it and its limits."""
+    page = (ROOT / "docs" / "tools" / "emulate.md").read_text(encoding="utf-8")
+    assert "is required before this lane is enabled" not in page and "so the deny lists live only in the profile" not in page
+    for phrase in ("T1070 Indicator Removal) are denied", "the gate refuses the call under any approval (`emulate_technique_ok`)",
+                   "The gate reads the technique's id and not its tactics"):
+        assert phrase in page, phrase
+    _gap, screened, _closed = _row_with(_gap_rows(), "Emulation technique screening")
+    assert "the gate never sees a technique" not in screened
+    for phrase in ("whatever signs it (`emulate_technique_ok` in `policy/gate.rego`)", "The gate reads ids and no tactic",
+                   "A tool other than `invoke-atomic`"):
+        assert phrase in screened, phrase
+    # A failed cleanup is a failed call and stops no lane, and the example call names its host by its address.
+    assert "a failed cleanup stops the lane" not in page and "target: juice-shop.lab.test" not in page
+    _gap, effect, _closed = _row_with(_gap_rows(), "An emulation host written as a name does not plan or run")
+    assert "`knight run` asks the gate before it looks a name up" in effect
+
+
+def test_the_row_of_a_host_written_as_a_name_says_that_actor_1_still_plans_its_scan() -> None:
+    from knight.rules import actor_1
+
+    name, step = "emulate.lab.test", {"technique": "T1082", "lane": "emulate", "tool": "invoke-atomic", "prediction": "alerted"}
+    node = {"kind": "emulation", "actor": {"id": "fixture", "sha256": "0" * 64, "steps": [
+                {**step, "test": "T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c"}, {**step, "technique": "T1046", "lane": "scout", "tool": "nmap"}]},
+            "allowlist": [{"technique": "T1082", "guid": "cccb070c-df86-4216-a5bc-9fb60c74e27c"}], "identities": ["atomic"],
+            "accounts": [{"id": "atomic", "target": name, "kind": "ssh_key"}], "hosts": [{"host": name}]}
+    jobs, notes = actor_1._rule_jobs(name, [], [node])
+    assert [job["lane"] for job in jobs] == ["scout"] and len(notes) == 1 and "written as a name" in notes[0]["why"]
+    _gap, effect, _closed = _row_with(_gap_rows(), "An emulation host written as a name does not plan or run")
+    assert "Under `actor-1` the port scan of such a host still plans" in effect
+
+
+def test_the_pages_say_what_the_fold_of_pull_request_1_changed() -> None:
+    """Each sentence below replaced one the code did not keep."""
+    from knight import emulate_screen, run
+
+    def flat(name: str) -> str:
+        return " ".join((ROOT / name).read_text(encoding="utf-8").split())
+
+    page, scope_page = flat("docs/tools/emulate.md"), flat("docs/scope.md")
+    for gone in ("process lineage", "from the scope's allowlist, by globally", "staged from Knight's own pinned copy", "stored by hash; the planner sees exit codes",
+                 "stops the whole plan", "is refused at the tool, after its signed approval is spent"):
+        assert gone not in page, gone
+    for phrase in ("What a test prints on the host is dropped inside the container", "is left out of the plan with a note",
+                   "refused before the gate, its dry run too", "a key sealed with another name is refused, and so is `root`"):
+        assert phrase in page, phrase
+    assert "on any profile but those of the account route: the sign-in tool's, the emulate lane's `invoke-atomic` run," in scope_page and "`ssh_user`" in scope_page
+    _gap, effect, _closed = _row_with(_gap_rows(), "An emulate call that is stopped, or whose cleanup fails, leaves its test's changes on the host")
+    assert "Stopping the container is not shown to stop the test's command on the host" in effect and "`run.ATOMIC_CUT`" in effect and run.ATOMIC_CUT
+    _gap, effect, _closed = _row_with(_gap_rows(), "An emulation host written as a name does not plan or run")
+    assert "stops the whole plan" not in effect and "the steps on the other hosts plan" in effect
+    _gap, effect, _closed = _row_with(_gap_rows(), "Emulation technique screening")
+    assert len(emulate_screen.WATCHED_WORDS) == 22 and "finds twenty-two words" in effect
+    assert "126 or 127" in page and "126 or 127" in flat("docs/joust.md")
+    assert "or when the assumed start stands in for a denied step that is not social engineering" in effect
+    assert "listed `never run` and refuses nothing" in effect and "refuses an actor with such a step" not in page + flat("docs/threat-model.md")
+    named = set(emulate_screen.DENIED_TECHNIQUES)
+    social = set(emulate_screen.SOCIAL_ENGINEERING)
+    retired = {t for ids in emulate_screen.RETIRED.values() for t in ids}
+    assert len(named) == 93 and {"T1070", "T1562"} | social | retired <= named and "Of the floor's 93 technique ids, 51 are" in effect
+    assert len(retired) == 36 and "the 36 ids ATT&CK has retired" in effect and "is not among them, and only the reviewed allowlist" not in effect
+    assert social == {"T1566", "T1598", "T1534", "T1684"} and "No social engineering." in page
+    for name in sorted(social):
+        assert name in effect and f"{name} " in page.split("No social engineering.", 1)[1].split("**", 2)[1], name
+    # The README tells no approval rules since it was cut to what a first reader needs.
+    assert "run only on their own signed approval (per call or from a signed plan batch), and a disguised call" in flat("docs/threat-model.md")
+    assert "never from a plan or a plan batch" in flat("docs/threat-model.md")
+    assert "unless the scope allows `off_plan`." not in flat("docs/tools/README.md")
+    assert "It prints one line of totals first" in flat("docs/joust.md")
+    assert "`knight plan --check`, which hold each step of an actor to the same table" in flat("docs/maintenance.md")
+    assert "accounts:` block as vault handles" not in flat("docs/concepts/red-team-methodology.md")
+
+
+def test_the_row_on_a_filter_that_answers_404_to_everything_says_what_the_code_does() -> None:
+    """Section 7 names a target that refuses, and one page for every address, so the row says only what is left.
+    Failed before: no row said so."""
+    from knight import parse
+    from knight.verify import infra
+
+    _gap, effect, closed = _row_with(_gap_rows(), "A filter that answers 404 to everything, or a page that changes at each request, reads as tested")
+    assert f"({', '.join(sorted(infra.BLOCKS))} or any 5xx)" in effect and "`knight.verify.infra.not_plain`" in effect and "is not built" in closed
+    assert "never ask for the front page" in effect and "`containers/nuclei/scan.py` `one_page`" in effect
+    for code, plain in (("200", True), ("404", True), ("403", False), ("302", False)):
+        said = {template: {code: infra.REQUESTS[template]} for template in parse.NUCLEI_TEMPLATES["detect"]}
+        held = infra.not_plain([{"template": None, "answers": said}], "detect")
+        assert held is not None and (held.templates == 0) is plain, code
+
+
+def test_the_jwt_tool_rows_say_what_its_slot_its_record_and_its_placements_leave_out():
+    # The target-bound token slot holds no address target, a live call's
+    # sent requests are the wrapper's own account since it names no proxy on knight-net, and the bearer header and four
+    # attacks are what the live profile builds. Failed before: no row said so.
+    gap, effect, closed = _row_with(_gap_rows(), "jwt_tool's token slot is bound to one hostname or IPv4 address target")
+    for phrase in ("`knight identity key add`", "`jwt_tool--<host>`", "dots written as underscores", "IPv6 address or a range",
+                   "whichever machine holds that address when the call runs", "`https`",
+                   "refused before the gate is asked", "longer than 54 characters"):
+        assert phrase in effect, phrase
+    assert closed.startswith("By design in this version;"), closed
+    gap, effect, closed = _row_with(_gap_rows(), "What a jwt_tool live call sent is the tool's own account")
+    for phrase in ("names no egress proxy", "knight-net alone", "takes no proxied profile", "`knight-jwt/1` lines"):
+        assert phrase in effect, phrase
+    assert closed == "By design", closed
+    gap, effect, closed = _row_with(_gap_rows(), "jwt_tool live sends its tokens as a bearer header alone")
+    for phrase in ("`Authorization: Bearer`", "a cookie, a query or a request body", "key confusion"):
+        assert phrase in effect, phrase
+    # The offline profile stands, so the row does not wait for it.
+    assert "key confusion come later" in closed and "offline" not in effect, closed
+    # And the bundle a Mac's knight-net cannot see. Failed before: no row said either.
+    # An http token check sends the operator's token in clear, and a row says so.
+    gap, effect, closed = _row_with(_gap_rows(), "A token check over http sends the operator's token in clear")
+    for phrase in ("`scheme: http`", "unencrypted", "read and replay it", "plain words", "live credential"):
+        assert phrase in effect, phrase
+    assert not PLAIN_WORDS.search(" ".join((gap, effect, closed)))
+    # The wrapper sends the control now, so the row that said it sends none is gone.
+    assert not [row for row in _gap_rows() if row[0] == "jwt_tool live has no control request for a page anyone may read"]
+    gap, effect, closed = _row_with(_gap_rows(), "An https call to the lab does not run on a Mac's knight-net")
+    for phrase in ("bind mount", "`infra_fatal`", "before the commit", "http"):
+        assert phrase in effect, phrase
+    # Failed before: no row said that the identity lab and the daemon its
+    # live work needs never meet on a Mac, nor which of the lab's planted weaknesses a built profile can report.
+    # The identity half of the exit test is that live test on the CI stand-in, so the row
+    # names it and waits for a Mac's knight-net alone. Failed before: the row said no live test did so yet.
+    gap, effect, closed = _row_with(_gap_rows(), "The identity lab does not start on a Mac's knight-net")
+    for phrase in ("exploit class identity work runs on knight-net alone", "`knight lab up --net` starts Juice Shop alone", "refuses `--identity`",
+                   "`idp.lab.test`", "`ci_stand_in`", "rootful override", "Juice Shop, which does start there", "has not been tried",
+                   "`tests/live/test_m6_identity_exit.py` does so", "the first run of jwt_tool's own forging functions against a server",
+                   "Until that test has passed in the lab job"):
+        assert phrase in effect, phrase
+    assert "no live test does so yet" not in effect
+    assert "a knight-net that loads the lab's built images" in closed, closed
+    assert not PLAIN_WORDS.search(" ".join((gap, effect, closed)))
+    gap, effect, closed = _row_with(_gap_rows(), "No lab run has shown any of the identity lab's three planted weaknesses yet")
+    for phrase in ("The `offline` profile shows the weak signing key", "read back from the sealed evidence alone",
+                   "The identity half of the M6 exit test is written to hold a run of each profile against the lab to the answer key",
+                   "it has not yet passed in the lab job", "the look-alike redirect that `oidcflow.flow` is handed a code at, which a client the provider does not know is not",
+                   "the word the offline call reads by its SHA-256", "taken at `/legacy/userinfo` and refused at `/userinfo`",
+                   "decision 0044", "`alg_none`", "is a finding of the identity lane, which `knight verify` judges on one fresh call of three rounds"):
+        assert phrase in effect, phrase
+    assert "No recorded run of either profile against the lab is held to the answer key yet" not in effect
+    assert "The first green run of `tests/live/test_m6_identity_exit.py` in the lab job" in closed, closed
+    assert not PLAIN_WORDS.search(" ".join((gap, effect, closed)))
+    # The identity page says the same, in its status line and beside the live profile, and that nothing of it has run
+    # yet; that half sentence and the rows' go after the first green run. Failed before: it named
+    # no live test.
+    page = (ROOT / "docs" / "tools" / "identity.md").read_text(encoding="utf-8")
+    status = page.split("\n\n## ")[0]
+    assert "`tests/live/test_m6_identity_exit.py`" in status and "CI runner's stand-in for knight-net" in status, status
+    assert "it has not yet passed in the lab job" in status, status
+    for phrase in ("runs the live call there", "taken at `/legacy/userinfo` and refused at `/userinfo`", "`knight verify` verifies it",
+                   "does not ask the lab job's capture witness"):
+        assert phrase in page, phrase
+    findings = yaml.safe_load((ROOT / "lab" / "answers" / "identity.yaml").read_text(encoding="utf-8"))["findings"]
+    built = [row for row in findings if (ROOT / "profiles" / row["lane"] / f"{row['tool']}.{row['profile']}.yaml").is_file()]
+    assert (len(findings), [row["profile"] for row in built]) == (3, ["offline", "flow", "live"])
+    # Each of the three has a tool the gate may allow.
+    catalog = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
+    assert {catalog[row["tool"]]["status"] for row in findings} == {"current"} and "`proposed`" not in effect
+
+
+def test_the_offline_rows_say_what_one_list_shows_and_where_a_found_word_lies() -> None:
+    # Failed before: no row said what a found or an unfound word means, nor
+    # that no command opens the evidence that holds it.
+    gap, effect, closed = _row_with(_gap_rows(), "jwt_tool offline tries the empty key and one public list of 129 words, and only a person reads the word it finds")
+    for phrase in ("`jwt-common.txt`", "`HS256`, `HS384` and `HS512` alone", "`found` false in a run record means only that neither the empty key nor any of the 129 common words of that one list signs the token",
+                   "it says nothing about how strong the key is", "`found` null means that no key was tried at all", "`knight run` prints one line", "in the call's sealed evidence alone,", "no Knight command prints sealed evidence",
+                   "`records.Reader.evidence_bytes`", "its target must still resolve", "each call spends one token of the slot"):
+        assert phrase in effect, phrase
+    assert closed.startswith("By design in this version:"), closed
+    _, effect, _ = _row_with(_gap_rows(), "A tool handed its key on standard input writes past the scrub")
+    assert "Its `offline` profile takes a token from the same slot" in effect
+    _, effect, _ = _row_with(_gap_rows(), "The injection suite covers the channels its families reach")
+    assert "`jwt_offline_v1` for the one line of its offline mode" in effect
+    notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
+    (note,) = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-25") and "jwt_offline_v1" in line]
+    for phrase in ("`knight-jwt-offline/1`", "`families.jwt_offline_records`", "the count of corpus files does not move"):
+        assert phrase in note, phrase
+
+
+def test_the_directory_readers_row_says_what_it_does_not_follow_and_that_no_path_is_not_safe() -> None:
+    # Failed before: there was no reader and no row.
+    from knight import parse
+
+    gap, effect, closed = _row_with(_gap_rows(), "Knight's directory reader follows three relations, tries nothing and cannot tell whose directory it reads")
+    for phrase in ("is Knight's own reader and not BloodHound", "a session, an access right on an object, a delegation, a trust, a certificate template or a group policy",
+                   "(`not_read`)", '"is not shown to be safe"', "It is a finding only when a group that holds every account of a kind leads to the computer", "security identifiers and no name",
+                   "**Unconstrained delegation is not followed:**", "(`UnconstrainedDelegation`)", f"**A path longer than {parse.DIRECTORY_HOPS_MAX} steps is not shown:**",
+                   "`hops` under `cut`", "is taken as enabled", "is counted and not followed",
+                   "Nothing ties the file to the call's target", "not sealed", "never a collector's own output", "`tests/live/test_m6_identity_exit.py`", "has not passed in the lab job yet", "200,000 objects"):
+        assert phrase in effect, phrase
+    assert "BloodHound itself waits for the owner's word" in closed, closed
+    page = " ".join((ROOT / "docs" / "tools" / "identity.md").read_text(encoding="utf-8").split())
+    section = page.split("### directory-paths: Knight's own reader", 1)[1].split("### BloodHound Community Edition", 1)[0]
+    for phrase in ("It is not BloodHound", "An account with no path is not shown to be safe.", f"at most {parse.DIRECTORY_HOPS_MAX} steps long and {parse.DIRECTORY_PATHS_MAX} in all",
+                   "`parse.DIRECTORY_NOT_READ`", "`knight input add FILE`", "**`UnconstrainedDelegation`**", "`hops` when a road longer than 16 steps was not followed"):
+        assert phrase in section, phrase
+    _, effect, _ = _row_with(_gap_rows(), "The injection suite covers the channels its families reach")
+    assert "`directory_paths_v1` for the lines of Knight's own reader of a collected Windows directory (`directory_paths`)" in effect
+    notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
+    (note,) = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-25") and "directory_paths_v1" in line]
+    for phrase in ("`knight-directory-paths/1`", "`families.directory_records`", "a corpus family of its own"):
+        assert phrase in note, phrase
+
+
+def test_limitations_says_what_a_capture_parse_cannot_tell_and_what_it_keeps_of_other_hosts() -> None:
+    """Failed before: no row said that a Basic login with no user name
+    leaves no login, that a read whose counts agree may still have missed a login, or that the names other hosts on the
+    segment ask for are kept, sealed and as unsalted hashes. The second row says the counts make such connections seen and
+    leave an insertion under `-C` untold; the third row says the names are printed nowhere."""
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
+    for head, words in (("| A Basic login with no user name is marked by a script no run has tried yet |", "an empty or `-`"),
+                        ("| A whole read is every packet read, not every login seen |", "an insertion under `-C` that Zeek reads as a whole stream is counted by nothing"),
+                        ("| The names other hosts on the segment ask for are kept, sealed |", "prints any of them, nor any hash of them")):
+        (row,) = [line for line in text.splitlines() if line.startswith(head)]
+        assert words in row, head
+
+
+def test_limitations_says_the_script_marks_a_basic_login_and_counts_violations_and_gaps_on_every_last_row() -> None:
+    """Failed before: the script in the tree (knight_rows.zeek) marks a Basic
+    header's password part and states the protocol violations and stream gaps on every last row, yet the Basic row still
+    said "Open" for that script change, and the whole read row said "until then nothing counts them" and spoke of
+    connections. Now the Basic row says the script marks it and the probe is owed, and the whole read row says what is
+    counted and that a last row without the counts is refused. Neither row holds a semicolon."""
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
+    (basic,) = [line for line in text.splitlines() if line.startswith("| A Basic login with no user name")]
+    assert "writes `<hidden>` for it" in basic and "a script change for its owner" not in basic
+    assert basic.endswith("| Open: the first probe of the built image, which sends such a header through Zeek |")
+    (whole,) = [line for line in text.splitlines() if line.startswith("| A whole read is every packet read, not every login seen |")]
+    assert "until then nothing counts them" not in whole and "connections Zeek did not read whole" not in whole
+    assert "every last row states both counts, a last row without them is refused" in whole and "One connection may be counted many times" in whole
+    assert ";" not in basic and ";" not in whole

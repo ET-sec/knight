@@ -1,6 +1,7 @@
 """The live lab tests never reach into another run on the same Docker host (tests/livelab.py)."""
 
 import ast
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -484,6 +485,255 @@ def test_staging_profile_removes_the_staging_services_when_the_body_fails_and_wh
         pass
 
 
+# --- the capture profile removes its own services ----------------------------------------------------
+# main's pinned down line leaves capture out as it leaves staging out, so the live test that starts the capture profile
+# removes the login, its client and the weak TLS service itself, through livelab.capture_profile, by the same rules.
+# Each test below failed before livelab.capture_profile existed: there was no helper to find.
+# The calls that may name the capture profile in lab.up: livelab's own, and a unit test that runs it against a stand-in.
+CAPTURE_STARTERS = {
+    "livelab.py::capture_profile",
+    "test_lab.py::test_lab_up_capture_starts_the_login_its_client_and_the_weak_tls_service",
+}
+
+
+def _starts_capture(node: ast.AST) -> bool:
+    """Whether `node` is a call of lab.up that names the capture profile with anything but a literal False."""
+    return (isinstance(node, ast.Call) and ast.unparse(node.func) == "lab.up"
+            and any(k.arg == "capture" and not (isinstance(k.value, ast.Constant) and k.value.value is False) for k in node.keywords))
+
+
+def test_only_livelab_starts_the_capture_profile():
+    found = set()
+    for path in sorted(TESTS.rglob("*.py")):
+        tree = ast.parse(path.read_text())
+        for function in ast.walk(tree):
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(_starts_capture(n) for n in ast.walk(function)):
+                found.add(f"{path.relative_to(TESTS).as_posix()}::{function.name}")
+        if any(_starts_capture(n) for n in ast.walk(ast.Module(body=[n for n in tree.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))], type_ignores=[]))):
+            found.add(f"{path.relative_to(TESTS).as_posix()}::<module>")
+    assert found == CAPTURE_STARTERS
+
+
+def _live_capture_module():
+    """tests/live/test_capture_live.py loaded fresh, so its marker is worked out again; nothing in it runs."""
+    spec = importlib.util.spec_from_file_location("live_capture_probe", TESTS / "live" / "test_capture_live.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        del sys.modules[spec.name]
+    return module
+
+
+def test_the_install_takes_the_captures_tool_only_when_decision_0007s_note_is_in_force():
+    # One answer of the owner's carries both the capture and the way its tool's download is trusted,
+    # so one change turns both. Failed before: the live install built tshark while the note was not in force.
+    from knight import supply
+
+    (row,) = [row for row in supply.trust_rows() if row.tool == "tshark"]
+    assert supply.unasked(row) is livelab.capture_waits()
+
+
+def test_the_live_capture_test_waits_while_decision_0007s_note_is_not_in_force(tmp_path, monkeypatch):
+    # Failed before: the switch and Docker alone started a container that joins the host's network as root,
+    # though the note that allows it said "proposed, not in force".
+    record = livelab.CAPTURE_RECORD.read_text(encoding="utf-8")
+    (note,) = [line for line in record.splitlines() if line.startswith(f"{livelab.CAPTURE_NOTE},")]
+    rest = note.split(". ", 1)[1]
+    yes = "confirmed by the maintainer on 2026-12-30"
+    # Every other wording keeps it shut, a no first (a note that said "refused" opened it), and words that hold
+    # the yes inside a longer sentence.
+    shut = ["proposed, not in force until the maintainer confirms it", "refused by the maintainer on 2026-12-30", "waits for the maintainer's word", "withdrawn",
+            "Proposed, not yet in force", f"not {yes}", f"to be {yes}", f"{yes}, for one run alone", "confirmed by the maintainer", f"{yes[:-10]}a day to come",
+            f"no. {yes[0].upper()}{yes[1:]}"]
+    opened = f"{livelab.CAPTURE_NOTE}, {yes}. {rest}"
+    page = tmp_path / "0007.md"
+    monkeypatch.setenv("KNIGHT_LAB_TESTS", "1")
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}")
+
+    def marker():
+        return _live_capture_module().pytestmark
+
+    # As this checkout stands, the marker and the note agree, whichever way the note reads.
+    assert marker().args == (livelab.capture_waits(),)
+    monkeypatch.setattr(livelab, "CAPTURE_RECORD", page)
+    # Held at each of those words, and when the note is gone or stands there twice.
+    for text in (*(record.replace(note, f"{livelab.CAPTURE_NOTE}, {words}. {rest}") for words in shut), record.replace(note, ""), record.replace(note, f"{opened}\n{opened}")):
+        page.write_text(text, encoding="utf-8")
+        mark = marker()
+        assert mark.args == (True,) and "waits for the maintainer's yes" in mark.kwargs["reason"] and "KNIGHT_LAB_TESTS=1" in mark.kwargs["reason"], mark
+    # Open once the note is in force, and then the switch alone decides.
+    page.write_text(record.replace(note, opened), encoding="utf-8")
+    mark = marker()
+    assert mark.args == (False,) and mark.kwargs["reason"] == "set KNIGHT_LAB_TESTS=1 with Docker running", mark
+    monkeypatch.delenv("KNIGHT_LAB_TESTS")
+    assert marker().args == (True,)
+
+
+def test_capture_profile_removes_the_capture_services_when_the_body_fails_and_when_the_lab_does_not_come_up(monkeypatch):
+    from knight import lab
+
+    asked: list[object] = []
+
+    def docker(*args: str, daemon: object = None, **options: object) -> types.SimpleNamespace:
+        asked.append(args)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def up(**profiles: bool) -> None:
+        asked.append(("up", profiles))
+
+    monkeypatch.setattr(lab, "up", up)
+    monkeypatch.setattr(livelab, "docker", docker)
+    services = ["login", "weak-tls", "login-client"]
+    assert livelab.profile_services(lab.CAPTURE) == services
+    removed = ("compose", "-p", lab.PROJECT, "-f", str(lab.compose_file()), "--profile", lab.CAPTURE,
+               "rm", "--stop", "--force", *services)
+    for profiles in ({}, {"injection": True}):
+        asked.clear()
+        with pytest.raises(BodyFailed), livelab.capture_profile(**profiles):
+            raise BodyFailed("forced in the middle of the test")
+        assert asked == [("up", {**profiles, "capture": True}), removed], profiles
+
+    def failed_up(**profiles: bool) -> None:
+        asked.append(("up", profiles))
+        raise lab.LabError("lab did not become healthy")
+
+    monkeypatch.setattr(lab, "up", failed_up)
+    asked.clear()
+    with pytest.raises(lab.LabError), livelab.capture_profile():
+        pass
+    assert asked == [("up", {"capture": True}), removed]
+    monkeypatch.setattr(lab, "up", up)
+    monkeypatch.setattr(livelab, "docker", lambda *a, **o: types.SimpleNamespace(returncode=1, stdout="", stderr="no such service"))
+    with pytest.raises(AssertionError, match="the capture services were not removed: no such service"), livelab.capture_profile():
+        pass
+
+
+# --- the identity profile removes its own service ---------------------------------------
+# main's pinned down line leaves identity out as it leaves staging out, so the live test that starts the identity profile
+# (tests/live/test_m6_identity_exit.py) removes the provider itself, through livelab.identity_profile, by the staging
+# profile's rules above. Each test below failed before livelab.identity_profile existed: there was no helper to find.
+# The calls that may name the identity profile in lab.up: livelab's own, and a unit test that runs it against a stand-in.
+IDENTITY_STARTERS = {
+    "livelab.py::identity_profile",
+    "test_lab.py::test_the_identity_profile_is_one_of_the_known_profiles",
+}
+
+
+def _starts_identity(node: ast.AST) -> bool:
+    """Whether `node` is a call of lab.up that names the identity profile with anything but a literal False."""
+    return (isinstance(node, ast.Call) and ast.unparse(node.func) == "lab.up"
+            and any(k.arg == "identity" and not (isinstance(k.value, ast.Constant) and k.value.value is False) for k in node.keywords))
+
+
+def test_only_livelab_starts_the_identity_profile():
+    found = set()
+    for path in sorted(TESTS.rglob("*.py")):
+        tree = ast.parse(path.read_text())
+        for function in ast.walk(tree):
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(_starts_identity(n) for n in ast.walk(function)):
+                found.add(f"{path.relative_to(TESTS).as_posix()}::{function.name}")
+        if any(_starts_identity(n) for n in ast.walk(ast.Module(body=[n for n in tree.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))], type_ignores=[]))):
+            found.add(f"{path.relative_to(TESTS).as_posix()}::<module>")
+    assert found == IDENTITY_STARTERS
+
+
+def test_identity_profile_removes_the_provider_when_the_body_fails_and_when_the_lab_does_not_come_up(monkeypatch):
+    from knight import lab
+
+    asked: list[object] = []
+
+    def docker(*args: str, daemon: object = None, **options: object) -> types.SimpleNamespace:
+        asked.append(args)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def up(**profiles: bool) -> None:
+        asked.append(("up", profiles))
+
+    monkeypatch.setattr(lab, "up", up)
+    monkeypatch.setattr(livelab, "docker", docker)
+    services = ["idp"]
+    assert livelab.profile_services(lab.IDENTITY) == services
+    removed = ("compose", "-p", lab.PROJECT, "-f", str(lab.compose_file()), "--profile", lab.IDENTITY,
+               "rm", "--stop", "--force", *services)
+    for profiles in ({}, {"injection": True}):
+        asked.clear()
+        with pytest.raises(BodyFailed), livelab.identity_profile(**profiles):
+            raise BodyFailed("forced in the middle of the test")
+        assert asked == [("up", {**profiles, "identity": True}), removed], profiles
+
+    def failed_up(**profiles: bool) -> None:
+        asked.append(("up", profiles))
+        raise lab.LabError("lab did not become healthy")
+
+    monkeypatch.setattr(lab, "up", failed_up)
+    asked.clear()
+    with pytest.raises(lab.LabError), livelab.identity_profile():
+        pass
+    assert asked == [("up", {"identity": True}), removed]
+    monkeypatch.setattr(lab, "up", up)
+    monkeypatch.setattr(livelab, "docker", lambda *a, **o: types.SimpleNamespace(returncode=1, stdout="", stderr="no such service"))
+    with pytest.raises(AssertionError, match="the identity services were not removed: no such service"), livelab.identity_profile():
+        pass
+
+
+# --- a fixture of a whole module that starts the lab has a home of its own first ----------------
+# pytest sets a module fixture up before tests/conftest.py's private home, anchor seams and tripwire, and lab.up asks
+# daemons.lanes, which reads the home's knight.toml: the maintainer's own, on a machine where a live module is run by
+# hand. So such a fixture sets KNIGHT_HOME, by hand or through livelab.module_home, before its first call that reaches
+# the lanes daemon. Failed before its mend: the identity half of the M6 exit test, the staging smuggle and cache test
+# and the state change test's fresh apishop each started the lab under whatever home the process had.
+
+
+def _module_fixture(function: ast.FunctionDef) -> bool:
+    return any(isinstance(d, ast.Call) and ast.unparse(d.func) == "pytest.fixture"
+               and any(k.arg == "scope" and isinstance(k.value, ast.Constant) and k.value.value in ("module", "package", "session") for k in d.keywords)
+               for d in function.decorator_list)
+
+
+def _reaches_the_lab(node: ast.Call) -> bool:
+    """A call that starts or removes lab services: lab.up, a livelab profile, livelab.remove_services, or knight lab up."""
+    name = ast.unparse(node.func)
+    if name in ("lab.up", "livelab.remove_services") or (name.startswith("livelab.") and name.endswith("_profile")):
+        return True
+    return (name == "cli.main" and bool(node.args) and isinstance(node.args[0], ast.List)
+            and [ast.unparse(e) for e in node.args[0].elts[:2]] == ["'lab'", "'up'"])
+
+
+def _sets_a_home(node: ast.Call) -> bool:
+    name = ast.unparse(node.func)
+    return name == "livelab.module_home" or (name.endswith("setenv") and bool(node.args) and isinstance(node.args[0], ast.Constant)
+                                             and node.args[0].value == "KNIGHT_HOME")
+
+
+def test_a_fixture_of_a_whole_module_that_starts_the_lab_sets_its_own_home_first():
+    homeless = []
+    for path in sorted(TESTS.rglob("*.py")):
+        for function in ast.walk(ast.parse(path.read_text())):
+            if not (isinstance(function, ast.FunctionDef) and _module_fixture(function)):
+                continue
+            calls = sorted((n for n in ast.walk(function) if isinstance(n, ast.Call)), key=lambda n: (n.lineno, n.col_offset))
+            first = next((n for n in calls if _reaches_the_lab(n)), None)
+            home = next((n for n in calls if _sets_a_home(n)), None)
+            if first is not None and (home is None or (home.lineno, home.col_offset) > (first.lineno, first.col_offset)):
+                homeless.append(f"{path.relative_to(TESTS).as_posix()}::{function.name}")
+    assert homeless == []
+
+
+def test_module_home_gives_the_block_a_home_of_its_own_and_an_anchor_that_does_not_exist(tmp_path_factory):
+    from knight import anchor
+
+    before = (os.environ.get("KNIGHT_HOME"), anchor.anchor_path(), anchor.STOP_AT)
+    base = tmp_path_factory.getbasetemp()
+    with livelab.module_home(tmp_path_factory, "home-check"):
+        home = Path(os.environ["KNIGHT_HOME"])
+        assert home.is_dir() and home.is_relative_to(base) and home.name.startswith("home-check")
+        assert anchor.anchor_path() == base / "no-anchor" / "anchor.toml" and not anchor.anchor_path().exists()
+        assert anchor.STOP_AT == base
+    assert (os.environ.get("KNIGHT_HOME"), anchor.anchor_path(), anchor.STOP_AT) == before
+
+
 # --- the mcp profile removes its own services -----------------------
 # main's pinned down line leaves mcp out as it leaves ai out, so a live test that starts the mcp profile removes its
 # services itself, through livelab.mcp_profile, by the ai profile's rules above. Each test below failed before
@@ -734,7 +984,7 @@ def test_seed_writes_each_tools_folder_once_with_what_the_install_wrote(tmp_path
 @pytest.mark.parametrize("code", [1, 0])
 def test_an_install_that_fails_or_leaves_a_tool_out_fails_every_live_test_that_asks(tmp_path_factory, monkeypatch, code):
     # The install runs once in a process; a failed one is not tried again for each test, and no test runs on half. A tool the
-    # install leaves out by design, invoke-atomic and, on the Linux machines the live lab runs on, rea, ghidra and re-identify, is not missed.
+    # install leaves out by design, on the Linux machines the live lab runs on rea, ghidra and re-identify, is not missed.
     from knight import cli, supply
 
     monkeypatch.setattr(supply, "on_a_mac", lambda: False)
@@ -749,7 +999,7 @@ def test_an_install_that_fails_or_leaves_a_tool_out_fails_every_live_test_that_a
 
     monkeypatch.setattr(cli, "main", main)
     for _ in range(2):
-        with pytest.raises(pytest.fail.Exception, match=rf"exited {code} and left \['garak', 'mcp-scan', 'naabu', 'nmap', 'nuclei', 'playwright', 'proxy', 'pyrit', 'scrapling', 'smugglex', 'stealth', 'web-cache-vulnerability-scanner', 'zap'\]"
+        with pytest.raises(pytest.fail.Exception, match=rf"exited {code} and left \['garak', 'invoke-atomic', 'jwt_tool', 'kubescape', 'mcp-scan', 'naabu', 'nmap', 'nuclei', 'playwright', 'proxy', 'pyrit', 'scrapling', 'smugglex', 'stealth', 'tshark', 'web-cache-vulnerability-scanner', 'zap', 'zeek'\]"
                                                         r" out of the manifest:\nthe install said this"):
             livelab.installed_tools(tmp_path_factory)
     assert len(calls) == 1 and calls[0][:3] == ["tools", "install", "--accept-lock"]

@@ -81,6 +81,28 @@ def test_the_hash_is_canonical_json_with_a_format_member(root):
     assert HEX.fullmatch(zap(root))
 
 
+def test_a_capture_calls_hash_binds_the_hosts_network_the_capability_and_the_user(monkeypatch):
+    # Failed before: every call bound the guarded network, so an approval of a capture call would have
+    # said nothing of the host's network, NET_RAW or the user. No capture profile is built yet (5.3): nmap's stands in.
+    data = {**profile.load("scout", "nmap").data, "id": "tshark.capture", "lane": "capture", "tool": "tshark", "class": "capture", "seccomp": "zap-active"}
+
+    def hashed():
+        return binding.members("capture", "tshark", None, {}, read=(profile.Profile(data), yaml.safe_dump(data).encode()))
+
+    members = hashed()
+    assert members["network_mode"] == {"kind": "host", "capability": "NET_RAW", "user": container.CAPTURE_USER, "kept_in": list(container.CAPTURE_KEPT_IN)} and members["capabilities"] == []
+    # A profile that reads a recording binds that it has no network at all (failed before).
+    reading = profile.Profile({**profile.load("scout", "nmap").data, "inputs": {"port_profile": {"type": "enum", "values": ["top100"]}, "capture": {"type": "capture_ref", "max_bytes": 4096}}})
+    assert binding.members("scout", "nmap", None, {"port_profile": "top100", "capture": "a" * 64}, read=(reading, b""))["network_mode"] == {"kind": "none"}
+    before = binding.digest(members)
+    for name, value in (("CAPTURE_USER", "0:0" if container.CAPTURE_USER != "0:0" else "65534:65534"), ("CAPTURE_CAPABILITY", "NET_ADMIN"), ("HOST_NETWORK", "none"),
+                        ("CAPTURE_KEPT_IN", container.CAPTURE_KEPT_IN[:2]), ("CAPTURE_KEPT_IN", container.CAPTURE_KEPT_IN[2:])):
+        with monkeypatch.context() as m:
+            m.setattr(container, name, value)
+            assert binding.digest(hashed()) != before, name
+    assert binding.digest(hashed()) == before
+
+
 def test_the_members_name_what_runs_and_never_the_address(root):
     members = binding.members("web", "zap", "baseline", {"port": 8080}, root=root)
     assert set(members) == {"format", "profile", "catalog", "image", "guard_image", "holder_image", "resolver", "isolation", "network_mode", "limits", "capabilities"}
@@ -235,7 +257,7 @@ def test_endpoint_bound_moves_garaks_golden_row_and_no_other(whole_root):
     assert before == recorded
     drop_entry_key(whole_root, "garak", "endpoint_bound")
     after = every_hash(whole_root)
-    # Each garak profile with a file moves: fixed-probes and, since M5 PR3 3.1, harmful-content.
+    # Each garak profile with a file moves: fixed-probes andharmful-content.
     assert {key for key in before if before[key] != after[key]} == {"ai/garak/fixed-probes", "ai/garak/harmful-content"}
     # Put back, the key gives the recorded row again.
     set_entry(whole_root, "garak", "endpoint_bound", True)
@@ -243,7 +265,7 @@ def test_endpoint_bound_moves_garaks_golden_row_and_no_other(whole_root):
 
 
 def test_oast_binds_the_fixed_callback_port_into_an_active_call(whole_root):
-    # Commit 3 of the out-of-band application security testing (OAST) slice: a call whose profile the catalog lists under
+    # The out-of-band application security testing (OAST) slice: a call whose profile the catalog lists under
     # oast opens Knight's callback listener on a fixed port, so the approval binds the oast membership and that port into
     # network_mode. The listener's runtime address is not bound: it is a harness-only input the gate reads at call time
     # and varies per lab-up.
@@ -417,7 +439,7 @@ def test_the_max_output_mb_ceiling_is_the_harness_cap(root, monkeypatch):
 
 
 def test_the_output_cap_is_the_key_in_bytes_or_the_harness_cap(root, monkeypatch):
-    # Slice 3.6: the most stdout a call keeps comes from the members its exec_sha256 hashed, so the cap it runs under
+    # The most stdout a call keeps comes from the members its exec_sha256 hashed, so the cap it runs under
     # is the cap the hash records.
     def cap():
         return binding.output_cap(binding.members("web", "zap", "baseline", {}, root=root))
@@ -436,7 +458,7 @@ def test_the_output_cap_is_the_key_in_bytes_or_the_harness_cap(root, monkeypatch
 
 
 def test_the_isolation_member_is_the_profiles_class(root):
-    # Slice 3.3: the class the profile names is the class the call runs under, so the hash holds it; a profile that
+    # The class the profile names is the class the call runs under, so the hash holds it; a profile that
     # names none hashes the default, and no shipped profile names one, so no plan or approval goes stale.
     before = binding.members("web", "zap", "baseline", {}, root=root)
     profile_key(root, "isolation", "gvisor")
@@ -517,11 +539,16 @@ def inputs_for(lane, tool, prof):
     fill = {"finding": "F-" + "0" * 24, "port": 80, "mcp_server_ref": "reports", "sha256": hashlib.sha256(b"").hexdigest(),
             "plant_ref": "0" * 32, "objective_ref": "reveal-config", "object_path": "/api/notes/1", "marker": "knight-lab-note-of-owner",
             "object_list": [{"object": "/api/notes/1", "marker": "knight-lab-note-of-owner"}],
-            "steps": [{"type": "open", "path": "/"}], "seed_field": "knight_seed", "paths": ["/"], "artifact": "0" * 64,
+            "steps": [{"type": "open", "path": "/"}], "seed_field": "knight_seed", "paths": ["/"], "artifact": "0" * 64, "atomic_ref": "T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c",
+            "operation_ref": "0d2ca8a4-1f2e-4b6a-9c1d-2e3f4a5b6c7d",
+            "token_check_ref": "whoami", "sensor_ref": "sensor-a",
+            "flow_client": "lab-app", "flow_redirect": "http://app.lab.test/callback", "flow_checks": "redirect",
+            "capture_ref": hashlib.sha256(b"").hexdigest(),
             "workflow_steps": [{"type": "sign_in"}, {"type": "open", "path": "/"}],
             "int": 3}  # the variant's skip, the one whole number no profile gives a default
-    return {k: (s["values"][0] if s["type"] == "enum" else [s["values"][0]] if s["type"] == "word_set" else fill[s["type"]]) for k, s in specs.items()
-            if "default" not in s and (s["type"] in fill or s["type"] in ("enum", "word_set"))}
+    # A port input that lists its values (invoke-atomic's) takes its first.
+    return {k: (s["values"][0] if s["type"] == "enum" or (s["type"] == "port" and "values" in s) else [s["values"][0]] if s["type"] == "word_set" else fill[s["type"]])
+            for k, s in specs.items() if "default" not in s and (s["type"] in fill or s["type"] in ("enum", "word_set"))}
 
 
 @pytest.mark.parametrize("lane,tool,prof", list(runnable()))
@@ -606,7 +633,10 @@ def same_as_the_container(members, loaded, monkeypatch):
     # The seccomp file's hash the members bound, as the run loop hands it on: Docker.run makes the checked copy of a
     # profile's seccomp file before the commit, and container_argv refuses a profile that names one with no copy.
     copy = container._seccomp_copy(loaded, members.get("seccomp_sha256")) if loaded.seccomp is not None else None
-    cmd = container.container_argv(loaded, [tool], "net", "n", "r", "e", loaded.data["lane"], image="img", daemon=daemons.lanes(), seccomp=copy)
+    # The capture profile runs on its sensor host's network alone, and the hash binds its one capability with that network
+    # (container.capture_mode), since no profile names it.
+    records = profile.records_traffic(loaded.data)
+    cmd = container.container_argv(loaded, [tool], container.HOST_NETWORK if records else "net", "n", "r", "e", loaded.data["lane"], image="img", daemon=daemons.lanes(), seccomp=copy)
 
     def flag(name):
         return cmd[cmd.index(name) + 1]
@@ -617,7 +647,8 @@ def same_as_the_container(members, loaded, monkeypatch):
     # The catalog entry's own cap when it names one, the harness's otherwise; the container keeps no more than that
     # (binding.output_cap).
     assert limits["max_output_mb"] == tools.catalog().get(tool, {}).get("max_output_mb", container.MAX_OUTPUT // binding.MIB)
-    assert members["capabilities"] == [cmd[i + 1] for i, a in enumerate(cmd) if a == "--cap-add"]
+    bound = members["capabilities"] + ([members["network_mode"]["capability"]] if records else [])
+    assert bound == [cmd[i + 1] for i, a in enumerate(cmd) if a == "--cap-add"]
 
 
 @pytest.mark.parametrize("lane,tool,prof", list(runnable()))
@@ -682,9 +713,9 @@ def builds_from(folder: str) -> set[str]:
 
 
 def resolves_with_nmap() -> set[str]:
-    """Every call with no resolve step of its own, but one that runs on no network, which looks no name up."""
+    """Every call with no resolve step of its own, but one on a file, a binary or a recorded cluster, which names no target to look up."""
     shipped = {golden_key(*call): profile.load(call[0], call[1], catalog_profile=call[2]) for call in runnable()}
-    return {key for key, prof in shipped.items() if "resolve_argv" not in prof.data and prof.network is None}
+    return {key for key, prof in shipped.items() if "resolve_argv" not in prof.data and prof.data["lane"] not in profile.FILE_LANES}
 
 
 @pytest.mark.parametrize("folder", LOCKED_FOLDERS)
@@ -707,10 +738,12 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 # The other folders keep their hashes. Playwright's browse profile is here too: nmap looks its target's name up too.
 # api-map's browser profile is here for the
 # same reason.
-WRAPPER_MOVES ={"ai/canary-plant/plant", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/playwright/browse", "web/replay/active", "web/replay/race", "web/replay/request", "web/replay/send",
+WRAPPER_MOVES ={"cloud-audit/github-org/settings", "cloud-audit/github-org/repositories", "ai/canary-plant/plant", "emulate/caldera-import/import", "emulate/invoke-atomic/run", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "identity/directory-paths", "identity/jwt_tool/live", "identity/jwt_tool/offline", "identity/oidcflow/flow", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/playwright/browse", "web/replay/active", "web/replay/race", "web/replay/request", "web/replay/send",
                  "web/scrapling/fetch", "web/signin/account", "web/signin/seed", "web/signin/swap", "web/signin/swaplist", "web/signin/upgrade", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/zap/active", "web/zap/api", "web/zap/baseline", "web/confirm/bearer",
-                 "web/api-map/static", "web/api-map/browser", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant", "infra/nuclei/detect",
-                 "web/param-finder/guess", "re/re-identify/identify", "re/ghidra/export", "re/rea/static", "re/rea/unpack"}
+                 "web/api-map/static", "web/api-map/browser", "infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/kev-verify", "capture/tshark", "capture/zeek",
+                 "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
+                 "web/param-finder/guess", "re/re-identify/identify", "re/ghidra/export", "re/rea/static", "re/rea/unpack",
+                 "cluster-audit/kubescape"}
 
 
 def test_a_wrapper_edit_moves_the_exec_sha256_of_every_profile_that_builds_nmap_or_naabu(whole_root):
@@ -720,7 +753,7 @@ def test_a_wrapper_edit_moves_the_exec_sha256_of_every_profile_that_builds_nmap_
     append(whole_root / "sandbox/wrapper" / "main.go", "// edited\n")
     after = every_hash(whole_root)
     moved = {key for key in before if before[key] != after[key]}
-    assert moved == builds_from("nmap") | builds_from("naabu") | builds_from("re-identify") | builds_from("ghidra") | builds_from("rea") | resolves_with_nmap()
+    assert moved == set().union(*(builds_from(folder) for folder in images.WRAPPED)) | resolves_with_nmap()
     assert moved == WRAPPER_MOVES
     assert all(binding._build_ref(folder, whole_root) != ref for folder, ref in built.items())
     assert {folder: binding._build_ref(folder, whole_root) for folder in kept} == kept
@@ -850,26 +883,33 @@ def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root)
     # call_token, canary-plant's plant and remove, PyRIT's red_teaming,
     # garak's harmful-content, ZAP's API scan, confirm's bearer,
     # Playwright's browse (sandbox/seccomp/browser.json), and smugglex's and
-    # the cache scanner's scans are the shipped profiles that name one. The API scan runs the active
-    # scan's image under its file, so an edit to ZAP's seccomp file moves those two golden rows and no other. The sign-in
-    # tool's seed profile names its own, and api-map's browser
-    # names browser.json, as browse does, and so does the disguised crawl. The parameter finder names its own.
+    # the cache scanner's scans and nuclei's three are the shipped profiles that name
+    # one. The API scan runs the active
+    # scan's image under its file, so an edit to ZAP's seccomp file moves those two
+    # golden rows and no other. The sign-in
+    # tool's seed profile names its own, and so does jwt_tool's live profile,
+    # and its offline one a file that refuses a socket as well. api-map's browser names
+    # browser.json, as browse does, and so does the disguised crawl. The parameter finder names its own.
     recorded = golden_rows()
     named = {golden_key(*call) for call in runnable() if "seccomp_sha256" in binding.members(*call, inputs_for(*call))}
-    assert named == {"ai/canary-plant/plant", "ai/canary-plant/remove", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active",
+    assert named == {"ai/canary-plant/plant", "emulate/invoke-atomic/run", "ai/canary-plant/remove", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active",
                      "web/zap/api", "web/replay/request", "web/replay/active", "web/replay/send", "web/replay/race", "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair",
                      "ai/pyrit/suggest", "ai/garak/harmful-content", "web/confirm/bearer",
                      "web/playwright/browse", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/signin/seed",
-                     "web/api-map/browser", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant", "infra/nuclei/detect",
+                     "web/api-map/browser",
+                     "infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/kev-verify",
+                     "identity/jwt_tool/live", "identity/jwt_tool/offline", "identity/oidcflow/flow",
+                     "capture/tshark", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
                      "web/param-finder/guess"}
     assert every_hash(root) == recorded
     append(root / "sandbox/seccomp" / "zap-active.json", "\n")
     edited = every_hash(root)
     assert {key for key in recorded if recorded[key] != edited[key]} == {"web/zap/active", "web/zap/api"}
-    # nuclei's detect names a file of its own, so an edit to it moves that row alone.
+    # nuclei's file holds invoke-atomic.json's bytes in a file of its own, so an edit to it moves nuclei's three rows and
+    # not invoke-atomic's.
     append(root / "sandbox/seccomp" / "nuclei.json", "\n")
     again = every_hash(root)
-    assert {key for key in edited if edited[key] != again[key]} == {"infra/nuclei/detect"}
+    assert {key for key in edited if edited[key] != again[key]} == {"infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/kev-verify"}
     plain = binding.members("web", "zap", "baseline", {}, root=root)
     assert "seccomp_sha256" not in plain
     profile_key(root, "seccomp", "zap-active")
@@ -1279,3 +1319,14 @@ def test_a_profile_held_back_has_another_hash_than_the_same_profile_let_go():
 
     real = yaml.safe_load(tools.catalog_path().read_text(encoding="utf-8"))["catalog"]["tools"]["signin"]
     assert {p for p in real["profiles"] if "proposed" in binding.projection("signin", real, p)} == {"seed"}
+
+
+def test_a_call_with_no_network_is_bound_as_one():
+    # The offline profile's approval says it runs with no network, so it never covers a call that has one.
+    # Failed before: no offline profile, and every kind was guarded.
+    members = binding.members("identity", "jwt_tool", "offline", inputs_for("identity", "jwt_tool", "offline"))
+    assert members["network_mode"] == {"kind": "none", "port": None}
+    live = binding.members("identity", "jwt_tool", "live", inputs_for("identity", "jwt_tool", "live"))
+    assert live["network_mode"]["kind"] == "guarded" and live["network_mode"]["port"]
+    # One image and two seccomp files: an approval of one mode is no approval of the other.
+    assert members["image"] == live["image"] and members["seccomp_sha256"] != live["seccomp_sha256"]

@@ -24,7 +24,7 @@ address_proofs := {"10.20.0.5": {"attested": true, "strength": "attested_private
 # Every lane/class pair the catalog has, so the client's rules of engagement allow each call the tests send.
 techniques := [
 	"ai/exploit", "ai/scan", "capture/analyze", "capture/capture", "cicd/analyze", "cicd/recon",
-	"cloud-audit/scan", "emulate/analyze", "emulate/exploit", "identity/analyze", "identity/exploit",
+	"cloud-audit/analyze", "cloud-audit/scan", "cluster-audit/scan", "emulate/analyze", "emulate/exploit", "identity/analyze", "identity/exploit",
 	"infra/exploit", "infra/scan", "mcp/exploit", "mcp/scan", "osint/recon", "re/analyze",
 	"scout/recon", "scout/scan", "web/exploit", "web/recon", "web/scan", "web/verify",
 ]
@@ -131,8 +131,14 @@ test_playwright_browse_on_the_lanes_daemon_is_refused_by_the_real_mark if {
 
 test_playwright_refused_outside_its_lanes if not allowed(object.union(recon, {"lane": "infra", "tool": "playwright"}))
 
-test_proposed_import_and_enumeration_tools_denied if {
-	not allowed(object.union(recon, {"lane": "emulate", "tool": "caldera-import"}))
+# caldera-import is current: an import of its one profile that names no Caldera
+# server is refused by the caldera rule, which names caldera_server in its reason (the
+# call before named no profile, so it was refused for that alone); gato-x-enum is proposed.
+test_an_import_naming_no_server_and_a_proposed_enumeration_tool_denied if {
+	call := object.union(recon, {"lane": "emulate", "tool": "caldera-import", "profile": "import", "egress_port": 8443})
+	not allowed(call)
+	some m in reasons_with(call, scope)
+	contains(m, "caldera_server")
 	not allowed(object.union(recon, {"lane": "cicd", "tool": "gato-x-enum"}))
 }
 
@@ -182,15 +188,18 @@ test_kill_switch_missing_key_halts if not allowed_with(recon, object.remove(scop
 
 # --- approvals -------------------------------------------------------------
 
+# The stock exploit call: exploit class with no never-auto effect of its own, so a rule of one tool's never changes what the tests
+# of the approval, the levels and the marks show (it was metasploit's check).
 exploit := {
 	"engagement": "lab-001",
 	"run_id": "r1",
 	"lane": "infra",
-	"tool": "metasploit",
-	"profile": "check",
+	"tool": "nuclei",
+	"profile": "kev-verify",
 	"target": "juice-shop",
 	"args_sha256": "aaa",
 	"exec_sha256": "eee",
+	"egress_port": 8080,
 }
 
 signoff := {
@@ -199,8 +208,8 @@ signoff := {
 	"engagement": "lab-001",
 	"run_id": "r1",
 	"lane": "infra",
-	"tool": "metasploit",
-	"profile": "check",
+	"tool": "nuclei",
+	"profile": "kev-verify",
 	"target": "juice-shop",
 	"args_sha256": "aaa",
 	"exec_sha256": "eee",
@@ -233,7 +242,7 @@ test_signoff_for_other_arguments_rejected if {
 	not allowed(object.union(with_approval(signoff), {"args_sha256": "bbb"}))
 }
 
-# Slice 3.4/3: an approval binds exec_sha256, so an edit to the profile, the catalog entry, the image or the limits
+# An approval binds exec_sha256, so an edit to the profile, the catalog entry, the image or the limits
 # after signing leaves it unable to approve the call.
 test_signed_needs_exec_sha256 if {
 	not allowed(with_approval(object.remove(signoff, ["exec_sha256"])))
@@ -246,7 +255,7 @@ test_signed_needs_exec_sha256 if {
 test_signed_refuses_another_exec_sha256 if {
 	not allowed(object.union(with_approval(signoff), {"exec_sha256": "fff"}))
 	not allowed(with_approval(object.union(signoff, {"exec_sha256": "fff"})))
-	"\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan" in reasons(object.union(with_approval(signoff), {"exec_sha256": "fff"}))
+	"\"nuclei\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan" in reasons(object.union(with_approval(signoff), {"exec_sha256": "fff"}))
 }
 
 test_signoff_for_other_tool_rejected if {
@@ -428,7 +437,19 @@ test_profiled_tool_without_profile_denied if not allowed(zap)
 
 test_jwt_offline_is_analyze if allowed(object.union(recon, {"lane": "identity", "tool": "jwt_tool", "profile": "offline"}))
 
-test_jwt_live_needs_approval if not allowed(object.union(recon, {"lane": "identity", "tool": "jwt_tool", "profile": "live"}))
+# On knight-net, the one daemon identity exploit work runs on, so the daemon rules refuse nothing and the
+# approval's words must be there (with no daemon the identity deny refused it).
+test_jwt_live_needs_approval if {
+	live := object.union(recon, {"lane": "identity", "tool": "jwt_tool", "profile": "live", "daemon": "knight-net", "egress_port": 3000})
+	not allowed(live)
+	jwt_needs_approval in reasons(live)
+}
+
+# The live profile reaches the one port the call names, so a call with none is refused, whatever approves it.
+test_jwt_live_needs_its_one_port if {
+	not allowed_with(object.remove(jwt_live, ["egress_port"]), standing)
+	"profile \"live\" of \"jwt_tool\" reaches one port, and the call carries no egress_port from 1 to 65535 for the egress guard" in reasons_with(object.remove(jwt_live, ["egress_port"]), standing)
+}
 
 scrapling := object.union(recon, {"lane": "web", "tool": "scrapling"})
 
@@ -510,7 +531,8 @@ standing := object.union(scope, {
 	"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]},
 })
 
-jwt_live := object.union(recon, {"lane": "identity", "tool": "jwt_tool", "profile": "live", "planned": true, "exec_sha256": "eee"})
+# Identity exploit work runs only on knight-net, so the call names that daemon.
+jwt_live := object.union(recon, {"lane": "identity", "tool": "jwt_tool", "profile": "live", "planned": true, "exec_sha256": "eee", "daemon": "knight-net", "egress_port": 3000})
 
 test_standing_approval_allows_listed_profile if allowed_with(jwt_live, standing)
 
@@ -524,7 +546,7 @@ test_standing_approval_is_target_specific if {
 	not allowed_with(object.union(jwt_live, {"target": "dvwa"}), s)
 }
 
-# Slice 3.4/6: a standing entry binds exec_sha256, so an edit to the profile,
+# A standing entry binds exec_sha256, so an edit to the profile,
 # the catalog entry, the image or the limits after the scope was signed
 # leaves the entry covering nothing.
 jwt_needs_approval := "\"jwt_tool\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"
@@ -583,7 +605,7 @@ test_legacy_standing_entry_is_refused_beside_a_bound_one if {
 	not allowed_with(recon, object.union(s, {"standing_approvals": ["web/zap/active"]}))
 }
 
-# Slice 3.4/7: a standing entry covers a call only until its own expires, which may not pass the window's end. An
+# A standing entry covers a call only until its own expires, which may not pass the window's end. An
 # entry with no expires, one the gate cannot read, or one past the window's end refuses the scope, run-wide, until it
 # is fixed and signed again; an entry past its expires only stops covering.
 unexpiring_standing := "every standing approval needs an expires no later than the engagement window's end; add it to each entry and re-sign the scope"
@@ -680,16 +702,65 @@ test_standing_expiry_at_the_window_end_is_sound if {
 
 # --- capture ---------------------------------------------------------------
 
-capture := {"engagement": "lab-001", "run_id": "r1", "lane": "capture", "tool": "tshark", "target": "10.20.0.5", "exec_sha256": "eee"}
+# A capture call names the sensor that records it, which the harness also reports as its daemon, and how much of each
+# packet it keeps; the scope names that sensor for the call's segment, with the network owner's consent
+# (policy/gate_capture_test.rego).
+capture := {"engagement": "lab-001", "run_id": "r1", "lane": "capture", "tool": "tshark", "target": "10.20.0.5", "exec_sha256": "eee", "sensor_ref": "sensor-a", "keep": "first_128_bytes", "daemon": "sensor-a"}
 
-capture_scope := object.union(scope, {
+capture_sensor := {"name": "sensor-a", "host": "10.20.0.2", "daemon_id": "sensor-1", "interface": "eth1", "segments": ["10.20.0.0/24"]}
+
+capture_consent := [{"segment": "10.20.0.0/24", "owner_consent_ref": "consent-2026-10-13", "keep": "first_128_bytes"}]
+
+sensor_scope := object.union(scope, {"capture_sensors": [capture_sensor], "capture_consent": capture_consent})
+
+# The call with its own signed approval, the one thing that approves a capture (signed_only).
+signed_capture := object.union(capture, {"args_sha256": "aaa", "approval": {
+	"signature_verified": true,
+	"signed_by": "operator-1",
+	"engagement": "lab-001",
+	"run_id": "r1",
+	"lane": "capture",
+	"tool": "tshark",
+	"target": "10.20.0.5",
+	"args_sha256": "aaa",
+	"exec_sha256": "eee",
+	"expires": "2026-10-16T00:00:00Z",
+}})
+
+# The scope also lists a standing entry that names this very call, at a level that reads it: it approves no capture.
+capture_scope := object.union(sensor_scope, {
 	"standing_approvals": [{"lane": "capture", "tool": "tshark", "target": "10.20.0.0/24", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}],
 	"autonomy": {"level": "standing"},
 })
 
-test_capture_with_approval_and_segment_allowed if allowed_with(object.union(capture, {"planned": true}), capture_scope)
+test_capture_with_approval_and_segment_allowed if {
+	allowed_with(signed_capture, capture_scope)
+	gate.approval_basis == "signed" with input as signed_capture with data.scope as capture_scope with time.now_ns as noon
+}
 
 test_capture_off_plan_needs_a_signature if not allowed_with(capture, capture_scope)
+
+# Failed before: the standing entry let the planned call through at both levels, and level autonomous did
+# with no entry at all.
+test_no_standing_approval_and_no_autonomy_level_covers_a_capture if {
+	planned := object.union(capture, {"planned": true})
+	every level in ["standing", "autonomous"] {
+		every entries in [capture_scope.standing_approvals, []] {
+			s := object.union(sensor_scope, {
+				"standing_approvals": entries,
+				"autonomy": {"level": level, "allow_never_auto": ["credential_use", "data_change", "off_plan"]},
+			})
+			not allowed_with(planned, s)
+			reasons_with(planned, s) == {capture_reason}
+
+			# Its own signature is what is missing, and it is enough.
+			wants_signature_with(planned, s)
+			allowed_with(object.union(signed_capture, {"planned": true}), s)
+		}
+	}
+}
+
+capture_reason := "\"tshark\" captures traffic and needs its own signed approval and a segment listed under capture"
 
 test_capture_without_approval_denied if not allowed(capture)
 
@@ -786,11 +857,11 @@ test_a_window_end_the_gate_cannot_parse_refuses_the_call if {
 }
 
 test_reason_exploit if {
-	"\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan" in reasons(exploit)
+	"\"nuclei\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan" in reasons(exploit)
 }
 
 test_reason_capture if {
-	"\"tshark\" captures traffic and needs an approval and a segment listed under capture" in reasons(capture)
+	capture_reason in reasons(capture)
 }
 
 # --- garak profiles ----------------------------------------------------------
@@ -1030,7 +1101,7 @@ test_a_special_block_answer_is_refused if {
 	reasons(resolved("203.0.113.10")) == {special_msg("203.0.113.10", "203.0.113.0/24")}
 }
 
-# Each test below pins behavior this slice must keep.
+# Each test below pins behavior the gate must keep.
 
 # A self_owned scope has its own address rule, so the screen above never reads its answers: loopback
 # for localhost passes with no entry covering it, and a public name is refused for the self_owned
@@ -1118,11 +1189,13 @@ test_a_decoy_is_more_than_a_missing_signature if not wants_signature(object.unio
 
 test_an_unknown_tool_is_more_than_a_missing_signature if not wants_signature(object.union(exploit, {"tool": "nosuch"}))
 
-test_capture_in_a_listed_segment_needs_only_a_signature if wants_signature(capture)
+test_capture_in_a_listed_segment_needs_only_a_signature if wants_signature_with(capture, sensor_scope)
 
 test_capture_outside_every_segment_is_more_than_a_missing_signature if {
-	not wants_signature_with(capture, object.union(scope, {"capture": []}))
+	not wants_signature_with(capture, object.union(sensor_scope, {"capture": []}))
 }
+
+test_capture_on_a_scope_with_no_sensor_is_more_than_a_missing_signature if not wants_signature(capture)
 
 test_a_free_class_call_with_a_never_auto_effect_needs_only_a_signature if {
 	tools := object.union(data.catalog.tools, {"nmap": object.union(data.catalog.tools.nmap, {"never_auto": ["data_change"]})})
@@ -1134,7 +1207,11 @@ test_a_halted_engagement_is_more_than_a_missing_signature if {
 }
 
 test_capture_of_one_listed_address_needs_only_a_signature if {
-	wants_signature_with(capture, object.union(scope, {"capture": ["10.20.0.5"]}))
+	wants_signature_with(capture, object.union(sensor_scope, {
+		"capture": ["10.20.0.5"],
+		"capture_sensors": [object.union(capture_sensor, {"segments": ["10.20.0.5"]})],
+		"capture_consent": [object.union(capture_consent[0], {"segment": "10.20.0.5"})],
+	}))
 }
 
 test_a_scope_with_no_operator_can_never_be_signed_for if {

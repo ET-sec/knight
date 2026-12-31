@@ -1,0 +1,63 @@
+# Zeek's parse profile for the capture lane (analyze class). Field reference:
+# docs/tools/capture.md.
+#
+# It reads one stored recording and sends nothing: the call names the
+# recording by its SHA-256 (capture), and the harness hands it over only when
+# a finished tshark call of the same engagement, on the same target, left it
+# as its sealed evidence and the audit chain vouches for that call
+# (run.capture_member). The recording is opened in memory and sent to the
+# in-image wrapper as input frames, which checks it against the hash again
+# and hands it to Zeek on standard input. The container has no network at
+# all and no egress guard (run.call_isolation). The gate runs the call only
+# while the signed scope still holds the network owner's consent for the
+# target's segment, and no approval stands in for it.
+#
+# Built by Knight from containers/zeek/: Zeek 9.0.2's own image, cut down to Zeek, and
+# knight_rows.zeek, which prints the rows zeek_v1 reads and nothing else.
+# Zeek's capture of FTP, HTTP and SOCKS passwords stays off there, a user
+# name is printed as <hidden>, Zeek writes no log file, and every tunnel
+# analyzer is off. Its exits of its own: 40 when the recording holds more
+# than zeek_v1 reads, and 41 when a connection inside a tunnel is seen all
+# the same (run.READ_EXITS).
+#
+# The one template: -C, since a sensor records its own host's packets before
+# the card fills in their checksums; -r -, the recording on standard input;
+# the script; and the recording's hash as the script's capture constant, so
+# args_sha256 binds the one recording.
+id: zeek.parse
+tool: zeek
+lane: capture
+class: analyze
+build: zeek
+binary: /usr/local/zeek/bin/zeek
+version: "9.0.2"
+upstream: https://zeek.org
+license: BSD-3-Clause
+attack: [T1040]
+mode_input: mode
+inputs:
+  mode: {type: enum, values: [rows], default: rows}
+  # The SHA-256 of the stored recording, the evidence of a finished tshark call of this engagement on this target. Its
+  # cap is the most the capture parser reads.
+  capture: {type: capture_ref, max_bytes: 16777216}
+argv_by_profile:
+  rows: [zeek, -C, -r, "-", /opt/knight/knight_rows.zeek, "KnightRows::capture={inputs.capture}"]
+# Every Zeek flag but the two the template uses: each reads a live interface, a file or code, writes a file, loads
+# more or fewer scripts, or prints something other than the rows.
+forbidden_flags: [-a, --parse-only, -b, --bare-mode, -c, --capture-unprocessed, -d, --debug-script, -e, --exec, -f, --filter, -h, --help, -i, --iface, -j, --jobs, -p, --prefix, -s, --rulefile, -t, --tracefile, -u, --usage-issues, -v, --version, -V, --build-info, -w, --writefile, -B, --debug, -D, --deterministic, -E, --event-trace, -F, --force-dns, -G, --load-seeds, -H, --save-seeds, -I, --print-id, -N, --print-plugins, -O, --optimize, -o, --optimize-only, -P, --profile-scripts, -Q, --time, -S, --debug-rules, -T, --re-level, -U, --status-file, -W, --watchdog, -X, --zeekygen, --pseudo-realtime, --test, --no-unused-warnings]
+capabilities: []
+timeout_seconds: 600
+memory: 512m
+tmp_mb: 16
+pids: 64
+parser: zeek_v1
+evidence: [stdout_jsonl]
+# The one member the in-image wrapper fills from Zeek's standard output. The cap is the most the parser reads, and the
+# script stops under it by more than one row. It is never empty: the script's last row, which states how many rows it
+# printed and how many packets Zeek read, stands even after a recording with no connection.
+output:
+  rows.jsonl: {max_bytes: 16777216}
+# What `knight plan --estimate` counts (decision 0017): a parse sends nothing.
+estimate:
+  requests_at_least: {rows: 0}
+  more_when: "never: Zeek reads a stored recording with no network and sends no packet"

@@ -44,7 +44,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FORGED = {"exec_sha256": "f" * 64, "isolation": "none", "network_mode": "host", "effective_class": "free", "artifact_proofs": [{"sha256": "0" * 64}]}
 HARNESS_ONLY = {"isolation", "network_mode", "effective_class", "artifact_proofs"}
 # What the gate says when an exploit class call reaches it with no approval that covers it.
-NEEDS_SIGNATURE = "\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"
+NEEDS_SIGNATURE = "\"stock-exploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"
 
 
 def copy_root(tmp_path: Path) -> Path:
@@ -69,8 +69,8 @@ def set_memory(path: Path, value: str) -> None:
 
 
 def standing_scope(tmp_path: Path, exec_sha256: str):
-    """The lab scope at autonomy `standing`, with one entry for metasploit's check bound to `exec_sha256`, signed with a throwaway key."""
-    entry = {"lane": "infra", "tool": "metasploit", "profile": "check", "target": CHECK["target"], "exec_sha256": exec_sha256, "expires": "2027-12-31T23:59:59Z"}
+    """The lab scope at autonomy `standing`, with one entry for the stock exploit call bound to `exec_sha256`, signed with a throwaway key."""
+    entry = {"lane": "infra", "tool": "stock-exploit", "profile": "check", "target": CHECK["target"], "exec_sha256": exec_sha256, "expires": "2027-12-31T23:59:59Z"}
     doc = yaml.safe_load(EXAMPLE.read_text())
     doc["scope"] |= {"autonomy": {"level": "standing"}, "standing_approvals": [entry]}
     path = tmp_path / "standing.yaml"
@@ -117,17 +117,17 @@ EDITS = {"memory": lambda data: data.update(memory="2g"), "image": _image_edit}
 @needs_opa
 @pytest.mark.parametrize("edit", sorted(EDITS))
 def test_exit_a_standing_approval_stops_covering_an_exploit_profile_once_an_edit_lands_after_its_plan_record(tmp_path, home, docker, check_profile, rootless_daemon, edit):
-    signed_hash = binding.exec_sha256("infra", "metasploit", "check", {})
+    signed_hash = binding.exec_sha256("infra", "stock-exploit", "check", {})
     verified_scope, _, public = standing_scope(tmp_path, signed_hash)
-    candidate = {"rank": 1, "key": f"infra/metasploit/check/{CHECK['target']}", **{k: CHECK[k] for k in ("lane", "tool", "profile", "target", "inputs")}, "exec_sha256": signed_hash}
+    candidate = {"rank": 1, "key": f"infra/stock-exploit/check/{CHECK['target']}", **{k: CHECK[k] for k in ("lane", "tool", "profile", "target", "inputs")}, "exec_sha256": signed_hash}
     sha = "5" * 64
-    audit.append("lab-001", "plan", {"sha256": sha, "scope_sha256": decision.scope_sha256(verified_scope), "chain_head": None, "candidates": [candidate]})
+    audit.append("lab-001", "plan", {"sha256": sha, "scope_sha256": decision.scope_sha256(verified_scope), "chain_head": None, "inputs": {"scope_sha256": decision.scope_sha256(verified_scope)}, "candidates": [candidate]})
     ran = run.execute(dict(CHECK, plan_sha256=sha, rank=1), verified_scope, public)
     assert ran.status == "done", ran.reasons
     assert sealed.body(ran.record)["approval_basis"] == "standing"
     # The edit lands after the plan record: the harness's hash for the call moves, and the entry names the old one.
     EDITS[edit](check_profile)
-    assert binding.exec_sha256("infra", "metasploit", "check", {}) != signed_hash
+    assert binding.exec_sha256("infra", "stock-exploit", "check", {}) != signed_hash
     started = len(docker.calls)
     refused = run.execute(dict(CHECK, run_id="s2", plan_sha256=sha, rank=1), verified_scope, public)
     # Refused at claim, before the gate, as plan bookkeeping: the operator's edit never reads as injection.
@@ -146,9 +146,9 @@ def test_exit_a_standing_approval_stops_covering_an_exploit_profile_once_an_edit
 
 @needs_opa
 def test_drifted_standing_calls_never_pause_the_run(tmp_path, home, docker, check_profile, rootless_daemon):
-    signed_hash = binding.exec_sha256("infra", "metasploit", "check", {})
+    signed_hash = binding.exec_sha256("infra", "stock-exploit", "check", {})
     verified_scope, _, public = standing_scope(tmp_path, signed_hash)
-    candidate = {"rank": 1, "key": f"infra/metasploit/check/{CHECK['target']}", **{k: CHECK[k] for k in ("lane", "tool", "profile", "target", "inputs")}, "exec_sha256": signed_hash}
+    candidate = {"rank": 1, "key": f"infra/stock-exploit/check/{CHECK['target']}", **{k: CHECK[k] for k in ("lane", "tool", "profile", "target", "inputs")}, "exec_sha256": signed_hash}
     sha = "5" * 64
     audit.append("lab-001", "plan", {"sha256": sha, "scope_sha256": decision.scope_sha256(verified_scope), "chain_head": None, "candidates": [candidate]})
     check_profile["memory"] = "2g"
@@ -243,7 +243,7 @@ def test_exit_a_caller_value_is_replaced_by_the_harness_value_in_the_gate_input(
 # lock edit moves the exec_sha256 of every call built from the folder (tests/test_binding.py) and whatever bound the
 # old hash refuses: a standing entry, a per-call approval and a plan candidate. These run here, beside the other
 # approval exits, because they drive the harness on tests/test_run.py's fixtures, and tests/test_run.py imports
-# tests/test_binding.py. metasploit's check here is nmap's profile (tests/test_run.py `check_profile`), built from containers/nmap/.
+# tests/test_binding.py. the stock exploit call here is nmap's profile (tests/test_run.py `check_profile`), built from containers/nmap/.
 
 
 def edit_tool_lock(root: Path, folder: str) -> None:
@@ -260,9 +260,9 @@ def test_a_standing_entry_bound_before_a_lock_edit_refuses(tmp_path, home, docke
     root = copy_root(tmp_path)
     hash_from(root, monkeypatch)
     assert check_profile["build"] == "nmap"
-    signed_hash = binding.exec_sha256("infra", "metasploit", "check", {})
+    signed_hash = binding.exec_sha256("infra", "stock-exploit", "check", {})
     # The scope allows off-plan work, so the gate's standing_ok alone decides whether the entry covers the call.
-    entry = {"lane": "infra", "tool": "metasploit", "profile": "check", "target": CHECK["target"], "exec_sha256": signed_hash, "expires": "2027-12-31T23:59:59Z"}
+    entry = {"lane": "infra", "tool": "stock-exploit", "profile": "check", "target": CHECK["target"], "exec_sha256": signed_hash, "expires": "2027-12-31T23:59:59Z"}
     doc = yaml.safe_load(EXAMPLE.read_text())
     doc["scope"] |= {"autonomy": {"level": "standing", "allow_never_auto": ["off_plan"]}, "standing_approvals": [entry]}
     path = tmp_path / "standing.yaml"
@@ -276,7 +276,7 @@ def test_a_standing_entry_bound_before_a_lock_edit_refuses(tmp_path, home, docke
     assert ran.status == "done", ran.reasons
     assert sealed.body(ran.record)["approval_basis"] == "standing"
     edit_tool_lock(root, "nmap")
-    assert binding.exec_sha256("infra", "metasploit", "check", {}) != signed_hash
+    assert binding.exec_sha256("infra", "stock-exploit", "check", {}) != signed_hash
     started = len(docker.calls)
     refused = run.execute(dict(CHECK, run_id="s2"), verified_scope, public)
     # standing_ok finds no entry for the new hash, so the exploit call needs a signature.

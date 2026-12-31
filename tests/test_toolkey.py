@@ -119,9 +119,14 @@ def open_now(verified, tool: str, server: str, now: datetime) -> broker.Credenti
 
 
 def test_the_table_holds_exactly_the_audience_and_call_token_profiles():
-    # The standard input frame of architecture decision record (ADR) 0043 item 11 goes to exactly two named profiles.
-    assert toolkey.PROFILES == (toolkey.Row("mcp", FUZZ, "audience"), toolkey.Row("mcp", CALL, "call_token"))
-    assert [(r.lane, r.tool, r.profile) for r in toolkey.PROFILES] == [("mcp", FUZZ, "audience"), ("mcp", CALL, "call_token")]
+    # The standard input frame of architecture decision record (ADR) 0043 item 11 goes to exactly two named
+    # profiles; jwt_tool's live one joined them, whose slot is bound to a target, and its offline one,
+    # which reads the same slot. The offline row failed before.
+    assert toolkey.PROFILES == (toolkey.Row("mcp", FUZZ, "audience"), toolkey.Row("mcp", CALL, "call_token"),
+                                toolkey.Row("identity", JWT, "live"), toolkey.Row("identity", JWT, "offline"))
+    assert [(r.lane, r.tool, r.profile) for r in toolkey.PROFILES] == [("mcp", FUZZ, "audience"), ("mcp", CALL, "call_token"),
+                                                                       ("identity", JWT, "live"), ("identity", JWT, "offline")]
+    assert toolkey.TARGET_BOUND == (JWT,)
     with pytest.raises(dataclasses.FrozenInstanceError):
         toolkey.PROFILES[0].profile = "definitions"  # type: ignore[misc]
     assert toolkey.row("mcp", FUZZ, "audience") is toolkey.PROFILES[0]
@@ -186,6 +191,124 @@ def test_a_slot_name_is_the_tool_and_one_server_and_a_tool_outside_the_table_or_
     for given in ({k: v for k, v in verified.items() if k != "mcp_servers"}, dict(verified, mcp_servers="reports")):
         with pytest.raises(toolkey.ToolKeyError, match="does not list"):
             toolkey.slot(FUZZ, "reports", given)
+
+
+JWT = "jwt_tool"
+HOST = "juice-shop.lab.test"
+
+
+def test_a_jwt_tool_slot_is_bound_to_a_hostname_target_the_signed_scope_lists_once(signed):
+    # jwt_tool's token slot is bound to a hostname target the signed scope lists once,
+    # as an MCP tool's is bound to an mcp_servers entry. A slot name is a source name of the sealed store, which holds
+    # no dot, so the host's dots are written as underscores, which no hostname holds; a range or an IPv6 address target
+    # holds no slot in this version (docs/engineering/known-gaps.md). Failed before: jwt_tool was no tool of the token table.
+    _, _, verified = signed
+    assert toolkey.Row("identity", JWT, "live") in toolkey.PROFILES
+    assert verified["targets"] == [HOST]
+    assert toolkey.slot(JWT, HOST, verified) == "jwt_tool--juice-shop_lab_test"
+    assert toolkey.is_slot("jwt_tool--juice-shop_lab_test")
+    # The scope's own spelling of the target is read as the gate reads it: case and one trailing dot do not matter.
+    assert toolkey.slot(JWT, HOST, dict(verified, targets=["Juice-Shop.Lab.Test."])) == "jwt_tool--juice-shop_lab_test"
+    # A host the scope does not list, or lists twice, takes no slot.
+    with pytest.raises(toolkey.ToolKeyError, match="does not list"):
+        toolkey.slot(JWT, "other.lab.test", verified)
+    with pytest.raises(toolkey.ToolKeyError, match="more than one"):
+        toolkey.slot(JWT, HOST, dict(verified, targets=[HOST, HOST + "."]))
+    # A range, an IPv6 address, an address off its one spelling and a host the form cannot hold take no slot, even when
+    # the scope lists it, in words that name the engagement and the tool and never the value given.
+    for host in ("10.20.0.05", "10.20.0.5.", "10.20.0.0/24", "10.20.0.5/32", "fe80::1", "fe80::1%eth0", "::ffff:10.20.0.5", "1.2.3", "167772165", "Juice-Shop.lab.test", HOST + ".",
+                 "juice_shop.lab.test", "juice--shop.lab.test", "xn--bcher-kva.example", ".lab.test", "lab..test", "", 7, None):
+        listed = dict(verified, targets=[*verified["targets"], host]) if isinstance(host, str) else verified
+        with pytest.raises(toolkey.ToolKeyError) as exc:
+            toolkey.slot(JWT, host, listed)
+        said = str(exc.value)
+        assert f"engagement {ENGAGEMENT}" in said and f"tool {JWT}" in said and "hostname" in said, said
+        if isinstance(host, str) and host:
+            assert host not in said, (host, said)
+    for name in ("jwt_tool--10_20_0_05", "jwt_tool--10_20_0", "jwt_tool--juice-shop.lab.test", "jwt_tool--", "jwt_tool--juice--shop",
+                 "mcp-fuzz--juice-shop_lab_test", "jwt_tool--_lab_test"):
+        assert not toolkey.is_slot(name), name
+    # The whole slot name is at most 64 characters, so a host is at most 54.
+    host = "a" * 50 + ".lab"
+    assert len(toolkey.slot(JWT, host, dict(verified, targets=[host]))) == 64
+    with pytest.raises(toolkey.ToolKeyError, match="at most 64 characters"):
+        toolkey.slot(JWT, "a" + host, dict(verified, targets=["a" + host]))
+    # An MCP tool's slot is still bound to an mcp_servers entry alone, never to a target.
+    with pytest.raises(toolkey.ToolKeyError, match="does not list"):
+        toolkey.slot(FUZZ, "juice-shop", dict(verified, targets=["juice-shop"]))
+
+
+def test_a_jwt_tool_slot_may_be_bound_to_one_ipv4_address_the_signed_scope_lists_once(signed):
+    # An IPv4 address target in its one spelling holds a slot as a hostname does, when the
+    # scope lists that address itself, once. A range that holds it lists no address. Failed before: an address was
+    # refused as no hostname.
+    _, _, verified = signed
+    listed = dict(verified, targets=[HOST, "10.20.0.5"])
+    assert toolkey.slot(JWT, "10.20.0.5", listed) == "jwt_tool--10_20_0_5" and toolkey.is_slot("jwt_tool--10_20_0_5")
+    # The slot is that address's alone: no hostname's slot has its name, since a hostname's last label holds a letter.
+    assert toolkey.slot(JWT, HOST, listed) == "jwt_tool--juice-shop_lab_test"
+    for targets in ([HOST], [HOST, "10.20.0.0/24"], [HOST, "10.20.0.4/31"], [HOST, "10.20.0.50"], [HOST, "::ffff:10.20.0.5%eth0"]):
+        with pytest.raises(toolkey.ToolKeyError, match="does not list"):
+            toolkey.slot(JWT, "10.20.0.5", dict(verified, targets=targets))
+    # Listed twice in spellings the gate reads as one address, it names no one target.
+    for again in ("10.20.0.5", "10.20.0.5.", "::ffff:10.20.0.5", "::FFFF:0a14:0005", "10.20.0.5/32", "::ffff:10.20.0.5/128"):
+        with pytest.raises(toolkey.ToolKeyError, match="more than one"):
+            toolkey.slot(JWT, "10.20.0.5", dict(verified, targets=["10.20.0.5", again]))
+    # A range of one address is that address, in either count.
+    assert toolkey.slot(JWT, "10.20.0.5", dict(verified, targets=[HOST, "10.20.0.5/32"])) == "jwt_tool--10_20_0_5"
+    # A wider range beside it changes nothing: the address is still listed once.
+    assert toolkey.slot(JWT, "10.20.0.5", dict(verified, targets=["10.20.0.0/24", "10.20.0.5"])) == "jwt_tool--10_20_0_5"
+    # An MCP tool's slot takes no address.
+    with pytest.raises(toolkey.ToolKeyError, match="can name no token slot"):
+        toolkey.slot(FUZZ, "10.20.0.5", listed)
+
+
+def identity_argv(signed, verb: str, host: str = HOST, *more: str) -> list[str]:
+    path, public, _ = signed
+    return ["identity", "key", verb, "--scope", str(path), "--pub", str(public), "--target", host, *more]
+
+
+def test_the_identity_key_command_keeps_a_jwt_tool_token_for_a_listed_hostname_alone(signed, no_terminal, capsys):
+    # knight identity key add keeps jwt_tool's token sealed in the slot of a hostname
+    # target the signed scope lists once, read as knight mcp key add reads one; list names the slot and remove clears it.
+    # An address, a range or a host the scope does not list is refused before the token is asked for, and the MCP
+    # command takes MCP tools alone. Failed before: there was no identity command.
+    assert cli.main(identity_argv(signed, "add", HOST, "--key-fd", str(descriptor(TOKEN + b"\n")))) == 0
+    out = capsys.readouterr().out
+    assert "slot jwt_tool--juice-shop_lab_test of lab-001" in out and TOKEN.decode() not in out, out
+    # Both profiles read the slot, and an offline call needs no signature, so it can leave the signed live call without a
+    # token: the tester is told where the token is added. Failed before: nothing said it.
+    assert "after an offline call, add it again for the live call" in out, out
+    assert [(e["op"], e["source"]) for e in key_entries()] == [("added", "jwt_tool--juice-shop_lab_test")]
+    assert cli.main(["identity", "key", "list", ENGAGEMENT]) == 0
+    assert "jwt_tool--juice-shop_lab_test" in capsys.readouterr().out
+    # Each in its own words, so which rule refused is seen: the scope lists neither the address nor the name, and a range
+    # and an IPv6 address name no slot at all.
+    for host, said in (("10.20.0.5", "does not list this target itself"), ("other.lab.test", "does not list this target itself"),
+                       ("10.20.0.0/24", "it can name no token slot"), ("2001:db8::5", "it can name no token slot")):
+        read, write = os.pipe()
+        os.write(write, OTHER + b"\n")
+        os.close(write)
+        assert cli.main(identity_argv(signed, "add", host, "--key-fd", str(read))) == 2
+        err = capsys.readouterr().err
+        assert said in err and OTHER.decode() not in err, err
+        # Refused before the token is read: the descriptor is still open and unread.
+        assert os.read(read, 64) == OTHER + b"\n"
+        os.close(read)
+    assert cli.main(identity_argv(signed, "remove")) == 0
+    assert "removed token" in capsys.readouterr().out
+    assert [e["op"] for e in key_entries()] == ["added", "removed"]
+    # jwt_tool's slot is no MCP server's: knight mcp key add refuses it, naming the identity command, before the token.
+    assert cli.main(add_argv(signed, JWT, "juice-shop", "--key-fd", "0")) == 2
+    assert TOKEN_ADD_WORDS in capsys.readouterr().err
+    # Each word that names a command for a jwt_tool slot names the identity one, and an MCP slot's the MCP one.
+    ours, theirs = "jwt_tool--juice-shop_lab_test", "mcp-call--juice-shop"
+    assert (toolkey._adder(ours), toolkey._remover(ours)) == ("knight identity key add", "knight identity key remove")
+    assert (toolkey._adder(theirs), toolkey._remover(theirs)) == ("knight mcp key add", "knight mcp key remove")
+    assert "mcp and identity lanes" in cli.SLOTS_ELSEWHERE
+
+
+TOKEN_ADD_WORDS = "jwt_tool's token slot is bound to a target: knight identity key add keeps it"
 
 
 def test_the_add_command_refuses_a_server_the_signed_scope_does_not_list(signed, no_terminal, capsys):
@@ -632,7 +755,7 @@ def test_the_mcp_key_verbs_and_the_two_token_profiles_reach_no_planner_surface_a
     assert all(isinstance(verbs[path], cli._OsintParser) for path in mcp)
     # The handlers and the module name no planner surface, and the module imports records, audit, keystore, broker,
     # scope and the standard library alone: never osint or run, which would be a cycle, and no network library. Scope
-    # came with review finding H-1, so _obtain_name reads a label's secrets entry by scope.obtain_entry; scope names
+    # is imported so that _obtain_name reads a label's secrets entry by scope.obtain_entry; scope names
     # none of toolkey, osint or run in its imports, so it brings no cycle either.
     for code in (inspect.getsource(cli._mcp_key_add), inspect.getsource(cli._mcp_key_list),
                  inspect.getsource(cli._mcp_key_remove), inspect.getsource(toolkey)):
@@ -664,7 +787,14 @@ def test_the_mcp_key_verbs_and_the_two_token_profiles_reach_no_planner_surface_a
 
     for row in toolkey.PROFILES:
         loaded = profile.load(row.lane, row.tool, catalog_profile=row.profile)
-        assert loaded.attack == () and loaded.atlas == ("AML.T0053",) and "attack" not in loaded.data, row
+        if row.lane == "mcp":
+            assert loaded.attack == () and loaded.atlas == ("AML.T0053",) and "attack" not in loaded.data, row
+        else:
+            # jwt_tool's are no AI work: ATT&CK's Use Alternate Authentication Material,
+            # Application Access Token, for the live one and its Brute Force, Password Cracking for the offline one, and
+            # no ATLAS id.
+            named = {"live": ("T1550.001",), "offline": ("T1110.002",)}[row.profile]
+            assert (row.lane, loaded.attack, loaded.atlas) == ("identity", named, ()), row
     assert not [m for m in advisor.menu() if (m["tool"], m["profile"]) in {(row.tool, row.profile) for row in toolkey.PROFILES}]
     assert (ROOT / "profiles" / "mcp" / "mcp-call.call_token.yaml").is_file()
 
@@ -899,7 +1029,9 @@ def test_the_add_help_names_each_tool_of_the_table_and_says_the_slot_is_for_the_
     monkeypatch.setattr(toolkey, "PROFILES", (*toolkey.PROFILES, toolkey.Row("mcp", "mcp-probe", "audience")))
     verbs = _verbs(cli.build_parser())
     helps = {o: action.help for action in verbs[("mcp", "key", "add")]._actions for o in action.option_strings}
-    assert all(each.tool in helps["--tool"] for each in toolkey.PROFILES), helps["--tool"]
+    # A target-bound tool's slot is a target's, so knight identity key takes it and this help leaves it out.
+    assert all(each.tool in helps["--tool"] for each in toolkey.PROFILES if each.tool not in toolkey.TARGET_BOUND), helps["--tool"]
+    assert not any(tool in helps["--tool"] for tool in toolkey.TARGET_BOUND), helps["--tool"]
     # The slot is bound to the server the token was made for, which the call's foreign_server input names; for an
     # audience token that is another server than the one the call reaches.
     assert helps["--server"] == "the mcp_servers id the token was made for, as the call's foreign_server input will name it"
@@ -1099,8 +1231,9 @@ def test_a_tool_outside_the_table_is_refused_in_words_that_name_each_tool_of_the
         toolkey.slot("not-a-real-tool", "reports", verified)
     said = str(exc.value)
     assert CALL in said and "the table is empty" not in said and "not-a-real-tool" not in said, said
+    # jwt_tool's two rows name it once.
     assert said == (f"engagement {ENGAGEMENT} keeps no token slot for the tool given: a slot is for a tool of the token "
-                    f"table ({FUZZ}, {CALL})")
+                    f"table ({FUZZ}, {CALL}, {JWT})")
 
 
 def test_is_slot_is_false_for_a_name_that_is_no_text_or_is_longer_than_a_slot_name():

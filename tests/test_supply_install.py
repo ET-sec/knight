@@ -2,7 +2,7 @@
 kept in the manifest beside the machine lock under the pinned home.
 
 No test here reaches the network or a Docker daemon. The fetch is a stand-in that keeps a known body for nmap's tarball
-through the real SHA-256 check, and every docker command goes to an image store held in memory, which fails the test
+and for tshark's through the real SHA-256 check, and every docker command goes to an image store held in memory, which fails the test
 on any command that would remove an image.
 """
 
@@ -24,14 +24,15 @@ from knight import credential, daemons, images, layout, packed, paths, supply
 from test_supply_lock import copy_repo, edit_lock, lock, replace
 from test_supply_consent import _a_mac, _no_run_credential_left_by_another_test  # noqa: F401 - autouse fixtures
 
-# What the stand-in fetch keeps for nmap's tarball; the copied checkout's nmap lock names its SHA-256.
+# What the stand-in fetch keeps for nmap's tarball and for tshark's; the copied checkout's locks name their SHA-256.
 BODY = b"nmap source tarball, a stand-in\n"
+CAPTURE_BODY = b"wireshark source tarball, a stand-in\n"
 BODY_SHA = hashlib.sha256(BODY).hexdigest()
 TARBALL = "nmap-7.993.tar.bz2"
 # The tools the consent screen lists and the install takes, in catalog order, with each one's build folder.
-FOLDERS = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "playwright": "browser", "stealth": "stealth", "scrapling": "crawler", "garak": "garak",
+FOLDERS = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "playwright": "browser", "stealth": "stealth", "scrapling": "crawler", "jwt_tool": "jwt_tool", "garak": "garak",
            "pyrit": "pyrit", "mcp-scan": "agent-scan", "nuclei": "nuclei", "rea": "rea", "ghidra": "ghidra", "re-identify": "re-identify",
-           "smugglex": "smugglex", "web-cache-vulnerability-scanner": "wcvs",
+           "tshark": "tshark", "zeek": "zeek", "smugglex": "smugglex", "web-cache-vulnerability-scanner": "wcvs", "kubescape": "kubescape",
            # Knight's own recording relay, after the catalog's tools (17B's W1a, supply.IN_HOUSE).
            "proxy": "proxy"}
 ROW_KEYS = {"tool", "version", "lock_entry_sha256", "context_sha256", "tag", "image_id", "daemon", "built"}
@@ -100,20 +101,21 @@ def store(monkeypatch):
 
 
 def keep(body: bytes = BODY):
-    """A stand-in for supply.fetch: nmap's tarball is `body`, kept where the verified fetch keeps it once the real
-    SHA-256 check passes; naabu's module is fetched by its Go builder, so nothing is kept; any other tool fails the
-    test, since the install must refuse it before it fetches."""
+    """A stand-in for supply.fetch: nmap's tarball is `body` and tshark's is CAPTURE_BODY, each kept where the verified
+    fetch keeps it once the real SHA-256 check passes; naabu's module is fetched by its Go builder, so nothing is kept;
+    any other tool fails the test, since the install must refuse it before it fetches."""
+    bodies = {"nmap": body, "tshark": CAPTURE_BODY}
 
     def fetch(entry, row, *, today=None):
         if row.kind == "gosumdb":
             return REAL_FETCH(entry, row, today=today)
-        assert row.tool == "nmap", f"{row.tool} reached the fetch, and it pins no identity"
+        assert row.tool in bodies, f"{row.tool} reached the fetch, and it pins no identity"
         (artifact,) = entry["artifacts"]
         path = supply.artifact_path(artifact["sha256"])
         paths.private_dir(path.parent)
         temp = path.parent / ".fetching"
-        temp.write_bytes(body)
-        supply.verify_sha256(temp, artifact["sha256"], f"nmap artifact {artifact['name']}")
+        temp.write_bytes(bodies[row.tool])
+        supply.verify_sha256(temp, artifact["sha256"], f"{row.tool} artifact {artifact['name']}")
         os.replace(temp, path)
         return {artifact["name"]: path}
 
@@ -124,7 +126,13 @@ def keep(body: bytes = BODY):
 def repo(tmp_path, monkeypatch):
     root = copy_repo(tmp_path / "repo")
     edit_lock(root, "nmap", lambda entry: entry["artifacts"][0].update(sha256=BODY_SHA))
+    edit_lock(root, "tshark", lambda entry: entry["artifacts"][0].update(sha256=hashlib.sha256(CAPTURE_BODY).hexdigest()))
     monkeypatch.setattr(supply, "fetch", keep())
+    # The copy's catalog calls invoke-atomic proposed, the stand-in for a tool with a lock whose install nobody agreed to: the
+    # checkout holds none today.
+    page = root / "catalog" / "tools.yaml"
+    before, after = page.read_text(encoding="utf-8").split("    invoke-atomic:\n", 1)
+    page.write_text(before + "    invoke-atomic:\n" + after.replace("status: current", "status: proposed", 1), encoding="utf-8")
     return root
 
 
@@ -138,7 +146,7 @@ def consent(repo: Path) -> dict:
                           root=repo)
 
 
-# The tools the screen lists and every install refuses: the catalog calls invoke-atomic proposed, and supply.PROPOSED_AGREED holds
+# The tools the screen lists and every install here refuses: the copied catalog calls invoke-atomic proposed (repo), and supply.PROPOSED_AGREED holds
 # no yes to it. ghidra, re-identify and rea are current (the maintainer's decision of 2026-12-31), so the install takes
 # them. The helpers below hold the refused tool to its sentence and hand the tests the rest.
 REFUSED = {"invoke-atomic": "invoke-atomic is proposed in the catalog and Knight's maintainer has not agreed yet to install it, so this install refuses invoke-atomic and fetches nothing for it"}
@@ -234,8 +242,8 @@ def test_a_line_that_is_no_whole_yes_opens_nothing_and_fails_the_checker(repo, m
 
 def test_every_line_the_install_goes_by_is_whole_and_its_tool_is_still_proposed(repo, monkeypatch):
     # No shipped tool is proposed with a line today: ghidra, re-identify and rea left the set when they turned current, and
-    # the maintainer's order still names their fingerprints.
-    assert supply.agreed_problems(repo) == [] and supply.PROPOSED_AGREED == {} and set(supply.ORDERED) == {"ghidra", "rea", "re-identify"}
+    # the maintainer's order still names their fingerprints, and zeek's, whose image nobody signed either.
+    assert supply.agreed_problems(repo) == [] and supply.PROPOSED_AGREED == {} and set(supply.ORDERED) == {"ghidra", "rea", "re-identify", "zeek"}
     monkeypatch.setattr(supply, "PROPOSED_AGREED", supply.PROPOSED_AGREED | {"invoke-atomic": (DAY, WORDS, WHERE)})
     day = datetime.date.fromisoformat(DAY)
     assert supply.agreed_problems(repo) == [] and supply.agreed_problem("invoke-atomic", today=day) is None
@@ -273,15 +281,14 @@ def test_a_consented_install_records_each_image_id_in_the_manifest(repo, store):
     assert supply.machine_lock() == {tool: lock(repo, folder) for tool, folder in FOLDERS.items()}
     entries = install_entries()
     assert [(e["kind"], e["data"]["tool"]) for e in entries] == [(supply.INSTALLED, tool) for tool in FOLDERS]
-    # ZAP, Scrapling, garak, mcp-scan, pyrit, smugglex, invoke-atomic, Playwright and stealth pin no signer identity, and
-    # install as the tools exempt by name (default D-A; smugglex; Playwright and stealth too): their
-    # tools chain entries say so, and the others' carry the manifest row alone. The Web Cache
-    # Vulnerability Scanner was exempt and left the list, which builds it from source as
-    # naabu is built.
+    # ZAP, Scrapling, jwt_tool, garak, mcp-scan, pyrit, smugglex, Zeek, Playwright and stealth pin no signer identity,
+    # and install as the tools exempt by name: their tools chain entries say so, and the
+    # others' carry the manifest row alone. The Web Cache Vulnerability Scanner was exempt and left the
+    # list, which builds it from source as naabu is built.
     for e in entries:
         tool = e["data"]["tool"]
         # Ghidra, REA and re-identify install by the maintainer's order (supply.ORDERED), which says the same word.
-        if tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "smugglex", "playwright", "proxy", "stealth", *supply.ORDERED):
+        if tool in ("zap", "scrapling", "jwt_tool", "garak", "mcp-scan", "pyrit", "smugglex", "invoke-atomic", "playwright", "proxy", "stealth", *supply.ORDERED):
             assert e["data"] == rows[tool].as_dict() | {"exempt": supply.EXEMPT_BY_NAME}, e["data"]
         else:
             assert set(e["data"]) == ROW_KEYS and e["data"] == rows[tool].as_dict()
@@ -294,8 +301,9 @@ def test_only_the_tools_exempt_by_name_install_without_a_signer_identity(repo, s
     # ZAP, still on the list, installs with no identity. A listed tool that has an identity, nmap here, is fetched and
     # verified like any other, and its entry says nothing of an exemption.
     assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic",
-                                                   "playwright", "smugglex", "proxy", "stealth"})
+                                                   "jwt_tool", "playwright", "smugglex", "proxy", "stealth"})
     assert supply.EXEMPT_WORDS["smugglex"] == supply._NO_SIGNATURE
+    assert supply.EXEMPT_WORDS["jwt_tool"] == supply._NO_SIGNATURE
     monkeypatch.setattr(supply, "NO_IDENTITY_EXEMPT", frozenset({"zap", "nmap"}))
     found = install(repo)
     assert found["zap"]["status"] == found["nmap"]["status"] == "installed", found
@@ -365,6 +373,62 @@ def test_a_tool_asked_for_by_name_is_refused_without_its_line_in_the_order(repo,
     assert supply.refusal(row, supply._catalog_tools(repo), (tool,)) == why == supply.screen(repo).refused[tool]
     with pytest.raises(supply.ConsentError, match=f"{tool} is none of them"):
         supply.screen(repo, (tool,))
+
+
+def test_zeek_installs_by_its_fingerprint_and_is_refused_and_builds_nothing_without_its_line(repo, store, monkeypatch):
+    """zeek's row pins no identity and zeek is not on NO_IDENTITY_EXEMPT, so its line in ORDERED alone lets it in. Without the line
+    the install refuses it at the fetch stage, not installable, in the words the screen shows, fetches and builds nothing,
+    records the refusal in the tools chain, and still installs every other tool; with a line for another image it is refused too."""
+    assert "zeek" not in supply.NO_IDENTITY_EXEMPT and supply.ORDERED["zeek"] == supply.fingerprint(layout.folder("zeek", repo), lock(repo, "zeek"))
+    said = "Knight pins no identity for zeek's upstream, so this install refuses zeek and fetches nothing for it"
+    with monkeypatch.context() as lost:
+        lost.setattr(supply, "ORDERED", {tool: held for tool, held in supply.ORDERED.items() if tool != "zeek"})
+        results = install(repo)
+        refused = results.pop("zeek")
+        assert (refused["status"], refused["stage"], refused["not_installable"], refused["reason"]) == ("failed", "fetch", True, said), refused
+        assert not [t for t in store.built() if t.startswith("knight-zeek:")]
+        assert "zeek" not in supply.manifest() and "zeek" not in supply.machine_lock()
+        failed = [e["data"] for e in install_entries() if e["kind"] == supply.INSTALL_FAILED]
+        assert [(d["tool"], d["stage"]) for d in failed] == [("zeek", "fetch")], failed
+        assert {tool: r["status"] for tool, r in results.items()} == dict.fromkeys(set(FOLDERS) - {"zeek"}, "installed")
+    with monkeypatch.context() as other:
+        other.setattr(supply, "ORDERED", supply.ORDERED | {"zeek": "sha256:" + "0" * 64})
+        (row,) = [row for row in supply.trust_rows(repo) if row.tool == "zeek"]
+        (problem,) = supply.pin_problems(layout.folder("zeek", repo), lock(repo, "zeek"), row)
+        assert "its fingerprint is sha256:3e411089" in problem and "supply.ORDERED holds zeek by sha256:0000" in problem, problem
+    assert install(repo)["zeek"]["status"] == "installed" and "zeek" in supply.manifest()
+
+
+@pytest.mark.parametrize("tool, named, said", [
+    ("nuclei", "GO_SOURCE_AGREED", "the maintainer has not agreed yet to a tool built here from its makers' Go source, so this install refuses nuclei and fetches nothing for it"),
+    ("tshark", "SIGNED_LIST_AGREED", "the maintainer has not agreed yet to take a download by its makers' signed list of hashes, so this install refuses tshark and fetches nothing for it")])
+def test_a_tool_whose_name_is_off_its_kinds_list_is_refused_and_builds_nothing_though_its_row_verifies(repo, store, monkeypatch, tool, named, said):
+    """nuclei's trust row pins the Go checksum database's key and tshark's the key of Wireshark's signed list, so nothing in either
+    row refuses its tool: the name on the list of its kind does. Off the list the install refuses it at the fetch stage, not installable, in the words
+    the screen shows, and builds nothing; so does the verified fetch, which the daily scan stages by."""
+    rows = {row.tool: row for row in supply.trust_rows(repo)}
+    assert tool in getattr(supply, named) and supply.unfetchable(rows[tool]) is None
+    with monkeypatch.context() as off:
+        off.setattr(supply, named, getattr(supply, named) - {tool})
+        results = install(repo)
+        refused = results.pop(tool)
+        assert (refused["status"], refused["stage"], refused["not_installable"], refused["reason"]) == ("failed", "fetch", True, said), refused
+        assert not [t for t in store.built() if t.startswith(f"knight-{tool}:")]
+        assert tool not in supply.manifest() and tool not in supply.machine_lock()
+        assert {t: r["status"] for t, r in results.items()} == dict.fromkeys(set(FOLDERS) - {tool}, "installed")
+        with pytest.raises(supply.FetchError, match=f"{tool}: the maintainer has not agreed yet .* so Knight fetches nothing for it"):
+            REAL_FETCH(lock(repo, tool), rows[tool], today=datetime.date(2099, 1, 1))
+    assert install(repo)[tool]["status"] == "installed"
+
+
+def test_a_list_that_is_lost_shuts_every_tool_of_its_kind(repo, monkeypatch):
+    """Shut unless named: a new tool of either kind is born shut."""
+    rows = [row for row in supply.trust_rows(repo) if row.kind in ("gosumdb", supply.SIGNED_LIST)]
+    assert {row.tool for row in rows} == supply.GO_SOURCE_AGREED | supply.SIGNED_LIST_AGREED == {"kubescape", "naabu", "nuclei", "web-cache-vulnerability-scanner", "tshark"}
+    assert not any(supply.unasked(row) for row in rows)
+    for named in ("GO_SOURCE_AGREED", "SIGNED_LIST_AGREED"):
+        monkeypatch.setattr(supply, named, frozenset())
+    assert all(supply.unasked(row) and supply.unfetchable(row) for row in rows)
 
 
 @pytest.mark.parametrize("tool", ["zap", "scrapling"])
@@ -676,7 +740,7 @@ def test_a_tool_the_maintainer_ordered_on_installs_by_its_fingerprint_and_no_oth
 
 def test_the_order_names_these_tools_and_no_other():
     """The sentence of ORDER is the maintainer's of one day. A name that joins the list changes this line too, so it is seen."""
-    assert set(supply.ORDERED) == {"ghidra", "rea", "re-identify"}
+    assert set(supply.ORDERED) == {"ghidra", "rea", "re-identify", "zeek"}
 
 
 def test_an_ordered_tools_fingerprint_covers_every_package_its_image_installs(repo, monkeypatch):
@@ -762,9 +826,13 @@ def test_a_line_of_the_order_that_opens_nothing_is_named(repo, monkeypatch):
         "supply.ORDERED: nobody has no trust row, so its line opens nothing and goes out"]
 
 
+# The tools the install takes with no signer: the exempt ones, and zeek by its fingerprint (supply.ORDERED). The others of ORDERED are in REFUSED.
+UNSIGNED = supply.NO_IDENTITY_EXEMPT | {"zeek"}
+
+
 def _released(repo: Path, released: datetime.date) -> dict[str, dict]:
     """Each exempt tool's lock dated `released`, installed on COOLDOWN_DAY; one refused before its lock is read (REFUSED) aside."""
-    for tool in supply.NO_IDENTITY_EXEMPT - set(REFUSED):
+    for tool in UNSIGNED - set(REFUSED):
         edit_lock(repo, FOLDERS[tool], lambda entry: entry.update(released=released.isoformat()))
     return {r["tool"]: r for r in taken(supply.install(consent(repo), repo, docker=daemons.lanes(), today=COOLDOWN_DAY))}
 
@@ -772,7 +840,7 @@ def _released(repo: Path, released: datetime.date) -> dict[str, dict]:
 def test_a_tool_exempt_by_name_released_inside_its_cooldown_refuses_in_fetchs_words(repo, store):
     rows = {row.tool: row for row in supply.trust_rows(repo)}
     found = _released(repo, COOLDOWN_DAY)
-    for tool in sorted(supply.NO_IDENTITY_EXEMPT - set(REFUSED)):
+    for tool in sorted(UNSIGNED - set(REFUSED)):
         refused, days = found[tool], rows[tool].cooldown_days
         assert days >= 1
         words = (f"{tool} {lock(repo, FOLDERS[tool])['version']} came out on {COOLDOWN_DAY}, under the {days}-day "
@@ -784,11 +852,11 @@ def test_a_tool_exempt_by_name_released_inside_its_cooldown_refuses_in_fetchs_wo
     # REA's packages carry days of their own (containers/rea/package-dates.json), some within its cooldown of COOLDOWN_DAY or
     # after it, so on that day REA waits for them at the fetch, whatever its lock says, and is set aside here by name.
     assert (found["rea"]["status"], found["rea"]["stage"]) == ("failed", "fetch"), found["rea"]
-    assert {t for t, r in found.items() if r["status"] == "installed"} == set(FOLDERS) - supply.NO_IDENTITY_EXEMPT - {"rea"}
+    assert {t for t, r in found.items() if r["status"] == "installed"} == set(FOLDERS) - UNSIGNED - {"rea"}
 
 
 def test_a_tool_exempt_by_name_installs_on_the_day_its_cooldown_ends(repo, store):
-    days = {row.tool: row.cooldown_days for row in supply.trust_rows(repo) if row.tool in supply.NO_IDENTITY_EXEMPT}
+    days = {row.tool: row.cooldown_days for row in supply.trust_rows(repo) if row.tool in UNSIGNED}
     assert set(days.values()) == {7}
     found = _released(repo, COOLDOWN_DAY - datetime.timedelta(days=7))
     # REA waits for its own packages' days on COOLDOWN_DAY (the test above), and is set aside here by name.
@@ -804,7 +872,7 @@ def test_an_archive_that_cannot_be_read_at_the_package_dates_fails_the_fetch_and
 
     monkeypatch.setattr(supply, "npm_cooldown", unreadable)
     found = _released(repo, COOLDOWN_DAY - datetime.timedelta(days=7))
-    for tool in sorted(supply.NO_IDENTITY_EXEMPT - set(REFUSED)):
+    for tool in sorted(UNSIGNED - set(REFUSED)):
         assert (found[tool]["status"], found[tool]["stage"], found[tool]["reason"]) == ("failed", "fetch", "folders.zip cannot be read for this test"), found[tool]
         assert tool not in supply.manifest()
 
@@ -830,7 +898,8 @@ def test_the_exempt_list_is_one_constant_that_nothing_extends():
                     and getattr(node.func.value, "attr", getattr(node.func.value, "id", None)) == "NO_IDENTITY_EXEMPT":
                 bound.append((path.relative_to(root).as_posix(), ast.unparse(node)))
     assert bound == [("src/knight/supply.py",
-                      "frozenset({'zap', 'scrapling', 'garak', 'mcp-scan', 'pyrit', 'invoke-atomic', 'playwright', 'smugglex', 'proxy', 'stealth'})")], bound
+                      "frozenset({'zap', 'scrapling', 'garak', 'mcp-scan', 'pyrit', 'invoke-atomic', 'jwt_tool', 'playwright', "
+                      "'smugglex', 'proxy', 'stealth'})")], bound
     assert type(supply.NO_IDENTITY_EXEMPT) is frozenset
     body = inspect.getsource(supply.exempt)
     assert not any(word in body for word in ("environ", "getenv", "open(", "read_", "argv", "config")), body
@@ -910,9 +979,9 @@ def test_a_failed_build_keeps_the_previous_install_and_says_why(repo, store):
 
 def _wrong_key(entry, row, *, today=None):
     """A stand-in for supply.fetch whose nmap signature is good and made by a key other than the one the trust row
-    pins, refused as supply.verify_openpgp refuses it; naabu's module is fetched by its Go builder, as `keep` does."""
-    if row.kind == "gosumdb":
-        return REAL_FETCH(entry, row, today=today)
+    pins, refused as supply.verify_openpgp refuses it; every other tool is fetched as `keep` fetches it."""
+    if row.tool != "nmap":
+        return keep()(entry, row, today=today)
     raise supply.VerifyError(f"{row.tool}: the signature on {TARBALL} does not verify against the pinned key "
                              f"{row.identity}: the good signature's primary key is another key")
 
@@ -1716,7 +1785,8 @@ def test_a_mixed_case_redirect_through_the_real_handler_still_installs(repo, sto
     # _install_one; the signature check stands in, since this test is about the record.
     from test_supply_fetch import ReleaseHosts
 
-    monkeypatch.setattr(supply, "fetch", REAL_FETCH)
+    monkeypatch.setattr(supply, "fetch", lambda entry, row, *, today=None: (
+        REAL_FETCH if row.tool == "nmap" else keep())(entry, row, today=today))
     monkeypatch.setattr(supply, "gpgv_path", lambda: "/bin/true")
     monkeypatch.setattr(supply, "verify_openpgp", lambda signature, path, row: None)
     routes = {"/dist/sigs/nmap-7.993.tar.bz2.asc": (200, {}, b"a signature"),

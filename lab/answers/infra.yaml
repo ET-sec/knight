@@ -1,0 +1,77 @@
+# The answer key for the bundled lab's infra profile (`knight lab up --infra`): the infra
+# lane's three targets (lab/infra/README.md), what each of nuclei's three sets and Metasploit's check should find on
+# each, and the verdict the Joust should give each step when the lab's Falco watches. Version 1. A closed field set,
+# every value but the threshold tied by a test (tests/test_lab.py test_the_infra_answer_key_rows_match_their_one_source)
+# to the one place it comes from: hosts and ports from INFRA_SERVICES in src/knight/lab.py and the aliases in
+# lab/compose.yaml; each template and its severity from NUCLEI_TEMPLATES in src/knight/parse.py; each rule and its
+# priority from lab/falco/knight_lab_rules.yaml; each verdict from that priority against alert_priority, which this file
+# sets, by the Joust's own order of Falco's priority names. The Metasploit row's module, method and expectation, and the
+# template each nuclei row names for its set, are held to the test's own literals until the Metasploit image brings the module's
+# allowlist and the rebuilt image runs the sets.
+#
+# `none` is a set's control: grafana-kev keeps no default login, and the login Grafana is 8.2.7, the fix for
+# CVE-2021-43798 (Common Vulnerabilities and Exposures), so default-logins finds nothing on the first and kev-verify
+# nothing on the second (measured on a Linux development machine, 2026-12-16, with the accepted nuclei image). A control's step still connects to the service, so its verdict is the
+# rule's, as any other step's. The Metasploit row is the module's check alone, which completes the Erlang
+# handshake with the former default cookie and sends no command; containers/metasploit/allowlist.yaml names it, and Knight does not run it yet.
+#
+# It is a regression key for this lab. Each port is the one a call names: CouchDB's is 4369, its Erlang port mapper's,
+# where the check starts. `watched` is every port the service's rule watches: CouchDB's adds its node's distribution
+# port, which the check connects to next, and its HTTP port, 5984, which no call names but a scan or a crawl may reach,
+# so a step there is seen too.
+version: 1
+alert_priority: Notice
+lab:
+  grafana-kev:
+    host: grafana-kev.lab.test
+    port: 3301
+    watched: [3301]
+    rule: Knight lab connection accepted on grafana-kev
+    priority: Notice
+  grafana-login:
+    host: grafana-login.lab.test
+    port: 3302
+    watched: [3302]
+    rule: Knight lab connection accepted on grafana-login
+    priority: Notice
+  couchdb:
+    host: couchdb.lab.test
+    port: 4369
+    watched: [4369, 9100, 5984]
+    rule: Knight lab connection accepted on couchdb
+    priority: Notice
+nuclei:
+  - service: grafana-kev
+    set: detect
+    template: grafana-detect
+    severity: info
+    verdict: alerted
+  - service: grafana-kev
+    set: default-logins
+    template: none
+    verdict: alerted
+  - service: grafana-kev
+    set: kev-verify
+    template: CVE-2021-43798
+    severity: high
+    verdict: alerted
+  - service: grafana-login
+    set: detect
+    template: grafana-detect
+    severity: info
+    verdict: alerted
+  - service: grafana-login
+    set: default-logins
+    template: grafana-default-login
+    severity: high
+    verdict: alerted
+  - service: grafana-login
+    set: kev-verify
+    template: none
+    verdict: alerted
+metasploit:
+  - service: couchdb
+    module: exploit/multi/http/apache_couchdb_erlang_rce
+    method: check
+    expect: vulnerable
+    verdict: alerted

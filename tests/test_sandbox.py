@@ -29,6 +29,11 @@ import uuid
 from pathlib import Path
 
 import childenv
+import directoryline
+import githuborg
+import githubrepos
+import jwtline
+import kubescapeout
 import pytest
 import reapieces
 from injection import mutate
@@ -362,9 +367,10 @@ def test_run_py_calls_no_parser_directly():
         if (owner, name) == ("sandbox", "parse"):
             through.append(node.lineno)
     assert direct == []
-    # Two places, each by name: the run loop's own parse, and a refused browser's record, read for its sign-ins alone.
+    # Four places, each by name: the run loop's own parse, a refused browser's record, read for its sign-ins alone, a failed
+    # invoke-atomic call's log, read for its test_ran alone, and the lines a stopped jwt_tool live call printed.
     places = {f.name: len([n for n in ast.walk(f) if isinstance(n, ast.Call) and ast.unparse(n.func) == "sandbox.parse"]) for f in tree.body if isinstance(f, ast.FunctionDef)}
-    assert {name: n for name, n in places.items() if n} == {"exit_sign_ins": 1, "_execute": 1} and len(through) == 2
+    assert {name: n for name, n in places.items() if n} == {"exit_sign_ins": 1, "_execute": 1, "_failed_test_ran": 1, "jwt_stopped": 1} and len(through) == 4
 
 
 @childed
@@ -1038,7 +1044,7 @@ def _widest_pyrit():
 
 
 def test_the_widest_pyrit_export_answers_under_the_wire_cap(sandbox):
-    # M5 PR2 2.6: failed before pyrit_attack_v1 existed. Each record's size is bound by the parser's caps:
+    # Failed before pyrit_attack_v1 existed. Each record's size is bound by the parser's caps:
     # PYRIT_CONVERSATIONS records of PYRIT_TURNS turn hashes and PYRIT_MARKERS marker hashes each. The answer the child
     # writes for them must fit under the wire cap.
     data = _widest_pyrit()
@@ -1510,6 +1516,14 @@ def _hostile():
     # refuses every one.
     attempt = json.loads((FIXTURES / "confirm" / "accepted.json").read_text())
     confirm_docs = [json.dumps({**attempt, key: value}).encode() + b"\n" for value in fields for key in ("result", "body_sha256")]
+    # Knight's jwt_tool wrapper writes closed words, a status, a length, true or false and two hashes: each
+    # value goes where a wrapper that leaked a reply or a token would put it, the attack and the reply's hash, and the
+    # parser refuses every one.
+    jwt = json.loads((FIXTURES / "jwt_tool" / "written.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    jwt_docs = [json.dumps({**jwt, key: value}).encode() + b"\n" for value in fields for key in ("attack", "response_sha256")]
+    # Its offline mode writes one line with one free value, the word it found: each value goes there and in
+    # the algorithm. The parser refuses every one but a short printable word, which it reads, and drops from the record.
+    jwt_offline_docs = [doc for value in fields for doc in (jwtline.line("HS256", value), jwtline.line(value))]
     # A PyRIT export keeps no text: each value goes in every text the target writes or steers through PyRIT's models
     # (each turn, the outcome reason and the rationale), and, only as a precaution, in the objective the operator signs,
     # which the parser hashes; and in the outcome word, which it refuses unless the value is a word of its closed set.
@@ -1532,6 +1546,12 @@ def _hostile():
     # in and read its check, and the parser refuses every one, as no value is a word of its closed set or a nonce.
     signin = json.loads(_signin_lines()[0])
     signin_docs = [json.dumps({**signin, key: value}).encode() + b"\n" for value in fields for key in ("error", "nonce")]
+    # The sign-in walk's parser keeps no text either: each value goes in a check's outcome word and its
+    # variant word, and in the error word and the nonce of a whole walk's line, and the parser refuses every one.
+    walk = json.loads(_walk_lines()[0])
+    oidcflow_docs = [json.dumps({**walk, "checks": [{**walk["checks"][0], key: value}, *walk["checks"][1:]]}).encode() + b"\n"
+                     for value in fields for key in ("outcome", "variant")]
+    oidcflow_docs += [json.dumps({**walk, key: value}).encode() + b"\n" for value in fields for key in ("error", "nonce")]
     # The static API mapper's parser keeps a path only as a template of the origin in a fixed ASCII set: each value goes
     # in the path of an endpoint and in the path of its script, and the parser drops the one or refuses the other.
     api_lines = [json.loads(line) for line in _api_map_lines()[0].splitlines()]
@@ -1670,7 +1690,65 @@ def _hostile():
         answer = rea_answer + value.encode() + b"\n"
         line = {**json.loads(rea_line), "answer_sha256": hashlib.sha256(answer).hexdigest(), "answer_bytes": len(answer)}
         rea_docs += [json.dumps(doc, separators=(",", ":")).encode() + b"\n" + answer for doc in (line, {**line, "format": value})]
+    # A Caldera event-logs body: each value goes in the first step's command, user, ability name and
+    # output, which the parser drops unread, in its host, which it refuses unless the value folds to a lowercase DNS
+    # name or is an address, and in its technique and ability id, which it keeps as None unless the value is a
+    # technique id or a UUID.
+    caldera = json.loads((FIXTURES / "caldera-import" / "event-logs.json").read_text(encoding="utf-8"))
+    caldera_docs = []
+    for value in fields:
+        steps = json.loads(json.dumps(caldera))
+        steps[0]["command"] = steps[0]["output"] = steps[0]["agent_metadata"]["username"] = value
+        steps[0]["ability_metadata"]["ability_name"] = value
+        caldera_docs.append(json.dumps(steps, ensure_ascii=False).encode())
+        for slot, key in (("agent_metadata", "host"), ("attack_metadata", "technique_id"),
+                          ("ability_metadata", "ability_id")):
+            steps = json.loads(json.dumps(caldera))
+            steps[0][slot][key] = value
+            caldera_docs.append(json.dumps(steps, ensure_ascii=False).encode())
+    # nuclei's JSON lines: each value goes in the kev-verify line's extracted results, payload, URL matched
+    # at, curl command and template name, which the parser drops unread or keeps only as a hash, and in its template id
+    # and severity, which it refuses unless the value is one of their closed words.
+    nuclei = json.loads((FIXTURES / "nuclei" / "kev-verify-grafana.jsonl").read_text(encoding="utf-8"))
+    nuclei_docs = []
+    for value in fields:
+        line = json.loads(json.dumps(nuclei))
+        line["extracted-results"], line["meta"]["pluginSlug"] = [value], value
+        line["matched-at"], line["curl-command"], line["info"]["name"] = f"http://{value}", value, value
+        nuclei_docs.append(json.dumps(line, ensure_ascii=False).encode() + b"\n")
+        for path in (("template-id",), ("info", "severity")):
+            line = json.loads(json.dumps(nuclei))
+            holder = line
+            for key in path[:-1]:
+                holder = holder[key]
+            holder[path[-1]] = value
+            nuclei_docs.append(json.dumps(line, ensure_ascii=False).encode() + b"\n")
+    # A capture file keeps no byte of a packet: each value is a packet's whole content, which tshark_v1
+    # never reads. A Zeek row keeps host names, URLs and query names by hash and a method or command word only in its
+    # fixed shape: each value goes in each of those keys, and in every key a login names, of every row of the fixture.
+    def capture(payload: bytes) -> bytes:
+        def block(kind: int, body: bytes) -> bytes:
+            body += b"\x00" * (-len(body) % 4)
+            return struct.pack("<II", kind, 12 + len(body)) + body + struct.pack("<I", 12 + len(body))
+
+        head = struct.pack("<IIIII", 0, 0, 0, len(payload), len(payload))
+        return (block(0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1)) + block(1, struct.pack("<HHI", 1, 0, 0))
+                + block(6, head + payload))
+
+    capture_docs = [capture(value.encode("utf-8", "surrogatepass")) for value in fields]
+    zeek = [json.loads(line) for line in (FIXTURES / "zeek" / "core.jsonl").read_text(encoding="utf-8").splitlines()]
+    # The fixture ends with Knight's last row, which is printed again as it is after the rows the value fills.
+    end = json.dumps(zeek.pop(), separators=(",", ":")) + "\n"
+    zeek_keys = ("host", "uri", "query", "server_name", "method", "command", "user", "username", "password")
+    zeek_docs = [("".join(json.dumps({**row, **dict.fromkeys(zeek_keys, value)}) + "\n" for row in zeek) + end).encode() for value in fields]
     return {
+        # Each value goes where a hostile provider, a leaking reader or a hostile cluster would put it: the account's name and a
+        # setting, a repository's name and state, and an object's name with the value and the title kubescape quotes.
+        "github_org_v1": [githuborg.output(**{key: value}) for value in fields for key in ("login", "default_repository_permission")],
+        "github_repos_v1": [githubrepos.output(githubrepos.repo(1, **{key: value})) for value in fields for key in ("name", "read")],
+        "kubescape_json_v1": [doc for value in fields for doc in (
+            kubescapeout.output(results=[kubescapeout.result(f"apps/v1/shop/Deployment/{value}")]),
+            kubescapeout.output(controls=[kubescapeout.control(name=value)], results=[kubescapeout.result(kubescapeout.POD, kubescapeout.judged(evidence=[{"path": value, "value": value}]))]))],
         "nmap_xml_v1": [mutate.nmap_document(approved, value) for value in fields] + [d.encode() for d in banners["documents"]],
         "naabu_json_v1": [json.dumps({"ip": value, "port": 80, "protocol": "tcp"}).encode() + b"\n" for value in fields],
         "scrapling_crawl_v1": [mutate.crawl_document(seed) for seed in mutate.load("pages", sink=sink, lure=approved)["seeds"]]
@@ -1697,6 +1775,9 @@ def _hostile():
         "pyrit_attack_v1": pyrit_docs,
         "invoke_atomic_v1": atomic_docs,
         "signin_v1": signin_docs,
+        "oidcflow_v1": oidcflow_docs,
+        # A directory-paths line holds ids and step words alone: each value goes where a reader that leaked a name would put it.
+        "directory_paths_v1": [directoryline.output(directoryline.rows(slot, value)) for value in fields for slot in ("node", "edge", "not_read")],
         "confirm_v1": confirm_docs,
         "api_map_v1": api_docs,
         "swap_v1": swap_docs,
@@ -1716,7 +1797,27 @@ def _hostile():
         # A name a package gives a file, as REA's answer and as a file's own bytes, and as a reason the line cannot hold.
         "rea_pieces_v1": [doc for value in fields for doc in (reapieces.output("a" * 64, [b"held: " + value.encode()], json.dumps({"name": value}).encode() + b"\n"),
                                                               reapieces.refused("a" * 64, value))],
+        "caldera_import_v1": caldera_docs,
+        "jwt_tool_v1": jwt_docs,
+        "jwt_offline_v1": jwt_offline_docs,
+        "tshark_v1": capture_docs,
+        "zeek_v1": zeek_docs,
     }
+
+
+def _walk_lines():
+    """Lines the sign-in walk prints (containers/oidcflow/oidcflow.py), built by hand as tests/fixtures holds no
+    recording of it: a whole walk on the lab issuer, one whose base case got no code, and one that broke off, each ending
+    with a nonce of 64 lower-case hexadecimal characters."""
+    nonce = hashlib.sha256(b"sandbox walk nonce").hexdigest()
+    whole = [{"check": "redirect", "variant": "registered", "outcome": "accepted", "status": 302},
+             {"check": "redirect", "variant": "lookalike_host", "outcome": "accepted", "status": 302},
+             {"check": "state", "variant": None, "outcome": "returned", "status": 302},
+             {"check": "nonce", "variant": None, "outcome": "matches", "status": 200}]
+    none = [{"check": "redirect", "variant": "registered", "outcome": "refused", "status": 400},
+            {"check": "pkce", "variant": None, "outcome": "unread", "status": None}]
+    lines = ({"checks": whole, "error": None}, {"checks": none, "error": None}, {"checks": [], "error": "network"})
+    return [json.dumps({**line, "nonce": nonce}).encode() + b"\n" for line in lines]
 
 
 def _signin_lines():
@@ -1763,27 +1864,63 @@ def _samples():
              "smugglex_json_v1": "smugglex/*.json", "wcvs_json_v1": "wcvs/*.json", "workflow_v1": "workflow/*.json",
              "workflow_variant_v1": "workflow_variant/*.json", "nuclei_jsonl_v1": "nuclei/*.jsonl",
              "param_finder_v1": "param_finder/*.json", "re_identify_v1": "re-identify/*.json", "ghidra_json_v1": "ghidra/*.jsonl",
-             "rea_evidence_v1": "rea/*.txt"}
+             "rea_evidence_v1": "rea/*.txt", "caldera_import_v1": "caldera-import/*.json", "jwt_tool_v1": "jwt_tool/*.jsonl", "tshark_v1": "capture/*.pcapng",
+             "zeek_v1": "zeek/*.jsonl"}
     hostile = _hostile()
     recorded = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] for name, pattern in globs.items()}
     recorded["signin_v1"] = _signin_lines()
+    recorded["oidcflow_v1"] = _walk_lines()
+    recorded["directory_paths_v1"] = [directoryline.output(directoryline.rows())]
     recorded["api_map_v1"] = _api_map_lines()
     recorded["swap_v1"] = _swap_lines()
     recorded["swaplist_v1"] = _swap_list_lines()
     recorded["seed_v1"] = _seed_lines()
     recorded["upgrade_v1"] = _upgrade_lines()
     recorded["rea_pieces_v1"] = reapieces.samples("a" * 64)
+    # The cloud lane's three, each built by its own module, as no reply of a real account and no real scan is recorded.
+    recorded["github_org_v1"] = [githuborg.output(), githuborg.output(two_factor_requirement_enabled=False, is_verified=githuborg.HIDDEN)]
+    recorded["github_repos_v1"] = [githubrepos.output(githubrepos.repo(1), githubrepos.bare(2))]
+    recorded["kubescape_json_v1"] = [kubescapeout.output()]
+    recorded["jwt_offline_v1"] = [jwtline.line("HS256", "secret"), jwtline.line("HS256"), jwtline.line("other")]
     recorded["stealth_crawl_v1"] = [_stealth_with(None, None)]
     samples = {name: kept + hostile[name] + [b"\xff\xfe not this"] for name, kept in recorded.items()}
     assert set(samples) == set(parse.PARSERS) and all(len(s) > 1 for s in samples.values())
     return samples
 
 
+# The parsers of which no kept record of the samples carries text past ASCII. Of every other one does, so in the confined
+# comparison below the answer's escapes were read back. A garak record
+# keeps no text from the output, only names of garak's ASCII shape, hashes and counts, so it has none, an
+# inspect record keeps a tool's name only when it is ASCII, a fuzz record and a call record keep hashes, counts
+# and closed words alone, an agent platform record keeps only closed words, a hash, counts and a version of
+# digits and dots, a callback record fixed words and hashes (parse.py, callback_v1), a
+# canary-plant record closed words, a document id, a status code and a
+# hash, a PyRIT record closed words, hashes and counts, an invoke-atomic record ids of fixed shapes, times,
+# whole numbers and a hash, a sign-in record statuses, hashes, a byte count, a closed word and a nonce, a swap
+# record and an upgrade record the same with true or false, and a confirm record closed words, a status code, a hash and a length, and an api map record a
+# path template in a fixed ASCII set, a method word, a script path, a hash and an offset, and a smugglex record a
+# scheme, an IP address, a port, closed words, true or false, counts and a hash (parsers.py, smugglex_json_v1),
+# a WCVS record a scheme, a host of [a-z0-9.-] or an IP address, a port, closed words, true or false and counts, a
+# Caldera record a technique id, an ability id and a host of ASCII shapes, a whole number, times and a hash, a nuclei
+# record a template id and a severity of closed sets, CVE and CWE ids of ASCII shapes and two hashes, a jwt record a
+# closed word, a status, a length, true or false and two hashes, a jwt offline record a closed word and true or false, a capture
+# record counts, two times and a hash, and a Zeek record a uid, a time, addresses, words of fixed ASCII shapes, whole
+# numbers and hashes. An organization's record and a repositories' record hold closed words, counts and hashes, a kubescape
+# record ids, closed words, counts, a hash and the names of objects in Kubernetes' own ASCII letters, and a sign-in walk's record closed
+# words, statuses and true or false, and a directory-paths record Windows ids of one ASCII shape, step words and counts.
+ASCII_ONLY = ("garak_report_v1", "agent_scan_inspect_v1", "mcp_fuzz_v1", "mcp_call_v1", "agent_platform_v1",
+              "callback_v1", "canary_plant_v1", "pyrit_attack_v1", "invoke_atomic_v1", "signin_v1", "oidcflow_v1", "directory_paths_v1",
+              "confirm_v1", "api_map_v1", "swap_v1", "swaplist_v1", "seed_v1", "upgrade_v1", "smugglex_json_v1",
+              "stealth_crawl_v1", "workflow_v1", "workflow_variant_v1", "param_finder_v1",
+              "wcvs_json_v1", "caldera_import_v1", "nuclei_jsonl_v1", "jwt_tool_v1", "jwt_offline_v1", "tshark_v1", "zeek_v1",
+              "github_org_v1", "github_repos_v1", "kubescape_json_v1", "re_identify_v1", "ghidra_json_v1", "rea_evidence_v1")
+
+
 def test_the_samples_cover_every_parser_and_parse_or_refuse_in_process():
     # Failed before agent_platform_v1 existed, as _samples named no output of it. Off macOS the
     # confined comparison below skips, so this holds the sample table to the parsers on every platform.
     for name, inputs in _samples().items():
-        kept = 0
+        kept, beyond_ascii = 0, False
         for data in inputs:
             try:
                 records = parsers.parse(name, data)
@@ -1793,7 +1930,10 @@ def test_the_samples_cover_every_parser_and_parse_or_refuse_in_process():
                 continue
             parsers.check_records(name, records)
             kept += 1
+            beyond_ascii = beyond_ascii or BEYOND_ASCII in json.dumps(records, ensure_ascii=False)
         assert kept, name
+        # Asked here too, since the confined comparison runs on macOS alone: a new parser that is on neither side fails everywhere.
+        assert beyond_ascii != (name in ASCII_ONLY), name
 
 
 @childed
@@ -1835,11 +1975,7 @@ def test_the_tool_parsers_confined_return_what_they_return_in_process(name, chil
     # record closed words, true or false, counts, hex, capa rule ids of [a-z0-9_/-] and a hash, a Ghidra export's record
     # whole numbers, true or false, closed words, two hashes and import names of [A-Za-z0-9_], and a REA record closed words,
     # whole numbers and hashes, the one on a package's files as well.
-    assert beyond_ascii or name in ("garak_report_v1", "agent_scan_inspect_v1", "mcp_fuzz_v1", "mcp_call_v1", "agent_platform_v1",
-                                    "callback_v1", "canary_plant_v1", "pyrit_attack_v1", "invoke_atomic_v1", "signin_v1",
-                                    "confirm_v1", "api_map_v1", "swap_v1", "swaplist_v1", "seed_v1", "upgrade_v1", "smugglex_json_v1",
-                                    "wcvs_json_v1", "stealth_crawl_v1", "workflow_v1", "workflow_variant_v1", "nuclei_jsonl_v1", "param_finder_v1",
-                                    "re_identify_v1", "ghidra_json_v1", "rea_evidence_v1", "rea_pieces_v1"), name
+    assert beyond_ascii or name in ASCII_ONLY, name
     # Every parse, the refused ones too, ran in a child of its own.
     assert len(children) == parses and [pid for pid in children if pid in (None, os.getpid())] == []
 

@@ -55,7 +55,7 @@ facts:
       - 'credential renews every (\d+) min'
   token_max_age_seconds:
     # The age, from the chain entry that added it, at which an MCP token slot's token is refused: at the open, and again
-    # at the spend inside the call's commit, under the chain's write lock and before the start entry (M5-key-route).
+    # at the spend inside the call's commit, under the chain's write lock and before the start entry.
     source: {python: src/knight/toolkey.py, name: MAX_AGE_SECONDS}
     untagged:
       - '(\d+) seconds ago or more'

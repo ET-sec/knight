@@ -689,7 +689,7 @@ def test_a_signed_continue_takes_the_pairs_continue_document_alone_and_checks_it
         found = ask(request)
         assert codes(found) == [] and found["paused"] is False and len(checked) == 1
         (entry,) = [d for d in scheds() if d["op"] == "continue"]
-        # The sched entry names the signer and the digest of what it signed, and since B-L6 it keeps the statement and
+        # The sched entry names the signer and the digest of what it signed, and it keeps the statement and
         # the pair's document exactly as they were checked, so a reader of the chain can check them again.
         assert entry["signer"] == "pair" and len(entry["signature_sha256"]) == 64
         assert entry["statement"] == good.decode("utf-8") and entry["signature"] == request["signature"]
@@ -733,7 +733,7 @@ def test_a_scope_whose_signers_leave_out_the_key_file_refuses_a_key_file_continu
         (entry,) = [d for d in scheds() if d["op"] == "continue"]
         assert (entry["presence"], entry["signer"], entry["signer_name"]) == ("signed", "webauthn", "laptop")
         assert entry["crash_seq"] == crashes()[0]["seq"]
-        # The entry keeps the pair's document and never the passkey's assertion (B-L6).
+        # The entry keeps the pair's document and never the passkey's assertion.
         assert set(entry["signature"]) == {"format", "ed25519", "mldsa65"} and "passkey" not in entry
 
 
@@ -856,7 +856,7 @@ def test_the_crash_reader_counts_a_continue_only_when_its_statement_verifies_wit
     assert not answers(right, None)
     assert not answers(right, tmp_path / "missing.pub")
     assert not answers(right, other / "op.pub")
-    # An entry as written before B-L6, with neither the statement nor the signature, answers nothing.
+    # An entry as written before the chain kept them, with neither the statement nor the signature, answers nothing.
     assert not answers({**right, "data": {k: v for k, v in right["data"].items() if k not in ("statement", "signature")}})
     # A statement the operator really signed that names another crash, another engagement or another purpose, or that
     # is no statement at all, answers nothing.
@@ -918,7 +918,7 @@ def test_a_continue_entry_that_holds_no_statement_answers_no_crash(monkeypatch, 
                      "signer": "pair", "signature_sha256": "ab" * 32}
         audit.append(ENG, "sched", {**old_shape, "crash_seq": crash["seq"] - 1})
         assert older not in refused_words()
-        # A continue entry as knightd wrote one before B-L6, or as anyone who can append to the chain can write one: it
+        # A continue entry as knightd wrote one before the chain kept its statement, or as anyone who can append to the chain can write one: it
         # names the crash and says signed, and holds nothing to check.
         entry = audit.append(ENG, "sched", {**old_shape, "crash_seq": crash["seq"]})
         assert (f"the signed continue at audit chain entry {entry['seq']} {older}, so it answers nothing, and a new "

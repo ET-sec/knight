@@ -492,7 +492,7 @@ def test_a_knight_test_opa_that_names_a_wrong_file_stops_the_session_before_any_
 
 
 def test_a_knight_test_opa_whose_file_reports_another_version_stops_the_session(monkeypatch, tmp_path):
-    # The same read: the session takes a binary by its SHA-256 and by the version it reports, so a file whose hash is
+    # The session takes a binary by its SHA-256 and by the version it reports, so a file whose hash is
     # pinned and whose version is not OPA 1.23.0 must stop the session too. A child session cannot pin a stand-in, so
     # this asks the session's check itself, with stand-ins pinned here; one that reports the version passes, and the
     # check runs each in a folder of its own that it removes.

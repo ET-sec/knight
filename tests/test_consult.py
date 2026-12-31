@@ -849,7 +849,7 @@ def test_only_http_and_https_are_sent():
 
 
 
-# --- M5 PR2 2.3: a tool's model calls share the advisor's budgets -----------------------------------------------
+# --- A tool's model calls share the advisor's budgets -----------------------------------------------
 # Each failed before 2.3: used read the advisor's own kinds alone, modelpipe.py did not exist, and ollama_chat always
 # sent a schema as `format`.
 

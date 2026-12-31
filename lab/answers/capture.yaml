@@ -1,0 +1,25 @@
+# The answer key for the bundled lab's capture profile (`knight lab up --capture`): the traffic its three services put
+# on the lab network, and which findings the capture lane must report from a recording of it and which it must not.
+# Version 1, every value tied by tests/test_lab.py to the one place it comes from: the hosts from the network aliases
+# in lab/compose.yaml, the ports from lab/capture/server.py PORTS and the healthchecks, and each finding from the
+# server's LOGINS table.
+#
+# login-client.lab.test logs in to login.lab.test over HTTP with a user name and a password in plain text: the planted
+# credential. It also visits that host's File Transfer Protocol (FTP) port as anonymous, which carries no credential, so
+# nothing may be reported there. It then opens one Transport Layer Security (TLS) session to weak-tls.lab.test, version
+# 1.0 with an anonymous cipher suite. version and cipher are written as Zeek names them.
+#
+# The user name and the password are not in this key: a test that checks neither is in a record, a chain or a report
+# reads both from lab/capture/server.py. No sensor runs in the lab, and no active tool is pointed at these three hosts:
+# a capture call records the lab network's traffic, and these services are what crosses it.
+#
+# It is a regression key for this lab. The services are one script with planted weaknesses; the key makes no claim about
+# any real login, client or server.
+version: 1
+hosts: {login: login.lab.test, weak_tls: weak-tls.lab.test, client: login-client.lab.test}
+round_seconds: 2
+logins:
+  - {host: login.lab.test, port: 80, service: http, finding: plaintext credential}
+  - {host: login.lab.test, port: 21, service: ftp, finding: none}
+tls:
+  - {host: weak-tls.lab.test, port: 443, version: TLSv10, cipher: TLS_ECDH_ANON_WITH_AES_128_CBC_SHA, finding: weak TLS}

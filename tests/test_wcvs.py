@@ -2,10 +2,10 @@
 
 The wrapper is the image's entrypoint. It checks each flag Knight's profile hands it, proves the
 cache keys the knightcb query parameter before any probe, starts its own proxy on the
-loopback address, which forwards only requests it parsed and wrote out again (condition 2), runs WCVS through that
+loopback address, which forwards only requests it parsed and wrote out again, runs WCVS through that
 proxy, and takes its exit code and the tested claim from the finished report and the proxy's counts, never from WCVS's
-own exit status (condition 3). No test here needs Docker or WCVS itself: a small local server stands in for the
-target, and a stand-in script for WCVS. Each test below failed before the fix: containers/wcvs/ had no cache.py (condition 4).
+own exit status. No test here needs Docker or WCVS itself: a small local server stands in for the
+target, and a stand-in script for WCVS. Each test below failed before the fix: containers/wcvs/ had no cache.py.
 """
 
 from __future__ import annotations
@@ -537,7 +537,7 @@ def test_the_key_check_needs_a_miss_then_a_hit_on_a_and_a_miss_on_b(cache, upstr
 
 def test_the_key_checks_probes_send_the_one_host_the_proxy_forwards(cache, upstream):
     # The key check proves the cache keys knightcb for requests with this Host, so WCVS's requests must carry the same
-    # one (finding M1): each probe as the target saw it passes the proxy's own Host rule, and its Host line is the
+    # one: each probe as the target saw it passes the proxy's own Host rule, and its Host line is the
     # call's authority.
     server = upstream(MISS, HIT, MISS)
     call = call_for(cache, server)

@@ -1442,7 +1442,7 @@ def test_scrub_allows_exactly_the_rounds_the_cap_names(monkeypatch):
 
 def test_scrub_writes_no_loot_object_when_it_refuses_a_flood():
     """Handles are kept in memory through the fixed point and sealed only once it is reached, so a refused
-    flood (the round-7 exposed-JWT flood, one past the cap) writes no loot object, as run.py and known-gaps.md say."""
+    flood (the exposed-JWT flood, one past the cap) writes no loot object, as run.py and known-gaps.md say."""
     sess = "SESSIONVALUE98765"
     rows = [{"evidence": f"Set-Cookie: s={sess}", "path": f"/x?token={sess}"}]
     for i in range(loot.MAX_SECRETS):
@@ -2510,7 +2510,7 @@ def test_an_export_at_the_import_total_with_64_key_names_still_passes_its_stored
     assert out[0]["functions_dropped"] == 5
 
 
-# --- M7 2.5's arm: a section name is stored as hex, which no detector reads --------------------------------------------
+# --- a section name is stored as hex, which no detector reads --------------------------------------------
 # Each test below failed before scrub_names. Written, not yet run.
 def named_rows(*names: bytes) -> list[dict]:
     doc = json.loads((Path(__file__).parent / "fixtures" / "re-identify" / "elf-x86_64.json").read_bytes())

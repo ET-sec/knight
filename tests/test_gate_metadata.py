@@ -14,6 +14,7 @@ proposes such a follow-up, which the last test guards.
 
 from pathlib import Path
 
+import stockexploit
 from opabin import needs_opa
 
 from knight import gate
@@ -21,7 +22,7 @@ from knight import gate
 REPO = Path(__file__).resolve().parents[1]
 
 # A scope with a wide window and verified authorization, so gate.ask against the
-# real clock allows an infra/metasploit call the operator has signed. Modelled on
+# real clock allows an infra/stock-exploit call the operator has signed. Modelled on
 # the scope in test_gate_oast.py.
 SCOPE = {
     "authorization": {
@@ -38,18 +39,18 @@ SCOPE = {
     "window": {"start": "2000-01-01T00:00:00Z", "end": "2100-01-01T00:00:00Z"},
 }
 
-# A per-call approval for the infra/metasploit/check call below, with an expiry
+# A per-call approval for the infra/stock-exploit/check call below, with an expiry
 # past the window so the real clock reads it as live.
 APPROVAL = {
     "signature_verified": True, "signed_by": "operator-1", "engagement": "lab-001", "run_id": "m1",
-    "lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop",
+    **stockexploit.CALL, "target": "juice-shop",
     "args_sha256": "aaa", "exec_sha256": "eee", "expires": "2100-01-01T00:00:00Z",
 }
 
-# An infra/metasploit/check call, exploit class, which the gate allows on its own
+# An infra/stock-exploit/check call (the tests' own exploit tool), exploit class, which the gate allows on its own
 # signed approval. The reached metadata address rides in the harness-only field.
 BASE = {
-    "engagement": "lab-001", "run_id": "m1", "lane": "infra", "tool": "metasploit", "profile": "check",
+    "engagement": "lab-001", "run_id": "m1", **stockexploit.CALL,
     "target": "juice-shop", "args_sha256": "aaa", "exec_sha256": "eee", "approval": APPROVAL,
 }
 
@@ -59,7 +60,7 @@ DENY_REASON = "a metadata reach is set only to a cloud metadata address, and thi
 
 
 def ask(call, scope=None):
-    return gate.ask(dict(call), scope or SCOPE, REPO)
+    return gate.ask(dict(call), scope or SCOPE, REPO, catalog=stockexploit.catalog(gate.read_catalog(REPO)))
 
 
 @needs_opa

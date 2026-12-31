@@ -26,7 +26,7 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   is hashed as the machine lock in the Knight home replaces it, when that
   holds a row for the folder's tool (supply.effective_lock), so the hash
   names the version installed on this machine. A folder whose image carries
-  the in-image wrapper (images.WRAPPED: nmap, naabu, re-identify, ghidra, rea and zap-active) hashes with the
+  the in-image wrapper (images.WRAPPED) hashes with the
   wrapper/ tree under wrapper/, so a wrapper edit moves the hash of every
   call built from it and of every call whose resolver is the nmap image. A
   machine lock or install record Knight cannot trust is a BindingError
@@ -40,7 +40,12 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   resolver profile once (`resolver_read`) and runs the lookup from that read;
 - `isolation`: the isolation class the call runs under;
 - `network_mode`: the mode's kind and, for a one-port profile, the port its
-  typed input names; never the address, which the gate approves later;
+  typed input names; never the address, which the gate approves later. The
+  kind is `none`, with no port, for a profile that names `network: none`
+  (profile.py) and for the one that reads a stored recording. For the one
+  profile that records traffic it is the host's network, with the one
+  capability and the user its container gets (container.capture_mode). It
+  is `guarded` for every other;
 - `limits`: memory, processes, processors and the in-memory /tmp as the
   container runs with them (container.py container_argv), and the most
   stdout Knight keeps. Where a profile names no memory or process limit, the
@@ -127,8 +132,9 @@ FORMAT = "knight-exec/1"
 ISOLATION = "runc"
 # The class a catalog entry with no `isolation_min` reads as.
 ISOLATION_MIN = "runc"
-# A tool runs behind a guard open to one address (container.GUARDED), unless its profile names `network: none`
-# (container.NONE), as every profile of lane re does.
+# A tool runs behind a guard open to one address (container.GUARDED), but for a profile that names `network: none`
+# and one that reads a stored recording, whose tools run with no network at all (container.NONE), and the one that records
+# traffic (container.capture_mode).
 NETWORK_MODE = container.GUARDED
 # The fixed port the egress guard opens for Knight's callback listener on an out-of-band application security testing
 # (OAST) call, the one containers/oast/listener.py binds. The listener's runtime address is a harness-only input the gate reads
@@ -209,11 +215,13 @@ def members(
                  if spec["type"] in profile.STEPS_TYPES}
         port = prof.egress_port(inputs)
         image = _image(prof, root)
-        # A profile with no network starts no guard, looks no name up and has no holder: it runs under gVisor on
-        # knight-re alone (container.one_record). So its hash binds none of the three, and none of them can move it.
-        alone = prof.network == container.NONE
-        guard_image = None if alone else _build_ref(GUARD_FOLDER, root)
-        holder_image = None if alone else _build_ref(container.HOLDER_FOLDER, root)
+        # A call on a binary runs under gVisor on knight-re alone (container.one_record): it starts no guard, looks no name up and
+        # has no holder, so its hash binds none of the three, and none of them can move it. A call on a recorded cluster file names no
+        # target either, and has a holder on the daemon it runs on. A call with no network and a target has all three: its target's
+        # name is looked up behind a guard, before its container starts.
+        on_a_file = prof.data["lane"] in profile.FILE_LANES
+        guard_image = None if on_a_file else _build_ref(GUARD_FOLDER, root)
+        holder_image = None if prof.data["lane"] == profile.ARTIFACT_LANE else _build_ref(container.HOLDER_FOLDER, root)
         brokered = None if prof.broker is None else {"image": _build_ref(BROKER_FOLDER, root), "map": prof.broker}
         seccomp = None if prof.seccomp is None else _seccomp_sha256(prof, prof.seccomp, root)
         relay_image = _build_ref(relaycall.FOLDER, root) if profile.behind_relay(prof) else None
@@ -222,7 +230,7 @@ def members(
             "image": _build_ref(EGRESS_FOLDER, root),
             "limits": {key: prof.proxy[key] for key in profile.PROXY_CAPS},
         }
-        if "resolve_argv" in prof.data or alone:
+        if "resolve_argv" in prof.data or on_a_file:
             lookup = None
         else:
             lookup_prof, lookup_raw = resolver if resolver is not None else _read_resolver(root)
@@ -261,7 +269,7 @@ def members(
         "holder_image": holder_image,
         "resolver": lookup,
         "isolation": str(prof.data.get("isolation", ISOLATION)),
-        "network_mode": network_mode(entry, catalog_profile, port, prof.network or NETWORK_MODE),
+        "network_mode": container.capture_mode() if profile.records_traffic(prof.data) else {"kind": container.NONE} if profile.reads_recording(prof.data) else network_mode(entry, catalog_profile, port, prof.network or NETWORK_MODE),
         "limits": {
             "memory": str(prof.data.get("memory", DEFAULT_MEMORY)),
             "pids": str(prof.data.get("pids", DEFAULT_PIDS)),
@@ -286,13 +294,14 @@ def members(
 
 
 def network_mode(entry: dict[str, Any], catalog_profile: str | None, port: int | None, kind: str = NETWORK_MODE) -> dict[str, Any]:
-    """The network the call runs on: its `kind`, none for a profile that says so and guarded for every other, and the
+    """The network a call runs on whose profile neither records traffic nor reads a recording (members): its `kind`, none for a profile that says so and guarded for every other, and the
     one target port the guard opens. A call whose profile
     the catalog lists under `oast` (gate.rego oast_profile) may plant the address of Knight's callback listener, with
     CALLBACK_PORT in it, so the hash binds the oast membership and that fixed port; every other call carries neither
     key and keeps its hash. It plants the address and never dials it: the scan's guard opens no second address, and the
     callback comes from the target. The listener's runtime address is not bound: it is a harness-only
-    input the gate reads at call time and varies per lab-up."""
+    input the gate reads at call time and varies per lab-up. A profile with no network has the kind none, and no port,
+    since profile.validate lets it name none: an approval of it never covers a call that reaches anything."""
     mode: dict[str, Any] = {"kind": kind, "port": port}
     if catalog_profile is not None and catalog_profile in (entry.get("oast") or []):
         mode["oast"] = True
@@ -377,9 +386,10 @@ def projection(tool: str, entry: dict[str, Any], catalog_profile: str | None) ->
 
 def resolver_read(prof: profile.Profile, root: Path | None = None) -> tuple[profile.Profile, bytes] | None:
     """The profile that looks a lab name up for `prof` and the exact bytes it was parsed from, read once for one call's
-    hash and lookup alike; None when `prof` resolves with its own resolve step, or runs on no network and looks up
-    nothing. Raises BindingError when it cannot be read."""
-    if "resolve_argv" in prof.data or prof.network == container.NONE:
+    hash and lookup alike; None when `prof` resolves with its own resolve step, or reads a file and names no target (profile.FILE_LANES).
+    A profile with no network whose call names a target still has that name looked up, as jwt_tool's offline check and the directory
+    reader do. Raises BindingError when it cannot be read."""
+    if "resolve_argv" in prof.data or prof.data["lane"] in profile.FILE_LANES:
         return None
     try:
         return _read_resolver(root)

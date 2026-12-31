@@ -466,7 +466,7 @@ def _raw(head: str, body: bytes = b"") -> bytes:
     return head.replace("\n", "\r\n").encode() + b"\r\n" + body
 
 
-# Finding 8 of the same read: the framing rules of receive and _chunks, each reached by a reply the server writes byte
+# The framing rules of receive and _chunks, each reached by a reply the server writes byte
 # for byte. These cover code that was already right; each fails with its rule taken out of replay.py.
 def test_a_chunked_sign_in_and_check_are_read_by_their_chunks(lab):
     acct = Account()
@@ -866,7 +866,7 @@ REFUSED = {
     "no error and no check": {**KEPT[5], "error": None},
     "a refusal before any connection with a status": {**KEPT[7], "signin_status": 200},
     "no session with a session": {**KEPT[2], "session_sha256": H1, "signin_status": 200},
-    # Finding 2: no error only with a 2xx check, and check_refused only with a check outside 2xx and 3xx.
+    # No error only with a 2xx check, and check_refused only with a check outside 2xx and 3xx.
     "no error with a refused check": {**KEPT[1], "error": None},
     "check_refused with a 2xx check": {**GOOD, "error": "check_refused"},
     "check_refused with a 3xx check": {**KEPT[4], "error": "check_refused"},
@@ -1166,7 +1166,7 @@ def run_swap(args: list[str], stdin: bytes) -> tuple[subprocess.CompletedProcess
     assert line["rounds"] is None or (isinstance(line["rounds"], list) and len(line["rounds"]) <= 3)
     for one in line["rounds"] or []:
         assert list(one) == ["owner", "actor", "none"] and all(list(one[who]) == SEND_KEYS for who in one)
-    # Commit 3: the line parses as swap_v1, and the record is the line itself.
+    # The line parses as swap_v1, and the record is the line itself.
     assert parse.swap_v1(proc.stdout) == [line]
     return proc, {key: line[key] for key in SWAP_LINE_KEYS[:-1]}
 
@@ -1350,7 +1350,7 @@ def test_a_swap_against_apishop_reads_each_object_as_the_access_key_says(lab):
             assert got == {{"weak": (200, 200, 401, True, True, False), "checked": (200, 403, 401, True, False, False),
                             "public": (200, 200, 200, True, True, True)}[row["access"]]}, row["path"]
             assert leaked(proc, [*names.values(), *passwords.values()]) == []
-            # Commit 6: the judge reads the tool's real line as the access key says: the note verified, the order and the
+            # The judge reads the tool's real line as the access key says: the note verified, the order and the
             # public news dropped.
             from knight.verify import access
             # The key's markers are in none of their own reads' text, so each is judged on its rounds.
@@ -1740,7 +1740,7 @@ def test_a_seed_zeroes_each_request_body_and_reply_it_made(tool, lab, capsys, mo
     assert [n for n, buffer in enumerate(made) if not any(buffer is z for z in zeroed)] == []
 
 
-# Commit 4's mutation run (signin.py's seed mode, a statement deleted, survived): each buffer a seed step makes is
+# A mutation run (signin.py's seed mode, a statement deleted, survived): each buffer a seed step makes is
 # zeroed twice, by the step and by the run's last sweep of `held`, so the sweep hid a step that kept a buffer whole
 # until the run's end, or put one nowhere in `held`. Each step is held to its docstring: what it made is in `held` when
 # it returns, so a failure at any later point still zeroes it, and is zero by then, but the canary, which the reads
@@ -1875,7 +1875,7 @@ def test_a_seed_whose_write_or_read_reply_fails_still_zeroes_that_reply(tool, la
     assert len(buffers) == every == len(methods) + 3 and all(not any(buffer) for buffer in buffers)
 
 
-# Commit 4's mutation: each frame is held from the moment it is read, so a run that ends before a frame is used still
+# Each frame is held from the moment it is read, so a run that ends before a frame is used still
 # zeroes it: with the actor's frame missing the owner's is never sent, and with the port closed the actor's is never sent.
 @pytest.mark.parametrize("stop", ["bad_frame", "refused"])
 def test_a_seed_that_ends_before_a_frame_is_used_still_zeroes_that_frame(tool, capsys, monkeypatch, stop):
@@ -2096,7 +2096,7 @@ def test_seed_v1_keeps_a_line_the_tool_prints_as_it_is(line):
     (seed_line(rounds=[{**SEED_ROUND, "actor": seed_read_row(200, EMPTY_SHA, 0, True)}] * 3), "canary_seen does not agree with body_bytes"),
     (seed_line(rounds=[SEED_ROUND, {**SEED_ROUND, "actor": seed_read_row(canary_seen=False)}, SEED_ROUND]),
      "rounds item 1 actor canary_seen does not agree with another read of the same body"),
-    # Commit 4's mutation: a read's status, body hash and byte count are never null, and a round holds the three reads
+    # A read's status, body hash and byte count are never null, and a round holds the three reads
     # alone; each was let through by a mutant no test fed.
     (seed_line(rounds=[{**SEED_ROUND, "owner": seed_read_row(status=None)}] * 3), "rounds item 0 owner status is not a whole number from 100 to 599"),
     (seed_line(rounds=[{**SEED_ROUND, "actor": seed_read_row(body_sha256=None)}] * 3),
@@ -2122,7 +2122,7 @@ def test_seed_v1_refuses_more_than_one_line_and_files_its_records_with_the_swaps
     assert parse.RECORD_FIELD["seed_v1"] == "swaps" and parse.PARSERS["seed_v1"] is parse.seed_v1
 
 
-# Commit 4's mutation: each output above is refused by a later rule too, so a mutant that dropped the size, line feed or
+# Each output above is refused by a later rule too, so a mutant that dropped the size, line feed or
 # repeated key rule survived; here each output breaks its own rule alone and the refusal names that rule.
 def test_seed_v1_names_the_rule_an_output_that_is_too_large_unended_or_holds_a_key_twice_breaks():
     good = swap_bytes(seed_line())
@@ -2918,7 +2918,7 @@ def test_the_session_is_zeroed_when_a_round_fails(tool, capsys, monkeypatch):
 
 
 def test_the_signin_and_swap_lines_keep_their_keys(tool, lab, capsys, monkeypatch):
-    # The cookie words are read in signed_session, which the sign-in and swap modes share (plan r3 note 1): no cookie word gets into either
+    # The cookie words are read in signed_session, which the sign-in and swap modes share: no cookie word gets into either
     # mode's line gains a key, even for a cookie that names every attribute the upgrade mode reads.
     assert tool.SIGNIN_KEYS == tuple(LINE_KEYS) and tool.SWAP_KEYS == tuple(SWAP_LINE_KEYS)
     assert tool.SEND_KEYS == tuple(SEND_KEYS) and tool.SIGNIN_ERRORS == parse.SIGNIN_ERRORS
@@ -3290,7 +3290,7 @@ def test_the_upgrade_mode_against_apishop_judges_open_inconclusive_over_http_and
     assert {row["path"]: (row["verdict"], getattr(upgrade, row["reason"].upper())) for row in key["endpoints"]} == expected
 
 
-# The mutation run of commits 2, 2b and 3a found each check below standing alone in the upgrade mode: with it weakened
+# A mutation run found each check below standing alone in the upgrade mode: with it weakened
 # or deleted, every test of this file still passed.
 
 @pytest.mark.parametrize("attributes, change, kept", [

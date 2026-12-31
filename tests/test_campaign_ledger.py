@@ -514,7 +514,7 @@ def test_a_call_that_started_and_has_no_closing_entry_is_still_a_call():
     start = chain.add("call_started", run_id="L1.t1", deadline=whole(104))
     chain.add("call_started", run_id="another-run", deadline=whole(900))
     limits = dict(LIMITS, loop_calls_max=1, loop_tool_seconds_max=270)
-    # Open, the turn counts its reserve, which covers the one call, the guard's grace included (way B).
+    # Open, the turn counts its reserve, which covers the one call, the guard's grace included.
     assert campaign.spent(chain) == campaign.Spent(1, 1, 390.0, 1, False)
     chain.end(1)
     assert start["seq"] == 4
@@ -1778,7 +1778,7 @@ def test_a_call_whose_tool_may_still_run_is_charged_its_span_and_the_guards_grac
 
 
 def test_a_call_charged_the_guards_grace_never_counts_more_than_the_reserve_held_for_it():
-    # Finding 2 (way B; failed before its fix): a reserve counts a call at the
+    # Failed before its fix: a reserve counts a call at the
     # longest span to its deadline and the guard's grace, so the charge of a call whose tool may still run stays
     # inside it and a signed limit a reserve fitted exactly is never passed.
     chain = Chain()

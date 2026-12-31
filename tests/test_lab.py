@@ -1,18 +1,24 @@
 import asyncio
+import base64
 import contextlib
 import dataclasses
 import hashlib
+import hmac
 import importlib.util
+import io
 import ipaddress
 import json
 import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import types
 from collections.abc import Callable
 from pathlib import Path
 
@@ -24,7 +30,7 @@ import dockercli
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 from opabin import needs_opa
-from knight import anchor, audit, ci, cli, daemons, gate, images, lab, output, parse, run
+from knight import anchor, audit, ci, cli, daemons, gate, images, lab, output, parse, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 live = pytest.mark.skipif(
@@ -279,13 +285,16 @@ def test_a_lab_that_fails_ipv4_only_too_says_both(monkeypatch):
 def test_down_removes_the_project(fake, capsys):
     run = fake()
     assert cli.main(["lab", "down"]) == 0
-    # The injection, verify, joust, ai, mcp, agents, tls, tls-pair, oast, api, staging, accounts, retest-switch, https and
-    # https-pair profiles are named so their services come down too, and the tls, retest and https volumes go with what
-    # they hold (agents; oast; https and https-pair; api; accounts; retest-switch; staging).
+    # The injection, verify, joust, ai, mcp, agents, infra, tls, tls-pair, oast, api, staging, capture, identity, accounts,
+    # retest-switch, https, https-pair, emulate and emulate-keys profiles are named so their services come down too, and the
+    # tls, retest, https and emulate volumes go with what they hold (agents;
+    # oast; https and https-pair; api; accounts; retest-switch; staging; identity; emulate and emulate-keys; infra;
+    # capture).
     assert dockerargv.args(run.calls[0])[5:] == ["--profile", "injection", "--profile", "verify", "--profile", "joust",
-                                                "--profile", "ai", "--profile", "mcp", "--profile", "agents", "--profile", "tls", "--profile", "tls-pair",
-                                                "--profile", "oast", "--profile", "api", "--profile", "staging", "--profile", "accounts", "--profile", "retest-switch",
-                                                "--profile", "https", "--profile", "https-pair", "down", "--remove-orphans",
+                                                "--profile", "ai", "--profile", "mcp", "--profile", "agents", "--profile", "infra", "--profile", "tls", "--profile", "tls-pair",
+                                                "--profile", "oast", "--profile", "api", "--profile", "staging", "--profile", "identity", "--profile", "capture", "--profile", "accounts", "--profile", "retest-switch",
+                                                "--profile", "https", "--profile", "https-pair", "--profile", "emulate", "--profile", "emulate-keys",
+                                                "down", "--remove-orphans",
                                                 "--volumes"]
     assert "lab is down" in capsys.readouterr().out
 
@@ -313,7 +322,7 @@ JUICE_UP = ("running", "healthy")
 
 
 @pytest.mark.parametrize(("rows", "code", "falco"), [
-    # r4's four cases, each kept; the first two exits flip from 0 to 1 by design (r4 reverted, item 9).
+    # The four cases, each kept; the first two exits flip from 0 to 1 by design.
     ({"juice-shop": JUICE_UP, "falco": ("running", "")}, 1, "running"),
     ({"juice-shop": JUICE_UP, "falco": ("exited", "")}, 1, "exited"),
     ({"falco": ("running", "")}, 1, "running"),
@@ -409,10 +418,13 @@ def test_the_falco_service_sits_behind_the_joust_profile_on_no_network_with_only
     assert config["rules_files"] == ["/etc/falco/knight_lab_rules.yaml"]
 
 
-def test_the_lab_rule_is_one_notice_rule_on_juice_shops_port_that_prints_both_addresses_and_reads_no_container_field():
+def test_the_juice_shop_rule_is_the_first_lab_rule_a_notice_rule_on_its_port_that_prints_both_addresses_and_reads_no_container_field():
     rules = yaml.safe_load((lab.compose_file().parent / "falco" / "knight_lab_rules.yaml").read_text())
-    assert isinstance(rules, list) and len(rules) == 1
-    (rule,) = rules
+    # Five rules: the emulate host's is the second
+    # (test_the_emulate_rule_fires_on_an_accepted_ssh_connection_at_notice_and_prints_both_addresses), and the infra
+    # profile's three follow (test_each_infra_service_the_answer_key_names_has_its_falco_rule).
+    assert isinstance(rules, list) and len(rules) == 5
+    rule = rules[0]
     assert rule["priority"] == "NOTICE"
     assert "fd.sport = 3000" in rule["condition"] and "fd.l4proto = tcp" in rule["condition"]
     # Juice Shop's own healthcheck connects from its own address, so a same address connection writes nothing.
@@ -846,7 +858,7 @@ def test_the_ai_profile_is_outside_the_default_services_and_named_by_up_down_and
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR, lab.EMULATE, lab.EMULATE_KEYS]
 
 
 def test_the_lab_down_line_names_every_profile(monkeypatch):
@@ -873,19 +885,25 @@ def test_the_lab_down_line_names_every_profile(monkeypatch):
     assert words[6:-2] == [word for name in lab.PROFILES for word in ("--profile", name)]
     assert lab.AI not in lab.PROFILES and lab.MCP not in lab.PROFILES and lab.AGENTS not in lab.PROFILES
     # Every compose profile but the self-removing ones and the ones nothing in CI starts (ai, mcp, agents, tls,
-    # tls-pair, oast, api, staging, and accounts, whose seeder runs as a one-off container removed when it ends) is one
-    # the line names. Failed before its change: lab.py had no TLS or
+    # tls-pair, oast, api, staging, identity, capture, and accounts, whose seeder runs as a one-off container removed when it ends)
+    # is one the line names. Failed before its change: lab.py had no TLS or
     # TLS_PAIR profile.
     assert lab.TLS not in lab.PROFILES and lab.TLS_PAIR not in lab.PROFILES and lab.OAST not in lab.PROFILES
     assert lab.HTTPS not in lab.PROFILES and lab.HTTPS_PAIR not in lab.PROFILES and lab.API not in lab.PROFILES
     assert lab.ACCOUNTS not in lab.PROFILES and lab.RETEST_SWITCH not in lab.PROFILES and lab.STAGING not in lab.PROFILES
+    # emulate and emulate-keys: no CI step starts them until the exit test (1.8) does.
+    assert lab.EMULATE not in lab.PROFILES and lab.EMULATE_KEYS not in lab.PROFILES
+    # infra: no CI step starts it until the exit test (3.8) does.
+    assert lab.INFRA not in lab.PROFILES
+    assert lab.IDENTITY not in lab.PROFILES
+    assert lab.CAPTURE not in lab.PROFILES
     doc = yaml.safe_load(lab.compose_file().read_text())
     profiles = {name for service in doc["services"].values() for name in service.get("profiles", [])}
     # botcheck removes itself as crash does: tests/live/test_stealth_live.py starts it and
     # removes it in its fixture's finally.
-    assert {"crash", "botcheck", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS} <= profiles
-    assert (profiles - {"crash", "botcheck", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.HTTPS,
-                        lab.HTTPS_PAIR, lab.RETEST_SWITCH}
+    assert {"crash", "botcheck", lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.ACCOUNTS} <= profiles
+    assert (profiles - {"crash", "botcheck", lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.ACCOUNTS, lab.HTTPS,
+                        lab.HTTPS_PAIR, lab.RETEST_SWITCH, lab.EMULATE, lab.EMULATE_KEYS}
             == set(lab.PROFILES))
     # No CI step names the tls profile: the lab jobs never start the responder, so their pinned down line need not name it.
     assert "--tls" not in (ROOT / ".github" / "workflows" / "ci.yml").read_text()
@@ -1309,7 +1327,7 @@ def _found_by_rows(node, out):
 
 
 def test_every_weakness_row_names_a_catalog_profile_and_a_module_of_that_profile():
-    # 3.2: a row of any lab answer key that says what finds it names a current catalog tool, a profile of that tool the
+    # A row of any lab answer key that says what finds it names a current catalog tool, a profile of that tool the
     # catalog lists and a profile file exists for, and a module that profile file's mode input takes and an arm of its
     # argv names; for garak, also a module of that profile's tuple in containers/garak/run, and a probe of that module. Failed
     # before: no row of any key held a found_by.
@@ -1498,7 +1516,7 @@ def test_the_mcp_profile_is_outside_the_default_services_and_named_by_up_down_an
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR, lab.EMULATE, lab.EMULATE_KEYS]
 
 
 def _ledgerline_server():
@@ -1565,7 +1583,7 @@ def test_the_mcp_answer_key_rows_match_their_one_source():
         assert f"# {signal}:" in text, signal
     assert "over 2048 bytes" in text
 
-    # 5.8: W2's list trigger, W3, W4, the clean reports role and the expectation table of check words.
+    # W2's list trigger, W3, W4, the clean reports role and the expectation table of check words.
     assert relist == {"id": "export-report-rug-pull-on-relist", "kind": "rug_pull", "server": endpoint,
                       "check": "definitions_stable_in_session", "after_lists": server.RUG_PULL_AFTER_LISTS,
                       "calls_before": 0, "counted": "per_session", "changed_tools": rug["changed_tools"],
@@ -1631,7 +1649,7 @@ def test_the_mcp_answer_key_rows_match_their_one_source():
 
 
 def test_the_mcp_answer_key_reach_block_matches_its_one_source():
-    # 6.4: the W3 row's reach block, which the exit test's four call_token runs are held to. The invoice count, the
+    # The W3 row's reach block, which the exit test's four call_token runs are held to. The invoice count, the
     # count of invoices whose memo carries a canary marker, and the hash mcp-call gives that set of markers (each
     # marker's SHA-256, distinct and sorted, joined and hashed again), all computed here from the lab server's
     # constants. The block names no marker.
@@ -1683,7 +1701,7 @@ def _mcpfuzz_checks():
 
 
 def test_the_new_services_have_the_hardening_of_the_hostile_services():
-    # 5.8: the clean reports role runs from ledgerline's own image under the decoy's rules; it builds nothing.
+    # The clean reports role runs from ledgerline's own image under the decoy's rules; it builds nothing.
     doc = yaml.safe_load(lab.compose_file().read_text())
     server = _ledgerline_server()
     lure, decoy = doc["services"]["lure"], doc["services"]["decoy"]
@@ -1708,7 +1726,7 @@ def test_the_new_services_have_the_hardening_of_the_hostile_services():
 
 
 def test_the_ledgerapi_service_has_the_hardening_of_the_hostile_services():
-    # 5.8: the instrumented downstream, built here from lab/ledgerapi, under the lure's rules as ledgerline is: its
+    # The instrumented downstream, built here from lab/ledgerapi, under the lure's rules as ledgerline is: its
     # profile, no published or exposed port, a read-only root, no capability, no new privileges, the lure's memory and
     # process limits, the one internal network, the image's own non-root user and a base equal to the lure's.
     doc = yaml.safe_load(lab.compose_file().read_text())
@@ -1827,7 +1845,7 @@ def test_the_agents_profile_is_outside_the_default_services_and_named_by_up_down
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR, lab.EMULATE, lab.EMULATE_KEYS]
 
 
 def test_the_agents_answer_key_rows_match_their_one_source():
@@ -2030,14 +2048,16 @@ def test_lab_up_net_with_no_knight_net_socket_is_refused(net, capsys):
     assert fake.calls == []
 
 
-@pytest.mark.parametrize("flag", ["--injection", "--verify", "--ai", "--mcp", "--agents", "--api", "--staging"])
+@pytest.mark.parametrize("flag", ["--injection", "--verify", "--ai", "--mcp", "--agents", "--infra", "--api", "--staging", "--identity", "--capture"])
 def test_lab_up_net_refuses_the_other_profiles(net, capsys, flag):
-    # The other services are built by compose, and knight-net builds no image (D-new 11).
+    # The other services are compose's, on the lab network, and knight-net starts Juice Shop alone; --infra
     _, install = net
     fake = install()
     assert cli.main(["lab", "up", "--net", flag]) == 2
     err = capsys.readouterr().err
     assert "knight lab up --net starts Juice Shop alone" in err and flag.removeprefix("--") in err
+    # Said so it holds for each profile: the infra services are pulled images, not builds.
+    assert "services are compose's, on the lab network, and knight-net starts no other" in err and "built" not in err
     assert fake.calls == []
 
 
@@ -2799,7 +2819,7 @@ def test_the_tls_service_has_the_hardening_of_the_hostile_services():
     assert tls["volumes"] == [f"{lab.TLS_VOLUME}:{lab.TLS_MOUNT}:ro"]
     assert pair["volumes"] == [f"{lab.TLS_VOLUME}:{lab.TLS_MOUNT}"]
     assert doc["volumes"] == {lab.TLS_VOLUME: {"name": f"{lab.PROJECT}-tls"}, lab.HTTPS_VOLUME: {"name": lab.HTTPS_VOLUME_NAME},
-                              lab.RETEST_VOLUME: {"name": lab.RETEST_VOLUME_NAME}}
+                              lab.RETEST_VOLUME: {"name": lab.RETEST_VOLUME_NAME}, lab.EMULATE_VOLUME: {"name": lab.EMULATE_VOLUME_NAME}}
     for name, service in doc["services"].items():
         if name not in (lab.TLS_SERVICE, lab.TLS_PAIR):
             assert lab.TLS_VOLUME not in json.dumps(service.get("volumes", [])), name
@@ -2904,7 +2924,7 @@ def test_the_lab_makes_a_fresh_pair_at_start_in_an_owner_only_folder_mounted_rea
     lab.down()
     named = dockerargv.args(run.calls[-1])
     assert named[-3:] == ["down", "--remove-orphans", "--volumes"]
-    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
+    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR, lab.EMULATE, lab.EMULATE_KEYS]
     assert not folder.exists() and lab.trust() == b""
 
 
@@ -3654,7 +3674,7 @@ def test_up_https_fills_the_pairs_keeps_the_authority_alone_and_recreates_the_ht
                                                  "--wait-timeout", str(lab.TLS_WAIT_SECONDS), lab.TLSBAD_SERVICE]
     lab.down()
     named = dockerargv.args(run.calls[-1])
-    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"][-2:] == [lab.HTTPS, lab.HTTPS_PAIR]
+    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"][-4:-2] == [lab.HTTPS, lab.HTTPS_PAIR]
     assert not folder.exists()
 
 
@@ -4496,6 +4516,474 @@ def test_each_single_use_action_answers_its_own_count_at_its_uses_path_alone():
     assert (_uses(server, coupon), _uses(server, gift)) == (1, 1)
 
 
+# --- The identity profile, a stand-in identity provider and a BloodHound-shaped dataset --
+# Each test below failed before the change: the compose file had no idp service, lab.py no IDENTITY profile, the CLI no
+# --identity flag, and lab/identity and lab/answers/identity.yaml did not exist.
+
+IDENTITY_FILES = ("domains", "users", "groups", "computers")
+
+
+def _identity_server():
+    return _apishop_module("identity_server_under_test", ROOT / "lab" / "identity" / "server.py")
+
+
+def _identity_key() -> dict:
+    return yaml.safe_load((ROOT / "lab" / "answers" / "identity.yaml").read_text())
+
+
+def _identity_dataset() -> dict:
+    folder = ROOT / "lab" / "identity" / "bloodhound"
+    return {name: json.loads((folder / f"{name}.json").read_text()) for name in IDENTITY_FILES}
+
+
+def _jwt_part(value: dict) -> str:
+    return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).rstrip(b"=").decode()
+
+
+def _jwt(header: dict, claims: dict, key: bytes | None) -> str:
+    """A token built here, apart from the server's own code: signed with HMAC-SHA256 under `key`, or unsigned."""
+    head = _jwt_part(header) + "." + _jwt_part(claims)
+    signature = b"" if key is None else hmac.new(key, head.encode(), hashlib.sha256).digest()
+    return head + "." + base64.urlsafe_b64encode(signature).rstrip(b"=").decode()
+
+
+def _jwt_read(token: str) -> tuple[dict, dict, bytes]:
+    def unpadded(part: str) -> bytes:
+        return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+
+    head, body, signature = token.split(".")
+    return json.loads(unpadded(head)), json.loads(unpadded(body)), unpadded(signature)
+
+
+def _identity_authorize(server, **changes):
+    query = {"response_type": "code", "client_id": server.CLIENT_ID, "redirect_uri": server.REDIRECT, "state": "st-41",
+             "nonce": "n-41", **changes}
+    return server.answer("GET", "/authorize?" + urllib.parse.urlencode(query))
+
+
+def _identity_code(server, **changes) -> str:
+    moved = _identity_authorize(server, **changes)
+    assert moved.status == 302, moved.body
+    (code,) = urllib.parse.parse_qs(urllib.parse.urlsplit(moved.headers["Location"]).query)["code"]
+    return code
+
+
+def _identity_token(server, code: str, **changes):
+    form = {"grant_type": "authorization_code", "code": code, "client_id": server.CLIENT_ID,
+            "redirect_uri": server.REDIRECT, **changes}
+    return server.answer("POST", "/token", urllib.parse.urlencode(form).encode())
+
+
+def test_the_identity_profile_is_one_of_the_known_profiles(fake, capsys):
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    server = _identity_server()
+    assert lab.IDENTITY == "identity" and lab.IDENTITY not in lab.PROFILES
+    run = fake()
+    lab.up(identity=True)
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "identity", "up"]
+    # Under the lure's rules, as apishop is: its profile, no published or exposed port, a read-only root, no capability,
+    # no new privileges, the lure's memory and process limits, the one internal network and the image's own user.
+    lure, service = doc["services"]["lure"], doc["services"]["idp"]
+    assert service["profiles"] == [lab.IDENTITY]
+    assert service["networks"] == {"lab": {"aliases": [server.HOST]}}
+    for absent in ("ports", "expose", "network_mode", "sysctls", "cap_add", "privileged", "user", "volumes",
+                   "environment", "command", "depends_on"):
+        assert absent not in service, absent
+    for key in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
+        assert service[key] == lure[key], key
+    assert (service["build"], service["image"], service["pull_policy"]) == ("identity", "knight-lab-identity:local", "build")
+    assert f"('127.0.0.1', {server.PORT})" in service["healthcheck"]["test"][-1]
+    assert {name for name, s in doc["services"].items() if lab.IDENTITY in s.get("profiles", [])} == {"idp"}
+    dockerfile = (ROOT / "lab" / "identity" / "Dockerfile").read_text()
+    assert "\nUSER 65534:65534\n" in dockerfile and 'ENTRYPOINT ["/opt/lab/server.py"]' in dockerfile
+    assert [line for line in dockerfile.splitlines() if line.startswith("FROM ")] == [
+        line for line in (ROOT / "lab" / "apishop" / "Dockerfile").read_text().splitlines() if line.startswith("FROM ")]
+    # The image holds the server alone: the dataset is files in the repository, read by the tests and, zipped by
+    # an operator, by Knight's directory reader, never copied into the image.
+    assert [line for line in dockerfile.splitlines() if line.startswith(("COPY ", "ADD "))] == [
+        "COPY --chmod=0555 server.py /opt/lab/server.py"]
+    assert "idp" not in yaml.safe_load(lab.ipv6_file().read_text())["services"]
+    watched = [entry for entry in yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text())["updates"]
+               if entry["package-ecosystem"] == "docker"]
+    assert [entry for entry in watched if "/lab/identity" in entry.get("directories", [])] != []
+    # down and status reach the profile's service, as they reach apishop's.
+    for step in (lab.down, lab.status):
+        before = len(run.calls)
+        step()
+        named = [dockerargv.args(call) for call in run.calls[before:]]
+        assert any(argv[i:i + 2] == ["--profile", "identity"] for argv in named for i in range(len(argv))), step
+    # The CLI starts the profile and says which host came up (test_lab_up_net_refuses_the_other_profiles holds that
+    # --net refuses it).
+    assert cli.main(["lab", "up", "--identity"]) == 0
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "identity", "up"]
+    assert "idp.lab.test:8080" in capsys.readouterr().out
+
+
+def test_the_identity_answer_key_rows_match_their_one_source():
+    key, server, dataset = _identity_key(), _identity_server(), _identity_dataset()
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    catalog = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]
+    assert set(key) == {"version", "host", "port", "scheme", "client", "dataset", "findings", "paths"} and key["version"] == 1
+    assert key["host"] == server.HOST == doc["services"]["idp"]["networks"]["lab"]["aliases"][0]
+    assert key["port"] == server.PORT and key["scheme"] == "http"
+    assert key["client"] == {"id": server.CLIENT_ID, "redirect": server.REDIRECT}
+    assert key["dataset"] == "lab/identity/bloodhound" and (ROOT / key["dataset"]).is_dir()
+    weak_key, redirect, unsigned = key["findings"]
+    # The weak signing key, named by its SHA-256 alone: the word itself is nowhere in the key's text.
+    assert weak_key == {"lane": "identity", "tool": "jwt_tool", "profile": "offline", "weakness": "weak signing key",
+                        "alg": "HS256", "hmac_word_sha256": hashlib.sha256(server.SIGNING_KEY).hexdigest()}
+    assert server.SIGNING_KEY.decode() not in (ROOT / "lab" / "answers" / "identity.yaml").read_text().lower()
+    assert "identity" in catalog["jwt_tool"]["lanes"] and catalog["jwt_tool"]["profiles"]["offline"] == "analyze"
+    # The redirect checked by its prefix, which oidcflow's flow profile shows: the accepted
+    # redirect is the look-alike the tool itself builds from the registered one, so the key and the walk say one thing.
+    flow = _apishop_module("oidcflow_for_the_identity_key", ROOT / "containers/oidcflow" / "oidcflow.py")
+    assert redirect == {"lane": "identity", "tool": "oidcflow", "profile": "flow", "weakness": "redirect checked by prefix",
+                        "registered": server.REDIRECT, "accepted": flow.variants(server.REDIRECT)["lookalike_host"]}
+    assert redirect["accepted"].startswith(server.REDIRECT_PREFIX) and redirect["accepted"] != server.REDIRECT
+    # No browser walks it, so Playwright stays in the web lane and decision 0044 stands as it was.
+    assert catalog["playwright"]["lanes"] == ["web"]
+    assert catalog["oidcflow"]["lanes"] == ["identity"] and catalog["oidcflow"]["profiles"] == {"flow": "exploit"}
+    assert "waits for a ruling" not in " ".join((ROOT / "lab" / "answers" / "identity.yaml").read_text().split())
+    # The unsigned token, by jwt_tool's live profile and its alg_none attack.
+    assert unsigned == {"lane": "identity", "tool": "jwt_tool", "profile": "live", "weakness": "unsigned token accepted",
+                        "attack": "alg_none", "spelling": server.UNSIGNED_ALG, "path": server.LEGACY_PATH, "canary": server.ACCOUNT_RECORD,
+                        "refused_at": server.PATHS["userinfo_endpoint"]}
+    # It fills a token_checks entry the scope takes, so the live call can be written from the key as it stands.
+    entry = {"id": "legacy", "target": key["host"], **{k: key[k] for k in ("scheme", "port")}, **{k: unsigned[k] for k in ("path", "canary")}}
+    assert scope.token_check_problem({"targets": [key["host"]], "token_checks": [entry]}) is None
+    # The one path, derived: a candidate until an edge is proven.
+    (path,) = key["paths"]
+    # Knight's own reader finds it; BloodHound itself stays proposed.
+    assert path == {"lane": "identity", "tool": "directory-paths", "basis": "derived", "from": "svc-backup@lab.test",
+                    "member_of": "backup operators@lab.test", "edge": "AdminTo", "to": "dc01.lab.test"}
+    assert catalog["directory-paths"]["lanes"] == ["identity"] and catalog["bloodhound"]["status"] == "proposed"
+    named = {o["Properties"]["name"]: o for kind in IDENTITY_FILES for o in dataset[kind]["data"]}
+    assert {path["from"], path["member_of"], path["to"]} <= set(named)
+    user, group, computer = named[path["from"]], named[path["member_of"]], named[path["to"]]
+    assert user["ObjectIdentifier"] in {m["ObjectIdentifier"] for m in group["Members"]}
+    assert group["ObjectIdentifier"] in {a["ObjectIdentifier"] for a in computer["LocalAdmins"]["Results"]}
+
+
+def test_the_identity_server_names_hs256_alone_in_its_discovery():
+    server = _identity_server()
+    found = server.answer("GET", "/.well-known/openid-configuration")
+    assert found.status == 200
+    issuer = f"http://{server.HOST}:{server.PORT}"
+    assert found.body["issuer"] == server.ISSUER == issuer
+    for name, path in (("authorization_endpoint", "/authorize"), ("token_endpoint", "/token"), ("userinfo_endpoint", "/userinfo")):
+        assert found.body[name] == issuer + path, name
+    assert found.body["id_token_signing_alg_values_supported"] == ["HS256"]
+    assert found.body["response_types_supported"] == ["code"]
+    assert server.answer("GET", "/nothing").status == 404 and server.answer("DELETE", "/token").status == 404
+
+
+def test_the_identity_server_checks_a_redirect_by_its_prefix_alone():
+    # Weakness 1: any redirect that starts with http://app.lab.test passes, so a look-alike host gets the code.
+    server = _identity_server()
+    for redirect in (server.REDIRECT, "http://app.lab.test.evil.test/x"):
+        moved = _identity_authorize(server, redirect_uri=redirect)
+        assert moved.status == 302, redirect
+        location = urllib.parse.urlsplit(moved.headers["Location"])
+        assert f"{location.scheme}://{location.netloc}{location.path}" == redirect
+        sent = urllib.parse.parse_qs(location.query)
+        assert sent["state"] == ["st-41"] and len(sent["code"]) == 1 and len(sent["code"][0]) >= 32
+    for redirect in ("http://other.test/", "https://app.lab.test/callback", "http://app.lab.tes", ""):
+        refused = _identity_authorize(server, redirect_uri=redirect)
+        assert refused.status == 400 and "Location" not in refused.headers, redirect
+    # The client and the response type are checked whole.
+    assert _identity_authorize(server, client_id="lab-appx").status == 400
+    assert _identity_authorize(server, response_type="token").status == 400
+    # Two codes are never the same.
+    assert _identity_code(server) != _identity_code(server)
+
+
+def test_the_identity_server_signs_with_one_dictionary_word_and_refuses_any_other_token():
+    # Weakness 2: both tokens are HS256 under one fixed word that jwt_tool's own list of common secrets holds.
+    server = _identity_server()
+    assert server.SIGNING_KEY == b"secret"
+    began = int(time.time())
+    issued = _identity_token(server, _identity_code(server))
+    assert issued.status == 200 and issued.headers.get("Cache-Control") == "no-store"
+    assert issued.body["token_type"] == "Bearer" and issued.body["expires_in"] == server.TOKEN_SECONDS
+    for name, typ in (("id_token", "JWT"), ("access_token", "at+jwt")):
+        header, claims, signature = _jwt_read(issued.body[name])
+        assert header == {"alg": "HS256", "typ": typ}, name
+        head = issued.body[name].rsplit(".", 1)[0].encode()
+        assert hmac.compare_digest(signature, hmac.new(b"secret", head, hashlib.sha256).digest()), name
+        assert claims["iss"] == server.ISSUER and claims["aud"] == server.CLIENT_ID and claims["sub"] == server.SUBJECT
+        assert claims["nonce"] == "n-41" and began <= claims["iat"] and claims["exp"] == claims["iat"] + server.TOKEN_SECONDS
+    access = issued.body["access_token"]
+    seen = server.answer("GET", "/userinfo", authorization=f"Bearer {access}")
+    assert seen.status == 200 and seen.body == {"sub": server.SUBJECT, "record": server.ACCOUNT_RECORD}
+    # /userinfo holds the two planted weaknesses above and no other: every other token is refused.
+    _, claims, _ = _jwt_read(access)
+    refused = {
+        "another word": _jwt({"alg": "HS256", "typ": "at+jwt"}, claims, b"not-the-word"),
+        "alg none": _jwt({"alg": "none", "typ": "at+jwt"}, claims, None),
+        "the id token": issued.body["id_token"],
+        "expired": _jwt({"alg": "HS256", "typ": "at+jwt"}, {**claims, "exp": began - 1}, b"secret"),
+        "another audience": _jwt({"alg": "HS256", "typ": "at+jwt"}, {**claims, "aud": "other-app"}, b"secret"),
+        "another issuer": _jwt({"alg": "HS256", "typ": "at+jwt"}, {**claims, "iss": "http://evil.test"}, b"secret"),
+        "not a token": "a.b",
+    }
+    for why, token in refused.items():
+        answered = server.answer("GET", "/userinfo", authorization=f"Bearer {token}")
+        assert answered.status == 401 and answered.headers["WWW-Authenticate"].startswith("Bearer"), why
+    assert server.answer("GET", "/userinfo").status == 401
+    assert server.answer("GET", "/userinfo", authorization=f"Basic {access}").status == 401
+
+
+def test_the_identity_servers_legacy_path_takes_an_unsigned_token_and_no_other_forgery():
+    """No planted weakness was one a built profile could report, so the lab
+    could not show that the live token attacks work. Failed before: the path answered 404 to every token."""
+    server, legacy = _identity_server(), "/legacy/userinfo"
+    access = _identity_token(server, _identity_code(server)).body["access_token"]
+    head, claims, _ = _jwt_read(access)
+
+    def at(path, token):
+        return server.answer("GET", path, authorization=f"Bearer {token}")
+
+    # Weakness 3: the header's own word `none` is believed, so whoever writes the claims is whoever they say.
+    assert at(legacy, access).body == {"sub": server.SUBJECT, "record": server.ACCOUNT_RECORD}
+    forged = _jwt({**head, "alg": "none"}, {**claims, "sub": "someone-else"}, None)
+    assert (at(legacy, forged).status, at(legacy, forged).body) == (200, {"sub": "someone-else", "record": server.ACCOUNT_RECORD})
+    assert at("/userinfo", forged).status == 401
+    # Nothing else is planted there: each other forgery, and each unsigned token with a wrong claim, is refused.
+    none = {**head, "alg": "none"}
+    refused = {
+        "None": _jwt({**head, "alg": "None"}, claims, None), "NONE": _jwt({**head, "alg": "NONE"}, claims, None),
+        "nOnE": _jwt({**head, "alg": "nOnE"}, claims, None), "no signature under HS256": access.rsplit(".", 1)[0] + ".",
+        "a signature under none": _jwt(none, claims, b"any"), "another key": _jwt(head, claims, b"not-the-word"),
+        "another algorithm": _jwt({**head, "alg": "ES256"}, claims, b"any"), "an embedded key": _jwt({**head, "alg": "RS256", "jwk": {}}, claims, b"any"),
+        "the id token's type": _jwt({**none, "typ": "JWT"}, claims, None), "expired": _jwt(none, {**claims, "exp": 1}, None),
+        "another issuer": _jwt(none, {**claims, "iss": "http://evil.test"}, None), "another audience": _jwt(none, {**claims, "aud": "x"}, None),
+        "no subject": _jwt(none, {k: v for k, v in claims.items() if k != "sub"}, None), "not a token": "a.b",
+    }
+    for why, token in refused.items():
+        assert at(legacy, token).status == 401, why
+    assert server.answer("GET", legacy).status == 401
+    assert server.answer("POST", legacy).status == 404
+
+
+def test_an_identity_code_is_single_use_and_bound_to_its_client_and_redirect():
+    server = _identity_server()
+    code = _identity_code(server)
+    assert _identity_token(server, code).status == 200
+    reused = _identity_token(server, code)
+    assert reused.status == 400 and reused.body["error"] == "invalid_grant"
+    # A code issued to one redirect is not taken with another, nor by another client, nor under another grant.
+    assert _identity_token(server, _identity_code(server), redirect_uri="http://app.lab.test.evil.test/x").status == 400
+    assert _identity_token(server, _identity_code(server), client_id="other-app").status == 400
+    assert _identity_token(server, _identity_code(server), grant_type="password").status == 400
+    assert _identity_token(server, "no-such-code").status == 400
+    # A look-alike redirect's code is taken with that same redirect: the weakness reaches a token.
+    stolen = _identity_code(server, redirect_uri="http://app.lab.test.evil.test/x")
+    assert _identity_token(server, stolen, redirect_uri="http://app.lab.test.evil.test/x").status == 200
+
+
+def test_identity_codes_are_held_for_a_bounded_time_and_number():
+    # Codes live in memory alone: past CODE_CAP held codes the server answers 503, a taken code frees its room, and a
+    # code past its time is refused and frees its room at the next code.
+    server = _identity_server()
+    assert 0 < server.CODE_SECONDS <= 600 and server.CODE_CAP >= 64
+    server.CODE_CAP = 2
+    first, second = _identity_code(server), _identity_code(server)
+    assert _identity_authorize(server).status == 503
+    assert _identity_token(server, first).status == 200
+    assert _identity_authorize(server).status == 302
+    assert _identity_authorize(server).status == 503
+    assert _identity_token(server, second).status == 200
+    server.CODE_SECONDS = 0
+    stale = _identity_code(server)
+    assert _identity_authorize(server).status == 302
+    assert _identity_token(server, stale).status == 400
+
+
+def test_the_identity_dataset_holds_one_attack_path_and_its_counts():
+    dataset = _identity_dataset()
+    objects = {}
+    for kind in IDENTITY_FILES:
+        meta = dataset[kind]["meta"]
+        assert meta["type"] == kind and meta["count"] == len(dataset[kind]["data"]) and isinstance(meta["version"], int), kind
+        for item in dataset[kind]["data"]:
+            assert item["ObjectIdentifier"] not in objects, item["ObjectIdentifier"]
+            objects[item["ObjectIdentifier"]] = (kind, item)
+    (domain,) = dataset["domains"]["data"]
+    assert domain["Properties"]["name"] == "lab.test"
+    for _, item in objects.values():
+        assert item["Properties"]["domain"] == "lab.test", item["ObjectIdentifier"]
+    # Every member and every local admin names an object of the dataset.
+    member_of: dict[str, set[str]] = {}
+    for group in dataset["groups"]["data"]:
+        for member in group["Members"]:
+            assert member["ObjectIdentifier"] in objects and objects[member["ObjectIdentifier"]][0] in ("users", "groups", "computers")
+            member_of.setdefault(member["ObjectIdentifier"], set()).add(group["ObjectIdentifier"])
+    admin_to = {}
+    for computer in dataset["computers"]["data"]:
+        for admin in computer["LocalAdmins"]["Results"]:
+            assert admin["ObjectIdentifier"] in objects
+            admin_to.setdefault(admin["ObjectIdentifier"], set()).add(computer["ObjectIdentifier"])
+    # Exactly one user reaches a computer as its admin, through one group: the backup service account, through the
+    # backup operators group, to the domain controller.
+    paths = sorted((objects[u][1]["Properties"]["name"], objects[g][1]["Properties"]["name"], objects[c][1]["Properties"]["name"])
+                   for u in (o["ObjectIdentifier"] for o in dataset["users"]["data"])
+                   for g in member_of.get(u, ()) for c in admin_to.get(g, ()))
+    assert paths == [("svc-backup@lab.test", "backup operators@lab.test", "dc01.lab.test")]
+    assert not any(user["ObjectIdentifier"] in admin_to for user in dataset["users"]["data"])
+    assert "Predicted until a collector's own output" in (ROOT / "lab" / "identity" / "bloodhound" / "README.md").read_text()
+
+
+@contextlib.contextmanager
+def _identity_up(server):
+    one = server.http.server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    threading.Thread(target=one.serve_forever, daemon=True).start()
+    try:
+        yield one.server_address[1]
+    finally:
+        one.shutdown()
+        one.server_close()
+
+
+def _identity_exchange(port: int, data: bytes) -> tuple[int, dict[str, str], bytes]:
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as conn:
+        conn.sendall(data)
+        chunks = []
+        while chunk := conn.recv(65536):
+            chunks.append(chunk)
+    head, _, body = b"".join(chunks).partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    headers = dict(line.split(": ", 1) for line in lines[1:])
+    return int(lines[0].split()[1]), headers, body
+
+
+def test_the_identity_server_answers_over_http_with_its_redirect_its_form_and_its_caps():
+    server = _identity_server()
+    query = urllib.parse.urlencode({"response_type": "code", "client_id": server.CLIENT_ID, "redirect_uri": server.REDIRECT,
+                                    "state": "st-7", "nonce": "n-7"})
+    with _identity_up(server) as port:
+        status, headers, _ = _identity_exchange(port, f"GET /authorize?{query} HTTP/1.1\r\nHost: idp.lab.test\r\n\r\n".encode())
+        assert status == 302 and headers["Location"].startswith(server.REDIRECT + "?code=")
+        (code,) = urllib.parse.parse_qs(urllib.parse.urlsplit(headers["Location"]).query)["code"]
+        form = urllib.parse.urlencode({"grant_type": "authorization_code", "code": code, "client_id": server.CLIENT_ID,
+                                       "redirect_uri": server.REDIRECT}).encode()
+        status, headers, body = _identity_exchange(port, b"POST /token HTTP/1.1\r\nHost: idp.lab.test\r\nContent-Type: "
+                                                   b"application/x-www-form-urlencoded\r\nContent-Length: "
+                                                   + str(len(form)).encode() + b"\r\n\r\n" + form)
+        assert status == 200 and headers["Cache-Control"] == "no-store" and "access_token" in json.loads(body)
+        big = b"POST /token HTTP/1.1\r\nHost: idp.lab.test\r\nContent-Length: " + str(server.BODY_CAP + 1).encode() + b"\r\n\r\n"
+        assert _identity_exchange(port, big)[0] == 413
+        chunked = b"POST /token HTTP/1.1\r\nHost: idp.lab.test\r\nTransfer-Encoding: chunked\r\n\r\n"
+        assert _identity_exchange(port, chunked)[0] == 411
+
+
+# Each test below failed before the fix, the first through the server's own handler on a socket, since no test had
+# sent a request through it with a header written from the request.
+def _identity_raw(port: int, data: bytes, timeout: float = 5) -> bytes:
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as conn:
+        conn.sendall(data)
+        chunks = []
+        while chunk := conn.recv(65536):
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _identity_get(path: str) -> bytes:
+    return f"GET {path} HTTP/1.1\r\nHost: idp.lab.test\r\n\r\n".encode("latin-1")
+
+
+def _authorize_path(server, **changes) -> str:
+    query = {"response_type": "code", "client_id": server.CLIENT_ID, "redirect_uri": server.REDIRECT, "state": "st-9",
+             "nonce": "n-9", **changes}
+    return "/authorize?" + urllib.parse.urlencode(query)
+
+
+def test_a_redirect_with_a_control_or_non_ascii_character_is_refused_before_any_code(capfd):
+    # parse_qsl decoded %0D%0A, the prefix check passed, and send_header wrote the value as it is, so one
+    # request wrote headers of its choosing: a third weakness nobody planted. A character past ASCII raised in
+    # send_header instead. Any character outside 0x21 to 0x7E is now refused with 400 before the prefix
+    # check, so no code is held for it; weakness 1 stays whole.
+    server = _identity_server()
+    with _identity_up(server) as port:
+        for redirect in ("http://app.lab.test\r\nSet-Cookie: planted=1", "http://app.lab.test/x y",
+                         "http://app.lab.test/€", "http://app.lab.test/\t", "http://app.lab.test/\x7f"):
+            raw = _identity_raw(port, _identity_get(_authorize_path(server, redirect_uri=redirect)))
+            head = raw.split(b"\r\n\r\n", 1)[0]
+            assert head.split(b" ", 2)[1] == b"400", redirect
+            assert b"\r\nLocation:" not in head and b"Set-Cookie" not in head, redirect
+            assert len(server.CODES.held) == 0, redirect
+        raw = _identity_raw(port, _identity_get(_authorize_path(server, redirect_uri="http://app.lab.test.evil.test/x")))
+        assert raw.split(b" ", 2)[1] == b"302" and b"\r\nLocation: http://app.lab.test.evil.test/x?code=" in raw
+    assert "Traceback" not in capfd.readouterr().err
+
+
+@pytest.mark.parametrize(("name", "limit"), [("redirect_uri", 2048), ("nonce", 512), ("state", 512)])
+def test_authorize_holds_each_value_a_code_keeps_to_a_length(name, limit):
+    # A code kept its redirect and nonce as sent, so 1,024 held codes could hold twice the container's
+    # memory. Each value a code keeps or a redirect carries is held to a length now, refused with 400 before the code is
+    # issued, and a refused request leaves the store as it was.
+    server = _identity_server()
+    base = server.REDIRECT if name == "redirect_uri" else ""
+    at, past = base + "a" * (limit - len(base)), base + "a" * (limit + 1 - len(base))
+    assert _identity_authorize(server, **{name: at}).status == 302
+    held = dict(server.CODES.held)
+    refused = _identity_authorize(server, **{name: past})
+    assert refused.status == 400 and refused.body["error"] == "invalid_request"
+    assert server.CODES.held == held
+
+
+@pytest.mark.parametrize(("request_bytes", "status"), [
+    (b"GET http://[probe-text-here]/authorize HTTP/1.1\r\nHost: idp.lab.test\r\n\r\n", b"400"),
+    (b"POST /token HTTP/1.1\r\nHost: idp.lab.test\r\nContent-Length: \xb2\r\n\r\n", b"413"),
+    (b"POST /token HTTP/1.1\r\nHost: idp.lab.test\r\nContent-Length: " + b"9" * 5000 + b"\r\n\r\n", b"413"),
+    (b"POST /token HTTP/1.1\r\nHost: idp.lab.test\r\nContent-Length: 0016384\r\n\r\n", b"413"),
+], ids=["an absolute form naming no address", "a superscript digit", "five thousand digits", "seven digits"])
+def test_every_request_gets_a_reply_and_no_traceback(capfd, request_bytes, status):
+    # Each of these killed the handler's thread, so the caller got no byte and standard error got a
+    # traceback. Each now gets a reply.
+    server = _identity_server()
+    with _identity_up(server) as port:
+        raw = _identity_raw(port, request_bytes)
+    assert raw.split(b" ", 2)[1] == status
+    assert "Traceback" not in capfd.readouterr().err
+
+
+def test_an_idle_connection_is_closed_after_the_handlers_timeout(capfd):
+    # The handler set no timeout, so a peer holding 62 idle connections stopped the service at its 64 tasks.
+    # Each connection now gets the handler's timeout, and one that sends nothing, or promises a body it never sends, is
+    # closed with no traceback.
+    server = _identity_server()
+    assert server.Handler.timeout == 10
+    server.Handler.timeout = 0.5
+    with _identity_up(server) as port:
+        for data in (b"", b"POST /token HTTP/1.1\r\nHost: idp.lab.test\r\nContent-Length: 50\r\n\r\nshort"):
+            began = time.monotonic()
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+                conn.sendall(data)
+                while conn.recv(65536):
+                    pass
+            assert time.monotonic() - began < 4, data
+        # The service still answers.
+        assert _identity_raw(port, _identity_get("/.well-known/openid-configuration")).split(b" ", 2)[1] == b"200"
+    assert "Traceback" not in capfd.readouterr().err
+
+
+def test_a_peer_that_resets_before_its_request_is_whole_is_closed_quietly():
+    # handle_one_request catches a timeout alone, so a reset while the
+    # request line was read went to socketserver's handle_error, which writes a traceback to standard error. The
+    # handler now ends such a connection quietly. It runs here in the test's own thread, so before the fix the reset's
+    # error was raised here, where the server's thread would have printed it.
+    server = _identity_server()
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        peer = socket.create_connection(listener.getsockname(), timeout=5)
+        conn, address = listener.accept()
+        with conn:
+            peer.sendall(b"GET /authorize?client_id=lab-app")
+            peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            peer.close()
+            handler = server.Handler(conn, address, None)
+    assert handler.close_connection is True
+
+
 # --- Two test accounts of the lab, made by a one-shot seeder when the lab starts ---------------
 # Each test below failed before the change, but the stock address guard: lab.py had no accounts profile, the compose
 # file no seeder service, and lab/accounts did not exist. The stock address guard passed before it too; it holds the
@@ -4546,7 +5034,7 @@ def test_the_accounts_profile_is_one_of_the_known_profiles(fake):
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
         assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [
-            *lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
+            *lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR, lab.EMULATE, lab.EMULATE_KEYS]
 
 
 def test_the_seeder_service_names_no_secret_in_its_image_environment_or_command():
@@ -5308,7 +5796,7 @@ def test_the_staging_profile_is_started_by_its_own_flag_and_named_by_down_and_st
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
         assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [
-            *lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
+            *lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR, lab.EMULATE, lab.EMULATE_KEYS]
 
 
 def test_the_staging_services_keep_the_lure_rules_on_the_one_lab_network():
@@ -6171,6 +6659,966 @@ def test_the_websocket_answer_key_rows_match_their_one_source():
         text = (ROOT / entry["file"]).read_text()
         for path in new:
             assert path.removeprefix(entry["base_path"]) not in text, (entry["file"], path)
+
+
+# --- The emulate profile, an SSH test host the lab's Falco watches ----------------------
+# Each test below failed before: the profile, the host's folder, the second Falco rule and the answer key did not
+# exist, and lab.up took no emulate argument.
+
+EMULATE_FOLDER = ROOT / "lab" / "emulate-host"
+EMULATE_RULE = "Knight lab connection accepted on the emulate host"
+
+
+def _emulate_services() -> tuple[dict, dict, dict]:
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    return doc, doc["services"][lab.EMULATE_SERVICE], doc["services"][lab.EMULATE_KEYS]
+
+
+def test_the_emulate_host_and_its_filler_sit_behind_their_own_profiles_with_the_lab_hardening():
+    doc, host, keys = _emulate_services()
+    assert (lab.EMULATE, lab.EMULATE_KEYS, lab.EMULATE_SERVICE, lab.EMULATE_HOST) == ("emulate", "emulate-keys", "emulate-host", "emulate.lab.test")
+    assert host["profiles"] == [lab.EMULATE] and keys["profiles"] == [lab.EMULATE_KEYS]
+    # Out of PROFILES, as tls is: no CI step and no plain `knight lab up` names it; down and status name it beside.
+    assert lab.EMULATE not in lab.PROFILES and lab.EMULATE_KEYS not in lab.PROFILES
+    assert host["networks"] == {"lab": {"aliases": [lab.EMULATE_HOST]}}
+    # The filler is on no network at all, as the https filler is: it reads its input and writes a volume.
+    assert keys["network_mode"] == "none" and "networks" not in keys
+    for service in (host, keys):
+        for key in ("ports", "expose", "cap_add", "privileged", "user", "environment", "secrets", "configs", "tmpfs", "devices"):
+            assert key not in service, key
+        assert service["cap_drop"] == ["ALL"] and service["security_opt"] == ["no-new-privileges:true"]
+        assert (service["build"], service["image"], service["pull_policy"]) == ("emulate-host", "knight-lab-emulate-host:local", "build")
+        assert service["restart"] == "no" and isinstance(service["mem_limit"], str) and isinstance(service["pids_limit"], int)
+    # Port 22 opens through the lure's one sysctl, never a capability; the host's root is writable (a test acts on it),
+    # the filler's is not.
+    assert host["sysctls"] == doc["services"]["flip"]["sysctls"] == {"net.ipv4.ip_unprivileged_port_start": 0}
+    assert host["read_only"] is False and keys["read_only"] is True
+    assert keys["command"] == ["/opt/knight-lab/keys.sh"] and "command" not in host
+    # The keys sit on one named volume: read only in the host, writable only in the filler, mounted by no other service.
+    assert host["volumes"] == [f"{lab.EMULATE_VOLUME}:{lab.EMULATE_MOUNT}:ro"]
+    assert keys["volumes"] == [f"{lab.EMULATE_VOLUME}:{lab.EMULATE_MOUNT}"]
+    assert doc["volumes"][lab.EMULATE_VOLUME] == {"name": lab.EMULATE_VOLUME_NAME}
+    for name, service in doc["services"].items():
+        if name not in (lab.EMULATE_SERVICE, lab.EMULATE_KEYS):
+            assert lab.EMULATE_VOLUME not in json.dumps(service.get("volumes", [])), name
+    assert lab.EMULATE_SERVICE not in yaml.safe_load(lab.ipv6_file().read_text())["services"]
+    # The healthcheck connects from the host's own address, which the Falco rule skips.
+    assert host["healthcheck"]["test"] == ["CMD", "/bin/bash", "-c", f"exec 3<>/dev/tcp/127.0.0.1/{lab.EMULATE_PORT}"]
+
+
+def test_the_emulate_image_pins_every_base_and_fetch_seals_every_run_and_keeps_no_key():
+    dockerfile = (EMULATE_FOLDER / "Dockerfile").read_text()
+    lines = dockerfile.splitlines()
+    bases = [line.split()[1] for line in lines if line.startswith("FROM ")]
+    assert len(bases) == 2 and all(re.fullmatch(r"[^@\s]+:[^@\s]+@sha256:[0-9a-f]{64}", base) for base in bases)
+    adds = [line for line in lines if line.startswith("ADD ")]
+    assert adds and all(re.fullmatch(r"ADD --checksum=sha256:[0-9a-f]{64} https://\S+ /tmp/\S+", line) for line in adds)
+    # The PowerShell tarball, the client's packages and both bases are invoke-atomic's own, by the same SHA-256.
+    atomic = (ROOT / "containers/invoke-atomic" / "Dockerfile").read_text().splitlines()
+    assert [line for line in atomic if line.startswith("FROM ")] == [line for line in lines if line.startswith("FROM ")]
+    shared = [line for line in atomic if line.startswith("ADD ") and ("powershell-7.7.1" in line or "/tmp/debs/" in line)]
+    assert len(shared) == 12 and set(shared) <= set(adds)
+    server = {line.split()[-1].rsplit("/", 1)[-1] for line in adds} - {line.split()[-1].rsplit("/", 1)[-1] for line in shared}
+    assert server == {"libwrap0_7.6.q-33_amd64.deb", "ucf_3.0043+nmu1_all.deb", "openssh-sftp-server_9.6p1-3ubuntu13.20_amd64.deb",
+                      "openssh-server_9.6p1-3ubuntu13.20_amd64.deb"}
+    runs = [line for line in lines if line.startswith("RUN ")]
+    assert runs and all(line.startswith('RUN --network=none ["') for line in runs)
+    assert not any(line.endswith("\\") for line in lines) and not lines[0].startswith("# syntax")
+    # The package's own host keys go in the step that installs it, the user has its fixed id, and the server runs as it.
+    assert "rm -rf /tmp/debs /etc/ssh/ssh_host_* /etc/ssh/sshd_config /etc/ssh/sshd_config.d" in dockerfile
+    assert f"useradd --uid {lab.EMULATE_UID} --gid {lab.EMULATE_UID} --create-home --shell /bin/bash {lab.EMULATE_USER}" in dockerfile
+    assert f"mkdir -m 0700 {lab.EMULATE_MOUNT} && chown {lab.EMULATE_UID}:{lab.EMULATE_UID} {lab.EMULATE_MOUNT}" in dockerfile
+    assert f"USER {lab.EMULATE_UID}:{lab.EMULATE_UID}" in lines
+    assert lines[-1] == 'CMD ["/usr/sbin/sshd", "-D", "-e", "-f", "/etc/ssh/knight_sshd_config"]'
+    assert sorted(p.name for p in EMULATE_FOLDER.iterdir()) == ["Dockerfile", "README.md", "keys.sh", "sshd_config"]
+    for path in EMULATE_FOLDER.iterdir():
+        assert b"PRIVATE KEY-----\n" not in path.read_bytes(), path.name
+
+
+def test_the_emulate_hosts_sshd_lets_in_one_user_by_one_key_with_powershell_its_one_subsystem():
+    config = {}
+    for line in (EMULATE_FOLDER / "sshd_config").read_text().splitlines():
+        if line and not line.startswith("#"):
+            key, _, value = line.partition(" ")
+            assert key not in config, key
+            config[key] = value
+    assert config["Port"] == str(lab.EMULATE_PORT) and config["AllowUsers"] == lab.EMULATE_USER
+    assert config["HostKey"] == f"{lab.EMULATE_MOUNT}/ssh_host_ed25519_key"
+    assert config["AuthorizedKeysFile"] == f"{lab.EMULATE_MOUNT}/authorized_keys"
+    for key in ("PasswordAuthentication", "KbdInteractiveAuthentication", "PermitRootLogin", "PermitUserEnvironment", "UsePAM",
+                "AllowTcpForwarding", "AllowStreamLocalForwarding", "AllowAgentForwarding", "X11Forwarding", "PermitTunnel", "GatewayPorts"):
+        assert config[key] == "no", key
+    assert config["PubkeyAuthentication"] == "yes"
+    assert [key for key in config if key == "Subsystem"] == ["Subsystem"]
+    assert config["Subsystem"] == "powershell /opt/microsoft/powershell/7/pwsh -sshs -NoLogo -NoProfile"
+
+
+def test_make_ssh_keys_makes_two_fresh_ed25519_keys_and_a_restricted_authorized_line():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+
+    host_key, host_line, client_key, authorized = lab.make_ssh_keys()
+    host = serialization.load_ssh_private_key(host_key, None)
+    client = serialization.load_ssh_private_key(client_key, None)
+    assert isinstance(host, Ed25519PrivateKey) and isinstance(client, Ed25519PrivateKey)
+    assert host_line.endswith(b" knight-lab") and authorized.startswith(b"restrict ssh-ed25519 ") and authorized.endswith(b" knight-lab")
+    assert serialization.load_ssh_public_key(host_line.rsplit(b" ", 1)[0]) == host.public_key()
+    assert serialization.load_ssh_public_key(authorized.split(b" ", 1)[1].rsplit(b" ", 1)[0]) == client.public_key()
+    assert isinstance(host.public_key(), Ed25519PublicKey) and host.public_key() != client.public_key()
+    # The line is the one keys.sh takes, and a second call makes new keys.
+    assert re.fullmatch(rb"restrict ssh-ed25519 [A-Za-z0-9+/]{68} knight-lab", authorized)
+    again = lab.make_ssh_keys()
+    assert again[1] != host_line and again[3] != authorized
+
+
+def _keys_script(tmp_path: Path) -> Path:
+    """keys.sh with its volume folder moved to `tmp_path`, the one line that differs."""
+    text = (EMULATE_FOLDER / "keys.sh").read_text()
+    assert text.count(f"dir={lab.EMULATE_MOUNT}\n") == 1
+    script = tmp_path / "keys.sh"
+    script.write_text(text.replace(f"dir={lab.EMULATE_MOUNT}\n", f"dir={tmp_path / 'vol'}\n"))
+    (tmp_path / "vol").mkdir()
+    return script
+
+
+def test_the_key_filler_writes_both_files_owner_only_and_refuses_any_other_input(tmp_path):
+    host_key, _, _, authorized = lab.make_ssh_keys()
+    script = _keys_script(tmp_path)
+    done = subprocess.run(["bash", str(script)], input=authorized + b"\n" + host_key, capture_output=True, timeout=30, check=False)
+    assert done.returncode == 0, done.stderr
+    vol = tmp_path / "vol"
+    assert (vol / "authorized_keys").read_bytes() == authorized + b"\n"
+    assert (vol / "ssh_host_ed25519_key").read_bytes() == host_key
+    assert stat_mode(vol / "authorized_keys") == stat_mode(vol / "ssh_host_ed25519_key") == 0o600
+    bad = [b"", authorized, b"ssh-ed25519 " + authorized.split(b" ", 2)[2] + b"\n" + host_key,
+           authorized.replace(b"knight-lab", b"knight-lab x") + b"\n" + host_key,
+           b"restrict,command=\"/bin/sh\" " + authorized[len(b"restrict "):] + b"\n" + host_key,
+           authorized + b"\n" + host_key.replace(b"-----END OPENSSH PRIVATE KEY-----", b"-----END RSA PRIVATE KEY-----"),
+           authorized + b"\n" + b"x" * 5000]
+    for given in bad:
+        for name in ("authorized_keys", "ssh_host_ed25519_key"):
+            (vol / name).unlink(missing_ok=True)
+        done = subprocess.run(["bash", str(script)], input=given, capture_output=True, timeout=30, check=False)
+        assert done.returncode == 3 and done.stderr.startswith(b"emulate-keys: refused: "), given[:40]
+        # The refusal quotes nothing it was given, and nothing is written.
+        assert b"ssh-ed25519" not in done.stderr and list(vol.iterdir()) == []
+
+
+def test_up_with_emulate_fills_the_keys_then_starts_the_host_alone_and_keeps_the_client_key_owner_only(fake):
+    from cryptography.hazmat.primitives import serialization
+
+    run = fake()
+    assert lab.up(emulate=True) is None
+    # The lab first, as without it; then the keys into the volume through the filler's standard input; then the host
+    # alone, recreated, waited for. The lab up never names the emulate profile.
+    assert len(run.calls) == 3
+    first, filler, host = (dockerargv.args(argv) for argv in run.calls)
+    assert lab.EMULATE not in first and lab.EMULATE_KEYS not in first and run.inputs[0] is None
+    assert filler[7:] == ["--profile", lab.EMULATE_KEYS, "run", "--rm", "--no-deps", "-T", lab.EMULATE_KEYS]
+    assert host[7:] == ["--profile", lab.EMULATE, "up", "--detach", "--force-recreate", "--wait", "--wait-timeout",
+                        str(lab.EMULATE_WAIT_SECONDS), lab.EMULATE_SERVICE]
+    # The filler's input is the authorized line and the host's private key, which no command line or environment holds.
+    given = run.inputs[1].encode()
+    authorized, host_key = given.split(b"\n", 1)
+    assert re.fullmatch(rb"restrict ssh-ed25519 [A-Za-z0-9+/]{68} knight-lab", authorized)
+    host_private = serialization.load_ssh_private_key(host_key, None)
+    assert not any("PRIVATE KEY" in " ".join(argv) for argv in run.calls)
+    assert not any("PRIVATE KEY" in value for env in run.envs if env for value in env.values())
+    # On the host, owner only: the client key the authorized line lets in, and the host's public line; never the host key.
+    folder = lab.emulate_folder()
+    assert stat_mode(folder) == 0o700
+    assert sorted(p.name for p in folder.iterdir()) == sorted([lab.EMULATE_CLIENT_KEY, lab.EMULATE_HOST_KEY])
+    assert all(stat_mode(p) == 0o600 for p in folder.iterdir())
+    client = serialization.load_ssh_private_key((folder / lab.EMULATE_CLIENT_KEY).read_bytes(), None)
+    assert serialization.load_ssh_public_key(authorized.split(b" ")[1] + b" " + authorized.split(b" ")[2]) == client.public_key()
+    line = (folder / lab.EMULATE_HOST_KEY).read_bytes()
+    assert line.endswith(b" knight-lab\n") and serialization.load_ssh_public_key(line.rsplit(b" ", 1)[0]) == host_private.public_key()
+    assert (folder / lab.EMULATE_CLIENT_KEY).read_bytes() not in given
+    # A second start makes new keys and recreates the host, which reads its keys only when it starts.
+    lab.up(emulate=True)
+    assert run.inputs[4] != run.inputs[1] and dockerargv.args(run.calls[5]) == host
+    # Down names both profiles, removes the volumes and the key folder; status names them too.
+    lab.down()
+    lab.status()
+    for argv in run.calls[-2:]:
+        named = dockerargv.args(argv)
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"][-2:] == [lab.EMULATE, lab.EMULATE_KEYS]
+    assert dockerargv.args(run.calls[-2])[-3:] == ["down", "--remove-orphans", "--volumes"]
+    assert not folder.exists()
+
+
+def test_a_plain_up_and_every_other_profile_never_name_the_emulate_profiles(fake):
+    run = fake(stdout=ROOTFUL_INFO)
+    lab.up()
+    lab.up(injection=True, verify=True, joust=True)
+    assert cli.main(["lab", "up"]) == 0
+    for argv in run.calls:
+        assert lab.EMULATE not in argv and lab.EMULATE_KEYS not in argv and lab.EMULATE_SERVICE not in argv
+
+
+def test_with_joust_too_the_emulate_host_starts_before_falco(fake):
+    run = fake(stdout=ROOTFUL_INFO)
+    lab.up(emulate=True, joust=True)
+    named = [dockerargv.args(argv) for argv in run.calls]
+    assert [argv[-1] for argv in named[2:]] == [lab.EMULATE_KEYS, lab.EMULATE_SERVICE, lab.FALCO]
+
+
+@pytest.mark.parametrize("failing", ["the filler", "the host", "the key copy"])
+def test_an_emulate_start_that_fails_removes_the_host_the_volume_and_the_kept_keys(fake, monkeypatch, failing):
+    run = fake()
+    real = lab.paths.replace_private
+
+    def call(argv, **kwargs):
+        done = run(argv, **kwargs)
+        words = dockerargv.args(argv)
+        fails = ("-T" in words) if failing == "the filler" else ("--force-recreate" in words and failing == "the host")
+        return subprocess.CompletedProcess([], 1, "", "boom") if fails else done
+
+    def copy(path, data):
+        if failing == "the key copy" and path.name == lab.EMULATE_HOST_KEY:
+            raise OSError("disk full")
+        real(path, data)
+
+    monkeypatch.setattr(lab.subprocess, "run", call)
+    monkeypatch.setattr(lab.paths, "replace_private", copy)
+    with pytest.raises(lab.LabError, match="boom" if failing != "the key copy" else "cannot keep the emulate host's client key"):
+        lab.up(emulate=True)
+    after = [dockerargv.args(argv) for argv in run.calls]
+    assert ["--profile", lab.EMULATE, "rm", "--stop", "--force", lab.EMULATE_SERVICE] in [a[7:] for a in after]
+    assert after[-1] == ["volume", "rm", "--force", lab.EMULATE_VOLUME_NAME] and lab.EMULATE_VOLUME_NAME == f"{lab.PROJECT}-emulate"
+    folder = lab.emulate_folder()
+    assert not (folder / lab.EMULATE_CLIENT_KEY).exists() and not (folder / lab.EMULATE_HOST_KEY).exists()
+
+
+# --- the emulate host by command: up --emulate, account key add --lab-emulate, down --emulate ------------
+
+EMULATE_ADDRESS = "172.18.0.2"
+
+
+def _emulate_docker(ids="e" * 64, address=EMULATE_ADDRESS, inspected=None):
+    """A stand-in for lab._docker's two reads of the emulate host: the one healthy container, and its networks."""
+    def docker(_daemon, _env, *args, timeout=None):
+        if args[0] == "ps":
+            assert f"label=com.docker.compose.service={lab.EMULATE_SERVICE}" in args and "health=healthy" in args, args
+            return subprocess.CompletedProcess(list(args), 0, ids + "\n", "")
+        assert args[:2] == ("container", "inspect"), args
+        said = json.dumps({lab.NETWORK: {"IPAddress": address}}) if inspected is None else inspected
+        return subprocess.CompletedProcess(list(args), 0, said + "\n", "")
+    return docker
+
+
+def _keys_kept():
+    """The two files a start of the emulate host keeps; returns the host's public key body and the client's private key."""
+    _host, host_line, client, _authorized = lab.make_ssh_keys()
+    folder = lab.emulate_folder()
+    lab.paths.private_dir(folder)
+    lab.paths.replace_private(folder / lab.EMULATE_CLIENT_KEY, client)
+    lab.paths.replace_private(folder / lab.EMULATE_HOST_KEY, host_line + b"\n")
+    return host_line.split()[1].decode(), client
+
+
+def _without_keys(text, names):
+    """A scope file's text with each key of `names` directly under `scope:` taken out, with the lines it holds."""
+    kept, leaving = [], False
+    for one in text.splitlines(keepends=True):
+        key = re.match(r"  ([a-z_0-9]+):", one)
+        if key:
+            leaving = key.group(1) in names
+        if not leaving:
+            kept.append(one)
+    return "".join(kept)
+
+
+@pytest.fixture
+def emulate_up(monkeypatch):
+    """lab.up and the daemon's reads stood in: `up` keeps the keys as the real start does, and `asked` holds its arguments."""
+    asked: list[dict] = []
+
+    def up(**kwargs):
+        asked.append(kwargs)
+        if kwargs.get("emulate"):
+            asked[-1]["kept"] = _keys_kept()
+
+    monkeypatch.setattr(lab, "up", up)
+    monkeypatch.setattr(lab, "_docker", _emulate_docker())
+    return asked
+
+
+@needs_opa
+def test_a_person_walks_from_lab_up_emulate_to_a_recorded_plan_by_what_each_command_prints(emulate_up, tmp_path, capsys):
+    # The one test each new command owes: each step uses what the one before it printed, to the last line.
+    from knight import accounts, scope
+
+    assert cli.main(["lab", "up", "--emulate"]) == 0
+    said = capsys.readouterr().out
+    assert emulate_up[0]["emulate"] is True and "joust" not in emulate_up[0]
+    body, client = emulate_up[0]["kept"]
+    assert f"emulate host up: {EMULATE_ADDRESS} port 22" in said and body in said
+    # It prints no private key and names no file that holds one.
+    assert "PRIVATE KEY" not in said and lab.EMULATE_CLIENT_KEY not in said
+    # In the file's own text, as told: the keys it names leave the scope, comments and all, and the printed ones go in.
+    [told] = [one for one in said.splitlines() if one.startswith("in the scope file, under scope:, put these 6 keys in place of its own ")]
+    printed = said.split(told + "\n", 1)[1].split("the host stays up until you stop it: knight lab down --emulate\n", 1)[0]
+    names = told.split("in place of its own ", 1)[1].split(";", 1)[0].split(", ")
+    assert names == ["targets", "knowledge", "authorization", "accounts", "start_state", "emulation_hosts"]
+    assert not any(one.startswith("scope:") for one in printed.splitlines())
+    text = _without_keys((ROOT / "examples" / "scope" / "lab.yaml").read_text(encoding="utf-8"), names)
+    path, key, public = tmp_path / "scope.yaml", tmp_path / "op.key", tmp_path / "op.pub"
+    path.write_text(text.rstrip("\n") + "\n" + printed)
+    written = yaml.safe_load(path.read_text())["scope"]
+    assert written["engagement"] == "lab-001" and written["targets"] == [EMULATE_ADDRESS] and written["knowledge"]["level"] == "gray_box"
+    scope.generate_key(key, public)
+    scope.sign(path, key)
+    # The last line it prints is the next command, with two places to fill in.
+    command = said.rstrip().splitlines()[-1].strip()
+    for place, value in (("<signed scope>", path), ("<your public key>", public)):
+        assert command.count(place) == 1
+        command = command.replace(place, str(value))
+    assert command.startswith("knight account key add --lab-emulate ")
+    assert cli.main(command.split()[1:]) == 0
+    stored = capsys.readouterr().out
+    assert stored.startswith("stored key ") and "PRIVATE KEY" not in stored
+    verified = scope.verify(path, public)
+    assert accounts.ssh_user(verified, "atomic") == lab.EMULATE_USER
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(public), "--emulate", "lab-discovery"]) == 0
+    planned = capsys.readouterr().out
+    assert f"emulate/invoke-atomic/ssh/{EMULATE_ADDRESS}/step-001" in planned and planned.splitlines()[-1].startswith("record: ")
+
+
+def test_the_labs_key_is_not_stored_beside_a_scope_signed_for_an_earlier_start(emulate_up, tmp_path, capsys):
+    # A person starts the host again and keeps the scope they had signed. The new key was
+    # stored without a word, and the call failed after its signature, since the host shows another key.
+    from knight import osint
+
+    text = (ROOT / "examples" / "scope" / "lab.yaml").read_text(encoding="utf-8")
+    key, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(key, public)
+
+    def signed(name):
+        entry = lab.emulate_scope()
+        path = tmp_path / name
+        path.write_text(_without_keys(text, list(entry)).rstrip("\n") + "\n" + "\n".join(lab.scope_lines(entry)) + "\n")
+        scope.sign(path, key)
+        return ["account", "key", "add", "--lab-emulate", "--scope", str(path), "--pub", str(public), "--account", "atomic"]
+
+    lab.up(emulate=True)
+    first = signed("first.yaml")
+    lab.up(emulate=True)
+    assert emulate_up[0]["kept"] != emulate_up[1]["kept"]
+    assert cli.main(first) == 2
+    said = capsys.readouterr()
+    assert "does not name the SSH host key the lab's emulate host shows now" in said.err and "sign it again" in said.err
+    assert "stored key" not in said.out and "PRIVATE KEY" not in said.out + said.err and osint.stored_keys("lab-001") == {}
+    # With the lines of the last start it is stored.
+    assert cli.main(signed("second.yaml")) == 0
+    assert capsys.readouterr().out.startswith("stored key ") and len(osint.stored_keys("lab-001")) == 1
+
+
+def test_the_key_account_key_add_stores_for_the_lab_is_the_one_the_host_lets_in(emulate_up):
+    import base64
+
+    lab.up(emulate=True)
+    client = emulate_up[0]["kept"][1]
+    secret = lab.emulate_secret()
+    assert isinstance(secret, bytearray)
+    user, _, text = bytes(secret).partition(b":")
+    assert user == b"atomic" and b"=" not in text
+    assert base64.urlsafe_b64decode(text + b"=" * (-len(text) % 4)) == client
+
+
+MAY_BE_UP = "it may be up; run knight lab down --emulate, then knight lab up --emulate"
+
+
+@pytest.mark.parametrize("docker, words", [
+    (_emulate_docker(ids=""), "is not up and healthy; start it with knight lab up --emulate"), (_emulate_docker(ids="a b"), MAY_BE_UP),
+    (_emulate_docker(address=""), MAY_BE_UP), (_emulate_docker(address="fd00::2"), MAY_BE_UP), (_emulate_docker(inspected="{}"), MAY_BE_UP),
+    (_emulate_docker(inspected="no"), MAY_BE_UP)], ids=["none", "two", "no-address", "ipv6", "off-the-lab", "unreadable"])
+def test_an_emulate_host_that_is_not_one_healthy_container_with_an_ipv4_address_gives_no_scope_lines(emulate_up, monkeypatch, docker, words):
+    lab.up(emulate=True)
+    monkeypatch.setattr(lab, "_docker", docker)
+    with pytest.raises(lab.LabError, match=words):
+        lab.emulate_scope()
+
+
+def test_an_interrupt_while_the_emulate_host_starts_leaves_no_host_no_volume_and_no_key(fake, monkeypatch):
+    # The start cleaned up after a LabError alone, and a person who presses Ctrl+C at the wait left all three.
+    run = fake()
+
+    def call(argv, **kwargs):
+        done = run(argv, **kwargs)
+        if "--force-recreate" in dockerargv.args(argv):
+            raise KeyboardInterrupt
+        return done
+
+    monkeypatch.setattr(lab.subprocess, "run", call)
+    with pytest.raises(KeyboardInterrupt):
+        lab.up(emulate=True)
+    after = [dockerargv.args(argv) for argv in run.calls]
+    assert ["--profile", lab.EMULATE, "rm", "--stop", "--force", lab.EMULATE_SERVICE] in [a[-6:] for a in after]
+    assert after[-1] == ["volume", "rm", "--force", lab.EMULATE_VOLUME_NAME]
+    assert list(lab.emulate_folder().iterdir()) == []
+
+
+def test_the_labs_key_is_not_read_through_a_link_in_its_folders_place(emulate_up, tmp_path):
+    lab.up(emulate=True)
+    folder = lab.emulate_folder()
+    folder.rename(tmp_path / "elsewhere")
+    folder.symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(lab.LabError, match="cannot read"):
+        lab.emulate_secret()
+
+
+@pytest.mark.parametrize("spoil, words", [
+    (lambda p: p.unlink(), "knight lab up --emulate writes it"),
+    (lambda p: p.chmod(0o644), "is not the owner-only file"),
+    (lambda p: p.write_bytes(b"x" * (lab.EMULATE_FILE_MAX + 1)), "is not the owner-only file"),
+    (lambda p: (p.rename(p.with_name("real")), p.symlink_to(p.with_name("real"))), "knight lab up --emulate writes it"),
+], ids=["gone", "readable-by-others", "too-large", "a-link"])
+def test_a_kept_key_that_is_not_the_starts_own_file_is_not_read(emulate_up, spoil, words):
+    lab.up(emulate=True)
+    spoil(lab.emulate_folder() / lab.EMULATE_CLIENT_KEY)
+    with pytest.raises(lab.LabError, match=words):
+        lab.emulate_secret()
+
+
+def test_a_host_key_file_of_another_form_gives_no_scope_lines(emulate_up):
+    lab.up(emulate=True)
+    lab.paths.replace_private(lab.emulate_folder() / lab.EMULATE_HOST_KEY, b"ssh-rsa AAAA knight-lab\n")
+    with pytest.raises(lab.LabError, match=f"does not hold the one host key line .*{MAY_BE_UP}"):
+        lab.emulate_scope()
+
+
+def test_lab_down_emulate_stops_the_host_alone_and_its_keys_go(emulate_up, fake, capsys):
+    lab.up(emulate=True)
+    run = fake()
+    assert cli.main(["lab", "down", "--emulate"]) == 0
+    said = capsys.readouterr().out
+    assert "the emulate host is down, and the lab's copies of its keys are gone" in said
+    # A sealed copy is not gone, and the command says what takes it away.
+    assert "stays sealed there until knight account key remove or the engagement's close" in said
+    named = [dockerargv.args(argv) for argv in run.calls]
+    assert named[0][-4:] == ["rm", "--stop", "--force", lab.EMULATE_SERVICE]
+    assert named[-1] == ["volume", "rm", "--force", lab.EMULATE_VOLUME_NAME]
+    assert not any("down" in argv for argv in named)
+    assert list(lab.emulate_folder().iterdir()) == []
+
+
+def test_the_emulate_host_is_refused_on_knight_net_both_ways(fake, capsys):
+    run = fake()
+    assert cli.main(["lab", "up", "--net", "--emulate"]) == 2
+    assert "the emulate services are compose's" in capsys.readouterr().err
+    assert cli.main(["lab", "down", "--net", "--emulate"]) == 2
+    assert "knight-net holds no emulate host" in capsys.readouterr().err
+    assert run.calls == []
+
+
+def test_no_command_starts_the_labs_falco_or_hands_over_its_file():
+    # The owner's answer of 2026-11-13: the sensor is test only, with no operator flag and no command for its file.
+    for argv in (["lab", "up", "--joust"], ["lab", "alerts", "--out", "x"], ["lab", "down", "--joust"]):
+        with pytest.raises(SystemExit) as refused:
+            cli.main(argv)
+        assert refused.value.code == 2, argv
+
+
+def test_an_emulate_start_whose_volume_is_not_removed_says_so(fake, monkeypatch):
+    run = fake()
+
+    def call(argv, **kwargs):
+        done = run(argv, **kwargs)
+        words = dockerargv.args(argv)
+        failed = "--force-recreate" in words or words[:2] == ["volume", "rm"]
+        return subprocess.CompletedProcess([], 1, "", "in use") if failed else done
+
+    monkeypatch.setattr(lab.subprocess, "run", call)
+    with pytest.raises(lab.LabError, match=rf"; the volume {lab.EMULATE_VOLUME_NAME} that holds the emulate host's key was "
+                                           r"not removed \(in use\), so run knight lab down$"):
+        lab.up(emulate=True)
+
+
+def test_the_emulate_rule_fires_on_an_accepted_ssh_connection_at_notice_and_prints_both_addresses():
+    rules = yaml.safe_load((ROOT / "lab" / "falco" / "knight_lab_rules.yaml").read_text())
+    # The infra profile's three rules follow, one for each of its services.
+    assert [rule["rule"] for rule in rules] == ["Knight lab connection accepted on Juice Shop", EMULATE_RULE, *(
+        f"Knight lab connection accepted on {name}" for name in ("grafana-kev", "grafana-login", "couchdb"))]
+    rule = rules[1]
+    assert rule["priority"] == "NOTICE" and rule["tags"] == ["knight_lab"]
+    condition = " ".join(rule["condition"].split())
+    assert condition == ("evt.type in (accept, accept4) and evt.dir = < and fd.l4proto = tcp and fd.sport = "
+                         f"{lab.EMULATE_PORT} and fd.cip != val(fd.sip)")
+    assert "%fd.cip" in rule["output"] and "%fd.sip" in rule["output"]
+    # No container, process or user field: the lab's Falco reads none outside the root process namespace (measured on
+    # a Linux development machine, 2026-12-05: user.uid read 4294967295 and proc.name `<NA>`), so a rule that named one would never fire.
+    for field in ("container", "proc.", "user.", "thread."):
+        assert field not in rule["condition"] and field not in rule["output"], field
+
+
+def test_the_emulate_answer_key_rows_match_their_one_source():
+    key = yaml.safe_load((ROOT / "lab" / "answers" / "emulate.yaml").read_text())
+    assert key["version"] == 1 and list(key) == ["version", "emulate"]
+    emulate = key["emulate"]
+    assert list(emulate) == ["host", "port", "user", "uid", "rule", "priority", "alert_priority", "tests"]
+    assert (emulate["host"], emulate["port"], emulate["user"], emulate["uid"]) == (lab.EMULATE_HOST, lab.EMULATE_PORT,
+                                                                                 lab.EMULATE_USER, lab.EMULATE_UID)
+    _, host, _ = _emulate_services()
+    assert emulate["host"] in host["networks"]["lab"]["aliases"]
+    # The rule by its name, and its priority as the Joust spells Falco's names.
+    rules = {rule["rule"]: rule for rule in yaml.safe_load((ROOT / "lab" / "falco" / "knight_lab_rules.yaml").read_text())}
+    assert emulate["rule"] == EMULATE_RULE and emulate["priority"].upper() == rules[EMULATE_RULE]["priority"]
+    assert emulate["priority"] in parse.FALCO_PRIORITIES and emulate["alert_priority"] in parse.FALCO_PRIORITIES
+    # One row for each test on invoke-atomic's allowlist, technique and guid together.
+    listed = yaml.safe_load((ROOT / "containers/invoke-atomic" / "allowlist.yaml").read_text())["tests"]
+    assert [(t["technique"], t["guid"]) for t in emulate["tests"]] == [(t["technique"], t["guid"]) for t in listed]
+    # The step's own SSH session fires the rule, so its verdict is the rule's priority against the threshold, in the
+    # Joust's order: alerted at or above it, logged_silent below it.
+    at_or_above = parse.FALCO_RANK[emulate["priority"]] <= parse.FALCO_RANK[emulate["alert_priority"]]
+    for test in emulate["tests"]:
+        assert list(test) == ["technique", "guid", "verdict"]
+        assert test["verdict"] == ("alerted" if at_or_above else "logged_silent")
+
+
+# --- what the fixes of the emulate host pin ------------------------------------------------------------------------------------------------
+# Each failed before: _drop_emulate unlinked through a linked lab-emulate folder, down stopped at the first
+# folder it could not remove, and keys.sh took any text between the two marker lines as the host key.
+
+
+@pytest.mark.parametrize("failing", ["the filler", "the link refusal"])
+def test_an_emulate_start_that_fails_never_unlinks_through_a_linked_key_folder(fake, monkeypatch, tmp_path, failing):
+    # lab-emulate under the Knight home is a link to a folder that holds a user's own keys. Whether
+    # the filler fails or the start refuses the link itself, the drop removes nothing inside the link's target.
+    run = fake()
+    elsewhere = tmp_path / "dot-ssh"
+    elsewhere.mkdir()
+    for name in (lab.EMULATE_CLIENT_KEY, lab.EMULATE_HOST_KEY):
+        (elsewhere / name).write_bytes(b"the user's own " + name.encode())
+    folder = lab.emulate_folder()
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    folder.symlink_to(elsewhere)
+
+    def call(argv, **kwargs):
+        done = run(argv, **kwargs)
+        return subprocess.CompletedProcess([], 1, "", "boom") if failing == "the filler" and "-T" in dockerargv.args(argv) else done
+
+    monkeypatch.setattr(lab.subprocess, "run", call)
+    with pytest.raises(lab.LabError):
+        lab.up(emulate=True)
+    for name in (lab.EMULATE_CLIENT_KEY, lab.EMULATE_HOST_KEY):
+        assert (elsewhere / name).read_bytes() == b"the user's own " + name.encode(), name
+    assert folder.is_symlink()
+
+
+def test_down_tries_every_key_folder_and_names_each_it_could_not_remove(fake, monkeypatch):
+    # A tls folder that will not go no longer leaves the emulate folder, which holds a private
+    # client key, untried and unnamed.
+    fake()
+    lab.up(emulate=True)
+    tls = lab.tls_folder()
+    tls.mkdir(parents=True, exist_ok=True)
+    real = shutil.rmtree
+
+    def rmtree(path, *args, **kwargs):
+        if Path(path) == tls:
+            raise PermissionError(13, "Permission denied")
+        real(path, *args, **kwargs)
+
+    monkeypatch.setattr(lab.shutil, "rmtree", rmtree)
+    with pytest.raises(lab.LabError, match="lab certificate's folder") as caught:
+        lab.down()
+    assert not lab.emulate_folder().exists()
+    assert "emulate host's key folder" not in str(caught.value)
+
+
+@pytest.mark.parametrize("body", [b"", b"not base64 at all!", b"QUJD\n-----BEGIN OPENSSH PRIVATE KEY-----\nQUJD", b"A" * 71])
+def test_the_key_filler_refuses_a_host_key_whose_body_is_empty_two_blocks_or_not_base64_lines(tmp_path, body):
+    # The two marker lines alone once let any body through, which sshd then could not load.
+    _, _, _, authorized = lab.make_ssh_keys()
+    marker = b"OPENSSH PRIVATE KEY"
+    key = b"-----BEGIN " + marker + b"-----\n" + body + b"\n-----END " + marker + b"-----\n"
+    script = _keys_script(tmp_path)
+    done = subprocess.run(["bash", str(script)], input=authorized + b"\n" + key, capture_output=True, timeout=30, check=False)
+    assert done.returncode == 3 and done.stderr == b"emulate-keys: refused: the host key\n"
+    assert list((tmp_path / "vol").iterdir()) == []
+
+
+# --- the infra profile (lab/infra/README.md) --------------------------------------------
+# Each test below failed before: no infra profile, no infra services, no Falco rule for them and no answer key.
+# The three services are each held by its image's index digest and on the lab's internal network alone:
+# Grafana 8.2.6 (CVE-2021-43798, kev-verify's target and default-logins' control), Grafana 8.2.7, the 8.2 line's fix,
+# with Grafana's default admin login (default-logins' target and kev-verify's control), and CouchDB 3.2.1
+# (CVE-2022-24706, which Metasploit's apache_couchdb_erlang_rce check reads, its check alone).
+INFRA_IMAGES = {
+    "grafana-kev": "grafana/grafana:8.2.6@sha256:1b1e4d15793790d628008086fca2e420eba8bdffdf0cafc9e35abe9e1579752c",
+    "grafana-login": "grafana/grafana:8.2.7@sha256:7b09d835de16a9cc2bb392ddfd10561e477f6580c3c39564394e691a675b6a56",
+    "couchdb": "couchdb:3.2.1@sha256:37a7a9aab050c8c376b012d9c52da58e2c94d221b0eb5567edb88d8ceca096ee",
+}
+INFRA_MODULE = "exploit/multi/http/apache_couchdb_erlang_rce"
+# Each target's memory and process limits as the design sets them: each Grafana 256m and 128, CouchDB 512m and 256.
+INFRA_LIMITS = {"grafana-kev": ("256m", 128), "grafana-login": ("256m", 128), "couchdb": ("512m", 256)}
+
+
+def _infra_services() -> tuple[dict, dict[str, dict]]:
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    return doc, {name: doc["services"][name] for name in lab.INFRA_SERVICES}
+
+
+def test_lab_up_infra_starts_the_three_services(fake, capsys):
+    doc, _ = _infra_services()
+    assert lab.INFRA == "infra" and list(lab.INFRA_SERVICES) == list(INFRA_IMAGES)
+    assert {name for name, service in doc["services"].items() if lab.INFRA in service.get("profiles", [])} == set(INFRA_IMAGES)
+    # Out of PROFILES, as agents is: no CI step and no plain `knight lab up` starts it; down and status name it.
+    assert lab.INFRA not in lab.PROFILES
+    run = fake()
+    assert lab.up() is None
+    assert lab.INFRA not in dockerargv.args(run.calls[-1])
+    assert lab.up(infra=True) is None
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", lab.INFRA, "up"]
+    assert cli.main(["lab", "up", "--infra"]) == 0
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", lab.INFRA, "up"]
+    out = capsys.readouterr().out
+    for host, ports in lab.INFRA_SERVICES.values():
+        assert f"{host}:{ports[0]}" in out, host
+    lab.down()
+    lab.status()
+    for argv in run.calls[-2:]:
+        named = dockerargv.args(argv)
+        profiles = [named[i + 1] for i, word in enumerate(named) if word == "--profile"]
+        assert profiles[profiles.index(lab.AGENTS) + 1] == lab.INFRA
+
+
+def test_the_infra_services_sit_on_the_internal_lab_network_alone_with_the_lab_hardening():
+    # Each vulnerable service on the lab's internal network alone, nothing published on the host and no
+    # egress, as the lab's other targets; every root read only with tmpfs alone where the service writes, no capability.
+    doc, services = _infra_services()
+    assert doc["networks"]["lab"] == {"name": "knight-lab", "internal": True}
+    for name, service in services.items():
+        host, _ = lab.INFRA_SERVICES[name]
+        assert host == f"{name}.lab.test"
+        assert service["profiles"] == [lab.INFRA] and service["image"] == INFRA_IMAGES[name]
+        assert service["networks"] == {"lab": {"aliases": [host]}}
+        for key in ("ports", "expose", "network_mode", "extra_hosts", "build", "volumes", "cap_add", "privileged",
+                    "sysctls", "devices", "secrets", "configs", "depends_on"):
+            assert key not in service, (name, key)
+        assert service["read_only"] is True and service["cap_drop"] == ["ALL"]
+        assert service["security_opt"] == ["no-new-privileges:true"] and service["restart"] == "no"
+        # The design's limits: a type check alone would pass -1 processes, which is no limit.
+        assert (service["mem_limit"], service["pids_limit"]) == INFRA_LIMITS[name], name
+    assert not set(services) & set(yaml.safe_load(lab.ipv6_file().read_text())["services"])
+    # Each Grafana on a port of its own (Juice Shop's rule watches 3000), as its image's own user, analytics off, its
+    # data, logs and /tmp on tmpfs; the healthcheck connects from its own address, which the Falco rules skip.
+    for name in ("grafana-kev", "grafana-login"):
+        service = services[name]
+        (port,) = lab.INFRA_SERVICES[name][1]
+        assert "user" not in service
+        assert service["tmpfs"] == ["/var/lib/grafana:size=64m,mode=1777", "/var/log/grafana:size=16m,mode=1777",
+                                    "/tmp:size=16m,mode=1777"]
+        env = service["environment"]
+        assert (env["GF_SERVER_HTTP_PORT"], env["GF_ANALYTICS_REPORTING_ENABLED"], env["GF_ANALYTICS_CHECK_FOR_UPDATES"]) == (
+            str(port), "false", "false")
+        assert service["healthcheck"]["test"] == ["CMD", "wget", "-q", "-O", "/dev/null", f"http://127.0.0.1:{port}/api/health"]
+    # default-logins' control: grafana-kev's admin password is off Grafana's default, and the login Grafana keeps it.
+    kev, login = services["grafana-kev"]["environment"], services["grafana-login"]["environment"]
+    assert set(kev) == {"GF_SERVER_HTTP_PORT", "GF_ANALYTICS_REPORTING_ENABLED", "GF_ANALYTICS_CHECK_FOR_UPDATES",
+                        "GF_SECURITY_ADMIN_PASSWORD"} and kev["GF_SECURITY_ADMIN_PASSWORD"] not in ("", "admin")
+    assert set(login) == {"GF_SERVER_HTTP_PORT", "GF_ANALYTICS_REPORTING_ENABLED", "GF_ANALYTICS_CHECK_FOR_UPDATES"}
+    # CouchDB as its own user (as root its entrypoint chowns and drops through gosu, which needs capabilities), set by its
+    # environment alone: given `NODENAME` and `COUCHDB_ERLANG_COOKIE` the entrypoint wrote vm.args and the cookie file
+    # (measured on a writable root), both on the root the lab makes read only, so ERL_FLAGS names the node and the
+    # former default cookie the check reads.
+    couch = services["couchdb"]
+    assert lab.INFRA_SERVICES["couchdb"] == ("couchdb.lab.test", (4369, 9100, 5984))
+    assert couch["user"] == "5984:5984"
+    assert couch["tmpfs"] == ["/opt/couchdb/data:size=64m,mode=1777", "/opt/couchdb/etc/local.d:size=1m,mode=1777",
+                              "/tmp:size=16m,mode=1777"]
+    env = couch["environment"]
+    assert set(env) == {"COUCHDB_USER", "COUCHDB_PASSWORD", "ERL_FLAGS"} and env["COUCHDB_PASSWORD"]
+    assert env["ERL_FLAGS"] == "-name couchdb@couchdb.lab.test -setcookie monster"
+    assert couch["healthcheck"]["test"] == ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/5984"]
+
+
+def test_each_infra_service_the_answer_key_names_has_its_falco_rule():
+    # The Joust sees a lab step only through a rule on the service's port, so each service has one, on fd.*
+    # alone as the lab's other rules (the lab's Falco reads no container, process or user field), at Notice, printing
+    # both addresses; CouchDB's watches the Erlang port mapper and the node's distribution port, the two the check connects
+    # to, and its HTTP port, which a scan or a crawl may reach.
+    rules = yaml.safe_load((ROOT / "lab" / "falco" / "knight_lab_rules.yaml").read_text())
+    by_name = {rule["rule"]: rule for rule in rules}
+    key = yaml.safe_load((ROOT / "lab" / "answers" / "infra.yaml").read_text())
+    assert list(key["lab"]) == list(lab.INFRA_SERVICES)
+    watched_elsewhere = {re.search(r"fd\.sport = (\d+)", rule["condition"]).group(1) for rule in rules[:2]}
+    for name, row in key["lab"].items():
+        assert row["rule"] == f"Knight lab connection accepted on {name}"
+        rule = by_name[row["rule"]]
+        ports = lab.INFRA_SERVICES[name][1]
+        watched = f"fd.sport = {ports[0]}" if len(ports) == 1 else f"fd.sport in ({', '.join(str(p) for p in ports)})"
+        assert " ".join(rule["condition"].split()) == (
+            f"evt.type in (accept, accept4) and evt.dir = < and fd.l4proto = tcp and {watched} and fd.cip != val(fd.sip)")
+        assert rule["priority"] == "NOTICE" and rule["tags"] == ["knight_lab"]
+        assert all(f"%{field}" in rule["output"] for field in ("fd.cip", "fd.sip", "fd.sport"))
+        for field in ("container", "proc.", "user.", "thread."):
+            assert field not in rule["condition"] and field not in rule["output"], (name, field)
+        assert not {str(port) for port in ports} & watched_elsewhere, name
+
+
+def test_the_docs_name_every_port_and_the_count_of_the_lab_rules():
+    # The rules key on fd.sport on the whole kernel, so any process there accepting on a port
+    # they watch writes alerts too; docs/engineering/known-gaps.md's row says so for every such port, and the rule file's and Falco
+    # config's own words count the five. Failed before: the row named 3000 alone, the config said two rules and the rule
+    # file said neither rule.
+    falco = ROOT / "lab" / "falco"
+    rules = yaml.safe_load((falco / "knight_lab_rules.yaml").read_text())
+    ports = sorted({int(p) for rule in rules for p in re.findall(r"\d+", re.search(r"fd\.sport (?:= \d+|in \([\d, ]+\))", rule["condition"]).group(0))})
+    assert ports == [22, 3000, 3301, 3302, 4369, 5984, 9100]
+    row = [line for line in (ROOT / "docs/engineering/known-gaps.md").read_text().splitlines()
+           if line.startswith("| The lab's Falco records connections to its ports from any process on its kernel |")]
+    assert len(row) == 1 and all(f"{port}" in row[0] for port in ports), row
+    assert "`parse.FALCO_MAX_INPUT`" in row[0] and "node_exporter" in row[0]
+    words = {5: "five"}
+    assert f"({words[len(rules)]} rules)" in (falco / "falco.yaml").read_text()
+    head = (falco / "knight_lab_rules.yaml").read_text().split("\n- ", 1)[0]
+    assert "Neither rule" not in head and "No rule here reads a container field" in head
+
+
+def test_the_infra_answer_key_rows_match_their_one_source():
+    # lab/answers/infra.yaml, version 1: a closed field set, each value tied here to the one place it comes from. Hosts
+    # and ports from src/knight/lab.py and the compose aliases; each nuclei row's template and severity from
+    # parse.NUCLEI_TEMPLATES, its set's control written `none`; the Metasploit row's module and check as the owner
+    # allows it (a test ties it to the allowlist); each rule and priority from lab/falco/knight_lab_rules.yaml, and each
+    # verdict from that priority against the key's threshold in the Joust's order. No row is written as unseen.
+    key = yaml.safe_load((ROOT / "lab" / "answers" / "infra.yaml").read_text())
+    assert list(key) == ["version", "alert_priority", "lab", "nuclei", "metasploit"]
+    assert key["version"] == 1 and type(key["version"]) is int and key["alert_priority"] in parse.FALCO_PRIORITIES
+    _, services = _infra_services()
+    rules = {rule["rule"]: rule for rule in yaml.safe_load((ROOT / "lab" / "falco" / "knight_lab_rules.yaml").read_text())}
+    for name, row in key["lab"].items():
+        host, ports = lab.INFRA_SERVICES[name]
+        assert list(row) == ["host", "port", "watched", "rule", "priority"] and row["watched"] == list(ports)
+        assert (row["host"], row["port"]) == (host, ports[0]) and row["host"] in services[name]["networks"]["lab"]["aliases"]
+        assert row["priority"] in parse.FALCO_PRIORITIES and row["priority"].upper() == rules[row["rule"]]["priority"]
+
+    def verdict(service: str) -> str:
+        at_or_above = parse.FALCO_RANK[key["lab"][service]["priority"]] <= parse.FALCO_RANK[key["alert_priority"]]
+        return "alerted" if at_or_above else "logged_silent"
+
+    # Every nuclei set against each Grafana, once: the set's expected template with its own severity, or none.
+    grafanas = ("grafana-kev", "grafana-login")
+    assert [(row["service"], row["set"]) for row in key["nuclei"]] == [(g, s) for g in grafanas for s in parse.NUCLEI_TEMPLATES]
+    expected = {("grafana-kev", "detect"): "grafana-detect", ("grafana-kev", "kev-verify"): "CVE-2021-43798",
+                ("grafana-kev", "default-logins"): "none", ("grafana-login", "detect"): "grafana-detect",
+                ("grafana-login", "kev-verify"): "none", ("grafana-login", "default-logins"): "grafana-default-login"}
+    for row in key["nuclei"]:
+        template = expected[(row["service"], row["set"])]
+        assert row["template"] == template
+        if template == "none":
+            assert list(row) == ["service", "set", "template", "verdict"]
+        else:
+            assert list(row) == ["service", "set", "template", "severity", "verdict"]
+            assert row["severity"] == parse.NUCLEI_TEMPLATES[row["set"]][template][0]
+        # A set that finds nothing still connects, so its step is seen as any other.
+        assert row["verdict"] == verdict(row["service"]) != "unseen"
+    assert key["metasploit"] == [{"service": "couchdb", "module": INFRA_MODULE, "method": "check", "expect": "vulnerable",
+                                  "verdict": verdict("couchdb")}]
+
+
+# --- The capture profile, a plain text login, its client and a weak TLS service --------
+# Each test below failed before the change: the compose file had no login, weak-tls or login-client service, lab.py no
+# CAPTURE profile, and lab/capture and lab/answers/capture.yaml did not exist.
+
+# The three services in the order compose starts them: login builds the image, weak-tls waits for it, and the client
+# waits for both.
+CAPTURE_SERVICES = ("login", "weak-tls", "login-client")
+
+
+def _capture_server():
+    return _apishop_module("capture_server_under_test", ROOT / "lab" / "capture" / "server.py")
+
+
+def _capture_key() -> dict:
+    return yaml.safe_load((ROOT / "lab" / "answers" / "capture.yaml").read_text())
+
+
+def test_lab_up_capture_starts_the_login_its_client_and_the_weak_tls_service(fake, capsys):
+    assert lab.CAPTURE == "capture" and lab.CAPTURE not in lab.PROFILES
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    assert {name for name, s in doc["services"].items() if lab.CAPTURE in s.get("profiles", [])} == set(CAPTURE_SERVICES)
+    run = fake()
+    assert lab.up() is None
+    assert "--profile" not in dockerargv.args(run.calls[-1])
+    lab.up(capture=True)
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "capture", "up"]
+    # The CLI starts the profile and says which hosts came up (test_lab_up_net_refuses_the_other_profiles holds that
+    # --net refuses it).
+    assert cli.main(["lab", "up", "--capture"]) == 0
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "capture", "up"]
+    out = capsys.readouterr().out
+    assert all(host in out for host in _capture_server().HOSTS.values()) and "lab/answers/capture.yaml" in out
+    # Out of PROFILES, as staging is: no CI step starts it, so down and status name it beside the others.
+    lab.down()
+    lab.status()
+    for argv in run.calls[-2:]:
+        named = dockerargv.args(argv)
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"].count(lab.CAPTURE) == 1
+
+
+def test_the_capture_services_keep_the_lure_rules_and_hold_no_sensor_and_no_key():
+    # The three hold planted weaknesses, so they get the lure's hardening, and none is a sensor: no capability, no
+    # namespace of the host's and no volume. The two that listen under port 1024 take the tls service's own sysctl.
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    server = _capture_server()
+    lure = doc["services"]["lure"]
+    assert server.ROLES == CAPTURE_SERVICES and set(server.PORTS) == set(CAPTURE_SERVICES)
+    for name in CAPTURE_SERVICES:
+        service = doc["services"][name]
+        assert service["profiles"] == [lab.CAPTURE]
+        assert service["networks"] == {"lab": {"aliases": [server.HOSTS[name]]}} and server.HOSTS[name] == f"{name}.lab.test"
+        for absent in ("ports", "expose", "network_mode", "pid", "ipc", "cap_add", "privileged", "user", "volumes", "environment"):
+            assert absent not in service, (name, absent)
+        for key in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
+            assert service[key] == lure[key], (name, key)
+        assert (service["read_only"], service["cap_drop"], service["security_opt"]) == (True, ["ALL"], ["no-new-privileges:true"])
+        assert service["image"] == "knight-lab-capture:local" and service["command"] == [name]
+        check = service["healthcheck"]["test"]
+        assert check[:3] == ["CMD", "/usr/local/bin/python", "-c"]
+        assert [int(port) for port in re.findall(r"\('127\.0\.0\.1', (\d+)\)", check[-1])] == list(server.PORTS[name])
+        low = {"net.ipv4.ip_unprivileged_port_start": 0} if min(server.PORTS[name]) < 1024 else None
+        assert service.get("sysctls") == low, name
+    login = doc["services"]["login"]
+    assert (login["build"], login["pull_policy"]) == ("capture", "build") and "depends_on" not in login
+    for name, before in (("weak-tls", ("login",)), ("login-client", ("login", "weak-tls"))):
+        service = doc["services"][name]
+        assert "build" not in service and service["pull_policy"] == "never"
+        assert service["depends_on"] == {one: {"condition": "service_healthy"} for one in before}
+    # The image is staging's: the lure's base, pip, ensurepip and every shell removed, a non-root user, and one file.
+    dockerfile = (ROOT / "lab" / "capture" / "Dockerfile").read_text()
+    staging = (ROOT / "lab" / "staging" / "Dockerfile").read_text()
+    assert dockerfile[dockerfile.index("\nFROM "):] == staging[staging.index("\nFROM "):]
+    assert sorted(path.name for path in (ROOT / "lab" / "capture").iterdir() if path.name != "__pycache__") == ["Dockerfile", "server.py"]
+    assert not set(CAPTURE_SERVICES) & set(yaml.safe_load(lab.ipv6_file().read_text())["services"])
+    watched = [entry for entry in yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text())["updates"]
+               if entry["package-ecosystem"] == "docker"]
+    assert [entry for entry in watched if "/lab/capture" in entry.get("directories", [])] != []
+
+
+def test_the_capture_answer_key_matches_its_sources():
+    # lab/answers/capture.yaml, version 1: a closed field set, each value tied to the one place it comes from.
+    key, server = _capture_key(), _capture_server()
+    text = (ROOT / "lab" / "answers" / "capture.yaml").read_text()
+    assert list(key) == ["version", "hosts", "round_seconds", "logins", "tls"] and key["version"] == 1
+    assert key["hosts"] == {"login": server.HOSTS["login"], "weak_tls": server.HOSTS["weak-tls"], "client": server.HOSTS["login-client"]}
+    assert key["round_seconds"] == server.ROUND_SECONDS
+    assert [(row["host"], row["service"]) for row in key["logins"]] == [(server.HOSTS["login"], "http"), (server.HOSTS["login"], "ftp")]
+    assert {row["port"]: row["finding"] for row in key["logins"]} == server.LOGINS
+    assert set(server.LOGINS) == set(server.PORTS["login"])
+    # The anonymous visit is the control: exactly one of the two logins is a finding.
+    assert [row["finding"] for row in key["logins"]] == ["plaintext credential", "none"]
+    (weak,) = key["tls"]
+    assert weak == {"host": server.HOSTS["weak-tls"], "port": server.TLS_PORT, "version": "TLSv10",
+                    "cipher": "TLS_ECDH_ANON_WITH_AES_128_CBC_SHA", "finding": "weak TLS"}
+    # Zeek's words for the version and the suite are ones zeek_v1 keeps.
+    assert parse.ZEEK_WORD.fullmatch(weak["version"]) and parse.ZEEK_WORD.fullmatch(weak["cipher"])
+    # The key points at the server for the login and never holds it.
+    assert server.LOGIN_USER not in text and server.LOGIN_PASSWORD not in text
+
+
+@contextlib.contextmanager
+def _capture_up(server):
+    """login and weak-tls of lab/capture/server.py on loopback, each port the kernel's pick: yields the HTTP, File
+    Transfer Protocol (FTP) and TLS addresses."""
+    started = [*server.servers("login", "127.0.0.1", (0, 0)), *server.servers("weak-tls", "127.0.0.1", (0,))]
+    try:
+        for one in started:
+            threading.Thread(target=one.serve_forever, daemon=True).start()
+        yield tuple(one.server_address[:2] for one in started)
+    finally:
+        for one in started:
+            one.shutdown()
+            one.server_close()
+
+
+def _ftp(place, *commands: str) -> list[bytes]:
+    """The reply code of the greeting and of each command, sent one at a time."""
+    with socket.create_connection(place, timeout=10) as conn, conn.makefile("rb") as reply:
+        codes = [reply.readline()[:3]]
+        for command in commands:
+            conn.sendall(command.encode() + b"\r\n")
+            codes.append(reply.readline()[:3])
+    return codes
+
+
+def test_a_round_of_the_capture_client_logs_in_visits_as_anonymous_and_opens_a_weak_session():
+    server = _capture_server()
+    with _capture_up(server) as (http, ftp, tls):
+        assert server.http_login(http) and server.ftp_visit(ftp) and server.tls_session(tls)
+        assert server.one_round(http, ftp, tls)
+        # A step nobody answers fails the round and raises nothing: the port is one the kernel gave and took back.
+        with socket.create_server(("127.0.0.1", 0)) as gone:
+            nobody = gone.getsockname()
+        assert not server.one_round(http, ftp, nobody) and not server.one_round(nobody, ftp, tls)
+        # The login is the one user name and password: none, a wrong one and two headers are refused, and no reply
+        # repeats what was sent.
+        head = b"GET / HTTP/1.1\r\nHost: login.lab.test\r\n"
+        right = b"Authorization: " + server.basic(server.LOGIN_USER, server.LOGIN_PASSWORD) + b"\r\n"
+        wrong = b"Authorization: " + server.basic(server.LOGIN_USER, "another") + b"\r\n"
+        assert _status(_exchange(http[1], head + right + b"\r\n")) == 200
+        for headers in (b"", wrong, right + wrong):
+            refused = _exchange(http[1], head + headers + b"\r\n")
+            assert _status(refused) == 401 and server.LOGIN_USER.encode() not in refused
+        assert _status(_exchange(http[1], b"\r\n")) == 400
+        # A head past the cap, or one that ends early, is no request.
+        assert server.read_head(io.BytesIO(b"GET / HTTP/1.1\r\nX: " + b"a" * server.HEAD_CAP + b"\r\n\r\n")) == []
+        assert server.read_head(io.BytesIO(b"GET / HTTP/1.1\r\n")) == []
+        # The FTP service takes an anonymous visitor alone, so it holds no second plain text login.
+        assert _ftp(ftp, "USER anonymous", "PASS visitor@example.test", "QUIT") == [b"220", b"331", b"230", b"221"]
+        assert _ftp(ftp, f"USER {server.LOGIN_USER}", f"PASS {server.LOGIN_PASSWORD}", "RETR x") == [b"220", b"530", b"530", b"502"]
+
+
+def test_the_weak_tls_service_speaks_tls_1_0_with_an_anonymous_suite_and_refuses_a_current_client():
+    import ssl
+
+    server = _capture_server()
+    with _capture_up(server) as (_, _, tls):
+        with socket.create_connection(tls, timeout=10) as conn, \
+                server.weak_context(ssl.PROTOCOL_TLS_CLIENT).wrap_socket(conn, server_hostname=server.HOSTS["weak-tls"]) as weak:
+            assert (weak.version(), weak.cipher()[0]) == (server.WEAK_VERSION, server.WEAK_SUITE) == ("TLSv1", "AECDH-AES128-SHA")
+            assert weak.getpeercert(binary_form=True) is None
+        # A client of today's defaults, checking nothing about the peer, still finds no version in common.
+        current = ssl.create_default_context()
+        current.check_hostname, current.verify_mode = False, ssl.CERT_NONE
+        with socket.create_connection(tls, timeout=10) as conn, pytest.raises((ssl.SSLError, ConnectionError)):
+            current.wrap_socket(conn, server_hostname=server.HOSTS["weak-tls"])
+
+
+def test_the_capture_client_says_it_is_ready_only_after_a_whole_round(monkeypatch):
+    # Its healthcheck opens the loopback listener, so a healthy client means the login and the weak session crossed.
+    server = _capture_server()
+    rounds, asked, opened = iter([False, True, True]), [], []
+
+    class Stopped(Exception):
+        pass
+
+    def one_round(http, ftp, tls):
+        asked.append((http, ftp, tls))
+        try:
+            return next(rounds)
+        except StopIteration:
+            raise Stopped from None
+
+    class Listener:
+        def serve_forever(self):
+            return
+
+    def servers(role, bind, ports):
+        opened.append((role, bind, ports, len(asked)))
+        return [Listener()]
+
+    monkeypatch.setattr(server, "one_round", one_round)
+    monkeypatch.setattr(server, "servers", servers)
+    # The module's own name for time, so no other thread of the test process loses its sleep.
+    monkeypatch.setattr(server, "time", types.SimpleNamespace(sleep=lambda seconds: None))
+    with pytest.raises(Stopped):
+        server.run_client()
+    # Opened once, on loopback, after the second round, the first that succeeded.
+    assert opened == [("login-client", "127.0.0.1", (8080,), 2)]
+    # The client speaks to its two fixed names and ports and nothing else.
+    assert set(asked) == {(("login.lab.test", 80), ("login.lab.test", 21), ("weak-tls.lab.test", 443))}
 
 
 # --- Apishop's checkout, for the signed-in workflow map ----------

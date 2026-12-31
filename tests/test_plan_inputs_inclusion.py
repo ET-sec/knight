@@ -3,7 +3,8 @@
 The plan reads the graph, and the graph reads chain entries of kind `call` alone (tests/test_graph_channels.py holds
 that for an entry written straight to the chain). This module holds it end to end, through the real writers: a
 verdict and a pull `knight joust ingest` writes, the alert file it seals, a Navigator layer and an activity log
-`knight joust navigator` and `knight audit attempts` export, a rejection `knight findings reject` signs, and what
+`knight joust navigator` and `knight audit attempts` export, the per-profile score `knight joust score` prints, a
+rejection `knight findings reject` signs, and what
 `knight plan --dry-run` and a batch dry run print. One chain holds all of those beside a set of calls; a control chain, in a Knight home of its own, holds the
 same calls and nothing else. Every call goes through the run loop on the fake Docker (tests/test_run.py) or through
 run.write_record, the writer knight run ends in, as the graph tests write one, with the chain's clock held and set
@@ -51,8 +52,10 @@ from test_run import EXAMPLE, ROOT, SCAN, TEST_TAG, docker, home  # noqa: F401 -
 
 ENGAGEMENT = "lab-001"
 # Every set the registry holds that plans from the chain, read from it. verify-ai-1 plans the calls one knight verify --ai
-# request names, and plan.make refuses it without one (tests/test_verifier.py holds its inputs).
-RULE_SETS = tuple(sorted(r for r in rules.RULE_SETS if r != "verify-ai-1"))
+# request names, and plan.make refuses it without one (tests/test_verifier.py holds its inputs); emulate-1 plans the
+# steps of the actor knight plan --emulate names, and plan.make refuses it without one (tests/test_plan.py holds its
+# inputs).
+RULE_SETS = tuple(sorted(r for r in rules.RULE_SETS if r not in ("verify-ai-1", "emulate-1", "actor-1")))
 SRC = ROOT / "src" / "knight"
 # The modules no planner module may import directly: the writers of a verdict or a pull (joust), a Navigator layer or an
 # activity log (defender), a report, the other exports (knight ci, Static Analysis Results Interchange Format (SARIF),
@@ -142,6 +145,13 @@ def everything_else(tmp_path: Path, home_dir: Path, path: Path, pub: Path, capsy
     log = tmp_path / "exports" / "log.csv"
     assert cli.main(["audit", "attempts", ENGAGEMENT, "--format", "csv", "--out", str(log)]) == 0
     files |= {"layer.json": layer.read_bytes(), "log.csv": log.read_bytes()}
+    # The per-profile Joust score prints and writes nothing; its output is kept beside
+    # the records as the exports are, and appended nothing to the chain.
+    capsys.readouterr()
+    assert cli.main(["joust", "score", ENGAGEMENT, "--technique", "T1046", "--technique", "T1595.001", "--json"]) == 0
+    scored = capsys.readouterr().out
+    assert json.loads(scored)["with_verdict"] >= 1 and audit.entries(ENGAGEMENT)[-1] == rejected[0]
+    files |= {"profile-score.json": scored.encode()}
     capsys.readouterr()
     # The dry runs, each against the chain as it stands; neither may append to it.
     before = audit.chain_path(ENGAGEMENT).read_bytes()

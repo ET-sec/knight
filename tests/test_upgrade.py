@@ -225,7 +225,7 @@ def test_upgrade_v1_refuses_a_status_or_hash_out_of_form_and_a_key_of_its_own():
             parse.upgrade_v1(raw)
 
 
-# The mutation run of commits 2, 2b and 3a found the checks below standing alone: each case is a line no later check
+# A mutation run found the checks below standing alone: each case is a line no later check
 # refuses, so with its own check weakened the parser kept it, or raised something other than ParseError.
 
 
@@ -1122,10 +1122,10 @@ def test_a_foreign_shape_up_in_some_rounds_beside_a_429_or_500_is_split(status):
     assert judged(opened({}, both(status), {})) == ("inconclusive", upgrade.SPLIT)
 
 
-# --- the read of 3b ------------------------------------------------------------------------------------
-# The two tests of a dropped finding a later call reported again failed before this read's fix: section 6 said the drop
+# --- an upgrade finding dropped and reported again ------------------------------------------------------------------------------------
+# The two tests of a dropped finding a later call reported again failed before the fix: section 6 said the drop
 # "moved nothing, since its replay was older than a source the finding had", for both kinds, and no replay exists for
-# either. Each other test passed then, and fails on the one-line mutant the read named.
+# either. Each other test passed then, and fails on the one-line mutant written for it.
 
 REPLAY_WORDS = re.compile(r"replay", re.IGNORECASE)
 

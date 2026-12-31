@@ -1,8 +1,15 @@
 # The listed Atomic Red Team tests the invoke-atomic image runs, by technique and auto_generated_guid. run.ps1 refuses
 # any test this file does not list, before it opens a session.
 #
-# T1082 test cccb070c, "List OS Information", is the one baked test until the first adversary
-# profile's actor is chosen. The commit that adds that actor's tests replaces it.
+# T1082 test cccb070c, "List OS Information", was the one baked test until the first adversary
+# profile's actor was chosen. Milestone M6 adds
+# the test of that actor, lab-discovery: T1087.001 f8aab3dd, which keeps every promise below at the pinned commit and
+# reads and writes only on the host it runs on. Its steps T1135, T1069, T1049 and T1033 stay unknown: each test of
+# theirs needs elevation or a fetch, or writes nothing and so has no cleanup command, and the promises are not loosened
+# to let one in. Its step T1018 stays unknown too: its one test that keeps the promises,
+# 6fc814cb, runs find from / with no input run.ps1 can change, so on a host with a network mount it would read files of
+# other systems; it waits for reviewed inputs from the allowlist row. This one list serves every
+# emulation host; a list per host is not built yet.
 #
 # Every listed test supports linux, needs no elevation, has a cleanup command and has no dependencies, so no
 # prerequisite is ever fetched onto a host. Its technique file is the one Dockerfile adds to /opt/atomics, from
@@ -12,3 +19,6 @@ tests:
   - technique: T1082
     guid: cccb070c-df86-4216-a5bc-9fb60c74e27c
     name: List OS Information
+  - technique: T1087.001
+    guid: f8aab3dd-5990-4bf8-b8ab-2226c951696f
+    name: Enumerate all accounts (Local)

@@ -214,7 +214,8 @@ def test_the_tools_index_says_which_tools_and_lanes_run_today_as_the_catalog_has
     which. Its two tables say yes only for a tool the gate may allow and Knight holds a profile to run, and for a lane
     with one such tool. A tool the gate allows and knight run refuses, such as tshark, is a no. A tool whose every profile
     is exploit class web work or a browser runs on knight-net alone, which reaches only the practice lab while
-    run.NET_OFF_LAB_SHOWN is False, so its row says that."""
+    run.NET_OFF_LAB_SHOWN is False, so its row says that, and the sign-in walk's says it whatever that word is
+    (run.NET_OFF_LAB_SIGNIN_WAITING). A capture runs in the bundled lab alone (daemons.LAB_ALONE), and its row says so."""
     page = (ROOT / "docs" / "tools" / "README.md").read_text(encoding="utf-8")
     rows = tools.rows(ROOT)
     held = "yes" if run.NET_OFF_LAB_SHOWN else "yes, on the practice lab only"
@@ -225,10 +226,16 @@ def test_the_tools_index_says_which_tools_and_lanes_run_today_as_the_catalog_has
         marks = tools.catalog()[r["tool"]].get("browser_profiles") or []
         loaded = [profile.load(*name.split("/")[:2], catalog_profile=(name.split("/")[2:] or [None])[0]).data for name in r["runnable"]]
         on_net = all(d["lane"] == "web" and (d["class"] == "exploit" or d.get("catalog_profile") in marks) for d in loaded)
+        if all(d["class"] == "capture" for d in loaded):
+            return "yes, in the bundled practice lab alone ([capture.md](capture.md))"
+        if all(d["lane"] == "cloud-audit" for d in loaded) and not run.CLOUD_SIGNER_STANDS:
+            return "no, until Knight's vault signer stands"
+        if all((d["tool"], d.get("catalog_profile")) in run.NET_OFF_LAB_SIGNIN_WAITING for d in loaded):
+            return "yes, on the practice lab only"
         return held if on_net else "yes"
 
     runs = {r["tool"]: says(r) for r in rows}
-    assert runs["nmap"] == runs["zap"] == runs["signin"] == runs["nuclei"] == "yes" and runs["smugglex"] == runs["playwright"] == held and runs["tshark"] == "no" and runs["stealth"] == "yes, on the practice lab only"
+    assert runs["nmap"] == runs["zap"] == runs["signin"] == runs["nuclei"] == "yes" and runs["smugglex"] == runs["playwright"] == held and runs["tshark"].startswith("yes, in the bundled practice lab alone") and runs["kubescape"] == "yes" and runs["github-org"].startswith("no, until") and runs["stealth"] == "yes, on the practice lab only"
 
     def cells(head):
         assert page.count(head) == 1, head
@@ -279,7 +286,7 @@ def test_tools_list_shows_origin_and_runnable_profiles(capsys):
     assert rows["crtsh"]["builds"] == ["osint"] and rows["crtsh"]["runnable"] == ["osint/crtsh"]
 
 
-# Slice 3.4/6: a standing entry names the exec_sha256 of what it covers, and knight tools list is where an operator reads it.
+# A standing entry names the exec_sha256 of what it covers, and knight tools list is where an operator reads it.
 def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     assert cli.main(["tools", "list"]) == 0
     lines = capsys.readouterr().out.splitlines()
@@ -307,16 +314,17 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     assert rows["param-finder"]["exec_sha256"] == {"web/param-finder/guess": None}
     assert rows["crtsh"]["exec_sha256"] == {} and rows["burp"]["exec_sha256"] == {}
     # README.md, docs/scope.md, docs/architecture.md and decision 0021 name mcp/mcp-call/call and
-    # mcp/mcp-call/call_token (since K4), web/zap/active, web/replay/send (since M3b pull request 2,
-    # with no hash until a call names its inputs), ai/canary-plant/plant, ai/canary-plant/remove and
+    # mcp/mcp-call/call_token (since K4), web/zap/active, web/replay/send (with no hash until a call
+    # names its inputs), ai/canary-plant/plant, ai/canary-plant/remove and
     # ai/pyrit/red_teaming, ai/pyrit/crescendo, ai/pyrit/pair and ai/pyrit/suggest,
     # ai/garak/harmful-content, web/zap/api (with no hash until a call names its definition),
-    # web/smugglex/scan and web/web-cache-vulnerability-scanner/scan,
+    # web/smugglex/scan and web/web-cache-vulnerability-scanner/scan, emulate/invoke-atomic/run (which signs in as a test account, so only a
+    # signed approval for that call runs it), infra/nuclei/default-logins and infra/nuclei/kev-verify (with no hash until a call names its port),
     # web/param-finder/guess (the same part, with no hash until a call names its page) and web/confirm/bearer (refused
     # by the gate while its tool is proposed) as the exploit class profiles
-    # with a file, and say no capture class
-    # profile has one. web/zap/active is signed-only, so docs/scope.md's standing-entry example names nuclei's
-    # kev-verify with a placeholder hash and no standing entry there names web/zap/active; docs/architecture.md's names
+    # with a file, and docs/scope.md and
+    # docs/architecture.md name capture/tshark as the one of the capture class. web/zap/active and nuclei's two are signed-only, so docs/scope.md's standing-entry example names
+    # garak's harmful-content, with a placeholder for the hash knight run --dry-run prints, and no standing entry there names either; docs/architecture.md's names
     # grandfathered Metasploit. A new exploit or capture class profile with a hash fails here, so the scope.md example
     # is checked against it.
     classes = {name: profile.load(*name.split("/")[:2], catalog_profile=(name.split("/")[2:] or [None])[0]).data["class"] for r in rows.values() for name in r["exec_sha256"]}
@@ -324,31 +332,36 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
         "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active", "web/replay/send", "ai/canary-plant/plant", "ai/canary-plant/remove",
         "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/suggest", "ai/garak/harmful-content", "web/zap/api",
         "web/confirm/bearer", "web/replay/race", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/signin/seed",
+        "emulate/invoke-atomic/run", "infra/nuclei/default-logins", "infra/nuclei/kev-verify", "identity/jwt_tool/live", "capture/tshark",
+        "identity/oidcflow/flow",
         "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
         "web/param-finder/guess"}
     scope_md = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")
-    assert "<a placeholder until nuclei kev-verify has a profile file and knight tools list prints its hash>" in scope_md
+    assert "<the hash knight run --dry-run prints for a garak harmful-content call that names its module and port>" in scope_md
     example = scope_md.split("\nstanding_approvals:\n", 1)[1].split("```", 1)[0]
     entries = [line for line in example.splitlines() if line.lstrip().startswith("- {")]
     assert entries and not [line for line in entries if "tool: zap" in line and ("profile: active" in line or "profile: api" in line)]
-    assert "web/zap/active" not in example
+    assert "web/zap/active" not in example and "nuclei" not in example
     # The README's sentence and the two docs' name each of those profiles, and none
     # dates one by a step of an internal plan.
     exploit = sorted(name for name, klass in classes.items() if klass == "exploit")
     lead = "The exploit class profiles with a file today are "
     readme = (ROOT / "docs" / "what-runs-today.md").read_text(encoding="utf-8").split(lead, 1)[1].split(", and `/tmp/exploit.json`", 1)[0]
     # replay's send joined at the fold onto main, where it is an exploit class profile with a file; garak's
-    # harmful-content joined later, and so did confirm's bearer, smugglex's and the cache scanner's scans, and the sign-in tool's seed.
+    # harmful-content joined later, and so did confirm's bearer, smugglex's and the cache scanner's scans, the sign-in
+    # tool's seed, invoke-atomic's run, nuclei's default-logins and kev-verify, jwt_tool's live and the sign-in walk's
+    # flow.
     owners = {"mcp-call": "mcp-call's", "zap": "ZAP's", "replay": "replay's", "canary-plant": "canary-plant's", "pyrit": "PyRIT's",
               "garak": "garak's", "confirm": "confirm's", "smugglex": "smugglex's",
               "web-cache-vulnerability-scanner": "the Web Cache Vulnerability Scanner's", "signin": "the sign-in tool's",
+              "invoke-atomic": "invoke-atomic's", "nuclei": "nuclei's", "jwt_tool": "jwt_tool's", "oidcflow": "the sign-in walk's",
                   "stealth": "the disguised crawl's", "playwright": "Playwright's",
                   "param-finder": "the parameter finder's"}
     for name in exploit:
         lane_tool_profile = name.split("/")
         assert owners[lane_tool_profile[1]] in readme and f"`{lane_tool_profile[2]}`" in readme, name
     for doc in ("docs/scope.md", "docs/architecture.md"):
-        said = (ROOT / doc).read_text(encoding="utf-8").split(lead, 1)[1].split(", and no capture class profile has one", 1)[0]
+        said = (ROOT / doc).read_text(encoding="utf-8").split(lead, 1)[1].split(", and the one capture class profile is `capture/tshark`", 1)[0]
         assert "step 2.5" not in said, doc
         for name in exploit:
             assert f"`{name}`" in said, (doc, name)
@@ -409,10 +422,13 @@ def test_knight_tools_list_names_a_grandfathered_tools_milestone(capsys, monkeyp
     assert rows["playwright"]["grandfathered"] == "M4" and rows["nmap"]["grandfathered"] is None
 
 
-# nuclei's detect has its profile file, so its grandfathered key is off and a call reaches the gate (here a gate that refuses, so
-# no container starts). The two sets that do more than look are planned: with no profile file, knight run refuses a call of either
-# before the gate is asked. The advisor proposes none of the three, since advisor.NOT_ON_MENU names nuclei.
-def test_nucleis_detect_reaches_the_gate_and_its_two_planned_sets_never_do(verified, home, docker, monkeypatch, capsys):  # noqa: F811 - fixtures
+# Nuclei was kept idle, grandfathered until M6, so knight run refused a call to it before the gate
+# was asked and the advisor's menu left it out. Its three profiles took it off the grandfather list: knight run asks the
+# gate for a call of each (here a gate that refuses each, so no container starts),
+# and the advisor still proposes none of the three, since advisor.NOT_ON_MENU names nuclei until the menu is ruled
+# again after its parser and its lab run. Failed before: nuclei was
+# grandfathered, so knight run refused each call before the gate.
+def test_nuclei_calls_reach_the_gate_and_the_advisor_proposes_none_of_its_three_profiles(verified, home, docker, monkeypatch, capsys):  # noqa: F811 - fixtures
     assert "grandfathered" not in tools.catalog()["nuclei"] and "nuclei" not in tools.grandfathered()
     asked = []
     with monkeypatch.context() as patched:
@@ -420,15 +436,22 @@ def test_nucleis_detect_reaches_the_gate_and_its_two_planned_sets_never_do(verif
         for name in ("detect", "default-logins", "kev-verify"):
             call = dict(SCAN, run_id=f"n-{name}", lane="infra", tool="nuclei", profile=name, inputs={"scheme": "http", "port": 3000})
             result = run.execute(call, verified[0], verified[2])
-            assert result.status == "refused" and len(result.reasons) == 1, result.reasons
-            assert ("refused by the test" if name == "detect" else f"nuclei.{name}.yaml") in result.reasons[0], result.reasons
-    assert asked == ["detect"] and not any("--set" in argv for argv in docker.argvs)
+            assert (result.status, result.reasons) == ("refused", ["refused by the test"]), result.reasons
+    assert sorted(set(asked)) == ["default-logins", "detect", "kev-verify"]
+    assert not any("--set" in argv for argv in docker.argvs)
     assert "nuclei" in advisor.NOT_ON_MENU and not any(m["tool"] == "nuclei" for m in advisor.menu())
     # Its folder is a third-party one: knight tools install builds its image, and knight tools build leaves it to that.
     assert "nuclei" in tools.folders() and "nuclei" in tools.third_party()
     assert cli.main(["tools", "list", "--json"]) == 0
     row = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}["nuclei"]
-    assert (row["grandfathered"], row["runnable"], row["builds"], row["wrapper"]) == (None, ["infra/nuclei/detect"], ["nuclei"], "nuclei/")
+    runnable = ["infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/kev-verify"]
+    assert (row["grandfathered"], row["runnable"], row["builds"], row["wrapper"]) == (None, runnable, ["nuclei"], "nuclei/")
+    # Each profile hashes only with the port a call names, so the list gives no hash for any of the three.
+    assert row["exec_sha256"] == dict.fromkeys(runnable)
+    assert cli.main(["tools", "list"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    at = next(i for i, line in enumerate(lines) if line.startswith("nuclei "))
+    assert lines[at + 1].split() == ["runs", "as:", "infra/nuclei/default-logins,", "infra/nuclei/detect,", "infra/nuclei/kev-verify"]
 
 
 def test_the_holder_image_is_in_the_harness_image_scan_coverage():
@@ -448,7 +471,7 @@ def test_tools_build_builds_each_folder_once(capsys, monkeypatch):
     # agent probe and the canary tool are harness images too, and zap-active carries no tool.lock of its
     # own (it builds from the line containers/zap/tool.lock locks), so it is built here, and so is the sign-in tool since it is current;
     # the third-party folders are left to knight tools install, and browser-signin waits for the operator's yes to Playwright, which this home never gave.
-    assert built == ["agent-probe", "api-map", "broker", "canary", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "param-finder", "replay", "signin", "zap-active"]
+    assert built == ["agent-probe", "api-map", "broker", "caldera-import", "canary", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "param-finder", "replay", "signin", "zap-active"]
     out = capsys.readouterr().out
     assert "osint: knight-osint:x" in out and "browser-signin: not built here: tool_not_installed: " in out
     monkeypatch.setattr(tools, "HARNESS_IMAGES", ())
@@ -476,7 +499,7 @@ def test_tools_build_refuses_a_locked_folder_and_still_builds_in_house_ones(tmp_
     built = []
     monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
     assert cli.main(["tools", "build"]) == 0
-    assert built == ["agent-probe", "api-map", "broker", "canary", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "param-finder", "replay", "signin", "zap-active"]
+    assert built == ["agent-probe", "api-map", "broker", "caldera-import", "canary", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "param-finder", "replay", "signin", "zap-active"]
     out = capsys.readouterr().out
     assert "guard: knight-guard:x" in out
     for folder in ("crawler", "naabu", "nmap", "zap"):
@@ -658,8 +681,8 @@ PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
 # their builds are not three more of lab-2's. The disguised crawl's image
 # is built on the same Playwright base and cleaned word for word as containers/browser/, so it is probed there too.
 LAB_5_IMAGES = ("browser", "browser-signin", "stealth")
-# The images whose cleanup compiles the standard library first (the lab's ten do not).
-COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder",
+# The images whose cleanup compiles the standard library first (the lab's eleven do not).
+COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "caldera-import", "canary", "confirm", "crawler", "directory-paths", "egress", "garak", "github-org", "jwt_tool", "kubescape", "mcp-call", "mcpfuzz", "nuclei", "oast", "oidcflow", "osint", "param-finder",
             "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "wcvs"}
 
 
@@ -689,13 +712,13 @@ def probed(tag: str) -> dict:
 
 def python_image(name: str) -> str:
     """The tag of one of the Python images other than the browsers' (LAB_5_IMAGES), built as it is built for real: the
-    crawler, garak, PyRIT and Snyk Agent Scan as the debut install's images and re-identify, smugglex and wcvs as
-    installed third-party ones (images.ensure), Knight's own by images.ready, and the lab's by the lab's compose file, as the lab job builds
+    crawler, garak, jwt_tool, PyRIT and Snyk Agent Scan as the debut install's images and kubescape, nuclei, re-identify, smugglex and wcvs as installed third-party
+    ones (images.ensure), Knight's own by images.ready, and the lab's by the lab's compose file, as the lab job builds
     them (Q-B), under compose's own tags. The recording relay's image (proxy) is the install's too, as
     run.relay_image readies it (17B; kept-in-step.md's new image row)."""
-    if name in ("agent-scan", "crawler", "garak", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "wcvs"):
+    if name in ("agent-scan", "crawler", "garak", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "wcvs"):
         return images.ensure(name, daemon=daemons.lanes())
-    if name in ("agent-probe", "api-map", "broker", "canary", "confirm", "egress", "mcp-call", "mcpfuzz", "oast", "osint", "param-finder", "replay", "signin"):
+    if name in ("agent-probe", "api-map", "broker", "caldera-import", "canary", "confirm", "directory-paths", "egress", "github-org", "mcp-call", "mcpfuzz", "oast", "oidcflow", "osint", "param-finder", "replay", "signin"):
         return images.ready(name, daemon=daemons.lanes())
     if name == "lab/botcheck":
         # The bot check page is no compose service: it is built with plain docker build, as the knight-net export builds
@@ -709,9 +732,11 @@ def python_image(name: str) -> str:
                     "lab/ledgerline": ("ledgerline", "knight-lab-ledgerline:local"),
                     "lab/agents": ("n8n", "knight-lab-agents:local"),
                     "lab/apishop": ("apishop", "knight-lab-apishop:local"),
+                    "lab/identity": ("idp", "knight-lab-identity:local"),
                     "lab/oast": ("oast-listener", "knight-lab-oast:local"),
+                    "lab/capture": ("login", "knight-lab-capture:local"),
                     "lab/staging": ("origin", "knight-lab-staging:local")}[name]
-    built = lab._compose("build", service, profiles=("injection", "crash", "ai", "mcp", "agents", "oast", "api", "accounts", "staging"))
+    built = lab._compose("build", service, profiles=("injection", "crash", "ai", "mcp", "agents", "oast", "api", "identity", "accounts", "staging", "capture"))
     assert built.returncode == 0, built.stderr[-1500:]
     return tag
 
@@ -730,6 +755,43 @@ def test_every_python_image_the_live_probe_builds_has_a_road_and_its_compiled_se
     roads = {name: python_image(name) for name in PYTHON_IMAGES if name not in LAB_5_IMAGES}
     assert roads["proxy"] == "knight-proxy:installed" and roads["lab/botcheck"] == "knight-lab-botcheck:built" and all(roads.values())
     assert COMPILED == test_check_python_cleanup.COMPILED
+
+
+# python_image builds each of
+# PYTHON_IMAGES in one of three ways, and a name none of them knew fell through to the lab's table and raised KeyError
+# in the lab-2 job alone, where the live test below runs, so the jwt_tool image never had its probe. Every builder is
+# stubbed here, so no Docker command runs. Failed before the fix: jwt_tool raised KeyError. The lab probes the browser
+# image in lab-5 (LAB_5_IMAGES) and builds smugglex and wcvs by
+# images.ensure and the staging lab's origin by compose: each way is held by its names.
+def test_every_python_image_has_one_way_to_be_built_for_its_probe(monkeypatch):
+    from knight import lab
+
+    ways: dict[str, str] = {}
+    monkeypatch.setattr(images, "ensure", lambda name, **_: ways.setdefault(name, "ensure"))
+    monkeypatch.setattr(images, "ready", lambda name, **_: ways.setdefault(name, "ready"))
+    monkeypatch.setattr(daemons, "lanes", lambda *_, **__: None)
+    services = {"sink", "counter", "accounts", "canary", "ledgerapi", "ledgerline", "n8n", "apishop", "idp", "login", "oast-listener", "origin"}
+    built: list[str] = []
+
+    def compose(*argv, **_):
+        built.append(argv[1])
+        return subprocess.CompletedProcess(list(argv), 0, "", "")
+
+    monkeypatch.setattr(lab, "_compose", compose)
+    # The bot check page is built with plain docker build, by no compose service.
+    plain: list[str] = []
+    monkeypatch.setattr(images, "build_lab_image", lambda name, **_: plain.append(name) or f"knight-lab-{name}:local")
+    probed_here = [name for name in PYTHON_IMAGES if name not in LAB_5_IMAGES]
+    for name in probed_here:
+        tag = python_image(name)
+        assert tag and (name.startswith("lab/") or ways[name] in ("ensure", "ready")), name
+    assert {name for name, way in ways.items() if way == "ensure"} == {"agent-scan", "crawler", "garak", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "wcvs"}
+    assert {name for name, way in ways.items() if way == "ready"} == {"agent-probe", "api-map", "broker", "caldera-import", "canary", "confirm", "directory-paths", "egress", "github-org", "mcp-call",
+                                                                       "mcpfuzz", "oast", "oidcflow", "osint", "param-finder", "replay", "signin"}
+    assert plain == ["botcheck"] and len(ways) + len(built) + len(plain) == len(probed_here) and set(built) == services and len(built) == len(services)
+    # The docstring names jwt_tool where images.ensure builds it.
+    doc = " ".join((python_image.__doc__ or "").split())
+    assert "garak, jwt_tool, PyRIT and Snyk Agent Scan as the debut install's images" in doc, doc
 
 
 @live
@@ -1249,8 +1311,8 @@ def test_cached_bytecode_or_a_dockerignore_in_a_build_folder_is_refused(tmp_path
         images.tag("box", tmp_path)
 
 
-# M5 PR1 1.4: with its grandfathered key off and its fixed-probes profile in, garak is listed as runnable. M5 PR3 3.1
-# added its harmful-content profile, built from the same folder.
+# With its grandfathered key off and its fixed-probes profile in, garak is listed as runnable. Its
+# harmful-content profile is built from the same folder.
 def test_tools_list_shows_garak_running_as_its_fixed_probes_profile(capsys):
     assert "garak" not in tools.grandfathered()
     assert cli.main(["tools", "list", "--json"]) == 0
@@ -1258,7 +1320,7 @@ def test_tools_list_shows_garak_running_as_its_fixed_probes_profile(capsys):
     assert rows["garak"]["runnable"] == ["ai/garak/fixed-probes", "ai/garak/harmful-content"] and rows["garak"]["builds"] == ["garak"]
 
 
-# M5 PR4 4.4: with its grandfathered key off and its inspect profile in, mcp-scan is listed as runnable, built from
+# With its grandfathered key off and its inspect profile in, mcp-scan is listed as runnable, built from
 # containers/agent-scan/, and the advisor menu offers it with its port and its one mode. Failed before: mcp-scan was grandfathered,
 # so tools list named no runnable profile for it and the menu left it out.
 def test_tools_list_and_the_advisor_menu_offer_mcp_scan_as_its_inspect_profile(capsys):

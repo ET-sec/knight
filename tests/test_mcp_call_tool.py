@@ -928,7 +928,7 @@ def test_the_clients_canary_hash_cap_is_the_parsers(mod):
 
 
 def test_a_reply_with_one_marker_past_the_hash_cap_lists_the_first_64_and_counts_and_hashes_all_65(mod, standin, capsys):
-    # The follow-up the PR6 builder listed: a page holding MAX_HASHES + 1 distinct markers. The line
+    # A page holding MAX_HASHES + 1 distinct markers. The line
     # lists the first MAX_HASHES hashes in order, yet its count and its ids hash are over all of them, and
     # mcp_call_v1 reads it (call() asserts so).
     held = [marker(1000 + n) for n in range(mod.MAX_HASHES + 1)]

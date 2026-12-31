@@ -316,11 +316,24 @@ CRAWL = candidate(2, "web", "scrapling", {"scheme": "http", "port": 80, "max_pag
 EXEC = "e" * 64
 # The lab scope's window end, which every standing entry here expires at.
 END = "2027-12-31T23:59:59Z"
-JWT_LIVE = candidate(3, "identity", "jwt_tool", prof="live") | {"exec_sha256": EXEC}
+JWT_LIVE = candidate(3, "identity", "jwt_tool", {"scheme": "http", "port": 3000, "attack": "alg_none", "check": "whoami"}, "live") | {"exec_sha256": EXEC}
+# The same with no input, for a stand-in profile that takes none and for the refusal of a candidate its profile cannot read.
+JWT_BARE = candidate(3, "identity", "jwt_tool", prof="live") | {"exec_sha256": EXEC}
 JWT_OFFLINE = candidate(3, "identity", "jwt_tool", prof="offline")
+# Identity exploit work runs only on knight-net, which a call reaches only when the
+# signed scope names it as its web_daemon, so every jwt_tool live estimate of an approval basis names it too.
+NET = {"web_daemon": "knight-net"}
 ZAP_ACTIVE = candidate(4, "web", "zap", prof="active")
 ZAP_BASELINE = candidate(4, "web", "zap", prof="baseline")
-TSHARK = candidate(5, "capture", "tshark")
+TSHARK = candidate(5, "capture", "tshark", {"sensor": "sensor-a", "keep": "first_128_bytes"})
+
+
+def capturing(segment, **more):
+    """The scope fields that let a capture of `segment` be asked for: the segment, its sensor and its owner's consent."""
+    return {"capture": [segment], "capture_sensors": [{"name": "sensor-a", "host": "192.0.2.9", "daemon_id": "sensor-1", "interface": "eth1", "segments": [segment]}],
+            "capture_consent": [{"segment": segment, "owner_consent_ref": "consent-1"}], **more}
+
+
 # A replay as the harness asks for it, with the work it repeats in replay_of; a candidate in a plan carries none.
 FINDING = "F-0123456789abcdef01234567"
 REPLAY_OF_ACTIVE = candidate(6, "web", "replay", {"finding": FINDING, "port": 3000}, "request") | {
@@ -328,13 +341,47 @@ REPLAY_OF_ACTIVE = candidate(6, "web", "replay", {"finding": FINDING, "port": 30
     "replay_of": {"finding": FINDING, "tool": "zap", "profile": "active", "request_sha256": "5" * 64},
 }
 REPLAY_OF_BASELINE = REPLAY_OF_ACTIVE | {"replay_of": REPLAY_OF_ACTIVE["replay_of"] | {"profile": "baseline"}}
+CAPTURE_ENTRY = {"lane": "capture", "tool": "tshark", "target": TARGET, "exec_sha256": EXEC, "expires": END}
 ACTIVE_ENTRY = {"lane": "web", "tool": "zap", "profile": "active", "target": TARGET, "exec_sha256": EXEC, "expires": END}
 REPLAY_ENTRY = {"lane": "web", "tool": "replay", "profile": "request", "target": TARGET, "exec_sha256": EXEC, "expires": END}
+# An emulate call on a host written by its address, with every effect the catalog gives its tool lifted, so the signed-only
+# rule alone decides. It names no account, which would ask for a signature itself.
+EMU_ADDRESS = "172.18.0.2"
+ATOMIC = candidate(7, "emulate", "invoke-atomic", {"session": "ssh", "port": 22, "test": "T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c"},
+                   "run", EMU_ADDRESS) | {"exec_sha256": EXEC}
+EMULATE_SCOPE = {
+    "authorization": {"mode": "self_owned", "owner_statement": "I own and operate every target in this lab.",
+                      "owned": [{"range": EMU_ADDRESS, "statement": "The lab's emulation host, on the lab's own network."}]},
+    "targets": [EMU_ADDRESS],
+    "emulation_hosts": [{"host": EMU_ADDRESS, "ssh_ed25519": "AAAAC3NzaC1lZDI1NTE5AAAAIIfSGdurCfQpbyBd8gMEGw6KBSW4D4Oi7SV130t6w9gu"}],
+}
+LIFTED = ["privilege_escalation", "persistence", "data_change"]
+ATOMIC_ENTRY = {"lane": "emulate", "tool": "invoke-atomic", "profile": "run", "target": EMU_ADDRESS, "exec_sha256": EXEC, "expires": END}
+# Failed before: the estimate said the standing entry, then the autonomous level, would run the call the gate refuses.
+EMULATE_CASES = [
+    (ATOMIC, EMULATE_SCOPE | {"autonomy": {"level": "standing", "allow_never_auto": LIFTED}, "standing_approvals": [ATOMIC_ENTRY]}),
+    (ATOMIC, EMULATE_SCOPE | {"autonomy": {"level": "autonomous", "allow_never_auto": LIFTED}}),
+]
 
 
 def approval_of(c, **scope_fields):
     sc = doc_with([], **scope_fields)["recorded"]["scope"]
     return estimate._approval(c, sc, estimate.yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"])
+
+
+# The gate's nuclei_exploit and oidcflow_exploit run no exploit class work of either tool but on its own signature.
+# Failed before for oidcflow: the estimate said the standing entry, or the autonomous level, would run the walk.
+@pytest.mark.parametrize(("lane", "tool", "name"), [("infra", "nuclei", "default-logins"), ("infra", "nuclei", "kev-verify"), ("identity", "oidcflow", "flow")])
+@pytest.mark.parametrize("level", ["ask", "standing", "autonomous"])
+def test_exploit_class_work_of_nuclei_and_oidcflow_needs_a_signature_at_every_level_whatever_the_scope_lifts(level, lane, tool, name):
+    catalog = estimate.yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]
+    catalog[tool]["status"] = "current"  # as on the day the catalog calls it so: a proposed tool is refused before this rule
+    c = candidate(1, lane, tool, {"scheme": "http", "port": 3000}, name) | {"exec_sha256": EXEC}
+    entry = {"lane": lane, "tool": tool, "profile": name, "target": TARGET, "exec_sha256": EXEC, "expires": END}
+    autonomy = {"level": level, "allow_never_auto": ["credential_use"]}
+    sc = doc_with([], **NET, autonomy=autonomy, standing_approvals=[] if level == "ask" else [entry])["recorded"]["scope"]
+    got = estimate._approval(c, sc, catalog)
+    assert (got["class"], got["basis"]) == ("exploit", "signature") and "signed-only" in got["why"], got
 
 
 @pytest.mark.parametrize(
@@ -343,26 +390,34 @@ def approval_of(c, **scope_fields):
         (NMAP, {}, "none", "recon class runs without asking"),
         (ZAP_BASELINE, {}, "none", "scan class runs without asking"),
         (JWT_OFFLINE, {}, "none", "analyze class runs without asking"),
-        (JWT_LIVE, {}, "signature", "never-auto effects the scope does not lift: credential_use"),
-        (JWT_LIVE, {"autonomy": {"level": "autonomous"}}, "signature", "credential_use"),
-        (JWT_LIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}}, "autonomous", "autonomy level is autonomous"),
-        (JWT_LIVE, {"autonomy": {"level": "ask", "allow_never_auto": ["credential_use"]}}, "signature", "exploit class under autonomy level ask"),
-        (JWT_LIVE, {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}}, "signature", "exploit class under autonomy level standing"),
+        (JWT_LIVE, NET | {}, "signature", "never-auto effects the scope does not lift: credential_use"),
+        (JWT_LIVE, NET | {"autonomy": {"level": "autonomous"}}, "signature", "credential_use"),
+        (JWT_LIVE, NET | {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}}, "autonomous", "autonomy level is autonomous"),
+        (JWT_LIVE, NET | {"autonomy": {"level": "ask", "allow_never_auto": ["credential_use"]}}, "signature", "exploit class under autonomy level ask"),
+        (JWT_LIVE, NET | {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}}, "signature", "exploit class under autonomy level standing"),
         (
             JWT_LIVE,
-            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}]},
+            NET | {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}]},
             "standing",
             "a standing approval in the signed scope",
         ),
+        # A standing entry never covers a never-auto effect the scope does not lift. Failed before: no case held
+        # the never-auto check before the standing one.
         (
             JWT_LIVE,
-            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "offline", "target": TARGET, "exec_sha256": EXEC, "expires": END}]},
+            NET | {"autonomy": {"level": "standing"}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}]},
+            "signature",
+            "never-auto effects the scope does not lift: credential_use",
+        ),
+        (
+            JWT_LIVE,
+            NET | {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "offline", "target": TARGET, "exec_sha256": EXEC, "expires": END}]},
             "signature",
             "exploit class under autonomy level standing",
         ),
         (
             JWT_LIVE,
-            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "other.lab.test", "exec_sha256": EXEC, "expires": END}]},
+            NET | {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "other.lab.test", "exec_sha256": EXEC, "expires": END}]},
             "signature",
             "exploit class under autonomy level standing",
         ),
@@ -380,10 +435,16 @@ def approval_of(c, **scope_fields):
         # Exploit class web work runs only on knight-net, so under a scope that does not name it no approval lets it run.
         (ZAP_ACTIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["data_change"]}}, "refused", "runs only on knight-net"),
         (ZAP_ACTIVE, {"web_daemon": "lanes"}, "refused", "runs only on knight-net"),
+        # So does identity exploit work, in words of its own; identity work below exploit does not.
+        # Each failed before, which gave the estimate no identity rule.
+        (JWT_LIVE, {}, "refused", "exploit class identity work runs only on knight-net, and the scope does not name knight-net as its web_daemon"),
+        (JWT_LIVE, {"web_daemon": "lanes", "autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}}, "refused", "exploit class identity work runs only on knight-net"),
+        (JWT_OFFLINE, NET, "none", "analyze class runs without asking"),
+        (JWT_OFFLINE, {"web_daemon": "lanes"}, "none", "analyze class runs without asking"),
         # The gate names a standing approval before the autonomous level.
         (
             JWT_LIVE,
-            {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}]},
+            NET | {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}]},
             "standing",
             "a standing approval in the signed scope",
         ),
@@ -391,16 +452,29 @@ def approval_of(c, **scope_fields):
         (TSHARK, {"capture": ["fe80::1%eth0"]}, "refused", "capture needs a segment"),
         (
             JWT_LIVE,
-            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "fe80::1%eth0", "exec_sha256": EXEC, "expires": END}]},
+            NET | {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "fe80::1%eth0", "exec_sha256": EXEC, "expires": END}]},
             "signature",
             "exploit class under autonomy level standing",
         ),
         (TSHARK, {}, "refused", "capture needs a segment listed under capture"),
-        (TSHARK, {"capture": [TARGET]}, "signature", "capture class under autonomy level ask"),
+        (TSHARK, capturing(TARGET), "signature", "signed-only and needs its own signed approval at every autonomy level"),
+        # Each failed before: the estimate asked for the segment alone and said a signature was all a capture
+        # needed, where the gate refuses one with no sensor, another segment's sensor, no consent, or a consent that
+        # covers less of each packet than the call keeps.
+        (TSHARK, {"capture": [TARGET]}, "refused", "capture needs a sensor the scope names"),
+        (candidate(5, "capture", "tshark"), capturing(TARGET), "refused", "capture needs a sensor the scope names"),
+        (TSHARK, capturing(TARGET, capture_sensors=[{"name": "sensor-a", "host": "192.0.2.9", "daemon_id": "sensor-1", "interface": "eth1", "segments": ["10.9.0.0/16"]}]), "refused", "capture needs a sensor"),
+        (TSHARK, capturing(TARGET, capture_consent=[]), "refused", "capture needs the segment owner's consent"),
+        (candidate(5, "capture", "tshark", {"sensor": "sensor-a", "keep": "full"}), capturing(TARGET), "refused", "capture needs the segment owner's consent"),
+        (candidate(5, "capture", "tshark", {"sensor": "sensor-a"}), capturing(TARGET), "refused", "capture needs the segment owner's consent"),
+        (candidate(5, "capture", "tshark", {"sensor": "sensor-a", "keep": "full"}),
+         capturing(TARGET, capture_consent=[{"segment": TARGET, "owner_consent_ref": "consent-1", "keep": "full"}]), "signature", "signed-only and needs its own signed approval at every autonomy level"),
         # A range holds an address target; the gate never looks a name up in `resolved` for a segment.
-        (candidate(5, "capture", "tshark", target="172.18.0.2"), {"capture": ["172.18.0.0/16"]}, "signature", "capture class under autonomy level ask"),
+        (TSHARK | {"target": "172.18.0.2"}, capturing("172.18.0.0/16", targets=["172.18.0.0/16"]), "signature", "signed-only and needs its own signed approval at every autonomy level"),
+        # Failed before: the capture records the whole segment, so one targets entry must hold all of it.
+        (TSHARK | {"target": "172.18.0.2"}, capturing("172.18.0.0/16", targets=["172.18.0.2"]), "refused", "capture needs a segment that one targets entry holds whole"),
         (TSHARK, {"capture": ["172.18.0.0/16"], "resolved": {TARGET: ["172.18.0.2"]}}, "refused", "capture needs a segment"),
-        (TSHARK, {"capture": [TARGET], "autonomy": {"level": "autonomous"}}, "autonomous", "autonomous"),
+        (TSHARK, capturing(TARGET, autonomy={"level": "autonomous"}), "signature", "signed-only and needs its own signed approval at every autonomy level"),
         (candidate(6, "scout", "nmap", prof="top100"), {}, "refused", "the catalog gives this candidate no class"),
         (candidate(6, "web", "zap", prof="nosuch"), {}, "refused", "the catalog gives this candidate no class"),
         (candidate(6, "web", "nosuch"), {}, "refused", "the catalog does not let lane web run nosuch"),
@@ -409,7 +483,7 @@ def approval_of(c, **scope_fields):
         (TSHARK, {"capture": ["bücher.example"]}, "refused", "capture needs a segment"),
         (
             JWT_LIVE,
-            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "bücher.example", "exec_sha256": EXEC, "expires": END}]},
+            NET | {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "bücher.example", "exec_sha256": EXEC, "expires": END}]},
             "signature",
             "exploit class under autonomy level standing",
         ),
@@ -420,13 +494,44 @@ def test_each_candidate_gets_the_approval_basis_the_gate_would_give(c, fields, b
     assert got["basis"] == basis and why in got["why"]
 
 
+@pytest.mark.parametrize("c, fields", EMULATE_CASES, ids=["standing", "autonomous"])
+def test_an_emulate_call_is_estimated_as_signed_only(c, fields):
+    got = approval_of(c, **fields)
+    assert got["uncovered"] == [] and (got["basis"], got["why"]) == (
+        "signature", "this call is signed-only and needs its own signed approval at every autonomy level")
+
+
+# The gate holds an adversary profile's exploit step to its own signature (actor_exploit_step).
+# Failed before: the estimate said the autonomous level, then the standing entry, would run the step the gate refuses.
+@pytest.mark.parametrize("fields, covered", [
+    ({"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}}, "autonomous"),
+    ({"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]},
+      "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}]}, "standing"),
+], ids=["autonomous", "standing"])
+def test_an_adversary_profiles_exploit_step_is_estimated_as_signed_only(tmp_path, fields, covered):
+    root = a_repo(tmp_path)
+    fake_profile(root, "identity", "jwt_tool", "live")
+    # Identity exploit work runs only on knight-net, so the scope names it.
+    doc = doc_with([NMAP, JWT_BARE], web_daemon="knight-net", **fields)
+    _, ordinary = estimate.summarize(doc, root=root)["jobs"]
+    assert ordinary["approval"]["basis"] == covered
+    # The same plan made from an adversary profile: its exploit step waits for a signature, its recon step for nothing.
+    doc["inputs"]["emulation"] = {"actor": {}, "allowlist": []}
+    est = estimate.summarize(doc, root=root)
+    scan, step = est["jobs"]
+    assert scan["approval"]["basis"] == "none"
+    assert (step["approval"]["basis"], step["approval"]["why"]) == (
+        "signature", "this call is signed-only and needs its own signed approval at every autonomy level")
+    assert est["batch"]["approvals_needed"] == [JWT_BARE["rank"]]
+
+
 def test_standing_approvals_that_are_not_mappings_are_ignored():
-    assert approval_of(JWT_LIVE, autonomy={"level": "standing", "allow_never_auto": ["credential_use"]}, standing_approvals=["identity/jwt_tool"])["basis"] == "signature"
+    assert approval_of(JWT_LIVE, web_daemon="knight-net", autonomy={"level": "standing", "allow_never_auto": ["credential_use"]}, standing_approvals=["identity/jwt_tool"])["basis"] == "signature"
 
 
-# Slice 3.4/6: as in the gate, a standing entry covers a candidate only for the exec_sha256 it names and its subject kind.
+# As in the gate, a standing entry covers a candidate only for the exec_sha256 it names and its subject kind.
 def test_a_standing_entry_counts_only_for_its_exec_sha256_and_subject_kind():
-    level = {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}}
+    level = NET | {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}}
     entry = {"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}
 
     def basis(c, e):
@@ -442,7 +547,7 @@ def test_a_standing_entry_counts_only_for_its_exec_sha256_and_subject_kind():
     assert basis(JWT_LIVE, entry | {"subject_kind": "artifact"}) == "signature"
 
 
-# Slice 3.4/7: as in the gate, an entry covers nothing without an expires it can read that is no later than the window's end.
+# As in the gate, an entry covers nothing without an expires it can read that is no later than the window's end.
 @pytest.mark.parametrize(
     "fields",
     [
@@ -460,7 +565,7 @@ def test_a_standing_entry_counts_only_for_its_exec_sha256_and_subject_kind():
     ],
 )
 def test_a_standing_entry_without_expires_or_past_the_window_names_nothing(fields):
-    level = {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}}
+    level = NET | {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}}
     entry = {"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}
     assert approval_of(JWT_LIVE, **level, standing_approvals=[entry])["basis"] == "standing"
     changed = entry | {k: v for k, v in fields.items() if k == "expires"}
@@ -470,7 +575,7 @@ def test_a_standing_entry_without_expires_or_past_the_window_names_nothing(field
 
 
 def test_a_standing_entry_up_to_the_window_end_names_itself_and_the_estimate_reads_no_clock():
-    level = {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}}
+    level = NET | {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}}
     entry = {"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC}
     # The window's end in another offset, and a time before it, both count.
     for expires in ("2028-01-01T00:59:59+01:00", "2027-06-30T00:00:00Z", "2027-12-31T23:59:58.999Z"):
@@ -509,12 +614,17 @@ def test_the_estimate_reads_a_time_as_the_gate_does():
 @pytest.mark.parametrize(
     "c, fields",
     [
+        (JWT_LIVE, NET | {}),
+        (JWT_LIVE, NET | {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}}),
+        (JWT_LIVE, NET | {"autonomy": {"level": "autonomous"}}),
+        (JWT_LIVE, NET | {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}]}),
+        (JWT_LIVE, NET | {"autonomy": {"level": "standing"}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}]}),
+        (JWT_LIVE, NET | {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}]}),
+        # Under a scope that names no knight-net the gate and the estimate both refuse jwt_tool live.
         (JWT_LIVE, {}),
         (JWT_LIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}}),
-        (JWT_LIVE, {"autonomy": {"level": "autonomous"}}),
-        (JWT_LIVE, {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}]}),
-        (JWT_LIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}]}),
         (JWT_OFFLINE, {}),
+        (JWT_OFFLINE, NET),
         (ZAP_BASELINE, {}),
         (ZAP_ACTIVE, {"autonomy": {"level": "autonomous"}}),
         (ZAP_ACTIVE, {"autonomy": {"level": "autonomous"}, "web_daemon": "knight-net"}),
@@ -528,9 +638,15 @@ def test_the_estimate_reads_a_time_as_the_gate_does():
         (REPLAY_OF_BASELINE, {}),
         (TSHARK, {}),
         (TSHARK, {"capture": [TARGET], "autonomy": {"level": "autonomous"}}),
-        (TSHARK, {"capture": ["172.18.0.0/16"], "resolved": {TARGET: ["172.18.0.2"]}, "autonomy": {"level": "autonomous"}}),
+        (TSHARK, capturing(TARGET, autonomy={"level": "autonomous"})),
+        # Signed-only: no level and no standing entry approves a capture either.
+        (TSHARK | {"exec_sha256": EXEC}, capturing(TARGET, autonomy={"level": "standing"}, standing_approvals=[CAPTURE_ENTRY])),
+        (TSHARK, capturing(TARGET)),
+        (TSHARK, capturing(TARGET, capture_consent=[], autonomy={"level": "autonomous"})),
+        (TSHARK, {"targets": [TARGET, "172.18.0.0/16"], "capture": ["172.18.0.0/16"], "resolved": {TARGET: ["172.18.0.2"]}, "autonomy": {"level": "autonomous"}}),
         (candidate(6, "scout", "dnsx"), {}),
         (candidate(6, "web", "nmap", {"port_profile": "top100"}), {}),
+        *EMULATE_CASES,
     ],
 )
 def test_the_basis_agrees_with_the_real_gate(home, tmp_path, keys, c, fields):
@@ -543,8 +659,11 @@ def test_the_basis_agrees_with_the_real_gate(home, tmp_path, keys, c, fields):
     call |= {"replay_of": c["replay_of"]} if c.get("replay_of") else {}
     # The run loop hands the gate a one-port profile's port; the gate check here does the same.
     call |= profile.egress_fields(c["lane"], c["tool"], c.get("profile"), c["inputs"])
-    # The daemon the signed scope plans for the candidate's lane, as the planner's preflight names it.
-    call["daemon"] = daemons.planned_role(c["lane"], verified)
+    # The daemon the signed scope plans for the candidate's lane and class, as the planner's preflight names it.
+    call["daemon"] = daemons.planned_role(c["lane"], verified, profile.planned_class(c["tool"], c.get("profile")))
+    if c["tool"] == "tshark" and "capture_sensors" in fields:
+        # The run loop hands the gate a capture call's sensor and keep word, and runs it on that sensor's daemon.
+        call |= {"sensor_ref": c["inputs"]["sensor"], "keep": c["inputs"]["keep"], "daemon": c["inputs"]["sensor"]}
     decision = gate.ask(call, verified)
     basis = approval_of(c, **fields)["basis"]
     if basis in ("none", "standing", "autonomous"):
@@ -588,7 +707,7 @@ def test_a_browser_profile_gets_the_basis_the_real_gate_gives(home, tmp_path, ke
     got = estimate._approval(c, doc_with([], **fields)["recorded"]["scope"], doc["catalog"]["tools"])
     assert got["basis"] == basis
     if basis == "refused":
-        assert got["why"] == "a browser profile runs only on knight-net, in the web lane, and the scope plans knight-net for web calls alone"
+        assert got["why"] == "a browser profile runs only on knight-net and only in the web lane, of a scope that names knight-net as its web_daemon"
     verified = scope.verify(signed(tmp_path, keys, **fields), keys[1])
     call = {"engagement": "lab-001", "run_id": "est", "lane": lane, "tool": "playwright", "profile": "browse", "target": c["target"], "inputs": {}, "planned": True}
     call["daemon"] = daemons.planned_role(lane, verified)
@@ -600,6 +719,27 @@ def test_a_browser_profile_gets_the_basis_the_real_gate_gives(home, tmp_path, ke
     del doc["catalog"]["tools"]["playwright"]["browser_profiles"]
     assert estimate._approval(c, doc_with([], **fields)["recorded"]["scope"], doc["catalog"]["tools"])["basis"] == "none"
     assert gate.ask(call, verified, catalog=yaml.safe_dump(doc).encode()).allow
+
+
+def test_an_identity_exploit_browser_profile_is_refused_where_the_planner_sends_it(home, tmp_path, keys):
+    """The one input where the identity exploit rule and the browser rule both apply. Under a scope that names
+    knight-net, the planner sends identity
+    exploit work there, and a browser profile of exploit class must still be refused, in the estimate and in the gate,
+    for its browser alone."""
+    doc = browser_catalog()
+    doc["catalog"]["tools"]["playwright"] |= {"profiles": {"browse": "exploit"}}
+    c = candidate(7, "identity", "playwright", prof="browse")
+    got = estimate._approval(c, doc_with([], web_daemon="knight-net")["recorded"]["scope"], doc["catalog"]["tools"])
+    assert (got["class"], got["basis"]) == ("exploit", "refused"), got
+    assert got["why"] == "a browser profile runs only on knight-net and only in the web lane, of a scope that names knight-net as its web_daemon"
+    verified = scope.verify(signed(tmp_path, keys, web_daemon="knight-net"), keys[1])
+    assert daemons.planned_role("identity", verified, "exploit") == "knight-net"
+    call = {"engagement": "lab-001", "run_id": "est", "lane": "identity", "tool": "playwright", "profile": "browse", "target": c["target"],
+            "inputs": {}, "planned": True, "daemon": daemons.planned_role("identity", verified, "exploit")}
+    decision = gate.ask(call, verified, catalog=yaml.safe_dump(doc).encode())
+    assert not decision.allow
+    assert "playwright/browse drives a browser, which runs only on knight-net and only in the web lane" in decision.reasons, decision.reasons
+    assert not any("is not exploit class" in r or "never runs on knight-net" in r for r in decision.reasons), decision.reasons
 
 
 @pytest.mark.parametrize("mark", ["browse", {"browse": True}, 3, ["browse", 3], None])
@@ -631,7 +771,7 @@ def test_the_estimate_refuses_a_browser_on_knight_net_that_the_scope_does_not_pl
     assert "web_daemon" not in sc
     got = estimate._approval(c, sc, doc["catalog"]["tools"])
     assert got["basis"] == "refused"
-    assert got["why"] == "a browser profile runs only on knight-net, in the web lane, and the scope plans knight-net for web calls alone"
+    assert got["why"] == "a browser profile runs only on knight-net and only in the web lane, of a scope that names knight-net as its web_daemon"
     assert daemons.planned_role("web", sc) == "lanes"
     verified = scope.verify(signed(tmp_path, keys), keys[1])
     assert "web_daemon" not in verified
@@ -660,12 +800,12 @@ def test_two_crawls_of_one_target_stay_a_cap():
     assert est["batch"]["targets"][TARGET] == {"requests": 55, "bound": "at_most", "bytes_out_max": None}
 
 
-def fake_profile(root, lane, tool, catalog_profile=None):
+def fake_profile(root, lane, tool, catalog_profile=None, takes=()):
     """A runnable profile for a catalog tool that has none yet, so the estimate can be shown its class."""
     name = f"{tool}.{catalog_profile}.yaml" if catalog_profile else f"{tool}.yaml"
     data = {
         "tool": tool, "lane": lane, "class": "exploit", "seccomp": "zap-active", "binary": f"/usr/bin/{tool}", "image": f"example/{tool}@sha256:{'a' * 64}",
-        "inputs": {"mode": {"type": "enum", "values": ["one"], "default": "one"}}, "mode_input": "mode",
+        "inputs": {"mode": {"type": "enum", "values": ["one"], "default": "one"}} | {name: {"type": "enum", "values": [value]} for name, value in takes}, "mode_input": "mode",
         "argv_by_profile": {"one": [tool, "{resolved_ip}"]}, "forbidden_flags": [], "timeout_seconds": 60,
         "estimate": {"requests_at_least": {"one": 10}},
     } | ({"catalog_profile": catalog_profile} if catalog_profile else {})
@@ -676,8 +816,8 @@ def fake_profile(root, lane, tool, catalog_profile=None):
 def test_approvals_needed_are_listed_once_for_the_batch(tmp_path):
     root = a_repo(tmp_path)
     fake_profile(root, "identity", "jwt_tool", "live")
-    fake_profile(root, "capture", "tshark")
-    est = estimate.summarize(doc_with([NMAP, JWT_LIVE, TSHARK], capture=[TARGET]), workers=2, root=root)
+    fake_profile(root, "capture", "tshark", takes=TSHARK["inputs"].items())
+    est = estimate.summarize(doc_with([NMAP, JWT_BARE, TSHARK], **capturing(TARGET), web_daemon="knight-net"), workers=2, root=root)
     assert est["batch"]["approvals_needed"] == [3, 5]
     text = "\n".join(estimate.lines(est))
     assert "approvals  ranks 3, 5 need a signature (knight approve --plan signs them in one batch)" in text
@@ -813,7 +953,7 @@ def test_a_missing_catalog_is_refused(tmp_path):
 
 def test_a_candidate_with_no_usable_profile_is_refused():
     with pytest.raises(estimate.EstimateError, match="rank 3 identity/jwt_tool/live"):
-        estimate.summarize(doc_with([JWT_LIVE]))
+        estimate.summarize(doc_with([JWT_BARE]))
     with pytest.raises(estimate.EstimateError, match="rank 1 scout/nmap/-/juice-shop.lab.test: port_profile 'top9'"):
         estimate.summarize(doc_with([candidate(1, "scout", "nmap", {"port_profile": "top9"})]))
 
@@ -1341,3 +1481,14 @@ def test_a_replay_call_with_a_control_send_counts_it_as_one_more_request():
     assert [j["requests"] for j in one["jobs"]] == [4]
     with pytest.raises(estimate.EstimateError, match="controls 2 is not a whole number from 0 to 1"):
         estimate.summarize(doc_with([candidate(1, "web", "replay", asked | {"controls": 2}, "request")]))
+
+
+def test_a_call_with_no_network_is_estimated_at_no_request_and_no_pace():
+    # jwt_tool offline sends nothing, so its floor is 0 and the pace of a rate spans nothing. Failed before:
+    # no offline profile, and (0 - 1) // rate is one second under none.
+    est = estimate.summarize(doc_with([NMAP, JWT_OFFLINE]))
+    job = next(j for j in est["jobs"] if j["rank"] == 3)
+    assert (job["requests"], job["requests_bound"], job["seconds"], job["bytes_out_max"]) == (0, "at_least", 0, None)
+    assert est["batch"]["targets"][TARGET]["requests"] == 100
+    alone = estimate.summarize(doc_with([JWT_OFFLINE]))["batch"]
+    assert (alone["seconds_at_least"], alone["seconds_likely"], alone["approvals_needed"]) == (0, 0, [])

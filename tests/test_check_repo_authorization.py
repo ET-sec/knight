@@ -139,12 +139,13 @@ def test_doh_never_calls_create_default_context(check, call):
 # Each test below failed before scripts/check_repo.py check_tool_trust: no tool folder held cacert.pem, and nothing read
 # a tool folder for a check turned off.
 
-TOOL_FOLDERS = ("agent-scan", "browser-signin", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin", "smugglex", "wcvs")
+TOOL_FOLDERS = ("agent-scan", "caldera-import", "browser-signin", "canary", "garak", "github-org", "jwt_tool", "mcp-call", "mcpfuzz", "pyrit", "signin", "smugglex", "wcvs")
 
 
 @pytest.fixture
 def tools(check):
-    for name in (*map(layout.place, TOOL_FOLDERS), "profiles"):
+    # invoke-atomic/ too: its profile takes a credential over SSH, and the check reads its entry point.
+    for name in (*map(layout.place, (*TOOL_FOLDERS, "invoke-atomic")), "profiles"):
         shutil.copytree(REPO / name, check.root / name)
         gitrepo.stage(check.root, name)
     return check
@@ -423,7 +424,8 @@ def test_only_the_checked_fetch_of_an_unsigned_tool_in_a_stage_before_the_last_m
     gitrepo.stage(tools.root, name)
     errors = _errors(tools, "check_tool_trust")
     assert any(e.startswith(f"{name}:{at + 1}: ADD can fetch a file") for e in errors) is not taken, errors
-    assert not taken or errors == []
+    # The form is taken there; that the folder's lock pins the file is asked beside it, and no lock pins this one.
+    assert not taken or errors == [f"{name}: ADD fetches https://example.com/tool.tar.gz with a SHA-256 no artifact of containers/{folder}/tool.lock pins for that address"]
 
 
 # Each of these was taken, and each brings a fetched file into the image past the one COPY the check reads.
@@ -751,3 +753,197 @@ def test_a_write_after_the_build_check_other_than_a_copy_by_name_is_refused(tool
     n = len(dockerfile.read_text(encoding="utf-8").splitlines())
     errors = _errors(tools, "check_tool_trust")
     assert any(e.startswith(f"containers/garak/Dockerfile:{n}: ") and said in e for e in errors), errors
+
+
+
+# --- A credential over SSH -------------------------------------------
+# A profile that takes a credential builds from a TOOL_TRUST_FOLDERS folder, whose client checks a certificate, or from
+# an SSH_TRUST_FOLDERS one, whose entry point sets every strict session option and whose profile passes the signed host
+# key in every template. Failed before the fix: the invoke-atomic profile was refused as building from no TLS folder.
+
+def test_a_credential_over_ssh_needs_the_signed_host_key_and_every_strict_option(tools):
+    assert tools.mod.SSH_TRUST_FOLDERS == {"invoke-atomic": "run.ps1"}
+    assert _errors(tools, "check_tool_trust") == []
+    prof = tools.root / "profiles" / "emulate" / "invoke-atomic.run.yaml"
+    kept = prof.read_text(encoding="utf-8")
+    prof.write_text(kept.replace(', -HostPublic, "{emulate.ssh_host}"', "", 1), encoding="utf-8")
+    gitrepo.stage(tools.root, "profiles")
+    errors = _errors(tools, "check_tool_trust")
+    assert len(errors) == 1 and "does not pass {emulate.ssh_host}, the signed host key" in errors[0], errors
+    prof.write_text(kept, encoding="utf-8")
+    gitrepo.stage(tools.root, "profiles")
+    entry = tools.root / "containers/invoke-atomic" / "run.ps1"
+    text = entry.read_text(encoding="utf-8")
+    for option in tools.mod.SSH_TRUST_OPTIONS:
+        # An option dropped from the code, or left only in a comment, is refused by name, and so is one put in its place.
+        entry.write_text(text.replace(option, "Unset = 'x'", 1) + f"# {option}\n", encoding="utf-8")
+        gitrepo.stage(tools.root, "containers/invoke-atomic")
+        assert _errors(tools, "check_tool_trust") == [
+            f"containers/invoke-atomic/run.ps1: its SSH session does not set {option}, so it could trust another host key, use "
+            "another identity or an agent, or forward to the host",
+            "containers/invoke-atomic/run.ps1: its SSH session sets Unset = 'x', which is not one of SSH_TRUST_OPTIONS"], option
+    entry.write_text(text, encoding="utf-8")
+    gitrepo.stage(tools.root, "containers/invoke-atomic")
+    assert _errors(tools, "check_tool_trust") == []
+
+
+# The options are read from the one $Ssh block item by item, so an option
+# kept in a trailing comment or a string elsewhere, a later line that changes $Ssh, a block comment, a second session or
+# one without -Options $Ssh, and the host key slot anywhere but after -HostPublic are each refused. Each failed before
+# the fix, whose check searched the whole file's code lines for the option text.
+SSH_BEFORE_SESSION = "    try {\n        $Session = New-PSSession"
+SSH_NAMED_AGAIN = ("containers/invoke-atomic/run.ps1: names Ssh 3 times where its one block and the session's -Options $Ssh are the two "
+                   "allowed, so the options read may not be the ones the session takes")
+SSH_ANOTHER_CALL = ("containers/invoke-atomic/run.ps1: names a host for a call 2 times where its one session's -HostName is allowed, so another call "
+                    "could reach a host with none of the options read")
+SSH_ENTRY_EDITS = [
+    ("BatchMode = 'yes'; IdentitiesOnly = 'yes'", "BatchMode = 'no' # BatchMode = 'yes'\n        IdentitiesOnly = 'yes'",
+     "containers/invoke-atomic/run.ps1: its SSH session does not set BatchMode = 'yes', so it could trust another host key, use "
+     "another identity or an agent, or forward to the host"),
+    ("    try {\n        $Session = New-PSSession", "    $Ssh.StrictHostKeyChecking = 'no'\n    try {\n        $Session = New-PSSession",
+     "containers/invoke-atomic/run.ps1: changes $Ssh after it is set, or holds a block comment, so the options read are not the "
+     "ones the session takes"),
+    ("    try {\n        $Session = New-PSSession", "    <# a note #>\n    try {\n        $Session = New-PSSession",
+     "containers/invoke-atomic/run.ps1: changes $Ssh after it is set, or holds a block comment, so the options read are not the "
+     "ones the session takes"),
+    (" -KeyFilePath $KeyPath -Options $Ssh", " -KeyFilePath $KeyPath",
+     "containers/invoke-atomic/run.ps1: opens 1 sessions where one, passing -Options $Ssh, is allowed"),
+    ("    $Code = 0\n", "    $Code = 0\n    $Other = New-PSSession -HostName $HostName -Options $Ssh\n",
+     "containers/invoke-atomic/run.ps1: opens 2 sessions where one, passing -Options $Ssh, is allowed"),
+    ("    $Ssh = @{\n", "    $Ssh = @{}\n    $Ssh = @{\n",
+     "containers/invoke-atomic/run.ps1: sets $Ssh other than once, as one `$Ssh = @{` block, so its session options cannot be read"),
+    # Each of these passed before, when the check looked for `$Ssh.` and `$Ssh[` alone.
+    *[(SSH_BEFORE_SESSION, f"    {edit}\n{SSH_BEFORE_SESSION}", SSH_NAMED_AGAIN) for edit in (
+        "$Ssh += @{ ProxyCommand = 'x' }", "${Ssh}.StrictHostKeyChecking = 'no'", "${Ssh} = @{}",
+        "Set-Variable -Name Ssh -Value @{}", "$Copy = $Ssh; $Copy.StrictHostKeyChecking = 'no'", "$script:Ssh = @{}")],
+    ("    $Code = 0\n", "    $Code = 0\n    Invoke-Command -HostName $HostName -ScriptBlock { id }\n", SSH_ANOTHER_CALL),
+    ("    $Code = 0\n", "    $Code = 0\n    Enter-PSSession -HostName $HostName\n", SSH_ANOTHER_CALL),
+    ("    $Code = 0\n", "    $Code = 0\n    Enter-PSSession -H $HostName\n", SSH_ANOTHER_CALL),
+    ("    $Code = 0\n", "    $Code = 0\n    Invoke-Command -SSHConnection @{ HostName = $HostName } -ScriptBlock { id }\n",
+     SSH_ANOTHER_CALL.replace("2 times", "3 times")),
+    # A splat passes a parameter with no dash: each of these passed before.
+    ("    $Code = 0\n", "    $Code = 0\n    $P = @{ HostName = $HostName; ScriptBlock = { id } }; Invoke-Command @P\n", SSH_ANOTHER_CALL),
+    ("    $Code = 0\n", "    $Code = 0\n    $P = @{}; $P['HostName'] = $HostName; Invoke-Command @P\n", SSH_ANOTHER_CALL),
+    ("    $Code = 0\n", "    $Code = 0\n    $P = @{}; $P.HostName = $HostName; Invoke-Command @P\n", SSH_ANOTHER_CALL),
+    ("    $Code = 0\n", "    $Code = 0\n    $Other = new-pssession -HostName $HostName -Options $Ssh\n",
+     "containers/invoke-atomic/run.ps1: opens 2 sessions where one, passing -Options $Ssh, is allowed"),
+    ("ForwardX11 = 'no'; ", "ForwardX11 = 'no'; ProxyCommand = 'x'; ",
+     "containers/invoke-atomic/run.ps1: its SSH session sets ProxyCommand = 'x', which is not one of SSH_TRUST_OPTIONS"),
+]
+
+
+@pytest.mark.parametrize("old, new, error", SSH_ENTRY_EDITS)
+def test_ssh_options_count_only_as_items_of_the_one_block_the_one_session_takes(tools, old, new, error):
+    entry = tools.root / "containers/invoke-atomic" / "run.ps1"
+    text = entry.read_text(encoding="utf-8")
+    assert text.count(old) == 1, old
+    entry.write_text(text.replace(old, new, 1), encoding="utf-8")
+    gitrepo.stage(tools.root, "containers/invoke-atomic")
+    assert error in _errors(tools, "check_tool_trust")
+
+
+def test_the_signed_host_key_counts_only_as_the_value_of_host_public(tools):
+    prof = tools.root / "profiles" / "emulate" / "invoke-atomic.run.yaml"
+    kept = prof.read_text(encoding="utf-8")
+    moved = kept.replace('-HostPublic, "{emulate.ssh_host}", -Technique, "{atomic.technique}"',
+                         '-HostPublic, "{atomic.technique}", -Technique, "{emulate.ssh_host}"', 1)
+    assert moved != kept
+    prof.write_text(moved, encoding="utf-8")
+    gitrepo.stage(tools.root, "profiles")
+    errors = _errors(tools, "check_tool_trust")
+    assert any("as -HostPublic in every argument template" in e for e in errors), errors
+
+
+# --- A trust folder's one checked fetch -------------------------------
+# jwt_tool builds on eleven ADD lines that supply holds to its tool.lock. The trust check now takes an ADD
+# in a trust folder only as supply's own checked fetch, read by supply's own reader: of CHECKED_ADD's form, fetching what
+# the folder's lock pins, writing outside /opt/knight under no bundle or group order name, before the bundle's copy line,
+# in a folder whose RUN lines fetch nothing and that takes no parser directive. Every other ADD keeps the plain
+# refusal. Failed before the change: each of jwt_tool's eleven ADD lines was refused.
+UNPINNED = "https://files.pythonhosted.org/packages/00/00/extra-1.0.tar.gz"
+
+
+def _jwt_dockerfile(tools, edit):
+    """jwt_tool's Dockerfile in the copy with `edit` applied to its list of lines, written and staged: the new lines."""
+    path = tools.root / "containers/jwt_tool" / "Dockerfile"
+    lines = edit(path.read_text(encoding="utf-8").splitlines())
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    gitrepo.stage(tools.root, "containers/jwt_tool/Dockerfile")
+    return lines
+
+
+def _before_bundle(line):
+    """An edit that puts `line` just before the bundle's copy line."""
+    return lambda lines: [*lines[:lines.index(TOOL_BUNDLE_COPY)], line, *lines[lines.index(TOOL_BUNDLE_COPY):]]
+
+
+def _first_add_to(dest):
+    """An edit that sends the first ADD line's file to `dest` instead, so the lock still sees each artifact once."""
+    def edit(lines):
+        n = next(i for i, line in enumerate(lines) if line.startswith("ADD "))
+        return [*lines[:n], lines[n].rsplit(" ", 1)[0] + f" {dest}", *lines[n + 1:]]
+    return edit
+
+
+def _first_add_after_bundle(lines):
+    n = next(i for i, line in enumerate(lines) if line.startswith("ADD "))
+    rest = [*lines[:n], *lines[n + 1:]]
+    at = rest.index(TOOL_BUNDLE_COPY) + 1
+    return [*rest[:at], lines[n], *rest[at:]]
+
+
+TOOL_BUNDLE_COPY = "COPY cacert.pem /opt/knight/cacert.pem"
+
+
+def test_jwt_tools_eleven_checked_add_lines_pass_the_trust_check(tools):
+    lines = (tools.root / "containers/jwt_tool" / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    adds = [line for line in lines if line.startswith("ADD ")]
+    assert len(adds) == 11 and all(tools.mod.supply.CHECKED_ADD.fullmatch(line) for line in adds), adds
+    assert tools.mod.TOOL_BUNDLE_COPY == TOOL_BUNDLE_COPY
+    assert _errors(tools, "check_tool_trust") == []
+
+
+@pytest.mark.parametrize("edit, said, at_line", [
+    # (1) Not of supply's checked form: no SHA-256 for the build to check the bytes against.
+    (_before_bundle(f"ADD {UNPINNED} /tmp/wheels/extra-1.0.tar.gz"), "ADD can fetch a file or unpack an archive", True),
+    # (1) Of the form, but no artifact of the folder's lock pins the address and hash: supply's own words.
+    (_before_bundle(f"ADD --checksum=sha256:{'0' * 64} {UNPINNED} /tmp/wheels/extra-1.0.tar.gz"),
+     f"ADD fetches {UNPINNED} with a SHA-256 no artifact of containers/jwt_tool/tool.lock pins", False),
+    # (2) Into /opt/knight, by name and by a folder destination whose file takes the address's last part.
+    (_first_add_to("/opt/knight/jwt_tool.tar.gz"), "ADD writes /opt/knight/jwt_tool.tar.gz, under /opt/knight", True),
+    # Two leading slashes name the same place to Docker, and posixpath.normpath keeps them.
+    (_first_add_to("//opt/knight/jwt_tool.tar.gz"), "ADD writes /opt/knight/jwt_tool.tar.gz, under /opt/knight", True),
+    (_first_add_to("//opt/knight/"), "ADD writes /opt/knight/3bc7407cf2222d6a821dcc19c776e5a1b1cb9a9b.tar.gz, under /opt/knight", True),
+    (_first_add_to("/opt/knight/"), "ADD writes /opt/knight/3bc7407cf2222d6a821dcc19c776e5a1b1cb9a9b.tar.gz, under /opt/knight", True),
+    # (2) Named as the bundle or the group order, outside /opt/knight too.
+    (_first_add_to("/tmp/src/cacert.pem"), "ADD writes /tmp/src/cacert.pem, a file named as the bundle or the group order", True),
+    (_first_add_to("/tmp/openssl.cnf"), "ADD writes /tmp/openssl.cnf, a file named as the bundle or the group order", True),
+    # (3) After the bundle's copy line.
+    (_first_add_after_bundle, "ADD comes after the bundle's copy line", True),
+    # (4) A RUN line that fetches, and a parser directive, take the carve out away from every ADD of the folder.
+    (_before_bundle("RUN --network=none curl -o /tmp/x.tgz http://192.0.2.1/x.tgz"), "RUN fetches during the build", False),
+    (lambda lines: ["# syntax=docker/dockerfile:1", *lines], "containers/jwt_tool/Dockerfile:1: a parser directive", False),
+])
+def test_a_trust_folder_add_outside_its_one_checked_fetch_is_refused(tools, edit, said, at_line):
+    lines = _jwt_dockerfile(tools, edit)
+    errors = _errors(tools, "check_tool_trust")
+    assert any(said in e for e in errors), errors
+    if at_line:
+        # The refusal names the line of the ADD it judges.
+        n = next(i for i, line in enumerate(lines, start=1) if line.startswith("ADD ") and any(
+            e.startswith(f"containers/jwt_tool/Dockerfile:{i}: ") and said in e for e in errors))
+        assert lines[n - 1].startswith("ADD "), n
+    else:
+        # A fault of the folder refuses each of its ADD lines in the plain refusal's words.
+        refused = [e for e in errors if "ADD can fetch a file or unpack an archive" in e]
+        assert len(refused) == sum(line.startswith("ADD ") for line in lines), errors
+
+
+def test_an_add_of_the_checked_form_in_another_trust_folder_keeps_ruling_955s_refusal(tools):
+    # garak's lock is pypi_hash, not the kind whose build fetches by checked ADD lines, so a checked line is refused
+    # there as every ADD was before.
+    line = f"ADD --checksum=sha256:{'0' * 64} {UNPINNED} /tmp/extra-1.0.tar.gz"
+    n = _append(tools, "containers/garak/Dockerfile", line)
+    assert '"kind":"pypi_hash"' in (tools.root / "containers/garak" / "tool.lock").read_text(encoding="utf-8")
+    errors = _errors(tools, "check_tool_trust")
+    assert f"containers/garak/Dockerfile:{n}: ADD can fetch a file or unpack an archive into the image; a tool folder copies each file by name with COPY" in errors, errors

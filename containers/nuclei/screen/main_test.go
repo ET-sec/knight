@@ -26,7 +26,7 @@ func write(t *testing.T, path, text string) {
 	}
 }
 
-// root is a templates root with one passing template in its set, and each file of extra at its path under the root.
+// root is a templates root with one passing template in each set, and each file of extra at its path under the root.
 func root(t *testing.T, extra map[string]string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -39,13 +39,13 @@ func root(t *testing.T, extra map[string]string) string {
 	return dir
 }
 
-func TestARootOfItsOnePassingSetPasses(t *testing.T) {
-	if got := problems(root(t, map[string]string{"detect/helpers/wordlists/ok.txt": "one\n"})); len(got) != 0 {
+func TestARootOfThreePassingSetsPasses(t *testing.T) {
+	if got := problems(root(t, map[string]string{"kev-verify/helpers/wordlists/ok.txt": "one\n"})); len(got) != 0 {
 		t.Fatalf("problems %q", got)
 	}
 }
 
-// The set the image bakes, Knight's own six in detect/knight/ among them, as the build's screen step reads them.
+// The sets the image bakes, Knight's own six in detect/knight/ among them, as the build's screen step reads them.
 func TestTheImagesOwnSetsPass(t *testing.T) {
 	dir := filepath.Join("..", "templates")
 	entries, err := os.ReadDir(dir)
@@ -56,7 +56,7 @@ func TestTheImagesOwnSetsPass(t *testing.T) {
 	for _, entry := range entries {
 		names = append(names, entry.Name())
 	}
-	if want := []string{"detect"}; !slices.Equal(names, want) {
+	if want := []string{"default-logins", "detect", "kev-verify"}; !slices.Equal(names, want) {
 		t.Fatalf("the templates root holds %q, not %q", names, want)
 	}
 	knight, err := filepath.Glob(filepath.Join(dir, "detect", "knight", "*.yaml"))
@@ -68,22 +68,22 @@ func TestTheImagesOwnSetsPass(t *testing.T) {
 	}
 }
 
-// Each case is one template in detect, and the screen names the problem given. A screen that
+// Each case is one template in kev-verify, and the screen names the problem given. A screen that
 // reads lines alone passes them all.
 func TestATemplateNucleiMustNotLoadHereIsRefused(t *testing.T) {
 	block := func(key string) string {
-		return "detect/bad.yaml: a " + key + " block, which this image does not run"
+		return "kev-verify/bad.yaml: a " + key + " block, which this image does not run"
 	}
 	cases := []struct{ name, text, want string }{
-		// Blocks and keys that are no plain request.
+		// The first set's cases.
 		{"javascript alone", "id: x\njavascript:\n  - code: 'x'\n", block("javascript")},
 		{"code alone", "id: x\ncode:\n  - engine: [sh]\n", block("code")},
 		{"headless alone", "id: x\nheadless:\n  - steps: []\n", block("headless")},
 		{"file alone", "id: x\nfile:\n  - extensions: [all]\n", block("file")},
 		{"fuzzing", httpTemplate + "    fuzzing:\n      - part: query\n",
-			"detect/bad.yaml: a fuzzing section, nuclei's DAST mode, which this image does not run"},
+			"kev-verify/bad.yaml: a fuzzing section, nuclei's DAST mode, which this image does not run"},
 		{"interactsh", strings.Replace(httpTemplate, "/login", "/login?x={{interactsh-url}}", 1),
-			"detect/bad.yaml: an interactsh address, an out-of-band callback this image does not make"},
+			"kev-verify/bad.yaml: an interactsh address, an out-of-band callback this image does not make"},
 		{"flow", "id: x\nflow: http(1)\n" + httpBody, block("flow")},
 		// Forms a reader of lines missed and nuclei's YAML reader takes as the block.
 		{"double quoted key", "id: x\n\"javascript\":\n  - code: 'x'\n" + httpBody, block("javascript")},
@@ -94,52 +94,52 @@ func TestATemplateNucleiMustNotLoadHereIsRefused(t *testing.T) {
 		{"merge key", "id: x\ninfo:\n  name: x\n  severity: info\n  metadata: &more\n    tcp:\n      - inputs: [{data: x}]\n<<: *more\n" +
 			"http:\n  - method: GET\n    path:\n      - '{{BaseURL}}/'\n", block("tcp")},
 		{"fuzzing first in its request", "id: x\nhttp:\n  - fuzzing:\n      - part: query\n    method: GET\n    path:\n      - '{{BaseURL}}/'\n",
-			"detect/bad.yaml: a fuzzing section, nuclei's DAST mode, which this image does not run"},
+			"kev-verify/bad.yaml: a fuzzing section, nuclei's DAST mode, which this image does not run"},
 		{"fuzzing quoted", httpTemplate + "    \"fuzzing\":\n      - part: query\n",
-			"detect/bad.yaml: a fuzzing section, nuclei's DAST mode, which this image does not run"},
+			"kev-verify/bad.yaml: a fuzzing section, nuclei's DAST mode, which this image does not run"},
 		// No protocol block, a missing wordlist, interactsh in capitals.
-		{"no protocol block", "id: x\ninfo:\n  name: x\n  severity: info\n", "detect/bad.yaml: its one protocol block is not http"},
+		{"no protocol block", "id: x\ninfo:\n  name: x\n  severity: info\n", "kev-verify/bad.yaml: its one protocol block is not http"},
 		{"a missing wordlist", httpTemplate + "    payloads:\n      word: helpers/wordlists/missing.txt\n",
-			"detect/bad.yaml: names helpers/wordlists/missing.txt, which its set folder does not hold"},
+			"kev-verify/bad.yaml: names helpers/wordlists/missing.txt, which its set folder does not hold"},
 		{"interactsh in capitals", strings.Replace(httpTemplate, "/login", "/login?x={{INTERACTSH-URL}}", 1),
-			"detect/bad.yaml: an interactsh address, an out-of-band callback this image does not make"},
+			"kev-verify/bad.yaml: an interactsh address, an out-of-band callback this image does not make"},
 		// Read as nuclei reads it: one YAML document, a mapping of known keys.
 		{"nuclei's older name for http", "id: x\nrequests:\n  - method: GET\n    path:\n      - '{{BaseURL}}/'\n",
-			"detect/bad.yaml: a top-level key requests, which the screen does not allow"},
-		{"an unknown top-level key", httpTemplate + "variables:\n  a: b\n", "detect/bad.yaml: a top-level key variables, which the screen does not allow"},
-		{"an unknown request key", httpTemplate + "    host-redirects: true\n", "detect/bad.yaml: a request key host-redirects, which the screen does not allow"},
-		{"two documents", httpTemplate + "---\n" + httpTemplate, "detect/bad.yaml: holds more than one YAML document"},
-		{"no document", "# nothing\n", "detect/bad.yaml: holds no YAML document"},
-		{"a key twice", httpTemplate + "id: y\n", "detect/bad.yaml: cannot be read as a YAML mapping"},
-		{"not a mapping", "- id\n- http\n", "detect/bad.yaml: cannot be read as a YAML mapping"},
-		{"http not a list of requests", "id: x\nhttp: GET\n", "detect/bad.yaml: its http block is not a list of requests"},
+			"kev-verify/bad.yaml: a top-level key requests, which the screen does not allow"},
+		{"an unknown top-level key", httpTemplate + "variables:\n  a: b\n", "kev-verify/bad.yaml: a top-level key variables, which the screen does not allow"},
+		{"an unknown request key", httpTemplate + "    host-redirects: true\n", "kev-verify/bad.yaml: a request key host-redirects, which the screen does not allow"},
+		{"two documents", httpTemplate + "---\n" + httpTemplate, "kev-verify/bad.yaml: holds more than one YAML document"},
+		{"no document", "# nothing\n", "kev-verify/bad.yaml: holds no YAML document"},
+		{"a key twice", httpTemplate + "id: y\n", "kev-verify/bad.yaml: cannot be read as a YAML mapping"},
+		{"not a mapping", "- id\n- http\n", "kev-verify/bad.yaml: cannot be read as a YAML mapping"},
+		{"http not a list of requests", "id: x\nhttp: GET\n", "kev-verify/bad.yaml: its http block is not a list of requests"},
 		// Where a request goes: the target alone, asked by path.
-		{"redirects followed", httpTemplate + "    redirects: true\n", "detect/bad.yaml: a request that follows redirects"},
+		{"redirects followed", httpTemplate + "    redirects: true\n", "kev-verify/bad.yaml: a request that follows redirects"},
 		{"a path to another host", strings.Replace(httpTemplate, "'{{BaseURL}}/login'", "'http://other.example/login'", 1),
-			"detect/bad.yaml: a path that does not start at {{BaseURL}} or {{RootURL}}"},
+			"kev-verify/bad.yaml: a path that does not start at {{BaseURL}} or {{RootURL}}"},
 		{"another host after the base, as a userinfo", strings.Replace(httpTemplate, "'{{BaseURL}}/login'", "'{{BaseURL}}@other.example/login'", 1),
-			"detect/bad.yaml: a path that does not start at {{BaseURL}} or {{RootURL}}"},
+			"kev-verify/bad.yaml: a path that does not start at {{BaseURL}} or {{RootURL}}"},
 		{"a raw request to another host", "id: x\nhttp:\n  - raw:\n      - |\n        GET http://other.example/ HTTP/1.1\n        Host: {{Hostname}}\n",
-			"detect/bad.yaml: a raw request that does not ask a path on the target"},
+			"kev-verify/bad.yaml: a raw request that does not ask a path on the target"},
 		{"a raw annotation", "id: x\nhttp:\n  - raw:\n      - |\n        @Host: https://other.example:443\n        GET / HTTP/1.1\n        Host: {{Hostname}}\n",
-			"detect/bad.yaml: a raw request with an annotation line"},
+			"kev-verify/bad.yaml: a raw request with an annotation line"},
 		{"a raw request's Host", "id: x\nhttp:\n  - raw:\n      - |\n        GET / HTTP/1.1\n        Host: other.example\n",
-			"detect/bad.yaml: a raw request whose Host line is not Host: {{Hostname}}"},
+			"kev-verify/bad.yaml: a raw request whose Host line is not Host: {{Hostname}}"},
 		{"a payload file not a wordlist", httpTemplate + "    payloads:\n      user: /etc/passwd\n",
-			"detect/bad.yaml: a payload that is neither a list nor a wordlist of its set under helpers/wordlists/"},
+			"kev-verify/bad.yaml: a payload that is neither a list nor a wordlist of its set under helpers/wordlists/"},
 		// nuclei v3.11.1 gives a request's payloads the last word over the variables it makes from the target
 		// (build_request.go's finalVars), so a payload named BaseURL puts another host where the path names the target.
 		{"a payload in the target's place", httpTemplate + "    payloads:\n      BaseURL:\n        - http://other.example\n",
-			"detect/bad.yaml: a payload named BaseURL, a variable nuclei makes from the target, whose place it would take"},
+			"kev-verify/bad.yaml: a payload named BaseURL, a variable nuclei makes from the target, whose place it would take"},
 		// nuclei looks a variable up by its exact name, so this one would take no place; the screen refuses it in any case,
 		// as it does interactsh.
 		{"a payload named for nuclei's Hostname in another case", "id: x\nhttp:\n  - raw:\n      - |\n        GET / HTTP/1.1\n" +
 			"        Host: {{Hostname}}\n    payloads:\n      hostname:\n        - other.example\n",
-			"detect/bad.yaml: a payload named hostname, a variable nuclei makes from the target, whose place it would take"},
+			"kev-verify/bad.yaml: a payload named hostname, a variable nuclei makes from the target, whose place it would take"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := problems(root(t, map[string]string{"detect/bad.yaml": c.text})); !slices.Contains(got, c.want) {
+			if got := problems(root(t, map[string]string{"kev-verify/bad.yaml": c.text})); !slices.Contains(got, c.want) {
 				t.Fatalf("want %q among %q", c.want, got)
 			}
 		})
@@ -151,23 +151,17 @@ func TestATemplateNucleiMustNotLoadHereIsRefused(t *testing.T) {
 func TestEachRefusedBlockBesideAnHTTPBlockIsRefused(t *testing.T) {
 	for _, key := range []string{"javascript", "code", "headless", "file", "flow", "workflows", "self-contained", "dns", "tcp",
 		"network", "ssl", "websocket", "whois"} {
-		got := problems(root(t, map[string]string{"detect/bad.yaml": httpTemplate + key + ": x\n"}))
-		want := "detect/bad.yaml: a " + key + " block, which this image does not run"
+		got := problems(root(t, map[string]string{"kev-verify/bad.yaml": httpTemplate + key + ": x\n"}))
+		want := "kev-verify/bad.yaml: a " + key + " block, which this image does not run"
 		if !slices.Equal(got, []string{want}) {
 			t.Errorf("%s: want %q alone, got %q", key, want, got)
 		}
 	}
 }
 
-func TestTheRootHoldsTheOneSetAndItHoldsATemplate(t *testing.T) {
+func TestTheRootHoldsTheThreeSetsAndEachHoldsATemplate(t *testing.T) {
 	dir := root(t, map[string]string{"dast/ok.yaml": httpTemplate})
-	want := "the templates root holds dast, detect, not the one set detect"
-	if got := problems(dir); !slices.Equal(got, []string{want}) {
-		t.Fatalf("got %q", got)
-	}
-	// The two sets that do more than look have no place in this image, whatever their templates do.
-	dir = root(t, map[string]string{"default-logins/ok.yaml": httpTemplate, "kev-verify/ok.yaml": httpTemplate})
-	want = "the templates root holds default-logins, detect, kev-verify, not the one set detect"
+	want := "the templates root holds dast, default-logins, detect, kev-verify, not the three sets detect, default-logins, kev-verify"
 	if got := problems(dir); !slices.Equal(got, []string{want}) {
 		t.Fatalf("got %q", got)
 	}
@@ -181,11 +175,11 @@ func TestTheRootHoldsTheOneSetAndItHoldsATemplate(t *testing.T) {
 }
 
 // nuclei loads a .json template as well as a .yaml one, and the screen reads only .yaml files, so a file of any other
-// kind in a set fails the build; a wordlist under helpers/wordlists/ passes.
+// kind in a set fails the build; a wordlist under helpers/wordlists/ passes, as kev-verify's does.
 func TestAnyFileOfASetButItsTemplatesAndTheirWordlistsIsRefused(t *testing.T) {
 	for _, name := range []string{"x.json", "x.yml", "README.md", "helpers/wordlists/x.json", "helpers/other/x.txt"} {
-		dir := root(t, map[string]string{"detect/helpers/wordlists/ok.txt": "one\n", "detect/" + name: "{\"id\": \"x\", \"code\": [{\"engine\": [\"sh\"]}]}\n"})
-		want := "detect/" + name + ": neither a .yaml template the screen reads nor a wordlist under helpers/wordlists/"
+		dir := root(t, map[string]string{"kev-verify/helpers/wordlists/ok.txt": "one\n", "kev-verify/" + name: "{\"id\": \"x\", \"code\": [{\"engine\": [\"sh\"]}]}\n"})
+		want := "kev-verify/" + name + ": neither a .yaml template the screen reads nor a wordlist under helpers/wordlists/"
 		if got := problems(dir); !slices.Equal(got, []string{want}) {
 			t.Errorf("%s: want %q alone, got %q", name, want, got)
 		}
@@ -194,10 +188,10 @@ func TestAnyFileOfASetButItsTemplatesAndTheirWordlistsIsRefused(t *testing.T) {
 
 func TestALinkInASetIsRefused(t *testing.T) {
 	dir := root(t, nil)
-	if err := os.Symlink(filepath.Join(dir, "detect", "ok.yaml"), filepath.Join(dir, "detect", "linked.yaml")); err != nil {
+	if err := os.Symlink(filepath.Join(dir, "detect", "ok.yaml"), filepath.Join(dir, "kev-verify", "linked.yaml")); err != nil {
 		t.Fatal(err)
 	}
-	if got := problems(dir); !slices.Equal(got, []string{"detect/linked.yaml: a link, which the screen does not follow"}) {
+	if got := problems(dir); !slices.Equal(got, []string{"kev-verify/linked.yaml: a link, which the screen does not follow"}) {
 		t.Fatalf("got %q", got)
 	}
 }
@@ -210,7 +204,7 @@ func TestALinkInASetIsRefused(t *testing.T) {
 // a raw line that starts with @, a carriage return that ends no line, and an include directive. Each failed on the
 // screen before this commit.
 func TestARequestNucleiWouldRenderElsewhereIsRefused(t *testing.T) {
-	const bad = "detect/bad.yaml: "
+	const bad = "kev-verify/bad.yaml: "
 	const raw = "id: x\nhttp:\n  - raw:\n      - |\n        POST / HTTP/1.1\n        Host: {{Hostname}}\n\n"
 	annotation := bad + "names @Host or @tls-sni, an annotation nuclei reads from the request it renders"
 	renders := func(expression string) string {
@@ -271,7 +265,7 @@ func TestARequestNucleiWouldRenderElsewhereIsRefused(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := problems(root(t, map[string]string{"detect/bad.yaml": c.text})); !slices.Contains(got, c.want) {
+			if got := problems(root(t, map[string]string{"kev-verify/bad.yaml": c.text})); !slices.Contains(got, c.want) {
 				t.Fatalf("want %q among %q", c.want, got)
 			}
 		})
@@ -282,8 +276,8 @@ func TestARequestNucleiWouldRenderElsewhereIsRefused(t *testing.T) {
 func TestARequestLineWithAColonAfterAValueIsNoHeader(t *testing.T) {
 	text := "id: x\nhttp:\n  - raw:\n      - |\n        GET /a/{{p}}:b HTTP/1.1\n        Host: {{Hostname}}\n    payloads:\n      p:\n        - x\n"
 	// The one problem is the second half's (effect.go), asked only of a template the first half passes.
-	want := "detect/ok2.yaml: the screen cannot tell what it does to the target, so it is refused: a request that tries values from a list"
-	if got := problems(root(t, map[string]string{"detect/ok2.yaml": text})); !slices.Equal(got, []string{want}) {
+	want := "kev-verify/ok2.yaml: the screen cannot tell what it does to the target, so it is refused: a request that tries values from a list"
+	if got := problems(root(t, map[string]string{"kev-verify/ok2.yaml": text})); !slices.Equal(got, []string{want}) {
 		t.Fatalf("problems %q", got)
 	}
 }
@@ -293,9 +287,9 @@ func TestARequestLineWithAColonAfterAValueIsNoHeader(t *testing.T) {
 // refuses nothing.
 func TestTheYAMLFormsTheReadTriedAreRefused(t *testing.T) {
 	block := func(key string) string {
-		return "detect/bad.yaml: a " + key + " block, which this image does not run"
+		return "kev-verify/bad.yaml: a " + key + " block, which this image does not run"
 	}
-	fuzzing := "detect/bad.yaml: a fuzzing section, nuclei's DAST mode, which this image does not run"
+	fuzzing := "kev-verify/bad.yaml: a fuzzing section, nuclei's DAST mode, which this image does not run"
 	cases := []struct{ name, text, want string }{
 		{"a merge key inside a request", "id: x\ninfo:\n  name: x\n  severity: info\n  metadata:\n    extra: &f\n      fuzzing:\n" +
 			"        - part: query\nhttp:\n  - method: GET\n    path:\n      - '{{BaseURL}}/'\n    <<: *f\n", fuzzing},
@@ -308,14 +302,14 @@ func TestTheYAMLFormsTheReadTriedAreRefused(t *testing.T) {
 		{"a str tag on a key", "id: x\n!!str javascript:\n  - code: 'x'\n" + httpBody, block("javascript")},
 		{"a local tag on a key", "id: x\n!x javascript:\n  - code: 'x'\n" + httpBody, block("javascript")},
 		{"a document end, then a block", httpTemplate + "...\njavascript:\n  - code: 'x'\n",
-			"detect/bad.yaml: holds more than one YAML document"},
-		{"a quoted key against a plain one", httpTemplate + "\"id\": y\n", "detect/bad.yaml: cannot be read as a YAML mapping"},
-		{"redirects: yes", httpTemplate + "    redirects: yes\n", "detect/bad.yaml: a request that follows redirects"},
+			"kev-verify/bad.yaml: holds more than one YAML document"},
+		{"a quoted key against a plain one", httpTemplate + "\"id\": y\n", "kev-verify/bad.yaml: cannot be read as a YAML mapping"},
+		{"redirects: yes", httpTemplate + "    redirects: yes\n", "kev-verify/bad.yaml: a request that follows redirects"},
 		{"a byte order mark", "\ufeffid: x\njavascript:\n  - code: 'x'\n" + httpBody, block("javascript")},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := problems(root(t, map[string]string{"detect/bad.yaml": c.text})); !slices.Contains(got, c.want) {
+			if got := problems(root(t, map[string]string{"kev-verify/bad.yaml": c.text})); !slices.Contains(got, c.want) {
 				t.Fatalf("want %q among %q", c.want, got)
 			}
 		})
@@ -328,7 +322,7 @@ func TestTheYAMLFormsTheReadTriedAreRefused(t *testing.T) {
 func TestAWordlistThatWouldChangeTheRequestIsRefused(t *testing.T) {
 	const template = "id: x\nhttp:\n  - raw:\n      - |\n        POST / HTTP/1.1\n        Host: {{Hostname}}\n\n        x={{p}}\n" +
 		"    payloads:\n      p: helpers/wordlists/w.txt\n"
-	const at = "detect/bad.yaml: names helpers/wordlists/w.txt, a wordlist with "
+	const at = "kev-verify/bad.yaml: names helpers/wordlists/w.txt, a wordlist with "
 	for _, c := range []struct{ name, lines, want string }{
 		{"@Host", "ok\n@Host: https://other.example:443\n", at + "@Host or @tls-sni in it"},
 		{"@tls-sni in capitals", "ok\n@TLS-SNI: other.example\n", at + "@Host or @tls-sni in it"},
@@ -336,28 +330,28 @@ func TestAWordlistThatWouldChangeTheRequestIsRefused(t *testing.T) {
 		{"a marker", "{{base64_decode('eA==')}}\n", at + "a {{ or § marker in it, which nuclei evaluates"},
 		{"a § marker", "§token§\n", at + "a {{ or § marker in it, which nuclei evaluates"},
 	} {
-		got := problems(root(t, map[string]string{"detect/bad.yaml": template, "detect/helpers/wordlists/w.txt": c.lines}))
+		got := problems(root(t, map[string]string{"kev-verify/bad.yaml": template, "kev-verify/helpers/wordlists/w.txt": c.lines}))
 		if !slices.Equal(got, []string{c.want}) {
 			t.Errorf("%s: want %q alone, got %q", c.name, c.want, got)
 		}
 	}
-	if got := problems(root(t, map[string]string{"detect/bad.yaml": template, "detect/helpers/wordlists/w.txt": "ok\nx\n"})); !slices.Equal(got, []string{
-		"detect/bad.yaml: it changes something on the target: its request's method is \"POST\"; no set of this image holds one, and " + needs[changes]}) {
+	if got := problems(root(t, map[string]string{"kev-verify/bad.yaml": template, "kev-verify/helpers/wordlists/w.txt": "ok\nx\n"})); !slices.Equal(got, []string{
+		"kev-verify/bad.yaml: it changes something on the target: its request's method is \"POST\"; no set of this image holds one, and " + needs[changes]}) {
 		// The one problem is the second half's (effect.go), asked only of a template the first half passes.
 		t.Errorf("a plain wordlist: got %q", got)
 	}
 	// A wordlist's name behind a YAML escape is in no line of the file's text, and nuclei reads it all the same.
 	escaped := strings.Replace(template, "p: helpers/wordlists/w.txt", "p: \"helpers/\\x77ordlists/w.txt\"", 1)
-	if got := problems(root(t, map[string]string{"detect/bad.yaml": escaped, "detect/helpers/wordlists/w.txt": "ok\n@Host: https://other.example:443\n"})); !slices.Equal(got, []string{at + "@Host or @tls-sni in it"}) {
+	if got := problems(root(t, map[string]string{"kev-verify/bad.yaml": escaped, "kev-verify/helpers/wordlists/w.txt": "ok\n@Host: https://other.example:443\n"})); !slices.Equal(got, []string{at + "@Host or @tls-sni in it"}) {
 		t.Errorf("a wordlist's name behind an escape: got %q", got)
 	}
-	// The same with a wordlist's line @ in place of the list's value. No line or value
+	// The check of the fix, D4: D1 with a wordlist line @ in place of the list value. No line or value
 	// holds @Host alone, and nuclei pastes them into one; the rule that no raw line starts with {{ refuses it.
 	d4 := "id: x\nhttp:\n  - raw:\n      - |\n        POST / HTTP/1.1\n        Host: {{Hostname}}\n\n        {{p}}Host: https://other.example:443\n" +
 		"    payloads:\n      p: helpers/wordlists/w.txt\n"
-	want := "detect/bad.yaml: a raw request with a line that starts with {{ or §, which a value nuclei renders could open"
-	if got := problems(root(t, map[string]string{"detect/bad.yaml": d4, "detect/helpers/wordlists/w.txt": "@\n"})); !slices.Contains(got, want) {
-		t.Errorf("a wordlist's @: want %q among %q", want, got)
+	want := "kev-verify/bad.yaml: a raw request with a line that starts with {{ or §, which a value nuclei renders could open"
+	if got := problems(root(t, map[string]string{"kev-verify/bad.yaml": d4, "kev-verify/helpers/wordlists/w.txt": "@\n"})); !slices.Contains(got, want) {
+		t.Errorf("D4: want %q among %q", want, got)
 	}
 }
 
@@ -369,7 +363,7 @@ func TestTheExitStatusAndOutput(t *testing.T) {
 		t.Fatalf("a passing root: status %d, output %q", status, out.String())
 	}
 	out.Reset()
-	bad := root(t, map[string]string{"detect/bad.yaml": "id: x\njavascript:\n  - code: 'x'\n", "detect/x.json": "{}\n"})
+	bad := root(t, map[string]string{"kev-verify/bad.yaml": "id: x\njavascript:\n  - code: 'x'\n", "kev-verify/x.json": "{}\n"})
 	if status := run([]string{bad}, &out); status != 1 || strings.Count(out.String(), "\n") != len(problems(bad)) || len(problems(bad)) != 3 {
 		t.Fatalf("a failing root: status %d, output %q", status, out.String())
 	}

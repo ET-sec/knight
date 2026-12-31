@@ -176,7 +176,7 @@ def test_one_built_file_copied_out_of_a_python_builder_asks_no_guard(tmp_path, m
 
 
 def test_a_copy_from_the_build_context_after_the_guard_keeps_it(tmp_path, monkeypatch, check_repo):
-    # The eleven images copy their one script after the guard, as here.
+    # The twelve images copy their one script after the guard, as here.
     assert written(tmp_path, monkeypatch, check_repo, f"FROM {D312}\nRUN GUARD\nCOPY --chmod=0555 serve.py /opt/x\n") == []
 
 
@@ -260,10 +260,10 @@ def at(check_repo, folder):
     return folder if folder.startswith("lab/") else check_repo.layout.place(folder)
 
 
-PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "browser", "browser-signin", "canary", "confirm", "crawler", "egress", "garak", "lab/accounts", "lab/agents",
-                 "lab/apishop", "lab/assistant", "lab/botcheck", "lab/counter", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "lab/staging",
+PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "browser", "caldera-import", "browser-signin", "canary", "confirm", "crawler", "directory-paths", "egress", "garak", "github-org", "jwt_tool", "kubescape", "lab/accounts", "lab/agents",
+                 "lab/apishop", "lab/assistant", "lab/capture", "lab/botcheck", "lab/counter", "lab/identity", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "lab/staging",
                  "mcp-call",
-                 "mcpfuzz", "nuclei", "oast", "osint", "param-finder", "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "stealth", "wcvs")
+                 "mcpfuzz", "nuclei", "oast", "oidcflow", "osint", "param-finder", "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "stealth", "wcvs")
 
 
 def test_the_python_images_the_tests_cover_are_the_ones_the_check_finds(check_repo, monkeypatch):
@@ -293,6 +293,9 @@ def test_signin_pins_the_newest_python_base_by_digest(check_repo):
 # by &&. A RUN after this one would have to carry the guard itself.
 # The check of the pinned bundle (scripts/check_repo.py check_tool_trust): it opens the cleanup RUN of each
 # image whose client may speak https, before anything is installed.
+# jwt_tool's own word list, held by its SHA-256 at build, since its offline mode says a key is on it or not.
+JWT_WORDS_CHECK = ('echo "3f41b54f032bddccbb60d04c5a80d8ece778bb9fbec72afbbfb0c5730f2ee62f  /opt/jwt_tool/jwt-common.txt" '
+                   "| /usr/bin/sha256sum -c - && ")
 BUNDLE_CHECK = ('chmod 0444 /opt/knight/cacert.pem && echo "796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe '
                 ' /opt/knight/cacert.pem" | /usr/bin/sha256sum -c - && ')
 # And the check of the group order a Python 3.12 image's openssl.cnf holds.
@@ -303,7 +306,9 @@ BEFORE = {
     # agent-scan installs in an earlier RUN and lays its patch in the next, so its cleanup names the bundle's check
     # again, as the five whose cleanup shares the install's RUN do.
     "agent-scan": BUNDLE_CHECK,
+    "caldera-import": BUNDLE_CHECK,
     "canary": BUNDLE_CHECK,
+    "github-org": BUNDLE_CHECK,
     "mcp-call": BUNDLE_CHECK,
     "mcpfuzz": BUNDLE_CHECK,
     "signin": BUNDLE_CHECK,
@@ -329,6 +334,15 @@ BEFORE = {
     "pyrit": BUNDLE_CHECK + GROUP_CONF_CHECK + "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt && "
              "pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=ecoji --no-build-isolation "
              "--no-deps -r /opt/knight/requirements.txt && python /opt/knight/pipcheck.py && rm /opt/knight/pipcheck.py && ",
+    # jwt_tool's upstream signs nothing (trust kind none), so its one RUN has no network: it unpacks the source archive
+    # and installs the requirements from the files the ADD lines fetched, by hash, once the
+    # bundle its live profile checks certificates against is checked, and holds the archive's word list, which the
+    # offline mode reads, to its hash. Failed before: the build checked no word list.
+    "jwt_tool": "--network=none " + BUNDLE_CHECK + "mkdir -p /opt/jwt_tool && tar -xzf /tmp/src/3bc7407cf2222d6a821dcc19c776e5a1b1cb9a9b.tar.gz "
+                "-C /opt/jwt_tool --strip-components=1 --no-same-owner && " + JWT_WORDS_CHECK + "pip install --no-cache-dir --no-index "
+                "--find-links=/tmp/wheels --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt && "
+                "pip install --no-cache-dir --no-index --find-links=/tmp/wheels --require-hashes --only-binary=:all: "
+                "--no-binary=ratelimit --no-build-isolation -r /opt/knight/requirements.txt && rm -rf /tmp/src /tmp/wheels && ",
 }
 # What runs between the cleanup's reading of the library paths and the rest of it: nothing, or for garak the install of
 # Knight's knight_leak probe, knight_intent probes, knight_suffix buff and knight_brief buff.
@@ -381,11 +395,12 @@ BETWEEN = {
              '&& rm /opt/knight/knight_suffix.py '
              '&& rm /opt/knight/knight_brief.py && ',
 }
-COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder", "proxy", "pyrit",
+COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "caldera-import", "canary", "confirm", "crawler", "directory-paths", "egress", "garak", "github-org", "jwt_tool", "kubescape", "mcp-call", "mcpfuzz", "nuclei", "oast", "oidcflow", "osint", "param-finder", "proxy", "pyrit",
             "re-identify", "replay", "signin", "smugglex", "wcvs"}
 # The flags each image's cleanup RUN carries before its command: every RUN of nuclei, smugglex and wcvs but the one download
 # runs with --network=none, its cleanup's included.
-FLAGS = {"nuclei": "--network=none ", "smugglex": "--network=none ", "wcvs": "--network=none "}
+# nuclei's does too, as every RUN after its one download.
+FLAGS = {"kubescape": "--network=none ", "nuclei": "--network=none ", "smugglex": "--network=none ", "wcvs": "--network=none "}
 
 
 @pytest.mark.parametrize("folder", PYTHON_IMAGES)

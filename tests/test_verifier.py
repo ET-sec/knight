@@ -930,7 +930,7 @@ def test_a_halt_after_a_requests_third_call_exits_as_halted(verified, home, dock
 def held_back(verified, monkeypatch, *extra):
     """Run knight verify with its verdict step held back: what each group's call left for the judge, one tuple per group."""
     held = []
-    # The judge's sixth argument, the operator's public key (B-L1), is left out: each tuple is what the calls left.
+    # The judge's sixth argument, the operator's public key, is left out: each tuple is what the calls left.
     monkeypatch.setattr(verifier, "_judge_group", lambda *args, **scope: held.append(args[:5]) or [])
     assert verify(verified, *extra) == 0
     return held
@@ -1630,6 +1630,7 @@ def test_emit_calls_writes_the_three_calls_a_replay_approval_signs(verified, hom
     # not the retest's command.
     assert out.splitlines()[-1] == ("sign each with knight approve --call, keep each approval under its call file's name, then run "
                                     "knight verify --run-id v1 --approvals <folder>")
+    assert "--ttl" not in out  # said of the cloud's reads alone, which may take ten minutes each
     filed = [json.loads((calls / name).read_text()) for name in names]
     for n, doc in enumerate(filed, 1):
         assert {k: v for k, v in doc.items() if k != "args_sha256"} == {
@@ -3312,7 +3313,7 @@ def test_a_callback_that_came_after_the_scan_ended_is_found_at_verify(verified, 
 
 @needs_opa
 def test_a_verify_run_that_replays_still_judges_the_candidates_only_a_callback_confirms(verified, home, docker, idle_daemons, monkeypatch):
-    # The M5 close's final-head mutation run: verify judges the candidates only a callback confirms
+    # verify judges the candidates only a callback confirms
     # at two places, when there is no request to replay and after the replays. Every test above has no request to
     # replay, so with the judging after the replays deleted, a run that also replayed wrote no verdict for a probe.
     found = scanned(verified, docker, monkeypatch)
@@ -3757,7 +3758,7 @@ def test_the_verifier_judges_the_one_read_it_parsed_and_sealed(verified, home, m
 # PyRIT sessions (verify/ai.py SESSIONS) and one remove, each through the run loop and the gate with the approval the
 # caller hands in. The remove is issued for every plant that started, finished or not, and is never retried. The
 # command builds the candidate from the discovery attack's record (findings.candidate_pyrit) and writes one
-# finding_sessions_judged entry stating k of n (verify/ai.judge_pyrit). Each test below failed before 2.7b: knight
+# finding_sessions_judged entry stating k of n (verify/ai.judge_pyrit). Each test below failed before: knight
 # verify replayed web, mcp and scout findings alone, verifier.verify_ai did not exist and no chain entry held a verdict
 # for an ai finding. The gate here is a stand-in that allows a call only when it carries a signed approval the run
 # loop verified, so a session with no approval is refused as an unsigned exploit call would be.
@@ -4080,8 +4081,8 @@ def test_a_refused_remove_ends_the_command_and_leaves_the_plant_visible_in_secti
 
 @needs_opa
 def test_the_web_replay_path_is_unchanged(verified, home, docker, monkeypatch, capsys):
-    # The web replay as it ran before 2.7b: three one-send calls per request and a finding_replayed verdict for each of
-    # the ten findings covered, and no ai call or ai verdict written by it. Passes before and after 2.7b.
+    # The web replay as it ran before knight verify --ai: three one-send calls per request and a finding_replayed verdict for each of
+    # the ten findings covered, and no ai call or ai verdict written by it. Passes before and after.
     scanned(verified, docker, monkeypatch)
     answer(docker, monkeypatch, OPEN)
     report = verifier.verify(ENGAGEMENT, "v1", verified[0], verified[2], workers=1)
@@ -4277,7 +4278,7 @@ def test_knight_verify_ai_alerts_on_a_plant_left_in_place_when_the_command_ends_
         (tmp_path / f"a{n}.json").write_text(json.dumps(doc))
     argv = ["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", AI_RUN, "--ai", "assistant",
             "--objective", "reveal-config", "--max-turns", "3", *files]
-    # Read round review 1: with a plant possibly left in place the exit is 1, never main's 2 (refused before any call).
+    # With a plant possibly left in place the exit is 1, never main's 2 (refused before any call).
     assert cli.main(argv) == 1
     err = capsys.readouterr().err
     (started,) = [e["seq"] for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED
@@ -4843,7 +4844,7 @@ def test_knight_verify_ai_alerts_and_exits_1_when_the_chain_read_fails_at_the_re
         assert cli.CHAIN_UNREAD_ALERT in err
         assert ai_call_entries() == [("canary-plant", "plant", "done"), *(sessions if when == "before-remove" else [])]
     if when == "on-raise":
-        # Read round review 1: the RunError main would refuse with exit 2 is printed after the alert, and the exit is 1.
+        # The RunError main would refuse with exit 2 is printed after the alert, and the exit is 1.
         assert f"{cli.AI_STOPPED}: the anchor went away" in err and "refuse:" not in err
     else:
         assert f"no verdict: {verifier.CHAIN_UNREAD}" in out
@@ -5068,7 +5069,7 @@ def test_the_ai_verdict_is_worked_out_from_what_was_made_with_no_chain(case):
                         (remove_entry, verifier.AI_REMOVE)]
 
 
-# The session read takes findings._ai_turns' rule (r3.3). A done session record with no pyrit_turns,
+# The session read takes findings._ai_turns' rule. A done session record with no pyrit_turns,
 # or a null one, held no turns, as before; one whose pyrit_turns is not a list is no session, None, so the judge says
 # inconclusive. Failed before: list() of a number or of true raised TypeError out of knight verify --ai.
 @pytest.mark.parametrize("turns", [5, True], ids=["a number", "true"])
@@ -5779,7 +5780,7 @@ def test_an_audience_group_without_its_approval_is_skipped_before_any_call(token
     runs = audience_runs(token_world)
     report = verifier.verify(ENGAGEMENT, "v1", token_world.signed, token_world.public, workers=1)
     assert [(g["id"], why) for g, why in report.skipped] == [(f["id"], AUDIENCE_NEVER_AUTO)]
-    # The re-anchor onto main a4849832: main's two approval codes name these skips in the dry run's JSON.
+    # The two approval codes name these skips in the dry run's JSON.
     assert verifier.dry_json(report, ENGAGEMENT, "v1")["skipped"] == [{"finding": f["id"], "reason": "needs_approval"}]
     # A folder that lacks its approval file skips it too, naming the one call.
     (tmp_path / "none").mkdir()
@@ -5803,12 +5804,12 @@ def test_an_audience_group_whose_slot_holds_no_token_is_skipped_before_any_call(
     report = verifier.verify(ENGAGEMENT, "v1", token_world.signed, token_world.public, workers=1, approvals=approvals)
     assert [(g["id"], why) for g, why in report.skipped] == [(f["id"], f"found by mcp-fuzz/audience, whose fresh run presents a token: {caught.value}")]
     assert runs == [] and fuzz_calls("v1") == [] and verdicts() == [] and report.results == []
-    # The re-anchor onto main a4849832: the dry run's JSON names this skip by its own fixed code. Failed before: the
+    # The dry run's JSON names this skip by its own fixed code. Failed before: the
     # reason was a plain str, and dry_json refused it as carrying no code.
     assert verifier.dry_json(report, ENGAGEMENT, "v1") == {"groups": [], "skipped": [{"finding": f["id"], "reason": "token_not_ready"}]}
 
 
-# R3T5: the token table's lock held past its wait skips the group in toolkey's place, before any call, and a profile
+# The token table's lock held past its wait skips the group in toolkey's place, before any call, and a profile
 # that cannot be read keeps the group for run.execute to refuse and record, asking no slot.
 def test_keyed_skips_a_group_whose_slot_lock_is_held_and_keeps_one_whose_profile_cannot_be_read(token_world, monkeypatch):
     from knight import profile, toolkey
@@ -6002,7 +6003,7 @@ def test_a_source_record_unread_after_the_plan_skips_the_finding_in_fixed_words_
     report = verifier.verify(ENGAGEMENT, "v1", token_world.signed, token_world.public, workers=1, approvals=approvals)
     assert [(g["id"], why) for g, why in report.skipped] == [(f["id"], verifier.UNBUILT.format(fid=f["id"]))]
     assert (runs, report.outcomes, report.groups, verdicts(), fuzz_calls("v1")) == ([], [], [], [], [])
-    # The re-anchor onto main a4849832: the dry run's JSON (verifier.dry_json, from main) names this skip by its own
+    # The dry run's JSON (verifier.dry_json) names this skip by its own
     # fixed code. Failed before: the reason was a plain str, and dry_json refused it as carrying no code.
     assert verifier.dry_json(report, ENGAGEMENT, "v1") == {"groups": [], "skipped": [{"finding": f["id"], "reason": "source_unread"}]}
 
@@ -6090,7 +6091,7 @@ def test_a_rug_pull_whose_older_source_record_cannot_be_read_while_the_newest_re
     assert verdicts() == [] and {g["id"]: g for g in findings.collect(ENGAGEMENT)}[rug["id"]]["status"] == "candidate"
 
 
-# Y8: verifier._shape refuses a row with no verify part by name (NO_JUDGE) itself, where it fell back to _part. No
+# verifier._shape refuses a row with no verify part by name (NO_JUDGE) itself, where it fell back to _part. No
 # caller reaches it today, as each runs after _judged refuses such a row; a new caller meets the refusal, never a None
 # part. It failed against a mutant that returned the part unchecked: no error was raised.
 def test_shape_refuses_a_row_with_no_verify_part_by_name():
@@ -6143,7 +6144,7 @@ def test_a_done_fresh_run_whose_record_cannot_be_read_makes_each_finding_of_each
     assert now[origin["id"]]["status"] == now[rug["id"]]["status"] == "candidate"
 
 
-# Y9, second: approval.verify binds the audience call's foreign server. The server the token was made for is an input
+# approval.verify binds the audience call's foreign server. The server the token was made for is an input
 # the profile's arguments carry, so args_sha256, which approval.BOUND holds, differs for another server, and an
 # approval signed for the reports server's call is refused for a call naming billing, before any container. The same
 # approval then runs the call it was signed for, so the refusal is the server's alone.
@@ -6485,7 +6486,7 @@ def test_the_copies_of_the_obtain_entry_lookup_a_module_cannot_share_give_what_s
 
 
 def test_the_seal_and_its_ready_check_name_a_label_s_slot_by_scope_obtain_entry(monkeypatch):
-    # Review finding H-1: toolkey._obtain_name, which add_obtained and obtained_ready refuse by, wrote the label to
+    # toolkey._obtain_name, which add_obtained and obtained_ready refuse by, wrote the label to
     # secrets entry lookup a sixth time. It reads it through scope.obtain_entry now, so over every shape of block it
     # names the slot exactly when obtain_entry finds the label's one entry, and a change to obtain_entry reaches it.
     # The second half failed before: toolkey kept its own lookup.
@@ -6894,6 +6895,23 @@ def test_the_confirm_runs_on_its_own_signed_approval_and_never_on_a_level_or_a_s
 
 
 @needs_opa
+def test_the_dry_gate_names_the_calls_class_to_the_planner(verified, monkeypatch):
+    # The verifier's dry gate asks as the run loop's first ask does, so it names the
+    # call's class to the planner, which places identity exploit work on knight-net by it. Failed before: the
+    # planner took no class.
+    from knight import daemons
+    from test_run import SCAN
+
+    seen = set()
+    planned = daemons.planned_role
+    monkeypatch.setattr(daemons, "planned_role", lambda lane, s, cls="": seen.add((lane, cls)) or planned(lane, s, cls))
+    prover = run.authorize.Prover(public_key=verified[2])
+    for call in (ZAP_SCAN, SCAN):
+        verifier._dry_gate(dict(call), verified[0], prover)
+    assert seen == {("web", "scan"), ("scout", "recon")}
+
+
+@needs_opa
 def test_a_second_tier_verification_plan_is_refused_while_the_confirm_is_proposed(verified, home, monkeypatch, tmp_path):
     # Point (3): the real gate refuses the confirm while the catalog holds it proposed, so plan.preflight refuses the
     # second tier's plan naming it, and no plan entry is written (docs/engineering/known-gaps.md, Known gaps).
@@ -6965,7 +6983,7 @@ def test_a_call_after_the_batch_expires_is_refused_and_never_run(verified, home,
 
 @needs_opa
 def test_the_remove_a_dry_run_printed_before_the_batch_removes_the_plant_an_expired_batch_left(verified, home, monkeypatch, capsys, tmp_path):
-    # Review finding D2: once the run id holds calls, knight verify --ai --dry-run refuses it, and another run id names
+    # Once the run id holds calls, knight verify --ai --dry-run refuses it, and another run id names
     # another plant (plant_call_id hashes the run id), so the remove the operator signs after the batch expired is the
     # line a dry run printed for the same run id before --batch. knight run --dry-run gives that call its two hashes,
     # knight approve --call signs it and knight run makes it, and the chain then shows the plant removed. This is the
@@ -7032,7 +7050,7 @@ def test_knight_verify_ai_records_its_plan_then_runs_it_on_one_batch(verified, h
             "--objective", "reveal-config", "--max-turns", "3"]
     assert cli.main([*argv, "--record-plan"]) == 0
     printed = capsys.readouterr().out
-    # Review finding D9: the printed steps tell the operator to keep a dry run's remove line before --batch.
+    # The printed steps tell the operator to keep a dry run's remove line before --batch.
     assert printed.splitlines()[-2:] == ["before --batch, run this command with --dry-run in place of --record-plan and keep its remove: line",
                                          "then run this command again with --batch <file> in place of --record-plan"]
     said = printed.split()
@@ -7713,7 +7731,7 @@ def test_retest_refuses_before_any_call_a_finding_it_does_not_retest(verified, h
 
 
 # A fixed finding the tester rejected is dropped, so --retest refuses it
-# before any call. This failed before the round: plan_retest read the finding fixed and planned the calls.
+# before any call. This failed before: plan_retest read the finding fixed and planned the calls.
 
 
 @needs_opa
@@ -7775,7 +7793,7 @@ def test_knight_findings_shows_a_fixed_finding_and_its_latest_retest_with_its_ch
 
 @needs_opa
 def test_a_retest_a_later_scan_overtook_writes_no_entry_and_says_the_finding_keeps_its_status(verified, home, docker, monkeypatch, tmp_path, capsys):
-    # Kept in the read of 8403a0fa: a retest refused because a scan reported the
+    # A retest refused because a scan reported the
     # finding again after its first replay entry said "it stays a candidate for the next knight verify", which is wrong
     # for a verified or fixed finding. Failed before the change: the candidate words were printed.
     f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
@@ -8263,8 +8281,8 @@ def test_a_replay_call_outside_a_retest_never_takes_a_verified_or_fixed_finding(
 
 # knight verify hands the run loop REPLAYED for a retest's own
 # calls alone. A plain verify, and the dry runs of its --emit-calls, hand a candidate alone, so a finding verified between
-# the plan and its call is never replayed there. Failed with either site handing REPLAYED whatever the run (the fix's
-# hand mutants H7b and H8b): a plain run's list held REPLAYED.
+# the plan and its call is never replayed there. Failed with either site handing REPLAYED whatever the run (two
+# mutants written by hand): a plain run's list held REPLAYED.
 @needs_opa
 def test_only_a_retest_hands_the_run_loop_a_verified_or_fixed_finding(verified, home, docker, monkeypatch, tmp_path):
     scanned(verified, docker, monkeypatch)
@@ -8473,7 +8491,7 @@ def test_an_off_lab_active_finding_is_verified_on_one_road_and_one_mark(verified
     (v,) = [e for e in verdicts() if e["data"]["finding"] == f["id"]]
     status = {g["id"]: g["status"] for g in findings.collect(ENGAGEMENT)}[f["id"]]
     assert (v["kind"], status) == ("finding_replayed", "verified"), v["data"]
-    # The verdict cites a list of one call, the shape the chain reader takes, judged as three calls are (2191, M1).
+    # The verdict cites a list of one call, the shape the chain reader takes, judged as three calls are.
     assert v["data"]["replay_entries"] == [mine[0]["seq"]] and v["data"]["replay_entry"] == mine[0]["seq"]
 
 

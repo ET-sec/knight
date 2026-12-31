@@ -16,9 +16,9 @@
    them unless it is a lookup, which types its own subject, and so is any `call_id`, so a
    caller never chooses the id its call runs under. The call's own `approval` stays: the dispatcher hands it to
    `run.execute` as the call's approval, as `knight run --calls` does.
-3. A call whose profile replays a finding, maps an origin's scripts or pages, or reads an artifact (`needs_reader`): what it
-   reads (the finding, the crawl records its list comes from, or the artifact) is in the engagement's sealed evidence,
-   and knightd holds no passphrase.
+3. A call whose profile replays a finding, maps an origin's scripts or pages, or reads an artifact or a stored recording
+   (`needs_reader`): what it reads (the finding, the crawl records its list comes from, the artifact or the recording) is in
+   the engagement's sealed evidence, and knightd holds no passphrase.
 4. The engagement: closed (`closed`) or halted (`halted`), then the signed window (`window_closed`), read from the
    scope once it verified.
 5. The files (`file_refused`): before anything reads the scope, its signature and passkey files, the public key or
@@ -193,6 +193,9 @@ def check_call(n: int, call: Any) -> tuple[dict[str, Any] | None, str | None]:
     dropped = (*DROPPED, *profile.dropped_fields(call.get("lane")))
     kept = {k: v for k, v in call.items() if k not in dropped and (lookup or k != "subject_kind")}
     needed = sorted(osint.CALL_FIELDS) if lookup else list(run.required(kept))
+    # A cloud-audit call names its subject and no target: the harness sets the subject's host (run.cloud_target).
+    if kept.get("lane") == "cloud-audit":
+        needed = [f for f in needed if f != "target"]
     missing = [f for f in needed if not isinstance(kept.get(f), str) or not kept[f]]
     if missing:
         return None, f"call {n} is missing {', '.join(missing)}"
@@ -205,14 +208,14 @@ def check_call(n: int, call: Any) -> tuple[dict[str, Any] | None, str | None]:
 
 
 def needs_reader(call: dict[str, Any], seen: dict[tuple[Any, Any, Any], bool]) -> bool:
-    """Whether the call's profile replays a finding, maps an origin's scripts or pages, or reads an artifact, so it needs a
-    reader of sealed evidence, read as run.replay_reader reads it. A profile that does not load is left to run.execute,
+    """Whether the call's profile replays a finding, maps an origin's scripts or pages, or reads a stored capture or an artifact,
+    so it needs a reader of sealed evidence, read as run.replay_reader reads it (run.reads_sealed). A profile that does not load is left to run.execute,
     which refuses it."""
     key = (call.get("lane"), call.get("tool"), call.get("profile") or None)
     if key not in seen:
         try:
             prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile") or None)
-            seen[key] = run.replays(prof) or run.maps_origin(prof) or prof.artifact_input is not None
+            seen[key] = run.reads_sealed(prof) or run.maps_origin(prof) or prof.artifact_input is not None
         except (KeyError, TypeError, profile.ProfileError):
             seen[key] = False
     return seen[key]
@@ -524,6 +527,10 @@ def submit(request: Any, client: dict[str, Any], commit: CommitService, now: dat
         return check.answer([chain_refusal(engagement, exc)])
     except records.RecordError as exc:
         return check.answer([Refusal(NO_EVIDENCE_KEY, no_key_reason(engagement, exc))])
+    # A cloud-audit call keeps the target the scope gives its subject (run.cloud_target) from here, so its queue row's
+    # per-host slot, its dedup key and the document the scheduler keys by all name that host, never the target its
+    # caller sent.
+    kept = [run.cloud_target(call, check.verified if check.verified is not None else {}) for call in kept]
     feasible = feasibility(check, kept, engagement, card)
     if isinstance(feasible, Refusal):
         return check.answer([feasible])

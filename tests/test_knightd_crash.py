@@ -994,7 +994,7 @@ def test_continue_after_a_crash_needs_a_passkey(tmp_path):
         (entry,) = answered_by(crash)
         assert {k: entry[k] for k in ("presence", "signer", "signer_name", "crash_seq")} == {
             "presence": "signed", "signer": "webauthn", "signer_name": "laptop", "crash_seq": crash["seq"]}
-        # The entry keeps the statement and the pair's document, and no passkey assertion (B-L6).
+        # The entry keeps the statement and the pair's document, and no passkey assertion.
         assert len(entry["signature_sha256"]) == 64 and isinstance(entry["statement"], str) and "passkey" not in entry
         assert set(entry["signature"]) == {"format", "ed25519", "mldsa65"}
         wait_for(lambda: counted("done") == 6, what="the six calls to run after the signed continue")
@@ -1005,7 +1005,7 @@ def test_continue_after_a_crash_needs_a_passkey(tmp_path):
 
 
 def test_a_restart_with_only_queued_calls_writes_no_crash_entry_and_continues_at_the_terminal(monkeypatch, signed):
-    """Owner question 3: a knightd that died holding no call leaves no crash. Passes before the change too; it keeps
+    """A knightd that died holding no call leaves no crash. Passes before the change too; it keeps
     the crash entry to restarts that settle a taken call."""
     seen = Seen()
     monkeypatch.setattr(run, "execute", seen)

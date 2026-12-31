@@ -25,6 +25,7 @@ and the baseline it is held to is the plain setup with that call failed the same
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import random
 import re
@@ -207,6 +208,18 @@ def recorded_scope(sc: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in sc.items() if k != "authorization"} | {"authorization": {k: v for k, v in sc["authorization"].items() if k != "signature_verified"}}
 
 
+# The adversary profile each set that takes one plans in this pass: a format 1 profile for emulate-1, and for actor-1 the one
+# whose steps fall in two lanes.
+PROFILES_PLANNED = {"emulate-1": "lab-discovery", "actor-1": "akira"}
+
+
+@functools.cache
+def emulation_input(rules: str) -> dict[str, Any]:
+    """The emulation input knight plan --emulate records for PROFILES_PLANNED's profile under `rules`: the bundled actor and
+    the image's allowlist, read once for the pass, since no variant touches them."""
+    return plan._emulation_input(PROFILES_PLANNED[rules], rules)
+
+
 def facts(lab: mutate.Lab, sc: dict[str, Any], writes: list[tuple[Slot, bytes, list[dict[str, Any]] | None]], weights: dict[str, Any], menu: list[dict[str, Any]]) -> Facts:
     """The setup recorded in a Knight home of its own, thrown away after, then the graph, the three plans and the view.
 
@@ -228,7 +241,10 @@ def facts(lab: mutate.Lab, sc: dict[str, Any], writes: list[tuple[Slot, bytes, l
             return got
         rec = {"scope": recorded_scope(sc), "graph": {"nodes": g["nodes"], "edges": g["edges"]}, "done": g["done"], "failed": g["failed"], "advisor_proposals": [], "exec_sha256": {}}
         got.graph = g
-        got.ranked = {r: plan.compute(dict(rec, weights=weights[r]), r) for r in RULE_SETS}
+        # emulate-1 and actor-1 plan an actor's steps, so a plan of either takes a bundled actor's emulation input beside the
+        # records, as knight plan --emulate records it; every other set takes none.
+        got.ranked = {r: plan.compute(dict(rec, weights=weights[r], **({plan.EMULATION: emulation_input(r)} if r in PROFILES_PLANNED else {})), r)
+                      for r in RULE_SETS}
         got.view = advisor.view(dict(rec, weights=weights["web-1"]))
     return got
 

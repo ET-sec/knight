@@ -1,4 +1,4 @@
-"""The knowledge base in a plan's inputs (decision D3-A of milestone M7's pull request 3): read once, recorded by file and
+"""The knowledge base in a plan's inputs: read once, recorded by file and
 by row, and named by file when it moved."""
 
 import copy

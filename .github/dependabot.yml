@@ -73,6 +73,12 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+  # kubescape is built from source against this module file (containers/kubescape/Dockerfile).
+  - package-ecosystem: gomod
+    directory: /containers/kubescape
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
   # nuclei is built from source against this module file too (containers/nuclei/Dockerfile).
   - package-ecosystem: gomod
     directory: /containers/nuclei
@@ -106,23 +112,31 @@ updates:
       - /containers/api-map
       - /sandbox/broker
       - /containers/browser
+      - /containers/caldera-import
       - /containers/browser-signin
       - /containers/canary
       - /containers/confirm
       - /containers/crawler
+      - /containers/directory-paths
       - /sandbox/egress
       - /containers/garak
       - /containers/ghidra
+      - /containers/github-org
       - /sandbox/guard
       - /sandbox/holder
       - /containers/invoke-atomic
+      - /containers/jwt_tool
+      - /containers/kubescape
       - /lab/accounts
       - /lab/agents
       - /lab/apishop
       - /lab/assistant
+      - /lab/capture
       - /lab/botcheck
       - /lab/counter
+      - /lab/emulate-host
       - /lab/falco
+      - /lab/identity
       - /lab/ledgerapi
       - /lab/ledgerline
       - /lab/lure
@@ -131,10 +145,12 @@ updates:
       - /lab/staging
       - /containers/mcp-call
       - /containers/mcpfuzz
+      - /containers/metasploit
       - /containers/naabu
       - /containers/nmap
       - /containers/nuclei
       - /containers/oast
+      - /containers/oidcflow
       - /containers/osint
       - /containers/param-finder
       - /sandbox/proxy
@@ -144,9 +160,11 @@ updates:
       - /containers/replay
       - /containers/signin
       - /containers/smugglex
+      - /containers/tshark
       - /containers/wcvs
       - /containers/zap
       - /containers/zap-active
+      - /containers/zeek
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }

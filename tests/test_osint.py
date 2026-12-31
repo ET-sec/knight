@@ -1129,7 +1129,7 @@ def _store_only_lab_001(signed):
 
 
 def test_an_unlisted_subject_in_the_store_only_state_writes_no_fresh_chain(signed, box) -> None:
-    # Finding 6 covers every refusal of the lookup, not only keystore.ensure. An unlisted subject is
+    # The rule covers every refusal of the lookup, not only keystore.ensure. An unlisted subject is
     # refused before the gate, through `refuse`; in the store-only state it too must leave no fresh chain. Before the
     # fix this early refusal wrote an osint_query entry, created the chain, and the ensure skip then never fired again.
     scope_doc = _store_only_lab_001(signed)
@@ -1561,7 +1561,7 @@ def test_a_redirect_location_urlsplit_cannot_read_is_a_failed_lookup_that_keeps_
         assert "HTTP 302" in text and "vouches for this engagement" not in text, where
 
 
-# Row X8.15, condition 7 of the follow-up's plan read: a raised lookup's text is in its one sealed object and in no
+# A raised lookup's text is in its one sealed object and in no
 # other place Knight writes. Each place is made first and shown to exist, so the walk cannot pass by finding nothing.
 RAISED_CANARY = "x8-15-canary the source wrote this to the lane"
 
@@ -2225,8 +2225,8 @@ def test_a_parse_that_burns_cpu_past_the_limit_is_refused_infra_fatal(signed, bo
 
 
 def test_a_parse_that_burns_cpu_is_ended_by_the_childs_cpu_timer_where_the_cpu_limit_never_fires(signed, box, monkeypatch, outer_deadline):
-    # On macOS the system's CPU limit did not end this spin, which reads the clock on every pass (the macOS triage of
-    # main 04694f2e, row 2). The child arms a CPU timer beside the limit, with the default action for its signal
+    # On macOS the system's CPU limit did not end this spin, which reads the clock on every pass. The child arms a CPU
+    # timer beside the limit, with the default action for its signal
     # whatever handler this process has. Here the child's CPU limit is never set, as on such a system, and this process
     # holds a SIGPROF handler that does nothing, so only the child's own timer, with the default action, ends the spin.
     allow_every_call(monkeypatch)
@@ -6358,7 +6358,7 @@ def test_the_censys_profile_runs_through_the_broker_and_declares_no_output():
         "host": "api.platform.censys.io", "method": "GET", "paths": ["/v3/global/asset/host/{subject}"],
         "credential": {"header": "Authorization", "scheme": "Bearer"}, "accept": "application/vnd.censys.api.v3.host.v1+json",
         "max_requests": 1, "subject": "address",
-        # Censys Free's 100 credits a month as 100 requests per 30 days (owner question 5), until the operator lowers it.
+        # Censys Free's 100 credits a month as 100 requests per 30 days, until the operator lowers it.
         "budget": {"requests": 100, "per_days": 30},
     }
     # The broker's host is the source's one catalog endpoint, and the fetcher is handed the broker's address alone.
@@ -7672,7 +7672,7 @@ def test_a_catalog_parser_the_profile_does_not_name_is_refused(
         osint.parser_name("rdap")
 
 
-# Fix round 5, A catalog the strict reader refuses (tools.CatalogError) gives a lookup one
+# A catalog the strict reader refuses (tools.CatalogError) gives a lookup one
 # osint_query refusal with the code catalog_refused and run.py's fixed words, and nothing of the catalog reaches the
 # chain. Planted here: an entry whose name holds an escape sequence and a 300 character string, with endpoint_bound set
 # to the same kind of text, so CatalogError's message names that entry. Failed before: knight osint run raised

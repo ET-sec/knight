@@ -1,0 +1,37 @@
+# github-org's first profile. Knight's own reader in containers/github-org/ reads the
+# settings of the one GitHub organization the call's subject names, a row of the signed scope's cloud_subjects, with the
+# token of the test account that row names, read once on standard input. It sends two fixed GETs to api.github.com, the
+# one host it knows, at the one address the gate approved: /orgs/<subject> and /orgs/<subject>/actions/permissions/workflow.
+# The command line holds no host, no path and no word of a key. The class is analyze: it reads settings and tries no
+# technique, so it names no ATT&CK id (scripts/check_repo.py NO_ATTACK_PROFILES). What it prints is the settings its own
+# list names, never a reply whole, and github_org_v1 reads that line. The bound on a call is the two requests, whatever
+# the token itself may do, and the second starts no sooner than the signed scope's rate allows.
+id: github-org.settings
+tool: github-org
+lane: cloud-audit
+catalog_profile: settings
+class: analyze
+build: github-org
+binary: /opt/knight/github_org.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+mode_input: scheme
+egress_port: port
+credential_delivery: stdin
+reads_key_once: true
+inputs:
+  scheme: {type: enum, values: [https], default: https}
+  port: {type: port, default: 443}
+argv_by_profile:
+  https: [github-org, --address, "{resolved_ip}", --port, "{inputs.port}", --organization, "{subject}", --rate, "{limits.requests_per_second_per_target}"]
+forbidden_flags: [--token, --key, --host, --cafile, --bundle, --insecure, --header, --url, --path]
+capabilities: []
+timeout_seconds: 120
+memory: 128m
+pids: 16
+evidence: [stdout_json, stderr_summary]
+parser: github_org_v1
+cleanup: nothing to undo; the two GETs read an organization's settings and change nothing
+estimate:
+  requests_at_least: {https: 2}
+  more_when: never; the client sends its two requests once each and follows no redirect

@@ -1,9 +1,9 @@
-"""knight-net's own isolation from the Mac's side, and the measurements its rootless daemon must pass (C8).
+"""knight-net's own isolation from the Mac's side, and the measurements its rootless daemon must pass.
 
 Runs on a Mac with the CyberLab volume open, knight-net built by `sandbox/vm/knight-net.sh build` and started by
 `sandbox/vm/knight-net.sh start` (the run sandbox profile). Opt in with KNIGHT_NET_TESTS=1.
 
-knight-net's daemon is rootless, so a privileged container on it is not VM root (D-new 7). Each VM-root check is one
+knight-net's daemon is rootless, so a privileged container on it is not VM root. Each VM-root check is one
 of the fixed probes in sandbox/vm/probes, run as root in the guest by `sandbox/vm/knight-net.sh probe`, which prints only pass or fail;
 the Mac's side of a probe (a canary it must not reach, the host agent's log and the Mac's listeners) is read here.
 

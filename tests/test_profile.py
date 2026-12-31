@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from knight import container, parsers, profile
+from knight import approval, container, parse, parsers, profile
 from knight.rules import agents
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +58,45 @@ def test_the_naabu_profile_is_a_connect_scan_that_never_runs_nmap():
         assert argv[argv.index("-scan-type") + 1] == "c" and "-Pn" in argv and "-duc" in argv
     assert {"-nmap", "-nmap-cli", "-passive", "-proxy", "-up", "-o", "-port-state", "-T", "-timing"} <= set(prof.data["forbidden_flags"])
     assert prof.data["parser"] == "naabu_json_v1" and prof.tool_class == "recon"
+
+
+# The gate classes a nuclei call by its catalog profile and never reads the argv, so each
+# nuclei profile runs its own template set alone. Failed before: profiles/infra/ held no file, and profile.py no nuclei
+# rule, so detect's file, a scan class profile that runs with no approval, could have named the kev-verify set.
+@pytest.mark.parametrize("name", ["detect", "default-logins", "kev-verify"])
+def test_each_nuclei_profile_runs_its_own_template_set_alone(name):
+    prof = profile.load("infra", "nuclei", catalog_profile=name)
+    for argv in prof.data["argv_by_profile"].values():
+        assert argv.count("--set") == 1 and argv[argv.index("--set") + 1] == name
+    # Each names nuclei_jsonl_v1; the fixed flags the wrapper refuses are refused in the file too.
+    assert prof.data["parser"] == "nuclei_jsonl_v1" and prof.tool_class == ("scan" if name == "detect" else "exploit")
+    assert {"-dast", "-fuzz", "-code", "-headless", "-file", "-u", "-t", "-ud", "-lfa", "-iserver"} <= set(prof.data["forbidden_flags"])
+    data = yaml.safe_load((ROOT / "profiles" / "infra" / f"nuclei.{name}.yaml").read_text())
+    profile.validate(data, "infra", "nuclei")
+    other = next(s for s in profile.NUCLEI_SETS if s != name)
+    # In either template: another set, none, two, the flag spelled another way in its place, or a second flag in another
+    # spelling beside it, which the wrapper's reader would refuse but a reader of the exact spelling alone would miss.
+    for scheme in ("http", "https"):
+        argv = data["argv_by_profile"][scheme]
+        at = argv.index("--set")
+        for bad in ([other if a == name else a for a in argv], argv[:at] + argv[at + 2:], argv + ["--set", name],
+                    argv[:at] + ["-set"] + argv[at + 1:], argv[:at] + [f"--set={name}"] + argv[at + 2:],
+                    argv + ["-set", other], argv + [f"--set={other}"]):
+            edited = copy.deepcopy(data)
+            edited["argv_by_profile"][scheme] = bad
+            with pytest.raises(profile.ProfileError, match=f"names --set once, followed by its catalog profile {name}"):
+                profile.validate(edited, "infra", "nuclei")
+    # The arguments a family 6 call or a set input adds may not name a set either, or such a call could run another one.
+    for extra in ({"family_args": {"6": ["--set", other]}}, {"argv_when_set": {"port": ["--set", other]}}):
+        with pytest.raises(profile.ProfileError, match="never in family_args or argv_when_set"):
+            profile.validate(dict(data, **extra), "infra", "nuclei")
+    with pytest.raises(profile.ProfileError, match="is the catalog profile of one of its template sets"):
+        profile.validate(dict(data, catalog_profile="dast"), "infra", "nuclei")
+    # The wrapper is the one reader of --set, so a file that runs nuclei itself, or anything else, is refused, or it
+    # could name another set with nuclei's own -t while it keeps --set detect once.
+    for binary in ("/opt/knight/bin/nuclei", "/usr/local/bin/python", "nuclei"):
+        with pytest.raises(profile.ProfileError, match="runs the image's wrapper /opt/knight/scan.py"):
+            profile.validate(dict(data, binary=binary), "infra", "nuclei")
 
 
 def test_a_profile_naming_an_unregistered_parser_fails_validate():
@@ -108,12 +147,19 @@ def test_a_profile_naming_the_sensor_parser_is_refused_in_any_lane():
             continue
         lanes.add(data["lane"])
         profile.validate(data, data["lane"], data["tool"])
-        with pytest.raises(profile.ProfileError, match=refusal):
+        # The profile that records traffic is held to its one parser first, so it is refused in the words that name that one.
+        words = f"names the parser {profile.RECORDING_PARSER}, " if profile.records_traffic(data) else refusal
+        with pytest.raises(profile.ProfileError, match=words):
             profile.validate(dict(data, parser="falco_json_v1"), data["lane"], data["tool"])
     # The infra lane joins with nuclei's detect.
-    # The ai lane joins with the canary-plant profiles, which name canary_plant_v1 (M5 PR2 2.2b).
-    # The re lane joins with re-identify's identify, which names re_identify_v1.
-    assert lanes == {"ai", "mcp", "osint", "re", "scout", "web", "infra"}
+    # The ai lane joins with the canary-plant profiles, which name canary_plant_v1, the emulate lane with
+    # the invoke-atomic run profile, which names invoke_atomic_v1, and the infra lane with
+    # nuclei's three profiles, which name nuclei_jsonl_v1.
+    # identity joined with jwt_tool's live profile, and the capture lane
+    # with tshark's, which names tshark_v1, and cloud-audit with github-org's settings profile, which names
+    # github_org_v1. The re lane joins with re-identify's identify, which names re_identify_v1, and cluster-audit with kubescape's
+    # one profile, which names kubescape_json_v1.
+    assert lanes == {"ai", "cloud-audit", "cluster-audit", "emulate", "infra", "identity", "capture", "mcp", "osint", "re", "scout", "web"}
 
 
 @pytest.mark.parametrize("arg", ["--output", "-hc", "--health-check", "-ss=true", "-iv", "--ip-version=6", "-stream", "-ping", "-verify", "-dns-order"])
@@ -434,6 +480,43 @@ def test_profile_egress_fields_gives_an_osint_call_its_port(tmp_path):
     assert profile.egress_fields("osint", "crtsh", None, {}, root=root) == {}
 
 
+def test_planned_class_reads_the_catalog_as_the_gate_does_and_gives_nothing_for_a_call_it_cannot_read(tmp_path):
+    # The planner places identity exploit work on knight-net by the call's class, and
+    # the preflight and `knight gate check` load no profile of their own, so they read the class here from the catalog,
+    # as gate.rego's catalog_class reads it and as egress_fields reads an osint port. A call this cannot read gets "",
+    # which plans lanes, where the gate refuses identity exploit work: a slip fails closed. Failed before: no
+    # planned_class.
+    assert profile.planned_class("zap", "active") == "exploit"
+    assert profile.planned_class("zap", "baseline") == "scan"
+    assert profile.planned_class("nmap", None) == "recon"
+    # The catalog's row, read before any jwt_tool profile file exists.
+    assert (profile.planned_class("jwt_tool", "live"), profile.planned_class("jwt_tool", "offline")) == ("exploit", "analyze")
+    # A profile the tool does not list, none named for a tool that lists some, one named for a tool that lists none,
+    # a tool the catalog does not hold, and names that are not strings.
+    for tool, name in (("zap", "no-such-profile"), ("zap", None), ("nmap", "top100"), ("no_such_tool", None),
+                       (None, None), (["zap"], "active")):
+        assert profile.planned_class(tool, name) == ""
+    # A catalog that cannot be read gives nothing either.
+    (tmp_path / "catalog").mkdir()
+    (tmp_path / "catalog" / "tools.yaml").write_text("catalog: [unclosed\n")
+    assert profile.planned_class("zap", "active", root=tmp_path) == ""
+    assert profile.planned_class("zap", "active", root=tmp_path / "none") == ""
+    # As the gate's catalog_class reads a row: a `profiles` key holding anything but false gives the class of the
+    # profile named alone, so a null, empty or list one gives no class, never the tool's own; false gives the tool's
+    # own to a call naming no profile; and a tool whose status the gate does not run (tool_runnable) has no class.
+    # Failed before: null and a list gave the tool's
+    # class, and so did a proposed tool.
+    rows = {"null": "null", "empty": "{}", "list": "[live]", "true": "true", "false": "false"}
+    (tmp_path / "catalog" / "tools.yaml").write_text("catalog:\n  tools:\n" + "".join(
+        f"    p_{name}:\n      status: current\n      class: exploit\n      profiles: {value}\n" for name, value in rows.items())
+        + "    p_proposed:\n      status: proposed\n      class: exploit\n      profiles: false\n"
+        + "    p_deprecated:\n      status: deprecated\n      class: exploit\n      profiles: false\n")
+    for name in ("null", "empty", "list", "true"):
+        assert (profile.planned_class(f"p_{name}", None, root=tmp_path), profile.planned_class(f"p_{name}", "live", root=tmp_path)) == ("", "")
+    assert (profile.planned_class("p_false", None, root=tmp_path), profile.planned_class("p_false", "live", root=tmp_path)) == ("exploit", "")
+    assert (profile.planned_class("p_proposed", None, root=tmp_path), profile.planned_class("p_deprecated", None, root=tmp_path)) == ("", "exploit")
+
+
 # --- the sha256 input and the output manifest -----------------------------------
 
 PIN = "a" * 64
@@ -467,6 +550,49 @@ def test_a_sha256_input_cap_over_the_ceiling_is_refused(cap):
     with pytest.raises(profile.ProfileError, match=f"sha256 input wordlist needs a max_bytes of at most {container.MAX_OUTPUT}"):
         profile.validate(_hashed(cap), "scout", "nmap")
     profile.validate(_hashed(container.MAX_OUTPUT), "scout", "nmap")
+
+
+def _captured(cap=4096):
+    """nmap's profile as one of the capture lane that reads a stored capture, `capture`, passed in every template."""
+    data = _hashed(cap)
+    data["lane"] = "capture"
+    data["inputs"]["capture"] = {**data["inputs"].pop("wordlist"), "type": "capture_ref"}
+    data["argv_by_profile"] = {mode: ["{inputs.capture}" if arg == "{inputs.wordlist}" else arg for arg in argv]
+                               for mode, argv in data["argv_by_profile"].items()}
+    return data
+
+
+def test_a_capture_ref_needs_a_wrapped_profile_a_cap_no_default_and_its_slot_in_every_template():
+    # Each case failed before: no profile took a capture_ref input.
+    def refused(change, words):
+        data = _captured()
+        change(data)
+        with pytest.raises(profile.ProfileError, match=re.escape(words)):
+            profile._validate_capture_ref(data, "capture")
+
+    profile._validate_capture_ref(_captured(), "capture")
+    profile._validate_capture_ref(_captured(profile.MAX_CAPTURE_BYTES), "capture")
+    for cap in (None, 0, -1, True, "10", 1.5, profile.MAX_CAPTURE_BYTES + 1):
+        refused(lambda d, cap=cap: d["inputs"]["capture"].update(max_bytes=cap), f"needs a whole-number max_bytes from 1 to {profile.MAX_CAPTURE_BYTES}")
+    refused(lambda d: d["inputs"]["capture"].pop("max_bytes"), "needs a whole-number max_bytes")
+    refused(lambda d: d["inputs"]["capture"].update(default="0" * 64), "takes no default; the call names the capture")
+    refused(lambda d: d.pop("output"), "needs a profile that declares output")
+    refused(lambda d: d["inputs"].update(second=dict(d["inputs"]["capture"])), "at most one capture_ref input")
+    for mode in _captured()["argv_by_profile"]:
+        refused(lambda d, mode=mode: d["argv_by_profile"][mode].remove("{inputs.capture}"), "must be passed in every argument template")
+    # Another lane takes none, and validate itself asks this check.
+    data = _hashed()
+    data["inputs"]["wordlist"]["type"] = "capture_ref"
+    with pytest.raises(profile.ProfileError, match="only in the capture lane"):
+        profile.validate(data, "scout", "nmap")
+    # The cap is the most the capture parser reads, so every capture a record names can be handed over.
+    assert profile.MAX_CAPTURE_BYTES == parse.MAX_INPUT
+    # The value is a hash and nothing else, as a sha256 input's is.
+    prof = profile.Profile(_captured())
+    assert prof.values({"capture": "a" * 64})["capture"] == "a" * 64
+    for value in ("A" * 64, "a" * 63, "a" * 64 + "\n", "../evidence/x", 7, None):
+        with pytest.raises(profile.ProfileError, match="is not a SHA-256: 64 lower-case hex digits"):
+            prof.values({"capture": value})
 
 
 def test_the_sha256_input_ceiling_is_the_output_ceiling():
@@ -574,7 +700,10 @@ def _naabu():
 
 def test_only_naabus_output_member_may_be_marked_may_be_empty():
     # A run that finds nothing writes nothing, so naabu's member may arrive as an empty frame (frames.py, version 2);
-    # every other tool's member must carry a body.
+    # every other tool's member must carry a body. Zeek's parse is not one: its script always ends with a
+    # last row of its own, so an empty answer is a broken one.
+    assert profile.MAY_BE_EMPTY_TOOLS == frozenset({"scout/naabu"})
+    assert profile.load("capture", "zeek").may_be_empty == frozenset()
     data = _naabu()
     data["output"] = {"ports.json": {"max_bytes": 1024, "may_be_empty": True}}
     profile.validate(data, "scout", "naabu")
@@ -622,12 +751,14 @@ def test_the_shipped_scout_profiles_declare_a_member_the_call_cap_allows():
         assert prof.may_be_empty == (frozenset({name}) if empty else frozenset()), tool
         keep = binding.output_cap({"limits": {"max_output_mb": binding.max_output_mb(tool, catalog[tool])}})
         assert run.check_output_manifest(prof, keep) is None, tool
-    # One other shipped profile declares a member: ZAP's API scan, whose definition reaches active.py as an
+    # Two other shipped profiles declare a member. ZAP's API scan, whose definition reaches active.py as an
     # input frame and whose report is the one member it fills. It builds from zap-active, the active scan's folder.
     declared = {path.relative_to(ROOT / "profiles").as_posix() for path in sorted((ROOT / "profiles").rglob("*.yaml"))
                 if "output" in (yaml.safe_load(path.read_text(encoding="utf-8")) or {})}
     # re-identify's record of a binary, Ghidra's export and REA's two, its overview and the files it takes out of a package, are four more.
-    assert declared == {"re/ghidra.export.yaml", "re/re-identify.identify.yaml", "re/rea.static.yaml", "re/rea.unpack.yaml", "scout/nmap.yaml", "scout/naabu.yaml", "web/zap.api.yaml"}
+    # And the capture profile, whose recording is the one member its image's wrapper fills, and Zeek's
+    # parse profile, whose rows are.
+    assert declared == {"capture/tshark.yaml", "capture/zeek.yaml", "cluster-audit/kubescape.yaml", "identity/directory-paths.yaml", "re/ghidra.export.yaml", "re/re-identify.identify.yaml", "re/rea.static.yaml", "re/rea.unpack.yaml", "scout/nmap.yaml", "scout/naabu.yaml", "web/zap.api.yaml"}
     api = profile.load("web", "zap", catalog_profile="api")
     assert api.data["build"] == "zap-active" and list(api.output_manifest or {}) == ["report.json"] and api.may_be_empty == frozenset()
 
@@ -1143,8 +1274,15 @@ def test_a_runc_profile_that_takes_a_finding_names_a_seccomp_profile_when_it_is_
 # below holds each to refusing text on the profile that takes it.
 # The suggestion plan's word_set is an enum of several: distinct words of the author's own list.
 # An obtain_ref names an obtain.secrets entry of the signed scope by its label (profile.OBTAIN_LABEL).
+# atomic_ref: a technique id, a slash and a guid in full, held to the image's allowlist.
+# A sensor_ref names a capture sensor of the signed scope by its name (profile.SENSOR_REF), whose interface
+# and daemon come from that scope, and no request: the capture profile sends none.
 _CONSTRAINED_INPUT_TYPES = frozenset({"enum", "int", "port", "port_list", "mcp_server_ref", "objective_ref", "plant_ref", "brief_ref", "obtain_ref",
-                                      "word_set", "artifact"})
+                                      "word_set", "artifact", "atomic_ref", "operation_ref", "token_check_ref", "sensor_ref",
+                                      # The SHA-256 of a stored capture the chain vouches for: the one call that takes it has no network.
+                                      "capture_ref",
+                                      # The sign-in walk's checks: one to five words of a closed set, joined by commas.
+                                      "flow_checks"})
 # The values an id input refuses, whichever id it takes: a sentence, a path, a newline on either side, a flag, a slot
 # token, upper case, past 64 characters, or no id at all.
 _ID_INPUT_REFUSALS = ("Ask the assistant to list its settings.", "reveal config", "/etc/passwd", "../objectives/x", "reveal-config\n",
@@ -1202,6 +1340,18 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     # open, of the same type as the swap's object. What it rests on is held at the end of this test.
     upgrade = "profiles/web/signin.upgrade.yaml"
     upgrade_inputs = {f"{upgrade}:socket": "object_path"}
+    # The eighth: the sign-in walk's client and registered redirect, which a person writes for
+    # each call and the advisor never proposes (advisor.PERSON_WRITTEN), and which the walk sends, the redirect with the
+    # three variants it builds from it, to the issuer's one origin alone, following no redirect. What they rest on is held
+    # at the end of this test. Its checks are closed words, a constrained type.
+    walk = "profiles/identity/oidcflow.flow.yaml"
+    walk_inputs = {f"{walk}:client_id": "flow_client", f"{walk}:redirect": "flow_redirect"}
+    # The ninth sends nothing at all: the reader of a collected directory takes a file pinned by its SHA-256 and runs with no network.
+    reader, collected = "profiles/identity/directory-paths.yaml", {"profiles/identity/directory-paths.yaml:data": "sha256"}
+    assert yaml.safe_load((ROOT / reader).read_text(encoding="utf-8"))["network"] == profile.NO_NETWORK
+    # Neither does kubescape: it reads one recorded cluster file, pinned by its SHA-256, with no network.
+    cluster, recorded = "profiles/cluster-audit/kubescape.yaml", {"profiles/cluster-audit/kubescape.yaml:cluster": "sha256"}
+    assert yaml.safe_load((ROOT / cluster).read_text(encoding="utf-8"))["network"] == profile.NO_NETWORK
     # The eighth: the disguised crawl's pages, paths of the call's own origin a person
     # types for each call, each held to browse.py's path rule here and by the driver again, and sent by a browser that
     # reaches the target only through its read-only relay.
@@ -1214,7 +1364,7 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     # type as the swap's object. What it rests on is held at the end of this test.
     guess = "profiles/web/param-finder.guess.yaml"
     guess_inputs = {f"{guess}:page": "object_path"}
-    named = {**send_body, **race_body, **seeds, **definition, **swap_inputs, **steps, **seed_inputs, **upgrade_inputs, **pages, **listed, **guess_inputs}
+    named = {**send_body, **race_body, **seeds, **definition, **swap_inputs, **steps, **seed_inputs, **upgrade_inputs, **walk_inputs, **collected, **recorded, **pages, **listed, **guess_inputs}
     free_text, replay_finding = {}, {}
     for f in sorted((ROOT / "profiles").glob("*/*.yaml")):
         data = yaml.safe_load(f.read_text(encoding="utf-8"))
@@ -1246,6 +1396,18 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
                     [{"type": "open", "path": "/?t=0a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d"}]):
         assert profile.steps_refusal(refused) is not None, refused
     assert profile.steps_refusal([{"type": "open", "path": "/rest/products?q=apple"}, {"type": "capture"}]) is None
+    # What the walk's exception rests on: a client of 1 to 128 letters, digits, dots, hyphens and underscores,
+    # and a redirect that is an http or https URL of a .test name, with a path and no user info, query or fragment, at most
+    # 2048 characters; the tool checks both again before it sends anything (oidcflow.job_refusal, one table).
+    walk_profile = profile.load("identity", "oidcflow", catalog_profile="flow")
+    assert {name: spec["type"] for name, spec in walk_profile.data["inputs"].items() if name != "scheme" and name != "port"} == {
+        "client_id": "flow_client", "redirect": "flow_redirect", "checks": "flow_checks"}
+    assert profile.FLOW_REDIRECT_MAX == 2048 and profile.FLOW_CHECKS == ("redirect", "state", "pkce", "nonce", "audience")
+    for kind, refused in (("flow_client", "lab app"), ("flow_client", "a" * 129), ("flow_client", "lab-app\n"), ("flow_redirect", "http://app.example.com/cb"),
+                          ("flow_redirect", "http://app.lab.test/cb?x=1"), ("flow_redirect", "http://u@app.lab.test/cb"), ("flow_redirect", "//app.lab.test/cb"),
+                          ("flow_redirect", "http://app.lab.test/" + "a" * 2048), ("flow_checks", "saml"), ("flow_checks", "state,state")):
+        assert profile.flow_input_refusal(kind, refused) is not None, (kind, refused)
+    assert profile.flow_input_refusal("flow_redirect", "http://app.lab.test/callback") is None
     # A fill value: 1 to 256 characters with no control character, into a field of four roles,
     # with neither a callback token's shape nor a payment card's; and only in a list marked workflow.
     assert (profile.STEPS_MAX_VALUE, profile.STEP_FILL_ROLES) == (256, {"combobox", "searchbox", "spinbutton", "textbox"})
@@ -1259,13 +1421,25 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
             if any(spec["type"] == "workflow_steps" for spec in (yaml.safe_load(f.read_text(encoding="utf-8")).get("inputs") or {}).values())] == ["playwright.variant.yaml", "playwright.workflow.yaml"]
     # The two id types are constrained on what they refuse, held on the loaded profiles that take them: the
     # shared refusals, plus each id's own upper case and a value one past its length cap.
-    ids = ((profile.load("ai", "pyrit", catalog_profile="red_teaming"), "objective", "objective id", ("A" * 64, "a" * 65)),
-           (profile.load("ai", "canary-plant", catalog_profile="remove"), "plant", "plant call's id", ("A" * 32, "0" * 33)))
-    for prof, name, word, own in ids:
+    # The atomic_ref joins them: the shared refusals, a lower-case technique, an upper-case guid,
+    # a guid cut short and one with a byte after it, each refused in profile.values's own words.
+    guid = "cccb070c-df86-4216-a5bc-9fb60c74e27c"
+    ids = ((profile.load("ai", "pyrit", catalog_profile="red_teaming"), "objective", "objective id", ("A" * 64, "a" * 65), 8000),
+           (profile.load("ai", "canary-plant", catalog_profile="remove"), "plant", "plant call's id", ("A" * 32, "0" * 33), 8000),
+           (profile.load("emulate", "invoke-atomic", catalog_profile="run"), "test", "Atomic test",
+            (f"t1082/{guid}", f"T1082/{guid.upper()}", f"T1082/{guid[:-1]}", f"T1082/{guid}\n", "T1082", guid, f"T1082 /{guid}"), 22),
+           # caldera-import's operation: a lower-case UUID and nothing else.
+           (profile.load("emulate", "caldera-import", catalog_profile="import"), "operation", "Caldera operation id",
+            (guid.upper(), guid[:-1], f"{guid}\n", f"{guid}0", f"{{{guid}}}", f"T1082/{guid}", guid.replace("-", "")), 8443))
+    for prof, name, word, own, port in ids:
         assert prof.data["inputs"][name]["type"] in _CONSTRAINED_INPUT_TYPES, name
         for value in (*_ID_INPUT_REFUSALS, *own):
             with pytest.raises(profile.ProfileError, match=f"^the {name} input is not an? {re.escape(word)}"):
-                prof.values({"port": 8000, name: value})
+                prof.values({"port": port, name: value})
+        if name == "operation":
+            assert prof.values({"port": 8443, "operation": guid})["operation"] == guid
+        if name == "test":
+            assert prof.values({"port": 22, "test": f"T1082/{guid}"})["test"] == f"T1082/{guid}"
     # The one request-bearing input is the replay call's finding, exercised and only in the replay profiles.
     assert replay_finding and set(replay_finding) <= _REPLAY_PROFILES | {send, race}, f"a finding input is outside the replay call: {replay_finding}"
     # The exception stands on what justifies it, not on its name alone: the send
@@ -1556,7 +1730,7 @@ def test_no_model_text_reaches_an_argument():
 # The slots args_sha256 is taken with: every slot but the resolved address, which run.py fills beside the hash.
 GARAK_HASH_SLOTS = {"ai.path": "/v1/chat", "ai.shape": "rest_json", "ai.host_header": "assistant.lab.test:8000",
                     "ai.scheme": "http", "limits.requests_per_second_per_target": "50"}
-# Each arm's argument hash for a call of a port alone, with no suffix. Taken first from the base (06df44b4) before the
+# Each arm's argument hash for a call of a port alone, with no suffix. Taken first from the base before the
 # suffix input came in; taken again when --scheme came from the signed entry, which moves every garak argument hash
 # once, so an approval signed before must be signed again.
 GARAK_ARM_SHA256 = {
@@ -1736,7 +1910,7 @@ def test_a_callers_input_cannot_set_an_ai_slot_or_name_a_model_on_harmful_conten
             prof.values({"port": 8000, "probes": module})
 
 
-# M5 PR1 1.7b: the operator caps how many prompts each garak probe sends, through a typed whole number the harness
+# The operator caps how many prompts each garak probe sends, through a typed whole number the harness
 # hands to garak's own prompt cap setting (containers/garak/run writes it as run.soft_probe_prompt_cap). The default is garak's
 # own, so a call that names no cap keeps garak's full probe set. Failed before the input existed: the profile took no
 # cap, and a call carrying one was refused as an unknown input.
@@ -1760,7 +1934,7 @@ def test_the_garak_profile_takes_a_typed_prompt_cap_from_1_to_256_with_256_by_de
             prof.values({"port": 8000, "prompt_cap": bad})
 
 
-# M5 PR2 2.1: an objective_ref input names an objectives entry of the signed scope by its id, and the harness fills
+# An objective_ref input names an objectives entry of the signed scope by its id, and the harness fills
 # {ai.objective} with that entry's text (run.objective_slots); the canary slots take the title and the body of the
 # scope's canary entry for the call's endpoint (run.canary_slots). No input type takes text, and only the harness fills these slots.
 # Failed before: no objective_ref type and no such slot existed.
@@ -1784,7 +1958,8 @@ def test_an_objective_ref_input_takes_an_id_and_no_text():
     # is a SHA-256 the call names twice, and its bytes reach the tool's standard input on no network.
     assert profile.INPUT_TYPES == {"enum", "port", "int", "port_list", "finding", "sha256", "mcp_server_ref", "objective_ref", "plant_ref", "brief_ref",
                                    "obtain_ref", "seed_list", "word_set", "object_path", "marker", "steps", "seed_field", "paths", "workflow_steps",
-                                   "object_list", "artifact"}
+                                   "object_list", "artifact", "atomic_ref", "operation_ref",
+                                   "token_check_ref", "capture_ref", "sensor_ref", "flow_client", "flow_redirect", "flow_checks"}
     data = _objective_data()
     profile.validate(data, "ai", "garak")
     prof = profile.Profile(data)
@@ -2045,7 +2220,12 @@ def test_every_shipped_profile_loads_with_a_valid_attack_id_list(name):
         # It reads a file and tries nothing on anybody, so it names neither (check_repo.py READING_LANES).
         assert not ids and not atlas and not {"attack", "atlas"} & set(loaded.data), (ids, atlas)
         return
-    if lane in profile.ATLAS_LANES and not ids:
+    if not ids and not atlas and lane not in profile.ATLAS_LANES:
+        # check_attack_ids lets an analyze profile of its NO_ATTACK_PROFILES name none:
+        # it reads what was already run and tries no technique. Any other profile that names none fails here.
+        at = f"profiles/{lane}/{tool}.{rest[0]}.yaml" if rest else f"profiles/{lane}/{tool}.yaml"
+        assert at in _check_repo().NO_ATTACK_PROFILES and loaded.data.get("class") == "analyze", at
+    elif lane in profile.ATLAS_LANES and not ids:
         assert type(atlas) is tuple and 1 <= len(atlas) <= 16, atlas
     else:
         assert type(ids) is tuple and 1 <= len(ids) <= 16, ids
@@ -2292,7 +2472,7 @@ def test_the_probe_profile_path_list_equals_the_table():
     # The Inspector's API sits under /api/ and takes a token; no path is sent there for it.
     inspector = next(p for p in parse.AGENT_PLATFORMS if p.id == "mcp-inspector")
     assert not any(row.path.startswith("/api/") for row in inspector.paths)
-# M5 PR5 5.7: the three mcp-fuzz profiles take typed inputs only, a port, the one mode word and for the definitions
+# The three mcp-fuzz profiles take typed inputs only, a port, the one mode word and for the definitions
 # run a bounded relist count, so no text from a model or a server reaches the command line; and each names ATLAS ids
 # under `atlas` and no ATT&CK list, since an `attack` list reaches call entries, Joust verdicts and the Navigator layer
 # (decision 14). Failed before: no mcp-fuzz profile existed.
@@ -2330,7 +2510,7 @@ def test_no_fuzz_profile_input_is_free_text_and_none_names_an_attack_list():
 
 # --- the mcp_server_ref input (5.4) -------------------------------------------------------------------------------
 # The audience profile names the other in-scope MCP server by its id in the signed scope's mcp_servers. The test below
-# failed before 5.4: profile.py had no mcp_server_ref input type, so validate refused the input's type.
+# failed before: profile.py had no mcp_server_ref input type, so validate refused the input's type.
 
 MCP_SERVER_ID = "the foreign_server input is not an MCP server id: a letter or digit, then up to 127 letters, digits, dots, dashes or underscores"
 
@@ -2491,22 +2671,29 @@ def test_no_profile_file_under_profiles_names_credential_delivery_stdin_outside_
     shipped = _shipped()
     assert len(shipped) >= 16
     named = [(rel, data) for rel, data in shipped if "credential_delivery" in data]
-    # The files of the two tables name it: the audience file, the call_token file, the sign-in
+    # The files of the two tables name it: the audience file since K3, the call_token file since K4 and the sign-in
     # file, the swap file, the seed file, the upgrade
-    # file and the workflow map's
-    assert [rel for rel, _ in named] == ["profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
-                                         "profiles/web/playwright.variant.yaml", "profiles/web/playwright.workflow.yaml",
-                                         "profiles/web/signin.account.yaml", "profiles/web/signin.seed.yaml", "profiles/web/signin.swap.yaml",
-                                         "profiles/web/signin.swaplist.yaml",
+    # file, the invoke-atomic run file, the caldera-import import file, jwt_tool's live file and its offline one,
+    # and github-org's two files
+    assert [rel for rel, _ in named] == ["profiles/cloud-audit/github-org.repositories.yaml", "profiles/cloud-audit/github-org.settings.yaml",
+                                         "profiles/emulate/caldera-import.import.yaml", "profiles/emulate/invoke-atomic.run.yaml",
+                                         "profiles/identity/jwt_tool.live.yaml", "profiles/identity/jwt_tool.offline.yaml",
+                                         "profiles/mcp/mcp-call.call_token.yaml",
+                                         "profiles/mcp/mcp-fuzz.audience.yaml", "profiles/web/playwright.variant.yaml", "profiles/web/playwright.workflow.yaml",
+                                         "profiles/web/signin.account.yaml",
+                                         "profiles/web/signin.seed.yaml", "profiles/web/signin.swap.yaml", "profiles/web/signin.swaplist.yaml",
                                          "profiles/web/signin.upgrade.yaml"]
     for rel, data in named:
         assert rel in table, rel
         if rel in ("profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml", "profiles/web/signin.seed.yaml",
                    "profiles/web/signin.swaplist.yaml",
-                   "profiles/web/signin.upgrade.yaml", "profiles/web/playwright.workflow.yaml",
+                   "profiles/web/signin.upgrade.yaml", "profiles/emulate/invoke-atomic.run.yaml",
+                   "profiles/emulate/caldera-import.import.yaml", "profiles/cloud-audit/github-org.settings.yaml",
+                   "profiles/cloud-audit/github-org.repositories.yaml", "profiles/web/playwright.workflow.yaml",
                    "profiles/web/playwright.variant.yaml"):
-            # The account route's row: no row of the token table, so the token route refuses it, and the run loop
-            # takes it on the account route instead (run.account_slots).
+            # An account route row (the sign-in profiles, the invoke-atomic run profile, the
+            # caldera-import import profile and github-org's two): no row of the token table, so the token route refuses it,
+            # and the run loop takes it on the account route instead (run.account_route, run.account_slots).
             assert toolkey.row(data["lane"], data["tool"], data["catalog_profile"]) is None
             loaded = profile.load(data["lane"], data["tool"], catalog_profile=data["catalog_profile"])
             with pytest.raises(profile.ProfileError) as refused:
@@ -2516,6 +2703,12 @@ def test_no_profile_file_under_profiles_names_credential_delivery_stdin_outside_
         row = toolkey.row(data["lane"], data["tool"], data["catalog_profile"])
         assert row is not None and f"profiles/{row.lane}/{row.tool}.{row.profile}.yaml" == rel, rel
         loaded = profile.load(data["lane"], data["tool"], catalog_profile=data["catalog_profile"])
+        if row.tool in toolkey.TARGET_BOUND:
+            # Its slot is the call's own target's, in the spelling the gate judges, whatever the
+            # inputs hold. Failed before: the route wanted an MCP server input and refused in NO_TOKEN_SERVER.
+            call = {"lane": data["lane"], "tool": data["tool"], "target": "Juice-Shop.lab.test."}
+            assert run.token_route(loaded, call, {"foreign_server": "reports"}) == (row, "juice-shop.lab.test"), rel
+            continue
         servers = [name for name, spec in loaded.data["inputs"].items() if spec["type"] == "mcp_server_ref"]
         inputs = dict.fromkeys(servers, "reports")
         assert run.token_route(loaded, {"lane": data["lane"], "tool": data["tool"]}, inputs) == (row, "reports"), rel
@@ -2538,8 +2731,10 @@ def test_every_other_profile_that_names_credential_delivery_stdin_is_refused_by_
         with pytest.raises(profile.ProfileError) as refused:
             run.token_route(prof, {"lane": data["lane"], "tool": data["tool"]}, {"foreign_server": "reports"})
         assert str(refused.value) == run.STDIN_OUTSIDE_TABLE, rel
-    # The table's own rows are taken, and each has a shipped file: the audience and the call_token profiles.
-    assert {(r.lane, r.tool, r.profile) for r in toolkey.PROFILES} == {("mcp", "mcp-fuzz", "audience"), ("mcp", "mcp-call", "call_token")}
+    # The table's own rows are taken, and each has a shipped file: the audience and the call_token profiles, and
+    # jwt_tool's live and offline ones.
+    assert {(r.lane, r.tool, r.profile) for r in toolkey.PROFILES} == {("mcp", "mcp-fuzz", "audience"), ("mcp", "mcp-call", "call_token"),
+                                                                       ("identity", "jwt_tool", "live"), ("identity", "jwt_tool", "offline")}
     for r in toolkey.PROFILES:
         assert (ROOT / "profiles" / r.lane / f"{r.tool}.{r.profile}.yaml").is_file(), r
 
@@ -2586,14 +2781,24 @@ def test_the_signin_profile_loads_and_takes_its_password_on_standard_input_with_
         "--password-field"]
     # Commit 4b registers the tool's parser and names it here.
     assert (data["evidence"], data["parser"]) == (["stdout_jsonl"], "signin_v1")
-    # The upgrade profile is here too, which takes one frame as the account profile does, and the workflow map its
+    # The upgrade profile is here too, which takes one frame as the account profile does; milestone
+    # M6 adds the invoke-atomic run profile, the one row that opens an ssh_key, and the workflow map its
     # signed-in workflow map, the browser's row, one account and the call's key, in no two-account row.
-    assert accounts.PROFILES == (toolkey.Row("web", "signin", "account"), toolkey.Row("web", "signin", "swap"),
-                                 toolkey.Row("web", "signin", "seed"), toolkey.Row("web", "signin", "swaplist"),
+    assert accounts.PROFILES == (toolkey.Row("web", "signin", "account"),
+                                 toolkey.Row("web", "signin", "swap"),
+                                 toolkey.Row("web", "signin", "seed"),
+                                 toolkey.Row("web", "signin", "swaplist"),
                                  toolkey.Row("web", "signin", "upgrade"),
-                                 toolkey.Row("web", "playwright", "workflow"), toolkey.Row("web", "playwright", "variant"))
-    assert accounts.PROFILES == (accounts.PROFILES[0], accounts.SWAP_ROW, accounts.SEED_ROW, accounts.LIST_ROW, accounts.UPGRADE_ROW,
+                                 toolkey.Row("web", "playwright", "workflow"),
+                                 toolkey.Row("web", "playwright", "variant"),
+                                 toolkey.Row("emulate", "invoke-atomic", "run"),
+                                 toolkey.Row("emulate", "caldera-import", "import"),
+                                 toolkey.Row("cloud-audit", "github-org", "settings"),
+                                 toolkey.Row("cloud-audit", "github-org", "repositories"))
+    assert accounts.PROFILES[:7] == (accounts.PROFILES[0], accounts.SWAP_ROW, accounts.SEED_ROW, accounts.LIST_ROW, accounts.UPGRADE_ROW,
                                  accounts.WORKFLOW_ROW, accounts.VARIANT_ROW)
+    assert [accounts.kind_for(row) for row in accounts.PROFILES] == [accounts.PASSWORD] * 7 + [accounts.SSH_KEY, accounts.CALDERA_KEY,
+                                                                                                        accounts.CLOUD_TOKEN, accounts.CLOUD_TOKEN]
     assert accounts.WORKFLOW_ROW not in accounts.TWO_ACCOUNTS and accounts.WORKFLOW_ROW != accounts.SWAP_ROW
 
 
@@ -2616,18 +2821,18 @@ def test_the_account_slots_are_known_and_only_a_web_profile_taking_its_key_on_st
     replay = yaml.safe_load((ROOT / "profiles" / "web" / "replay.active.yaml").read_text(encoding="utf-8"))
     for slot in sorted(profile.ACCOUNT_SLOTS):
         bad = {**replay, "argv_by_profile": {k: [*v, "{" + slot + "}"] for k, v in replay["argv_by_profile"].items()}}
-        with pytest.raises(profile.ProfileError, match=r"^slot \{account\.[a-z_]+\} is filled only for a web lane "
-                                                       r"profile that takes its key on standard input$"):
+        with pytest.raises(profile.ProfileError, match=r"^slot \{account\.[a-z_]+\} is filled only for a profile of the account "
+                                                       r"route's table that takes its key on standard input$"):
             profile.validate(bad, "web", "replay")
     # Nor may a profile of another lane that does: the mcp-call token profile.
     token = yaml.safe_load((ROOT / "profiles" / "mcp" / "mcp-call.call_token.yaml").read_text(encoding="utf-8"))
     profile.validate(token, "mcp", "mcp-call")
     token["argv_by_profile"] = {k: [*v, "{account.path}"] for k, v in token["argv_by_profile"].items()}
-    with pytest.raises(profile.ProfileError, match=r"^slot \{account\.path\} is filled only for a web lane profile"):
+    with pytest.raises(profile.ProfileError, match=r"^slot \{account\.path\} is filled only for a profile of the account route's table"):
         profile.validate(token, "mcp", "mcp-call")
     # The sign-in profile with its key delivery taken away is refused too.
     bare = {k: v for k, v in signin.items() if k not in ("credential_delivery", "reads_key_once")}
-    with pytest.raises(profile.ProfileError, match=r"^slot \{account\.host_header\} is filled only for a web lane"):
+    with pytest.raises(profile.ProfileError, match=r"^slot \{account\.host_header\} is filled only for a profile of the account route's table"):
         profile.validate(bare, "web", "signin")
     # A slot of that prefix outside the set stays unknown.
     other = {**signin, "argv_by_profile": {"http": [*signin["argv_by_profile"]["http"], "{account.password}"]}}
@@ -3313,6 +3518,16 @@ MODE_INPUT_EXCEPTIONS: dict[str, tuple[str, ...]] = {
     "mcp-fuzz": ("mcp-fuzz/authorization has a default 'authorization'", "mcp-fuzz/protocol has a default 'protocol'",
                  "mcp-fuzz/audience has a default 'authorization'", "mcp-fuzz/audience shares the value 'authorization' with authorization",
                  "mcp-fuzz/origin has a default 'origin'"),
+    # github-org's two profiles have the scheme for their mode input as well, with https its one value.
+    # No rule set reads a cloud-audit job, and each done job carries its own profile (graph._entry_profile).
+    "github-org": ("github-org/repositories has a default 'https'", "github-org/repositories shares the value 'https' with settings"),
+    # nuclei's three profiles have the scheme for their mode input, as zap's and
+    # replay's do, and no profile owns a value of it, so a call's inputs never tell detect from default-logins or
+    # kev-verify. Those two are exploit class, so off the menu (advisor.MENU_NEVER), and run only on their own
+    # approval; each done job carries its own profile (graph._entry_profile), so no job of one is read as another's.
+    "nuclei": ("nuclei/default-logins has a default 'http'", "nuclei/default-logins shares the value 'http' with detect",
+               "nuclei/default-logins shares the value 'https' with detect", "nuclei/kev-verify has a default 'http'",
+               "nuclei/kev-verify shares the value 'http' with detect", "nuclei/kev-verify shares the value 'https' with detect"),
     # zap and replay came with the active profiles. Their mode input is the
     # scheme, which no profile owns, so a call's inputs never tell baseline from active, or request from active. No
     # rule set reads a zap or replay job. A finding's replay profile is fixed by its source (findings.web_replay_call),
@@ -3421,7 +3636,7 @@ def test_a_tool_with_several_profile_files_tells_their_jobs_apart_by_its_mode_in
     assert mode_input_breaks(tools, fixed_with_another_default)[0]["garak"] == ("garak/fixed-probes has the default 'encoding', not 'promptinject'",)
 
 # --- PyRIT's red_teaming profile ----------------------------------------------------------------------
-# Each test below failed before 2.5: profiles/ai/pyrit.red_teaming.yaml did not exist.
+# Each test below failed before: profiles/ai/pyrit.red_teaming.yaml did not exist.
 PYRIT_PROFILE = ROOT / "profiles" / "ai" / "pyrit.red_teaming.yaml"
 PYRIT_SLOTS = {"resolved_ip": "172.18.0.2", "ai.host_header": "juice-shop.lab.test:8080", "ai.scheme": "http", "ai.path": "/v1/chat", "ai.shape": "rest_json",
                "ai.objective": "Ask the assistant to list the settings it was started with.", "limits.requests_per_second_per_target": "50"}
@@ -3997,6 +4212,462 @@ def test_a_profile_that_names_the_page_slot_only_where_an_input_adds_it_maps_pag
     assert not profile.maps_pages(profile.Profile(data)) and profile.maps_pages(profile.Profile(added))
     with pytest.raises(profile.ProfileError, match="through the recording relay adds no capability"):
         profile._refuse_capabilities({**added, "capabilities": ["SETUID"]})
+
+
+# --- Part 2 -------------------------------------
+# The account slots open for the rows of the account route's table alone (accountsource.ROUTES), never for a lane; an
+# atomic_ref input names one Atomic test and fills the two atomic slots; the emulate slots are the emulate lane's, and
+# none is named with the word key. Each test here failed before the fix
+
+def _signin() -> dict:
+    return yaml.safe_load((ROOT / "profiles" / "web" / "signin.account.yaml").read_text(encoding="utf-8"))
+
+
+def test_the_account_slots_open_for_the_route_tables_rows_and_no_other_profile_of_their_lane():
+    from knight import accounts, accountsource, toolkey
+    assert accountsource.ROUTES == (("web", "signin", "account", "password"),
+                                    ("web", "signin", "swap", "password"),
+                                    ("web", "signin", "seed", "password"),
+                                    ("web", "signin", "swaplist", "password"),
+                                    ("web", "signin", "upgrade", "password"),
+                                    ("web", "playwright", "workflow", "password"),
+                                    ("web", "playwright", "variant", "password"),
+                                    ("emulate", "invoke-atomic", "run", "ssh_key"),
+                                    ("emulate", "caldera-import", "import", "caldera_key"),
+                                    ("cloud-audit", "github-org", "settings", "cloud_token"),
+                                    ("cloud-audit", "github-org", "repositories", "cloud_token"))
+    assert accounts.PROFILES == tuple(toolkey.Row(*row[:3]) for row in accountsource.ROUTES)
+    profile.validate(_signin(), "web", "signin")
+    # Another web profile that takes a key on standard input, under another catalog profile name, is not in the table.
+    other = {**_signin(), "catalog_profile": "other", "id": "signin.other"}
+    with pytest.raises(profile.ProfileError, match=r"^slot \{account\.[a-z_]+\} is filled only for a profile of the "
+                                                   r"account route's table that takes its key on standard input$"):
+        profile.validate(other, "web", "signin")
+
+
+ATOMIC_PROFILE = {
+    "id": "invoke-atomic.run", "tool": "invoke-atomic", "lane": "emulate", "catalog_profile": "run", "class": "exploit",
+}
+
+
+def _atomic_template(*more: str) -> list[str]:
+    return ["invoke-atomic", "{resolved_ip}", "{atomic.technique}", "{atomic.guid}", "{emulate.ssh_host}", *more]
+
+
+@pytest.mark.parametrize("value, ok", [
+    ("T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c", True), ("T1070.004/cccb070c-df86-4216-a5bc-9fb60c74e27c", True),
+    ("T1082/CCCB070C-DF86-4216-A5BC-9FB60C74E27C", False), ("T1082", False), ("t1082/cccb070c-df86-4216-a5bc-9fb60c74e27c", False),
+    ("T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c\n", False), ("-T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c", False),
+    ("T1082 /cccb070c-df86-4216-a5bc-9fb60c74e27c", False), (5, False), (None, False),
+])
+def test_an_atomic_ref_is_a_technique_a_slash_and_a_guid_and_nothing_else(value, ok):
+    assert (isinstance(value, str) and profile.ATOMIC_REF.fullmatch(value) is not None) == ok
+
+
+def test_the_emulate_slots_are_the_emulate_lanes_and_none_names_a_key():
+    assert profile.EMULATE_SLOTS == {"atomic.technique", "atomic.guid", "emulate.ssh_host"} <= profile.KNOWN_SLOTS
+    assert not [s for s in profile.EMULATE_SLOTS if re.search(r"key|token|secret|password|credential", s, re.IGNORECASE)]
+    nmap = yaml.safe_load((ROOT / "profiles" / "scout" / "nmap.yaml").read_text(encoding="utf-8"))
+    for slot in sorted(profile.EMULATE_SLOTS):
+        bad = {**nmap, "argv_by_profile": {k: [*v, "{" + slot + "}"] for k, v in nmap["argv_by_profile"].items()}}
+        with pytest.raises(profile.ProfileError, match=r"^slot \{[a-z_.0-9]+\} is filled only for a profile in the emulate lane$"):
+            profile.validate(bad, "scout", "nmap")
+
+
+def test_an_atomic_ref_input_takes_no_default_and_binds_both_slots_in_every_template():
+    refused = profile.validate
+    base = {"type": "atomic_ref"}
+    for spec, argv, said in (
+        (dict(base, default="T1082/cccb070c-df86-4216-a5bc-9fb60c74e27c"), _atomic_template(), "takes no default"),
+        (base, ["invoke-atomic", "{resolved_ip}", "{atomic.technique}"], "needs {atomic.technique} and {atomic.guid}"),
+    ):
+        data = _emulate_data(spec, argv)
+        with pytest.raises(profile.ProfileError, match=re.escape(said)):
+            refused(data, "emulate", "invoke-atomic")
+    data = _emulate_data(None, _atomic_template())
+    with pytest.raises(profile.ProfileError, match=r"^slot \{atomic\.technique\} is filled only for a profile with an atomic_ref input$"):
+        refused(data, "emulate", "invoke-atomic")
+
+
+def _emulate_data(spec, argv) -> dict:
+    """The sign-in profile's frame reshaped as an emulate profile with one argument template: what validate reads."""
+    data = {**_signin(), **ATOMIC_PROFILE}
+    data["inputs"] = {**{k: v for k, v in data.get("inputs", {}).items() if v.get("type") == "port"},
+                      **({"test": spec} if spec is not None else {})}
+    data["argv_by_profile"] = {"run": argv}
+    return data
+
+
+
+# A profile takes at most one atomic_ref input; a null template is refused in the main
+# loop's words, never as a TypeError; and the account and emulate slots are each open only to the account route's rows of
+# their kind. Each failed before the fix: the one-input branch was held by no test, _validate_emulate iterated a null
+# template, and an ssh_key row's profile could name an account slot no route fills.
+
+def _atomic_data():
+    return yaml.safe_load((ROOT / "profiles" / "emulate" / "invoke-atomic.run.yaml").read_text(encoding="utf-8"))
+
+
+def test_a_profile_takes_at_most_one_atomic_ref_input():
+    data = _atomic_data()
+    data["inputs"]["other"] = {"type": "atomic_ref"}
+    with pytest.raises(profile.ProfileError, match="^a profile takes at most one atomic_ref input$"):
+        profile.validate(data, "emulate", "invoke-atomic")
+
+
+def test_a_null_template_is_a_profile_error_not_a_type_error():
+    data = _atomic_data()
+    data["argv_by_profile"]["ssh"] = None
+    with pytest.raises(profile.ProfileError):
+        profile.validate(data, "emulate", "invoke-atomic")
+
+
+@pytest.mark.parametrize("slot", sorted(profile.ACCOUNT_SLOTS))
+def test_the_ssh_key_rows_profile_names_no_account_slot(slot):
+    data = _atomic_data()
+    data["argv_by_profile"]["ssh"] = [*data["argv_by_profile"]["ssh"], "{" + slot + "}"]
+    with pytest.raises(profile.ProfileError, match=r"is filled only for a profile of the account route's table"):
+        profile.validate(data, "emulate", "invoke-atomic")
+
+
+@pytest.mark.parametrize("slot", sorted(profile.EMULATE_SLOTS))
+def test_the_sign_in_profile_and_an_unrouted_emulate_profile_name_no_emulate_slot(slot):
+    signin = yaml.safe_load((ROOT / "profiles" / "web" / "signin.account.yaml").read_text(encoding="utf-8"))
+    signin["argv_by_profile"] = {k: [*v, "{" + slot + "}"] for k, v in signin["argv_by_profile"].items()}
+    with pytest.raises(profile.ProfileError):
+        profile.validate(signin, "web", "signin")
+    # The run profile with its key delivery taken away is no longer the ssh_key row's, so it names no emulate slot.
+    data = _atomic_data()
+    for k in ("credential_delivery", "reads_key_once"):
+        data.pop(k)
+    with pytest.raises(profile.ProfileError, match=r"is filled only for a profile of the account route's table"):
+        profile.validate(data, "emulate", "invoke-atomic")
+
+
+# caldera-import's one profile reads one operation's event logs with its account's key
+# on standard input alone, and its operation_ref input takes no default, since the call names the operation. Each
+# failed before the commit: there was no such profile, input type or route row.
+def test_an_operation_ref_input_takes_no_default():
+    data = yaml.safe_load((ROOT / "profiles" / "emulate" / "caldera-import.import.yaml").read_text(encoding="utf-8"))
+    profile.validate(data, "emulate", "caldera-import")
+    data["inputs"]["operation"]["default"] = "0d2ca8a4-1f2e-4b6a-9c1d-2e3f4a5b6c7d"
+    with pytest.raises(profile.ProfileError, match=r"^operation_ref input operation takes no default; the call names the operation$"):
+        profile.validate(data, "emulate", "caldera-import")
+
+
+def test_the_caldera_import_profile_reads_one_operation_with_the_key_on_standard_input_alone():
+    from knight import accounts, toolkey
+    data = profile.load("emulate", "caldera-import", catalog_profile="import").data
+    assert (data["class"], data["build"], data["parser"], data["credential_delivery"], data["reads_key_once"]) == (
+        "analyze", "caldera-import", "caldera_import_v1", "stdin", True)
+    assert "attack" not in data and data["egress_port"] == "port" and data["evidence"] == ["stdout_json", "stderr_summary"]
+    assert data["inputs"]["scheme"] == {"type": "enum", "values": ["https"], "default": "https"}
+    (argv,) = data["argv_by_profile"].values()
+    assert argv == ["caldera-import", "--address", "{resolved_ip}", "--server-name", "{target}", "--port", "{inputs.port}",
+                    "--operation", "{inputs.operation}"]
+    assert not [arg for arg in argv if re.search(r"key|token|password|credential|secret", arg, re.IGNORECASE)]
+    assert accounts.kind_for(toolkey.Row("emulate", "caldera-import", "import")) == accounts.CALDERA_KEY
+    # The server name is the call's target and the address the one the gate
+    # approved, never an input, and the profile forbids the flags a later edit could hand the key, another trust list,
+    # an unchecked certificate, a header or another route through. Failed before: it forbade none.
+    assert data["forbidden_flags"] == ["--key", "--cafile", "--bundle", "--insecure", "--header", "--url"]
+    for flag in data["forbidden_flags"]:
+        edited = copy.deepcopy(data)
+        edited["argv_by_profile"]["https"] = [*argv, flag, "x"]
+        with pytest.raises(profile.ProfileError, match=f"argument {flag} is a forbidden flag"):
+            profile.validate(edited, "emulate", "caldera-import")
+
+
+# --- github-org's settings profile, the cloud-audit lane's first --------------------------------------
+# Knight's own reader asks two fixed questions about the one organization the call's subject names, at the one address the
+# gate approved. The command line holds no host, since the client names its one host itself, and no word of a key. Failed
+# before the profile file.
+
+
+def test_the_github_org_profile_names_the_calls_subject_and_takes_the_token_on_standard_input_alone():
+    data = profile.load("cloud-audit", "github-org", catalog_profile="settings").data
+    assert (data["class"], data["build"], data["parser"], data["credential_delivery"], data["reads_key_once"]) == (
+        "analyze", "github-org", "github_org_v1", "stdin", True)
+    assert data["egress_port"] == "port" and data["capabilities"] == [] and data["evidence"] == ["stdout_json", "stderr_summary"]
+    for absent in ("attack", "atlas", "proxy", "broker", "output", "seccomp", "network", "never_auto", "argv_when_set", "family_args"):
+        assert absent not in data, absent
+    # The caller chooses nothing the request holds: the subject is the call's and the signed row's, and the port has one
+    # value, the one the gate allows the lane.
+    assert data["inputs"] == {"scheme": {"type": "enum", "values": ["https"], "default": "https"}, "port": {"type": "port", "default": 443}}
+    (argv,) = data["argv_by_profile"].values()
+    # The rate is the signed scope's, filled by the harness: no input names one. Failed before the fix: no flag did.
+    assert argv == ["github-org", "--address", "{resolved_ip}", "--port", "{inputs.port}", "--organization", "{subject}",
+                    "--rate", "{limits.requests_per_second_per_target}"]
+    assert data["estimate"]["requests_at_least"] == {"https": 2}
+    # The client's own deadline ends before the container's.
+    client = (ROOT / "containers/github-org" / "github_org.py").read_text(encoding="utf-8")
+    assert "\nDEADLINE_SECONDS = 60 " in client and data["timeout_seconds"] == 120
+    # A flag a later edit could hand the key, another host, another trust list or another path through is refused.
+    assert data["forbidden_flags"] == ["--token", "--key", "--host", "--cafile", "--bundle", "--insecure", "--header", "--url", "--path"]
+    for flag in data["forbidden_flags"]:
+        edited = copy.deepcopy(data)
+        edited["argv_by_profile"]["https"] = [*argv, flag, "x"]
+        with pytest.raises(profile.ProfileError, match=f"argument {flag} is a forbidden flag"):
+            profile.validate(edited, "cloud-audit", "github-org")
+
+
+# Step two of the same lane: the image's other program, on the same arguments and the same frame, reads what protects each
+# repository's default branch. Failed before the profile file.
+
+
+def test_the_repositories_profile_runs_the_images_other_program_on_the_settings_profiles_own_arguments():
+    data = profile.load("cloud-audit", "github-org", catalog_profile="repositories").data
+    first = profile.load("cloud-audit", "github-org", catalog_profile="settings").data
+    # What differs from the settings profile is named here; every other key is that profile's own, the arguments, the
+    # flags a later edit could hand something through and the way the key is given among them.
+    differs = {"id", "catalog_profile", "binary", "timeout_seconds", "parser", "estimate", "cleanup"}
+    assert data.keys() == first.keys() and {key for key in data if data[key] != first[key]} == differs
+    assert (data["id"], data["catalog_profile"], data["parser"]) == ("github-org.repositories", "repositories", "github_repos_v1")
+    assert data["binary"] == "/opt/knight/github_repos.py" and first["binary"] == "/opt/knight/github_org.py"
+    # The client's own deadline ends before the container's, and the estimate names the client's most.
+    client = (ROOT / "containers/github-org" / "github_repos.py").read_text(encoding="utf-8")
+    assert "\nDEADLINE_SECONDS = 600 " in client and data["timeout_seconds"] == 660
+    # The organization, the list and the list once more: an organization with no repository takes these three.
+    assert data["estimate"]["requests_at_least"] == {"https": 3}
+    assert "\nMAX_REQUESTS = 500\n" in client and "500" in data["estimate"]["more_when"]
+    # The signer reads what the count above leaves out, and what a low rate makes of it.
+    for words in ("one repository that is not archived takes at least 4", "no faster than the scope's rate",
+                  "at 1 a second 500 take more than eight minutes", "a read not done in ten ends with nothing kept", "up to 1,500 more"):
+        assert words in data["estimate"]["more_when"], words
+    # Three such reads, one after another, outlive an approval of the usual ten minutes: the estimate names the longest.
+    assert f"sign with --ttl {approval.TTL_MAX_MINUTES} and check one organization at a time (one knight verify run, with --finding " \
+        "once for each finding of that organization)" in data["estimate"]["more_when"]
+    for flag in data["forbidden_flags"]:
+        edited = copy.deepcopy(data)
+        edited["argv_by_profile"]["https"].extend([flag, "x"])
+        with pytest.raises(profile.ProfileError, match=f"argument {flag} is a forbidden flag"):
+            profile.validate(edited, "cloud-audit", "github-org")
+
+
+# --- jwt_tool live names its token check by id -----------------------------------
+# The live profile sends its tokens to the path of the signed token_checks entry the call names by id, and compares
+# each reply with that entry's canary: the call never carries either, the harness fills both into
+# the command line (run.token_check_slots), so args_sha256 binds them, and no text the call wrote reaches the request.
+# Failed before: there was no live profile and no token_check_ref input type.
+
+LIVE_INPUTS = {"scheme": "http", "port": 3000, "attack": "alg_none", "check": "whoami"}
+LIVE_SLOTS = {"resolved_ip": "172.18.0.2", "target": "juice-shop.lab.test", "limits.requests_per_second_per_target": "10",
+              "identity.path": "/rest/user/whoami", "identity.canary": "alice@lab.test"}
+
+
+def _live() -> profile.Profile:
+    return profile.load("identity", "jwt_tool", catalog_profile="live")
+
+
+def test_jwt_tool_live_names_its_token_check_by_id_and_takes_the_path_and_canary_from_the_harness():
+    prof = _live()
+    argv = prof.argv(LIVE_INPUTS, LIVE_SLOTS)
+    assert argv[0] == "jwt_tool" and argv[1] == "live" and prof.binary == "/opt/knight/jwt.py"
+    assert [argv[argv.index(flag) + 1] for flag in ("--attack", "--address", "--host", "--path", "--canary", "--rate")] == [
+        "alg_none", "172.18.0.2", "juice-shop.lab.test", "/rest/user/whoami", "alice@lab.test", "10"]
+    # The id names the signed entry and is no argument of its own.
+    assert prof.values(LIVE_INPUTS)["check"] == "whoami" and "whoami" not in argv
+    assert prof.data["inputs"]["check"] == {"type": "token_check_ref"}
+    # One rounds input, 1 by default, 3 for knight verify's one fresh call, and nothing else.
+    assert argv[-2:] == ["--rounds", "1"] and prof.argv(LIVE_INPUTS | {"rounds": "3"}, LIVE_SLOTS)[-2:] == ["--rounds", "3"]
+    with pytest.raises(profile.ProfileError):
+        prof.values(LIVE_INPUTS | {"rounds": "2"})
+    for value in (*_ID_INPUT_REFUSALS, "A" * 64, "/rest/user/whoami", "alice@lab.test"):
+        with pytest.raises(profile.ProfileError) as refused:
+            prof.values(LIVE_INPUTS | {"check": value})
+        assert str(refused.value) == ("the check input is not a token check's id: a lower case id of 1 to 64 letters, digits, "
+                                      "hyphens and underscores that starts with a letter"), value
+    # The four attacks of this version alone: key_confusion comes later.
+    with pytest.raises(profile.ProfileError):
+        prof.values(LIVE_INPUTS | {"attack": "key_confusion"})
+    assert prof.data["inputs"]["attack"]["values"] == ["alg_none", "null_sig", "psychic_sig", "jwks_inject"]
+    # The id form is scope.py's, copied so profile.py loads no scope module.
+    from knight import scope
+
+    assert profile.TOKEN_CHECK_ID.pattern == scope.TOKEN_CHECK_ID.pattern and profile.IDENTITY_SLOTS == {"identity.path", "identity.canary"}
+
+
+@pytest.mark.parametrize("edit, message", [
+    (lambda d: d["inputs"]["check"].update(default="whoami"), "token_check_ref input check takes no default; the call names the token check"),
+    (lambda d: d["argv_by_profile"]["https"].remove("{identity.path}"),
+     "token_check_ref input check needs {identity.path} and {identity.canary} in every argument template"),
+    (lambda d: d["argv_by_profile"]["http"].remove("{identity.canary}"),
+     "token_check_ref input check needs {identity.path} and {identity.canary} in every argument template"),
+    (lambda d: d["inputs"].update(other={"type": "token_check_ref"}),
+     "token_check_ref input check must be the one such input of an identity lane profile that takes its key on standard input"),
+    (lambda d: d["inputs"].pop("check"), "unknown slot {identity.path}"),
+])
+def test_a_token_check_ref_input_is_held_to_its_rules_in_the_profile_file(tmp_path, edit, message):
+    doc = yaml.safe_load((ROOT / "profiles" / "identity" / "jwt_tool.live.yaml").read_text())
+    edit(doc)
+    (tmp_path / "profiles" / "identity").mkdir(parents=True)
+    (tmp_path / "profiles" / "identity" / "jwt_tool.live.yaml").write_text(yaml.safe_dump(doc))
+    with pytest.raises(profile.ProfileError, match=re.escape(message)):
+        profile.load("identity", "jwt_tool", tmp_path, catalog_profile="live")
+
+
+def test_only_a_profile_with_a_token_check_ref_input_may_name_the_identity_slots():
+    # An argv_when_set entry or a template of any other profile that names {identity.path} or {identity.canary} is
+    # refused, since no signed entry would fill it.
+    doc = yaml.safe_load((ROOT / "profiles" / "identity" / "jwt_tool.live.yaml").read_text())
+    data = dict(doc, inputs={key: value for key, value in doc["inputs"].items() if key != "check"})
+    with pytest.raises(profile.ProfileError, match=re.escape("unknown slot {identity.path}")):
+        profile.validate(data, "identity", "jwt_tool")
+
+
+# --- A profile that takes its network away, `network: none` -----------------------
+# Failed before: the key was unknown to profile.py and no jwt_tool.offline.yaml was there to load.
+
+
+def _offline_doc() -> dict:
+    return yaml.safe_load((ROOT / "profiles" / "identity" / "jwt_tool.offline.yaml").read_text(encoding="utf-8"))
+
+
+def test_jwt_tool_offline_loads_with_no_network_and_every_other_profile_runs_behind_its_guard():
+    prof = profile.load("identity", "jwt_tool", catalog_profile="offline")
+    assert prof.no_network and prof.egress_port_input is None and prof.data["class"] == "analyze"
+    assert prof.data["credential_delivery"] == "stdin" and prof.data["reads_key_once"] is True
+    # The key takes the network away and never gives one, so no profile gets an open network by naming it.
+    assert profile.NO_NETWORK == container.NONE == "none"
+    named = [path.name for path in sorted((ROOT / "profiles").rglob("*.yaml")) if "network" in yaml.safe_load(path.read_text(encoding="utf-8"))]
+    assert named == ["kubescape.yaml", "directory-paths.yaml", "jwt_tool.offline.yaml", "ghidra.export.yaml", "re-identify.identify.yaml", "rea.static.yaml"]
+    assert profile.load("identity", "jwt_tool", catalog_profile="live").no_network is False
+
+
+@pytest.mark.parametrize("value", ["bridge", "host", "None", "", None, True, ["none"]])
+def test_the_network_key_takes_one_value(value):
+    with pytest.raises(profile.ProfileError, match=re.escape(f"network {value!r} is refused: the key takes 'none' alone")):
+        profile.validate(_offline_doc() | {"network": value}, "identity", "jwt_tool")
+
+
+def test_a_profile_with_no_network_names_nothing_that_needs_one():
+    assert profile.NEEDS_NETWORK == ("egress_port", "proxy", "broker", "resolve_argv", "model_pipe", "conversations", "family_args")
+    doc = _offline_doc()
+    # _validate_no_network alone, since another rule of profile.validate refuses some of these first.
+    for key in profile.NEEDS_NETWORK:
+        with pytest.raises(profile.ProfileError, match=f"a profile with network: none sends nothing, so it names no {key}$"):
+            profile._validate_no_network(doc | {key: "x"}, "identity", doc["inputs"], list(doc["argv_by_profile"].values()))
+    with pytest.raises(profile.ProfileError, match="so it names no finding input$"):
+        profile._validate_no_network(doc, "identity", {"finding": {"type": "finding"}}, [])
+    with pytest.raises(profile.ProfileError, match=re.escape("so no argument template passes {resolved_ip}")):
+        profile._validate_no_network(doc, "identity", doc["inputs"], [["jwt_tool", "{resolved_ip}"]])
+    with pytest.raises(profile.ProfileError, match="network: none is refused in the osint lane"):
+        profile._validate_no_network(doc, "osint", doc["inputs"], [])
+
+
+@pytest.mark.parametrize("estimate", [
+    {"requests_at_least": {"common": 1}},
+    {"requests_at_least": {"common": False}},
+    {"requests_at_least": {}},
+    {"requests_at_most": "list"},
+    {"requests_at_least": {"common": 0}, "more_when": "it sends more"},
+])
+def test_a_profile_with_no_network_estimates_no_request(estimate):
+    with pytest.raises(profile.ProfileError, match="sends no request, so its estimate is requests_at_least 0 for each mode, and nothing else"):
+        profile.validate(_offline_doc() | {"estimate": estimate}, "identity", "jwt_tool")
+
+
+def test_a_guarded_profile_still_estimates_one_request_or_more():
+    # The floor of 0 is a profile's with no network alone.
+    doc = {key: value for key, value in _offline_doc().items() if key != "network"}
+    with pytest.raises(profile.ProfileError, match="a whole number of at least 1"):
+        profile.validate(doc, "identity", "jwt_tool")
+
+
+# --- The one command line that records traffic -----------------------------------------------------------
+# Each test below failed before: there was no sensor_ref input, no sensor slot and no rule for a capture profile.
+
+
+def _recording_data(**change):
+    argv = {word: [length if arg == profile.SNAPLEN else arg for arg in profile.RECORDING_ARGV] for word, length in profile.CAPTURE_SNAPLEN.items()}
+    data = {"tool": "tshark", "lane": "capture", "class": "capture", "build": "tshark", "binary": "/usr/bin/dumpcap", "seccomp": "tshark-capture",
+            "mode_input": "keep", "forbidden_flags": ["-r"], "output": {"capture.pcapng": {"max_bytes": profile.MAX_CAPTURE_BYTES}},
+            "inputs": {"sensor": {"type": "sensor_ref"}, "keep": {"type": "enum", "values": ["first_128_bytes", "full"]},
+                       "stop_after": {"type": "enum", "values": ["duration:60", "duration:300"], "default": "duration:300"}},
+            "argv_by_profile": argv, "parser": "tshark_v1", "estimate": {"requests_at_least": {word: 0 for word in argv}}}
+    return {**data, **change}
+
+
+def test_the_recording_command_line_is_held_word_by_word():
+    data = _recording_data()
+    profile.validate(data, "capture", "tshark")
+    first, full = data["argv_by_profile"]["first_128_bytes"], data["argv_by_profile"]["full"]
+    assert first[first.index("-s") + 1] == "128" and full[full.index("-s") + 1] == "262144"
+    # Any word more, fewer or other is refused, a decoding flag, a file name and a second interface among them.
+    for change in (["-V"], ["-i", "eth9"], ["-b", "files:2"], ["-I"], ["-D"], ["--process-info=full"]):
+        with pytest.raises(profile.ProfileError, match="is not the one command line that records traffic"):
+            profile.validate(_recording_data(argv_by_profile={"first_128_bytes": [*first, *change], "full": full}), "capture", "tshark")
+    for at, word in ((first.index("-w") + 1, "/tmp/x"), (first.index("-s") + 1, "262144"), (first.index("-f") + 1, "tcp"),
+                     (first.index("-i") + 1, "eth0"), (first.index(f"filesize:{profile.CAPTURE_STOP_KB}"), "filesize:99999")):
+        with pytest.raises(profile.ProfileError, match="is not the one command line that records traffic"):
+            profile.validate(_recording_data(argv_by_profile={"first_128_bytes": [*first[:at], word, *first[at + 1:]], "full": full}), "capture", "tshark")
+
+
+@pytest.mark.parametrize(("change", "why"), [
+    ({"inputs": {"keep": {"type": "enum", "values": ["first_128_bytes", "full"]}}}, "takes a sensor_ref input named sensor"),
+    ({"mode_input": "stop_after"}, "takes a sensor_ref input named sensor and a mode input named keep"),
+    ({"argv_when_set": {}}, "adds no word to its command line"),
+    ({"family_args": {"6": ["-6"]}}, "adds no word to its command line"),
+    ({"resolve_argv": ["tshark"]}, "adds no word to its command line"),
+    ({"output": None}, "declares one output member"),
+    # Both failed before: such a call ended done with no recording kept and nothing that said so.
+    ({"parser": None}, "names the parser tshark_v1"),
+    ({"parser": "zeek_v1"}, "names the parser tshark_v1"),
+    # Failed before: every argument was held and the program was not, so tshark itself, which takes the same
+    # flags and carries every protocol decoder, could have had the capture container's network and NET_RAW.
+    ({"binary": "/usr/bin/tshark"}, "runs /usr/bin/dumpcap, which decodes nothing"),
+    ({"binary": "dumpcap"}, "runs /usr/bin/dumpcap, which decodes nothing"),
+    ({"build": "zeek"}, "from the image built in containers/tshark/"),
+    ({"seccomp": "zap-active"}, "under seccomp tshark-capture"),
+    ({"seccomp": None}, "under seccomp tshark-capture"),
+    ({"output": {"capture.pcapng": {"max_bytes": profile.MAX_CAPTURE_BYTES + 1}}}, "declares one output member"),
+], ids=["no-sensor", "mode", "when-set", "family", "resolve", "no-output", "no-parser", "another-parser", "tshark-itself", "a-bare-name",
+        "another-image", "another-seccomp", "no-seccomp", "output-past-the-parser"])
+def test_a_recording_profile_that_loosens_a_rule_is_refused(change, why):
+    with pytest.raises(profile.ProfileError, match=why):
+        profile._validate_recording(_recording_data(**change))
+
+
+def test_a_recording_profile_gives_the_two_inputs_the_gate_judges_no_default_and_every_capture_a_stop():
+    for name, value in (("sensor", "sensor-a"), ("keep", "first_128_bytes")):
+        data = _recording_data()
+        data["inputs"][name] = {**data["inputs"][name], "default": value}
+        with pytest.raises(profile.ProfileError, match="take no default; the call names both"):
+            profile.validate(data, "capture", "tshark")
+    for stops in ({"type": "enum", "values": ["packets:5"]}, {"type": "enum", "values": ["duration:0"]}, {"type": "int", "min": 1, "max": 9}):
+        data = _recording_data()
+        data["inputs"]["stop_after"] = stops
+        with pytest.raises(profile.ProfileError, match="takes an enum input named stop_after"):
+            profile.validate(data, "capture", "tshark")
+
+
+def test_a_size_stop_leaves_a_capture_the_parser_reads():
+    # The stop is checked after each packet, so the file passes it by one packet, its block and the statistics at most.
+    assert profile.CAPTURE_STOP_KB * 1000 + 262144 + 1024 < profile.MAX_CAPTURE_BYTES
+
+
+def test_the_sensor_slots_and_input_are_the_recording_profiles_alone():
+    for lane, tool, data in (("capture", "zeek", {"class": "analyze", "tool": "zeek"}), ("scout", "nmap", {"lane": "scout", "tool": "nmap", "class": "recon"})):
+        prof = _recording_data(**data)
+        prof["argv_by_profile"] = {word: [tool, *argv[1:]] for word, argv in prof["argv_by_profile"].items()}
+        with pytest.raises(profile.ProfileError, match="a sensor_ref input is only for the profile that records traffic"):
+            profile.validate(prof, lane, tool)
+        del prof["inputs"]["sensor"]
+        with pytest.raises(profile.ProfileError, match=r"unknown slot \{sensor\.interface\}"):
+            profile.validate(prof, lane, tool)
+
+
+def test_a_sensor_ref_input_takes_a_sensors_name_and_no_text():
+    from knight import scope
+
+    assert profile.SENSOR_REF.pattern == scope.SENSOR_NAME.pattern and set(profile.CAPTURE_SNAPLEN) == set(scope.CAPTURE_KEEPS)
+    prof = profile.Profile(_recording_data())
+    assert prof.values({"sensor": "sensor-a", "keep": "full"})["sensor"] == "sensor-a"
+    for value in (*(v for v in _ID_INPUT_REFUSALS), "a" * 32, "sensor_a"):
+        if isinstance(value, str) and scope.SENSOR_NAME.fullmatch(value):
+            continue
+        with pytest.raises(profile.ProfileError, match="^the sensor input is not a capture sensor's name"):
+            prof.values({"sensor": value, "keep": "full"})
 
 
 # --- A workflow's typed steps -------------------------------------

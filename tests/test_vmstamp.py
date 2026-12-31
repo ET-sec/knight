@@ -1,5 +1,4 @@
-"""What a knight-re instance has served: its generation file, its stamp, and the audit chain behind the stamp
-(plan-r3's R3-2).
+"""What a knight-re instance has served: its generation file, its stamp, and the audit chain behind the stamp.
 
 The folder is the test's own (tests/conftest.py `_private_vm_state`), and nothing here reaches a VM or a daemon. Every
 test failed before the commit, which adds the module.

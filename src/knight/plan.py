@@ -68,6 +68,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import re
 import stat
 import sys
 import tomllib
@@ -77,7 +78,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable
 
-from knight import audit, authorize, binding, daemons, decision, gate, graph, kb, opa, paths, profile, records, scope, signer
+from knight import audit, authorize, binding, daemons, decision, emulate_screen, gate, graph, kb, opa, paths, profile, records, scope, signer
 from knight import rules as rulesets
 from knight.gate import repo_root
 from knight.rules import common, hashing, web_1
@@ -107,6 +108,26 @@ VERIFY_RULES = "verify-ai-1"
 KB_RULES = "re-2"
 KB_INPUT = "knowledge_base"
 VERIFICATION = "verification"
+# The two rule sets that plan an adversary profile's steps, and the recorded input and node they read: the actor (id, file
+# hash and steps, knight.actors.recorded) and the emulate image's allowlisted tests, from `knight plan --emulate <actor>`.
+# No other set takes it, and those take nothing else. emulate-1, the default (rules/emulate_1.py), plans the emulate
+# lane's steps of a format 1 actor; actor-1 (rules/actor_1.py) plans each step in its own lane and reads both formats.
+EMULATE_RULES = "emulate-1"
+ACTOR_RULES = "actor-1"
+EMULATION_RULES = (EMULATE_RULES, ACTOR_RULES)
+EMULATION = "emulation"
+# Where the actor files are, under the repository root (a top-level folder, not under profiles/).
+ACTORS = "actors"
+# The emulation technique screen's reviewed table (docs/tools/emulate.md), which
+# scripts/check_repo.py holds the image's allowlist to and knight plan --emulate holds each actor step to.
+SCREEN = "config/emulate-techniques.yaml"
+_SCREEN_KEYS = frozenset({"format", "denied_tactics", "denied_techniques", "techniques"})
+# The recorded emulation input's third key, only when the actor holds such a step, so every other plan keeps its bytes: the
+# numbers of the steps whose own technique the screen denies and that name nothing to run in its place.
+NEVER_RUN = "never_run"
+_SCREEN_TACTIC = re.compile(r"TA[0-9]{4}")
+_SCREEN_TECHNIQUE = re.compile(r"T[0-9]{4}(?:\.[0-9]{3})?")
+_SCREEN_SHA256 = re.compile(r"[0-9a-f]{64}")
 # Audit chain entries for an advisor call change no fact a plan is made from.
 ADVISOR_ENTRIES = ("advisor_call", "advisor_reply")
 
@@ -255,6 +276,21 @@ def _verification(recorded: dict[str, Any]) -> dict[str, Any]:
             "obtain": copy.deepcopy(sc.get("obtain"))}
 
 
+def _emulation(recorded: dict[str, Any]) -> dict[str, Any]:
+    """The emulation node for an adversary profile's plan (EMULATION_RULES): a copy of the recorded actor and allowlist, with the signed scope's
+    emulation_hosts, start_state identities and each accounts entry's id, target and credential kind (password when it
+    names none; never its handle), which the job rule reads, since a rule cannot see the scope."""
+    sc = recorded["scope"] if isinstance(recorded["scope"], dict) else {}
+    state = sc.get("start_state") if isinstance(sc.get("start_state"), dict) else {}
+    entries = sc.get("accounts") if isinstance(sc.get("accounts"), list) else []
+    return {"kind": EMULATION, "actor": copy.deepcopy(recorded[EMULATION].get("actor")),
+            "allowlist": copy.deepcopy(recorded[EMULATION].get("allowlist")),
+            **({NEVER_RUN: copy.deepcopy(recorded[EMULATION][NEVER_RUN])} if NEVER_RUN in recorded[EMULATION] else {}),
+            "hosts": copy.deepcopy(sc.get("emulation_hosts", [])), "identities": copy.deepcopy(state.get("identities", [])),
+            "accounts": [{"id": e.get("id"), "target": e.get("target"), "kind": e.get("credential_kind", "password")}
+                         for e in entries if isinstance(e, dict)]}
+
+
 def compute(recorded: dict[str, Any], rules: str = rulesets.DEFAULT) -> dict[str, Any]:
     """The ranked candidates for recorded inputs, the advisor's accepted proposals among them. A pure function: no clock, no files, no network.
 
@@ -283,11 +319,32 @@ def compute(recorded: dict[str, Any], rules: str = rulesets.DEFAULT) -> dict[str
                                 f"with rule set {rule_set.id} {'holds' if VERIFICATION in recorded else 'needs'} one")
             if VERIFICATION in recorded:
                 nodes.append(_verification(recorded))
+            if (EMULATION in recorded) != (rule_set.id in EMULATION_RULES):
+                raise PlanError(f"rule sets {' and '.join(EMULATION_RULES)} plan an adversary profile's steps and no other set reads one, so a plan "
+                                f"with rule set {rule_set.id} {'holds' if EMULATION in recorded else 'needs'} one")
+            if EMULATION in recorded:
+                held = recorded[EMULATION]
+                if not isinstance(held, dict) or not {"actor", "allowlist"} <= set(held) <= {"actor", "allowlist", NEVER_RUN}:
+                    raise PlanError(f"the recorded emulation input holds other keys than actor, allowlist and {NEVER_RUN}")
+                nodes.append(_emulation(recorded))
             # A set that names a ranking of its own ranks with it (web-2's carries accounts); every other set with common's.
             rank = rule_set.rank or common._rank
             ranked = rank(recorded["scope"], recorded["done"], recorded["weights"], nodes, recorded.get("advisor_proposals") or [], failed, hashes if isinstance(hashes, dict) else {}, jobs=rule_set.jobs, score=rule_set.score)
             # The set's own module holds the advisor's proposals to its checks, such as a failure cap its job rule applies.
-            return rule_set.advisor_filter(ranked, failed)
+            ranked = rule_set.advisor_filter(ranked, failed)
+            # A set that names a test account per call (EMULATION_RULES) does it in its own module, from the nodes alone; every
+            # other set's candidates get no account key, so their bytes and hashes stay as they were.
+            if rule_set.account is not None:
+                for candidate in ranked["candidates"]:
+                    named = rule_set.account(candidate, nodes)
+                    if named is not None:
+                        candidate["account"] = named
+            # A set that can be left unasked about every host it answers for says so in its own frozen words.
+            if rule_set.unasked is not None:
+                ranked["skipped"] += rule_set.unasked(ranked, recorded["scope"].get("targets") or [], nodes)
+            if EMULATION in recorded:
+                _say_never_run(ranked["skipped"], recorded[EMULATION])
+            return ranked
     except graph.GraphError as exc:
         # A scope entry the graph cannot put in canonical form, such as a non-ASCII name.
         raise PlanError(str(exc)) from exc
@@ -381,6 +438,8 @@ def _inputs_2(recorded: dict[str, Any], rules: str) -> dict[str, Any]:
         "rules_sha256": whole,
         "knowledge_base": _kb_input(recorded, rules),
         "verification": copy.deepcopy(recorded.get(VERIFICATION)),
+        # Only an adversary profile's plan records it, so every other plan's inputs keep their bytes.
+        **({EMULATION: copy.deepcopy(recorded[EMULATION])} if EMULATION in recorded else {}),
     }
 
 
@@ -452,7 +511,7 @@ ANOTHER_SCOPE = scope.ANOTHER_SCOPE
 
 
 def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None, advise: Callable[[dict[str, Any]], tuple[dict[str, Any], list[dict[str, Any]]]] | None = None, *, dry_run: bool = False, rules: str = rulesets.DEFAULT, expect_scope: str | None = None,
-         verification: dict[str, Any] | None = None) -> dict[str, Any]:
+         verification: dict[str, Any] | None = None, emulate: str | None = None) -> dict[str, Any]:
     """Plan the next jobs for an engagement from its signed scope and chain-verified graph.
 
     `advise` is the advisor round (`consult.make_plan` passes it when the
@@ -479,6 +538,10 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
     `verification` is the request knight verify --ai records (verifier.verification), given with rule set verify-ai-1
     and with no other: the plan's calls are that run's, and the request is a recorded input and inputs.verification, so
     `check` recomputes every call from it.
+
+    `emulate` is the id of an actor file under actors/ (`knight plan --emulate`), given with rule set emulate-1 or
+    actor-1 and with no other: the actor (knight.actors.recorded: its id, file hash and steps) and the tests containers/invoke-atomic/allowlist.yaml
+    lists are a recorded input and inputs.emulation, so `check` recomputes every step from the plan file.
     """
     if dry_run and advise is not None:
         raise PlanError("a dry run plans with the rules alone, since an advisor round records its call")
@@ -487,8 +550,12 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
     if (verification is not None) != (rule_set.id == VERIFY_RULES):
         raise PlanError(f"rule set {VERIFY_RULES} plans the calls of one knight verify --ai request and no other set takes one; "
                         f"plan with {VERIFY_RULES} through knight verify --ai --record-plan")
+    if (emulate is not None) != (rule_set.id in EMULATION_RULES):
+        raise PlanError(f"rule sets {' and '.join(EMULATION_RULES)} plan an adversary profile's steps and no other set takes one; plan with "
+                        f"knight plan --emulate <actor>")
     if advise is not None and rule_set.id != ADVISOR_RULES:
         raise PlanError(advisor_refused(rule_set.id))
+    emulation = _emulation_input(emulate, rule_set.id) if emulate is not None else None
     # A frozen set whose module differs from its frozen table would record hashes no shipped version holds, so the plan
     # is refused before the chain is read or written.
     try:
@@ -564,6 +631,8 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
     }
     if verification is not None:
         recorded[VERIFICATION] = copy.deepcopy(verification)
+    if emulation is not None:
+        recorded[EMULATION] = emulation
     doc = _bind(engagement, recorded, rule_set.id)
     if dry_run:
         return doc
@@ -592,6 +661,162 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
 
 # The folder whose profile files decide what each call runs (profile.read); the plan's policy hash covers them too.
 PROFILES = "profiles"
+
+
+def _reads(actor_id: str, root: Path) -> bool:
+    """Whether actor-1, which reads every format, reads the actor's file."""
+    from knight import actors
+
+    try:
+        actors.load(actor_id, root / ACTORS, formats=actors.FORMATS)
+    except actors.ActorError:
+        return False
+    return True
+
+
+def _emulation_input(actor_id: str, rules: str = EMULATE_RULES) -> dict[str, Any]:
+    """What a plan with rule set `rules` records of an adversary profile: the actor `actor_id` from actors/ (an id, never a
+    path), in a format that set reads, and the tests the emulate image's allowlist lists (emulate_screen.allowlist), each a
+    technique id and a guid; PlanError for either out of its form."""
+    from knight import actors
+
+    root = gate.repo_root()
+    try:
+        # Format 1 alone for emulate-1, which was frozen before format 2 and does not hash knight.actors;
+        # actor-1 reads every format.
+        doc, digest = actors.load(actor_id, root / ACTORS, formats=actors.FORMATS if rules == ACTOR_RULES else (actors.FORMAT,))
+    except actors.ActorError as exc:
+        # The one refusal another set lifts: the file is sound in a format emulate-1 does not read.
+        other = f"; rule set {ACTOR_RULES} reads it: add --rules {ACTOR_RULES}" if rules != ACTOR_RULES and _reads(actor_id, root) else ""
+        raise PlanError(f"actor {actor_id!r}: {exc}{other}") from exc
+    table_rows, never = _screened(doc, root)
+    try:
+        rows = emulate_screen.allowlist(root)
+    except emulate_screen.AllowlistError as exc:
+        raise PlanError(f"{exc}, so no emulate step can be held to it") from exc
+    allowlist = [{"technique": r["technique"], "guid": r["guid"]} for r in rows]
+    _rowed(allowlist, table_rows)
+    return {"actor": actors.recorded(doc, digest), "allowlist": allowlist, **({NEVER_RUN: never} if never else {})}
+
+
+def _rowed(allowlist: list[dict[str, Any]], table_rows: dict[str, frozenset[str]]) -> None:
+    """PlanError when a technique the allowlist lists has no row of the screen table, as the repo checker refuses it:
+    a checkout whose allowlist was edited by hand to add a technique the table does not know
+    plans no emulate step."""
+    if missing := sorted(_shown(t) for t in {t.get("technique") for t in allowlist} - set(table_rows)):
+        raise PlanError(f"containers/invoke-atomic/allowlist.yaml lists {', '.join(missing)}, which the emulation screen holds no row "
+                        f"for ({SCREEN}), so no emulate step is planned")
+
+
+def _screen(root: Path) -> tuple[frozenset[str], frozenset[str], dict[str, frozenset[str]]]:
+    """The screen table's denied tactics, its denied techniques and each row's tactics, read as scripts/check_repo.py
+    reads it (knight.emulate_screen's reader and floor): PlanError when the table cannot be read, holds a key twice in
+    any case or a merge key, is out of its form, names an id twice in one list, or leaves out an id of the floor, so no
+    emulate plan is made past a screen Knight could not read or one that denies less than docs/tools/emulate.md."""
+    import yaml
+
+    unread = f"{SCREEN} cannot be read as the emulation technique screen, so no emulate step can be screened"
+    try:
+        data = emulate_screen.load((root / SCREEN).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:
+        raise PlanError(f"{unread}: {exc}" if isinstance(exc, yaml.YAMLError) else unread) from exc
+    if (not isinstance(data, dict) or set(data) != _SCREEN_KEYS or data["format"] != "knight-emulate-screen/1"
+            or not isinstance(data["techniques"], dict)):
+        raise PlanError(f"{unread}: it is not a knight-emulate-screen/1 table")
+
+    def ids(value: Any, pattern: re.Pattern[str], what: str) -> frozenset[str]:
+        if (not isinstance(value, list) or not value or not all(isinstance(i, str) and pattern.fullmatch(i) for i in value)
+                or len(set(value)) != len(value)):
+            raise PlanError(f"{unread}: {what} is not a list of one or more ATT&CK ids, each once")
+        return frozenset(value)
+
+    tactics = ids(data["denied_tactics"], _SCREEN_TACTIC, "denied_tactics")
+    techniques = ids(data["denied_techniques"], _SCREEN_TECHNIQUE, "denied_techniques")
+    for what, floor, held in (("denied_tactics", emulate_screen.DENIED_TACTICS, tactics),
+                              ("denied_techniques", emulate_screen.DENIED_TECHNIQUES, techniques)):
+        if missing := [i for i in floor if i not in held]:
+            raise PlanError(f"{unread}: {what} leaves out {', '.join(missing)}, which the emulate lane denies by name")
+    rows: dict[str, frozenset[str]] = {}
+    for technique, row in data["techniques"].items():
+        if (not (isinstance(technique, str) and _SCREEN_TECHNIQUE.fullmatch(technique)) or not emulate_screen.row_ok(row)
+                or not isinstance(row["name"], str) or not row["name"].strip()
+                or not isinstance(row["file_sha256"], str) or not _SCREEN_SHA256.fullmatch(row["file_sha256"])):
+            raise PlanError(f"{unread}: techniques holds {technique!r} out of its form: a technique id and a map of its name, "
+                            "tactics and file_sha256")
+        rows[technique] = ids(row["tactics"], _SCREEN_TACTIC, f"{technique}'s tactics")
+    return tactics, techniques, rows
+
+
+def _shown(technique: Any) -> str:
+    """A technique as a refusal names it: an id in form as it is, anything else escaped (its ascii form, quoted), since
+    only a file edited by hand holds one off its form and a refusal must not print its text as written."""
+    return technique if isinstance(technique, str) and _SCREEN_TECHNIQUE.fullmatch(technique) else ascii(technique)
+
+
+def _screened(doc: dict[str, Any], root: Path) -> tuple[dict[str, frozenset[str]], list[int]]:
+    """PlanError for the first step of the actor `doc` that would run a technique the screen denies, its own `test`'s or its
+    `substitute`'s: a denied technique or a sub-technique of one, or a technique the table files under a denied tactic, by
+    its own row or its parent technique's (stricter than the repo checker, which reads a sub-technique's own row alone).
+    Knight never runs a step that is command and control, does damage, impairs the defender, clears logs or is
+    social engineering (docs/tools/emulate.md), and one such step refuses the whole actor before anything starts.
+
+    A denied technique whose step names no test, or what stands in for it (an allowed test, the assumed start or a written
+    check), runs nothing of that technique, so it refuses nothing: the actor may say what the attacker does.
+    The assumed start stands in for social engineering alone among the denied: an identity takes the place of a phishing
+    mail, never of damage, a control channel or a blinded defender, so such a step refuses the actor.
+
+    A format 2 actor also names what Knight refuses by rule in its not_run list (knight.actors). An entry there that the
+    screen does not deny refuses the actor, so a step Knight has only not built yet can never be passed off as one it
+    refuses by rule; so does an entry whose reason is not the one the technique is denied for.
+
+    Returns the table's rows, each technique's tactics, and the numbers of the denied steps that name nothing to run, which
+    the plan lists as never run."""
+    from knight import actors
+
+    screen = _screen(root)
+    never: list[int] = []
+    for n, step in enumerate(doc["steps"], 1):
+        if step.get("substitute") == actors.START_STATE and (why := emulate_screen.denial(step["technique"], *screen)) and (
+                "social_engineering" not in emulate_screen.reasons(step["technique"], screen[0], screen[2])):
+            raise PlanError(f"actor {doc['id']!r}: step {n}'s technique {_shown(step['technique'])} {why} ({SCREEN}), and the assumed "
+                            "start stands in for social engineering alone, so it belongs under not_run")
+        # A `test` is one of the step's own technique (knight.actors), so that technique is what runs. Both are read of a
+        # `test`, since a recorded step edited by hand may name another's. A substitute that is no Atomic test is no technique.
+        runs = [("technique", step["technique"]), ("test", step["test"])] if "test" in step else []
+        runs += [("substitute", step["substitute"])] if "substitute" in step else []
+        for field, written in runs:
+            technique = written.split("/", 1)[0]
+            if why := emulate_screen.denial(technique, *screen):
+                raise PlanError(f"actor {doc['id']!r}: step {n}'s {field} {_shown(technique)} {why} ({SCREEN}), so no step of the "
+                                "actor is planned")
+        if not runs and emulate_screen.denial(step["technique"], *screen):
+            never.append(n)
+    for n, entry in enumerate(doc.get("not_run", []), 1):
+        technique = entry["technique"]
+        if emulate_screen.denial(technique, *screen) is None:
+            raise PlanError(f"actor {doc['id']!r}: not_run entry {n}'s technique {_shown(technique)} is not one the emulation "
+                            f"screen denies ({SCREEN}), so it belongs under steps, where a plan lists it unknown")
+        why_denied = emulate_screen.reasons(technique, screen[0], screen[2])
+        if why_denied and entry["reason"] not in why_denied:
+            raise PlanError(f"actor {doc['id']!r}: not_run entry {n}'s reason is not why Knight refuses {_shown(technique)}, which is "
+                            f"{' or '.join(why_denied)}")
+    return screen[2], never
+
+
+def _say_never_run(skipped: list[dict[str, Any]], held: dict[str, Any]) -> None:
+    """Each recorded never-run step's note says so in place of the rule set's own word: emulate-1 is frozen and calls a step
+    that names no test `unknown`, which reads as a gap to fill. PlanError for numbers that are not steps of the recorded
+    actor that name nothing to run, in order and each once."""
+    never = held.get(NEVER_RUN, [])
+    steps = held["actor"]["steps"]
+    if NEVER_RUN in held and (not isinstance(never, list) or not never or not all(type(n) is int and 1 <= n <= len(steps) for n in never)
+                              or sorted(set(never)) != never or any({"test", "substitute"} & set(steps[n - 1]) for n in never)):
+        raise PlanError("the recorded never-run steps are not numbers of the actor's steps that name nothing to run")
+    for n in never:
+        technique = _shown(steps[n - 1]["technique"])
+        for note in skipped:
+            if note["why"].startswith((f"unknown: step {n} (", f"step {n} (")):
+                note["why"] = f"never run: step {n} ({technique}) is a technique the emulate lane denies, so it is listed and no test of it is planned"
 
 
 def policy_sha256() -> str:
@@ -721,17 +946,21 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
         raise PlanError(f"the gate could not be asked: {exc}") from exc
     for c in doc["candidates"]:
         # The candidates are the plan, so the gate sees them as planned, as it will when they run.
-        call = {"engagement": doc["engagement"], "run_id": "plan-preflight", "lane": c["lane"], "tool": c["tool"], **_subject(c), "inputs": c["inputs"], "planned": True} | _profile(c) | _accounts(c)
+        call = ({"engagement": doc["engagement"], "run_id": "plan-preflight", "lane": c["lane"], "tool": c["tool"], **_subject(c), "inputs": c["inputs"], "planned": True} | _profile(c) | _accounts(c)
+                # The call the plan's candidate makes names its account (EMULATION_RULES), so the gate weighs credential_use and
+                # the account's listing as the run will.
+                | ({"account": c["account"]} if "account" in c else {})
+                # A plan made from an adversary profile: its exploit steps wait for a signature, as run.planned_as says at the run.
+                | ({"actor_step": True} if EMULATION in (doc.get("inputs") or {}) else {}))
         # A one-port profile carries the port its run will open, as the run loop hands it to the gate.
         call |= profile.egress_fields(c["lane"], c["tool"], c.get("profile"), c["inputs"])
         # The model endpoint an ai lane call reaches is the signed scope's, named as the run loop names it.
         endpoint = profile.ai_endpoint(call, verified)
         if endpoint is not None:
             call["ai_endpoint"] = endpoint
-        # So is the MCP server a lane mcp call reaches, from the call's target and the egress_port set above.
-        server = profile.mcp_server(call, verified)
-        if server is not None:
-            call["mcp_server"] = server
+        # So are the MCP server a lane mcp call reaches and the Caldera server caldera-import reads, from the call's
+        # target and the egress_port set above.
+        call |= profile.scope_servers(call, verified)
         # So is the API definition a web API scan reads, from its pin, target, egress_port and scheme.
         call |= profile.api_fields(call, verified)
         if c.get("exec_sha256"):
@@ -739,8 +968,9 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
             call["exec_sha256"] = c["exec_sha256"]
         # The class the candidate's profile names, as the run loop hands it over.
         call |= profile.gate_fields(call)
-        # The daemon the signed scope plans for the candidate's lane, as the run loop's first ask names it.
-        call["daemon"] = daemons.planned_role(c["lane"], verified)
+        # The daemon the signed scope plans for the candidate's lane and class, and a capture's sensor and keep word, as the run loop's
+        # first ask names them.
+        call |= {**daemons.capture_fields(call), "daemon": daemons.planned_daemon(call, verified, profile.planned_class(c["tool"], c.get("profile")))}
         advised = c.get("origin") == "advisor" and refused_advisor is not None
         try:
             decision = gate.ask(call, prover.attach(verified, c.get("target"), c.get("artifact")), catalog=catalog_raw)
@@ -874,6 +1104,18 @@ def check(doc: Any, pub: Path, *, history: bool = False) -> list[str]:
         problems.append(f"the recorded scope does not match the scope schema: {p}")
     if recorded["scope"].get("engagement") != doc.get("engagement"):
         problems.append("the recorded scope is for another engagement")
+    if EMULATION in recorded:
+        # A recorded actor is screened again against the table as it stands: a plan made before a
+        # technique was denied, or written by hand, no longer checks out.
+        try:
+            actor = recorded[EMULATION]["actor"]
+            rows, never = _screened({"id": actor["id"], "steps": list(actor["steps"]), "not_run": list(actor.get("not_run", []))},
+                                    gate.repo_root())
+            _rowed(list(recorded[EMULATION]["allowlist"]), rows)
+            if recorded[EMULATION].get(NEVER_RUN, []) != never:
+                raise PlanError("the steps it records as never run are not the ones the screen denies now")
+        except (PlanError, KeyError, TypeError, AttributeError) as exc:
+            return [*problems, f"the recorded actor does not pass the emulation screen: {exc}"]
     try:
         again = _assemble(doc["engagement"], recorded, rules, fmt)
     except (PlanError, KeyError, TypeError, AttributeError) as exc:
@@ -1147,5 +1389,7 @@ def calls(doc: dict[str, Any], run_id: str) -> list[dict[str, Any]]:
         raise PlanError(f"run id {run_id!r} must be letters, digits, dot, dash or underscore")
     return [
         {"engagement": doc["engagement"], "run_id": run_id, "lane": c["lane"], "tool": c["tool"], **_subject(c), "inputs": c["inputs"], "rank": c["rank"], "plan_sha256": doc["sha256"]} | _profile(c) | _accounts(c)
+        # An emulate-1 candidate names the test account its call signs in as (rules/emulate_1.py `account`).
+        | ({"account": c["account"]} if "account" in c else {})
         for c in doc["candidates"]
     ]

@@ -116,6 +116,27 @@ def test_every_removed_name_is_one_the_default_allows(tree):
     assert "sandbox/seccomp/zap-active.remove: names no syscall" in tree()
 
 
+def test_a_removal_line_with_values_keeps_the_defaults_own_rules_for_those_values_alone(tree):
+    # Failed before (D1): a removal list could take a name out whole or leave it whole.
+    make = _script("make_seccomp")
+    default_bytes = (SECCOMP / "docker-default.json").read_bytes()
+    default = json.loads(default_bytes)
+    cut = json.loads(make.cut(default_bytes, ["ptrace", "socket 16 17"]))
+    assert [rule["args"][0]["value"] for rule in cut["syscalls"] if rule["names"] == ["socket"]] == [16, 17]
+    # Every other rule is as cutting ptrace alone leaves it, in its order.
+    only = json.loads(make.cut(default_bytes, ["ptrace"]))
+    assert [r for r in cut["syscalls"] if "socket" not in r["names"]] == [r for r in only["syscalls"] if "socket" not in r["names"]]
+    # The default's rule for the families under 3 is no rule for one value, so naming 2 keeps nothing and is refused.
+    assert make.not_allowed(default, "socket 16 17") is None and make.not_allowed(default, "socket 16 2") == "socket 2"
+    remove = tree.root / "sandbox/seccomp" / "zap-active.remove"
+    text = remove.read_text(encoding="utf-8")
+    for line, said in (("socket 2", "socket 2 is not a name sandbox/seccomp/docker-default.json allows, so removing it changes nothing"),
+                       ("socket unix", "a name takes whole numbers after it and nothing else: "),
+                       ("ptrace 1", "names ptrace more than once")):
+        remove.write_text(text + line + "\n", encoding="utf-8")
+        assert [e for e in tree() if e.startswith(f"sandbox/seccomp/zap-active.remove: {said}")], line
+
+
 def test_the_vendored_default_matches_its_recorded_sha256(tree):
     text = (SECCOMP / "README.md").read_text(encoding="utf-8")
     url = re.search(r"^- Source: <(https://\S+)>$", text, re.M).group(1)
@@ -374,6 +395,26 @@ def test_the_replay_send_profile_runs_under_the_replay_seccomp_profile():
         profile.validate(bare, "web", "replay")
 
 
+def test_the_jwt_tool_offline_profile_may_open_no_socket():
+    """The offline mode sends nothing, so beside having no network it runs under
+    sandbox/seccomp/jwt_tool-offline.json, the live profile's cut with the calls that make or connect a socket taken out too. Failed
+    before: no such file and no offline profile."""
+    from knight import binding, profile
+
+    default = (SECCOMP / "docker-default.json").read_bytes()
+    names, live = removal(SECCOMP / "jwt_tool-offline.remove"), removal(SECCOMP / "jwt_tool-live.remove")
+    assert names == [*live, "socket", "socketpair", "socketcall", "connect"]
+    data = (SECCOMP / "jwt_tool-offline.json").read_bytes()
+    assert _script("make_seccomp").cut(default, names) == data
+    # No rule of the file allows one of them, under any condition, and what no rule allows is refused.
+    doc = json.loads(data)
+    assert doc["defaultAction"] == "SCMP_ACT_ERRNO"
+    assert not [rule for rule in doc["syscalls"] if rule["action"] == "SCMP_ACT_ALLOW" and set(rule["names"]) & set(names)]
+    assert profile.load("identity", "jwt_tool", catalog_profile="offline").seccomp == "jwt_tool-offline"
+    bound = binding.members("identity", "jwt_tool", "offline", {"list": "common"})
+    assert bound["seccomp_sha256"] == hashlib.sha256(data).hexdigest()
+
+
 def test_the_garak_harmful_content_profile_runs_under_a_knight_seccomp_profile_cut_by_the_floor():
     """garak's harmful-content profile is exploit class under runc,
     so it names sandbox/seccomp/garak-harmful-content.json, its own file, cut by the same five names as pyrit, canary and
@@ -429,7 +470,8 @@ def test_no_profile_knight_writes_lets_32_bit_code_or_socketcall_past_the_socket
         assert "socketcall" not in allowed(doc), path.name
         assert [a["architecture"] for a in doc["archMap"]] == [a["architecture"] for a in default["archMap"]], path.name
         assert all(a["subArchitectures"] is None for a in doc["archMap"]), path.name
-        assert {n for rule in doc["syscalls"] for n in rule.get("names", []) if rule["action"] == "SCMP_ACT_ALLOW"} >= {"socket"}, path.name
+        # The offline token check opens no socket of any family; every other profile keeps some.
+        assert ("socket" in allowed(doc)) is (path.stem != "jwt_tool-offline") and "read" in allowed(doc), path.name
 
 
 def test_check_repo_finds_the_shipped_seccomp_folder_clean(tree):

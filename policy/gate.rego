@@ -27,12 +27,28 @@ allow if {
 }
 
 # An artifact call reads one binary, firmware image or sample the signed scope
-# lists, by its SHA-256, never a target, on knight-re with no network (M7 PR1,
+# lists, by its SHA-256, never a target, on knight-re with no network (milestone M7,
 # decision 0020). Its checks are at the end of this file.
 allow if {
 	artifact_call
 	artifact_checks
 	artifact_class_ok
+}
+
+# A cloud-audit call names a cloud account, tenant or organization the signed scope lists, and reaches only the one
+# host the scope lists for it. Its checks are at the end of this file.
+allow if {
+	cloud_call
+	cloud_checks
+	cloud_class_ok
+}
+
+# A cluster-audit call reads one recorded file of a Kubernetes cluster that the signed scope lists by its SHA-256, never a target,
+# with no network and no credential. Its checks are at the end of this file.
+allow if {
+	cluster_call
+	cluster_checks
+	cluster_class_ok
 }
 
 # Every check but the risk class approval. Kept as one rule so `allow` and
@@ -42,6 +58,8 @@ allow if {
 checks_but_approval if {
 	not osint_call
 	not artifact_call
+	not cloud_call
+	not cluster_call
 	universal_checks
 	owner_proven
 	address_owner_ok
@@ -55,6 +73,7 @@ checks_but_approval if {
 	port_ok
 	ai_endpoint_ok
 	mcp_server_ok
+	caldera_server_ok
 	api_definition_ok
 	isolation_ok
 	daemon_ok
@@ -78,6 +97,10 @@ checks_but_approval if {
 	metadata_reach_ok
 	accounts_ok
 	owner_ok
+	emulate_host_ok
+	emulate_technique_ok
+	capture_read_ok
+	module_family_ok
 	disguised_ok
 	sign_in_scheme_ok
 	sign_in_named_ok
@@ -107,8 +130,8 @@ class_ok_if_signed if call_class == "exploit"
 
 class_ok_if_signed if {
 	call_class == "capture"
-	some seg in data.scope.capture
-	matches(seg)
+	capture_ok
+	capture_on_its_sensor
 }
 
 # --- catalog ---------------------------------------------------------------
@@ -452,6 +475,85 @@ mcp_server_ok if {
 	count(mcp_servers_streamable) == 1
 }
 
+# A profile the catalog lists under module_families asks about one module of a
+# framework that holds thousands, and what a module does is told by its family.
+# The harness names the family in `module_family`, from the reviewed entry of
+# the module the call names in containers/metasploit/allowlist.yaml, with a
+# caller's value discarded (profile.module_family; run.HARNESS_ONLY). The call
+# runs only when that family
+# is on the profile's list, and no signature, standing entry or level replaces
+# it. Any other call carries none.
+module_check if {
+	tool_runnable
+	input.profile in object.keys(object.get(tools[input.tool], "module_families", {}))
+}
+
+module_family_ok if {
+	not module_check
+	not "module_family" in object.keys(input)
+}
+
+module_family_ok if {
+	module_check
+	input.module_family in tools[input.tool].module_families[input.profile]
+}
+
+# caldera-import, the emulate lane's analyze
+# tool, reads one operation's results from a client's Apache Caldera server,
+# and the signed scope lists each server under caldera_servers by id, target,
+# port, the scheme https alone and the test account whose key it takes. The
+# harness names the server in `caldera_server`: the id of the
+# one entry whose target is the call's target and whose port is the call's
+# egress_port, with a caller's value discarded (run.HARNESS_ONLY holds the
+# field). The tool is current, with its import profile
+# and its client. The call runs only when that id names exactly one entry for
+# the call's target and egress_port, that entry is read over https, so the
+# server's KEY header never crosses the network in clear, and the call names
+# the entry's account, which no other entry names, so an account's key opens
+# its one server alone: two servers on two ports of one host, or on two hosts
+# a range account's target holds, never take one key.
+# The rule holds every emulate call the emulation-host rule leaves out: the
+# same two clauses, the call's lane and the tool's catalog lanes, with the
+# class test turned, so every emulate call is held by exactly one of the two.
+# Targets are compared as written, as the harness compares them
+# (profile.caldera_server); a caldera_servers value that is not a list, or an
+# entry that is not an object, lists nothing.
+caldera_call if {
+	input.lane == "emulate"
+	call_class == "analyze"
+}
+
+caldera_call if {
+	"emulate" in tools[input.tool].lanes
+	call_class == "analyze"
+}
+
+default caldera_entries := []
+
+caldera_entries := data.scope.caldera_servers if is_array(data.scope.caldera_servers)
+
+caldera_servers_here := [e | some e in caldera_entries; e.target == input.target; e.port == input.egress_port]
+
+caldera_servers_named := [e | some e in caldera_entries; is_string(input.caldera_server); e.id == input.caldera_server]
+
+caldera_servers_named_here := [e | some e in caldera_servers_named; e.target == input.target]
+
+caldera_servers_fitting := [e | some e in caldera_servers_named_here; e.port == input.egress_port]
+
+caldera_servers_https := [e | some e in caldera_servers_fitting; e.scheme == "https"]
+
+caldera_servers_keyed := [e | some e in caldera_entries; is_string(input.account); e.account == input.account]
+
+caldera_server_ok if not caldera_call
+
+caldera_server_ok if {
+	caldera_call
+	count(caldera_servers_here) == 1
+	count(caldera_servers_https) == 1
+	count(caldera_servers_keyed) == 1
+	caldera_servers_https[0].account == input.account
+}
+
 # A web API scan (tool zap, profile api) reads one API definition
 # the signed scope lists under api_definitions by its SHA-256, for one target,
 # port and scheme, with the methods and values words the owner allows. The
@@ -542,19 +644,32 @@ isolation_names_known if {
 isolation_ok if isolation_rank[call_isolation] >= isolation_rank[isolation_floor]
 
 # The daemon the call runs on (decision 0020, as amended). The harness names it
-# in `daemon`, one of lanes, knight-net and knight-re: at the first ask the one
-# the signed scope plans for the call's lane, read with no Docker command, and
-# at the second the one the call's identity names by its socket. Web exploit
-# class work, and every web call of an engagement whose scope names knight-net
-# as its web_daemon, runs only on knight-net, and no other lane runs there.
-# So does a profile the catalog marks as a browser, in every lane, whatever
-# the scope's web_daemon says and whatever its class, so outside the web lane
-# it runs on no daemon at all. A call that names no daemon reads "unnamed",
-# which no rule wants, and only a daemon the call names can be one the gate
-# does not know, so an OSINT ask, which names none, is judged as before. The
-# scope, the catalog and the harness are Knight's own, so every refusal here
-# is run-wide.
-known_daemons := {"lanes", "knight-net", "knight-re"}
+# in `daemon`, one of lanes, knight-net and knight-re, or a capture call's own sensor: at the first ask the one
+# the signed scope plans for the call's lane and class, read with no Docker
+# command, and at the second the one the call's identity names by its socket.
+# Web exploit class work, and every web call of an engagement whose scope names
+# knight-net as its web_daemon, runs only on knight-net. So does identity exploit
+# class work, and no other lane's
+# work, nor identity work of another class, runs there. So does a profile the
+# catalog marks as a browser, in every lane, whatever the scope's web_daemon
+# says and whatever its class, so outside the web lane it runs on no daemon at
+# all, identity exploit work included. A call that names no daemon reads
+# "unnamed", which no rule wants, and only a daemon the call names can be one
+# the gate does not know, so an OSINT ask, which names none, is judged as
+# before. The scope, the catalog and the harness are Knight's own, so every
+# refusal here is run-wide.
+known_daemons := {"lanes", "knight-net", "knight-re"} | sensor_names
+
+# A capture sensor the signed scope names (capture_sensors) is a daemon too, the one daemon a capture call on
+# its segment runs on (decision 0007, as amended for that call alone). Its name joins the daemons the gate knows, or
+# every capture call would be refused as on an unknown daemon. A built-in daemon's name, or
+# "unnamed", which a call that names no daemon or sensor reads, is never a sensor's: signing refuses one
+# (scope.py), and the gate leaves it out here as well.
+capture_sensors := [s | some s in object.get(data.scope, "capture_sensors", []); is_object(s)]
+
+reserved_daemon_names := {"lanes", "knight-net", "knight-re", "unnamed"}
+
+sensor_names := {s.name | some s in capture_sensors; is_string(s.name); not s.name in reserved_daemon_names}
 
 call_daemon := object.get(input, "daemon", "unnamed")
 
@@ -572,6 +687,15 @@ web_exploit if {
 scope_names_net if {
 	input.lane == "web"
 	object.get(data.scope, "web_daemon", "lanes") == "knight-net"
+}
+
+# Identity exploit work, jwt_tool's live profile among it, sends forged tokens to a
+# web application and reads its replies, the exposure web exploit work moved to
+# knight-net for. A rule of its own, never part of web_exploit:
+# decision D9's signed-only rule reads web_exploit and stays web's.
+identity_exploit if {
+	input.lane == "identity"
+	call_class == "exploit"
 }
 
 # A profile the catalog lists under its tool's browser_profiles drives a
@@ -598,22 +722,62 @@ browser_profiles_listed(key) if {
 
 daemon_wanted := "knight-net" if web_exploit
 
+daemon_wanted := "knight-net" if identity_exploit
+
 daemon_wanted := "knight-net" if scope_names_net
 
 daemon_wanted := "knight-net" if browser_call
 
-# An artifact call runs on knight-re alone, and no other call runs there (M7
-# PR1, decision 0020). daemon_wanted is a complete rule, so an artifact call
+# An artifact call runs on knight-re alone, and no other call runs there (decision 0020). daemon_wanted
+# is a complete rule, so an artifact call
 # that is a browser call too keeps knight-net's want alone and is refused
-# there by net_off_web, rather than the two wants making OPA fail the query.
+# there by net_refuses_lane, rather than the two wants making OPA fail the query.
 daemon_wanted := "knight-re" if {
 	artifact_call
 	not browser_call
 }
 
-net_off_web if {
+# A capture call runs on the sensor it names, when the scope names that sensor. One that names
+# none, or a sensor the scope does not name, wants a daemon no call carries, so it is refused on every daemon, and
+# the capture rules below name why. Neither rule holds where knight-net is wanted, so daemon_wanted keeps one value:
+# a capture call is never exploit class, and the two guards cover a web lane capture call and a browser profile.
+daemon_wanted := input.sensor_ref if {
+	capture_call
+	not artifact_call
+	sensor_named
+	not scope_names_net
+	not browser_call
+}
+
+daemon_wanted := "no capture sensor the scope names" if {
+	capture_call
+	not artifact_call
+	not sensor_named
+	not scope_names_net
+	not browser_call
+}
+
+# knight-net runs web work and identity exploit work, nothing else, and a
+# browser call in the web lane alone: identity exploit work that drives a
+# browser is refused there too, as everywhere.
+net_refuses_lane if {
 	call_daemon == "knight-net"
 	input.lane != "web"
+	not identity_exploit
+}
+
+net_refuses_lane if {
+	call_daemon == "knight-net"
+	input.lane != "web"
+	browser_call
+}
+
+# Nothing but capture runs on a sensor's daemon. A sensor's call holds NET_RAW in its host's network
+# namespace, so the gate keeps that daemon to the one kind of call that needs it, as net_refuses_lane keeps
+# knight-net to web work.
+sensor_off_capture if {
+	call_daemon in sensor_names
+	not capture_call
 }
 
 re_off_artifact if {
@@ -624,15 +788,17 @@ re_off_artifact if {
 daemon_ok if {
 	daemon_known
 	not daemon_wanted
-	not net_off_web
+	not net_refuses_lane
 	not re_off_artifact
+	not sensor_off_capture
 }
 
 daemon_ok if {
 	daemon_known
 	call_daemon == daemon_wanted
-	not net_off_web
+	not net_refuses_lane
 	not re_off_artifact
+	not sensor_off_capture
 }
 
 # The non-proxied replay.active profile (a web active-scan finding's replay) runs on knight-net alone.
@@ -819,13 +985,154 @@ class_ok if {
 	approved
 }
 
-# Capture records traffic, so it needs approval and the target must be a
-# segment the scope lists under `capture`.
+# Capture records traffic, so it needs its own signed approval (signed_only) and the target must be in a
+# segment the scope lists under `capture`, which the sensor the call names
+# records and whose network owner consented, keeping no more of each packet
+# than that consent covers.
 class_ok if {
 	call_class == "capture"
 	approved
+	capture_ok
+	capture_on_its_sensor
+}
+
+# A capture runs on the daemon of the sensor it names, whatever else the call wants. daemon_wanted says so but where
+# knight-net is wanted, and there a web lane capture on knight-net was allowed beside the reason that refuses it.
+# It is asked here and not in capture_ok, whose own reason speaks of the consent alone.
+capture_on_its_sensor if call_daemon == input.sensor_ref
+
+capture_call if call_class == "capture"
+
+# The sensor a capture call names (sensor_ref), and how much of each packet it keeps (keep): first_128_bytes, a
+# snapshot length that holds short messages whole, logins among them, or full. A call that names
+# no sensor names none the scope lists; one that names no keep word is read as keeping whole packets, which only a
+# consent for full covers, so a missing word refuses more, never less.
+call_sensor := object.get(input, "sensor_ref", "unnamed")
+
+call_keep := object.get(input, "keep", "full")
+
+sensor_named if {
+	is_string(input.sensor_ref)
+	input.sensor_ref in sensor_names
+}
+
+capture_consents := [c | some c in object.get(data.scope, "capture_consent", []); is_object(c)]
+
+capture_segment_listed if {
 	some seg in data.scope.capture
 	matches(seg)
+}
+
+sensor_records(seg) if {
+	some s in capture_sensors
+	s.name == input.sensor_ref
+	seg in s.segments
+}
+
+capture_sensor_found if {
+	sensor_named
+	some seg in data.scope.capture
+	matches(seg)
+	sensor_records(seg)
+}
+
+capture_consent_found if {
+	sensor_named
+	some seg in data.scope.capture
+	matches(seg)
+	sensor_records(seg)
+	some c in capture_consents
+	c.segment == seg
+}
+
+# A capture records its whole segment, and every other rule here judges the one address the call names. So some one entry
+# of the scope's targets must hold all of the segment, or one proven host would open a recording of
+# every network that crosses the interface. Two entries that hold it only together do not, since each has its own proof.
+segment_inside(e, seg) if {
+	ascii(e)
+	ascii(seg)
+	canonical(e) == canonical(seg)
+}
+
+segment_inside(e, seg) if {
+	ascii(e)
+	ascii(seg)
+	net.cidr_contains(net_of(canonical(e)), net_of(canonical(seg)))
+}
+
+# And that one entry stands on its own proof, by the modes of owner_proven: the proof of one host inside a network says nothing of the
+# network around it.
+segment_held(seg) if {
+	some e in data.scope.targets
+	segment_inside(e, seg)
+	entry_owned(e)
+}
+
+entry_owned(_) if auth.mode == "self_owned"
+
+entry_owned(e) if {
+	auth.mode == "internal"
+	free_entry(e)
+}
+
+entry_owned(e) if {
+	auth.mode in {"internal", "letter"}
+	entry_proven(e)
+}
+
+capture_segment_targeted if {
+	sensor_named
+	some seg in data.scope.capture
+	matches(seg)
+	sensor_records(seg)
+	some e in data.scope.targets
+	segment_inside(e, seg)
+}
+
+capture_segment_held if {
+	sensor_named
+	some seg in data.scope.capture
+	matches(seg)
+	segment_held(seg)
+	sensor_records(seg)
+}
+
+capture_ok if {
+	sensor_named
+	some seg in data.scope.capture
+	matches(seg)
+	segment_held(seg)
+	sensor_records(seg)
+	some c in capture_consents
+	c.segment == seg
+	keep_within(c)
+}
+
+# A capture lane call that reads a stored capture, as Zeek's does, records nothing new, but what it reads was taken on
+# the network owner's consent. Once the scope no longer lists the target's segment under `capture`, or holds no consent
+# for it, the call is refused, and no signature stands in for the consent. It reads no
+# field a caller or the harness could leave out: every call of the lane but a capture is held to it.
+reads_capture if {
+	input.lane == "capture"
+	call_class != "capture"
+}
+
+capture_read_ok if not reads_capture
+
+capture_read_ok if {
+	some seg in data.scope.capture
+	matches(seg)
+	some c in capture_consents
+	c.segment == seg
+}
+
+# A consent with no keep word covers the first 128 bytes of each packet (D11's safe default); whole packets need a
+# consent that says full.
+keep_within(_) if call_keep == "first_128_bytes"
+
+keep_within(c) if {
+	call_keep == "full"
+	object.get(c, "keep", "first_128_bytes") == "full"
 }
 
 # The ten checks every allow path needs, whatever it names: a well-formed call, under an authorized scope whose lists
@@ -848,12 +1155,16 @@ universal_checks if {
 
 # --- input shape -----------------------------------------------------------
 
-# An OSINT call names its subject in place of a target, and an artifact call
-# its artifact.
+# An OSINT call names its subject in place of a target, an artifact call
+# its artifact and a cluster-audit call its recorded file.
 required_fields := ["engagement", "run_id", "lane", "tool", "subject_kind", "subject"] if {
 	osint_call
 } else := ["engagement", "run_id", "lane", "tool", "subject_kind", "artifact"] if {
 	artifact_call
+} else := ["engagement", "run_id", "lane", "tool", "subject_kind", "subject", "target"] if {
+	cloud_call
+} else := ["engagement", "run_id", "lane", "tool", "subject_kind", "cluster_file"] if {
+	cluster_call
 } else := ["engagement", "run_id", "lane", "tool", "target"]
 
 well_formed if {
@@ -1637,6 +1948,12 @@ black_box_with_material(k, _) if {
 	count(object.get(data.scope, "accounts", [])) > 0
 }
 
+# A cloud subject is read with a test account's credential, so a black_box scope lists none either.
+black_box_with_material(k, _) if {
+	k.level == "black_box"
+	count(object.get(data.scope, "cloud_subjects", [])) > 0
+}
+
 # --- state and time ----------------------------------------------------------
 
 # The kill switch trips on anything other than an explicit boolean false,
@@ -1675,7 +1992,8 @@ in_window if {
 # --- approvals ---------------------------------------------------------------
 
 # A per-call approval covers exactly one command: engagement, run, lane,
-# tool, profile, target, the argument hash (the argv with every slot
+# tool, profile, target (and for a cloud-audit call its subject and the
+# account its subject's row names), the argument hash (the argv with every slot
 # filled except the resolved address, so it is known before resolution)
 # and the exec hash the harness sets (the profile file, catalog entry,
 # images, isolation, network mode and limits), until it expires. The
@@ -1700,6 +2018,8 @@ signed if {
 	a.exec_sha256 == input.exec_sha256
 	object.get(a, "account", null) == object.get(input, "account", null)
 	object.get(a, "owner_account", null) == object.get(input, "owner_account", null)
+	object.get(a, "subject", null) == object.get(input, "subject", null)
+	object.get(a, "cloud_account", null) == object.get(input, "cloud_account", null)
 	time.now_ns() <= time.parse_rfc3339_ns(a.expires)
 }
 
@@ -1831,6 +2151,26 @@ signed_only if exploit_source_replay
 
 signed_only if d9_signed_only
 
+# A call that runs attack code on an emulation host, whether or not it names the test account that would carry
+# credential_use.
+signed_only if emulate_host_call
+
+signed_only if actor_exploit_step
+
+# Exploit class work a plan made from an adversary profile's step.
+# A profile orders exploitation only in the lab or an approved replica, and no catalog
+# key holds its tools to one, so the operator's signature for the one call and its
+# target is that check. The harness sets actor_step from the plan the audit chain
+# records and drops a caller's value; any value but false holds the call.
+actor_exploit_step if {
+	call_class == "exploit"
+	object.get(input, "actor_step", false) != false
+}
+
+# A capture records other people's traffic with more power than any other call,
+# so each one is signed for.
+signed_only if capture_call
+
 signed_only if disguised_call
 
 # A profile the catalog lists under its tool's disguised_profiles drives a browser made to look like a
@@ -1887,6 +2227,26 @@ d9_signed_only if {
 	web_exploit
 	some e in call_effects
 	e in {"data_change", "credential_use"}
+}
+
+# Every exploit class call of nuclei: its templates sign in or read a file of the target's
+# server. The rule goes by the class and names no profile, so a new exploit set is covered on its first day.
+signed_only if nuclei_exploit
+
+nuclei_exploit if {
+	input.tool == "nuclei"
+	call_class == "exploit"
+}
+
+# Every exploit class call of oidcflow: it walks an OpenID
+# Connect sign-in and ends holding the issuer's live tokens. credential_use under profile_never_auto alone is waived by
+# a scope's allow_never_auto, so this rule holds it to its own signature at every level. It goes by the tool and the
+# class and names no profile, as nuclei's does, so a profile the catalog gains is covered on its first day.
+signed_only if oidcflow_exploit
+
+oidcflow_exploit if {
+	input.tool == "oidcflow"
+	call_class == "exploit"
 }
 
 approved if signed
@@ -2409,6 +2769,155 @@ owner_ok if {
 	owner_one_step
 }
 
+# --- emulation hosts -------------------------
+
+# A call of an emulate tool runs attack code on its target, so the target
+# must be the host, or one of the addresses, of an entry of the signed
+# scope's emulation_hosts, as well as a target. The rule holds every call
+# whose lane is emulate and every call of a tool whose catalog lanes hold
+# emulate, whatever lane the call names. Only the analyze class is left out:
+# it reads a server and runs nothing on it (caldera-import, held by
+# caldera_server_ok instead), and a policy test holds every emulate tool to the exploit
+# and analyze classes. An entry's host that is a range lists nothing, as
+# scope.emulate_problem refuses one at signing; an emulation_hosts value that
+# is not a list, or an entry that is not an object, lists nothing.
+emulate_host_call if {
+	input.lane == "emulate"
+	not call_class == "analyze"
+}
+
+emulate_host_call if {
+	"emulate" in tools[input.tool].lanes
+	not call_class == "analyze"
+}
+
+emulation_entries contains e if {
+	listed := object.get(data.scope, "emulation_hosts", [])
+	is_array(listed)
+	some e in listed
+	is_object(e)
+	one_host(e.host)
+}
+
+one_host(h) if {
+	is_string(h)
+	not contains(h, "/")
+}
+
+# The entries the call's target names: by its host, or by one of its
+# addresses.
+emulation_entry contains e if {
+	some e in emulation_entries
+	matches(e.host)
+}
+
+emulation_entry contains e if {
+	some e in emulation_entries
+	some x in emulation_addresses(e)
+	matches(x)
+}
+
+emulation_addresses(e) := {x |
+	some x in object.get(e, "addresses", [])
+	one_host(x)
+}
+
+emulate_host_listed if count(emulation_entry) > 0
+
+# A host is a name and its addresses, both signed: the address the harness
+# resolved for the call must be one the entry its target names lists (or
+# that entry's own host, when the host is an address), whatever the targets
+# hold, and a call naming a name without a resolved address is refused, so
+# attack code never goes where a name happens to resolve.
+emulate_address_unlisted if {
+	emulate_host_call
+	emulate_host_listed
+	a := resolved_address
+	not emulate_address_listed(a)
+}
+
+emulate_address_unlisted if {
+	emulate_host_call
+	emulate_host_listed
+	not is_ip(target)
+	not resolved_address
+}
+
+emulate_address_listed(a) if {
+	some e in emulation_entry
+	some x in emulation_addresses(e)
+	address_in(x, a)
+}
+
+emulate_address_listed(a) if {
+	some e in emulation_entry
+	address_in(e.host, a)
+}
+
+emulate_host_ok if not emulate_host_call
+
+emulate_host_ok if {
+	emulate_host_listed
+	not emulate_address_unlisted
+}
+
+# --- denied emulation techniques --------
+# A technique Knight never runs, whatever signs it: one that clears logs, impairs
+# the defender, does damage, is command and control or is social engineering. The
+# ids are the floor src/knight/emulate_screen.py holds (every technique ATT&CK
+# files under a denied tactic, T1070 and T1562, the four of social engineering,
+# and the ids ATT&CK has retired that lead to one of these, the last lines of
+# the set), which the repo checker holds the image's allowlist to
+# and knight plan --emulate each actor step; tests/test_check_repo_emulate.py
+# holds this set to that floor. A sub-technique is read by its parent and by its
+# own id, since one retired sub-technique's parent is not denied.
+denied_atomic_techniques := {
+	"T1685", "T1686", "T1688", "T1689", "T1690", "T1562", "T1070", "T1485", "T1486", "T1489",
+	"T1490", "T1491", "T1496", "T1498", "T1499", "T1529", "T1531", "T1561", "T1565", "T1657",
+	"T1687", "T1112", "T1207", "T1222", "T1484", "T1553", "T1556", "T1578", "T1599", "T1600",
+	"T1601", "T1647", "T1666", "T1495", "T1667", "T1001", "T1008", "T1071", "T1090", "T1092",
+	"T1095", "T1102", "T1104", "T1105", "T1132", "T1205", "T1219", "T1568", "T1571", "T1572",
+	"T1573", "T1659", "T1665",
+	"T1566", "T1598", "T1534", "T1684",
+	"T1024", "T1026", "T1032", "T1043", "T1065", "T1079", "T1094", "T1172", "T1188", "T1483", "T1487",
+	"T1488", "T1492", "T1493", "T1494", "T1054", "T1089", "T1116", "T1130", "T1144", "T1148", "T1150",
+	"T1162", "T1174", "T1198", "T1536", "T1547.011", "T1099", "T1107", "T1126", "T1146", "T1192",
+	"T1193", "T1194", "T1656", "T1672",
+}
+
+# Those the ground rules put out of scope, refused in words of their own: none of
+# them clears a log or does damage. Words alone; the set above decides.
+social_engineering_techniques := {"T1566", "T1598", "T1534", "T1684", "T1192", "T1193", "T1194", "T1656", "T1672"}
+
+# A call of invoke-atomic, in any lane and any class but analyze, runs one Atomic
+# test, which its test input names as <technique>/<guid>, the shape
+# profile.ATOMIC_REF holds it to. The argument hash binds the input, so the test
+# judged here is the one that runs.
+atomic_call if {
+	input.tool == "invoke-atomic"
+	not call_class == "analyze"
+}
+
+atomic_technique := found[0][1] if {
+	is_string(input.inputs.test)
+	found := regex.find_all_string_submatch_n(`^(T[0-9]{4})(?:\.[0-9]{3})?/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`, input.inputs.test, 1)
+	count(found) == 1
+}
+
+# The denied ids the call's test names: its technique's own, and its parent's.
+denied_of_the_test contains technique if {
+	some technique in {atomic_technique, split(input.inputs.test, "/")[0]}
+	technique in denied_atomic_techniques
+}
+
+emulate_technique_ok if not atomic_call
+
+# Undefined, so refused, when the call names no test the pattern reads.
+emulate_technique_ok if {
+	atomic_technique
+	count(denied_of_the_test) == 0
+}
+
 # A sign-in over http is held to the
 # practice lab. A call that names a test account signs in by that account's
 # sign-in step, and its owner account by the owner's entry's step. A step
@@ -2644,6 +3153,7 @@ deny contains msg if {
 	auth.mode == "letter"
 	"resolved_address" in object.keys(input)
 	not address_owner_ok
+	not cloud_call
 	msg := sprintf("letter mode needs the address %q proven by its owner: %s", [input.resolved_address, address_reason])
 }
 
@@ -2707,6 +3217,7 @@ deny contains msg if {
 	auth.mode == "internal"
 	resolved_address
 	not address_owner_ok
+	not cloud_call
 	not address_never_connect
 	msg := sprintf("internal mode needs the address %q, which is outside the private ranges and the administrator's list, proven by its owner: %s", [resolved_address, internal_address_reason])
 }
@@ -2811,7 +3322,7 @@ deny contains "scope excluded, flagged_decoys or resolved is missing or holds an
 
 deny contains msg if {
 	some e in unrecorded_tripwires
-	msg := sprintf("the scope excludes or flags %q and its resolved record has no key for it, so that host could be reached by address: list the name's A and AAAA addresses there, or an empty list when it has none, and sign the scope again", [e])
+	msg := sprintf("the scope excludes or flags %q and its resolved record has no key for it, so that host could be reached by address: list the name's A and AAAA addresses there, or an empty list when it has no address, as for an organization, and sign the scope again", [e])
 }
 
 deny contains msg if {
@@ -2989,6 +3500,83 @@ deny contains msg if {
 	msg := sprintf("mcp_server %q of the signed scope does not use the transport streamable_http, so %q may not reach it: Knight reaches an MCP server over Streamable HTTP alone and never starts a stdio server", [input.mcp_server, input.tool])
 }
 
+# One reason for each way a call fails module_family_ok.
+# Neither quotes the family: only the harness can set it.
+deny contains msg if {
+	module_check
+	not module_family_ok
+	msg := sprintf("the harness names no module_family for this %q check that its catalog entry lists for profile %q; the family comes from the reviewed entry of the module the call names in containers/metasploit/allowlist.yaml, never from the caller", [input.tool, input.profile])
+}
+
+deny contains msg if {
+	not module_check
+	"module_family" in object.keys(input)
+	msg := sprintf("%q checks no module, so it may not carry a module_family", [input.tool])
+}
+
+# One reason for each way an emulate analyze call fails caldera_server_ok.
+# The harness names the id (profile.caldera_server), read from the signed
+# scope. The last three hold the call's account to its entry's.
+deny contains msg if {
+	caldera_call
+	not is_string(object.get(input, "caldera_server", null))
+	msg := sprintf("%q reads a Caldera server and the call carries no caldera_server; Knight sets it only when exactly one caldera_servers entry of the signed scope has the call's target and egress_port", [input.tool])
+}
+
+deny contains msg if {
+	caldera_call
+	is_string(input.caldera_server)
+	count(caldera_servers_named) == 0
+	msg := sprintf("%q may read only a Caldera server the signed scope lists, and caldera_server %q is not in its caldera_servers", [input.tool, input.caldera_server])
+}
+
+deny contains msg if {
+	caldera_call
+	count(caldera_servers_named) > 0
+	count(caldera_servers_named_here) == 0
+	msg := sprintf("caldera_server %q of the signed scope is for another target, so %q may not read it at the call's target", [input.caldera_server, input.tool])
+}
+
+deny contains msg if {
+	caldera_call
+	count(caldera_servers_named_here) > 0
+	count(caldera_servers_fitting) == 0
+	msg := sprintf("caldera_server %q of the signed scope listens on another port than the call's egress_port, so %q may not read it", [input.caldera_server, input.tool])
+}
+
+deny contains msg if {
+	caldera_call
+	is_string(input.caldera_server)
+	count(caldera_servers_here) > 1
+	msg := sprintf("the signed scope lists more than one caldera_servers entry for the call's target and egress_port, so caldera_server %q of %q names no one server; list one entry per target and port", [input.caldera_server, input.tool])
+}
+
+deny contains msg if {
+	caldera_call
+	count(caldera_servers_fitting) > 0
+	count(caldera_servers_https) == 0
+	msg := sprintf("caldera_server %q of the signed scope is not read over https, so %q may not read it: its KEY header would cross the network in clear", [input.caldera_server, input.tool])
+}
+
+deny contains msg if {
+	caldera_call
+	not is_string(object.get(input, "account", null))
+	msg := sprintf("%q sends a Caldera server the key of the test account its caldera_servers entry names, and the call names no test account", [input.tool])
+}
+
+deny contains msg if {
+	caldera_call
+	is_string(input.account)
+	object.get(caldera_servers_https[0], "account", null) != input.account
+	msg := sprintf("caldera_server %q of the signed scope takes the key of the one test account its entry names, and that is not %q, so %q may not send it that key", [input.caldera_server, input.account, input.tool])
+}
+
+deny contains msg if {
+	caldera_call
+	count(caldera_servers_keyed) > 1
+	msg := sprintf("the signed scope names test account %q in more than one caldera_servers entry, so its key would open more than one Caldera server; name each account in one entry", [input.account])
+}
+
 # One reason for each way a web API scan fails api_definition_ok. The id they
 # name is the harness's, read from the signed scope.
 deny contains msg if {
@@ -3102,20 +3690,26 @@ deny contains msg if {
 deny contains msg if {
 	web_exploit
 	call_daemon != "knight-net"
-	msg := sprintf("%s/%s is exploit class web work, which runs only on knight-net (decision 0020, as amended); the harness reports daemon %s", [input.tool, profile_text, call_daemon])
+	msg := sprintf("%s/%s is exploit class web work, which runs only on knight-net (decision 0020, as amended); the harness reports daemon %v", [input.tool, profile_text, call_daemon])
+}
+
+deny contains msg if {
+	identity_exploit
+	call_daemon != "knight-net"
+	msg := sprintf("%s/%s is exploit class identity work, which runs only on knight-net (decision 0020, as amended); the harness reports daemon %v", [input.tool, profile_text, call_daemon])
 }
 
 deny contains msg if {
 	scope_names_net
 	call_daemon != "knight-net"
-	msg := sprintf("the scope names knight-net as the web daemon of engagement %s, and the harness reports daemon %s", [input.engagement, call_daemon])
+	msg := sprintf("the scope names knight-net as the web daemon of engagement %s, and the harness reports daemon %v", [input.engagement, call_daemon])
 }
 
 deny contains msg if {
 	input.tool == "replay"
 	input.profile == "active"
 	call_daemon != "knight-net"
-	msg := sprintf("the replay.active profile is not request-pinned to the egress proxy, so it runs only on knight-net; the harness reports daemon %s", [call_daemon])
+	msg := sprintf("the replay.active profile is not request-pinned to the egress proxy, so it runs only on knight-net; the harness reports daemon %v", [call_daemon])
 }
 
 # replay.active is the replay of a finding from ZAP's active scan, so its replay_of must name
@@ -3134,10 +3728,29 @@ deny contains msg if {
 	msg := sprintf("%s/%s drives a browser, which runs only on knight-net and only in the web lane; the harness reports daemon %v", [input.tool, input.profile, call_daemon])
 }
 
+# The words read input.lane, input.tool, profile_text and the catalog's browser mark alone, never call_class: a call
+# the catalog gives no class leaves call_class undefined, and a deny that read it would refuse with no reason.
 deny contains msg if {
 	not osint_call
-	net_off_web
-	msg := sprintf("lane %s never runs on knight-net, which runs web work only", [input.lane])
+	net_refuses_lane
+	input.lane != "identity"
+	msg := sprintf("lane %v never runs on knight-net, which runs web work and identity exploit work only", [input.lane])
+}
+
+deny contains msg if {
+	not osint_call
+	net_refuses_lane
+	input.lane == "identity"
+	not browser_call
+	msg := sprintf("%v/%v is not exploit class, and identity work runs on knight-net only when it is", [input.tool, profile_text])
+}
+
+deny contains msg if {
+	not osint_call
+	net_refuses_lane
+	input.lane == "identity"
+	browser_call
+	msg := sprintf("%v/%v drives a browser, which runs only on knight-net and only in the web lane", [input.tool, profile_text])
 }
 
 deny contains msg if {
@@ -3149,7 +3762,28 @@ deny contains msg if {
 deny contains msg if {
 	not osint_call
 	not daemon_known
+	count(sensor_names) == 0
 	msg := sprintf("daemon %v is not one of lanes, knight-net and knight-re", [input.daemon])
+}
+
+deny contains msg if {
+	not osint_call
+	not daemon_known
+	count(sensor_names) > 0
+	msg := sprintf("daemon %v is not one of lanes, knight-net, knight-re and the capture sensors the scope names (%v)", [input.daemon, concat(", ", sort(sensor_names))])
+}
+
+deny contains msg if {
+	capture_call
+	sensor_named
+	daemon_known
+	call_daemon != input.sensor_ref
+	msg := sprintf("%q captures traffic only on the capture sensor it names, %v; the harness reports daemon %v", [input.tool, input.sensor_ref, call_daemon])
+}
+
+deny contains msg if {
+	sensor_off_capture
+	msg := sprintf("daemon %v is a capture sensor the scope names, where only capture calls run; %v is %v class work", [call_daemon, input.tool, call_class])
 }
 
 deny contains msg if {
@@ -3197,6 +3831,7 @@ deny contains msg if {
 	present("target")
 	single_host
 	not target_in_scope
+	not cloud_call
 	msg := sprintf("target %q is not in scope", [input.target])
 }
 
@@ -3267,7 +3902,29 @@ some_entry_proven if {
 	free_entry(e)
 }
 
+# A cloud-audit call outside internal mode is refused by the scope's mode, whatever it names, so the refusal is the
+# scope's and run-wide, never one the injection pause counts.
 run_wide if {
+	cloud_call
+	not auth.mode == "internal"
+}
+
+# A cloud-audit call for a subject the scope lists soundly, when none of the scope's cloud subjects stands on the
+# administrator's list: a file on this machine changed, or cannot be trusted, and every subject is refused alike, so
+# the refusal is the run's. While one of them stands there, the refusal of another counts, as one owner's proof that
+# fails does while another entry's holds (some_entry_proven). An unlisted, excluded or decoy subject and a refused
+# address count whatever the list holds.
+run_wide if {
+	cloud_call
+	cloud_subject_host
+	not cloud_subject_excluded
+	not cloud_subject_is_decoy
+	cloud_address_ok
+	not some_cloud_subject_admitted
+}
+
+run_wide if {
+	not cloud_call
 	auth.mode == "internal"
 	resolved_address
 	not address_owner_ok
@@ -3588,6 +4245,7 @@ deny contains msg if {
 	not exploit_source_replay
 	not disguised_call
 	not artifact_call
+	not cluster_call
 	msg := sprintf("%q is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan", [input.tool])
 }
 
@@ -3595,12 +4253,14 @@ deny contains msg if {
 # a plan and allow_never_auto, is never given for one.
 deny contains msg if {
 	not osint_call
+	not cloud_call
 	count(uncovered) > 0
 	not signed
 	never_auto_blocked
 	not signed_only
 	not sign_in_unwaivable
 	not artifact_call
+	not cluster_call
 	msg := sprintf("%q has never-auto effects %v: sign it (knight approve --call or --plan), run it from a plan if off_plan is listed, or add each effect to autonomy.allow_never_auto and re-sign the scope", [input.tool, sort(uncovered)])
 }
 
@@ -3612,6 +4272,39 @@ deny contains msg if {
 	not signed
 	autonomy_level in {"standing", "autonomous"}
 	msg := sprintf("%s/%s changes data or uses credentials, so no standing approval, autonomy level or allow_never_auto entry covers it: it runs only on its own signed approval", [input.tool, profile_text])
+}
+
+# An emulate call is told the same at those levels, for the rule that holds it. Here and in the two technique reasons
+# below, call_class stands alone so the words are said only of a call whose class the gate can read: a tool that is not
+# current has none, and its own reason says so. The rules themselves hold such a call either way.
+deny contains msg if {
+	call_class
+	emulate_host_call
+	not signed
+	autonomy_level in {"standing", "autonomous"}
+	msg := sprintf("%s/%s runs attack code on its emulation host, so no standing approval, autonomy level or allow_never_auto entry covers it: it runs only on its own signed approval", [input.tool, profile_text])
+}
+
+# The same for an adversary profile's exploit step, which neither level covers.
+deny contains msg if {
+	actor_exploit_step
+	not signed
+	autonomy_level in {"standing", "autonomous"}
+	msg := sprintf("%q runs an exploit step of an adversary profile, so no standing approval, autonomy level or allow_never_auto entry covers it: it runs only on its own signed approval", [input.tool])
+}
+
+deny contains msg if {
+	nuclei_exploit
+	not signed
+	autonomy_level in {"standing", "autonomous"}
+	msg := sprintf("%s/%s is exploit class work of nuclei, which signs in or reads a file of the target's server, so no standing approval, autonomy level or allow_never_auto entry covers it: it runs only on its own signed approval", [input.tool, profile_text])
+}
+
+deny contains msg if {
+	oidcflow_exploit
+	not signed
+	autonomy_level in {"standing", "autonomous"}
+	msg := sprintf("%s/%s is exploit class work of oidcflow, which signs in at the issuer and holds its tokens, so no standing approval, autonomy level or allow_never_auto entry covers it: it runs only on its own signed approval", [input.tool, profile_text])
 }
 
 # A disguised call is told why no level covers it, as a D9 call is, and why no plan or batch runs it. Its
@@ -3679,10 +4372,100 @@ deny contains "every standing approval needs the exec_sha256 of what it covers, 
 deny contains "every standing approval needs an expires no later than the engagement window's end; add it to each entry and re-sign the scope" if standing_unexpiring
 
 deny contains msg if {
+	emulate_host_call
+	not emulate_host_listed
+	msg := sprintf("%q runs attack code on its target, and the signed scope does not list that target under emulation_hosts", [input.tool])
+}
+
+deny contains msg if {
+	call_class
+	atomic_call
+	some technique in denied_of_the_test
+	not technique in social_engineering_techniques
+	msg := sprintf("the Atomic test's technique %s is one Knight never runs: it clears logs, impairs the defender, does damage or is command and control, so nothing that signs the call lets it run", [technique])
+}
+
+deny contains msg if {
+	call_class
+	atomic_call
+	some technique in denied_of_the_test
+	technique in social_engineering_techniques
+	msg := sprintf("the Atomic test's technique %s is social engineering, which Knight never runs, so nothing that signs the call lets it run", [technique])
+}
+
+deny contains "an invoke-atomic call names the one Atomic test it runs as <technique>/<guid>, and this call names none the gate can read" if {
+	call_class
+	atomic_call
+	not atomic_technique
+}
+
+deny contains msg if {
+	emulate_address_unlisted
+	resolved_address
+	msg := sprintf("%q runs attack code on %s, the address %q resolves to, and the signed scope's emulation_hosts entry for that host does not list it", [input.tool, resolved_address, input.target])
+}
+
+deny contains msg if {
+	emulate_address_unlisted
+	not resolved_address
+	msg := sprintf("%q runs attack code on the host %q names, and the call carries no resolved address to hold to the addresses its emulation_hosts entry lists", [input.tool, input.target])
+}
+
+deny contains msg if {
 	call_class == "capture"
-	not class_ok
+	not capture_approved_in_segment
 	not artifact_call
-	msg := sprintf("%q captures traffic and needs an approval and a segment listed under capture", [input.tool])
+	not cluster_call
+	msg := sprintf("%q captures traffic and needs its own signed approval and a segment listed under capture", [input.tool])
+}
+
+capture_approved_in_segment if {
+	approved
+	capture_segment_listed
+}
+
+# Past the approval and the segment, one reason each, in order: the sensor, the network owner's consent, and how
+# much of each packet that consent covers.
+deny contains msg if {
+	capture_call
+	capture_segment_listed
+	not capture_sensor_found
+	msg := sprintf("%q names capture sensor %v, which the scope does not name for a capture segment holding %v", [input.tool, call_sensor, input.target])
+}
+
+deny contains msg if {
+	capture_call
+	capture_sensor_found
+	not capture_consent_found
+	msg := sprintf("%q captures %v, whose capture segment has no owner consent in the scope (capture_consent)", [input.tool, input.target])
+}
+
+deny contains msg if {
+	capture_call
+	capture_sensor_found
+	not capture_segment_targeted
+	msg := sprintf("%q would record a whole capture segment holding %v that no one entry of the scope's targets holds", [input.tool, input.target])
+}
+
+deny contains msg if {
+	capture_call
+	capture_segment_targeted
+	not capture_segment_held
+	msg := sprintf("%q would record a whole capture segment holding %v, and no entry of the scope's targets that holds the segment has its own owner proof", [input.tool, input.target])
+}
+
+deny contains msg if {
+	capture_call
+	capture_segment_held
+	capture_consent_found
+	not capture_ok
+	msg := sprintf("%q asks to keep %v, which the owner's consent for the capture segment holding %v does not cover", [input.tool, call_keep, input.target])
+}
+
+deny contains msg if {
+	reads_capture
+	not capture_read_ok
+	msg := sprintf("%q reads a stored capture of %v, whose capture segment has no owner consent in the scope (capture_consent)", [input.tool, input.target])
 }
 
 # --- OSINT lane (decision 0018) -----------------------------------------------
@@ -3738,6 +4521,11 @@ osint_checks if {
 # listed from crawl records the chain vouches for, and an osint call fetches no script of a target.
 # api_map_pages joins them: the harness sets it on a browser api-map call alone, the
 # page list it built from vouched crawl records, and an osint call opens no page of a target.
+# actor_step joins them: the harness sets it on a call of a plan made from an adversary
+# profile, and no such plan holds an osint call.
+# sensor_ref and keep join them: the harness sets both on a capture call alone, and an osint
+# call records no traffic. run.HARNESS_ONLY does not name them, so a caller's own on such a call is refused here.
+# module_family joins them: the harness sets it on a module check alone.
 osint_no_listener_fields if {
 	not "callback_address" in object.keys(input)
 	not "callback_port" in object.keys(input)
@@ -3753,6 +4541,10 @@ osint_no_listener_fields if {
 	not "api_scheme" in object.keys(input)
 	not "api_map_scripts" in object.keys(input)
 	not "api_map_pages" in object.keys(input)
+	not "actor_step" in object.keys(input)
+	not "sensor_ref" in object.keys(input)
+	not "keep" in object.keys(input)
+	not "module_family" in object.keys(input)
 }
 
 # A lookup whose source the catalog tags with a never-auto effect does not run
@@ -4350,7 +5142,7 @@ artifact_keys := {
 
 # The records of a memory kill the harness may trust for a call under gVisor on
 # knight-re, one of which it must name (confine.MEMORY_RECORDS). It names none
-# until the maintainer has ruled on the memory probe, so until then no artifact
+# until the maintainer has decided about the memory probe, so until then no artifact
 # call runs. Docker's own record, oom_killed, is none of them: it missed 4 of 50
 # kills on a Mac, and a missed one would read as a clean end.
 memory_records := {"exit_137"}
@@ -4593,4 +5385,435 @@ deny contains msg if {
 	artifact_call
 	count(uncovered) > 0
 	msg := sprintf("%q has never-auto effects %v: no approval binds an artifact yet, so none opens one on an artifact call, and runs_model_code, the effect of an artifact a model wrote, is never lifted by allow_never_auto", [input.tool, sort(uncovered)])
+}
+
+# --- cloud-audit -----------------------------------------------------------
+#
+# A cloud-audit call reads one cloud account, tenant or organization that the signed scope lists in cloud_subjects,
+# with a read-only credential. Its target is never the caller's: the harness sets it to the one host the
+# scope lists for the call's subject before any check (run.cloud_target), so every wall the run loop holds a host
+# call to holds it against that host, and the gate holds the target to that host again here. The host is the
+# provider's, not the client's, so no owner's proof is asked of it; the subject is what the scope lists. Its keys are
+# closed, it reaches port 443 alone, and it runs in internal mode alone: letter mode has no proof yet that a client
+# owns a subject, and a self_owned scope reaches no public address.
+cloud_call if input.lane == "cloud-audit"
+
+# The keys a cloud-audit call may carry: the caller's, and those the harness adds to a host call. Any other key, a
+# callback, a listener, a canary, an account, a destination or an API scan's field among them, refuses the call.
+# host_platform is the platform the harness runs on, which it writes on every call of any lane; no check of this lane
+# reads it but the never-connect list, where it only adds rows.
+cloud_keys := {
+	"engagement", "run_id", "lane", "tool", "subject_kind", "subject", "target", "profile", "inputs", "approval",
+	"planned", "isolation", "daemon", "resolved_address", "address_family", "egress_port", "args_sha256",
+	"exec_sha256", "embedded_ipv4", "resolved_embedded_ipv4", "cloud_account", "host_platform",
+}
+
+# The one host Knight reads each provider from. A scope row names its provider and its host, and the host must be
+# this one: the host is the provider's, so no owner's proof is asked of it, and a row may not point the lane at any
+# other public host on the operator's word alone.
+cloud_provider_hosts := {"github": {"api.github.com"}}
+
+cloud_checks if {
+	universal_checks
+	every k in object.keys(input) {
+		k in cloud_keys
+	}
+	auth.mode == "internal"
+	input.subject_kind == "cloud_subject"
+
+	# canonical() is compared, so a target equal to the host need not be ASCII: single_host (a main-path check above)
+	# holds the target's ASCII.
+	canonical(input.target) == cloud_subject_host
+	cloud_account_is_the_rows
+	cloud_subject_admitted
+	not cloud_subject_excluded
+	not cloud_subject_is_decoy
+	cloud_address_ok
+
+	# port_ok (below) takes an egress_port only from a single_port profile, so this holds the guard to 443 on one.
+	input.egress_port == 443
+
+	# Every check of the main path but the three that hold a target to the scope's targets and its owner's proof
+	# (owner_proven, address_owner_ok, target_in_scope), so the client's signed rules of
+	# engagement, the address families, the never-connect list and the rest hold a cloud-audit call as they hold a host
+	# call, and an allowed cloud-audit call has no reason against it. In name order, so no run of these lines repeats the
+	# main path's, which tests/property/test_gate_properties.py's stand-ins find by their neighbours.
+	accounts_ok
+	not address_never_connect
+	address_ok
+	ai_endpoint_ok
+	api_definition_ok
+	caldera_server_ok
+	callback_ok
+	capture_read_ok
+	carried_ok
+	daemon_ok
+	disguised_ok
+	emulate_host_ok
+	emulate_technique_ok
+	environments_sound
+	family_ok
+	ipv6_loopback_ok
+	ipv6_space_ok
+	ipv6_targets_narrow
+	isolation_ok
+	letter_authority_ok
+	not listener_is_target
+	mcp_server_ok
+	metadata_reach_ok
+	module_family_ok
+	owner_ok
+	port_ok
+	replay_active_net
+	replay_active_source_ok
+	replay_ok
+	replay_staging_ok
+	scope_targets_ascii
+	seed_member_ok
+	seed_place_ok
+	sign_in_named_ok
+	sign_in_owner_ok
+	sign_in_scheme_ok
+	sign_in_step_ok
+	single_host
+	staging_ok
+	not target_excluded
+	not target_is_decoy
+	not target_never_connect
+	not target_translated
+	technique_ok
+	upgrade_session_ok
+}
+
+# The one host the signed scope lists for the call's subject. A subject listed twice has none, so its target is never
+# whichever of two rows a caller would rather. The row's host is ASCII: lower() makes a dotted capital I an i, so a
+# look-alike would otherwise pass for the provider's host. A host that is no string has no canonical form, and
+# the provider's own hosts are host names.
+cloud_subject_host := h if {
+	some row in cloud_subject_row
+	ascii(row.host)
+	h := canonical(row.host)
+	h in object.get(cloud_provider_hosts, row.provider, set())
+}
+
+# The one row of cloud_subjects for the call's subject, as a one-item set; empty when the block is no list, the
+# subject is listed twice (ids compared in lower case, as a provider compares them), or not at all. The row's
+# test account must be one of the scope's accounts, and a cloud_token of the row's own provider, so the credential of a
+# host or of another provider never reads a cloud subject.
+cloud_subject_row := {r} if {
+	ascii(input.subject)
+	subjects := object.get(data.scope, "cloud_subjects", [])
+	is_array(subjects)
+	rows := [x | some x in subjects; is_object(x); is_string(x.id); lower(x.id) == lower(input.subject)]
+	count(rows) == 1
+	r := rows[0]
+	accounts := object.get(data.scope, "accounts", [])
+	is_array(accounts)
+	some a in accounts
+	a.id == r.account
+	a.credential_kind == "cloud_token"
+	a.provider == r.provider
+} else := set()
+
+# A subject the scope excludes or flags as a decoy is never read, as an excluded or decoy OSINT subject is never asked
+# about (osint_subject_excluded).
+cloud_subject_excluded if cloud_subject_in(object.get(data.scope, "excluded", []))
+
+cloud_subject_is_decoy if cloud_subject_in(object.get(data.scope, "flagged_decoys", []))
+
+# scope_lists_sound (in universal_checks) holds both lists to arrays of entries, and lower() takes a string alone.
+cloud_subject_in(entries) if {
+	some e in entries
+	lower(e) == lower(input.subject)
+}
+
+# The address the harness resolved the subject's host to, once it has (run._execute asks the gate once before the
+# lookup, with none): neither a special-use, translated or non-global address (OSINT's own screen of a source's
+# address) nor an excluded or decoy one. A resolved_address that is no address refuses the call.
+cloud_address_ok if not "resolved_address" in object.keys(input)
+
+cloud_address_ok if {
+	a := resolved_address
+	not address_excluded(a)
+	not address_is_decoy(a)
+	not osint_bad_address(a)
+}
+
+# A cloud-audit call reads and changes nothing.
+# It reads with its subject's test account (credential_use, raised from the scope's row, never from the caller), so it
+# runs only on its own signed approval, which names the subject and the account (signed): no standing approval and no
+# autonomy level runs one. A signature lifts credential_use alone; any other never-auto effect stays refused.
+cloud_class_ok if {
+	call_class in {"recon", "scan", "analyze"}
+	signed
+	count(uncovered - {"credential_use"}) == 0
+}
+
+# The harness sets cloud_account from the subject's row (run.cloud_target), so a call whose account is another, or
+# none, never reads with an account the approval did not name.
+cloud_account_is_the_rows if {
+	some row in cloud_subject_row
+	input.cloud_account == row.account
+}
+
+# A cloud subject is a public service the signer names on their own word, so internal
+# mode reads one only when the administrator's root-owned file lists it under [internal] cloud_subjects, as
+# `provider:id`, as it lists the ranges internal mode reaches (decision 0030). The harness writes the list under
+# authorization.admin_cloud_subjects (scope.HARNESS_FIELDS: a value in the scope file is discarded).
+cloud_subject_admitted if {
+	# The provider is text: object.get reads a list as a path, so ["github"] would find github's host, and
+	# sprintf would write it into an entry the list could hold. lower() takes a string alone.
+	some row in cloud_subject_row
+	is_string(row.provider)
+	some e in object.get(auth, "admin_cloud_subjects", [])
+	lower(e) == lower(sprintf("%s:%s", [row.provider, row.id]))
+}
+
+# Any cloud subject of the scope stands on that list. It opens nothing: run_wide alone reads it.
+some_cloud_subject_admitted if {
+	some row in object.get(data.scope, "cloud_subjects", [])
+	is_string(row.provider)
+	is_string(row.id)
+	some e in object.get(auth, "admin_cloud_subjects", [])
+	lower(e) == lower(sprintf("%s:%s", [row.provider, row.id]))
+}
+
+# The subject's row names the test account the read uses, so a cloud-audit call always carries credential_use.
+call_effects contains "credential_use" if {
+	cloud_call
+	count(cloud_subject_row) == 1
+}
+
+# Why a cloud-audit call is refused, one reason for each of its own checks, in fixed words that name no subject,
+# host or address.
+deny contains "a cloud-audit call runs in internal mode alone: letter mode has no proof yet that a client owns a subject, and a self_owned scope reaches no public address" if {
+	cloud_call
+	not auth.mode == "internal"
+}
+
+deny contains "a cloud-audit call names a subject of kind cloud_subject that the scope lists once in cloud_subjects" if {
+	cloud_call
+	not input.subject_kind == "cloud_subject"
+}
+
+deny contains "a cloud-audit call names a subject of kind cloud_subject that the scope lists once in cloud_subjects, with its provider's one host and one of the scope's accounts, a cloud_token of that provider" if {
+	cloud_call
+	not cloud_subject_host
+}
+
+deny contains "a cloud-audit call's subject is excluded or flagged as a decoy in the scope" if {
+	cloud_call
+	cloud_subject_excluded
+}
+
+deny contains "a cloud-audit call's subject is excluded or flagged as a decoy in the scope" if {
+	cloud_call
+	cloud_subject_is_decoy
+}
+
+# staging_ok holds a staging_only tool to a scope target marked staging, and a cloud-audit call's host is the
+# provider's, never a scope target, so such a call is always refused; it gets its own reason.
+deny contains "a cloud-audit call cannot run a staging_only tool: the provider's host is no scope target marked staging" if {
+	cloud_call
+	not staging_ok
+}
+
+deny contains "a cloud-audit call's target is the one host the scope lists for its subject" if {
+	cloud_call
+	cloud_subject_host
+	not canonical(input.target) == cloud_subject_host
+}
+
+deny contains "a cloud-audit call carries a key outside its closed list" if {
+	cloud_call
+	some k in object.keys(input)
+	not k in cloud_keys
+}
+
+deny contains "a cloud-audit call reaches a public, global address that is neither excluded nor a decoy" if {
+	cloud_call
+	not cloud_address_ok
+}
+
+deny contains "a cloud-audit call reaches port 443 alone, through a single_port profile" if {
+	cloud_call
+	not one_port_profile
+}
+
+deny contains "a cloud-audit call reaches port 443 alone, through a single_port profile" if {
+	cloud_call
+	not input.egress_port == 443
+}
+
+# The target lanes' never-auto reason offers approve --call and --plan, and a signature opens no never-auto effect of a
+# cloud-audit call but credential_use (cloud_class_ok), so a cloud-audit call gets its own reason for any other, signed
+# or not.
+deny contains msg if {
+	cloud_call
+	other := uncovered - {"credential_use"}
+	count(other) > 0
+	msg := sprintf("%q has never-auto effects %v: no approval opens one on a cloud-audit call; add each effect to autonomy.allow_never_auto and re-sign the scope", [input.tool, sort(other)])
+}
+
+deny contains "a cloud-audit call reads with its subject's test account, so it runs only on its own signed approval naming that subject and account: knight approve --call" if {
+	cloud_call
+	not signed
+}
+
+deny contains "a cloud-audit call's account is the one its subject's row names, which Knight sets" if {
+	cloud_call
+	count(cloud_subject_row) == 1
+	not cloud_account_is_the_rows
+}
+
+deny contains "a cloud-audit call's subject is not in the administrator's [internal] cloud_subjects list, which internal mode needs before it reads a public service" if {
+	cloud_call
+	count(cloud_subject_row) == 1
+	not cloud_subject_admitted
+}
+
+deny contains "a cloud-audit call is recon, scan or analyze class" if {
+	cloud_call
+	not call_class in {"recon", "scan", "analyze"}
+}
+
+# --- cluster-audit -----------------------------------------------------------
+#
+# A cluster-audit call reads one file: what an operator's own kubectl recorded of a Kubernetes cluster, named by its SHA-256. Knight
+# never speaks to the cluster. The tool runs with no network and no credential, so the call has no target, no address and no account,
+# and its keys are closed. The signed scope lists the file in cluster_files with the cluster's name, and a self_owned
+# scope alone runs one: no proof exists yet that a client owns the cluster a file was recorded from.
+cluster_call if input.lane == "cluster-audit"
+
+# The keys a cluster-audit call may carry: the caller's, and those the harness sets on every call that reaches no address. A target, an
+# address, a port, an account, a callback or a listener refuses the call.
+cluster_keys := {
+	"engagement", "run_id", "lane", "tool", "profile", "inputs", "subject_kind", "cluster_file", "approval", "planned",
+	"isolation", "network_mode", "daemon", "args_sha256", "exec_sha256", "host_platform",
+}
+
+cluster_checks if {
+	universal_checks
+	every k in object.keys(input) {
+		k in cluster_keys
+	}
+	auth.mode == "self_owned"
+	input.subject_kind == "cluster_file"
+	cluster_row_sound
+	not cluster_excluded
+	not cluster_is_decoy
+	obtain_ok
+	input.network_mode == "none"
+	daemon_ok
+	environments_sound
+	isolation_ok
+	technique_ok
+}
+
+cluster_class_ok if {
+	call_class in {"recon", "scan", "analyze"}
+	count(uncovered) == 0
+}
+
+# The scope's rows for the call's file. A block that is no list lists nothing.
+cluster_rows := [r |
+	listed := object.get(data.scope, "cluster_files", [])
+	is_array(listed)
+	some r in listed
+	is_object(r)
+	r.sha256 == input.cluster_file
+]
+
+# The file is listed once, so its cluster is never whichever of two rows a caller would rather, by a whole SHA-256, every field
+# of its row holds text, and its cluster's name is in the letters an exclusion can name (valid_entry).
+cluster_row_sound if {
+	is_string(input.cluster_file)
+	regex.match(`^[0-9a-f]{64}$`, input.cluster_file)
+	count(cluster_rows) == 1
+	every f in ["cluster", "owner_consent_ref", "recorded", "system_uid"] {
+		is_string(cluster_rows[0][f])
+		cluster_rows[0][f] != ""
+	}
+	valid_entry(cluster_rows[0].cluster)
+	not cluster_renamed
+}
+
+# Another row gives the file's cluster another name, so excluding it by the one would leave it open by the other.
+cluster_renamed if {
+	some r in data.scope.cluster_files
+	r.system_uid == cluster_rows[0].system_uid
+	not canonical(r.cluster) == canonical(cluster_rows[0].cluster)
+}
+
+# A cluster the scope excludes or flags as a decoy, by the name its row gives it, is never read, whichever recording a call names.
+cluster_excluded if cluster_in(object.get(data.scope, "excluded", []))
+
+cluster_is_decoy if cluster_in(object.get(data.scope, "flagged_decoys", []))
+
+# scope_lists_sound (in universal_checks) holds both lists to arrays of entries, and canonical() takes a string alone. The two names are
+# compared as the hosts' road compares them, so another case or a last dot is the same cluster.
+cluster_in(entries) if {
+	some e in entries
+	some r in cluster_rows
+	canonical(e) == canonical(r.cluster)
+}
+
+# The scope's mode is the signer's and the network mode Knight's own, so no file caused a refusal of either: each is the run's, as an
+# isolation or a daemon the gate refuses is on every road.
+run_wide if {
+	cluster_call
+	not auth.mode == "self_owned"
+}
+
+run_wide if {
+	cluster_call
+	not input.network_mode == "none"
+}
+
+# Why a cluster-audit call is refused, one reason for each of its own checks, in fixed words that name no cluster.
+deny contains "a cluster-audit call runs in self_owned mode alone: no proof exists yet that a client owns the cluster a file was recorded from" if {
+	cluster_call
+	not auth.mode == "self_owned"
+}
+
+deny contains "a cluster-audit call names its file with subject_kind cluster_file" if {
+	cluster_call
+	not input.subject_kind == "cluster_file"
+}
+
+deny contains "a cluster-audit call names, by its SHA-256, a file the signed scope lists once in cluster_files, with its cluster, its owner's consent, its day and the cluster's system_uid" if {
+	cluster_call
+	not cluster_row_sound
+}
+
+deny contains "a cluster-audit call's cluster is excluded or flagged as a decoy in the scope" if {
+	cluster_call
+	cluster_excluded
+}
+
+deny contains "a cluster-audit call's cluster is excluded or flagged as a decoy in the scope" if {
+	cluster_call
+	cluster_is_decoy
+}
+
+deny contains "a cluster-audit call carries a key outside its closed list" if {
+	cluster_call
+	some k in object.keys(input)
+	not k in cluster_keys
+}
+
+deny contains "a cluster-audit call runs with network mode none" if {
+	cluster_call
+	not input.network_mode == "none"
+}
+
+deny contains "a cluster-audit call is recon, scan or analyze class: no approval binds a recorded file, so exploit and capture work on one is refused" if {
+	cluster_call
+	not call_class in {"recon", "scan", "analyze"}
+}
+
+deny contains msg if {
+	cluster_call
+	count(uncovered) > 0
+	msg := sprintf("%q has never-auto effects %v: no approval opens one on a cluster-audit call; add each effect to autonomy.allow_never_auto and re-sign the scope", [input.tool, sort(uncovered)])
 }

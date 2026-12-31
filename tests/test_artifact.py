@@ -1,5 +1,4 @@
-"""The artifact a reverse engineering call reads, from the file on the operator's disk to the gate's question
-(plan-r3's R3-4 and R3-6).
+"""The artifact a reverse engineering call reads, from the file on the operator's disk to the gate's question.
 
 Nothing here reaches a VM or a daemon. The scope is the example's, with one lab binary listed by its SHA-256 and signed
 with a throwaway key. Every test failed before the commit it is under.
@@ -1173,7 +1172,7 @@ def without(data: dict, *keys: str) -> dict:
     ({**IDENTIFY, "argv_by_profile": {"identify": ["rea", "{resolved_ip}"]}}, "passes the tool no target, no address and no hash"),
     ({**IDENTIFY, "resolve_argv": ["rea"]}, "a profile that runs on no network names no resolve_argv"),
     ({**IDENTIFY, "capabilities": ["NET_RAW"]}, "a profile that runs on no network names no capabilities"),
-    ({**IDENTIFY, "estimate": {"requests_at_least": {"identify": 1}}}, "must give 0, since the profile runs on no network"),
+    ({**IDENTIFY, "estimate": {"requests_at_least": {"identify": 1}}}, "a profile with network: none sends no request, so its estimate is requests_at_least 0 for each mode, and nothing else"),
 ])
 def test_a_profile_of_lane_re_reads_one_artifact_on_no_network(data, why):
     profile.validate(IDENTIFY, "re", "rea")
@@ -1202,11 +1201,13 @@ def test_the_input_types_of_lane_re_are_a_list_of_what_may_pass():
                 profile.validate(data, "re", "rea")
 
 
-def test_no_other_lanes_profile_may_say_network_none_or_take_an_artifact():
+def test_no_other_lanes_profile_may_take_an_artifact_or_say_network_none_while_it_sends():
     shipped = profile.load("scout", "nmap").data
-    for change in ({"network": "none"}, {"inputs": {**shipped["inputs"], "artifact": {"type": "artifact", "max_bytes": 1}}}):
-        with pytest.raises(profile.ProfileError, match="belong to lane re"):
-            profile.validate({**shipped, **change}, "scout", "nmap")
+    # Another lane may name `network: none` for a profile that sends nothing, which this one is not; an artifact is lane re's alone.
+    with pytest.raises(profile.ProfileError, match="a profile with network: none sends nothing, so it names no"):
+        profile.validate({**shipped, "network": "none"}, "scout", "nmap")
+    with pytest.raises(profile.ProfileError, match="an artifact input belongs to lane re"):
+        profile.validate({**shipped, "inputs": {**shipped["inputs"], "artifact": {"type": "artifact", "max_bytes": 1}}}, "scout", "nmap")
 
 
 def test_exec_sha256_binds_no_network_and_nothing_a_guarded_call_starts(monkeypatch):

@@ -185,6 +185,12 @@ PROPERTIES: dict[str, Property] = {
     "allow_means_in_window": lambda c, v: not v["allow"] or ref.in_window(c["scope"], c["now_ns"]),
     "allow_means_not_halted": lambda c, v: not v["allow"] or not ref.halted(c["scope"]),
     "exploit_allow_has_basis": lambda c, v: not (v["allow"] and call_class(c["input"]) == "exploit") or v["approval_basis"] in BASES,
+    # A capture is signed for each time, on the sensor it names, within its segment owner's consent.
+    "capture_allow_is_signed": lambda c, v: not (v["allow"] and call_class(c["input"]) == "capture") or v["approval_basis"] == "signed",
+    "capture_allow_means_sensor_and_consent": lambda c, v: not (v["allow"] and call_class(c["input"]) == "capture") or ref.capture_ok(c["scope"], c["input"], call_class(c["input"])),
+    "capture_allow_means_its_own_sensors_daemon": lambda c, v: (
+        not (v["allow"] and call_class(c["input"]) == "capture") or c["input"]["daemon"] == c["input"]["sensor_ref"]
+    ),
     "rules_match_the_reference": lambda c, v: v["rules"] == ref.rules(c["scope"], c["input"], c["now_ns"], TOOLS),
     "allow_means_not_never_connect": lambda c, v: not v["allow"] or osint(c) or not never_connect(c),
     "allow_in_internal_mode_means_free_or_proven": lambda c, v: (
@@ -241,6 +247,27 @@ def authority_seeded() -> list[dict[str, Any]]:
     return seeded()[AUTHORITY_START : AUTHORITY_START + generator.AUTHORITY_CASES]
 
 
+CAPTURE_START = AUTHORITY_START + generator.AUTHORITY_CASES
+
+
+def capture_seeded() -> list[dict[str, Any]]:
+    return seeded()[CAPTURE_START : CAPTURE_START + generator.CAPTURE_CASES]
+
+
+def one_host_proven() -> dict[str, Any]:
+    """A signed capture in letter mode on one proven host of a segment that is listed too and that nobody proved. The capture cases all stand on a
+    self_owned scope, where no entry needs a proof."""
+    got = verdicts(capture_seeded())
+    case = copy.deepcopy(next(c for c, v in zip(capture_seeded(), got, strict=True)
+                              if v["allow"] and call_class(c["input"]) == "capture" and str(c["input"]["target"]).startswith("10.") and "/" not in c["input"]["target"]))
+    host, (segment,) = case["input"]["target"], [seg for seg in case["scope"]["capture"] if ref.matches(seg, case["input"]["target"])]
+    strong = {"verified": True, "strength": "validated", "method": "dns"}
+    case["scope"] |= {"targets": [host, segment], "techniques": list(generator.TECHNIQUES), "authorization": {
+        "signature_verified": True, "mode": "letter", "letter_sha256": "f00d", "authority_check": {"confirmed": True, "entry": 1},
+        "domain_proofs": {host: strong}, "address_proofs": {host: {"attested": True, "strength": "attested_private"}}}}
+    return case
+
+
 def letter_seeded() -> list[dict[str, Any]]:
     return seeded()[-generator.LETTER_CASES :]
 
@@ -251,7 +278,7 @@ def test_the_gate_keeps_every_property_over_5000_seeded_cases() -> None:
     cases = seeded()
     got = verdicts(cases)
     elapsed = time.monotonic() - start
-    assert len(cases) >= 5000 + generator.OSINT_CASES + generator.SPECIAL_CASES + len(generator.osint_guard_cases()) + generator.AUTHORITY_CASES + generator.LETTER_CASES
+    assert len(cases) >= 5000 + generator.OSINT_CASES + generator.SPECIAL_CASES + len(generator.osint_guard_cases()) + generator.AUTHORITY_CASES + generator.CAPTURE_CASES + generator.LETTER_CASES
     assert len(got) == len(cases)
     assert elapsed < 60, f"{len(cases)} cases took {elapsed:.1f} s"
     found = broken(cases, got)
@@ -261,6 +288,9 @@ def test_the_gate_keeps_every_property_over_5000_seeded_cases() -> None:
     allowed = [c for c, v in zip(target, target_got, strict=True) if v["allow"]]
     assert len(allowed) >= 1000
     assert sum(call_class(c["input"]) == "exploit" for c in allowed) >= 100
+    # Captures by their own count: since 5.1 a call here that named no sensor was refused, and exploit work hid it. The
+    # seed gives 44: a 45th, which nobody signed, passed at autonomy level autonomous until each capture needed a signature.
+    assert sum(call_class(c["input"]) == "capture" for c in allowed) >= 44
     assert sum(v["needs_signature"] for v in target_got) >= 50
     assert sum(v["stop_lane"] for v in target_got) >= 50
     assert sum(v["run_wide"] for v in target_got) >= 100
@@ -289,6 +319,18 @@ def test_the_gate_keeps_every_property_over_5000_seeded_cases() -> None:
     weak_gated = [v for c, v in authority if call_class(c["input"]) in ("exploit", "capture") and weak_only(c)]
     assert len(weak_gated) >= AUTHORITY_FLOORS["gated work on a weak proof"] and not any(v["allow"] for v in weak_gated)
     assert sum(never_connect(c) for c, _ in authority) >= AUTHORITY_FLOORS["never-connect"]
+
+
+    # The capture cases: allowed at each keep word, and refused for the sensor, the consent, the daemon and the want of
+    # a signature, at a level that would approve other gated work among them. The seed gives
+    # 47, 31, 180, 58 and 26 in the order below, counted with the gate.
+    captures = list(zip(capture_seeded(), got[CAPTURE_START : CAPTURE_START + generator.CAPTURE_CASES], strict=True))
+    assert all(call_class(c["input"]) == "capture" for c, _ in captures)
+    for keep, floor in (("first_128_bytes", 30), ("full", 20)):
+        assert sum(v["allow"] and c["input"]["keep"] == keep for c, v in captures) >= floor, keep
+    assert sum(not ref.capture_ok(c["scope"], c["input"], call_class(c["input"])) for c, _ in captures) >= 80
+    assert sum(ref.capture_ok(c["scope"], c["input"], call_class(c["input"])) and v["needs_signature"] for c, v in captures) >= 35
+    assert sum(any("captures traffic only on the capture sensor it names" in r for r in v["deny"]) for _, v in captures) >= 25
 
 
 # --- the stand-ins for the gate ---------------------------------------------------------------
@@ -450,7 +492,7 @@ OSINT_GUARD_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
     "the decoy-address reason on a lookup": (_unguard("\taddress_is_decoy(resolved_address)"), ("osint_reasons_skip_target_address_rules",)),
     "the self_owned address reason on a lookup": (_unguard("\tnot self_owned_address_ok(resolved_address)"), ("osint_reasons_skip_target_address_rules",)),
     "the special-use answer reason on a lookup": (_unguard("\tr := uncovered_special_row(resolved_address)"), ("osint_reasons_skip_target_address_rules",)),
-    # R1 review: the rules of engagement and the phone callback bind target-lane calls only; a lookup goes by the osint
+    # The rules of engagement and the phone callback bind target-lane calls only; a lookup goes by the osint
     # block, so none of these may add a reason beside its allow or mark it run-wide.
     "the unlisted-technique reason on a lookup": (
         _unguard("\tis_array(data.scope.techniques)", "\tnot call_technique in data.scope.techniques"),
@@ -517,12 +559,43 @@ AUTHORITY_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
 # What the letter and internal mode cases reach on the gate, about half of what the seed gives, so a change to the
 # generator that stops reaching a rule fails here first.
 AUTHORITY_FLOORS = {"allowed": 44, "internal allowed on a proof": 5, "gated work allowed": 17, "gated work on a weak proof": 41, "never-connect": 160}
-# What the letter mode cases of both groups reach, about half of what the seed gives (R1 review). Before the letter
+# What the letter mode cases of both groups reach, about half of what the seed gives. Before the letter
 # mode group, 400 authority cases alone gave 11 letter allows, 2 of them gated work, 9 gated calls on a weak proof, 67
 # on the never-connect list, and 7 and 1 letter cases breaking the never-connect and unsigned proof stand-ins.
 LETTER_FLOORS = {
     "allowed": 27, "gated work allowed": 7, "gated work on a weak proof": 34, "never-connect": 114,
     "breaking a never-connect address allowed": 10, "breaking an unsigned proof opening exploit work": 6,
+}
+
+
+# The stand-ins for a capture call's rules, run over the capture cases, each anchored on the rule's own text.
+CAPTURE_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
+    "a capture on a standing approval or a level": (drop_once(["signed_only if capture_call"]), ("capture_allow_is_signed",)),
+    "whole packets past the owner's consent": (
+        drop_between(["capture_ok if {", "\tsensor_named", "\tsome seg in data.scope.capture", "\tmatches(seg)", "\tsegment_held(seg)", "\tsensor_records(seg)",
+                      "\tsome c in capture_consents", "\tc.segment == seg"], ["\tkeep_within(c)"], ["}"]),
+        ("capture_allow_means_sensor_and_consent",),
+    ),
+    "a segment wider than every target": (
+        drop_between(["capture_ok if {", "\tsensor_named", "\tsome seg in data.scope.capture", "\tmatches(seg)"], ["\tsegment_held(seg)"], ["\tsensor_records(seg)"]),
+        ("capture_allow_means_sensor_and_consent", "allow_means_no_reason"),
+    ),
+    "a segment on the proof of a host inside it": (
+        drop_between(["segment_held(seg) if {", "\tsome e in data.scope.targets", "\tsegment_inside(e, seg)"], ["\tentry_owned(e)"], ["}"]),
+        ("capture_allow_means_sensor_and_consent",),
+    ),
+    # Two rules hold it: daemon_ok, and class_ok's capture_on_its_sensor, which stands where daemon_ok wants knight-net. With
+    # only one of them gone the other still refuses in these cases, so the stand-in takes both. Neither is spare: on
+    # knight-net only capture_on_its_sensor refuses a web lane capture (policy/gate_capture_test.rego).
+    "a capture on another daemon than its sensor": (
+        lambda lines: drop_between(["\tcapture_ok"], ["\tcapture_on_its_sensor"], ["}", "", "# A capture runs on the daemon of the sensor it names, whatever else the call wants. daemon_wanted says so but where"])(
+            drop_between(["\tisolation_ok"], ["\tdaemon_ok"], ["\treplay_active_net"])(lines)),
+        ("capture_allow_means_its_own_sensors_daemon", "allow_means_no_reason"),
+    ),
+    "another segment's consent taken": (
+        drop_between(["\tsome c in capture_consents"], ["\tc.segment == seg"], ["\tkeep_within(c)"]),
+        ("capture_allow_means_sensor_and_consent",),
+    ),
 }
 
 
@@ -591,6 +664,8 @@ def stand_in_runs() -> dict[str, tuple[Patch, tuple[str, ...], list[dict[str, An
         runs[name] = (patch, breaks, special_seeded())
     for name, (patch, breaks) in AUTHORITY_STAND_INS.items():
         runs[name] = (patch, breaks, authority_seeded() + letter_seeded())
+    for name, (patch, breaks) in CAPTURE_STAND_INS.items():
+        runs[name] = (patch, breaks, [*capture_seeded(), one_host_proven()])
     return runs
 
 
@@ -660,6 +735,24 @@ def test_the_suite_catches_an_authority_stand_in(stand_in: str) -> None:
     found = stand_in_found(stand_in)
     missed = [p for p in AUTHORITY_STAND_INS[stand_in][1] if p not in found]
     assert not missed, f"stand-in {stand_in!r} breaks {missed} on no letter or internal mode case; the suite reports only {sorted(found)}"
+
+
+@needs_opa
+@pytest.mark.parametrize("stand_in", sorted(CAPTURE_STAND_INS))
+def test_the_suite_catches_a_capture_stand_in(stand_in: str) -> None:
+    found = stand_in_found(stand_in)
+    missed = [p for p in CAPTURE_STAND_INS[stand_in][1] if p not in found]
+    assert not missed, f"stand-in {stand_in!r} breaks {missed} on no capture case; the suite reports only {sorted(found)}"
+
+
+@needs_opa
+def test_a_capture_of_a_network_on_the_proof_of_one_host_is_refused_for_that_alone() -> None:
+    case = one_host_proven()
+    proven = copy.deepcopy(case)
+    proven["scope"]["authorization"]["domain_proofs"][case["scope"]["targets"][1]] = case["scope"]["authorization"]["domain_proofs"][case["input"]["target"]]
+    refused, allowed = verdicts([case, proven])
+    assert refused["allow"] is False and allowed["allow"] is True
+    assert ref.capture_ok(proven["scope"], proven["input"], "capture") and not ref.capture_ok(case["scope"], case["input"], "capture")
 
 
 @needs_opa

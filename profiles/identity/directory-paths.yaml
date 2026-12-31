@@ -1,0 +1,48 @@
+# Knight's own reader of a collected Windows directory. Field
+# reference: docs/tools/identity.md. It is not BloodHound and is never called so: the catalog's bloodhound stays proposed.
+#
+# It answers one question from data the operator already holds: which enabled account reaches a computer as its
+# administrator, and by which steps. The call names one zip of a collector's JSON files by its SHA-256 (data), a file at
+# inputs/<this hash> under the Knight home that `knight input add` keeps. The in-image wrapper hands it over as input
+# frames and checks it again, and containers/directory-paths/paths.py checks the pin a third time. `network: none`: the container
+# has no network and no guard, and nothing is sent.
+#
+# Its records hold Windows security identifiers and never a name (parse.directory_paths_v1), and its last record names
+# what the data holds that it did not follow, counts what it has no word for and names each cap that left something out,
+# so no path never reads as safe. A path is worked out and never tried:
+# `basis` is derived, and no path is a finding but one through a group that holds every account of a kind, such as Everyone.
+#
+# Nothing ties the file to the call's target: Knight cannot see where the operator collected it (LIMITATIONS.md).
+id: directory-paths.computer-admin
+tool: directory-paths
+lane: identity
+class: analyze
+build: directory-paths
+binary: /opt/knight/paths.py
+version: "1"
+upstream: https://github.com/ET-sec/knight
+license: Apache-2.0
+attack: [T1069.002, T1087.002]
+network: none
+mode_input: goal
+inputs:
+  goal: {type: enum, values: [computer_admin], default: computer_admin}
+  data: {type: sha256, max_bytes: 16777216}
+argv_by_profile:
+  computer_admin: [directory-paths, --goal, computer_admin, --data-sha256, "{inputs.data}"]
+forbidden_flags: []
+capabilities: []
+timeout_seconds: 300
+# A made-up directory of 200,000 objects, the most paths.py takes, in 55 MiB of JSON took the script 363 MiB, measured outside a container on
+# 2026-12-31. A file of another shape within its 64 MiB may take more, and that is not measured.
+memory: 2048m
+pids: 16
+parser: directory_paths_v1
+evidence: [stdout_jsonl, stderr_summary]
+# The one member the in-image wrapper fills. Never empty: the last line stands even when no path does.
+output:
+  paths.jsonl: {max_bytes: 4194304}
+cleanup: nothing to undo; the call sends nothing and keeps nothing outside the run record
+# What `knight plan --estimate` counts (decision 0017): it sends nothing.
+estimate:
+  requests_at_least: {computer_admin: 0}

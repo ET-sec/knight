@@ -103,9 +103,9 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
         w.argv.append(list(args))
         return real_argv(self, *args)
 
-    def resolve(engagement: str, account_id: str, verified: dict[str, Any], more: int = 1) -> Any:
+    def resolve(engagement: str, account_id: str, verified: dict[str, Any], more: int = 1, **kind: Any) -> Any:
         w.opened.append(account_id)
-        return real_resolve(engagement, account_id, verified, more)
+        return real_resolve(engagement, account_id, verified, more, **kind)
 
     monkeypatch.setattr(daemons.Daemon, "argv", argv)
     monkeypatch.setattr(accounts, "resolve", resolve)

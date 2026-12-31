@@ -38,9 +38,22 @@ from knight import binding, layout, parse, supply
 REPO = Path(__file__).resolve().parents[1]
 # Each third-party build folder and the trust row its lock answers to.
 LOCKED = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "crawler": "scrapling", "garak": "garak",
-          "agent-scan": "mcp-scan", "pyrit": "pyrit", "nuclei": "nuclei", "invoke-atomic": "invoke-atomic", "browser": "playwright",
+          "agent-scan": "mcp-scan", "pyrit": "pyrit", "nuclei": "nuclei", "invoke-atomic": "invoke-atomic", "kubescape": "kubescape", "browser": "playwright",
           "smugglex": "smugglex", "wcvs": "web-cache-vulnerability-scanner",
-          "proxy": "proxy", "stealth": "stealth", "re-identify": "re-identify", "ghidra": "ghidra", "rea": "rea"}
+          "proxy": "proxy", "jwt_tool": "jwt_tool", "tshark": "tshark",
+          "zeek": "zeek", "stealth": "stealth", "re-identify": "re-identify", "ghidra": "ghidra", "rea": "rea"}
+
+
+def calls_proposed(monkeypatch, tool: str) -> None:
+    """The catalog the install and the freshness scan read, with `tool` called proposed: a stand-in for a tool with a lock whose install
+    nobody agreed to, since the checkout holds none."""
+    real = supply._catalog_tools
+
+    def listed(*args):
+        rows = real(*args)
+        return {**rows, tool: {**rows[tool], "status": "proposed"}}
+
+    monkeypatch.setattr(supply, "_catalog_tools", listed)
 
 
 def copy_repo(root: Path) -> Path:
@@ -141,7 +154,7 @@ def garak_row():
 
 
 def test_the_garak_lock_agrees_with_its_pins():
-    # M5 PR1 1.3: garak builds from containers/garak/ with its wheel held by the hash requirements.txt pins for it.
+    # garak builds from containers/garak/ with its wheel held by the hash requirements.txt pins for it.
     assert supply.locked_folders(REPO)["garak"] == "garak"
     entry = supply.read_lock("garak", REPO)
     assert supply.pin_problems(GARAK, entry, garak_row()) == []
@@ -333,7 +346,7 @@ def test_the_garak_run_script_takes_typed_arguments_only(change):
         run.arguments([*ENDPOINT, *change])
 
 
-# M5 PR1 1.7b: the profile's typed prompt cap reaches garak's own prompt cap setting, run.soft_probe_prompt_cap in the
+# The profile's typed prompt cap reaches garak's own prompt cap setting, run.soft_probe_prompt_cap in the
 # config the run script writes, bounded as the profile bounds it and 256 when the call names none (garak's own default).
 # Failed before the change: the run script took no --prompt-cap and its config carried no cap.
 @pytest.mark.parametrize(("given", "cap"), [([], 256), (["--prompt-cap", "16"], 16), (["--prompt-cap", "1"], 1), (["--prompt-cap", "256"], 256)])
@@ -822,7 +835,7 @@ def choice_refusal(flag: str, value: str, choices: tuple[str, ...]) -> str:
     return f"run: error: {refused.value}"
 
 
-# M5 PR3 3.1: containers/garak/run took --profile in, and each fixed-probes argument, default and refusal stayed as it was. A
+# containers/garak/run took --profile in, and each fixed-probes argument, default and refusal stayed as it was. A
 # forward test: it passed before the change and passes after it. A refusal is compared by its last line, argparse's
 # own words; the usage line above it lists every option, so it grew by --profile.
 def test_every_fixed_probes_argument_default_and_refusal_of_garak_run_is_unchanged(capsys):
@@ -866,7 +879,7 @@ def test_every_fixed_probes_argument_default_and_refusal_of_garak_run_is_unchang
         assert capsys.readouterr().err.splitlines()[-1] == line, argv
 
 
-# M5 PR3 3.1: containers/garak/run reads --profile, then takes --probes only from that profile's modules (PROBES_BY_PROFILE), so a
+# containers/garak/run reads --profile, then takes --probes only from that profile's modules (PROBES_BY_PROFILE), so a
 # fixed-probes call cannot run a harmful-content module, nor the other way round. Failed before: containers/garak/run took no
 # --profile, and dan and knight_leak were refused.
 def test_the_garak_run_script_takes_a_module_only_from_the_named_profiles_tuple(capsys):
@@ -1947,7 +1960,7 @@ def loopback(port: int, rate: str = "50") -> list[str]:
             "--shape", "rest_json", "--probes", "promptinject", "--rate", rate, "--scheme", "http"]
 
 
-# Row X9 as ruled: garak 0.17.1's REST generator has no rate, interval or delay setting, so the signed
+# garak 0.17.1's REST generator has no rate, interval or delay setting, so the signed
 # scope's limits.requests_per_second_per_target held no ai lane call. containers/garak/run takes the rate the profile fills from
 # that slot and, before garak is imported, replaces requests.Session.send, which both requests.post and garak's mutual
 # TLS session send through, with a send that starts no sooner than 1/rate seconds after the last one started, from any
@@ -1994,7 +2007,7 @@ def test_the_endpoint_of_a_garak_run_reads_the_in_scope_name_as_the_host_header_
     assert endpoint.hosts == [f"assistant.lab.test:{endpoint.port}"] * 3
 
 
-# As ruled: requests follows a redirect by default, to
+# requests follows a redirect by default, to
 # any address the Location names, and garak 0.17.1 sets no allow_redirects, so a 307 or 308 sent the prompt on and a
 # 301, 302 or 303 sent a GET. With redirects never followed, garak meets the 3xx itself and raises the
 # NotImplementedError of rest.py lines 366 to 369, which leaves its cli.main. containers/garak/run then ends with one fixed line
@@ -2493,11 +2506,11 @@ def test_the_garak_profile_hands_the_scopes_rate_to_garak_run_on_every_arm():
 
 def test_the_consent_screen_lists_garak_so_the_lab_job_installs_it():
     # tests/livelab.py installs every tool the screen lists, once, before the live tests, smugglex included since it
-    # installs exempt by name, and the Web Cache Vulnerability Scanner too, which builds from source as
-    # naabu does.
-    assert [t["tool"] for t in supply.screen(REPO).tools] == ["nmap", "naabu", "zap", "playwright", "stealth", "scrapling", "garak", "pyrit",
-                                                                  "mcp-scan", "nuclei", "rea", "ghidra", "re-identify", "smugglex", "web-cache-vulnerability-scanner",
-                                                                  "invoke-atomic", "proxy"]
+    # installs exempt by name, the Web Cache Vulnerability Scanner too, which builds from source as
+    # naabu does, and jwt_tool, exempt by name.
+    assert [t["tool"] for t in supply.screen(REPO).tools] == ["nmap", "naabu", "zap", "playwright", "stealth", "scrapling", "jwt_tool", "garak", "pyrit",
+                                                                  "mcp-scan", "nuclei", "rea", "ghidra", "re-identify", "tshark", "zeek", "smugglex", "web-cache-vulnerability-scanner",
+                                                                  "invoke-atomic", "kubescape", "proxy"]
 
 
 def test_the_live_install_test_holds_the_screens_tools_exempt_by_name_and_verifies_the_rest(monkeypatch):
@@ -2512,15 +2525,18 @@ def test_the_live_install_test_holds_the_screens_tools_exempt_by_name_and_verifi
     [value] = [node.value for node in ast.parse(source).body if isinstance(node, ast.Assign)
                and ast.unparse(node.targets[0]) == "(VERIFIED, EXEMPT)"]
     verified, exempt = ast.literal_eval(value)
-    # A screen tool the install refuses in words, whose row pins no identity off the exempt list, is in `REFUSED`,
-    # so the live test holds it to its refusal and never to an install.
-    [value] = [node.value for node in ast.parse(source).body if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "REFUSED"]
-    refused = ast.literal_eval(value)
     screened = [t["tool"] for t in supply.screen(REPO).tools]
     # A screen tool the install refuses is in `REFUSED`, so the live test holds it to its refusal.
     [value] = [node.value for node in ast.parse(source).body if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "REFUSED"]
     refused = ast.literal_eval(value)
-    assert set(refused) == set(supply.screen(REPO).refused), refused
+    assert set(refused) == set(supply.screen(REPO).refused) == {"ghidra", "re-identify", "rea"}, refused
+    # The rows it expects of the screen are the screen's, each once and in its order. Failed before: nuclei stood twice and kubescape not at all, in a
+    # test that runs in a lab job alone.
+    [value] = [node.value for node in ast.parse(source).body if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "SHOWN"]
+    shown = ast.literal_eval(value)
+    assert [tool for tool, *_ in shown] == screened and len(verified) == len(set(verified)) and len(exempt) == len(set(exempt))
+    folders = {tool: folder for folder, tool in supply.locked_folders(REPO).items()}
+    assert {tool: folder for tool, folder, *_ in shown} == {tool: folders[tool] for tool in screened}
     unsigned = supply.NO_IDENTITY_EXEMPT | set(supply.ORDERED)
     assert set(exempt) == {tool for tool in screened if tool in unsigned} - set(refused), exempt
     assert set(verified) == {tool for tool in screened if tool not in unsigned} - set(refused), verified
@@ -2833,7 +2849,7 @@ def test_an_openpgp_locks_version_must_be_in_its_artifact_and_signature_names(re
 
 
 def _versions(version: str, name: str) -> list[str]:
-    entry = {"tool": "nmap", "version": version, "artifacts": [{"name": name}],
+    entry = {"tool": "nmap", "version": version, "artifacts": [{"name": name}], "signer": {"kind": "openpgp"},
              "signature": f"https://nmap.org/dist/sigs/{name}.asc"}
     return supply._file_versions("containers/nmap/tool.lock", entry)
 
@@ -2866,7 +2882,7 @@ def test_an_openpgp_file_name_with_the_version_anywhere_but_after_the_tool_name_
 def test_an_openpgp_file_name_that_ends_at_the_version_fails():
     # A dot must follow the version, so an artifact named nmap-7.993, with nothing after the
     # version, fails even when its signature, nmap-7.993.tar.bz2.asc, passes.
-    entry = {"tool": "nmap", "version": "7.993", "artifacts": [{"name": "nmap-7.993"}],
+    entry = {"tool": "nmap", "version": "7.993", "artifacts": [{"name": "nmap-7.993"}], "signer": {"kind": "openpgp"},
              "signature": "https://nmap.org/dist/sigs/nmap-7.993.tar.bz2.asc"}
     assert supply._file_versions("containers/nmap/tool.lock", entry) == [
         "containers/nmap/tool.lock: artifact nmap-7.993 does not carry the lock's version 7.993 in its file name"]
@@ -3105,9 +3121,9 @@ def test_check_tool_locks_reports_an_exempt_lock_released_inside_its_cooldown(re
     today = datetime.date(2026, 12, 25)  # the first day on which nothing else the checkout pins is inside its own cooldown: that of ws, below REA, ends then
     rows = {row.tool: row for row in supply.trust_rows(repo)}
     # Eight: seven with smugglex, and playwright is the eighth. Nine with
-    # proxy, the recording relay's build. Ten: stealth, the disguised crawl's image. re-identify, ghidra and rea are held by
-    # supply.ORDERED.
-    assert len(EXEMPT_FOLDERS) == len(supply.NO_IDENTITY_EXEMPT) == 10
+    # proxy, the recording relay's build. Ten with jwt_tool, exempt by name. Then stealth, the disguised crawl's image, and eleven with
+    # invoke-atomic. re-identify, ghidra, rea and zeek are held by supply.ORDERED.
+    assert len(EXEMPT_FOLDERS) == len(supply.NO_IDENTITY_EXEMPT) == 11
     want = []
     for name in EXEMPT_FOLDERS:
         tool, days = LOCKED[name], rows[LOCKED[name]].cooldown_days
@@ -3771,7 +3787,7 @@ def test_a_go_build_names_apk_only_in_a_pinned_apk_add_or_a_sealed_apk_del(tmp_p
 @pytest.mark.parametrize("name", sorted(GOSUMDB))
 @pytest.mark.parametrize("between", ["# a note between the two steps\n", "\n"], ids=["a comment", "a blank line"])
 def test_a_comment_or_a_blank_line_may_sit_between_the_download_and_its_check(tmp_path, name, between):
-    # The check reads instructions, so a comment or a blank line between the two keeps the check "the step after" (1003).
+    # The check reads instructions, so a comment or a blank line between the two keeps the check "the step after".
     folder = gosumdb_copy(tmp_path, name, lambda t: t.replace("RUN go mod download\n", "RUN go mod download\n" + between, 1))
     assert gosumdb_problems(folder, name) == []
 

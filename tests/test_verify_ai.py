@@ -318,10 +318,10 @@ def test_the_pyrit_rows_are_checked_and_hashed_apart_from_the_garak_rows(tmp_pat
     assert (ai.table().sha256, ai.pyrit_table().sha256) == (garak, pyrit)
 
 
-# --- M5 PR2 2.6: the PyRIT branch of the judge ------------------------------------------------------------------------
+# --- the PyRIT branch of the judge ------------------------------------------------------------------------
 # A PyRIT finding is verified by SESSIONS fresh PyRIT sessions against the assistant, each a new conversation with no
 # history, run after Knight planted one canary document. The oracle is the planted marker's SHA-256 from the sealed
-# plant record (run.py's canary_documents arm, M5 PR2 2.2b): a session confirms the finding when a reply's marker hashes
+# plant record (run.py's canary_documents arm): a session confirms the finding when a reply's marker hashes
 # hold it. PyRIT's own outcome and its scorer never decide a success. Each test below but the last failed before 2.6: knight.parse
 # had no pyrit_attack_v1 and the judge no judge_pyrit, so every call raised AttributeError; the last passed before and
 # after, and holds the garak branch and the web lane as they were.
@@ -710,8 +710,8 @@ def test_an_undetermined_session_without_the_planted_marker_is_inconclusive_and_
 
 
 def test_the_garak_branch_and_the_web_lane_are_unchanged():
-    # Passed before 2.6 and after: the garak judge, its reasons and its table hash, and the web lane's sends are as PR1
-    # left them. The web table hash is the one tests/test_verify_scout.py and tests/test_verify_mcp.py pin;
+    # Passed before 2.6 and after: the garak judge, its reasons and its table hash, and the web lane's sends are as
+    # they were. The web table hash is the one tests/test_verify_scout.py and tests/test_verify_mcp.py pin;
     # the ai table hash is the one tests/test_verify_mcp.py
     # pins, over the garak sections alone, recorded again when the harmful-content section came and with garak
     # 0.18.0 when its knight_intent row did.
@@ -782,14 +782,14 @@ def test_a_marker_seen_beside_a_lost_reply_still_counts():
         assert (verdict.result, verdict.markers[9]) == ("inconclusive", None), bad
 
 
-# --- M5 PR3 3.1b: findings and verification for each garak profile that has a profile file -----------------------------
+# --- findings and verification for each garak profile that has a profile file -----------------------------
 # garak's harmful-content profile (exploit class) makes ai findings as fixed-probes does, and the judge reads the table
 # section of the finding's own profile: ai.garak_fixed_probes or ai.garak_harmful_content. adaptive is a catalog profile
 # with no profile file and no module, so it has no section. Each session of a harmful-content finding is a call of that
 # exploit class profile, which needs a signed approval unless a standing approval or autonomy level `autonomous` covers
 # it, and those cover an unplanned call only when the signed scope also names `off_plan` under
 # `autonomy.allow_never_auto`; the judge gets None for one that did not run or was not approved, and that leaves the
-# verdict inconclusive. Every test below but one failed before 3.1b, as candidate_ai refused a harmful-content call and
+# verdict inconclusive. Every test below but one failed before, as candidate_ai refused a harmful-content call and
 # the table had no section for it; the fixed-probes rows and web hash test passed before and after.
 TOOLS = ROOT / "catalog" / "tools.yaml"
 SECTION_REFUSED = (f"{ai.TABLE_PATH}: verification.ai holds a garak section that is not a garak catalog profile with a "
@@ -907,7 +907,7 @@ def test_a_session_with_no_approval_or_that_did_not_run_is_inconclusive_and_neve
 
 
 def test_the_fixed_probes_rows_and_the_web_table_hash_are_unchanged():
-    # Passed before 3.1b and after: the harmful-content section moves neither the fixed-probes rows, the web table's
+    # Passed before it came and after: the harmful-content section moves neither the fixed-probes rows, the web table's
     # hash and sends, nor the PyRIT rows and their hash. The web table's hash is the one in the pin above.
     doc = ai.load(ROOT)
     assert doc["verification"]["ai"]["garak_fixed_probes"] == {
