@@ -47,7 +47,8 @@ def judged(envs: list[dict[str, Any]], bucket: str) -> dict[str, str]:
     nothing = {"exists": NOT_KNOWN, "listing": NOT_KNOWN, "permissions": NOT_KNOWN}
     if any(status in ELSEWHERE for status in statuses):
         return {**nothing, "elsewhere": YES}
-    if any(env["status"] == 403 and DENIED not in (env["body"] or b"") for env in rights[-1:]):
+    # A 403 that is not the store's own word, and a 404 after an answer that says the bucket is there.
+    if any(env["status"] == 403 and DENIED not in (env["body"] or b"") for env in rights[-1:]) or any(tries[-1]["status"] == 404 for tries in (rights, last) if tries):
         return {**nothing, "elsewhere": NO}
     found = first[-1]["status"] if first else None
     there = found in OPEN_OR_CLOSED

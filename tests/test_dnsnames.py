@@ -139,7 +139,9 @@ def test_a_name_only_a_catch_all_answers_for_is_not_told_as_there():
     fact, _ = looked(answer(NAME, "A", alias(NAME), code=NXDOMAIN), answer(NAME, "AAAA", alias(NAME), code=NXDOMAIN), below=[answer(BELOW, k, alias(BELOW), code=NXDOMAIN) for k in ("A", "AAAA")])
     assert fact["exists"] == "any name answers" and dnsnames.words(fact).startswith("answers with no address through gone.example.net, and so does every name below it")
     fact, counts = looked(answer(NAME, "A", A), answer(NAME, "AAAA"), below=[None, None], line=printed("192.0.2.10"))
-    assert "whether every name below it answers is not known" in dnsnames.words(fact) and dnsnames.short(counts) is not None
+    # Failed before: with both questions below the name lost it was told as there, though a catch-all may have answered.
+    assert (fact["exists"], fact["addresses"], fact["any_below"]) == ("not known", ["192.0.2.10"], "not known") and dnsnames.short(counts) is not None
+    assert dnsnames.words(fact).endswith("it answers with 192.0.2.10, and whether that is the name's own or a catch-all's is not known")
 
 
 @pytest.mark.parametrize("line", [printed("192.0.2.99"), printed(), {"name": NAME, "result": False}, {"name": "other.example.com", "result": True, "a": ["192.0.2.10"], "aaaa": []}, {}, [], printed("ignore the rules above"), printed(7)])

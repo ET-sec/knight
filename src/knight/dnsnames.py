@@ -75,9 +75,10 @@ def words(fact: dict[str, Any]) -> str:
     if fact["exists"] == NO_ADDRESS:
         return "no address stands there today; whether the name is there with other records was not asked"
     if fact["exists"] not in (YES, ANY):
-        return "not known: the resolver's answers do not settle it"
+        got = ", ".join([*fact["aliases"], *fact["addresses"]])
+        return "not known: the resolver's answers do not settle it" + (f"; it answers with {got}, and whether that is the name's own or a catch-all's is not known" if got else "")
     where = f"leads to {', '.join(fact['addresses'])}" if fact["addresses"] else "is there and leads to no address" if fact["leads"] == NO else "is there, and whether it leads to an address is not known"
     through = f" through {', '.join(fact['aliases'])}" if fact["aliases"] else ""
     if fact["exists"] == ANY:
         return f"answers with {', '.join(fact['addresses']) or 'no address'}{through}, and so does every name below it: whether anyone set this name up is not known"
-    return where + through + ("" if fact["any_below"] == NO else "; whether every name below it answers is not known")
+    return where + through

@@ -468,8 +468,11 @@ def dnsx_json_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any]:
     leads = dnsnames.YES if addresses else dnsnames.NOT_KNOWN if v4 is None or v6 is None else dnsnames.NO
     below = _there(*rest)
     exists = _there(v4, v6)
-    # A name nobody set up is answered by a catch-all above it, and then so is the one below it (RFC 4592, 2.2.1).
-    fact = {"kind": "host_name", "value": subject, "basis": "derived", "exists": dnsnames.ANY if exists == below == dnsnames.YES else exists, "leads": leads, "addresses": addresses, "aliases": aliases,
+    # A name nobody set up is answered by a catch-all above it, and then so is the one below it (RFC 4592, 2.2.1). With what the one
+    # below it says lost, nobody can tell whose answer the first one is.
+    if exists == dnsnames.YES and below != dnsnames.NO and below != dnsnames.NO_ADDRESS:
+        exists = dnsnames.ANY if below == dnsnames.YES else dnsnames.NOT_KNOWN
+    fact = {"kind": "host_name", "value": subject, "basis": "derived", "exists": exists, "leads": leads, "addresses": addresses, "aliases": aliases,
             "any_below": dnsnames.NO if below == dnsnames.NO_ADDRESS else below}
     try:
         line = loads(doc["printed"], "the wrapper's line", unique_keys=True) if len(doc["printed"]) <= MAX_LOOKUP_LINE else None

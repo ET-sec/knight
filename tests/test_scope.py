@@ -4713,7 +4713,7 @@ def test_the_signing_summary_says_which_listed_bucket_an_entry_takes_out_and_whi
            "excluded": ["example-files.s3.eu-west-1.amazonaws.com", "example.com"], "flagged_decoys": ["example-trap"]}
     assert scope.outranked(doc) == [
         "osint.subjects.buckets lists 'aws-s3-eu-west-1/example-files', whose name stands under osint.excluded_buckets: the exclusion wins, so every lookup of it is refused",
-        "osint.subjects.buckets lists 'aws-s3-eu-west-1/example-files', and excluded holds its web address 'example-files.s3.eu-west-1.amazonaws.com', which takes no bucket out: write its bare name under osint.excluded_buckets",
+        "osint.subjects.buckets lists 'aws-s3-eu-west-1/example-files', and excluded holds 'example-files.s3.eu-west-1.amazonaws.com', a web address of a bucket of this name, which takes no bucket out: write its bare name under osint.excluded_buckets",
         "osint.subjects.buckets lists 'gcs/example-trap', whose name stands under osint.decoy_buckets: the decoy wins, so a lookup of it is refused and stops the osint lane",
         "osint.subjects.buckets lists 'gcs/example-trap', whose name stands under flagged_decoys: the decoy wins, so a lookup of it is refused and stops the osint lane"]
 

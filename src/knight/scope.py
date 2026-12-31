@@ -1033,7 +1033,7 @@ def outranked(scope: dict[str, Any]) -> list[str]:
                 if fold(entry) == name:
                     told.append(f"osint.subjects.buckets lists {_shown(listed)}, whose name stands under {field}: {wins}")
                 elif fold(entry).startswith(f"{name}.") and fold(entry).endswith((".amazonaws.com", ".storage.googleapis.com")):
-                    told.append(f"osint.subjects.buckets lists {_shown(listed)}, and {field} holds its web address {_shown(entry)}, which takes no bucket out: write its bare name under "
+                    told.append(f"osint.subjects.buckets lists {_shown(listed)}, and {field} holds {_shown(entry)}, a web address of a bucket of this name, which takes no bucket out: write its bare name under "
                                 f"{'osint.decoy_buckets' if 'decoy' in against else 'osint.excluded_buckets'}")
     return told
 
