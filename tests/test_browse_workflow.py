@@ -480,7 +480,7 @@ def test_the_record_keeps_the_allow_list_alone_and_no_canary_of_the_session_quer
     for word in (*CANARY.values(), SESSION_VALUE, PASSWORD.decode(), USER.decode() + ":"):
         assert word not in out and word not in json.dumps(lines), word
     record = json.loads(out)
-    assert set(record) == {"workflow", "steps", "requests"}
+    assert set(record) == {"workflow", "steps", "requests", "pending"} and record["pending"] == 0
     opened, first, relayed = record["requests"]
     assert (opened["step"], opened["method"], opened["path"], opened["status"]) == (2, "GET", "/shop/weak/cart", 200)
     assert set(first) == {"step", "method", "path", "status", "relay_answer", "blocked", "request_headers",

@@ -446,6 +446,7 @@ class Job:
         # A target that never answered an open step has had its whole wait there.
         if self.reached:
             self.await_answers({})
+        self.still_open = len(self.waiting)
         return summary
 
 
