@@ -50,7 +50,7 @@ UNSETTLED = "the store did not answer both questions with a word that settles th
     (), ((HEAD, None),), ((HEAD, 503), (HEAD, 503), (HEAD, 503)), ((HEAD, 429),), ((HEAD, 200),), ((HEAD, 503), (HEAD, 200)), ((ACL, 403), (HEAD, 200)),
     # An answer after a 404 speaks against it, and so does one HEAD against the other. Failed before: the last HEAD won.
     ((HEAD, 404), (ACL, 403), (HEAD, 403)), ((HEAD, 404), (ACL, 200)), ((HEAD, 200), (ACL, 403), (HEAD, 403)), ((HEAD, 403), (ACL, 403), (HEAD, 200)),
-    ((HEAD, 200), (ACL, 500), (HEAD, 200)), ((HEAD, 200), (ACL, None)),
+    ((HEAD, 200), (ACL, 500), (HEAD, 200)), ((HEAD, 200), (ACL, None)), ((HEAD, 200), (ACL, 403), (HEAD, 404)), ((HEAD, 403), (ACL, 404)),
 ])
 def test_an_answer_that_is_lost_or_speaks_against_another_never_reads_as_a_whole_one(asked):
     verdict = buckets.judged(envs(*asked), AMAZON)
