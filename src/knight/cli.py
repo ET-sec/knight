@@ -67,7 +67,7 @@ from typing import Any, NoReturn
 
 import getpass
 
-from knight import __version__, accounts, accountsource, anchor, approval, artifacts, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, coverage, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, layout, loot, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, screen, supply, tokens, toolkey, tools, verifier
+from knight import __version__, accounts, accountsource, anchor, approval, artifacts, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, coverage, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, layout, loot, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, screen, services, supply, tokens, toolkey, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -446,7 +446,7 @@ def _sign_checked(path: Path, key: Path, signer: Callable[[], Any], change_appro
     other process can swap: the canonical bytes, which refuse a value that is not plain JSON with verify's words; the
     schema check, so the command never signs what verify would refuse, such as a file made of exactly a callback
     statement's seven keys, which the same key signs with no domain prefix (docs/engineering/known-gaps.md); every check scope.sign makes of what the
-    scope says (scope.sign_problem), all of which scope.sign repeats; `before`, which may print the summary
+    scope says (scope.sign_problem), that osint.may_hear names each row as it stands among them, all of which scope.sign repeats; `before`, which may print the summary
     or refuse; and scope.sign, which reads the copy again and is called as it is for any file. `signer` is
     asked for the passkey signer only then. After sign returns, the file at `path` is read again: its canonical bytes
     must be the ones checked, and the signature sign wrote must verify over them, both halves, with the public pair of `key`. Only
@@ -958,7 +958,7 @@ def _check(args: argparse.Namespace) -> int:
         tools.catalog()
     except run.CATALOG_UNREAD as exc:
         return _catalog_refused(f"cannot read the catalog: {exc}")
-    call |= profile.egress_fields(call.get("lane"), call.get("tool"), call.get("profile"), call.get("inputs"))
+    call |= profile.egress_fields(call.get("lane"), call.get("tool"), call.get("profile"), call.get("inputs"), service=call.get("service"))
     # exec_sha256 and the other fields only the harness may set (run.EXEC_FIELDS) are dropped too, and the hash comes
     # from the same binding call knight run makes.
     for key in run.EXEC_FIELDS:
@@ -1025,7 +1025,14 @@ def _check(args: argparse.Namespace) -> int:
     # The owner's proof for the target, checked now, as the run loop would.
     prover = authorize.Prover(Path(args.scope), public_key=Path(args.pub))
     # A cloud-audit call's host is the provider's, and the gate asks no owner's proof of it, so none is looked for.
-    verified = prover.attach(verified, call.get("target"), call.get("artifact")) if call.get("lane") != "cloud-audit" else prover.attach_cloud(verified)
+    if call.get("lane") == osint.LANE and isinstance(call.get("service"), str) and isinstance(call.get("subject"), str):
+        # A program's lookup is judged by its own subject's proof, in the subject's one spelling, as osint.execute judges it.
+        kind = str(call.get("subject_kind"))
+        if osint.recordable(verified, kind, call["subject"]):
+            call["subject"] = osint.canonical_subject(kind, call["subject"])
+        verified = prover.attach_subject(verified, kind, call["subject"])
+    else:
+        verified = prover.attach(verified, call.get("target"), call.get("artifact")) if call.get("lane") != "cloud-audit" else prover.attach_cloud(verified)
     if isinstance(call.get("resolved_address"), str) and call.get("lane") != "cloud-audit":
         verified = prover.attach_address(verified, call["resolved_address"], call.get("target"))
     # The daemon the signed scope plans for the call's lane and class, as the run loop's first ask names it; an open source intelligence (OSINT) ask names none.
@@ -1727,6 +1734,12 @@ def _authorize_record(args: argparse.Namespace) -> int:
     if "obtain" in roe:
         # The second tier's consent, which the record binds only for a scope that has the block or accepts a risk.
         print(f"  obtain, the second tier's consent: {bound('obtain', '')}")
+    if "osint_may_hear" in roe:
+        # In words first, since a name and a hash tell an owner nothing of who a service is.
+        print("  osint.may_hear, who may learn the client's name from a program:")
+        for line in services.summary_parts(sc)[:-1]:
+            print(f"    {t(line)}")
+        print(f"    as the record binds it: {bound('osint_may_hear', '')}")
     if "provider_risk_accepted" in roe:
         print(f"  ai_endpoints that accept their provider's risk: {bound('provider_risk_accepted', '')}")
     for entry in sc.get("targets") or []:
@@ -5062,7 +5075,7 @@ def _plan(args: argparse.Namespace) -> int:
 
 def _osint_run(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
-    call = {"engagement": str(verified.get("engagement")), "run_id": args.run_id, "lane": osint.LANE, "tool": args.source, "subject_kind": args.kind, "subject": args.subject}
+    call = {"engagement": str(verified.get("engagement")), "run_id": args.run_id, "lane": osint.LANE, "tool": args.source, "subject_kind": args.kind, "subject": args.subject, **({} if args.service is None else {"service": args.service})}
     result = osint.execute(call, verified, public_key=Path(args.pub))
     print(result.status)
     for reason in result.reasons:
@@ -5071,10 +5084,16 @@ def _osint_run(args: argparse.Namespace) -> int:
         print(gate.DOWN_LINE)
     print(f"queries recorded: {result.queries}")
     if result.stopped:
-        print(f"source {t(args.source)} answered HTTP {result.stopped}; it is stopped for the rest of run {t(args.run_id)}")
+        print(f"source {t(osint.asked_as(call))} answered HTTP {result.stopped}; it is stopped for the rest of run {t(args.run_id)}")
     if result.record is not None:
         print(f"facts: {result.facts}, candidates: {result.candidates}, person fields minimized: {result.people} (knight osint list {t(call['engagement'])})")
     return {"done": 0, "refused": 2, "halted": 3}.get(result.status, 1)
+
+
+def _osint_services(args: argparse.Namespace) -> int:
+    for line in services.lines(args.name):
+        print(t(line))
+    return 0
 
 
 def _osint_list(args: argparse.Namespace) -> int:
@@ -5090,6 +5109,8 @@ def _osint_list(args: argparse.Namespace) -> int:
     print(f"facts about listed subjects: {len(found['facts'])}")
     for f in found["facts"]:
         print(f"  {t(f['kind']):<13} {t(f['value'])}  {t(f['basis'])}  {t(f['provenance']['source'])}")
+    for cut in found["not_whole"]:
+        print(f"NOT READ WHOLE, so more names may stand there: {t(cut['source'])}, through {t(cut['program'])}, on {t(cut['subject'])}: {t(cut['why'])}")
     print(f"person-identifying fields minimized at parse time: {found['people']}")
     return 0
 
@@ -5107,7 +5128,7 @@ def _osint_queries(args: argparse.Namespace) -> int:
         return 0
     for q in rows:
         sha = (q.get("response_sha256") or "")[:12] or "-"
-        print(f"{q['seq']:>4}  {q['time']}  {t(q.get('status')):<8} {t(q.get('source'))} {t(q.get('subject_kind'))} {t(q.get('subject'))}  via {t(q.get('destination') or '-')}  "
+        print(f"{q['seq']:>4}  {q['time']}  {t(q.get('status')):<8} {t(q.get('source'))}{' through ' + t(q['program']) if q.get('program') else ''} {t(q.get('subject_kind'))} {t(q.get('subject'))}  via {t(q.get('destination') or '-')}  "
               f"HTTP {q.get('http_status') or '-'}  out {q.get('request_bytes')} in {q.get('response_bytes')}  {sha}  {t(q.get('question') or '')}")
         for reason in q.get("reasons") or []:
             print(f"{'':>6}- {t(reason)}")
@@ -6264,9 +6285,13 @@ def build_parser() -> argparse.ArgumentParser:
     orun.add_argument("--pub", required=True, help="the operator's public key")
     orun.add_argument("--run-id", required=True, help="the run this lookup belongs to; a source that answers 403 or 429 stops for the rest of it")
     orun.add_argument("--source", required=True, help="catalog id of the source, such as crtsh, rdap or mail_posture")
+    orun.add_argument("--service", help="the one outside service a program of another maker asks, such as subfinder's; knight osint services lists them, and Knight's own sources take none")
     orun.add_argument("--kind", required=True, help="subject kind: domain, hostname, organization, asn, ip_range, code_org or cloud_account")
     orun.add_argument("--subject", required=True, help="the subject, as listed under osint.subjects in the scope")
     orun.set_defaults(func=_osint_run)
+    oservices = osint_sub.add_parser("services", help="list the outside services a program may ask, who runs each, what it hears and what its terms say, with the hash the signed scope's osint.may_hear holds for it")
+    oservices.add_argument("name", nargs="?", help="one service a program of the catalog can ask")
+    oservices.set_defaults(func=_osint_services)
     olist = osint_sub.add_parser("list", help="list the candidates and facts in records the audit chain vouches for")
     olist.add_argument("engagement")
     olist.add_argument("--json", action="store_true", help="print the merged candidates, facts and counts")
@@ -6584,7 +6609,7 @@ def _unwind_on_signals() -> dict[int, Any]:
 
 
 # The errors main prints as its one refusal line and turns into exit 2 (ci.ERROR for knight ci).
-REFUSALS: tuple[type[Exception], ...] = (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, run.NetStampError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, schedjournal.JournalError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError, demo.DemoError, joust.JoustError, defender.DefenderError, toolkey.ToolKeyError, accounts.AccountError, artifacts.ArtifactError)
+REFUSALS: tuple[type[Exception], ...] = (anchor.AnchorError, scope.ScopeError, services.ServiceError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, run.NetStampError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, schedjournal.JournalError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError, demo.DemoError, joust.JoustError, defender.DefenderError, toolkey.ToolKeyError, accounts.AccountError, artifacts.ArtifactError)
 
 
 def main(argv: list[str] | None = None) -> int:

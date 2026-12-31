@@ -19,6 +19,7 @@ from __future__ import annotations
 import ast
 import errno
 import importlib.util
+import io
 import ipaddress
 import json
 import os
@@ -71,7 +72,8 @@ def reply_with(body: bytes) -> bytes:
 OK_REPLY = reply_with(b'{"ok": true}')
 # The fixed codes, written once in sandbox/egress/serve.py and held to this table (the broker's method, tests/test_broker.py).
 REFUSALS = {"call_ended", "malformed", "http2", "target", "host", "port", "host_header", "chunked", "length",
-            "body_cap", "upgrade", "second_request", "sni", "handshake", "upstream", "certificate", "reply_cap"}
+            "body_cap", "upgrade", "second_request", "sni", "handshake", "upstream", "certificate", "reply_cap",
+            "form", "stopped"}
 ERRORS = {"arguments", "undumpable_failed", "leaf_frame", "leaf_load", "trust_load", "listen_failed", "refusal_cap",
           "exchange_cap", "log_bytes_cap", "internal"}
 
@@ -1636,6 +1638,191 @@ def test_harden_leaves_its_process_with_no_core_dump_and_not_dumpable(tmp_path):
                           check=False)
     assert done.returncode == 0, done.stderr
     assert done.stdout.split("\n") == ["(0, 0) 0", ""]
+
+
+# --- the forms a program's questions may have ----------------------------------------------------------------------
+# A program of another maker asks an outside service about the client's name (the catalog's osint.asks). Its call hands the
+# proxy each line it may ask, letter for letter, so it tells the service nothing else.
+ASKED = "/v1/issuances?domain=example.com&include_subdomains=true&expand=dns_names"
+FORMS = (ASKED, ASKED + "&after={seen}", "/search?q=example.com&page={number}")
+GO = "User-Agent: Mozilla/5.0 (X11)\r\nAccept: */*\r\nAccept-Language: en\r\nAccept-Encoding: gzip\r\n"
+
+
+def with_forms(*, forms=FORMS, interval="0.001", **kw) -> list[str]:
+    return argv(**kw, extra=("--forms", json.dumps(list(forms)), "--interval", interval))
+
+
+def test_a_question_of_a_given_form_is_sent_as_the_program_wrote_it(start):
+    proxy = start(with_forms(max_exchanges=8))
+    asked = [ASKED, "/search?q=example.com&page=1", "/search?q=example.com&page=9999"]
+    for path in asked:
+        assert through(proxy, get(path, extra=GO)).startswith(b"HTTP/1.1 200")
+    assert [r.split(b" ")[1].decode() for r in proxy.upstream.seen()] == asked
+
+
+@pytest.mark.parametrize("request_", [
+    get(ASKED.replace("example.com", "example.org")), get(ASKED.replace("example.com", "secret.example.com")), get(ASKED + "&note=x"), get("/"),
+    get(ASKED + "#x"), get(ASKED.replace("domain", "Domain")), get("/v1/issuances"), get(ASKED + "&after=abc123"),
+    get("/search?q=example.com&page=0"), get("/search?q=example.com&page=01"), get("/search?q=example.com&page=10000"),
+    get("/search?q=example.com&page=1x"), get("/search?q=example.com&page={number}"),
+    get(ASKED).replace(b"GET ", b"HEAD "), get(ASKED).replace(b"GET ", b"OPTIONS "),
+    get(ASKED).replace(b"GET ", b"POST ").replace(b"Connection", b"Content-Length: 2\r\nConnection") + b"hi",
+    get(ASKED).replace(b"Connection", b"Content-Length: 2\r\nConnection") + b"hi",
+    get(ASKED, extra="X-Note: the client\r\n"), get(ASKED, extra="Cookie: a=b\r\n"), get(ASKED, extra="Authorization: Bearer x\r\n"),
+    get(ASKED, extra="Referer: https://example.org/\r\n"), get(ASKED, extra="Accept: */*\r\nAccept: text/x-note\r\n"),
+])
+def test_a_question_of_no_given_form_is_refused_and_nothing_is_sent(start, request_):
+    """Another domain, one word more, another method, a body, or a header that could carry a word to the service."""
+    proxy = start(with_forms())
+    refused_with(through(proxy, request_), "form")
+    assert proxy.dialled == [] and proxy.upstream.seen() == []
+
+
+def test_a_page_word_must_have_stood_in_the_reply_before_it(start):
+    """The word that asks for the next page comes from the service itself, so the program cannot put one of its own there."""
+    proxy = start(with_forms(max_exchanges=8))
+    refused_with(through(proxy, get(ASKED + "&after=9911")), "form")
+    proxy.upstream.reply = reply_with(b'[{"id":"9911","dns_names":["a.example.com"]}]')
+    assert through(proxy, get(ASKED)).startswith(b"HTTP/1.1 200")
+    # A part of a word of the reply is none of its words.
+    for word in ("991", "911", "client"):
+        refused_with(through(proxy, get(f"{ASKED}&after={word}")), "form")
+    proxy.upstream.reply = reply_with(b"[]")
+    assert through(proxy, get(ASKED + "&after=9911")).startswith(b"HTTP/1.1 200")
+    # The last reply alone counts.
+    refused_with(through(proxy, get(ASKED + "&after=9911")), "form")
+
+
+@pytest.mark.parametrize("closes", [True, False])
+def test_the_service_sees_the_question_and_no_other_byte_of_the_tools(start, closes):
+    """A header is a place to tell the service more than the call was signed for. Go's library also asks for gzip by itself, and
+    a compressed reply holds no word that {seen} could be read from."""
+    proxy = start(with_forms(max_exchanges=8))
+    extra = GO.replace("Mozilla/5.0 (X11)", "a word of the tool").replace("Accept-Language: en", "aCCept-lAnguage: another") + ("Connection: close\r\n" if closes else "")
+    assert through(proxy, get(ASKED, extra=extra)).startswith(b"HTTP/1.1 200")
+    assert proxy.upstream.seen() == [f"GET {ASKED} HTTP/1.1\r\nHost: {HOST}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n".encode()]
+
+
+def test_a_page_word_of_a_reply_before_a_broken_one_is_refused(start):
+    proxy = start(with_forms(max_exchanges=8))
+    proxy.upstream.reply = reply_with(b"[9911]")
+    assert through(proxy, get(ASKED)).startswith(b"HTTP/1.1 200")
+    proxy.upstream.reply = b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\ncut"
+    refused_with(through(proxy, get(ASKED)), "upstream")
+    refused_with(through(proxy, get(ASKED + "&after=9911")), "form")
+
+
+def handle_of(**kw) -> egress.Handle:
+    base = {"host": HOST, "address": ADDRESS, "port": 443, "max_exchanges": 4, "max_log_bytes": 1 << 20, "max_body": 0, "max_reply": 1 << 20,
+            "until": 2_000_000_000, "scheme": "https"}
+    return egress.Handle(None, "door", None, egress.Spec(**{**base, **kw}))
+
+
+def says(handle, *frames) -> bool:
+    """Whether the harness takes each of the proxy's frames, given as (kind, body), in their order."""
+    assert handle._count(b"E", b'{"ready":true}', b"") and handle._count(b"E", b'{"exchange":1,"scheme":"https"}', b"")
+    return all(handle._count(kind, body, b"") for kind, body in frames)
+
+
+def test_the_harness_takes_from_the_door_no_question_the_call_does_not_list(serve):
+    asked = ASKED + "&after=9911"
+    right, reply = serve.question_head(asked.encode(), HOST, 443, "https"), (b"A", b"HTTP/1.1 200 OK\r\n\r\n")
+    assert says(handle_of(forms=FORMS, interval=1.0), (b"Q", right[:40]), (b"Q", right[40:]), reply)
+    for wrong in (right.replace(b"example.com", b"example.org"), right.replace(b"Accept: */*", b"Accept: a/b"), right[:-2], right + b"x", right.replace(b"9911", b"99 11")):
+        assert not says(handle_of(forms=FORMS, interval=1.0), (b"Q", wrong), reply)
+        assert not says(handle_of(forms=FORMS, interval=1.0), (b"Q", wrong), (b"E", b'{"refused":"upstream"}'))
+        assert says(handle_of(), (b"Q", wrong), reply)
+    assert says(handle_of(forms=FORMS, interval=1.0), (b"Q", right), (b"E", b'{"refused":"upstream"}'))
+    # On a port of its own the service's name carries it, on both sides.
+    odd = serve.question_head(ASKED.encode(), HOST, 8443, "https")
+    assert f"Host: {HOST}:8443\r\n".encode() in odd and egress.question_patterns(egress.Spec(HOST, ADDRESS, 8443, 1, 9999, 0, 9999, 2_000_000_000, "https", FORMS, 1.0))[0].fullmatch(odd)
+    assert egress.OPEN_WORDS == serve.OPEN_WORDS
+
+
+def test_a_call_with_no_forms_asks_for_compression_as_its_tool_did(start):
+    proxy = start()
+    assert through(proxy, get("/", extra=GO)).startswith(b"HTTP/1.1 200")
+    assert b"\r\nAccept-Encoding: gzip\r\n" in proxy.upstream.seen()[0]
+
+
+@pytest.mark.parametrize("reply", [
+    b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 50\r\n\r\ncut", b"HTTP/1.1 403 Forbidden\r\nContent-Length: 99999999999\r\n\r\n",
+    b"HTTP/1.1 429 Too Many Requests\r\nRetry-", b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 429 Too Many Requests\r\nContent-Length: x\r\n\r\n",
+], ids=["cut-body", "too-long", "cut-head", "after-an-interim-reply"])
+def test_a_broken_reply_that_says_stop_ends_the_questions_too(start, reply):
+    proxy = start(with_forms(max_exchanges=8))
+    proxy.upstream.reply = reply
+    through(proxy, get(ASKED))
+    proxy.upstream.reply = reply_with(b"[]")
+    refused_with(through(proxy, get(ASKED)), "stopped")
+    assert len(proxy.dialled) == 1
+
+
+@pytest.mark.parametrize("status", [b"403 Forbidden", b"429 Too Many Requests"])
+def test_no_question_follows_a_reply_that_says_stop(start, status):
+    proxy = start(with_forms(max_exchanges=8))
+    proxy.upstream.reply = b"HTTP/1.1 " + status + b"\r\nContent-Length: 0\r\n\r\n"
+    assert through(proxy, get(ASKED)).startswith(b"HTTP/1.1 " + status[:3])
+    proxy.upstream.reply = OK_REPLY
+    for _ in range(2):
+        refused_with(through(proxy, get(ASKED)), "stopped")
+    assert len(proxy.dialled) == 1
+
+
+def test_a_call_with_no_forms_goes_on_after_a_403_with_any_header(start):
+    proxy = start(argv())
+    proxy.upstream.reply = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+    for _ in range(2):
+        assert through(proxy, get(extra="X-Note: x\r\n")).startswith(b"HTTP/1.1 403")
+
+
+def test_the_questions_of_one_call_keep_the_pace_it_names(start):
+    proxy = start(with_forms(interval="0.4", max_exchanges=8))
+    began = time.monotonic()
+    for _ in range(3):
+        assert through(proxy, get(ASKED)).startswith(b"HTTP/1.1 200")
+    assert time.monotonic() - began >= 0.8
+
+
+def test_a_stop_ends_the_wait_between_two_questions(start):
+    proxy = start(with_forms(interval="3000", max_exchanges=8))
+    assert through(proxy, get(ASKED)).startswith(b"HTTP/1.1 200")
+    timer = threading.Timer(0.3, proxy.close_stdin)
+    timer.start()
+    refused_with(through(proxy, get(ASKED)), "call_ended")
+    timer.join()
+    assert proxy.join() == 0 and len(proxy.dialled) == 1
+
+
+@pytest.mark.parametrize("extra", [
+    ("--forms", json.dumps([ASKED])), ("--interval", "1"), ("--interval", "1", "--interval", "1"),
+    *(("--forms", text, "--interval", "1") for text in (
+        "[]", "x", json.dumps({"a": ASKED}), json.dumps([3]), json.dumps(["v1"]), json.dumps(["/a b"]), json.dumps(["/a#b"]),
+        json.dumps(["/{number}/{seen}"]), json.dumps(["/{seen}/{seen}"]), json.dumps(["/{domain}"]), json.dumps(["/" + "a" * 1024]),
+        json.dumps(["/a", "/a"]), json.dumps([f"/{n}" for n in range(9)]))),
+    *(("--forms", json.dumps([ASKED]), "--interval", text) for text in ("0", "-1", "nan", "3601", "x")),
+])
+def test_forms_out_of_shape_end_the_proxy_before_standard_input_is_read(serve, extra):
+    out = Out()
+    assert serve.main(argv(extra=extra), io.BytesIO(b""), out) == 1
+    assert out.events() == [{"error": "arguments"}]
+
+
+def test_the_harness_holds_a_calls_forms_to_the_same_shape(serve):
+    base = {"host": HOST, "address": ADDRESS, "port": 443, "max_exchanges": 4, "max_log_bytes": 1 << 20, "max_body": 0, "max_reply": 1 << 20,
+            "until": 2_000_000_000, "scheme": "https"}
+    bare = egress.proxy_args(egress.Spec(**base))
+    assert "--forms" not in bare and "--interval" not in bare
+    given = egress.proxy_args(egress.Spec(**base, forms=FORMS, interval=0.5))
+    assert given == [*bare, "--forms", json.dumps(list(FORMS), separators=(",", ":")), "--interval", "0.5"]
+    assert serve.arguments(given).forms == list(FORMS) and serve.arguments(bare).forms == []
+    assert (egress.FORM.pattern, egress.FORMS_MAX, egress.FORM_MAX, egress.INTERVAL_MAX) == (serve.FORM.pattern, serve.FORMS_MAX, serve.FORM_MAX, serve.INTERVAL_MAX)
+    for bad in ({"forms": ("v1",)}, {"forms": ("/a b",)}, {"forms": ("/{number}/{seen}",)}, {"forms": ("/{domain}",)}, {"forms": ("/a", "/a")},
+                {"forms": [ASKED]}, {"forms": tuple(f"/{n}" for n in range(9))}, {"interval": 1.0}, {"forms": FORMS}, {"forms": FORMS, "interval": 0}, {"forms": FORMS, "interval": -1.0},
+                {"forms": FORMS, "interval": float("nan")}, {"forms": FORMS, "interval": 3601.0}, {"forms": FORMS, "interval": True},
+                {"forms": FORMS, "max_body": 1}):
+        with pytest.raises(egress.ProxyError, match="spec is refused"):
+            egress.Spec(**{**base, **bad})
 
 
 # --- the codes, the image and the build --------------------------------------------------------------------------

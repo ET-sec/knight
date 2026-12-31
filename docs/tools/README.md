@@ -35,7 +35,7 @@ A `yes` means that the policy gate may allow the tool and that Knight has a prof
 | nmap | scout | yes |
 | nmap-scripts | scout | yes |
 | dnsx | scout | no |
-| subfinder | scout | no |
+| subfinder | osint | no |
 | testssl | scout | no |
 | replay | web | yes |
 | scrapling | web | yes |

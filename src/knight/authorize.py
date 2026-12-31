@@ -381,6 +381,12 @@ def summary(scope: dict[str, Any]) -> dict[str, Any]:
         # label, endpoint, form, system and objective, and each system. As above, only a scope with the block gains the
         # key, and a block that is unsound is refused when the scope is signed and verified (scope.obtain_problem).
         body.update(obtain=scope["obtain"])
+    lane = scope.get("osint")
+    if isinstance(lane, dict) and lane.get("may_hear"):
+        # The outside services a program may tell the client's name to, as written, each with the hash of the row that says who it
+        # is: whose name goes out is the owner's to see. A list that is missing or empty lets no program ask anybody and
+        # joins nothing, so such a scope keeps its record, and nothing else of the lane joins.
+        body.update(osint_may_hear=lane["may_hear"])
     endpoints = scope.get("ai_endpoints")
     accepted = [e for e in endpoints if isinstance(e, dict) and e.get("provider_risk_accepted") is True] if isinstance(endpoints, list) else []
     if accepted:
@@ -945,6 +951,33 @@ class Prover:
                 auth["admin_cloud_subjects"] = internal_ranges.admin_cloud_subjects()
             except (internal_ranges.RangesError, OSError, ValueError):
                 auth["admin_cloud_subjects"] = []
+        return out
+
+    def attach_subject(self, scope: dict[str, Any], kind: str, subject: str) -> dict[str, Any]:
+        """The scope one lookup by a program of another maker is judged by: in letter mode the owner's proof for `subject`
+        itself and the state of the letter's call back, which the gate asks for before the name is told (osint_owner_ok).
+
+        A copy for that lookup alone. The proofs of the call targets never stand in it, nor this one in theirs:
+        pinned_refused and only_unknown read every proof of a scope together, so one of the other kind would change what
+        a refusal is called. Knight's own lookups need no proof (decision 0018) and take the scope as it is. The proof is
+        remembered and checked again as a target's is, so one that stops holding stops the run (recheck).
+
+        A subject without its kind's shape, or one the scope does not list under that kind (osint.recordable), is asked about
+        nowhere: it gets no proof, and the gate refuses it. So a mistyped name reaches no resolver, and a person's address
+        that ends in a listed domain reaches neither a resolver nor the chain. As `attach` does, this lets the chain's own
+        error through when the chain does not take the check's entry; the caller then tells no service anything.
+        """
+        from knight import osint
+
+        out = copy.deepcopy(scope)
+        auth = out.get("authorization")
+        if not isinstance(auth, dict):
+            return out
+        for written in ("domain_proofs", "address_proofs", "admin_ranges", "authority_check"):
+            auth.pop(written, None)
+        if self.required(scope):
+            auth["authority_check"] = self.authority(scope)
+            auth["domain_proofs"] = {_canonical(subject): self.proof(scope, subject)} if osint.recordable(scope, kind, subject) else {}
         return out
 
     def attach_address(self, scope: dict[str, Any], address: str, host: Any = None) -> dict[str, Any]:

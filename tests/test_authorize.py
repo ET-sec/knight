@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import copy
 import dataclasses
 import functools
 import hashlib
@@ -872,6 +873,83 @@ def test_only_the_entries_a_target_falls_under_are_checked():
 
 
 # --- the run's memory, the hourly check and revocation ---------------------------------
+
+
+def asks_about(sc: dict, *domains: str) -> dict:
+    return {**sc, "osint": {"subjects": {"domains": list(domains)}}}
+
+
+def test_a_name_the_scope_does_not_list_is_asked_about_nowhere():
+    """A name once told cannot be taken back, a mistyped one least of all, and the owner's record is asked at public resolvers."""
+    world = World({rec("other.test"): [value(letter())]})
+    for sc in (letter(), asks_about(letter(), "example.test"), {**letter(), "osint": {"subjects": {"hostnames": ["other.test"]}}}):
+        assert world.prover().attach_subject(sc, "domain", "other.test")["authorization"]["domain_proofs"] == {}
+    # Under a listed domain, but no host name: a person's address, words, two lines, a label no name can have.
+    for subject in ("someone@mail.example.test", "Some One, 1 Any Street .example.test", "a\nb.example.test", "x" * 400 + ".example.test"):
+        assert world.prover().attach_subject(asks_about(letter(), "example.test"), "hostname", subject)["authorization"]["domain_proofs"] == {}
+    assert world.queries() == 0
+    # Listed, it is asked about.
+    sc = asks_about(letter(), "example.test")
+    world.prover().attach_subject(sc, "domain", "example.test")
+    assert world.queries() > 0
+
+
+def test_a_lookups_scope_holds_the_proof_of_its_own_subject_and_of_nothing_else():
+    """A program tells the subject's name to a service, so the subject's owner is asked, whether or not it is a target."""
+    sc = asks_about(letter(targets=("app.example.test",)), "example.test", "other.test")
+    # What a scope brings along is never trusted, neither a proof of the subject nor one of a target.
+    brought = {**sc, "authorization": {**sc["authorization"], "domain_proofs": {"example.test": {"verified": True}, "app.example.test": {"verified": True}},
+                                       "address_proofs": {ADDR: {"attested": True}}, "authority_check": {"confirmed": True}}}
+    before = copy.deepcopy(brought)
+    world = World({rec("example.test"): [value(sc)]})
+    prover = world.prover()
+    auth = prover.attach_subject(brought, "domain", "Example.TEST")["authorization"]
+    assert brought == before
+    assert list(auth["domain_proofs"]) == ["example.test"] and auth["domain_proofs"]["example.test"]["verified"] is True
+    assert "address_proofs" not in auth and auth["authority_check"] == prover.authority(sc) != {"confirmed": True}
+    # With no record of its own the subject has no proof, whatever another name has.
+    other = World({rec("example.test"): [value(sc)]}).prover().attach_subject(sc, "domain", "other.test")["authorization"]["domain_proofs"]
+    assert list(other) == ["other.test"] and not authorize.holds(other["other.test"])
+
+
+def test_a_lookups_proof_never_reaches_a_target_nor_a_targets_the_lookup():
+    sc = asks_about(letter(targets=("app.example.test",)), "other.test")
+    # The subject's own check cannot be made while the target's owner said no, and the other way round: each refusal is
+    # called by its own proof alone (only_unknown).
+    world = World({rec("app.example.test"): [value(sc)]})
+    prover = world.prover()
+    subject, target = prover.attach_subject(sc, "domain", "other.test"), prover.attach(sc, "app.example.test")
+    assert list(target["authorization"]["domain_proofs"]) == ["app.example.test"] and list(subject["authorization"]["domain_proofs"]) == ["other.test"]
+    assert authorize.holds(target["authorization"]["domain_proofs"]["app.example.test"])
+    assert not authorize.only_unknown(target)
+    # One handed to the other keeps nothing of it.
+    assert prover.attach(subject, "app.example.test") == target
+    assert prover.attach_subject(target, "domain", "other.test") == subject
+
+
+def test_a_subjects_proof_that_goes_away_stops_the_run_as_a_targets_does(monkeypatch):
+    killed: list[str] = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or ["c1"])
+    sc = asks_about(letter(targets=("app.example.test",)), "example.test")
+    world = World({rec("example.test"): [value(sc)]})
+    prover = world.prover()
+    assert authorize.holds(prover.attach_subject(sc, "domain", "example.test")["authorization"]["domain_proofs"]["example.test"])
+    world.records = {}
+    world.publish()
+    world.clock[0] += timedelta(minutes=6)
+    with pytest.raises(authorize.AuthorizationError, match="the owner's proof for example.test no longer holds"):
+        prover.recheck(sc)
+    assert killed == ["eng-1"]
+
+
+@pytest.mark.parametrize("mode", ("self_owned", "internal"))
+def test_only_letter_mode_asks_the_owner_of_a_lookups_subject(mode):
+    sc = {**letter(), "authorization": {"mode": mode, "owner_statement": "mine", "domain_proofs": {"example.test": {"verified": True}}}}
+    sc = asks_about(sc, "example.test")
+    world = World()
+    assert world.prover().attach_subject(sc, "domain", "example.test")["authorization"] == {"mode": mode, "owner_statement": "mine"}
+    assert world.queries() == 0
+    assert world.prover().attach_subject({"targets": []}, "domain", "example.test") == {"targets": []}
 
 
 @pytest.mark.parametrize(("signed", "configured", "minutes"), [(None, None, 5), (15, 15, 15), (12, 30, 12), (1, None, 1), (None, 1, 1)])
@@ -7805,6 +7883,7 @@ _CALLERS_FILL: dict[str, str] = {
     "target": "a call's target from the plan, which the gate holds to the scope",
     "address": "an address from the scope or the plan, or one Knight's own lookup gave and ipaddress parsed",
     "domain": "a name of the scope, or a parent of one from the bundled suffix list",
+    "subject": "the subject of a program's lookup, whose proof is asked only once it has its kind's shape and the signed scope lists it under that kind (osint.recordable)",
     "token": "the scope's own token",
     "expect": "the scope's SHA-256 (summary_sha256)",
     "name": "a host name of the scope or the plan, held to HOST_NAME where https_at dials it",

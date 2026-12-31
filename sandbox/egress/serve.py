@@ -34,7 +34,19 @@ above, or the form of the scheme the call's --scheme does not name: a tunnel whe
 when it is https, so a tool whose handshake failed cannot send the request again in clear), host and port (the tunnel
 or absolute target names another), host_header, chunked, upgrade, length, body_cap,
 second_request (bytes past the one request), sni and handshake (the tool's handshake failed; nothing can be answered),
-upstream, certificate (the upstream certificate did not verify for the name) and reply_cap.
+upstream, certificate (the upstream certificate did not verify for the name), reply_cap, and, for a call with forms
+alone, form and stopped.
+
+A call whose tool asks an outside service about the client's name brings two options more, --forms and --interval. Each
+form is the whole path and query of a question the tool may ask, letter for letter, with at most one word left open:
+{number}, a whole number from 1 to 9999, or {seen}, 1 to 64 letters, digits, `_` and `-` that stood as a word of their
+own in the last reply, so the tool cannot put one of its own there. A question goes upstream only as a GET of one of the
+forms with no body, and with no header but ASKED_HEADERS, each once: anything else is refused form. What goes upstream is
+the proxy's own request with the question in it (question_head) and no other byte of the tool's, since any could tell the
+service more than the call was signed for. No question opens a connection sooner than --interval
+seconds after the last one did, and none follows a reply of status 403 or 429 (stopped), whole or not. Each asks for no
+compression, since {seen} is looked for in the reply's bytes as they came; for the same reason a word that a chunk's border
+cuts in two is not found, and the question is refused.
 
 Standard output carries frames alone, each a 4-byte big-endian length, a kind byte and at most CHUNK bytes of body:
 kind E holds one JSON event, Q the bytes of a request as sent upstream and A the bytes of its reply. The events:
@@ -126,6 +138,16 @@ HOP = (b"connection", b"keep-alive", b"proxy-connection")
 ESTABLISHED = b"HTTP/1.1 200 Connection established\r\n\r\n"
 OPTIONS = ("--listen-port", "--host", "--address", "--port", "--scheme", "--max-exchanges", "--max-log-bytes",
            "--max-body", "--max-reply", "--until")
+# The two options a call with forms brings after the others, both or neither.
+ASK_OPTIONS = ("--forms", "--interval")
+FORMS_MAX = 8
+FORM = re.compile(r"/[!-\"$-z|~]*(?:\{(?:number|seen)\}[!-\"$-z|~]*)?")  # printable ASCII but a space, # and other braces
+FORM_MAX = 1024
+INTERVAL_MAX = 3600.0
+OPEN_WORDS = {"{number}": rb"([1-9][0-9]{0,3})", "{seen}": rb"([A-Za-z0-9_-]{1,64})"}
+# The headers a question of a call with forms may carry: the ones an HTTP library writes by itself. None of them goes on.
+ASKED_HEADERS = (b"host", b"user-agent", b"accept", b"accept-language", b"accept-encoding", *HOP)
+STOP_REPLY = re.compile(rb"HTTP/1\.[01] (?:403|429)(?![0-9])")
 # The schemes a call may name: the proxy takes a tunnel for https and an absolute target for http, and no other form.
 SCHEMES = ("http", "https")
 # The AI lab's canary marker, the shape of src/knight/canary.py PATTERN; tests/test_egress_proxy.py ties the two.
@@ -288,9 +310,39 @@ def _until(text: str) -> float:
     return value
 
 
+def _forms(text: str) -> list[str]:
+    forms = json.loads(text)
+    if (not isinstance(forms, list) or not 1 <= len(forms) <= FORMS_MAX
+            or not all(isinstance(f, str) and len(f) <= FORM_MAX and FORM.fullmatch(f) for f in forms) or len(set(forms)) != len(forms)):
+        raise ValueError(text)
+    return forms
+
+
+def _interval(text: str) -> float:
+    value = float(text)
+    if not 0 < value <= INTERVAL_MAX:  # a value that is no number fails this too, and so does no pace at all
+        raise ValueError(text)
+    return value
+
+
+def _question(form: str) -> tuple[re.Pattern[bytes], bool]:
+    """The pattern of one form's questions, and whether its open word must have stood in the last reply."""
+    for word, pattern in OPEN_WORDS.items():
+        if word in form:
+            before, after = form.split(word)
+            return re.compile(re.escape(before.encode("ascii")) + pattern + re.escape(after.encode("ascii"))), word == "{seen}"
+    return re.compile(re.escape(form.encode("ascii"))), False
+
+
+def question_head(asked: bytes, host: str, port: int, scheme: str) -> bytes:
+    """The whole request for one question. src/knight/egress.py holds each request frame of such a call to these bytes."""
+    named = host if port == (443 if scheme == "https" else 80) else f"{host}:{port}"
+    return b"GET %s HTTP/1.1\r\nHost: %s\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n" % (asked, named.encode("ascii"))
+
+
 def arguments(argv: list[str]) -> argparse.Namespace:
     # Each option once, as its own word with its value after it: no `--name=value`, no repeat that would win.
-    if len(argv) != 2 * len(OPTIONS) or sorted(argv[0::2]) != sorted(OPTIONS):
+    if len(argv) % 2 or sorted(argv[0::2]) not in (sorted(OPTIONS), sorted((*OPTIONS, *ASK_OPTIONS))):
         raise Fatal("arguments")
     ap = _Parser(prog="serve.py", add_help=False, allow_abbrev=False)
     ap.add_argument("--listen-port", required=True, type=_whole(PORT, PORT))
@@ -303,6 +355,8 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--max-body", required=True, type=_whole(0, MAX_BODY))
     ap.add_argument("--max-reply", required=True, type=_whole(1, MAX_REPLY))
     ap.add_argument("--until", required=True, type=_until)
+    ap.add_argument("--forms", type=_forms, default=[])
+    ap.add_argument("--interval", type=_interval, default=0.0)
     a = ap.parse_args(argv)
     # An address target is the address the gate approved, and nothing else.
     if _is_address(a.host) and a.host != a.address:
@@ -593,6 +647,12 @@ class Proxy:
         self.forwarded = False
         self.markers_sent = 0
         self.markers_refused = 0
+        # A call with forms: its questions' patterns, when the last one opened its connection, the last reply while a form
+        # takes a word of it, and whether a reply said stop.
+        self.questions = [_question(f) for f in a.forms]
+        self.dialled: float | None = None
+        self.last_reply = b""
+        self.told_to_stop = False
         server.sni_callback = self._sni
 
     def _sni(self, sock: ssl.SSLSocket, name: str | None, context: ssl.SSLContext) -> int | None:
@@ -683,7 +743,37 @@ class Proxy:
             scheme, default = "http", 80
             line = b"%s %s %s" % (method, found.group(2), lines[0].rsplit(b" ", 1)[1])
         body = self.check_request(sock, method, headers, rest, default)
-        self.forward(sock, method, self.outbound(line, lines[1:], headers, body), scheme)
+        if self.questions:
+            asked = line.split(b" ")[1]
+            self.check_question(method, asked, headers)
+            request = question_head(asked, self.a.host, self.a.port, scheme)
+        else:
+            request = self.outbound(line, lines[1:], headers, body)
+        self.forward(sock, method, request, scheme)
+
+    def check_question(self, method: bytes, asked: bytes, headers: list[tuple[bytes, bytes]]) -> None:
+        """Refuse a question of no given form, and any after a reply that said stop. It has no body: Content-Length is none of
+        ASKED_HEADERS, and bytes with no length were refused before (second_request)."""
+        names = [name for name, _ in headers]
+        if (method != b"GET" or len(set(names)) != len(names) or not set(names) <= set(ASKED_HEADERS)
+                or not any(self.fits(q, seen, asked) for q, seen in self.questions)):
+            raise Refused("form")
+        if self.told_to_stop:
+            raise Refused("stopped")
+
+    def fits(self, question: re.Pattern[bytes], seen: bool, asked: bytes) -> bool:
+        found = question.fullmatch(asked)
+        if found is None:
+            return False
+        return not seen or re.search(rb"(?<![A-Za-z0-9_-])" + re.escape(found.group(1)) + rb"(?![A-Za-z0-9_-])", self.last_reply) is not None
+
+    def keep_pace(self) -> None:
+        """Wait until --interval seconds have passed since the last question opened its connection. The stop and the
+        deadline end the wait with call_ended."""
+        while self.dialled is not None and (left := self.dialled + self.a.interval - time.monotonic()) > 0:
+            if self.ended():
+                raise Refused("call_ended")
+            self.stop.wait(min(left, POLL_SECONDS, max(0.0, self.a.until - now())))
 
     def check_tunnel(self, target: bytes, headers: list[tuple[bytes, bytes]], rest: bytes) -> None:
         host, port = _split(target.decode("ascii").lower())
@@ -857,6 +947,10 @@ class Proxy:
             raise Fatal("exchange_cap")
         if self.logged + len(request) > self.a.max_log_bytes:
             raise Fatal("log_bytes_cap")
+        if self.questions:
+            self.keep_pace()
+            self.dialled = time.monotonic()
+            self.last_reply = b""  # a word of an older reply is no word of a last one that broke off
         # The dial and, for https, the TLS handshake share one deadline, OPEN_SECONDS from here, kept well under the
         # parent's CLOSE_SECONDS (10): the handshake gets only the time the dial left, so a target that answers the SYN
         # late and then stalls the handshake is still refused upstream within the parent's kill window, never leaving
@@ -905,6 +999,8 @@ class Proxy:
             raise Fatal("log_bytes_cap")
         self.out.data(b"A", reply)
         self.logged += len(reply)
+        if self.questions:
+            self.last_reply = reply if any(seen for _, seen in self.questions) else b""
         try:
             sock.settimeout(UPSTREAM_SECONDS)
             sock.sendall(reply)
@@ -940,6 +1036,8 @@ class Proxy:
                     raise Refused("upstream")
                 break
             buf += chunk
+            if status is None and STOP_REPLY.match(buf):
+                self.told_to_stop = True
             if len(buf) > self.a.max_reply:
                 raise Refused("reply_cap")
             while status is None and (at := buf.find(b"\r\n\r\n")) >= 0:
@@ -948,6 +1046,8 @@ class Proxy:
                     # An interim 1xx reply (not a 101 upgrade) carries no body and is not the reply: drop its head and
                     # read on for the real reply, so its status is never framed as the reply's.
                     del buf[:at + 4]
+                    if STOP_REPLY.match(buf):
+                        self.told_to_stop = True
                     continue
                 status, end, chunked, body_at = shaped, shaped_end, shaped_chunked, at + 4
                 if end is not None and end > self.a.max_reply:

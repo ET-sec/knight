@@ -138,6 +138,8 @@ REFUSAL_CODES = (
     "upstream",
     "certificate",
     "reply_cap",
+    "form",
+    "stopped",
 )
 # The refusals that can end an exchange already said: its request went upstream and no reply was framed.
 EXCHANGE_REFUSALS = ("upstream", "reply_cap", "call_ended")
@@ -154,6 +156,12 @@ ERROR_CODES = (
     "internal",
 )
 SCHEMES = ("http", "https")
+# sandbox/egress/serve.py FORMS_MAX, FORM, FORM_MAX and INTERVAL_MAX: the questions a call's tool may ask an outside service.
+FORMS_MAX = 8
+FORM = re.compile(r"/[!-\"$-z|~]*(?:\{(?:number|seen)\}[!-\"$-z|~]*)?")
+FORM_MAX = 1024
+INTERVAL_MAX = 3600.0
+OPEN_WORDS = {"{number}": rb"([1-9][0-9]{0,3})", "{seen}": rb"([A-Za-z0-9_-]{1,64})"}
 
 # The proxy's reply grammar, after the bare-CR fix (sandbox/egress/serve.py BAD_HEAD, STATUS_LINE, HEADER_NAME), kept here so
 # the harness reads the bytes the proxy framed, not the tool's account of them. The proxy image's own
@@ -653,6 +661,10 @@ class Spec:
     # The call's typed scheme: the proxy takes the one request form it names and refuses the other (target), and the
     # harness refuses an exchange event that names another.
     scheme: str
+    # For a call whose tool asks an outside service about the client's name: each question it may ask, letter for letter, and
+    # the seconds between two of them. With none, the tool's requests are held to the name, the address and the port alone.
+    forms: tuple[str, ...] = ()
+    interval: float = 0.0
 
     def __post_init__(self) -> None:
         why = self._refusal()
@@ -682,6 +694,17 @@ class Spec:
             return "its until is not a whole number of seconds since the epoch"
         if self.scheme not in SCHEMES:
             return "its scheme is neither http nor https"
+        if (not isinstance(self.forms, tuple) or len(self.forms) > FORMS_MAX or not all(isinstance(f, str) and len(f) <= FORM_MAX and FORM.fullmatch(f) for f in self.forms)
+                or len(set(self.forms)) != len(self.forms)):
+            return f"its forms are not at most {FORMS_MAX} paths, each once, with at most one word left open"
+        if self.forms and not self.interval:
+            return "it names a form and no interval"
+        if isinstance(self.interval, bool) or not isinstance(self.interval, (int, float)) or not 0 <= self.interval <= INTERVAL_MAX:
+            return f"its interval is not a number of seconds from 0 to {INTERVAL_MAX:g}"
+        if self.interval and not self.forms:
+            return "it names an interval and no form"
+        if self.forms and self.max_body:
+            return "a question of a given form carries no body, and its body cap is not 0"
         return None
 
 
@@ -740,6 +763,21 @@ class Report:
     markers_refused: int | None = None
 
 
+def question_patterns(spec: Spec) -> list[re.Pattern[bytes]]:
+    """The whole request the proxy writes for each form of `spec` (serve.py question_head), its open word left open."""
+    if not spec.forms:
+        return []
+    host = spec.host if spec.port == (443 if spec.scheme == "https" else 80) else f"{spec.host}:{spec.port}"
+    out = []
+    for form in spec.forms:
+        words = [w for w in OPEN_WORDS if w in form]
+        before, _, after = form.partition(words[0]) if words else (form, "", "")
+        asked = re.escape(before.encode("ascii")) + (OPEN_WORDS[words[0]] if words else b"") + re.escape(after.encode("ascii"))
+        rest = f" HTTP/1.1\r\nHost: {host}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+        out.append(re.compile(b"GET " + asked + re.escape(rest.encode("ascii"))))
+    return out
+
+
 def proxy_args(spec: Spec) -> list[str]:
     """The words after the image: each of sandbox/egress/serve.py's options once, in its order, each value its own word."""
     return [
@@ -753,6 +791,7 @@ def proxy_args(spec: Spec) -> list[str]:
         "--max-body", str(spec.max_body),
         "--max-reply", str(spec.max_reply),
         "--until", str(spec.until),
+        *(["--forms", json.dumps(list(spec.forms), separators=(",", ":")), "--interval", str(spec.interval)] if spec.forms else []),
     ]
 
 
@@ -858,6 +897,9 @@ class Handle:
         self._exchanges = 0
         self._open = False  # an exchange said and not yet ended
         self._q = self._a = 0  # request and reply bytes of the open exchange
+        # For a call with forms: what each request must be, and the open exchange's request as its frames said it.
+        self._questions = question_patterns(spec)
+        self._asked = bytearray()
         self._request_bytes = self._response_bytes = 0
         self._refused: Counter[str] = Counter()
         self._log = bytearray()
@@ -947,8 +989,10 @@ class Handle:
                 return False
             self._q += len(body)
             self._request_bytes += len(body)
+            if self._questions:
+                self._asked += body
         else:
-            if not self._q:
+            if not self._q or not self._as_listed():
                 return False
             self._a += len(body)
             self._response_bytes += len(body)
@@ -968,6 +1012,10 @@ class Handle:
             # log above, so a reply past the cap is already refused reply_cap and never reaches here.
             self._replies[-1] += body  # type: ignore[operator]
         return True
+
+    def _as_listed(self) -> bool:
+        """Whether the open exchange's request is one of the call's questions, letter for letter; true for a call with no forms."""
+        return not self._questions or any(q.fullmatch(self._asked) for q in self._questions)
 
     def _count(self, kind: bytes, body: bytes, frame: bytes) -> bool:
         if self._done or self._error is not None:
@@ -994,6 +1042,7 @@ class Handle:
             if self._open or not _whole(said["exchange"], n, min(n, self._spec.max_exchanges)) or said["scheme"] != self._spec.scheme:
                 return False
             self._exchanges, self._open, self._q, self._a = n, True, 0, 0
+            self._asked.clear()
             self._hashes.append((hashlib.sha256(), None))
             self._replies.append(None)
             return True
@@ -1010,7 +1059,7 @@ class Handle:
             if code not in REFUSAL_CODES or sum(self._refused.values()) >= self._refusal_cap:
                 return False
             if self._open:
-                if self._a or code not in EXCHANGE_REFUSALS:
+                if self._a or code not in EXCHANGE_REFUSALS or self._q and not self._as_listed():
                     return False
                 self._open = False
             else:

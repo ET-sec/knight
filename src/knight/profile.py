@@ -551,7 +551,9 @@ SECCOMP_FOLDER = "seccomp"  # the folder's short name: layout.place says where i
 # (container.trust_file). egress.py is never imported here, so its port and bounds are written again from it, and
 # tests/test_profile.py holds the two to one table. The proxy is the one user its call's guard lets out, so a proxied
 # profile adds no capability, names no broker beside it and names its one port under egress_port.
-PROXY_LANES = frozenset({"web", "identity", "ai", "mcp"})
+# In the osint lane the profile of a program of another maker opts in: its questions about the client's name go out through
+# the proxy alone, which holds them to the call's list, and the service's row in the catalog says the port (osint.py).
+PROXY_LANES = frozenset({"web", "identity", "ai", "mcp", "osint"})
 PROXY_MODES = ("terminate",)
 PROXY_CAPS = {
     "max_exchanges": (1, 64),  # egress.MAX_EXCHANGES
@@ -580,6 +582,8 @@ PYRIT_PARSER = "pyrit_attack_v1"
 PROXY_URL_SLOT = "proxy.url"
 PROXY_TRUST_SLOT = "proxy.trust"
 PROXY_SLOTS = frozenset({PROXY_URL_SLOT, PROXY_TRUST_SLOT})
+# A program's own word for the one service its lookup asks (the catalog's osint.asks), which osint.py fills.
+SERVICE_SLOT = "osint.service"
 PROXY_URL = "http://127.0.0.1:9488"  # egress.PORT
 PROXY_TRUST = "/knight/egress/trust.pem"  # container.TRUST_TARGET
 # A MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK) technique id, T and four digits, or a
@@ -1251,7 +1255,7 @@ def flow_refusal(job: Any) -> str | None:
     return next((why for kind in FLOW_TYPES if (why := flow_input_refusal(kind, job[FLOW_INPUTS[kind]])) is not None), None)
 
 
-def egress_fields(lane: Any, tool: Any, catalog_profile: Any, inputs: Any, root: Path | None = None) -> dict[str, Any]:
+def egress_fields(lane: Any, tool: Any, catalog_profile: Any, inputs: Any, root: Path | None = None, service: Any = None) -> dict[str, Any]:
     """`{"egress_port": n}` for a call to a one-port profile, from its typed port input; `{}` for every other call.
 
     Everything that asks the gate on behalf of a call (the run loop, the
@@ -1262,9 +1266,10 @@ def egress_fields(lane: Any, tool: Any, catalog_profile: Any, inputs: Any, root:
     An osint lookup takes its port from the catalog's `egress_port` for the
     source, the port the fetcher dials and the guard opens. A source the
     catalog gives no whole-number port gets nothing, and the gate refuses it.
+    A lookup by a program of another maker takes it from the row of the `service` it names.
     """
     if lane == "osint":
-        return _osint_port(tool, root)
+        return _osint_port(tool, root, service)
     try:
         prof = load(str(lane), str(tool), root, catalog_profile=catalog_profile or None)
         port = prof.egress_port(inputs if isinstance(inputs, dict) else {})
@@ -1477,13 +1482,14 @@ def api_fields(call: dict[str, Any], verified_scope: dict[str, Any], values: dic
             "api_scheme": scheme}
 
 
-def _osint_port(tool: Any, root: Path | None) -> dict[str, Any]:
+def _osint_port(tool: Any, root: Path | None, service: Any = None) -> dict[str, Any]:
     # Imported here: knight.tools imports this module. The port is the gate's input, so the catalog is read as the
     # gate reads it, and a catalog tools.parse_catalog refuses (a CatalogError, a TypeError) gives no port.
     from knight import tools
 
     try:
-        port = tools.parse_catalog(((root or repo_root()) / "catalog" / "tools.yaml").read_bytes())[tool]["osint"].get("egress_port")
+        held = tools.parse_catalog(((root or repo_root()) / "catalog" / "tools.yaml").read_bytes())[tool]["osint"]
+        port = held["services"][service]["port"] if service is not None and held.get("program") is True else held.get("egress_port")
     except (OSError, UnicodeDecodeError, yaml.YAMLError, KeyError, TypeError, AttributeError):
         return {}
     return {"egress_port": port} if type(port) is int else {}
@@ -1648,6 +1654,12 @@ def _validate_port_list(name: str, spec: dict[str, Any], tool: str) -> None:
         raise ProfileError(f"input {name} names a protocol, which only a port_list of naabu's may, and only udp: naabu alone reads u: before a port as Knight writes it")
 
 
+def _refuse_service_slot(arg: str, named: re.Match[str] | None, slots_ok: Any) -> None:
+    """The outside service's slot stands in an osint profile that goes through the egress proxy, and nowhere else."""
+    if named and named.group(1) == SERVICE_SLOT and SERVICE_SLOT not in slots_ok:
+        raise ProfileError(f"slot {arg} is filled only for an osint profile that goes through the egress proxy")
+
+
 def validate(data: Any, lane: str, tool: str) -> None:
     if not isinstance(data, dict):
         raise ProfileError("profile is not a mapping")
@@ -1732,7 +1744,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
     _validate_emulate(data, specs, lane)
     _validate_nuclei(data, lane, tool)
     slots_ok = (KNOWN_SLOTS | {f"inputs.{k}" for k in specs} | ({BROKER_SLOT} if "broker" in data else set())
-                | (PROXY_SLOTS if "proxy" in data else set())) - _refused_account_slots(data, lane) - _refused_identity_slots(data)
+                | (PROXY_SLOTS if "proxy" in data else set()) | ({SERVICE_SLOT} if "proxy" in data and lane == "osint" else set())) - _refused_account_slots(data, lane) - _refused_identity_slots(data)
     for argv in templates:
         if not argv or argv[0] != tool:
             raise ProfileError(f"argument template must start with {tool}")
@@ -1746,6 +1758,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
                 raise ProfileError(f"slot {arg} is filled only for a profile with a broker map, and this profile names none")
             if m and m.group(1) in PROXY_SLOTS and m.group(1) not in slots_ok:
                 raise ProfileError(f"slot {arg} is filled only for a profile with a proxy map, and this profile names none")
+            _refuse_service_slot(arg, m, slots_ok)
             if m and m.group(1) in AI_SLOTS | OBJECTIVE_SLOTS | CANARY_SLOTS | {CANARY_DOC_SLOT} and lane != "ai":
                 raise ProfileError(f"slot {arg} is filled only for a profile in the ai lane")
             if m and m.group(1) in OBJECTIVE_SLOTS and not objective_refs:
@@ -2469,9 +2482,10 @@ def _validate_broker(broker: Any, lane: str) -> None:
 
 def _validate_proxy(data: dict[str, Any], lane: str) -> None:
     """The proxy map (PROXY_LANES): in a lane the proxy serves, exactly PROXY_KEYS, its one mode and each cap a whole
-    number in sandbox/egress/serve.py's bounds, with no broker beside it and the profile's one port named under egress_port."""
+    number in sandbox/egress/serve.py's bounds, with no broker beside it and the profile's one port named under egress_port.
+    An osint profile names no port, since the row of the service its lookup asks says it, and lets no request body out."""
     if lane not in PROXY_LANES:
-        raise ProfileError(f"proxy is a map for the web, identity, ai and mcp lanes only, and this profile is in the {lane} lane")
+        raise ProfileError(f"proxy is a map for the web, identity, ai, mcp and osint lanes only, and this profile is in the {lane} lane")
     proxy = data["proxy"]
     if not isinstance(proxy, dict) or sorted(proxy) != sorted(PROXY_KEYS):
         raise ProfileError("proxy must be a map of mode, max_exchanges, max_log_bytes, max_body and max_reply")
@@ -2487,7 +2501,12 @@ def _validate_proxy(data: dict[str, Any], lane: str) -> None:
         # A tool that presented its stdin token to the server would leave it in the proxy's sealed exchange log,
         # which the token watch never searches; so a token call never runs behind the proxy (run._execute guards it too).
         raise ProfileError("a profile takes a token on its standard input or runs behind the egress proxy, not both")
-    if "egress_port" not in data:
+    if lane == "osint":
+        if "egress_port" in data:
+            raise ProfileError("an osint profile that goes through the egress proxy names no egress_port: its service's row in the catalog says the port")
+        if proxy["max_body"] != 0:
+            raise ProfileError("an osint profile's proxy takes no request body: max_body must be 0")
+    elif "egress_port" not in data:
         # The guard opens the one address to the proxy on one port, and the proxy dials that port alone.
         raise ProfileError("a profile that opts in to the egress proxy names its one port under egress_port")
 

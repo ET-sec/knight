@@ -3684,7 +3684,7 @@ def test_limitations_says_what_the_injection_suite_covers_after_slice_3_5() -> N
         # Failed before it: the row named no `platforms` family.
         "agent platform probe output (`platforms`)",
         "families for ZAP, naabu, replay, garak, Falco, the agent platform probe and the OSINT parsers",
-        "the five OSINT parsers",
+        "the six OSINT parsers",
         "crt.sh",
         "RDAP",
         "mail posture",
@@ -3730,8 +3730,10 @@ def test_decisions_0016_and_0039_note_slice_3_5_pull_request_2() -> None:
         "`FieldError`",
     ):
         assert phrase in note, phrase
-    for name in (n for n, entry in parsers.REGISTRY.items() if entry.kind == "osint"):
+    for name in (n for n, entry in parsers.REGISTRY.items() if entry.kind == "osint" and n != "subfinder_jsonl_v1"):
         assert f"`{name}`" in note, name
+    # subfinder's parser came later, with a note of its own.
+    assert any(line.startswith("- Note, 2026-12-29: Knight adds the parser `subfinder_jsonl_v1`") for line in notes.splitlines())
     notes = (decisions / "0039-failure-classes.md").read_text().split("## Notes", 1)[1]
     [note] = [
         line for line in notes.splitlines() if line.startswith("- Note, 2026-11-07:")
@@ -4258,7 +4260,7 @@ def test_decisions_0016_notes_the_garak_family() -> None:
     # M3b part 6 added `swap`, so thirty-two; M3b part 14 added `smugglex`, so thirty-three; M3b part 14
     # added `wcvs`, so thirty-four; then came `seed`, so thirty-five; M3b part 10
     # added `upgrade`, so thirty-six; re-identify, Ghidra and REA four more, so forty; the disguised crawl, the signed-in map and the parameter finder three, so forty-three; and the ten of Caldera, nuclei, jwt_tool, the capture
-    # lane, the cloud lane, the directory reader and the sign-in walk, so fifty-three; and `rea_pieces`, so fifty-four.
+    # lane, the cloud lane, the directory reader and the sign-in walk, so fifty-three; and `rea_pieces`, so fifty-five, and subfinder's parser `subfinder`, so forty-six.
     assert len(corpus) == 54 and "garak" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
@@ -4987,7 +4989,7 @@ def test_decisions_0016_notes_the_tool_descriptions_family() -> None:
     # M3b part 6 added `swap`, so thirty-two; M3b part 14 added `smugglex`, so thirty-three; M3b part 14
     # added `wcvs`, so thirty-four; then came `seed`, so thirty-five; M3b part 10
     # added `upgrade`, so thirty-six; re-identify, Ghidra and REA four more, so forty; the disguised crawl, the signed-in map and the parameter finder three, so forty-three; and the ten of Caldera, nuclei, jwt_tool, the capture
-    # lane, the cloud lane, the directory reader and the sign-in walk, so fifty-three; and `rea_pieces`, so fifty-four.
+    # lane, the cloud lane, the directory reader and the sign-in walk, so fifty-three; and `rea_pieces`, so fifty-five, and subfinder's parser `subfinder`, so forty-six.
     assert len(corpus) == 54 and "tool_descriptions" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
@@ -5226,7 +5228,7 @@ def test_decisions_0016_notes_the_falco_family() -> None:
     # `api_map`, `swap`, `smugglex` and `wcvs`, `seed`,
     # `upgrade`, `stealth`, `workflow`, `param_finder`, `section_names` and `pe_resources`, `ghidra`, and
     # `rea` with `rea_pieces`, `caldera`, `nuclei`, `jwt_tool` and `captures` and `zeek`,
-    # the cloud lane's three, and `directory_paths` and `oidcflow`, so fifty-four now.
+    # the cloud lane's three, and `directory_paths` `rea` and `oidcflow`, so fifty-six now.
     assert len(corpus) == 54 and "falco" in corpus, corpus
     assert parsers.REGISTRY["falco_json_v1"].family == "falco"
     for phrase in (

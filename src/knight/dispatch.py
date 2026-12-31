@@ -715,7 +715,7 @@ def execute_many(
                     # The lookup is held to this read: under admin mode its start says so, as a call's commit does.
                     pinned = anchor.require("recon")
                     # The run's stops, asked by the lane before it resolves, after its rate wait and around its guard.
-                    looked = osint.execute(_lookup(call), in_force, lane_stopped=check, run_stopped=run_stopped, public_key=public_key, pinned=pinned, held=held, **given)
+                    looked = osint.execute(_lookup(call), in_force, lane_stopped=check, run_stopped=run_stopped, public_key=public_key, pinned=pinned, held=held, prover=prover, **given)
                 except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
                     return raised(call, exc)
                 return HeldBack("refused", dict(call), reasons=[HELD_BACK], failure_class=failure.OPERATOR) if looked.held_back else looked

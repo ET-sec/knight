@@ -290,6 +290,7 @@ jobs:
           tests/test_mcp_fuzz.py
           tests/test_migrate.py
           tests/test_osint.py
+          tests/test_services.py
           tests/test_passkey.py
           tests/test_passkey_browser.py
           tests/test_passkey_signing.py

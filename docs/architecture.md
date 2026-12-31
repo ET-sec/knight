@@ -188,11 +188,11 @@ What the folder [config/kb/](../config/kb/README.md) holds is small: five weakne
 
 | Lane | What it looks at | Runs today | Does not run yet |
 |------|------------------|------------|------------------|
-| scout | Hosts, open ports, services, agent platforms | nmap, nmap-scripts, naabu, agent-probe | dnsx, subfinder, testssl |
+| scout | Hosts, open ports, services, agent platforms | nmap, nmap-scripts, naabu, agent-probe | dnsx, testssl |
 | web | Web sites and their programming interfaces | Scrapling, ZAP `baseline`, replay `request`, api-map `static`, graphql-cop; on the practice lab only: ZAP `active` and `api`, replay `active`, replay `send` and `race` (whose answers no code judges), smugglex, Web Cache Vulnerability Scanner, sqlmap, Playwright | signin, api-map `browser`, confirm, schemathesis, grpcurl, ffuf; Burp Suite Professional is for use by hand only |
 | ai | Chatbots and agents | garak, PyRIT, canary-plant | |
 | mcp | Model Context Protocol (MCP) servers | mcp-scan, mcp-fuzz, mcp-call | |
-| osint | What public sources show of an organization | crtsh, rdap, mail_posture, censys, shodan | |
+| osint | What public sources show of an organization | crtsh, rdap, mail_posture, censys, shodan | subfinder |
 | identity | Sign-in and access | jwt_tool (its live attacks on the practice lab only); Knight's own sign-in walk, oidcflow (on the practice lab only), and directory reader, directory-paths | BloodHound Community Edition (CE) |
 | infra | Known holes in network services | nuclei (each call of its two exploit profiles needs its own signed approval) | Metasploit |
 | capture | Traffic on a network | tshark and Zeek, on the practice lab only | |

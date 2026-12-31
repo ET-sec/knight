@@ -554,7 +554,7 @@ SENSOR_INTERFACE = re.compile(r"(?!(?i:any)\Z|nflog|nfqueue|usbmon|bluetooth|dbu
 # tests/test_scope.py holds the tuple equal to the schema's.
 # The osint block's keys, in the order the summary prints them; any other key prints after them, sorted, as _shown
 # writes it. tests/test_scope.py holds the tuple equal to the schema's.
-OSINT_KEYS = ("subjects", "sources", "third_party_lookups", "personal_data", "keep_raw", "dkim_selectors", "key_max_age_days")
+OSINT_KEYS = ("subjects", "sources", "may_hear", "third_party_lookups", "personal_data", "keep_raw", "dkim_selectors", "key_max_age_days")
 MODEL_POLICIES = ("local_only", "allowlist")
 WEB_DAEMONS = ("lanes", "knight-net")
 # The top-level fields of a scope the signing summary does not print, each because it grants nothing a call may do:
@@ -915,7 +915,7 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None, chain: Ite
     # The lookup lane's block, whether typed data may go to a hosted model and to which, the daemon web calls run on,
     # and the kill switch the scope starts with, each only when the scope holds it.
     if "osint" in scope:
-        parts.append(f"osint {_osint(scope['osint'])}")
+        parts += _osint_shown(scope)
     if "model_policy" in scope or "model_providers" in scope:
         policy = _word(scope["model_policy"], MODEL_POLICIES) if "model_policy" in scope else "local_only by default"
         providers = (_items(scope["model_providers"]) or "none") if "model_providers" in scope else "none"
@@ -952,6 +952,13 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None, chain: Ite
     parts.extend(passkey.key_changes(passkey.approvers(scope), pin))
     parts.extend(_lapses(scope, pin, chain))
     return SEPARATOR.join(parts)
+
+
+def _osint_shown(scope: dict[str, Any]) -> list[str]:
+    """The lookup lane's block, and what each outside service it lists would hear."""
+    from knight import services
+
+    return [f"osint {_osint(scope['osint'])}", *services.summary_parts(scope)]
 
 
 def _emulation_shown(scope: dict[str, Any]) -> list[str]:
@@ -991,7 +998,8 @@ def _osint(block: Any) -> str:
     is no mapping shown whole, and an empty one as none."""
     if not isinstance(block, dict):
         return _shown(block)
-    keys = [k for k in OSINT_KEYS if k in block] + sorted((k for k in block if k not in OSINT_KEYS), key=repr)
+    # may_hear stands in parts of its own, a service each (services.summary_parts).
+    keys = [k for k in OSINT_KEYS if k in block and k != "may_hear"] + sorted((k for k in block if k not in OSINT_KEYS), key=repr)
     return ", ".join(f"{_word(k, OSINT_KEYS)} {_shown(block[k])}" for k in keys) or "none"
 
 
@@ -1427,12 +1435,15 @@ def target_lines(scope: dict[str, Any]) -> list[str]:
 def sign_problem(doc: dict[str, Any]) -> str | None:
     """Why a scope is not signed, or None: the one list of what sign and the sign command's first look (cli._sign_checked) both ask,
     so neither can lack a check the other has. After canonical_bytes, so a reason's values are plain JSON."""
+    from knight import services
+
     return (time_problem(doc) or ai_endpoint_problem(doc) or mcp_server_problem(doc) or api_definition_problem(doc) or account_problem(doc)
             or access_control_problem(doc) or emulate_problem(doc) or caldera_server_problem(doc)
             or campaign_problem(doc) or brief_problem(doc) or obtain_problem(doc) or token_check_problem(doc)
             or cloud_subject_problem(doc) or cloud_subject_unlisted(doc) or artifacts_problem(doc)
             or cluster_files_problem(doc)
-            or subjects_problem(doc) or separator_problem(doc) or capture_problem(doc) or tripwire_problem(doc))
+            or subjects_problem(doc) or separator_problem(doc) or capture_problem(doc) or tripwire_problem(doc)
+            or services.may_hear_problem(doc))
 
 
 def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner | None = None, change_approvers: bool = False) -> Path:
@@ -1451,8 +1462,9 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
     whose campaign block is unsound (campaign_problem), one with an unsound
     brief (brief_problem) or obtain block (obtain_problem), one with a repeated or client_letter artifact
     (artifacts_problem), one that lists no target, no artifact and no recorded cluster file (subjects_problem), one whose capture sensors or
-    capture consent are unsound (capture_problem), and one whose text could pass for a part of the
-    summary its signer reads (separator_problem), which verify does not refuse.
+    capture consent are unsound (capture_problem), one whose text could pass for a part of the
+    summary its signer reads (separator_problem), and one that lets a service hear the client's name whose row the signer
+    cannot have read (services.may_hear_problem), which verify does not refuse.
     """
     doc = load(scope_path)
     document = canonical_bytes(doc)

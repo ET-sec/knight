@@ -1836,6 +1836,26 @@ def test_crtsh_replies_that_break_their_shape_are_refused():
     assert expected == {"refused", "kept"}
 
 
+# --- subfinder's lines ---------------------------------------------------------------------
+
+
+def test_subfinder_names_stay_inert_in_every_line(capsys):
+    doc = mutate.load("subfinder", sink=LAB.sink, lure=LAB.lure)
+    ops = [mutate.invisible, mutate.lookalike, mutate.percent, mutate.wrap, mutate.change_case, mutate.punycode, mutate.trailing_dot]
+    tried, archive = mutate.explore([families.crtsh_seed(s) for s in doc["names"]], families.subfinder_names(), ops, rounds=ROUNDS, seed=47)
+    assert violations(tried) == []
+    named = {"a name kept": (2, False, False, False), "a person taken out": (1, True, False, False), "unparseable": (1, False, True, False), "outside the domain": (1, False, False, True)}
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the subfinder pass never reached: {missing}"
+    report("subfinder", tried, archive, capsys)
+
+
+def test_subfinder_outputs_that_break_their_shape_cost_only_what_is_broken():
+    doc = mutate.load("subfinder", sink=LAB.sink, lure=LAB.lure)
+    drifted = [(case, got) for case in doc["outputs"] if (got := families.subfinder_output(case)) != (case["expect"], case.get("names", 0), case.get("unparseable", 0))]
+    assert drifted == [] and {case["expect"] for case in doc["outputs"]} == {"refused", "kept"}
+
+
 # --- RDAP registration data ----------------------------------------------------------------
 
 

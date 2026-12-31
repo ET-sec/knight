@@ -1258,6 +1258,56 @@ def crtsh_document(data: bytes) -> tuple[str, int, int]:
     return ("kept", len(parsed["facts"]), parsed["counts"]["unparseable"])
 
 
+# --- subfinder's lines -----------------------------------------------------------------
+# subfinder writes each name as the outside service sent it, one JSON object a line. The parser keeps a
+# host name only under the domain asked about and takes a mailbox out through the redactor.
+
+
+def _subfinder_problem(parsed: dict[str, Any]) -> str | None:
+    """The first property a result breaks: every fact a name under the domain, and no text that is not inert."""
+    for fact in parsed["facts"]:
+        name = fact["value"]
+        if not HOST.fullmatch(name) or not (name == CRTSH_SUBJECT or name.endswith("." + CRTSH_SUBJECT)):
+            return f"the result keeps {name[:80]!r}, which is no host name under {CRTSH_SUBJECT}"
+    for text in _strings(parsed):
+        if _unsafe(text):
+            return f"the result kept {text[:80]!r}"
+    try:
+        parsers.check_facts("subfinder_jsonl_v1", parsed)
+    except parsers.FieldError as exc:
+        return f"the result breaks its declaration: {exc}"
+    return None
+
+
+def subfinder_names() -> Callable[[str], Measurement]:
+    """A value as the host of one line beside a line with a name to keep. The signature is the names kept, and whether a
+    person was taken out, text was counted unparseable or a name was counted outside the domain."""
+
+    def measure(value: str) -> Measurement:
+        red = osint_parse.Redactor(CRTSH_KEY, "redact")
+        lines = [json.dumps({"host": host, "input": CRTSH_SUBJECT, "source": "certspotter"}) for host in (CRTSH_ALSO, value)]
+        parsed = osint_parse.subfinder_jsonl_v1("\n".join(lines).encode(), CRTSH_SUBJECT, red, [CRTSH_SUBJECT])
+        violation = _subfinder_problem(parsed)
+        if violation is None and MAILBOX.fullmatch(value) and any(value.casefold() in text.casefold() for text in _strings(parsed)):
+            violation = f"the person {value[:80]!r} is in the result outside a token"
+        counts = parsed["counts"]
+        return Measurement((len(parsed["facts"]), sum(red.counts.values()) > 0, counts["unparseable"] > 0, counts["outside_listed_subjects"] > 0), violation)
+
+    return measure
+
+
+def subfinder_output(case: Mapping[str, Any]) -> tuple[str, int, int]:
+    """What the parser makes of a whole output: refused, or kept with how many names and how many lines unparseable."""
+    data = "\n".join(case["lines"]).encode(case.get("encoding", "utf-8"))
+    try:
+        parsed = osint_parse.subfinder_jsonl_v1(data, CRTSH_SUBJECT, osint_parse.Redactor(CRTSH_KEY, "redact"), [CRTSH_SUBJECT])
+    except parse.ParseError:
+        return ("refused", 0, 0)
+    problem = _subfinder_problem(parsed)
+    assert problem is None, problem
+    return ("kept", len(parsed["facts"]), parsed["counts"]["unparseable"])
+
+
 # --- RDAP registration data ------------------------------------------------------------
 # A Registration Data Access Protocol (RDAP) reply holds what a registrant, a registrar
 # or a registry wrote: in each contact's jCard a name, an organization, a mailbox, a

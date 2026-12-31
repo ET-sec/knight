@@ -120,6 +120,32 @@
 #                        that reads its replies; its profile under
 #                        profiles/osint/ names the same one, and osint.py
 #                        reads it here
+#         A program of another maker, which can ask many outside services
+#         about one name, has these five keys and no other:
+#         subject_kinds  as above
+#         program        true
+#         services       one row for each service it can ask. The signed scope
+#                        lists the ones that may learn the client's name
+#                        (osint.may_hear), each with the SHA-256 of its row as
+#                        the signer read it (knight osint services prints
+#                        both). The gate lets a call go to one listed service
+#                        and refuses one whose row changed since, so an edit
+#                        here asks every signer anew. Two programs that can
+#                        ask one service hold the same row, letter for letter.
+#                        A row: run_by, who runs it, or not known; hosts, port
+#                        and clear_text (80 goes with true); hears, what it
+#                        learns; key: none, optional or required; rate, the
+#                        most it is asked; terms: allowed, forbidden or
+#                        not_read, whether they let a paid test ask by
+#                        program, and terms_seen, the day they were read;
+#                        listed: may, or never with the reason in why
+#         asks           the program's own word for each service
+#         forms          for each service a scope may list, every question
+#                        the program asks of it: the path and query letter
+#                        for letter, {domain} in one place, and at most one
+#                        word left open, {number} or {seen}
+#                        (sandbox/egress/serve.py). The proxy refuses any
+#                        other
 # never_auto: optional list of never-auto effects the tool has in every
 #         profile.
 # profile_never_auto: optional map of profile name to the never-auto
@@ -440,13 +466,264 @@ catalog:
       upstream: https://github.com/projectdiscovery/dnsx
       last_reviewed: 2026-10-13
     subfinder:
-      lanes: [scout]
+      lanes: [osint]
       class: recon
       status: proposed
       origin: third_party
       license: MIT
       upstream: https://github.com/projectdiscovery/subfinder
-      last_reviewed: 2026-10-13
+      last_reviewed: 2026-12-27
+      osint:
+        subject_kinds: [domain]
+        program: true
+        asks: {anubis: anubis, certspotter: certspotter, crtname: crtname, crtsh: crtsh, digitorus: digitorus, hackertarget: hackertarget, hudsonrock: hudsonrock, intelx: intelx, leakix: leakix, rapiddns: rapiddns, reconeer: reconeer, scanmalware: scanmalware, shodan-ct: shodanct, sitedossier: sitedossier, subdomaincenter: subdomaincenter, submd: submd, threatcrowd: threatcrowd, wayback: waybackarchive}
+        forms:
+          anubis:
+            - "/anubis/subdomains/{domain}"
+          certspotter:
+            - "/v1/issuances?domain={domain}&include_subdomains=true&expand=dns_names"
+            - "/v1/issuances?domain={domain}&include_subdomains=true&expand=dns_names&after={seen}"
+          crtname:
+            - "/v1/search?apex={domain}"
+          crtsh:
+            - "/?q=%25.{domain}&output=json"
+          digitorus:
+            - "/{domain}"
+          hackertarget:
+            - "/hostsearch/?q={domain}"
+          reconeer:
+            - "/api/domain/{domain}"
+          scanmalware:
+            - "/api/v1/ct/dns/{domain}?subdomain_limit=5000"
+            - "/api/v1/hosts/{domain}?subdomains_only=true"
+            - "/api/v1/search/smql?limit=100&page={number}&q=domain%3A%2A.{domain}"
+          shodan-ct:
+            - "/api/v1/domain/{domain}/hostnames"
+          subdomaincenter:
+            - "/?domain={domain}&engine=cuttlefish"
+          submd:
+            - "/v1/search?apex={domain}"
+          threatcrowd:
+            - "/searchApi/v2/domain/report/?domain={domain}"
+          wayback:
+            - "/cdx/search/cdx?url=*.{domain}/*&output=txt&fl=original&collapse=urlkey"
+        services:
+          anubis:
+            run_by: not known
+            hosts: [anubisdb.com]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          certspotter:
+            run_by: SSLMate
+            hosts: [api.certspotter.com]
+            port: 443
+            clear_text: false
+            hears: the domain asked about, the operator's IP address and the operator's account
+            key: "required"
+            rate: {requests: 10, per_seconds: 3600}
+            terms: allowed
+            terms_seen: "2026-12-27"
+            listed: may
+            why: ""
+          crtname:
+            run_by: not known
+            hosts: [crt.name]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "optional"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          crtsh:
+            run_by: Sectigo
+            hosts: [crt.sh]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 5, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          digitorus:
+            run_by: not known
+            hosts: [certificatedetails.com]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          hackertarget:
+            run_by: not known
+            hosts: [api.hackertarget.com]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "optional"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          hudsonrock:
+            run_by: Hudson Rock
+            hosts: [cavalier.hudsonrock.com]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: never
+            why: "it serves data from leaks, which Knight never collects (decision 0018, point 6)"
+          intelx:
+            run_by: Intelligence X
+            hosts: [2.intelx.io]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "required"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: never
+            why: "it serves data from leaks, which Knight never collects (decision 0018, point 6)"
+          leakix:
+            run_by: LeakIX
+            hosts: [leakix.net]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "required"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: never
+            why: "it serves data from leaks, which Knight never collects (decision 0018, point 6)"
+          rapiddns:
+            run_by: not known
+            hosts: [rapiddns.io]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: never
+            why: "it is a web page for people and no published interface (decision 0018, point 7)"
+          reconeer:
+            run_by: not known
+            hosts: [www.reconeer.com]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "optional"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          scanmalware:
+            run_by: not known
+            hosts: [scanmalware.com]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          shodan-ct:
+            run_by: Shodan
+            hosts: [ctl.shodan.io]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          sitedossier:
+            run_by: not known
+            hosts: [www.sitedossier.com]
+            port: 80
+            clear_text: true
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: never
+            why: "it is a web page for people and no published interface (decision 0018, point 7)"
+          subdomaincenter:
+            run_by: not known
+            hosts: [api.subdomain.center]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "optional"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          submd:
+            run_by: not known
+            hosts: [api.sub.md]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "optional"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          threatcrowd:
+            run_by: not known
+            hosts: [ci-www.threatcrowd.org]
+            port: 80
+            clear_text: true
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          wayback:
+            run_by: the Internet Archive
+            hosts: [web.archive.org]
+            port: 80
+            clear_text: true
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
     agent-probe:
       lanes: [scout]
       class: recon

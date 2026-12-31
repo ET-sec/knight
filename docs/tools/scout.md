@@ -149,7 +149,7 @@ Knight's six nuclei templates for the platforms the agent probe names run in the
 
 **Why this one.** It queries many sources in one run and never sends traffic to the target. amass covers similar ground with more features and more setup.
 
-**Gate class.** `recon`. It is in the catalog as `proposed`, so the gate refuses it until it is promoted.
+**Gate class.** `recon`. It is in the catalog as `proposed`, in the `osint` lane, since it asks outside services about a name and never the target, so the gate refuses it until it is promoted. Which of those services may learn the name is a list in the signed scope ([osint.md](../osint.md#who-may-learn-the-clients-name)).
 
 ### dnsx
 

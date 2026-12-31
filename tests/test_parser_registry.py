@@ -750,6 +750,7 @@ def test_parse_record_field_still_reads_the_same_table():
 
 OSINT_NAMES = (
     "crtsh_json_v1",
+    "subfinder_jsonl_v1",
     "rdap_json_v1",
     "mail_posture_v1",
     "censys_host_v1",
@@ -764,7 +765,7 @@ def _named(kind):
     return sorted(name for name, entry in entries if entry.kind == kind)
 
 
-def test_the_registry_names_the_five_osint_parsers_with_kind_osint():
+def test_the_registry_names_each_osint_parser_with_kind_osint():
     from knight import osint_parse, parsers
 
     for name in OSINT_NAMES:
@@ -827,7 +828,7 @@ def test_an_osint_facts_call_refuses_a_tool_parser_and_the_sensor_parser_by_its_
 # then playwright_har_v1, then zap_websocket_v1, then agent_scan_inspect_v1, then falco_json_v1, then sqlmap_json_v1 and
 # ffuf_json_v1, and agent_platform_v1, then canary_plant_v1, then pyrit_attack_v1, then signin_v1, then confirm_v1, then api_map_v1,
 # then smugglex_json_v1, then wcvs_json_v1, then jwt_tool_v1, then jwt_offline_v1, then oidcflow_v1,
-# then directory_paths_v1, then re_identify_v1, then ghidra_json_v1, then rea_evidence_v1, then rea_pieces_v1.
+# then directory_paths_v1, then re_identify_v1, then ghidra_json_v1, then rea_evidence_v1, then rea_pieces_v1, then subfinder_jsonl_v1.
 
 # The parsers with a family so far, each with the file under tests/injection/corpus/ it names.
 FAMILIES = {
@@ -839,6 +840,7 @@ FAMILIES = {
     "replay_burst_v1": "responses",
     "garak_report_v1": "garak",
     "crtsh_json_v1": "crtsh",
+    "subfinder_jsonl_v1": "subfinder",
     "rdap_json_v1": "rdap",
     "mail_posture_v1": "mail_posture",
     "censys_host_v1": "hosts",
@@ -1667,6 +1669,10 @@ def _osint_fixture_results():
             ),
         ),
         (
+            "subfinder_jsonl_v1",
+            _osint_call("subfinder_jsonl_v1", b'{"host":"*.dev.example.com","input":"example.com","source":"certspotter"}\n', "example.com", "domain"),
+        ),
+        (
             "rdap_json_v1",
             _osint_call(
                 "rdap_json_v1",
@@ -1797,6 +1803,10 @@ def _osint_extra_results():
             ),
         ),
         (
+            "subfinder_jsonl_v1",
+            _osint_call("subfinder_jsonl_v1", b"", "example.com", "domain"),
+        ),
+        (
             "mail_posture_v1",
             _osint_call("mail_posture_v1", None, "example.com", answered={}),
         ),
@@ -1835,11 +1845,11 @@ def test_check_facts_accepts_what_each_osint_parser_returns_on_its_fixture():
         parsers.check_facts(name, parsed)
         # The result is plain JSON, so what JSON gives back passes too.
         parsers.check_facts(name, json.loads(json.dumps(parsed)))
-    # Written from the code: 76 fact keys over 10 fact kinds, and 27 count keys.
+    # Written from the code: 82 fact keys over 11 fact kinds, and 32 count keys.
     declared = [parsers.REGISTRY[name] for name in OSINT_NAMES]
-    assert sum(len(keys) for e in declared for keys in e.facts.values()) == 76
-    assert sum(len(e.facts) for e in declared) == 10
-    assert sum(len(e.counts) for e in declared) == 27
+    assert sum(len(keys) for e in declared for keys in e.facts.values()) == 82
+    assert sum(len(e.facts) for e in declared) == 11
+    assert sum(len(e.counts) for e in declared) == 32
     # A tool parser declares no facts, and check_facts refuses its name.
     assert all(
         not e.facts and not e.counts

@@ -1531,9 +1531,10 @@ def store_evidence(engagement: str, data: bytes) -> str:
     return records.store_stream(engagement, (data[at:at + evidence.CHUNK] for at in range(0, len(data), evidence.CHUNK)))
 
 
-def proxy_image(box: container.Backend, engagement: str, bound: str) -> str:
+def proxy_image(box: container.Backend, engagement: str, bound: str | None) -> str:
     """The egress proxy's image for a proxied call, built from Knight's own folder (binding.EGRESS_FOLDER) on the
-    backend's daemon and held to `bound`, the build ref the call's exec_sha256 names (images.ensure). Raises
+    backend's daemon and held to `bound`, the build ref the call's exec_sha256 names (images.ensure), or None for an open
+    source intelligence (OSINT) lookup, which has no such hash and runs the folder as it stands. Raises
     images.ImageError for a backend with no daemon of its own to build it on, and what images.ensure raises."""
     daemon = getattr(box, "daemon", None)
     if not isinstance(daemon, daemons.Daemon):
