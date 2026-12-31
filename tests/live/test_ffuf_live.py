@@ -11,7 +11,7 @@ that is not says so, no call sends more than the number its approval names, and 
 the wire are the wrapper's own count, all to the one address and port the gate approved. A call the wrapper refuses
 sends nothing, and still counts as a call that was started and failed: the gate had allowed it.
 
-Opt in with KNIGHT_LAB_TESTS=1, in CI's lab-7 job. The counting on the wire has a test of its own that needs no lab.
+Opt in with KNIGHT_LAB_TESTS=1, in CI's lab-5 job. The counting on the wire has a test of its own that needs no lab.
 """
 
 from __future__ import annotations

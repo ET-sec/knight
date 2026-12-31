@@ -36,7 +36,9 @@ from test_run_egress import exchanged
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests" / "fixtures"
 TARGET, PORT, ADDRESS = "juice-shop.lab.test", 3000, "172.18.0.2"
-LIMITS = {"loop_turns_max": 12, "loop_calls_max": 400, "loop_tool_seconds_max": 200_000, "loop_requests_max": 1_000_000}
+# The rate is above the default of 50 a second: nuclei sends its whole list four times here, once in the scan and once in each of the
+# three fresh calls that judge its match, some four minutes each at the default.
+LIMITS = {"requests_per_second_per_target": 200, "loop_turns_max": 12, "loop_calls_max": 400, "loop_tool_seconds_max": 200_000, "loop_requests_max": 1_000_000}
 
 live = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,

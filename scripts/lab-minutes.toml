@@ -29,6 +29,9 @@
 # In every other job it is a projection: the job builds the tools of its own files' [images] rows, each reckoned from its
 # seconds built alone on one machine, scaled to that average, with some 100 s for the base images. The first run gives the numbers.
 #
+# The installs of lab-2, lab-3, lab-4, lab-5 and lab-7 are of the first runs in which each job built its own images (52988178429, and 52985322569
+# for lab-7), with some 30 s for a tool that came to the job since; so are lab-4's modules, and nuclei's, the audit's and the two scanners'.
+#
 # The live step has a stop of its own, 2520 s after it starts, before the job's 45 minutes. On this run lab's used 2483 s.
 [source]
 run = "51794078655"
@@ -54,11 +57,11 @@ install_seconds = 1070.0
 
 [lab-2]
 setup_seconds = 62
-install_seconds = 335.0
+install_seconds = 325
 
 [lab-2.modules]
-"tests/test_audit.py" = 94.205
-"tests/test_dispatch.py" = 49.191
+"tests/test_audit.py" = 157.1
+"tests/test_dispatch.py" = 64.4
 "tests/test_tools.py" = 196.786
 "tests/live/test_m5_exit.py" = 477.713
 "tests/live/test_memory_record_live.py" = 11.865
@@ -72,7 +75,7 @@ install_seconds = 335.0
 
 [lab-3]
 setup_seconds = 63
-install_seconds = 400.0
+install_seconds = 425
 
 [lab-3.modules]
 "tests/test_m3b_exit.py" = 82.712
@@ -89,31 +92,31 @@ install_seconds = 400.0
 "tests/test_api_map_browser.py" = 6.754
 "tests/live/test_param_finder_live.py" = 43.202
 "tests/live/test_subfinder_live.py" = 15.0
-"tests/live/test_zap_policies_live.py" = 246.3
 "tests/live/test_zap_policies_waits_live.py" = 300.8
 
 [lab-4]
 setup_seconds = 65
-install_seconds = 400.0
+install_seconds = 240
 
 [lab-4.modules]
-"tests/test_zap.py" = 370.346
+"tests/test_zap.py" = 380.5
 # The seven below are read from the log of the later run, which printed no table for this job.
 "tests/live/test_run_live.py" = 33.0
-"tests/live/test_m5_brief_exit.py" = 80.0
-"tests/live/test_garak_scored_live.py" = 52.0
-"tests/live/test_m3b_retest.py" = 183.0
-"tests/live/test_zap_api_live.py" = 67.0
-"tests/live/test_m5_agents_live.py" = 119.0
-"tests/live/test_crash_points_live.py" = 117.0
-"tests/live/test_capture_live.py" = 113.465
-"tests/test_guard.py" = 60.735
-"tests/test_wrapper_live.py" = 71.814
-"tests/live/test_staging_faults_live.py" = 398.0
+"tests/live/test_m5_brief_exit.py" = 73.6
+"tests/live/test_garak_scored_live.py" = 47.8
+"tests/live/test_m3b_retest.py" = 121.9
+"tests/live/test_zap_api_live.py" = 57.4
+"tests/live/test_m5_agents_live.py" = 116.8
+"tests/live/test_crash_points_live.py" = 114.7
+"tests/live/test_capture_live.py" = 112.6
+"tests/test_guard.py" = 53.5
+"tests/test_wrapper_live.py" = 47.2
+"tests/live/test_staging_faults_live.py" = 376.7
+"tests/live/test_zap_policies_live.py" = 232.2
 
 [lab-5]
 setup_seconds = 31
-install_seconds = 350.0
+install_seconds = 190
 
 [lab-5.modules]
 "tests/live/test_browser_egress_live.py" = 317.509
@@ -122,7 +125,8 @@ install_seconds = 350.0
 "tests/live/test_stealth_live.py" = 157.552
 "tests/live/test_workflow_live.py" = 424.142
 "tests/live/test_seed_live.py" = 16.698
-"tests/live/test_smuggle_cache_https_live.py" = 618.6
+"tests/live/test_smuggle_cache_https_live.py" = 653.9
+"tests/live/test_ffuf_live.py" = 105.4
 
 # The sixth lab job. Its set-up is a projection, the largest of lab-2 to lab-5 (lab alone runs the
 # gVisor tests and the quickstart steps).
@@ -144,14 +148,14 @@ install_seconds = 780.0
 # The seventh lab job. Its set-up is a projection, lab-6's own, replaced with the measured number after its first run.
 [lab-7]
 setup_seconds = 65
-install_seconds = 485.0
+install_seconds = 455
 
 [lab-7.modules]
-"tests/live/test_smuggle_cache_live.py" = 480.739
+"tests/live/test_smuggle_cache_live.py" = 456.7
 # A projection: two runs of nuclei's whole list and one lab up. On the first run they were stopped after 461 s, before their end.
-"tests/live/test_nuclei_live.py" = 560.0
-"tests/live/test_loop_all_1_live.py" = 341.2
-"tests/live/test_ffuf_live.py" = 105.4
+"tests/live/test_nuclei_live.py" = 477.6
+# A projection: the loop meets nuclei's whole list four times, once in the scan and once in each of the three fresh calls that judge a match.
+"tests/live/test_loop_all_1_live.py" = 560.0
 "tests/live/test_grpcurl_live.py" = 45.4
 
 # The tools each live test file starts (tests/labimages.py): a job builds the ones its own files name and no other, and
