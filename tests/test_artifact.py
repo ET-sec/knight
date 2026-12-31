@@ -903,6 +903,15 @@ def test_the_confinement_rows_are_asked_before_any_docker_command(vm, monkeypatc
 
 
 @needs_opa
+def test_a_call_on_a_sealed_binary_passes_the_lab_range_check_and_reaches_its_tools_start(vm):
+    # Failed before: the check that refuses a client's address inside the lab's range (run.client_on_lab_refusal) read
+    # the call's target of every call, and a call on a binary has none, so every call of the re lane ended in a KeyError
+    # after the gate's yes, before its tool started.
+    result = vm.go()
+    assert result.status == "done" and len(vm.fake.tools) == 1, result.reasons
+
+
+@needs_opa
 def test_an_unstopped_artifact_call_spends_the_vm_and_its_start_is_left_to_a_person(vm):
     vm.fake.hang, vm.fake.kill_fails = (lambda run: True), "the daemon did not answer"
     result = vm.go()

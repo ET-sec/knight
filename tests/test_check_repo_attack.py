@@ -101,8 +101,9 @@ def test_the_shipped_profiles_pass():
     # The signed-in workflow map and its variant name the crawl's and T1078.001, and the swap's list what the swap names.
     # nuclei's detect is the infra lane's one profile, a scan that names T1595.002, as ZAP's baseline does.
     # The parameter finder's names T1595.003, a scan with a word list.
-    # re-identify's identify, Ghidra's export and REA's static (M7) are the profiles of lane re, which read a file and name no technique.
-    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 51
+    # re-identify's identify, Ghidra's export and REA's static and unpack (M7) are the profiles of lane re, which read a file and
+    # name no technique.
+    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 52
 
 
 def test_the_checker_and_the_loader_hold_one_pattern_and_one_cap():

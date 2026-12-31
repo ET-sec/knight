@@ -188,12 +188,11 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
         assert f"Exempt by name: no signer identity, pinned hash only. {named} {supply.EXEMPT_WORDS[tool]}; the install " \
                "checks this lock against the pins its build folder builds from" in found
         assert "Not installed yet" not in found and "License note" not in found
-    # Nobody agreed to invoke-atomic's install, and no call can use ghidra, re-identify and rea yet; no other block says the install
-    # leaves its tool out.
-    assert sorted(b.split(" ", 1)[0] for b in text.split("\n\n") if "Not installed yet" in b) == ["ghidra", "invoke-atomic", "re-identify", "rea"]
+    # Nobody agreed to invoke-atomic's install; ghidra, re-identify and rea are current (the maintainer's decision of
+    # 2026-12-31), so the install takes them, and no other block says the install leaves its tool out.
+    assert sorted(b.split(" ", 1)[0] for b in text.split("\n\n") if "Not installed yet" in b) == ["invoke-atomic"]
     for tool in ("ghidra", "re-identify", "rea"):
-        assert (f"  Not installed yet: no call can use {tool} yet, so this install leaves it out and fetches nothing for it; to install "
-                f"it all the same, run knight tools install --also {tool}") in block(text, tool) and "Exempt by name" not in block(text, tool)
+        assert "Not installed yet" not in block(text, tool) and "Exempt by name" in block(text, tool)
     assert "Artifact image: ghcr.io/zaproxy/zaproxy:2.17.1@sha256:" in block(text, "zap")
     assert "167876 bytes" in block(text, "scrapling")
     # Playwright's lock names both Linux wheels, and every tool with a trust row now
@@ -281,7 +280,7 @@ def test_re_identify_says_it_is_held_by_its_fingerprint_and_names_its_two_files(
         f"lief-{entry['version']}-cp312-abi3-manylinux_2_28_{machine}.whl" for machine in ("aarch64", "x86_64")]
     pinned = (Path(__file__).resolve().parents[1] / "containers/re-identify" / "requirements.txt").read_text(encoding="utf-8").splitlines()
     assert [line for line in pinned if line and not line.startswith((" ", "#"))] == [f"lief=={entry['version']} \\"]
-    found = block(supply.screen(also=("re-identify",)).text, "re-identify")
+    found = block(supply.screen().text, "re-identify")
     assert words in found and "Exempt by name" in found and "Not installed yet: " not in found
     assert supply.EXEMPT_WORDS["garak"] not in found and supply.EXEMPT_WORDS["zap"] not in found
 
@@ -290,7 +289,7 @@ def test_re_identify_says_it_is_held_by_its_fingerprint_and_names_its_two_files(
 # fingerprint, and the trust row's second source says that the image's build checks Gradle's signature.
 def test_ghidra_says_its_release_is_unsigned_and_that_the_build_checks_gradles_signature(no_install):
     words = f"installs by its fingerprint alone, {supply.ORDER}: Knight checks no signature on it"
-    found = block(supply.screen(also=("ghidra",)).text, "ghidra")
+    found = block(supply.screen().text, "ghidra")
     assert words in found and "Exempt by name" in found and "Not installed yet: " not in found
     assert supply._NO_SIGNATURE not in found
     for artifact in supply.read_lock("ghidra")["artifacts"]:

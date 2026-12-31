@@ -7581,7 +7581,7 @@ def _execute(
         try:
             box = container.backend(daemons.for_call(call["lane"], verified_scope))
             network = network_for(target, box)
-            client_on_lab = client_on_lab_refusal(call["target"], target, network, verified_scope, box)
+            client_on_lab = client_on_lab_refusal(call["target"], target, network, verified_scope, box) if target is not None else None
         except (RunError, daemons.DaemonError) as exc:
             # The backend or its daemon could not be reached or named: Knight's own, so no run credential counts it.
             return refuse([str(exc)], failure.INFRA_TRANSIENT)
