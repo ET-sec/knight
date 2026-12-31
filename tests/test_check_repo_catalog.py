@@ -2097,13 +2097,15 @@ def _bare_sqlmap(**keys):
 def test_a_web_exploit_tool_with_no_profiles_is_refused_once_it_can_run(check):
     # The gate classes a tool with no profiles map by the tool's own class (policy/gate.rego catalog_class), so a
     # proposed web exploit tool set to current is held to the same rule; the profile file it lacks is refused apart.
-    # No web exploit tool is proposed with no profiles map, so sqlmap stands in with its map
-    # taken away; it has no profile file.
+    # No web exploit tool is proposed with no profiles map, so sqlmap stands in with its map taken away. It has profile files,
+    # so burp, which has none, shows that refusal.
     errors = check(_bare_sqlmap(status="current"))
     refused = [e for e in errors if e.startswith("catalog: sqlmap is exploit class in lane web")]
     assert len(refused) == 1
     assert refused == [check.mod._web_exploit_unsigned("sqlmap", "")]
-    assert check(_bare_sqlmap(status="current", never_auto=["data_change"])) == [check.mod._no_profile("sqlmap", "web")]
+    held = check(_bare_sqlmap(status="current", never_auto=["data_change"]))
+    assert held and not [e for e in held if e.startswith("catalog: sqlmap is exploit class in lane web")], held
+    assert check.mod._no_profile("burp", "web") in check(lambda tools: tools["burp"].update(status="current"))
 
 
 def test_a_web_exploit_profile_named_with_a_reason_passes(check, monkeypatch):

@@ -1452,7 +1452,7 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
     assert not [tool for tool, row in rows.items() if supply.status_refusal(row, ROOT)] and "Today that is none of them." in scan
     assert supply.PROPOSED_AGREED == {}
     assert "(`PROPOSED_AGREED`): no tool needs one today" in install
-    assert "the file hashes invoke-atomic's, smugglex's and jwt_tool's Dockerfiles name on each `ADD --checksum` line" in scan
+    assert "the file hashes the Dockerfiles of invoke-atomic's, smugglex's and jwt_tool's graphql-cop and sqlmap name on each `ADD --checksum` line" in scan
     # LIEF signs its source tag, so its reason is never "publishes no signature".
     assert "Nothing that LIEF 1.0.0, re-identify's library, publishes signs a wheel (checked 2026-12-06)" in install
     assert "re-identify because nothing LIEF publishes signs a wheel" in scan

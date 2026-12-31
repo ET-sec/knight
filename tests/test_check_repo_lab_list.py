@@ -13,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import gitrepo
@@ -973,22 +974,33 @@ def test_the_real_lab_minutes_pass(lab_minutes):
     assert errors == [] and sorted(warnings) == REAL_LAB_WARNINGS, (errors, warnings)
 
 
+def _lab_at(total):
+    """An edit of the table that raises one module's seconds until lab's recorded total is `total`, whatever each row holds."""
+    def edit(text):
+        lab = tomllib.loads(text)["lab"]
+        module = "tests/injection/test_m2_exit.py"
+        more = total - lab["setup_seconds"] - lab["install_seconds"] - sum(lab["modules"].values())
+        assert more > 0, "lab stands over that total already"
+        return re.sub(rf'(?m)^"{re.escape(module)}" = [0-9.]+$', f'"{module}" = {lab["modules"][module] + more}', text, count=1)
+    return edit
+
+
 def test_a_lab_job_over_the_stop_line_is_an_error(lab_minutes):
     # One module's seconds are raised so lab's recorded total (1500 puts it at ~3329 s) passes the 2400 s stop line.
-    errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/injection/test_m2_exit.py" = 299.263', '"tests/injection/test_m2_exit.py" = 1500.0'))
+    errors, _ = lab_minutes.toml(_lab_at('"tests/injection/test_m2_exit.py" = 299.263', '"tests/injection/test_m2_exit.py" = 1500.0'))
     assert any("the lab job's recorded minutes total" in e and "stop line" in e for e in errors), errors
 
 
 def test_over_the_warning_line_is_a_warning_not_an_error(lab_minutes):
-    # 360 puts lab at ~2189 s, inside the 2160 to 2400 band (lab's recorded base is ~2128 s). It is chosen close to 2160 so that dropping
-    # setup_seconds (93) or install_seconds (950.5) from the total would fall below 2160: both are load-bearing in the check.
-    errors, warnings = lab_minutes.toml(lambda t: t.replace('"tests/injection/test_m2_exit.py" = 299.263', '"tests/injection/test_m2_exit.py" = 360.0'))
+    # 360 puts lab at ~2189 s, inside the 2160 to 2400 band (lab's recorded base is ~2128 s). It is chosen close to a check that dropping
+    # setup_seconds or install_seconds (950.5) from the total would fall below 2160: both are load-bearing in the check.
+    errors, warnings = lab_minutes.toml(_lab_at('"tests/injection/test_m2_exit.py" = 299.263', '"tests/injection/test_m2_exit.py" = 360.0'))
     assert any("the lab job's recorded minutes total" in w and "warning line" in w for w in warnings), (errors, warnings)
     assert not any("stop line" in e for e in errors), errors
 
 
 def test_a_row_missing_for_a_listed_module_is_an_error(lab_minutes):
-    errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_graph.py" = 20.873\n', ""))
+    errors, _ = lab_minutes.toml(lambda t: re.sub(r'(?m)^"tests/test_graph\.py" = [0-9.]+\n', "", t))
     assert any("no row for" in e and "tests/test_graph.py" in e for e in errors), errors
 
 
