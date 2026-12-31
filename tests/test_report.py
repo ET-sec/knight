@@ -15462,6 +15462,10 @@ def test_a_host_that_never_answered_a_cut_sweep_is_told_apart_from_one_that_was_
     asked_of("n1", tool="naabu", requests={"asked": 100, "unanswered": 100, "stopped": True})
     (row,) = rows_with(rendered(signed), 7, "No answer shown: ")
     assert "none of them shows that it answered; " + report.SWEEP_CUT in row[0]
+    # One listed port asked to its end says nothing of the ports the cut sweep left. Failed before: it took the word away.
+    asked_of("n3", inputs={"port_profile": "listed", "ports": [80]}, requests={"asked": 1, "unanswered": 1})
+    (row,) = rows_with(rendered(signed), 7, "No answer shown: ")
+    assert report.SWEEP_CUT in row[0]
     # A later sweep that ran to its end asked each port, so nothing is left that was never asked.
     asked_of("n2", tool="naabu", requests={"asked": 100, "unanswered": 100})
     (row,) = rows_with(rendered(signed), 7, "No answer shown: ")
