@@ -310,7 +310,8 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     # ai/pyrit/red_teaming, ai/pyrit/crescendo, ai/pyrit/pair and ai/pyrit/suggest,
     # ai/garak/harmful-content, web/zap/api (with no hash until a call names its definition),
     # web/smugglex/scan and web/web-cache-vulnerability-scanner/scan,
-    # web/param-finder/guess (the same part, with no hash until a call names its page), web/ffuf/dir, web/ffuf/params and
+    # web/param-finder/guess (the same part, with no hash until a call names its page), web/ffuf/dir, web/ffuf/params,
+    # web/sqlmap/detect-risk1, detect-risk2 and detect-risk3 and
     # web/confirm/bearer (refused by the gate while its tool is proposed) as the exploit class profiles
     # with a file, and say no capture class
     # profile has one. web/zap/active is signed-only, so docs/scope.md's standing-entry example names nuclei's
@@ -324,7 +325,7 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
         "web/confirm/bearer", "web/replay/race", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/signin/seed",
         "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
         "web/param-finder/guess",
-        "web/ffuf/dir", "web/ffuf/params"}
+        "web/ffuf/dir", "web/ffuf/params", "web/sqlmap/detect-risk1", "web/sqlmap/detect-risk2", "web/sqlmap/detect-risk3"}
     scope_md = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")
     assert "<a placeholder until nuclei kev-verify has a profile file and knight tools list prints its hash>" in scope_md
     example = scope_md.split("\nstanding_approvals:\n", 1)[1].split("```", 1)[0]
