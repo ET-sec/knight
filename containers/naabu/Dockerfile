@@ -18,7 +18,9 @@
 # fix lands the old version disappears, this build fails loudly, and the pin
 # is raised by hand (docs/tools/scout.md, "Built images and their pins").
 FROM golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS build
-RUN ["apk", "add", "--no-cache", "build-base=0.5-r4", "libpcap-dev=1.10.7-r0"]
+# nmap is here for one file of its package, the questions nmap asks a port to learn its service and version, which naabu reads.
+# No program of it reaches the image that runs.
+RUN ["apk", "add", "--no-cache", "build-base=0.5-r4", "libpcap-dev=1.10.7-r0", "nmap=7.99-r0"]
 WORKDIR /src
 COPY go.mod go.sum ./
 # The committed go.sum, kept aside so the step after the download can hold the image's go.sum to it.
@@ -53,6 +55,19 @@ WORKDIR /src/naabu
 RUN --network=none test "$(grep -rlF DefaultRateConnectScan . | grep '\.go$' | grep -v '_test\.go$' | sort | tr '\n' ' ')" = './pkg/runner/default.go ./pkg/runner/validate.go '
 WORKDIR /src/naabu/pkg/runner
 RUN --network=none test "$(grep -cF '} else if !privileges.IsPrivileged && !options.RateSet && options.Rate == DefaultRateSynScan {' validate.go)" -eq 1 && sed -e 's/} else if !privileges\.IsPrivileged && !options\.RateSet && options\.Rate == DefaultRateSynScan {/} else if false {/' validate.go > validate.go.new && mv validate.go.new validate.go && test "$(grep -cF '} else if false {' validate.go)" -eq 1 && ! grep -qF 'options.Rate == DefaultRateSynScan' validate.go
+# Three more mends, in knight.go beside this file, which says what each is for: a sweep cut at -max-runtime says so on standard
+# output, each connection of the service version engine takes its turn at the sweep's rate, and a UDP port gets each packet nmap's
+# file has for it in turn. The build fails unless each line
+# edited here stands exactly once, and unless the engine is made and its options are set in this one place, so a release that
+# opens such a connection another way is read before it ships.
+COPY knight.go ./
+RUN --network=none test "$(grep -cF 'gologger.Warning().Msgf("Max runtime %s reached, stopped sending probes: results are partial\n", d)' maxruntime.go)" -eq 1 && sed -i -e 's/gologger\.Warning()\.Msgf("Max runtime .*", d)/gologger.Silent().Msgf("%s", stoppedLine)/' maxruntime.go && test "$(grep -cF 'gologger.Silent().Msgf("%s", stoppedLine)' maxruntime.go)" -eq 1
+RUN --network=none test "$(grep -cF 'opts = append(opts, fingerprint.WithFastMode(r.options.ServiceVersionFast))' runner.go)" -eq 1 && test "$(grep -rlF 'fingerprint.New(' .. | grep '\.go$' | grep -v '_test\.go$')" = '../runner/runner.go' && test "$(grep -cF 'fingerprint.New(' runner.go)" -eq 1 && sed -i -e 's/opts = append(opts, fingerprint\.WithFastMode(r\.options\.ServiceVersionFast))/opts = append(opts, fingerprint.WithFastMode(r.options.ServiceVersionFast), fingerprint.WithDialer(r.pacedDial))/' runner.go && test "$(grep -cF 'fingerprint.WithDialer(r.pacedDial))' runner.go)" -eq 1
+RUN --network=none test "$(grep -cF 'r.scanner.SetUDPProbeProvider(udpProbeAdapter{db: db})' udp_probes.go)" -eq 1 && sed -i -e 's/r\.scanner\.SetUDPProbeProvider(udpProbeAdapter{db: db})/r.scanner.SetUDPProbeProvider(\&eachProbe{db: db, asked: map[int]int{}})/' udp_probes.go && test "$(grep -cF 'SetUDPProbeProvider(&eachProbe{db: db, asked: map[int]int{}})' udp_probes.go)" -eq 1
+# Without the questions of nmap's file naabu goes on as if none had been asked for, and says so in a warning that -silent hides.
+# These four lines end the run instead, so no call reads as one that asked.
+RUN --network=none test "$(grep -c 'gologger\.Warning()\.Msgf("could not .*, skipping -sV' runner.go)" -eq 2 && sed -i -e '/Msgf("could not .*, skipping -sV/s/gologger\.Warning()/gologger.Fatal()/' runner.go && test "$(grep -c 'gologger\.Fatal()\.Msgf("could not .*, skipping -sV' runner.go)" -eq 2
+RUN --network=none test "$(grep -c 'gologger\.Warning()\.Msgf("could not .*-uP' udp_probes.go)" -eq 2 && sed -i -e '/Msgf("could not .*-uP/s/gologger\.Warning()/gologger.Fatal()/' udp_probes.go && test "$(grep -c 'gologger\.Fatal()\.Msgf("could not .*-uP' udp_probes.go)" -eq 2
 # A replace in the image's copy of go.mod points the build at the patched
 # copy; this folder's go.mod and go.sum stay as committed, and every other
 # module is still checked against go.sum. (A Go workspace would not do: it
@@ -80,6 +95,13 @@ RUN --network=none ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "/out/kn
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libcrypto3=3.5.10-r0", "libssl3=3.5.10-r0", "zlib=1.4-r0"]
 COPY --from=build --chmod=0555 /out/naabu /usr/local/bin/naabu
+# The folder is made first: a COPY that makes one gives it the file's own mode, and a folder of mode 0444 lets nobody but root
+# in. The user naabu runs as then reads the file here, while the image still has a program to read it with.
+RUN --network=none ["mkdir", "-m", "0755", "/usr/share/nmap"]
+COPY --from=build --chmod=0444 /usr/share/nmap/nmap-service-probes /usr/share/nmap/nmap-service-probes
+USER 65534:65534
+RUN --network=none ["test", "-r", "/usr/share/nmap/nmap-service-probes"]
+USER 0:0
 COPY --from=wrapper --chmod=0555 /out/knight-wrapper /usr/local/bin/knight-wrapper
 # No shell and no package manager at run time: Knight starts the binary
 # directly, so busybox (/bin/sh), apk and its helpers are removed last.

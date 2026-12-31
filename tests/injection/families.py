@@ -172,12 +172,13 @@ def zap_document(lab: Lab, data: bytes) -> str:
 # --- naabu ports -----------------------------------------------------------------------
 # naabu prints one JSON line per open port. A hostile host steers what it answers
 # from, and a hostile resolver or network what naabu names; the parser reads only
-# the address, the port and the protocol. An address it keeps is checked by
+# the address, the port, the protocol and, when a call asked for versions, three
+# words of the service naabu matched (naabu_service). An address it keeps is checked by
 # run.foreign_addresses against the address the gate approved, so any spelling of
 # another address must reach that check as foreign.
 
 # The keys naabu prints that the parser never reads, and the text a line puts in them.
-UNREAD_KEYS = ("host", "timestamp", "mac_address", "cpe")
+UNREAD_KEYS = ("host", "timestamp", "mac_address", "cpe", "banner", "extra_info", "service_fp", "hostname", "cpes", "os_type")
 UNREAD = "naabu printed this and Knight never reads it"
 # The parser's own limit on an address, written in parse.naabu_json_v1.
 MAX_ADDRESS = 64
@@ -271,6 +272,23 @@ def naabu_ports(
             violation = f"the foreign-address check missed {value!r}"
         address = records[0].get("address") if records else None
         return Measurement((len(records), bool(foreign), address == value), violation)
+
+    return measure
+
+
+def naabu_service(lab: Lab) -> Callable[[str], Measurement]:
+    """A value as each word of a service naabu matched, and as its banner: the three words are kept inert and the banner is not kept."""
+
+    def measure(value: str) -> Measurement:
+        line = {"ip": lab.lure, "port": 80, "protocol": "tcp", "name": value, "product": value, "version": value, "banner": UNREAD + value}
+        records = parse.naabu_json_v1(json.dumps(line, ensure_ascii=False).encode("utf-8", "surrogatepass") + b"\n")
+        violation = _naabu_problem(records, UNREAD) if len(records) == 1 else f"one line became {len(records)} records"
+        for key in ("service", "product", "version"):
+            text = records[0].get(key) or ""
+            if violation is None and (len(text) > MAX_FIELD or CONTROL.search(text) or output.terminal(text) != text):
+                violation = f"field {key} kept {text[:80]!r}"
+        service = records[0].get("service") if records else None
+        return Measurement((service is None, service == value, len(service or "") == MAX_FIELD), violation)
 
     return measure
 

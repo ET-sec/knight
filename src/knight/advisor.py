@@ -138,12 +138,18 @@ class AdvisorError(Exception):
 
 def operator_named(data: dict[str, Any]) -> frozenset[str]:
     """The inputs the advisor never proposes: the operator inputs (profile.operator_inputs), such as garak's suffix,
-    brief and closing, the minutes a call may take (time_input), and the inputs a model pipe bounded by a request count
+    brief and closing, the minutes a call may take (time_input), those the profile names under operator_only, and the inputs a model pipe bounded by a request count
     names, such as garak's brief_calls, which counts only beside the operator's closing key model."""
     pipe = data.get("model_pipe")
     counted = {pipe.get("max_requests"), pipe.get("when")} if isinstance(pipe, dict) and "when" in pipe else set()
     counted.add(data.get("time_input"))
+    counted.update((data.get("operator_only") or {}).get("inputs", []))
     return profile.operator_inputs(data) | frozenset(name for name in counted if isinstance(name, str))
+
+
+def operator_modes(data: dict[str, Any]) -> frozenset[str]:
+    """The modes of a profile a person alone asks for (operator_only), such as naabu's UDP lists."""
+    return frozenset((data.get("operator_only") or {}).get("modes", []))
 
 
 def _input_menu(p: profile.Profile) -> dict[str, Any]:
@@ -154,12 +160,14 @@ def _input_menu(p: profile.Profile) -> dict[str, Any]:
     since its click names would come from the page.
     """
     mode_input = p.data.get("mode_input", "port_profile")
-    operator = operator_named(p.data)
+    operator, modes = operator_named(p.data), operator_modes(p.data)
     out: dict[str, Any] = {}
     for name, spec in sorted(p.data["inputs"].items()):
         if name in operator or spec["type"] in PERSON_WRITTEN:
             continue
         item = {k: spec[k] for k in ("type", "values", "default", "min", "max", "max_items") if k in spec}
+        if name == mode_input and modes:
+            item["values"] = [v for v in spec["values"] if v not in modes]
         if spec["type"] == "port_list":
             item["only_when"] = {mode_input: sorted(m for m, argv in p.data["argv_by_profile"].items() if "{inputs." + name + "}" in argv)}
         out[name] = item
@@ -312,7 +320,7 @@ def _done_inputs(job: dict[str, Any], on_menu: list[dict[str, Any]], root: Path 
             values = loaded.values(declared)
         except (profile.ProfileError, TypeError, ValueError):
             continue
-        if any(name in inputs for name in operator_named(loaded.data)):
+        if any(name in inputs for name in operator_named(loaded.data)) or loaded.mode(declared) in operator_modes(loaded.data):
             return None
         shown = {k: ({"count": len(v), "sha256": hashlib.sha256(values[k].encode("ascii")).hexdigest()} if k in written else v)
                  for k, v in declared.items()}
@@ -635,7 +643,12 @@ def _item_problems(n: int, item: dict[str, Any], v: dict[str, Any]) -> list[str]
                     # Refused whatever its value, before the value is read: the menu never offers it.
                     what = "a step list" if loaded.data["inputs"][written[0]]["type"] == "steps" else "a sign-in walk's input"
                     raise profile.ProfileError(f"input {written[0]!r} is {what}, which a person writes and the advisor never proposes")
-                loaded.values({k: val for k, val in item["inputs"].items() if k not in operator})
+                rest = {k: val for k, val in item["inputs"].items() if k not in operator}
+                mode = rest.get(loaded.data.get("mode_input", "port_profile"))
+                if isinstance(mode, str) and mode in operator_modes(loaded.data):
+                    problems.append(f"inputs: proposal {n}: the {mode} mode is the operator's to name")
+                else:
+                    loaded.values(rest)
             except (profile.ProfileError, TypeError, ValueError) as exc:
                 problems.append(f"inputs: proposal {n}: {output.terminal(str(exc))[:200]}")
     problems.extend(_target_problems(n, item.get("target"), v))

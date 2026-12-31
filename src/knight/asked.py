@@ -156,6 +156,21 @@ def alike(body: dict[str, Any]) -> str | None:
     return given.get("alike") if isinstance(given, dict) and held(body)[1] is not None else None
 
 
+def sweep_cut(body: dict[str, Any]) -> bool:
+    """Whether a port sweep was cut at the time its call gave it (parse.NAABU_STOPPED), so that a port with no answer may never have been
+    asked. A cut sweep in which every port answered left nothing open."""
+    _says, given = _told(body)
+    pair = held(body)[1]
+    return isinstance(given, dict) and given.get("stopped") is True and pair is not None and pair["unanswered"] > 0
+
+
+def of_udp(body: dict[str, Any]) -> bool:
+    """Whether a port sweep asked UDP ports: one of naabu's two modes for them, whose names no other tool has."""
+    call = body.get("call")
+    given = call.get("inputs") if isinstance(call, dict) else None
+    return isinstance(given, dict) and given.get("port_profile") in ("udp_common", "udp_listed")
+
+
 def held_back(body: dict[str, Any]) -> dict[str, int]:
     """How many of the cache scanner's requests Knight's own proxy refused, by the proxy's word for why, those with none left out
     (containers/wcvs/cache.py REASONS): the proxy holds the scan to one page, one host name and one cache entry, so what a refused one

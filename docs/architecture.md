@@ -249,7 +249,7 @@ The attacking web scans and the browser run in `knight-net`, a virtual machine o
 | Linux x86_64 / arm64 | Docker | Every lane with a tool that runs, but for the attacking web scans and the browser. Docker Engine 26 or later, with `runc` as its default runtime, as Docker sets it. On an older Docker Engine a lab hostname is refused before any claim and a target runs only by its address. No tool runs on Podman as it comes: its usual runtime is `crun`, and Knight ends every call under a default runtime other than `runc` before the tool starts ([known-gaps.md](engineering/known-gaps.md#known-gaps)). |
 | macOS (Apple Silicon, Intel) | Docker Desktop, OrbStack or Colima | Containers run in a virtual machine. `knight-net`, where the attacking web tools and the browser run, and `knight-re` are two more, made with Lima on Apple silicon |
 
-On every platform the port scans open ordinary TCP connections. Knight has no synchronize packet (SYN) scan, no UDP scan and no guess at the operating system. The automatic tests run on Linux.
+On every platform the port scans open ordinary TCP connections. Knight has no synchronize packet (SYN) scan and no guess at the operating system. naabu asks UDP ports over ordinary sockets when a person asks for it. The automatic tests run on Linux.
 
 ## 13. Engagement lifecycle
 

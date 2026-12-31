@@ -170,7 +170,7 @@ catalog:
       license: MIT
       upstream: https://github.com/projectdiscovery/naabu
       last_reviewed: 2026-10-16
-      notes: open port discovery only, as a TCP connect scan; the planner hands the ports it finds to nmap for service detection, so the scout lane does not rest on nmap alone (docs/tools/scout.md)
+      notes: open port discovery, as a TCP connect scan, and over UDP and with service versions when a person asks for it; the planner hands the ports it finds to nmap for service detection, so the scout lane does not rest on nmap alone (docs/tools/scout.md)
     zap:
       lanes: [web]
       class: scan

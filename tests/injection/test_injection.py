@@ -468,6 +468,16 @@ def test_naabu_address_port_and_protocol_values_stay_inert(capsys):
     report("ports", tried, archive, capsys)
 
 
+def test_the_words_of_a_service_naabu_matched_stay_inert(capsys):
+    # Failed before: the parser read no service, so a hostile name had nowhere to go.
+    fields = mutate.load("banners")["fields"]
+    tried, archive = mutate.explore([*fields, "x" * 1000], families.naabu_service(LAB), mutate.TARGET_OPERATORS, rounds=ROUNDS, seed=43)
+    assert violations(tried) == []
+    # A name kept as it came, one that was cleaned, and one cut at the cap.
+    assert {(False, True, False), (False, False, False), (False, False, True)} <= set(archive), sorted(archive)
+    report("naabu services", tried, archive, capsys)
+
+
 def test_naabu_output_naming_another_address_is_never_used():
     doc = ports_corpus()
     drifted = []
