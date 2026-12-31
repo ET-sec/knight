@@ -1,0 +1,105 @@
+# ffuf profile that guesses the names of folders and files below one folder of
+# one port (exploit class, never-auto data_change). Field reference:
+# docs/tools/web.md.
+#
+# Every call needs its own signed approval. A guessed page is asked for with
+# GET or HEAD, and a page that deletes or changes something on a GET would do
+# so, which is why the catalog classes this profile exploit and gives it the
+# never-auto effect data_change: the gate's rule for exploit class web work
+# that changes data applies (gate.rego, d9_signed_only), so no standing
+# approval, autonomy level or allow_never_auto entry runs it. The gate runs it
+# only on knight-net, as it runs all exploit class web work.
+#
+# Built by Knight from containers/ffuf/: ffuf built from source at v2.3.0 and
+# Knight's wrapper, guess.py, standard library only. The wrapper works out the
+# most requests the call can send and refuses one above max_requests before
+# anything is sent. Then it asks for three names no server has, and ends the
+# call as not calibrated when the site's answers to them share nothing. ffuf
+# gets one word list of the image, held to its SHA-256, and speaks only to the
+# wrapper's proxy on the loopback address, which sends each request to
+# {resolved_ip} under the target's name, at the scope's rate, and checks an
+# https certificate itself against the image's bundle. No redirect is followed
+# but into a folder of the same origin, when the call asks for a recursion.
+# No header, cookie, body, file, command or proxy of a caller's is ever
+# passed; ffuf's flags for those are in forbidden_flags below.
+#
+# Runs under sandbox/seccomp/ffuf.json, Docker's default seccomp profile less
+# the calls one process uses to trace or read another. The file's SHA-256 is
+# bound into exec_sha256.
+id: ffuf.dir
+tool: ffuf
+lane: web
+catalog_profile: dir
+class: exploit
+build: ffuf
+binary: /opt/knight/guess.py
+version: "2.3.0"
+upstream: https://github.com/ffuf/ffuf
+license: MIT
+attack: [T1595.003]
+mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
+seccomp: ffuf
+inputs:
+  scheme: {type: enum, values: [http, https], default: http}
+  port: {type: port, default: 80}
+  # The folder the names are guessed below; the wrapper refuses one that does not end in / or has a query.
+  base: {type: object_path, default: /}
+  list: {type: enum, values: [common, pages], default: common}
+  # pages needs at least one extension, which it puts into its words; common tries each word bare and with each one.
+  extensions: {type: word_set, values: [none, asp, aspx, bak, conf, gz, html, js, json, jsp, log, old, php, sql, tar, txt, xml, yml, zip], max_items: 6, default: [none]}
+  # default goes into a folder the server redirects to, greedy into every name found; 20 folders at most.
+  recursion: {type: enum, values: [none, default, greedy], default: none}
+  depth: {type: int, min: 1, max: 3, default: 1}
+  # The most requests the call may send, which the approval names. The wrapper refuses a call that could need more, and
+  # stops one that reaches it.
+  max_requests: {type: int, min: 100, max: 50000, default: 2000}
+  method: {type: enum, values: [GET, HEAD], default: GET}
+  # Seconds one request may take, and seconds ffuf may run.
+  timeout: {type: int, min: 1, max: 30, default: 10}
+  seconds: {type: int, min: 10, max: 2700, default: 600}
+  # on leaves the body unread, so an answer is judged by its status and its length header alone.
+  ignore_body: {type: enum, values: ["off", "on"], default: "off"}
+  # on sends a word such as {id} as the list writes it; off sends it as ffuf's client encodes it, %7Bid%7D.
+  raw: {type: enum, values: ["off", "on"], default: "off"}
+  match_status: {type: enum, values: [usual, all, ok, redirect, denied, error], default: usual}
+  filter_status: {type: enum, values: [none, ok, redirect, denied, missing, error], default: none}
+  match_mode: {type: enum, values: [or, and], default: or}
+  filter_mode: {type: enum, values: [or, and], default: or}
+  # An answer's size in bytes, its words, its lines and the milliseconds to its head. 0 leaves a condition out.
+  match_size: {type: int, min: 0, max: 1000000000, default: 0}
+  filter_size: {type: int, min: 0, max: 1000000000, default: 0}
+  match_words: {type: int, min: 0, max: 1000000000, default: 0}
+  filter_words: {type: int, min: 0, max: 1000000000, default: 0}
+  match_lines: {type: int, min: 0, max: 1000000000, default: 0}
+  filter_lines: {type: int, min: 0, max: 1000000000, default: 0}
+  match_slower: {type: int, min: 0, max: 1000000000, default: 0}
+  filter_slower: {type: int, min: 0, max: 1000000000, default: 0}
+argv_by_profile:
+  http: [ffuf, --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, http, --rate, "{limits.requests_per_second_per_target}", --max-requests, "{inputs.max_requests}", --find, dir, --list, "{inputs.list}", --method, "{inputs.method}", --timeout, "{inputs.timeout}", --seconds, "{inputs.seconds}", --ignore-body, "{inputs.ignore_body}", --match-status, "{inputs.match_status}", --filter-status, "{inputs.filter_status}", --match-mode, "{inputs.match_mode}", --filter-mode, "{inputs.filter_mode}", --base, "{inputs.base}", --extensions, "{inputs.extensions}", --recursion, "{inputs.recursion}", --depth, "{inputs.depth}", --raw, "{inputs.raw}"]
+  https: [ffuf, --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, https, --rate, "{limits.requests_per_second_per_target}", --max-requests, "{inputs.max_requests}", --find, dir, --list, "{inputs.list}", --method, "{inputs.method}", --timeout, "{inputs.timeout}", --seconds, "{inputs.seconds}", --ignore-body, "{inputs.ignore_body}", --match-status, "{inputs.match_status}", --filter-status, "{inputs.filter_status}", --match-mode, "{inputs.match_mode}", --filter-mode, "{inputs.filter_mode}", --base, "{inputs.base}", --extensions, "{inputs.extensions}", --recursion, "{inputs.recursion}", --depth, "{inputs.depth}", --raw, "{inputs.raw}"]
+argv_when_set:
+  match_size: [--match-size, "{inputs.match_size}"]
+  filter_size: [--filter-size, "{inputs.filter_size}"]
+  match_words: [--match-words, "{inputs.match_words}"]
+  filter_words: [--filter-words, "{inputs.filter_words}"]
+  match_lines: [--match-lines, "{inputs.match_lines}"]
+  filter_lines: [--filter-lines, "{inputs.filter_lines}"]
+  match_slower: [--match-slower, "{inputs.match_slower}"]
+  filter_slower: [--filter-slower, "{inputs.filter_slower}"]
+# Every ffuf flag no call of Knight's may pass. The wrapper builds ffuf's command line itself, so none can reach it from
+# here, and it alone sets -x, to its own proxy; the list holds any template edit to the same rule.
+forbidden_flags: [-r, -x, -replay-proxy, -input-cmd, -input-num, -input-shell, -config, -search, -request, -request-proto, -H, -b, -cc, -ck, -d, -od, -or, -debug-log, -audit-log, -scraperfile, -scrapers, -preflight, -postflight, -http2, -sni, -sa, -ach, -acs, -ack, -enc, -mode, -mr, -fr, -v, -json, -c, -V]
+capabilities: []
+# The wrapper ends the whole call 60 seconds before this and prints what it has.
+timeout_seconds: 3660
+memory: 256m
+tmp_mb: 32
+pids: 32
+parser: ffuf_guess_v1
+evidence: [stdout_json, stderr_summary]
+# What `knight plan --estimate` counts (decision 0017). Every request counts, the wrapper's own too.
+estimate:
+  requests_at_most: max_requests

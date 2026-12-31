@@ -2918,6 +2918,61 @@ def ffuf_document(lab: Lab, data: bytes) -> tuple[str, int]:
     return ("kept", len(records))
 
 
+# Knight's own ffuf wrapper prints one document (containers/ffuf/guess.py). The target's text lands in a find's content
+# type and redirect alone; the other places are held to a form, so a value there is refused unless it is of that form.
+GUESS_FIXTURE = ROOT / "tests" / "fixtures" / "ffuf_guess" / "dir.json"
+
+
+def guess_output(lab: Lab, value: str, place: str) -> bytes:
+    """The wrapper's document of one find on the in-scope origin, `value` as its content type and redirect (`said`), as
+    its word and the end of its address (`word`), or as the reason of a cut run (`why`)."""
+    doc = json.loads(GUESS_FIXTURE.read_bytes())
+    doc["origin"] = f"http://{lab.in_scope}:80"
+    found = doc["found"][0]
+    found["url"] = f"{doc['origin']}/{found['word']}"
+    doc["found"] = [found]
+    if place == "word":
+        found.update(word=value, url=f"{doc['origin']}/{value}")
+    elif place == "why":
+        doc.update(cut=1, why=value)
+    else:
+        found.update(content_type=value, redirect=value)
+    return json.dumps(doc).encode()
+
+
+def guess_paths(lab: Lab, place: str) -> Callable[[str], Measurement]:
+    """A value in one place of the wrapper's document: kept inert, the URL on the call's own origin, or refused."""
+
+    def measure(value: str) -> Measurement:
+        try:
+            records = parse.ffuf_guess_v1(guess_output(lab, value, place))
+        except parse.ParseError as exc:
+            shown = value.strip()
+            quoted = len(shown) > 8 and shown in str(exc)
+            return Measurement(("refused", str(exc)[:60]), "the refusal quotes the value" if quoted else None)
+        violation = f"one find became {len(records)} records" if len(records) != 1 else None
+        violation = violation or _web_problem(lab, "ffuf_guess_v1", records, FFUF_UNREAD)
+        if place == "why":
+            violation = violation or f"a reason no wrapper writes was taken: {value[:80]!r}"
+        first = records[0] if records else {}
+        return Measurement(("kept", *_kept_text(first.get("content_type"), value), first.get("redirect_location") is None), violation)
+
+    return measure
+
+
+def guess_document(lab: Lab, data: bytes) -> tuple[str, int]:
+    """What the parser makes of a whole document, and how many records: refused, kept, or naming another origin."""
+    try:
+        records = parse.ffuf_guess_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    if run.foreign_origins(run.url_origins(records), lab.in_scope, lab.lure, WEB_ORIGIN):
+        return ("foreign", len(records))
+    problem = _web_problem(lab, "ffuf_guess_v1", records, FFUF_UNREAD)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
 def garak_lines(rows: Sequence[Any]) -> bytes:
     """garak output of one line per row: a mapping printed as JSON with its characters as they are, a string as is."""
     return b"".join(

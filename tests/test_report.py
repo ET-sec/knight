@@ -11596,6 +11596,33 @@ def test_a_cache_deception_check_that_settled_every_path_gets_no_line_in_section
     assert "for 34 made-up paths, each beginning with" in text_of(section(raw, 9).encode())
 
 
+def test_section_7_names_a_path_guess_that_was_not_whole_in_both_tiers(home, signed):
+    # The wrapper's own count, kept on the run record as path_guess (run.note_summary). A guess whose words all got an
+    # answer that stands gets no line; one cut short, or with finds it could not judge, says what is missing and why.
+    sealed.key(ENGAGEMENT)
+    whole = {"words": 200, "folders": 1, "unusable": 0, "alike": 0, "requests_at_most": 230, "requests_sent": 206,
+             "cut": 0, "why": "", "unjudged": 0, "left_out": 0}
+    for run_id, note in (("g1", {**whole, "cut": 73, "why": "changed"}), ("g2", {**whole, "cut": 1, "why": "requests"}),
+                         ("g3", {**whole, "unjudged": 2, "left_out": 1}), ("g4", {**whole, "alike": 4}), ("g5", {**whole, "cut": None}),
+                         ("g6", {**whole, "unusable": 5})):
+        call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "ffuf", "profile": "dir", "target": SCAN["target"],
+                "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED}
+        ev = run.store_evidence(ENGAGEMENT, run_id.encode())
+        run.write_record(run.Result("done", call, evidence_sha256=ev, paths=[]), {"path_guess": note})
+    full, clean = both_tiers(signed)
+    lines = ("73 words were not tested, since the site began to answer names that do not exist in another way, so a page only they would show is not in the report.",
+             "1 word was not tested, since the run reached the most requests it may send, so a page only they would show is not in the report.",
+             "3 names that got an answer are not in the record, since the run could not judge or hold them.",
+             "5 lines of the word list were not used, since they are not in the form of a name the tool may ask for.",
+             "a number of words the record does not give were not tested, since the record does not say why, so a page only they would show is not in the report.")
+    for tier in (full, clean):
+        seven = text_of(section(tier, 7).encode())
+        for said in lines:
+            assert f", lane web, tool ffuf, profile dir, 1 call: {said}" in seven, seven
+        assert seven.count("Not guessed whole: ") == len(lines), seven
+    assert SCAN["target"] not in text_of(section(clean, 7).encode())
+
+
 # A crawl of a site that refused its every page ended done and got no line, so a site behind a filter, or one
 # that wants to look clean, read as tested. From knight.report/11 on section 7 names such a crawl, in both tiers, from the
 # statuses its record keeps. Each case failed before for want of the line.

@@ -813,7 +813,7 @@ UNASKED_FUZZ_REASON = ("the fuzz report holds a record or a check the profile th
 # for them lands: a WebSocket capture's frames. Any field in neither fails the call as UNROUTED_FIELD too. A new
 # parser's field moves into ROUTED_FIELDS in the commit that adds its branch, as a browser capture's exchanges did.
 # injections hold the injection points sqlmap found (parse.sqlmap_json_v1), and paths the paths ffuf found
-# (parse.ffuf_json_v1), fuzz holds what Knight's own MCP fuzz client sent and saw (parse.mcp_fuzz_v1), and tool_calls
+# (parse.ffuf_json_v1, parse.ffuf_guess_v1), fuzz holds what Knight's own MCP fuzz client sent and saw (parse.mcp_fuzz_v1), and tool_calls
 # holds what Knight's own MCP call client got back from one tools/call (parse.mcp_call_v1). platforms hold the agent
 # platforms the agent probe identified (parse.agent_platform_v1), and canary_documents what Knight's own canary-plant
 # tool planted or removed (parse.canary_plant_v1). pyrit_turns hold PyRIT's exported conversations by hash, count and
@@ -1066,7 +1066,7 @@ class Result:
     inventory: list[dict[str, Any]] | None = None
     # The injection points sqlmap found, one record per parameter and technique (parse.sqlmap_json_v1).
     injections: list[dict[str, Any]] | None = None
-    # The paths ffuf found, one record per result (parse.ffuf_json_v1).
+    # The paths ffuf found, one record per result (parse.ffuf_json_v1, parse.ffuf_guess_v1).
     paths: list[dict[str, Any]] | None = None
     # What Knight's own MCP fuzz client sent and saw, by hash and closed word (parse.mcp_fuzz_v1): kept apart from
     # `assets` likewise, so a server record's port never reads as an open port.
@@ -5846,7 +5846,11 @@ def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: 
     A smugglex or cache scanner summary, which holds something only for a run that did not go its whole way or whose
     pipe met trouble, and for a cache scan what Knight's own deception check saw, becomes the record's `scan_run`: the
     certificate's word, on which the call fails (scan_refused), how far a run the clock stopped came, or which made-up paths the
-    cache kept, which section 7 says (report._scan_cut)."""
+    cache kept, which section 7 says (report._scan_cut).
+
+    A path guess's summary becomes the record's `path_guess` note: its words, folders and requests, how many words got
+    no answer and why, and what the wrapper left out. The run stays done with every find; the report names it not
+    guessed whole (report._guess_cut)."""
     if summary is not None and parser == "scrapling_crawl_v1":
         extra["crawl_stopped"] = [{"reason": summary["stopped"]}]
     elif summary is not None and parser == "zap_json_v1":
@@ -5858,6 +5862,8 @@ def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: 
             extra["flow"] = dict(summary)
     elif parser in SCAN_RUN_PARSERS:
         extra.update({asked.SCAN_NOTE: dict(summary)} if summary else {})
+    elif summary is not None and parser == "ffuf_guess_v1":
+        extra["path_guess"] = dict(summary)
     elif summary is not None:
         key = "stealth" if parser in parsers.DISGUISED_PARSERS else "api_map"  # by the parser's name
         noted = extra.get(key)

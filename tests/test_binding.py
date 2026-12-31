@@ -716,7 +716,7 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 WRAPPER_MOVES ={"ai/canary-plant/plant", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "osint/subfinder", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/playwright/browse", "web/replay/active", "web/replay/race", "web/replay/request", "web/replay/send",
                  "web/scrapling/fetch", "web/signin/account", "web/signin/seed", "web/signin/swap", "web/signin/swaplist", "web/signin/upgrade", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/zap/active", "web/zap/api", "web/zap/baseline", "web/confirm/bearer",
                  "web/api-map/static", "web/api-map/browser", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant", "infra/nuclei/detect",
-                 "web/param-finder/guess", "re/re-identify/identify", "re/ghidra/export", "re/rea/static", "re/rea/unpack",
+                 "web/param-finder/guess", "re/re-identify/identify", "re/ghidra/export", "re/rea/static", "re/rea/unpack", "web/ffuf/dir", "web/ffuf/params",
                  "scout/nmap-scripts/look", "scout/nmap-scripts/chosen", "scout/nmap-scripts/fragile", "web/graphql-cop/checks",
                  "web/sqlmap/detect-risk1", "web/sqlmap/detect-risk2", "web/sqlmap/detect-risk3"}
 
@@ -861,7 +861,7 @@ def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root)
     # the cache scanner's scans are the shipped profiles that name one. The API scan runs the active
     # scan's image under its file, so an edit to ZAP's seccomp file moves those two golden rows and no other. The sign-in
     # tool's seed profile names its own, and api-map's browser
-    # names browser.json, as browse does, and so does the disguised crawl. The parameter finder names its own.
+    # names browser.json, as browse does, and so does the disguised crawl. The parameter finder names its own. ffuf's two profiles share ffuf.json.
     recorded = golden_rows()
     named = {golden_key(*call) for call in runnable() if "seccomp_sha256" in binding.members(*call, inputs_for(*call))}
     assert named == {"ai/canary-plant/plant", "ai/canary-plant/remove", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active",
@@ -869,7 +869,7 @@ def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root)
                      "ai/pyrit/suggest", "ai/garak/harmful-content", "web/confirm/bearer",
                      "web/playwright/browse", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/signin/seed",
                      "web/api-map/browser", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant", "infra/nuclei/detect",
-                     "web/param-finder/guess"}
+                     "web/param-finder/guess", "web/ffuf/dir", "web/ffuf/params"}
     assert every_hash(root) == recorded
     append(root / "sandbox/seccomp" / "zap-active.json", "\n")
     edited = every_hash(root)

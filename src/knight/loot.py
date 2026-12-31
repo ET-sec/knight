@@ -71,6 +71,7 @@ FIELDS: dict[str, dict[str, int]] = {
     # parse._said_url reads them at.
     "sqlmap_json_v1": {"url": parse.MAX_URL, "payload": parse.MAX_FIELD},
     "ffuf_json_v1": {"url": parse.MAX_URL, "redirect_location": parse.MAX_URL},
+    "ffuf_guess_v1": {"url": parse.MAX_URL, "redirect_location": parse.MAX_URL},
     # The static API mapper's candidates: the script's path, which a crawl took from a page's script tag and which can
     # carry a session value (`;jsessionid=`, `?token=`), and the endpoint's template, which a script can hard-code a
     # token in. Both get the kind alone, at the parser's cap. A

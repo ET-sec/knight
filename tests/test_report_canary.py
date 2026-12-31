@@ -466,8 +466,10 @@ def _lane_sources(row):
 # The canary's record for each parser it runs: the run id it keeps the parser's output under.
 # replay_burst_v1 fills the field replay_v1 fills, with records of the same shape, so the canary's replay
 # record v1 plants the field the report reads for it.
+# ffuf_guess_v1 fills the field ffuf_json_v1 fills, with records of the same shape and a time, so the canary's ffuf
+# record ff1 plants the field for it.
 CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1": "n1", "naabu_json_v1": "n2", "replay_v1": "v1", "replay_burst_v1": "v1",
-                  "garak_report_v1": "g1", "pyrit_attack_v1": "p1", "agent_scan_inspect_v1": "m1", "sqlmap_json_v1": "sq1", "ffuf_json_v1": "ff1",
+                  "garak_report_v1": "g1", "pyrit_attack_v1": "p1", "agent_scan_inspect_v1": "m1", "sqlmap_json_v1": "sq1", "ffuf_json_v1": "ff1", "ffuf_guess_v1": "ff1",
                   "mcp_fuzz_v1": "m3", "mcp_call_v1": "m4", "agent_platform_v1": "ap1",
                   # Section 9 reads the confirm field, so the canary keeps a confirm
                   # record of a label a second tier call obtained (canary.confirm_scan).

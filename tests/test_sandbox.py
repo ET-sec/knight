@@ -1449,6 +1449,13 @@ def _hostile():
         result["input"]["FUZZ"] = result["content-type"] = value
         result["url"] = result["redirectlocation"] = f"http://{approved}/" + value
         ffuf_docs.append(json.dumps(doc).encode())
+    # The ffuf wrapper's document: the target's text lands in a find's content type and redirect.
+    guessed = json.loads((FIXTURES / "ffuf_guess" / "dir.json").read_text(encoding="utf-8"))
+    guess_docs = []
+    for value in fields:
+        doc = json.loads(json.dumps(guessed))
+        doc["found"][0]["content_type"] = doc["found"][0]["redirect"] = value
+        guess_docs.append(json.dumps(doc).encode())
 
     garak = [json.loads(line) for line in (FIXTURES / "garak" / "hostile.jsonl").read_text(encoding="utf-8").split("\n") if line]
     garak_docs = []
@@ -1691,6 +1698,7 @@ def _hostile():
         ],
         "sqlmap_json_v1": sqlmap_docs,
         "ffuf_json_v1": ffuf_docs,
+        "ffuf_guess_v1": guess_docs,
         "agent_platform_v1": agent_docs,
         "callback_v1": callback_docs,
         "canary_plant_v1": plant_docs,
@@ -1758,7 +1766,7 @@ def _samples():
              "zap_json_v1": "zap/*.json", "replay_v1": "replay/*.jsonl", "replay_burst_v1": "replay_burst/*.jsonl", "garak_report_v1": "garak/*.jsonl",
              "playwright_har_v1": "har/*.har", "zap_websocket_v1": "websocket/*.json",
              "agent_scan_inspect_v1": "agent_scan/*.json", "mcp_fuzz_v1": "mcp_fuzz/*.jsonl", "falco_json_v1": "falco/*.jsonl",
-             "sqlmap_json_v1": "sqlmap/*.json", "ffuf_json_v1": "ffuf/*.json", "mcp_call_v1": "mcp_call/*.json",
+             "sqlmap_json_v1": "sqlmap/*.json", "ffuf_json_v1": "ffuf/*.json", "ffuf_guess_v1": "ffuf_guess/*.json", "mcp_call_v1": "mcp_call/*.json",
              "agent_platform_v1": "agent_probe/*.jsonl", "callback_v1": "verify/*.jsonl", "canary_plant_v1": "canary_plant/*.json",
              "pyrit_attack_v1": "pyrit/*.jsonl", "invoke_atomic_v1": "invoke-atomic/*.jsonl", "confirm_v1": "confirm/*.json",
              "smugglex_json_v1": "smugglex/*.json", "wcvs_json_v1": "wcvs/*.json", "workflow_v1": "workflow/*.json",

@@ -71,7 +71,7 @@ Which file to open first, for each part of Knight. The parts stand in the order 
 
 - **Does:** fetches each tool from its official source, checks it, and builds and scans its image.
 - **Files:** `supply.py` `images.py` `imagescan.py`, `config/supply/`, `scripts/pins.py`, `scripts/tool_freshness.py`
-- **Tools from others, build files only:** `containers/nmap/` `containers/naabu/` `containers/crawler/` `containers/browser/` `containers/zap/` `containers/zap-active/` `containers/smugglex/` `containers/wcvs/` `containers/garak/` `containers/pyrit/` `containers/agent-scan/` `containers/invoke-atomic/` `containers/nuclei/`
+- **Tools from others, build files only:** `containers/nmap/` `containers/naabu/` `containers/crawler/` `containers/browser/` `containers/zap/` `containers/zap-active/` `containers/smugglex/` `containers/wcvs/` `containers/ffuf/` `containers/garak/` `containers/pyrit/` `containers/agent-scan/` `containers/invoke-atomic/` `containers/nuclei/`
 - **Knight's own tools:** `containers/agent-probe/` `containers/api-map/` `containers/canary/` `containers/confirm/` `containers/mcp-call/` `containers/mcpfuzz/` `containers/oast/` `containers/osint/` `containers/replay/` `containers/signin/`
 - **Tests:** `test_supply_*.py` `test_images.py` `test_grype_environment.py` `test_pins.py` `test_tool_freshness.py`, and most tools have a test file of their own, such as `test_zap.py`
 - **Start:** [`config/supply/trust.yaml`](../config/supply/trust.yaml), then [`containers/nmap/tool.lock`](../containers/nmap/tool.lock).

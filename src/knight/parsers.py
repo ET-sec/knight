@@ -131,6 +131,9 @@ from knight.parse import (
     smugglex_summarized_v1,
     wcvs_summarized_v1,
     wcvs_summary,
+    ffuf_guess_summarized_v1,
+    FFUF_GUESS_COUNTS,
+    FFUF_GUESS_WHY,
     CALLBACK_METHODS,
     CALLBACK_PROTOS,
     CALLBACK_TOKEN_CHARS,
@@ -503,6 +506,22 @@ FIELDS: dict[str, dict[str, Field]] = {
         "redirect_location": _text(MAX_URL, nullable=True),
         "redirect_location_truncated": BOOL,
         "calibrated": BOOL,
+        "basis": _basis("status", "length"),
+    },
+    # One record per page or parameter Knight's ffuf wrapper found (parse.ffuf_guess_v1). Every run it prints was
+    # calibrated, so no record says so; what the run left out is in the summary.
+    "ffuf_guess_v1": {
+        "url": _text(MAX_URL),
+        "url_truncated": BOOL,
+        "word": _text(),
+        "status": INT,
+        "length": INT,
+        "words": INT,
+        "lines": INT,
+        "ms": INT,
+        "content_type": _text(nullable=True),
+        "redirect_location": _text(MAX_URL, nullable=True),
+        "redirect_location_truncated": BOOL,
         "basis": _basis("status", "length"),
     },
 }
@@ -1447,6 +1466,7 @@ _FAMILIES = {
     "falco_json_v1": "falco",
     "sqlmap_json_v1": "exploits",
     "ffuf_json_v1": "content_discovery",
+    "ffuf_guess_v1": "path_guess",
     "signin_v1": "signin",
     "api_map_v1": "api_map",
     "swap_v1": "swap",
@@ -1546,6 +1566,10 @@ SUMMARIES: dict[str, tuple[Callable[[bytes], dict[str, Any]], dict[str, Field]]]
     # A signed-in flow's says how many requests were still open when it ended, and is empty for an older image's record.
     "workflow_v1": (workflow_summarized_v1, {"pending": Field("int", optional=True)}),
     "workflow_variant_v1": (workflow_variant_summarized_v1, {"pending": Field("int", optional=True)}),
+    # An ffuf run's says how many of its words got no answer that stands and why, what the wrapper left out of its
+    # finds, and the requests it could send and did, so a run that ended early keeps its finds and is read as cut
+    # (run.note_summary's path_guess, report._guess_cut).
+    "ffuf_guess_v1": (ffuf_guess_summarized_v1, {**{key: INT for key in FFUF_GUESS_COUNTS}, "why": _words(FFUF_GUESS_WHY)}),
 }
 # The stop words each summary's reason is held to, by parser.
 SUMMARY_WORDS = {"api_map_v1": API_STOPPED, "stealth_crawl_v1": STEALTH_STOPPED}
@@ -1652,6 +1676,14 @@ def check_summary(name: str, summary: object, records: list[dict[str, Any]]) -> 
             held = [r for r in records if r["technique"] == "deception"]
             if len(held) != 1 or held[0]["cached"] < found or (found and not held[0]["vulnerable"]) or (alone and (held[0]["cached"], held[0]["vulnerable"]) != (found, found > 0)):
                 raise ParseError(f"{name} summary and the record of its technique deception do not agree")
+        return
+    if name == "ffuf_guess_v1":
+        if any(summary[key] < 0 for key in FFUF_GUESS_COUNTS):
+            raise ParseError(f"{name} summary counts fewer than none")
+        if (summary["why"] is not None) is not (summary["cut"] > 0):
+            raise ParseError(f"{name} summary names a reason with no word missing, or missing words with no reason")
+        if summary["requests_sent"] > summary["requests_at_most"]:
+            raise ParseError(f"{name} summary says more requests sent than the call could send")
         return
     if summary["reason"] not in (None, *SUMMARY_WORDS.get(name, ())):
         raise FieldError(f"{name} summary field 'reason' is no word its tool writes")
