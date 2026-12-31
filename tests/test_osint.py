@@ -4535,6 +4535,35 @@ def test_the_lock_stamps_the_send_after_the_wait_not_the_moment_the_wait_was_dec
     assert box.sleeps == [12.0, 7.0]
 
 
+@needs_opa
+@pytest.mark.parametrize("ends", ["well", "cut off"])
+def test_another_engagement_waits_from_the_end_of_a_lookup_and_not_from_its_start(signed, box, monkeypatch, ends):
+    """A lookup may ask many questions, the last of them long after its container started. Failed before its fix: the stamp was the start
+    alone, so after a lookup of 40 seconds another engagement asked crt.sh 5 seconds later, where its pace is one question in 12."""
+    clock = [AT]
+    monkeypatch.setattr(audit, "_now", lambda: clock[0].strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
+
+    def forty_seconds(cmd, name, timeout, **more):
+        clock[0] += timedelta(seconds=40)
+        if ends == "cut off" and not box.sleeps and len(box.outputs) == 2:
+            box.outputs.pop(0)
+            raise osint.run.RunError(f"tool did not finish in {timeout} seconds and was killed") from subprocess.TimeoutExpired(cmd, timeout)
+        return box.container(cmd, name, timeout, **more)
+
+    monkeypatch.setattr(osint.container, "_container", forty_seconds)
+    box.outputs = [envelope("certificates for %.example.com", b"[]") for _ in range(2)]
+    first, other = verified(signed), verified(signed)
+    other["engagement"] = "lab-002"
+
+    def ask(c, scope_doc):
+        return osint.execute(c, scope_doc, resolver=lambda host: PUBLIC, sleep=box.sleeps.append, now=lambda: clock[0])
+
+    assert ask(call(), first).status == ("done" if ends == "well" else "failed") and box.sleeps == []
+    clock[0] += timedelta(seconds=5)
+    assert ask({**call(), "engagement": "lab-002"}, other).status == "done"
+    assert box.sleeps == [7.0]
+
+
 def test_the_lock_file_records_the_last_send_and_a_garbled_one_waits_in_full(tmp_path, monkeypatch):
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path))
     with osint.source_lock("crtsh") as held:
