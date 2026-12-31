@@ -3515,7 +3515,7 @@ def _closed_by(chain: _Chain, at: int, what: str, daemon: Any) -> tuple[str, lis
     clause cites. Three closers confirm nothing about the containers, so their clauses still say one may run: a
     halt_incomplete that found the start's daemon replaced (audit.replaced); a halt that reached the daemon (`daemon`,
     the start's) whose row for it still lists ids it could not confirm stopped, or that a halt_incomplete names, which
-    that entry cites; and a slot release because the hard deadline passed, which listed nothing, though the guard has
+    that entry cites (its row is the recorded socket's, and never a copy's with the same id); and a slot release because the hard deadline passed, which listed nothing, though the guard has
     dropped all traffic since."""
     entry = chain.by_seq[at]
     kind = entry.get("kind")
@@ -3533,8 +3533,8 @@ def _closed_by(chain: _Chain, at: int, what: str, daemon: Any) -> tuple[str, lis
         return f"; entry {at} released its slot", []
     if kind == "halt":
         rows: list[Any] = data["daemons"] if isinstance(data.get("daemons"), list) else []
-        own = isinstance(daemon, dict) and any(
-            isinstance(r, dict) and r.get("id") == daemon.get("id") and r.get("unconfirmed") for r in rows)
+        host, known = (daemon.get("host"), daemon.get("id")) if isinstance(daemon, dict) else (None, None)
+        own = any(isinstance(r, dict) and r.get("id") == known and (host is None or r.get("host") == host) and r.get("unconfirmed") for r in rows)
         after = next((e["seq"] for e in chain.entries if e.get("kind") == audit.HALT_INCOMPLETE and isinstance(e.get("data"), dict)
                       and e["data"].get("halt_entry") == at and type(e.get("seq")) is int), None)
         if own or after is not None:

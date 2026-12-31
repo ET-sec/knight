@@ -194,6 +194,8 @@ STOPPED_MARGIN = 20.0
 # work. Together with the deadline this bounds the stopped step.
 MAX_STOPPED_CALLS = 64
 CALL_STARTED, HALT_INCOMPLETE = "call_started", "halt_incomplete"
+# How a slot_release says that the kill was confirmed (reconcile.KILL_CONFIRMED, which a test holds equal).
+RELEASE_CONFIRMED = "kill_confirmed"
 # knight reconcile's entries (reconcile.py): a slot it released, naming the start, and the orphans it killed.
 SLOT_RELEASE, ORPHAN_KILLED = "slot_release", "orphan_killed"
 # The longest a write or a read waits for the chain's lock. A checked append on a chain of 100,000 entries takes
@@ -945,16 +947,15 @@ def apply_halt(verified_scope: dict[str, Any]) -> dict[str, Any]:
 
 
 def reached_by(halt: dict[str, Any], daemon: Any) -> bool:
-    """Whether a `halt` entry's sweep reached the daemon some work was recorded on: a daemon that answered with the work's id.
+    """Whether a `halt` entry's sweep reached the daemon some work was recorded on: the socket the work was recorded on gave a
+    whole answer, with the recorded id.
 
-    The id alone does not say which daemon answered: two virtual machines copied from one report the same id. So the
-    work is reached only by a halt that asked the socket it was recorded on: with no whole answer there it is not
-    reached, whatever another socket said, and neither is it with no row for that socket, as when the halt could not
-    read the chain that names it. A socket that answered as another daemon says nothing of this work, and the id
-    decides, as for a daemon whose socket moved.
+    Nothing another socket says counts: two virtual machines copied from one report the same id, so an id elsewhere does not
+    say which machine answered. A socket the halt has no row for, as when it could not read the chain that names it, was not
+    reached. One that answered in full as another daemon was not either: the halt tells it as replaced (`_gaps`).
 
-    A halt or a piece of work an older Knight wrote names no daemons, and such a halt kills by label alone, so it
-    counts as reaching everything, as every halt did then.
+    A record that names no socket goes by the id. A halt or a piece of work an older Knight wrote names no daemons, and such
+    a halt kills by label alone, so it counts as reaching everything, as every halt did then.
     """
     rows = halt.get("daemons")
     if not isinstance(rows, list) or not isinstance(daemon, dict):
@@ -962,8 +963,7 @@ def reached_by(halt: dict[str, Any], daemon: Any) -> bool:
     host, known, found = daemon.get("host"), daemon.get("id"), [r for r in rows if isinstance(r, dict)]
     if isinstance(host, str):
         own = [r for r in found if r.get("host") == host]
-        if not own or any(r.get("reached") is not True and r.get("id") in (None, known) for r in own):
-            return False
+        return isinstance(known, str) and bool(own) and all(r.get("reached") is True and r.get("id") == known for r in own)
     return any(r.get("reached") is True and isinstance(r.get("id"), str) and r["id"] == known for r in found)
 
 
@@ -1051,6 +1051,31 @@ def open_work(entries: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]
     return sorted(found.items(), key=lambda item: item[0])
 
 
+def told_replaced(entries: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
+    """The chain entry and recorded daemon of all work a `halt_incomplete` closed as replaced (`replaced`) and nothing has
+    confirmed stopped since: no outcome of the call without `unstopped`, no release with its kill confirmed, no halt that
+    reached that daemon. Such work holds no slot any more, since the machine may be gone for good, and a halt that never
+    asked it cannot say that it is done."""
+    from knight import decision
+
+    ran: dict[int, dict[str, Any]] = {}
+    waiting: dict[int, dict[str, Any]] = {}
+    for e in entries:
+        kind, seq = e.get("kind"), e.get("seq")
+        data: dict[str, Any] = e["data"] if isinstance(e.get("data"), dict) else {}
+        recorded, start = data.get("daemon"), data.get("start_entry")
+        if kind in (CALL_STARTED, decision.CLAIM):
+            if type(seq) is int and isinstance(recorded, dict) and all(isinstance(recorded.get(k), str) for k in ("name", "host", "id")):
+                ran[seq] = recorded
+        elif kind == HALT_INCOMPLETE:
+            waiting.update({s: ran[s] for s in replaced(data) if s in ran})
+        elif kind == "halt":
+            waiting = {s: d for s, d in waiting.items() if not reached_by(data, d)}
+        elif type(start) is int and ((kind in ("call", "osint_query") and data.get("unstopped") is not True) or (kind == SLOT_RELEASE and data.get("how") == RELEASE_CONFIRMED)):
+            waiting.pop(start, None)
+    return sorted(waiting.items(), key=lambda item: item[0])
+
+
 def _sweep_entries(engagement: str) -> tuple[list[dict[str, Any]], str | None]:
     """The chain a sweep reads for recorded daemons, and why it did not verify, or None. Never raises.
 
@@ -1079,10 +1104,11 @@ def _sweep_entries(engagement: str) -> tuple[list[dict[str, Any]], str | None]:
     return found, broken
 
 
-def _recorded(entries: list[dict[str, Any]]) -> tuple[list[tuple[int, dict[str, Any]]], str | None]:
-    """open_work, or nothing and why it could not be read: whatever a chain holds, the sweep of the known daemons goes on."""
+def _recorded(entries: list[dict[str, Any]], told: bool = False) -> tuple[list[tuple[int, dict[str, Any]]], str | None]:
+    """open_work, or with `told` the work told_replaced gives; or nothing and why it could not be read: whatever a chain holds,
+    the sweep of the known daemons goes on."""
     try:
-        return open_work(entries), None
+        return told_replaced(entries) if told else open_work(entries), None
     except Exception as exc:  # noqa: BLE001 - a kill switch sweeps the daemons it knows and says what it could not read
         return [], f"{type(exc).__name__}: {exc}"
 
@@ -1275,7 +1301,7 @@ def _stopped(
 
 def sweep(
     engagement: str, lane: str | None = None, entries: list[dict[str, Any]] | None = None, *, guards: bool = True, twice: bool = False, swept: Collection[str] = (),
-    targeted: Callable[[Collection[str]], None] | None = None,
+    targeted: Callable[[Collection[str]], None] | None = None, told: bool = False,
 ) -> list[dict[str, Any]]:
     """Kill this engagement's containers, or one lane's, on every daemon that may run them; one row per daemon. Never raises.
 
@@ -1293,6 +1319,7 @@ def sweep(
     or stalled: its first pass still tries every step, its second is skipped, and its row says so
     (`second_sweep_skipped`). A daemon whose thread has not finished after SWEEP_SECONDS is left to it and reported
     as not reached, with what its first pass did when that finished, so one stalled daemon never holds the halt.
+    With `told` (a halt) the sockets of work an earlier halt told as replaced are asked again too (`told_replaced`).
     Sockets in `swept` are not swept again. `targeted`, when given, is told the sockets this sweep takes, before it dials
     one, so a halt's sweep beside it takes none of them.
     """
@@ -1325,7 +1352,7 @@ def sweep(
         targets[net.host] = net
     # Read once and never allowed to raise: the lanes daemon and the VMs above are swept whatever the chain holds.
     work, _ = _recorded(entries)
-    for _, recorded in work:
+    for _, recorded in [*work, *(_recorded(entries, told=True)[0] if told else [])]:
         host, name = recorded["host"], recorded["name"]
         if host.startswith("unix:///") and name and host not in targets:
             targets[host] = daemons.Daemon(name, host)
@@ -1573,9 +1600,10 @@ def _merge(first: list[dict[str, Any]], second: list[dict[str, Any]]) -> list[di
     row's `again`, for the stopped pass alone: it drops the key, and with it any id it then confirmed gone
     (`_sweep_stopped`).
     """
-    merged = {(r["host"], r["name"]): dict(r) for r in first}
+    # By its socket, whatever name reached it: one socket under two names is one daemon's answer. No socket, by the name.
+    merged = {r["host"] or (None, r["name"]): dict(r) for r in first}
     for r in second:
-        key = (r["host"], r["name"])
+        key = r["host"] or (None, r["name"])
         if key not in merged:
             merged[key] = dict(r)
             continue
@@ -1585,7 +1613,13 @@ def _merge(first: list[dict[str, Any]], second: list[dict[str, Any]]) -> list[di
         either = answered(row) or answered(r)
         row["guards_dropped"] = row["guards_dropped"] + r["guards_dropped"]
         row["killed"] = [cid for cid in row["killed"] if cid not in again] + [cid for cid in r["killed"] if cid not in again]
-        fail = row["error"] or r["error"] or (_listed_again(r, again) if again else None)
+        # A socket that changed hands between the two sweeps gave no whole answer as either daemon.
+        two = (f"the Docker daemon {row['name']} at {row['host']} reported id {row['id']} and then {r['id']} within this halt, so neither gave it a whole answer"
+               if row["id"] is not None and r["id"] is not None and row["id"] != r["id"] else None)
+        if two is not None:
+            # Both are kept, so work recorded on either is seen to stand here unfinished (`_gaps`).
+            row["second_id"] = r["id"]
+        fail = row["error"] or r["error"] or two or (_listed_again(r, again) if again else None)
         row["id"] = row["id"] or r["id"]
         row["reached"] = row["id"] is not None and fail is None
         row["error"] = fail
@@ -1620,15 +1654,35 @@ def _gaps(entries: list[dict[str, Any]], rows: list[dict[str, Any]], broken: str
         if row is None:
             dialled = str(g["host"]).startswith("unix:///")
             g["why"] = f"the Docker daemon {g['name']} at {g['host']} was not swept: {'its sweep ended in an error' if dialled else 'Knight dials only absolute unix:// sockets'}"
-        elif row["id"] is not None and row["id"] != g["recorded_id"]:
-            g["reported_id"] = row["id"]
-            g["why"] = f"the Docker daemon {g['name']} at {g['host']} now reports id {row['id']}, not {g['recorded_id']}, the daemon this work ran on; that daemon cannot be reached"
+        elif row["reached"] and row["id"] != g["recorded_id"]:
+            g["why"] = f"the Docker daemon {g['name']} at {g['host']} now reports id {row['id']}, not {g['recorded_id']}, the daemon this work ran on; "
+            seen = [r for r in rows if g["recorded_id"] in (r["id"], r.get("second_id"))]
+            unfinished = next((r for r in seen if not r["reached"]), None)
+            if unfinished is not None:
+                g["why"] += f"the Docker daemon {unfinished['name']} at {unfinished['host']} reports that id and did not finish what this halt asked of it, so the work stays open"
+            else:
+                # A reported id closes the work (`replaced`): another daemon answered here in full, and nowhere does the
+                # recorded one stand unfinished.
+                g["reported_id"] = row["id"]
+                g["why"] += (f"the Docker daemon {seen[0]['name']} at {seen[0]['host']} answered with that id, which does not show that it is the machine this work ran on"
+                             if seen else "that daemon cannot be reached")
         else:
             g["why"] = row["error"] or row.get("stopped_error") or row.get("left_why") or f"the Docker daemon {g['name']} at {g['host']} did not answer"
+            if row["id"] is not None and row["id"] != g["recorded_id"]:
+                g["why"] += f"; besides, it reports id {row['id']}, not {g['recorded_id']}, the daemon this work ran on"
             twin = next((r for r in rows if r["reached"] and r["id"] is not None and r["id"] == g["recorded_id"]), None)
             if twin is not None:
                 g["why"] += f"; the Docker daemon {twin['name']} at {twin['host']} answered with the same id, which does not show that this one stopped (docs/engineering/known-gaps.md says what to do)"
         lines.append(g["why"])
+    earlier, untold = _recorded(entries, told=True)
+    unread = unread or untold
+    before: dict[tuple[str, str, str], list[int]] = {}
+    for seq, recorded in earlier:
+        if not reached_by({"daemons": rows}, recorded):
+            before.setdefault((recorded["name"], recorded["host"], recorded["id"]), []).append(seq)
+    for (name, host, known), seqs in before.items():
+        lines.append(f"the Docker daemon {name} at {host} with id {known} ran the work at audit chain {'entry' if len(seqs) == 1 else 'entries'} {', '.join(map(str, seqs))}, an earlier halt "
+                     "told it as replaced, and nothing has confirmed since that it stopped; a machine that is gone for good stays told, and nothing more is asked of you for it (docs/engineering/known-gaps.md)")
     for r in rows:
         if r.get("second_sweep_skipped"):
             lines.append(f"the Docker daemon {r['name']} at {r['host']} did not say who it is in time, so its second sweep was skipped and what started there after its first sweep was never looked for")
@@ -2131,10 +2185,10 @@ def halt(engagement: str, reason: str, by: str, tell: Callable[[str], None] | No
     try:
         # A daemon only the chain names is swept twice as well, beside the others: one that stalls delays none.
         named: list[dict[str, Any]] = []
-        if _recorded(entries)[0]:
+        if _recorded(entries)[0] or _recorded(entries, told=True)[0]:
             # Known once the first sweep has named its daemons, which takes it one look at the docker context at most.
             taken.wait(SWEEP_SECONDS)
-            named = _sweep_anyway([lambda: sweep(engagement, entries=entries, twice=True, swept=hosts)], failed)
+            named = _sweep_anyway([lambda: sweep(engagement, entries=entries, twice=True, swept=hosts, told=True)], failed)
         # A first sweep that ended in an error is run once more here, and the halt goes on to its entry either way.
         rows = _merge(_sweep_anyway([first, lambda: sweep(engagement, entries=[], twice=True)], failed), named)
         if late_read:
@@ -2144,7 +2198,7 @@ def halt(engagement: str, reason: str, by: str, tell: Callable[[str], None] | No
         # names it, and that daemon is swept too.
         entries, broken_again = _sweep_entries(engagement)
         done = {r["host"] for r in rows if r["host"]}
-        rows = _merge(rows, _sweep_anyway([lambda: sweep(engagement, entries=entries, guards=False, swept=done)], failed))
+        rows = _merge(rows, _sweep_anyway([lambda: sweep(engagement, entries=entries, guards=False, swept=done, told=True)], failed))
         # A call preparing as the halt landed may have started its relay after the first read;
         # the chain as it stands now names it, and only a relay not yet read is signalled, here, before the port's
         # first read is waited for. The port is read again below.

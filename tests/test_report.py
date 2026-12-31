@@ -2796,6 +2796,28 @@ def test_section_9_says_what_closed_an_unstopped_start_and_a_replaced_daemon_sti
     assert text_of_parts(other[0]).split("were removed", 1)[1] == "; entry 9, a halt, reached its daemon."
 
 
+def test_section_9_reads_what_a_halt_left_from_the_recorded_sockets_row_and_not_from_a_copys():
+    # Failed before: the row was picked by the daemon's id alone, so what a copy with the same id still listed was told of this
+    # call.
+    report = importlib.import_module("knight.report")
+
+    def said(*rows):
+        made = [(1, audit.CALL_STARTED, {"daemon": {"id": "d1", "name": "lab", "host": "unix:///run/lab.sock"}}),
+                (2, "call", {"status": "failed", "start_entry": 1, "unstopped": True}), (3, "halt", {"daemons": list(rows)})]
+        entries = [{"seq": seq, "hash": f"{seq:064x}", "time": "2026-12-12T06:00:00.000000Z", "kind": kind, "data": data} for seq, kind, data in made]
+        (line,) = report._unstopped(report._Chain(entries))
+        return text_of_parts(line).split("were removed", 1)[1]
+
+    here = {"host": "unix:///run/lab.sock", "id": "d1", "reached": True}
+    copy = {"host": "unix:///run/copy.sock", "id": "d1", "reached": True}
+    left = {"unconfirmed": ["c0ffee"]}
+    clean, may = "; entry 3, a halt, reached its daemon.", "; entry 3, a halt, reached its daemon but listed containers it could not confirm stopped, so a container of the call may still run."
+    assert said(here, {**copy, **left}) == said({**copy, **left}, here) == clean
+    assert said({**here, **left}, copy) == may
+    # The recorded socket answers as another daemon: a copy's answer closes nothing, so nothing is said to have reached it.
+    assert said({**here, "id": "d9"}, copy) == "; nothing after it closes its start, so a container of the call may still run."
+
+
 def test_a_refused_call_whose_daemon_did_not_confirm_removal_is_named_in_section_9_under_the_newest_renderer(home, signed):
     scan()
     call = {"engagement": ENGAGEMENT, "run_id": "u1", "lane": "web", "tool": "zap", "profile": "baseline", "target": "juice-shop.lab.test"}
