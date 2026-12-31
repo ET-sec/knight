@@ -54,10 +54,12 @@ def _finished(done: list[dict[str, Any]], target: str, tools: tuple[str, ...]) -
 
 
 def swept_whole(target: str, done: list[dict[str, Any]]) -> bool:
-    """Whether a finished sweep tried every TCP port of the target, whole or in every slice of one set, with none left out."""
+    """Whether a finished sweep tried every TCP port of the target, whole or in every slice of one set, with none left out.
+    One told to stop after a time (naabu's stop_after) may never have asked the rest, and a job does not say whether it was cut, so
+    it counts for none."""
     slices: dict[str, set[str]] = {}
     for inputs in _finished(done, target, SWEEPERS):
-        if inputs.get("port_profile") != EVERY or inputs.get("exclude_ports"):
+        if inputs.get("port_profile") != EVERY or inputs.get("exclude_ports") or inputs.get("stop_after"):
             continue
         part = inputs.get("slice")
         if not part:

@@ -79,8 +79,8 @@ def test_a_finished_sweep_of_every_port_ends_it_and_brings_no_narrow_one_back(do
     assert [c["rule"] for c in plan.compute(under(alone, "web-1"), rules="web-1")["candidates"]] == ["scout.first-look"]
 
 
-@pytest.mark.parametrize("done", [[swept(slice="1/2")], [swept(slice="1/2"), swept(slice="2/4")], [swept(target=OTHER)], [swept("listed", ports=[1, 2])]],
-                         ids=["one half", "parts of two sets", "another target", "a list of ports"])
+@pytest.mark.parametrize("done", [[swept(slice="1/2")], [swept(stop_after="1h")], [swept(slice="1/2"), swept(slice="2/2", stop_after="1h")], [swept(slice="1/2"), swept(slice="2/4")], [swept(target=OTHER)], [swept("listed", ports=[1, 2])]],
+                         ids=["one half", "told to stop", "one half told to stop", "parts of two sets", "another target", "a list of ports"])
 def test_a_sweep_of_part_of_the_ports_does_not_end_it(done):
     assert [c["rule"] for c in ranked(done=done)["candidates"]] == ["scout.every-port"]
 
