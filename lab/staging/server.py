@@ -16,17 +16,27 @@ No name or address ever comes from a request.
   over. On CHANGING_PORT it does the same for another site (SITE_HEADER, which it sets itself and takes from no client). When `knight lab up --https` wrote its pairs, it answers over TLS too, on HTTPS_PORTS, each as WEAK_PORT does, in
   front of the same cache and origin and on the same pool: under a certificate for its own name, for another lab name, and
   for its own name by an authority nothing trusts.
+  Four more ports hold one planted fault each. The first three send a request's own bytes to a port of the cache that reads its
+  body in another way, each on a connection of its own, so what is left over reaches no other client: on CHUNKS_PORT the edge
+  reads the chunks and the cache the length (TE.CL); on TWICE_PORT the edge reads the length once a request has two
+  Transfer-Encoding lines, and the cache the chunks if either line says so (TE.TE); on LENGTHS_PORT the edge takes the first of
+  several Content-Length lines and the cache the last. On LEAKY_PORT it serves a third site through a cache of its own.
 - cache, at cache.lab.test, keeps the replies to GET in memory only, keyed on the Host header, the path and the whole
   query string, for CACHE_SECONDS each and at most CACHE_ENTRIES of them, empty at start, and marks every reply
   X-Cache: hit or miss. It keeps a reply the origin marks public, and any reply on a path that ends in a STATIC suffix,
-  whatever the origin says. A reply that names headers in Vary is kept for those headers' values alone.
+  whatever the origin says. A reply that names headers in Vary is kept for those headers' values alone. The cache of the third
+  site leaves out of its key the cookies, a request's body, the UNKEYED_NAMES, a name written with percent signs and every
+  repeat of a name, splits a query on & alone, and keeps an answer with status 400 too: one fault for each technique of the web cache
+  scanner (LEAKS).
 - origin, at origin.lab.test, answers the pages. / is public and writes the X-Forwarded-Host header into its link, the
   one planted case the web cache scanner's profile reaches, since it tests / alone. /poison/ writes the X-Forwarded-Host header, which no cache key
   holds, into a link on a public page; /clean/ ignores the header; /vary/ writes it too and answers Vary:
   X-Forwarded-Host. /account/ and every path under it answer the same private account page with Cache-Control:
   no-store, so the cache keeps it at /account/x.css by the suffix alone: the planted deception. The other site has one page, its
   front page, and answers every path with it: no-store, with a token drawn for each answer. The cache keeps it too under any path
-  that ends like a file, the deception Knight's own check finds at / (DECEPTION).
+  that ends like a file, the deception Knight's own check finds at / (DECEPTION). The third site has one public front page, which
+  sets a cookie and writes into itself that cookie, the X-Forwarded-Port header and the parameters PAGE_NAMES and UNKEYED_NAMES,
+  read from the query, split on & and on ;, and from the body of any request, the last of two equal names winning. It refuses a request of more than LEAKY_LINES header lines.
 
 lab/answers/staging.yaml names what each tool must report here (SMUGGLING, CACHE_CASES and DECEPTION below). Every read is bounded:
 a request or reply head by HEADER_CAP, a body by BODY_CAP, a socket read by READ_TIMEOUT from a client and by
@@ -36,6 +46,7 @@ UPSTREAM_TIMEOUT from the next role. It keeps nothing on disk and logs no reques
 from __future__ import annotations
 
 import collections
+import functools
 import html
 import os
 import secrets
@@ -46,6 +57,7 @@ import ssl
 import sys
 import threading
 import time
+import urllib.parse
 from collections.abc import Callable
 from typing import NamedTuple
 
@@ -55,10 +67,20 @@ ROLES = tuple(HOSTS)
 WEAK_PORT = 8080
 CLEAN_PORT = 8081
 CHANGING_PORT = 8082
+CHUNKS_PORT = 8083
+TWICE_PORT = 8084
+LENGTHS_PORT = 8085
+LEAKY_PORT = 8086
 CACHE_PORT = 8080
 ORIGIN_PORT = 8080
-PORTS = {"origin": (ORIGIN_PORT,), "cache": (CACHE_PORT,), "edge": (WEAK_PORT, CLEAN_PORT, CHANGING_PORT)}
-UPSTREAM = {"origin": None, "cache": (HOSTS["origin"], ORIGIN_PORT), "edge": (HOSTS["cache"], CACHE_PORT)}
+# The three ports whose edge and cache read one request's body in two ways: the edge's way, then the cache's (read_request).
+# The cache's port for each follows CACHE_PORT in this order, and the third site's cache comes last.
+APART = {CHUNKS_PORT: ("chunks", "weak"), TWICE_PORT: ("twice", "any"), LENGTHS_PORT: ("lengths", "last")}
+CACHE_PORTS = tuple(range(CACHE_PORT, CACHE_PORT + len(APART) + 2))
+PORTS = {"origin": (ORIGIN_PORT,), "cache": CACHE_PORTS, "edge": (WEAK_PORT, CLEAN_PORT, CHANGING_PORT, *APART, LEAKY_PORT)}
+# The addresses each role sends on to, one for each port of the next.
+UPSTREAM = {"origin": (), "cache": ((HOSTS["origin"], ORIGIN_PORT),),
+            "edge": tuple((HOSTS["cache"], port) for port in CACHE_PORTS)}
 # The lab's https (src/knight/lab.py EDGE_PORTS, held equal by a test): the https volume's mount, and the port the edge serves
 # each of its pairs on, each read only at start. With no pair there it serves http alone.
 HTTPS_DIR = "/run/https"
@@ -79,17 +101,27 @@ CACHE_SECONDS = 30
 CACHE_ENTRIES = 256
 UNKEYED = "X-Forwarded-Host"
 # The header by which the edge tells the origin which site a request is for, and its one value.
-SITE_HEADER, CHANGING = "X-Lab-Site", "changing"
+SITE_HEADER, CHANGING, LEAKY = "X-Lab-Site", "changing", "leaky"
+# The third site: its cookie, the parameters it writes into its page, those its cache leaves out of the key, and the most header
+# lines of a request it takes. The names a site's own marketing links carry are the ones real caches leave out.
+LEAKY_COOKIE, LEAKY_LINES = "theme", 40
+PAGE_NAMES = ("q", "lang", "id", "page")
+UNKEYED_NAMES = ("utm_source", "utm_medium", "utm_campaign", "gclid", "fbclid")
 STATIC = (".css", ".js", ".png", ".svg", ".ico")
 ACCOUNT = "Signed in as lab-user. Saved address: 1 Lab Street, Testville."
 # The planted cases, which lab/answers/staging.yaml lists and tests/test_lab.py ties to it: on each edge port, the
 # smuggling finding smugglex must give, and the cache finding the web cache scanner must give at /, the one URL its
 # profile reaches. /poison/, /clean/, /vary/ and the deception at /account/x.css stay as pages, held by unit tests,
 # and are out of the key: the profile has no path input, and a signed path input is not built now.
-SMUGGLING = {WEAK_PORT: "CL.TE", CLEAN_PORT: "none"}
+SMUGGLING = {WEAK_PORT: "CL.TE", CLEAN_PORT: "none", CHUNKS_PORT: "TE.CL", TWICE_PORT: "TE.TE", LENGTHS_PORT: "CL.CL"}
 CACHE_CASES = {"/": "unkeyed header"}
-# What Knight's own cache deception check must say at / of the port, and why it asks for nothing on the two others: their front page is kept.
-DECEPTION = {WEAK_PORT: "page_kept", CLEAN_PORT: "page_kept", CHANGING_PORT: "found"}
+# The fault at / of LEAKY_PORT for each technique of the web cache scanner, by the technique's own word.
+LEAKS = {"cookies": "a cookie outside the key", "forwarding": "X-Forwarded-Port outside the key", "dos": "a refusal that is kept",
+         "parameters": "a parameter outside the key", "fatget": "a body outside the key", "cloaking": "a semicolon the cache does not split at",
+         "pollution": "a repeated name of which the cache keys the first", "encoding": "a percent-written name outside the key"}
+# What Knight's own cache deception check must say at / of the port, and why it asks for nothing on the others: their front page is kept.
+DECEPTION = {WEAK_PORT: "page_kept", CLEAN_PORT: "page_kept", CHANGING_PORT: "found", CHUNKS_PORT: "page_kept",
+             TWICE_PORT: "page_kept", LENGTHS_PORT: "page_kept", LEAKY_PORT: "page_kept"}
 # Headers that belong to one connection: never sent on, and set afresh by the role that writes.
 HOP = frozenset({"connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade",
                  "content-length"})
@@ -219,10 +251,56 @@ def read_chunked(rfile) -> bytes:
     return bytes(body)
 
 
+def lengths(headers: Headers) -> list[int]:
+    """The value of every Content-Length line, each held to content_length's rules alone and not to the others."""
+    found = [content_length([(name, value)]) for name, value in headers if name.lower() == "content-length"]
+    return [size for size in found if size is not None]
+
+
+class _Kept:
+    """`rfile`, with every byte read from it kept in `raw`."""
+
+    def __init__(self, rfile) -> None:
+        self.rfile, self.raw = rfile, bytearray()
+
+    def readline(self, size: int) -> bytes:
+        line = self.rfile.readline(size)
+        self.raw += line
+        return line
+
+    def read(self, size: int) -> bytes:
+        data = self.rfile.read(size)
+        self.raw += data
+        return data
+
+
+def _body_apart(rfile, mode: str, headers: Headers) -> bytes:
+    """A body's own bytes as one side of APART reads them, where the other side reads the same request in another way."""
+    said, coded = lengths(headers), [value.strip().lower() for name, value in headers if name.lower() == "transfer-encoding"]
+    kept = _Kept(rfile)
+    if mode in ("lengths", "last"):
+        if coded:
+            raise HttpError(400, "Transfer-Encoding is refused here")
+        return read_exact(rfile, (said[0] if mode == "lengths" else said[-1]) if said else 0)
+    if len(set(said)) > 1:
+        raise HttpError(400, "two Content-Length lines that differ")
+    if mode == "twice" and len(coded) == 1 and said:
+        raise HttpError(400, "one Transfer-Encoding is refused beside Content-Length")
+    if not coded or (mode == "twice" and len(coded) > 1):
+        return read_exact(rfile, said[0] if said else 0)
+    if "chunked" not in (coded if mode == "any" else [", ".join(coded)]):
+        raise HttpError(400, "a Transfer-Encoding other than chunked")
+    read_chunked(kept)
+    return bytes(kept.raw)
+
+
 def read_request(rfile, mode: str) -> Request | None:
     """One request from `rfile`, or None when the stream ends first. `mode` is how the body is read: weak, by
     Content-Length alone; clean, refusing Content-Length beside Transfer-Encoding and any Transfer-Encoding but exactly
-    chunked; first, by Transfer-Encoding: chunked before Content-Length, as the cache and the origin read it."""
+    chunked; first, by Transfer-Encoding: chunked before Content-Length, as the cache and the origin read it; or a word of
+    APART, which keeps the body's bytes as they came: chunks, by the chunks where there are any; twice, by Content-Length once
+    there are two Transfer-Encoding lines; any, by the chunks if one line says chunked; lengths and last, by the first and by the
+    last Content-Length line."""
     found = _read_lines(rfile, first=True)
     if found is None:
         return None
@@ -234,6 +312,8 @@ def read_request(rfile, mode: str) -> Request | None:
     if not target.startswith("/") or version not in ("HTTP/1.1", "HTTP/1.0"):
         raise HttpError(400, "a malformed request line")
     headers = _header_lines(lines[1:])
+    if mode in ("chunks", "twice", "any", "lengths", "last"):
+        return Request(method, target, headers, _body_apart(rfile, mode, headers), version, raw)
     length, coding = content_length(headers), transfer_encoding(headers)
     if mode == "weak":
         body = read_exact(rfile, length or 0)
@@ -295,6 +375,23 @@ def _link(host: str) -> str:
     return f'<link rel="stylesheet" href="http://{html.escape(host, quote=True)}/static/site.css">'
 
 
+def _leaky(request: Request) -> Reply:
+    """The third site's one page (LEAKS): it trusts what its cache leaves out of the key."""
+    public = ("Cache-Control", "public, max-age=30")
+    if len(request.headers) > LEAKY_LINES:
+        return _page(400, "too many headers", "<p>This site takes fewer header lines.</p>", public)
+    text = "&".join((request.target.partition("?")[2], request.body.decode("latin-1"))).replace(";", "&")
+    given = dict(urllib.parse.parse_qsl(text, keep_blank_values=True, max_num_fields=256))
+    cookies = dict(part.strip().partition("=")[::2] for part in (request.header("Cookie") or "").split(";"))
+    port = request.header("X-Forwarded-Port") or ""
+    said = [(name, given[name]) for name in (*PAGE_NAMES, *UNKEYED_NAMES) if name in given]
+    said += [(LEAKY_COOKIE, cookies.get(LEAKY_COOKIE, "plain"))]
+    rows = "".join(f"<li>{name}: {html.escape(value, quote=True)}</li>\n" for name, value in said)
+    # A number alone, as a real site reads it, so the page shows the header the forwarding technique sends and no word of another.
+    link = _link(f"{HOSTS['edge']}:{port}" if port.isascii() and port.isdigit() and len(port) <= 5 else HOSTS["edge"])
+    return _page(200, "leaky", f"{link}\n<ul>\n{rows}</ul>", public, ("Set-Cookie", f"{LEAKY_COOKIE}=plain; Path=/"))
+
+
 def origin(request: Request) -> Reply:
     """The origin's answer to any method: the pages the module docstring lists, and 404 elsewhere."""
     path = request.target.split("?", 1)[0]
@@ -303,6 +400,11 @@ def origin(request: Request) -> Reply:
         words = "".join(f"<li>Notice {n}: the lab changes nothing on this page but its token.</li>\n" for n in range(1, 9))
         return _page(200, "changing", f"<h1>A page that is never the same</h1>\n<ul>\n{words}</ul>\n<p>token {secrets.token_hex(16)}</p>",
                      ("Cache-Control", "no-store"))
+    if request.header(SITE_HEADER) == LEAKY and path == "/":
+        try:
+            return _leaky(request)
+        except ValueError:
+            return _error(400, "too many parameters")
     if path == "/poison/":
         return _page(200, "poison", _link(request.header(UNKEYED) or HOSTS["edge"]), public)
     if path == "/clean/":
@@ -334,11 +436,22 @@ class Entry(NamedTuple):
     vary: tuple[tuple[str, str], ...]
 
 
-class Cache:
-    """The cache's store and its answer to one request; `fetch` asks the origin."""
+def leaky_key(query: str) -> str:
+    """What the third site's cache keys of a query (LEAKS): split on & alone, the first of each name, and neither a name of
+    UNKEYED_NAMES nor one written with percent signs."""
+    kept: dict[str, str] = {}
+    for part in query.split("&"):
+        name = part.partition("=")[0]
+        if name not in UNKEYED_NAMES and "%" not in name:
+            kept.setdefault(name, part)
+    return "&".join(kept.values())
 
-    def __init__(self, fetch: Callable[[Request], Reply], clock: Callable[[], float] = time.monotonic) -> None:
-        self.fetch, self.clock = fetch, clock
+
+class Cache:
+    """The cache's store and its answer to one request; `fetch` asks the origin. `leaky` is the third site's."""
+
+    def __init__(self, fetch: Callable[[Request], Reply], clock: Callable[[], float] = time.monotonic, leaky: bool = False) -> None:
+        self.fetch, self.clock, self.leaky = fetch, clock, leaky
         self.entries: collections.OrderedDict[tuple[str, str, str], Entry] = collections.OrderedDict()
         self.lock = threading.Lock()
 
@@ -349,7 +462,7 @@ class Cache:
         if request.method != "GET":
             return _marked(self.fetch(request), "miss")
         path, mark, query = request.target.partition("?")
-        key = ((request.header("Host") or "").lower(), path, mark + query)
+        key = ((request.header("Host") or "").lower(), path, mark + (leaky_key(query) if self.leaky else query))
         with self.lock:
             entry = self.entries.get(key)
             if entry is not None and entry.expires <= self.clock():
@@ -358,7 +471,7 @@ class Cache:
             if entry is not None and all((request.header(name) or "") == value for name, value in entry.vary):
                 return _marked(entry.reply, "hit")
         reply = self.fetch(request)
-        vary = self._kept(path, reply)
+        vary = self._kept(path, reply, (200, 400) if self.leaky else (200,))
         if vary is not None:
             with self.lock:
                 now = self.clock()
@@ -371,18 +484,18 @@ class Cache:
         return _marked(reply, "miss")
 
     @staticmethod
-    def _kept(path: str, reply: Reply) -> list[str] | None:
+    def _kept(path: str, reply: Reply, statuses: tuple[int, ...]) -> list[str] | None:
         """The Vary names a reply is kept under, or None when it is not kept."""
         control = (reply.header("Cache-Control") or "").lower()
-        if reply.status != 200 or len(reply.body) > BODY_CAP:
+        if reply.status not in statuses or len(reply.body) > BODY_CAP:
             return None
         if not path.lower().endswith(STATIC) and "public" not in control:
             return None
         names = [name.strip() for name in (reply.header("Vary") or "").split(",") if name.strip()]
         return None if "*" in names else names
 
-    def serve(self, rfile, wfile) -> bool:
-        request = read_request(rfile, "first")
+    def serve(self, rfile, wfile, mode: str = "first") -> bool:
+        request = read_request(rfile, mode)
         if request is None:
             return False
         close = wants_close(request)
@@ -418,7 +531,8 @@ def serve_origin(rfile, wfile) -> bool:
 
 
 class Edge:
-    """The edge's three ports: weak on a pool of keep-alive connections to the cache, clean and changing on a fresh one per request.
+    """The edge's ports: weak on a pool of keep-alive connections to the cache, every other on a fresh one per request.
+    `upstream` holds the cache's addresses in the order of CACHE_PORTS.
 
     The weak port takes the idle connection given back last, or opens one when none is idle, and gives it back after a
     reply that leaves it open. So a request that takes a connection after a smuggled request reads the bytes that
@@ -428,8 +542,8 @@ class Edge:
     control requests wait behind its attack, so they looked as slow as it). The lock guards the idle list alone.
     """
 
-    def __init__(self, upstream: tuple[str, int]) -> None:
-        self.upstream = upstream
+    def __init__(self, upstream: tuple[tuple[str, int], ...]) -> None:
+        self.upstream, self.others = upstream[0], upstream[1:]
         self.idle: list[tuple[socket.socket, object]] = []
         self.lock = threading.Lock()
 
@@ -501,12 +615,29 @@ class Edge:
             return False
         return self._send(request, _exchange(self.upstream, request_bytes(request, close=True), request.method == "HEAD"), wfile)
 
-    def changing(self, rfile, wfile) -> bool:
+    def _site(self, rfile, wfile, site: str, upstream: tuple[str, int]) -> bool:
         request = read_request(rfile, "clean")
         if request is None:
             return False
-        named = request._replace(headers=[(n, v) for n, v in request.headers if n.lower() != SITE_HEADER.lower()] + [(SITE_HEADER, CHANGING)])
-        return self._send(request, _exchange(self.upstream, request_bytes(named, close=True), request.method == "HEAD"), wfile)
+        named = request._replace(headers=[(n, v) for n, v in request.headers if n.lower() != SITE_HEADER.lower()] + [(SITE_HEADER, site)])
+        return self._send(request, _exchange(upstream, request_bytes(named, close=True), request.method == "HEAD"), wfile)
+
+    def changing(self, rfile, wfile) -> bool:
+        return self._site(rfile, wfile, CHANGING, self.upstream)
+
+    def leaky(self, rfile, wfile) -> bool:
+        return self._site(rfile, wfile, LEAKY, self.others[-1])
+
+    def apart(self, port: int) -> Callable[..., bool]:
+        """The answer of a port of APART: the request's own bytes go to the cache's port that reads them in the other way."""
+        upstream = self.others[list(APART).index(port)]
+
+        def one(rfile, wfile) -> bool:
+            request = read_request(rfile, APART[port][0])
+            if request is None:
+                return False
+            return self._send(request, _exchange(upstream, request.head + request.body, request.method == "HEAD"), wfile)
+        return one
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -591,16 +722,21 @@ def https_context(slot: str) -> ssl.SSLContext | None:
     return context
 
 
-def servers(role: str, bind: str, ports: tuple[int, ...], upstream: tuple[str, int] | None) -> list[Server]:
+def servers(role: str, bind: str, ports: tuple[int, ...], upstream: tuple[tuple[str, int], ...]) -> list[Server]:
     """The listening servers of `role` on `bind` at `ports`, sending on to `upstream`; none is started. The edge's https ones
-    follow its three, each on its port of HTTPS_PORTS, or on one the kernel picks when `ports` asks for that."""
+    follow its others, each on its port of HTTPS_PORTS, or on one the kernel picks when `ports` asks for that."""
     if role == "origin":
         return [Server((bind, ports[0]), serve_origin)]
     if role == "cache":
-        return [Server((bind, ports[0]), Cache(upstream_fetch(upstream)).serve)]
+        fetch = upstream_fetch(upstream[0])
+        shared, own = Cache(fetch), Cache(fetch, leaky=True)
+        modes = ("first", *(mode for _, mode in APART.values()))
+        return [*(Server((bind, port), functools.partial(shared.serve, mode=mode)) for port, mode in zip(ports, modes, strict=False)),
+                Server((bind, ports[-1]), own.serve)]
     edge = Edge(upstream)
     pairs = [(port, context) for slot, port in HTTPS_PORTS.items() if (context := https_context(slot)) is not None]
-    return [Server((bind, ports[0]), edge.weak), Server((bind, ports[1]), edge.clean), Server((bind, ports[2]), edge.changing),
+    each = (edge.weak, edge.clean, edge.changing, *(edge.apart(port) for port in APART), edge.leaky)
+    return [*(Server((bind, port), one) for port, one in zip(ports, each, strict=True)),
             *(TLSServer((bind, port if ports[0] else 0), edge.weak, context) for port, context in pairs)]
 
 

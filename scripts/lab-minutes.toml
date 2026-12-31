@@ -91,7 +91,7 @@ install_seconds = 400.0
 
 [lab-4]
 setup_seconds = 65
-install_seconds = 320.0
+install_seconds = 400.0
 
 [lab-4.modules]
 "tests/test_zap.py" = 370.346
@@ -106,6 +106,7 @@ install_seconds = 320.0
 "tests/live/test_capture_live.py" = 113.465
 "tests/test_guard.py" = 60.735
 "tests/test_wrapper_live.py" = 71.814
+"tests/live/test_staging_faults_live.py" = 398.0
 
 [lab-5]
 setup_seconds = 31
@@ -216,6 +217,7 @@ install_seconds = 425.0
 "tests/live/test_loop_all_1_live.py" = ["naabu", "nmap", "nuclei", "scrapling", "zap"]
 "tests/live/test_subfinder_live.py" = ["nmap", "subfinder"]
 "tests/live/test_smuggle_cache_https_live.py" = ["nmap", "smugglex", "web-cache-vulnerability-scanner"]
+"tests/live/test_staging_faults_live.py" = ["nmap", "smugglex", "web-cache-vulnerability-scanner"]
 
 # A tool a file's live tests name in their code though no image of it is started, with the reason.
 [not_started."tests/test_m3b_exit.py"]
