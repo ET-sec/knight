@@ -22,6 +22,9 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | ISATAP | Intra-Site Automatic Tunnel Addressing Protocol, which carries IPv6 inside IPv4 and writes the IPv4 address into the IPv6 one |
 | RSA | Rivest, Shamir and Adleman, a public key signature scheme named after its authors |
 | CWE | Common Weakness Enumeration, MITRE's numbered list of software weakness types, which a report's findings cite |
+| PHP | PHP: Hypertext Preprocessor, a language many web servers run pages in |
+| ASP | Active Server Pages, Microsoft's older language for pages a web server runs |
+| XSLT | Extensible Stylesheet Language Transformations, a language that turns one XML document into another |
 | OWASP | Open Worldwide Application Security Project, the foundation that publishes the Top 10 list of web application risks a report's findings cite |
 | OSINT | Open source intelligence: facts read from public sources, the work of Knight's OSINT lane |
 | OOM | Out of memory: the kernel finds no memory left for a process in the system or a cgroup and kills a process (an OOM kill). Knight runs each call's container under a parent cgroup of its own and reads that cgroup's kill count, so a call fails when a process under it was killed for memory. These docs call that check OOM-FC |

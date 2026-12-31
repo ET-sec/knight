@@ -88,6 +88,8 @@ install_seconds = 400.0
 "tests/test_api_map_browser.py" = 6.754
 "tests/live/test_param_finder_live.py" = 43.202
 "tests/live/test_subfinder_live.py" = 15.0
+"tests/live/test_zap_policies_live.py" = 246.3
+"tests/live/test_zap_policies_waits_live.py" = 300.8
 
 [lab-4]
 setup_seconds = 65
@@ -136,6 +138,7 @@ install_seconds = 780.0
 "tests/test_m3_exit.py" = 318.0
 "tests/test_plan.py" = 186.712
 "tests/live/test_broker_live.py" = 26.355
+"tests/live/test_zap_policies_sound_live.py" = 181.6
 
 # The seventh lab job. Its set-up is a projection, lab-6's own, replaced with the measured number after its first run.
 [lab-7]
@@ -222,6 +225,9 @@ install_seconds = 485.0
 "tests/live/test_staging_faults_live.py" = ["nmap", "smugglex", "web-cache-vulnerability-scanner"]
 "tests/live/test_ffuf_live.py" = ["ffuf", "nmap"]
 "tests/live/test_grpcurl_live.py" = ["grpcurl", "nmap"]
+"tests/live/test_zap_policies_live.py" = ["nmap"]
+"tests/live/test_zap_policies_sound_live.py" = ["nmap"]
+"tests/live/test_zap_policies_waits_live.py" = ["nmap"]
 
 # A tool a file's live tests name in their code though no image of it is started, with the reason.
 [not_started."tests/test_m3b_exit.py"]

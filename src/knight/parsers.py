@@ -1805,12 +1805,13 @@ SUMMARIES: dict[str, tuple[Callable[[bytes], dict[str, Any]], dict[str, Field]]]
     # A crawl's says why it stopped early, and holds nothing when it did not.
     "scrapling_crawl_v1": (scrapling_crawl_summarized_v1, {"stopped": _words(CRAWL_STOPPED, nullable=False, optional=True)}),
     # A ZAP report's knightScan key: empty for a report with none, else whether the passive scan was whole, its
-    # queue's count when ZAP gave one, whether the spider was cut, and how many alert places past the cap were
+    # queue's count when ZAP gave one, whether the spider or an attack scan was cut, and how many alert places past the cap were
     # left out, so a scan that was not whole keeps its alerts
     # and is read as not whole (run.note_summary's zap_scan, report._zap_cut).
     "zap_json_v1": (zap_summarized_v1,
                     {"passive_whole": Field("bool", optional=True), "passive_left": Field("int", optional=True),
-                     "spider_cut": Field("bool", optional=True), "alerts_left": Field("int", optional=True)}),
+                     "spider_cut": Field("bool", optional=True), "attack_cut": Field("bool", optional=True),
+                      "alerts_left": Field("int", optional=True)}),
     # What the wrappers of the two web scans that run for an hour or more say of a run that did not go its whole way, empty for one
     # that did: the certificate's word (`refused`, with the connections that had `opened` before it), or, for a run the clock
     # stopped, smugglex's checks by how far each came, with what its pipe met (`pipe`), and the cache scanner's techniques
@@ -1916,7 +1917,7 @@ def check_summary(name: str, summary: object, records: list[dict[str, Any]]) -> 
             raise FieldError(f"{name} summary field 'stopped' is no word the crawler writes")
         return
     if name == "zap_json_v1":
-        # How many alerts were left out is the parser's own word and stands without the wrapper's, which zap-active's report lacks.
+        # How many alerts were left out is the parser's own word and stands without the wrapper's, for an older image's report.
         if summary.get("alerts_left", 1) < 1:
             raise ParseError(f"{name} summary counts fewer than one of the alerts left out")
         summary = {key: value for key, value in summary.items() if key != "alerts_left"}
