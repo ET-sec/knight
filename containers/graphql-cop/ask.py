@@ -10,12 +10,16 @@ speaks http alone: the image holds no trust store, so it could check no certific
 
 - The eight checks are named here (CHECKS). The five that load a server (alias, batch, directive and field overloading and
   the circular introspection) are never called.
-- graphql-cop answers False alike for "tested and fine" and for "nothing came back", so this file counts the requests with no
-  whole answer in each check, and says "not_looked_at" for a check that had one. It asks graphql-cop's own question, whether a
+- graphql-cop answers False alike for "tested and fine", for "nothing came back" and for an answer that is not the service's
+  own, so this file prints the status of each check's answer and says "not_looked_at" for a check that found nothing and was
+  answered by nobody, by a redirect or by one of NOT_ITS_OWN. It asks graphql-cop's own question, whether a
   GraphQL service answers here, before the first check and after the last, and runs no check when the first says no.
+- Of the headers a check sets, its Accept alone is taken over: detect_graphiql asks for a page (text/html), and many a server
+  shows GraphiQL to nobody else.
 - graphql-cop's curl_verify repeats every header it sent, so it is dropped.
 
-It prints one JSON line. Exit 0: the checks ran. 3: no GraphQL service answered, or nothing came back whole. 2: refused.
+It prints one JSON line, whose "said" tells in words what was looked at. Exit 0: the target answered, a GraphQL service or not, so
+the operator can read which. 3: nothing came back whole. 2: refused.
 Standard library only.
 """
 
@@ -44,6 +48,10 @@ MAX_BODY = 4 * 1024 * 1024
 REQUEST_SECONDS = 20
 MARGIN = 30
 USER_AGENT = "knight-graphql-cop (authorized security test)"
+# The answers of something in front of the service, a limit, a gateway or a maintenance page: they say nothing of the service. A
+# GraphQL service gives its own errors as 400 or 500, so those count as its word.
+NOT_ITS_OWN = (429, 502, 503, 504)
+ACCEPT = re.compile(r"[A-Za-z0-9*+./;=, -]{1,200}")
 PATH = re.compile(r"(?!.*//)(?!.*/\.\.?(?:/|$))/[A-Za-z0-9._~/-]{0,512}")
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 NOTHING, REFUSED = 3, 2
@@ -73,8 +81,10 @@ class Answer:
 class Asker:
     """The stand-in for the requests package: `post` and `request`, as lib/utils.py calls them."""
 
+    status: int | None  # of the last request's answer; None when none came whole
+
     def __init__(self, args: argparse.Namespace) -> None:
-        self.args, self.sent, self.unanswered, self.redirects, self.last = args, 0, 0, 0, -math.inf
+        self.args, self.sent, self.unanswered, self.redirects, self.status, self.last = args, 0, 0, 0, None, -math.inf
 
     def post(self, url: str, headers: dict[str, str] | None = None, json: Any = None, **_: Any) -> Answer:  # noqa: A002 - requests' own name for it
         return self._send("POST", url, headers, _dumps(json), "application/json")
@@ -87,6 +97,7 @@ class Asker:
         return self._send(verb, url, headers, body, "application/x-www-form-urlencoded" if data else None)
 
     def _send(self, verb: str, url: str, headers: dict[str, str] | None, body: bytes | None, kind: str | None) -> Answer:
+        self.status = None
         if self.sent >= MAX_REQUESTS:
             self.unanswered += 1
             raise NoAnswer
@@ -96,6 +107,9 @@ class Asker:
         self.sent, self.last = self.sent + 1, time.monotonic()
         parts = urllib.parse.urlsplit(url)
         sent = {"Host": self.args.netloc, "User-Agent": USER_AGENT, "Accept": "*/*", "Accept-Encoding": "identity", "Connection": "close"}
+        asked = (headers or {}).get("Accept")
+        if isinstance(asked, str) and ACCEPT.fullmatch(asked):
+            sent["Accept"] = asked
         if body is not None:
             sent |= {"Content-Type": str(kind), "Content-Length": str(len(body))}
         try:
@@ -103,6 +117,7 @@ class Asker:
         except (OSError, http.client.HTTPException, ValueError):
             self.unanswered += 1
             raise NoAnswer from None
+        self.status = status
         self.redirects += 300 <= status < 400
         return Answer(status, data, types.SimpleNamespace(method=verb, url=url, headers={}, body=None))
 
@@ -170,7 +185,11 @@ def run(args: argparse.Namespace, asker: Asker) -> dict[str, Any]:
 
     before = asked()
     checks = [_check(name, tests[name], url, asker) for name in CHECKS] if before else []
-    return {"tool": "graphql-cop", "path": args.path, "graphql_before": before, "graphql_after": asked() if before else None, "checks": checks,
+    after = asked() if before else None
+    looked = sum(one["result"] != "not_looked_at" for one in checks)
+    said = (f"{looked} of {len(CHECKS)} checks were looked at" if before else
+            "no GraphQL service answered at this path, so no check was sent" if asker.status is not None else "nothing came back whole, so no check was sent")
+    return {"tool": "graphql-cop", "said": said, "path": args.path, "graphql_before": before, "graphql_after": after, "checks": checks,
             "requests": asker.sent, "unanswered": asker.unanswered, "redirects_not_followed": asker.redirects}
 
 
@@ -180,10 +199,13 @@ def _check(name: str, test: Any, url: str, asker: Asker) -> dict[str, Any]:
         said = test(url, {}, {}, False)
     except Exception:  # noqa: BLE001 - most of the checks read the answer outside their own try, so a missing one raises here
         said = None
+    status, found = asker.status, said is not None and said.get("result") is True
     if said is None or asker.unanswered != missed or asker.sent != sent + 1:
-        return {"check": name, "result": "not_looked_at"}
+        return {"check": name, "result": "not_looked_at", "status": None}
+    if not found and (status is None or 300 <= status < 400 or status in NOT_ITS_OWN):
+        return {"check": name, "result": "not_looked_at", "status": status}
     severity = said.get("severity")
-    return {"check": name, "result": "found" if said.get("result") is True else "not_found", "title": str(said.get("title"))[:120],
+    return {"check": name, "result": "found" if found else "not_found", "status": status, "title": str(said.get("title"))[:120],
             "severity": severity if severity in SEVERITIES else None}
 
 
@@ -240,10 +262,11 @@ def main(argv: list[str] | None = None) -> int:
     if need > args.timeout:
         print(f"graphql-cop: refused: {MAX_REQUESTS} requests at {args.rate:g} a second may need {need:.0f} seconds, and the run has {args.timeout}", file=sys.stderr)
         return REFUSED
-    said = run(args, Asker(args))
+    asker = Asker(args)
+    said = run(args, asker)
     sys.stdout.write(json.dumps(said, separators=(",", ":")) + "\n")
     sys.stdout.flush()
-    return 0 if any(one["result"] != "not_looked_at" for one in said["checks"]) else NOTHING
+    return 0 if asker.sent > asker.unanswered else NOTHING
 
 
 if __name__ == "__main__":

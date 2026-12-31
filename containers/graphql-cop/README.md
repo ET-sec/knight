@@ -17,12 +17,14 @@ graphql-cop signs no release, so `config/supply/trust.yaml` gives it a row of ki
 
 ## The wrapper
 
-graphql-cop sends through the `requests` package, follows a redirect to any host, keeps no pace, and reads a request that failed as "not found". `ask.py` stands in for that package: each request goes to the approved address alone, one at a time at the scope's rate, held to 20 seconds and 4 MiB, and no redirect is followed. A check whose request brought no whole answer reads `not_looked_at`.
+graphql-cop sends through the `requests` package, follows a redirect to any host, keeps no pace, and reads a request that failed as "not found". `ask.py` stands in for that package: each request goes to the approved address alone, one at a time at the scope's rate, held to 20 seconds and 4 MiB, and no redirect is followed. Of the headers a check sets, its `Accept` alone is taken over, since `detect_graphiql` asks for a page. Each check's line gives the status of its answer. A check that found nothing reads `not_looked_at` when no whole answer came, or when a redirect, 429, 502, 503 or 504 did, since that is not the service's own word.
 
 | Asked | What it sends |
 |-------|---------------|
 | `field_suggestions`, `introspection`, `trace_mode`, `unhandled_error_detection` | one POST each, a query |
 | `detect_graphiql`, `get_method_support`, `get_based_mutation` | one GET each; the last carries `mutation cop {__typename}`, which names no field that changes anything |
 | `post_based_csrf` | one POST of a form |
+
+`trace_mode` looks for tracing inside an error alone, and its query makes none, so a service that sends tracing beside its data reads as `not_found`; the check is upstream's and stays as it is.
 
 With graphql-cop's own question before and after, a call sends at most 10 requests. Its checks that load a server (alias, batch, directive and field overloading, and the circular introspection) are never called. The image holds no trust store, so it speaks http alone.

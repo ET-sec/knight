@@ -38,12 +38,14 @@ def ask(monkeypatch):
 def site():
     """A server on the loopback that keeps each request; `answers` gives (status, headers, body) by the request's number."""
     seen, answers = [], {}
+    found = types.SimpleNamespace(seen=seen, answers=answers, page=None)
 
     class Handler(BaseHTTPRequestHandler):
         def _any(self):
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             seen.append((self.command, self.path, dict(self.headers), body))
-            status, headers, out = answers.get(len(seen), (200, {}, json.dumps(GOOD).encode()))
+            page = found.page if self.headers.get("Accept") == "text/html" else None
+            status, headers, out = answers.get(len(seen), (200, {}, page or json.dumps(GOOD).encode()))
             if status is None:
                 self.close_connection = True
                 return
@@ -60,7 +62,8 @@ def site():
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield types.SimpleNamespace(port=server.server_port, seen=seen, answers=answers)
+    found.port = server.server_port
+    yield found
     server.shutdown()
     server.server_close()
 
@@ -82,7 +85,13 @@ def upstream(ask, called):
             called.append(name)
             said = {"result": False, "title": name.title(), "severity": "LOW", "curl_verify": "curl -H 'X: secret'"}
             try:
-                if name in ("detect_graphiql", "get_method_support", "get_based_mutation"):
+                if name == "detect_graphiql":  # as upstream's: it asks for a page, and that is the whole check
+                    headers["Accept"] = "text/html"
+                    response = sys.modules["requests"].request("GET", url=url, params=None, headers=headers, data=None)
+                    del headers["Accept"]
+                    said["result"] = bool(response and "GraphiQL" in response.text)
+                    return said
+                if name in ("get_method_support", "get_based_mutation"):
                     response = sys.modules["requests"].request("GET", url=url, params={"query": "query cop {__typename}"}, headers=headers, data=None)
                 elif name == "post_based_csrf":
                     response = sys.modules["requests"].request("POST", url=url, params=None, headers=headers, data={"query": "q"})
@@ -115,7 +124,9 @@ def test_it_asks_the_eight_checks_once_each_and_never_one_that_loads_a_server(as
     assert not [name for name in called if "overload" in name or "batch" in name or "circular" in name]
     assert (said["requests"], said["unanswered"], len(site.seen)) == (10, 0, 10) and ask.MAX_REQUESTS == 10
     assert (said["graphql_before"], said["graphql_after"]) == (True, True)
-    assert [c["result"] for c in said["checks"]] == ["found"] * 8
+    # The stand-in service shows no GraphiQL page, and the rest of the stand-in checks find what they look for.
+    assert {c["check"]: c["result"] for c in said["checks"]} == {name: "not_found" if name == "detect_graphiql" else "found" for name in ask.CHECKS}
+    assert {c["status"] for c in said["checks"]} == {200} and said["said"] == "8 of 8 checks were looked at"
     # Its curl line repeats every header sent, so nothing of it is printed.
     assert "secret" not in json.dumps(said) and "curl" not in json.dumps(said)
 
@@ -142,14 +153,47 @@ def test_a_check_with_no_answer_reads_not_looked_at_and_never_not_found(ask, sit
     monkeypatch.setattr(ask, "REQUEST_SECONDS", 1)
     code, said, _, _ = called_with(ask, site, monkeypatch=monkeypatch, capsys=capsys)
     assert code == 0 and said["unanswered"] == 2
-    assert [c for c in said["checks"] if c["result"] == "not_looked_at"] == [{"check": name, "result": "not_looked_at"} for name in ask.CHECKS[:2]]
+    assert [c for c in said["checks"] if c["result"] == "not_looked_at"] == [{"check": name, "result": "not_looked_at", "status": None} for name in ask.CHECKS[:2]]
+    assert said["said"] == "6 of 8 checks were looked at"
 
 
-@pytest.mark.parametrize("answer", [(200, {}, b"<html>"), (404, {}, b"{}"), (None, {}, b"")], ids=["html", "404", "nothing"])
-def test_a_target_with_no_graphql_service_is_asked_once_and_the_call_fails(ask, site, monkeypatch, capsys, answer):
+def test_the_page_a_check_asks_for_is_asked_for(ask, site, monkeypatch, capsys):
+    # Failed before: every request said Accept: */*, so a server that shows GraphiQL to a browser alone read as not_found.
+    site.page = b"<title>GraphiQL</title>"
+    _, said, _, _ = called_with(ask, site, monkeypatch=monkeypatch, capsys=capsys)
+    assert {c["check"]: c["result"] for c in said["checks"]}["detect_graphiql"] == "found"
+    assert [headers["Accept"] for _, _, headers, _ in site.seen].count("text/html") == 1
+
+
+def test_no_other_header_of_a_check_goes_out(ask, site, monkeypatch, capsys):
+    asker = ask.Asker(ask.parse_args(["--address", "127.0.0.1", "--host", HOST, "--port", str(site.port), "--scheme", "http", "--path", "/graphql", "--rate", "1000", "--timeout", "300"]))
+    asker.request("GET", url=f"http://{HOST}/graphql", headers={"Accept": "a\r\nX: y", "Cookie": "s=1", "Host": "evil.example.com"})
+    [(_, _, headers, _)] = site.seen
+    assert headers["Accept"] == "*/*" and headers["Host"] == f"{HOST}:{site.port}" and not {"Cookie", "X"} & set(headers)
+
+
+@pytest.mark.parametrize("status", [302, 429, 502, 503, 504])
+def test_an_answer_that_is_not_the_services_own_is_never_not_found(ask, site, monkeypatch, capsys, status):
+    # Failed before: a limit or a gateway in front of the service read as a check that was tested and fine.
+    site.answers[4] = (status, {}, b"slow down")
+    _, said, _, _ = called_with(ask, site, monkeypatch=monkeypatch, capsys=capsys)
+    assert said["checks"][2] == {"check": ask.CHECKS[2], "result": "not_looked_at", "status": status} and said["unanswered"] == 0
+
+
+@pytest.mark.parametrize("status", [400, 404, 500])
+def test_an_error_of_the_services_own_is_its_answer(ask, site, monkeypatch, capsys, status):
+    site.answers[4] = (status, {}, b'{"errors":[]}')
+    _, said, _, _ = called_with(ask, site, monkeypatch=monkeypatch, capsys=capsys)
+    assert (said["checks"][2]["result"], said["checks"][2]["status"]) == ("not_found", status)
+
+
+@pytest.mark.parametrize("answer, ended, words", [((200, {}, b"<html>"), 0, "no GraphQL service answered"), ((404, {}, b"{}"), 0, "no GraphQL service answered"),
+                                                  ((None, {}, b""), 3, "nothing came back whole")], ids=["html", "404", "nothing"])
+def test_a_target_with_no_graphql_service_is_asked_once_and_the_output_says_so(ask, site, monkeypatch, capsys, answer, ended, words):
+    # A call that ended in 0 is a finished one, whose output knight output shows; a target that gave nothing at all fails it.
     site.answers[1] = answer
     code, said, _, called = called_with(ask, site, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == ask.NOTHING and called == [] and len(site.seen) == 1
+    assert code == ended and words in said["said"] and called == [] and len(site.seen) == 1
     assert (said["graphql_before"], said["graphql_after"], said["checks"]) == (False, None, [])
 
 
