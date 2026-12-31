@@ -184,12 +184,19 @@ def run(args: argparse.Namespace, asker: Asker) -> dict[str, Any]:
             return False
 
     before = asked()
+    first = asker.status
     checks = [_check(name, tests[name], url, asker) for name in CHECKS] if before else []
     after = asked() if before else None
     looked = sum(one["result"] != "not_looked_at" for one in checks)
-    said = (f"{looked} of {len(CHECKS)} checks were looked at" if before else
-            "no GraphQL service answered at this path, so no check was sent" if asker.status is not None else "nothing came back whole, so no check was sent")
-    return {"tool": "graphql-cop", "said": said, "path": args.path, "graphql_before": before, "graphql_after": after, "checks": checks,
+    if before:
+        said = f"{looked} of {len(CHECKS)} checks were looked at"
+    elif first is None:
+        said = "nothing came back whole, so no check was sent"
+    elif 300 <= first < 400 or first in NOT_ITS_OWN:
+        said = f"the first question was answered with status {first}, which says nothing of a GraphQL service, so no check was sent"
+    else:
+        said = f"no GraphQL service answered at this path (status {first}), so no check was sent"
+    return {"tool": "graphql-cop", "said": said, "path": args.path, "first_status": first, "graphql_before": before, "graphql_after": after, "checks": checks,
             "requests": asker.sent, "unanswered": asker.unanswered, "redirects_not_followed": asker.redirects}
 
 
