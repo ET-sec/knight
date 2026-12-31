@@ -37,6 +37,7 @@ import traceback
 import urllib.parse
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -8416,16 +8417,17 @@ def test_subfinders_output_is_bounded(monkeypatch):
 # --- a program's questions, as the egress proxy reports them --------------------------------------------------------------
 
 
-def told(*forms, host="api.example.net"):
-    """What a call's proxy was told: the questions it lets out."""
-    return egress.Spec(host, PUBLIC, 443, 64, 1 << 20, 0, 1 << 20, until=4_000_000_000, scheme="https", forms=forms, interval=1.0)
+def told(*forms, host="api.example.net", stops=(403, 429)):
+    """What a call's proxy was told: the questions it lets out, and the statuses that end them."""
+    return egress.Spec(host, PUBLIC, 443, 64, 1 << 20, 0, 1 << 20, until=4_000_000_000, scheme="https", forms=forms, interval=1.0, stops=stops)
 
 
 def door(*asked, refused=None, complete=True, error=None, garbled=False, host="api.example.net"):
-    """A proxy's report of `asked`, each a path and the reply bytes, or None for a question with no whole reply."""
+    """A proxy's report of `asked`, each a path (`HEAD ` before it for one asked by HEAD) and the reply bytes, or None for a
+    question with no whole reply."""
     log, hashes, replies = b"", [], []
     for path, reply in asked:
-        request = f"GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n".encode()
+        request = f"{path if path.startswith('HEAD ') else 'GET ' + path} HTTP/1.1\r\nHost: {host}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n".encode()
         log += (len(request) + 1).to_bytes(4, "big") + b"Q" + request
         if reply is not None:
             log += (len(reply) + 1).to_bytes(4, "big") + b"A" + reply
@@ -8453,6 +8455,16 @@ def test_each_question_a_program_asked_is_an_envelope_like_the_fetchers():
     assert got[0]["request_bytes"] == len(b"GET /v1/issuances?domain=example.com HTTP/1.1\r\nHost: api.example.net\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
 
 
+def test_a_reply_to_head_is_whole_with_no_body_and_a_question_asked_again_keeps_its_own_place():
+    """A HEAD reply's length is that of the body it leaves out. Failed before: it read as cut, and two askings of one question
+    were one entry, so nobody could tell which status came first."""
+    no_body = b"HTTP/1.1 %d X\r\nContent-Length: 243\r\n\r\n"
+    got = osint.door_envelopes(door(("HEAD /lab-bucket", no_body % 503), ("HEAD /lab-bucket", no_body % 403), ("/lab-bucket?acl", http(403, b"<x/>")), ("HEAD /lab-bucket", no_body % 200)),
+                               told("HEAD /lab-bucket", "/lab-bucket?acl", stops=(429,)))
+    assert [(e["question"], e["status"], e["body"], e["error"]) for e in got] == [
+        ("HEAD /lab-bucket", 503, b"", None), ("HEAD /lab-bucket (question 2)", 403, b"", None), ("/lab-bucket?acl", 403, b"<x/>", None), ("HEAD /lab-bucket (question 4)", 200, b"", None)]
+
+
 def test_a_question_with_no_whole_reply_says_so_and_a_refused_one_is_no_envelope():
     got = osint.door_envelopes(door(("/a", None), ("/b", http(200)), refused={"upstream": 1, "form": 2}), told("/a", "/b"))
     assert [(e["question"], e["status"], e["error"]) for e in got] == [("/a", None, "the reply did not arrive whole"), ("/b", 200, None)]
@@ -8477,6 +8489,17 @@ def test_a_report_that_does_not_hold_together_is_refused(report):
 def test_a_program_that_was_not_answered_whole_never_reads_as_a_domain_with_no_names(report, said):
     """subfinder ends with exit 0 on each of these."""
     assert osint.door_short(report) is None if said is None else said in osint.door_short(report)
+
+
+def test_a_call_that_a_403_does_not_stop_is_told_so_in_words_of_its_own():
+    report = door(("/a", http(429)), refused={"stopped": 1})
+    assert "answered 403 or 429" in osint.door_short(report) and "the service answered 429, and" in osint.door_short(report, (429,))
+    done = SimpleNamespace(stderr=b"", returncode=0)
+    envs = osint.door_envelopes(door(("/a", http(403)), ("/b", http(404))), told("/a", "/b", stops=(429,)))
+    assert osint._program_short(door(("/a", http(403)), ("/b", http(404))), envs, done, "x", None, (429,)) is None
+    assert osint._program_short(door(("/a", http(403)), ("/b", http(404))), envs, done, "x", None) == "the service answered HTTP 403"
+    odd = osint.door_envelopes(door(("/a", http(301))), told("/a", stops=(429,)))
+    assert osint._program_short(door(("/a", http(301))), odd, done, "x", None, (429,)) == "the service answered HTTP 301"
 
 
 # --- a program's lookup goes by the service it asks ------------------------------------------------------------------------
@@ -8680,6 +8703,22 @@ def test_a_programs_lookup_goes_out_through_the_door_alone(signed, road):
     assert kept["facts"][0]["provenance"]["source"] == "crtsh" and [q["question"] for q in kept["facts"][0]["provenance"]["queries"]] == [LISTING]
     # The authority was made and dropped in the chain, and no lookup is left open.
     assert len(entries(egress.AUTHORITY)) == len(entries(egress.AUTHORITY_END)) == 1 and audit.open_starts(audit.read("lab-001")) == []
+
+
+def test_a_service_whose_403_is_an_answer_is_asked_again_in_the_same_run_and_a_429_still_stops_it(signed, road, monkeypatch):
+    """A closed storage bucket answers 403. Failed before: the first one shut the service for the whole run, and the chain said
+    the service had stopped Knight."""
+    real = osint.asked_row
+    monkeypatch.setattr(osint, "asked_row", lambda call: {**real(call), "stops": (429,)})
+    answers(road, (LISTING, http(403)))
+    for _ in range(2):
+        assert look(road, verified(signed)).stopped is None
+    assert len(road.tools) == 2 and road.tools[0].egress_spec.stops == (429,) and entries(osint.STOPPED) == []
+    assert [(q["status"], q["http_status"]) for q in entries(osint.QUERY)] == [("done", 403)] * 2
+    answers(road, (LISTING, http(429)))
+    assert look(road, verified(signed)).stopped == 429 and len(entries(osint.STOPPED)) == 1
+    look(road, verified(signed))
+    assert len(road.tools) == 3
 
 
 @pytest.mark.parametrize(("service", "host", "scheme", "port"), [("wayback", "web.archive.org", "http", 80), ("scanmalware", "scanmalware.com", "https", 443)])
@@ -8942,6 +8981,34 @@ def test_a_domain_no_question_can_hold_is_refused_for_itself_and_not_for_the_ser
     doc = {**doc, "osint": {**doc["osint"], "subjects": {**doc["osint"]["subjects"], "domains": [subject]}}}
     result = look(road, doc, {**asks("crtsh"), "subject": subject})
     assert result.status == "refused" and road.tools == [] and "sound row" not in " ".join(result.reasons), result.reasons
+
+
+def test_nobody_is_asked_who_owns_a_storage_bucket():
+    """No name server knows it, and the question would carry the bucket's name to each of them before the gate refuses the mode."""
+    owner = Owner()
+    call_ = {**asks("aws-s3-eu-west-1", tool="looker"), "subject_kind": "bucket", "subject": "aws-s3-eu-west-1/example-files"}
+    judged = osint._judged_scope(call_, {"program": True, "subject_kinds": ["bucket"]}, {"halted": False, "authorization": {"mode": "letter", "domain_proofs": {"x": 1}}}, owner, None)
+    assert owner.asked == [] and judged == {"halted": False, "authorization": {"mode": "letter"}}
+
+
+def test_a_bucket_is_listed_letter_for_letter_and_recorded_only_then():
+    doc = {"osint": {"subjects": {"buckets": ["aws-s3-eu-west-1/example-files"]}}}
+    assert osint.recordable(doc, "bucket", "aws-s3-eu-west-1/example-files")
+    for other in ("aws-s3-eu-west-1/Example-files", " aws-s3-eu-west-1/example-files", "aws-s3-us-east-1/example-files", "example-files", "aws-s3-eu-west-1/other"):
+        assert not osint.recordable(doc, "bucket", other), other
+    with pytest.raises(osint.OsintError, match="a slash and the bucket's name"):
+        osint.canonical_subject("bucket", "example-files")
+
+
+@pytest.mark.parametrize(("kind", "subject", "kept"), [("domain", "example.com", True), ("bucket", "aws-s3-eu-west-1/example-files", False)])
+def test_no_reply_about_a_bucket_is_kept_whatever_the_scope_says(signed, monkeypatch, kind, subject, kept):
+    """An open bucket's permissions name each person who holds one."""
+    raw = []
+    monkeypatch.setattr(osint, "keep_raw", lambda engagement, digest, body: raw.append(body))
+    doc = verified(signed, keep_raw=True)
+    proc = subprocess.CompletedProcess([], 0, b"", b"")
+    osint._record({**asks("crtsh"), "subject_kind": kind, "subject": subject}, doc, proc, osint.Result("done", asks("crtsh")), door=(door(("/a", http(200, b"<x/>"))), told("/a")))
+    assert raw == ([b"<x/>"] if kept else [])
 
 
 def test_a_halted_engagement_asks_no_owner(signed, road, idle_daemons):

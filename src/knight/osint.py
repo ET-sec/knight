@@ -156,8 +156,16 @@ ATTEMPT = 1
 # The one TCP port the fetcher connects to (containers/osint/fetch.py, Pinned) and so the only one the egress guard opens. Every
 # source is HTTPS today; a source on another port would need the fetcher to dial it and a note on decision 0018.
 EGRESS_PORT = 443
-KINDS = ("domain", "hostname", "organization", "asn", "ip_range", "code_org", "cloud_account")
+KINDS = ("domain", "hostname", "organization", "asn", "ip_range", "code_org", "cloud_account", "bucket")
 STOP_STATUSES = (403, 429)
+
+
+def answers_of(stops: tuple[int, ...]) -> tuple[int, ...]:
+    """The statuses that answer a question of a call these ones stop. Where a 403 stops nothing it says that something is
+    closed, and a 404 that it is not there, which is what such a call asks."""
+    return (200,) if 403 in stops else (200, 403, 404)
+
+
 REDIRECTS = (301, 302, 303, 307, 308)
 # Sources that look up one address and take no range (GA-297): their broker's path holds one address as written.
 ONE_ADDRESS_SOURCES = ("censys", "shodan")
@@ -430,7 +438,8 @@ def asked_row(call: dict[str, Any]) -> dict[str, Any]:
             raise SubjectError(NO_QUESTION) from exc
         raise OsintError(NO_SERVICE) from exc
     return {"program": True, "endpoints": row["hosts"], "rate": row["rate"], "egress_port": row["port"], "scheme": "http" if row["clear_text"] else "https",
-            "word": word, "key": row["key"], "questions": questions, "subject_kinds": lane.get("subject_kinds") or []}
+            "word": word, "key": row["key"], "questions": questions, "subject_kinds": lane.get("subject_kinds") or [],
+            "stops": tuple(row.get("stops", STOP_STATUSES)), "counts": word if call["tool"] in COUNTS_ERRORS else None}
 
 
 def interval_seconds(src: dict[str, Any]) -> float:
@@ -461,6 +470,10 @@ def canonical_subject(kind: str, subject: str) -> str:
         except ValueError as exc:
             raise OsintError("an ip_range subject is an address, or a range written at its network address") from exc
         return str(net.network_address) if net.num_addresses == 1 and "/" not in subject else str(net)
+    if kind == "bucket":
+        if services.bucket_of(subject) is None:
+            raise OsintError("a bucket subject is the service that is asked, a slash and the bucket's name, in lower case, such as aws-s3-eu-west-1/example-files")
+        return subject
     return subject.strip()
 
 
@@ -673,6 +686,8 @@ def listed(scope: dict[str, Any], kind: str, subject: str) -> bool:
             return False
     if kind == "asn":
         return subject.upper() in {a.upper() for a in items("asns")}
+    if kind == "bucket":
+        return subject in items("buckets")
     key = {"organization": "organizations", "code_org": "code_orgs", "cloud_account": "cloud_accounts"}.get(kind)
     return key is not None and subject.strip().lower() in {x.strip().lower() for x in items(key)}
 
@@ -933,7 +948,8 @@ def door_envelopes(report: egress.Report | None, spec: egress.Spec) -> list[dict
 
     A question is named as the call's list spells it. One with a place left open is asked once a page, and what stood
     there was the service's word, so the place stays open and the question's number tells the pages apart: nothing a
-    service wrote reaches the audit chain."""
+    service wrote reaches the audit chain. So does a question asked again, since a program may ask one twice or try it anew.
+    """
     if report is None:
         raise parse.ParseError("the egress proxy gave no report")
     if report.garbled:
@@ -954,16 +970,17 @@ def door_envelopes(report: egress.Report | None, spec: egress.Spec) -> list[dict
         form = next((form for form, whole in listed if whole.fullmatch(request)), None)
         if form is None:
             raise parse.ParseError("the egress proxy's log holds a request that is no question")
-        read = egress.parse_reply(reply) if reply is not None else None
+        read = egress.parse_reply(reply, request.split(b" ", 1)[0]) if reply is not None else None
         whole = read is not None and not read[3]
-        out.append({"question": f"{form} (question {n})" if any(place in form for place in egress.OPEN_WORDS) else form, "skipped": None, "status": read[0] if read is not None else None,
+        again = any(place in form for place in egress.OPEN_WORDS) or any(env["question"] == form for env in out)
+        out.append({"question": f"{form} (question {n})" if again else form, "skipped": None, "status": read[0] if read is not None else None,
                     "error": None if whole else "the reply did not arrive whole", "started": None, "location": None, "location_sent": None,
                     "body": read[2] if read is not None else None, **dict.fromkeys(ENVELOPE_INT_FIELDS, 0),
                     "request_bytes": len(request), "response_bytes": len(read[2]) if read is not None else 0})
     return out
 
 
-def door_short(report: egress.Report) -> str | None:
+def door_short(report: egress.Report, stops: tuple[int, ...] = STOP_STATUSES) -> str | None:
     """Why the names a program printed are not all its service holds, or None when every question was asked and answered. The
     program itself ends well on each of these, so its own exit says nothing: a refused, stopped or broken question must never
     read as a domain with no names."""
@@ -971,7 +988,7 @@ def door_short(report: egress.Report) -> str | None:
     if not report.complete:
         return f"the call's egress proxy did not finish ({report.error or 'no reason given'}), so it is not known what was asked"
     if refused.get("stopped"):
-        return "the service answered 403 or 429, and the program asked again, which the egress proxy did not let through"
+        return f"the service answered {' or '.join(map(str, stops))}, and the program asked again, which the egress proxy did not let through"
     if refused.get("form"):
         return f"the program asked {refused['form']} time(s) for something its catalog row does not list, which was refused"
     if refused:
@@ -984,6 +1001,8 @@ def door_short(report: egress.Report) -> str | None:
 # The errors a program always meets at a service: subfinder tries crt.sh's database before its page, and the guard lets no such
 # call out.
 ALWAYS_FAILED = {"crtsh": 1}
+# The programs that end with a count of their own errors (own_errors). Of any other the proxy's report says what was answered.
+COUNTS_ERRORS = ("subfinder",)
 
 
 def own_errors(said: bytes, word: str) -> int | None:
@@ -999,17 +1018,19 @@ def own_errors(said: bytes, word: str) -> int | None:
 EMPTY = re.compile(rb"\s*(\[\s*\]|\{\s*\}|null)?\s*")
 
 
-def _program_short(report: egress.Report, envs: list[dict[str, Any]], proc: Any, service: str, word: str) -> str | None:
+def _program_short(report: egress.Report, envs: list[dict[str, Any]], proc: Any, service: str, word: str | None, stops: tuple[int, ...] = STOP_STATUSES) -> str | None:
     """Why the names a program printed are not all its service holds, as far as its run shows: the service answered a question
-    with anything but 200, a question got no whole answer (door_short), the program failed, or it counts an error of its
-    own or does not give its count. None when nothing speaks against the list; what its names show is _names_short's to say."""
-    odd = next((env["status"] for env in envs if env["status"] not in (None, 200)), None)
+    with a status that is no answer to it (answers_of), a question got no whole answer (door_short), the program failed, or it
+    counts an error of its own or does not give its count. `word` is None for a program that gives none. None when nothing speaks against the list; what its names show is _names_short's to say."""
+    odd = next((env["status"] for env in envs if env["status"] not in (None, *answers_of(stops))), None)
     if odd is not None:
         return f"the service answered HTTP {odd}"
-    if (why := door_short(report)) is not None:
+    if (why := door_short(report, stops)) is not None:
         return why
     if proc.returncode:
         return f"the program exited with {proc.returncode}"
+    if word is None:
+        return None
     errors = own_errors(proc.stderr, word)
     if errors is None:
         return "the program did not say how many errors it met at this service, so its list may not be whole"
@@ -1034,11 +1055,12 @@ def _judged_scope(call: dict[str, Any], src: dict[str, Any], scope: dict[str, An
     """The scope the gate judges a lookup by: for a program's, a copy that holds the owner's proof for the lookup's own
     subject (authorize.Prover.attach_subject), and for one of Knight's own the scope as it is, with no prover made. A halted
     engagement asks no resolver either: its copy is halted and holds no proof, so the gate refuses it. Nor is anyone asked
-    about a subject of a kind the program does not take, a company's name shaped like a domain, say: the gate refuses it."""
+    about a subject of a kind the program does not take, a company's name shaped like a domain, say: the gate refuses it. Nor about a
+    storage bucket: nobody can prove a cloud account yet, and the gate takes one in a self_owned scope alone."""
     if not src.get("program"):
         return scope
     halted = audit.halted(call["engagement"])
-    if halted or call["subject_kind"] not in src["subject_kinds"]:
+    if halted or call["subject_kind"] not in src["subject_kinds"] or call["subject_kind"] == "bucket":
         auth = scope.get("authorization")
         kept = {k: v for k, v in auth.items() if k not in ("domain_proofs", "address_proofs", "admin_ranges", "authority_check")} if isinstance(auth, dict) else auth
         return {**scope, **({"halted": True} if halted else {}), "authorization": kept}
@@ -1063,7 +1085,7 @@ def _door(call: dict[str, Any], call_id: str, prof: profile.Profile, src: dict[s
         raise egress.ProxyError("the catalog lists no question of the program to this service")
     caps = prof.proxy
     spec = egress.Spec(call["destination"], call["destination_address"], call["egress_port"], caps["max_exchanges"], caps["max_log_bytes"], caps["max_body"], caps["max_reply"],
-                       until=int(until.timestamp()), scheme=src["scheme"], forms=src["questions"], interval=interval)
+                       until=int(until.timestamp()), scheme=src["scheme"], forms=src["questions"], interval=interval, stops=src["stops"])
     issued = egress.issue(
         call["engagement"], call_id, call["destination"], until,
         made=lambda authority: run.authority_entry(call, call_id, egress.AUTHORITY, {"name": authority.name, **authority.made()}),
@@ -2296,12 +2318,13 @@ def _execute(
             _query(again, call_id=call_id, sent=False, status="refused", reasons=[run.HELD_BEFORE_COMMIT], failure_class=failure.OPERATOR)
             hop.held_back, hop.queries = False, 1
         return hop
-    printed = None if outcome.egress is None else (outcome.proc.stdout[: container.MAX_OUTPUT], _program_short(outcome.egress, envs, outcome.proc, call[SERVICE], src["word"]))
+    printed = None if outcome.egress is None else (outcome.proc.stdout[: container.MAX_OUTPUT], _program_short(outcome.egress, envs, outcome.proc, call[SERVICE], src["counts"], src["stops"]))
     return _keep_facts(call, verified_scope, envs, hashes, kind, selectors, result, parser, printed=printed, call_id=call_id, **after)
 
 
 def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Result, judged: tuple[str, str] | None = None, door: tuple[egress.Report | None, egress.Spec] | None = None, **after: Any) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None:
-    """Record every question the fetcher reports, and stop the source on a 403 or 429. None when nothing usable came back.
+    """Record every question the fetcher reports, and stop the source on a 403 or 429, or on the statuses its service's row
+    names (egress.STOPS). None when nothing usable came back.
 
     `judged` is the reason and the failure class _execute read from the fetcher's memory record, when it named a kill
     or could not be read: each reply's query is then written failed with that reason first and that class, and keeps
@@ -2311,6 +2334,8 @@ def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Resu
     such a lookup are read from it (door_envelopes) and never from what the program printed.
     """
     engagement = call["engagement"]
+    stops = door[1].stops if door is not None else STOP_STATUSES
+    answered = answers_of(stops)
     block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
     try:
         envs = envelopes(proc.stdout[: container.MAX_OUTPUT]) if door is None else door_envelopes(*door)
@@ -2320,19 +2345,20 @@ def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Resu
         result.status, result.reasons, result.queries, result.failure_class = "failed", [str(exc)], 1, failure.TOOL
         return None
     if not envs:
-        why = f"the fetcher exited with {proc.returncode} and asked nothing" if door is None or door[0] is None else str(door_short(door[0]))
+        why = f"the fetcher exited with {proc.returncode} and asked nothing" if door is None or door[0] is None else str(door_short(door[0], stops))
         _query(call, status="failed", reasons=[why], failure_class=failure.TOOL, **after)
         result.status, result.reasons, result.queries, result.failure_class = "failed", [why], 1, failure.TOOL
         return None
     hashes: dict[str, dict[str, Any]] = {}
-    stop = next((env["status"] for env in envs if env["status"] in STOP_STATUSES), None)
+    stop = next((env["status"] for env in envs if env["status"] in stops), None)
     if stop is not None:
         # The stop first: each entry below can fail, and the one that says the source is stopped comes last.
         _STOPPED_HERE.setdefault((str(audit.chain_path(engagement)), call["run_id"], asked_as(call)), stop)
     for env in envs:
         body = env["body"]
         digest = hashlib.sha256(body).hexdigest() if body is not None else None
-        if body is not None and block.get("keep_raw") is True and digest:
+        # A bucket's permissions name each person who holds one, so no reply about a bucket is kept, whatever the scope says.
+        if body is not None and block.get("keep_raw") is True and digest and call["subject_kind"] != "bucket":
             keep_raw(engagement, digest, body)
         coded: dict[str, str] = {}
         setup = SETUP_STATUSES.get(call["tool"], {}).get(env["status"]) if not env["skipped"] and not env["error"] else None
@@ -2350,7 +2376,7 @@ def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Resu
             # The operator's account setup (SETUP_STATUSES), so the query is class operator and nothing counts it.
             status, reasons = "failed", [setup]
         else:
-            status, reasons = ("done" if env["status"] == 200 else "failed"), ([] if env["status"] == 200 else [f"HTTP {env['status']}"])
+            status, reasons = ("done" if env["status"] in answered else "failed"), ([] if env["status"] in answered else [f"HTTP {env['status']}"])
         if coded:
             detail = {"question": env["question"], "error": env["error"], "skipped": env["skipped"]}
             coded["detail_sha256"] = record_store.store_evidence(engagement, (json.dumps(detail, indent=2, sort_keys=True) + "\n").encode())
