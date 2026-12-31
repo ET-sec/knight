@@ -7223,6 +7223,43 @@ def _obtaining(row: dict, label: object = OBTAIN_LABEL, form: object = "jwt") ->
     return dict(row, obtain_label=label, obtain_form=form)
 
 
+# A piece of each shape's pattern as a program would write it, wide enough to find another spelling of it too.
+SHAPE_MARKS = {"private_key": r"BEGIN (?:\[|\(|\\+w)", "jwt": r"\bb?eyJ?(?:\[|\()", "aws_access_key_id": r"(?:AKIA|ASIA)(?:\||\[|\)[\[{])",
+               "github_token": r"gh(?:\[|p_\[|o_\[)|github_pat_\[", "github_app_token": r"ghs_\[", "slack_token": r"xox(?:\[|[abeprs]-\[)"}
+# Every file that writes such a pattern: the shapes it holds, and those it leaves out with the reason. A shape that joins parse.SHAPES
+# is told here for each of them, and a new copy too, so none is forgotten.
+SHAPE_COPIES = {
+    "src/knight/parse.py": (set(SHAPE_MARKS), {}),
+    "containers/crawler/crawl.py": (set(SHAPE_MARKS) - {"private_key"}, {"private_key": "a key block has no bounded length, so the image cuts it as any text"}),
+    "containers/pyrit/run": ({"jwt", "aws_access_key_id", "github_token", "slack_token"},
+                             dict.fromkeys(("private_key", "github_app_token"), "no form a scope's obtain entry can name")),
+    "src/knight/loot.py": ({"aws_access_key_id", "github_token"},
+                           dict.fromkeys(("private_key", "jwt", "github_app_token", "slack_token"), "an identifier of a program holds no dot, dash or space")),
+    "src/knight/report.py": (set(SHAPE_MARKS), {}),
+    "src/knight/ci.py": ({"private_key"}, dict.fromkeys(set(SHAPE_MARKS) - {"private_key"}, "it looks for the operator's own key file and for no token")),
+    ".gitleaks.toml": ({"github_app_token"}, dict.fromkeys(set(SHAPE_MARKS) - {"github_app_token"}, "gitleaks brings a rule of its own")),
+    "containers/kubescape/rules/controls-inputs.json": ({"private_key", "aws_access_key_id", "github_token", "slack_token"},
+                                                        dict.fromkeys(("jwt", "github_app_token"), "the maker's own list, taken as it is")),
+}
+
+
+def test_every_copy_of_a_secrets_shape_is_known_and_says_which_shapes_it_leaves_out():
+    """A copy in an image was missed when the table gained a shape: it was known by name, and nobody read the tree."""
+    root = Path(__file__).resolve().parents[1]
+    assert set(SHAPE_MARKS) == set(parse.SHAPES)
+    files = [path for folder in ("src", "containers", "scripts", "sandbox", "guard", "lab", "vm", "profiles", "policy", "catalog", "config") for path in sorted((root / folder).rglob("*"))]
+    found = {}
+    for path in [*files, root / ".gitleaks.toml"]:
+        if not path.is_file() or path.is_symlink() or {"__pycache__", "node_modules", "_resources"} & set(path.parts) or b"\0" in (data := path.read_bytes())[:4096]:
+            continue
+        text = data.decode("utf-8", "replace")
+        if held := {kind for kind, mark in SHAPE_MARKS.items() if re.search(mark, text)}:
+            found[path.relative_to(root).as_posix()] = held
+    assert found == {name: held for name, (held, _) in SHAPE_COPIES.items()}
+    for name, (held, left) in SHAPE_COPIES.items():
+        assert held | set(left) == set(parse.SHAPES) and not held & set(left) and all(left.values()), name
+
+
 def test_the_six_shapes_are_one_table_in_parse_that_loot_reads_and_parse_imports_no_loot():
     from knight import loot, scope
 

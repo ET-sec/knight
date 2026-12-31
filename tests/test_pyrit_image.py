@@ -3635,8 +3635,9 @@ STOP_TEXTS = ["ey" + "A" * 5000 + "." + "B" * 12 + "." + "C" * 12 + " " + OBTAIN
 
 def test_the_runners_stop_search_finds_what_the_parsers_finds_and_takes_time_in_a_replys_length(monkeypatch):
     run = load_run(monkeypatch)
+    # The runner knows the forms a scope can name and no other, so a shape the parser's table gains for the scrub alone is not asked of it.
     assert {form: pattern for form, pattern in run.OBTAIN_STARTS.items()} == {
-        form: pattern.pattern for form, pattern in parse.SHAPE_STARTS.items()}
+        form: pattern.pattern for form, pattern in parse.SHAPE_STARTS.items() if form in run.OBTAIN_FORMS}
     for form in run.OBTAIN_FORMS:
         for text in STOP_TEXTS:
             assert run.stop_found(form, text) == (parse.shape_search(form, text) is not None), (form, text[:40])
