@@ -18,6 +18,7 @@ import reapieces
 import yaml
 
 import dnsanswer
+from bucketlist import EVERYONE, permissions
 from knight import buckets, parse
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -1727,7 +1728,7 @@ def _osint_fixture_results():
         ),
         (
             "s3scanner_json_v1",
-            _osint_call("s3scanner_json_v1", buckets.handed({"exists": "yes", "listing": "yes", "permissions": "yes", "elsewhere": "no"}, json.dumps(
+            _osint_call("s3scanner_json_v1", buckets.handed({"exists": "yes", "listing": "yes", "permissions": "yes", "elsewhere": "no"}, permissions((EVERYONE, "FULL_CONTROL")), json.dumps(
                 {"bucket": "example-files", "result": True, **{f"{who}_{right}": 1 for who in ("all_users", "auth_users") for right in ("read", "write", "read_acl", "write_acl", "full_control")}}).encode()),
                         "aws-s3-eu-west-1/example-files", "bucket"),
         ),

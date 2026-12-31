@@ -21,6 +21,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 import livelab
+from bucketlist import EVERYONE, SIGNED_IN, permissions
 from livelab import lab_tools  # noqa: F401 - the installed tools in each live lab test's home
 from test_subfinder_live import PYTHON, READY_SECONDS, Standin, _docker, authority
 from knight import buckets, container, daemons, egress, images, lab, osint, osint_parse, profile, run, services, tools
@@ -31,9 +32,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 STORE = "aws-s3-eu-west-1"
-ACL = ('<?xml version="1.0" encoding="UTF-8"?><AccessControlPolicy xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>0f1e2d3c4b5a</ID><DisplayName>lab-owner</DisplayName></Owner>'
-       '<AccessControlList><Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="Group"><URI>http://acs.amazonaws.com/groups/global/AllUsers</URI></Grantee>'
-       "<Permission>READ</Permission></Grant></AccessControlList></AccessControlPolicy>")
+ACL = permissions((EVERYONE, "READ"), (SIGNED_IN, "WRITE"))
 DENIED = '<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>'
 # By bucket: the statuses of HEAD one after another, the last one kept, then the status of the permission list.
 BUCKETS = {"closed-files": [[403], 403], "open-files": [[200], 200], "no-such-files": [[404], 404], "busy-files": [[503, 403], 403], "moved-files": [[301], 301]}
@@ -131,15 +130,16 @@ def looked(store: Standin) -> Callable[..., tuple[container.Outcome, dict[str, s
         assert outcome.proc is not None and not outcome.unstopped, outcome
         assert outcome.egress is not None and outcome.egress.complete and not outcome.egress.garbled, outcome.egress
         print(outcome.proc.stdout, outcome.proc.stderr[-800:], outcome.egress)
-        verdict = buckets.judged(osint.door_envelopes(outcome.egress, spec) if outcome.egress.exchanges else [], subject)
-        [fact] = osint_parse.s3scanner_json_v1(buckets.handed(verdict, outcome.proc.stdout), subject, osint_parse.Redactor(b"0" * 32, "redact"))["facts"]
-        return outcome, verdict, fact
+        envs = osint.door_envelopes(outcome.egress, spec) if outcome.egress.exchanges else []
+        verdict = buckets.judged(envs, subject)
+        parsed = osint_parse.s3scanner_json_v1(buckets.handed(verdict, buckets.permission_list(envs, subject), outcome.proc.stdout), subject, osint_parse.Redactor(b"0" * 32, "redact"))
+        return outcome, verdict, {**parsed["facts"][0], "why": buckets.short(verdict, subject, parsed)}
     return look
 
 
 def test_a_closed_bucket_is_asked_three_questions_and_reads_as_closed(looked, store) -> None:
     outcome, verdict, fact = looked("closed-files")
-    assert (fact["exists"], fact["listing"], fact["permissions"], fact["everyone"]) == ("yes", "no", "no", []) and buckets.short(verdict, STORE + "/") is None
+    assert (fact["exists"], fact["listing"], fact["permissions"], fact["everyone"]) == ("yes", "no", "no", None) and buckets.short(verdict, STORE + "/") is None
     assert [line[:2] for line in store.seen()] == [["HEAD", "/closed-files"], ["GET", "/closed-files?acl="], ["HEAD", "/closed-files"]]
     # The proxy writes the request itself: no word of the program's or of its library's reaches the store.
     assert {tuple(line[2]) for line in store.seen()} == {("accept", "accept-encoding", "connection", "host")}
@@ -148,7 +148,8 @@ def test_a_closed_bucket_is_asked_three_questions_and_reads_as_closed(looked, st
 
 def test_an_open_bucket_reads_as_open_and_its_owner_stays_in_the_container(looked) -> None:
     outcome, _, fact = looked("open-files")
-    assert (fact["exists"], fact["listing"], fact["permissions"], fact["everyone"], fact["signed_in"]) == ("yes", "yes", "yes", ["list its files"], [])
+    # `why` is None only when S3Scanner's own line says the same of the list as Knight reads in it.
+    assert (fact["exists"], fact["listing"], fact["permissions"], fact["everyone"], fact["signed_in"], fact["why"]) == ("yes", "yes", "yes", ["list its files"], ["write files"], None)
     assert b"lab-owner" not in outcome.proc.stdout + outcome.proc.stderr and b"0f1e2d3c4b5a" not in outcome.proc.stdout + outcome.proc.stderr
 
 

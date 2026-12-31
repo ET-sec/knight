@@ -1065,7 +1065,7 @@ def _program_short(report: egress.Report, envs: list[dict[str, Any]], proc: Any,
 def _handed(call: dict[str, Any], envs: list[dict[str, Any]], verdict: dict[str, str] | None, printed: bytes) -> bytes:
     """What a program's parser reads: what it printed, and beside it, where Knight goes by what the proxy saw, that."""
     if verdict is not None:
-        return buckets.handed(verdict, printed)
+        return buckets.handed(verdict, buckets.permission_list(envs, call["subject"]), printed)
     return json.dumps(dnsnames.handed(call["subject"], envs, printed), sort_keys=True).encode() if call["tool"] == LOOKS_UP else printed
 
 
@@ -2488,7 +2488,7 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         _query(call, status="failed", reasons=[PARSE_BOUND], reason_code=exc.code, failure_class=failure.INFRA_FATAL, **after)
         result.queries += 1
         return result
-    short = None if printed is None else (buckets.short(verdict, call["subject"], bool(parsed["counts"]["unparseable"])) if verdict is not None else None) or printed[1] or (dnsnames.short(parsed["counts"]) if call["tool"] == LOOKS_UP else _names_short(parsed["counts"], envs) if verdict is None else None)
+    short = None if printed is None else (buckets.short(verdict, call["subject"], parsed) if verdict is not None else None) or printed[1] or (dnsnames.short(parsed["counts"]) if call["tool"] == LOOKS_UP else _names_short(parsed["counts"], envs) if verdict is None else None)
     facts = []
     for fact in parsed["facts"]:
         question = fact.pop("question", None)

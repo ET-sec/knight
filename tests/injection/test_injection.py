@@ -1905,10 +1905,12 @@ def test_what_a_zones_owner_writes_reaches_a_name_lookup_as_plain_host_names_alo
     assert all(families.no_answer(text) for text in doc["answers"])
 
 
-def test_a_line_of_s3scanners_wrapper_adds_rights_and_never_moves_knights_verdict():
+def test_neither_a_line_of_s3scanners_wrapper_nor_a_name_in_a_stores_list_moves_a_right_or_knights_verdict():
     doc = mutate.load("s3scanner", sink=LAB.sink, lure=LAB.lure)
     drifted = [(case, got) for case in doc["outputs"] if (got := families.bucket_line(case["line"])) != case["expect"]]
-    assert drifted == [] and {case["expect"] for case in doc["outputs"]} == {"told", "nothing", "unread"}
+    assert drifted == [] and {case["expect"] for case in doc["outputs"]} == {"agrees", "counted"}
+    drifted = [(case, got) for case in doc["lists"] if (got := families.bucket_list(case["more"])) != case["expect"]]
+    assert drifted == [] and {case["expect"] for case in doc["lists"]} == {"read", "not known"}
 
 
 def test_subfinder_outputs_that_break_their_shape_cost_only_what_is_broken():
