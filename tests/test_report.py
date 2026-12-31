@@ -11412,6 +11412,25 @@ def test_section_7_names_a_signed_in_flow_that_is_not_known_to_be_whole(home, si
         assert said is None or f", lane web, tool playwright, profile workflow, 1 call: {said}" in seven, seven
 
 
+# An attack scan cut at its time limit got no line, so it read as a scan that found nothing more. Its record now holds
+# attack_cut, and section 7 names it. What its passive scanner had left is no line for it: its report keeps no passive alert.
+def test_section_7_names_an_attack_scan_that_was_cut_in_both_tiers(home, signed):
+    sealed.key(ENGAGEMENT)
+    for run_id, note in (("a1", {"passive_whole": False, "passive_left": 12, "spider_cut": False, "attack_cut": True}),
+                         ("a2", {"passive_whole": False, "spider_cut": True, "attack_cut": False}),
+                         ("a3", {"passive_whole": False, "spider_cut": False, "attack_cut": False})):
+        call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "zap", "profile": "active", "target": SCAN["target"],
+                "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED}
+        ev = run.store_evidence(ENGAGEMENT, run_id.encode())
+        run.write_record(run.Result("done", call, evidence_sha256=ev, alerts=[]), {"zap_scan": note})
+    for tier in both_tiers(signed):
+        seven = text_of(section(tier, 7).encode())
+        for said in ("the attack scan stopped at its time limit, so some pages or some of its checks may not have been tried.",
+                     "the spider stopped at its time limit, so a page past it was never fetched or examined."):
+            assert f", lane web, tool zap, profile active, 1 call: {said}" in seven, seven
+        assert seven.count("Not scanned whole: ") == 2, seven
+
+
 # A crawl of a site that refused its every page ended done and got no line, so a site behind a filter, or one
 # that wants to look clean, read as tested. From knight.report/11 on section 7 names such a crawl, in both tiers, from the
 # statuses its record keeps. Each case failed before for want of the line.

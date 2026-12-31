@@ -1276,6 +1276,97 @@ def test_the_root_pages_scan_takes_its_time_out_of_the_calls_scan_minutes(monkey
         assert len(zap.named("ascan", "scan")) == len(seconds) and said["scan_stopped_at_limit"] is (len(seconds) == 1)
 
 
+class Clocked(KeepingZap):
+    """KeepingZap whose spider and scans take the seconds given, and which says 100 at the end of each, as ZAP does when its
+    own time limit ends one."""
+
+    def __init__(self, clock, **took):
+        super().__init__()
+        self.clock, self.took = clock, took
+
+    def action(self, component, name, /, **params):
+        if name == "scan":
+            which = "spider" if component == "spider" else "root" if params["scanPolicyName"] == "knight-root" else "attack"
+            self.clock.now += self.took.get(which, 0)
+        return super().action(component, name, **params)
+
+
+# ZAP ends a scan at its own limit, and a spider a whole minute past its own (2 minutes here), and then says 100, so its word
+# alone read as a whole scan: the clock decides too.
+@pytest.mark.parametrize(("policy", "took", "spider_cut", "attack_cut"), [
+    ("lab-1", {}, False, False),
+    ("lab-1", {"attack": 239}, False, False),
+    ("lab-1", {"attack": 240}, False, True),
+    ("lab-1", {"spider": 179}, False, False),
+    ("lab-1", {"spider": 180}, True, False),
+    ("look-paths", {"root": 100, "attack": 139}, False, False),
+    ("look-paths", {"root": 100, "attack": 140}, False, True),
+    ("look-paths", {"root": 240}, False, True),
+])
+def test_an_attack_scan_that_took_its_whole_time_is_cut_though_zap_says_100(monkeypatch, policy, took, spider_cut, attack_cut):
+    w = load_active()
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(w, "time", SimpleNamespace(monotonic=lambda: clock.now, time=lambda: clock.now, sleep=lambda s: None))
+    said = w.scan(aargs(w, policy=policy), Clocked(clock, **took))
+    assert (said["spider_stopped_at_limit"], said["scan_stopped_at_limit"]) == (spider_cut, attack_cut)
+    # One word for both: a scan the report calls cut has no count, and a whole one has.
+    assert (said["requests"] is None) is (spider_cut or attack_cut)
+    assert w.scan_said(said) == {"passive_whole": True, "passive_left": 0, "spider_cut": spider_cut, "attack_cut": attack_cut}
+
+
+def test_an_api_scan_that_ran_out_of_time_says_so(monkeypatch):
+    w = load_active()
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(w, "time", SimpleNamespace(monotonic=lambda: clock.now, time=lambda: clock.now, sleep=lambda s: None))
+    a = api_args(w)
+    requests, counts = w.read_definition(a, io.BytesIO(API_DEF_BYTES))
+    nodes = w.scan_api(a, FakeApiZap(), requests, counts)["nodes"]
+    limit = a.scan_minutes * 60
+
+    class Slow(FakeApiZap):
+        each = 0
+
+        def action(self, component, name, /, **params):
+            if (component, name) == ("ascan", "scan"):
+                clock.now += self.each
+            return super().action(component, name, **params)
+
+    assert nodes >= 2
+    for each, cut in ((0, False), (limit // nodes - 1, False), (limit, True), (-(-limit // (nodes - 1)), True), (limit // nodes, False)):
+        zap = Slow()
+        zap.each = each
+        said = w.scan_api(a, zap, requests, counts)
+        # An api scan runs no spider, so none was cut.
+        assert w.scan_said(said) == {"passive_whole": True, "passive_left": 0, "spider_cut": False, "attack_cut": cut}, each
+
+
+def test_a_passive_queue_never_read_is_not_called_empty_in_an_attack_scans_word():
+    w = load_active()
+    said = {"passive_backlog": -1, "spider_stopped_at_limit": False, "scan_stopped_at_limit": False}
+    assert w.scan_said(said) == {"passive_whole": False, "spider_cut": False, "attack_cut": False}
+    assert w.scan_said({**said, "passive_backlog": 7}) == {"passive_whole": False, "passive_left": 7, "spider_cut": False, "attack_cut": False}
+
+
+def test_the_attack_scans_report_carries_its_word_and_the_parser_hands_it_on(tmp_path, monkeypatch, capsys):
+    w = load_active()
+    rc, _ = run_active(w, tmp_path, monkeypatch, InertZap(), proc_tables(tmp_path))
+    out, err = capsys.readouterr()
+    said = {"passive_whole": True, "passive_left": 0, "spider_cut": False, "attack_cut": False}
+    assert rc == 0 and json.loads(out.splitlines()[0])["knightScan"] == said, err
+    records, summarized = parsers.parse_summarized("zap_json_v1", out.encode())
+    assert records == parsers.parse("zap_json_v1", out.encode()) and summarized == said
+
+    # A report that holds the key already did not come from ZAP as Knight runs it, so the call fails and prints none.
+    class Forged(InertZap):
+        def call(self, *given, **named):
+            return json.dumps({**json.loads(super().call(*given, **named)), "knightScan": {}}).encode()
+
+    (tmp_path / "forged").mkdir()
+    rc, _ = run_active(w, tmp_path / "forged", monkeypatch, Forged(), proc_tables(tmp_path / "forged"))
+    out, err = capsys.readouterr()
+    assert rc == 3 and out == "" and "already holds knightScan" in err
+
+
 def test_the_root_pages_policy_holds_the_calls_threshold_and_strength_and_is_read_back_by_its_own_name():
     w = load_active()
     a = aargs(w, policy="look-paths", threshold="HIGH", strength="LOW")
@@ -1440,7 +1531,7 @@ def test_the_active_report_holds_only_the_alerts_of_the_policys_rules(tmp_path, 
     monkeypatch.setattr(w.subprocess, "Popen", lambda *a, **k: Proc())
     monkeypatch.setattr(w, "free_port", lambda: 1)
     monkeypatch.setattr(w, "wait_up", lambda zap, proc: None)
-    monkeypatch.setattr(w, "scan", lambda a, zap: {"kind": "zap_active_summary", "requests": None})
+    monkeypatch.setattr(w, "scan", lambda a, zap: {"kind": "zap_active_summary", "requests": None, "passive_backlog": 0, "spider_stopped_at_limit": False, "scan_stopped_at_limit": False})
     # The oast checks have tests of their own below; this one reads the report alone.
     monkeypatch.setattr(w, "held_inert", lambda zap, oast=None: None)
     monkeypatch.setattr(w, "no_payload", lambda zap, oast=None: None)
@@ -3391,17 +3482,26 @@ def test_a126_a_spider_that_took_its_whole_time_is_cut_though_zap_says_100(answe
     {"passive_whole": False, "passive_left": -1, "spider_cut": False},
     {"passive_whole": "no", "spider_cut": False},
     {"passive_whole": False, "spider_cut": False, "note": "x"},
+    {"passive_whole": False, "spider_cut": False, "attack_cut": "yes"},
+    {"passive_whole": False, "spider_cut": False, "attack_cut": None},
     {"spider_cut": False},
     [],
-], ids=["whole-with-left", "not-whole-with-none", "whole-with-no-count", "below-zero", "word", "extra-key", "missing-key", "not-a-mapping"])
+], ids=["whole-with-left", "not-whole-with-none", "whole-with-no-count", "below-zero", "word", "extra-key", "attack-word", "attack-none", "missing-key", "not-a-mapping"])
 def test_a126_a_knight_scan_key_out_of_shape_refuses_the_report(block):
     data = raw({**report(alert()), "knightScan": block})
     with pytest.raises((parse.ParseError, parsers.FieldError)):
         parsers.parse_summarized("zap_json_v1", data)
 
 
+def test_the_parser_itself_refuses_a_word_of_the_scan_it_does_not_know():
+    # The declaration behind it (parsers.SUMMARIES) refuses one too, so the parser's own check is held here by itself.
+    data = raw({**report(alert()), "knightScan": {"passive_whole": False, "spider_cut": False, "attack_cut": True, "note": True}})
+    with pytest.raises(parse.ParseError, match="knightScan is not a mapping"):
+        parse.zap_summarized_v1(data)
+
+
 def test_a126_a_report_with_no_knight_scan_key_gives_an_empty_summary():
-    # zap-active's and an older baseline's report: the alerts as before, and nothing to note.
+    # An older image's report: the alerts as before, and nothing to note.
     data = raw(report(alert()))
     assert parsers.parse_summarized("zap_json_v1", data) == (parsers.parse("zap_json_v1", data), {})
 
@@ -6126,7 +6226,7 @@ def test_an_active_scan_whose_spider_was_cut_has_no_sound_count(monkeypatch, sec
     zap = CountedZap()
     zap.views[("spider", "status")] = {"status": progress}
     summary = w.scan(aargs(w), zap)
-    assert summary["requests"] == pair and summary["spider_stopped_at_limit"] is (progress == "40")
+    assert summary["requests"] == pair and summary["spider_stopped_at_limit"] is (pair is None)
 
 
 class ListedZap(CountedZap):

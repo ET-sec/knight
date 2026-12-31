@@ -226,6 +226,9 @@ OAST_PUBLIC_SERVERS = ("oast.pro", "oast.fun", "oast.site", "interact.sh", "boas
 # ZAP's own keys and never among ZAP's alerts, and the token's one shape, a lowercase UUID of 8-4-4-4-12 hexadecimal
 # characters joined by hyphens, the shape ZAP's callback service plants.
 PROBES_KEY = "knightCallbackProbes"
+# Knight's own word in the report on how whole the scan was, the key the baseline's wrapper writes too: whether the passive
+# scanner emptied its queue, what it had left when ZAP gave a count, and whether the spider or the attack scan was cut.
+SCAN_KEY = "knightScan"
 PROBE_TOKEN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # Every run of text in a token's shape, the ones that overlap an earlier one too, so the set of them is exactly the
 # tokens a search of the text would find (callback_probes, the baseline).
@@ -1327,6 +1330,13 @@ def wait_for(zap: Zap, component: str, scan_id: str, seconds: int) -> tuple[int,
     return progress, stopped
 
 
+def scan_said(summary: dict[str, object]) -> dict[str, object]:
+    """What SCAN_KEY holds for a scan with this summary. An api scan runs no spider, so none was cut."""
+    left = summary["passive_backlog"]
+    return {"passive_whole": left == 0, **({"passive_left": left} if isinstance(left, int) and left >= 0 else {}),
+            "spider_cut": summary.get("spider_stopped_at_limit") is True, "attack_cut": summary["scan_stopped_at_limit"] is True}
+
+
 def enabled_rules(zap: Zap, name: str = POLICY_NAME) -> dict[str, tuple[str, str]]:
     """The active rules ZAP reports as on in Knight's scan policy `name`, each with its threshold and its strength."""
     listed = zap.view("ascan", "scanners", scanPolicyName=name).get("scanners")
@@ -1995,13 +2005,15 @@ def scan_api(a: argparse.Namespace, zap: Zap, requests: list[ApiRequest], counts
         scanned += 1
         stopped += int(at_limit)
         in_full = in_full and in_time(a.scan_minutes, began, at_limit)
+    cut = scanned < len(nodes) or not in_full
     left_over = passive_backlog(zap)
     messages = history_check(a, zap)
     if messages == 0:
         raise ScanError(f"{origin(a)} never answered; nothing to report")
-    pair = requests_pair(a, zap, (start, middle), [(scan_id, rules) for scan_id in scan_ids], in_full and scanned == len(nodes))
+    pair = requests_pair(a, zap, (start, middle), [(scan_id, rules) for scan_id in scan_ids], not cut)
     return {"kind": "zap_api_summary", "requests": pair, "policy": a.policy, "threshold": a.threshold, "strength": a.strength, "rules": list(rules), "api_kind": a.api_kind, "methods": a.api_methods,
             "values": a.api_values, **counts, "nodes": len(nodes), "nodes_scanned": scanned, "nodes_stopped_at_limit": stopped,
+            "scan_stopped_at_limit": cut,
             "messages": messages, "passive_backlog": left_over, "rate": rate}
 
 
@@ -2026,7 +2038,8 @@ def scan(a: argparse.Namespace, zap: Zap) -> dict[str, object]:
     began = clocks()
     spider_id = started_id(zap.action("spider", "scan", url=url, contextName="knight", recurse="true", subtreeOnly="false"), "spider")
     spider_progress, spider_stopped = wait_for(zap, "spider", spider_id, a.spider_minutes * 60 + 30)
-    spider_whole = in_time(a.spider_minutes + 1, began, spider_stopped)
+    # ZAP says 100 of a spider or a scan its own time limit ended, so the clocks decide too, for the count and the report alike.
+    spider_stopped = not in_time(a.spider_minutes + 1, began, spider_stopped)
     middle = sends(zap)
     reached(a, start, middle)
     # The active scanner changes only the query string of what the spider found or a seed named, adds no parameter, sends no header
@@ -2039,36 +2052,35 @@ def scan(a: argparse.Namespace, zap: Zap) -> dict[str, object]:
     zap.action("ascan", "setOptionInjectPluginIdInHeader", Boolean="false")
     zap.action("ascan", "setOptionThreadPerHost", Integer=1)
     zap.action("ascan", "setOptionMaxScanDurationInMins", Integer=a.scan_minutes)
+    # A rule's limit is as long as the scan's, so the scan is cut first and says so; a shorter one would skip a rule in silence.
     zap.action("ascan", "setOptionMaxRuleDurationInMins", Integer=a.scan_minutes)
     rules = scan_policy(a, zap)
     at_root = [rule for rule in rules if rule in ROOT_RULES]
-    left, scan_progress, scan_stopped = float(a.scan_minutes * 60), 0, True
+    left, scan_progress, scan_stopped, root_cut = float(a.scan_minutes * 60), 0, True, False
     scans: list[tuple[str, tuple[str, ...]]] = []
-    in_full = spider_whole
     if at_root:
         held = scan_policy(a, zap, ROOT_POLICY, ROOT_RULES)
         began = clocks()
         started = zap.action("ascan", "scan", url=url, recurse="false", contextId=context_id, scanPolicyName=ROOT_POLICY, method="GET")
         scans.append((started_id(started, "active scan of the root page"), held))
-        _, root_stopped = wait_for(zap, "ascan", scans[-1][0], a.scan_minutes * 60 + 30)
-        in_full = in_full and in_time(a.scan_minutes, began, root_stopped)
+        _, root_cut = wait_for(zap, "ascan", scans[-1][0], a.scan_minutes * 60 + 30)
+        root_cut = not in_time(a.scan_minutes, began, root_cut)
         # What the root page took comes out of the call's scan minutes. ZAP counts a scan's length in whole minutes, so it is given
         # the rest rounded up, and wait_for holds the seconds. With none left the scan stands as stopped at its limit.
         left -= time.monotonic() - began[0]
         if left > 0:
             zap.action("ascan", "setOptionMaxScanDurationInMins", Integer=math.ceil(left / 60))
-    in_full = in_full and left > 0
     if left > 0:
         began = clocks()
         started = zap.action("ascan", "scan", url=url, recurse="true", contextId=context_id, scanPolicyName=POLICY_NAME, method="GET")
         scans.append((started_id(started, "active scan"), rules))
         scan_progress, scan_stopped = wait_for(zap, "ascan", scans[-1][0], int(left) + 30)
-        in_full = in_full and in_time(left / 60, began, scan_stopped)
+        scan_stopped = root_cut or not in_time(left / 60, began, scan_stopped)
     backlog = passive_backlog(zap)
     seen = zap.view("core", "numberOfMessages", baseurl=origin(a)).get("numberOfMessages", "0")
     if not str(seen).isdigit() or int(seen) == 0:
         raise ScanError(f"{origin(a)} never answered; nothing to report")
-    pair = requests_pair(a, zap, (start, middle), scans, in_full)
+    pair = requests_pair(a, zap, (start, middle), scans, not spider_stopped and not scan_stopped)
     return {"kind": "zap_active_summary", "requests": pair, "policy": a.policy, "threshold": a.threshold, "strength": a.strength, "rules": list(rules), "root_rules": at_root, "spider_progress": spider_progress,
             "spider_stopped_at_limit": spider_stopped, "scan_progress": scan_progress, "scan_stopped_at_limit": scan_stopped,
             "messages": int(seen), "passive_backlog": backlog, "rate": rate, "seeds": len(seeds(a))}
@@ -2336,6 +2348,9 @@ def main(argv: list[str] | None = None) -> int:
             report = zap.call("other", "core", "jsonreport", timeout=120)
             doc = json.loads(report)
             summary["other_rule_alerts_left_out"] = policy_alerts(doc, policy_rules(a))
+            if SCAN_KEY in doc:
+                raise ScanError(f"ZAP's report already holds {SCAN_KEY}")
+            doc[SCAN_KEY] = scan_said(summary)
             if oast is not None:
                 # What the scan sent, read from ZAP's own history: the callback rule raises no alert ZAP could report.
                 (rule,) = POLICIES[a.policy]
