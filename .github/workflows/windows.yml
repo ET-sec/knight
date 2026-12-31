@@ -1,0 +1,51 @@
+name: windows
+
+# Every test job of ci.yml on Windows, inside Windows Subsystem for Linux 2 (WSL2): the unit tests, and the lab jobs with
+# their live tests, which start the tools for real. Windows without WSL2 is not tested.
+# On every pull request and once a day on main, as ci.yml does, and by hand on a branch or a tag (docs/maintenance.md). A
+# failure shows on the pull request and does not block the merge. Each job puts Canonical's own Ubuntu for WSL on a Windows
+# runner (scripts/wsl2.ps1), with the kernel WSL2 brings and Ubuntu's Python and Docker, and scripts/ci_job.py runs there the
+# steps of one job of ci.yml, read from ci.yml as it runs. A job in which no test ran ends red, and so does one that skipped
+# a test scripts/system-skips.toml does not allow. scripts/check_repo.py holds the matrix to the test jobs of ci.yml. No
+# secret, and a read-only token: the run of a pull request from a fork can only read.
+on:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "57 9 * * *" # daily, after ci.yml's and milestone-macos.yml's
+
+permissions: {}
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wsl2:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    permissions:
+      contents: read # check out the repository
+    strategy:
+      fail-fast: false
+      # At most three at a time, which leaves runners free for the jobs of ci.yml, which a merge waits for.
+      max-parallel: 3
+      matrix:
+        job: [unit-1, unit-2, unit-3, unit-4, unit-5, lab, lab-2, lab-3, lab-4, lab-5, lab-6]
+    steps:
+      - name: Keep the files' Linux line ends
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: One job of ci.yml on Ubuntu under WSL2
+        shell: pwsh
+        run: ./scripts/wsl2.ps1 ${{ matrix.job }}
+      - name: Upload the pytest reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pytest-report-wsl2-${{ matrix.job }}
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 14

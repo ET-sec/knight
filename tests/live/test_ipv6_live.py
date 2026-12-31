@@ -290,7 +290,8 @@ def test_on_a_daemon_without_ipv6_a_family_6_call_is_refused_as_untested_and_ipv
     # The fallback branch: with the lab network IPv4 only, a family 6 call on a lab name is refused before any lookup as
     # untested, which no run credential counts, and the same call in family 4 still runs.
     if carries_v6(families, lab.NETWORK):
-        pytest.skip(f"the lab network carries IPv6 here ({families[lab.NETWORK]}), so the reach tests ran instead")
+        # The same words on every run, since scripts/system-skips.toml lists a reason in full; `families` wrote the ranges to the log.
+        pytest.skip("the lab network carries IPv6 here, so the reach tests ran instead")
     eng = livelab.engagement("ipv6-fallback")
     public, verified = signed6(tmp_path, eng)
     six = run.execute({**NMAP, "engagement": eng, "target": "juice-shop.lab.test", "address_family": 6}, verified, public)

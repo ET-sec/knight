@@ -1,19 +1,24 @@
 name: milestone-macos
 
-# The unit tests on macOS, on Apple silicon, run by hand on a branch or a tag; what a run says holds for the one commit its
-# log names (docs/maintenance.md). Each matrix job runs one unit test shard of ci.yml, its modules read from ci.yml when
-# the job runs, so a module added to a shard there runs here too, and a shard added there and not here fails every job.
+# The unit tests on macOS, on Apple silicon: on every pull request and once a day on main, as ci.yml does, and by hand on
+# a branch or a tag (docs/maintenance.md). What a run says holds for the one commit its log names. A failure shows on the
+# pull request and does not block the merge. scripts/ci_job.py runs in each job the steps of one unit shard of ci.yml, read
+# from ci.yml as it runs. A job in which no test ran ends red, and so does one that skipped a test scripts/system-skips.toml
+# does not allow. scripts/check_repo.py holds the matrix to the shards of ci.yml.
 # The label xcode-27 is the hosted image with macOS 27. It has no Docker and no nested virtual machine: the lab,
-# knight-re and knight-net tests skip here, as in the unit shards of ci.yml. Nothing but a hand starts it. No secret, and
-# a read-only token.
+# knight-re and knight-net tests skip here, as in the unit shards of ci.yml. No secret, and a read-only token, so the run
+# of a pull request from a fork can do no more than read.
 on:
+  pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: "37 9 * * *" # daily, after ci.yml's
 
 permissions: {}
 
 concurrency:
   group: milestone-macos-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   unit-macos:
@@ -43,53 +48,32 @@ jobs:
           echo "$want  $(command -v opa)" | shasum -a 256 --check --strict -
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
-      - run: pip install --require-hashes -r requirements-dev.txt
-      - name: Install Semgrep in an environment of its own (version and hashes pinned)
+          python-version: "3.14"
+      # Knight looks for a docker program on the path before it builds a command, and the unit tests hand it made-up answers
+      # in place of a daemon's. This machine has no Docker, so a stand-in holds the name. A test that really calls it fails.
+      - name: A stand-in for the docker program, which this machine does not have
         run: |
-          python -m venv "$RUNNER_TEMP/semgrep"
-          "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
+          mkdir "$RUNNER_TEMP/docker"
+          printf '%s\n' '#!/bin/sh' 'echo "this machine has no Docker; this program is a stand-in" >&2' 'exit 1' > "$RUNNER_TEMP/docker/docker"
+          chmod 0755 "$RUNNER_TEMP/docker/docker"
+          echo "$RUNNER_TEMP/docker" >> "$GITHUB_PATH"
+      - run: pip install --require-hashes -r requirements-dev.txt
       - name: Say which commit, system and tools this run speaks of
         run: |
           echo "commit $(git rev-parse HEAD)"
           echo "macOS $(sw_vers -productVersion) $(uname -m), $(sysctl -n hw.ncpu) cores, $(($(sysctl -n hw.memsize) / 1048576)) MB"
           python --version
           opa version | head -n 1
+      # Short paths: gpg's and the tests' sockets take at most 104 bytes on macOS, and the runner's own folder is long. The
+      # shard's own check of OPA is for the Linux build; the step above held the macOS one to its hash.
       - name: Python unit tests, one shard of ci.yml
         env:
-          PYTHONPATH: src
-          KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
-          KNIGHT_SHARD_COUNT: "1"
+          TMPDIR: /private/tmp/kt/t
           REPORTS: ${{ runner.temp }}/pytest-reports
-          SHARD: ${{ matrix.shard }}
-        shell: python
         run: |
-          import os
-          import resource
-          import subprocess
-          import sys
-          from pathlib import Path
-
-          import yaml
-
-          SHARD_RUN = ["python", "-m", "pytest", "-q", "-n", "auto", "--dist", "worksteal", "--durations=30"]
-          read = lambda name: yaml.safe_load(Path(".github/workflows", name).read_text(encoding="utf-8"))
-          ci, here = read("ci.yml"), read("milestone-macos.yml")
-          shard, wanted = os.environ["SHARD"], ci["jobs"]["policy"]["needs"]
-          if here["jobs"]["unit-macos"]["strategy"]["matrix"]["shard"] != wanted:
-              sys.exit(f"ci.yml has the shards {wanted}, and this workflow's matrix has others: a shard would go untested")
-          words = str(next(s for s in ci["jobs"][shard]["steps"] if s.get("id") == "pytest")["run"]).split()
-          if words[:len(SHARD_RUN)] != SHARD_RUN or len(words) == len(SHARD_RUN):
-              sys.exit(f"ci.yml shard {shard} no longer runs {' '.join(SHARD_RUN)} followed by its modules; update this step")
-          # Short paths: gpg's and the tests' sockets take at most 104 bytes on macOS, and the runner's own folder is long.
-          short = Path("/private/tmp/kt")
-          (short / "t").mkdir(parents=True)
-          reports = Path(os.environ["REPORTS"])
-          reports.mkdir(parents=True, exist_ok=True)
-          resource.setrlimit(resource.RLIMIT_NOFILE, (4096, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
-          print(f"{shard}: {len(words) - len(SHARD_RUN)} test modules", flush=True)
-          argv = [sys.executable, *words[1:], "-rfEs", f"--basetemp={short / 'b'}", f"--junitxml={reports / (shard + '.xml')}"]
-          sys.exit(subprocess.run(argv, check=False, env=os.environ | {"TMPDIR": str(short / "t")}).returncode)
+          mkdir -p "$TMPDIR"
+          ulimit -n 4096
+          python scripts/ci_job.py --system macos --basetemp /private/tmp/kt/b --leave-out "Check the OPA binary against the SHA-256 src/knight/opa.py pins" ${{ matrix.shard }}
       - name: Upload the pytest report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

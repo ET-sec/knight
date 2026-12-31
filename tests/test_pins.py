@@ -426,14 +426,12 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
     # ci.yml's policy, lab, lab-2, lab-3, lab-4, lab-5 and lab-6 jobs, the Semgrep environment, repo-checks and workflow-audit, and in each of the
     # five unit test shards the dev requirements and a Semgrep environment; the freshness workflow's two (its scripts and,
     # for the verified fetch a locked folder is staged through, Knight's own); the image architecture workflow's
-    # scripts; the workflow guard's; the browser; the crawler; the dev requirements in each of the milestone Windows workflow's
-    # two jobs, x64 and arm64; garak's two, its build backend and then its requirements; Snyk
+    # scripts; the workflow guard's; the browser; the crawler; garak's two, its build backend and then its requirements; Snyk
     # Agent Scan's one; and PyRIT's two, its build backend and then its requirements;
     # the recording relay's one, h11 alone; and the disguised crawl's one,
     # its hashed wheels.
     assert sorted({i.file for i in installs}) == [".github/workflows/ci.yml", ".github/workflows/image-arch.yml",
                                                   ".github/workflows/milestone-macos.yml",
-                                                  ".github/workflows/milestone-windows.yml",
                                                   ".github/workflows/tool-freshness.yml",
                                                   ".github/workflows/workflow-guard.yml", "containers/agent-scan/Dockerfile",
                                                   "containers/browser-signin/Dockerfile", "containers/browser/Dockerfile", "containers/crawler/Dockerfile", "containers/garak/Dockerfile",
@@ -443,8 +441,9 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
     # and thirty-two since the fifth lab job, lab-5, brought one,
     # thirty-three with the recording relay's one, thirty-four with the disguised crawl's one,
     # thirty-five with the signed-in browser's one, the browser's own over again, thirty-six with the sixth lab job's one,
-    # and thirty-eight with the milestone macOS workflow's two, the dev requirements and the Semgrep environment.
-    assert len(installs) == 38
+    # and thirty-seven with the milestone macOS workflow's dev requirements. The two installs of the deleted milestone-windows.yml are gone: on Kali and
+    # under WSL2 scripts/system_setup.sh installs, which tests/test_ci_job.py reads.
+    assert len(installs) == 35
 
 
 def apk(root, rel, text):

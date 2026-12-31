@@ -1,0 +1,61 @@
+# The tests each job of ci.yml may skip on each other system: the reason pytest gives, in full, and the most tests it may leave
+# out there. scripts/ci_job.py ends a job red on a reason that is not in its table and on more tests than the number, so no
+# job is green because it skipped. scripts/check_repo.py wants one table for each job the systems' workflows run.
+#
+# A row comes from the log of a run on that system, read by a person: "== lab-2: skipped 3: <reason>", with the names
+# of the tests below it. A table with no row allows none. The number says how many and not which: when one test stops skipping
+# for a reason and another starts, the names in the log alone show it.
+
+[kali.unit-1]
+
+[kali.unit-2]
+
+[kali.unit-3]
+
+[kali.unit-4]
+
+[kali.unit-5]
+
+[kali.lab]
+
+[kali.lab-2]
+
+[kali.lab-3]
+
+[kali.lab-4]
+
+[kali.lab-5]
+
+[kali.lab-6]
+
+[wsl2.unit-1]
+
+[wsl2.unit-2]
+
+[wsl2.unit-3]
+
+[wsl2.unit-4]
+
+[wsl2.unit-5]
+
+[wsl2.lab]
+
+[wsl2.lab-2]
+
+[wsl2.lab-3]
+
+[wsl2.lab-4]
+
+[wsl2.lab-5]
+
+[wsl2.lab-6]
+
+[macos.unit-1]
+
+[macos.unit-2]
+
+[macos.unit-3]
+
+[macos.unit-4]
+
+[macos.unit-5]

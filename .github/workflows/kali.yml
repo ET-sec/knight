@@ -1,0 +1,60 @@
+name: kali
+
+# Every test job of ci.yml on Kali Linux: the unit tests, and the lab jobs with their live tests, which start the tools for
+# real. On every pull request and once a day on main, as ci.yml does, and by hand on a branch or a tag
+# (docs/maintenance.md). A failure shows on the pull request and does not block the merge. GitHub has no Kali machine, so each
+# job starts Kali's own published image as a virtual machine on an Ubuntu runner (scripts/kali_vm.sh), with Kali's kernel,
+# Python and Docker, and scripts/ci_job.py runs there the steps of one job of ci.yml, read from ci.yml as it runs. A job in
+# which no test ran ends red, and so does one that skipped a test scripts/system-skips.toml does not allow.
+# scripts/check_repo.py holds the matrix to the test jobs of ci.yml. No secret, and a read-only token: the run of a pull
+# request from a fork can only read.
+on:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "27 9 * * *" # daily, after ci.yml's
+
+permissions: {}
+
+concurrency:
+  group: kali-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kali:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read # check out the repository
+    strategy:
+      fail-fast: false
+      # At most three at a time, which leaves runners free for the jobs of ci.yml, which a merge waits for.
+      max-parallel: 3
+      matrix:
+        job: [unit-1, unit-2, unit-3, unit-4, unit-5, lab, lab-2, lab-3, lab-4, lab-5, lab-6]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the virtual machine's tools and allow the use of Kernel-based Virtual Machine (KVM)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -yq --no-install-recommends qemu-system-x86 qemu-utils xorriso
+          sudo chmod 0666 /dev/kvm
+          # The folder of the machine lies on the disk with the most room.
+          room="$(df --output=avail,target -B1 / /mnt 2>/dev/null | tail -n +2 | sort -rn | awk 'NR==1{print $2}')"
+          sudo install -d -m 0755 -o "$USER" "${room%/}/kali-vm"
+          echo "WORK=${room%/}/kali-vm" >> "$GITHUB_ENV"
+      - name: One job of ci.yml on Kali
+        run: bash scripts/kali_vm.sh ${{ matrix.job }}
+      - name: The machine's console, if the job failed
+        if: failure()
+        run: tail -n 60 "$WORK/console.log"
+      - name: Upload the pytest reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pytest-report-kali-${{ matrix.job }}
+          path: ${{ env.WORK }}/reports/
+          if-no-files-found: warn
+          retention-days: 14

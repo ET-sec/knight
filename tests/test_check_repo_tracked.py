@@ -602,8 +602,7 @@ BESIDE_LINK = ("a tracked symbolic link or submodule at the name of bin/x.pyw be
 ], ids=["stdlib-in-tests", "locked-in-a-test-folder-any-case", "knight-in-scripts", "package-beside", "link-beside"])
 def test_a_pyw_module_counts_as_a_module(tmp_path, monkeypatch, files, name, mode, error):
     # Python on Windows imports a .pyw file as
-    # it imports a .py file (importlib.machinery.SOURCE_SUFFIXES), and milestone-windows.yml runs every unit shard
-    # there, so tests/json.pyw stands in for json and scripts/knight.pyw for src/knight. Failed before its fix: no
+    # it imports a .py file (importlib.machinery.SOURCE_SUFFIXES), so tests/json.pyw stands in for json and scripts/knight.pyw for src/knight. Failed before its fix: no
     # error.
     root = repo(tmp_path / "repo", {**ROOT_FILES, **files})
     track(root, name, mode)
