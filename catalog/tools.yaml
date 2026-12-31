@@ -1052,7 +1052,7 @@ catalog:
             hosts: [cloudflare-dns.com]
             port: 443
             clear_text: false
-            hears: the name looked up, a made up name below it and the operator's IP address, and the name's own servers hear both names from the resolver
+            hears: the name looked up, a made up name below it and the operator's IP address, while the name's own servers hear both names from the resolver, and where a name is an alias, the servers of the place it leads to hear the name there
             key: "none"
             rate: {requests: 5, per_seconds: 1}
             terms: not_read
@@ -1064,7 +1064,7 @@ catalog:
             hosts: [dns.google]
             port: 443
             clear_text: false
-            hears: the name looked up, a made up name below it and the operator's IP address, and the name's own servers hear both names from the resolver
+            hears: the name looked up, a made up name below it and the operator's IP address, while the name's own servers hear both names from the resolver, and where a name is an alias, the servers of the place it leads to hear the name there
             key: "none"
             rate: {requests: 5, per_seconds: 1}
             terms: not_read
