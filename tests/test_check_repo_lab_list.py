@@ -81,9 +81,10 @@ def _set_live_modules(job, modules):
 def _live_run(modules, durations):
     """The live step's run over `modules` in the hang dump form, the one form check_lab_list takes,
     built from constants."""
-    # A step that runs the lab account test, or the WebSocket test, which runs in lab-3 apart from it,
-    # carries --tb=short (check_repo.py SHORT_TRACEBACK_MODULES).
-    short = "--tb=short " if {"tests/live/test_accounts_live.py", "tests/live/test_websocket_live.py", "tests/live/test_workflow_live.py"} & set(modules) else ""
+    # A step that runs a module which signs in to the lab's seeded accounts carries --tb=short (check_repo.py SHORT_TRACEBACK_MODULES).
+    signs_in = {"tests/live/test_accounts_live.py", "tests/live/test_swap_live.py", "tests/live/test_websocket_live.py",
+                "tests/live/test_workflow_live.py", "tests/live/test_seed_live.py"}
+    short = "--tb=short " if signs_in & set(modules) else ""
     return DUMP_OPEN + short + " ".join(modules) + f" --durations={durations}" + DUMP_CLOSE
 
 
@@ -801,7 +802,8 @@ def test_lab_and_lab_2_alone_are_refused(lab_list):
 def test_lab_7_beside_the_six_is_accepted_and_without_lab_6_it_is_not(lab_list):
     # Failed before: the rule named the six alone, so the pull request that adds the job would be refused by main's copy.
     assert lab_list.edit(_move_to("lab-7")) == []
-    errors = lab_list.edit(lambda doc: [_move_to("lab-7")(doc), _fold_into(doc, "lab-6", "lab-5")])
+    # Each edit keeps the one before it, so lab-7 is there already.
+    errors = lab_list.edit(lambda doc: _fold_into(doc, "lab-6", "lab-5"))
     assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-7"), errors
 
 
