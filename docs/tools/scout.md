@@ -67,6 +67,8 @@ When nmap matches no product, it names the port from its port table (`method="ta
 
 **What a call sets.** `ports`, the most `pages` a crawling script reads (20), how many scripts work `at_once` (1), the `script_seconds` one script may take on one port (300) and the `minutes` of the whole call (60), each a default the call can raise. The harness tells the scripts the target's own name, so a server with several sites answers for the right one, and a user agent, `knight-nmap-scripts`. No call passes a script an argument of its own.
 
+**When a script does not run.** Each script decides by itself which ports it is for, by nmap's list of usual ports and the service `-sV` named. A web application on an unusual port that nmap cannot name is passed over by every web script, without a word ([known-gaps.md](../engineering/known-gaps.md)).
+
 **What they do not keep to.** `--max-rate` holds nmap's port scan alone. The scripts take turns at `at_once: 1`, which is the brake there is, and the signed requests a second do not bind them ([known-gaps.md](../engineering/known-gaps.md)). A call that asks for more scripts at once than the scope's requests a second is refused.
 
 **Marked by their maker, and on all the same.** nmap sorts its scripts into categories. 29 of the 198 stand in one that says more than a look, `intrusive`, `brute`, `exploit`, `malware` or `external`. Knight read each one: none signs in, changes anything on the target or asks another host as Knight runs it.
