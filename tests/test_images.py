@@ -2402,13 +2402,13 @@ def test_the_wrapper_probe_builds_the_wrapper_as_nmap_and_naabu_do_and_the_raise
     alpine = next(line for line in scout.splitlines() if line.startswith("- **Alpine packages.**"))
     for bullet in (builder, alpine):
         assert "`tests/live/images/wrapper-probe/Dockerfile`" in bullet, f"the raise step {bullet[:40]!r} does not name the wrapper probe's Dockerfile"
-    assert "the eighteen `FROM` lines that [maintenance.md](../maintenance.md#refreshing-the-builder-digest) lists name one image" in builder
+    assert "the twenty `FROM` lines that [maintenance.md](../maintenance.md#refreshing-the-builder-digest) lists name one image" in builder
     # The page lists every one of them, counted from the files, and all name one image by its digest.
     page = (REPO / "docs" / "maintenance.md").read_text(encoding="utf-8")
     (listed,) = [line for line in page.splitlines() if line.startswith("One `golang` builder image, pinned by digest,")]
     files = [*sorted((REPO / "containers").glob("*/Dockerfile")), REPO / "tests/live/images/wrapper-probe/Dockerfile"]
     froms = [(f, line) for f in files for line in f.read_text(encoding="utf-8").splitlines() if line.startswith("FROM golang:")]
-    assert len(froms) == 18 and "eighteen `FROM` lines" in listed and len({line.split(" AS ")[0] for _f, line in froms}) == 1
+    assert len(froms) == 20 and "twenty `FROM` lines" in listed and len({line.split(" AS ")[0] for _f, line in froms}) == 1
     assert not [f for f, _line in froms if f"`{f.relative_to(REPO).as_posix()}`" not in listed]
     assert "`containers/zap-active/Dockerfile`" in builder and "`containers/re-identify/Dockerfile`" in builder
     assert "`containers/ghidra/Dockerfile`" in builder and "`containers/rea/Dockerfile`" in builder
