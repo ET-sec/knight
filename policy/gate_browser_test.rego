@@ -52,10 +52,13 @@ test_a_browser_on_lanes_under_a_lanes_scope_is_refused_with_its_reason if {
 }
 
 # Test 2.
+# Since milestone M7 knight-re runs artifact work alone, so an unmarked call there is refused too,
+# by that rule, and the marked one carries both reasons.
 test_a_browser_on_knight_re_is_refused_with_its_reason if {
-	unmarked_allowed(on(browse, "knight-re"), g.scope)
+	unmarked_allowed(on(browse, "lanes"), g.scope)
+	not unmarked_allowed(on(browse, "knight-re"), g.scope)
 	not allowed(on(browse, "knight-re"), g.scope)
-	reasons(on(browse, "knight-re"), g.scope) == {browser_reason("knight-re")}
+	reasons(on(browse, "knight-re"), g.scope) == {browser_reason("knight-re")} | d.off_re("knight-re", "web")
 }
 
 # Test 3.

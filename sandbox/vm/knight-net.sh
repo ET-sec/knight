@@ -152,7 +152,7 @@ stop() {
   i=0; while [ -n "$(agents)" ] && [ $i -lt 15 ]; do sleep 1; i=$((i+1)); done
   for sig in TERM KILL; do
     left=$(agents); [ -z "$left" ] && return 0
-    echo "knight-net: ending host agent $left with SIG$sig" >&2
+    echo "knight-net: ending host agent $left with SIG$sig" >&2 || true
     kill -s "$sig" $left 2>/dev/null || true
     sleep 3
   done
@@ -347,9 +347,10 @@ case "${1:-}" in
     [ ! -e "$(stamp)" ] || die "knight-net has run calls since it was created; sandbox/vm/knight-net.sh delete, then create"
     [ "$(state)" = Stopped ] || die "instance is $(state); stop it first"
     # The VM never stays up under the build profile: every exit stops it, whether
-    # provisioning succeeds, fails, times out or is interrupted.
-    trap 'stop' EXIT
-    trap 'exit 130' INT TERM
+    # provisioning succeeds, fails, times out, is interrupted or loses its terminal (SIGHUP).
+    # The stop ignores a second signal, so a second Ctrl-C or SIGHUP cannot cut it short.
+    trap 'trap "" INT TERM HUP; stop' EXIT
+    trap 'exit 130' INT TERM HUP
     boot build
     limactl shell "$NAME" -- sudo sh -s <"$HERE/provision-net.sh" || die "provision-net.sh failed; knight-net stopped"
     # Before the trap stops the VM: the build profile is the only phase that loads images.

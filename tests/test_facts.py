@@ -203,12 +203,12 @@ def test_the_rendered_glob_is_one_constant_naming_the_report_goldens():
     # Every real golden it names is one a report test renders, none hand written: the lab pairs of knight.report/3 and /5
     # (test_report's golden lab test), the M5 pair (test_report's M5_PAIR), the joust pair (test_report_joust's
     # JOUST_GOLDEN) and the M3b pair (test_report's M3B_PAIR, rendered by
-    # test_the_golden_m3b_lab_reports_match_from_a_hand_built_chain). A new file of the pattern fails
+    # test_the_golden_m3b_lab_reports_match_from_a_hand_built_chain) and the M7 pair (test_report_m7_lab's PAIR). A new file of the pattern fails
     # here until a test renders it and joins the list.
     real = sorted(n for n in facts.tracked.files(REPO) if facts.rendered(n))
     assert real == [f"tests/fixtures/report/golden-{n}.md" for n in (
         "lab-5-full", "lab-5-sanitized", "lab-full", "lab-joust-full", "lab-joust-sanitized", "lab-sanitized",
-        "m3b-lab-full", "m3b-lab-sanitized", "m5-lab-full", "m5-lab-sanitized")]
+        "m3b-lab-full", "m3b-lab-sanitized", "m5-lab-full", "m5-lab-sanitized", "m7-lab-full", "m7-lab-sanitized")]
 
 
 # The error states the fact's value in the form the copy wrote it, a word with its case or digits.

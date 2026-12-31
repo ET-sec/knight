@@ -19,3 +19,5 @@ tests/fixtures/invoke-atomic/** -text
 docs/METRICS.md text eol=lf
 # scripts/make_metrics.py holds the golden's answer key digest to these bytes, so no checkout may change their line endings.
 lab/answer-key.yaml text eol=lf
+# The lab/re sources are hashed through the binaries they build, so no checkout may change their bytes.
+lab/re/** text eol=lf

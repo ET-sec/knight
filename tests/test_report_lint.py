@@ -25,6 +25,7 @@ import re
 import subprocess
 import sys
 import time
+import tracemalloc
 import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
@@ -902,7 +903,8 @@ def test_an_older_report_lints_as_it_was_signed_and_the_terminal_names_the_addre
     shown = sorted([*prose_lines(clean, RAW_V4), *prose_lines(clean, RAW_V6)])
     assert prose_lines(clean, RAW_V4) and prose_lines(clean, RAW_V6) and lint(full, signed, notes) == [] and lint(clean, signed, notes) == []
     said = [f"line {n}: this sanitized tier shows an address that {renderer} did not look for, one beside a full stop, a colon or a port: do not "
-            f"share it. Take the address out of the notes if it is there, and render the report again at /{report().RENDERER.rpartition('/')[2]}" for n in shown]
+            f"share it. Take the address out of the notes if it is there, and render the report again at /{report().RENDERER.rpartition('/')[2]}"
+            for n in shown]
     common = ["--engagement", ENGAGEMENT, "--scope", str(signed[0]), "--pub", str(signed[1]), "--notes", str(notes)]
     capsys.readouterr()
     assert cli.main(["report", "lint", str(clean), *common]) == 0
@@ -2079,10 +2081,10 @@ def test_a_renderer_or_tier_this_version_does_not_render_fails_rule_1(home, tmp_
     # Rule 1: lint renders again only with a renderer and a tier this version holds, and stops when the entry names
     # another, or names no head.
     lab()
-    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/16", "knight.report/99"), renderer="knight.report/99")
+    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/17", "knight.report/99"), renderer="knight.report/99")
     assert lint(path, signed) == ["the report was rendered by 'knight.report/99', which this version of Knight does not render "
                                   "(knight.report/1, knight.report/2, knight.report/3, knight.report/4, knight.report/5, knight.report/6, "
-                                  "knight.report/7, knight.report/8, knight.report/9, knight.report/10, knight.report/11, knight.report/12, knight.report/13, knight.report/14, knight.report/15, knight.report/16)"]
+                                  "knight.report/7, knight.report/8, knight.report/9, knight.report/10, knight.report/11, knight.report/12, knight.report/13, knight.report/14, knight.report/15, knight.report/16, knight.report/17)"]
     path, _entry = forged(signed, tmp_path, None, ("Tier", "full", "summary"), tier="summary")
     assert lint(path, signed) == ["the report names no tier this version renders (full, sanitized)"]
     path, entry = forged(signed, tmp_path, None, at=None)
@@ -2599,19 +2601,20 @@ def test_only_a_line_that_could_hold_a_marker_is_read_as_a_reader_sees_it(monkey
 
 
 def test_the_docs_list_every_lint_rule_the_module_lists():
-    # docs/report.md and report.py's own docstring number the same rules, and both say a rule 10, 11 or 12 problem quotes no
-    # value; Rule 12 is here too.
+    # docs/report.md and report.py's own docstring number the same rules, and both say a rule 10, 11, 12 or 13 problem quotes no
+    # value; milestone M3b adds rule 12, milestone M7 rule 13.
     r = report()
     root = Path(__file__).resolve().parents[1]
     page = (root / "docs" / "report.md").read_text(encoding="utf-8").split("## What lint checks", 1)[1].split("## Signing", 1)[0]
     module = r.__doc__.split("The rules:", 1)[1].split("`sign` is the tester of record", 1)[0]
     numbered = [int(n) for n in re.findall(r"^([0-9]+)\. ", page, re.M)]
-    assert numbered == [int(n) for n in re.findall(r"^([0-9]+)\. ", module, re.M)] == list(range(1, 13))
+    assert numbered == [int(n) for n in re.findall(r"^([0-9]+)\. ", module, re.M)] == list(range(1, 14))
     for text in (" ".join(page.split()), " ".join(module.split())):
         assert "10. No line of the report, in either tier and whatever renderer it names, holds a canary marker" in text
         assert "11. From `knight.report/8` on, Knight's own words, the values of the reason and free text kinds in the report rendered again" in text
         assert "12. From `knight.report/9` on, in the sanitized tier only" in text
-        assert "A problem under rule 6, 7, 10, 11 or 12 names the line and the kind of value it found, never the value." in text
+        assert "13. From `knight.report/17` on, in both tiers" in text
+        assert "A problem under rule 6, 7, 10, 11, 12 or 13 names the line and the kind of value it found, never the value." in text
 
 
 # --- rule 10, second half: no text copied from the evidence of an ai or mcp call -------------------------------------
@@ -4095,6 +4098,125 @@ def test_a_report_5_sanitized_tier_still_learns_the_canary_and_pyrit_words_that_
     # (_ai_closed_words), never record words of any renderer, and none under /5.
     assert r._ai_closed_words(r.RENDERER) == {w.lower() for w in six} and r._ai_closed_words("knight.report/5") == set()
     assert "planted" not in r._record_words([], []) and "assistant" not in r._record_words([], [])
+
+
+# --- a listed binary's bytes in a line: the finder alone, which lint does not call yet ----
+
+# 16 characters that are no plain words, since they hold digits and a colon; and 24 that are.
+RUN_16 = "part 12 of 40: x"
+WORDS_24 = "it's a well-known A. B, "
+
+
+def made_binary(*held: bytes) -> bytes:
+    """A made binary: each of `held` between bytes that are not printable."""
+    return b"\x7fELF\x00\x01" + b"\x01\x02".join(held) + b"\x03\x01"
+
+
+def two_bytes(text: str) -> bytes:
+    """`text` as Windows programs hold it: a zero after each character."""
+    return text.encode("utf-16-le")
+
+
+def lines_named(data: bytes, *lines: str) -> list[int]:
+    """The numbers of `lines`, counted from 1, that the finder names for `data`."""
+    return report()._artifact_copies(data, list(enumerate(lines, 1)))
+
+
+def test_a_line_holding_a_whole_run_of_the_artifact_is_named():
+    assert len(RUN_16) == report().ARTIFACT_RUN == 16
+    lines = ("Nothing of it.", f"It prints ({RUN_16}) once.", "", RUN_16)
+    assert lines_named(made_binary(RUN_16.encode()), *lines) == [2, 4]
+    # A part of a longer run is a copy too, wherever in the run it stands.
+    for longer in (f"<{RUN_16}>", f"{RUN_16}>>>>", f"<<<<{RUN_16}"):
+        assert lines_named(made_binary(longer.encode()), *lines) == [2, 4], longer
+    assert lines_named(b"", *lines) == lines_named(made_binary(RUN_16.encode())) == []
+
+
+def test_a_line_holding_one_byte_less_than_a_run_is_not_named():
+    line = f"It prints ({RUN_16}) once."
+    assert lines_named(made_binary(RUN_16[:-1].encode()), line) == lines_named(made_binary(RUN_16[1:].encode()), line) == []
+    assert lines_named(made_binary(RUN_16.encode()), f"It prints ({RUN_16[:-1]}) once.", f"It prints ({RUN_16[1:]}) once.") == []
+    # Case is compared as it is, and two runs of the binary are never read as one.
+    assert lines_named(made_binary(RUN_16.upper().encode()), line) == lines_named(made_binary(RUN_16[:8].encode(), RUN_16[8:].encode()), line) == []
+
+
+def test_a_run_of_plain_words_counts_from_24_characters_and_any_other_from_16():
+    # A large binary holds ordinary English, so 16 characters of it are no copy.
+    assert len(WORDS_24) == report().ARTIFACT_WORDS == 24
+    line = f"({WORDS_24})"
+    assert lines_named(made_binary(WORDS_24.encode()), line) == [1]
+    assert lines_named(made_binary(WORDS_24[:-1].encode()), line) == lines_named(made_binary(WORDS_24[1:].encode()), line) == []
+    # One character that plain words are not written with makes 16 enough.
+    for sign in "0:/_=@(+\"":
+        run_of = f"words of a{sign}progr"
+        assert len(run_of) == 16 and lines_named(made_binary(run_of.encode()), f"It says {run_of}am.") == [1], sign
+    assert lines_named(made_binary(b"words of a progr"), "It says words of a program.") == []
+
+
+def test_spaces_dashes_and_one_repeated_character_are_no_copy():
+    for one in (" " * 40, "-" * 40, "=" * 40, "0" * 40, "a" * 40, "-=" * 20, "- " * 20):
+        assert lines_named(made_binary(one.encode()), one, f"|{one}|") == [], one
+    assert lines_named(made_binary(b"a1" * 20), "a1" * 20) == [1]
+
+
+def test_a_copy_at_the_first_and_at_the_last_byte_of_the_artifact_is_found():
+    for text in (RUN_16, WORDS_24):
+        for held in (text.encode(), two_bytes(text)):
+            for data in (held, held + b"\x01" * 40, b"\x01" * 40 + held):
+                assert lines_named(data, f"({text})") == [1], data
+
+
+def test_a_copy_inside_a_code_span_or_with_an_escape_is_found():
+    data = made_binary(RUN_16.encode())
+    for line in (f"- It prints `{RUN_16}` once.", RUN_16.replace(":", "\\:"), RUN_16.replace("12", "`12`"), RUN_16.replace("40", "`` 40 ``")):
+        assert lines_named(data, line) == [1], line
+    # And as it is written, where what a reader sees has lost a character of the copy.
+    for text in ("a\\b\\c: part 12 x", "say `x12` to it."):
+        assert len(text) == 16 and lines_named(made_binary(text.encode()), f"({text})") == [1], text
+
+
+def test_text_stored_two_bytes_to_a_character_is_found():
+    line = f"It prints ({RUN_16}), and ({WORDS_24})."
+    assert lines_named(made_binary(two_bytes(RUN_16)), line) == lines_named(made_binary(two_bytes(WORDS_24)), line) == [1]
+    assert lines_named(made_binary(two_bytes(RUN_16[:-1])), line) == lines_named(made_binary(two_bytes(WORDS_24[:-1])), line) == []
+    # Only a zero after each character is that form, and a run ends where the zeros do.
+    assert lines_named(made_binary(two_bytes(RUN_16).replace(b"\x00", b"\x01")), line) == []
+    assert lines_named(made_binary(two_bytes(WORDS_24[:16]) + two_bytes(WORDS_24[16:]).replace(b"\x00", b"\x01")), line) == []
+
+
+def test_the_finders_answer_holds_line_numbers_alone():
+    data = made_binary(RUN_16.encode(), WORDS_24.encode(), two_bytes(RUN_16), RUN_16.encode())
+    lines = [(9, f"({RUN_16}) ({WORDS_24})"), (2, RUN_16), (2, WORDS_24), (5, "Nothing of it."), (4, RUN_16)]
+    found = report()._artifact_copies(data, lines)
+    assert found == [2, 4, 9] and all(type(n) is int for n in found)
+
+
+@pytest.mark.parametrize("held, size", [(RUN_16.upper().encode() + b"\x01", 1 << 22), (RUN_16.upper().encode(), 1 << 20),
+                                        (two_bytes(RUN_16.upper()), 1 << 20)], ids=["runs-of-16", "one-run", "one-run-of-two-bytes"])
+def test_the_finder_makes_no_list_of_the_artifacts_runs(held, size):
+    data = held * (size // len(held))
+    lines = [(1, f"({RUN_16}) ({WORDS_24})")]
+    find = report()._artifact_copies
+    tracemalloc.start()
+    try:
+        assert find(data, lines) == []
+        _now, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < len(data) // 10
+
+
+def test_the_repositorys_own_tester_notes_match_no_ordinary_text(monkeypatch):
+    # English as a large binary holds it, in the words of its messages, which honest prose shares in short pieces.
+    english = made_binary(b"Each part is independent of the others. Report the missing content type. The header Content-Security is not set. "
+                          b"Run the application in the folder given, and in the end print what was found by the tool.")
+    r = report()
+    notes = [NOTES.with_name(name) for name in ("notes-lab.yaml", "notes-m5-lab.yaml", "notes-m3b-lab.yaml", "notes-m7-lab.yaml")]
+    prose = {path.name: list(r._testers_words(r.load_notes(path)).values()) for path in notes}
+    assert {name: lines_named(english, *lines) for name, lines in prose.items()} == dict.fromkeys(prose, [])
+    # The control: at 16 characters of plain words, each of the three would fail for its English alone.
+    monkeypatch.setattr(r, "ARTIFACT_WORDS", 16)
+    assert all(lines_named(english, *lines) for lines in prose.values())
 
 
 # --- rule 11: no path of this machine, and in the sanitized tier no home folder's shape ------

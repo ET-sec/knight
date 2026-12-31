@@ -219,9 +219,9 @@ by-design rows come from the table of the report's renderer (`by_design`):
 `knight.report/1` to `knight.report/4` keep `BY_DESIGN_3`, the table they
 printed, `knight.report/5` prints `BY_DESIGN`, and `knight.report/6` to `/11` print
 `BY_DESIGN_6`, the rows of `BY_DESIGN` and two more: MCP servers run as a
-local program (stdio), and hosted AI models. `knight.report/12` and `/14` print
+local program (stdio), and hosted AI models. `knight.report/12` to `/17` print
 `BY_DESIGN_12`, the same rows with true ones on exploit class work and on
-signing in, and so do `knight.report/15` and `/16`. The rows rest on no entry and so carry no claim; the table's SHA-256 is printed and recorded in
+signing in. The rows rest on no entry and so carry no claim; the table's SHA-256 is printed and recorded in
 `report_rendered`, and lint holds it to the table of the renderer the
 report names. From `knight.report/5` on, when any call entry records CI's
 stand-in as its isolation basis, one line after the rows names those calls
@@ -481,7 +481,16 @@ the scope cannot be read. The rules:
    From `knight.report/11` on, no line that rests on a rejection or a halt
    prints the reason a person typed there (`_typed_left`).
 
-A problem under rule 6, 7, 10, 11 or 12 names the line and the kind of value it
+13. From `knight.report/17` on, in both tiers (`_rule_13`): no line the tester
+   wrote, and no line the chain does not render, holds a run of the bytes of
+   a binary the signed scope lists (`ARTIFACT_RUN` printable characters, or
+   `ARTIFACT_WORDS` when they are plain words), stored one or two bytes to a
+   character. Media types, loopback addresses, the hosts the report's fact
+   lines name and the binary's own name are left out first (`_public_text`).
+   A listed binary that was never added is a notice; one that was added and
+   does not open is a problem.
+
+A problem under rule 6, 7, 10, 11, 12 or 13 names the line and the kind of value it
 found, never the value.
 
 `sign` is the tester of record's one signed step over a report (`knight
@@ -524,7 +533,7 @@ from typing import Any
 
 import yaml
 
-from knight import asked, audit, brief, changelog, credential, decision, egress, failure, findings, joust, loot, modelpipe, onekey, osint, parse, parsers, passkey, paths, profile, records, relaycall, run, schema, toolkey, tools
+from knight import artifacts, asked, audit, brief, changelog, credential, decision, egress, failure, findings, joust, loot, modelpipe, onekey, osint, parse, parsers, passkey, paths, profile, records, relaycall, run, schema, toolkey, tools
 from knight.gate import repo_root
 from knight.scope import public_pair
 from knight.scope import verify as verify_scope
@@ -539,7 +548,7 @@ from knight.canary import PATTERN as CANARY_MARKER
 from knight.container import MAX_OUTPUT
 from knight.output import UNSAFE
 
-RENDERER = "knight.report/16"
+RENDERER = "knight.report/17"
 # The renderer that cites only the last replay entry of a verdict, which `build` still renders for the reports it wrote.
 CITES_ONE_REPLAY = "knight.report/1"
 # The renderers written while a verifier's drop was final: they read the chain with findings' reopen off, so a report
@@ -605,6 +614,10 @@ NO_RANGE_PART = (*NO_COUNTS, "knight.report/14")
 # The renderers written before knight.report/16: none says that a browse did not look at all it was asked to (_browse_cut), so a
 # report one of them wrote renders and lints as it did; knight.report/16 is the first.
 NO_BROWSE_CUT = (*NO_RANGE_PART, "knight.report/15")
+# The renderers written before a call on a binary was named: none reads an artifact of the signed scope
+# or of a call, so each prints such a call as a call with no target, and lint has no rule 13 for them. A report one of
+# them wrote renders and lints as it did; knight.report/17 is the first to name one.
+NO_ARTIFACTS = (*NO_BROWSE_CUT, "knight.report/16")
 # The finding types the renderers of NO_RANGE_PART were written before: the request smuggling and cache poisoning findings.
 # Each reads the chain without them (left_out), so a report one of them wrote keeps its bytes;
 # knight.report/15 is the first to print them.
@@ -613,7 +626,7 @@ LATER_TYPES = tuple(web_checks.KINDS)
 # after the reports these renderers wrote. NO_LATER_LANES names every renderer that reads the chain without them. The
 # renderer that prints them is the first one left out of it; until then a finding of theirs is in `knight findings` alone.
 LATER_LANES = ("infra", "identity", "capture", "cloud-audit")
-NO_LATER_LANES = (*NO_BROWSE_CUT, "knight.report/16")
+NO_LATER_LANES = (*NO_ARTIFACTS, "knight.report/17")
 # The renderers written before a race call filed a finding of its own: each reads the chain without it (findings.collect's
 # `races`), so a report one of them wrote renders and lints as it did; knight.report/14 is the first.
 NO_RACES = NO_COUNTS
@@ -1014,6 +1027,10 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
     if read_at != head or failed_at != head:
         raise ReportError(f"the audit chain for {engagement!r} changed under the report at entry {head['seq']}")
     _lanes_held(found)
+    if renderer in NO_ARTIFACTS:
+        entries = _before_artifacts(entries)
+        marked = {e["seq"]: e for e in entries}
+        calls, failed = ([(marked[entry["seq"]], marked[entry["seq"]]["data"], body) for entry, _data, body in held] for held in (calls, failed))
     chain = _Chain(entries, {entry["seq"]: body for entry, _data, body in [*calls, *failed]}, older)
     whole, newer = audit.entries(engagement), findings.newer_kind(found)
     told = _told_stands(renderer)
@@ -1030,13 +1047,14 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
     verified = [f for f in shown if f["status"] == "verified" and findings.standing_no(f, entries, chain.aside) is None]
     candidates = [f for f in shown if f["status"] == "candidate"]
     seven = _not_tested(chain, verified_scope, calls, failed, notes, renderer)
-    six, criteria = _not_verified(chain, shown, life, renderer, probes, _results_missing(chain, seven, renderer))
+    six, criteria = _not_verified(chain, shown, life, renderer, probes, _results_missing(chain, seven, renderer),
+                                  [*_binaries(chain, verified_scope, calls, renderer, scope_claim), *_ranked_places(chain, verified_scope, renderer)[0]])
     six = replace(six, lines=(*six.lines, *_unfiled_lines(chain, calls, renderer), *_finder_lines(chain, calls, renderer)))
     nine, classes = _cleanup(chain, calls, {entry["seq"]: body.get("failure") for entry, _data, body in failed}, renderer, confirm_records)
     sections: tuple[Section, ...] = (
         _summary(chain, calls, verified, candidates, [f for f in shown if f["status"] == "fixed" and findings.standing_no(f, entries, chain.aside) is None],
-                 osint, notes, renderer),
-        _scope(chain, verified_scope, scope_sha, scope_claim),
+                 osint, notes, renderer, _keys_counted(chain, verified_scope, calls, renderer)),
+        _scope(chain, verified_scope, scope_sha, scope_claim, renderer),
         _methodology(chain, calls, renderer),
         _findings(chain, verified, life, notes, renderer),
         _detection(chain, renderer),
@@ -1044,7 +1062,7 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         seven,
         _stops(chain, renderer),
         nine,
-        _machine_only(chain, calls, candidates, osint, renderer),
+        _machine_only(chain, calls, candidates, osint, renderer, _ranked_places(chain, verified_scope, renderer)[1]),
         _tester(notes),
     )
     if renderer in NO_OPEN_STARTS:
@@ -1056,7 +1074,7 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
               *refused_inputs, *_unsaid(typed, _record_words(osint, found) | _kept_in(sections)),
               *_finder_queries(calls, osint, found, renderer))
     # From knight.report/12 on, a disguise's fingerprint SHA-256 and seed join the hashes of guessable public text.
-    public = (*_public_hashes(entries, found, renderer), *_disguise_hashes(chain, renderer))
+    public = (*_public_hashes(entries, found, renderer, _export_hashes([*calls, *failed])), *_disguise_hashes(chain, renderer))
     return Model(engagement, dict(head), str(entries[-1].get("time", "")), scope_sha, notes.sha256, sections,
                  catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria,
                  catalog_bytes_sha256=None if renderer in NO_M3B_EVIDENCE else hashlib.sha256(tools.catalog_path().read_bytes()).hexdigest(), hidden=tuple(dict.fromkeys((*hidden, *_tool_values(found), *public))), renderer=renderer, typed=frozenset(t for text in typed for t in (text, text.strip())),
@@ -1096,6 +1114,7 @@ SCOPE_SIDE: tuple[tuple[str, str], ...] = (
     ("disguise_accepted", "host"),
     ("authorization.attested.owner", "param"), ("authorization.attested.cloud_account", "param"),
     ("accounts.id", "param"), ("accounts.credential_ref", "param"),
+    ("artifacts.sha256", "artifact"), ("artifacts.name", "param"), ("artifacts.provenance", "param"),
 )
 # The rows of SCOPE_SIDE a renderer of NO_M3B_EVIDENCE does not learn, so a report one of those wrote renders the same
 # bytes again: a test account's id and credential handle, which the gate's refusal names in section 7.
@@ -1112,6 +1131,10 @@ SCOPE_ID_KINDS = {f"scope_{kind}": kind for kind in SCOPE_IDS.values()}
 # The kind of a name of SCOPE_NAMES, a parameter that is also known with a plus for each space, as a form a web page sends writes it. No
 # other value is: a target chooses how many it sends, and one it sent with a plus is learned decoded already.
 SCOPE_NAME = "scope_name"
+# The rows of SCOPE_SIDE a renderer of NO_ARTIFACTS does not learn, for the same reason: a listed binary's SHA-256, the name
+# the operator gave it and where it came from. No line prints the last in either tier. Each is learned whole, so half of
+# a provenance sentence quoted in prose is not found.
+ARTIFACT_SIDE = ("artifacts.sha256", "artifacts.name", "artifacts.provenance")
 # The fields of a finding that hold a target side value, with the kind the sanitized tier gives each, read from every
 # finding `findings.collect` lists, whatever its state. A path's query is split into its names and values, each a
 # parameter. A lane whose findings carry another such field adds its row here.
@@ -1233,8 +1256,10 @@ def _hidden(entries: list[dict[str, Any]], sc: dict[str, Any], found: list[dict[
         if isinstance(d, dict) and not (e.get("kind") == joust.VERDICT and renderer in NO_JOUST):
             out += [Value(text, kind) for at, kind in TARGET_SIDE.get(str(e.get("kind")), ()) for text in _values_at(d, at)
                     if kind == "host" or not _short(text)]
-    out += [Value(text, kind) for at, kind in SCOPE_SIDE if renderer not in NO_M3B_EVIDENCE or at not in ACCOUNT_SIDE
-            for text in _values_at(sc, at) if kind == "host" or not _short(text)]
+    left = {*(ACCOUNT_SIDE if renderer in NO_M3B_EVIDENCE else ()), *(ARTIFACT_SIDE if renderer in NO_ARTIFACTS else ())}
+    out += [Value(text, kind) for at, kind in SCOPE_SIDE if at not in left for text in _values_at(sc, at) if kind == "host" or not _short(text)]
+    if renderer not in NO_ARTIFACTS:
+        out += _artifact_values(entries)
     if renderer not in NO_WITHHELD:
         # With one space for each run of blanks and none at its ends: the gate and the OSINT lane trim an entry, so nobody notices one.
         named = [" ".join(text.split()) for at in (*SCOPE_NAMES, "authorization.attested.owner", "authorization.attested.cloud_account") for text in _values_at(sc, at)]
@@ -1247,6 +1272,22 @@ def _hidden(entries: list[dict[str, Any]], sc: dict[str, Any], found: list[dict[
             out += [Value(str(name), "host"), *(Value(a, "host") for a in addresses or [] if isinstance(a, str) and a)]
     out += _finding_values(found)
     return tuple(dict.fromkeys(out))
+
+
+def _artifact_values(entries: list[dict[str, Any]]) -> list[Value]:
+    """The SHA-256 of every binary a chain entry names, listed in the signed scope or not: one that was added, one a call
+    made of another, and the one a call named. A call's own word for a binary that is no SHA-256 is whatever its caller
+    wrote, so it is learned as an uncatalogued name (`_on` prints it so)."""
+    out: list[Value] = []
+    for e in entries:
+        d = e.get("data")
+        if not isinstance(d, dict):
+            continue
+        keys = ("sha256", "parent") if e.get("kind") in (artifacts.ADDED, artifacts.DERIVED) else ("artifact",)
+        for held in (d.get(key) for key in keys):
+            if isinstance(held, str) and held and (OWN_SHA256.fullmatch(held) or not _short(held)):
+                out.append(Value(held, ARTIFACT_KIND if OWN_SHA256.fullmatch(held) else UNCATALOGUED_KIND))
+    return out
 
 
 def _keys_and_strings(doc: Any) -> list[str]:
@@ -1551,7 +1592,9 @@ def _record_values(calls: list[Ran], osint_records: list[dict[str, Any]], found:
     scanner alert's evidence or attack holds, which the finding gives under its own rule, an mcp finding's tool name,
     which the token table takes by its own pair (`_tool_values`, `_token_table`), and a value too short to replace
     safely (`_short`)."""
-    listed = [f.name for f in fields(run.Result) if "list" in str(f.type) and f.name not in NOT_RESULTS]
+    # What a tool read of a binary (RE_FIELDS) is left out as well: closed words of Knight's own, which would otherwise be
+    # taken out of its sentences, hashes the lines above give by their own kinds, and import names, which no tier prints.
+    listed = [f.name for f in fields(run.Result) if "list" in str(f.type) and f.name not in (*NOT_RESULTS, *RE_FIELDS)]
     held = [s for _entry, _data, body in calls for name in listed for s in _strings(body.get(name))]
     held += [s for r in osint_records for s in _strings(r.get("facts")) + _strings(r.get("people"))]
     words = _record_words(osint_records, found) | _stop_words(renderer)
@@ -1625,15 +1668,18 @@ def _call_hashes(calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any
 
 
 def _summary(chain: _Chain, calls: list[Any], verified: list[dict[str, Any]], candidates: list[dict[str, Any]], fixed: list[dict[str, Any]],
-             osint: list[dict[str, Any]], notes: Notes, renderer: str) -> Section:
+             osint: list[dict[str, Any]], notes: Notes, renderer: str, keys: list[Line]) -> Section:
     proofs = [e["seq"] for e in chain.entries if e.get("kind") == PROOF]
-    targets = sorted({str(data.get("target")) for _entry, data, _body in calls})
+    # A call on a binary has no target, so each kind is counted by itself.
+    binaries = {data["artifact"] for _entry, data, _body in calls if isinstance(data.get("artifact"), str)}
+    targets = sorted({str(data.get("target")) for _entry, data, _body in calls if not isinstance(data.get("artifact"), str)})
+    of = f"{_plural(len(targets), 'target', 'targets')}{' and ' + _plural(len(binaries), 'artifact', 'artifacts') if binaries else ''}"
     unshown = [f for f in fixed if f["id"] in chain.older]
     fixes = [] if renderer in NO_COUNTS else [f for f in fixed if f["id"] not in chain.older]
     doubtful = [f for f in verified if f["id"] in chain.older]
     lines = [
         _prose(str(notes.data["summary"])),
-        _fact(chain.claim("call", _done(calls), _call_hashes(calls)), f"Finished calls: {len(calls)}, on {_plural(len(targets), 'target', 'targets')}.",
+        _fact(chain.claim("call", _done(calls), _call_hashes(calls)), f"Finished calls: {len(calls)}, on {of}.",
               *([] if renderer in NO_COUNTS else _answers_said(calls, renderer not in NO_RANGE_PART))),
         _fact(chain.claim("finding", _finding_seqs(verified, renderer), _finding_hashes(verified)), f"Verified findings: {len(verified)}."),
         # A verified finding whose replies settle nothing today is still listed in section 4, and its line there says so.
@@ -1649,6 +1695,7 @@ def _summary(chain: _Chain, calls: list[Any], verified: list[dict[str, Any]], ca
           if unshown else []),
         _fact(chain.claim("osint_facts", [r["seq"] for r in osint], [_osint_sha(chain, r) for r in osint]), f"OSINT facts records: {len(osint)}."),
         _fact(chain.claim(PROOF, proofs), f"Checks of the owner's proof: {len(proofs)}."),
+        *keys,
     ]
     return Section(1, "Summary", tuple(lines))
 
@@ -1733,7 +1780,14 @@ def _osint_sha(chain: _Chain, record: dict[str, Any]) -> str | None:
     return sha if isinstance(sha, str) else None
 
 
-def _scope(chain: _Chain, sc: dict[str, Any], scope_sha: str, claim: Claim) -> Section:
+def _listed(sc: Mapping[str, Any], renderer: str) -> list[dict[str, Any]]:
+    """The signed scope's artifacts entries, each a binary by its SHA-256, in the scope's order; none for a renderer of
+    NO_ARTIFACTS."""
+    rows = sc.get("artifacts")
+    return [] if renderer in NO_ARTIFACTS or not isinstance(rows, list) else [r for r in rows if isinstance(r, dict) and isinstance(r.get("sha256"), str)]
+
+
+def _scope(chain: _Chain, sc: dict[str, Any], scope_sha: str, claim: Claim, renderer: str) -> Section:
     auth = sc.get("authorization") or {}
     window = sc.get("window") or {}
     lines: list[Line] = [
@@ -1748,6 +1802,14 @@ def _scope(chain: _Chain, sc: dict[str, Any], scope_sha: str, claim: Claim) -> S
         lines.append(_fact(claim, "Target in scope: ", _v(target, "host"), ".", full_only=True))
     for item in excluded:
         lines.append(_fact(claim, "Excluded: ", _v(item, "host"), ".", full_only=True))
+    # The name the operator gave a binary can say whose it is, so the full tier alone prints it. Where it came from
+    # (`provenance`) is printed in neither.
+    binaries = _listed(sc, renderer)
+    if binaries:
+        lines.append(_fact(claim, f"Scope artifacts: {_plural(len(binaries), 'artifact', 'artifacts')}."))
+    for row in binaries:
+        lines.append(_fact(claim, "Artifact in scope: ", _v(row["sha256"], ARTIFACT_KIND), ", kind ", _v(row.get("kind"), "name"), ", basis ", _v(row.get("basis"), "name"), "."))
+        lines.append(_fact(claim, "Name of artifact ", _v(row["sha256"], ARTIFACT_KIND), ": ", _v(row.get("name"), "param"), ".", full_only=True))
     for e in chain.entries:
         if e.get("kind") != PROOF or not isinstance(e.get("data"), dict):
             continue
@@ -4130,22 +4192,49 @@ COUNTED_KINDS = {"alerts": ("alert", "alerts"), "assets": ("port record", "port 
                  "injections": ("injection point", "injection points"), "paths": ("path", "paths")}
 
 
-def _machine_only(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]], candidates: list[dict[str, Any]], osint: list[dict[str, Any]], renderer: str) -> Section:
+def _binary_hashes(chain: _Chain, calls: list[Ran], renderer: str) -> list[Line]:
+    """Section 10's lines on what a call on a binary kept, in the full tier alone: each program of a file by its place, its
+    length and its SHA-256, and the SHA-256 of the export or the answer a function list or an overview was read from. The
+    SHA-256 of a program is of ARTIFACT_KIND, so free text that quotes one is scrubbed as the file's own is."""
+    lines: list[Line] = []
+    for call in calls if renderer not in NO_ARTIFACTS else ():
+        sha = call[1].get("artifact")
+        if not isinstance(sha, str):
+            continue
+        claim = chain.claim("call", _done([call]), _call_hashes([call]))
+        on: list[Part] = ["Run ", _v(call[1].get("run_id"), "id"), ", artifact ", _v(sha, ARTIFACT_KIND)]
+        for field in RE_FIELDS:
+            for _call, record in _re_records([call], sha, field):
+                for program in record["programs"] if field == "re_identities" else ():
+                    lines.append(_fact(claim, *on, f": program at byte {program['offset']}, {_plural(program['size'], 'byte', 'bytes')}, SHA-256 ",
+                                       _v(program["sha256"], ARTIFACT_KIND), ".", full_only=True))
+                for key, said in (("export_sha256", "Ghidra's export"), ("answer_sha256", "REA's answer")):
+                    if key in record:
+                        lines.append(_fact(claim, *on, f": {said} has SHA-256 ", _v(record[key], "hash"), ".", full_only=True))
+                if field == "re_functions" and record["contents"] is not None:
+                    lines.append(_fact(claim, *on, ": what stands behind Ghidra's export has SHA-256 ", _v(record["contents"]["sha256"], "hash"), ".", full_only=True))
+    return lines
+
+
+def _machine_only(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]], candidates: list[dict[str, Any]], osint: list[dict[str, Any]], renderer: str,
+                  places: list[Line]) -> Section:
     lines: list[Line] = [_text("Results Knight produced that no person validated. These are not findings and carry no severity.")]
     for f in candidates:
         lines += _row(f).section10(chain, f, renderer)
     for entry, data, body in calls:
         parts: list[Part] = ["Run ", _v(data.get("run_id"), "id"), ", record ", _v(data.get("record"), "name"), ": lane ", _v(data.get("lane"), "name"), ", tool ",
-                             _v(data.get("tool"), "name"), ", profile ", _v(data.get("profile"), "name"), " on ", _v(data.get("target"), "host")]
+                             _v(data.get("tool"), "name"), ", profile ", _v(data.get("profile"), "name"), " on ", *_on(data)]
         if data.get("resolved_address"):
             parts += [" at ", _v(data.get("resolved_address"), "address")]
         counts = []
-        for field, (one, many) in COUNTED_KINDS.items():
+        for field, (one, many) in (*COUNTED_KINDS.items(), *((f, (one, many)) for f, (_check, one, many) in RE_FIELDS.items() if renderer not in NO_ARTIFACTS)):
             if isinstance(body.get(field), list):
                 counts.append(_plural(len(body[field]), one, many))
         if renderer not in NO_COUNTS:
-            # The kinds the list above does not name, a disguised crawl's pages among them, in one count.
-            others = sum(len(body[field]) for field in set(parse.RECORD_FIELD.values()) - set(COUNTED_KINDS) if isinstance(body.get(field), list))
+            # The kinds the list above does not name, a disguised crawl's pages among them, in one count; a binary's records are
+            # named above from knight.report/17 on.
+            named = set(COUNTED_KINDS) | (set() if renderer in NO_ARTIFACTS else set(RE_FIELDS))
+            others = sum(len(body[field]) for field in set(parse.RECORD_FIELD.values()) - named if isinstance(body.get(field), list))
             counts += [_plural(others, "other result", "other results")] if others else []
         parts.append(": " + (", ".join(counts) if counts else "no parsed results"))
         open_ports = [a for a in body.get("assets") or [] if isinstance(a, dict) and a.get("state") == "open"]
@@ -4153,6 +4242,7 @@ def _machine_only(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any
             parts += ["; open ports " if i == 0 else ", ", _v(a.get("address"), "address"), " ", _v(f"{a.get('port')}/{a.get('protocol')} {a.get('service') or ''}".strip(), "text")]
         parts.append(".")
         lines.append(_fact(chain.claim("call", [entry["seq"]], [data.get("record_sha256"), data.get("evidence_sha256")]), *parts, full_only=True))
+    lines += [*_binary_hashes(chain, calls, renderer), *places]
     for r in osint:
         facts: list[Any] = r["facts"] if isinstance(r.get("facts"), list) else []
         cands = [x for x in facts if isinstance(x, dict) and x.get("candidate")]
@@ -4186,7 +4276,7 @@ UNCLASSIFIED = "unclassified: the entry records no failure class"
 # that rests on no chain entry, so it carries no claim; the table's SHA-256 is in the report and in its
 # `report_rendered` entry. BY_DESIGN_3 is the table knight.report/1 to /4 printed, kept so a report any of them wrote
 # renders and lints as it did; BY_DESIGN is the table knight.report/5 prints, kept for the same reason, and BY_DESIGN_6
-# the table of knight.report/6 to knight.report/11. BY_DESIGN_12 is knight.report/12's to /16's.
+# the table of knight.report/6 to knight.report/11. BY_DESIGN_12 is the table of knight.report/12 to /17.
 BY_DESIGN_3: tuple[tuple[str, str], ...] = (
     ("Denial of service", "No Knight profile floods or exhausts a target."),
     ("Social engineering, including phishing", "Knight has no lane for phishing or any other social engineering."),
@@ -4282,8 +4372,60 @@ def _names_of(raw: bytes) -> tuple[frozenset[str], dict[str, frozenset[str]]]:
     return lanes, profiles
 
 
+def _on(data: dict[str, Any]) -> list[Part]:
+    """What a call was about, as a line names it after "on" or "to": its target or, for a call on a binary, "artifact" and
+    its SHA-256, which the sanitized tier prints as its R- handle. A call the gate refused can name both, or an artifact
+    that is no SHA-256, or, in the lane that reads binaries, nothing at all; each is said, and none reads as None.
+
+    A renderer of NO_ARTIFACTS reads entries `_before_artifacts` marked, and names the target alone, as it did."""
+    target, artifact = data.get("target"), data.get("artifact")
+    if artifact is NOT_READ or (artifact is None and (target is not None or data.get("lane") != profile.ARTIFACT_LANE)):
+        return [_v(target, "host")]
+    said: list[Part] = ["no artifact named"]
+    if artifact is not None:
+        whole = isinstance(artifact, str) and OWN_SHA256.fullmatch(artifact) is not None
+        said = ["artifact ", _v(artifact, ARTIFACT_KIND if whole else UNCATALOGUED_KIND)]
+    return said if target is None else [*said, " and target ", _v(target, "host")]
+
+
+def _of_a_binary(data: dict[str, Any]) -> bool:
+    """True for a call on a binary, which has no target and no network, so no line gives it a target or says that it may
+    have reached one. Never for a renderer of NO_ARTIFACTS, whose entries `_before_artifacts` marked."""
+    artifact = data.get("artifact")
+    return data.get("target") is None and artifact is not NOT_READ and (artifact is not None or data.get("lane") == profile.ARTIFACT_LANE)
+
+
+def _entry_said(entry: Any, renderer: str) -> list[Part]:
+    """The scope entry a planner's note is about: a host, or a binary by its SHA-256, alone or with a place in it behind an
+    @ (rule set re-2), which the sanitized tier prints as the binary's R- handle and a P- handle of the place."""
+    sha, _at, place = entry.partition("@") if isinstance(entry, str) else ("", "", "")
+    if renderer in NO_ARTIFACTS or not OWN_SHA256.fullmatch(sha):
+        return [_v(entry, "host")]
+    said: list[Part] = ["artifact ", _v(sha, ARTIFACT_KIND)]
+    return [*said, " at ", _v(place, "path")] if place else said
+
+
+def _subject(data: dict[str, Any]) -> str:
+    """What a call was about, as the key its lines are grouped by: two calls on two binaries never share one, though
+    neither has a target."""
+    target, artifact = data.get("target"), data.get("artifact")
+    return str(target) if artifact is None or artifact is NOT_READ else f"{target} artifact {artifact}"
+
+
+# What `_before_artifacts` writes in an entry's `artifact` for a renderer that reads none. JSON holds no such value there:
+# the run loop writes a SHA-256, and a refused call's own word is text.
+NOT_READ = False
+
+
+def _before_artifacts(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`entries` as a renderer of NO_ARTIFACTS reads them: each call entry's artifact marked NOT_READ. The sequence numbers
+    and hashes the claims name are the chain's own."""
+    return [{**e, "data": {**e["data"], "artifact": NOT_READ}} if isinstance(e.get("data"), dict)
+            and (e["data"].get("artifact") is not None or e["data"].get("lane") == profile.ARTIFACT_LANE) else e for e in entries]
+
+
 def _where(data: dict[str, Any], profile: bool = True) -> list[Part]:
-    """The target, lane, tool and profile of a call or query entry; with `profile` false, the first three alone, for a
+    """The target or the binary, the lane, tool and profile of a call or query entry; with `profile` false, the first three alone, for a
     `call_started` entry, which records no profile (commit.entry_data). A lane, tool or profile the catalog does not
     hold is of UNCATALOGUED_KIND, any other a name."""
     lanes, profiles = _catalog_names()
@@ -4292,7 +4434,8 @@ def _where(data: dict[str, Any], profile: bool = True) -> list[Part]:
     held = (lane is None or (isinstance(lane, str) and lane in lanes), tool is None or of_tool is not None,
             prof is None or prof == "" or (of_tool is not None and isinstance(prof, str) and prof in of_tool))
     kinds = ["name" if ok else UNCATALOGUED_KIND for ok in held]
-    named: list[Part] = ["target ", _v(data.get("target"), "host"), ", lane ", _v(lane, kinds[0]), ", tool ", _v(tool, kinds[1])]
+    on = _on(data)
+    named: list[Part] = [*(["target "] if isinstance(on[0], Value) else []), *on, ", lane ", _v(lane, kinds[0]), ", tool ", _v(tool, kinds[1])]
     return [*named, ", profile ", _v(prof, kinds[2])] if profile else named
 
 
@@ -4524,9 +4667,290 @@ def _finder_lines(chain: _Chain, calls: list[Ran], renderer: str) -> list[Line]:
     return lines
 
 
+# --- what was learned of each binary ----------------------------------------------------------------
+
+
+# The record fields the reverse engineering tools fill, each with its parser's own check of one record and the words section
+# 10 counts it by. No record holds a finding: M7 describes a binary and proves nothing about it. A record its check does not
+# keep stops the whole report, so whoever changes a record's form keeps the old form's reader for the engagements that hold it.
+RE_FIELDS: dict[str, tuple[Callable[..., dict[str, Any]], str, str]] = {
+    "re_identities": (functools.partial(parse.re_identify_record, ordered=False), "description", "descriptions"),
+    "re_functions": (parse.ghidra_record, "function list", "function lists"),
+    "re_overviews": (functools.partial(parse.rea_record, ordered=False), "overview", "overviews"),
+}
+BINARIES_SAID = ("What Knight's tools read of each artifact the scope lists. These lines describe a file: none is a finding, and none says that a "
+                 "file is safe. Something not seen is something the tool did not see, which does not show that it is missing.")
+# What section 7 says when the scope lists a binary, whatever the tester's notes say.
+NO_FLAW_SOUGHT = "Flaws in an artifact: not looked for. Knight describes a binary and can rank places in it for a person to read; it does not test it for flaws."
+# What section 6 says of a binary no finished call of one of the tools holds a record of: a reader is told what was not tried.
+NOT_READ_BY = {"re_identities": "no description, since no finished call of re-identify on it holds one.",
+               "re_functions": "no function list, since no finished call of Ghidra on it holds one.",
+               "re_overviews": "no overview, since no finished call of REA on it holds one."}
+COUNTED_APART = "Ghidra and REA count functions each by its own rule, so their numbers need not agree."
+# What each action of REA's driver asks about (parse.REA_QUESTIONS), in the report's words; binary_overview asks nothing beside its counts.
+REA_ASKED_ABOUT = {
+    "whole_program": "the whole program: its parts, names and strings", "functions": "each function: its code, calls and data",
+    "one_address": "one address in it", "look_for": "Knight's own list of words and functions to look for",
+    "program_file": "the file itself: protections, libraries, certificates and what it was built from",
+    "other_file": "what kind of file it is and what it holds",
+}
+REA_ANSWERS_SEALED = ("REA's answers hold words of the file, so they are sealed as evidence and none is repeated here. "
+                      "Where REA gives a long list in pages, an answer is the first page alone.")
+# The formats re-identify looks for checked library calls in (parse.py `_identify_hardening`): of any other it says nothing.
+FORTIFY_READ = ("elf", "macho")
+# The protections of a program re-identify looks for, by the record's key, as the report says them.
+PROTECTIONS = (("pie", "code that loads at any address"), ("nx", "memory for data that cannot run"), ("canary", "stack canaries"),
+               ("fortify", "checked library calls"))
+RELRO_SAID = {"full": "all of its relocations made read-only", "partial": "some of its relocations made read-only"}
+CUT = "one of its lists was longer than the tool keeps and is cut"
+# What a function list says of itself when the export says its analysis was in part, and what the code outside every function is.
+READ_IN_PART = ("An analyzer or the decompiler failed, some of the file's code could not be loaded, or Ghidra is known to miss functions of such a "
+                "program, so this is not the whole list: a function that is not on it, or a place worth reading, may be missing.")
+# What the list of a 32 bit ARM program says beside that (Ghidra issue 10200, containers/ghidra/export/KnightExport.java).
+ARM_FEW = "The program is for a 32 bit ARM processor, and in a stripped one Ghidra 12.2 can find far fewer functions than there are, with no sign of it."
+CODE_UNREAD = "padding and tables, or a function Ghidra did not find."
+
+
+def _re_records(calls: list[Ran], sha: str, field: str) -> list[tuple[Ran, dict[str, Any]]]:
+    """Each record of `field` the finished calls on the binary `sha` hold, in chain order, as its parser keeps it: the run
+    loop files the parser's record with the call's `artifact` beside its keys. One the parser would not have made, or of
+    another binary, stops the report in words that quote nothing: no line may rest on it."""
+    out = []
+    check = RE_FIELDS[field][0]
+    for call in calls:
+        entry, data, body = call
+        held = body.get(field)
+        if data.get("artifact") != sha or held is None:
+            continue
+        try:
+            named = isinstance(held, list) and all(isinstance(r, dict) and r.get("artifact") == sha for r in held)
+            records_of = [check({k: v for k, v in record.items() if k != "artifact"}) for record in held] if named else None
+        except parse.ParseError:
+            records_of = None
+        if records_of is None or any(record["artifact_sha256"] != sha for record in records_of):
+            raise ReportError(f"the call at audit chain entry {entry['seq']} holds a {RE_FIELDS[field][1]} of a binary that Knight's parser does not keep, "
+                              "so the report is not rendered")
+        out += [(call, record) for record in records_of]
+    return out
+
+
+def _binary_count(n: int, one: str) -> Value:
+    """A count of what a binary holds: exact in the full tier, and in the sanitized one the band of tens it falls in (`_band`),
+    since an exact count can name the file as its hash does."""
+    return Value(_plural(n, one, f"{one}s"), COUNT_KIND)
+
+
+def _program_said(program: dict[str, Any]) -> list[Part]:
+    """What re-identify saw of one program, in Knight's words and the record's closed ones. A protection it did not see is
+    "not seen" and never missing: its false can mean that a file cut short or stripped hid it."""
+    if program["format"] == "unknown":
+        return ["no format the tool reads, so nothing more of it was looked at"]
+    looked = [(key, text) for key, text in PROTECTIONS if key != "fortify" or program["format"] in FORTIFY_READ]
+    seen = [text for key, text in looked if program[key]]
+    unseen = [text for key, text in looked if not program[key]]
+    if program["relro"] in RELRO_SAID:
+        seen.append(RELRO_SAID[program["relro"]])
+    elif program["relro"] == "none":
+        unseen.append("relocations made read-only")
+    parts: list[Part] = ["format ", _v(program["format"], "name"), ", processor ", _v(program["arch"], "name"), f", {program['bits']} bit; ",
+                         "no symbol table seen" if program["stripped"] else "a symbol table seen"]
+    parts += [f"; protections seen: {', '.join(seen) or 'none'}", *([f"; not seen: {', '.join(unseen)}"] if unseen else [])]
+    if program["sections_capped"] or program["pe_resource_types_capped"]:
+        parts.append(f"; {CUT}")
+    if program["wx_segment"]:
+        parts.append("; a warning: some of its memory is both writable and executable from the start")
+    if program["capa_dropped"]:
+        parts += ["; incomplete, left out: ", _binary_count(program["capa_dropped"], "rule name")]
+    if program["after_bytes"]:
+        parts += ["; after its end, looked at by no tool: ", _binary_count(program["after_bytes"], "byte")]
+    return parts
+
+
+def _keys_said(field: str, record: dict[str, Any], body: dict[str, Any]) -> list[Part]:
+    """What a call's record says of keys found in the names a binary holds, or nothing: no key and no name, their number alone. The
+    run loop puts loot.KEY_NAME_HEX in place of a section name that held one, so those are counted; an imported name that held
+    one is only left out with the others (`imports_dropped`), so there the record knows just the ones it could not seal."""
+    unsealed = body.get("secrets_unsealed")
+    lost: list[Part] = ["; not sealed, since there were too many: ", _binary_count(unsealed, "key")] if type(unsealed) is int and unsealed > 0 else []
+    if field == "re_identities":
+        named = sum(section["name_hex"] == loot.KEY_NAME_HEX for program in record["programs"] for section in program["sections"])
+        return [": text in the form of a key was found in ", _binary_count(named, "section name"), ", taken out of the record and sealed in the engagement's loot store", *lost, "."] if named else []
+    return [": text in the form of a key was found in its imported names and taken out of the record", *lost, "."] if field == "re_functions" and lost else []
+
+
+def _keys_counted(chain: _Chain, sc: Mapping[str, Any], calls: list[Ran], renderer: str) -> list[Line]:
+    """Section 1's line on keys in the names the listed binaries hold, as section 6 says them of each (`_keys_said`), or none."""
+    held = [(field, *newest[-1]) for row in _listed(sc, renderer) for field in ("re_identities", "re_functions")
+            if (newest := _re_records(calls, row["sha256"], field)) and _keys_said(field, newest[-1][1], newest[-1][0][2])]
+    if not held:
+        return []
+    named = sum(section["name_hex"] == loot.KEY_NAME_HEX for field, _call, record in held if field == "re_identities" for program in record["programs"] for section in program["sections"])
+    said: list[Part] = ["in ", _binary_count(named, "section name")] if named else []
+    if any(field == "re_functions" for field, _call, _record in held):
+        said += [" and in imported names" if named else "in imported names"]
+    ran = [call for _field, call, _record in held]
+    return [_fact(chain.claim("call", _done(ran), _call_hashes(ran)), "Text in the form of a key stands in the names an artifact holds: ", *said, ". Section 6 says of which artifact.")]
+
+
+def _contents_said(contents: dict[str, Any]) -> list[Part]:
+    """What Ghidra wrote out of the program beside its functions, as counts, and how much of it is missing."""
+    kept: list[Part] = [" It also wrote out ", _binary_count(contents["string"], "string"), ", ", _binary_count(contents["type"], "type"), ", ", _binary_count(contents["call"], "call"),
+                        ", ", _binary_count(contents["reference"], "reference"), " and the code of ", _binary_count(contents["code"], "function"), "."]
+    rows = (("string_left", "string", ""), ("type_left", "type", ""), ("call_left", "call", ""), ("reference_left", "reference", ""),
+            ("code_left", "function", " in code"), ("code_failed", "function", " with no code to give"))
+    if lost := [row for row in rows if contents[row[0]]]:
+        kept.append(" Incomplete, left out: ")
+        for n, (key, one, what) in enumerate(lost):
+            kept += [*([", "] if n else []), _binary_count(contents[key], one), *([what] if what else [])]
+        kept.append(".")
+    return [*kept, " These are the file's own words, so they are sealed as evidence and none is repeated here."]
+
+
+def _asked_said(record: dict[str, Any], calls: int) -> list[Part]:
+    """What came of the questions of one action of REA's driver, as counts: what it answered, what it refused, which is the usual answer
+    to a question for another kind of file, and what has no answer, so nobody takes a cut answer for a whole one. `calls` is how many calls
+    asked for the action: each counts for itself, so a chain of them is not told as one."""
+    rows = record["asked"]
+    answered, refused, over, unasked = (sum(row[key] for row in rows) for key in ("answered", "refused", "over", "unasked"))
+    said: list[Part] = [f": REA was asked about {REA_ASKED_ABOUT[record['action']]}. It gave ", _binary_count(answered, "answer"), " and refused ",
+                        _binary_count(refused, "question"), "."]
+    if over or unasked:
+        said += [" Incomplete: ", _binary_count(over, "answer"), " too large or too late to keep, and ", _binary_count(unasked, "question"), " not asked."]
+    if record["next"] is not None:
+        said.append(" The call's record names the function to go on from.")
+    if calls > 1:
+        said += [" This is the newest of ", _binary_count(calls, "such call"), ", and each counts for itself."]
+    return [*said, f" {REA_ANSWERS_SEALED}"]
+
+
+def _binaries(chain: _Chain, sc: Mapping[str, Any], calls: list[Ran], renderer: str, scope_claim: Claim) -> list[Line]:
+    """Section 6's lines on each binary of the signed scope a call finished on, in both tiers and never in section 4: the
+    newest description re-identify gave, a line for each program of the file; the newest function list of Ghidra; and the
+    newest overview of REA and, for each of its other actions, what came of the newest call's questions. Each line rests on the call whose record it read, and holds closed words and counts alone: no
+    name, no text and no byte of the binary."""
+    lines: list[Line] = []
+    for row in _listed(sc, renderer):
+        sha = row["sha256"]
+        on: list[Part] = ["Artifact ", _v(sha, ARTIFACT_KIND)]
+        told = _re_records(calls, sha, "re_overviews")
+        # An action that never starts Ghidra counts no function, so its record is no overview.
+        newest = {field: held[-1] for field in RE_FIELDS
+                  if (held := [row for row in told if row[1]["backend"] != "none"] if field == "re_overviews" else _re_records(calls, sha, field))}
+        asked = {record["action"]: (call, record) for call, record in told if record["asked"]}
+        if newest or asked:
+            lines.append(_fact(scope_claim, *on, " is named ", _v(row.get("name"), "param"), " in the signed scope.", full_only=True))
+        for field, (call, record) in newest.items():
+            claim = chain.claim("call", _done([call]), _call_hashes([call]))
+            if field == "re_identities":
+                programs = record["programs"]
+                for n, program in enumerate(programs, start=1):
+                    place = f", program {n} of {len(programs)}: " if len(programs) > 1 else ": "
+                    lines.append(_fact(claim, *on, place, *_program_said(program), "."))
+                if record["outside_bytes"]:
+                    lines.append(_fact(claim, *on, ": in no program, not zero and looked at by no tool: ", _binary_count(record["outside_bytes"], "byte"), "."))
+            elif field == "re_functions":
+                functions = record["functions"]
+                left = (record["functions_dropped"], sum(f["imports_dropped"] for f in functions), sum(f["callers_dropped"] for f in functions))
+                part = record["analysis"] == "in_part"
+                said: list[Part] = [": Ghidra read it in part and listed " if part else ": Ghidra listed ", _binary_count(len(functions), "function"), ".",
+                                    *([f" {READ_IN_PART}"] if part else []), *([f" {ARM_FEW}"] if record["language"].startswith("ARM:") else [])]
+                if any(left):
+                    said += [" Incomplete, left out: ", _binary_count(left[0], "function"), ", ", _binary_count(left[1], "imported name"), " and ", _binary_count(left[2], "caller"),
+                             ", so a place worth reading may be missing."]
+                if record["contents"] is not None:
+                    said += _contents_said(record["contents"])
+                if record["error_marks"]:
+                    said += [" Ghidra marked ", _binary_count(record["error_marks"], "place"), " in the file as errors."]
+                if record["code_unread"]:
+                    said += [" Of ", _binary_count(record["code_bytes"], "byte"), " of code in the file, ", _binary_count(record["code_unread"], "byte"),
+                             f" stand in no listed function: {CODE_UNREAD}"]
+                lines.append(_fact(claim, *on, *said))
+                if not left[1] and not any(f["imports"] for f in functions):
+                    lines.append(_fact(claim, *on, f": no function of the list calls an imported name, and Knight ranks places by those alone, so nothing in {'what was read' if part else 'it'} could be ranked."))
+            else:
+                lines.append(_fact(claim, *on, ": REA counted ", _binary_count(record["procedures"], "function"), " and ", _binary_count(record["strings"], "string"),
+                                   ". Incomplete: it does not say how much of the file it covered.",
+                                   *([f" {COUNTED_APART}"] if "re_functions" in newest else [])))
+            if keys := _keys_said(field, record, call[2]):
+                lines.append(_fact(claim, *on, *keys))
+        for action in REA_ASKED_ABOUT:
+            if action in asked:
+                call, record = asked[action]
+                times = sum(bool(one["asked"]) and one["action"] == action for _, one in told)
+                lines.append(_fact(chain.claim("call", _done([call]), _call_hashes([call])), *on, *_asked_said(record, times)))
+        ran = [call for call in calls if call[1].get("artifact") == sha]
+        for field in RE_FIELDS if ran else ():
+            if field not in newest:
+                lines.append(_fact(chain.claim("call", _done(ran), _call_hashes(ran)), *on, f": {NOT_READ_BY[field]}"))
+        if "re_functions" in newest and _unranked(chain, sha, renderer):
+            lines.append(_fact(chain.claim("call", _done(ran), _call_hashes(ran)), *on, ": no place to read first is listed, since no plan of this engagement ranked one in it."))
+    return [_text(BINARIES_SAID), *lines] if lines else []
+
+
+# The rule set whose plan ranks the places of a binary worth reading first, and what one of its places holds: the binary, its
+# rank in it, where it is, the knowledge base entries it matches and how many calls it makes to what they list. Read from the
+# plan's chain entry alone, never from the knowledge base, so a report says what the plan said when it was made.
+PLACES_RULES = "re-2"
+PLACE_KEYS = frozenset({"artifact", "rank", "segment", "address", "kb_ids", "calls"})
+KB_ID = re.compile(r"kb-cwe-([0-9]{1,5})")
+PLACE_ADDRESS = re.compile(r"0x[0-9a-f]{1,16}")
+PLACES_SAID = ("The places below are candidates, ranked by how many entries of Knight's knowledge base each matches: where a person reads first. None shows a "
+               "flaw, and none shows that outside input can reach it.")
+PLACES_LEFT_OUT = "What the plan left out of these places stands in its notes, in section 7."
+
+
+def _place_held(place: Any) -> bool:
+    """Whether a place is of the form rule set re-2 gives it."""
+    if not isinstance(place, dict) or set(place) != PLACE_KEYS or any(type(place[k]) is not int or place[k] < least for k, least in (("rank", 1), ("segment", 0), ("calls", 1))):
+        return False
+    ids = place["kb_ids"]
+    return all(isinstance(place[k], str) and shape.fullmatch(place[k]) for k, shape in (("artifact", OWN_SHA256), ("address", PLACE_ADDRESS))) \
+        and isinstance(ids, list) and bool(ids) and all(isinstance(i, str) and KB_ID.fullmatch(i) for i in ids)
+
+
+def _unranked(chain: _Chain, sha: str, renderer: str) -> bool:
+    """Whether no plan of rule set re-2 ranked a place in the binary `sha`, by the newest one. A plan that does not hold its places
+    is no answer: `_places` says that of it."""
+    plans = [e for e in _newest_plans(chain, renderer) if e["data"].get("rules") == PLACES_RULES]
+    held = plans[-1]["data"].get("places") if plans else []
+    return isinstance(held, list) and not any(isinstance(p, dict) and p.get("artifact") == sha for p in held)
+
+
+def _ranked_places(chain: _Chain, sc: Mapping[str, Any], renderer: str) -> tuple[list[Line], list[Line]]:
+    """The ranked places of the listed binaries, from the newest plan of rule set re-2: section 6's lines and,
+    in the full tier alone, section 10's with each place's address. The full tier has a line for each place; the sanitized
+    one a line for each weakness with the band its number of places falls in, since the exact number, which a line for
+    each would give, can name the file. What the plan left out it says in its notes, which section 7 prints. A place off its
+    form stops the report in words that quote nothing."""
+    plans = [e for e in _newest_plans(chain, renderer) if e["data"].get("rules") == PLACES_RULES] if renderer not in NO_ARTIFACTS else []
+    if not plans:
+        return [], []
+    seq, held = plans[-1]["seq"], plans[-1]["data"].get("places")
+    if held is None:
+        return [_fact(chain.claim("plan", [seq]), f"The plan at audit chain entry {seq} does not hold the places it ranked, so none is listed here.")], []
+    if not isinstance(held, list) or not all(_place_held(place) for place in held):
+        raise ReportError(f"the plan at audit chain entry {seq} holds a ranked place in a form Knight's rules do not write, so the report is not rendered")
+    listed = [row["sha256"] for row in _listed(sc, renderer)]
+    places = sorted((p for p in held if p["artifact"] in listed), key=lambda p: (listed.index(p["artifact"]), p["rank"]))
+    claim = chain.claim("plan", [seq])
+    said, where = [], []
+    for place in places:
+        on: list[Part] = ["Artifact ", _v(place["artifact"], ARTIFACT_KIND), f", place {place['rank']}: "]
+        weak = ", ".join(f"CWE-{KB_ID.fullmatch(i).group(1)} ({i})" for i in place["kb_ids"])  # type: ignore[union-attr]
+        said.append(_fact(claim, *on, f"a candidate for {weak}, with {_plural(place['calls'], 'call', 'calls')} to what {'it lists' if len(place['kb_ids']) == 1 else 'they list'}.", full_only=True))
+        where.append(_fact(claim, *on, f"at address {place['address']} of segment {place['segment']}.", full_only=True))
+    for sha in listed:
+        weakness = [i for place in places if place["artifact"] == sha for i in dict.fromkeys(place["kb_ids"])]
+        for i in sorted(set(weakness)):
+            said.append(_fact(claim, "Artifact ", _v(sha, ARTIFACT_KIND), f": candidates for CWE-{i.removeprefix('kb-cwe-')} ({i}) at ", _binary_count(weakness.count(i), "place"), ".",
+                              sanitized_only=True))
+    return [_text(PLACES_SAID), *said, _text(PLACES_LEFT_OUT)] if said else [], where
+
+
 def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str,
-                  probes: list[dict[str, Any]] | None = None, missing: int = 0) -> tuple[Section, str | None]:
-    """Section 6: every finding that was not verified, or was dropped after it, with the reason the chain gives (ADR 0019);
+                  probes: list[dict[str, Any]] | None = None, missing: int = 0, binaries: list[Line] | None = None) -> tuple[Section, str | None]:
+    """Section 6: every finding that was not verified, or was dropped after it, with the reason the chain gives (decision 0019),
+    then what was read of each binary (`_binaries`, handed in as `binaries`);
     and the SHA-256 of the verifier's criteria table when a line printed it. `missing` calls' results reached no judge
     (`_results_missing`)."""
     lines: list[Line] = [_text("Every finding a scanner reported that is not in section 4, and why. A finding the verifier could not reproduce is a "
@@ -4541,9 +4965,15 @@ def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, li
     # Never above a probe that is not yet judged: its callback may sit in the listener's log unread, so
     # "every finding" is not yet known to be every one.
     if not rows and not any(by_state[state] for state in ("pending", "silent", "silent_drop")):
-        lines.append(_text(f"Every finding was verified as of audit chain entry {chain.head['seq']}." if not missing else
-                           f"No finding is left to verify as of audit chain entry {chain.head['seq']}, and the results of {_plural(missing, 'call', 'calls')} "
-                           "were not judged. Section 7 names each."))
+        # With no finding at all nothing was verified, so the report says that, or leaves it to the probes' own lines below; a renderer
+        # in NO_ARTIFACTS keeps its bytes. Results that reached no judge (`missing`) are said whatever was found.
+        if missing:
+            lines.append(_text(f"No finding is left to verify as of audit chain entry {chain.head['seq']}, and the results of {_plural(missing, 'call', 'calls')} "
+                               "were not judged. Section 7 names each."))
+        elif found or renderer in NO_ARTIFACTS:
+            lines.append(_text(f"Every finding was verified as of audit chain entry {chain.head['seq']}."))
+        elif not probes:
+            lines.append(_text(f"No finding was reported as of audit chain entry {chain.head['seq']}."))
     # Each lane's row says why its findings are not in section 4, in the order `collect` lists them, lane by lane in the
     # table's order; a row is asked even when it has none, as the web row reads its criteria table every time.
     # A lane this renderer does not know is not asked: what its row says of nothing would be a line, or a table's hash, the
@@ -4580,7 +5010,7 @@ def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, li
         fid = chain.by_seq[at]["data"].get("finding")
         named: list[Part] = [" of finding ", _v(fid, "id")] if isinstance(fid, str) and fid in ids else []
         lines.append(_fact(chain.claim("finding", [at]), "The rejection", *named, f" at audit chain entry {at} hides nothing: {findings.STANDS_WORDS[by]}."))
-    return Section(6, "Attempts that did not produce a finding", tuple(lines)), criteria
+    return Section(6, "Attempts that did not produce a finding", (*lines, *(binaries or ()))), criteria
 
 
 def web_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[list[Line], str | None]:
@@ -5482,7 +5912,7 @@ def _judged_source(f: dict[str, Any], d: dict[str, Any]) -> int | None:
 
 
 def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: list[Ran], notes: Notes, renderer: str) -> Section:
-    """Section 7: every scope target no call finished on, every call and OSINT query that did not finish, from
+    """Section 7: every scope target and every listed binary no call finished on, every call and OSINT query that did not finish, from
     knight.report/7 on every started call with no outcome at the head, what the planner skipped (`_newest_plans`), the
     tester's own rows, and what Knight does not test by design, from the table of `renderer`. From knight.report/14 on a
     call that shows no answer takes no target off, one that does leaves a line on the target's other addresses from
@@ -5503,12 +5933,23 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
         lines.append(_fact(chain.claim("call", [e["seq"] for e in tried], [e["data"].get("record_sha256") for e in tried]),
                            "No answer shown: target " if silent else "Target ", _v(entry, "host"),
                            ": calls finished, and none of them shows that it answered." if silent else ": no call ran to completion."))
+    added = {e["data"].get("sha256"): e["seq"] for e in chain.entries if e.get("kind") in (artifacts.ADDED, artifacts.DERIVED) and isinstance(e.get("data"), dict)}
+    if _listed(sc, renderer):
+        lines.append(_text(NO_FLAW_SOUGHT))
+    for row in _listed(sc, renderer):
+        sha = row["sha256"]
+        if any(c[1].get("artifact") == sha for c in calls):
+            continue
+        tried = [e for e in calls_at if e["data"].get("artifact") == sha]
+        why = "no call ran to completion." if sha in added else "it was never added to the engagement, so no call could read it."
+        lines.append(_fact(chain.claim("call", [e["seq"] for e in tried], [e["data"].get("record_sha256") for e in tried]),
+                           "Artifact ", _v(sha, ARTIFACT_KIND), f": {why}"))
     for status, word in (("refused", "Refused"), ("halted", "Cut short by a stop")):
         groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
         for e in calls_at:
             d = e["data"]
             if d.get("status") == status:
-                key = (str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")), _reasons(d), str(failure.of(d)))
+                key = (_subject(d), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")), _reasons(d), str(failure.of(d)))
                 groups.setdefault(key, []).append(e)
         for group in groups.values():
             d = group[0]["data"]
@@ -5518,7 +5959,7 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
     for c in failed:
         d, body = c[1], c[2]
         word = str(body.get("failure")) if body.get("failure") in run.FAILURES else "not named"
-        failures.setdefault((str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")), str(word), str(failure.of(d))), []).append(c)
+        failures.setdefault((_subject(d), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")), str(word), str(failure.of(d))), []).append(c)
     for key, fgroup in failures.items():
         d = fgroup[0][1]
         lines.append(_fact(chain.claim("call", _done(fgroup), _call_hashes(fgroup)), "Failed: ", *_where(d), f", {_plural(len(fgroup), 'call', 'calls')}: failure ",
@@ -5544,8 +5985,9 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
         lines += _login_unknown(chain, calls)
     lost = [e for e in calls_at if e["data"].get("status") == ABANDONED]
     for egroup in _by_place(lost).values():
+        may = "read the artifact" if _of_a_binary(egroup[0]["data"]) else "reached the target"
         lines.append(_fact(chain.claim("call", [e["seq"] for e in egroup], [e["data"].get("record_sha256") for e in egroup]), "Outcome unknown: ",
-                           *_where(egroup[0]["data"]), f", {_plural(len(egroup), 'call', 'calls')}: the call was abandoned after it may have reached the target; ",
+                           *_where(egroup[0]["data"]), f", {_plural(len(egroup), 'call', 'calls')}: the call was abandoned after it may have {may}; ",
                            *_class(egroup[0]["data"]), "."))
     if renderer not in NO_OPEN_STARTS:
         # From knight.report/7 on: each call that committed its start and has no outcome entry at this head, listed
@@ -5560,8 +6002,9 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
                                    _v(sgroup[0]["data"].get("tool"), "name"), f", {_plural(len(sgroup), 'lookup', 'lookups')}: {audit.NO_OUTCOME_LOOKUP_WORDS}; ",
                                    *_class(sgroup[0]["data"]), "."))
                 continue
+            words = NO_OUTCOME_BINARY if _of_a_binary(sgroup[0]["data"]) else audit.NO_OUTCOME_WORDS
             lines.append(_fact(chain.claim("call", [e["seq"] for e in sgroup]), NO_OUTCOME, *_where(sgroup[0]["data"], profile=False),
-                               f", {_plural(len(sgroup), 'call', 'calls')}: {audit.NO_OUTCOME_WORDS}; ", *_class(sgroup[0]["data"]), "."))
+                               f", {_plural(len(sgroup), 'call', 'calls')}: {words}; ", *_class(sgroup[0]["data"]), "."))
     queries: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     for e in chain.entries:
         d = e.get("data")
@@ -5576,7 +6019,7 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
     for last in _newest_plans(chain, renderer):
         for note in last["data"].get("skipped") or []:
             if isinstance(note, dict):
-                lines.append(_fact(chain.claim("plan", [last["seq"]]), f"Skipped by the planner at audit chain entry {last['seq']}: ", _v(note.get("entry"), "host"),
+                lines.append(_fact(chain.claim("plan", [last["seq"]]), f"Skipped by the planner at audit chain entry {last['seq']}: ", *_entry_said(note.get("entry"), renderer),
                                    ": ", _v(note.get("why"), "text"), "."))
     if renderer not in NO_COUNTS:
         lines += _not_looked_at(chain, renderer)
@@ -5969,7 +6412,7 @@ def _map_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
         scripts = call.get("api_map_scripts") if isinstance(call, dict) else None
         kind, listed = ("page", pages) if isinstance(pages, list) else ("script", scripts) if isinstance(scripts, list) else ("", None)
         later = "a later page reaches" if kind == "page" else "a later script names"
-        place = (str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")))
+        place = (_subject(d), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")))
         if note.get("cut") is True:
             if type(note.get("found")) is int and listed is not None:
                 said = (f"the crawl records named {note['found']} {kind} paths and the mapper was handed the first {len(listed)}, "
@@ -6461,13 +6904,17 @@ def _login_unknown(chain: _Chain, calls: list[Ran]) -> list[Line]:
     return lines
 
 
+# What section 7 says of a started call on a binary with no outcome, where any other call's line says audit.NO_OUTCOME_WORDS.
+NO_OUTCOME_BINARY = "the tool started and may have read the artifact; nothing records how it ended"
+
+
 def _by_place(entries: list[dict[str, Any]], profile: bool = True) -> dict[tuple[str, ...], list[dict[str, Any]]]:
-    """`entries` grouped by target, lane, tool and profile, in first seen order; with `profile` false, by the first
+    """`entries` grouped by target or binary, lane, tool and profile, in first seen order; with `profile` false, by the first
     three alone, as `_where` names them."""
     out: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     for e in entries:
         d = e["data"]
-        key = (str(d.get("target")), str(d.get("lane")), str(d.get("tool")))
+        key = (_subject(d), str(d.get("lane")), str(d.get("tool")))
         out.setdefault((*key, str(d.get("profile"))) if profile else key, []).append(e)
     return out
 
@@ -6534,7 +6981,7 @@ def _stop_parts(kind: str, d: dict[str, Any], renderer: str = RENDERER) -> list[
     if kind == "resume":
         return ["resume by ", _v(d.get("operator"), "name"), ", lifting the halt at entry ", _v(d.get("halt_entry"), "text"), "."]
     if kind == "lane_stopped":
-        stopped: list[Part] = ["lane ", _v(d.get("lane"), "name"), " stopped after a call to ", _v(d.get("target"), "host"), ": ", _v(_reasons(d), "text")]
+        stopped: list[Part] = ["lane ", _v(d.get("lane"), "name"), " stopped after a call to ", *_on(d), ": ", _v(_reasons(d), "text")]
         return [*stopped, *_kill_parts(d, renderer), "."]
     if kind == "injection_suspected":
         seen = d.get("refusals")
@@ -6578,10 +7025,13 @@ def _stops(chain: _Chain, renderer: str = RENDERER) -> Section:
     for e in chain.entries:
         d = e.get("data")
         if e.get("kind") in ("call", OSINT_QUERY) and isinstance(d, dict) and d.get("cause"):
-            key = (str(d.get("cause")), str(e["kind"]), str(d.get("target", d.get("subject"))), str(d.get("lane", "osint")), str(d.get("tool", d.get("source"))))
+            about = _subject(d) if _of_a_binary(d) else str(d.get("target", d.get("subject")))
+            key = (str(d.get("cause")), str(e["kind"]), about, str(d.get("lane", "osint")), str(d.get("tool", d.get("source"))))
             caused.setdefault(key, []).append(e)
     for key, group in caused.items():
-        lines.append(_fact(chain.claim("stop", [e["seq"] for e in group]), "Stopped by cause ", _v(key[0], "name"), ": target ", _v(key[2], "host"), ", lane ",
+        d = group[0]["data"]
+        named: list[Part] = _on(d) if _of_a_binary(d) else ["target ", _v(key[2], "host")]
+        lines.append(_fact(chain.claim("stop", [e["seq"] for e in group]), "Stopped by cause ", _v(key[0], "name"), ": ", *named, ", lane ",
                            _v(key[3], "name"), ", tool ", _v(key[4], "name"), f", {_plural(len(group), 'call', 'calls')}."))
     lost = [e for e in chain.entries if e.get("kind") == "call" and isinstance(e.get("data"), dict) and e["data"].get("status") == ABANDONED]
     for group in _by_place(lost).values():
@@ -6599,8 +7049,9 @@ def _stops(chain: _Chain, renderer: str = RENDERER) -> Section:
 # key apart from the loot kinds (cookie, url_secret and the rest); a handle is made again at each render and never stored.
 # The prefix of each kind of handle the sanitized tier writes. A garak probe (G-) and an AI endpoint's scope id (E-) each
 # take a kind of their own: a dotted probe name is no host, and neither is a path or a public hash (P-).
-# An MCP server's scope id (M-) takes one too, from knight.report/7 on.
-HANDLE_PREFIX = {"host": "H-", "address": "A-", "path": "P-", "garak_probe": "G-", "ai_endpoint": "E-", "mcp_server": "M-"}
+# An MCP server's scope id (M-) takes one too, from knight.report/7 on, and a binary of the signed scope
+# (R-) from knight.report/17 on: always its SHA-256's handle, never its name's.
+HANDLE_PREFIX = {"host": "H-", "address": "A-", "path": "P-", "garak_probe": "G-", "ai_endpoint": "E-", "mcp_server": "M-", "artifact": "R-"}
 
 # --- a proof's reason in the sanitized tier ---------------
 # A proof's or a revoked proof's reason is free text authorize.py and doh.py build, and many of their raises quote a
@@ -6796,7 +7247,13 @@ BY_FIELD = ("host", "address", "path", "param", "url")
 # prints them by must stand in the reason as well, and lint rule 7 searches them. Under the renderers of
 # NO_OPEN_STARTS neither kind is built (_as_before), so what those learn is what they learned. The MCP server's kind
 # is written by its value, MCP_SERVER_KIND, which this module defines further down; a test holds the two equal.
-LEARNED = (*BY_FIELD, "excerpt", "mcp_server", UNCATALOGUED_KIND, SCOPE_NAME, *SCOPE_ID_KINDS)
+LEARNED = (*BY_FIELD, "excerpt", "mcp_server", UNCATALOGUED_KIND, SCOPE_NAME, *SCOPE_ID_KINDS, "artifact")
+# The value kind of the SHA-256 of a binary, firmware image or sample the signed scope lists. Whoever
+# holds a client's file can hash it, so the hash tells whose file it is: the sanitized tier prints its keyed R- handle, in
+# a line and in free text, and the full tier the hash. No other hash is of this kind.
+ARTIFACT_KIND = "artifact"
+# The value kind of a count of what a binary holds, "4312 functions": the sanitized tier prints its band (`_binary_count`).
+COUNT_KIND = "count"
 OWN_SHA256 = re.compile(r"[0-9a-f]{64}")
 # The two forms sanitize keys in any text, whoever wrote it: a finding id (`_scrubber`) and a SHA-256 (`keyed`). A record's
 # value of such a form needs no place in the token table. Whose text a value is, its kind says; a record's file name is of kind `name`.
@@ -6971,6 +7428,8 @@ class _Handles:
             return [(form, made) for form in dict.fromkeys((text, text.replace(" ", "+"), urllib.parse.quote_plus(text)))]
         if value.kind in SCOPE_ID_KINDS:
             return [(text, self.of(SCOPE_ID_KINDS[value.kind], _id_held(text)))]
+        if value.kind == ARTIFACT_KIND:
+            return [(text, self.of("artifact", text))]
         out = [(text, self.url(text))]
         u = _split_url(text)
         if u is not None and u.scheme and u.netloc:
@@ -7020,13 +7479,22 @@ PUBLIC_HASH_LANES: dict[str, str] = {
 }
 
 
-def _public_hashes(entries: list[dict[str, Any]], found: list[dict[str, Any]], renderer: str) -> tuple[Value, ...]:
+def _export_hashes(calls: list[Ran]) -> list[Any]:
+    """The SHA-256 of each Ghidra export, of what stands behind it, and of each REA answer the calls' records name, text the same for
+    whoever holds the binary."""
+    held = [record for _entry, _data, body in calls for field in RE_FIELDS for record in body.get(field) or [] if isinstance(record, dict)]
+    return [record.get(key) for record in held for key in ("export_sha256", "answer_sha256")] + [
+        contents.get("sha256") for record in held if isinstance(contents := record.get("contents"), dict)]
+
+
+def _public_hashes(entries: list[dict[str, Any]], found: list[dict[str, Any]], renderer: str, more: Iterable[Any] = ()) -> tuple[Value, ...]:
     """Each SHA-256 the report may print of guessable public text, as a value of kind PUBLIC_HASH_KIND, by the rules of
     PUBLIC_HASH_LANES: the evidence SHA-256 of every lane mcp call the chain holds, every description SHA-256 an mcp
     finding names, and every hash an mcp-fuzz finding or its verdict names (findings.MCP_FUZZ_HASHES, and the verdict's
     request and authorization server hashes; R3S1); from knight.report/9 on, then the request, control request and body
     SHA-256 of each replay call an exploit class finding's reproduce block names (`_request_of`) and the definition SHA-256
-    of each API scan the change log names (`_changes`); from knight.report/6 on,
+    of each API scan the change log names (`_changes`); from knight.report/17 on, the evidence SHA-256 of
+    every call on a binary; from knight.report/6 on,
     then the evidence SHA-256 of every lane ai call, then each evidence SHA-256 a scout finding names. A record's SHA-256 holds Knight's run id and times, and Knight's and the operator's own hashes
     hold no public text, so neither is one."""
 
@@ -7035,6 +7503,10 @@ def _public_hashes(entries: list[dict[str, Any]], found: list[dict[str, Any]], r
                 if e.get("kind") == "call" and isinstance(e.get("data"), dict) and e["data"].get("lane") == lane]
 
     held: list[Any] = evidence("mcp")
+    if renderer not in NO_ARTIFACTS:
+        # A call on a binary: what a tool prints of a file is the same for whoever holds the file and runs the tool, so the
+        # hash of it names a client's binary as the binary's own hash does.
+        held += [*evidence(profile.ARTIFACT_LANE), *more]
     for f in found:
         if f.get("lane") != "mcp":
             continue
@@ -7267,12 +7739,33 @@ def _token_table(model: Model, handles: _Handles, tools: bool = True) -> tuple[d
     return table, _Tokens(table, fold) if table else None
 
 
+# The start of a hash as a person writes one: 8 hexadecimal characters or more of it, in either case, standing alone.
+HASH_START = re.compile(r"(?<![0-9A-Za-z])[0-9A-Fa-f]{8,63}(?![0-9A-Za-z])")
+
+
+def _hash_starts(model: Model) -> Callable[[str], str | None]:
+    """A function that gives the SHA-256 of a binary the model holds (ARTIFACT_KIND) which a run of characters begins, or
+    None. The first 12 characters name one file as well as all 64, and people quote a hash that way. The hashes are kept
+    by their first 8 characters and not one entry for each length in the token table, whose size a firmware image of many
+    files could fill."""
+    shown = (p for sec in model.sections for line in sec.lines for p in line.parts if isinstance(p, Value))
+    begun: dict[str, list[str]] = {}
+    for sha in sorted({p.text for p in itertools.chain(shown, model.hidden) if p.kind == ARTIFACT_KIND}):
+        begun.setdefault(sha[:8], []).append(sha)
+    return lambda text: next((sha for sha in begun.get(text[:8].lower(), ()) if sha.startswith(text.lower())), None)
+
+
 def _scrubber(model: Model, handles: _Handles, built: tuple[dict[str, str], _Tokens | None] | None = None) -> Callable[[str], str]:
     """Free text with every host, address, path and parameter name the model holds replaced by its handle, and every form
     of an MCP tool's name by the tool's handle (`_tool_pairs`), longest first,
     compared case insensitively and also in percent encoded form, each loot handle cut to its kind, and each finding id
     keyed (`keyed_id`). The text of a finding id is never searched for tokens, so a one-letter parameter cannot cut it."""
     _table, found = built if built is not None else _token_table(model, handles)
+    whole = _hash_starts(model)
+
+    def starts(m: re.Match[str]) -> str:
+        sha = whole(m.group(0))
+        return m.group(0) if sha is None else handles.of("artifact", sha)
 
     def tokens(text: str) -> str:
         if found is None:
@@ -7290,7 +7783,8 @@ def _scrubber(model: Model, handles: _Handles, built: tuple[dict[str, str], _Tok
         for m in ANY_FINDING_ID.finditer(text):
             out += [tokens(text[last:m.start()]), handles.finding(m.group(0))]
             last = m.end()
-        return "".join([*out, tokens(text[last:])])
+        # Last, so that the start of a hash inside a learned value, such as a path, never cuts that value in two.
+        return HASH_START.sub(starts, "".join([*out, tokens(text[last:])]))
 
     return scrub
 
@@ -7353,7 +7847,7 @@ def _stuck_after(text: str, end: int, high: int) -> int:
 
 
 # A dot between something and a host's or an address's handle; two handles with a dot between them show nothing.
-DOT_AND_HANDLE = re.compile(r"(?<![HAPGEM]-[0-9a-f]{12})(?<=.)\.(?=[HA]-[0-9a-f]{12})")
+DOT_AND_HANDLE = re.compile(r"(?<![HAPGEMR]-[0-9a-f]{12})(?<=.)\.(?=[HA]-[0-9a-f]{12})")
 
 
 def _part_before(text: str) -> int | None:
@@ -7664,7 +8158,7 @@ WIDE_GROUPS = re.compile(r"(?<![0-9A-Za-z.])[0-9A-Za-z.]*:[0-9A-Za-z.:]*")
 ESCAPED_CHARACTER = re.compile(r"\\x([0-9A-Fa-f]{2})|\\u\{?([0-9A-Fa-f]{4})\}?|\\U(00[01][0-9A-Fa-f]{5})|%u([0-9A-Fa-f]{4})|=(2[Ee]|3[0-9Aa])|\\([0-7]{3})")
 TAG = re.compile(r"</?[A-Za-z][^<>]{0,64}>")
 # A handle with the port written after it; no port where the number could be an address's own group.
-HANDLE_AND_PORT = re.compile(r"[HAPGEM]-[0-9a-f]{12}(?::[0-9]{1,5}(?![0-9A-Za-z.])(?!::?[0-9A-Fa-f]))?")
+HANDLE_AND_PORT = re.compile(r"[HAPGEMR]-[0-9a-f]{12}(?::[0-9]{1,5}(?![0-9A-Za-z.])(?!::?[0-9A-Fa-f]))?")
 OTHER_MARKS = {0x3002: ".", 0xB7: ".", 0x2022: ".", 0x2219: ".", 0x22C5: ".", 0x30FB: ".", 0x2236: ":", 0x2D0: ":", 0xA789: ":"}
 
 
@@ -7743,6 +8237,67 @@ def _look_alikes(renderer: str, lines: list[str]) -> dict[int, list[str]]:
     return out
 
 
+# What holds digits and is no count, each taken whole before a number is looked for: a date or a time stamp, a version or an
+# address, a number in base 16, a hash or an id in hexadecimal, a handle, a weakness and a CVE id, and a word with up to three
+# digits in a row in it, such as x86 or sha256.
+NO_COUNT = (r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9:.]+Z?)?(?![0-9])", r"[0-9]+(?:\.[0-9]+){2,}", r"0x[0-9A-Fa-f]+", r"%[0-9A-Fa-f]{2}",
+            r"\b(?=[0-9]*[a-f])[0-9a-f]{8,}(?![0-9A-Za-z])", r"\b[A-Z]-[0-9a-f]{12,24}(?![0-9A-Za-z])", r"(?i:\b(?:kb-)?cwe-[0-9]+|\bcve-[0-9]+-[0-9]+)",
+            r"(?![0-9A-Za-z_]*[0-9]{4})[A-Za-z_][0-9A-Za-z_]*")
+# One of those, or a number: whole or decimal, wherever it stands, beside a stroke, a hyphen or its unit too.
+NUMBER_SAID = re.compile("(?:" + "|".join(NO_COUNT) + r")|(?P<number>[0-9]{1,3}(?:,[0-9]{3})+(?![0-9])|[0-9]+(?:\.[0-9]+)?)")
+
+
+def _band(number: str) -> str:
+    """The band of tens a number of a binary falls in, as the sanitized tier prints it: 4312 as "1,000 to 9,999"; 0 stays 0.
+    An exact count of functions, strings or bytes fits hardly any other file, so whoever holds the client's file could
+    match it as they could its hash. The band is wide on purpose: a report prints several, and
+    together narrow ones would tell the file again."""
+    whole = str(int(number.partition(".")[0].replace(",", "")))
+    if whole == "0":
+        return "0" if "." not in number else "less than 1"
+    return f"{10 ** (len(whole) - 1):,} to {10 ** len(whole) - 1:,}"
+
+
+def _banded(text: str) -> str:
+    """Text about a binary with each number that stands in it (NUMBER_SAID) as its band."""
+    return NUMBER_SAID.sub(lambda m: m.group(0) if m["number"] is None else _band(m["number"]), text)
+
+
+def _cleaned(parts: tuple[Part, ...], clean: Callable[[Part], Part], tool_handle: Callable[[str], str]) -> tuple[Part, ...]:
+    """The parts of one line as the sanitized tier prints them (`sanitize`, which hands its own two rules over): `clean` for one
+    part by itself, `tool_handle` for an MCP tool's name, and here what depends on the parts beside it."""
+    # An MCP tool's name is the server's text, and an odd name's hash an unkeyed stand-in for it: each is shown by
+    # the tool's handle (`tool_handle`), and the full tier's words before an odd name's hash become "tool ". An
+    # obtained value's SHA-256 is dropped with the words around it and the length after it (`_obtained`).
+    out: list[Part] = []
+    length_next = False
+    about = any(isinstance(p, Value) and p.kind == ARTIFACT_KIND for p in parts)
+    for p in parts:
+        if length_next:
+            if not (isinstance(p, str) and OBTAINED_LENGTH.fullmatch(p)):
+                raise ReportError(OBTAINED_UNSHAPED)
+            length_next = False
+        elif isinstance(p, Value) and p.kind == OBTAINED_KIND:
+            if not out or out[-1] != OBTAINED_OPEN:
+                raise ReportError(OBTAINED_UNSHAPED)
+            out.pop()
+            length_next = True
+        elif isinstance(p, Value) and p.kind in (TOOL_KIND, ODD_TOOL_KIND) and p.text:
+            if p.kind == ODD_TOOL_KIND and out and out[-1] == ODD_TOOL_WORDS:
+                out[-1] = "tool "
+            out.append(Value(tool_handle(p.text), "path"))
+        else:
+            done = clean(p)
+            # A reason on a line that names a binary can quote its size or a count of what it holds. After the
+            # scrubber, so that a learned value with a number in it is found whole first.
+            if about and isinstance(p, Value) and p.kind == "text" and isinstance(done, Value):
+                done = Value(_banded(done.text), done.kind)
+            out.append(done)
+    if length_next:
+        raise ReportError(OBTAINED_UNSHAPED)
+    return tuple(out)
+
+
 def sanitize(model: Model, engagement: str, handles: _Handles | None = None) -> Model:
     """The sanitized tier's model: the same sections, lines and claims as `model`, so claim ids line up across tiers.
 
@@ -7817,6 +8372,13 @@ def sanitize(model: Model, engagement: str, handles: _Handles | None = None) -> 
             return Value(handles.of("ai_endpoint", part.text), AI_ENDPOINT_KIND)
         if part.kind == MCP_SERVER_KIND:
             return Value(handles.of("mcp_server", part.text), MCP_SERVER_KIND)
+        if part.kind == COUNT_KIND:
+            # As plain text, not a Value: the words are Knight's, and rule 7 searches a code span.
+            number, _space, one = part.text.partition(" ")
+            return f"{_band(number)} {one}{'s' if number == '1' else ''}"
+        if part.kind == ARTIFACT_KIND:
+            # Before Knight's own text check too, which would print it as a hash of Knight's.
+            return Value(handles.of("artifact", part.text), ARTIFACT_KIND)
         if part.kind == TITLE:
             # Knight's own ai or mcp title rebuilt from its template with the name's replacement in the name's place;
             # any other, the catalog's name, the rule id or the fixed line (option (ii)), scrubbed as any text is, so a
@@ -7853,32 +8415,6 @@ def sanitize(model: Model, engagement: str, handles: _Handles | None = None) -> 
             return Value(hidden(made.text), made.kind) if isinstance(made, Value) else made
         return Value(hidden(part.text, homeless if part.kind == "text" else None), part.kind)
 
-    def cleaned(parts: tuple[Part, ...]) -> tuple[Part, ...]:
-        # An MCP tool's name is the server's text, and an odd name's hash an unkeyed stand-in for it: each is shown by
-        # the tool's handle (`tool_handle`), and the full tier's words before an odd name's hash become "tool ". An
-        # obtained value's SHA-256 is dropped with the words around it and the length after it (`_obtained`).
-        out: list[Part] = []
-        length_next = False
-        for p in parts:
-            if length_next:
-                if not (isinstance(p, str) and OBTAINED_LENGTH.fullmatch(p)):
-                    raise ReportError(OBTAINED_UNSHAPED)
-                length_next = False
-            elif isinstance(p, Value) and p.kind == OBTAINED_KIND:
-                if not out or out[-1] != OBTAINED_OPEN:
-                    raise ReportError(OBTAINED_UNSHAPED)
-                out.pop()
-                length_next = True
-            elif isinstance(p, Value) and p.kind in (TOOL_KIND, ODD_TOOL_KIND) and p.text:
-                if p.kind == ODD_TOOL_KIND and out and out[-1] == ODD_TOOL_WORDS:
-                    out[-1] = "tool "
-                out.append(Value(tool_handle(p.text), "path"))
-            else:
-                out.append(clean(p))
-        if length_next:
-            raise ReportError(OBTAINED_UNSHAPED)
-        return tuple(out)
-
     sections = []
     for sec in model.sections:
         lines = []
@@ -7888,7 +8424,7 @@ def sanitize(model: Model, engagement: str, handles: _Handles | None = None) -> 
             elif line.style == "prose":
                 lines.append(Line(line.style, (scrub(str(line.parts[0])),), line.claim))
             else:
-                lines.append(Line(line.style, cleaned(line.parts), line.claim, sanitized_only=line.sanitized_only))
+                lines.append(Line(line.style, _cleaned(line.parts, clean, tool_handle), line.claim, sanitized_only=line.sanitized_only))
         sections.append(Section(sec.number, sec.title, tuple(lines), sec.full_only))
     return Model(model.engagement, model.head, model.head_time, model.scope_sha256, model.notes_sha256, tuple(sections), sanitized=True,
                  catalog_sha256=model.catalog_sha256, criteria_sha256=model.criteria_sha256, renderer=model.renderer,
@@ -7960,6 +8496,8 @@ IDS_NOTE = " The engagement's id and the run ids are printed as they were typed,
 AI_ENDPOINT_NOTE = " A section 7 or section 9 line names an AI endpoint by an E- handle of its scope id, made under the same key."
 # What the note adds when a line names an MCP server by its handle (MCP_SERVER_KIND); a tier with none says nothing of it.
 MCP_SERVER_NOTE = " A line that names an MCP server names it by an M- handle of its scope id, made under the same key."
+# What the note adds when a line names a binary of the signed scope by its R- handle; a tier with none says nothing of it.
+ARTIFACT_NOTE = " A line that names an artifact, a binary Knight read, names it by an R- handle of its SHA-256, made under the same key."
 # What the note adds when a garak finding's title names its probe by a G- handle; a tier with none says nothing of it.
 GARAK_PROBE_NOTE = " A garak finding's title names its probe by a G- handle of the probe's name, made under the same key."
 # The title the sanitized tier writes for a garak finding: findings.AI_TITLE with the probe's G- handle in its place.
@@ -7996,6 +8534,7 @@ def render(model: Model, tier: str) -> bytes:
         "",
         *([markdown_text(SANITIZED_NOTE + ("" if model.renderer in NO_COUNTS else IDS_NOTE) + (AI_ENDPOINT_NOTE if _names_kind(model, AI_ENDPOINT_KIND) else "")
                          + (MCP_SERVER_NOTE if _names_kind(model, MCP_SERVER_KIND) else "")
+                         + (ARTIFACT_NOTE if _names_kind(model, ARTIFACT_KIND) else "")
                          + (GARAK_PROBE_NOTE if _names_garak_probe(model) else "")), ""] if tier == "sanitized" else []),
         markdown_text(f"As of audit chain entry {model.head['seq']}, hash ") + markdown_code(model.head["hash"])
         + markdown_text(". That entry was written ") + markdown_code(model.head_time) + markdown_text("."),
@@ -8091,13 +8630,13 @@ TREE_INPUTS = (("catalog_sha256", "the report was rendered with another tool cat
                ("criteria_sha256", "the report was rendered with another criteria table of the verifier than this tree holds"),
                ("catalog_bytes_sha256", "the tool catalog changed since this report was rendered: render it again"))
 # The renderer versions this version of Knight can render again, so it can lint a report any of them wrote.
-RENDERERS = (*NO_BROWSE_CUT, RENDERER)
+RENDERERS = (*NO_ARTIFACTS, RENDERER)
 PROSE_OPEN = re.compile(r"(`{3,})tester-prose")
 CLAIM_MARK = re.compile(r" <!--claim:(c[0-9]+)-->$")
 INDEX_HEADING = "## " + markdown_text("Evidence index")
 INDEX_ROW = re.compile(r"\| (c[0-9]+) \| ")
 # The handles the sanitized tier writes, and a loot handle cut to its kind, which it keeps.
-HANDLE = re.compile(r"[HAPGEM]-[0-9a-f]{12}")
+HANDLE = re.compile(r"[HAPGEMR]-[0-9a-f]{12}")
 KIND_ONLY = re.compile(r"\{loot:[a-z_]+\}")
 # The two forms sanitize writes in place of a value and `_unkept` takes out that lint looks for: a finding id and a handle.
 # The third, a loot kind, is not among them: loot.scrub writes one into a path or parameter that held a secret, and lint
@@ -8436,6 +8975,7 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
     # Rule 10, its second half: no line the tester wrote, and no line the chain does not render, holds copied agent text.
     rendered, unscrubbed = _copied_inputs(model, None if model is None else again, lines, marks, tier)
     problems += _copied(engagement, written, lines, marks, rendered, loaded, unscrubbed, verified)
+    problems += _rule_13(model, engagement, renderer, lines, marks, rendered, loaded, unscrubbed, verified, entries, notices)
 
     # Rule 8, with --signed: a report_signed entry names this file, its signature verifies and it signed what section 4 holds.
     if signed:
@@ -8700,6 +9240,7 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
     # The SHA-256 of each tool name and each odd name's hash: an unkeyed stand-in for a name, so this check reads every span whole.
     digests = sorted({_tool_sha256(n) for n in _tool_names(model)} | {p.text for p in model.hidden if p.kind in (ODD_TOOL_KIND, PUBLIC_HASH_KIND) and p.text})
     hashed = re.compile("(?<![0-9a-fA-F])(?:" + "|".join(map(re.escape, digests)) + ")(?![0-9a-fA-F])", re.I) if digests else None
+    begins = _hash_starts(model)
     kept = _kept(model)
     # The excerpts and attacks of every finding, in every state: the same list the token table learns them from.
     shown = [p for sec in model.sections for line in sec.lines for p in line.parts if isinstance(p, Value)]
@@ -8723,6 +9264,8 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
             problems.append(f"line {i + 1}: the sanitized tier holds an MCP tool's name the full tier holds")
         if hashed is not None and any(hashed.search(t) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds the SHA-256 of an MCP tool's name or of guessable public text the full tier holds")
+        if any(t not in kept and begins(m.group(0)) is not None for t in held for m in HASH_START.finditer(t)):
+            problems.append(f"line {i + 1}: the sanitized tier holds the start of the SHA-256 of an artifact the full tier holds")
         if marks[i] != PROSE and any(t not in kept and not _own_before_13(t, model.renderer) and _shaped(t, model.renderer) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds an address or host name that is not a handle")
         # Any other scheme, and none: what the sanitizer would still replace.
@@ -9643,6 +10186,26 @@ def _unscrubbed(model: Model) -> list[list[str]]:
             for line in sec.lines if line.style == "prose" and not line.full_only]
 
 
+def _full_prose(marks: list[int], unscrubbed: list[list[str]] | None) -> dict[int, list[str]]:
+    """For each line of the sanitized tier's prose, by its place, the full tier's line it stands for: `unscrubbed` holds the
+    full tier's prose block for block. Where a block's lines differ in number, all of the full tier's stand at the block's
+    first line and none at the others; where the two tiers do not hold the same blocks, or without it, nothing is paired."""
+    full: dict[int, list[str]] = {}
+    blocks: list[list[int]] = []
+    for i, mark in enumerate(marks if unscrubbed is not None else []):
+        if mark == PROSE and i and marks[i - 1] == PROSE:
+            blocks[-1].append(i)
+        elif mark == PROSE:
+            blocks.append([i])
+    if unscrubbed is not None and len(blocks) == len(unscrubbed):
+        for ours, theirs in zip(blocks, unscrubbed, strict=True):
+            if len(ours) == len(theirs):
+                full.update((i, [line]) for i, line in zip(ours, theirs, strict=True))
+            else:
+                full.update((i, theirs if i == ours[0] else []) for i in ours)
+    return full
+
+
 def _searched(lines: list[str], marks: list[int], rendered: frozenset[str] | None, words: dict[str, str],
               unscrubbed: list[list[str]] | None = None) -> list[tuple[int, str, frozenset[str]]]:
     """The lines of a report that could hold copied text, each as its number, its text as `_compared` gives it, and its
@@ -9660,20 +10223,7 @@ def _searched(lines: list[str], marks: list[int], rendered: frozenset[str] | Non
     copied line that names what sanitize replaced is found. Where sanitize changed how many lines a block has, every
     line of the full tier's block is searched under the number of the block's first line. Without it, or where the
     two tiers do not hold the same blocks, each prose line is searched as it is written."""
-    full: dict[int, list[str]] = {}
-    if unscrubbed is not None:
-        blocks: list[list[int]] = []
-        for i, mark in enumerate(marks):
-            if mark == PROSE and i and marks[i - 1] == PROSE:
-                blocks[-1].append(i)
-            elif mark == PROSE:
-                blocks.append([i])
-        if len(blocks) == len(unscrubbed):
-            for ours, theirs in zip(blocks, unscrubbed, strict=True):
-                if len(ours) == len(theirs):
-                    full.update((i, [line]) for i, line in zip(ours, theirs, strict=True))
-                else:
-                    full.update((i, theirs if i == ours[0] else []) for i in ours)
+    full = _full_prose(marks, unscrubbed)
     out: list[tuple[int, str, frozenset[str]]] = []
     for i, line in enumerate(lines):
         if marks[i] == PROSE:
@@ -9682,6 +10232,158 @@ def _searched(lines: list[str], marks: list[int], rendered: frozenset[str] | Non
             spans, plain = _split(line)
             out.append((i + 1, _compared(plain), frozenset(_compared(span) for span in spans)))
     return out
+
+
+# How a report line is searched for a listed binary's bytes. A run counts
+# from ARTIFACT_RUN printable characters. One made only of what plain words are written with (WORDY) counts from
+# ARTIFACT_WORDS, since a large binary holds ordinary English and honest prose shares short pieces of it by chance: of 14
+# files of 31 to 58 MiB, 11 shared 16 such characters with the repository's own tester notes and none shared 24.
+ARTIFACT_RUN = 16
+ARTIFACT_WORDS = 24
+WORDY = re.compile(rb"[A-Za-z '.,-]+")
+LETTER_OR_DIGIT = re.compile(rb"[A-Za-z0-9]")
+PRINTABLE = re.compile("[ -~]+")
+# The runs of a binary's printable text of ARTIFACT_RUN characters or more, each form with the bytes one character takes:
+# one byte, and two, the second a zero, as Windows programs hold text. Each pattern starts at the first character of a
+# run only and never steps back through it, so a walk costs one pass whatever the binary holds.
+ARTIFACT_TEXT = ((1, re.compile(rb"(?<![ -~])[ -~]{%d,}+" % ARTIFACT_RUN)),
+                 (2, re.compile(rb"(?<![ -~]\x00)(?:[ -~]\x00){%d,}+" % ARTIFACT_RUN)))
+
+
+def _artifact_windows(text: str) -> Iterable[bytes]:
+    """The pieces of one text that count as a copy when a binary holds them: each ARTIFACT_RUN printable characters in a
+    row, or ARTIFACT_WORDS when all of them are WORDY, with a letter or a digit among them and not one character
+    repeated, so a rule of dashes or a row of spaces is no copy."""
+    for found in PRINTABLE.finditer(text):
+        held = found.group(0).encode("ascii")
+        for size, wordy in ((ARTIFACT_RUN, False), (ARTIFACT_WORDS, True)):
+            for at in range(len(held) - size + 1):
+                window = held[at:at + size]
+                if (WORDY.fullmatch(window) is not None) is wordy and LETTER_OR_DIGIT.search(window) and len(set(window)) > 1:
+                    yield window
+
+
+def _artifact_copies(data: bytes, lines: Iterable[tuple[int, str]]) -> list[int]:
+    """The numbers of the `lines`, each a number and its text, that hold a run of the binary `data` (`_artifact_windows`),
+    in order and each once. It gives line numbers alone, never the bytes that matched.
+
+    Each line is searched as it is written and as a reader sees it (`_split`: its code spans opened and its escapes
+    read). A code span stands whole in the second form, so it needs no search of its own. Case and spaces are compared
+    as they are. A copy broken over two lines is found only when one of the lines holds enough of it.
+
+    The binary is walked once for each form of ARTIFACT_TEXT, however long the lines are, and each place in its printable
+    runs is looked up among the lines' pieces. What is kept grows with the lines and never with the binary, so a caller
+    bounds the lines it hands over."""
+    wanted: dict[bytes, set[int]] = {}
+    for n, line in lines:
+        for text in dict.fromkeys((line, _split(line)[1])):
+            for window in _artifact_windows(text):
+                wanted.setdefault(window, set()).add(n)
+    starts = {window[:ARTIFACT_RUN] for window in wanted}
+    hits: set[int] = set()
+    for width, pattern in ARTIFACT_TEXT if wanted else ():
+        reach = width * ARTIFACT_RUN
+        for run_of in pattern.finditer(data):
+            end = run_of.end()
+            for at in range(run_of.start(), end - reach + 1, width):
+                if data[at:at + reach:width] in starts:
+                    for size in (ARTIFACT_RUN, ARTIFACT_WORDS):
+                        if at + width * size <= end:
+                            hits |= wanted.pop(data[at:at + width * size:width], set())
+    return sorted(hits)
+
+
+# The public text a line may hold though a listed binary holds it too, taken out before the line is searched:
+# a media type of this list with its character set, a loopback address with its scheme, and
+# (`_public_text`) each host a fact line of the report names, with its scheme, and the name the operator gave a binary.
+# What stands beside one is searched by itself. The list is closed: a pattern for any media type would let a secret pass
+# as text/<secret>.
+MEDIA_TYPES = ("application/javascript", "application/json", "application/octet-stream", "application/pdf", "application/x-www-form-urlencoded",
+               "application/xml", "application/zip", "font/woff2", "image/gif", "image/jpeg", "image/png", "image/svg+xml", "multipart/form-data",
+               "text/css", "text/csv", "text/event-stream", "text/html", "text/javascript", "text/plain", "text/xml")
+PUBLIC_TEXT = (r"(?:" + "|".join(map(re.escape, MEDIA_TYPES)) + r")(?:; ?charset=\"?(?:utf-8|us-ascii|iso-8859-1)\"?)?(?![A-Za-z0-9.+/-])",
+               r"(?:https?|wss?)://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?(?![A-Za-z0-9.-])")
+# The most characters lint searches for a listed binary's bytes: what the finder keeps grows with them. A report's notes
+# are a few pages, so one past this is refused and never searched in part.
+ARTIFACT_LINES_MAX = 256 * 1024
+ARTIFACT_COPY = "holds a run of the bytes of artifact {handle}, copied from the binary: say what it does in your own words"
+ARTIFACT_UNREAD = ("artifact {handle} cannot be read back from the engagement's evidence, so this report cannot be searched for its bytes: "
+                   "add the same file again (knight artifact add), then lint again")
+ARTIFACT_TOO_MUCH = ("the tester's words and the lines the chain does not render are more than {most} characters together, so they cannot be "
+                     "searched for the bytes of a listed artifact: shorten the notes")
+ARTIFACT_NEVER_ADDED = "artifact {handle} is listed in the signed scope and was never added, so this report was not searched for its bytes"
+
+
+def _public_text(model: Model | None, verified_scope: Mapping[str, Any]) -> re.Pattern[str]:
+    """PUBLIC_TEXT with this report's own: every host and address a fact line holds (`_claimed`) and the scope's targets,
+    each with its scheme and port or alone, and the names the scope gives its binaries, each where it stands whole and from
+    SHORT_VALUE characters on: one named "s" would otherwise be cut out of every word and break each run. A web address found in a client's
+    binary may so be quoted once a fact line of the report holds its host; the path after it is searched."""
+    names = {*(_claimed(model)[0] if model is not None else ()), *_values_at(verified_scope, "targets")}
+    hosts = "|".join(sorted((re.escape(n) for n in names if n), key=len, reverse=True))
+    own = [_bounded(n) for n in sorted(_values_at(verified_scope, "artifacts.name"), key=len, reverse=True) if len(n) >= SHORT_VALUE]
+    parts = [*PUBLIC_TEXT, *([rf"(?:(?:https?|wss?)://)?(?:{hosts})(?::[0-9]{{1,5}})?(?![A-Za-z0-9-])"] if hosts else []), *own]
+    return re.compile(r"(?<![A-Za-z0-9.+/-])(?:" + "|".join(parts) + ")", re.I)
+
+
+def _artifact_lines(lines: list[str], marks: list[int], rendered: frozenset[str] | None, words: dict[str, str],
+                    unscrubbed: list[list[str]] | None) -> list[tuple[int, str]]:
+    """The lines rule 13 searches, each as its number and its text: the lines rule 10 searches (`_searched`), as this tier
+    writes them and without its fold, since a binary's bytes are compared as bytes. A line the chain renders is not one of
+    them: a hostile binary that holds Knight's own fixed words could otherwise keep every report from linting. The label
+    Knight puts before the tester's words is left out in the sanitized tier too, where the line itself is not one `words`
+    knows: it is read off the full tier's line."""
+    full = _full_prose(marks, unscrubbed)
+    out: list[tuple[int, str]] = []
+    for i, line in enumerate(lines):
+        if marks[i] == PROSE:
+            held = full.get(i, [line])
+            own = words.get(held[0], held[0]) if len(held) == 1 else None
+            if own is not None and own != held[0] and held[0].endswith(own):
+                label = held[0][:len(held[0]) - len(own)]
+                if not own:
+                    continue
+                line = line[len(label):] if line.startswith(label) else line
+            out.append((i + 1, line))
+        elif marks[i] == BODY and line and rendered is not None and line not in rendered:
+            out.append((i + 1, line))
+    return out
+
+
+def _rule_13(model: Model | None, engagement: str, renderer: str, lines: list[str], marks: list[int], rendered: frozenset[str] | None, notes: Notes,
+             unscrubbed: list[list[str]] | None, verified_scope: dict[str, Any], entries: list[dict[str, Any]], notices: list[str] | None) -> list[str]:
+    """Rule 13 for lint, in both tiers, from knight.report/17 on: no line the tester wrote, and no line the chain does not
+    render, holds a run of the bytes of a binary the signed scope lists (`_artifact_copies`), less the public text of
+    `_public_text`. One problem for each such line and binary, naming the line and the binary's R- handle, never the
+    bytes, its hash or its name.
+
+    Each listed binary is opened by itself through the report's reader, as the store sealed it when it was added, and let
+    go before the next. One that was never added has no bytes in the engagement, so it gives a notice. One that was and
+    does not open is a problem in words of this rule's own, since the reader's hold the hash."""
+    listed = _listed(verified_scope, renderer)
+    if not listed:
+        return []
+    handles = _Handles(engagement)
+    cut = _public_text(model, verified_scope)
+    # A line end is no printable character, so nothing is found across what was taken out.
+    chosen = [(n, cut.sub("\n", text)) for n, text in _artifact_lines(lines, marks, rendered, _testers_words(notes), unscrubbed)]
+    if sum(len(text) for _n, text in chosen) > ARTIFACT_LINES_MAX:
+        return [ARTIFACT_TOO_MUCH.format(most=ARTIFACT_LINES_MAX)]
+    added = {e["data"].get("sha256") for e in entries if e.get("kind") in (artifacts.ADDED, artifacts.DERIVED) and isinstance(e.get("data"), dict)}
+    problems: list[str] = []
+    for sha in dict.fromkeys(row["sha256"] for row in listed):
+        handle = handles.of("artifact", sha)
+        if sha not in added:
+            if notices is not None:
+                notices.append(ARTIFACT_NEVER_ADDED.format(handle=handle))
+            continue
+        try:
+            data = records.open(engagement).evidence_bytes({"evidence_sha256": sha}, handle, artifacts.MAX_BYTES)
+            problems += [f"line {n}: {ARTIFACT_COPY.format(handle=handle)}" for n in _artifact_copies(data, chosen)]
+        except (records.RecordError, MemoryError):
+            problems.append(ARTIFACT_UNREAD.format(handle=handle))
+        data = b""
+    return problems
 
 
 def _stands(text: str, piece: str) -> bool:

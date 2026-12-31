@@ -9,6 +9,8 @@ python scripts/tool_freshness.py lookups --out freshness
     Finds every pin (scripts/pins.py) and asks each registry or GitHub for
     newer stable releases, and each Alpine package index, for x86_64 and
     aarch64, whether it still serves every package revision an apk add pins.
+    Ghidra and LIEF, which a tool.lock pins, are looked up in their makers'
+    own release lists, with the day a new release is old enough to take.
     Writes freshness/lookups.json.
 
 python scripts/tool_freshness.py scan --grype ./grype --out freshness
@@ -19,8 +21,8 @@ python scripts/tool_freshness.py scan --grype ./grype --out freshness
     staged first (src/knight/supply.py stage): a temporary copy with each
     artifact its lock names fetched from the official source and kept only
     once it verifies against the pinned trust root. Only ZAP, the Scrapling
-    crawler, Playwright, garak, Snyk Agent Scan, PyRIT, invoke-atomic and smugglex
-    (supply.NO_IDENTITY_EXEMPT, the list knight tools install takes them
+    crawler, Playwright, garak, Snyk Agent Scan, PyRIT, invoke-atomic, smugglex
+    and the relay (supply.NO_IDENTITY_EXEMPT, the list knight tools install takes them
     under) build with no pinned signer identity, from the checkout folder,
     once their lock agrees with its pins. A folder whose
     artifacts do not verify, or whose tool pins no identity and is not on that
@@ -28,14 +30,24 @@ python scripts/tool_freshness.py scan --grype ./grype --out freshness
     the run fails. A proposed tool whose install Knight's maintainer has not agreed to is
     not built either; its row says not scanned and why, and the run does not
     fail for it. Writes freshness/report.json and
-    freshness/issue.md, and nothing in the Knight home.
+    freshness/issue.md, and nothing in the Knight home. A folder whose
+    platform file names another platform than this runner's is left to
+    that platform's run.
+
+python scripts/tool_freshness.py scan --platform linux/arm64 --grype ./grype --out freshness-arm64
+    On a runner of that platform: builds and scans only the folders whose
+    platform file names it (lab/re/toolchain, whose six hashes were shown on
+    arm64 alone). The issue step joins its rows to the report above; a row it
+    gives no result for, the job failed or its report is missing reads
+    `NOT SCANNED`, never clean, and fails the run.
 
 python scripts/tool_freshness.py check --grype ./grype --out freshness
     Both of the above in one go, for a local run. Without --grype nothing is
     scanned, and the report says so as an error.
 
-python scripts/tool_freshness.py issue --report freshness/report.json
-    Opens, updates or closes the one issue titled "Tool freshness" with the gh
+python scripts/tool_freshness.py issue --report freshness/report.json --arm64-report freshness-arm64/report.json
+    Joins the linux/arm64 run's rows to the report (CHECK_ARM64_RESULT names
+    how that job ended), then opens, updates or closes the one issue titled "Tool freshness" with the gh
     command line. Needs GH_TOKEN with issues: write, and GH_REPO. A missing or
     malformed report, or CHECK_RESULT other than success (a failed, timed out
     or cancelled check job), becomes a comment on that issue naming RUN_URL,
@@ -46,8 +58,11 @@ python scripts/tool_freshness.py issue --report freshness/report.json
     stale apk pin: <package> pinned <revision>, Alpine <branch> <arch> index
     holds <its version>, <file>:<line>.
 
-The issue closes only when every pin is current, no scanned image has a
-fixable Critical or High, nothing is unpinned, and every check ran. Anything
+The issue closes only when every pin is current, no scanned image but a
+frozen one has a fixable Critical or High, nothing is unpinned, and every
+check ran. A frozen image (FROZEN) is built and scanned like every other, and
+what is found in it is printed each day under Frozen, in the log, in the
+issue and in the comment that closes it, and keeps no issue open. Anything
 that could not be checked is an error: it is listed, it is said in a comment
 on the issue (reopened or opened if needed, so a closed issue never reads as
 clean), and the run fails. The scan step has a time budget; a row it cannot
@@ -122,6 +137,22 @@ SCAN_BUDGET = 60 * 60
 # Images whose known vulnerabilities are the point. Their freshness is still checked; a scan would only list
 # the bugs they ship on purpose and keep the issue open forever.
 NOT_SCANNED = {"docker.io/bkimminich/juice-shop": "deliberately vulnerable lab target"}
+# The images that stay as they are, by the file that builds them, each with that file's SHA-256 and why (by the
+# maintainer's word). One is built and scanned every day like every other. Its fixable flaws are printed under Frozen and count
+# as no finding; whatever else is wrong with it, a scan that did not run above all, counts as before. A file with another
+# sum is not the one that was frozen, so its flaws count until a person writes the new sum here.
+FROZEN = {"lab/re/toolchain/Dockerfile": (
+    "e873b0f02441ddfd0a417df6c101423d1110b32128ae4c1870d8267687f072b7",
+    "it builds the lab's sample programs, whose recorded hashes move with any package in it; it runs with no network, on a "
+    "person's own machine and in no job")}
+# A build folder that builds on one platform alone names it in a file of its own, PLATFORM_FILE, one line that is one of
+# PLATFORMS. The check job builds where it runs, HERE. A folder that names another
+# platform is built and scanned by the run on a runner of that platform (scan --platform), and the issue joins that
+# run's rows to the check job's report (join_platform). A row that run gives no result for stays unscanned, and
+# completeness names it `NOT SCANNED`, never clean. A folder with no such file is built where the check job runs.
+PLATFORM_FILE = "platform"
+PLATFORMS = ("linux/amd64", "linux/arm64")
+HERE = "/".join(PLATFORM)
 BASE_NOT_SCANNED = "base image: the image built from it is scanned"
 MAX_TAG_PAGES = 60
 # Alpine keeps only the newest build of each package in a branch, so a pinned revision that a fix replaced is gone
@@ -381,18 +412,68 @@ def check_apk(pin, indexes: dict[tuple[str, str], dict[str, str] | Exception]) -
     return {"latest": f"{latest} ({pin.revision} dropped)", "behind": True, "stale": stale}
 
 
-def check_release(pin, today: dt.date) -> dict:
-    releases = []
+def stable_releases(upstream: str) -> dict[str, dict]:
+    """The stable releases of one GitHub repository's public list by their tag, newest first, RELEASE_PAGES pages at most."""
+    releases: list = []
     for page in range(1, RELEASE_PAGES + 1):
-        batch = github(f"repos/{pin.upstream}/releases?per_page=100&page={page}")
+        batch = github(f"repos/{upstream}/releases?per_page=100&page={page}")
         if not isinstance(batch, list):
-            raise RuntimeError(f"GitHub releases of {pin.upstream} did not come back as a list")
+            raise RuntimeError(f"GitHub releases of {upstream} did not come back as a list")
         releases += batch
         if len(batch) < 100:
             break
+    return {str(r["tag_name"]): r for r in releases
+            if isinstance(r, dict) and r.get("tag_name") and not r.get("draft") and not r.get("prerelease")}
+
+
+def _numbers(version: str) -> tuple[int, ...]:
+    """A version's numbers with the zeros at its end left out, so 12.2 and 12.2.0 are one and 12.2.1 is newer than both."""
+    found = [int(n) for n in version.split(".")]
+    while found and found[-1] == 0:
+        found.pop()
+    return tuple(found)
+
+
+def check_listed(pin, today: dt.date) -> dict:
+    """What the maker's own release list says of a tool whose tool lock pins it (pins.RELEASE_LISTS): the newest release above
+    ours, the day it was published, and the day it is old enough to take, `pin.wait` days later, as an install counts them.
+    The row's words change on that day, so the issue does. Ghidra's versions have two numbers or three, so they are compared
+    as numbers and not by shape. A list that lacks our own release, gives no day, or since ours names a release in another
+    form is an error: a maker who renames the tags would otherwise read as one who published nothing."""
+    form = re.compile(re.escape(pin.release_tag).replace(re.escape("{}"), r"(\d+(?:\.\d+)*)"))
+    read: dict[str, dt.date | None] = {}
+    unread: list[tuple[str, dt.date | None]] = []
+    for tag, release in stable_releases(pin.upstream).items():
+        found, day = form.fullmatch(tag), parse_date(release.get("published_at"))
+        if found:
+            read[found[1]] = day
+        else:
+            unread.append((tag, day))
+    if pin.version not in read:
+        raise RuntimeError(f"{pin.version} is not among the {len(read)} newest stable releases of {pin.upstream}, so it cannot be compared")
+    newer = sorted((v for v in read if _numbers(v) > _numbers(pin.version)), key=_numbers)
+    days: dict[str, dt.date] = {}
+    for version in (pin.version, *newer):
+        day = read[version]
+        if day is None:
+            raise RuntimeError(f"the release list of {pin.upstream} gives no day for {version}, so its age cannot be told")
+        days[version] = day
+    if any(day is None or day >= days[pin.version] for _, day in unread):
+        raise RuntimeError(f"the release list of {pin.upstream} names a release this check cannot read, so a newer one could be missed")
+    if not newer:
+        return {"latest": pin.version, "rebuilt": False, "newer": 0, "days_behind": 0, "behind": False}
+    ready = {version: days[version] + dt.timedelta(days=pin.wait) for version in newer}
+    last, old = newer[-1], [version for version in newer if ready[version] <= today]
+    said = f"old enough {'since' if ready[last] <= today else 'from'} {ready[last]}"
+    if old and old[-1] != last:
+        said += f"; {old[-1]} is old enough now"
+    return {"latest": f"{last} (published {days[last]}, {said})", "rebuilt": False, "newer": len(newer),
+            "days_behind": days_since(behind_since((days[v] for v in newer), days[pin.version]), today), "behind": True}
+
+
+def check_release(pin, today: dt.date) -> dict:
     # Compared without a leading v, so v1.16.0 and 1.16.0 are the same scheme.
-    stable = {str(r["tag_name"]).lstrip("v"): r for r in releases
-              if isinstance(r, dict) and r.get("tag_name") and not r.get("draft") and not r.get("prerelease")}
+    stable = {tag.lstrip("v"): r for tag, r in stable_releases(pin.upstream).items()}
     mine = pin.version.lstrip("v")
     if mine not in stable:
         raise RuntimeError(f"{pin.version} is not among the {len(stable)} newest stable releases of {pin.upstream}, "
@@ -561,9 +642,9 @@ def build_tag(folder: str, file: str) -> str:
 
 
 # The tools the daily scan builds with no pinned signer identity are supply.NO_IDENTITY_EXEMPT, the list knight tools
-# install takes them under: ZAP, the Scrapling crawler, Playwright, garak, Snyk Agent Scan, PyRIT, invoke-atomic and smugglex. Each
-# builds from its checkout folder, whose image digest (ZAP, Playwright), wheel hashes (Scrapling, Playwright, garak, Snyk
-# Agent Scan, PyRIT) or
+# install takes them under: ZAP, the Scrapling crawler, Playwright, garak, Snyk Agent Scan, PyRIT, invoke-atomic, smugglex
+# and the relay. Each builds from its checkout folder, whose image digest (ZAP, Playwright), wheel hashes (Scrapling,
+# Playwright, garak, Snyk Agent Scan, PyRIT, the relay) or
 # file hashes on ADD --checksum lines (invoke-atomic, smugglex) its lock pins, once the lock agrees with those pins. Any
 # other tool with no identity is refused and fails the run, and a listed tool that has an identity is staged and
 # verified like any other.
@@ -606,7 +687,7 @@ def _images():
     return images
 
 
-def build_image(folder: str, file: str, docker: str) -> str:
+def build_image(folder: str, file: str, docker: str, platform: str = "") -> str:
     """Build `file` with `folder` as its context, the way CI and the lab build it. Returns the local tag.
 
     A folder that holds a tool.lock builds from the context supply.stage makes in a temporary folder: a copy of the
@@ -622,7 +703,7 @@ def build_image(folder: str, file: str, docker: str) -> str:
     Knight's own modules take the folder by its short name (layout.short)."""
     tag, name = build_tag(folder, file), _layout().short(folder)
     if not ((ROOT / folder / "tool.lock").is_symlink() or (ROOT / folder / "tool.lock").exists()):
-        return _build_folder(folder, file, tag, docker)
+        return _build_folder(folder, file, tag, docker, platform)
     if name is None:
         raise FetchRefused(f"{folder}/tool.lock stands where no build folder does (src/knight/layout.py), so nothing is built from it")
     supply = _supply()
@@ -645,22 +726,22 @@ def build_image(folder: str, file: str, docker: str) -> str:
         found = supply.pin_problems(ROOT / folder, entry, row)
         if found:
             raise FetchRefused("; ".join(found))
-        return _build_folder(folder, file, tag, docker)
+        return _build_folder(folder, file, tag, docker, platform)
     with tempfile.TemporaryDirectory(prefix="knight-freshness-") as work:
         try:
             context = supply.stage(name, supply.canonical_lock_bytes(entry), Path(work), root=ROOT)
         except (supply.LockError, supply.TrustRootError, supply.FetchError) as exc:
             raise FetchRefused(str(exc)) from exc
-        _docker_build(docker, str(context / Path(file).relative_to(folder)), tag, str(context))
+        _docker_build(docker, str(context / Path(file).relative_to(folder)), tag, str(context), platform)
     return tag
 
 
-def _build_folder(folder: str, file: str, tag: str, docker: str) -> str:
+def _build_folder(folder: str, file: str, tag: str, docker: str, platform: str = "") -> str:
     """Build a folder no host fetch stages: as it is, or, when it takes files from elsewhere (images.stages), from a copy
     in a temporary folder that images.stage_wrapper fills, as Knight's own build does."""
     images, name = _images(), _layout().short(folder)
     if name is None or not images.stages(name):
-        _docker_build(docker, file, tag, folder)
+        _docker_build(docker, file, tag, folder, platform)
         return tag
     with tempfile.TemporaryDirectory(prefix="knight-freshness-") as work:
         context = Path(work) / name
@@ -669,13 +750,15 @@ def _build_folder(folder: str, file: str, tag: str, docker: str) -> str:
             images.stage_wrapper(name, ROOT, context)
         except (OSError, images.ImageError) as exc:
             raise RuntimeError(f"cannot stage {folder} to build it: {exc}") from exc
-        _docker_build(docker, str(context / Path(file).relative_to(folder)), tag, str(context))
+        _docker_build(docker, str(context / Path(file).relative_to(folder)), tag, str(context), platform)
     return tag
 
 
-def _docker_build(docker: str, file: str, tag: str, context: str) -> None:
+def _docker_build(docker: str, file: str, tag: str, context: str, platform: str = "") -> None:
+    """`docker build` of `file` in `context` under `tag`, for `platform` when a folder names one (PLATFORM_FILE)."""
+    named = ["--platform", platform] if platform else []
     try:
-        run = subprocess.run([docker, "build", "-q", "-f", file, "-t", tag, context], capture_output=True, text=True,
+        run = subprocess.run([docker, "build", "-q", *named, "-f", file, "-t", tag, context], capture_output=True, text=True,
                              env=_no_token_env() | {"DOCKER_BUILDKIT": "1"}, timeout=BUILD_TIMEOUT, cwd=ROOT, check=False)
     except OSError as exc:
         raise RuntimeError(f"cannot run {docker}: {exc}") from exc
@@ -717,7 +800,7 @@ def find_pins() -> tuple[list, list, list[tuple[str, str]], list]:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import pins as pins_mod  # noqa: PLC0415  needs PyYAML, which only the check job installs
 
-    found = pins_mod.discover()
+    found = pins_mod.discover() + pins_mod.lock_pins()
     return pins_mod.grouped(found), pins_mod.unpinned(found), pins_mod.build_files(), pins_mod.apk_pins()
 
 
@@ -741,6 +824,48 @@ def apk_rows(apk: list, errors: list[str]) -> list[dict]:
     return rows
 
 
+def build_platform(folder: str, root: Path | None = None) -> str:
+    """The one platform `folder` names in its PLATFORM_FILE, or "" when it has none. ValueError, naming the file, for a
+    link, a file that cannot be read, or anything but one line that is one of PLATFORMS."""
+    path = (root or ROOT) / folder / PLATFORM_FILE
+    if path.is_symlink():
+        raise ValueError(f"{folder}/{PLATFORM_FILE} is a symbolic link; it is a file of one line, one of {', '.join(PLATFORMS)}")
+    if not path.exists():
+        return ""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"{folder}/{PLATFORM_FILE} cannot be read: {exc}") from exc
+    if text.strip() not in PLATFORMS or text != text.strip() + "\n":
+        raise ValueError(f"{folder}/{PLATFORM_FILE} names {text.strip()[:40]!r}; it is one line, one of {', '.join(PLATFORMS)}")
+    return text.strip()
+
+
+def build_row(folder: str, file: str, here: str) -> dict:
+    """The row of one build folder for a run on platform `here`: built and scanned there unless the folder names
+    another platform, whose own run builds it (a row with no target, joined later by join_platform). A platform file
+    that cannot be read is the row's problem, so it is never built anywhere and never reads clean."""
+    row = {"name": f"{folder} image, built here", "kind": "build", "ref": file, "pinned": "n/a", "used_in": [file],
+           "problem": "", "latest": "n/a", "days_behind": None, "behind": False, "advisories": [], "scanned": False,
+           "not_scanned": "", "platform": "", "target": {"build": [folder, file]}}
+    try:
+        named = build_platform(folder)
+    except ValueError as exc:
+        return row | {"problem": str(exc), "target": None}
+    if named:
+        row.update(platform=named, name=f"{folder} image, built on {named}")
+        row["target"] = {"build": [folder, file], "platform": named} if named == here else None
+    return row
+
+
+def platform_rows(today: dt.date, here: str) -> dict:
+    """The report of a run on a runner of platform `here`: the build folders that name it, and nothing else. Every
+    other row is the check job's."""
+    builds = find_pins()[2]
+    rows = [r for r in (build_row(folder, file, here) for folder, file in builds) if r["platform"] == here]
+    return {"checked": today.isoformat(), "rows": rows, "errors": [], "unpinned": []}
+
+
 def lookups(today: dt.date) -> dict:
     """Every pin and build folder as a row, with what upstream says about each pin. No scans yet."""
     distinct, loose, builds, apk = find_pins()
@@ -760,15 +885,15 @@ def lookups(today: dt.date) -> dict:
                 pass
             elif pin.kind == "image":
                 row.update(check_image(pin, registries, today))
+            elif pin.release_tag:
+                row.update(check_listed(pin, today))
             else:
                 row.update(check_release(pin, today))
         except Exception as exc:  # noqa: BLE001 - one unreachable upstream must not hide the others
             errors.append(f"{pin.ref}: upstream check failed: {exc}")
         rows.append(row)
     for folder, file in builds:
-        rows.append({"name": f"{folder} image, built here", "kind": "build", "ref": file, "pinned": "n/a",
-                     "used_in": [file], "problem": "", "latest": "n/a", "days_behind": None, "behind": False,
-                     "advisories": [], "scanned": False, "not_scanned": "", "target": {"build": [folder, file]}})
+        rows.append(build_row(folder, file, HERE))
     rows += apk_rows(apk, errors)
     return {"checked": today.isoformat(), "rows": rows, "errors": errors,
             "unpinned": [f"{p.file}:{p.line}: {p.ref} is {p.problem}" for p in loose]
@@ -802,7 +927,7 @@ def _scan_rows(report: dict, grype: str, docker: str, budget: float, home: Path)
         try:
             if isinstance(target, dict):
                 try:
-                    tag = build_image(*target["build"], docker)
+                    tag = build_image(*target["build"], docker, platform=target.get("platform", ""))
                 except NotAgreed as exc:
                     row["not_scanned"] = f"not built: {exc}"
                     continue
@@ -828,6 +953,10 @@ def completeness(rows: list[dict]) -> list[str]:
     for r in rows:
         if r["problem"]:
             continue
+        if r["kind"] == "build" and r.get("platform") and not r["scanned"]:
+            # Whatever its not_scanned says: a folder that builds on one platform alone is scanned there or not at all.
+            out.append(f"{r['ref']}: NOT SCANNED: it builds on {r['platform']} alone, and no run there scanned it")
+            continue
         if r["kind"] in ("image", "release", "apk") and not r["latest"]:
             out.append(f"{r['ref']}: upstream was not checked")
         if r["kind"] in ("image", "build") and not r["scanned"] and not r["not_scanned"]:
@@ -835,9 +964,34 @@ def completeness(rows: list[dict]) -> list[str]:
     return out
 
 
+def is_frozen(row: dict) -> bool:
+    """Whether `row` is an image of FROZEN, built on the one platform its folder names from the very file that was frozen."""
+    if row["kind"] != "build" or row["ref"] not in FROZEN or not row.get("platform"):
+        return False
+    try:
+        return hashlib.sha256((ROOT / row["ref"]).read_bytes()).hexdigest() == FROZEN[row["ref"]][0]
+    except OSError:
+        return False
+
+
+def counts(row: dict) -> bool:
+    """Whether `row` holds a finding, which keeps the issue open: a frozen image's flaws are none, its problem is one."""
+    return bool(row["behind"] or row["problem"] or (row["advisories"] and not is_frozen(row)))
+
+
+def frozen_lines(report: dict) -> list[str]:
+    """One plain line per frozen image with every flaw found in it, for the log and the comment that closes the issue."""
+    lines = []
+    for r in filter(is_frozen, report["rows"]):
+        found = ", ".join(f"{a['id']} ({a['severity']})" for a in r["advisories"]) or "none"
+        lines.append(cell(f"Frozen, printed and counted as no finding: {r['ref']}: "
+                          + (f"{len(r['advisories'])} fixable Critical or High: {found}" if r["scanned"] else "not scanned")))
+    return lines
+
+
 def finish(report: dict, out: Path) -> dict:
     report["errors"] += [e for e in completeness(report["rows"]) if e not in report["errors"]]
-    report["findings"] = any(r["behind"] or r["advisories"] or r["problem"] for r in report["rows"])
+    report["findings"] = any(map(counts, report["rows"]))
     report["fingerprint"] = fingerprint(report)
     out.mkdir(parents=True, exist_ok=True)
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -847,6 +1001,39 @@ def finish(report: dict, out: Path) -> dict:
 
 def check(out: Path, grype: str | None, today: dt.date, docker: str = "docker", *, home: Path | None = None) -> dict:
     return finish(scan_rows(lookups(today), grype, docker, home=home), out)
+
+
+def join_platform(report: dict, other: dict | None, here: str, why: str = "") -> dict:
+    """The check job's vetted `report` with the rows of the run on platform `here` put in: for each build row that names
+    `here`, the advisories, scanned and not_scanned of that run's row for the same file. `other` is that run's vetted
+    report, or None when it gave none, with `why`, which becomes an error. A row it does not give stays unscanned, so
+    completeness names it `NOT SCANNED` when the result is vetted again. The completeness lines either report already
+    holds are dropped first, since they describe the rows before the join."""
+    stale = set(completeness(report["rows"]))
+    errors = [e for e in report["errors"] if e not in stale]
+    given: dict[str, dict] = {}
+    if other is None:
+        errors.append(f"the {here} run gave no report: {why}")
+    else:
+        given = {r["ref"]: r for r in other["rows"] if r["kind"] == "build" and r.get("platform") == here}
+        theirs = set(completeness(other["rows"]))
+        errors += [e for e in other["errors"] if e not in theirs and e not in errors]
+    rows = [r | {k: given[r["ref"]][k] for k in ("advisories", "scanned", "not_scanned")}
+            if r["kind"] == "build" and r.get("platform") == here and r["ref"] in given else r for r in report["rows"]]
+    return dict(report) | {"rows": rows, "errors": errors}
+
+
+def arm64_report(path: Path) -> tuple[dict | None, str]:
+    """The linux/arm64 run's vetted report and "", or None and why there is none: the job did not succeed
+    (CHECK_ARM64_RESULT), or its report is missing or one vet refuses. Either way the check job's report still reaches
+    the issue, its linux/arm64 rows `NOT SCANNED`."""
+    result = os.environ.get("CHECK_ARM64_RESULT", "success")
+    if result != "success":
+        return None, f"the check-arm64 job ended with {result}"
+    try:
+        return vet(json.loads(path.read_text(encoding="utf-8"))), ""
+    except (OSError, ValueError, BadReport) as exc:
+        return None, str(exc)
 
 
 def fingerprint(report: dict) -> str:
@@ -888,6 +1075,8 @@ def vet(report: object) -> dict:
               f"a row of {str(r.get('ref'))[:40]!r} is missing a text field")
         _need(isinstance(r.get("used_in"), list) and all(isinstance(u, str) for u in r["used_in"]), "used_in must list text")
         _need(isinstance(r.get("behind"), bool) and isinstance(r.get("scanned"), bool), "behind and scanned must be true or false")
+        _need(r.get("platform", "") in ("", *PLATFORMS) and (not r.get("platform") or r["kind"] == "build"),
+              "a platform is one of " + ", ".join(PLATFORMS) + ", and only a build row names one")
         d = r.get("days_behind")
         _need(d is None or (type(d) is int and d >= 0), "days_behind must be a whole number or null")
         _need(isinstance(r.get("advisories"), list), "advisories must be a list")
@@ -902,7 +1091,7 @@ def vet(report: object) -> dict:
         _need(not stale or (r["kind"] == "apk" and r["behind"]), "only an apk row that is behind lists stale architectures")
     out = dict(report)
     out["errors"] = report["errors"] + [e for e in completeness(report["rows"]) if e not in report["errors"]]
-    out["findings"] = any(r["behind"] or r["advisories"] or r["problem"] for r in report["rows"])
+    out["findings"] = any(map(counts, report["rows"]))
     out["fingerprint"] = fingerprint(out)
     return out
 
@@ -937,25 +1126,13 @@ def opa_behind(rows: list[dict], pinned: str) -> str | None:
     return max(newer)[1] if newer else None
 
 
-def render(report: dict) -> str:
-    pinned = opa_pinned()
-    latest = opa_behind(report["rows"], pinned)
-    lines: list[str] = []
-    if latest:
-        # The loudest line the issue has: a heading above everything else.
-        lines += [f"## OPA is behind: Knight pins OPA {cell(pinned)} and its latest release is {cell(latest)}", "",
-                  "OPA is the gate engine, so it is kept out of auto-update. A bump pull request to OPA "
-                  f"{cell(latest)} is opened by hand: `VERSION` and `SHA256` in `src/knight/opa.py` and the setup-opa "
-                  "version in each workflow that installs OPA, through the lab tests in CI and a human review.", ""]
-    lines += [
-        f"Every pinned image and tool version in the repository, checked {report['checked']} by "
-        "`.github/workflows/tool-freshness.yml`. Nothing here merges itself: each bump goes through a pull request, "
-        "the lab tests in CI, and a human review ([docs/tool-freshness.md](../blob/main/docs/tool-freshness.md)).",
-        "",
+def table(rows: Iterable[dict]) -> list[str]:
+    """The issue's table, one line per row."""
+    lines = [
         "| Tool | Pinned | Latest | Days behind | Fixable Critical/High | Advisories |",
         "|------|--------|--------|-------------|-----------------------|------------|",
     ]
-    for r in report["rows"]:
+    for r in rows:
         days = "unknown" if r["days_behind"] is None else str(r["days_behind"])
         if r["kind"] in ("build", "apk"):
             days = "n/a"
@@ -980,6 +1157,29 @@ def render(report: dict) -> str:
         where = ", ".join(r["used_in"])
         lines.append(f"| {cell(r['name'])} ({cell(where)}) | {cell(r['pinned'])} | {cell(latest)} | {days} | {count} | "
                      f"{', '.join(links) or 'none'} |")
+    return lines
+
+
+def render(report: dict) -> str:
+    pinned = opa_pinned()
+    latest = opa_behind(report["rows"], pinned)
+    lines: list[str] = []
+    if latest:
+        # The loudest line the issue has: a heading above everything else.
+        lines += [f"## OPA is behind: Knight pins OPA {cell(pinned)} and its latest release is {cell(latest)}", "",
+                  "OPA is the gate engine, so it is kept out of auto-update. A bump pull request to OPA "
+                  f"{cell(latest)} is opened by hand: `VERSION` and `SHA256` in `src/knight/opa.py` and the setup-opa "
+                  "version in each workflow that installs OPA, through the lab tests in CI and a human review.", ""]
+    lines += [
+        f"Every pinned image and tool version in the repository, checked {report['checked']} by "
+        "`.github/workflows/tool-freshness.yml`. Nothing here merges itself: each bump goes through a pull request, "
+        "the lab tests in CI, and a human review ([docs/tool-freshness.md](../blob/main/docs/tool-freshness.md)).",
+        "",
+        *table(r for r in report["rows"] if not is_frozen(r)),
+    ]
+    if held := [r for r in report["rows"] if is_frozen(r)]:
+        lines += ["", "### Frozen", "", "Built and scanned like the rest. What is found here is printed and keeps no issue open:", ""]
+        lines += [f"- {cell(r['ref'])}: {FROZEN[r['ref']][1]}." for r in held] + ["", *table(held)]
     if report["unpinned"]:
         lines += ["", "Not pinned, so nothing can say what runs:", ""] + [f"- {cell(u)}" for u in report["unpinned"]]
     if report["errors"]:
@@ -1038,8 +1238,8 @@ def sync_issue(report: dict, body: str, run_url: str = "") -> str:
         return report_failure(f"{len(errors)} checks failed: " + "; ".join(errors[:5]) + more, run_url)
     for issue in open_:
         gh("issue", "comment", str(issue["number"]), "--body",
-           f"Every pin is current, no scanned image has a fixable Critical or High vulnerability, nothing is unpinned, "
-           f"and every check ran ({report['checked']}). Closing.")
+           f"Every pin is current, no scanned image but a frozen one has a fixable Critical or High vulnerability, nothing is "
+           f"unpinned, and every check ran ({report['checked']}). Closing." + "".join(f"\n\n{x}" for x in frozen_lines(report)))
         gh("issue", "close", str(issue["number"]))
     return f"closed {', '.join('#' + str(i['number']) for i in open_)}" if open_ else "nothing to do"
 
@@ -1071,8 +1271,14 @@ def main() -> int:
         c.add_argument("--out", type=Path, default=Path("freshness"))
         c.add_argument("--grype", help="path to the grype binary; without it nothing is scanned, which is an error")
         c.add_argument("--docker", default="docker", help="the command that builds each folder's image")
+        if name == "scan":
+            c.add_argument("--platform", choices=PLATFORMS,
+                           help="on a runner of this platform: build and scan only the folders whose platform file names it")
     i = sub.add_parser("issue")
     i.add_argument("--report", type=Path, default=Path("freshness/report.json"))
+    i.add_argument("--arm64-report", type=Path,
+                   help="the report of the linux/arm64 run, whose rows the issue joins (join_platform); CHECK_ARM64_RESULT "
+                        "names how that job ended")
     args = ap.parse_args()
     today = dt.datetime.now(dt.timezone.utc).date()
     if args.cmd == "lookups":
@@ -1080,7 +1286,9 @@ def main() -> int:
         (args.out / "lookups.json").write_text(json.dumps(lookups(today), indent=2) + "\n", encoding="utf-8")
         return 0
     if args.cmd in ("scan", "check"):
-        if args.cmd == "scan":
+        if args.cmd == "scan" and args.platform:
+            partial = platform_rows(today, args.platform)
+        elif args.cmd == "scan":
             partial = json.loads((args.out / "lookups.json").read_text(encoding="utf-8"))
         else:
             partial = lookups(today)
@@ -1093,6 +1301,9 @@ def main() -> int:
         if result != "success":
             raise BadReport(f"the check job ended with {result}")
         report = vet(json.loads(args.report.read_text(encoding="utf-8")))
+        if args.arm64_report is not None:
+            other, why = arm64_report(args.arm64_report)
+            report = vet(join_platform(report, other, "linux/arm64", why))
         # Rendered here, so an OPA version that cannot be read is said on the issue and fails the run.
         body = render(report)
     except (OSError, ValueError, BadReport) as exc:
@@ -1102,6 +1313,8 @@ def main() -> int:
     # plain line each in the log, printed before the issue is touched so a gh failure cannot hide them.
     stale = stale_apk_lines(report)
     for line in stale:
+        print(line)
+    for line in frozen_lines(report):
         print(line)
     print(sync_issue(report, body, run_url))
     # A failed lookup shows as a failed run, so a silent outage never reads as "all current".

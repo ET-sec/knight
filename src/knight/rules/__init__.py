@@ -1,6 +1,7 @@
-"""The rule sets a plan can name, by id. This version holds web-1, ai-1, ai-2, mcp-1, verify-ai-1, web-2 and web-3, and
-plans with web-1 unless told otherwise. verify-ai-1 plans no choice: it holds the calls of one knight verify --ai run
-(rules/verify_ai_1.py).
+"""The rule sets a plan can name, by id. This version holds web-1, ai-1, ai-2, mcp-1, verify-ai-1, web-2, web-3, re-1 and
+re-2, and plans with web-1 unless told otherwise. verify-ai-1 plans no choice: it holds the calls of one knight verify --ai run
+(rules/verify_ai_1.py). re-1 and re-2 plan for the scope's artifacts and never for a target (rules/re_1.py,
+rules/re_2.py).
 
 A rule set is the job rule that proposes jobs for one target, the score that ranks them, the planner weights the
 score reads and the schema that holds a weights table to them, the modules its rules read, and the SHA-256 each of
@@ -32,7 +33,7 @@ import sys
 from dataclasses import MISSING, dataclass, fields
 from typing import Any, Callable
 
-from knight.rules import ai_1_set, ai_2_set, mcp_1_set, verify_ai_1_set, web_1_set, web_2_set, web_3_set
+from knight.rules import ai_1_set, ai_2_set, mcp_1_set, re_1_set, re_2_set, verify_ai_1_set, web_1_set, web_2_set, web_3_set
 from knight.rules.caps import CapKey
 from knight.rules.common import JobRule, Score
 
@@ -270,6 +271,36 @@ register(
             "knight.rules.web_1_set": "d38962c061aaafd5b4e9c2057579f1d5d93d8f7f396153672cbd738bad8bf61f",
             "knight.rules.web_3": "90f89dce8b40270ab4679bad14d0d47f59a65927ccee75383a70e893be51e112",
             "knight.rules.web_3_set": "f8bec112f0cd01b510934891403ed071ebcdaf2487fce95fac3ed219f3130073",
+        },
+    )
+)
+# re-1 plans identify on each artifact the signed scope lists (rules/re_1.py), with its own ranking, re_1._rank, since
+# common's ranks jobs for targets; it reads common's scope checks, so its table holds web-1's hashes for those modules.
+register(
+    RuleSet(
+        **re_1_set.SET,
+        frozen={
+            "knight.addresses": "a2f7992fae1dfef6e6d36bbcb00a26588e5d05fe963ee99bb2254f4be0011759",
+            "knight.naming": "b1d63e4129fd0ef7c36c86e857dfcc711c8d598b2a46371bf39b94de656205c9",
+            "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
+            "knight.rules.re_1": "d86953416f069388b7e69c17fc540a966c3e9781d10f77db25bcd508b73da716",
+            "knight.rules.re_1_set": "04526df0bf850d08bcb185bafba5800275b3b2bdca8b1409c68a902aa0ce1349",
+        },
+    )
+)
+# re-2 calls re-1's rules and ranking whole and adds the export and the ranked places (rules/re_2.py), so its table holds
+# re-1's hashes for re-1's modules.
+register(
+    RuleSet(
+        **re_2_set.SET,
+        frozen={
+            "knight.addresses": "a2f7992fae1dfef6e6d36bbcb00a26588e5d05fe963ee99bb2254f4be0011759",
+            "knight.naming": "b1d63e4129fd0ef7c36c86e857dfcc711c8d598b2a46371bf39b94de656205c9",
+            "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
+            "knight.rules.re_1": "d86953416f069388b7e69c17fc540a966c3e9781d10f77db25bcd508b73da716",
+            "knight.rules.re_1_set": "04526df0bf850d08bcb185bafba5800275b3b2bdca8b1409c68a902aa0ce1349",
+            "knight.rules.re_2": "3af9011c20344f56dc7dc5c702c416cc0329bf4e89efe7ef7db201acca6cc1f7",
+            "knight.rules.re_2_set": "0b5a6f9af904641509e98bc96bfacd32d506407105b879f2b1a3a57333f3b319",
         },
     )
 )

@@ -120,6 +120,21 @@ def test_a_proposed_tools_install_without_a_day_or_the_words_of_its_yes_fails(ch
     assert len(said()) == 2 and [sum(tool in e for e in said()) for tool in ("nmap", "invoke-atomic")] == [1, 1]
 
 
+def test_a_line_of_the_maintainers_order_that_opens_nothing_or_holds_other_bytes_fails(check, monkeypatch):
+    """The checker asks supply.ordered_problems, and supply.lock_problems for the fingerprint. Failed before: there was no such list."""
+    def said() -> list[str]:
+        errors: list[str] = []
+        check.mod.check_tool_locks(errors)
+        return [e for e in errors if "supply.ORDERED" in e]
+
+    folder = check.mod.layout.place("smugglex")
+    shutil.copytree(REPO / folder, check.root / folder)
+    assert said() == []
+    monkeypatch.setattr(check.mod.supply, "NO_IDENTITY_EXEMPT", check.mod.supply.NO_IDENTITY_EXEMPT - {"smugglex"})
+    monkeypatch.setattr(check.mod.supply, "ORDERED", check.mod.supply.ORDERED | {"smugglex": "0" * 64, "nobody": "0" * 64})
+    assert len(said()) == 2 and [sum(tool in e for e in said()) for tool in ("smugglex", "nobody")] == [1, 1]
+
+
 def test_a_row_for_one_of_knights_own_builds_passes_and_the_catalog_may_not_name_it(check):
     """17B's W1a (D8 A): the recording relay's row, proxy, names no catalog tool and passes, since supply.IN_HOUSE names
     it; a catalog tool of that name is refused by the lock check instead (tests/test_supply_relay.py)."""
@@ -231,6 +246,19 @@ COPY --from=wrapper --chmod=0555 /out/knight-wrapper /usr/local/bin/knight-wrapp
 """.format("a" * 64)
 
 
+NPM_COPY = "COPY package.json package-lock.json ./"
+NPM_CI = "RUN npm ci --ignore-scripts --omit=dev --omit=optional --no-audit --no-fund"
+NPM_SHAPE = """\
+FROM node:24@sha256:{0} AS packages
+WORKDIR /opt/rea
+{1}
+{2}
+FROM jdk:25@sha256:{0}
+COPY --from=packages /opt/rea /opt/rea
+COPY --chmod=0555 driver/driver.mjs /opt/knight/driver/driver.mjs
+""".format("a" * 64, NPM_COPY, NPM_CI)
+
+
 @pytest.fixture
 def copyleft(check, monkeypatch):
     """The checker over a checkout whose jwt_tool, a GPL-3.0 row of the catalog, is given a build folder of the test's own."""
@@ -259,6 +287,52 @@ def copyleft(check, monkeypatch):
 @pytest.mark.parametrize(("folder", "shape"), [("jwt_tool", JWT_SHAPE), ("ghidra", GHIDRA_SHAPE)])
 def test_a_copyleft_folder_that_carries_the_line_and_leaves_upstreams_source_alone_passes(copyleft, folder, shape):
     assert copyleft(folder, shape) == []
+
+
+def test_the_two_files_an_npm_step_reads_stand_where_it_installs(copyleft):
+    """npm reads them in that one folder, and supply forbids it to be /opt/knight, so no npm tool with a part under a GNU license could be built."""
+    assert copyleft("rea", NPM_SHAPE) == []
+    assert copyleft("rea", NPM_SHAPE.replace(NPM_CI, f"# what the step takes stands in the lock\n\n{NPM_CI}")) == []
+
+
+@pytest.mark.parametrize(("folder", "old", "new"), [
+    ("jwt_tool", "", ""), ("ghidra", "", ""),
+    ("rea", NPM_COPY, "COPY package.json package-lock.json fix.js ./"),
+    ("rea", NPM_COPY, "COPY fix.js ./"),
+    ("rea", NPM_COPY, "COPY package.json package-lock.json /opt/rea/"),
+    ("rea", NPM_COPY, "COPY --chmod=0444 package.json package-lock.json ./"),
+    ("rea", NPM_COPY, 'COPY ["package.json", "package-lock.json", "./"]'),
+    ("rea", NPM_COPY, "COPY  package.json package-lock.json ./"),
+    ("rea", NPM_COPY, f"ADD --checksum=sha256:{'a' * 64} https://github.com/example/x.zip /tmp/x.zip\n{NPM_COPY}"),
+    ("rea", NPM_COPY, f"COPY --from=docker.io/lab/x@sha256:{'a' * 64} /y /y\n{NPM_COPY}"),
+    ("rea", NPM_CI, f"RUN --network=none true\n{NPM_CI}"),
+    ("rea", NPM_CI, NPM_CI.replace("npm ci", "npm install")),
+    ("rea", NPM_CI, NPM_CI.replace(" --ignore-scripts", "")),
+    ("rea", f"{NPM_COPY}\n{NPM_CI}", f"{NPM_CI}\n{NPM_COPY}"),
+], ids=["a tool of another kind", "ghidra", "a third file", "another file", "another place", "a flag", "the JSON form", "another spelling", "after a fetch",
+        "after another image", "before another step", "before npm install", "before a step with scripts", "after the step"])
+def test_no_other_copy_passes_by_the_npm_steps_two_files(copyleft, folder, old, new):
+    found = copyleft(folder, NPM_SHAPE.replace(old, new) if old else NPM_SHAPE)
+    assert found and all("a copyleft tool's folder puts its own files in /opt/knight alone" in problem for problem in found), found
+
+
+@pytest.mark.parametrize("sign", ["\f", "\v", "\x85", "\u2028"], ids=["form feed", "vertical tab", "next line", "line separator"])
+def test_a_comment_with_a_sign_that_ends_a_line_moves_no_yes_to_another_copy(copyleft, sign):
+    """The step's number came from one way to count lines and its text from another, so the COPY above the good one got its yes."""
+    found = copyleft("rea", NPM_SHAPE.replace(NPM_COPY, f"# a{sign}# b\nCOPY fix.js ./\n{NPM_COPY}"))
+    assert any("COPY puts fix.js of the folder" in problem for problem in found) and not any("package.json" in problem for problem in found), found
+
+
+def test_the_page_that_gives_the_copyleft_rule_names_its_one_exception_and_why():
+    page = (REPO / "docs" / "maintenance.md").read_text(encoding="utf-8")
+    [rule] = [line for line in page.splitlines() if "`check_copyleft_source` then holds its `Dockerfile` to it" in line]
+    assert f"One line is let past `/opt/knight`: `{NPM_COPY}`, letter for letter" in rule and "of kind `npm_lock`" in rule
+    assert "npm reads its two lists only in the folder it installs in" in rule and "hold no source of anybody's" in rule
+
+
+def test_a_trust_table_that_cannot_be_read_lets_the_npm_steps_files_by_no_more(copyleft, check):
+    (check.root / TABLE).write_text("rows: [", encoding="utf-8")
+    assert any("COPY puts package.json of the folder" in problem for problem in copyleft("rea", NPM_SHAPE))
 
 
 @pytest.mark.parametrize(("folder", "shape", "why"), [("jwt_tool", JWT_SHAPE, "jwt_tool's license, GPL-3.0"), ("ghidra", GHIDRA_SHAPE, "the GPL/ folder of Ghidra's release zip")])

@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from knight import supply, tools
+from knight import layout, supply, tools
 
 REPO = Path(__file__).resolve().parents[1]
 # The Nmap Project Signing Key, as nmap.org's install guide names it (https://nmap.org/book/install.html#inst-integrity).
@@ -64,7 +64,7 @@ def table(tmp_path):
 def test_the_trust_table_in_the_checkout_has_no_problem():
     assert supply.problems() == []
     assert [row.tool for row in supply.trust_rows()] == ["nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan",
-                                                               "pyrit", "invoke-atomic", "smugglex", "web-cache-vulnerability-scanner",
+                                                               "pyrit", "re-identify", "ghidra", "rea", "invoke-atomic", "smugglex", "web-cache-vulnerability-scanner",
                                                                "nuclei", "playwright", "stealth", "proxy"]
 
 
@@ -79,15 +79,15 @@ def test_every_third_party_build_folder_has_a_trust_row():
     # The defaults spike P3 confirms or replaces (plan, Stop and ask 3).
     assert {tool: row.kind for tool, row in rows.items()} == {
         "nmap": "openpgp", "naabu": "gosumdb", "zap": "registry_digest", "scrapling": "pypi_hash", "garak": "pypi_hash",
-        "mcp-scan": "pypi_hash", "pyrit": "pypi_hash", "invoke-atomic": "none", "smugglex": "none",
+        "mcp-scan": "pypi_hash", "pyrit": "pypi_hash", "re-identify": "pypi_hash", "ghidra": "none", "rea": "npm_lock", "invoke-atomic": "none", "smugglex": "none",
         "web-cache-vulnerability-scanner": "gosumdb", "nuclei": "gosumdb",
         "playwright": "pypi_hash",
         # The disguised crawl's image.
         "stealth": "pypi_hash",
         # Knight's own recording relay, no catalog tool (supply.IN_HOUSE, 17B's W1a), for h11, its one package.
         "proxy": "pypi_hash"}
-    # invoke-atomic is a proposed tool whose image is locked ahead of its profiles.
-    assert set(rows) - built - {"invoke-atomic"} == set(supply.IN_HOUSE)
+    # invoke-atomic is a proposed tool whose image is locked ahead of its profiles; re-identify, ghidra and rea are proposed too.
+    assert set(rows) - built - {"invoke-atomic", "re-identify", "ghidra", "rea"} == set(supply.IN_HOUSE)
     assert rows["nmap"].hosts == ("nmap.org",)
     assert rows["naabu"].hosts == ("proxy.golang.org", "sum.golang.org")
     assert rows["zap"].hosts == ("ghcr.io",)
@@ -129,6 +129,37 @@ def test_an_mcp_scan_trust_row_pins_the_wheel_hash_with_its_exemption():
         assert named in block, named
 
 
+def test_a_re_identify_trust_row_pins_the_wheel_hash_with_its_exemption():
+    # Nothing LIEF 1.0.0 publishes signs a wheel (checked 2026-12-06), so
+    # re-identify's row pins the wheel hashes only, from PyPI's two hosts, and supply.ORDERED holds it by them.
+    # LIEF signs its source tag alone; the row names that tag as its second source, and it covers no wheel.
+    fingerprint = "15E3463748FE6F81D8EEB0CE1CD1ECEDEF86C95E"
+    [row] = [row for row in supply.trust_rows() if row.tool == "re-identify"]
+    assert (row.kind, row.identity, row.key_file, row.file_sha256) == ("pypi_hash", "", "", "")
+    assert row.hosts == ("pypi.org", "files.pythonhosted.org") and row.cooldown_days == 7
+    [second] = row.second_source
+    assert "github.com/lief-project/LIEF" in second and fingerprint in second
+    assert "re-identify" not in supply.NO_IDENTITY_EXEMPT and supply.exempt(row) and supply.unfetchable(row) is None
+    assert supply.ORDERED["re-identify"] == supply.fingerprint(layout.folder("re-identify", REPO), supply.read_lock("re-identify"))
+    lines = (REPO / "src" / "knight" / "supply.py").read_text(encoding="utf-8").splitlines()
+    at = [n for n, line in enumerate(lines) if line.startswith("NO_IDENTITY_EXEMPT = ")][0]
+    start = at
+    while lines[start - 1].startswith("# "):
+        start -= 1
+    comment = " ".join(line.removeprefix("# ") for line in lines[start:at])
+    for named in ("re-identify is held by ORDERED", "checked on 2026-12-06", "provenance address answered 404", "no artifact attestation",
+                  "no signature", fingerprint, "covers no wheel", "containers/re-identify/requirements.txt",
+                  "Read again on 2026-12-22", "none of the 77 files", "declares no dependency", "holds no capa",
+                  "None of the three is on this set", "by the maintainer's order of 2026-12-27"):
+        assert named in comment, named
+    text = (REPO / "config" / "supply" / "trust.yaml").read_text(encoding="utf-8")
+    # The dated comment sits right above the row, after PyRIT's.
+    block = text[text.index("github.com/microsoft/PyRIT"):text.index("  - tool: re-identify")]
+    for named in ("and again 2026-12-06 and 2026-12-22", "attestation", "1.0.0", fingerprint, "covers no wheel",
+                  "the only package", "by the maintainer's order of 2026-12-27: supply.ORDERED holds it"):
+        assert named in block, named
+
+
 def test_the_exempt_set_holds_exactly_the_tools_the_plan_names():
     # A pin, so the set cannot grow by accident: ZAP, the Scrapling crawler and garak,
     # mcp-scan, Snyk Agent Scan, on garak's conditions, and PyRIT on the same conditions,
@@ -136,8 +167,76 @@ def test_the_exempt_set_holds_exactly_the_tools_the_plan_names():
     # Playwright with its hash-only row, and smugglex, whose upstream
     # publishes a .sha256 file and no signature.
     # The Web Cache Vulnerability Scanner was on it until Knight built it from source, as it builds naabu.
+    # re-identify and ghidra, whose makers sign no wheel and no release, are held by supply.ORDERED instead.
     assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic",
                                                    "playwright", "smugglex", "proxy", "stealth"})
+
+
+def test_a_ghidra_trust_row_is_kind_none_with_its_exemption_and_its_three_second_sources():
+    # Ghidra's 12.2 release carries one zip and no signature (checked 2026-12-22), so its row is kind none
+    # with a 7 day cooldown. Its build takes Gradle's zip too, which Gradle signs; the row, the comment above
+    # NO_IDENTITY_EXEMPT and the second source each say the image's build checks that signature.
+    [row] = [row for row in supply.trust_rows() if row.tool == "ghidra"]
+    assert (row.kind, row.identity, row.key_file, row.file_sha256, row.cooldown_days) == ("none", "", "", "", 7)
+    assert "ghidra" not in supply.NO_IDENTITY_EXEMPT and supply.exempt(row) and supply.unfetchable(row) is None
+    assert supply.ORDERED["ghidra"] == supply.fingerprint(layout.folder("ghidra", REPO), supply.read_lock("ghidra"))
+    assert row.hosts == ("github.com", "services.gradle.org", "repo1.maven.org")
+    release, gradle, guava = row.second_source
+    # guava is signed and Knight does not check it, so the row says that.
+    assert "guava 33.7.2, repo1.maven.org" in guava and "BDB5FA4FE719D787FB3D3197F6D4A1D411E9D1AE (not checked by Knight)" in guava
+    assert "release notes of Ghidra 12.2" in release and "github.com/NationalSecurityAgency/ghidra" in release
+    assert "the .sha256 file Gradle publishes" in gradle and "https://gradle.org/keys/" in gradle
+    assert "EA96F38569C044AAEF7FCF732887F479B0B9771A" in gradle and "not checked" not in gradle
+    entry = supply.read_lock("ghidra")
+    released = datetime.date.fromisoformat(entry["released"])
+    assert released == datetime.date(2026, 10, 22)
+    assert released + datetime.timedelta(days=row.cooldown_days) <= datetime.date(2026, 12, 22)
+    text = (REPO / "config" / "supply" / "trust.yaml").read_text(encoding="utf-8")
+    raw = text[text.index("# Checked 2026-12-22 on the release page"):text.index("  - tool: ghidra")]
+    block = " ".join(line.strip().removeprefix("#").strip() for line in raw.splitlines())
+    for named in ("one zip and no signature file", "gradle-9.9.4-bin.zip.asc", "the unpack stage checks it with gpgv",
+                  "supply.ORDERED holds ghidra by its fingerprint, by the maintainer's order of 2026-12-27", "pins both zips and the signature by SHA-256", "ADD --checksum",
+                  "guava 33.7.2 from Maven Central", "beside it that nothing here checks, so its SHA-256 alone holds it",
+                  "past its 7 day cooldown on 2026-12-17"):
+        assert named in block, named
+    lines = (REPO / "src" / "knight" / "supply.py").read_text(encoding="utf-8").splitlines()
+    at = [n for n, line in enumerate(lines) if line.startswith("NO_IDENTITY_EXEMPT = ")][0]
+    start = at
+    while lines[start - 1].startswith("# "):
+        start -= 1
+    comment = " ".join(line.removeprefix("# ") for line in lines[start:at])
+    for named in ("ghidra is held by ORDERED", "one zip and no signature", "OpenPGP signature beside the zip",
+                  "the image's build checks it with gpgv",
+                  "guava 33.7.2 from Maven Central", "the signature beside it is not checked",
+                  "containers/ghidra/tool.lock", "containers/ghidra/Dockerfile", "ghidra leaves that list"):
+        assert named in comment, named
+
+
+def test_reas_trust_row_pins_no_identity_and_says_what_npm_signs_and_what_knight_cannot_read():
+    # npm attests REA's release with Sigstore, and Knight has no verifier for that, so the row pins no identity and its comment and the
+    # text above NO_IDENTITY_EXEMPT each say so. Ghidra's and Gradle's second sources are ghidra's row's own words.
+    rows = {row.tool: row for row in supply.trust_rows()}
+    row = rows["rea"]
+    assert (row.kind, row.identity, row.key_file, row.file_sha256, row.cooldown_days) == ("npm_lock", "", "", "", 7)
+    assert row.hosts == ("registry.npmjs.org", "github.com", "services.gradle.org", "repo1.maven.org")
+    record, commit, *others = row.second_source
+    assert "npm's own record" in record and "SHA-512" in record
+    assert "github.com/morluto/rea" in commit and "b945c9c83362fc49e12082378d09f77b2a386544" in commit
+    assert tuple(others) == rows["ghidra"].second_source
+    assert "rea" not in supply.NO_IDENTITY_EXEMPT
+    entry = supply.read_lock("rea")
+    assert (entry["version"], entry["released"]) == ("7.2.0", "2026-12-17")
+    text = (REPO / "config" / "supply" / "trust.yaml").read_text(encoding="utf-8")
+    raw = text[text.index("# Checked 2026-12-27: npm attests"):text.index("  - tool: rea\n")]
+    block = " ".join(line.strip().removeprefix("#").strip() for line in raw.splitlines())
+    lines = (REPO / "src" / "knight" / "supply.py").read_text(encoding="utf-8").splitlines()
+    start = at = next(n for n, line in enumerate(lines) if line.startswith("NO_IDENTITY_EXEMPT = "))
+    while lines[start - 1].startswith("# "):
+        start -= 1
+    comment = " ".join(line.removeprefix("# ") for line in lines[start:at])
+    for where in (block, comment):
+        for named in ("Sigstore", "no verifier", "containers/rea/package-lock.json", "containers/rea/tool.lock", "was not checked"):
+            assert named in where, named
 
 
 def test_a_smugglex_trust_row_is_kind_none_with_its_ruled_exemption_and_cooldown():
@@ -329,7 +428,7 @@ def test_a_sigstore_row_names_the_certificate_identity_and_issuer(table):
 def test_a_trust_row_naming_an_unknown_kind_is_refused(table, kind):
     table.edit("zap", kind=kind)
     assert table.problems() == [f"zap: kind {kind!r} is not one of openpgp, gosumdb, registry_digest, pypi_hash, "
-                                "sigstore, none"]
+                                "npm_lock, sigstore, none"]
 
 
 def test_a_trust_row_naming_a_plain_http_host_is_refused(table):

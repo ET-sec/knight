@@ -4,6 +4,7 @@ Each test stands a small bundle in for the package's own, laid by the build's ow
 a whole installed copy instead. The faults here are: an edit while a copy is laid, an
 archive replaced under a running Knight, a temporary folder that is full, shared or missing."""
 import ast
+import datetime
 import errno
 import os
 import shutil
@@ -84,6 +85,16 @@ def test_every_tools_pins_are_checked_from_the_archives_own_bytes(bundle):
     assert supply.pin_problems(packed.tree(bundle, "containers/naabu"), supply.read_lock("nmap", bundle), rows["nmap"])
 
 
+def test_the_days_an_npm_tools_packages_came_out_are_read_from_the_archive_as_in_the_clone(bundle):
+    # In an installed Knight REA's package dates lie in the archive alone, so the cooldown reads them there, as the pin check
+    # reads REA's package-lock.json.
+    # Failed before: an installed Knight looked for the dates on disk, found none, and said that the days REA's packages came
+    # out could not be read.
+    day = datetime.date(2031, 1, 1)
+    assert not (layout.folder("rea", bundle) / supply.NPM_DATES).exists()
+    assert supply.lock_problems(bundle, day) == supply.lock_problems(ROOT, day) == []
+
+
 def test_a_clone_and_every_other_root_read_their_folders_where_they_lie(tmp_path, monkeypatch):
     # An archive planted at the top of a clone changes nothing: the gate says whether a root is this package's bundle.
     assert packed.tree(ROOT, "sandbox/guard") == ROOT / "sandbox/guard"
@@ -122,6 +133,10 @@ def test_an_archive_replaced_under_a_running_knight_is_refused_with_the_words_to
         with lab._files(True):
             pass
     assert builds == [] and any("was replaced" in problem for problem in supply.lock_problems(bundle))
+    # Given a day, as the repository check gives one, the lock check reads the package dates from the archive too, and lists
+    # the replaced archive as a problem. Failed before: it looked for the dates on disk and listed them as missing, in a
+    # problem that did not say the archive was replaced.
+    assert any(supply.NPM_DATES in problem and "was replaced" in problem for problem in supply.lock_problems(bundle, datetime.date(2031, 1, 1)))
 
 
 def test_a_knight_replaced_while_it_runs_is_the_operators_doing_and_no_run_credential_counts_it(bundle, tmp_path, monkeypatch):

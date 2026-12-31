@@ -8,7 +8,7 @@ with KNIGHT_LAB_TESTS=1 and Docker, in CI's `lab` job, and never on a workstatio
 
 1. `knight tools install` with no terminal and no `--accept-lock` is the dry run: it prints the consent screen, records
    nothing, installs nothing and exits 2. The screen lists nmap, naabu, the Zed Attack Proxy (ZAP), Playwright, Scrapling, garak,
-   PyRIT, mcp-scan (Snyk Agent Scan), smugglex, the Web Cache Vulnerability Scanner and invoke-atomic
+   PyRIT, mcp-scan (Snyk Agent Scan), rea, ghidra, re-identify, smugglex, the Web Cache Vulnerability Scanner and invoke-atomic
    (Invoke-AtomicRedTeam), each with its version, official source, license, what its upstream signs, its build folder
    and the lock hash, which the test reads from the screen.
 2. `knight tools install --accept-lock <that hash>` consents in continuous integration (CI) mode, records one
@@ -20,8 +20,9 @@ with KNIGHT_LAB_TESTS=1 and Docker, in CI's `lab` job, and never on a workstatio
    install exempt by name (supply.NO_IDENTITY_EXEMPT; smugglex): each
    lock is held to its build folder's pins, the builds pull ZAP's and Playwright's bases by digest, install the wheels
    of Playwright, Scrapling, garak, mcp-scan and PyRIT by hash, and fetch the two release tarballs of smugglex each by
-   its SHA-256, and each `tool_installed` entry says "exempt". invoke-atomic is on the screen and is refused in words,
-   with nothing fetched or built, since the catalog calls it proposed. The command exits 0.
+   its SHA-256, and each `tool_installed` entry says "exempt". invoke-atomic, rea, ghidra and re-identify are on the screen and
+   are refused in words, with nothing fetched or built: the catalog calls each proposed, and no yes to its install is
+   written down. The command exits 0.
 3. A scout call (nmap) against the bundled lab, under an engagement of the test's own, runs on the installed image, and
    its chain holds a `tool_set` entry naming the lock hash before the call starts.
 
@@ -67,6 +68,9 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("pyrit", "pyrit", "MIT", "https://github.com/microsoft/PyRIT"),
          ("mcp-scan", "agent-scan", "Apache-2.0", "https://github.com/snyk/agent-scan"),
          ("nuclei", "nuclei", "MIT", "https://github.com/projectdiscovery/nuclei"),
+         ("rea", "rea", "MIT", "https://github.com/morluto/rea"),
+         ("ghidra", "ghidra", "Apache-2.0", "https://github.com/NationalSecurityAgency/ghidra"),
+         ("re-identify", "re-identify", "Apache-2.0", "https://github.com/lief-project/LIEF"),
          ("smugglex", "smugglex", "MIT", "https://github.com/hahwul/smugglex"),
          ("web-cache-vulnerability-scanner", "wcvs", "Apache-2.0", "https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner"),
          ("invoke-atomic", "invoke-atomic", "MIT", "https://github.com/redcanaryco/invoke-atomicredteam"),
@@ -75,9 +79,9 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
 # The tools this install verifies against a pinned signer, and the ones it takes exempt by name with no identity.
 VERIFIED, EXEMPT = ("nmap", "naabu", "nuclei", "web-cache-vulnerability-scanner"), ("zap", "playwright", "scrapling", "garak", "mcp-scan",
                                                                          "pyrit", "smugglex", "stealth", "proxy")
-# The screen's tools the install refuses in words, fetching and building nothing: the catalog calls it proposed and
-# supply.PROPOSED_AGREED holds no yes to it.
-REFUSED = ("invoke-atomic",)
+# The screen's tools this install refuses in words, fetching and building nothing: nobody agreed to invoke-atomic, and no call can
+# use rea, ghidra and re-identify yet, so each waits until it is asked for by name.
+REFUSED = ("invoke-atomic", "rea", "ghidra", "re-identify")
 LOCK_HASH = re.compile(r"^Lock hash: ([0-9a-f]{64})$", re.MULTILINE)
 
 
@@ -132,7 +136,7 @@ def test_a_clean_runner_installs_every_debut_tool_on_consent_and_a_scout_call_ru
     for tool in (*VERIFIED, *EXEMPT):
         assert results[tool]["kind"] == supply.INSTALLED, results[tool]
     for tool in REFUSED:
-        assert results[tool]["kind"] == supply.INSTALL_FAILED and results[tool]["data"]["reason"] == supply.screen().refused[tool], results[tool]
+        assert results[tool]["kind"] == supply.INSTALL_FAILED and results[tool]["data"]["stage"] == "fetch" and results[tool]["data"]["reason"] == supply.screen().refused[tool], results[tool]
     installed = supply.manifest()
     assert set(installed) == {*VERIFIED, *EXEMPT}
     for tool in (*VERIFIED, *EXEMPT):

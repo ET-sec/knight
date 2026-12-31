@@ -14,6 +14,8 @@ import gitrepo
 import pytest
 import yaml
 
+from knight import layout
+
 REPO = Path(__file__).resolve().parents[1]
 FIXTURE = REPO / "tests" / "fixtures" / "pins"
 
@@ -145,6 +147,43 @@ def test_a_bare_arg_in_a_stage_keeps_the_global_default(tmp_path):
     got = [(p.line, p.ref, p.pinned) for p in pins.discover(tmp_path)]
     assert got == [(2, f"example/base:1.0.0@{D1}", True), (4, f"example/base:1.0.0@{D1}", True),
                    (6, f"example/base:1.0.0@{D1}", True)]
+
+
+LOCKED = {"ghidra": '{"tool":"ghidra","version":"12.2"}', "re-identify": '{"tool":"re-identify","version":"1.0.0"}'}
+TRUST = "rows:\n  - {tool: ghidra, cooldown_days: 7}\n  - {tool: re-identify, cooldown_days: 9}\n"
+
+
+def locked_tree(root, locks, trust=TRUST):
+    gitrepo.init(root)
+    for name, text in {**{f"{layout.place(folder)}/tool.lock": text for folder, text in locks.items()}, "config/supply/trust.yaml": trust}.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+        gitrepo.stage(root, name)
+    return [(p.name, p.version, p.release_tag, p.wait, p.problem) for p in pins.lock_pins(root)]
+
+
+def test_a_tool_with_a_release_list_is_read_from_its_lock_and_waits_as_its_trust_row_says(tmp_path):
+    assert locked_tree(tmp_path / "both", LOCKED) == [("ghidra", "12.2", "Ghidra_{}_build", 7, ""), ("LIEF", "1.0.0", "{}", 9, "")]
+    # A tree that holds neither folder has nothing to follow.
+    assert locked_tree(tmp_path / "none", {}) == []
+
+
+def test_each_tool_with_a_release_list_is_followed_from_its_lock_in_this_repository():
+    """Looked for in an old place, the locks were not found and nothing said so: no new release would have been named."""
+    assert all(layout.place(folder) == f"{pins.CONTAINERS}/{folder}" for folder in pins.RELEASE_LISTS)
+    assert {p.file for p in pins.lock_pins()} == {f"{layout.place(folder)}/tool.lock" for folder in pins.RELEASE_LISTS}
+
+
+@pytest.mark.parametrize(("lock", "trust", "why"), [
+    ("no JSON", TRUST, "its tool lock cannot be read"),
+    ('{"tool":"ghidra"}', TRUST, "its tool lock names no version of numbers"),
+    ('{"tool":"ghidra","version":"latest"}', TRUST, "its tool lock names no version of numbers"),
+    (LOCKED["ghidra"], "rows: []\n", "its trust row names no whole number of days a release waits"),
+    (LOCKED["ghidra"], "rows:\n  - {tool: ghidra, cooldown_days: true}\n", "its trust row names no whole number of days a release waits"),
+], ids=["lock", "no-version", "word", "no-row", "no-days"])
+def test_a_tool_that_cannot_be_followed_says_why_and_is_no_pin(tmp_path, lock, trust, why):
+    [(name, _, _, _, problem)] = locked_tree(tmp_path, {"ghidra": lock}, trust)
+    assert name == "ghidra" and problem == f"not followed: {why}"
 
 
 def test_only_images_a_build_starts_from_or_copies_are_base_images(tree):
@@ -430,21 +469,23 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
     # two jobs, x64 and arm64; garak's two, its build backend and then its requirements; Snyk
     # Agent Scan's one; and PyRIT's two, its build backend and then its requirements;
     # the recording relay's one, h11 alone; and the disguised crawl's one,
-    # its hashed wheels.
+    # its hashed wheels; and re-identify's one, LIEF alone.
     assert sorted({i.file for i in installs}) == [".github/workflows/ci.yml", ".github/workflows/image-arch.yml",
                                                   ".github/workflows/milestone-macos.yml",
                                                   ".github/workflows/milestone-windows.yml",
                                                   ".github/workflows/tool-freshness.yml",
                                                   ".github/workflows/workflow-guard.yml", "containers/agent-scan/Dockerfile",
                                                   "containers/browser-signin/Dockerfile", "containers/browser/Dockerfile", "containers/crawler/Dockerfile", "containers/garak/Dockerfile",
-                                                  "containers/pyrit/Dockerfile", "containers/stealth/Dockerfile", "sandbox/proxy/Dockerfile"]
+                                                  "containers/pyrit/Dockerfile", "containers/re-identify/Dockerfile", "containers/stealth/Dockerfile", "sandbox/proxy/Dockerfile"]
     # Twenty-seven: the fourth unit shard brought two, and PyRIT two. Thirty since
     # the fourth lab job, lab-4, brought one, thirty-one with the browser's one,
     # and thirty-two since the fifth lab job, lab-5, brought one,
     # thirty-three with the recording relay's one, thirty-four with the disguised crawl's one,
     # thirty-five with the signed-in browser's one, the browser's own over again, thirty-six with the sixth lab job's one,
-    # and thirty-eight with the milestone macOS workflow's two, the dev requirements and the Semgrep environment.
-    assert len(installs) == 38
+    # and thirty-eight with the milestone macOS workflow's two, the dev requirements and the Semgrep environment;
+    # thirty-nine with re-identify's one, LIEF alone, and forty-one with the freshness workflow's arm64 check, whose two are the
+    # check job's.
+    assert len(installs) == 41
 
 
 def apk(root, rel, text):

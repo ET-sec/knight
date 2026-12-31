@@ -35,7 +35,7 @@ GIT_SECONDS = 60
 CLEARED = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
 GLOSSARY = "docs/glossary.md"
 # Widely known acronyms, and capitalized words the docs use that are no acronym: file names, environment variables,
-# signal names, the errno names listed, and the keywords of HTTP, SQL and Dockerfiles. Each is a word tokens() reads
+# signal names, a shell's EXIT trap and the HERE of sandbox/vm/'s scripts, the errno names listed, and the keywords of HTTP, SQL and Dockerfiles. Each is a word tokens() reads
 # whole.
 ALLOWED = frozenset({
     "API", "ASCII", "CI", "CLI", "CPU", "CSS", "CSV", "DNS", "GPU", "HTML", "HTTP", "HTTPS", "ID", "IP",
@@ -45,7 +45,7 @@ ALLOWED = frozenset({
     "SECURITY", "STATE", "TODO", "CODEOWNERS", "UNVERIFIED", "HOME", "PATH",
     "AG",  # a company's legal form, in a copyright line that stays as its owner wrote it
     "SIGHUP", "SIGINT", "SIGKILL", "SIGQUIT", "SIGTERM", "SIGABRT", "SIGILL", "SIGTRAP", "SIGBUS", "SIGFPE", "SIGSEGV",
-    "SIGSTKFLT", "SIGSYS", "SIGPIPE",
+    "SIGSTKFLT", "SIGSYS", "SIGPIPE", "EXIT", "HERE",
     "EACCES", "EAGAIN", "EBADF", "EEXIST", "EINTR", "EINVAL", "EISDIR", "ELOOP", "ENAMETOOLONG", "ENOENT", "ENOSPC",
     "ENOTDIR", "ENOTEMPTY", "EPERM", "EPIPE", "EROFS", "ESRCH", "ETIMEDOUT", "EXDEV", "ECONNREFUSED",
     "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "SELECT", "INSERT", "UPDATE", "FROM",

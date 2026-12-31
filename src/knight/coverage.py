@@ -9,7 +9,7 @@ Nothing is counted twice, and the map judges nothing the report has judged:
 
 - Each call entry at the head, and each started call with no outcome, stands at one place: its target, the address it was
   approved for and the port its record names (`_port`). A refused call keeps no record the reader opens, so it stands at
-  the address itself.
+  the address itself. A call on a binary names no target and stands at no place.
 - Each gap is a fact line of section 7, "Not tested and why", found from the chain entries the line's claim names, in the
   line's own words. The map counts no answer: what a count says of its call is `asked.py`'s word, which section 7 prints.
 - A finding is a mark beside a place's word and never the word, at the place of the first call that saw it.
@@ -310,7 +310,9 @@ def _places(calls: list[_Call], nodes: list[dict[str, Any]]) -> tuple[dict[Place
     for node in nodes:
         if node["kind"] in STANDS:
             stands.setdefault((node["host"].removeprefix("host:"), node["address"], node["port"], TCP), []).append(node)
-    raw = [(c, _canonical(c.data.get("target")), c.data.get("resolved_address") or c.data.get("address")) for c in calls]
+    # A call on a binary names an artifact and no target, so it stands at no place.
+    raw = [(c, _canonical(c.data.get("target")), c.data.get("resolved_address") or c.data.get("address")) for c in calls
+           if not isinstance(c.data.get("artifact"), str)]
     known: dict[str, set[str]] = {}
     for name, address in [(name, _canonical(address)) for _c, name, address in raw if address] + [(p[0], str(p[1])) for p in stands]:
         known.setdefault(name, set()).add(address)
@@ -374,7 +376,8 @@ def make(model: report.Model, verified_scope: dict[str, Any]) -> Map:
     _refuse(model, verified_scope)
     calls, nodes, found, older = _read(model)
     labels, ids = _Labels(), report.claim_ids(model)
-    seqs = {c.seq for c in calls}
+    # A call on a binary stands at no place (_places), so a line that cites no other call goes to `elsewhere`.
+    seqs = {c.seq for c in calls if not isinstance(c.data.get("artifact"), str)}
     gaps: list[tuple[str, int]] = []
     of_call: dict[int, list[int]] = {}
     of_target: dict[str, list[int]] = {}
@@ -387,9 +390,13 @@ def make(model: report.Model, verified_scope: dict[str, Any]) -> Map:
         n, rule = len(gaps), _rule(line)
         gaps.append((ids[line.claim], labels.add(*line.parts)))
         cited = [seq for seq, _hash in line.claim.entries if seq in seqs]
-        first = next((p.text for p in line.parts if isinstance(p, report.Value)), "")
+        value = next((p for p in line.parts if isinstance(p, report.Value)), None)
+        first = value.text if value is not None else ""
         planned = [e for e in dict.fromkeys(entries) if e == first or report._covers(e, first)] if rule == PLANNERS else []
-        if rule in OF_A_TARGET or planned:
+        if value is not None and value.kind == report.ARTIFACT_KIND:
+            # A line that opens on a binary is of no target and no place.
+            elsewhere.append(n)
+        elif rule in OF_A_TARGET or planned:
             for entry in planned or [first]:
                 of_target.setdefault(entry, []).append(n)
         elif rule in OF_NO_CALL or not cited:
@@ -429,7 +436,8 @@ def make(model: report.Model, verified_scope: dict[str, Any]) -> Map:
                               tuple(boxes[place] for place in apart)))
     excluded = tuple(labels.add(report._v(e, "host")) for e in verified_scope.get("excluded") or [] if isinstance(e, str))
     totals = [sum(three[kind] for three in marks.values()) for kind in range(3)]
-    return Map(model.engagement, dict(model.head), model.head_time, model.scope_sha256, model.renderer, "full", len(calls),
+    # The calls that stand at a place, as the page counts them: a call on a binary stands at none.
+    return Map(model.engagement, dict(model.head), model.head_time, model.scope_sha256, model.renderer, "full", sum(len(there) for there in held.values()),
                tuple(labels.held), tuple(targets), tuple(gaps), tuple(elsewhere), excluded, (totals[0], totals[1], totals[2]))
 
 

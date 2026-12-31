@@ -215,7 +215,7 @@ def at(check_repo, folder):
 PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "browser", "browser-signin", "canary", "confirm", "crawler", "egress", "garak", "lab/accounts", "lab/agents",
                  "lab/apishop", "lab/assistant", "lab/botcheck", "lab/counter", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "lab/staging",
                  "mcp-call",
-                 "mcpfuzz", "nuclei", "oast", "osint", "param-finder", "proxy", "pyrit", "replay", "signin", "smugglex", "stealth", "wcvs")
+                 "mcpfuzz", "nuclei", "oast", "osint", "param-finder", "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "stealth", "wcvs")
 
 
 def test_the_python_images_the_tests_cover_are_the_ones_the_check_finds(check_repo, monkeypatch):
@@ -271,6 +271,8 @@ BEFORE = {
     "proxy": "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt && ",
     # The stealth image is built on the same Playwright image, so it installs as containers/browser/ does.
     "stealth": "python3 -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt && ",
+    # re-identify installs its one package, LIEF, the same way.
+    "re-identify": "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt && ",
     "garak": BUNDLE_CHECK + GROUP_CONF_CHECK + "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt && "
              "pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=langdetect,ecoji "
              "--no-build-isolation -r /opt/knight/requirements.txt && ",
@@ -332,7 +334,7 @@ BETWEEN = {
              '&& rm /opt/knight/knight_brief.py && ',
 }
 COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder", "proxy", "pyrit",
-            "replay", "signin", "smugglex", "wcvs"}
+            "re-identify", "replay", "signin", "smugglex", "wcvs"}
 # The flags each image's cleanup RUN carries before its command: every RUN of nuclei, smugglex and wcvs but the one download
 # runs with --network=none, its cleanup's included.
 FLAGS = {"nuclei": "--network=none ", "smugglex": "--network=none ", "wcvs": "--network=none "}

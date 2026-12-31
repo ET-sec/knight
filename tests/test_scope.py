@@ -1,3 +1,4 @@
+import ast
 import copy
 import hashlib
 import importlib.util
@@ -2944,10 +2945,11 @@ def test_text_is_always_written_between_single_quotes_with_every_quote_and_chara
 
 def test_a_list_field_written_as_one_value_shows_whole_and_an_empty_one_shows_none():
     # Mutation of the fix (scope.py _items): a value that is no list shows once, whole and quoted, never as its letters.
+    # An empty targets value shows none since milestone M7, where an artifact-only scope writes targets: [] (it showed nothing).
     shown = scope.summary(SUMMARY_BASE | {"targets": "a.lab.test", "capture": {"a; b": 1}, "techniques": "web/scan"})
     assert "targets 'a.lab.test';" in shown and "capture {'a; b': 1};" in shown and "techniques 'web/scan';" in shown
     empty = scope.summary(SUMMARY_BASE | {"targets": "", "capture": [], "autonomy": {"level": "ask", "allow_never_auto": {}}})
-    assert "targets ;" in empty and "capture none;" in empty and "never-auto lifted: none;" in empty
+    assert "targets none;" in empty and "capture none;" in empty and "never-auto lifted: none;" in empty
 
 
 def test_a_tuple_or_another_container_a_loader_can_make_is_written_in_single_quotes_too():
@@ -5001,3 +5003,433 @@ def test_the_signing_summary_says_that_a_crawl_may_ask_for_one_address_nobody_ha
     said = "a crawl answered alike throughout asks for one address nobody has, /knight- and twelve random hex characters"
     assert said in scope.summary(SUMMARY_BASE).split(scope.SEPARATOR)
     assert "/knight-" not in authorize.summary_bytes(SUMMARY_BASE).decode()
+
+
+# The artifacts block lists the binaries, firmware images and samples an engagement may read, each by its
+# SHA-256, with the basis on which the tester holds it and the call classes it allows. An entry with no classes_allowed
+# allows analyze alone, and an artifact-only scope may list no target.
+ARTIFACT = {"sha256": "ab" * 32, "name": "router-fw.bin", "kind": "firmware", "basis": "lab", "added": "2026-12-01",
+            "provenance": "copied from the lab router update page", "author": "tester"}
+ARTIFACT_TOOL = ARTIFACT | {"sha256": "cd" * 32, "name": "probe.elf", "kind": "binary", "basis": "self_owned",
+                            "classes_allowed": ["analyze", "verify"], "author": "tool"}
+CLIENT_LETTER_REFUSED = ("artifacts[0].basis is client_letter, which needs a holding proof that the client holds this artifact "
+                         "and lets it be tested, and decision 0014 names no such proof yet; list it under lab or self_owned, "
+                         "or leave it out until that proof exists")
+NO_SUBJECT = ("the scope lists neither a target nor an artifact, so no call could name anything; list at least one entry "
+              "under targets or under artifacts")
+
+
+def with_artifacts(lab, entries, **fields):
+    """The lab scope with an artifacts block and any other top-level fields, written back to `lab`."""
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["artifacts"] = entries
+    doc["scope"].update(fields)
+    lab.write_text(yaml.safe_dump(doc))
+    return doc["scope"]
+
+
+MALFORMED_ARTIFACTS = {
+    "an upper-case sha256": ({"sha256": "AB" * 32}, "sha256"),
+    "a short sha256": ({"sha256": "ab" * 31}, "sha256"),
+    "an unknown author": ({"author": "intern"}, "author"),
+    "an unknown basis": ({"basis": "borrowed"}, "basis"),
+    "an unknown class": ({"classes_allowed": ["analyze", "fuzz"]}, "classes_allowed[1]"),
+    "a name with a slash": ({"name": "fw/router.bin"}, "name"),
+    "a name with a backslash": ({"name": "fw\\router.bin"}, "name"),
+    "a name with a control character": ({"name": "router\x07.bin"}, "name"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(MALFORMED_ARTIFACTS) + ["a duplicate sha256"])
+def test_an_artifacts_block_validates_and_a_malformed_one_is_refused(lab, keys, case):
+    # A sound block passes the schema and signs.
+    assert schema.check_scope({"scope": with_artifacts(lab, [ARTIFACT, ARTIFACT_TOOL])}) == []
+    scope.sign(lab, keys[0])
+    assert scope.verify(lab, keys[1])["artifacts"] == [ARTIFACT, ARTIFACT_TOOL]
+    if case == "a duplicate sha256":
+        # Two entries of one hash: the schema cannot say it, so scope.py refuses it at sign and at verify, naming it.
+        reason = (f'artifacts[1].sha256 {json.dumps("ab" * 32)} is the SHA-256 of an earlier artifacts entry; '
+                  "list each artifact once")
+        with_artifacts(lab, [ARTIFACT, ARTIFACT | {"name": "copy.bin"}])
+        assert scope.artifacts_problem(scope.load(lab)) == reason
+        with pytest.raises(scope.ScopeError) as refused:
+            scope.sign(lab, keys[0])
+        assert str(refused.value) == f"{lab}: {reason}"
+        signed_by_hand(lab, keys)
+        with pytest.raises(scope.ScopeError) as refused:
+            scope.verify(lab, keys[1])
+        assert str(refused.value) == f"{lab}: {reason}"
+        return
+    change, field = MALFORMED_ARTIFACTS[case]
+    doc = with_artifacts(lab, [ARTIFACT_TOOL | change])
+    problems = schema.check_scope({"scope": doc})
+    assert len(problems) == 1 and problems[0].startswith(f"scope file.scope.artifacts[0].{field}: "), problems
+    signed_by_hand(lab, keys)
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.verify(lab, keys[1])
+    assert str(refused.value) == f"{lab} does not match the scope schema: {problems[0]}"
+
+
+def test_classes_allowed_absent_reads_as_analyze_only(lab):
+    doc = with_artifacts(lab, [ARTIFACT, ARTIFACT_TOOL])
+    assert schema.check_scope({"scope": doc}) == []
+    assert scope.artifact_classes(ARTIFACT) == ["analyze"]
+    assert scope.artifact_classes(ARTIFACT_TOOL) == ["analyze", "verify"]
+    # An empty list is refused, never read as the default, and a value that is no list allows nothing.
+    empty = schema.check_scope({"scope": with_artifacts(lab, [ARTIFACT | {"classes_allowed": []}])})
+    assert empty == ["scope file.scope.artifacts[0].classes_allowed: needs at least 1 item(s)"]
+    assert scope.artifact_classes(ARTIFACT | {"classes_allowed": "exploit"}) == []
+    twice = schema.check_scope({"scope": with_artifacts(lab, [ARTIFACT | {"classes_allowed": ["analyze", "analyze"]}])})
+    assert twice == ["scope file.scope.artifacts[0].classes_allowed: items must be unique"]
+
+
+def test_a_client_letter_basis_is_refused_until_a_holding_proof_exists(lab, keys):
+    doc = with_artifacts(lab, [ARTIFACT | {"basis": "client_letter"}])
+    # The schema knows the word, so the refusal is scope.py's and says what is missing.
+    assert schema.check_scope({"scope": doc}) == []
+    assert scope.artifacts_problem(doc) == CLIENT_LETTER_REFUSED
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value) == f"{lab}: {CLIENT_LETTER_REFUSED}"
+    assert not scope.signature_path(lab).exists()
+    signed_by_hand(lab, keys)
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.verify(lab, keys[1])
+    assert str(refused.value) == f"{lab}: {CLIENT_LETTER_REFUSED}"
+
+
+def artifact_only(lab, keys):
+    """The lab scope with one artifact and no target, signed with scope.sign and read back through scope.verify."""
+    with_artifacts(lab, [ARTIFACT], targets=[])
+    scope.sign(lab, keys[0])
+    return scope.verify(lab, keys[1])
+
+
+def test_an_artifact_only_scope_with_no_target_loads_and_a_scope_with_neither_is_refused(lab, keys):
+    verified = artifact_only(lab, keys)
+    assert verified["targets"] == [] and verified["artifacts"] == [ARTIFACT]
+    assert verified["authorization"]["signature_verified"] is True
+    assert scope.subjects_problem(verified) is None
+    # Neither a target nor an artifact: sign refuses it, and verify refuses one signed by hand, at the schema first.
+    for artifacts in ([], None):
+        doc = with_artifacts(lab, artifacts, targets=[])
+        if artifacts is None:
+            del doc["artifacts"]
+            lab.write_text(yaml.safe_dump({"scope": doc}))
+        assert scope.subjects_problem(doc) == NO_SUBJECT
+        with pytest.raises(scope.ScopeError) as refused:
+            scope.sign(lab, keys[0])
+        assert str(refused.value) == f"{lab}: {NO_SUBJECT}"
+        signed_by_hand(lab, keys)
+        with pytest.raises(scope.ScopeError) as refused:
+            scope.verify(lab, keys[1])
+        assert str(refused.value) == f"{lab} does not match the scope schema: scope file.scope.targets: needs at least 1 item(s)"
+    # A scope with targets and no artifacts reads as it always did.
+    lab.write_text(EXAMPLE.read_text())
+    scope.sign(lab, keys[0])
+    assert "artifacts" not in scope.verify(lab, keys[1])
+
+
+def _targets_reads(tree):
+    """Each read of a `targets` key in a parsed module: the dotted name of the function it is in and the node."""
+    found = []
+
+    def walk(node, names):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                walk(child, [*names, child.name])
+                continue
+            key = None
+            if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute) and child.func.attr == "get" and child.args:
+                key = child.args[0]
+            elif isinstance(child, ast.Subscript):
+                key = child.slice
+            elif isinstance(child, ast.Call) and getattr(child.func, "id", None) == "_entries":
+                # authorize._entries(scope, key) reads the key it is named.
+                key = child.args[1] if len(child.args) > 1 else None
+            if isinstance(key, ast.Constant) and key.value == "targets":
+                found.append((".".join(names), child))
+            walk(child, names)
+
+    walk(tree, [])
+    return found
+
+
+def _guarded(tree, node):
+    """Whether a read of `targets` takes an empty or missing list: `... or []`, or a name only used behind isinstance."""
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    up = parents.get(node)
+    if isinstance(up, ast.BoolOp) and isinstance(up.op, ast.Or) and up.values[-1] is not node \
+            and isinstance(up.values[-1], (ast.List, ast.Tuple)) and not up.values[-1].elts:
+        return True
+    if isinstance(up, ast.Assign) and len(up.targets) == 1 and isinstance(up.targets[0], ast.Name):
+        name = up.targets[0].id
+        fn = up
+        while not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn = parents[fn]
+        uses = [n for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)]
+        checked = [n for n in ast.walk(fn) if isinstance(n, ast.IfExp) and isinstance(n.test, ast.Call)
+                   and getattr(n.test.func, "id", None) == "isinstance" and isinstance(n.test.args[0], ast.Name) and n.test.args[0].id == name]
+        return bool(uses) and len(checked) * 2 >= len(uses)
+    return False
+
+
+# Every function under src/knight that reads a `targets` key, and how it takes the empty list of an artifact-only scope.
+# `call` readers are run on a verified artifact-only scope below; `guarded` ones are held to read the key behind
+# `or []` or isinstance, since they run only inside a whole command; `view` and `batch` read another mapping's key.
+TARGETS_READERS = {
+    "advisor.py:_forbidden": "call", "advisor.py:_range_forbidden": "call",
+    "advisor.py:_target_problems": "view", "advisor.py:duplicates": "view", "advisor.py:intake": "view",
+    "authorize.py:Prover.admin_ranges": "call", "bundle.py:older_words": "call",
+    "authorize.py:Prover.entries_for": "call", "authorize.py:_scope_networks": "call", "authorize.py:confirmation": "call",
+    "ci.py:_refusals": "call", "ci.py:_job": "guarded",
+    "cli.py:_authorize_record": "guarded", "cli.py:_authorize_check": "guarded",
+    "coverage.py:make": "guarded",
+    "estimate.py:_budgets": "batch", "estimate.py:lines": "batch",
+    "report.py:_scope": "guarded", "report.py:_not_tested": "guarded",
+    "rules/common.py:_targets": "call", "rules/common.py:_advisor_target": "call",
+    "sarif.py:_named": "call",
+    "scope.py:summary": "call", "scope.py:target_lines": "call", "scope.py:account_problem": "call", "scope.py:access_control_problem": "call",
+    "scope.py:_target_names": "call", "scope.py:_obtain_fault": "guarded", "scope.py:subjects_problem": "call",
+}
+
+
+def test_every_reader_of_targets_takes_an_empty_list(lab, keys):
+    import ipaddress
+
+    from knight import advisor, authorize, ci, ranges, report, sarif
+    from knight.rules import common
+
+    src = REPO / "src" / "knight"
+    reads = {}
+    for path in sorted(src.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for name, node in _targets_reads(tree):
+            reads.setdefault(f"{path.relative_to(src).as_posix()}:{name}", []).append((tree, node))
+    # A new reader fails here until it is named above with how it takes an empty list.
+    assert sorted(reads) == sorted(TARGETS_READERS)
+    for reader, how in TARGETS_READERS.items():
+        if how == "guarded":
+            assert all(_guarded(tree, node) for tree, node in reads[reader]), reader
+    verified = artifact_only(lab, keys)
+    assert verified["targets"] == []
+    host = "juice-shop.lab.test"
+    answers = {
+        "advisor.py:_forbidden": (advisor._forbidden(host, verified), "outside the scope"),
+        "advisor.py:_range_forbidden": (advisor._range_forbidden(ipaddress.ip_network("198.51.100.0/24"), verified),
+                                        "a range that reaches outside the scope"),
+        # Both hand the list to ranges.own and to nothing else: which listed ranges the scope's own targets meet.
+        "authorize.py:Prover.admin_ranges": (ranges.own(verified["targets"], ["10.0.0.0/8"]), []),
+        "bundle.py:older_words": (ranges.own(verified["targets"], ["10.0.0.0/8"]), []),
+        "authorize.py:Prover.entries_for": (authorize.Prover.entries_for(verified, host), []),
+        "authorize.py:_scope_networks": (authorize._scope_networks(verified), []),
+        "authorize.py:confirmation": ("security testing of  from" in authorize.confirmation(verified), True),
+        "ci.py:_refusals": (ci._refusals([], verified), []),
+        "rules/common.py:_targets": (common._targets(verified), ([], [])),
+        "rules/common.py:_advisor_target": (common._advisor_target(host, verified), "is outside the scope"),
+        "sarif.py:_named": (sarif._named(verified, host), None),
+        "scope.py:summary": ("; targets none; " in scope.summary(verified), True),
+        "scope.py:target_lines": (scope.target_lines(verified), []),
+        "scope.py:account_problem": (scope.account_problem(verified), None),
+        # One entry that names a host: the scope lists no target, so the host is not one of its targets.
+        "scope.py:access_control_problem": (scope.access_control_problem(verified | {"knowledge": {"level": "gray_box"},
+                                                                                     "access_control": [dict.fromkeys(scope.ACCESS_PRINTED, host)]}),
+                                            "access_control entry 1 names a target that is not one of the scope's targets; write its target as one of "
+                                            "them and sign the scope again"),
+        "scope.py:_target_names": (scope._target_names(verified), set()),
+        "scope.py:subjects_problem": (scope.subjects_problem(verified), None),
+    }
+    assert sorted(answers) == sorted(r for r, how in TARGETS_READERS.items() if how == "call")
+    for reader, (got, wanted) in answers.items():
+        assert got == wanted, reader
+    # The readers through a list of field names: the owner's record summary, the signing summary's printed values and the
+    # report's target side values (report._hidden through SCOPE_SIDE).
+    assert authorize.summary(verified)["targets"] == [] and isinstance(authorize.summary_bytes(verified), bytes)
+    assert ("targets", []) not in scope._printed(verified) and not [v for n, v in scope._printed(verified) if n == "targets"]
+    assert report._values_at(verified, "targets") == [] and ("targets", "host") in report.SCOPE_SIDE
+
+
+# Every check that holds for all of the scope's targets, which an empty list passes with nothing to check, and what it
+# answers then. The gate's are named by rule, or by set for a set of targets a rule counts to 0, and Knight's by the
+# function that reads the targets.
+ALL_OF_TARGETS = {
+    # The self_owned arm of authorized: every target must be a self-owned one, so an empty list passes it. A call
+    # target is still refused by target_in_scope, and the basis rule holds what an artifact call needs.
+    "policy/gate.rego:authorized": True,
+    # Every scope target must be ASCII: an empty list holds none to check, which is harmless.
+    "policy/gate.rego:scope_targets_ascii": True,
+    # Not any of the blocks built from the targets holds the range, so with none the range is refused.
+    "src/knight/advisor.py:_range_forbidden": "a range that reaches outside the scope",
+    # all() over a job's focus words, not over the targets, inside a function that reads them: unchanged.
+    "src/knight/ci.py:_refusals": [],
+    # all() over the names disguise_accepted lists, not over the targets, inside a function that reads them: unchanged.
+    "src/knight/scope.py:summary": "; targets none; ",
+    # Part 14's staging sets: each holds the scope targets that break a rule, and a rule that counts one to 0 holds
+    # every target to that rule. With no target each set is empty, so the count passes; every rule that counts one also
+    # reads target_in_scope, which an empty list fails, so no call is allowed through them.
+    "policy/gate.rego:unstaged_targets": [],
+    "policy/gate.rego:unstaged_address_targets": [],
+    "policy/gate.rego:unrecorded_targets": [],
+    # The IPv6 ranges wider than /48, which ipv6_targets_narrow counts to 0 on one line: empty with no target; the main
+    # path's checks, the one rule that reads ipv6_targets_narrow, read target_in_scope too.
+    "policy/gate.rego:v6_wide_targets": [],
+}
+
+# The rules that read `not R` for a rule R that holds only when some scope target does: one with a
+# `some ... in data.scope.targets` line, or one that reads such a rule, not under `not`, at any depth. With no target R
+# does not hold, so each such `not` holds with nothing checked. Each reader, and why that is safe:
+# - deny only adds reasons, and run_wide only makes a refusal run-wide;
+# - uncovered_special_row finds a special row no target covers, and the gate reads it as `not uncovered_special_row(a)`
+#   and as a deny reason, so with no target every row is uncovered and the answer is refused;
+# - needs_signature never allows (it tells `knight plan` a signature is missing), and it reads checks_but_approval,
+#   which reads target_in_scope, so with no target it never holds;
+# - callback_ok lets a callback call open a listener that no scope target covers: with no target nothing covers it,
+#   so the empty answer is the true one.
+# A new reader is judged before it joins this list.
+NEGATED_TARGET_READS = ("callback_ok", "deny", "needs_signature", "run_wide", "uncovered_special_row")
+
+TARGETS_ITERATED = r"\s*some\s+[\w, ]+\s+in\s+data\.scope\.targets\b"
+
+
+def _rego_positive_reads(line):
+    """The names a policy line reads as a check, not under `not`: a check line's first word, or the word after `if` in
+    a rule written on one line."""
+    names = set()
+    check = re.match(r"\t+(\w+)\b", line)
+    if check and check.group(1) not in ("not", "some", "every"):
+        names.add(check.group(1))
+    one = re.search(r"\bif\s+(\w+)\b", line)
+    if one and one.group(1) not in ("not", "some", "every") and line[:1].isalpha():
+        names.add(one.group(1))
+    return names
+
+
+def _rego_block(lines, at):
+    """The lines of the rule definition a line of a policy file is in: from the nearest line above it that starts a rule
+    at column 0 to its closing brace, or that line alone for a rule written on one line."""
+    start = next(i for i in range(at, -1, -1) if lines[i][:1].isalpha())
+    if not lines[start].endswith("{"):
+        return lines[start:start + 1]
+    end = next(i for i in range(start, len(lines)) if lines[i] == "}")
+    return lines[start:end + 1]
+
+
+def _rego_guarded(lines, at):
+    """Whether the definition holding line `at` reads target_in_scope, or, when it does not, every definition that reads
+    its rule as a check line does (one level up, as the main path reads ipv6_targets_narrow)."""
+    block = _rego_block(lines, at)
+    if "\ttarget_in_scope" in block:
+        return True
+    rule = re.match(r"\w+", block[0]).group(0)
+    readers = [_rego_block(lines, i) for i, line in enumerate(lines) if line == f"\t{rule}"]
+    return bool(readers) and all("\ttarget_in_scope" in reader for reader in readers)
+
+
+def _rego_rule(lines, at):
+    """The name of the rule a line of a policy file is in: the nearest line above it that starts a rule at column 0."""
+    for line in reversed(lines[:at]):
+        word = line.split(" ", 1)[0].split("(", 1)[0].split("[", 1)[0]
+        if word and line[0].isalpha() and word not in ("import", "package", "default") and not line.startswith("#"):
+            return word
+    return None
+
+
+@needs_opa
+def test_every_all_of_check_over_targets_is_listed_with_its_empty_answer(lab, keys, tmp_path):
+    import ipaddress
+
+    from knight import advisor, ci
+
+    found = set()
+    unguarded = []
+    negated_readers = set()
+    for path in sorted((REPO / "policy").glob("*.rego")):
+        if path.name.endswith("_test.rego"):
+            continue
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for at, line in enumerate(lines):
+            if re.match(r"\s*every\s+[\w, ]+\s+in\s+data\.scope\.targets\b", line):
+                found.add(f"policy/{path.name}:{_rego_rule(lines, at)}")
+        # A set over the scope's targets (`<set> contains e if { some e in data.scope.targets ... }`) that a rule counts
+        # to 0, in a body or on one line, either way round, is an all-of check too, named by the set; the rule that
+        # counts it, or every rule that reads that rule, must also read target_in_scope.
+        sets = set()
+        for at, line in enumerate(lines):
+            head = re.match(r"(\w+) contains \w+ if \{$", line)
+            if head and any(re.match(TARGETS_ITERATED, body) for body in _rego_block(lines, at)):
+                sets.add(head.group(1))
+        for at, line in enumerate(lines):
+            for named in re.findall(r"\bcount\((\w+)\)\s*==\s*0\b|\b0\s*==\s*count\((\w+)\)", line):
+                name = named[0] or named[1]
+                if name in sets:
+                    found.add(f"policy/{path.name}:{name}")
+                    if not _rego_guarded(lines, at):
+                        unguarded.append(f"policy/{path.name}:{at + 1}")
+        # `not R` for a rule R that holds only when some target does holds with no target: each rule that reads one is
+        # listed. R is found at any depth: a rule that iterates the targets, then every rule that reads one, not under
+        # `not`, until nothing more joins.
+        iterating = {_rego_rule(lines, at + 1) for at, line in enumerate(lines) if re.match(TARGETS_ITERATED, line)}
+        while True:
+            more = {_rego_rule(lines, at + 1) for at, line in enumerate(lines) if _rego_positive_reads(line) & iterating}
+            if more <= iterating:
+                break
+            iterating |= more
+        for at, line in enumerate(lines):
+            negated = re.match(r"\s*not\s+(\w+)", line) or re.search(r"\bif\s+not\s+(\w+)", line)
+            if negated and negated.group(1) in iterating:
+                negated_readers.add(_rego_rule(lines, at + 1))
+    assert unguarded == []
+    assert sorted(negated_readers) == sorted(NEGATED_TARGET_READS)
+    src = REPO / "src" / "knight"
+    for path in sorted(src.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        readers = {name for name, _node in _targets_reads(tree)}
+        for fn in ast.walk(tree):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or not any(r.split(".")[-1] == fn.name for r in readers):
+                continue
+            for node in ast.walk(fn):
+                every = isinstance(node, ast.Call) and getattr(node.func, "id", None) == "all"
+                none = (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not) and isinstance(node.operand, ast.Call)
+                        and getattr(node.operand.func, "id", None) == "any")
+                if every or none:
+                    found.add(f"src/knight/{path.relative_to(src).as_posix()}:{fn.name}")
+    assert sorted(found) == sorted(ALL_OF_TARGETS)
+    verified = artifact_only(lab, keys)
+    # The gate's, asked of OPA with the verified artifact-only scope as data.scope: each rule and each set by its name.
+    data = tmp_path / "data.json"
+    data.write_text(json.dumps({"scope": verified}))
+    for key, wanted in ALL_OF_TARGETS.items():
+        if not key.startswith("policy/gate.rego:"):
+            continue
+        rule = key.split(":", 1)[1]
+        out = subprocess.run(opa.argv("eval", "--format", "json", "--data", str(REPO / "policy" / "gate.rego"), "--data", str(data),
+                                      f"data.knight.gate.{rule}"), capture_output=True, check=True, env={}, timeout=60).stdout
+        got = json.loads(out)["result"][0]["expressions"][0]["value"]
+        assert got == wanted and type(got) is type(wanted), rule
+    assert advisor._range_forbidden(ipaddress.ip_network("198.51.100.0/24"), verified) == ALL_OF_TARGETS["src/knight/advisor.py:_range_forbidden"]
+    assert ci._refusals([], verified) == ALL_OF_TARGETS["src/knight/ci.py:_refusals"]
+    assert ALL_OF_TARGETS["src/knight/scope.py:summary"] in scope.summary(verified)
+
+
+def test_the_signing_summary_shows_the_artifacts_block():
+    part = (f"artifacts '{'ab' * 32}' (name 'router-fw.bin', kind firmware, basis lab, classes [analyze] by default, "
+            "added '2026-12-01', provenance 'copied from the lab router update page', author tester), "
+            f"'{'cd' * 32}' (name 'probe.elf', kind binary, basis self_owned, classes [analyze, verify], "
+            "added '2026-12-01', provenance 'copied from the lab router update page', author tool)")
+    shown = scope.summary(SUMMARY_BASE | {"artifacts": [ARTIFACT, ARTIFACT_TOOL]})
+    assert f"; {part}; authorization none" in shown, shown
+    assert shown.replace(f"; {part}", "") == SUMMARY_BEFORE
+    # A word the block does not know shows quoted, an empty block as none, and a scope without the block shows no part.
+    odd = scope.summary(SUMMARY_BASE | {"artifacts": [ARTIFACT | {"basis": "client_letter", "kind": "rom", "author": "x"}]})
+    assert "kind 'rom', basis client_letter," in odd and "author 'x')" in odd
+    assert "; artifacts none; " in scope.summary(SUMMARY_BASE | {"artifacts": []})
+    assert scope.summary(SUMMARY_BASE) == SUMMARY_BEFORE
+    # The words are the schema's, and the part prints every key an entry may hold.
+    entry = json.loads((REPO / "config/schemas" / "scope.schema.json").read_text())["$defs"]["artifact"]["properties"]
+    assert (tuple(entry["kind"]["enum"]), tuple(entry["basis"]["enum"]), tuple(entry["author"]["enum"])) == (
+        scope.ARTIFACT_KINDS, scope.ARTIFACT_BASES, scope.ARTIFACT_AUTHORS)
+    assert tuple(entry["classes_allowed"]["items"]["enum"]) == scope.ARTIFACT_CLASSES and tuple(entry) == scope.ARTIFACT_PRINTED
+    # Every value the part prints is one the separator check reads.
+    for key in scope.ARTIFACT_PRINTED:
+        held = scope.separator_problem(SUMMARY_BASE | {"artifacts": [ARTIFACT_TOOL | {key: "a; b"}]})
+        assert held is not None and held.startswith(f"artifacts.{key} holds a semicolon followed by a space"), key

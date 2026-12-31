@@ -45,6 +45,7 @@ import functools
 import http.client
 import json
 import os
+import posixpath
 import re
 import shutil
 import stat
@@ -53,7 +54,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Hashable, Iterator
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -69,17 +70,17 @@ FORMAT = "knight-trust/1"
 TABLE = "trust.yaml"
 KEYS = "keys"
 # What an upstream signs. Order is the order error messages list them in.
-TRUST_KINDS = ("openpgp", "gosumdb", "registry_digest", "pypi_hash", "sigstore", "none")
+TRUST_KINDS = ("openpgp", "gosumdb", "registry_digest", "pypi_hash", "npm_lock", "sigstore", "none")
 # Kinds whose signature Knight does not check, so a version is checked against a second source (GA-305a PR2).
 # Sigstore is one until a verifier is approved (plan, Stop and ask 5).
-NEEDS_SECOND_SOURCE = frozenset({"registry_digest", "pypi_hash", "sigstore", "none"})
+NEEDS_SECOND_SOURCE = frozenset({"registry_digest", "pypi_hash", "npm_lock", "sigstore", "none"})
 # Kinds that pin a key file.
 KEYED = frozenset({"openpgp"})
 # Kinds whose identity is empty: the lock's own hashes are what Knight checks.
-NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "none"})
+NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "npm_lock", "none"})
 # The tools knight tools install and the daily scan (scripts/tool_freshness.py) take with no pinned signer identity,
-# named as config/supply/trust.yaml names them: ZAP, the Scrapling crawler, garak, mcp-scan (Snyk Agent Scan) and
-# pyrit (PyRIT). Each installs from its build folder once the consented lock agrees with the pins the folder builds
+# named as config/supply/trust.yaml names them: ZAP, the Scrapling crawler, garak, mcp-scan (Snyk Agent Scan), pyrit
+# (PyRIT) among them, each with its reason below. Each installs from its build folder once the consented lock agrees with the pins the folder builds
 # from (`pin_problems`): ZAP's base image digest, which the Docker build pulls by, and the wheel hashes of Scrapling,
 # garak, Snyk Agent Scan and PyRIT, which pip checks, with the PyTorch CPU wheels containers/garak/requirements.txt names by
 # address and hash. Any other tool with no identity is refused, and a listed tool that has an identity is fetched and
@@ -134,16 +135,71 @@ NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "none"})
 # environment pypi), checked on 2026-12-22, which Knight has no Sigstore verifier to check. Its control is the
 # hash-locked containers/stealth/requirements.txt, installed with --require-hashes --only-binary=:all:, and the base image's
 # digest. It leaves this set with playwright, once Knight checks a PyPI attestation.
+# re-identify is held by ORDERED because nothing LIEF 1.0.0 publishes
+# signs a wheel, checked on 2026-12-06: PyPI's provenance address answered 404 for the cp312-abi3 manylinux x86_64 and
+# aarch64 wheels its image installs, GitHub holds no artifact attestation for them, and LIEF's 1.0.0 release carries no
+# signature or checksum file. LIEF signs its source alone: the tag 1.0.0 is OpenPGP signed by the key with fingerprint
+# 15E3463748FE6F81D8EEB0CE1CD1ECEDEF86C95E, and that signature covers no wheel. Its control is the hash-locked
+# containers/re-identify/requirements.txt, which pip --require-hashes checks the same way, and its base pinned by digest. Read again
+# on 2026-12-22: both wheels answer 404 still, PyPI lists provenance for none of the 77 files of LIEF 1.0.0,
+# LIEF declares no dependency and the image holds no capa, so those two wheels are all it installs and both are unsigned.
+# re-identify leaves that list once PyPI attests a LIEF release Knight pins, or once Knight builds LIEF from the signed
+# tag and checks the tag's signature.
+# ghidra is held by ORDERED because Ghidra signs no release: its 12.2 release holds
+# one zip and no signature, checked on 2026-12-22 on the release page, and GitHub holds no artifact attestation for
+# the zip. Its build also takes Gradle 9.9.4, whose release carries an OpenPGP signature beside the zip, by the key with
+# fingerprint EA96F38569C044AAEF7FCF732887F479B0B9771A (https://gradle.org/keys/), so Gradle is not what that line
+# is for: the image's build checks it with gpgv against that key before anything opens the zip. It passes as
+# verify_openpgp does, REFUSING_STATUS included, so a revoked or expired key stops the build. A trust row holds one
+# signer for the whole tool, and Ghidra has none. The build also takes guava 33.7.2 from Maven Central, in place of the 32.1.3 inside
+# Ghidra's zip, which has a published hole; the signature beside it is not checked. Its control is containers/ghidra/tool.lock, which pins both zips, the
+# signature and guava by SHA-256 and size, and containers/ghidra/Dockerfile, which fetches each by an ADD --checksum line the Docker build
+# checks (`_checked_adds`) and fetches nothing else at build and nothing at run time. The second place to compare each
+# hash is the SHA-256 in Ghidra's release notes and the .sha256 files Gradle and Maven Central publish. ghidra leaves that list in the
+# commit that pins a release Ghidra signs in a form Knight checks.
+# rea is held by ORDERED for another reason: npm attests its release with Sigstore, and Knight has no verifier for that. The signed
+# statement for rea-agents 7.2.0 names REA's repository, its commit and the SHA-512 npm gives, read on 2026-12-27; the signature on
+# it was not checked. Its control is containers/rea/package-lock.json, which pins every package of its tree by the npm registry's
+# address and its SHA-512 (`_npm_tree`), installed by one npm step of one exact form that runs no package's script (`_npm_runs`),
+# and containers/rea/tool.lock, which pins REA's own package by that SHA-512 and the four files Ghidra's build takes as
+# containers/ghidra/tool.lock does. rea leaves that list in the commit that pins its signer, once Knight has a Sigstore verifier.
+# None of the three is on this set: ORDERED holds each by its fingerprint, by the maintainer's order of 2026-12-27.
 NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic", "playwright", "smugglex",
                                 "proxy", "stealth"})
 # The statuses the gate lets run (policy/gate.rego `runnable`, held equal by a test); a tool of either installs.
 RUNNABLE = frozenset({"current", "deprecated"})
-# The proposed tools the install takes all the same, each with the day of the maintainer's yes, the maintainer's own words, and where
-# they stand. Nobody else's word puts a name here. The install and the daily freshness scan look at
+# The proposed tools the install takes all the same, each with the day of the maintainer's yes, its words or the order it stands on, and
+# where that stands. Nobody else's word puts a name here. The install and the daily freshness scan look at
 # the whole line and not at the name alone (`agreed_problem`), so a proposed tool with no line, or with one that lacks a
 # part, is refused; scripts/check_repo.py refuses such a line too, and one for a tool that is proposed no longer. The gate
-# refuses every call of a proposed tool all the same. No proposed tool has a yes today, so the list is empty.
-PROPOSED_AGREED: dict[str, tuple[str, str, str]] = {}
+# refuses every call of a proposed tool all the same. Ghidra, REA and re-identify
+# stand here until each has been measured on knight-re and turns current: the measuring needs the image. A tool with a line here is
+# still left out of the install unless a person asks for it by name (`left_out`).
+PROPOSED_AGREED: dict[str, tuple[str, str, str]] = {
+    tool: ("2026-12-27", "the maintainer's order to turn on every tool", "supply.ORDER") for tool in ("ghidra", "rea", "re-identify")}
+# The tools with no signer Knight can check that install all the same by the maintainer's order of 2026-12-27, each with its
+# fingerprint: every hash its committed lock names and every package its folder's requirements files name, or all its package-lock.json says, each with its version and
+# hashes (`fingerprint`). A line opens its tool for those files of upstream's
+# alone; Knight's own beside them, the Dockerfile above all, move the image's build hash. A lock or a package that is another disagrees with it
+# (`pin_problems`), so the screen, the install and the daily freshness scan refuse the tool until a person writes the new line here.
+# The base images are held by their digests in the Dockerfile, as any tool's are. It opens nothing else: the tool's status, its class, its signature before an attack, the
+# cooldown and every pin of its build folder hold as they do for any tool.
+ORDER = "by the maintainer's order of 2026-12-27 to turn on every tool"
+ORDERED: dict[str, str] = {
+    "ghidra": ("2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67, "
+               "7a07590a1bf2663451b3d2b06423fc5e2a88fb292e736b820808767696d07c65, "
+               "b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b, "
+               "b530942257fb935f8b2cfaa5f8eb5bd59c555fd8e8d01b8ce98912e077ea606c"),
+    "rea": ("2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67, "
+            "7a07590a1bf2663451b3d2b06423fc5e2a88fb292e736b820808767696d07c65, "
+            "b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b, "
+            "b530942257fb935f8b2cfaa5f8eb5bd59c555fd8e8d01b8ce98912e077ea606c, "
+            "sha512-cI5q3PhNHIhvpKtY3tqkIDcdfo79S2gcM3xtzzkkz1YYqEyfk7uvu20niLCqvMqyS4Eel03cEfxzg3xj8Ku4pg==, "
+            "npm:3b3b4da88e5bac5ca1afc795bc731b5ecd287ef720c1a30f7633a4c1646f4ece"),
+    "re-identify": ("41ff868f5328fc8e5237a9e1f4718590e0ee9180c1422b3e4948b7116ba4517c, "
+                    "a9e4b9e165bde0163624e159c8c7a096e3d6f671371c70d008baac7ac1f04f0d, "
+                    "packages:00d61e5ca275ffeb9f42cc1026288a7e3f1bc73430e2a474953d4c02f45cce7f"),
+}
 # What the tools chain's tool_installed entry for such a tool says, under "exempt".
 EXEMPT_BY_NAME = "no signer identity, exempt by name"
 # What the consent screen says after the tool's name of why it installs with no signer identity, as its trust row
@@ -438,8 +494,12 @@ LOCK_KEYS = ("format", "tool", "version", "tier", "artifacts", "signer", "signat
 FILE_KEYS = frozenset({"name", "url", "sha256", "size"})
 MODULE_KEYS = frozenset({"name", "path", "version", "h1"})
 IMAGE_KEYS = frozenset({"name", "ref"})
+# An npm package, named by the SHA-512 npm itself checks and the folder's package-lock.json repeats. It takes no SHA-256: no
+# step of the build would check one, and the consent screen would show it as checked.
+PACKAGE_KEYS = frozenset({"name", "url", "integrity"})
+# `package`: one npm package, the tool's own, and beside it any file the build fetches by a checked ADD line.
 ARTIFACT_SHAPE = {"openpgp": "file", "gosumdb": "module", "registry_digest": "image", "pypi_hash": "file",
-                  "sigstore": "file", "none": "file"}
+                  "npm_lock": "package", "sigstore": "file", "none": "file"}
 # A build folder's name, as images.FOLDER reads it.
 FOLDER = re.compile(r"[a-z0-9_-]+")
 VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}")
@@ -451,6 +511,12 @@ MODULE_VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+in
 H1 = re.compile(r"h1:[A-Za-z0-9+/]{43}=")
 IMAGE_REF = re.compile(r"(?P<name>[a-z0-9][a-z0-9._/-]*(?::[0-9]+)?/[a-z0-9._/-]+):(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})"
                        r"@sha256:[0-9a-f]{64}")
+# An npm package's name, scoped or not, and the address and hash npm's own lock gives it: the public registry's address of
+# one version's tarball, and one SHA-512 in base64.
+NPM_HOST = "registry.npmjs.org"
+NPM_NAME = r"(?:@[a-z0-9~-][a-z0-9._~-]*/)?[A-Za-z0-9~-][A-Za-z0-9._~-]*"
+NPM_TARBALL = re.compile(rf"https://{re.escape(NPM_HOST)}/(?P<package>{NPM_NAME})/-/(?P<file>[A-Za-z0-9._~-]+)\.tgz")
+NPM_INTEGRITY = re.compile(r"sha512-[A-Za-z0-9+/]{86}==")
 WHEEL = re.compile(r"(?P<dist>[A-Za-z0-9_.]+)-(?P<version>[^-]+)-.+\.whl")
 DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 # The largest artifact a lock may name, four gibibytes.
@@ -618,9 +684,14 @@ def _artifact(index: int, artifact: object, shape: str | None, names: set[str]) 
         return _file_artifact(at, artifact) if keys == FILE_KEYS else [f"{at} must hold exactly {', '.join(sorted(FILE_KEYS))}"]
     if shape == "module" or shape is None and keys == MODULE_KEYS:
         return _module_artifact(at, artifact) if keys == MODULE_KEYS else [f"{at} must hold exactly {', '.join(sorted(MODULE_KEYS))}"]
+    if shape == "package" or shape is None and keys == PACKAGE_KEYS:
+        if keys == PACKAGE_KEYS:
+            return _package_artifact(at, artifact)
+        return _file_artifact(at, artifact) if keys == FILE_KEYS else [
+            f"{at} must hold exactly {', '.join(sorted(PACKAGE_KEYS))}, or for a file {', '.join(sorted(FILE_KEYS))}"]
     if shape == "image" or shape is None and keys == IMAGE_KEYS:
         return _image_artifact(at, artifact) if keys == IMAGE_KEYS else [f"{at} must hold exactly {', '.join(sorted(IMAGE_KEYS))}"]
-    return [f"{at} must be a file, a module or an image"]
+    return [f"{at} must be a file, a module, an npm package or an image"]
 
 
 def _file_artifact(at: str, artifact: dict[str, Any]) -> list[str]:
@@ -651,6 +722,18 @@ def _module_artifact(at: str, artifact: dict[str, Any]) -> list[str]:
         found.append(f"{at}: version must be a Go module version, v<major>.<minor>.<patch>")
     if not isinstance(artifact["h1"], str) or not H1.fullmatch(artifact["h1"]):
         found.append(f"{at}: h1 must be the module's go.sum hash, h1:<base64 SHA-256>")
+    return found
+
+
+def _package_artifact(at: str, artifact: dict[str, Any]) -> list[str]:
+    found = []
+    match = NPM_TARBALL.fullmatch(artifact["url"]) if isinstance(artifact["url"], str) else None
+    if match is None:
+        found.append(f"{at}: url {artifact['url']!r} must be https://{NPM_HOST}/<package>/-/<file>.tgz")
+    elif match["package"] != artifact["name"]:
+        found.append(f"{at}: name must be the npm package its url names, {match['package']}")
+    if not isinstance(artifact["integrity"], str) or not NPM_INTEGRITY.fullmatch(artifact["integrity"]):
+        found.append(f"{at}: integrity must be one SHA-512 as npm writes it, sha512-<base64>")
     return found
 
 
@@ -735,6 +818,13 @@ def lock_problems(root: Path | None = None, today: datetime.date | None = None) 
         found.extend(pin_problems(packed.tree(repo, layout.place(name)), entry, rows[tool]))
         if today is not None and (early := cooldown(entry, rows[tool], today)) is not None:
             found.append(f"{layout.place(name)}/{LOCK}: {early}")
+        # An installed Knight reads the package dates from its archive. An archive that cannot be read is listed here as a
+        # problem, as pin_problems lists one.
+        try:
+            if today is not None and (early := npm_cooldown(packed.tree(repo, layout.place(name)), rows[tool], today)) is not None:
+                found.append(f"{layout.place(name)}/{NPM_DATES}: {early}")
+        except packed.PackedError as exc:
+            found.append(f"{layout.place(name)}/{NPM_DATES}: {exc}")
     # The build folders with no lock of their own, Knight's own tools and a tool's second image, are read by the same words.
     for name in layout.holding(repo):
         if name not in locked:
@@ -757,7 +847,10 @@ def pin_problems(path: packed.Tree, entry: dict[str, Any], row: TrustRow) -> lis
     from is pinned by digest (`_digest_bases`), the build fetches nothing of its own and runs no here-document
     (`_fetches`), and for pypi_hash the whole dependency tree installs through pip --require-hashes from a
     requirements.txt that pins every requirement by version and hash, or a wheel by address on a host of the row
-    (`_hashed_tree`). Whatever the kind, the Dockerfile holds nothing these checks would pass over (`unread_words`). These checks read the common forms of each instruction; they guard
+    (`_hashed_tree`). For npm_lock the whole tree is what package-lock.json names, every package from the npm registry by
+    one SHA-512 (`_npm_tree`), installed by one networked step in one exact form (`_npm_runs`), and every other file comes by a
+    checked ADD, as for none.
+    Whatever the kind, the Dockerfile holds nothing these checks would pass over (`unread_words`). These checks read the common forms of each instruction; they guard
     against drift, and review of the repository stays the control against a writer of the checkout.
     """
     shown = f"{layout.place(path.name)}/{LOCK}"
@@ -778,6 +871,8 @@ def pin_problems(path: packed.Tree, entry: dict[str, Any], row: TrustRow) -> lis
             found.append(f"{shown}: {match['host']} is not one of the hosts {row.tool}'s trust row names "
                          f"({', '.join(row.hosts) or 'none'})")
     try:
+        if row.tool in ORDERED and not row.identity and (held := fingerprint(path, entry)) != ORDERED[row.tool]:
+            found.append(f"{shown}: its fingerprint is {held}, and supply.ORDERED holds {row.tool} by {ORDERED[row.tool] or 'none'}")
         if row.kind == "openpgp":
             found.extend(_copied(path, shown, entry) + _file_versions(shown, entry))
         elif row.kind == "gosumdb":
@@ -786,6 +881,9 @@ def pin_problems(path: packed.Tree, entry: dict[str, Any], row: TrustRow) -> lis
             found.extend(_bases(path, shown, entry) + _digest_bases(path) + _fetches(path))
         elif row.kind == "pypi_hash":
             found.extend(_wheels(path, shown, entry) + _hashed_tree(path, row.hosts) + _digest_bases(path) + _fetches(path))
+        elif row.kind == "npm_lock":
+            found.extend(_npm_tree(path, shown, entry, row.hosts) + _npm_runs(path) + _checked_adds(path, shown, entry)
+                         + _digest_bases(path) + _fetches(path, adds_checked=True))
         elif row.kind == "none":
             found.extend(_checked_adds(path, shown, entry) + _sealed_runs(path) + _digest_bases(path)
                          + _fetches(path, adds_checked=True))
@@ -1093,12 +1191,14 @@ PARSER_DIRECTIVE = re.compile(r"#\s*(syntax|escape|check)\s*=", re.IGNORECASE)
 SEALED_RUN = re.compile(r"RUN --network=none (?!--)\S.*")
 
 
-def _sealed_runs(path: packed.Tree) -> list[str]:
+def _sealed_runs(path: packed.Tree, networked: str | None = None) -> list[str]:
     """A build of a tool whose upstream signs nothing cannot fetch from a RUN step at all, rather than by a list of
     programs it must not name: every RUN line of the Dockerfile at `path` starts `RUN --network=none` and takes no other
     flag. No line is a parser directive, and no line ends in a backslash, since Docker drops a comment or an empty line
     inside a continued instruction and runs the next line as part of it, which `_logical_lines` would read as a new
-    one."""
+    one. `networked` is the one line that may use the network, whole, for a
+    kind that has such a step (npm_lock), whose own check holds it letter for letter (`_npm_runs`)."""
+    by = "its checked ADD lines" if networked is None else f"its checked ADD lines and the one step `{networked}`"
     found = []
     raw = (path / "Dockerfile").read_text(encoding="utf-8").splitlines()
     for number, line in enumerate(raw, start=1):
@@ -1109,10 +1209,347 @@ def _sealed_runs(path: packed.Tree) -> list[str]:
             found.append(f"{layout.place(path.name)}/Dockerfile:{number}: a continued line; a tool whose upstream signs nothing writes "
                          "each instruction on one line, so the check reads what Docker runs")
     for line in _logical_lines("\n".join(raw)):
-        if line.split(" ")[0].upper() == "RUN" and not SEALED_RUN.fullmatch(line):
+        if line.split(" ")[0].upper() == "RUN" and line != networked and not SEALED_RUN.fullmatch(line):
             found.append(f"{layout.place(path.name)}/Dockerfile: a RUN without --network=none as its one flag; a tool whose upstream "
-                         f"signs nothing fetches only by its checked ADD lines: {line}")
+                         f"signs nothing fetches only by {by}: {line}")
     return found
+
+
+# An npm tool (kind npm_lock) reaches the network in one step, in this one form: `npm ci` installs exactly what
+# package-lock.json names and refuses a package.json that asks for anything else; no package's install script runs; and the
+# packages the tool does not need are left out. `npm install` resolves versions of its own, so it is not this form. This is
+# the one place a build of a tool with no signer identity may use the network in a RUN. containers/rea is the one folder that uses
+# it, by the maintainer's order of 2026-12-27; a second needs a word of its own.
+NPM_CI = "RUN npm ci --ignore-scripts --omit=dev --omit=optional --no-audit --no-fund"
+NPM_COPY = "COPY package.json package-lock.json ./"
+# Where the tree is installed: one folder of its own under /opt, so never a folder npm or the system reads.
+NPM_WORKDIR = re.compile(r"WORKDIR /opt/[a-z0-9][a-z0-9._-]*")
+# A program that installs packages or runs their scripts, wherever its name stands in a RUN: pnpm and npm-cli.js hold npm's.
+NPM_PROGRAM = re.compile(r"npm|npx|node-gyp|corepack|yarn", re.IGNORECASE)
+# Files npm reads its settings or its tree from in place of package-lock.json: a .npmrc can name another registry and turn
+# scripts on, and npm-shrinkwrap.json wins over package-lock.json.
+NPM_FILES_REFUSED = (".npmrc", "npm-shrinkwrap.json")
+# The folder's own record of the day each package of its tree came out: by the package's place in package-lock.json, its version and
+# that version's day, so a package that moves up does not keep the day of the one before it.
+NPM_DATES = "package-dates.json"
+NPM_PACKAGE_JSON = frozenset({"name", "version", "private", "dependencies"})
+NPM_LOCK_KEYS = frozenset({"name", "version", "lockfileVersion", "requires", "packages"})
+NPM_ROOT_KEYS = frozenset({"name", "version", "dependencies"})
+# What an entry of the tree may say. hasShrinkwrap and _hasShrinkwrap are not here: with either, npm unpacks the package, reads
+# the lock inside it and installs by that one in place of ours, after it has compared ours. inBundle and
+# bundleDependencies say a package comes inside another's tarball and not by its own hash. Whoever makes the folder takes the
+# mark out of the file npm writes, and the folder's README says so.
+NPM_ENTRY_KEYS = frozenset({"name", "version", "resolved", "integrity", "license", "engines", "bin", "os", "cpu", "libc", "funding", "deprecated",
+                            "dependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta", "dev", "optional",
+                            "devOptional", "peer", "hasInstallScript"})
+# Where npm puts a package of the tree, as package-lock.json names it: node_modules/<name>, or that below another package's.
+NPM_PLACE = re.compile(rf"(?:node_modules/{NPM_NAME}/)*node_modules/(?P<package>{NPM_NAME})")
+# The keys under which an entry asks for other packages, and all a request may say: a plain range of versions, or npm:name@range, an
+# alias. npm reads a tag, a file, a repository or an address there too.
+NPM_ASKS = ("dependencies", "optionalDependencies", "peerDependencies")
+_NPM_PART = r"(?:[0-9]+|[xX*])"
+_NPM_VERSION = rf"(?:(?:[~^]|[<>]=?|=) ?)?v?{_NPM_PART}(?:\.{_NPM_PART}){{0,2}}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
+_NPM_SET = rf"{_NPM_VERSION}(?:(?: - | ){_NPM_VERSION})*"
+# By one of these ends npm takes the whole request for a file, whatever stands before it.
+NPM_RANGE = re.compile(rf"(?!.*\.(?i:tgz|tar\.gz|tar)\Z){_NPM_SET}(?: ?\|\| ?{_NPM_SET})*")
+NPM_ALIAS = re.compile(rf"npm:(?P<package>{NPM_NAME})@(?P<range>.+)")
+
+
+class _NpmStage:
+    """A stage of an npm tool's Dockerfile so far: its working folder, None while nothing here says it; the places the tree npm
+    checked stands in; and where anything else landed, with its line and whether it may be a whole folder."""
+
+    def __init__(self, base: _NpmStage | None = None) -> None:
+        self.here: str | None = base.here if base else None
+        self.trees: set[str] = set(base.trees) if base else set()
+        self.landed: list[tuple[str, bool, str]] = list(base.landed) if base else []
+
+
+def _within(path: str, place: str) -> bool:
+    return path == place or path.startswith(place.rstrip("/") + "/")
+
+
+def _npm_places(shown: str, lines: list[str], step: int) -> list[str]:
+    """Where the files of an npm tool's build may land, `step` the npm step's place in `lines`. A file of the folder
+    lands under /opt/knight alone, the two files npm reads aside, and nothing else lands there; what a stage takes from under or
+    above another's /opt/knight goes to /opt/knight too. Nothing but the tree itself lands on, in or above a place the tree
+    stands in, in any stage and in any order. So that each place can be read, no COPY, ADD or WORKDIR holds a variable, no line
+    with --from holds a pattern, and a relative place follows a WORKDIR of the file's own, since an image may set one that
+    nothing here reads. A sealed step that copies or unpacks a file is not read, and review stays the control there."""
+    found: list[str] = []
+    stages: dict[str, _NpmStage] = {}
+    now, count, own_stage = _NpmStage(), 0, max((n for n in range(step) if FROM_LINE.fullmatch(lines[n])), default=0)
+
+    def at(place: str) -> str | None:
+        return None if now.here is None and not place.startswith("/") else posixpath.normpath(posixpath.join(now.here or "/", place))
+
+    for number, line in enumerate(lines):
+        words = line.split(" ")
+        if base := FROM_LINE.fullmatch(line):
+            now = _NpmStage(stages.get(base["ref"].lower()))
+            stages[str(count)] = stages[(base["stage"] or str(count)).lower()] = now
+            count += 1
+        elif words[0] == "WORKDIR":
+            now.here = None if "$" in line else at(" ".join(words[1:]))
+        elif number == step and now.here is not None:
+            now.trees.add(now.here)
+        elif words[0] in ("COPY", "ADD") and not (line == NPM_COPY and own_stage < number < step):
+            flags = [word for word in words[1:] if word.startswith("--")]
+            args = _exec_form("RUN" + line[len(words[0]):]) or [word for word in words[1:] if not word.startswith("--")]
+            taken = next((flag.removeprefix("--from=").lower() for flag in flags if flag.startswith("--from=")), None)
+            into = at(args[-1]) if len(args) > 1 else None
+            if into is None or "$" in line or any(flag.split("=")[0] == "--parents" for flag in flags) or taken is not None and any(mark in line for mark in "*?["):
+                found.append(f"{shown}: where this lands cannot be read; an npm tool's build writes out each file and place, relative to no "
+                             f"folder but a WORKDIR of its own: {line}")
+                continue
+            stage = stages.get(taken) if taken is not None else None
+            for source in args[:-1]:
+                path = posixpath.normpath(posixpath.join("/", source))
+                lands = posixpath.join(into, posixpath.basename(path)) if args[-1].endswith("/") and taken is None else into
+                mine = "://" not in source if taken is None else stage is not None and (_within(path, "/opt/knight") or _within("/opt/knight", path))
+                if mine != _within(lands, "/opt/knight"):
+                    found.append(f"{shown}: a file of the folder lands under /opt/knight alone, and nothing else does: {line}")
+                # The tree, or a part of it, moves on with its place.
+                trees = stage.trees if stage is not None else set()
+                moved = {posixpath.normpath(posixpath.join(into, posixpath.relpath(tree, path))) for tree in trees if _within(tree, path)}
+                moved |= {into} if any(_within(path, tree) for tree in trees) else set()
+                now.trees |= moved
+                if not moved:
+                    now.landed.append((lands, taken is not None, line))
+    # The last stage holds what the ones it starts from hold, so a line is said once.
+    laid = [line for stage in stages.values() for lands, whole, line in stage.landed for tree in stage.trees if _within(lands, tree) or whole and _within(tree, lands)]
+    return found + [f"{shown}: lands on the tree npm checked: {line}" for line in dict.fromkeys(laid)]
+
+
+def _under(path: packed.Tree) -> list[tuple[str, ...]]:
+    """Every file and folder below a build folder, by the parts of its path there, in order: the same for a clone's folder and for the
+    one an installed Knight holds in its archive, which names files alone."""
+    if isinstance(path, packed.Packed):
+        return sorted({parts[:n] for parts in path.files() for n in range(1, len(parts) + 1)})
+    return sorted(file.relative_to(path).parts for file in path.rglob("*"))
+
+
+def _npm_runs(path: packed.Tree) -> list[str]:
+    """An npm tool's build gives the network to one step alone: exactly one `NPM_CI`, every other RUN sealed
+    (`_sealed_runs`) and naming no `NPM_PROGRAM`, since a sealed `npm rebuild` runs the very scripts the one step held back. Up to that step its stage holds an image pinned by digest, one WORKDIR of its own under /opt and `NPM_COPY`,
+    and nothing else: an ENV, a copied file or a step before it could move the registry or turn install scripts on, and an
+    earlier stage could carry any of them in. After it nothing lands on the tree npm checked (`_npm_places`).
+
+    What the pinned base itself sets, an ENV or an npmrc of its own, is not read: its digest fixes it, and whoever pins it
+    looks. A script of the folder that a sealed step runs could still change the tree, so review stays the control."""
+    shown = f"{layout.place(path.name)}/Dockerfile"
+    found = _sealed_runs(path, NPM_CI)
+    lines = [line for line in _logical_lines((path / "Dockerfile").read_text(encoding="utf-8")) if line and not line.startswith("#")]
+    steps = [number for number, line in enumerate(lines) if line == NPM_CI]
+    if len(steps) != 1:
+        found.append(f"{shown}: holds {len(steps)} `{NPM_CI}` lines; an npm tool installs once, what package-lock.json names, and "
+                     "nothing else it runs reaches the network")
+        return found
+    if (path / "Dockerfile").read_bytes().split(b"\n").count(NPM_CI.encode()) != 1:
+        found.append(f"{shown}: the npm step must be `{NPM_CI}` letter for letter, on a line of its own")
+    found.extend(f"{shown}: a RUN beside the npm step names {match[0]}, which could run the scripts that step holds back or add a package: {line}"
+                 for number, line in enumerate(lines) if number != steps[0] and line.split(" ")[0].upper() == "RUN" and (match := NPM_PROGRAM.search(line)))
+    found.extend(_npm_places(shown, lines, steps[0]))
+    start = max((n for n in range(steps[0]) if FROM_LINE.fullmatch(lines[n])), default=0)
+    stage = lines[start:steps[0]]
+    base = FROM_LINE.fullmatch(stage[0]) if stage else None
+    if base is None or not DIGEST_REF.fullmatch(base["ref"]):
+        found.append(f"{shown}: the npm step's stage does not start from an image pinned by digest; a stage built on an earlier "
+                     f"one takes on settings this check does not read: {stage[0] if stage else ''}")
+    if stage[1:].count(NPM_COPY) != 1:
+        found.append(f"{shown}: holds {stage[1:].count(NPM_COPY)} `{NPM_COPY}` lines before the npm step in its stage, and must hold one")
+    if sum(NPM_WORKDIR.fullmatch(line) is not None for line in stage[1:]) != 1:
+        found.append(f"{shown}: the npm step's stage names one WORKDIR before the step, a folder of its own right under /opt")
+    found.extend(f"{shown}: before the npm step its stage holds a line that could move what npm reads; it holds only that WORKDIR and "
+                 f"`{NPM_COPY}`: {line}" for line in stage[1:] if line != NPM_COPY and not NPM_WORKDIR.fullmatch(line))
+    return found
+
+
+def _npm_json(path: packed.Tree, found: list[str]) -> dict[str, Any]:
+    """The JSON object in the folder's file at `path`, or {} with the problem added to `found`, an empty object among
+    them, since a caller reads {} as told of. A name given twice is refused, since npm takes one of the two and a reader may see the other."""
+    shown = f"{layout.place(path.parent.name)}/{path.name}"
+    try:
+        doc = json.loads(path.read_bytes().decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        found.append(f"{shown}: cannot be read as JSON: {exc}")
+        return {}
+    if not isinstance(doc, dict) or not doc:
+        found.append(f"{shown}: must be one JSON object, and not an empty one")
+        return {}
+    return doc
+
+
+def _npm_tree(path: packed.Tree, shown: str, entry: dict[str, Any], hosts: tuple[str, ...]) -> list[str]:
+    """The whole tree npm installs in the folder at `path` is held by hash: package.json asks for the tool alone at the lock's
+    one version, and every package of package-lock.json, installed or left out, comes from the npm registry, which the trust
+    row names, by the address of its own name and version and by one SHA-512, which `npm ci` checks. No package is a link, a
+    folder or a git address, or asks for one, and none that is installed asks to run an install script. The one package tool.lock names is
+    the tree's own entry for the tool.
+
+    The folder holds the day each package came out too (`_npm_dates`), since tool.lock's release date is the tool's alone."""
+    found: list[str] = []
+    for parts in _under(path):
+        last, inside = parts[-1].lower(), "/".join(parts)
+        if last in NPM_FILES_REFUSED:
+            found.append(f"{layout.place(path.name)}/{inside}: npm reads its settings or its tree from this file in place of "
+                         "package-lock.json, so the folder of an npm tool holds none")
+        if last == "node_modules" or last.endswith((".tgz", ".tar.gz")):
+            found.append(f"{layout.place(path.name)}/{inside}: a package kept in the folder, which package-lock.json does not hold by hash; "
+                         "every package of an npm tool comes by the one step")
+    if NPM_HOST not in hosts:
+        found.append(f"{shown}: an npm tool installs from {NPM_HOST}, and {entry['tool']}'s trust row does not name it")
+    own = [a for a in entry["artifacts"] if "integrity" in a]
+    if len(own) != 1:
+        return [*found, f"{shown}: names {len(own)} npm packages, and must name one, the tool's own; the rest of its tree is "
+                        "package-lock.json's"]
+    wanted, asked = own[0], {own[0]["name"]: entry["version"]}
+    package, lock = _npm_json(path / "package.json", found), _npm_json(path / "package-lock.json", found)
+    if package and (not set(package) <= NPM_PACKAGE_JSON or package.get("private") is not True or package.get("dependencies") != asked):
+        found.append(f"{layout.place(path.name)}/package.json: must be private and ask for {wanted['name']} at exactly {entry['version']} and nothing "
+                     f"else, with no key but {', '.join(sorted(NPM_PACKAGE_JSON))}")
+    if not lock:
+        return found
+    at = f"{layout.place(path.name)}/package-lock.json"
+    packages = lock.get("packages")
+    if not set(lock) <= NPM_LOCK_KEYS or lock.get("lockfileVersion") != 3 or not isinstance(packages, dict):
+        return [*found, f"{at}: must be npm's lock version 3, with no key but {', '.join(sorted(NPM_LOCK_KEYS))}"]
+    root = packages.get("")
+    if not isinstance(root, dict) or not set(root) <= NPM_ROOT_KEYS or root.get("dependencies") != asked:
+        found.append(f"{at}: its root must ask for {wanted['name']} at exactly {entry['version']} and nothing else, as package.json does")
+    for place, one in packages.items():
+        if place:
+            found.extend(f"{at}: {place}: {why}" for why in _npm_entry(place, one, packages))
+    dates = _npm_dates(path, found)
+    if dates and dates.get(f"node_modules/{wanted['name']}") != entry["released"]:
+        found.append(f"{layout.place(path.name)}/{NPM_DATES}: gives {wanted['name']} another day than {shown}, {entry['released']}")
+    held = packages.get(f"node_modules/{wanted['name']}")
+    if not isinstance(held, dict) or (held.get("version"), held.get("resolved"), held.get("integrity")) != (
+            entry["version"], wanted["url"], wanted["integrity"]):
+        found.append(f"{shown}: artifact {wanted['name']} is not the package {at} installs under that name, by version, address and SHA-512")
+    return found
+
+
+def _npm_dates(path: packed.Tree, found: list[str]) -> dict[str, str]:
+    """The day each package of the tree came out, by its place in package-lock.json, from the folder's `NPM_DATES`; {} with the
+    problem added to `found` when the file is not there or does not name every package of the lock, those left out too, and no
+    more, each with the version the lock installs and that version's day. A person writes them from the registry when the folder is made: npm checks no date, and nor does Knight,
+    which holds the newest to the trust row's cooldown (`npm_cooldown`)."""
+    shown, before = f"{layout.place(path.name)}/{NPM_DATES}", len(found)
+    if not (path / NPM_DATES).is_file():
+        found.append(f"{shown}: missing; it gives the day each package of package-lock.json came out, so that none is newer than the "
+                     "trust row's cooldown lets in")
+        return {}
+    dates, lock = _npm_json(path / NPM_DATES, found), _npm_json(path / "package-lock.json", [])
+    packages = lock.get("packages")
+    places = {place for place in packages if place} if isinstance(packages, dict) else set()
+    found.extend(f"{shown}: gives no day for {place}" for place in sorted(places - set(dates)))
+    found.extend(f"{shown}: names {place}, which package-lock.json does not" for place in sorted(set(dates) - places))
+    days: dict[str, str] = {}
+    for place, one in dates.items():
+        if not isinstance(one, dict) or set(one) != {"version", "day"}:
+            found.append(f"{shown}: {place}: must hold exactly version and day")
+            continue
+        held = packages.get(place) if isinstance(packages, dict) else None
+        if isinstance(held, dict) and one["version"] != held.get("version"):
+            found.append(f"{shown}: {place}: gives the day of version {one['version']!r}, and package-lock.json installs {held.get('version')!r}; "
+                         "read the day of that one from the registry")
+        try:
+            if not isinstance(one["day"], str) or datetime.date.fromisoformat(one["day"]).isoformat() != one["day"]:
+                raise ValueError
+            days[place] = one["day"]
+        except ValueError:
+            found.append(f"{shown}: {place}: {one['day']!r} is not a day written YYYY-MM-DD")
+    return days if len(found) == before else {}
+
+
+def npm_cooldown(path: packed.Tree, row: TrustRow, today: datetime.date) -> str | None:
+    """Why the folder at `path` of an npm tool may not be built on `today`: its newest package came out inside the trust row's
+    cooldown, or its dates cannot be read; None otherwise, and for any other kind. A thief who takes a package over publishes
+    a new version, and the days of the cooldown are when that is found."""
+    if row.kind != "npm_lock":
+        return None
+    found: list[str] = []
+    dates = _npm_dates(path, found)
+    if not dates:
+        return f"{row.tool}: the days its packages came out cannot be read: " + "; ".join(found or ["none is named"])
+    place, day = max(dates.items(), key=lambda one: (one[1], one[0]))
+    if (today - datetime.date.fromisoformat(day)).days < row.cooldown_days:
+        ends = datetime.date.fromisoformat(day) + datetime.timedelta(days=row.cooldown_days)
+        return (f"{row.tool}'s package {place} came out on {day}, under the {row.cooldown_days}-day cooldown its trust row sets; "
+                f"the tool can be built from {ends}")
+    return None
+
+
+def _npm_stands(place: str, name: str, packages: Mapping[str, object]) -> object:
+    """The entry that answers a request for `name` by the package at `place`: the nearest one, inside it first and then beside each
+    package it stands in, as npm and Node look. None when the lock holds none."""
+    while place:
+        if (one := packages.get(f"{place}/node_modules/{name}")) is not None:
+            return one
+        place = place.rpartition("/node_modules/")[0]
+    return packages.get(f"node_modules/{name}")
+
+
+def _npm_requests(place: str, one: Mapping[str, Any], packages: Mapping[str, object]) -> list[str]:
+    """Each request of the package at `place` that npm could answer by something the lock does not hold.
+
+    npm ci walks the whole lock before it installs. A request the lock's package does not answer it answers itself: it fetches
+    what the request names and puts that in the place, with no hash asked, and then holds the tree to the lock by version alone. An
+    address is answered by that very address and an alias by the package it names. So a request says a plain range, which only the
+    registry answers and by another version, and that npm refuses; or an alias of the package that stands there. The packages the
+    build leaves out are held too, since npm walks them all the same."""
+    found = []
+    for key in NPM_ASKS:
+        asks = one.get(key, {})
+        if not isinstance(asks, dict):
+            found.append(f"{key} is not an object of names and ranges")
+            continue
+        for name, asked in asks.items():
+            if not re.fullmatch(NPM_NAME, name):
+                found.append(f"asks for {name!r}, which is no package's name")
+                continue
+            if isinstance(asked, str) and NPM_RANGE.fullmatch(asked):
+                continue
+            alias = NPM_ALIAS.fullmatch(asked) if isinstance(asked, str) else None
+            stands = _npm_stands(place, name, packages) if alias else None
+            if alias and NPM_RANGE.fullmatch(alias["range"]) and isinstance(stands, dict) and stands.get("name", name) == alias["package"]:
+                continue
+            found.append(f"asks for {name} by {asked!r}, which is neither a plain range of versions nor an alias of the package that stands there; "
+                         "npm would fetch what it names and ask for no hash")
+    return found
+
+
+def _npm_entry(place: str, one: object, packages: Mapping[str, object]) -> list[str]:
+    """Each way one package of package-lock.json is not a registry tarball held by one SHA-512, brings a tree of its own, asks for
+    something the lock does not hold (`_npm_requests`), or would run a script. An entry that calls itself optional and asks for a script is taken at its word: no script runs either
+    way, so a tool that needs it would only fail to work."""
+    where = NPM_PLACE.fullmatch(place)
+    if where is None or not isinstance(one, dict):
+        return ["is not a package npm installs under node_modules"]
+    if "link" in one:
+        return ["is a link, not a package held by hash"]
+    found = []
+    if odd := sorted(set(one) - NPM_ENTRY_KEYS):
+        found.append(f"holds {', '.join(odd)}, and an entry holds only keys Knight knows; with hasShrinkwrap npm would install by the "
+                     "lock inside the package in place of this one, so that mark is taken out")
+    # An alias installs a package under another name, and the entry then says whose it is. A package that asks for it by that
+    # name holds it to it, so no entry stands under a name nobody gave it.
+    if "name" in one and one["name"] != where["package"] and not any(
+            isinstance(asks := other.get(key), dict) and re.match(rf"npm:{re.escape(str(one['name']))}(?:@|\Z)", str(asks.get(where["package"], "")))
+            for other in packages.values() if isinstance(other, dict) for key in NPM_ASKS):
+        found.append(f"calls itself {one['name']}, and no package of the lock asks for npm:{one['name']} under the name {where['package']}")
+    name, version, resolved = one.get("name", where["package"]), one.get("version"), one.get("resolved")
+    match = NPM_TARBALL.fullmatch(resolved) if isinstance(resolved, str) else None
+    if match is None:
+        found.append(f"resolved {resolved!r} is not the address of a package on {NPM_HOST}")
+    elif not isinstance(name, str) or match["package"] != name or match["file"] != f"{name.rsplit('/', 1)[-1]}-{version}":
+        found.append(f"resolved {resolved} is not the address of {name} {version}")
+    if not isinstance(one.get("integrity"), str) or not NPM_INTEGRITY.fullmatch(one["integrity"]):
+        found.append("integrity is not exactly one SHA-512, so npm would check it by less or by nothing")
+    if one.get("hasInstallScript") and not any(one.get(flag) is True for flag in ("dev", "optional", "devOptional")):
+        found.append("asks to run a script as it is installed, and the build runs none, so it would not work as published")
+    return found + _npm_requests(place, one, packages)
 
 
 # A Go build from source (kind gosumdb) reaches the network in one Go step: the download of every module go.mod names,
@@ -2148,7 +2585,8 @@ SECOND_SHOWN = "config/supply/" + SECOND_TABLE
 # The files of a tool's own folder that name its base image and its packages.
 PIN_FILES = ("Dockerfile", "requirements.txt", LOCK)
 # What the hash in the lock pins, for a row whose upstream signs nothing Knight checks.
-PINNED_BY_HASH = {"registry_digest": "the image digest", "pypi_hash": "each wheel's SHA-256", "none": "each file's SHA-256",
+PINNED_BY_HASH = {"registry_digest": "the image digest", "pypi_hash": "each wheel's SHA-256",
+                  "npm_lock": "each package's SHA-512 and each other file's SHA-256", "none": "each file's SHA-256",
                   "sigstore": "each file's SHA-256"}
 
 
@@ -2174,10 +2612,11 @@ def tools_chain() -> Path:
     return machine_lock_path().parent / TOOLS_CHAIN
 
 
-def screen(root: Path | None = None) -> Screen:
-    """The consent screen for every tool Knight builds from a folder with a tool lock in the checkout (`root`).
+def screen(root: Path | None = None, also: Sequence[str] = ()) -> Screen:
+    """The consent screen for every tool Knight builds from a folder with a tool lock in the checkout (`root`). A tool no call can
+    use yet is left out, and its lines say how to ask for it, unless `also` names it (`left_out`).
 
-    Raises ConsentError when the trust table, the catalog or a lock cannot be read, or a lock breaks its trust row or
+    Raises ConsentError when `also` names a tool this install would not leave out, or when the trust table, the catalog or a lock cannot be read, or a lock breaks its trust row or
     its folder's pins (`lock_problems`): Knight asks nothing about a lock it would refuse.
     """
     # Imported here: the repository checker loads this module without the package's dependencies.
@@ -2203,7 +2642,10 @@ def screen(root: Path | None = None) -> Screen:
              "the artifacts its official source publishes. On your yes it fetches each artifact from that source,",
              "checks it against the trust root this checkout pins, and builds the image here. Knight never ships",
              "the tools themselves.", ""]
-    refused = {tool: why for tool in order if (why := refusal(rows[tool], catalog)) is not None}
+    if stray := [tool for tool in also if tool not in entries or not left_out(rows[tool], catalog)]:
+        raise ConsentError(f"--also is for a tool this install leaves out, and {', '.join(tool or 'an empty name' for tool in stray)} is none of them: "
+                           f"{', '.join(tool for tool in order if left_out(rows[tool], catalog)) or 'there is none now'}")
+    refused = {tool: why for tool in order if (why := refusal(rows[tool], catalog, also)) is not None}
     for tool in order:
         lines.extend(_block(tool, entries[tool], rows[tool], IN_HOUSE[tool] if tool in IN_HOUSE else catalog[tool], refused.get(tool)))
         lines.append("")
@@ -2243,7 +2685,7 @@ def _block(tool: str, entry: dict[str, Any], row: TrustRow, listed: dict[str, An
     lines.append(f"  Upstream signs: {_signs(row)}")
     if exempt(row):
         named = f"{tool}, {listed['what']}," if own else tool
-        lines.append(f"  Exempt by name: no signer identity, pinned hash only. {named} {EXEMPT_WORDS[tool]}; the install "
+        lines.append(f"  Exempt by name: no signer identity, pinned hash only. {named} {_exempt_words(tool)}; the install "
                      "checks this lock against the pins its build folder builds from")
     if own:
         # Once the relay's image is on the export list (images.net_images), exporting
@@ -2275,10 +2717,50 @@ def _signs(row: TrustRow) -> str:
     return f"nothing Knight checks; Knight checks the hash in the lock ({PINNED_BY_HASH[row.kind]})"
 
 
+def _exempt_words(tool: str) -> str:
+    """Why `tool` installs with no signer identity, for the consent screen."""
+    return EXEMPT_WORDS[tool] if tool in EXEMPT_WORDS else f"installs by its fingerprint alone, {ORDER}: Knight checks no signature on it"
+
+
 def exempt(row: TrustRow) -> bool:
-    """Whether the install takes `row`'s tool with no signer identity: its row pins none, and NO_IDENTITY_EXEMPT names
-    it."""
-    return not row.identity and row.tool in NO_IDENTITY_EXEMPT
+    """Whether the install takes `row`'s tool with no signer identity: its row pins none, and NO_IDENTITY_EXEMPT or
+    ORDERED names it."""
+    return not row.identity and (row.tool in NO_IDENTITY_EXEMPT or row.tool in ORDERED)
+
+
+def fingerprint(path: packed.Tree, entry: dict[str, Any]) -> str:
+    """What a line of ORDERED holds for the tool built from the folder `path` with the lock `entry`: the hash of each artifact the
+    lock names, sorted, with a comma between, and, where the folder holds a requirements file, `packages:` and one SHA-256 over every
+    package line of each (requirements.txt, build-requirements.txt): name, version or address, marker and hashes. A folder with a
+    package-lock.json adds `npm:` and one SHA-256 over all that file says, since a mark such as `optional` decides what npm installs as
+    much as an address does; one that is no JSON reads `npm:unread`, which no line holds, and `_npm_tree` says why. A comment, the
+    spacing or the order of the lines moves nothing."""
+    parts = sorted({next((a[key] for key in ("sha256", "integrity", "h1") if key in a), None) or a["ref"].rpartition("@")[2] for a in entry["artifacts"]})
+    packages = sorted(f"{parts[0]} {line}" for parts in _under(path) if len(parts) == 1 and parts[0].endswith("requirements.txt")
+                      for line in _logical_lines((path / parts[0]).read_text(encoding="utf-8")) if line and not line.startswith("#"))
+    if packages:
+        parts.append("packages:" + hashlib.sha256("\n".join(packages).encode("utf-8")).hexdigest())
+    if (path / "package-lock.json").is_file():
+        try:
+            said = json.dumps(json.loads((path / "package-lock.json").read_text(encoding="utf-8")), sort_keys=True)
+            parts.append("npm:" + hashlib.sha256(said.encode("utf-8")).hexdigest())
+        except (ValueError, RecursionError):
+            parts.append("npm:unread")
+    return ", ".join(parts)
+
+
+def ordered_problems(root: Path | None = None) -> list[str]:
+    """What is wrong with ORDERED beside its fingerprints, which `lock_problems` holds: a tool with no trust row, one whose row pins
+    a signer, and one NO_IDENTITY_EXEMPT names already. For scripts/check_repo.py. Raises TrustRootError when the table cannot be read."""
+    rows, found = {row.tool: row for row in trust_rows(_repo(root))}, []
+    for tool in sorted(ORDERED):
+        if tool not in rows:
+            found.append(f"supply.ORDERED: {tool} has no trust row, so its line opens nothing and goes out")
+        elif rows[tool].identity:
+            found.append(f"supply.ORDERED: {tool}'s trust row pins a signer, so it needs no line here")
+        if tool in NO_IDENTITY_EXEMPT:
+            found.append(f"supply.ORDERED: NO_IDENTITY_EXEMPT names {tool} already, so one of the two goes out")
+    return found
 
 
 def unfetchable(row: TrustRow) -> str | None:
@@ -2295,16 +2777,27 @@ def unfetchable(row: TrustRow) -> str | None:
     return None
 
 
-def refusal(row: TrustRow, catalog: Any) -> str | None:
+def left_out(row: TrustRow, catalog: Any) -> bool:
+    """Whether the install takes `row`'s tool only when a person asks for it by name (knight tools install --also): one the catalog
+    calls proposed, so no call can use it yet, with a whole line in PROPOSED_AGREED and a way to check it."""
+    listed = catalog.get(row.tool) if isinstance(catalog, dict) else None
+    return (row.tool not in IN_HOUSE and isinstance(listed, dict) and listed.get("status") == "proposed"
+            and unfetchable(row) is None and agreed_problem(row.tool) is None)
+
+
+def refusal(row: TrustRow, catalog: Any, also: Sequence[str] = ()) -> str | None:
     """Why the install refuses `row`'s tool, or None: `unfetchable`'s reason, or a status in `catalog` the gate does not let
-    run. A proposed tool passes only with a whole line in PROPOSED_AGREED. Knight's own builds (IN_HOUSE) have no status."""
+    run. A proposed tool passes only with a whole line in PROPOSED_AGREED and its name in `also` (`left_out`). Knight's own builds (IN_HOUSE) have no status."""
     why = unfetchable(row)
     if why is not None or row.tool in IN_HOUSE:
         return why
     listed = catalog.get(row.tool) if isinstance(catalog, dict) else None
     status = listed.get("status") if isinstance(listed, dict) else None
-    if status in RUNNABLE or (status == "proposed" and agreed_problem(row.tool) is None):
+    if status in RUNNABLE:
         return None
+    if left_out(row, catalog):
+        return None if row.tool in also else (f"no call can use {row.tool} yet, so this install leaves it out and fetches nothing for it; "
+                                              f"to install it all the same, run knight tools install --also {row.tool}")
     return (f"{row.tool} is {status or 'not listed'} in the catalog and Knight's maintainer has not agreed yet to install it, so this install "
             f"refuses {row.tool} and fetches nothing for it")
 
@@ -2357,6 +2850,9 @@ def status_refusal(row: TrustRow, root: Path | None = None) -> str | None:
 
 
 def _artifact_line(artifact: dict[str, Any]) -> str:
+    if "integrity" in artifact:
+        return (f"{artifact['url']}, {artifact['integrity']}, installed by npm in the build, which checks it and every package "
+                "under it against package-lock.json")
     if "url" in artifact:
         size = artifact["size"]
         return (f"{artifact['url']}, SHA-256 {artifact['sha256']}, "
@@ -2368,8 +2864,9 @@ def _artifact_line(artifact: dict[str, Any]) -> str:
 
 
 def consent(*, at_terminal: bool, confirm: Callable[[str], bool], accept_lock: str | None, show: Callable[[str], None],
-            root: Path | None = None) -> dict[str, Any]:
-    """Show the consent screen through `show`, take the answer, and record it in the tools chain; returns its entry.
+            root: Path | None = None, also: Sequence[str] = ()) -> dict[str, Any]:
+    """Show the consent screen through `show`, take the answer, and record it in the tools chain; returns its entry. The tools
+    `also` names (`screen`) stand in the entry under "also", so the yes covers them and an install without it does not.
 
     It refuses first, asking nothing, while a tool may be in use (`in_use`). Then `accept_lock`, when given, is refused
     in a process that made a run credential and outside CI mode, must be the lock hash shown, which the CI runner
@@ -2381,9 +2878,9 @@ def consent(*, at_terminal: bool, confirm: Callable[[str], bool], accept_lock: s
         raise ConsentError("a tool may be in use, so knight tools install installs nothing and tries nothing again by "
                            "itself: " + "; ".join(busy) + "; try again once that work has finished or its run "
                            "credential has expired")
-    shown = screen(root)
+    shown = screen(root, also)
     show(shown.text)
-    extra: dict[str, Any] = {}
+    extra: dict[str, Any] = {"also": sorted(set(also))} if also else {}
     if accept_lock is not None:
         from knight import ci, credential
 
@@ -2440,7 +2937,7 @@ def consented(entry: dict[str, Any], root: Path | None = None) -> dict[str, Any]
                            "nothing; run knight tools install again")
     if entry.get("kind") != CONSENT:
         raise ConsentError(f"the newest answer in the tools chain is {entry.get('kind')}, so nothing is installed")
-    shown = screen(root)
+    shown = screen(root, entry["data"].get("also", ()))
     now, given = shown.lock_sha256, entry["data"].get("lock_sha256")
     if given != now:
         raise ConsentError(f"the consent covers lock hash {given}, and the locks in this checkout now hash to {now}: a "
@@ -2916,14 +3413,14 @@ def install(entry: dict[str, Any], root: Path | None = None, *, docker: Daemon,
             catalog = _catalog_tools(repo)
         except (TrustRootError, LockError) as exc:
             raise ConsentError(f"the checkout's tools cannot be read, so nothing is installed: {exc}") from exc
-        listed = entry["data"]["tools"]
-        taken = [tool["tool"] for tool in listed if (row := rows.get(tool["tool"])) is None or refusal(row, catalog) is None]
+        listed, also = entry["data"]["tools"], entry["data"].get("also", ())
+        taken = [tool["tool"] for tool in listed if (row := rows.get(tool["tool"])) is None or refusal(row, catalog, also) is None]
         results = []
         for tool in listed:
             line = f"{taken.index(tool['tool']) + 1} of {len(taken)}: {tool['tool']} {tool['version']}" if tool["tool"] in taken else ""
             if step and line:
                 step(f"{line} begins")
-            done = _install_one(tool, folder_of, rows, repo, docker, today, catalog)
+            done = _install_one(tool, folder_of, rows, repo, docker, today, catalog, also)
             if step and line:
                 step(f"{line} ends, {'not installed' if done['status'] == 'failed' else done['status']}")
             results.append(done)
@@ -2972,7 +3469,7 @@ def _open_install_lock(error: type[Exception]) -> int:
 
 
 def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[str, TrustRow], repo: Path,
-                 docker: Daemon, today: datetime.date | None, catalog: Any) -> dict[str, Any]:
+                 docker: Daemon, today: datetime.date | None, catalog: Any, also: Sequence[str] = ()) -> dict[str, Any]:
     """Install one tool the consent lists; any failure is returned, recorded in the tools chain when the chain takes
     it, and leaves its install as it was: its manifest row, its machine lock row and the images on the daemon are what
     they were before.
@@ -3011,7 +3508,7 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
     row, name = rows.get(tool), folder_of.get(tool)
     if row is None or name is None:
         return failed("fetch", f"{tool} has no trust row or build folder in this checkout now, so nothing is fetched")
-    refused = refusal(row, catalog)
+    refused = refusal(row, catalog, also)
     if refused is not None:
         return failed("fetch", refused, True)
     try:
@@ -3026,6 +3523,13 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
     context: str | None = None
     if exempt(row) and (early := cooldown(lock_entry, row, today or datetime.datetime.now(datetime.UTC).date())):
         return failed("fetch", early)
+    # An installed Knight reads an npm tool's package dates from its archive, whose read fails on a fault, or once a newer
+    # install replaced it.
+    try:
+        if exempt(row) and (early := npm_cooldown(packed.tree(repo, layout.place(name)), row, today or datetime.datetime.now(datetime.UTC).date())):
+            return failed("fetch", early)
+    except packed.PackedError as exc:
+        return failed("fetch", str(exc))
     if exempt(row):
         # No signer to check: the consented lock must name what the folder builds from, which the build then pulls
         # by digest or installs by hash. Nothing is fetched on the host. The context is hashed before the pins are

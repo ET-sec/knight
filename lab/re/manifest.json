@@ -1,0 +1,12 @@
+{"format": "knight-lab-re/1",
+ "source_date_epoch": 1764547200,
+ "base": "debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
+ "snapshot": "20261201T000000Z",
+ "binaries": [
+   {"name": "heapbox-aarch64-linux-gnu", "target": "aarch64-linux-gnu", "format": "elf", "variant": "planted", "stripped": false, "sha256": "1ac510ae20760f92e1649ccaafec661c6516135aac32bc05bd7572acaa9766fa", "planted_offset": "0xa00"},
+   {"name": "heapbox-aarch64-linux-gnu-stripped", "target": "aarch64-linux-gnu", "format": "elf", "variant": "planted", "stripped": true, "sha256": "87e8d9a7f43c979d502362c310d3bcd7e281b6af6d07ff824e17bad825cf0797", "planted_offset": null},
+   {"name": "heapbox-fixed-aarch64-linux-gnu", "target": "aarch64-linux-gnu", "format": "elf", "variant": "fixed", "stripped": false, "sha256": "927b25e3a5b6386043b596dd985fa0b1b2ab42101c21f8ece4dd50031481d626", "planted_offset": null},
+   {"name": "heapbox-x86_64-linux-gnu", "target": "x86_64-linux-gnu", "format": "elf", "variant": "planted", "stripped": false, "sha256": "f52df82b975bb0a9284e7638a54e7128f8c27dbcd5c1bb8235f7c3ad78c9112b", "planted_offset": "0x1240"},
+   {"name": "heapbox-fixed-x86_64-linux-gnu", "target": "x86_64-linux-gnu", "format": "elf", "variant": "fixed", "stripped": false, "sha256": "c42501d0cd47e2124f62599bd290a878a7770e80af5105289a4e1d9ca52cd8cc", "planted_offset": null},
+   {"name": "heapbox-x86_64-w64-mingw32.exe", "target": "x86_64-w64-mingw32", "format": "pe", "variant": "planted", "stripped": false, "sha256": "86b280bb3d78ac0ccf4ab3c33b3beeeb3bee822990cc316c802999de4577651d", "planted_offset": null}
+ ]}

@@ -196,6 +196,14 @@ def test_an_installed_copy_reads_the_parameter_finders_word_list(answers):
     assert len(answers["param_names"]) > 6000 and answers["param_names"] == sorted(tools.param_names())
 
 
+def test_an_installed_copy_reads_the_knowledge_base_a_plan_of_re_2_is_made_from(answers):
+    # Failed before its fix: "KbError: kb: missing", so an installed Knight refused every plan under rule set re-2.
+    from knight import kb
+
+    entries, files = kb.read()
+    assert len(entries) == len(files) >= 5 and answers["knowledge"] == files
+
+
 def test_knight_demo_runs_from_an_installed_copy(site, tmp_path):
     # The demo reads the recorded bundle, the lab's answer key, the schemas and the example scope from the copy.
     out = tmp_path / "out"

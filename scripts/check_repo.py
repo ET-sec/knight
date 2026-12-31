@@ -225,7 +225,8 @@ def docs() -> list[Path]:
 
 
 def example_scopes() -> list[Path]:
-    return under(ROOT / "examples/scope", "*.yaml")
+    # Two folders, since one folder holds one scope: OPA loads a whole folder as data.scope (docs/scope.md, File layout).
+    return [*under(ROOT / "examples/scope", "*.yaml"), *under(ROOT / "examples/scope-re", "*.yaml")]
 
 
 def prose_lines(path: Path):
@@ -911,13 +912,18 @@ def _atlas_error(at: str, ids: object) -> str | None:
     return None
 
 
+# The lanes whose profiles read a file and send nothing to anybody, so an ATT&CK or ATLAS id would claim an attempt that
+# never happens, and the Joust would look for its detection.
+READING_LANES = ("re",)
+
+
 def check_attack_ids(errors: list[str]) -> None:
     """Every tracked profile names the technique ids its tool tries, by the lane of the folder it sits in.
 
     A profile outside ATLAS_LANES names them under `attack`: a list of 1 to MAX_ATTACK_IDS strings, each an ATTACK_ID,
     none twice, and names no `atlas` list. A profile of the ai or mcp lane, whose prompt injection techniques ATT&CK does
     not name, names them under `attack`, under `atlas` (1 to MAX_ATLAS_IDS ATLAS_IDs, none twice) or both.
-    One error per rule a profile breaks, naming the file.
+    A profile of READING_LANES names neither. One error per rule a profile breaks, naming the file.
 
     The profile loader refuses a list out of shape and an `atlas` list outside ATLAS_LANES but takes a profile with
     neither list (src/knight/profile.py validate), so this check is what requires one on each shipped profile.
@@ -926,6 +932,10 @@ def check_attack_ids(errors: list[str]) -> None:
         at = f.relative_to(ROOT).as_posix()
         lane = f.parent.name
         data = yaml.safe_load(f.read_text(encoding="utf-8"))
+        if lane in READING_LANES:
+            if isinstance(data, dict) and {"attack", "atlas"} & set(data):
+                errors.append(f"profiles: {at} names technique ids, and a profile of lane {lane} reads a file and tries none")
+            continue
         if not isinstance(data, dict):
             if lane in ATLAS_LANES:
                 errors.append(f"profiles: {at} names no technique ids; list the MITRE ATT&CK ids its tool tries under attack, or its MITRE ATLAS ids under atlas")
@@ -1041,7 +1051,8 @@ def check_parsers(errors: list[str]) -> None:
     registered parser of its lane's kind, and none a sensor parser; each osint source's catalog parser is a
     registered osint parser, the one its profile names; and every tool parser's record field is in exactly one
     of run.ROUTED_FIELDS and run.REFUSED_FIELDS, which name no field that no tool parser has; and no profile
-    names a tool parser whose record field is not in run.ROUTED_FIELDS."""
+    names a tool parser whose record field is not in run.ROUTED_FIELDS, or is one of run.ARTIFACT_FIELDS outside lane re,
+    or is none of them in it."""
     # The registry imports the parsers, which need Knight's runtime. The repo-checks job installs only
     # scripts/requirements.txt, so there this check stops, and tests/test_check_repo_parsers.py runs it on this tree.
     try:
@@ -1156,6 +1167,11 @@ def check_parsers(errors: list[str]) -> None:
             errors.append(
                 f"{where}: parser {p!r} has the record field {field}, which no branch of src/knight/run.py routes "
                 "(ROUTED_FIELDS)"
+            )
+        elif where.startswith("profiles/") and (field in run.ARTIFACT_FIELDS) != where.startswith("profiles/re/"):
+            errors.append(
+                f"{where}: parser {p!r} has the record field {field}, which src/knight/run.py files for a call on "
+                f"{'an artifact' if field in run.ARTIFACT_FIELDS else 'a target'} alone (ARTIFACT_FIELDS)"
             )
     check_disguised_parsers(errors, parsers.DISGUISED_PARSERS, sources)
 
@@ -2264,7 +2280,8 @@ def check_tool_locks(errors: list[str]) -> None:
     found = supply.lock_problems(ROOT, today=utc_today())
     try:
         found.extend(supply.agreed_problems(ROOT))
-    except supply.LockError as exc:
+        found.extend(supply.ordered_problems(ROOT))
+    except (supply.LockError, supply.TrustRootError) as exc:
         found.append(str(exc))
     names = set(tracked.files(ROOT))
     for path in (layout.folder(name, ROOT) / supply.LOCK for name in layout.holding(ROOT, supply.LOCK)):
@@ -2284,7 +2301,8 @@ COPYLEFT = re.compile(r"\b[AL]?GPL-[0-9]+(?:\.[0-9]+)*(?:-only|-or-later|\+)?(?!
 COPYLEFT_NAMED = re.compile(r"GPL|General Public Licen[cs]e", re.IGNORECASE)
 # Build folders whose tool has another licence and carries parts under the GPL, each with where those parts are. A folder that
 # is not in the checkout yet is held from the commit that brings it.
-COPYLEFT_PARTS = {"ghidra": "the GPL/ folder of Ghidra's release zip"}
+COPYLEFT_PARTS = {"ghidra": "the GPL/ folder of Ghidra's release zip",
+                  "rea": "the GPL/ folder of Ghidra's release zip and the package openpgp"}
 # The one place a file of the folder may land in such an image. The steps that unpack upstream's tree are shell, so where the tree
 # lies cannot be read from them, and it may be /tmp itself.
 COPYLEFT_OWN = "/opt/knight"
@@ -2383,6 +2401,21 @@ class _Stage(NamedTuple):
     wrapper: list[str]
 
 
+def _npm_two_files(folder: str, text: str, line: int) -> bool:
+    """Whether line `line` of the Dockerfile `text` is the npm step's own copy of its two files, letter for letter, right before that
+    one step, in a folder whose trust row is of kind npm_lock. npm reads the two in the folder it installs in alone, and only for that
+    kind does supply hold what they say (`_npm_tree`). A table that cannot be read answers no."""
+    lines = text.splitlines()
+    after = next((said for said in lines[line:] if said and not said.startswith("#")), "")
+    if lines[line - 1] != supply.NPM_COPY or after != supply.NPM_CI:
+        return False
+    try:
+        tool = supply.locked_folders(ROOT).get(folder)
+        return any(row.tool == tool and row.kind == "npm_lock" for row in supply.trust_rows(ROOT))
+    except (supply.LockError, supply.TrustRootError):
+        return False
+
+
 def _copyleft_build(folder: str, text: str) -> list[str]:
     """Each step of the Dockerfile `text` that could put a file of the folder over upstream's source, or edits a file in place.
 
@@ -2391,7 +2424,8 @@ def _copyleft_build(folder: str, text: str) -> list[str]:
     file or place holds a variable is refused, and so is `--parents`, since where it lands cannot be read. What a stage
     takes from another stage's own places lands under /opt/knight, and nothing else does: a file of the folder may
     always land there, so nothing of upstream's stands there. The wrapper's source may go anywhere in a stage that
-    holds nothing fetched or taken from elsewhere, and no step hands it on."""
+    holds nothing fetched or taken from elsewhere, and no step hands it on. So may the two files an npm step reads, in
+    such a stage and in a folder of that kind alone (`_npm_two_files`)."""
     found: list[str] = []
     stages: list[tuple[str, _Stage]] = []
     now = _Stage(None, set(), False, [])
@@ -2454,6 +2488,8 @@ def _copyleft_build(folder: str, text: str) -> list[str]:
                 elif source == COPYLEFT_WRAPPER:
                     now.wrapper.append(where)
                     now.own.add(placed(dest) or "/")
+                elif not now.fetched and _npm_two_files(folder, text, instruction[0]):
+                    pass  # in a stage that holds nothing of upstream's yet
                 elif at is None or not _under(at, COPYLEFT_OWN):
                     found.append(f"{where}: COPY puts {source} of the folder at {at or dest}, where it could change upstream's "
                                  "source; a copyleft tool's folder puts its own files in /opt/knight alone")
@@ -4502,12 +4538,6 @@ def _docstrings(module: ast.Module) -> set[int]:
     return held
 
 
-def _called(call: ast.Call) -> str | None:
-    if isinstance(call.func, ast.Name):
-        return call.func.id
-    return call.func.attr if isinstance(call.func, ast.Attribute) else None
-
-
 def _string(node: ast.AST | None) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, str)
 
@@ -5062,8 +5092,9 @@ def check_monkeypatch_undo(errors: list[str], tree: facts.Tree | None = None) ->
 
 
 # tests/conftest.py's fixtures that keep every test off this machine's real Knight state: the tripwire, the seam check,
-# the private home, the anchor seams and the admin file seam (its module docstring).
-ISOLATION_FIXTURES = frozenset({"_armed_tripwire", "_seams_stand", "_no_anchor", "_private_knight_home", "_no_admin_file"})
+# the private home, the VM script's folder and the one way to it, the anchor seams and the admin file seam (its module docstring).
+ISOLATION_FIXTURES = frozenset({"_armed_tripwire", "_seams_stand", "_no_anchor", "_private_knight_home", "_private_vm_state",
+                                "_no_admin_file", "real_vm_state"})
 # The tripwire's own module and the tests of the tripwire, the only files that may change its stack.
 ARMED_WRITERS = ("tests/realknight.py", "tests/test_report.py")
 SPAWNS = frozenset({"run", "call", "check_call", "check_output", "Popen"})
@@ -6994,7 +7025,6 @@ DATA_GAP_CLASSES = ("A", "C", "D")
 # The page printed from the data map, and its printer.
 DATA_MAP_PAGE = "docs/data-map.md"
 DATA_MAP_PRINTER = "scripts/make_data_map.py"
-PATHS_MODULE = "src/knight/paths.py"
 # The write primitives of paths.py. A call to one is a write site; the body of each, in paths.py, is not.
 PATH_PRIMITIVES = ("private_dir", "write_private", "replace_private", "replace_volatile", "_write_all")
 # Calls that write wherever they are made, by full dotted name. Every name shutil starts with copy is one too.
@@ -7251,6 +7281,8 @@ SECURITY_MODULES = (
     "src/knight/eventlog.py",
     "src/knight/broker.py",
     "src/knight/bundle.py",
+    "src/knight/vmstamp.py",
+    "src/knight/artifacts.py",
 )
 
 # The rule families CI's ruff checks, from 06-build-review slice 1.5. A selector covers each code it is a prefix of.
@@ -8316,6 +8348,60 @@ def check_long_functions(errors: list[str], tree: facts.Tree | None = None) -> N
     errors.extend(problems + long_function_problems(rows, now))
 
 
+def names_bound_twice(source: str) -> list[tuple[str, int, int]]:
+    """Each name one scope of `source` binds twice, with the line of the first binding and of the later one: in the module's body
+    and in each class body, nested ones included, each with its own names. A def, a class or an assignment counts beside any
+    other of them, and an import beside a def alone, since `import a.b` and `import a.c` both bind `a`. A function marked
+    typing.overload and a property's own setter, getter or deleter are meant to stand beside the first, and what stands under
+    an `if` or a `try` is one of several, so none of them counts; a name annotated with no value binds nothing."""
+    def meant(node: ast.AST) -> bool:
+        return any((isinstance(d, ast.Name) and d.id == "overload") or (isinstance(d, ast.Attribute) and d.attr == "overload")
+                   or (isinstance(d, ast.Attribute) and d.attr in ("setter", "getter", "deleter") and isinstance(d.value, ast.Name)
+                       and d.value.id == getattr(node, "name", None))
+                   for d in getattr(node, "decorator_list", []))
+
+    def bound(node: ast.AST) -> tuple[str, list[str]]:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            return "def", [node.name]
+        if isinstance(node, ast.Assign):
+            return "value", [t.id for target in node.targets for t in (target.elts if isinstance(target, ast.Tuple) else [target]) if isinstance(t, ast.Name)]
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            return "value", [node.target.id]
+        if isinstance(node, ast.Import | ast.ImportFrom):
+            return "import", [(a.asname or a.name).split(".")[0] for a in node.names]
+        return "", []
+
+    tree = ast.parse(source)
+    twice: list[tuple[str, int, int]] = []
+    for body in [tree.body] + [n.body for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]:
+        seen: dict[str, tuple[int, set[str]]] = {}
+        for node in body:
+            kind, names = ("", []) if meant(node) else bound(node)
+            for name in names:
+                first, kinds = seen.setdefault(name, (node.lineno, set()))
+                if kinds and ("import" not in {kind, *kinds} or "def" in {kind, *kinds}):
+                    twice.append((name, first, node.lineno))
+                kinds.add(kind)
+    return twice
+
+
+def check_names_bound_once(errors: list[str], tree: facts.Tree | None = None) -> None:
+    """No tracked module binds a name twice in one scope: Python keeps the later one, and every function above that reads the name
+    gets it, whichever was meant. The linter is silent while the first is used in between, and the type check reads a part of
+    src/knight alone."""
+    source = tree or facts.Tree(ROOT)
+    for name in sorted(source.names()):
+        if not name.endswith(".py") or not source.path(name).is_file():
+            continue
+        try:
+            found = names_bound_twice(source.path(name).read_bytes().decode("utf-8"))
+        except (OSError, SyntaxError, ValueError, RecursionError) as exc:
+            errors.append(f"names bound once: {name} cannot be read or parsed: {type(exc).__name__}: {exc}")
+            continue
+        errors += [f"{name}:{line}: {twice} is bound a second time in its scope, after line {first}, so every function above that reads "
+                   "it gets this one; give one of the two another name" for twice, first, line in found]
+
+
 def record_long_functions() -> int:
     """Write LONG_FUNCTIONS as the tree stands, printing each function added and each number raised or lowered.
 
@@ -8454,6 +8540,7 @@ def run(args: argparse.Namespace) -> int:
     check_json_keys(errors)
     check_data_map(errors)
     check_long_functions(errors)
+    check_names_bound_once(errors)
     for w in warnings:
         print("warning:", w)
     for e in errors:

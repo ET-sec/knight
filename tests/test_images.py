@@ -265,8 +265,11 @@ def _hash_before_the_wrapper(path):
 @pytest.mark.parametrize("folder", ["nmap", "naabu"])
 def test_a_wrapper_change_changes_the_tag_of_an_opted_in_folder(tmp_path, folder):
     # zap-active joined for ZAP's API scan; test_zap_active_hashes_with_zaps_harden_py_staged
-    # holds it to both the wrapper tree and its staged harden.py.
-    assert set(images.WRAPPED) == {"nmap", "naabu", "zap-active"}
+    # holds it to both the wrapper tree and its staged harden.py. re-identify joined to be handed its binary;
+    # test_re_identify_is_wrapped_and_its_entrypoint_stays_the_tool holds its Dockerfile. ghidra
+    # joined the same way; tests/test_ghidra_folder.py holds its Dockerfile. rea joined with its
+    # profile; tests/test_rea_folder.py holds its Dockerfile to ghidra's.
+    assert set(images.WRAPPED) == {"nmap", "naabu", "zap-active", "re-identify", "ghidra", "rea"}
     _wrapped_repo(tmp_path, folder)
     before, tag = images.source_sha256(folder, tmp_path), images.tag(folder, tmp_path)
     # The wrapper's files hash as paths under wrapper/ in the folder's own encoding: the bytes of a folder that held
@@ -1562,6 +1565,9 @@ def test_ensure_and_the_scan_name_an_untrusted_machine_lock_tool_state_untrusted
 
 BASE = "alpine@sha256:" + "c" * 64
 RE_DAEMON = "unix:///x/knight-re/sock/docker.sock"
+# How every refusal of an image on knight-re begins.
+RE_REFUSED = (r"^image builds on knight-re are refused: its images come from knight re images export on the lanes daemon, "
+              r"loaded by sandbox/vm/knight-re\.sh build; ")
 
 
 def _bake_box(tmp_path, dockerfile=None):
@@ -1768,9 +1774,12 @@ def test_a_bake_on_a_base_with_onbuild_triggers_is_refused(tmp_path, monkeypatch
 
 
 def test_a_plain_build_on_knight_re_still_refuses(tmp_path, monkeypatch):
+    # An image knight-re does not hold as the export saved it is refused, and nothing is
+    # built. With no manifest beside LIMA_HOME, the refusal comes before any docker command.
     _bake_box(tmp_path)
+    _lima_home(monkeypatch, tmp_path)
     monkeypatch.setattr(images.subprocess, "run", lambda cmd, **k: pytest.fail(f"a docker command ran: {cmd!r}"))
-    with pytest.raises(images.ImageError, match=r"^plain image builds on knight-re are refused, and no image is made there until the bake path has a caller; "):
+    with pytest.raises(images.ImageError, match=RE_REFUSED + r"box cannot be used there: .*manifest is missing; run knight re images export, then sandbox/vm/knight-re\.sh build$"):
         images.ready("box", tmp_path, daemon=daemons.Daemon("knight-re", RE_DAEMON))
 
 
@@ -2382,12 +2391,34 @@ def test_the_wrapper_probe_builds_the_wrapper_as_nmap_and_naabu_do_and_the_raise
         assert (stage, base) == _wrapper_stage_and_base(layout.folder(folder, REPO) / "Dockerfile"), f"the wrapper probe's builder or base differs from {folder}/Dockerfile's"
     # zap-active carries the wrapper for ZAP's API scan: the same stage on its own ZAP base.
     assert _wrapper_stage_and_base(REPO / "containers/zap-active" / "Dockerfile")[0] == stage
+    # re-identify carries it to be handed its binary: the same stage on its Python base.
+    assert _wrapper_stage_and_base(REPO / "containers/re-identify" / "Dockerfile")[0] == stage
+    # ghidra carries it for the same reason: the same stage on its Java base.
+    assert _wrapper_stage_and_base(REPO / "containers/ghidra" / "Dockerfile")[0] == stage
+    # rea carries it too, in the one place its npm step leaves to files of our own.
+    assert _wrapper_stage_and_base(REPO / "containers/rea" / "Dockerfile")[0].replace("\nWORKDIR /opt/knight/src\n", "\nWORKDIR /src\n") == stage
     scout = (REPO / "docs" / "tools" / "scout.md").read_text()
     builder = next(line for line in scout.splitlines() if line.startswith("- **The wrapper's Go builder.**"))
     alpine = next(line for line in scout.splitlines() if line.startswith("- **Alpine packages.**"))
     for bullet in (builder, alpine):
         assert "`tests/live/images/wrapper-probe/Dockerfile`" in bullet, f"the raise step {bullet[:40]!r} does not name the wrapper probe's Dockerfile"
-    assert "the five `FROM` lines name one image" in builder and "`containers/zap-active/Dockerfile`" in builder
+    assert "the eight `FROM` lines name one image" in builder
+    assert "`containers/zap-active/Dockerfile`" in builder and "`containers/re-identify/Dockerfile`" in builder
+    assert "`containers/ghidra/Dockerfile`" in builder and "`containers/rea/Dockerfile`" in builder
+
+
+def test_re_identify_is_wrapped_and_its_entrypoint_stays_the_tool():
+    """The wrapper hands re-identify its binary on standard input, so the
+    folder is on WRAPPED and its last stage carries the wrapper, while the image's entrypoint stays the reader."""
+    assert "re-identify" in images.WRAPPED
+    folder = REPO / "containers/re-identify"
+    last = re.split(r"(?m)^FROM ", (folder / "Dockerfile").read_text())[-1]
+    lines = last.splitlines()
+    assert "COPY --from=wrapper --chmod=0555 /out/knight-wrapper /usr/local/bin/knight-wrapper" in lines
+    assert [line for line in lines if line.startswith("ENTRYPOINT")] == ['ENTRYPOINT ["/opt/knight/identify.py"]']
+    assert not [line for line in lines if line.startswith("CMD")] and "USER 65534:65534" in lines
+    # stage_wrapper refuses a wrapped folder that holds a wrapper tree of its own.
+    assert not (folder / "wrapper").exists()
 
 
 def _raised(folder: str) -> list[str]:
@@ -3559,3 +3590,197 @@ def test_a_build_in_a_long_window_that_the_wall_clock_cut_is_a_build_cut(tmp_pat
     with images.builds_until(end), pytest.raises(images.BuildCut, match=r"^building box did not finish before the engagement window ends at "):
         images.ready("box", tmp_path, daemon=daemons.lanes())
     assert seen == [(images.BUILD_SECONDS, end)]
+
+
+# --- The images knight-re loads, exported from the lanes daemon -----------------------
+# Each test below failed before its change: images.py had no re_images, re_images_folder, read_re_manifest or export_re,
+# knight took no re images export, and ready refused every image on knight-re before reading anything.
+
+# A name of its own: a second OTHER_ID here would change the id every test above reads when it runs.
+RE_OTHER_ID = "sha256:" + "d" * 64
+
+
+def test_re_images_are_each_re_profiles_build_folder_once_and_a_pinned_image_is_refused(tmp_path, monkeypatch):
+    # No egress guard and no holder join them: a reverse engineering call has no network, and its memory verdict on
+    # knight-re comes with its memory verdict. A pinned image is refused until a Mac run shows knight-re keeps its digest.
+    folder = tmp_path / "profiles" / "re"
+    folder.mkdir(parents=True)
+    for name in ("ghidra.yaml", "ghidra.export.yaml", "identify.yaml"):
+        (folder / name).write_text("{}\n")
+    named = {"ghidra": {"build": "ghidra"}, "identify": {"build": "re-identify"}}
+    seen = []
+
+    def load(lane, tool, root=None, catalog_profile=None):
+        seen.append((lane, tool, catalog_profile))
+        return profile.Profile(named[tool])
+
+    monkeypatch.setattr(profile, "load", load)
+    assert images.re_images(tmp_path) == [("build", "ghidra"), ("build", "re-identify")]
+    assert seen == [("re", "ghidra", "export"), ("re", "ghidra", None), ("re", "identify", None)]
+    named["identify"] = {"image": PINNED}
+    with pytest.raises(images.ImageError, match=r"^profiles/re/identify\.yaml names a pinned image, and only images Knight builds from a folder reach knight-re$"):
+        images.re_images(tmp_path)
+
+
+def test_with_no_re_profile_the_export_refuses_and_writes_nothing(tmp_path, monkeypatch):
+    _lima_home(monkeypatch, tmp_path)
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: pytest.fail(f"docker {dockerargv.sub(cmd)} ran"))
+    assert images.re_images(tmp_path) == []
+    with pytest.raises(images.ImageError, match=r"^no profile names an image a knight-re call runs, so knight re images export has nothing to save; nothing was written$"):
+        images.export_re(tmp_path / "out", daemon=daemons.lanes(), root=tmp_path)
+    assert not (tmp_path / "out").exists()
+
+
+def test_re_images_export_writes_a_manifest_line_knight_re_load_accepts(tmp_path, monkeypatch, capsys):
+    from knight import cli
+
+    _lima_home(monkeypatch, tmp_path)
+    monkeypatch.setattr(images, "re_images", lambda root=None: [("build", "guard")])
+    saved = []
+    ids = _lanes_holds(monkeypatch, ["guard"], saved)
+    fakebackend.installed()
+    assert cli.main(["re", "images", "export"]) == 0
+    # Beside LIMA_HOME, never in it, and apart from knight-net's folder.
+    folder = tmp_path / "knight-re-images"
+    assert list((tmp_path / "vms").iterdir()) == [] and not (tmp_path / "knight-net-images").exists()
+    assert f"{folder / 'manifest'}" in capsys.readouterr().out
+    tag = images.tag("guard")
+    assert saved == [tag]
+    [line] = (folder / "manifest").read_text().splitlines()
+    m = NET_MANIFEST_LINE.fullmatch(line)
+    assert m, f"sandbox/vm/knight-re.sh load would refuse {line!r}"
+    assert hashlib.sha256((folder / m["file"]).read_bytes()).hexdigest() == m["sha"]
+    # The tar is named as ready on knight-re looks it up, and its line holds the id the lanes daemon gave the tag.
+    assert (m["file"], m["id"]) == (images._net_file(tag), ids[tag])
+    assert images.read_re_manifest() == [(m["sha"], m["file"], m["id"])]
+    assert (folder.stat().st_mode & 0o777) == 0o700 and all((p.stat().st_mode & 0o077) == 0 for p in folder.iterdir())
+
+
+def test_re_export_runs_on_the_lanes_daemon_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: pytest.fail(f"docker {dockerargv.sub(cmd)} ran"))
+    for daemon in (daemons.Daemon("knight-net", NET_DAEMON), daemons.Daemon("knight-re", RE_DAEMON)):
+        with pytest.raises(images.ImageError, match=rf"^knight re images export runs on the lanes daemon only, not {daemon.name}"):
+            images.export_re(tmp_path / "out", daemon=daemon)
+    assert not (tmp_path / "out").exists()
+
+
+def _re_box(monkeypatch, tmp_path, lines=None):
+    """box's folder, LIMA_HOME at tmp_path/vms, and knight-re's manifest beside it, owner-only, holding `lines`, by
+    default the one line the export writes for box at its hash now with IMAGE_ID. Returns (full, wanted)."""
+    _lima_home(monkeypatch, tmp_path)
+    _bake_box(tmp_path)
+    full = images.source_sha256("box", tmp_path)
+    wanted = f"knight-box:{full[:16]}"
+    if lines is None:
+        lines = [f"{'a' * 64}  {images._net_file(wanted)}  {IMAGE_ID}\n"]
+    folder = tmp_path / "knight-re-images"
+    folder.mkdir(mode=0o700)
+    (folder / "manifest").write_text("".join(lines))
+    (folder / "manifest").chmod(0o600)
+    return full, wanted
+
+
+def _re_holds(monkeypatch, wanted, *, held, label):
+    """knight-re's daemon, faked: it gives `wanted` the id `held`, or holds no such image when `held` is None, with
+    `label` in its knight.src label. Each docker command is kept; any but an image inspect or ls fails the test."""
+    seen = []
+
+    def fake(cmd, **kw):
+        args = dockerargv.args(cmd)
+        seen.append(args)
+        assert kw.get("timeout"), f"docker {args} has no time limit"
+        assert kw.get("env", {}).get("DOCKER_CONFIG"), f"docker {args} ran without the empty DOCKER_CONFIG"
+        if args[:2] == ["image", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if args[:2] == ["image", "inspect"] and args[-1] == wanted:
+            if held is None:
+                return subprocess.CompletedProcess(cmd, 1, "", "Error: No such image\n")
+            return subprocess.CompletedProcess(cmd, 0, (held if args[3] == "{{.Id}}" else label) + "\n", "")
+        raise AssertionError(f"docker {args} ran on knight-re")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", fake)
+    return seen, daemons.Daemon("knight-re", RE_DAEMON)
+
+
+def test_ready_on_knight_re_uses_a_loaded_image_with_its_label_and_refuses_a_build(tmp_path, monkeypatch):
+    full, wanted = _re_box(monkeypatch, tmp_path)
+    seen, daemon = _re_holds(monkeypatch, wanted, held=IMAGE_ID, label=full)
+    assert images.ready("box", tmp_path, daemon=daemon) == wanted
+    assert images.ready("box", tmp_path, daemon=daemon, bound=images.build_ref("box", full)) == wanted
+    # Only questions about the image: no build, no pull, no load.
+    assert seen and all(args[:2] == ["image", "inspect"] for args in seen), seen
+    # An install builds, so it is refused before the folder is read or knight-re is asked anything.
+    seen.clear()
+    with pytest.raises(images.ImageError, match=RE_REFUSED + r"gone cannot be used there: an install builds its image, and nothing is built on knight-re$"):
+        images.ready("gone", tmp_path, daemon=daemon, installing=True)
+    assert seen == []
+
+
+@pytest.mark.parametrize(("held", "label", "why"), [
+    (RE_OTHER_ID, None, r"{wanted} is sha256:dddddddddddd on knight-re, and knight re images export recorded sha256:aaaaaaaaaaaa"),
+    (None, None, r"{wanted} is not on knight-re"),
+    (IMAGE_ID, "0" * 64, r"{wanted} on knight-re does not carry its folder hash in its knight\.src label"),
+], ids=["another id", "missing", "another label"])
+def test_ready_on_knight_re_refuses_an_image_that_is_not_the_one_exported_and_builds_nothing(tmp_path, monkeypatch, held, label, why):
+    # A wrong image, or none, under the tag: the id the Mac recorded is the one knight-re must give it.
+    full, wanted = _re_box(monkeypatch, tmp_path)
+    seen, daemon = _re_holds(monkeypatch, wanted, held=held, label=label or full)
+    reload = r"; run knight re images export, then sandbox/vm/knight-re\.sh build on a knight-re that has run no call, or delete, create and build on one that has$"
+    with pytest.raises(images.ImageError, match=RE_REFUSED + r"box cannot be used there: " + why.format(wanted=re.escape(wanted)) + reload):
+        images.ready("box", tmp_path, daemon=daemon)
+    assert not [args for args in seen if args[0] in ("build", "pull", "load")], seen
+
+
+@pytest.mark.parametrize("case", ["older hash", "twice", "no manifest", "empty", "open folder"])
+def test_ready_on_knight_re_refuses_before_any_docker_command_when_the_manifest_does_not_name_the_image_once(tmp_path, monkeypatch, case):
+    # Read on the Mac first: an image exported from another state of the folder, a tar named twice, or a manifest
+    # missing, empty or in a folder another account may write is refused with no question to the guest.
+    full, wanted = _re_box(monkeypatch, tmp_path, lines=[])
+    manifest = tmp_path / "knight-re-images" / "manifest"
+    line = f"{'a' * 64}  {images._net_file(wanted)}  {IMAGE_ID}\n"
+    old = f"{'a' * 64}  {images._net_file('knight-box:' + '0' * 16)}  {IMAGE_ID}\n"
+    why = {"older hash": f"knight-re's manifest names no {images._net_file(wanted)} for {wanted}; run knight re images export",
+           "twice": f"knight-re's manifest names {images._net_file(wanted)} 2 times; run knight re images export",
+           "no manifest": f"{manifest} is missing; run knight re images export, then sandbox/vm/knight-re.sh build",
+           "empty": f"{manifest} names no image; run knight re images export, then sandbox/vm/knight-re.sh build",
+           "open folder": f"{manifest.parent} is refused: it is writable by its group or by everyone"}[case]
+    if case == "older hash":
+        manifest.write_text(old)
+    elif case == "twice":
+        manifest.write_text(line + line)
+    elif case == "no manifest":
+        manifest.unlink()
+    elif case == "open folder":
+        manifest.write_text(line)
+        manifest.parent.chmod(0o770)
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **k: pytest.fail(f"a docker command ran: {cmd!r}"))
+    with pytest.raises(images.ImageError, match=RE_REFUSED + r"box cannot be used there: " + re.escape(why)):
+        images.ready("box", tmp_path, daemon=daemons.Daemon("knight-re", RE_DAEMON))
+
+
+def test_a_folder_that_moved_after_the_call_was_bound_is_refused_on_knight_re_before_its_manifest_is_read(tmp_path, monkeypatch):
+    full, wanted = _re_box(monkeypatch, tmp_path, lines=["not a manifest line\n"])
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **k: pytest.fail(f"a docker command ran: {cmd!r}"))
+    with pytest.raises(images.SourceMoved, match=r"^build folder box changed after the call's exec_sha256 was taken"):
+        images.ready("box", tmp_path, daemon=daemons.Daemon("knight-re", RE_DAEMON), bound=images.build_ref("box", "0" * 64))
+
+
+def test_a_third_party_image_on_knight_re_is_held_to_its_install_record_too(tmp_path, monkeypatch):
+    # The manifest and knight-re agree, but this machine never installed the tool at this hash, so nothing runs.
+    _bake_box(tmp_path)
+    (tmp_path / "containers/box" / "tool.lock").write_text("tool: box\n")
+    assert images.third_party("box", tmp_path)
+    full, wanted = _re_box(monkeypatch, tmp_path)
+    _re_holds(monkeypatch, wanted, held=IMAGE_ID, label=full)
+    with pytest.raises(images.NotInstalled, match=r"knight tools install"):
+        images.ready("box", tmp_path, daemon=daemons.Daemon("knight-re", RE_DAEMON))
+
+
+def test_the_arm64_check_pins_the_grype_release_knight_pins_for_linux_arm64():
+    # The images that build on linux/arm64 alone are scanned on an arm64 runner, with the
+    # Grype release imagescan pins for that platform, from the same release's checksums file.
+    steps = yaml.safe_load((REPO / ".github" / "workflows" / "tool-freshness.yml").read_text())["jobs"]["check-arm64"]["steps"]
+    step = next(s for s in steps if s.get("name", "").startswith("Install Grype"))
+    assert (step["env"]["VERSION"], step["env"]["SHA256"]) == (imagescan.GRYPE_VERSION, imagescan.GRYPE_SHA256["linux_arm64"])
+    assert 'grype_${VERSION}_linux_arm64.tar.gz' in step["run"] and 'sha256sum -c -' in step["run"]

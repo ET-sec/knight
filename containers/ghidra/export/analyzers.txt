@@ -1,0 +1,131 @@
+# Each analyzer of Ghidra 12.2, on or off by name (KnightAnalyzers.java). One that is not here is turned off.
+# `contents` is on for that action alone: what gives names, which the list of functions never holds and the code reads better with.
+# One of them, Demangler GNU, starts a native program of Ghidra's on names the binary chose, inside the sealed container.
+# Off on purpose, though Ghidra runs some of them: the PDB readers, since the file with a program's debug information is never handed
+# over; Demangler Swift, which wants Apple's own program; Decompiler Parameter ID, which decompiles everything once more; the two
+# aggressive finders, which guess at code; and the readers of firmware and archives, since no such file gets past the entry.
+on 68000 Constant Reference Analyzer
+on AARCH64 ELF PLT Thunks
+off ARM Aggressive Instruction Finder
+on ARM Constant Reference Analyzer
+on ARM Symbol
+on ASCII Strings
+off Aggressive Instruction Finder
+on Android ART Header Format
+off Android Boot Loader
+off Android Boot, Recovery, or Vendor Image Annotation
+on Android DEX/CDEX Condense Filler Bytes
+on Android DEX/CDEX Data Markup
+on Android DEX/CDEX Exception Handlers
+on Android DEX/CDEX Header Format
+on Android DEX/CDEX Instruction Markup
+on Android DEX/CDEX Switch Table Markup
+off Android FBPK Analyzer
+on Android OAT Header Format
+on Android OATEXEC Format
+on Android ODEX Header Format
+on Android VDEX Header Format
+off Apple 8900 Annotation
+off Apple Single/Double Header Annotation
+off Apple iOS ARM Symbol Fixup
+on Apply Data Archives
+on Basic Constant Reference Analyzer
+off Binary Property List (BPLIST) Annotation
+contents CFStrings
+contents CLI Metadata Token Analyzer
+off COFF Archive Header Annotation
+off COFF Header Annotation
+on Call Convention ID
+on Call-Fixup Installer
+off Condense Filler Bytes
+on CramFS Analyzer
+on Create Address Tables
+on DInit Analyzer
+off DMG
+contents DWARF
+off DYLD Cache Annotation
+on Data Reference
+off Decompiler Parameter ID
+on Decompiler Switch Analysis
+contents Demangler GNU
+contents Demangler Microsoft
+contents Demangler Rust
+off Demangler Swift
+on Device Tree (DTB/DTBO) Analyzer
+on Disassemble Entry Points
+off ELF Header Annotation
+on ELF Scalar Operand References
+contents Embedded Media
+on Ext4 Analyzer
+on Ext4 Analyzer NEW
+on External Entry References
+on External Symbol Resolver
+on Flattened Device Tree (FDT/DTB/DTBO) Analyzer
+contents Function ID
+on Function Start Pre Search
+on Function Start Search
+on Function Start Search After Code
+on Function Start Search After Data
+on GCC Exception Handlers
+on Golang Strings
+on Golang Symbols
+on HCS12 Calling Convention
+on Hexagon Constant Reference Analyzer
+on Hexagon Prolog/Epilog Functions
+on Hexagon Thunks
+on Hexagon Unsupported Semantic Check
+off IMG2 Annotation
+off IMG3 Annotation
+on JVM Switch Analyzer
+off Java Class Analyzer
+off LZSS Compression Annotation
+on Loongarch Constant Reference Analyzer
+on MIPS Constant Reference Analyzer
+on MIPS Symbol
+on MIPS UnAlligned Instruction Fix
+contents Mach-O Constructor/Destructor
+on Mach-O Function Starts
+off Mach-O Header Annotation
+on MinGW Relocations
+on NDS32 Constant Reference Analyzer
+on Non-Returning Functions - Discovered
+on Non-Returning Functions - Known
+on Objective-C Message Analyzer
+on Objective-C Type Metadata Analyzer
+off PDB MSDIA
+off PDB Universal
+off PE Header Annotation
+on PEF Debug
+off PEF Header Annotation
+on PEF Indirect Addressing
+on PIC Switch Tables
+on PIC-12C5xx or PIC-16C5x
+on PIC-16 Constant Reference Analyzer
+on PIC-17C7xx
+on PIC-18
+on PowerPC Constant Reference Analyzer
+on RISCV Constant Reference Analyzer
+on Reference
+on Rust String Analyzer
+on Scalar Operand References
+on Segmented X86 Calling Conventions
+on Shared Return Calls
+on Source Language Support
+on Sparc Constant Reference Analyzer
+on Stack
+on Subroutine References
+on SuperH4 Constant Reference Analyzer
+on Swift Type Metadata Analyzer
+on Test
+on Variadic Function Signature Override
+on Windows x86 PE Exception Handling
+on Windows x86 PE RTTI Analyzer
+on Windows x86 Thread Environment Block (TEB) Analyzer
+contents WindowsPE x86 Propagate External Parameters
+on WindowsResourceReference
+on X86 Function Callee Purge
+on eBPF Syscall Functions
+off iBoot Image (iBootIm) Annotation
+off iOS Analyzer for iBoot, LLB, iBSS, and iBEC files
+off iOS Kext STUB Section Fixup
+on x86 Constant Reference Analyzer

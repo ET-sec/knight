@@ -803,14 +803,12 @@ class FakeBackend:
             if not why and container.capped(run.timeout, deadline, (clock or container._wall)()) is None:
                 # As Docker.run: the window end is checked once the guard is up, so a call out of time commits nothing.
                 why, closed = "the engagement window ended before the tool started", True
-            if not why and isolation.call_id is not None and isolation.attempt is not None:
+            if (not why and isolation.call_id is not None and isolation.attempt is not None
+                    and container.holder_needed(self.on_knight_re, run.isolation.isolation, lambda: self.default_runtime)):
                 # OOM-FC: as container.Docker._run, the holder and the runtime refusal come before the commit, so a call
                 # whose verdict could only be unknown spends nothing. A runtime the holder cannot watch
                 # (runsc, a non-runc default) or a daemon where it cannot exist (knight-re), a holder that cannot start,
                 # or a doomed before-read refuses here; the tool is not run. A clean fresh parent reads counted False.
-                blocked = container.second_source_unavailable(self.on_knight_re, run.isolation.isolation, self.default_runtime)
-                if blocked is not None:
-                    raise container.RunError(f"{blocked}; its tool was not run")
                 try:
                     # As container._holder_start: the holder runs the image the caller readied and bound before the
                     # claim. A holder-path spec must carry one; a spec that reached here with none is a caller error,

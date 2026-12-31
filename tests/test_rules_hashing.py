@@ -213,6 +213,7 @@ def test_every_registered_set_runs_only_code_it_hashes():
     web = rules.get("web-1")
     assert web.modules[0] == ENTRY and web.weights.__module__ == ENTRY
     entry = importlib.import_module(ENTRY).SET
+    # The one field added after it was frozen, rank, it leaves out, and register holds web-1 to that field's default.
     assert {field: getattr(web, field) for field in entry} == entry and set(entry) == {f.name for f in dataclasses.fields(web)} - {"frozen", "rank"}
     assert web.rank is None
 

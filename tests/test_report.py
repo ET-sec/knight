@@ -647,7 +647,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     notes = report.load_notes(NOTES)
     assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5",
                                 "knight.report/6", "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10",
-                                "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/14", "knight.report/15", "knight.report/16") and report.RENDERER == "knight.report/16"
+                                "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/14", "knight.report/15", "knight.report/16", "knight.report/17") and report.RENDERER == "knight.report/17"
     old = report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/1")
     raws = {"full": report.render(old, "full"), "sanitized": report.render(report.sanitize(old, ENGAGEMENT), "sanitized")}
     assert b"Renderer\\: `knight.report/1`" in raws["full"] and b"Replay 1 of" not in raws["full"]
@@ -676,10 +676,10 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     assert json.loads(signature["data"]["statement"])["renderer"] == "knight.report/1"
     for tier in report.TIERS:
         assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
-    # The same chain under knight.report/16, the renderer new reports take, names every replay entry, and lints too.
+    # The same chain under knight.report/17, the renderer new reports take, names every replay entry, and lints too.
     new = report.build(ENGAGEMENT, scope.verify(*signed), None, notes)
     raw = report.render(new, "full")
-    assert b"Renderer\\: `knight.report/16`" in raw
+    assert b"Renderer\\: `knight.report/17`" in raw
     (ver,) = rows_with(raw, 4, "Verified: ")
     assert f", judged on replay entries {entries_said(seqs)}: " in ver[0] and seqs_of(raw, ver[1]) == {v["seq"], *seqs}
     (again,) = rows_with(raw, 4, "Reproduced again: ")
@@ -687,7 +687,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     (row,) = rows_with(raw, 6, f": the verifier could not decide at audit chain entry {stuck['seq']}: ")
     assert {r["seq"] for r in c["tried"]} <= seqs_of(raw, row[1])
     kept_new, entry = report.write(new, "full", raw)
-    assert entry["data"]["renderer"] == "knight.report/16"
+    assert entry["data"]["renderer"] == "knight.report/17"
     assert report.lint(kept_new, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == []
     # A renderer this version does not hold renders nothing.
     with pytest.raises(report.ReportError, match="knight.report/99"):
@@ -763,10 +763,10 @@ def on_knight_net(monkeypatch, basis: str) -> list[int]:
 def test_renderer_4_is_the_default_and_3_still_renders_and_lints(home, signed):
     # New reports took knight.report/5, and /1 to /3 stay renderable, so a report any of them wrote
     # still lints. New reports moved to knight.report/6, and the started call line to /7; /5 and /6 stay
-    # renderable too, new reports to /8, then /9, /10, /11 and /12, and the counts of what was answered to /14. A renderer this version does not hold
+    # renderable too, new reports to /8, then /9, /10, /11 and /12, the counts of what was answered to /14, and a call on a binary to /17. A renderer this version does not hold
     # renders nothing.
     report = importlib.import_module("knight.report")
-    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX, SEVEN, EIGHT, NINE, TEN, ELEVEN, TWELVE, THIRTEEN, FOURTEEN, FIFTEEN, NEWEST)
+    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX, SEVEN, EIGHT, NINE, TEN, ELEVEN, TWELVE, THIRTEEN, FOURTEEN, FIFTEEN, SIXTEEN, NEWEST)
     assert report.RENDERER == NEWEST
     verified_csp()
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
@@ -5730,13 +5730,14 @@ def test_section_6_names_a_finished_inspect_call_whose_server_answered_with_an_e
 
 @pytest.mark.parametrize(("tool", "profile", "counted"), [("zap", "baseline", True), ("scrapling", "crawl", False)])
 def test_section_6_names_a_scan_that_started_and_has_no_outcome(home, signed, tool, profile, counted):
-    # Findings are taken from a ZAP call and never from a crawl, so the crawl leaves the sentence as it was.
+    # Findings are taken from a ZAP call and never from a crawl, so the crawl leaves the sentence as it was: with no finding at all,
+    # "No finding was reported".
     sealed.key(ENGAGEMENT)
     audit.append(ENGAGEMENT, audit.CALL_STARTED, {"lane": "web", "tool": tool, "profile": profile, "target": SCAN["target"], "run_id": "open1", "call_id": "0" * 32})
     raw = rendered(signed)
     six, seven = (unescaped(section(raw, n).encode()) for n in (6, 7))
     assert "Started, no outcome recorded at this head: " in seven
-    assert ("Every finding was verified" in six) is not counted
+    assert "Every finding was verified" not in six and ("No finding was reported as of audit chain entry" in six) is not counted
     assert ("the results of 1 call were not judged. Section 7 names each." in six) is counted
 
 
@@ -5794,7 +5795,9 @@ def test_a_failed_call_no_finding_is_taken_from_leaves_the_sentence(home, signed
     run.write_record(run.Result("failed", {**SCAN, "run_id": "u1", "tool": "scrapling", "profile": "crawl", "resolved_address": APPROVED}, reasons=["no answer"]),
                      {"failure": "tool_exit"})
     raw = rendered(signed)
-    assert "Every finding was verified as of audit chain entry" in section(raw, 6) and "Not judged: results" not in unescaped(raw)
+    # With no finding at all the sentence is the one that says so.
+    assert "No finding was reported as of audit chain entry" in section(raw, 6) and "Not judged: results" not in unescaped(raw)
+    assert "Every finding was verified" not in section(raw, 6)
 
 
 def test_the_report_knows_every_tool_findings_are_taken_from():
@@ -5820,7 +5823,10 @@ def test_with_no_finding_left_for_section_6_the_criteria_table_is_still_read(hom
     verified_csp()
     only(monkeypatch, (lambda g: False) if left == "no finding" else (lambda g: g["status"] == "verified"))
     head = audit.entries(ENGAGEMENT)[-1]["seq"]
-    assert f"Every finding was verified as of audit chain entry {head}" in section(rendered(signed), 6)
+    # With no finding at all, "every finding was verified" read as if all checks had come out well.
+    said = {"no finding": f"No finding was reported as of audit chain entry {head}.", "every finding verified": f"Every finding was verified as of audit chain entry {head}."}
+    six = text_of(section(rendered(signed), 6).encode())
+    assert said.pop(left) in six and said.popitem()[1] not in six
 
     class Broken:
         """verify.web as the report reads it, with a criteria table that cannot be read; the verdict reader keeps the real one."""
@@ -7407,7 +7413,7 @@ def test_every_renderer_leaves_out_the_lanes_that_came_after_it_and_every_reader
     # The request smuggling and the cache poisoning findings are left out by type, since their lane is web and old: knight.report/15 is the first to print them.
     assert report.LATER_TYPES == ("web.request_smuggling", "web.cache_poisoning")
     assert {renderer: report.left_out(renderer) for renderer in report.RENDERERS} == {
-        **dict.fromkeys(report.NO_RANGE_PART, frozenset((*report.LATER_LANES, *report.LATER_TYPES))), **dict.fromkeys(("knight.report/15", "knight.report/16"), frozenset(report.LATER_LANES))}
+        **dict.fromkeys(report.NO_RANGE_PART, frozenset((*report.LATER_LANES, *report.LATER_TYPES))), **dict.fromkeys(("knight.report/15", "knight.report/16", "knight.report/17"), frozenset(report.LATER_LANES))}
     assert report.left_out("knight.report/the-one-that-prints-them") == frozenset() and not set(report.LATER_LANES) & {"web", "ai", "mcp", "scout"}
     # Every module that reads the findings names the lanes it leaves out, but these: the command that lists them, the verifier
     # that judges them, and the module itself.
@@ -8642,8 +8648,9 @@ def test_a_probe_that_drew_no_callback_is_in_no_section_of_either_tier_and_a_lin
         assert "whose callback Knight's listener did not record" not in text and "Blind probes no callback confirmed" not in text
         assert ("found no interaction carrying the request's token" in six) == ("silent" in counted), (case, six)
         assert ("Whether its callback arrived is not known" in six) == ("pending" in counted), (case, six)
-        # "Every finding was verified" is never printed above a probe that is not yet judged.
-        assert "Every finding was verified" not in six, (case, six)
+        # "Every finding was verified" is never printed above a probe that is not yet judged, and never where no finding was
+        # verified at all: here the probes are all there is, so their own lines speak and neither sentence does.
+        assert "Every finding was verified" not in six and "No finding was reported" not in six, (case, six)
     # The sanitized tier prints a finding by its keyed id and its rule's number, so those are what must be absent
     # there: the raw words above could never be in it.
     for f in found:
@@ -10918,18 +10925,20 @@ def test_a_chain_written_before_prints_its_places_as_fixed_words_at_report_8_and
             assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], (renderer, tier)
 
 
-# A new report renders at the newest renderer by default, knight.report/16, and its header and
-# its chain entry say so; /8 to /15 stay renderable.
+# A new report renders at the newest renderer by default, knight.report/17 since a call on a binary is
+# named, and its header and its chain entry say so; /8 to /16 stay renderable.
 def test_a_new_report_renders_at_the_newest_version_by_default(home, signed):
     report = importlib.import_module("knight.report")
     scan()
-    assert report.RENDERER == "knight.report/16" and report.RENDERERS[-1] == report.RENDERER and "knight.report/7" in report.NO_PLACES
+    assert report.RENDERER == "knight.report/17" and report.RENDERERS[-1] == report.RENDERER and "knight.report/7" in report.NO_PLACES
     assert "knight.report/8" in report.NO_M3B_EVIDENCE and "knight.report/9" in report.NO_KEYED_REASONS and "knight.report/10" in report.NO_WITHHELD and "knight.report/11" in report.NO_DISGUISE and "knight.report/12" in report.BEFORE_13 and "knight.report/13" in report.NO_COUNTS
     assert report.NO_RANGE_PART == (*report.NO_COUNTS, "knight.report/14") and report.NO_BROWSE_CUT == (*report.NO_RANGE_PART, "knight.report/15")
+    # Every renderer before this one prints a call on a binary as a call with no target.
+    assert report.NO_ARTIFACTS == report.RENDERERS[:-1]
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
-    assert model.renderer == "knight.report/16"
+    assert model.renderer == "knight.report/17"
     _kept, entry = report.write(model, "full", report.render(model, "full"))
-    assert entry["data"]["renderer"] == "knight.report/16"
+    assert entry["data"]["renderer"] == "knight.report/17"
 
 
 # Lint rule 11 searches Knight's own words for a home folder's shape in the sanitized tier, so a
@@ -12038,8 +12047,10 @@ ELEVEN = "knight.report/11"
 # The first renderer that tells a stealth call's disguise and a crawl not read whole.
 TWELVE = "knight.report/12"
 THIRTEEN = "knight.report/13"
-# The renderer new reports take since section 7 names a browse that did not look at all it was asked to.
-NEWEST = "knight.report/16"
+# The renderer that names a browse that did not look at all it was asked to, the last before a call on a binary was named.
+SIXTEEN = "knight.report/16"
+# The renderer new reports take since a call on a binary is named by its artifact (M7).
+NEWEST = "knight.report/17"
 SQL_FIXTURE = "40018-positive.jsonl"
 FORM = "application/x-www-form-urlencoded"
 
@@ -12133,9 +12144,10 @@ def test_renderer_9_follows_the_places_renderer_and_names_no_older_tuple():
     assert report.NO_KEYED_REASONS == (*report.NO_M3B_EVIDENCE, NINE) and report.NO_WITHHELD == (*report.NO_KEYED_REASONS, TEN)
     assert report.NO_DISGUISE == (*report.NO_WITHHELD, ELEVEN)
     assert report.BEFORE_13 == (*report.NO_DISGUISE, TWELVE) and report.NO_COUNTS == (*report.BEFORE_13, THIRTEEN)
-    assert report.RENDERER == NEWEST and report.RENDERERS == (*report.NO_COUNTS, FOURTEEN, FIFTEEN, NEWEST)
+    assert report.NO_ARTIFACTS == (*report.NO_COUNTS, FOURTEEN, FIFTEEN, SIXTEEN)
+    assert report.RENDERER == NEWEST and report.RENDERERS == (*report.NO_ARTIFACTS, NEWEST)
     assert report.NO_M3B_EVIDENCE == (*report.NO_PLACES, EIGHT)
-    assert report.by_design(NEWEST) == report.by_design(TWELVE) != report.by_design(ELEVEN) == report.by_design(TEN) == report.by_design(NINE) == report.by_design(SIX)
+    assert report.by_design(NEWEST) == report.by_design(FOURTEEN) == report.by_design(TWELVE) != report.by_design(ELEVEN) == report.by_design(TEN) == report.by_design(NINE) == report.by_design(SIX)
 
 
 def test_a_consistent_chains_request_line_names_the_get_it_replayed_with_no_body(home, signed, monkeypatch):
@@ -12929,7 +12941,12 @@ MEMBER_KIND = "a seeded read's member"
 DIGEST_KIND = "the raw SHA-256 of a replayed request, a sent body or an API definition"
 RUN_KIND = "a run of 16 or more characters of a sent body"
 HEADER_KIND = "a Cookie, Set-Cookie, Authorization, Proxy-Authorization or X-Api-Key header with a value"
-ACCOUNTS_UNSCRUBBED_WORDS = "rendered by an older Knight that did not scrub test account ids: render it again at /16"
+
+
+def accounts_unscrubbed_words() -> str:
+    """What lint says of a line an older renderer left a test account's id in: it names the renderer new reports take."""
+    newest = importlib.import_module("knight.report").RENDERER.rpartition("/")[2]
+    return f"rendered by an older Knight that did not scrub test account ids: render it again at /{newest}"
 
 
 def in_section_9(raw: bytes, span: str) -> bytes:
@@ -13067,7 +13084,7 @@ def test_a_knight_report_8_report_holding_a_refused_calls_short_quoted_account_f
     scan()
     refused_signin('test account "bob" is not listed in the signed scope for target "juice-shop.lab.test"', account="bob")
     problems = sanitized_problems(signed, renderer=EIGHT)
-    assert len(problems) == 1 and problems[0].endswith(ACCOUNTS_UNSCRUBBED_WORDS), problems
+    assert len(problems) == 1 and problems[0].endswith(accounts_unscrubbed_words()), problems
 
 
 def test_a_knight_report_8_report_holding_a_refused_calls_unlisted_account_fails_lint(home, tmp_path):
@@ -13078,7 +13095,7 @@ def test_a_knight_report_8_report_holding_a_refused_calls_unlisted_account_fails
     scan()
     refused_signin('test account "zqghostuser" is not listed in the signed scope for target "juice-shop.lab.test"', account="zqghostuser")
     problems = sanitized_problems(signed, renderer=EIGHT)
-    assert len(problems) == 1 and problems[0].endswith(ACCOUNTS_UNSCRUBBED_WORDS), problems
+    assert len(problems) == 1 and problems[0].endswith(accounts_unscrubbed_words()), problems
 
 
 def test_a_knight_report_8_sanitized_report_holding_a_test_account_id_fails_lint(home, tmp_path):
@@ -13099,7 +13116,7 @@ def test_a_knight_report_8_sanitized_report_holding_a_test_account_id_fails_lint
     assert held
     problems = sanitized_problems(signed, renderer=EIGHT)
     assert problems == [f"line {n}: {report.ACCOUNTS_UNSCRUBBED}" for n in held], problems
-    assert report.ACCOUNTS_UNSCRUBBED == ACCOUNTS_UNSCRUBBED_WORDS
+    assert report.ACCOUNTS_UNSCRUBBED == accounts_unscrubbed_words()
     # Rendered again at /9 it lints.
     assert sanitized_problems(signed) == []
 
@@ -13236,7 +13253,7 @@ def test_rule_12_does_not_run_on_a_knight_report_8_report(home, tmp_path):
     # The real writer at knight.report/8, which learns no account, prints the id: rule 12 does not run, and the id fails
     # lint as unscrubbed.
     eight = sanitized_problems(signed, notes_saying(tmp_path, "The tester signed in as zqbuyer, saw Cookie: zz=1 by hand."), renderer=EIGHT)
-    assert not [p for p in eight if "the sanitized tier holds" in p] and [p for p in eight if p.endswith(ACCOUNTS_UNSCRUBBED_WORDS)], eight
+    assert not [p for p in eight if "the sanitized tier holds" in p] and [p for p in eight if p.endswith(accounts_unscrubbed_words())], eight
     # Hand-forged: the real writer replaces a learned account value (four characters or more) by its
     # handle in the prose it renders, so only a file edited after the render holds one there; rule 12 is that check.
     notes = notes_saying(tmp_path, f"The tester signed in as {PROSE_STAND_IN}, saw Cookie: zz=1 by hand.")
@@ -14990,7 +15007,7 @@ def test_the_renderers_before_14_say_nothing_of_counts(home, signed):
     report = importlib.import_module("knight.report")
     asked_of("n1", requests={"asked": 100, "unanswered": 100})
     notes = report.load_notes(NOTES)
-    assert report.NO_COUNTS == (*report.BEFORE_13, THIRTEEN) and report.RENDERERS == (*report.NO_COUNTS, FOURTEEN, FIFTEEN, NEWEST)
+    assert report.NO_COUNTS == (*report.BEFORE_13, THIRTEEN) and report.RENDERERS == (*report.NO_COUNTS, FOURTEEN, FIFTEEN, SIXTEEN, NEWEST)
     for renderer in report.NO_COUNTS:
         raw = report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer=renderer), "full")
         assert rows_with(raw, 7, "Not fully tested: ") == rows_with(raw, 7, "No answer shown: ") == [], renderer

@@ -322,6 +322,17 @@ def test_a_call_that_looks_for_nothing_is_never_left_open():
         assert asked().left_open([(3, {"lane": lane, "tool": tool, "profile": name[0] if name else None}, body())]) == [], tool
 
 
+@pytest.mark.parametrize(("tool", "name"), [("re-identify", "identify"), ("ghidra", "export"), ("rea", "static")])
+def test_a_call_on_a_binary_is_never_counted_as_one_that_asked_a_target(tool, name):
+    # A call of lane re reads a binary the engagement holds and names no target, so it asks nobody anything. Failed before:
+    # the summary counted it among the calls that looked for something and left no count of answers, and section 7 gave
+    # it a line of its own, at a target called None.
+    binary = {"lane": "re", "tool": tool, "profile": name, "artifact": "a" * 64}
+    record = {"call": {"inputs": {}}}
+    assert asked().looks(binary) is False and asked().left_open([(3, binary, record)]) == []
+    assert importlib.import_module("knight.report")._answers_said([({"seq": 3}, binary, record)]) == []
+
+
 @pytest.mark.parametrize("table", ["LOOKS_FOR_NOTHING", "NAMED_APART", "FAILS_ON_ONE_SILENCE"])
 def test_a_table_can_name_one_profile_of_a_tool_whose_others_scan(monkeypatch, table):
     # ZAP scans, and its WebSocket capture looks for nothing. By tool alone the capture read as not fully tested for

@@ -570,7 +570,10 @@ INST = {"status": "Running", "dir": "/x/knight-re", "hostAgentPID": 4242, "confi
 def confined(monkeypatch):
     """A knight-re that passes every check; each test breaks one."""
     monkeypatch.setattr(doctor.sys, "platform", "darwin")
-    monkeypatch.setattr(doctor.confine, "instance", lambda: INST)
+    monkeypatch.setattr(doctor.confine, "instance", lambda name=doctor.confine.NAME: INST if name == doctor.confine.NAME else None)
+    monkeypatch.setattr(doctor.confine, "host_agent_running", lambda name: False)
+    monkeypatch.setattr(doctor.confine, "docker_info", lambda name=doctor.confine.NAME, daemon=None: {
+        "Runtimes": {"runsc": doctor.confine.RUNSC}, "SecurityOptions": [], "LoggingDriver": "none"})
     for name in ("config_problems", "host_agent_problems", "profile_problems", "master_problems",
                  "listener_problems", "log_problems"):
         monkeypatch.setattr(doctor.confine, name, lambda *a, **k: [])
@@ -599,10 +602,13 @@ def test_a_confined_knight_re_is_ok(confined):
     ("docker_desktop_vm_running", True, "Docker Desktop"),
     ("filevault_on", False, "FileVault"),
 ])
-def test_every_broken_check_fails_knight_re(confined, name, value, phrase):
+def test_every_broken_check_fails_knight_re(confined, name, value, phrase, real_re_problems):
+    assert doctor.confine.re_problems() == []
     confined.setattr(doctor.confine, name, lambda *a, **k: value)
     check = doctor.re_vm()
     assert check.status == doctor.FAIL and phrase in check.detail, check
+    # What fails doctor's row refuses an artifact call too: the call asks confine.re_problems (decision 0020, point 5).
+    assert any(phrase in p for p in doctor.confine.re_problems())
 
 
 # --- The resolver list and root trust anchors every name off the lab reads -----------------
@@ -673,13 +679,13 @@ def test_doctor_reports_a_suffix_list_that_cannot_be_read(monkeypatch, tmp_path,
 
 MACHINE_ROWS = ("python", "opa", "gate_tests", "trust_pins", "state_dir", "anchor", "disk_encryption", "passkeys", "internal_ranges", "parser_sandbox", "vm_neighbours")
 LANES_ROWS = ("resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "joust_sensor")
-RE_ROWS = ("re_vm", "re_runtimes")
+RE_ROWS = ("re_vm", "re_runtimes", "re_images_loaded")
 NET_ROWS = ("net_vm", "net_runtimes", "net_images_loaded", "net_relay")
 EVIDENCE_ROWS = ("custody", "backups", "evidence_sealed", "closed_chains", "broker_keys")
 EVENT_ROWS = ("event_log", "heartbeat", "deadman_receiver")
 # Every machine row the role tests count is a stand-in, so the totals depend on the role logic and never on this host:
 # no opa on PATH, or an administrator file under /etc/knight, would otherwise change them.
-STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "parser_sandbox": "parser sandbox", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "net_vm": "knight-net", "net_runtimes": "net runtimes", "net_images_loaded": "net images", "net_relay": "net relay", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption", "custody": "custody", "backups": "backups", "evidence_sealed": "evidence", "closed_chains": "closed chains", "tools_installed": "tools", "event_log": "event log", "heartbeat": "heartbeat", "deadman_receiver": "dead man's switch", "broker_keys": "broker keys"}
+STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "parser_sandbox": "parser sandbox", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "re_images_loaded": "re images", "net_vm": "knight-net", "net_runtimes": "net runtimes", "net_images_loaded": "net images", "net_relay": "net relay", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption", "custody": "custody", "backups": "backups", "evidence_sealed": "evidence", "closed_chains": "closed chains", "tools_installed": "tools", "event_log": "event log", "heartbeat": "heartbeat", "deadman_receiver": "dead man's switch", "broker_keys": "broker keys"}
 
 
 def _raise(exc):
@@ -716,7 +722,7 @@ def test_role_re_skips_the_lanes_rows_and_exits_zero(no_daemon, capsys):
     out = capsys.readouterr().out
     for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "tools", "lab", "joust sensor", "knight-net", "net runtimes", "net images", "net relay"):
         assert status_of(out, name) == "not checked", (name, out)
-    for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "internal ranges", "parser sandbox", "vm neighbours", "knight-re", "re runtimes", "custody", "backups", "evidence"):
+    for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "internal ranges", "parser sandbox", "vm neighbours", "knight-re", "re runtimes", "re images", "custody", "backups", "evidence"):
         assert status_of(out, name) == "ok", (name, out)
     assert "this session runs the re role" in out
     assert status_of(out, "anchor") == "warn"  # no anchor installed: knight run refuses every call (3B/7)
@@ -728,14 +734,14 @@ def test_role_lanes_skips_the_re_rows(no_daemon, capsys):
     out = capsys.readouterr().out
     for name in ("docker", "rootless runtime", "lab"):
         assert status_of(out, name) == "fail", (name, out)
-    for name in ("knight-re", "re runtimes", "knight-net", "net runtimes", "net images", "net relay"):
+    for name in ("knight-re", "re runtimes", "re images", "knight-net", "net runtimes", "net images", "net relay"):
         assert status_of(out, name) == "not checked", (name, out)
     assert status_of(out, "vm neighbours") == "ok"  # the machine group runs in every role
     # The Joust is off by default, so a daemon that does not answer leaves the joust sensor row a warning.
     assert status_of(out, "joust sensor") == "warn"
     assert "this session runs the lanes role" in out
     assert status_of(out, "anchor") == "warn"
-    assert "3 failed, 3 warnings, 6 not checked" in out
+    assert "3 failed, 3 warnings, 7 not checked" in out
 
 
 def test_role_all_is_todays_output(monkeypatch, tmp_path):
@@ -743,7 +749,7 @@ def test_role_all_is_todays_output(monkeypatch, tmp_path):
     for name in MACHINE_ROWS + LANES_ROWS + RE_ROWS + NET_ROWS + EVIDENCE_ROWS + EVENT_ROWS:
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""), raising=False)
     names = [c.name for c in doctor.run_all()]
-    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "joust_sensor", "state_dir", "event_log", "heartbeat", "deadman_receiver", "anchor", "disk_encryption", "passkeys", "internal_ranges", "parser_sandbox", "vm_neighbours", "re_vm", "re_runtimes", "net_vm", "net_runtimes", "net_images_loaded", "net_relay", "custody", "backups", "evidence_sealed", "closed_chains", "broker_keys"]
+    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "joust_sensor", "state_dir", "event_log", "heartbeat", "deadman_receiver", "anchor", "disk_encryption", "passkeys", "internal_ranges", "parser_sandbox", "vm_neighbours", "re_vm", "re_runtimes", "re_images_loaded", "net_vm", "net_runtimes", "net_images_loaded", "net_relay", "custody", "backups", "evidence_sealed", "closed_chains", "broker_keys"]
     assert doctor.run_all(role="all") == doctor.run_all()
     assert doctor.run_all(tmp_path / "k", "all")[-1].name == "signing key"
 
@@ -823,13 +829,13 @@ def test_role_net_runs_the_machine_rows_and_the_four_knight_net_rows_only(no_dae
     assert [(group, name) for group, name, _ in doctor.ROWS if group == doctor.NET] == [(doctor.NET, "knight-net"), (doctor.NET, "net runtimes"), (doctor.NET, "net images"), (doctor.NET, "net relay")]
     assert cli.main(["doctor", "--role", "net"]) == 0
     out = capsys.readouterr().out
-    for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "tools", "lab", "joust sensor", "knight-re", "re runtimes"):
+    for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "tools", "lab", "joust sensor", "knight-re", "re runtimes", "re images"):
         assert status_of(out, name) == "not checked", (name, out)
     for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "internal ranges", "parser sandbox", "vm neighbours", "knight-net", "net runtimes", "net images", "net relay", "custody", "backups", "evidence"):
         assert status_of(out, name) == "ok", (name, out)
     assert "this session runs the net role" in out
     assert status_of(out, "anchor") == "warn"
-    assert "0 failed, 1 warnings, 10 not checked" in out
+    assert "0 failed, 1 warnings, 11 not checked" in out
 
 
 @pytest.mark.parametrize(("reader", "value", "phrase"), [
@@ -1372,11 +1378,11 @@ def test_doctor_names_the_kek_backend(home, real_configured, monkeypatch):
 def test_the_custody_row_says_which_runs_ask_and_names_passphrase_keys_under_file_custody(home, real_configured):
     """The passphrase detail said runs never ask, while a run that replays a finding asks once before its
     first call; and under file custody the row did not name engagements whose keys a passphrase wraps. A
-    run with an API map call in it asks once the same way, and the row says so."""
+    run with an API map call or a call on a binary in it asks once the same way, and the row says so."""
     row = doctor.custody()
     assert row.status == doctor.OK and "read commands ask for it, runs never do" not in row.detail, row
-    assert ("read commands and a run that replays a finding or maps an origin's scripts ask for it (knight run with a replay "
-            "call or an API map call, and knight verify, once before the first call); other runs never do") in row.detail, row
+    assert ("read commands and a run that replays a finding, maps an origin's scripts or reads a binary ask for it (knight run "
+            "with a replay call, an API map call or a call on a binary, and knight verify, once before the first call); other runs never do") in row.detail, row
     keystore.create(SEALED_ENGAGEMENT, keystore.PassphraseCustody(lambda new: conftest.TEST_PASSPHRASE), scope={})
     home.mkdir(exist_ok=True)
     (home / "knight.toml").write_text('[evidence]\ncustody = "file"\n')
@@ -1462,8 +1468,10 @@ def test_the_tools_row_names_a_missing_gpgv_an_uninstalled_tool_and_a_moved_id(t
     assert f"gpgv is not at any of {tmp_path / 'bin' / 'gpgv'}, where knight tools install looks for it" in row.detail
     # ZAP, Playwright, Scrapling, garak, PyRIT and mcp-scan pin no identity and install as the tools exempt by name
     # (default D-A), so the row wants every one. smugglex installs
-    # exempt by name too, and the Web Cache Vulnerability Scanner installs as naabu does, by its go.sum,
-    # so no listed tool is not installable.
+    # exempt by name too, and the Web Cache Vulnerability Scanner installs as naabu does, by its go.sum.
+    # No call can use rea, ghidra and re-identify yet, so the row wants none of them and says how to ask for one.
+    later = "left out of the install: rea, ghidra, re-identify, which no call can use yet; knight tools install --also NAME takes one"
+    assert later in row.detail
     assert "not installed: nmap, naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, nuclei, smugglex, " \
            "web-cache-vulnerability-scanner, proxy; run knight tools install" in row.detail
     # The catalog calls invoke-atomic proposed and nobody agreed to its install, so it is a note and not asked for.
@@ -1486,13 +1494,14 @@ def test_the_tools_row_names_a_missing_gpgv_an_uninstalled_tool_and_a_moved_id(t
     paths.replace_private(supply.manifest_path(), json.dumps(rows).encode())
     row = doctor.tools_installed(repo, daemon)
     assert row.status == doctor.OK, row
-    assert "nmap, naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, nuclei, smugglex, web-cache-vulnerability-scanner, " \
+    assert "nmap, naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, nuclei, rea, ghidra, re-identify, smugglex, web-cache-vulnerability-scanner, " \
            "proxy installed" in row.detail
     assert "not installable yet: invoke-atomic, whose install Knight's maintainer has not agreed to yet" in row.detail and "invoke-atomic installed" not in row.detail
     # A tool with no identity that is off the exempt list is named as not installable yet, and asked nothing of; naabu,
     # nuclei and the Web Cache Vulnerability Scanner pin the checksum database's key, so they install.
     with monkeypatch.context() as off:
         off.setattr(supply, "NO_IDENTITY_EXEMPT", frozenset({"zap"}))
+        off.setattr(supply, "ORDERED", {})
         row = doctor.tools_installed(repo, daemon)
     assert "nmap, naabu, zap, nuclei, web-cache-vulnerability-scanner installed" in row.detail \
         and "not installable yet: playwright, stealth, scrapling" in row.detail, row
@@ -1536,7 +1545,7 @@ def test_the_tools_row_warns_for_an_image_the_daemon_lacks_and_fails_for_one_wit
     assert row.status == doctor.WARN, row
     assert (f"the daemon holds no image under nmap's tag {rows['nmap']['tag']}, as after a prune or a Docker reset, "
             "so its calls refuse tool_not_installed; run knight tools install to build it again") in row.detail, row
-    assert "has id" not in row.detail and "naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, nuclei, smugglex, web-cache-vulnerability-scanner, proxy installed" in row.detail, row
+    assert "has id" not in row.detail and "naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, nuclei, rea, ghidra, re-identify, smugglex, web-cache-vulnerability-scanner, proxy installed" in row.detail, row
     held[rows["nmap"]["tag"]] = "sha256:" + "f" * 64
     row = doctor.tools_installed(repo, daemon)
     assert row.status == doctor.FAIL, row
@@ -1576,7 +1585,7 @@ def test_the_tools_row_counts_an_install_only_at_the_build_context_in_force(tmp_
     row = doctor.tools_installed(repo, daemon)
     assert row.status == doctor.WARN, row
     assert "not installed: nmap; run knight tools install" in row.detail, row
-    assert "naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, nuclei, smugglex, web-cache-vulnerability-scanner, proxy installed" in row.detail, row
+    assert "naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, nuclei, rea, ghidra, re-identify, smugglex, web-cache-vulnerability-scanner, proxy installed" in row.detail, row
 
 
 def test_the_tools_row_warns_when_the_checkouts_lock_moved_under_an_installed_machine_lock_row(tmp_path, monkeypatch):
@@ -1611,7 +1620,7 @@ def test_the_tools_row_warns_when_the_checkouts_lock_moved_under_an_installed_ma
     row = doctor.tools_installed(repo, daemon)
     assert row.status == doctor.WARN, row
     assert "the checkout's lock for nmap moved; run knight tools install" in row.detail, row
-    assert "nmap, naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, nuclei, smugglex, web-cache-vulnerability-scanner, proxy installed" in row.detail, row
+    assert "nmap, naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, nuclei, rea, ghidra, re-identify, smugglex, web-cache-vulnerability-scanner, proxy installed" in row.detail, row
 
 
 # --- The event log folder, knightd's heartbeat and the dead man's switch receiver ----------
@@ -2081,3 +2090,161 @@ def test_the_net_images_row_reads_the_same_whatever_the_lab_tests_switch(net_con
         net_confined.setenv(switch, read_with)
     check = doctor.net_images_loaded()
     assert check.status == doctor.OK and check.detail.startswith(f"{len(refs)} images"), check
+
+
+# --- Doctor's re images row --------------------------------
+# sandbox/vm/knight-re.sh build loads knight re images export's tars and checks each id as it loads, and a call asks knight-re for
+# its own image's id (images._re_loaded); nothing asked for all of them before the first call, so a build that left
+# another set was found one refused call later. The re images row is the net images row for knight-re: the manifest
+# beside LIMA_HOME, each line mapped back to its image by its tar's name (images.re_refs), and knight-re's daemon asked
+# for ids alone. Each test below failed before its change: doctor had no re images row, and images had no re_refs.
+
+def _re_loaded(confined, tmp_path, change=None):
+    """knight-re's manifest beside LIMA_HOME as knight re images export writes it for the images profiles/re names now,
+    and knight-re's daemon holding each under its name with the recorded id; `change` breaks one. Returns the refs."""
+    confined.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    refs = doctor.images.re_refs()
+    ids = {ref: "sha256:" + hashlib.sha256(ref.encode()).hexdigest() for ref in refs.values()}
+    lines = [f"{'a' * 64}  {file}  {ids[ref]}" for file, ref in refs.items()]
+    first = next(iter(refs.values()))
+    on_re = dict(ids)
+    if change == "moved":
+        on_re[first] = "sha256:" + "b" * 64
+    elif change == "absent":
+        on_re[first] = None
+    elif change == "stale line":
+        lines.append(f"{'a' * 64}  knight-ghidra-0123456789abcdef.tar  sha256:{'c' * 64}")
+    elif change == "missing line":
+        # Another file's line in its place, never the line alone taken away: with one profile in profiles/re the
+        # manifest would be empty, which has words of its own (05:05).
+        lines[0] = f"{'a' * 64}  knight-other-0123456789abcdef.tar  sha256:{'d' * 64}"
+    folder = tmp_path / "knight-re-images"
+    folder.mkdir(parents=True)
+    if change != "no manifest":
+        (folder / "manifest").write_text("".join(f"{line}\n" for line in lines))
+    knight_re = object()
+    confined.setattr(doctor.daemons, "knight_re", lambda: None if change == "no socket" else knight_re)
+
+    def image_id(wanted, *, daemon):
+        assert daemon is knight_re, "the re images row asked a daemon other than knight-re's"
+        if change == "daemon error":
+            raise doctor.daemons.DaemonError("the Docker daemon knight-re did not answer")
+        return on_re[wanted]
+
+    confined.setattr(doctor.images, "image_id", image_id)
+    # A tool of others' install record is held by the row as by a call; a home with no record has none, so these
+    # tests stand it in, and the tests of L1 below use the real one.
+    confined.setattr(doctor.supply, "installed_refusal", lambda bound, image_id, root=None: None)
+    return refs
+
+
+def test_the_re_role_runs_knight_re_re_runtimes_and_re_images():
+    assert [name for group, name, _ in doctor.ROWS if group == doctor.RE] == ["knight-re", "re runtimes", "re images"]
+
+
+def test_re_refs_names_each_tar_as_the_export_names_it_for_the_images_profiles_re_builds():
+    refs = doctor.images.re_refs()
+    builds = [name for kind, name in doctor.images.re_images()]
+    assert builds and all(kind == "build" for kind, _ in doctor.images.re_images())
+    assert sorted(ref.split(":")[0] for ref in refs.values()) == sorted(f"knight-{name}" for name in builds)
+    assert all(file == doctor.images._net_file(ref) for file, ref in refs.items())
+
+
+def test_re_images_reads_ok_when_each_manifest_image_is_on_knight_re_with_its_recorded_id(confined, home, tmp_path):
+    refs = _re_loaded(confined, tmp_path)
+    assert refs and all(ref.startswith("knight-") for ref in refs.values())
+    check = doctor.re_images_loaded()
+    assert check == doctor.Check("re images", doctor.OK, f"{len(refs)} images, each under the name a call runs it by "
+                                                        "with the id knight re images export recorded"), check
+
+
+@pytest.mark.parametrize(("change", "phrase"), [
+    ("moved", "on knight-re, and knight re images export recorded sha256:"),
+    ("absent", "is not on knight-re"),
+    ("stale line", "the manifest's knight-ghidra-0123456789abcdef.tar names no image a knight-re call runs now"),
+    ("missing line", "is not in knight-re's manifest"),
+    ("no manifest", "manifest is missing"),
+    ("no socket", "knight-re's Docker socket"),
+    ("daemon error", "the Docker daemon knight-re did not answer"),
+])
+def test_re_images_fails_a_loaded_image_whose_id_is_not_the_one_the_export_recorded(confined, home, tmp_path, change, phrase):
+    _re_loaded(confined, tmp_path, change)
+    check = doctor.re_images_loaded()
+    assert check.name == "re images" and check.status == doctor.FAIL and phrase in check.detail, check
+    if change in ("moved", "absent", "stale line", "missing line"):
+        # The words a call's own refusal ends with: build alone on a knight-re that has run no call.
+        assert check.detail.endswith(doctor.images.RE_RELOAD), check
+    # The confinement row reads other things, and a manifest never fails it.
+    assert doctor.re_vm().status == doctor.OK
+
+
+def test_re_images_fails_an_export_folder_that_others_may_write(confined, home, tmp_path):
+    _re_loaded(confined, tmp_path)
+    (tmp_path / "knight-re-images").chmod(0o775)
+    check = doctor.re_images_loaded()
+    assert check.name == "re images" and check.status == doctor.FAIL, check
+    assert check.detail.startswith(f"{tmp_path.resolve() / 'knight-re-images'} is refused: it is writable by its group or by everyone"), check
+
+
+@pytest.mark.parametrize(("platform", "status", "said"), [
+    ("linux", doctor.SKIP, "not macOS"), ("darwin", doctor.WARN, "skipped: knight-re is not usable")])
+def test_re_images_is_not_checked_off_macos_and_a_warning_while_knight_re_is_stopped(confined, home, tmp_path, platform, status, said):
+    _re_loaded(confined, tmp_path)
+    confined.setattr(doctor.sys, "platform", platform)
+    confined.setattr(doctor.confine, "instance", lambda name=doctor.confine.NAME: {**INST, "status": "Stopped"} if name == doctor.confine.NAME else None)
+    check = doctor.re_images_loaded()
+    assert (check.name, check.status) == ("re images", status) and said in check.detail, check
+
+
+# A call holds a tool of others to its install record as well
+# (images._re_loaded), and re-identify, Ghidra and REA are all tools of others; the row asked for the id alone, so it read
+# ok in a home where every call is refused. An answer that is no image id raised ImageError through the row, and
+# run_all catches nothing, so doctor ended with no row printed; the net images row shares the check. Each test below
+# failed before its change.
+REAL_INSTALLED_REFUSAL = doctor.supply.installed_refusal
+
+
+def test_re_images_fails_a_tool_of_others_that_has_no_install_record_as_its_call_would(confined, home, tmp_path):
+    refs = _re_loaded(confined, tmp_path)
+    confined.setattr(doctor.supply, "installed_refusal", REAL_INSTALLED_REFUSAL)
+    others = [ref for ref in refs.values() if doctor.images.third_party(ref.split(":")[0].removeprefix("knight-"))]
+    assert others, "profiles/re names no tool of others, so this test shows nothing"
+    check = doctor.re_images_loaded()
+    assert check.name == "re images" and check.status == doctor.FAIL, check
+    assert check.detail.count(f"{doctor.supply.NOT_INSTALLED}: build folder ") == len(others), check
+    assert "run knight tools install" in check.detail, check
+
+
+def test_re_images_holds_each_image_to_its_install_record_with_the_id_knight_re_gives(confined, home, tmp_path):
+    refs = _re_loaded(confined, tmp_path)
+    asked = []
+
+    def installed_refusal(bound, image_id, root=None):
+        asked.append((bound, image_id))
+        return f"{doctor.supply.ID_MOVED}: stand-in for {bound}" if len(asked) == 1 else None
+
+    confined.setattr(doctor.supply, "installed_refusal", installed_refusal)
+    check = doctor.re_images_loaded()
+    # Asked as a call asks it: the folder's exec_sha256 name at the hash its tag carries, and the id knight-re gave.
+    assert [(bound.partition("@")[0], bound.partition("@")[2][:16], found) for bound, found in asked] == [
+        (f"build:{ref.split(':')[0].removeprefix('knight-')}", ref.split(":")[1], "sha256:" + hashlib.sha256(ref.encode()).hexdigest())
+        for ref in refs.values()]
+    assert check == doctor.Check("re images", doctor.FAIL, f"{doctor.supply.ID_MOVED}: stand-in for {asked[0][0]}"), check
+
+
+def _not_an_id(wanted, *, daemon):
+    raise doctor.images.ImageError(f"the Docker daemon gave {wanted} the id 'x', which is not sha256:<64 hexadecimal characters>")
+
+
+def test_re_images_fails_on_an_answer_that_is_no_image_id_and_never_ends_doctor(confined, home, tmp_path):
+    _re_loaded(confined, tmp_path)
+    confined.setattr(doctor.images, "image_id", _not_an_id)
+    check = doctor.re_images_loaded()
+    assert check.name == "re images" and check.status == doctor.FAIL and "which is not sha256:<64 hexadecimal" in check.detail, check
+
+
+def test_net_images_fails_on_an_answer_that_is_no_image_id_and_never_ends_doctor(net_confined, home, tmp_path):
+    _net_loaded(net_confined, tmp_path)
+    net_confined.setattr(doctor.images, "image_id", _not_an_id)
+    check = doctor.net_images_loaded()
+    assert check.name == "net images" and check.status == doctor.FAIL and "which is not sha256:<64 hexadecimal" in check.detail, check

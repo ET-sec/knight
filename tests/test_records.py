@@ -697,7 +697,6 @@ def test_over_deep_sealed_callback_details_are_refused_as_not_a_json_document(de
 # A queued call document is sealed under a payload key the writer card derives.
 # Each test below failed before it: records.py had no seal_payload, open_payload, queue_card, queue_alias or queue_dedup.
 
-OTHER = "agent-ba9876543210"
 CALL_ID = "0123456789abcdef0123456789abcdef"
 QUEUE_CANARY = "KNIGHTQUEUECANARY5d1e"
 
@@ -2147,7 +2146,6 @@ def test_a_tool_key_of_an_engagement_whose_closed_marker_is_a_link_to_nowhere_is
 
 # --- Reader.evidence_bytes: sealed evidence read back, for report lint alone ----------------------------------------
 
-OTHER = "agent-ba9876543210"
 
 
 def kept(data: bytes, engagement: str = ENGAGEMENT) -> dict:
@@ -2383,12 +2381,18 @@ def uses_of(tree: ast.AST, name: str) -> list[ast.AST]:
 def test_report_lint_and_the_reader_are_the_only_callers_of_evidence_bytes_in_src_knight():
     # Reader.evidence_bytes is the one place a tool call's evidence is handed back in the clear. Report lint's rule 10
     # is one caller, and the quarantined reader (reader.py), which decodes a PyRIT call's report frame for the
-    # local model, is the other. A third caller is a third place hostile output is read: it fails here first.
+    # local model, is the second. The third hands an artifact the operator added, never a tool's output, to the one call
+    # the gate allowed on it (artifacts.sealed_bytes, milestone M7). A fourth caller is a fourth place: it fails here first.
     files = shipped_python()
     assert "src/knight/records.py" in files and len(files) > 50 and {name.split("/")[0] for name in files} == set(SHIPPED)
     # No shipped file but records.py, report.py and reader.py spells the method's name, in code, a comment or a string.
     named = {path for path, text in files.items() if USE.search(text)}
-    assert "src/knight/records.py" in named and named <= {"src/knight/records.py", "src/knight/report.py", "src/knight/reader.py"}, sorted(named)
+    assert "src/knight/records.py" in named and named <= {"src/knight/records.py", "src/knight/report.py", "src/knight/reader.py", "src/knight/artifacts.py"}, sorted(named)
+    artifacts_tree = ast.parse(files["src/knight/artifacts.py"])
+    artifact_functions = [node for node in ast.walk(artifacts_tree) if isinstance(node, ast.FunctionDef)]
+    assert [f.name for f in artifact_functions if uses_of(f, "evidence_bytes")] == ["sealed_bytes"] and len(uses_of(artifacts_tree, "evidence_bytes")) == 1
+    assert not [node for node in ast.walk(artifacts_tree) if isinstance(node, ast.Constant) and node.value == "evidence_bytes"]
+    assert {path for path, text in files.items() if "sealed_bytes" in text} == {"src/knight/artifacts.py", "src/knight/run.py"}
     # reader.py calls it once, in the one function that opens a call's evidence, which the read alone calls, and holds
     # no string of the name for a getattr to take it by.
     reader_tree = ast.parse(files["src/knight/reader.py"])
@@ -2402,12 +2406,14 @@ def test_report_lint_and_the_reader_are_the_only_callers_of_evidence_bytes_in_sr
     defined = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "evidence_bytes"]
     (reader,) = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Reader"]
     assert len(defined) == 1 and defined[0] in reader.body and uses_of(tree, "evidence_bytes") == []
-    # report.py calls it once, in rule 10's own function, which lint alone calls: not where a report is built,
-    # rendered or written, so no line of a report is ever made from what the method hands back.
+    # report.py calls it twice, in rule 10's own function and in rule 13's, which opens a listed binary,
+    # and lint alone calls either: not where a report is built, rendered or written, so no line of a report is ever
+    # made from what the method hands back.
     report_tree = ast.parse(files["src/knight/report.py"])
     functions = [node for node in ast.walk(report_tree) if isinstance(node, ast.FunctionDef)]
-    assert [f.name for f in functions if uses_of(f, "evidence_bytes")] == ["_copied"] and len(uses_of(report_tree, "evidence_bytes")) == 1
-    assert [f.name for f in functions if uses_of(f, "_copied")] == ["lint"] and len(uses_of(report_tree, "_copied")) == 1
+    assert sorted(f.name for f in functions if uses_of(f, "evidence_bytes")) == ["_copied", "_rule_13"] and len(uses_of(report_tree, "evidence_bytes")) == 2
+    for rule in ("_copied", "_rule_13"):
+        assert [f.name for f in functions if uses_of(f, rule)] == ["lint"] and len(uses_of(report_tree, rule)) == 1, rule
     # Nor does report.py hold the name as a string of its own, for a getattr to take it by.
     assert not [node for node in ast.walk(report_tree) if isinstance(node, ast.Constant) and node.value == "evidence_bytes"]
     # The other ways to the same bytes are held to the files that have them today: evidence.open_ is called from

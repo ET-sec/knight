@@ -22,6 +22,7 @@ What it reads, with no list to keep up to date:
   editable install
 - every package an `apk add` in a Dockerfile `RUN` installs (apk_pins): its exact revision, and the Alpine
   branch whose package index serves it, read from the tag of the stage's base image
+- the tools of RELEASE_LISTS (lock_pins), Ghidra and LIEF: the version their folder's tool.lock names
 
 A new profile, a new build folder or a new compose service is picked up the
 day it lands, once git tracks it: only the files git tracks are read
@@ -119,6 +120,8 @@ class Pin:
     problem: str = ""  # why the pin is not a pin; empty when it is
     used_in: list[str] = field(default_factory=list)
     base: bool = False  # only ever an input to a build in this repository, never run as it is
+    release_tag: str = ""  # the tag its maker's list gives a release, {} for the version; empty but for lock_pins
+    wait: int = 0  # the days a new release of it waits, counted from the day it was published
 
     @property
     def pinned(self) -> bool:
@@ -872,6 +875,45 @@ def uv_locks(root: Path | Source = ROOT) -> list[tuple[str, int, str]]:
         m = UV_COMMAND.search(header)
         if m:
             out.append((rel, header[: m.start()].count("\n") + 1, m.group(1).strip()))
+    return out
+
+
+# Tools whose files a folder's tool lock pins, so nothing above finds them, with the list of releases their maker publishes on
+# GitHub: the repository, and the tag it gives a release, {} standing for the version. The daily freshness check follows each
+# (tool_freshness.check_listed). Ghidra's zip comes from there; LIEF's wheels come from PyPI, and Dependabot proposes them too.
+RELEASE_LISTS = {"ghidra": ("NationalSecurityAgency/ghidra", "Ghidra_{}_build"), "re-identify": ("lief-project/LIEF", "{}")}
+NUMBERS = re.compile(r"^\d+(\.\d+){1,3}$")
+# Where a tool's build folder lies: layout.CONTAINERS, written here since this script loads without Knight's package (tests/test_pins.py
+# holds the two equal).
+CONTAINERS = "containers"
+
+
+def lock_pins(root: Path | Source = ROOT) -> list[Pin]:
+    """One pin for each tool of RELEASE_LISTS whose folder holds a tracked tool lock: the version its lock names, and as `wait`
+    the days its trust row makes a new release wait. What cannot be read is the pin's problem, so it is never called current."""
+    src = source(root)
+    names = set(src.names())
+    out = []
+    for folder, (upstream, form) in RELEASE_LISTS.items():
+        lock, trust = f"{CONTAINERS}/{folder}/tool.lock", "config/supply/trust.yaml"
+        if lock not in names:
+            continue
+        version, days, problem = "", None, ""
+        try:
+            entry = json.loads(src.path(lock).read_text(encoding="utf-8"))
+            version = str(entry.get("version") or "") if isinstance(entry, dict) else ""
+        except (OSError, ValueError):
+            problem = "not followed: its tool lock cannot be read"
+        if not problem and not NUMBERS.fullmatch(version):
+            problem = "not followed: its tool lock names no version of numbers"
+        rows = yaml.safe_load(src.path(trust).read_text(encoding="utf-8")) if trust in names else None
+        for row in (rows.get("rows") or []) if isinstance(rows, dict) else []:
+            if isinstance(row, dict) and row.get("tool") == folder:
+                days = row.get("cooldown_days")
+        if not problem and (type(days) is not int or days < 0):
+            problem = "not followed: its trust row names no whole number of days a release waits"
+        out.append(Pin("release", upstream.split("/")[1], lock, 1, f"{upstream}@{version or 'unread'}", upstream=upstream, version=version,
+                       problem=problem, release_tag=form, wait=days if type(days) is int else 0))
     return out
 
 

@@ -73,6 +73,7 @@ ROWS: tuple[tuple[str, str, str], ...] = (
     (MACHINE, "vm neighbours", "vm_neighbours"),
     (RE, "knight-re", "re_vm"),
     (RE, "re runtimes", "re_runtimes"),
+    (RE, "re images", "re_images_loaded"),
     (NET, "knight-net", "net_vm"),
     (NET, "net runtimes", "net_runtimes"),
     (NET, "net images", "net_images_loaded"),
@@ -863,7 +864,7 @@ def net_images_loaded() -> Check:
     The manifest is read beside LIMA_HOME (images.net_images_folder). An export folder still under LIMA_HOME, where
     Lima reads it as a broken instance, is named at the row's end and makes an ok a warning; it is never read.
     """
-    check = _net_images_check()
+    check = _images_check("knight-net", _net_instance())
     old = confine.lima_home() / "knight-net-images"
     if check.status == SKIP or not (old.exists() or old.is_symlink()):
         return check
@@ -871,44 +872,76 @@ def net_images_loaded() -> Check:
     return Check(check.name, WARN if check.status == OK else check.status, f"{check.detail}; {note}")
 
 
-def _net_images_check() -> Check:
-    """The net images row, without its word on an old export folder."""
-    name = "net images"
-    early = _net_instance()
+def re_images_loaded() -> Check:
+    """The net images row for knight-re (milestone M7): each image knight-re's manifest records is on knight-re's daemon,
+    under the name a call runs it by, with the id knight re images export recorded, so a build that left another set is
+    found before the first call rather than by that call's refusal (images._re_loaded asks the same of one image).
+
+    The manifest beside LIMA_HOME (images.re_images_folder), each line mapped back to its image by its tar's name
+    (images.re_refs), and knight-re's daemon asked for ids alone, at the socket Lima forwards into its instance folder,
+    as the re runtimes row asks it. A tool of others is held to its install record with that id as well
+    (supply.installed_refusal), as a call holds its own image, whose label the id fixes. A failure ends with the words a
+    call's own refusal ends with (images.RE_RELOAD), or the install record's own words.
+    knight-re's export folder never stood under LIMA_HOME, so no old one is looked for there.
+    """
+    _, early = _re_instance()
+    return _images_check("knight-re", early)
+
+
+def _images_check(vm: str, early: Check | None) -> Check:
+    """The images row of `vm`, knight-net or knight-re, without the net row's word on an old export folder; `early`
+    is the check that says why the VM cannot be used, or None."""
+    name = f"{vm.removeprefix('knight-')} images"
     if early is not None and early.status == SKIP:
         return Check(name, SKIP, early.detail)
     if early is not None:
-        return Check(name, early.status if early.status != FAIL else WARN, "skipped: knight-net is not usable")
-    daemon = daemons.knight_net()
+        return Check(name, early.status if early.status != FAIL else WARN, f"skipped: {vm} is not usable")
+    net = vm == "knight-net"
+    daemon = daemons.knight_net() if net else daemons.knight_re()
     if daemon is None:
-        return Check(name, FAIL, f"knight-net's Docker socket {daemons.knight_net_socket()} is not there")
+        return Check(name, FAIL, f"{vm}'s Docker socket {daemons.knight_net_socket() if net else daemons.knight_re_socket()} is not there")
+    bound: dict[str, str] = {}
+    optional: set[str] = set()
     try:
-        rows = images.read_net_manifest()
-        # The lab page's image is mapped whether or not the lab tests' switch is set, and never required: an export made
-        # under the switch carries it and one made without does not, and the row reads the same either way.
-        refs = images.net_refs(lab=True)
-        optional = {file for file, ref in refs.items() if ref == images.lab_ref(images.NET_LAB_PAGE)}
+        rows = images.read_net_manifest() if net else images.read_re_manifest()
+        if net:
+            # The lab page's image is mapped whether or not the lab tests' switch is set, and never required: an export made
+            # under the switch carries it and one made without does not, and the row reads the same either way.
+            refs = images.net_refs(lab=True)
+            optional = {file for file, ref in refs.items() if ref == images.lab_ref(images.NET_LAB_PAGE)}
+        else:
+            held = images.re_ref_rows()
+            refs = {file: ref for file, (ref, _) in held.items()}
+            # A call on knight-re holds a tool of others to its install record too (images._re_loaded), so the row
+            # does, with the id knight-re gives.
+            bound = {file: build for file, (_, build) in held.items()}
     except images.ImageError as exc:
         return Check(name, FAIL, str(exc))
-    reload = "; run knight net images export, then sandbox/vm/knight-net.sh build"
+    export, build = images.VM_WORDS[vm]
+    reload = f"; run {export}, then {build}" if net else images.RE_RELOAD
     problems = []
     for _, file, recorded in rows:
         ref = refs.pop(file, None)
         if ref is None:
-            problems.append(f"the manifest's {file} names no image a knight-net call runs now{reload}")
+            problems.append(f"the manifest's {file} names no image a {vm} call runs now{reload}")
             continue
         try:
             found = images.image_id(ref, daemon=daemon)
-        except daemons.DaemonError as exc:
+        except (daemons.DaemonError, images.ImageError) as exc:
+            # An answer that is no image id fails this row, never the whole of doctor.
             return Check(name, FAIL, str(exc))
         if found is None:
-            problems.append(f"{ref} is not on knight-net{reload}")
+            problems.append(f"{ref} is not on {vm}{reload}")
         elif found != recorded:
-            problems.append(f"{ref} is {found[:19]} on knight-net, and knight net images export recorded {recorded[:19]}{reload}")
-    problems += [f"{ref} is not in knight-net's manifest{reload}" for file, ref in refs.items() if file not in optional]
+            problems.append(f"{ref} is {found[:19]} on {vm}, and {export} recorded {recorded[:19]}{reload}")
+        elif file in bound:
+            why = supply.installed_refusal(bound[file], found)
+            if why is not None:
+                problems.append(why)
+    problems += [f"{ref} is not in {vm}'s manifest{reload}" for file, ref in refs.items() if file not in optional]
     if problems:
         return Check(name, FAIL, "; ".join(problems))
-    return Check(name, OK, f"{len(rows)} images, each under the name a call runs it by with the id knight net images export recorded")
+    return Check(name, OK, f"{len(rows)} images, each under the name a call runs it by with the id {export} recorded")
 
 
 def vm_neighbours() -> Check:
@@ -990,7 +1023,10 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
         listed = [tool["tool"] for tool in shown.tools]
         rows = {row.tool: row for row in supply.trust_rows(root)}
         held = supply.manifest()
-        later = [tool for tool in listed if tool not in rows or tool in shown.refused]
+        catalog = supply._catalog_tools(supply._repo(root))
+        # A tool no call can use yet is asked for by name (supply.left_out): it is wanted here once somebody installed it.
+        apart = [tool for tool in listed if tool in rows and supply.left_out(rows[tool], catalog)]
+        later = [tool for tool in listed if tool not in rows or (tool in shown.refused and not (tool in apart and tool in held))]
         wanted = [tool for tool in listed if tool not in later]
         # Each wanted tool's row at the context its folder hashes to now, as a call names its image (binding).
         installed: dict[str, supply.ManifestRow] = {}
@@ -1041,7 +1077,9 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
         notes.append(f"{', '.join(here)} installed")
     if unpinned := [tool for tool in later if tool not in rows or supply.unfetchable(rows[tool]) is not None]:
         notes.append(f"not installable yet: {', '.join(unpinned)}, whose trust row pins no identity Knight verifies")
-    if asked := [tool for tool in later if tool not in unpinned]:
+    if named := [tool for tool in later if tool in apart]:
+        notes.append(f"left out of the install: {', '.join(named)}, which no call can use yet; knight tools install --also NAME takes one")
+    if asked := [tool for tool in later if tool not in unpinned and tool not in apart]:
         notes.append(f"not installable yet: {', '.join(asked)}, whose install Knight's maintainer has not agreed to yet")
     detail = "; ".join([*failing, *warning, *notes])
     return Check("tools", FAIL if failing else WARN if warning else OK, detail or "no third-party tool to install")
@@ -1128,8 +1166,8 @@ def custody() -> Check:
         return Check("custody", WARN, detail)
     passes, memory, lanes = keystore.ARGON2ID
     detail = (f"{kind}: each engagement's evidence key is wrapped under your passphrase with Argon2id ({passes} passes, "
-              f"{memory // 1024} MiB, {lanes} lanes); read commands and a run that replays a finding or maps an origin's scripts ask for it "
-              "(knight run with a replay call or an API map call, and knight verify, once before the first call); other runs never do")
+              f"{memory // 1024} MiB, {lanes} lanes); read commands and a run that replays a finding, maps an origin's scripts or reads a binary ask for it "
+              "(knight run with a replay call, an API map call or a call on a binary, and knight verify, once before the first call); other runs never do")
     on_file = _made_under(keystore.FileCustody.kind)
     if on_file:
         return Check("custody", WARN, f"{detail}; but the keys of {', '.join(on_file)} were made under file custody, and "

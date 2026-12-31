@@ -286,6 +286,17 @@ low = "1"
 "web/scrapling/https" = 4
 "web/playwright/http" = 6
 
+# Rule set re-1 (rules/re_1.py): one identify call for each artifact the signed
+# scope lists. Every artifact has the same priority, so a cost is its one weight.
+[rules."re-1".planner.cost]
+"re/re-identify/identify" = 1
+
+# Rule set re-2 (rules/re_2.py): re-1's identify call, then one export of the
+# functions of each artifact identify has finished on. The export is the longer job.
+[rules."re-2".planner.cost]
+"re/re-identify/identify" = 1
+"re/ghidra/export" = 5
+
 # Rule set verify-ai-1 (rules/verify_ai_1.py) plans the calls of one knight
 # verify --ai run in a fixed order, each step at a fixed cost, so no weight
 # here reaches it: its table must stay empty.

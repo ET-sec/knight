@@ -60,6 +60,15 @@ list of its own: the parser holds the form, and the run loop holds each name to 
 stealth_crawl_v1's records hold no text a target wrote but a path of the origin in printable ASCII: a status, a title's
 digest and counts, beside the driver's own user agent held to a user agent's shape in printable ASCII, a digest, true
 and a closed word.
+re_identify_v1's record holds no text of the binary it describes while Knight's own image prints it: closed words for
+the container, the format, the arch, the RELocation Read-Only (RELRO) word and capa's run, true or false, whole numbers, each section's
+name as the hex of its bytes alone, capa rule ids of the rules folder's shape and the digests of the file and its programs. A compromised image
+can still print rule ids made of words, and a section name's hex decodes to the name (known-gaps.md).
+ghidra_json_v1's record holds no text of the binary but import names of the knowledge base's own pattern: the
+artifact's and the export's digests, a language and a Function ID word from closed sets, true or false, whole numbers,
+and each function and caller by segment and offset.
+rea_evidence_v1's record holds no text of REA or of the binary: closed words, three counts, the binary's digest, and
+the digest and length of REA's own answers.
 
 An OSINT parser returns facts of several kinds and a set of counts, which
 OSINT_FACTS and OSINT_COUNTS declare in the same style, and check_facts holds
@@ -142,6 +151,32 @@ from knight.parse import (
     WCVS_INDICATORS,
     WCVS_REFUSALS,
     WCVS_TECHNIQUES,
+    IDENTIFY_ARCHES,
+    IDENTIFY_CAPA,
+    IDENTIFY_CONTAINERS,
+    IDENTIFY_FORMATS,
+    IDENTIFY_MAX_NAME_HEX,
+    IDENTIFY_MAX_PROGRAMS,
+    IDENTIFY_MAX_RESOURCES,
+    IDENTIFY_MAX_RULES,
+    IDENTIFY_MAX_SECTIONS,
+    IDENTIFY_RELRO,
+    IDENTIFY_RULE_ID_MAX,
+    GHIDRA_ANALYSIS,
+    GHIDRA_CONTENTS_COUNTS,
+    GHIDRA_FID,
+    GHIDRA_LANGUAGES,
+    GHIDRA_LOADERS,
+    GHIDRA_MAX_CALLERS,
+    GHIDRA_MAX_FUNCTIONS,
+    GHIDRA_MAX_IMPORTS,
+    REA_ACTIONS,
+    REA_ARCHES,
+    REA_ASKED_KEYS,
+    REA_BACKENDS,
+    REA_COVERAGE,
+    REA_FORMATS,
+    REA_QUESTIONS,
     UPGRADE_ERRORS,
     UPGRADE_PATH,
     WORKFLOW_BODY_WORDS,
@@ -202,6 +237,9 @@ from knight.parse import (
     NUCLEI_MAX_STATUSES,
     NUCLEI_SEVERITIES,
     NUCLEI_TEMPLATE_IDS,
+    ghidra_record,
+    re_identify_record,
+    rea_record,
 )
 from knight.verify.web import VALUE_MAX
 
@@ -217,10 +255,11 @@ class Field:
     # otherwise.
     cap: int | None = None
     nullable: bool = False  # the parser writes None when it found nothing
-    item_cap: int | None = None  # a list of text: the most characters of one item
     keys: Mapping[str, Field] | None = None  # map: its declared keys
     optional: bool = False  # a key of a map the parser writes only on some branches
     items: Field | None = None  # list: the declaration each item meets
+    # list: one declaration for each place, for a list that holds exactly these in this order, such as a header's name and value.
+    places: tuple[Field, ...] | None = None
     # An open map, whose keys the reply or the scope names: the declaration each value meets.
     values: Field | None = None
     key_cap: int | None = None  # an open map: the most characters of one key
@@ -249,6 +288,9 @@ def _basis(*keys: str) -> Field:
 
 
 INT, BOOL = Field("int"), Field("bool")
+# One form of a crawled page, and the headers of a request or a reply as [name, value] pairs, a value None unless its parser keeps it.
+_FORM = Field("map", keys={"action": _text(nullable=True), "method": _text(), "inputs": Field("list", MAX_ITEMS, items=_text())})
+_HEADERS = Field("list", REPLAY_HEADERS_MAX, items=Field("list", places=(_text(), _text(nullable=True))))
 
 # The most records one call may return. The recorded fixtures return at most 37, and a ZAP report at most
 # parse.MAX_ALERTS (5000).
@@ -285,8 +327,8 @@ FIELDS: dict[str, dict[str, Field]] = {
         "powered_by": _text(nullable=True),
         "location": _text(nullable=True),
         "title": _text(nullable=True),
-        "forms": Field("list", MAX_ITEMS),
-        "scripts": Field("list", MAX_ITEMS, item_cap=MAX_FIELD),
+        "forms": Field("list", MAX_ITEMS, items=_FORM),
+        "scripts": Field("list", MAX_ITEMS, items=_text()),
         "truncated": BOOL,
         "basis": _basis("status", "content_type", "title", "forms"),
     },
@@ -320,12 +362,12 @@ FIELDS: dict[str, dict[str, Field]] = {
         "words_sha256": _hex64(optional=True),
         "request_sha256": _text(nullable=True),
         "status": Field("int", nullable=True),
-        "headers": Field("list", REPLAY_HEADERS_MAX),
+        "headers": _HEADERS,
         "body_sha256": _text(),
         "body_bytes": INT,
         "body_truncated": BOOL,
         # Markers from the criteria table, each at most its value cap; the table bounds how many.
-        "markers": Field("list", item_cap=VALUE_MAX),
+        "markers": Field("list", items=_text(VALUE_MAX)),
         "started": _text(nullable=True),
         "error": _text(nullable=True),
         "basis": _basis("status", "headers"),
@@ -341,7 +383,7 @@ FIELDS: dict[str, dict[str, Field]] = {
         "port": INT,
         "path": _text(MAX_URL),
         "path_truncated": BOOL,
-        "query_names": Field("list", HAR_QUERY_NAMES, item_cap=HAR_QUERY_NAME),
+        "query_names": Field("list", HAR_QUERY_NAMES, items=_text(HAR_QUERY_NAME)),
         "query_truncated": BOOL,
         # Exactly one of the three status keys is set: a whole number from 100 to 599; any other from
         # parse.HAR_STATUS_LOW to parse.HAR_STATUS_HIGH; else the fixed word parse.HAR_STATUS_UNREAD (parse._har_status).
@@ -351,8 +393,8 @@ FIELDS: dict[str, dict[str, Field]] = {
         # One word of parse.HAR_FAILURES, "none" or "other", never the browser's text (parse._har_failure).
         "failure": _text(),
         # [name, value] pairs, the value None unless the parser keeps it (parse._har_headers).
-        "request_headers": Field("list", REPLAY_HEADERS_MAX),
-        "response_headers": Field("list", REPLAY_HEADERS_MAX),
+        "request_headers": _HEADERS,
+        "response_headers": _HEADERS,
         "mime": _text(nullable=True),
         "location": _text(MAX_URL, nullable=True),
         "request_body_sha256": _text(64, nullable=True),
@@ -1000,6 +1042,95 @@ FIELDS["nuclei_jsonl_v1"] = {
                      values=Field("map", NUCLEI_MAX_STATUSES, nullable=True, key_cap=3, values=INT)),
 }
 
+# The one record of the object Knight's re-identify tool prints for a file (parse.re_identify_v1): the file's SHA-256 and
+# container, and each program of it, in closed words, true or false, whole numbers, each section's name as hex no longer than the
+# tool's 64 bytes make it, and capa rule ids no longer than the tool's pattern allows. No key holds text of the binary.
+FIELDS["re_identify_v1"] = {
+    "artifact_sha256": _hex64(),
+    "container": _words(IDENTIFY_CONTAINERS, nullable=False),
+    "outside_bytes": INT,
+    "programs": _list(_map({
+        "offset": INT,
+        "size": INT,
+        "sha256": _hex64(),
+        "cpu_type": INT,
+        "cpu_subtype": INT,
+        "after_bytes": Field("int", nullable=True),
+        "format": _words(IDENTIFY_FORMATS, nullable=False),
+        "arch": _words(IDENTIFY_ARCHES, nullable=False),
+        "bits": INT,
+        "pie": BOOL,
+        "stripped": BOOL,
+        "nx": BOOL,
+        "canary": BOOL,
+        "fortify": BOOL,
+        "relro": _words(IDENTIFY_RELRO, nullable=False),
+        "wx_segment": BOOL,
+        "sections": _list(
+            _map({"name_hex": _text(IDENTIFY_MAX_NAME_HEX), "size": INT, "exec": BOOL, "write": BOOL}), IDENTIFY_MAX_SECTIONS
+        ),
+        "sections_capped": BOOL,
+        "pe_resource_types": _list(INT, IDENTIFY_MAX_RESOURCES),
+        "pe_resource_types_capped": BOOL,
+        "capa": _words(IDENTIFY_CAPA, nullable=False),
+        "capa_rule_ids": _list(_text(IDENTIFY_RULE_ID_MAX), IDENTIFY_MAX_RULES),
+        "capa_dropped": INT,
+    }), IDENTIFY_MAX_PROGRAMS),
+}
+
+# The one record of Ghidra's export of one binary (parse.ghidra_json_v1): two digests, closed words, true or false,
+# whole numbers, each function by segment and offset with its callers so named, and import names no longer than the
+# knowledge base's 64 characters. The declaration holds types and widths; check_records holds the rest to
+# parse.ghidra_record, as the parser does.
+FIELDS["ghidra_json_v1"] = {
+    "artifact_sha256": _hex64(),
+    "image_base": INT,
+    "pie": BOOL,
+    "language": _words(GHIDRA_LANGUAGES, nullable=False),
+    "fid": _words(GHIDRA_FID, nullable=False),
+    "analysis": _words(GHIDRA_ANALYSIS, nullable=False),
+    "loader": _words(GHIDRA_LOADERS, nullable=False),
+    "code_bytes": INT,
+    "code_unread": INT,
+    "error_marks": INT,
+    "import_lines": INT,
+    "functions": _list(
+        _map({
+            "segment": INT,
+            "offset": INT,
+            "size": INT,
+            "imports": _list(_map({"calls": INT, "name": _text(64)}), GHIDRA_MAX_IMPORTS),
+            "imports_dropped": INT,
+            "callers": _list(_list(INT, 2), GHIDRA_MAX_CALLERS),
+            "callers_dropped": INT,
+        }),
+        GHIDRA_MAX_FUNCTIONS,
+    ),
+    "functions_dropped": INT,
+    "export_sha256": _hex64(),
+    "contents": _map({**{key: INT for key in GHIDRA_CONTENTS_COUNTS}, "bytes": INT, "sha256": _hex64()}, nullable=True),
+}
+
+# The one record of what REA was asked about one file (parse.rea_evidence_v1): closed words, counts and two digests. segments is
+# None when REA gave no list of them, and all three counts are when it read the file with no engine behind it. The declaration holds types and widths; check_records holds the rest to
+# parse.rea_record, as the parser does.
+FIELDS["rea_evidence_v1"] = {
+    "action": _words(REA_ACTIONS, nullable=False),
+    "format": _words(REA_FORMATS, nullable=False),
+    "arch": _words(REA_ARCHES, nullable=False),
+    "backend": _words(REA_BACKENDS, nullable=False),
+    "procedures": Field("int", nullable=True),
+    "strings": Field("int", nullable=True),
+    "segments": Field("int", nullable=True),
+    "coverage": _words(REA_COVERAGE, nullable=False),
+    "asked": _list(_map({"question": _words(tuple(sorted({name for names in REA_QUESTIONS.values() for name in names})), nullable=False),
+                         **{key: INT for key in REA_ASKED_KEYS[1:]}}), max(len(names) for names in REA_QUESTIONS.values())),
+    "next": _text(18, nullable=True),
+    "artifact_sha256": _hex64(),
+    "answer_sha256": _hex64(),
+    "answer_bytes": INT,
+}
+
 
 def _fact(**keys: Field) -> dict[str, Field]:
     """A fact kind's keys: every fact has a kind, the value it is about and a basis, then its own keys."""
@@ -1254,6 +1385,9 @@ _FAMILIES = {
     # The variant's two runs are each read by workflow_v1's own readers, so one corpus holds both.
     "workflow_variant_v1": "workflow",
     "nuclei_jsonl_v1": "nuclei",
+    "re_identify_v1": "section_names",
+    "ghidra_json_v1": "ghidra",
+    "rea_evidence_v1": "rea",
 }
 
 # The OSINT parsers, after the tool ones. Each returns facts of several kinds where a tool parser returns records of
@@ -1450,7 +1584,12 @@ def check_records(name: str, records: object) -> None:
     Past the declared fields: at most MAX_RECORDS records, each a plain dict, and inside it only plain lists, dicts
     with text keys, text, whole numbers, true or false and None. No text, key or value, holds a lone surrogate. A
     garak_report_v1 record's probe is one parse.garak_probe_known takes, and its suffix None or a key of
-    parse.GARAK_SUFFIXES.
+    parse.GARAK_SUFFIXES. A re_identify_v1 record passes every check parse.re_identify_record makes, and is the record
+    it makes, with its keys read as a set: a run record is written with sorted keys, and the order of
+    a record's keys carries nothing its values do not, so a confined child that hands back the tool's object with its
+    keys reordered is kept with every value held exactly; the tool's order is held where its line is parsed. A
+    ghidra_json_v1 record passes every check parse.ghidra_record makes, and is the record it makes, with its keys read as
+    a set too, and a rea_evidence_v1 record the same with parse.rea_record.
     """
     entry = get(name)
     if type(records) is not list:
@@ -1472,6 +1611,59 @@ def check_records(name: str, records: object) -> None:
         # held to the parser's table, in fixed words that quote none of the value.
         if name == "garak_report_v1" and record["suffix"] is not None and record["suffix"] not in GARAK_SUFFIXES:
             raise FieldError(f"{where} field 'suffix' names no suffix garak/run takes")
+        if name == "re_identify_v1":
+            _check_identity(record, where)
+        if name == "ghidra_json_v1":
+            _check_ghidra(record, where)
+        if name == "rea_evidence_v1":
+            _check_rea(record, where)
+
+
+def _check_identity(record: dict[str, Any], where: str) -> None:
+    """A re_identify_v1 record written past the parser (a confined child's forged reply, a stored record read again)
+    held to every check the parser makes on the tool's object: section names as lower-case hex alone, rule ids of the
+    tool's pattern, the SHA-256's shape, each word in its closed set, bits 32 or 64, each number in the tool's range
+    and the values agreeing. The declaration holds only types and widths, and the record's claim to hold no text of the
+    binary rests on these. The parser's refusal names a key, never a value."""
+    try:
+        again = re_identify_record(record, ordered=False)
+    except ParseError as err:
+        raise FieldError(f"{where} is not one re_identify_v1 keeps: {err}") from None
+    # No record that passes re_identify_record differs from its copy today, since it rebuilds the same keys with the
+    # same values after exact type checks; the refusal is a guard against a later edit that normalizes a value,
+    # so a record is never kept in a form the parser would not have made.
+    if again != record:
+        raise FieldError(f"{where} is not the record re_identify_v1 makes of its own object")
+
+
+def _check_ghidra(record: dict[str, Any], where: str) -> None:
+    """A ghidra_json_v1 record written past the parser (a confined child's forged reply, a stored record read again)
+    held to every value check the parser makes: import names of the knowledge base's pattern, each word in its closed
+    set, each number in its range, the hashes' shape, and functions, imports and callers in strictly increasing order.
+    The declaration holds only types and widths, and the record's claim to hold no other text of the binary rests on
+    these. The parser's refusal names a key, never a value."""
+    try:
+        again = ghidra_record(record)
+    except ParseError as err:
+        raise FieldError(f"{where} is not one ghidra_json_v1 keeps: {err}") from None
+    # No record that passes ghidra_record differs from its copy today, since it rebuilds the same keys with the same
+    # values after exact type checks; the refusal is a guard against a later edit that normalizes a value,
+    # so a record is never kept in a form the parser would not have made.
+    if again != record:
+        raise FieldError(f"{where} is not the record ghidra_json_v1 makes of its export")
+
+
+def _check_rea(record: dict[str, Any], where: str) -> None:
+    """A rea_evidence_v1 record written past the parser (a confined child's forged reply, a stored record read again) held to
+    every value check the parser makes: each word in its closed set, each count in its range and the hashes' shape. The
+    parser's refusal names a key, never a value."""
+    try:
+        again = rea_record(record, ordered=False)
+    except ParseError as err:
+        raise FieldError(f"{where} is not one rea_evidence_v1 keeps: {err}") from None
+    # A guard against a later edit that normalizes a value, as in the two checks above.
+    if again != record:
+        raise FieldError(f"{where} is not the record rea_evidence_v1 makes of its line")
 
 
 def check_facts(name: str, parsed: object) -> None:
@@ -1565,8 +1757,11 @@ def _value(value: Any, field: Field, where: str) -> None:
     elif field.kind == "list":
         if not isinstance(value, list) or (field.cap is not None and len(value) > field.cap):
             raise FieldError(f"{where} is not a list" + ("" if field.cap is None else f" of at most {field.cap} items"))
-        if field.item_cap is not None and not all(isinstance(item, str) and len(item) <= field.item_cap for item in value):
-            raise FieldError(f"{where} holds an item that is not text of at most {field.item_cap} characters")
+        if field.places is not None:
+            if len(value) != len(field.places):
+                raise FieldError(f"{where} is not a list of exactly {len(field.places)} items")
+            for n, (item, place) in enumerate(zip(value, field.places, strict=True)):
+                _value(item, place, f"{where} item {n}")
         if field.items is not None:
             for n, item in enumerate(value):
                 _value(item, field.items, f"{where} item {n}")

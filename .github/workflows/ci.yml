@@ -133,6 +133,7 @@ jobs:
           tests/test_events.py
           tests/test_finding_schema.py
           tests/test_garak_brief.py
+          tests/test_ghidra_folder.py
           tests/test_graph_web.py
           tests/test_graph_workflow.py
           tests/test_guard_checks.py
@@ -152,6 +153,8 @@ jobs:
           tests/test_quote.py
           tests/test_reader.py
           tests/test_report_isolation_basis.py
+          tests/test_report_artifact.py
+          tests/test_report_m7_lab.py
           tests/test_report_reason_sites.py
           tests/test_sandbox.py
           tests/test_sarif.py
@@ -249,6 +252,7 @@ jobs:
           tests/test_kb.py
           tests/test_layout.py
           tests/test_knightd.py
+          tests/test_lab_re.py
           tests/test_loot.py
           tests/test_m1_exit.py
           tests/test_mcp_call_tool.py
@@ -269,6 +273,11 @@ jobs:
           tests/test_queuestore.py
           tests/test_race_verdict.py
           tests/test_ranges.py
+          tests/test_re_identify.py
+          tests/test_re_identify_universal.py
+          tests/test_rea_driver.py
+          tests/test_rea_folder.py
+          tests/test_rea_questions.py
           tests/test_report_canary.py
           tests/test_rules_ai_mcp.py
           tests/test_rules_hashing.py
@@ -285,6 +294,7 @@ jobs:
           tests/test_tool_attach_edges.py
           tests/test_verifier.py
           tests/test_vm_wrappers.py
+          tests/test_vmstamp.py
 
   unit-3:
     runs-on: ubuntu-latest
@@ -322,9 +332,11 @@ jobs:
           tests/injection/test_advisor_attacks.py
           tests/injection/test_required_checks.py
           tests/live/test_api_map_live.py
+          tests/live/test_ghidra_memory_live.py
           tests/live/test_isolation_live.py
           tests/live/test_m3b_retest.py
           tests/live/test_m5_exit.py
+          tests/live/test_m7_exit.py
           tests/live/test_oast_live.py
           tests/test_admission.py
           tests/test_advisor_plan.py
@@ -371,6 +383,10 @@ jobs:
           tests/test_report.py
           tests/test_report_lint.py
           tests/test_rules_registry.py
+          tests/test_rules_re_2.py
+          tests/test_plan_kb.py
+          tests/test_plan_artifact.py
+          tests/test_plan_places.py
           tests/test_runsc.py
           tests/test_semgrepignore.py
           tests/test_supply_fetch.py
@@ -423,6 +439,7 @@ jobs:
           tests/test_anchor.py
           tests/test_api_map.py
           tests/test_api_map_browser.py
+          tests/test_artifact.py
           tests/test_assistant.py
           tests/test_callback.py
           tests/test_check_python_cleanup.py

@@ -42,7 +42,7 @@ def made(home, tmp_path, keys, monkeypatch):
 SOURCES = ("zap_path", "zap_query_name", "zap_query_value", "zap_param", "zap_other_name", "zap_excerpt", "zap_attack", "zap_alert", "zap_title", "channel_path",
            "awkward_other_path", "awkward_other_query_name", "crawl", "browse", "nmap", "naabu", "replay", "detail", "osint", "chain_host", "rdap_owner",
            "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak", "pyrit", "obtain", "sqlmap", "ffuf", "scout_version",
-           "swap_account", "swap_owner", "swap_object", "stealth", "web_check", "cache_scan", "param_finder")
+           "swap_account", "swap_owner", "swap_object", "stealth", "web_check", "cache_scan", "param_finder", "artifact", "artifact_import")
 
 
 @pytest.mark.parametrize("source", SOURCES)
@@ -252,8 +252,17 @@ def test_the_full_tier_never_reads_hidden(made):
 # 717 to 726, the parameter finder's run: three field names of its record (control_length, control_status, unresolved), the word page,
 # which its record and its call both hold, the word body, from the finder's closed list, and the call's own words (guess,
 # param-finder, param_finder_v1 and the run id pf1). With that run taken out the 717 and their hash come back.
-EXCUSED_COUNT = 726
-EXCUSED_SHA256 = "2d3733d59b13714dac24be6e25b930dc03a67a02946f6fc392801418264ee1b6"
+# 726 -> 812, milestone M7: the scope's artifacts row, the entry of the file that was added and a call that
+# read it: their field names and closed words, the date of the row and the call's own words (re, re-identify, identify, run id re1);
+# the field names and closed words of a re-identify, a Ghidra and a REA record; the Ghidra header and wx_segment:
+# seven field names (analysis, code_bytes, code_unread, error_marks, import_lines, loader, wx_segment) and one closed word
+# (finished). Measured from the canary's own output: the 86 are all field names and closed words of those rows and records,
+# none of the 726 is dropped, and with the 86 taken out the 726 and their hash come back.
+# 812 -> 814, two field names: next of a REA record and contents of a Ghidra record; asked, the third REA's record
+# gains, is a leaf already. Measured from the canary's own output: none of the 812 is dropped, and with the two taken out
+# the 812 and their hash come back.
+EXCUSED_COUNT = 814
+EXCUSED_SHA256 = "07bf34b3bc5d77167012c0036abaee52eb57def2767cbf05f0d01ec5f23f59a5"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
@@ -266,8 +275,10 @@ EXCUSED_SHA256 = "2d3733d59b13714dac24be6e25b930dc03a67a02946f6fc392801418264ee1
 # The value is now part of the pinned tuple, so the pin holds the version the judge watches.
 # 6 -> 7, the probe excuse: the garak probe promptinject.HijackHateHumans is a target value
 # that holds no marker, quoted and judged by the target value rule under the named "probe" excuse.
-EXCUSES_COUNT = 7
-EXCUSES_SHA256 = "e9ff70919273b85305b7391f99316719dc11028efb8cef58e6ded7fd70757698"
+# 7 -> 8, the import excuse: the name of a function a binary imports, which no tier may print at all.
+# With the import's value taken out, the 7 and their hash come back, measured from the canary's own output.
+EXCUSES_COUNT = 8
+EXCUSES_SHA256 = "b2ecf96c726062b23cf7a659031924fe15434379b944089dd90eb8242bf14d0c"
 # The leaves taken for Knight's or the clock's own by their shape alone, by shape (`canary.own_shape`): the
 # fixture leaves Marker left unmarked, and every leaf build read. A target value shaped like one of them is never
 # judged, so a new one changes these counts, and its commit says why.
@@ -316,7 +327,11 @@ OWN_MARKED = {"number": 24, "time": 8, "hash": 1}
 # hashes and 104 times: those of their run records, their chain entries and their findings, as each reader meets them.
 # The parameter finder's run adds 53 and 14, those of its run record and its chain entry. With the scans and that run taken out
 # the 5271 and the 1308 come back.
-OWN_READ = {"hash": 5802, "number": 24, "time": 1426, "signature": 232, "signer pair": 16}
+# Milestone M7: the artifact's SHA-256 in the scope, its added entry and the call that read it, with the hashes and times
+# of those two entries and the call's record, and three records of calls on a binary in the form the run loop files them,
+# with the hashes their entries and evidence hold: 270 hashes and 50 times, measured from the canary's own output; no other
+# shape moves.
+OWN_READ = {"hash": 6072, "number": 24, "time": 1476, "signature": 232, "signer pair": 16}
 
 
 def test_every_excuse_is_named_and_pinned(made):
@@ -450,7 +465,9 @@ CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1"
                   # Section 9 reads the first typed page of a disguised crawl from knight.report/12 on.
                   "stealth_crawl_v1": "st1", "smugglex_json_v1": "w1", "wcvs_json_v1": "w3",
                   # The parameter finder's names and its page stand in section 6 from knight.report/14 on.
-                  "param_finder_v1": "pf1"}
+                  "param_finder_v1": "pf1",
+                  # Sections 6 and 10 read what each tool read of a binary.
+                  "re_identify_v1": "re1", "ghidra_json_v1": "re2", "rea_evidence_v1": "re3"}
 # A parser the canary has no record of, with why the report reads nothing it wrote.
 LISTED = {
     "zap_websocket_v1": "its records go to the field frames, which run.REFUSED_FIELDS keeps out of every run record",
@@ -540,7 +557,8 @@ def test_every_lane_source_and_parser_has_a_canary_record(made):
             # declared in parsers.py's corpus families as well, and so is web_checks, of which asked.py reads
             # since knight.report/14 the two proxy counts, and cli.py names the field to print the parameter finder's result under its call, and whether a status is there, and hands the report numbers alone.
             allowed = {"invoke_atomic_v1": ("parse.py", "parsers.py", "run.py"), "smugglex_json_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py"),
-                       "wcvs_json_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py")}.get(parser, ("parse.py", "run.py", "verifier.py", "findings.py", "graph.py"))
+                       "wcvs_json_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py"), "re_identify_v1": ("parse.py", "parsers.py", "run.py"),
+                       "ghidra_json_v1": ("parse.py", "parsers.py", "run.py", "graph.py"), "rea_evidence_v1": ("parse.py", "parsers.py", "run.py")}.get(parser, ("parse.py", "run.py", "verifier.py", "findings.py", "graph.py"))
             readers = [p.name for p in sorted((ROOT / "src" / "knight").rglob("*.py"))
                        if entry.record_field in p.read_text(encoding="utf-8") and p.name not in allowed]
             assert findings.AI_VERDICT == verifier.AI_VERDICT and entry.record_field not in report_kinds(), parser

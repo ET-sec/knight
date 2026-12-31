@@ -54,6 +54,15 @@ def default_home() -> Path:
     return Path.home() / ".knight"
 
 
+def vm_state() -> Path:
+    """The folder sandbox/vm/knight-re.sh keeps its files in, outside the guest's reach: `.knight/knight-re` in the user's home
+    folder, whatever KNIGHT_HOME names. One VM serves every Knight home on the machine, so a record of what it has
+    served kept in one home would say nothing to another. Every reader of
+    that folder asks this function, so the tests put a folder of their own in its place (tests/conftest.py
+    `_private_vm_state`)."""
+    return default_home() / "knight-re"
+
+
 def home_problem() -> str | None:
     """Why KNIGHT_HOME names no folder Knight can use, or None: a value that is not an absolute path, an empty one
     included. Such a home would depend on the folder a command runs in, and the gate runs OPA from a temporary

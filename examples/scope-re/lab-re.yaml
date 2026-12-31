@@ -1,0 +1,70 @@
+# The scope of the reverse engineering lab: the six programs lab/re builds, each by its SHA-256, and no target at all.
+# Nothing here is attacked: each program is read inside knight-re, the sealed machine, with no network.
+#
+# It stands in a folder of its own because one folder holds one scope: OPA loads a whole folder as data.scope, and a
+# second file beside examples/scope/lab.yaml would clash with it. Field reference: docs/scope.md, Artifacts.
+#
+# tests/live/test_m7_exit.py holds these rows equal to lab/re/manifest.json. When the programs are built again both change.
+# authorization.signature_verified is left out on purpose, as in lab.yaml: the harness sets it once it has checked a signature.
+scope:
+  engagement: lab-re-001
+  operator: operator-1
+  halted: false
+  window:
+    start: "2026-12-01T00:00:00Z"
+    end: "2027-12-31T23:59:59Z" # lab window; extend it when it lapses
+  authorization:
+    mode: self_owned
+    owner_statement: "I wrote this lab's programs, built them from their sources and hold them."
+  targets: []
+  artifacts:
+    - sha256: 1ac510ae20760f92e1649ccaafec661c6516135aac32bc05bd7572acaa9766fa
+      name: heapbox-aarch64-linux-gnu
+      kind: binary
+      basis: lab
+      classes_allowed: [analyze]
+      added: "2026-12-25"
+      provenance: built from lab/re/src by lab/re/build.sh
+      author: tester
+    - sha256: 87e8d9a7f43c979d502362c310d3bcd7e281b6af6d07ff824e17bad825cf0797
+      name: heapbox-aarch64-linux-gnu-stripped
+      kind: binary
+      basis: lab
+      classes_allowed: [analyze]
+      added: "2026-12-25"
+      provenance: built from lab/re/src by lab/re/build.sh
+      author: tester
+    - sha256: 927b25e3a5b6386043b596dd985fa0b1b2ab42101c21f8ece4dd50031481d626
+      name: heapbox-fixed-aarch64-linux-gnu
+      kind: binary
+      basis: lab
+      classes_allowed: [analyze]
+      added: "2026-12-25"
+      provenance: built from lab/re/src by lab/re/build.sh
+      author: tester
+    - sha256: f52df82b975bb0a9284e7638a54e7128f8c27dbcd5c1bb8235f7c3ad78c9112b
+      name: heapbox-x86_64-linux-gnu
+      kind: binary
+      basis: lab
+      classes_allowed: [analyze]
+      added: "2026-12-25"
+      provenance: built from lab/re/src by lab/re/build.sh
+      author: tester
+    - sha256: c42501d0cd47e2124f62599bd290a878a7770e80af5105289a4e1d9ca52cd8cc
+      name: heapbox-fixed-x86_64-linux-gnu
+      kind: binary
+      basis: lab
+      classes_allowed: [analyze]
+      added: "2026-12-25"
+      provenance: built from lab/re/src by lab/re/build.sh
+      author: tester
+    - sha256: 86b280bb3d78ac0ccf4ab3c33b3beeeb3bee822990cc316c802999de4577651d
+      name: heapbox-x86_64-w64-mingw32.exe
+      kind: binary
+      basis: lab
+      classes_allowed: [analyze]
+      added: "2026-12-25"
+      provenance: built from lab/re/src by lab/re/build.sh
+      author: tester
+  excluded: []
+  flagged_decoys: []

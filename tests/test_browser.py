@@ -830,7 +830,7 @@ def test_the_live_egress_module_brings_the_lab_up_from_a_private_home_under_the_
     seen, armed_before = [], len(realknight._armed)
 
     def up():
-        seen.append((os.environ.get("KNIGHT_HOME"), anchor.anchor_path(), anchor.STOP_AT, [roots for roots, _ in realknight._armed]))
+        seen.append((os.environ.get("KNIGHT_HOME"), anchor.anchor_path(), anchor.STOP_AT, [roots for roots, *_ in realknight._armed]))
 
     live = _egress_live()
     with monkeypatch.context() as m:

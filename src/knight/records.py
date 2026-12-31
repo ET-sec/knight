@@ -2124,23 +2124,25 @@ class Reader:
         if not isinstance(body, dict):
             raise RecordError(f"record {name} has no call with a target")
         call = body.get("call")
-        if not isinstance(call, dict) or not (isinstance(call.get("target"), str) or _refused_as_asked(data, call)):
+        # A call of lane re names the artifact it read in place of a target, and the entry names the same one.
+        about = "artifact" if isinstance(call, dict) and "target" not in call else "target"
+        if not isinstance(call, dict) or not (isinstance(call.get(about), str) or _refused_as_asked(data, call)):
             raise RecordError(f"record {name} has no call with a target")
         if call.get("engagement") != self.engagement or call.get("run_id") != run_id:
             raise RecordError(f"record {name} belongs to another engagement or run")
-        said = data.get("target")
-        if not isinstance(call["target"], str):
-            said = call["target"]  # held to the entry above (_refused_as_asked)
+        said = data.get(about)
+        if not isinstance(call[about], str):
+            said = call[about]  # held to the entry above (_refused_as_asked)
         elif said == TYPED_SECRET and data.get("status") in ("refused", "halted"):
             # A refused call's target that holds a secret is withheld from its entry (run._record_call). The words stand for
             # this record's own target only when the same function says so of the sealed call.
             from knight import loot
 
-            said = call["target"] if call["target"] in loot.typed_secrets(call) else said
+            said = call[about] if call[about] in loot.typed_secrets(call) else said
         elif said == UNSEARCHED and data.get("status") in ("refused", "halted"):
             # The search raised, so no function can say it again: the entry's own hash of this record, held above, vouches.
-            said = call["target"]
-        if call["target"] != said or body.get("evidence_sha256") != data.get("evidence_sha256"):
+            said = call[about]
+        if call[about] != said or body.get("evidence_sha256") != data.get("evidence_sha256"):
             raise RecordError(f"record {name} does not match its audit chain entry")
         return body
 

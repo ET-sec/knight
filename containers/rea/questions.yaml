@@ -1,0 +1,124 @@
+# Every tool REA 7.2.0 offers a client, 288 of them, and what Knight does with each. `asked` holds the ones the driver asks, by what
+# they are about (driver/questions.mjs says with which inputs); `left_out` holds the others, each group with its reason. A new REA is
+# read against this file: tests/test_rea_questions.py fails when a tool of REA's own list stands in neither half, or in both.
+version: 7.2.0
+asked:
+  the_whole_program:
+    why: Asked by whole_program; open_binary and binary_overview by every action that has Ghidra behind it.
+    tools:
+      [analyze_swift_types, binary_overview, binary_session, get_objc_classes, get_objc_protocols,
+      inspect_native_dispatch_metadata, inspect_native_load_image, list_documents, list_names, list_procedures, list_segments,
+      list_strings, open_binary]
+  a_function:
+    why: Asked by functions of each function, and by one_address of one.
+    tools:
+      [analyze_function, batch_decompile, get_call_graph, inspect_native_api, inspect_procedure_hardware_instructions,
+      procedure_address, procedure_assembly, procedure_callees, procedure_callers, procedure_info, procedure_pseudo_code,
+      procedure_references, read_function_instructions, trace_call_path, trace_native_values]
+  an_address:
+    why: Asked by one_address.
+    tools:
+      [address_name, address_to_file_offset, inspect_address_context, inspect_native_data_type,
+      inspect_native_instruction, read_bytes, resolve_containing_procedure, resolve_native_call_targets, xrefs]
+  a_word:
+    why: Asked by look_for, with lists of Knight's own.
+    tools:
+      [find_xrefs_to_name, search_bytes, search_instructions, search_procedures, search_strings, trace_feature]
+  a_programs_file:
+    why: Asked by program_file.
+    tools:
+      [audit_release_exposure, identify_native_toolchain, inspect_artifact, inspect_binary_hardening, inspect_byte_entropy,
+      inspect_dwarf_units, inspect_electron_fuses, inspect_elf_debug_link, inspect_elf_dependencies, inspect_elf_notes,
+      inspect_elf_unwind_ranges, inspect_file_strings, inspect_go_binary, inspect_gpu_code_objects, inspect_kernel_module,
+      inspect_macho_function_starts, inspect_managed_artifact, inspect_managed_members, inspect_managed_native_boundaries,
+      inspect_native_exports, inspect_native_initializers, inspect_pe_certificates, inspect_pe_imports,
+      inspect_pe_load_config, inspect_pe_overlay, inspect_pe_resources, inspect_pe_unwind_ranges, inspect_rust_binary,
+      inspect_uniffi_library, inventory_managed_features, project_managed_application_graph, recover_protobuf_descriptors]
+  another_file:
+    why: Asked by other_file.
+    tools:
+      [analyze_javascript_application, identify_flutter_build, inspect_api_contract, inspect_apk_signature, inspect_apple_ips,
+      inspect_baml, inspect_dart_aot, inspect_deb_package, inspect_devicetree, inspect_erlang_beam, inspect_esp_nvs,
+      inspect_evm_interface, inspect_evtx_archive, inspect_firmware_architecture_candidates, inspect_firmware_mmio,
+      inspect_firmware_vector_table, inspect_il2cpp_metadata, inspect_kernel_build_config, inspect_labview_artifact,
+      inspect_maven_gradle_metadata, inspect_model_artifact, inspect_nuget_nupkg, inspect_playwright_trace,
+      inspect_python_pyc, inspect_python_wheel, inspect_sqlite_database, inspect_uefi_firmware, inspect_uefi_nvram,
+      inspect_v8_code_cache, inspect_vsix_package, inspect_web_network_capture, inspect_windows_shortcut,
+      project_android_application_graph, project_apple_application_graph, project_harmony_application_graph]
+left_out:
+  needs_another_program:
+    why: Needs a program that REA does not bring and this image does not hold, which is JADX, Apktool, TShark, sigrok, YARA, objdump, WABT, binwalk, unblob, pwntools or Wakaru.
+    tools:
+      [compare_wasm_interfaces, decode_android_resources, decode_signal_recording, extract_firmware, inspect_android_class,
+      inspect_android_jni_bindings, inspect_android_method, inspect_android_package, inspect_apktool_client,
+      inspect_binary_layout, inspect_firmware_regions, inspect_packet_capture, inspect_packet_fields, inspect_pcap_capture,
+      inspect_pcap_client, inspect_recorded_crash, inspect_signal_decoders, inspect_wasm_artifact, inspect_with_objdump,
+      inspect_yara_matches, recover_javascript_sources, search_android_classes, trace_android_references]
+  needs_a_mac:
+    why: Uses a program only a Mac has, or an application folder opened on one.
+    tools:
+      [decode_interface_builder, demangle_swift, inspect_asset_catalog, inspect_keyed_archive, inspect_macho, inspect_plist,
+      inspect_signature, list_architectures, open_bundle_resources, trace_dylib_resolution, trace_native_ui_action]
+  compares_two:
+    why: Compares two files or two earlier answers, and a call holds one file.
+    tools:
+      [build_reconstruction_obligation_ledger, cluster_artifacts, compare_application_versions, compare_artifacts,
+      compare_bundles, compare_functions, compare_javascript_export_shapes, compare_managed_members, compare_process_captures,
+      compare_source_to_bundle, compare_static_and_observed_endpoints, compare_web_captures, compare_web_screenshots,
+      correlate_static_and_runtime, evaluate_reconstruction_coverage, find_changed_behavior, import_managed_reconstruction,
+      inspect_ntfs_journal, match_native_functions, reconcile_javascript_runtime, verify_managed_native_boundaries,
+      verify_reconstruction]
+  reads_or_writes_a_folder:
+    why: Reads a folder, or writes its answer out as a folder of files. A call hands over one file and takes back one answer.
+    tools:
+      [decompile_all, export_environment_bundle, export_web_scripts, extract_artifact, extract_uefi_firmware,
+      inspect_desktop_application, inspect_oci_image_layout]
+  shown_already:
+    why: Shows a part of an answer that the questions above bring back whole.
+    tools:
+      [build_call_path, inspect_analysis_view, trace_application_feature, trace_javascript_semantics]
+  reas_own_housekeeping:
+    why: Opens, closes, saves or explains REA itself and says nothing about a file.
+    tools:
+      [close_binary, export_evidence_bundle, get_evidence_bundle, guided_workflows, import_evidence_bundle,
+      inspect_analysis_settings, list_unknowns, read_guidance_section, record_unknown, reset_investigation, search_guidance,
+      update_analysis_settings, update_unknown, verify_unknown_resolution]
+  another_programs_screen:
+    why: Belongs to the window or the project of Hopper, Cutter or JEB. Ghidra has none here.
+    tools:
+      [comment, current_address, current_document, current_procedure, decompile_jeb_item, get_navigation_context, goto_address,
+      inline_comment, inspect_jeb_client, list_bookmarks, list_cutter_sessions, list_jeb_units, next_address,
+      open_jeb_project, prev_address]
+  writes_into_the_analysis:
+    why: Writes names, comments or types into the analysis. Knight reads a file and leaves no word of its own in what it reads.
+    tools:
+      [annotate_native_function, define_native_data_types, set_address_name, set_addresses_names, set_bookmark, set_comment,
+      set_inline_comment, unset_bookmark]
+  runs_or_steers_a_program:
+    why: Starts, stops or steers a running program, or takes free commands. No file is ever started here.
+    tools:
+      [capture_native_ui_scenario, capture_process_scenario, close_frida_session, close_gdb_session,
+      close_rizin_debug_session, cutter_command, execute_rizin_command, frida_session_status, gdb_console, gdb_session_status,
+      instrument_with_frida, list_frida_devices, list_frida_processes, load_frida_script, observe_native_calls,
+      observe_native_ui, resume_frida_session, rizin_debug_command, rizin_debug_session_status, sample_windows_process,
+      start_frida_session, start_gdb_session, start_rizin_debug_session, unload_frida_script]
+  needs_a_phone:
+    why: Reads or changes an Android device.
+    tools:
+      [capture_adb_screen, collect_adb_bugreport, inspect_adb_client, inspect_adb_device, inspect_adb_display,
+      inspect_adb_package, inspect_adb_window, install_adb_package, list_adb_devices, list_adb_directory, list_adb_features,
+      list_adb_packages, list_adb_processes, list_adb_services, pull_adb_file, pull_adb_package, push_adb_file,
+      read_adb_logcat, read_adb_setting, resolve_adb_packages, start_adb_activity, start_adb_app, stop_adb_app,
+      uninstall_adb_package]
+  needs_a_browser:
+    why: Needs a running browser or a page in it.
+    tools:
+      [analyze_web_bundle, capture_browser_scenario, capture_electron_scenario, capture_web_screenshot, discover_webmcp_tools,
+      inspect_electron_page, inspect_web_event_listeners, inspect_web_page, list_browser_targets, list_electron_targets,
+      list_javascript_runtime_targets, observe_javascript_runtime, observe_web_execution, observe_web_session,
+      trace_web_module_imports, trace_web_source_location]
+  starts_a_desktop:
+    why: Starts a whole desktop machine and records what is done on it.
+    tools:
+      [act_on_build_computer, check_build_task, close_build_computer, export_build_environment, mark_build_checkpoint,
+      measure_build_task, record_build_consent, start_build_capture, start_build_computer, stop_build_capture]

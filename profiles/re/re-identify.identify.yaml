@@ -1,0 +1,47 @@
+# re-identify's one record of a binary, for the reverse engineering lane. Field reference: docs/tools/reverse-engineering.md.
+#
+# The call names its binary by SHA-256 in its own `artifact` field, which the gate holds to the signed scope, and the one
+# input must be that same hash. The harness opens those bytes from the engagement's sealed store and streams them to the
+# reader on standard input, so no argument names them.
+#
+# The reader (containers/re-identify/identify.py) takes no argument, opens no file and prints one line, or ends with an exit code of
+# its own that Knight turns into words (parse.re_identify_ending).
+#
+# NOT MEASURED: memory and pids are estimates. Both are measured on knight-re with this image, on a file of 64 MiB, since
+# the wrapper and the reader each hold the file in memory. The commit that makes re-identify current puts a line in this
+# one's place that starts with the word MEASURED and a colon and says the peak, the file's size and the day; a test asks for it.
+id: re-identify.identify
+tool: re-identify
+lane: re
+class: analyze
+build: re-identify
+binary: /opt/knight/identify.py
+version: "1.0.0"
+license: Apache-2.0
+upstream: https://github.com/lief-project/LIEF
+isolation: gvisor
+network: none
+catalog_profile: identify
+mode_input: mode
+# It reads a file and tries nothing on anybody, so it names no ATT&CK technique (scripts/check_repo.py READING_LANES).
+inputs:
+  mode: {type: enum, values: [identify], default: identify}
+  artifact: {type: artifact, max_bytes: 67108864}
+argv_by_profile:
+  identify: [re-identify]
+forbidden_flags: []
+capabilities: []
+# The reader ends itself after 600 seconds (DEADLINE_SECONDS), so a slow file ends with its own word and not with a kill. A
+# hang inside LIEF is ended five seconds later by its watchdog with exit 1, which says no more than that it did not finish.
+timeout_seconds: 720
+# A made library of 2.8 million symbols, as large a file as the call takes, took up to 1,002 MiB in this image on an x86-64
+# machine under gVisor, wrapper and all, and was killed at 896.
+memory: 1536m
+pids: 64
+parser: re_identify_v1
+evidence: [stdout_json, stderr_summary]
+# It has no network, so it sends nothing to anybody.
+estimate:
+  requests_at_least: {identify: 0}
+output:
+  identity.json: {max_bytes: 262144}

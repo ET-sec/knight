@@ -12,11 +12,13 @@
    adds work, which needs the operator, and lowering one to `background` needs nothing (design rule 5).
 2. Each call's shape (`shape`, naming the call by its index): a JSON object with `run.REQUIRED` as non-empty strings,
    or `osint.CALL_FIELDS` for a lookup, an engagement and a run id that can name a file, and one engagement for the
-   whole submission. The fields only the harness sets are dropped as run.py drops them, and so is any `call_id`, so a
+   whole submission. The fields only the harness sets are dropped as run.py drops them, a call's `subject_kind` among
+   them unless it is a lookup, which types its own subject, and so is any `call_id`, so a
    caller never chooses the id its call runs under. The call's own `approval` stays: the dispatcher hands it to
    `run.execute` as the call's approval, as `knight run --calls` does.
-3. A call whose profile replays a finding or maps an origin's scripts or pages (`needs_reader`): the finding, or the
-   crawl records its list comes from, are sealed, and knightd holds no passphrase.
+3. A call whose profile replays a finding, maps an origin's scripts or pages, or reads an artifact (`needs_reader`): what it
+   reads (the finding, the crawl records its list comes from, or the artifact) is in the engagement's sealed evidence,
+   and knightd holds no passphrase.
 4. The engagement: closed (`closed`) or halted (`halted`), then the signed window (`window_closed`), read from the
    scope once it verified.
 5. The files (`file_refused`): before anything reads the scope, its signature and passkey files, the public key or
@@ -187,11 +189,15 @@ def check_call(n: int, call: Any) -> tuple[dict[str, Any] | None, str | None]:
     """Call `n` as the queue keeps it, or why its shape is refused."""
     if not isinstance(call, dict):
         return None, f"call {n} is {type(call).__name__}, and a call is a JSON object"
-    kept = {k: v for k, v in call.items() if k not in DROPPED}
-    needed = sorted(osint.CALL_FIELDS) if kept.get("lane") == osint.LANE else list(run.REQUIRED)
+    lookup = call.get("lane") == osint.LANE
+    dropped = (*DROPPED, *profile.dropped_fields(call.get("lane")))
+    kept = {k: v for k, v in call.items() if k not in dropped and (lookup or k != "subject_kind")}
+    needed = sorted(osint.CALL_FIELDS) if lookup else list(run.required(kept))
     missing = [f for f in needed if not isinstance(kept.get(f), str) or not kept[f]]
     if missing:
         return None, f"call {n} is missing {', '.join(missing)}"
+    if (wrong := run.subject_problem(kept)) is not None:
+        return None, f"call {n}: {wrong}"
     for key in ("engagement", "run_id"):
         if not paths.safe_id(kept[key]):
             return None, f"call {n}: {key} {kept[key]!r} must be letters, digits, dot, dash or underscore"
@@ -199,13 +205,14 @@ def check_call(n: int, call: Any) -> tuple[dict[str, Any] | None, str | None]:
 
 
 def needs_reader(call: dict[str, Any], seen: dict[tuple[Any, Any, Any], bool]) -> bool:
-    """Whether the call's profile replays a finding or maps an origin's scripts or pages, read as run.replay_reader
-    reads it. A profile that does not load is left to run.execute, which refuses it."""
+    """Whether the call's profile replays a finding, maps an origin's scripts or pages, or reads an artifact, so it needs a
+    reader of sealed evidence, read as run.replay_reader reads it. A profile that does not load is left to run.execute,
+    which refuses it."""
     key = (call.get("lane"), call.get("tool"), call.get("profile") or None)
     if key not in seen:
         try:
             prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile") or None)
-            seen[key] = run.replays(prof) or run.maps_origin(prof)
+            seen[key] = run.replays(prof) or run.maps_origin(prof) or prof.artifact_input is not None
         except (KeyError, TypeError, profile.ProfileError):
             seen[key] = False
     return seen[key]
@@ -492,8 +499,9 @@ def submit(request: Any, client: dict[str, Any], commit: CommitService, now: dat
     if shapes:
         return check.answer(shapes)
     seen: dict[tuple[Any, Any, Any], bool] = {}
-    readers = [Refusal("needs_reader", f"call {n} replays a finding or maps an origin from the engagement's sealed "
-                       "evidence, and knightd holds no passphrase to read it; run it in the foreground with knight run", n)
+    readers = [Refusal("needs_reader", f"call {n} {'reads an artifact' if call.get('lane') == profile.ARTIFACT_LANE else 'replays a finding or maps an origin'} "
+                       "from the engagement's sealed evidence, and knightd holds no passphrase to read it; run it in the foreground "
+                       "with knight run", n)
                for n, call in enumerate(kept) if needs_reader(call, seen)]
     if readers:
         return check.answer(readers[:MAX_NAMED])

@@ -37,7 +37,7 @@ import dockerargv
 import dockercli
 import dockerinfo
 import fakebackend
-from knight import authorize, binding, container, daemons, frames, guard, images, layout, observe, profile, wire
+from knight import authorize, binding, confine, container, daemons, frames, guard, images, layout, observe, profile, wire
 from knight import broker as kbroker
 from knight import commit as kcommit
 from test_observe import inflight_writes
@@ -2186,6 +2186,45 @@ def test_second_source_unavailable_names_runsc_a_non_runc_default_and_knight_re(
     assert "knight-re" in on_re and "run the call again" not in on_re
 
 
+def test_knight_ships_with_no_record_of_a_memory_kill_ruled():
+    # The word is the maintainer's to set, on the memory probe run inside knight-re. A change here is that choice.
+    assert confine.MEMORY_RECORD is None and confine.MEMORY_RECORDS == ("oom_killed", "exit_137")
+
+
+@pytest.mark.parametrize("ruled", [None, "", "holder", "oom_killed", "exit_137"])
+def test_only_a_gvisor_call_on_knight_re_is_let_through_by_the_ruled_record(monkeypatch, ruled):
+    # The class and the daemon decide together. Every other case keeps its refusal word for word whatever is ruled.
+    kept = [(on_re, cls, default) for on_re in (False, True) for cls in ("runc", "gvisor", "vm")
+            for default in ("runc", "runsc", "kata", container.RUNTIME_UNREAD) if not (on_re and cls == "gvisor")]
+    before = {case: container.second_source_unavailable(*case) for case in kept}
+    monkeypatch.setattr(confine, "MEMORY_RECORD", ruled)
+    assert {case: container.second_source_unavailable(*case) for case in kept} == before
+    said = container.second_source_unavailable(True, "gvisor", "runc")
+    assert (said is None) is (ruled in ("oom_killed", "exit_137")) and said in (None, container.MEMORY_UNRULED)
+
+
+@pytest.mark.parametrize("ruled", ["oom_killed", "exit_137"])
+def test_a_gvisor_call_on_knight_re_runs_beside_no_holder_once_a_record_is_ruled(monkeypatch, ruled, real_identity):
+    # The real backend: no holder is started or read and no daemon is asked for its default runtime, since no image
+    # can be loaded there to hold the call's cgroup. The tool runs under runsc on Docker's none network.
+    box, log = other_daemon(monkeypatch, state=b'{"state":{"OOMKilled":false,"ExitCode":0,"Status":"exited","StartedAt":"2026-12-25T00:00:00Z"},"runtime":"runsc"}')
+    box = container.Docker(daemons.Daemon(daemons.KNIGHT_RE, box.daemon.host))
+    monkeypatch.setattr(container, "check_runtime", lambda isolation, identity: None)
+    cmds: list[list[str]] = []
+    real = container._capture
+    monkeypatch.setattr(container, "_capture", lambda cmd, *a, **k: cmds.append(list(cmd)) or real(cmd, *a, **k))
+    spec = none_spec(isolation="gvisor", call_id=CALL_ID, attempt=1, deadline=datetime(2026, 10, 29, 12, 0, tzinfo=UTC))
+    with pytest.raises(container.RunError, match=r"^no record of a memory kill is trusted for a call under gVisor on knight-re yet .*its tool was not run$"):
+        box.run(UNWRAPPED, ARGV, "knight-nmap:test", spec, name=NAME, timeout=7)
+    assert cmds == []
+    monkeypatch.setattr(confine, "MEMORY_RECORD", ruled)
+    outcome = box.run(UNWRAPPED, ARGV, "knight-nmap:test", spec, name=NAME, timeout=7)
+    (cmd,) = cmds
+    assert cmd[cmd.index("--runtime") + 1] == "runsc" and cmd[cmd.index("--network") + 1] == "none" and "--cgroup-parent" not in cmd
+    assert not any("holder" in str(word) for event in log for word in event) and not any(event[0] == "info" for event in log)
+    assert outcome.memory == container.MemoryRecord(False) and outcome.memory.ran_runtime == "runsc" and outcome.memory.counted is None
+
+
 def test_a_runsc_holder_path_call_is_refused_before_its_tool_runs(monkeypatch):
     # A holder-path call whose tool runs under runsc, where the second source cannot watch it, is
     # refused before the tool starts, as a doomed before-read is. runsc is registered and the daemon rootful,
@@ -2203,7 +2242,8 @@ def test_a_runsc_holder_path_call_is_refused_before_its_tool_runs(monkeypatch):
 
 
 def test_a_knight_re_holder_path_call_is_refused_before_its_tool_runs():
-    # On knight-re the holder image can never exist (the daemon builds and loads no image), so the
+    # On knight-re the holder image can never exist (the daemon builds no image and loads only reverse
+    # engineering images), so the
     # second source cannot exist; a holder-path call there is refused before its tool runs.
     fake = fakebackend.FakeBackend()
     fake.answers = {"nmap.service_scan": lambda r: b"<nmaprun/>"}
@@ -2211,6 +2251,15 @@ def test_a_knight_re_holder_path_call_is_refused_before_its_tool_runs():
     with pytest.raises(container.RunError, match=r"knight-re.*its tool was not run$"):
         fake.run(PROF, ARGV, "knight-nmap:test", GUARDED_CALL, name=NAME, stopped=lambda guard_up: None)
     assert fake.tools == []
+
+
+def test_the_knight_re_holder_reason_says_knight_re_loads_reverse_engineering_images_and_never_the_holder():
+    # knight-re loads the images knight re images export saved, so "builds and loads no
+    # image" was no longer so. The reason says what holds: it loads no holder. It said the old words before.
+    said = container.second_source_unavailable(True, "runc", "runc")
+    assert said == ("the call runs on knight-re, which builds no image and loads only the images a reverse engineering "
+                    "profile names, so the holder that reads the call's cgroup cannot exist there")
+    assert "loads no image" not in (container.second_source_unavailable.__doc__ or "")
 
 
 def test_the_real_backend_refuses_a_non_runc_default_runtime_before_the_tool(monkeypatch):

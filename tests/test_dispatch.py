@@ -3147,6 +3147,27 @@ def test_a_deep_call_that_also_raises_out_of_its_lane_has_its_entry_too(monkeypa
     assert entry["target"] == ("juice-shop.lab.test" if part == "note" else dispatch.NO_TARGET)
 
 
+BINARY_CALL = {"lane": "re", "tool": "ghidra", "artifact": "a" * 64}
+
+
+def test_a_call_on_a_binary_that_raises_names_the_binary_and_no_target(monkeypatch, home):
+    # Failed before: its entry named no-target.invalid, and the binary stood nowhere in the chain.
+    entry = _raised_without(monkeypatch, BINARY_CALL, "target")
+    assert entry["artifact"] == "a" * 64 and "target" not in entry
+    assert entry["reasons"] == ["the call raised RunError out of its lane"]
+    (chained,) = [e for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert records.open("lab-001").read_record(chained["data"])["call"]["artifact"] == "a" * 64
+
+
+@pytest.mark.parametrize("changes", [{"artifact": None}, {"artifact": 7}, {"artifact": "password=hunter2hunter2"}, {"lane": "scout"}],
+                         ids=["none", "a number", "no SHA-256", "another lane"])
+def test_a_raised_call_that_names_no_binary_keeps_the_fixed_word_and_its_record_opens(monkeypatch, home, changes):
+    entry = _raised_without(monkeypatch, {**BINARY_CALL, **changes}, "target")
+    assert entry["target"] == dispatch.NO_TARGET and "artifact" not in entry and "hunter2" not in json.dumps(entry)
+    (chained,) = [e for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert records.open("lab-001").read_record(chained["data"])["call"]["target"] == dispatch.NO_TARGET
+
+
 def test_a_target_that_is_no_text_is_kept_as_the_call_gave_it(monkeypatch, home):
     # It read as missing, and what was asked was nowhere any more.
     entry = _raised_without(monkeypatch, {"target": 7})

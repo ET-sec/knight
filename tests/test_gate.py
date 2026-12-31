@@ -22,7 +22,7 @@ import fdlist
 from fakedns import World
 from opabin import needs_opa
 
-from knight import audit, cli, control, credential, daemons, dispatch, failure, gate, opa, run, scope
+from knight import admission, audit, cli, confine, control, credential, daemons, dispatch, failure, gate, opa, run, scope
 from test_check_repo_catalog import CLOUD_RANGE_IDS
 from test_run import SCAN, ZAP_SCAN, docker, home, listed_documentation_range, listed_v6_range, off_lab_scope, quiet_host, scanned_at, signed_off_lab, verified  # noqa: F401 - fixtures
 
@@ -165,6 +165,149 @@ def test_the_gate_reads_the_tracked_policy_and_catalog():
     for name in sorted(n for n in tracked if n.endswith(".rego")):
         text = (REPO / name).read_text(encoding="utf-8")
         assert "data.verification" not in text and "data.sensors" not in text, name
+
+
+# The ten checks every allow path needs (milestones M6 and M7): one rule, universal_checks, so a
+# check added there joins every allow path at once.
+UNIVERSAL_CHECKS = ("well_formed", "authorized", "scope_lists_sound", "tripwires_recorded", "knowledge_sound", "not halted",
+                    "engagement_matches", "lane_may_use_tool", "in_window", "autonomy_sound")
+
+
+TRUE = {"type": "boolean", "value": True}
+
+
+def _gate_rules(opa_path):
+    """policy/gate.rego as OPA parses it: each rule name, with every definition of it."""
+    parsed = subprocess.run([str(opa_path), "parse", "--format", "json", str(REPO / "policy" / "gate.rego")],
+                            capture_output=True, text=True, timeout=60, check=True)
+    rules: dict[str, list[dict]] = {}
+    for rule in json.loads(parsed.stdout)["rules"]:
+        rules.setdefault(rule["head"]["ref"][0]["value"], []).append(rule)
+    return rules
+
+
+def _checks(rule):
+    """A body's expressions as bare rule names, `not ` before a negated one; None for any expression that is not one."""
+    terms = [(expr.get("negated", False), expr["terms"]) for expr in rule["body"]]
+    return [("not " if negated else "") + term["value"] if isinstance(term, dict) and term.get("type") == "var" else None
+            for negated, term in terms]
+
+
+def _plain(rules, name):
+    """Every definition of `name`: a block that is true when its body holds, with no default, no else, no key and no
+    arguments, so a one-line second definition, a default or an else branch is a definition this test reads too."""
+    defs = rules.get(name, [])
+    assert defs, name
+    for rule in defs:
+        head = rule["head"]
+        assert not rule.get("default") and "else" not in rule and head.get("value") == TRUE, name
+        assert len(head["ref"]) == 1 and "key" not in head and "args" not in head, name
+    return defs
+
+
+@needs_opa
+def test_every_lane_with_a_road_of_its_own_is_kept_off_the_hosts_road(verified_opa):
+    # The gate allows a call when any one allow rule does. A lane with a rule of its own and no `not <lane>_call` in
+    # checks_but_approval has two roads: a call of it that names a host of the scope passes as a host's call, and none of
+    # its own checks is asked. Its guard is the lane and nothing narrower, or a call that
+    # misses the rest of the guard falls back on the hosts' road.
+    rules = _gate_rules(verified_opa)
+    [hosts] = _plain(rules, "checks_but_approval")
+    own = [_checks(rule) for rule in rules["allow"] if not rule.get("default") and "checks_but_approval" not in _checks(rule)]
+    assert own
+    lanes = []
+    for body in own:
+        guards = [name for name in body if (name or "").endswith("_call") and not name.startswith("not ")]
+        assert len(guards) == 1, body
+        assert f"not {guards[0]}" in _checks(hosts), f"checks_but_approval lets {guards[0]} in"
+        [guard] = _plain(rules, guards[0])
+        assert len(guard["body"]) == 1, f"{guards[0]} asks for more than the lane"
+        [expr] = guard["body"]
+        operator, field, lane = expr["terms"]
+        assert not expr.get("negated") and [part["value"] for part in operator["value"]] == ["equal"], guards[0]
+        assert [part["value"] for part in field["value"]] == ["input", "lane"] and lane["type"] == "string", guards[0]
+        lanes.append(lane["value"])
+    assert len(set(lanes)) == len(lanes), lanes
+
+
+@needs_opa
+def test_every_allow_path_reads_universal_checks(verified_opa):
+    # Read from OPA's own parse of the file, so no head written on one line, indented or chained with else escapes it.
+    # Another file of the package defining allow is refused by scripts/locked_policy.py (RULE_FILES).
+    rules = _gate_rules(verified_opa)
+    assert [_checks(rule) for rule in _plain(rules, "universal_checks")] == [list(UNIVERSAL_CHECKS)]
+    defaults = [rule for rule in rules["allow"] if rule.get("default")]
+    assert [rule["head"]["value"] for rule in defaults] == [{"type": "boolean", "value": False}]
+    allows = [rule for rule in rules["allow"] if not rule.get("default")]
+    assert len(allows) >= 2
+    for rule in allows:
+        assert "else" not in rule and rule["head"].get("value") == TRUE and len(rule["head"]["ref"]) == 1
+        checks = [name for name in _checks(rule) if name == "checks_but_approval" or (name or "").endswith("_checks")]
+        assert len(checks) == 1, _checks(rule)
+        assert all("universal_checks" in _checks(definition) for definition in _plain(rules, checks[0])), checks[0]
+
+
+# The artifact branch: rea, proposed in the catalog, made current in the bytes the gate is handed, as a re
+# tool will be; the scope lists one lab artifact by its SHA-256, and authorization.artifact_proofs holds the harness's
+# proof of it, the value authorize.Prover.attach builds.
+RE_ARTIFACT = "4" * 64
+RE_CALL = {"engagement": "lab-001", "run_id": "r1", "lane": "re", "tool": "rea", "subject_kind": "artifact",
+           "artifact": RE_ARTIFACT, "isolation": "gvisor", "network_mode": "none", "memory_record": "oom_killed", "daemon": "knight-re"}
+OUTSIDE_ARTIFACT_KEYS = "an artifact call carries a key outside its closed list"
+
+
+def _re_catalog() -> bytes:
+    catalog = (REPO / gate.CATALOG).read_bytes()
+    entry = b"    rea:\n      lanes: [re]\n      class: analyze\n      status: proposed\n"
+    # The calls made with these bytes name no profile, as for a tool with one alone, so rea's own list of profiles is left out.
+    named = b"      profiles: {static: analyze}\n"
+    assert catalog.count(entry) == catalog.count(named) == 1
+    return catalog.replace(entry, entry.replace(b"proposed", b"current")).replace(named, b"")
+
+
+def _artifact_scope(signed):
+    row = {"sha256": RE_ARTIFACT, "name": "heap-overflow", "kind": "binary", "basis": "lab", "added": "2026-12-01",
+           "provenance": "built from the lab's sources", "author": "tester"}
+    auth = {"signature_verified": True, "mode": "self_owned", "owner_statement": "I own and built this binary.",
+            "artifact_proofs": {RE_ARTIFACT: {"kind": "added", "seq": 3, "author": "tester"}}}
+    return dict(signed, targets=[], artifacts=[row], authorization=auth)
+
+
+def _artifact_keys(opa_path):
+    """policy/gate.rego's artifact_keys, as OPA evaluates it."""
+    out = subprocess.run([str(opa_path), "eval", "--format", "json", "--data", str(REPO / "policy" / "gate.rego"),
+                          "data.knight.gate.artifact_keys"], capture_output=True, text=True, timeout=60, check=True).stdout
+    return set(json.loads(out)["result"][0]["expressions"][0]["value"])
+
+
+@needs_opa
+def test_an_artifact_call_with_a_key_outside_artifact_keys_is_refused(verified, verified_opa):  # noqa: F811 - fixtures
+    # The cases are every field only the harness sets (admission.HARNESS_FIELDS) that artifact_keys leaves out, read at
+    # test time, so a field a later part adds joins them with no edit here. gate.ask replaces the two carried-address
+    # fields with its own (with_carried), so policy/gate_artifact_test.rego holds those.
+    keys = _artifact_keys(verified_opa)
+    catalog, signed = _re_catalog(), _artifact_scope(verified[0])
+    allowed = gate.ask(dict(RE_CALL), signed, catalog=catalog)
+    assert allowed.allow and allowed.reasons == []
+    outside = [k for k in admission.HARNESS_FIELDS if k not in keys and k not in gate.EMBEDDED_FIELDS]
+    assert {"resolved_address", "egress_port", "callback_address", "canary", "artifact_proofs", "effective_class"} <= set(outside)
+    for key in outside:
+        refused = gate.ask(dict(RE_CALL, **{key: "x"}), signed, catalog=catalog)
+        assert not refused.allow and OUTSIDE_ARTIFACT_KEYS in refused.reasons, key
+
+
+@needs_opa
+def test_the_gate_and_the_harness_name_the_same_records_of_a_memory_kill(verified_opa):
+    query = [verified_opa, "eval", "--format", "json", "-d", str(REPO / "policy" / "gate.rego"), "data.knight.gate.memory_records"]
+    out = subprocess.run(query, capture_output=True, text=True, timeout=60, check=True).stdout
+    assert set(json.loads(out)["result"][0]["expressions"][0]["value"]) == set(confine.MEMORY_RECORDS)
+
+
+@needs_opa
+def test_artifact_keys_hold_only_the_harness_fields_of_a_call_that_reaches_no_address(verified_opa):
+    keys = _artifact_keys(verified_opa)
+    assert keys & set(admission.HARNESS_FIELDS) == {"planned", "daemon", "exec_sha256", "isolation", "network_mode", "memory_record", "host_platform"}
+    assert not keys & {"target", "account", "owner_account", "destination", "address_family", *gate.EMBEDDED_FIELDS}
 
 
 @needs_opa

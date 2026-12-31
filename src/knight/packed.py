@@ -72,6 +72,10 @@ class Packed:
     def name(self) -> str:
         return PurePosixPath(self.rel).name
 
+    @property
+    def parent(self) -> Packed:
+        return Packed(PurePosixPath(self.rel).parent.as_posix())
+
     def files(self) -> dict[tuple[str, ...], bytes]:
         """Every file under this folder, by the parts of its path below it."""
         front = f"{self.rel}/"

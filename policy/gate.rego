@@ -26,21 +26,25 @@ allow if {
 	osint_class_ok
 }
 
+# An artifact call reads one binary, firmware image or sample the signed scope
+# lists, by its SHA-256, never a target, on knight-re with no network (M7 PR1,
+# decision 0020). Its checks are at the end of this file.
+allow if {
+	artifact_call
+	artifact_checks
+	artifact_class_ok
+}
+
 # Every check but the risk class approval. Kept as one rule so `allow` and
 # `needs_signature` can never disagree about what else a call must pass.
-# An OSINT call never passes here, whatever target it carries.
+# An OSINT call never passes here, whatever target it carries, and neither
+# does an artifact call.
 checks_but_approval if {
 	not osint_call
-	well_formed
-	authorized
+	not artifact_call
+	universal_checks
 	owner_proven
 	address_owner_ok
-	scope_lists_sound
-	count(unrecorded_tripwires) == 0
-	knowledge_sound
-	not halted
-	engagement_matches
-	lane_may_use_tool
 	single_host
 	scope_targets_ascii
 	target_in_scope
@@ -50,10 +54,8 @@ checks_but_approval if {
 	address_ok
 	port_ok
 	ai_endpoint_ok
-	in_window
 	mcp_server_ok
 	api_definition_ok
-	autonomy_sound
 	isolation_ok
 	daemon_ok
 	replay_active_net
@@ -600,21 +602,37 @@ daemon_wanted := "knight-net" if scope_names_net
 
 daemon_wanted := "knight-net" if browser_call
 
+# An artifact call runs on knight-re alone, and no other call runs there (M7
+# PR1, decision 0020). daemon_wanted is a complete rule, so an artifact call
+# that is a browser call too keeps knight-net's want alone and is refused
+# there by net_off_web, rather than the two wants making OPA fail the query.
+daemon_wanted := "knight-re" if {
+	artifact_call
+	not browser_call
+}
+
 net_off_web if {
 	call_daemon == "knight-net"
 	input.lane != "web"
+}
+
+re_off_artifact if {
+	call_daemon == "knight-re"
+	not artifact_call
 }
 
 daemon_ok if {
 	daemon_known
 	not daemon_wanted
 	not net_off_web
+	not re_off_artifact
 }
 
 daemon_ok if {
 	daemon_known
 	call_daemon == daemon_wanted
 	not net_off_web
+	not re_off_artifact
 }
 
 # The non-proxied replay.active profile (a web active-scan finding's replay) runs on knight-net alone.
@@ -810,11 +828,32 @@ class_ok if {
 	matches(seg)
 }
 
+# The ten checks every allow path needs, whatever it names: a well-formed call, under an authorized scope whose lists
+# and knowledge base are sound and whose excluded and decoy names are all recorded, not halted, for this engagement, by a tool its lane may use, inside the window, under
+# sound autonomy. checks_but_approval and osint_checks each read this one rule (and every later allow path's checks
+# rule must too: tests/test_gate.py's test_every_allow_path_reads_universal_checks), so a check added here joins every
+# allow path at once and none can be left out of one.
+universal_checks if {
+	well_formed
+	authorized
+	scope_lists_sound
+	tripwires_recorded
+	knowledge_sound
+	not halted
+	engagement_matches
+	lane_may_use_tool
+	in_window
+	autonomy_sound
+}
+
 # --- input shape -----------------------------------------------------------
 
-# An OSINT call names its subject in place of a target.
+# An OSINT call names its subject in place of a target, and an artifact call
+# its artifact.
 required_fields := ["engagement", "run_id", "lane", "tool", "subject_kind", "subject"] if {
 	osint_call
+} else := ["engagement", "run_id", "lane", "tool", "subject_kind", "artifact"] if {
+	artifact_call
 } else := ["engagement", "run_id", "lane", "tool", "target"]
 
 well_formed if {
@@ -1435,6 +1474,8 @@ unrecorded_tripwires contains e if {
 	not net_entry(e)
 	not resolved_key(e)
 }
+
+tripwires_recorded if count(unrecorded_tripwires) == 0
 
 # --- resolved address --------------------------------------------------------
 
@@ -3101,6 +3142,12 @@ deny contains msg if {
 
 deny contains msg if {
 	not osint_call
+	re_off_artifact
+	msg := sprintf("lane %s never runs on knight-re, which runs artifact work only", [input.lane])
+}
+
+deny contains msg if {
+	not osint_call
 	not daemon_known
 	msg := sprintf("daemon %v is not one of lanes, knight-net and knight-re", [input.daemon])
 }
@@ -3246,7 +3293,7 @@ run_wide if {
 
 run_wide if not scope_lists_sound
 
-run_wide if count(unrecorded_tripwires) > 0
+run_wide if not tripwires_recorded
 
 run_wide if not knowledge_sound
 
@@ -3540,6 +3587,7 @@ deny contains msg if {
 	not approved
 	not exploit_source_replay
 	not disguised_call
+	not artifact_call
 	msg := sprintf("%q is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan", [input.tool])
 }
 
@@ -3552,6 +3600,7 @@ deny contains msg if {
 	never_auto_blocked
 	not signed_only
 	not sign_in_unwaivable
+	not artifact_call
 	msg := sprintf("%q has never-auto effects %v: sign it (knight approve --call or --plan), run it from a plan if off_plan is listed, or add each effect to autonomy.allow_never_auto and re-sign the scope", [input.tool, sort(uncovered)])
 }
 
@@ -3632,6 +3681,7 @@ deny contains "every standing approval needs an expires no later than the engage
 deny contains msg if {
 	call_class == "capture"
 	not class_ok
+	not artifact_call
 	msg := sprintf("%q captures traffic and needs an approval and a segment listed under capture", [input.tool])
 }
 
@@ -3649,16 +3699,7 @@ deny contains msg if {
 osint_call if input.lane == "osint"
 
 osint_checks if {
-	well_formed
-	authorized
-	scope_lists_sound
-	count(unrecorded_tripwires) == 0
-	knowledge_sound
-	not halted
-	engagement_matches
-	lane_may_use_tool
-	in_window
-	autonomy_sound
+	universal_checks
 	call_class == "recon"
 	not "target" in object.keys(input)
 	not "account" in object.keys(input)
@@ -4275,4 +4316,267 @@ deny contains msg if {
 	osint_call
 	address_is_decoy(destination_address)
 	msg := sprintf("destination address %q of %q is flagged as a decoy in the scope, so the OSINT lane stops", [destination_address, object.get(input, "destination", "")])
+}
+
+# --- artifact lane (milestone M7, decision 0020) ----------------------------------
+#
+# A call in lane re reads one artifact, a binary, firmware image or sample,
+# named by its SHA-256 in `artifact`, never a target. The artifact is the root
+# the signed scope lists under `artifacts`, or one derived from such a root,
+# and the harness has proven its bytes from verified chain entries alone:
+# authorize.Prover.attach drops any artifact_proofs a scope carries and builds
+# them from artifact_added and artifact_derived entries, keyed by
+# SHA-256, each `{"kind": "added"}` or `{"kind": "derived", "parent": <SHA-256>}`,
+# with the entry's `seq` and `author`. The call runs on knight-re alone, with
+# no network, under gvisor or the tool's catalog minimum, whichever is higher.
+# Its keys are closed. In this release it runs only under a self_owned scope
+# on an artifact of basis lab or self_owned: no holding proof exists yet for a
+# client's letter, and internal mode covers address ranges, not binaries. It
+# runs only in a free class the whole lineage allows: no approval binds an
+# artifact yet, so exploit and capture work on one is refused, and so is any
+# call on an artifact a model wrote, whose runs_model_code effect only a
+# signed approval for that one call could open.
+artifact_call if input.lane == "re"
+
+# The keys an artifact call may carry: the caller's, and the ones the harness
+# sets on every call that reaches no address, host_platform among them, which
+# gate.ask writes over any typed one and no artifact rule reads. Any other key refuses it, a
+# target, a resolved address, an egress port, a callback, an account, a
+# canary, an API scan's field or one a later part adds among them.
+artifact_keys := {
+	"engagement", "run_id", "lane", "tool", "profile", "inputs", "subject_kind", "artifact", "approval", "planned",
+	"isolation", "network_mode", "memory_record", "daemon", "args_sha256", "exec_sha256", "host_platform",
+}
+
+# The records of a memory kill the harness may trust for a call under gVisor on
+# knight-re, one of which it must name (confine.MEMORY_RECORDS). It names none
+# until the maintainer has ruled on the memory probe, so until then no artifact
+# call runs.
+memory_records := {"oom_killed", "exit_137"}
+
+# A rule of its own, since `not input.memory_record in memory_records` is
+# undefined, not true, for a call that holds no such key, which is every call
+# until one is named: the refusal then held and gave no reason.
+memory_record_named if input.memory_record in memory_records
+
+artifact_checks if {
+	universal_checks
+	every k in object.keys(input) {
+		k in artifact_keys
+	}
+	input.subject_kind == "artifact"
+	artifact_lineage_sound
+	artifact_root_listed
+	artifact_basis_ok
+	artifact_isolation_ok
+	input.network_mode == "none"
+	input.memory_record in memory_records
+	daemon_ok
+	technique_ok
+	environments_sound
+	obtain_ok
+}
+
+artifact_class_ok if {
+	call_class in free_classes
+	call_class in artifact_classes
+	count(uncovered) == 0
+}
+
+artifact_proofs := p if {
+	p := auth.artifact_proofs
+	is_object(p)
+} else := {}
+
+# Each proven artifact and the artifact it was derived from, if its proof
+# names one: the graph the lineage walks, child to parent.
+artifact_parents[h] := ps if {
+	some h, proof in artifact_proofs
+	is_object(proof)
+	ps := {q | q := object.get(proof, "parent", null); is_string(q)}
+}
+
+# The call's artifact and every artifact it was derived from.
+artifact_lineage := graph.reachable(artifact_parents, {input.artifact}) if is_string(input.artifact)
+
+artifact_roots := {h | some h in artifact_lineage; artifact_proofs[h].kind == "added"}
+
+# Every artifact of the lineage, the call's own first, is proven: an added one
+# names no parent, a derived one names a parent that is proven too, and the
+# lineage ends at one added root. Each proof says who wrote its artifact, in one
+# of the schema's three words: for an artifact the scope does not list, the
+# proof is the one place that says a model wrote it, so a proof with no author,
+# or an unknown one, proves nothing.
+artifact_lineage_sound if {
+	input.artifact in object.keys(artifact_proofs)
+	every h in artifact_lineage {
+		artifact_proof_sound(artifact_proofs[h])
+	}
+	count(artifact_roots) == 1
+}
+
+artifact_authors := {"tester", "tool", "model"}
+
+artifact_proof_sound(proof) if {
+	proof.kind == "added"
+	proof.author in artifact_authors
+	not "parent" in object.keys(proof)
+}
+
+artifact_proof_sound(proof) if {
+	proof.kind == "derived"
+	proof.author in artifact_authors
+	is_string(proof.parent)
+	proof.parent in object.keys(artifact_proofs)
+}
+
+# The scope's rows for one SHA-256.
+artifact_rows(h) := [r | some r in object.get(data.scope, "artifacts", []); is_object(r); r.sha256 == h]
+
+# The root is listed once, and no artifact of the lineage is listed twice, so
+# its classes, basis and author are never whichever of two rows reads looser.
+artifact_root_listed if {
+	some root in artifact_roots
+	count(artifact_rows(root)) == 1
+	every h in artifact_lineage {
+		count(artifact_rows(h)) <= 1
+	}
+}
+
+artifact_listed_rows := [r | some h in artifact_lineage; some r in artifact_rows(h)]
+
+# The classes a row allows: its classes_allowed, or analyze alone when it lists
+# none (scope.artifact_classes); a value that is no list allows nothing.
+artifact_row_classes(r) := {c | some c in r.classes_allowed} if {
+	"classes_allowed" in object.keys(r)
+} else := {"analyze"}
+
+# A derived artifact allows only what its root and every listed artifact
+# between them allow (decision 0020's lineage rule): the intersection of the
+# classes of every listed row of the lineage, the root's always among them.
+artifact_classes := intersection({artifact_row_classes(r) | some r in artifact_listed_rows}) if artifact_root_listed
+
+# Every listed row of the lineage is of basis lab or self_owned, under a
+# self_owned scope.
+artifact_basis_ok if {
+	auth.mode == "self_owned"
+	every r in artifact_listed_rows {
+		r.basis in {"lab", "self_owned"}
+	}
+}
+
+# The higher of the tool's catalog minimum and gvisor.
+artifact_isolation_ok if {
+	isolation_ok
+	isolation_rank[call_isolation] >= isolation_rank.gvisor
+}
+
+# An artifact a model wrote, anywhere in the lineage, by its scope row or its
+# proof. The effect is no never_auto name, so no allow_never_auto entry lifts
+# it, and uncovered holds it whatever the scope says.
+artifact_by_model if {
+	some r in artifact_listed_rows
+	r.author == "model"
+}
+
+artifact_by_model if {
+	some h in artifact_lineage
+	artifact_proofs[h].author == "model"
+}
+
+call_effects contains "runs_model_code" if {
+	artifact_call
+	artifact_by_model
+}
+
+# The scope's mode, the profile's isolation and network mode, and the
+# harness's daemon are Knight's own and the signer's, so no artifact caused a
+# refusal of any of them: each is the run's (the daemon's by the rule above).
+# A row's basis is that artifact's own, so its refusal is the call's.
+run_wide if {
+	artifact_call
+	not auth.mode == "self_owned"
+}
+
+run_wide if {
+	artifact_call
+	not artifact_isolation_ok
+}
+
+run_wide if {
+	artifact_call
+	not input.network_mode == "none"
+}
+
+run_wide if {
+	artifact_call
+	not memory_record_named
+}
+
+# Why an artifact call is refused, one reason for each of its own checks.
+deny contains "an artifact call carries a key outside its closed list" if {
+	artifact_call
+	some k in object.keys(input)
+	not k in artifact_keys
+}
+
+deny contains "an artifact call names its subject with subject_kind artifact" if {
+	artifact_call
+	not input.subject_kind == "artifact"
+}
+
+deny contains "an artifact call names an artifact the harness proved from verified chain entries, each derived one back to one added root" if {
+	artifact_call
+	not artifact_lineage_sound
+}
+
+deny contains "an artifact call names an artifact whose root the signed scope lists once under artifacts, with no artifact of its lineage listed twice" if {
+	artifact_call
+	artifact_lineage_sound
+	not artifact_root_listed
+}
+
+deny contains "an artifact call runs in self_owned mode alone, on artifacts of basis lab or self_owned: no holding proof exists yet for a client's letter, and internal mode covers address ranges, not binaries" if {
+	artifact_call
+	not artifact_basis_ok
+}
+
+deny contains msg if {
+	artifact_call
+	not artifact_isolation_ok
+	msg := sprintf("an artifact call runs under gvisor or a stronger class, and at least its tool's catalog minimum %v; this one runs under %v", [isolation_floor, call_isolation])
+}
+
+deny contains msg if {
+	artifact_call
+	call_daemon != "knight-re"
+	msg := sprintf("an artifact call runs only on knight-re; the harness reports daemon %v", [call_daemon])
+}
+
+deny contains "an artifact call runs with network mode none" if {
+	artifact_call
+	not input.network_mode == "none"
+}
+
+deny contains "an artifact call waits until the maintainer has set which record of a memory kill Knight trusts under gVisor on knight-re, and the harness names none" if {
+	artifact_call
+	not memory_record_named
+}
+
+deny contains "an artifact call is recon, scan, analyze or verify class: no approval binds an artifact yet, so exploit and capture work on one is refused" if {
+	artifact_call
+	call_class in gated_classes
+}
+
+deny contains msg if {
+	artifact_call
+	call_class in free_classes
+	not call_class in artifact_classes
+	msg := sprintf("the artifact's lineage allows %v, and this call is %s", [sort(artifact_classes), call_class])
+}
+
+deny contains msg if {
+	artifact_call
+	count(uncovered) > 0
+	msg := sprintf("%q has never-auto effects %v: no approval binds an artifact yet, so none opens one on an artifact call, and runs_model_code, the effect of an artifact a model wrote, is never lifted by allow_never_auto", [input.tool, sort(uncovered)])
 }

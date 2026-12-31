@@ -23,9 +23,11 @@ knight.gate_test.test_flagged_decoy_stops_lane | knight.gate.target_is_decoy
 knight.gate_test.test_kill_switch_missing_key_halts | knight.gate.allow
 knight.gate_test.test_kill_switch_missing_key_halts | knight.gate.checks_but_approval
 knight.gate_test.test_kill_switch_missing_key_halts | knight.gate.halted
+knight.gate_test.test_kill_switch_missing_key_halts | knight.gate.universal_checks
 knight.gate_test.test_outside_window_denied | knight.gate.allow
 knight.gate_test.test_outside_window_denied | knight.gate.checks_but_approval
 knight.gate_test.test_outside_window_denied | knight.gate.in_window
+knight.gate_test.test_outside_window_denied | knight.gate.universal_checks
 knight.gate_test.test_reason_engagement | knight.gate.deny | call is for a different engagement
 knight.gate_test.test_reason_halted | knight.gate.deny | engagement halted by kill switch
 knight.gate_test.test_reason_letter_hash | knight.gate.deny | letter mode needs letter_sha256

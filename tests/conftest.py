@@ -31,10 +31,11 @@ Every docker command names its daemon (src/knight/daemons.py). In unit
 tests the lanes daemon is TEST_DAEMON, a socket that does not exist, so a
 command that slipped past a fake reaches no daemon at all, and knight-re and
 knight-net are absent. `confine.net_problems`, the check a knight-net call
-makes before it runs, fails the test unless the test stands it in. A test of
+makes before it runs, and `confine.re_problems`, an artifact call's, each
+fail the test unless the test stands it in. A test of
 how the daemons are named asks for `real_lanes`, `real_knight_re` or
 `real_knight_net`, and a test of the check itself asks for
-`real_net_problems` and stands in every reader under it. knight-net has no
+`real_net_problems` or `real_re_problems` and stands in every reader under it. knight-net has no
 Mac-side generation (run.net_generation, which reads the operator's home); a
 test of where it is read asks for `real_net_generation`. Nothing answers the
 connect probe of the relay's port (confine.relay_port_answers); a test of the
@@ -130,6 +131,12 @@ and fails a test that ends with KNIGHT_HOME unset or under a watched folder,
 or with the anchor back at its real path. `_no_admin_file` points
 `passkey.admin_path` at a file in the test's private home that does not
 exist, so no test checks for or reads /etc/knight/knight.toml;
+`_private_vm_state` points `paths.vm_state`, the folder vm/knight-re.sh keeps
+in the real home whatever KNIGHT_HOME says, at a folder of the test's own,
+which REAL_VM_STATE names for its own test, and the seam check fails a test
+that ends with it back. The one exception is a live test of knight-re that asks
+for `real_vm_state` (`vm_folder_of`): it gets that one folder, to read and to
+write, and both checks leave that folder, and nothing else, alone;
 REAL_ADMIN_PATH is the real function, for its own test. A Python a test
 spawns with tests/childenv.py `child_env` gets the same admin_path from
 tests/noanchor/sitecustomize.py; the tripwire does not watch it. tests/test_anchor_real.py
@@ -211,6 +218,7 @@ REAL_LANES = daemons.lanes
 REAL_KNIGHT_RE = daemons.knight_re
 REAL_KNIGHT_NET = daemons.knight_net
 REAL_NET_PROBLEMS = confine.net_problems
+REAL_RE_PROBLEMS = confine.re_problems
 REAL_RELAY_PORT_ANSWERS = confine.relay_port_answers if hasattr(confine, "relay_port_answers") else None
 REAL_NET_GENERATION = run.net_generation
 # getattr: this file must load on a tree that does not have the folder yet.
@@ -223,6 +231,7 @@ REAL_HTTPS_RESOLVER = doh.https_resolver
 REAL_OPA_PATH = opa.path
 REAL_SANDBOX_BACKEND = sandbox.backend
 REAL_ADMIN_PATH = passkey.admin_path
+REAL_VM_STATE = paths.vm_state
 TEST_DAEMON = daemons.Daemon("test", "unix:///knight-test/docker.sock")
 # What the test daemon says about itself: rootful, as Docker Desktop is, so exploit and capture class work is refused on it.
 TEST_IDENTITY = {"name": TEST_DAEMON.name, "host": TEST_DAEMON.host, "id": "test-daemon", "rootless": False, "userns": False, "version": "28.5.1"}
@@ -249,6 +258,19 @@ def live_test(node) -> bool:
     Read per test, never per session, so a unit test in a file that also holds live tests keeps every guard below.
     """
     return LIVE and any(any(f"{name}=1" in str(m.kwargs.get("reason", "")) for name in LIVE_SWITCHES) for m in node.iter_markers("skipif"))
+
+
+def vm_folder_of(node) -> tuple[str, ...]:
+    """The one folder of the real ~/.knight a test may open, `knight-re`, where the VM's script keeps its files, or nothing.
+
+    A call on a binary opens the VM's generation file and writes the engagement's stamp beside it, so a live test that runs such
+    calls needs the real one: a private copy would leave the machine with no mark of what it has served. It is given to a test
+    that asks for the `real_vm_state` fixture under a skipif marker of KNIGHT_RE_TESTS=1, with the switch set. The rest of
+    ~/.knight stays watched for it as for every test.
+    """
+    if os.environ.get("KNIGHT_RE_TESTS") != "1" or "real_vm_state" not in node.fixturenames:
+        return ()
+    return (str(REAL_VM_STATE()),) if any("KNIGHT_RE_TESTS=1" in str(m.kwargs.get("reason", "")) for m in node.iter_markers("skipif")) else ()
 
 
 def live_dns_test(node) -> bool:
@@ -310,6 +332,20 @@ def real_net_shared_dir(monkeypatch):
     monkeypatch.setattr(paths, "net_shared_dir", REAL_NET_SHARED_DIR)
 
 
+@pytest.fixture(autouse=True)
+def _private_vm_state(tmp_path_factory, monkeypatch):
+    state = tmp_path_factory.mktemp("vm-state") / "knight-re"
+    monkeypatch.setattr(paths, "vm_state", lambda: state)
+
+
+@pytest.fixture
+def real_vm_state(request, monkeypatch):
+    """The VM's own folder, for a live test of knight-re that runs real calls (`vm_folder_of`)."""
+    if not vm_folder_of(request.node):
+        pytest.fail("the VM's own folder is for a live test of knight-re, with KNIGHT_RE_TESTS=1 set and in its marker")
+    monkeypatch.setattr(paths, "vm_state", REAL_VM_STATE)
+
+
 def real_anchor_test(node) -> bool:
     """Whether this test reads the real root-owned anchor on purpose: KNIGHT_REAL_ANCHOR_TESTS=1 and a test in tests/test_anchor_real.py.
 
@@ -324,7 +360,7 @@ def _armed_tripwire(request):
     if real_anchor_test(request.node):
         yield
         return
-    with realknight.untouched(realknight.REAL_ROOTS):
+    with realknight.untouched(realknight.REAL_ROOTS, vm_folder_of(request.node)):
         yield
 
 
@@ -333,7 +369,7 @@ def _seams_stand(_private_knight_home, _no_anchor, request):
     """Set up after the private home and the anchor seams, so it tears down before monkeypatch undoes them."""
     yield
     if not real_anchor_test(request.node):
-        realknight.check_seams(realknight.REAL_ROOTS)
+        realknight.check_seams(realknight.REAL_ROOTS, vm_folder_of(request.node))
 
 
 @pytest.fixture(autouse=True)
@@ -383,6 +419,8 @@ def _test_daemon(request, monkeypatch):
     # A knight-net call's own check reads limactl, lsof, pgrep and the guest's docker info; a test names its rows.
     monkeypatch.setattr(confine, "net_problems", _unstubbed("confine", "net_problems", what="knight-net's VM and its daemon",
                                                             hint="stand it in, or ask for real_{name} and stand in every reader under it"))
+    monkeypatch.setattr(confine, "re_problems", _unstubbed("confine", "re_problems", what="knight-re's VM and its daemon",
+                                                           hint="stand it in, or ask for real_{name} and stand in every reader under it"))
     monkeypatch.setattr(container.Docker, "identity", _identity(rootless=False))
 
 
@@ -644,6 +682,12 @@ def real_relay_port_answers(monkeypatch):
 def real_net_problems(monkeypatch):
     """The real confine.net_problems, for a test that stands in every confine reader under it."""
     monkeypatch.setattr(confine, "net_problems", REAL_NET_PROBLEMS)
+
+
+@pytest.fixture
+def real_re_problems(monkeypatch):
+    """The real confine.re_problems, for a test that stands in every confine reader under it."""
+    monkeypatch.setattr(confine, "re_problems", REAL_RE_PROBLEMS)
 
 
 @pytest.fixture

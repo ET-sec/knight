@@ -14,6 +14,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import time
@@ -59,8 +60,9 @@ DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
 # The fixed root probes sandbox/vm/knight-net.sh probe may run, one file each in sandbox/vm/probes/.
 PROBES = {"no-host-folder", "no-route", "no-dns", "no-listener", "no-udp", "no-turn"}
 # What turns knight-re's wrapper into knight-net's before the line diff: the name (and with it the template), the
-# build phase's script, and the calls a run boot has served.
-RENAME = (("knight-re", "knight-net"), ("provision.sh", "provision-net.sh"), ("artifact calls", "calls"))
+# build phase's script, the calls a run boot has served, and the export command the load names.
+RENAME = (("knight-re", "knight-net"), ("provision.sh", "provision-net.sh"), ("artifact calls", "calls"),
+          ("knight re images", "knight net images"))
 # The one placeholder auth the docker CLI gets for a daemon VM root controls, as src/knight/confine.py writes it.
 PLACEHOLDER = '{"auths": {"knight.invalid": {}}}'
 
@@ -678,6 +680,74 @@ def test_provision_net_pulls_only_pinned_images_and_the_lab_digest_is_the_compos
 
 USAGE = """  *) sed -n '3,%sp' "$0" | sed 's/^# //'; exit 2 ;;"""
 
+# knight-re's wrapper alone names each instance's generation: its two functions, the
+# line of create that calls one, and the delete arm that removes the file, where knight-net's delete is one line.
+GENERATION_FUNCTIONS = ("generation() {", "new_generation() {")
+RE_DELETE = ['  delete)', '    s=$(stamp); g=$(generation); stop', '    [ "$(state)" = Missing ] || limactl delete -f "$NAME"',
+             '    rm -f "$s" "$g"', "    ;;"]
+NET_DELETE = '  delete) s=$(stamp); stop; limactl delete -f "$NAME"; rm -f "$s" ;;'
+
+
+def without_generation(lines: list[str]) -> list[str]:
+    """knight-re's wrapper's code lines as they stood before it named a generation: each part named above is there once,
+    word for word, and is taken out, or put back to the line knight-net still has."""
+    one_line = [n for n, line in enumerate(lines) if line.startswith(GENERATION_FUNCTIONS[0]) and line.endswith("}")]
+    start = [n for n, line in enumerate(lines) if line == GENERATION_FUNCTIONS[1]]
+    assert len(one_line) == len(start) == 1 and start[0] == one_line[0] + 1, (one_line, start)
+    end = lines.index("}", start[0])
+    lines = lines[:one_line[0]] + lines[end + 1:]
+    assert lines.count("    new_generation") == 1
+    lines.remove("    new_generation")
+    at = lines.index(RE_DELETE[0])
+    assert lines[at:at + len(RE_DELETE)] == RE_DELETE, lines[at:at + len(RE_DELETE)]
+    lines = [*lines[:at], NET_DELETE, *lines[at + len(RE_DELETE):]]
+    assert not any("generation" in line for line in lines), [line for line in lines if "generation" in line]
+    return lines
+
+
+def to_net(text: str) -> str:
+    """knight-re's wrapper text under knight-net's names (RENAME)."""
+    for old, new in RENAME:
+        text = text.replace(old, new)
+    return text
+
+
+# knight-re's build loads the images knight re images export saved, with knight-net's
+# load under knight-re's names, but for two blocks of its own. With no export folder at all it loads nothing and says
+# so, until a profile in profiles/re stands, and then refuses.
+RE_NOTHING_EXPORTED = [
+    '  if [ ! -e "$images" ] && [ ! -L "$images" ]; then',
+    '    for f in "$HERE"/../../profiles/re/*.yaml; do',
+    '      [ ! -e "$f" ] || die "$images is not there, and profiles/re names a tool whose image a call needs; run knight re images '
+    'export with Docker Desktop on and knight-re stopped"',
+    "    done",
+    '    echo "knight-re: $images is not there, so no image is loaded"',
+    "    return 0",
+    "  fi",
+]
+# And after each docker load it asks knight-re for the id the Mac recorded, and stops when knight-re holds no image
+# with it, printing nothing the guest says.
+RE_ID_CHECK = [
+    '    got=$(env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$home" DOCKER_CONFIG="$cfg" \\',
+    '      "$docker" --host "unix://$sock" image inspect --format \'{{.Id}}\' "$id" 2>/dev/null) || got=',
+    '    [ "$got" = "$id" ] || die "knight-re holds no image with the id the manifest records for $file ($id); nothing more '
+    'is loaded"',
+]
+# The build looks for the export before the boot too, so a build whose load would refuse never starts
+# or fills the VM. A load that refused says not to start the VM, whose start would leave the run mark.
+RE_EXPORT_BEFORE_BOOT = (
+    '    [ -e "$(dirname "$LIMA_HOME")/knight-re-images" ] || [ -L "$(dirname "$LIMA_HOME")/knight-re-images" ] || ! ls '
+    '"$HERE"/../../profiles/re/*.yaml >/dev/null 2>&1 || die "$(dirname "$LIMA_HOME")/knight-re-images is not there, and '
+    'profiles/re names a tool whose image a call needs; run knight re images export with Docker Desktop on and knight-re '
+    'stopped"')
+# `load || die` switched set -e off in the whole load, so the load runs alone again, and
+# knight-re's EXIT trap says not to start the VM while a load was under way, after its stop.
+RE_TRAP = ("    trap 'trap \"\" INT TERM HUP; stop; [ -z \"$loading\" ] || echo \"knight-re: knight-re holds no full set of "
+           "images, so do not start it; run knight re images export, then sandbox/vm/knight-re.sh build again\" >&2 || true' EXIT")
+# knight-net's EXIT trap, which knight-re's holds before its own words: the three signals are shut off before the VM is
+# stopped, so a second one cannot cut the stop.
+STOP_TRAP = "    trap 'trap \"\" INT TERM HUP; stop' EXIT"
+
 
 def test_the_knight_net_wrapper_differs_from_knight_re_only_in_its_name_and_its_own_blocks():
     path = VM / "knight-net.sh"
@@ -693,21 +763,19 @@ def test_the_knight_net_wrapper_differs_from_knight_re_only_in_its_name_and_its_
     assert words == {"create", "build", "start", "stop", "delete", "update", "status", "probe", "turn", "unturn"}
     assert any(line.startswith("#   sandbox/vm/knight-net.sh probe <name> ") for line in usage)
     assert any(line.startswith("#   sandbox/vm/knight-net.sh turn <address> <port> ") for line in usage)
-    rewritten = (VM / "knight-re.sh").read_text()
-    for old, new in RENAME:
-        rewritten = rewritten.replace(old, new)
-    base, net = code_lines(rewritten), code(path)
+    base, net = without_generation(code_lines(to_net((VM / "knight-re.sh").read_text()))), code(path)
     hunks = [(tag, base[i1:i2], net[j1:j2])
              for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, base, net, autojunk=False).get_opcodes()
              if tag != "equal"]
-    assert len(hunks) == 10, hunks
-    (tg, _, newg), (t0, _, new0), (t1, old1, new1), (t5, old5, new5), (t2, _, new2), (tc, _, newc), (t3, _, new3), \
-        (t6, old6, new6), (td, oldd, newd), (t4, old4, new4) = hunks
+    assert len(hunks) == 14, hunks
+    (tg, _, newg), (t0, _, new0), (t1, old1, new1), (t5, old5, new5), (tl, oldl, newl), (ti, oldi, newi), (t2, _, new2), \
+        (tc, _, newc), (te, olde, newe), (ty, oldy, newy), (tn, oldn, newn), (t6, old6, new6), (td, oldd, newd), \
+        (t4, old4, new4) = hunks
     # The instance's Mac-side generation, written by create and removed
     # by delete (test_create_writes_a_mac_side_generation_and_delete_removes_it holds the lines).
     assert tg == "insert" and len(newg) == 1 and newg[0].startswith("generation() { "), hunks[0]
-    assert tc == "insert" and newc[0] == '    mkdir -p "$STATE"' and len(newc) == 3, hunks[5]
-    assert td == "replace" and oldd == ['  delete) s=$(stamp); stop; limactl delete -f "$NAME"; rm -f "$s" ;;'], hunks[8]
+    assert tc == "insert" and newc[0] == '    mkdir -p "$STATE"' and len(newc) == 3, hunks[7]
+    assert td == "replace" and oldd == ['  delete) s=$(stamp); stop; limactl delete -f "$NAME"; rm -f "$s" ;;'], hunks[12]
     # Boot refuses anything on the net relay's port, as it refuses anything on 60022,
     # since knight-net's run profile allows that port on every address the Mac owns.
     assert t0 == "insert" and new0 == [*RELAY_PORT_LSOF, RELAY_PORT_REFUSAL, *RELAY_PORT_PROBE], hunks[1]
@@ -716,14 +784,144 @@ def test_the_knight_net_wrapper_differs_from_knight_re_only_in_its_name_and_its_
     # (f) the twin marker for knight-net's own run profile, and the stamp only a boot under that profile leaves.
     assert t5 == "replace" and old5 == ['  if [ "$profile" = run ]; then'], hunks[3]
     assert new5 == ['  rm -f "$dir/net-run.marker"', '  (set -C; : >"$dir/net-run.marker")', '  if [ "$profile" = net-run ]; then'], hunks[3]
-    # (b) the load step, (c) the probe path and (h) the turn, as functions, then their
-    # places in the command case.
-    assert t2 == "insert" and new2[0] == "load() (" and "probe() {" in new2 and "guest_turn() {" in new2, hunks[4]
-    assert new2.index("probe() {") < new2.index("ipv4() {") < new2.index("tcp_port() {") < new2.index("guest_turn() {"), hunks[4]
-    assert t3 == "insert" and new3 == ["    load"], hunks[6]
+    # (b) the load and its place in build are knight-re's too, but for knight-re's two
+    # blocks: what a missing export folder does, where knight-net's load refuses a missing manifest, and the id check
+    # after each docker load.
+    assert tl == "delete" and oldl == [to_net(line) for line in RE_NOTHING_EXPORTED] and newl == [], hunks[4]
+    assert ti == "delete" and oldi == [to_net(line) for line in RE_ID_CHECK] and newi == [], hunks[5]
+    # (c) the probe path and (h) the turn, as functions, then their places in the
+    # command case.
+    assert t2 == "insert" and new2[0] == "probe() {" and new2[-1] == "}" and "guest_turn() {" in new2, hunks[6]
+    assert new2.index("probe() {") < new2.index("ipv4() {") < new2.index("tcp_port() {") < new2.index("guest_turn() {"), hunks[6]
     # (g) start boots under knight-net's own run profile, never knight-re's.
-    assert t6 == "replace" and old6 == ["  start) boot run ;;"] and new6 == ["  start) boot net-run ;;"], hunks[7]
-    assert t4 == "replace" and old4 == [USAGE % "10"] and new4 == ['  probe) probe "${2:-}" ;;', *TURN_ARMS, USAGE % "13"], hunks[9]
+    assert t6 == "replace" and old6 == ["  start) boot run ;;"] and new6 == ["  start) boot net-run ;;"], hunks[11]
+    assert t4 == "replace" and old4 == [USAGE % "10"] and new4 == ['  probe) probe "${2:-}" ;;', *TURN_ARMS, USAGE % "13"], hunks[13]
+    # (j) knight-re's build looks for the export before the boot, and a load that refused says not
+    # to start the VM: knight-re's own, since knight-net's provisioning runs once per instance.
+    assert te == "replace" and olde == [to_net(RE_EXPORT_BEFORE_BOOT), "    loading=", to_net(RE_TRAP)] and newe == [STOP_TRAP], hunks[8]
+    assert (ty, oldy, newy) == ("delete", ["    loading=yes"], []) and (tn, oldn, newn) == ("delete", ["    loading="], []), hunks[9:11]
+
+
+# Create writes the instance's generation and delete removes it. The whole
+# wrapper runs here, by /bin/sh, over a home and a LIMA_HOME of the test's own, with a stand-in limactl that keeps an
+# instance as a folder and logs each command, and what the generation file held when it ran. No VM and no real limactl.
+FAKE_LIMACTL = r"""#!/bin/sh
+held=$(cat "$HOME"/.knight/knight-re/generation.* 2>/dev/null) || held=none
+printf '%s %s\n' "$1" "$held" >> @LOG@
+[ ! -e @FAIL@/"$1" ] || { echo "fake limactl: $1 failed" >&2; exit 1; }
+case "$1" in
+  create) mkdir "$LIMA_HOME/knight-re" ;;
+  delete) rm -r "$LIMA_HOME/knight-re" ;;
+  list) echo Stopped ;;
+esac
+"""
+
+
+class Wrapper:
+    """sandbox/vm/knight-re.sh over folders of the test's own."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.home, self.vms, bin_dir = tmp_path / "home", tmp_path / "vms", tmp_path / "bin"
+        self.fail, self.log = tmp_path / "fail", tmp_path / "log"
+        for folder in (self.home, self.vms, bin_dir, self.fail):
+            folder.mkdir()
+        self.log.touch()
+        fakes = {"limactl": FAKE_LIMACTL.replace("@LOG@", shlex.quote(str(self.log))).replace("@FAIL@", shlex.quote(str(self.fail))),
+                 "ps": "#!/bin/sh\nexit 0\n", "sleep": "#!/bin/sh\nexit 0\n"}
+        for name, text in fakes.items():
+            (bin_dir / name).write_text(text)
+            (bin_dir / name).chmod(0o755)
+        self.env = {"HOME": str(self.home), "LIMA_HOME": str(self.vms), "PATH": f"{bin_dir}:/usr/bin:/bin"}
+        self.state = self.home / ".knight" / "knight-re"
+        key = hashlib.sha256(str(self.vms.resolve() / "knight-re").encode()).hexdigest()[:16]
+        self.generation, self.stamp = self.state / f"generation.{key}", self.state / f"run-booted.{key}"
+
+    def __call__(self, word: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["/bin/sh", "-c", 'umask 022; exec /bin/sh "$0" "$1"', str(VM / "knight-re.sh"), word], env=self.env,
+                              capture_output=True, text=True, timeout=60, check=False)
+
+    def ran(self) -> list[list[str]]:
+        """Each limactl command that changed an instance, with what the generation file held when it ran."""
+        rows = [line.split(" ", 1) for line in self.log.read_text().splitlines()]
+        return [row for row in rows if row[0] in ("create", "delete")]
+
+
+@pytest.fixture
+def wrapper(tmp_path: Path) -> Wrapper:
+    return Wrapper(tmp_path)
+
+
+def test_create_writes_a_new_generation_only_the_operator_reads_before_the_instance_exists(wrapper):
+    made = wrapper("create")
+    assert made.returncode == 0, made.stderr
+    first = wrapper.generation.read_text()
+    assert re.fullmatch(r"[0-9a-f]{64}\n", first), first
+    assert stat.S_IMODE(wrapper.generation.stat().st_mode) == 0o600
+    assert wrapper.ran() == [["create", first.strip()]]
+    # Another instance is another generation.
+    assert wrapper("delete").returncode == 0 and wrapper("create").returncode == 0
+    assert re.fullmatch(r"[0-9a-f]{64}\n", wrapper.generation.read_text()) and wrapper.generation.read_text() != first
+
+
+@pytest.mark.parametrize("kind", ["file", "dangling link"])
+def test_create_refuses_a_generation_that_is_already_there_and_makes_nothing(wrapper, tmp_path, kind):
+    wrapper.state.mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    if kind == "file":
+        wrapper.generation.write_text("a" * 64 + "\n")
+    else:
+        wrapper.generation.symlink_to(elsewhere)
+    refused = wrapper("create")
+    assert refused.returncode == 1 and refused.stderr == (
+        f"knight-re: a generation file is already at {wrapper.generation}, so an earlier create or delete did not finish; "
+        "sandbox/vm/knight-re.sh delete, then create\n")
+    assert wrapper.ran() == [] and not elsewhere.exists()
+    assert kind != "file" or wrapper.generation.read_text() == "a" * 64 + "\n"
+
+
+def test_delete_removes_the_generation_and_the_stamp_after_the_instance(wrapper):
+    assert wrapper("create").returncode == 0
+    held = wrapper.generation.read_text().strip()
+    wrapper.stamp.touch()
+    assert wrapper("delete").returncode == 0
+    # The file still stood when limactl deleted the instance, so a delete that fails there leaves the generation too.
+    assert wrapper.ran()[-1] == ["delete", held]
+    assert not wrapper.generation.exists() and not wrapper.stamp.exists()
+
+
+def test_a_delete_limactl_fails_keeps_the_generation(wrapper):
+    assert wrapper("create").returncode == 0
+    held = wrapper.generation.read_text()
+    (wrapper.fail / "delete").touch()
+    assert wrapper("delete").returncode != 0
+    assert wrapper.generation.read_text() == held
+
+
+def test_a_create_that_failed_is_cleared_by_delete_and_then_made(wrapper):
+    (wrapper.fail / "create").touch()
+    assert wrapper("create").returncode != 0 and wrapper.generation.exists()
+    (wrapper.fail / "create").unlink()
+    assert wrapper("create").returncode == 1
+    # No instance is there, so limactl is not asked to delete one.
+    cleared = wrapper("delete")
+    assert cleared.returncode == 0 and not wrapper.generation.exists(), cleared.stderr
+    assert wrapper("create").returncode == 0
+    assert [word for word, _held in wrapper.ran()] == ["create", "create"]
+
+
+def test_only_create_writes_the_generation_and_only_delete_removes_it():
+    path = VM / "knight-re.sh"
+    assert syntax_ok(path)
+    named = [line for line in code(path) if "generation" in line]
+    own = function(path, "new_generation")
+    held = [line for line in own if "generation" in line] + [line for word in ("create", "delete") for line in case_arm(path, word) if "generation" in line]
+    (reader,) = [line for line in named if line.startswith("generation() {")]
+    assert sorted(named) == sorted([reader, *held]), named
+    # build, start, stop and update name neither the file nor the variable that holds its path.
+    for word in ("build", "start", "stop", "update", "status"):
+        assert not any(re.search(r"generation|\$\{?g\b", line) for line in case_arm(path, word)), word
+    for name in ("boot", "stop", "state", "agents"):
+        assert not any(re.search(r"generation|\$\{?g\b", line) for line in function(path, name)), name
 
 
 @pytest.mark.parametrize("name", ["knight-net", "knight-re"])
@@ -844,7 +1042,7 @@ def test_the_load_step_checks_each_tar_before_docker_load_and_runs_only_in_build
     build = case_arm(path, "build")
     provision = next(i for i, line in enumerate(build) if "provision-net.sh" in line)
     assert build[provision + 1] == "    load"
-    assert build.index("    trap 'stop' EXIT") < build.index("    boot build") < provision
+    assert build.index(STOP_TRAP) < build.index("    boot build") < provision
 
 
 # Lima reads every folder under LIMA_HOME as an instance, so the export folder there listed as a
@@ -1052,6 +1250,17 @@ FAKE_DOCKER = r"""#!/bin/sh
 printf '%s %s\n' "$(shasum -a 256 "$5" | cut -d' ' -f1)" "$5" >> @LOADED@
 if [ -e @HOOK@ ]; then sh @HOOK@; rm -f @HOOK@; fi
 """
+# knight-re's docker (milestone M7): loads as FAKE_DOCKER does, then answers the id question after each load
+# with the id it is asked for, or with another once @OTHER@ exists.
+FAKE_RE_DOCKER = r"""#!/bin/sh
+if [ "$# $1 $3 $4" = "5 --host load -i" ]; then
+  printf '%s %s\n' "$(shasum -a 256 "$5" | cut -d' ' -f1)" "$5" >> @LOADED@
+  if [ -e @HOOK@ ]; then sh @HOOK@; rm -f @HOOK@; fi
+  exit 0
+fi
+[ "$# $1 $3 $4 $5 $6" = "7 --host image inspect --format {{.Id}}" ] || { echo "fake docker: unexpected arguments $*" >&2; exit 2; }
+if [ -e @OTHER@ ]; then echo "sha256:$(printf '%064d' 0)"; else echo "$7"; fi
+"""
 # The wait's sleep: the swap a test makes during the wait, then the socket appears.
 FAKE_SLEEP = r"""#!/bin/sh
 if [ -e @HOOK@ ]; then sh @HOOK@; rm -f @HOOK@; fi
@@ -1096,16 +1305,26 @@ def whole_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tars: dict[str, 
                on_checked: Callable[[Path], str] | None = None,
                on_load: Callable[[Path], str] | None = None,
                cp: str = FAKE_CP,
-               mktemp: str | None = None) -> tuple[subprocess.CompletedProcess[str], list[tuple[str, str]], Path]:
-    """sandbox/vm/knight-net.sh's whole load, run by /bin/sh, over an export folder beside LIMA_HOME holding `tars` and their
+               mktemp: str | None = None,
+               vm: str = "knight-net",
+               docker: str = FAKE_DOCKER,
+               re_profiles: bool = False,
+               arm: bool = False,
+               mkdir: str | None = None) -> tuple[subprocess.CompletedProcess[str], list[tuple[str, str]], Path]:
+    """sandbox/vm/knight-net.sh's whole load, or the load of sandbox/vm/`vm`.sh with its own folder and name (for
+    knight-re), run by /bin/sh, over an export folder beside LIMA_HOME holding `tars` and their
     manifest, all the operator's alone. A stand-in docker logs the SHA-256 and path of each file it is given to load.
     `on_wait` makes the socket appear only at the wait's first sleep, after it calls on_wait(folder) and runs the shell
     it returns; `on_checked` runs the shell on_checked(folder) returns once the last tar in the folder is hashed;
     `on_load` runs the shell on_load(folder) returns once, after the first docker load. A stand-in cp, `cp`, refuses a
     second copy of the manifest by default, and `mktemp`, when given, stands in for mktemp, with @MKTEMP@ the real one
-    and @USER_TMP@ a folder tmp_path/"user-tmp". The rows logged, and the folder."""
+    and @USER_TMP@ a folder tmp_path/"user-tmp". `docker` stands in for docker (FAKE_RE_DOCKER answers knight-re's id
+    question too, with another id once tmp_path/"other-id" exists). HERE is tmp_path/"sandbox"/"vm", and tmp_path/"profiles"/"re",
+    which stands to it as in this repository, holds one profile when `re_profiles` is set. With `arm`, the real load runs inside the real build arm, with stand-ins
+    for what else the arm calls (stop and boot log to tmp_path/"arm.log"); `mkdir` stands in for mkdir. The rows logged,
+    and the folder."""
     (tmp_path / "vms").mkdir()
-    folder = tmp_path.resolve() / "knight-net-images"
+    folder = tmp_path.resolve() / f"{vm}-images"
     folder.mkdir(mode=0o755)
     rows = []
     for name, data in tars.items():
@@ -1136,13 +1355,13 @@ def whole_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tars: dict[str, 
     words = {"@LOADED@": tmp_path / "loaded.log", "@READY@": sock_dir / "ready.sock", "@SOCK@": sock_dir / "docker.sock",
              "@SHASUM@": shasum, "@FOLDER@": folder, "@COUNT@": tmp_path / "hashed", "@TARS@": len(tars),
              "@COPIED@": tmp_path / "manifest.copied", "@MKTEMP@": shutil.which("mktemp", path="/usr/bin:/bin"),
-             "@USER_TMP@": tmp_path / "user-tmp"}
+             "@USER_TMP@": tmp_path / "user-tmp", "@OTHER@": tmp_path / "other-id"}
     (tmp_path / "user-tmp").mkdir()
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    stubs = [("docker", FAKE_DOCKER, "load"), ("sleep", FAKE_SLEEP, "wait"), ("shasum", FAKE_SHASUM, "checked"),
+    stubs = [("docker", docker, "load"), ("sleep", FAKE_SLEEP, "wait"), ("shasum", FAKE_SHASUM, "checked"),
              ("cp", cp, "")]
-    for name, text, hook in stubs + ([("mktemp", mktemp, "")] if mktemp else []):
+    for name, text, hook in stubs + ([("mktemp", mktemp, "")] if mktemp else []) + ([("mkdir", mkdir, "")] if mkdir else []):
         for word, value in {**words, "@HOOK@": hooks / hook}.items():
             text = text.replace(word, shlex.quote(str(value)))
         (bin_dir / name).write_text(text)
@@ -1151,9 +1370,21 @@ def whole_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tars: dict[str, 
     (tmp_path / "loaded.log").write_text("")
     (tmp_path / "home").mkdir()
     (tmp_path / "t").mkdir()
-    path = VM / "knight-net.sh"
-    script = "\n".join(['die() { echo "knight-net: $*" >&2; exit 1; }', f"instance_dir() {{ echo {shlex.quote(str(tmp_path / 'inst'))}; }}",
-                        RESOLVE, *function(path, "load"), "load"])
+    (tmp_path / "sandbox" / "vm").mkdir(parents=True)
+    if re_profiles:
+        (tmp_path / "profiles" / "re").mkdir(parents=True)
+        (tmp_path / "profiles" / "re" / "re-identify.identify.yaml").write_text("")
+    path = VM / f"{vm}.sh"
+    run = ["load"]
+    if arm:
+        for name in ("provision.sh", "provision-net.sh"):
+            (tmp_path / "sandbox" / "vm" / name).write_text("")
+        log = shlex.quote(str(tmp_path / "arm.log"))
+        run = ["stamp() { echo /nonexistent/run-booted; }", "state() { echo Stopped; }", f"stop() {{ echo stopped >> {log}; }}",
+               f"boot() {{ echo booted >> {log}; }}", "limactl() { :; }", f"NAME={vm}", *case_arm(path, "build")[1:-1]]
+    script = "\n".join([f'die() {{ echo "{vm}: $*" >&2; exit 1; }}', f"instance_dir() {{ echo {shlex.quote(str(tmp_path / 'inst'))}; }}",
+                        f"HERE={shlex.quote(str(tmp_path / 'sandbox' / 'vm'))}",
+                        RESOLVE, *function(path, "load"), *run])
     proc = subprocess.run(["/bin/sh", "-eu", "-c", script], capture_output=True, text=True, check=False, cwd=tmp_path,
                           env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path / "home"), "LIMA_HOME": str(tmp_path / "vms"),
                                "TMPDIR": str(tmp_path / "t")})
@@ -1166,8 +1397,8 @@ def whole_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tars: dict[str, 
 TARS = {"knight-zap-0123456789abcdef.tar": b"tar of knight-zap\n", "knight-guard-0123456789abcdef.tar": b"tar of the guard\n"}
 
 
-def loaded_line(name: str) -> str:
-    return f"knight-net: loaded {name} (sha256:{sha(name.encode())})"
+def loaded_line(name: str, vm: str = "knight-net") -> str:
+    return f"{vm}: loaded {name} (sha256:{sha(name.encode())})"
 
 
 def test_the_load_step_loads_each_tar_from_a_private_copy_it_hashed(tmp_path, monkeypatch):
@@ -1312,7 +1543,7 @@ def test_the_load_step_still_names_the_tar_and_cp_s_error_when_a_copy_fails_othe
 
 
 # Ruled for G1e: a SIGINT, SIGTERM or SIGHUP to the load's own subshell killed
-# it before its exit trap ran, since the build's `trap 'exit 130' INT TERM` does not carry into a subshell, so the
+# it before its exit trap ran, since the build's `trap 'exit 130' INT TERM HUP` does not carry into a subshell, so the
 # private folder stayed with the manifest's copy, the placeholder config and a tar's copy. The load now turns each of
 # the three into exit 130, and its exit trap removes the folder. The test below failed before that change under dash,
 # the folder left, and under bash 5.3 on the exit code and on a SIGINT the load went on past; the Mac's bash 3.2
@@ -1475,8 +1706,9 @@ def test_the_profiles_still_deny_the_limactl_tree_the_export_folder(monkeypatch)
     # The folder for the default LIMA_HOME, which this machine need not have: its parent's own check is held above.
     monkeypatch.setenv("LIMA_HOME", "/Volumes/CyberLab/vms")
     monkeypatch.setattr(images, "_parent_problem", lambda parent: None, raising=False)
-    folder = images.net_images_folder()
-    assert folder == Path("/Volumes/CyberLab/knight-net-images")
+    # knight-re's export folder too, beside knight-net's.
+    folders = [images.net_images_folder(), images.re_images_folder()]
+    assert folders == [Path("/Volumes/CyberLab/knight-net-images"), Path("/Volumes/CyberLab/knight-re-images")]
     profiles = {name: (VM / f"sandbox-{name}.sb").read_text().splitlines() for name in ("common", "run", "build")}
     for phase in ("run", "build"):
         assert '(import (string-append (param "VM_DIR") "/sandbox-common.sb"))' in profiles[phase], phase
@@ -1485,12 +1717,13 @@ def test_the_profiles_still_deny_the_limactl_tree_the_export_folder(monkeypatch)
     # Under /Volumes, which the tree may not read, and in none of the places allowed back: LIMA_HOME's own listing,
     # its _config, either instance's folder, and the volume roots it may only look up.
     assert '(deny file-read* (subpath "/Volumes"))' in profiles["common"]
-    assert folder.is_relative_to("/Volumes")
     home = Path("/Volumes/CyberLab/vms")
-    assert folder != home and not folder.is_relative_to(home)
-    assert not folder.is_relative_to(home / "_config")
-    assert not any(folder.is_relative_to(home / name) for name in ("knight-net", "knight-re"))
-    assert str(folder) != "/Volumes" and not re.fullmatch(r"/Volumes/[^/]+", str(folder))
+    for folder in folders:
+        assert folder.is_relative_to("/Volumes")
+        assert folder != home and not folder.is_relative_to(home)
+        assert not folder.is_relative_to(home / "_config")
+        assert not any(folder.is_relative_to(home / name) for name in ("knight-net", "knight-re"))
+        assert str(folder) != "/Volumes" and not re.fullmatch(r"/Volumes/[^/]+", str(folder))
 
 
 # Lima's Dynamic Host Configuration Protocol (DHCP) server handed the guest the Mac's
@@ -2776,3 +3009,251 @@ def test_the_no_udp_loader_refuses_a_probe_whose_last_statement_is_not_the_exact
     with pytest.raises(AssertionError, match="ends in no __main__ guard, so loading it would run the probe"):
         no_udp(tmp_path)
     assert not (tmp_path / "no_udp_probe.py").exists()
+
+
+# --- sandbox/vm/knight-re.sh build loads the exported images ---------------------------------
+# knight-re builds nothing, so the images a reverse engineering call runs reach it as knight-net's reach knight-net:
+# saved on the lanes daemon by knight re images export, loaded in the build phase alone, every tar checked against its
+# manifest line before the first is loaded. Each test below failed before its change: sandbox/vm/knight-re.sh had no load.
+
+def block_at(lines: list[str], block: list[str]) -> int:
+    """Where `block` starts in `lines`, which must hold it exactly once."""
+    hits = [i for i in range(len(lines)) if lines[i:i + len(block)] == block]
+    assert len(hits) == 1, (block[0], hits)
+    return hits[0]
+
+
+def test_knight_re_loads_with_knight_nets_load_under_its_own_names_but_for_two_blocks():
+    re_load, net_load = function(VM / "knight-re.sh", "load"), function(VM / "knight-net.sh", "load")
+    # The missing folder's block comes after the refusals of LIMA_HOME's parent and before the folder's own, so a parent
+    # the load refuses is still refused, and a folder that is there, a link included, is held whole.
+    at = block_at(re_load, RE_NOTHING_EXPORTED)
+    assert re_load[at - 1].startswith('  [ -z "$open" ] || die "$images is refused: LIMA_HOME\'s parent ')
+    assert re_load[at + len(RE_NOTHING_EXPORTED)] == '  if [ -e "$images" ] || [ -L "$images" ]; then'
+    rest = re_load[:at] + re_load[at + len(RE_NOTHING_EXPORTED):]
+    # The id check comes right after each docker load, before the copy is removed and the tar is called loaded.
+    check = block_at(rest, RE_ID_CHECK)
+    assert rest[check - 1].endswith(' load -i "$work/image.tar" >/dev/null || die "docker load failed for $file"')
+    assert rest[check + len(RE_ID_CHECK)] == '    rm -f "$work/image.tar"'
+    rest = rest[:check] + rest[check + len(RE_ID_CHECK):]
+    assert [to_net(line) for line in rest] == net_load
+    assert '  images="$(dirname "$LIMA_HOME")/knight-re-images"' in re_load
+
+
+def test_knight_re_build_loads_once_after_provisioning_under_the_stop_trap_and_never_in_another_phase():
+    path = VM / "knight-re.sh"
+    assert syntax_ok(path)
+    assert [line for line in code(path) if re.match(r"\s+load\b", line)] == ["    load"]
+    build = case_arm(path, "build")
+    # A disk that ran artifact calls is refused before it boots the build profile, so it never loads.
+    assert build[1] == '    [ ! -e "$(stamp)" ] || die "knight-re has run artifact calls since it was created; sandbox/vm/knight-re.sh delete, then create"'
+    provision = next(i for i, line in enumerate(build) if "provision.sh" in line)
+    assert build[provision + 1:provision + 5] == ["    loading=yes", "    load", "    loading=", "    ;;"]
+    assert build.index(RE_EXPORT_BEFORE_BOOT) < build.index("    loading=") < build.index(RE_TRAP) < build.index("    boot build") < provision
+    for word in ("create", "start", "stop", "delete", "update", "status"):
+        assert not any(re.search(r"\bload\b", line) for line in case_arm(path, word)), word
+
+
+def build_arm(tmp_path: Path, vm: str, *, load: str, stop: str = "") -> str:
+    """sandbox/vm/`vm`.sh's build arm with stand-ins for every function it calls, as one shell script. HERE is
+    tmp_path/"sandbox"/"vm", with tmp_path/"profiles" where this repository has it; LIMA_HOME is tmp_path/"vms"; `stop` and `boot` log to tmp_path/"log"; `load` is its own
+    body. Nothing reaches a VM, limactl or docker."""
+    arm = case_arm(VM / f"{vm}.sh", "build")
+    assert arm[0] == "  build)" and arm[-1] == "    ;;", arm
+    (tmp_path / "sandbox" / "vm").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "vms").mkdir(exist_ok=True)
+    for name in ("provision.sh", "provision-net.sh"):
+        (tmp_path / "sandbox" / "vm" / name).write_text("")
+    q, log = shlex.quote, shlex.quote(str(tmp_path / "log"))
+    stand_ins = [f'die() {{ echo "{vm}: $*" >&2; exit 1; }}', "stamp() { echo /nonexistent/run-booted; }",
+                 "state() { echo Stopped; }", f"stop() {{ {stop} echo stopped >> {log}; }}", f"boot() {{ echo booted >> {log}; }}",
+                 "limactl() { :; }", f"load() {{ {load} }}", f"NAME={vm}", f"HERE={q(str(tmp_path / 'sandbox' / 'vm'))}",
+                 f"LIMA_HOME={q(str(tmp_path.resolve() / 'vms'))}"]
+    return "\n".join(["set -eu", *stand_ins, *arm[1:-1]])
+
+
+# Each build caught SIGINT and SIGTERM, but a closed terminal window sends SIGHUP, on which a
+# shell may end with no EXIT trap, leaving the VM up under the build profile with its internet for as long as a load
+# took. Both builds catch SIGHUP now. Failed before its change: the arm held no SIGHUP, and the shell ended without its stop.
+# While the stop runs, a second signal still meant exit 130 and cut it short, and an EXIT trap runs once. The
+# trap shuts the three off before it stops the VM. The case `twice` failed before that change: no "stopped" was written.
+@pytest.mark.parametrize("twice", [False, True], ids=["once", "twice"])
+@pytest.mark.parametrize("kind", ["sh", "bash"])
+@pytest.mark.parametrize("vm", ["knight-re", "knight-net"])
+def test_a_build_whose_terminal_closes_mid_load_still_stops_the_vm(tmp_path, vm, kind, twice):
+    shell = a_shell(kind)
+    assert "    trap 'exit 130' INT TERM HUP" in case_arm(VM / f"{vm}.sh", "build")
+    assert {"knight-re": RE_TRAP, "knight-net": STOP_TRAP}[vm] in case_arm(VM / f"{vm}.sh", "build")
+    ready, stopping = tmp_path / "ready", tmp_path / "stopping"
+    (tmp_path / "profiles").mkdir()
+    (tmp_path.resolve() / "knight-re-images").mkdir()
+    script = build_arm(tmp_path, vm, load=f": > {shlex.quote(str(ready))}; while :; do sleep 0.1; done;",
+                       stop=f": > {shlex.quote(str(stopping))}; sleep 1;")
+    proc = subprocess.Popen([shell, "-c", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=tmp_path,
+                            preexec_fn=_default_signals)
+    try:
+        wait_for(ready, proc)
+        os.kill(proc.pid, signal.SIGHUP)
+        if twice:
+            wait_for(stopping, proc)
+            os.kill(proc.pid, signal.SIGHUP)
+        assert proc.wait(timeout=30) == 130
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert (tmp_path / "log").read_text() == "booted\nstopped\n"
+
+
+# The missing export was found in the load, after the boot had filled the VM. With a profile in
+# profiles/re and no export folder, the build now ends before the boot, and with the folder there it boots. Failed
+# before its change: the stand-in boot ran first.
+@pytest.mark.parametrize("exported", [False, True])
+def test_knight_re_build_looks_for_the_export_before_it_boots_once_a_profile_of_lane_re_stands(tmp_path, exported):
+    (tmp_path / "profiles" / "re").mkdir(parents=True)
+    (tmp_path / "profiles" / "re" / "re-identify.identify.yaml").write_text("")
+    folder = tmp_path.resolve() / "knight-re-images"
+    if exported:
+        folder.mkdir()
+    proc = subprocess.run(["/bin/sh", "-c", build_arm(tmp_path, "knight-re", load=":;")], capture_output=True, text=True,
+                          cwd=tmp_path, timeout=60, check=False)
+    log = tmp_path / "log"
+    if exported:
+        assert (proc.returncode, log.read_text()) == (0, "booted\nstopped\n"), proc
+    else:
+        assert proc.returncode == 1 and not log.exists(), proc
+        assert proc.stderr == (f"knight-re: {folder} is not there, and profiles/re names a tool whose image a call needs; run "
+                               "knight re images export with Docker Desktop on and knight-re stopped\n")
+
+
+# A load that refused left a VM that start would boot, leaving the run mark after which build refuses
+# it. The build now says not to start it. Failed before its change: the load's own refusal was the last word.
+def test_a_knight_re_build_whose_load_refused_says_not_to_start_the_vm(tmp_path):
+    proc = subprocess.run(["/bin/sh", "-c", build_arm(tmp_path, "knight-re", load='echo "knight-re: refused" >&2; return 1;')],
+                          capture_output=True, text=True, cwd=tmp_path, timeout=60, check=False)
+    assert proc.returncode == 1 and (tmp_path / "log").read_text() == "booted\nstopped\n", proc
+    assert proc.stderr == ("knight-re: refused\nknight-re: knight-re holds no full set of images, so do not start it; run knight "
+                           "re images export, then sandbox/vm/knight-re.sh build again\n")
+
+
+def test_knight_re_load_loads_each_tar_from_a_private_copy_it_hashed(tmp_path, monkeypatch):
+    proc, loaded, _folder = whole_load(tmp_path, monkeypatch, TARS, vm="knight-re", docker=FAKE_RE_DOCKER)
+    assert (proc.returncode, proc.stderr) == (0, ""), proc
+    assert proc.stdout.splitlines() == [loaded_line(name, "knight-re") for name in TARS]
+    assert [digest for digest, _ in loaded] == [sha(data) for data in TARS.values()], loaded
+    assert all(Path(file).parent.parent == tmp_path / "t" for _, file in loaded), loaded
+
+
+def test_knight_re_load_refuses_a_tar_that_no_longer_matches_its_line(tmp_path, monkeypatch):
+    # A half tar, or another one, in the folder: refused before the first docker load, so nothing at all is loaded.
+    second = list(TARS)[1]
+
+    def swap(folder: Path) -> str:
+        return rewrite(folder / second, b"half a tar\n", tmp_path / "staged")
+
+    proc, loaded, folder = whole_load(tmp_path, monkeypatch, TARS, on_wait=swap, vm="knight-re", docker=FAKE_RE_DOCKER)
+    assert (proc.returncode, proc.stdout) == (1, ""), proc
+    assert proc.stderr == f"knight-re: {folder / second} does not match its SHA-256 in the manifest\n"
+    assert loaded == []
+
+
+def test_knight_re_load_never_loads_a_tar_rewritten_after_its_check(tmp_path, monkeypatch):
+    first, second = TARS
+
+    def swap(folder: Path) -> str:
+        return rewrite(folder / second, b"other bytes\n", tmp_path / "staged")
+
+    proc, loaded, folder = whole_load(tmp_path, monkeypatch, TARS, on_load=swap, vm="knight-re", docker=FAKE_RE_DOCKER)
+    assert proc.returncode == 1 and proc.stdout.splitlines() == [loaded_line(first, "knight-re")], proc
+    assert proc.stderr == f"knight-re: {folder / second} no longer matches its SHA-256 in the manifest; it is not loaded\n"
+    assert [digest for digest, _ in loaded] == [sha(TARS[first])], loaded
+
+
+def test_knight_re_load_refuses_an_export_folder_whose_manifest_is_missing(tmp_path, monkeypatch):
+    # An export cut off before its manifest, or a manifest removed: the folder is there, so it must be whole.
+    def half(folder: Path) -> str:
+        return f"rm {shlex.quote(str(folder / 'manifest'))}\n"
+
+    proc, loaded, folder = whole_load(tmp_path, monkeypatch, TARS, on_wait=half, vm="knight-re", docker=FAKE_RE_DOCKER)
+    assert (proc.returncode, proc.stdout) == (1, ""), proc
+    assert proc.stderr == (f"knight-re: {folder / 'manifest'} is missing; run knight re images export with Docker Desktop on "
+                           "and knight-re stopped\n")
+    assert loaded == []
+
+
+def test_knight_re_load_loads_nothing_and_says_so_when_no_export_folder_is_there(tmp_path, monkeypatch):
+    # While no reverse engineering profile names an image, the export refuses and writes no folder; the build then
+    # loads nothing, and the harness refuses every call that needs an image (src/knight/images.py _re_loaded).
+    def gone(folder: Path) -> str:
+        return f"rm -r {shlex.quote(str(folder))}\n"
+
+    proc, loaded, folder = whole_load(tmp_path, monkeypatch, TARS, on_wait=gone, vm="knight-re", docker=FAKE_RE_DOCKER)
+    assert (proc.returncode, proc.stderr) == (0, ""), proc
+    assert proc.stdout == f"knight-re: {folder} is not there, so no image is loaded\n"
+    assert loaded == []
+
+
+def test_the_profiles_a_vm_wrapper_asks_for_stand_where_it_looks():
+    # knight-re.sh looked for profiles/re one folder too low, in sandbox/, where nothing is, so a build with no export
+    # loaded no image and said that all was well. The tests about it laid their folders the same wrong way.
+    asked = [(path.name, found) for path in sorted(VM.glob("*.sh"))
+             for found in re.findall(r'"\$HERE"/(\.\./[^*\s]*)\*\.yaml', path.read_text(encoding="utf-8"))]
+    assert [name for name, _ in asked] == ["knight-re.sh"] * 2, asked
+    for name, found in asked:
+        assert (VM / found).resolve() == ROOT / "profiles" / "re" and list((VM / found).glob("*.yaml")), (name, found)
+
+
+def test_knight_re_load_refuses_a_missing_export_folder_once_a_profile_of_lane_re_stands(tmp_path, monkeypatch):
+    # Once a profile in profiles/re names a tool, a build with no export is a mistake that
+    # nobody would hear of before the first call. It loaded nothing before, and said so.
+    def gone(folder: Path) -> str:
+        return f"rm -r {shlex.quote(str(folder))}\n"
+
+    proc, loaded, folder = whole_load(tmp_path, monkeypatch, TARS, on_wait=gone, vm="knight-re", docker=FAKE_RE_DOCKER,
+                                      re_profiles=True)
+    assert (proc.returncode, proc.stdout) == (1, ""), proc
+    assert proc.stderr == (f"knight-re: {folder} is not there, and profiles/re names a tool whose image a call needs; "
+                           "run knight re images export with Docker Desktop on and knight-re stopped\n")
+    assert loaded == []
+
+
+def test_knight_re_load_stops_at_the_first_tar_whose_id_knight_re_does_not_hold(tmp_path, monkeypatch):
+    # The load called a tar loaded with the id from the list and never asked knight-re, so an id lost on the
+    # way from Docker Desktop was first seen by a call, after a run boot, a whole rebuild later. The build asks now.
+    first = list(TARS)[0]
+
+    def other(folder: Path) -> str:
+        return f": > {shlex.quote(str(tmp_path / 'other-id'))}\n"
+
+    proc, loaded, folder = whole_load(tmp_path, monkeypatch, TARS, on_wait=other, vm="knight-re", docker=FAKE_RE_DOCKER)
+    assert (proc.returncode, proc.stdout) == (1, ""), proc
+    assert proc.stderr == (f"knight-re: knight-re holds no image with the id the manifest records for {first} "
+                           f"(sha256:{sha(first.encode())}); nothing more is loaded\n")
+    # The first tar went to docker load, and nothing after it.
+    assert [digest for digest, _ in loaded] == [sha(TARS[first])], loaded
+
+
+# `load || die` switched set -e off in the whole load, so a step with no die of its own, such as the
+# mkdir of docker's placeholder config, was passed over and docker load still ran. The load runs alone now, and the
+# EXIT trap gives the words. The real load runs here inside the real build arm. Failed before its change: a tar was
+# loaded with no config folder.
+FAILING_MKDIR = r"""#!/bin/sh
+for last; do :; done
+case "$last" in */config) echo "mkdir: cannot create directory $last" >&2; exit 1 ;; esac
+exec /bin/mkdir "$@"
+"""
+
+
+def test_a_knight_re_build_whose_load_fails_at_a_step_with_no_word_stops_there_and_says_not_to_start(tmp_path, monkeypatch):
+    proc, loaded, _folder = whole_load(tmp_path, monkeypatch, TARS, vm="knight-re", docker=FAKE_RE_DOCKER, arm=True,
+                                       mkdir=FAILING_MKDIR)
+    assert proc.returncode == 1 and loaded == [], proc
+    assert (tmp_path / "arm.log").read_text() == "booted\nstopped\n"
+    assert proc.stderr.endswith("knight-re: knight-re holds no full set of images, so do not start it; run knight re images "
+                                "export, then sandbox/vm/knight-re.sh build again\n"), proc.stderr
+
+
+def test_a_knight_re_build_whose_load_succeeds_says_nothing_after_its_stop(tmp_path, monkeypatch):
+    proc, loaded, _folder = whole_load(tmp_path, monkeypatch, TARS, vm="knight-re", docker=FAKE_RE_DOCKER, arm=True)
+    assert (proc.returncode, proc.stderr) == (0, ""), proc
+    assert len(loaded) == len(TARS) and (tmp_path / "arm.log").read_text() == "booted\nstopped\n"

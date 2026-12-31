@@ -402,6 +402,22 @@ def test_each_test_locked_with_a_rule_checks_but_approval_reads_is_locked_with_c
     assert [(t, r) for t in tests for r in THROUGH if (t, r) not in held] == []
 
 
+def test_each_test_locked_with_a_rule_universal_checks_reads_is_locked_with_universal_checks_too(locked):
+    # Reads the real tree. checks_but_approval and osint_checks read the ten checks every allow path needs through
+    # universal_checks (milestone M6), so `not halted` sits there and no longer in checks_but_approval's own text. A
+    # pair on halted alone would let a pull request drop `not halted` from universal_checks and rewrite the locked
+    # test with it, as the test above guards for checks_but_approval: each such test is locked with universal_checks.
+    _, blocks = locked.rego_blocks("policy/gate.rego", (REPO / "policy/gate.rego").read_text(encoding="utf-8"))
+    body = "\n".join(b.text.partition(" if ")[2] for b in blocks if b.name == "universal_checks")
+    reads = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", body))
+    pairs, findings = locked.read_pairs((REPO / "policy/locked.txt").read_text(encoding="ascii"))
+    assert findings == []
+    held = {(p.test, p.rule) for p in pairs}
+    tests = sorted({p.test for p in pairs if p.rule.startswith("knight.gate.") and p.rule.removeprefix("knight.gate.") in reads})
+    assert tests
+    assert [t for t in tests if (t, "knight.gate.universal_checks") not in held] == []
+
+
 def _many_pairs(n: int) -> str:
     return "".join(f"knight.gate_test.test_{i:03d} | knight.gate.halted\n" for i in range(n))
 

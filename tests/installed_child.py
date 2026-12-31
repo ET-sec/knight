@@ -15,7 +15,7 @@ def said(ask):
 
 def main() -> None:
     import knight
-    from knight import binding, gate, images, lab, supply, tools
+    from knight import binding, gate, images, kb, lab, supply, tools
 
     calls = json.load(sys.stdin)
     json.dump({
@@ -26,6 +26,7 @@ def main() -> None:
         "screen": said(lambda: supply.screen().lock_sha256),
         "folders": {name: said(lambda n=name: images.source_sha256(n)) for name in tools.folders()},
         "compose": [lab.compose_file().is_file(), lab.ipv6_file().is_file()],
+        "knowledge": said(lambda: kb.read()[1]),
         "param_names": said(lambda: sorted(tools.param_names())),
     }, sys.stdout)
 

@@ -474,7 +474,7 @@ def test_check_strips_and_sets_exec_sha256(lab, keys, tmp_path, monkeypatch, cap
     (seen,) = asked
     assert seen["exec_sha256"] == binding.exec_sha256("web", "zap", "baseline", ZAP_CALL["inputs"])
     assert not {"isolation", "network_mode", "effective_class", "artifact_proofs"} & seen.keys()
-    assert seen["subject_kind"] == "host" and seen["egress_port"] == 3000
+    assert "subject_kind" not in seen and seen["egress_port"] == 3000
     # A call the hash cannot read (no profile file for it) loses the file's value and gets none, so the gate judges it without one.
     call.write_text(json.dumps(dict(CALL, **FORGED)))
     assert check(lab, keys, call) == 0

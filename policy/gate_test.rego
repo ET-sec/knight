@@ -3,6 +3,7 @@ package knight.gate_test
 import rego.v1
 
 import data.knight.gate
+import data.knight.gate_artifact_test as a
 
 # Fixed clock for tests: 2026-10-15T12:00:00Z
 noon := 1792065600000000000
@@ -137,19 +138,35 @@ test_proposed_import_and_enumeration_tools_denied if {
 }
 
 # rea and ghidra wait in proposed until each has a profile, a policy test and a lab fixture
-# (scripts/check_repo.py), so lane re on an in-scope target is refused for status alone.
+# (scripts/check_repo.py), so a well formed lane re call, on an artifact the scope lists, is refused for status alone:
+# the same call is allowed once the status alone is current. A well formed call names one of the tool's modes when its
+# catalog row lists any, and an empty one when it lists none. The status is set here, so these tests hold on the day it turns.
+re_call(tool) := object.union(a.identify, {"tool": tool, "profile": max({""} | object.keys(object.get(data.catalog.tools[tool], "profiles", {})))})
+
+made_proposed(tool) := object.union(data.catalog.tools, {tool: {"status": "proposed"}})
+
+proposed_reasons(tool) := {
+	sprintf("lane \"re\" may not use %q", [tool]),
+	sprintf("tool %q has status \"proposed\", which the gate refuses", [tool]),
+}
+
+made_current(tool) := object.union(data.catalog.tools, {tool: {"status": "current"}})
+
+# Asked here, and by no function of gate_artifact_test.rego: the locked policy check runs this file without that one.
+allowed_as_current(i, tool) if gate.allow with input as i with data.scope as a.art_scope with time.now_ns as noon with data.catalog.tools as made_current(tool)
+
 test_ghidra_is_refused_in_lane_re_for_its_status_alone if {
-	reasons_with(object.union(recon, {"lane": "re", "tool": "ghidra"}), scope) == {
-		"lane \"re\" may not use \"ghidra\"",
-		"tool \"ghidra\" has status \"proposed\", which the gate refuses",
-	}
+	r := gate.deny with input as re_call("ghidra") with data.scope as a.art_scope with time.now_ns as noon with data.catalog.tools as made_proposed("ghidra")
+	r == proposed_reasons("ghidra")
+	not gate.allow with input as re_call("ghidra") with data.scope as a.art_scope with time.now_ns as noon with data.catalog.tools as made_proposed("ghidra")
+	allowed_as_current(re_call("ghidra"), "ghidra")
 }
 
 test_rea_is_refused_in_lane_re_for_its_status_alone if {
-	reasons_with(object.union(recon, {"lane": "re", "tool": "rea"}), scope) == {
-		"lane \"re\" may not use \"rea\"",
-		"tool \"rea\" has status \"proposed\", which the gate refuses",
-	}
+	r := gate.deny with input as re_call("rea") with data.scope as a.art_scope with time.now_ns as noon with data.catalog.tools as made_proposed("rea")
+	r == proposed_reasons("rea")
+	not gate.allow with input as re_call("rea") with data.scope as a.art_scope with time.now_ns as noon with data.catalog.tools as made_proposed("rea")
+	allowed_as_current(re_call("rea"), "rea")
 }
 
 # --- scope matching --------------------------------------------------------
@@ -906,15 +923,19 @@ test_example_scope_refuses_other_targets if {
 		with time.now_ns as noon
 }
 
-# The lab call in lane re with ghidra: the example scope refuses it for the tool's status alone.
+# An artifact call with ghidra under the example scope, given one listed artifact and the harness's proof of it, since
+# the example lists none: it refuses the call for the tool's status alone.
 example_refuses_ghidra := count({1 |
-	r := gate.deny with input as object.union(lab_call, {"lane": "re", "tool": "ghidra"})
+	r := gate.deny with input as re_call("ghidra")
 		with data.scope.authorization.signature_verified as true
+		with data.scope.authorization.artifact_proofs as {a.root_sha: a.root_proof}
+		with data.scope.artifacts as [a.root_row]
+		with data.catalog.tools as made_proposed("ghidra")
 		with time.now_ns as noon
-	r == {"lane \"re\" may not use \"ghidra\"", "tool \"ghidra\" has status \"proposed\", which the gate refuses"}
+	r == proposed_reasons("ghidra")
 }) == 1
 
-test_example_scope_refuses_ghidra_on_the_lab_call if example_refuses_ghidra == example_loaded
+test_example_scope_refuses_ghidra_for_its_status_alone if example_refuses_ghidra == example_loaded
 
 # --- resolved addresses of excluded and decoy hostnames -----------------------
 

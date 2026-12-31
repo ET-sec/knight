@@ -77,7 +77,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable
 
-from knight import audit, authorize, binding, daemons, decision, gate, graph, opa, paths, profile, records, scope, signer
+from knight import audit, authorize, binding, daemons, decision, gate, graph, kb, opa, paths, profile, records, scope, signer
 from knight import rules as rulesets
 from knight.gate import repo_root
 from knight.rules import common, hashing, web_1
@@ -102,6 +102,10 @@ ADVISOR_RULES = "web-1"
 # The one rule set that plans from a verification request, the calls of one knight verify --ai run
 # (rules/verify_ai_1.py), and the node compute hands its job rule beside the graph's.
 VERIFY_RULES = "verify-ai-1"
+# The rule set whose graph is built from the knowledge base (KB) of milestone M7, and the recorded input that holds what was
+# read of it: each file's SHA-256 by its name, and the rows, each sink import name with the KB ids that list it.
+KB_RULES = "re-2"
+KB_INPUT = "knowledge_base"
 VERIFICATION = "verification"
 # Audit chain entries for an advisor call change no fact a plan is made from.
 ADVISOR_ENTRIES = ("advisor_call", "advisor_reply")
@@ -309,9 +313,62 @@ def _inputs_1(recorded: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _kb_read() -> dict[str, Any]:
+    """The knowledge base as this checkout holds it, for the recorded inputs of a plan under KB_RULES."""
+    try:
+        entries, files = kb.read()
+    except (kb.KbError, OSError) as exc:
+        raise PlanError(f"the knowledge base cannot be read: {exc}") from exc
+    return {"files": files, "rows": {name: list(ids) for name, ids in kb.by_sink(entries).items()}}
+
+
+def _kb_rows(recorded: dict[str, Any]) -> dict[str, Any]:
+    """What graph.build is handed of the recorded knowledge base: its rows under `kb`, or nothing for a plan that read none."""
+    return {"kb": recorded[KB_INPUT]["rows"]} if KB_INPUT in recorded else {}
+
+
+def _kb_input(recorded: dict[str, Any], rules: str) -> dict[str, Any]:
+    """The knowledge base in a plan's inputs: null under every rule set but KB_RULES, whose plans name each file by its
+    SHA-256, so a plan says by itself which knowledge base it was made from."""
+    empty = {"kb_tree_sha256": None, "kb_rows_read": None, "intel_snapshot_sha256": None, "intel_rows_read": None}
+    if (KB_INPUT in recorded) != (rules == KB_RULES):
+        raise PlanError(f"rule set {KB_RULES} plans from the knowledge base and no other set reads it, so a plan with rule set {rules} "
+                        f"{'holds' if KB_INPUT in recorded else 'needs'} it")
+    if KB_INPUT not in recorded:
+        return empty
+    held = recorded[KB_INPUT]
+    files, rows = (held.get(k) if isinstance(held, dict) else None for k in ("files", "rows"))
+    if not isinstance(files, dict) or not isinstance(rows, dict) or any(not isinstance(v, str) for v in files.values()):
+        raise PlanError("the recorded knowledge base holds no files by hash and no rows")
+    return {**empty, "kb_tree_sha256": _hash(files), "kb_rows_read": len(rows), "kb_rows_sha256": _hash(rows), "kb_files": dict(sorted(files.items()))}
+
+
+def _kb_problems(recorded: dict[str, Any]) -> list[str]:
+    """One line for each knowledge base file that is another in this checkout than when the plan was made, naming it."""
+    if KB_INPUT not in recorded:
+        return []
+    try:
+        now = _kb_read()
+    except PlanError as exc:
+        return [str(exc)]
+    was, files, problems = recorded[KB_INPUT]["files"], now["files"], []
+    for name in sorted({*was, *files}, key=str):
+        if was.get(name) == files.get(name):
+            continue
+        if name not in files:
+            problems.append(f"knowledge base file {name!r} was read for this plan and is not in this checkout")
+        elif name not in was:
+            problems.append(f"knowledge base file {name!r} is in this checkout and was not read for this plan")
+        else:
+            problems.append(f"knowledge base file {name!r} changed since this plan was made (the plan holds {was[name][:12]}, this checkout holds {files[name][:12]}); make a new plan")
+    if not problems and recorded[KB_INPUT]["rows"] != now["rows"]:
+        problems.append("the recorded knowledge base rows are not the ones its files give")
+    return problems
+
+
 def _inputs_2(recorded: dict[str, Any], rules: str) -> dict[str, Any]:
     """The inputs a knight-plan/2 plan records: knight-plan/1's, the rule set's module hashes, and the knowledge base and
-    verification inputs, null until a rule set reads them (web-1 reads neither). verify-ai-1 reads the verification
+    verification inputs, null until a rule set reads them (web-1 reads neither; re-2 the knowledge base, _kb_input). verify-ai-1 reads the verification
     request, so its plans record it here as well as in the recorded inputs."""
     try:
         rule_set = rulesets.get(rules)
@@ -322,7 +379,7 @@ def _inputs_2(recorded: dict[str, Any], rules: str) -> dict[str, Any]:
         **_inputs_1(recorded),
         "rule_modules": modules,
         "rules_sha256": whole,
-        "knowledge_base": {"kb_tree_sha256": None, "kb_rows_read": None, "intel_snapshot_sha256": None, "intel_rows_read": None},
+        "knowledge_base": _kb_input(recorded, rules),
         "verification": copy.deepcopy(recorded.get(VERIFICATION)),
     }
 
@@ -482,13 +539,15 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         # The administrator's list goes into the chain when it changed, before the plan reads the chain's head, so
         # the preflight's own reading never makes this plan stale (decision 0030).
         prover.admin_ranges(verified)
+    # The knowledge base is read once, here, and the graph is built from the rows this plan records.
+    held: dict[str, Any] = {KB_INPUT: _kb_read()} if rule_set.id == KB_RULES else {}
     if not audit.chain_path(engagement).exists():
         # No chain, which plan_key leaves only by a race: plan from the scope alone, as before a first call.
         g: dict[str, Any] = {"nodes": [], "edges": [], "done": [], "failed": [], "chain_head": None}
     else:
         try:
             # A knight-plan/2 plan records the failed jobs of every lane, so a rule set can cap any of them.
-            g = graph.build(engagement, lanes=None)
+            g = graph.build(engagement, lanes=None, **_kb_rows(held))
         except graph.GraphError as exc:
             raise PlanError(str(exc)) from exc
     recorded: dict[str, Any] = {
@@ -501,6 +560,7 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         "weights": load_weights(weights_path, rule_set.id),
         "advisor_proposals": [],
         "exec_sha256": {},
+        **held,
     }
     if verification is not None:
         recorded[VERIFICATION] = copy.deepcopy(verification)
@@ -610,6 +670,15 @@ def _accounts(candidate: dict[str, Any]) -> dict[str, Any]:
     return {f: candidate[f] for f in decision.ACCOUNT_FIELDS if f in candidate}
 
 
+def _subject(candidate: dict[str, Any]) -> dict[str, Any]:
+    """What the candidate's call is about, as call fields: its target, or, for one that reads an artifact, its subject
+    kind and the artifact's SHA-256 with no target, since the gate refuses an artifact call that carries one. The claim
+    compares both (decision.SUBJECT_FIELDS), so every copy of a planned call is built from here."""
+    if "artifact" in candidate:
+        return {f: candidate[f] for f in decision.SUBJECT_FIELDS}
+    return {"target": candidate["target"]}
+
+
 # The reason preflight gives for an advisor's candidate the gate says needs a signature.
 ADVISED_NEEDS_SIGNATURE = "the advisor may not propose work that needs a signature"
 
@@ -652,7 +721,7 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
         raise PlanError(f"the gate could not be asked: {exc}") from exc
     for c in doc["candidates"]:
         # The candidates are the plan, so the gate sees them as planned, as it will when they run.
-        call = {"engagement": doc["engagement"], "run_id": "plan-preflight", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "planned": True} | _profile(c) | _accounts(c)
+        call = {"engagement": doc["engagement"], "run_id": "plan-preflight", "lane": c["lane"], "tool": c["tool"], **_subject(c), "inputs": c["inputs"], "planned": True} | _profile(c) | _accounts(c)
         # A one-port profile carries the port its run will open, as the run loop hands it to the gate.
         call |= profile.egress_fields(c["lane"], c["tool"], c.get("profile"), c["inputs"])
         # The model endpoint an ai lane call reaches is the signed scope's, named as the run loop names it.
@@ -668,11 +737,13 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
         if c.get("exec_sha256"):
             # The hash the plan records for the job, as the harness sets it on the call: a standing entry that names it covers the candidate.
             call["exec_sha256"] = c["exec_sha256"]
+        # The class the candidate's profile names, as the run loop hands it over.
+        call |= profile.gate_fields(call)
         # The daemon the signed scope plans for the candidate's lane, as the run loop's first ask names it.
         call["daemon"] = daemons.planned_role(c["lane"], verified)
         advised = c.get("origin") == "advisor" and refused_advisor is not None
         try:
-            decision = gate.ask(call, prover.attach(verified, c["target"]), catalog=catalog_raw)
+            decision = gate.ask(call, prover.attach(verified, c.get("target"), c.get("artifact")), catalog=catalog_raw)
         except scope.ScopeError as exc:
             if advised:
                 refused_advisor.append({"n": c["proposal"], "key": c["key"], "reasons": [f"the gate could not be asked: {exc}"]})
@@ -813,7 +884,9 @@ def check(doc: Any, pub: Path, *, history: bool = False) -> list[str]:
             if field == "rules":
                 problems.append(f"the plan was made with rule set {doc.get('rules')!r} and this version runs {again['rules']!r}; make a new plan")
     if fmt == FORMAT and named == again["rules"]:
-        problems += _module_problems(doc.get("inputs"), again["inputs"]["rule_modules"], again["rules"])
+        problems += _module_problems(doc.get("inputs"), again["inputs"]["rule_modules"], again["rules"]) + _kb_problems(recorded)
+    if doc.get("places") != again.get("places"):
+        problems.append("places differs when recomputed")
     mine, theirs = doc.get("candidates"), again["candidates"]
     if not isinstance(mine, list) or len(mine) != len(theirs):
         problems.append(f"recomputing gives {len(theirs)} candidates, the plan holds {len(mine) if isinstance(mine, list) else 'none'}")
@@ -947,7 +1020,7 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
         return None
     try:
         # Every record the chain names, including newer ones, must still check out.
-        graph.build(engagement, lanes=lanes)
+        graph.build(engagement, lanes=lanes, **_kb_rows(recorded))
     except graph.GraphError as exc:
         return {"problems": [f"the audit chain cannot vouch for the plan's inputs: {exc}"], "behind": 0, "newer": []}
     try:
@@ -965,7 +1038,7 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(head, dict) or type(head.get("seq")) is not int:
         return {"problems": ["the plan's chain head is not a sequence number and hash"], "behind": 0, "newer": []}
     try:
-        g = graph.build(engagement, upto=head["seq"], lanes=lanes)
+        g = graph.build(engagement, upto=head["seq"], lanes=lanes, **_kb_rows(recorded))
     except graph.GraphError as exc:
         return {"problems": [f"the audit chain cannot vouch for the plan's inputs: {exc}"], "behind": 0, "newer": []}
     problems = []
@@ -1073,6 +1146,6 @@ def calls(doc: dict[str, Any], run_id: str) -> list[dict[str, Any]]:
     if not paths.safe_id(run_id):
         raise PlanError(f"run id {run_id!r} must be letters, digits, dot, dash or underscore")
     return [
-        {"engagement": doc["engagement"], "run_id": run_id, "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "rank": c["rank"], "plan_sha256": doc["sha256"]} | _profile(c) | _accounts(c)
+        {"engagement": doc["engagement"], "run_id": run_id, "lane": c["lane"], "tool": c["tool"], **_subject(c), "inputs": c["inputs"], "rank": c["rank"], "plan_sha256": doc["sha256"]} | _profile(c) | _accounts(c)
         for c in doc["candidates"]
     ]

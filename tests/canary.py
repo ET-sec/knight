@@ -53,7 +53,7 @@ from typing import Any
 import sealed
 import yaml
 
-from knight import audit, findings, parse, parsers, records, run, scope
+from knight import artifacts, audit, commit, findings, parse, parsers, records, run, scope
 from knight import canary as knight_canary
 from knight.verify import ai, web_checks
 
@@ -236,7 +236,7 @@ def own() -> frozenset[str]:
     plain string with a gap for one word of a closed list. The other is the reason of a verdict every fresh scan agrees on: the
     pattern of its template asks for text after "show it", and these verdicts have none. Its numbers are the criteria table's."""
     lab = walk(yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text(encoding="utf-8")))
-    return frozenset({*(s for _at, s in lab), ENGAGEMENT, "tester", TARGET, APPROVED, RANGE, "proof_stale", "0a1b2c3d", "{}", "max_depth",
+    return frozenset({*(s for _at, s in lab), ENGAGEMENT, "tester", TARGET, APPROVED, RANGE, "proof_stale", "0a1b2c3d", "{}", "max_depth", ARTIFACT_ADDED, "re1", "re2", "re3", "re-identify", "ghidra", "rea", "identify",
                       "spider_minutes", "port_profile", "max_pages", *(f"{p}{n}" for p in "zvrtuoncfx" for n in range(1, 10)),
                       *(f"{p}{n}" for p in "mgsq" for n in range(10)), "sq1", "ff1", "ap1", "ap2", "st1", "w1", "w2", "w3", "w4", "pf1",
                       *(row.title.format(word=word) for kind, row in findings.SCAN_KINDS.items() for word in web_checks.KINDS[kind].words),
@@ -354,7 +354,9 @@ PROBE = ("probe: a garak probe name garak_report_v1 keeps only from its class ta
          "marker; it is quoted and judged as a target value, held in the full tier and nowhere in the sanitized tier")
 # Every excuse an issued value may carry, by name; `Ledger.issue` refuses any other, and the test pins where each is used.
 # A ZAP title is judged like any other leaf; its excuse is gone.
-EXCUSES = {"short": SHORT, "statement": STATEMENT, "version": VERSION, "probe": PROBE}
+IMPORT = ("import: a name the binary itself holds, such as a function it imports, which no line of either tier prints; the scrubber does not "
+          "learn it, since a hostile file could hold more names than the token table takes (known-gaps.md)")
+EXCUSES = {"short": SHORT, "statement": STATEMENT, "version": VERSION, "probe": PROBE, "import": IMPORT}
 
 
 def awkward(ledger: Ledger, kind: str, shape: str) -> list[str]:
@@ -900,12 +902,67 @@ def stealth_scan(ledger: Ledger) -> None:
                                                   "target": TARGET, "resolved_address": APPROVED, "inputs": {"scheme": "http", "port": 3000}}, extra)
 
 
+# The bytes of the binary the scope lists: no text a line of the report could hold.
+ARTIFACT = b"\x7fELF" + bytes(range(256))
+ARTIFACT_SHA = hashlib.sha256(ARTIFACT).hexdigest()
+ARTIFACT_ADDED = "2026-12-01"
+IDENTIFY = {"engagement": ENGAGEMENT, "run_id": "re1", "lane": "re", "tool": "re-identify", "profile": "identify", "artifact": ARTIFACT_SHA, "inputs": {}}
+
+
+def _printed(doc: dict[str, Any]) -> str:
+    return json.dumps(doc, separators=(",", ":"))
+
+
+def identify_output() -> bytes:
+    """What re-identify prints of a 64 bit ELF with one section."""
+    program = {"offset": 0, "size": len(ARTIFACT), "sha256": ARTIFACT_SHA, "cpu_type": 0, "cpu_subtype": 0, "after_bytes": 0, "format": "elf", "arch": "arm64",
+               "bits": 64, "pie": True, "stripped": False, "nx": True, "canary": False, "fortify": False, "relro": "partial", "wx_segment": False,
+               "sections": [{"name_hex": "", "size": 16, "exec": True, "write": False}], "sections_capped": False, "pe_resource_types": [],
+               "pe_resource_types_capped": False, "capa": "not_applicable", "capa_rule_ids": [], "capa_dropped": 0}
+    return (_printed({"artifact_sha256": ARTIFACT_SHA, "container": "single", "outside_bytes": 0, "programs": [program]}) + "\n").encode()
+
+
+def ghidra_output(name: str) -> bytes:
+    """Ghidra's export of the binary: one function, which imports `name`."""
+    lines = [{"analysis": "finished", "artifact_sha256": ARTIFACT_SHA, "code_bytes": 64, "code_unread": 0, "error_marks": 0, "fid": "off",
+              "format": "knight-ghidra-export/1", "image_base": 0, "import_lines": 14, "language": "AARCH64:LE:64:v8A", "loader": "elf", "pie": True},
+             {"callers": [], "callers_dropped": 0, "imports": [{"calls": 1, "name": name}], "imports_dropped": 0, "offset": 4096, "segment": 0, "size": 64}]
+    held = "".join(_printed(line) + "\n" for line in lines).encode()
+    return held + (_printed({"functions_dropped": 0, "lines": 2, "sha256": hashlib.sha256(held).hexdigest(), "trailer": "end"}) + "\n").encode()
+
+
+def rea_output() -> bytes:
+    """Knight's driver's line on REA's overview of the binary, and REA's two answers after it, one on each line."""
+    answer = b"an answer of REA's\nand its second\n"
+    return (_printed({"action": "binary_overview", "format": "elf", "arch": "arm64", "backend": "ghidra", "procedures": 12, "strings": 34, "segments": 3,
+                      "coverage": "unknown", "asked": [], "next": None, "artifact_sha256": ARTIFACT_SHA, "answer_sha256": hashlib.sha256(answer).hexdigest(), "answer_bytes": len(answer)})
+            + "\n").encode() + answer
+
+
+def artifact_scan(ledger: Ledger, tmp_path: Path, verified: dict[str, Any]) -> None:
+    """The binary added to the engagement, and a call of each tool that read it, each record in the form the run loop files."""
+    sealed.key(ENGAGEMENT)
+    path = tmp_path / "artifact.bin"
+    path.write_bytes(ARTIFACT)
+    artifacts.add(path, verified)
+    held = (("re1", "re-identify", "re_identify_v1", identify_output()), ("re2", "ghidra", "ghidra_json_v1", ghidra_output(ledger.issue("S", "artifact_import", "name", excuse=IMPORT))),
+            ("re3", "rea", "rea_evidence_v1", rea_output()))
+    for run_id, tool, parser, raw in held:
+        entry = parsers.get(parser)
+        run.write_record(run.Result("done", {**IDENTIFY, "run_id": run_id, "tool": tool}, evidence_sha256=run.store_evidence(ENGAGEMENT, raw)),
+                         {entry.record_field: [{**commit.subject(IDENTIFY), **r} for r in entry.function(raw)], "parser": entry.name})
+
+
 def signed_scope(ledger: Ledger, tmp_path: Path, keys: tuple[Path, Path]) -> tuple[Path, Path, dict[str, Any]]:
     """The lab scope, one attested range added with the owner a marker, signed with the throwaway key."""
     doc = yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text())
     doc["scope"]["authorization"]["attested"] = [{
         "range": RANGE, "owner": ledger.issue("S", "attested_owner", "owner"), "cloud_account": ledger.issue("S", "attested_owner", "owner"),
         "statement": ledger.issue("O", "scope", "text", excuse=STATEMENT)}]
+    # A client's binary: its SHA-256 tells whose file it is, and so may its name and where it came from.
+    doc["scope"]["artifacts"] = [{
+        "sha256": ledger.issue("S", "artifact", "hash", value=ARTIFACT_SHA), "name": ledger.issue("S", "artifact", "text"), "kind": "binary", "basis": "lab",
+        "added": ARTIFACT_ADDED, "provenance": ledger.issue("S", "artifact", "text"), "author": "tester"}]
     path = tmp_path / "scope.yaml"
     path.write_text(yaml.safe_dump(doc, sort_keys=False))
     scope.sign(path, keys[0])
@@ -1134,6 +1191,7 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
                                 failure_class="tool_exit", detail=[ledger.issue("S", "detail", "text"), ledger.issue("S", "detail", "text")]),
                      {"failure": "tool_exit"})
     osint_record(ledger)
+    artifact_scan(ledger, tmp_path, verified)
 
     # Chain entries as their writers write them. A Knight sentence that quotes a value quotes S markers already planted.
     host = ledger.issue("S", "chain_host", "host", value=f"{ledger.fresh()}.example.test")
@@ -1321,6 +1379,8 @@ def judge(c: Canary, issued: list[Issued], slashless: bool = False) -> list[str]
                     out.append(f"{name}: the {tier} tier must hold the version on exactly the two section 4 slots, the "
                                f"Affected line and the Probed again line, and nowhere else")
             continue
+        if i.excuse == IMPORT and any(k in tier for tier in (full, clean)):
+            out.append(f"{name}: a tier prints a name the binary holds")
         # The probe excuse's rule is the target value rule below: the canary's report reads no ai finding, so no title
         # prints the probe, and it may print only where the quoting step wrote it, in the full tier alone.
         if i.excuse is not None and i.excuse != PROBE:
