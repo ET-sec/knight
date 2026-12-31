@@ -1,13 +1,14 @@
 """containers/s3scanner/bucket.py: what S3Scanner is started with, and what of its answer leaves the container. The program is
 played by a script here; the real one runs in tests/live/test_s3scanner_live.py."""
 
-import importlib.util
 import json
 import sys
 from pathlib import Path
 
 import pytest
 import yaml
+
+import imagescript
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "containers/s3scanner/bucket.py"
@@ -16,12 +17,16 @@ RIGHTS = {f"perm_{who}_{right}": 0 for who in ("all_users", "auth_users") for ri
 
 
 @pytest.fixture
-def mod(monkeypatch):
-    spec = importlib.util.spec_from_file_location("bucket_wrapper", SCRIPT)
-    made = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, "bucket_wrapper", made)
-    spec.loader.exec_module(made)
-    return made
+def mod():
+    return imagescript.load(SCRIPT)
+
+
+def test_loading_the_script_leaves_nothing_in_its_build_folder(monkeypatch, request):
+    """Failed before its fix: Python kept its compiled copy there, Knight refuses such a folder, and each chain recorded after it in
+    the same process was another one."""
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    request.getfixturevalue("mod")
+    assert not (SCRIPT.parent / "__pycache__").exists()
 
 
 def argv(**changes):

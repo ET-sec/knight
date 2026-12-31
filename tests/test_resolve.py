@@ -1,7 +1,6 @@
 """containers/dnsx/resolve.py: what dnsx may ask through it, and what of its answer leaves the container. The program and the way
 out are played here; the real ones run in tests/live/test_dnsx_live.py."""
 
-import importlib.util
 import json
 import socket
 import sys
@@ -14,6 +13,7 @@ import dns.rcode
 import pytest
 import yaml
 
+import imagescript
 from dnsanswer import answer
 from knight import dnsnames
 
@@ -25,12 +25,17 @@ GIVEN = {"--name": NAME, "--resolver": "cloudflare", "--proxy": "http://127.0.0.
 
 @pytest.fixture
 def mod(monkeypatch):
-    spec = importlib.util.spec_from_file_location("resolve_wrapper", SCRIPT)
-    made = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, "resolve_wrapper", made)
-    spec.loader.exec_module(made)
+    made = imagescript.load(SCRIPT)
     monkeypatch.setattr(made.ssl, "create_default_context", lambda cafile: cafile)
     return made
+
+
+def test_loading_the_script_leaves_nothing_in_its_build_folder(monkeypatch, request):
+    """Failed before its fix: Python kept its compiled copy there, Knight refuses such a folder, and each chain recorded after it in
+    the same process was another one."""
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    request.getfixturevalue("mod")
+    assert not (SCRIPT.parent / "__pycache__").exists()
 
 
 def argv(**changes):
@@ -57,9 +62,7 @@ def test_the_wrapper_writes_the_very_questions_the_proxy_lets_through(mod):
 
 def test_its_resolvers_are_the_catalogs():
     row = yaml.safe_load((ROOT / "catalog/tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]["dnsx"]["osint"]
-    spec = importlib.util.spec_from_file_location("resolve_rows", SCRIPT)
-    made = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(made)
+    made = imagescript.load(SCRIPT)
     assert {row["asks"][name]: held["hosts"][0] for name, held in row["services"].items()} == made.RESOLVERS
 
 

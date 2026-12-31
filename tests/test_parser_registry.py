@@ -1733,6 +1733,14 @@ def _osint_fixture_results():
                         "aws-s3-eu-west-1/example-files", "bucket"),
         ),
         (
+            # A bucket at Google that keeps no permission list, so nobody knows the rights: both lists are None.
+            "s3scanner_json_v1",
+            _osint_call("s3scanner_json_v1", buckets.handed(buckets.judged([
+                {"question": "HEAD /example-files", "status": 200, "error": None, "body": b""},
+                {"question": "GET /example-files?acl=", "status": 400, "error": None, "body": b"<Error><Message>" + buckets.POLICY_ALONE + b"</Message></Error>"},
+            ], "gcs/example-files"), None, json.dumps({"bucket": "example-files", "result": False}).encode()), "gcs/example-files", "bucket"),
+        ),
+        (
             "dnsx_json_v1",
             _osint_call("dnsx_json_v1", json.dumps({"answers": [dnsanswer.answer("www.example.com", "A", ("www.example.com", "CNAME", "a.example.net."), ("a.example.net", "A", "192.0.2.10")).hex(), None, None, None],
                                                     "printed": ""}).encode(), "www.example.com", "hostname"),
