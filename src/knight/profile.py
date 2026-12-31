@@ -163,6 +163,8 @@ KNOWN_SLOTS |= OBJECTIVE_SLOTS | CANARY_SLOTS
 # after args_sha256 is taken; a remove names its plant by a plant_ref input, so its id is filled before the hash, and an
 # approval for one remove covers no other. Only the harness fills it, never the call, and only for an ai lane profile.
 CANARY_DOC_SLOT = "ai.canary_doc"
+# The parser of a tool Knight has no reader for (parse.kept_output_v1, kept.PARSER).
+UNREAD_PARSER = "kept_output_v1"
 KNOWN_SLOTS |= {CANARY_DOC_SLOT}
 # The account slots: the typed sign-in step of the accounts entry of the signed scope that the call's top-level
 # `account` names, and the Host header built for that entry's target. Only the harness fills them, from the signed
@@ -1461,6 +1463,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
     if "model_pipe" in data:
         _validate_pipe(data, lane)
     _refuse_capabilities(data)
+    _refuse_unread_secrets(data)
     if data.get("binary") == APIMAP_BINARY and not _names_pages(data):
         raise ProfileError("a profile that runs the browser API mapper names its page list ({" + API_MAP_PAGES_SLOT
                            + "}), so it runs behind the recording relay")
@@ -1661,6 +1664,18 @@ def _validate_network(data: dict[str, Any], lane: str, templates: list[list[str]
     reaching = {"{inputs." + name + "}", *TARGET_SLOTS}
     if any(arg in reaching for argv in templates for arg in argv):
         raise ProfileError("a profile that reads an artifact passes the tool no target, no address and no hash: its bytes are the tool's standard input")
+
+
+def _refuse_unread_secrets(data: dict[str, Any]) -> None:
+    """A profile whose tool is handed a secret, or plants or asks for a marker, never names the parser of a tool with no reader:
+    `knight output` shows that output as it stands, and a reader is what would drop the secret."""
+    if data.get("parser") != UNREAD_PARSER:
+        return
+    words = [w for argv in data["argv_by_profile"].values() for w in argv] + [w for argv in (data.get("argv_when_set") or {}).values() for w in argv]
+    slots = (*ACCOUNT_SLOTS, CANARY_DOC_SLOT, OBTAIN_FORM_SLOT)
+    if any(key in data for key in ("broker", "credential_delivery", "model_pipe")) or any(f"{{{slot}}}" in str(w) for w in words for slot in slots):
+        raise ProfileError(f"a profile whose tool is handed a key, an account or a marker names a parser of its own, never {UNREAD_PARSER}: the "
+                           "operator reads that output as it stands")
 
 
 def _refused_account_slots(data: dict[str, Any], lane: str) -> frozenset[str]:

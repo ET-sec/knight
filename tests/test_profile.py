@@ -4190,3 +4190,27 @@ def test_the_lab_checkouts_steps_take_the_workflow_grammar():
     for flow in key["flows"]:
         assert profile.steps_refusal(flow["steps"], workflow=True) is None, flow["name"]
         assert profile.steps_refusal(flow["steps"]) is not None, flow["name"]
+
+
+# The output of a tool with no reader is shown to the operator as it stands, so a tool that holds a secret may not have it so.
+# Failed before: each loaded.
+@pytest.mark.parametrize("change", [
+    {"broker": {}}, {"credential_delivery": "stdin"}, {"model_pipe": {}},
+    *({"argv_by_profile": {"http": ["tool", "--value", f"{{{slot}}}"]}} for slot in sorted((*profile.ACCOUNT_SLOTS, profile.CANARY_DOC_SLOT, profile.OBTAIN_FORM_SLOT))),
+    {"argv_when_set": {"account": ["--user", "{account.username_field}"]}},
+], ids=lambda change: json.dumps(change)[:60])
+def test_a_profile_whose_tool_holds_a_secret_never_names_the_parser_that_reads_nothing(change):
+    from knight import kept
+
+    plain = {"parser": profile.UNREAD_PARSER, "argv_by_profile": {"http": ["tool", "--address", "{resolved_ip}"]}}
+    assert profile.UNREAD_PARSER == kept.PARSER and profile._refuse_unread_secrets(plain) is None
+    with pytest.raises(profile.ProfileError, match="names a parser of its own, never kept_output_v1"):
+        profile._refuse_unread_secrets({**plain, **change})
+    assert profile._refuse_unread_secrets({**plain, **change, "parser": "signin_v1"}) is None
+
+
+def test_the_loading_check_itself_refuses_a_sign_in_profile_with_that_parser():
+    prof = profile.load("web", "signin", catalog_profile="account")
+    data = {**prof.data, "parser": profile.UNREAD_PARSER}
+    with pytest.raises(profile.ProfileError, match="names a parser of its own, never kept_output_v1"):
+        profile.validate(data, "web", "signin")
