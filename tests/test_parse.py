@@ -140,7 +140,9 @@ def test_every_host_of_a_scan_is_read_beside_the_elements_nmap_writes_around_it(
     hosts = "".join(f'<host><status state="up"/><address addr="10.0.0.{n}" addrtype="ipv4"/><ports>{extra[0]}{PORT}</ports>{extra[1]}</host>'
                     for n in (1, 2))
     data = f'<nmaprun><hosthint><address addr="10.0.0.1" addrtype="ipv4"/></hosthint>{hosts}<runstats><hosts up="2"/></runstats></nmaprun>'
-    assert [(r["address"], r["port"]) for r in parse.nmap_xml_v1(data.encode())] == [("10.0.0.1", 22), ("10.0.0.2", 22)]
+    # A host's script result is a row of its own after the host's ports (tests/test_nmap_scripts.py).
+    assert [(r["address"], r["port"], r.get("script")) for r in parse.nmap_xml_v1(data.encode())] == [
+        ("10.0.0.1", 22, None), ("10.0.0.1", None, "x"), ("10.0.0.2", 22, None), ("10.0.0.2", None, "x")]
 
 
 def test_a_port_record_out_of_shape_names_its_host_by_its_place_and_quotes_no_address():

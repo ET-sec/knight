@@ -86,7 +86,7 @@ def test_the_checker_names_a_profile_with_a_duplicate(tree):
 def test_the_shipped_profiles_pass():
     mod = load()
     assert errors_of(mod) == []
-    # Forty-seven profiles, each held to the rule: none is skipped for a shape the checker does not read. The ai and
+    # Fifty profiles, each held to the rule: none is skipped for a shape the checker does not read. The ai and
     # mcp lanes' sixteen (garak's fixed-probes and harmful-content, Snyk Agent Scan, mcp-fuzz's authorization,
     # definitions, protocol, audience and origin, mcp-call's call and call_token, canary-plant's plant and remove, and
     # PyRIT's red_teaming, crescendo, pair and suggest) name ATLAS ids under atlas, which the checker reads as well.
@@ -103,7 +103,8 @@ def test_the_shipped_profiles_pass():
     # The parameter finder's names T1595.003, a scan with a word list.
     # re-identify's identify, Ghidra's export and REA's static and unpack (M7) are the profiles of lane re, which read a file and
     # name no technique.
-    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 52
+    # nmap's look scripts are three scout scans.
+    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 55
 
 
 def test_the_checker_and_the_loader_hold_one_pattern_and_one_cap():

@@ -635,7 +635,7 @@ def feasibility(check: Check, kept: list[dict[str, Any]], engagement: str,
     operator = check.client.get("kind") == "operator"
     # The scheduler's order: by rank for the operator, then by index.
     order = sorted(range(len(kept)), key=lambda n: (dispatch._rank(kept[n]) if operator else dispatch.UNRANKED, n))
-    costs: dict[tuple[Any, Any, Any], int] = {}
+    costs: dict[tuple[Any, Any, Any], profile.Profile | None] = {}
     calls = [(records.queue_alias(card, dispatch._key(kept[n])), call_cost(kept[n], costs)) for n in order]
     workers = req.get("workers", dispatch.DEFAULT_WORKERS)
     per_target = req.get("per_target", dispatch.DEFAULT_PER_TARGET)
@@ -752,7 +752,7 @@ def admit(check: Check, kept: list[dict[str, Any]], engagement: str, cap: int,
     `bound`, the approval bound, again inside the insert. Each row keeps its call's approval expiry from `expiries`."""
     req: dict[str, Any] = check.request
     sub_id = secrets.token_hex(16)
-    profiles: dict[tuple[Any, Any, Any], int] = {}
+    profiles: dict[tuple[Any, Any, Any], profile.Profile | None] = {}
     # Only the operator orders calls. A rank another client sends is treated as absent: its row holds none, the
     # scheduler reads none from its document (sched.py), and the admit entry counts the ranks so ignored. The document
     # keeps the rank, which a batch approval matches on.
@@ -795,19 +795,27 @@ def priority_class(call: dict[str, Any], req: dict[str, Any], client: dict[str, 
     return "P3"
 
 
-def call_cost(call: dict[str, Any], seen: dict[tuple[Any, Any, Any], int]) -> int:
-    """The seconds a call is expected to hold a slot: its tool profile's timeout, read through `profile.load` as
-    `estimate.py` reads it; `profile.DEFAULT_TIMEOUT_SECONDS` when the profile does not load; `OSINT_SECONDS` for a
+def call_cost(call: dict[str, Any], seen: dict[tuple[Any, Any, Any], profile.Profile | None]) -> int:
+    """The seconds a call is expected to hold a slot: its tool profile's time limit for its mode at the default
+    rate, read through `profile.load` as `estimate.py` reads it; `profile.DEFAULT_TIMEOUT_SECONDS` when the profile does not load; `OSINT_SECONDS` for a
     lookup."""
     if call.get("lane") == osint.LANE:
         return OSINT_SECONDS
     key = (call.get("lane"), call.get("tool"), call.get("profile") or None)
+    unread = (KeyError, TypeError, ValueError, profile.ProfileError)
     if key not in seen:
         try:
-            seen[key] = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile") or None).timeout_seconds
-        except (KeyError, TypeError, ValueError, profile.ProfileError):
-            seen[key] = profile.DEFAULT_TIMEOUT_SECONDS
-    return seen[key]
+            seen[key] = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile") or None)
+        except unread:
+            seen[key] = None
+    prof = seen[key]
+    if prof is None:
+        return profile.DEFAULT_TIMEOUT_SECONDS
+    try:
+        # At the default rate, since the queue holds no scope. A mode that names no attempts costs the profile's timeout.
+        return prof.time_limit(call.get("inputs") or {}, profile.DEFAULT_RATE)
+    except unread:
+        return profile.DEFAULT_TIMEOUT_SECONDS
 
 
 def _rank(call: dict[str, Any]) -> int | None:

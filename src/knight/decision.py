@@ -340,7 +340,9 @@ def silent_targets(recorded: dict[str, Any]) -> list[str]:
 
     graph, done, sc = recorded.get("graph") or {}, recorded.get("done") or [], recorded.get("scope") or {}
     swept = {j.get("target") for j in done if j.get("lane") == "scout" and j.get("tool") in ("naabu", "nmap")
-             and (j.get("inputs") or {}).get("port_profile", web_1.DEFAULT_PORT_PROFILE) in web_1.SWEEPS}
+             and (j.get("inputs") or {}).get("port_profile", web_1.DEFAULT_PORT_PROFILE) in (*web_1.SWEEPS, "all")
+             # One slice of a sweep left the other slices' ports untried, so it says nothing of the host.
+             and "slice" not in (j.get("inputs") or {})}
     unheard = {n.get("id") for n in graph.get("nodes") or [] if _no_answer(n)}
     answered = {e.get("from") for e in graph.get("edges") or [] if e.get("kind") == "exposes" and e.get("to") not in unheard}
     return sorted(t for t in common._targets(sc)[0] if t in swept and f"host:{t}" not in answered)

@@ -168,10 +168,11 @@ def _input_menu(p: profile.Profile) -> dict[str, Any]:
 # writes a document on the target and deletes it, and PyRIT's attack works toward an objective; at autonomy level
 # autonomous with data_change named, the gate lets a planned exploit call run unsigned
 # (policy/gate_canary_test.rego), so a model never proposes a plant or a remove and never chooses an attack.
-# nuclei's detect profile is scan class and would be offered; it stays off until its findings can be checked.
+# nuclei's detect profile is scan class and would be offered; it stays off until its findings can be checked. So do
+# nmap's look scripts: what they print is the target's own text, and nothing checks what a script claims.
 # Each name is a current catalog entry (tests/test_advisor.py test_every_name_off_the_menu_is_a_catalog_entry and
 # test_every_not_on_menu_name_is_a_catalog_entry).
-NOT_ON_MENU = frozenset({"mcp-call", "canary-plant", "pyrit", "nuclei"})
+NOT_ON_MENU = frozenset({"mcp-call", "canary-plant", "pyrit", "nuclei", "nmap-scripts"})
 # Catalog profiles the advisor never proposes, as (tool, catalog profile) pairs, for a tool whose other profiles stay on
 # the menu. garak's harmful-content asks the model for what it should refuse, and its adaptive profile, once it has a
 # file, writes its own prompts; both are exploit class, which the gate lets run unsigned at autonomy level autonomous,

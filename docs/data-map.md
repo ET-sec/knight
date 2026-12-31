@@ -63,7 +63,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 ### sealed-run-records
 
 - Where: `H/engagements/<engagement>.noindex/runs/<run id>/<stamp>-<tool>-<status>.json`
-- Holds: the call, reasons, argument vector, parsed assets, pages, alerts, replay replies (a proxied replay from the bytes the proxy framed, parsed in the harness by egress_reply_v1, which the record names in reply_parser with reply_parser_sandbox none), injection points (sqlmap payloads included) and discovered paths, and detail that quotes tool output, sealed
+- Holds: the call, reasons, argument vector, parsed assets, what the nmap scripts printed (text of the target, in capped lines), pages, alerts, replay replies (a proxied replay from the bytes the proxy framed, parsed in the harness by egress_reply_v1, which the record names in reply_parser with reply_parser_sandbox none), injection points (sqlmap payloads included) and discovered paths, and detail that quotes tool output, sealed
 - Cap: none
 - Lifetime: destroyed at close with the sealed store
 - Gap: method 5
