@@ -112,7 +112,6 @@ A slice pull request adds its own entry to `merged_slices` at the top of `config
 | `crawler_timeout_minutes` | 15 | `profiles/web/scrapling.fetch.yaml` `timeout_seconds` |
 | `zap_spider_minutes_max` | 10 | `profiles/web/zap.baseline.yaml` `inputs.spider_minutes.max` |
 | `zap_depth_max` | 10 | `profiles/web/zap.baseline.yaml` `inputs.max_depth.max` |
-| `zap_rate_cap` | 10 | `containers/zap/baseline.py` `MAX_RATE` |
 | `zap_timeout_minutes` | 25 | `profiles/web/zap.baseline.yaml` `timeout_seconds` |
 | `zap_tmp_mb` | 512 | `profiles/web/zap.baseline.yaml` `tmp_mb` |
 | `zap_alert_cap` | 5000 | `src/knight/parse.py` `MAX_ALERTS` |
@@ -134,6 +133,7 @@ A slice pull request adds its own entry to `merged_slices` at the top of `config
 | `heartbeat_interval_seconds` | 1 | `src/knight/wire.py` `INTERVAL_SECONDS` |
 | `loss_window_seconds` | 10 | `src/knight/wire.py` `LOSS_WINDOW_SECONDS` |
 | `zap_addons` | eleven | `containers/zap/harden.py` `ADDONS` |
+| `zap_reading_rules` | 56 | `containers/zap/baseline.py` `RULES_ON` |
 | `juice_shop_version` | 20.4.0 | `lab/compose.yaml` |
 | `opa_version` | 1.23.0 | `src/knight/opa.py` `VERSION` |
 | `uv_version` | 0.13.6 | `scripts/pins.py` `UV_VERSION` |

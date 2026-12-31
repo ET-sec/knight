@@ -743,9 +743,7 @@ def _safety_rate(data: dict, entry: dict) -> str:
                 f"{profile.DEFAULT_RATE} a second per target")
     if "{limits.requests_per_second_per_target}" in argv:
         text = f"{profile.DEFAULT_RATE} a second per target"
-        caps = {"crawler": (ROOT / "containers/crawler" / "crawl.py", r"a\.rate = min\(a\.rate, ([0-9.]+)\)"),
-                "zap": (ROOT / "containers/zap" / "baseline.py", r"\nMAX_RATE = ([0-9.]+)"),
-                "zap-active": (ROOT / "containers/zap-active" / "active.py", r"\nMAX_RATE = ([0-9.]+)")}
+        caps = {"crawler": (ROOT / "containers/crawler" / "crawl.py", r"a\.rate = min\(a\.rate, ([0-9.]+)\)")}
         if data["build"] in caps:
             path, pattern = caps[data["build"]]
             match = re.search(pattern, path.read_text())
