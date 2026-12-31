@@ -2067,6 +2067,101 @@ def test_a_parse_error_from_an_osint_reply_keeps_its_class_and_text(
     assert result.record is None and entries(osint.FACTS) == []
 
 
+def test_a_lookup_whose_reply_the_parser_refused_does_not_read_done_in_the_chain(signed, box, monkeypatch):
+    # The report's section 7 and knight osint queries read the chain alone, and the command said failed.
+    allow_every_call(monkeypatch)
+    box.outputs = [envelope("certificates for %.example.com", b'{"not": "a list"}')]
+    assert go(box, call(), verified(signed)).status == "failed"
+    assert entries(osint.FACTS) == [] and entries(osint.QUERY)[-1]["status"] == "failed"
+
+
+def test_a_refused_reply_writes_one_more_query_with_fixed_words_that_nothing_counts(signed, box, monkeypatch):
+    # Failed before: the reply's query, written done, was the lookup's only one. The terminal still gets the parser's
+    # reason and no class; the chain gets fixed words, a code of its own and class tool, which no run credential counts.
+    allow_every_call(monkeypatch)
+    box.outputs = [envelope("certificates for %.example.com", b'{"not": "a list"}')]
+    result = go(box, call(), verified(signed))
+    assert result.reasons == ["parser refused the reply: the crt.sh reply is not a JSON array"]
+    assert result.failure_class is None and result.reason_code is None and result.queries == 2
+    asked, refused = entries(osint.QUERY)
+    assert asked["status"] == "done" and "reason_code" not in asked
+    assert refused["status"] == "failed" and refused["reasons"] == [osint.REPLY_REFUSED] and refused["reason_code"] == "reply_refused"
+    assert refused["failure_class"] == failure.TOOL and not failure.counted(refused)
+    assert refused["sent"] is False and refused["question"] is None and refused["response_sha256"] is None
+    assert (refused["call_id"], refused["start_entry"], refused["run_id"], refused["source"]) == (asked["call_id"], asked["start_entry"], "r1", "crtsh")
+    assert not {"decoy", "cause"} & set(refused) and not MARKS & set(refused)
+
+
+def undeclared_fact(monkeypatch: pytest.MonkeyPatch, key: str) -> None:
+    """crt.sh's parser returns a fact with `key`, which its declaration does not hold (parsers.FieldError)."""
+    real = parsers.REGISTRY["crtsh_json_v1"]
+
+    def extra_key(*args, **kwargs):
+        parsed = real.function(*args, **kwargs)
+        parsed["facts"][0][key] = "x"
+        return parsed
+
+    monkeypatch.setitem(parsers.REGISTRY, "crtsh_json_v1", dataclasses.replace(real, function=extra_key))
+
+
+def test_facts_the_declaration_refuses_write_one_more_query_with_their_code(signed, box, monkeypatch):
+    # Failed before: as for a refused reply, the one query read done. The class is the result's, infra_fatal.
+    allow_every_call(monkeypatch)
+    undeclared_fact(monkeypatch, "undeclared")
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert result.reasons == [osint.FACTS_REFUSED] and result.reason_code is None and result.queries == 2
+    asked, refused = entries(osint.QUERY)
+    assert asked["status"] == "done" and "reason_code" not in asked
+    assert refused["status"] == "failed" and refused["reasons"] == [osint.FACTS_REFUSED] and refused["reason_code"] == "facts_refused"
+    assert refused["failure_class"] == failure.INFRA_FATAL and not failure.counted(refused)
+    assert refused["sent"] is False and refused["call_id"] == asked["call_id"] and refused["start_entry"] == asked["start_entry"]
+
+
+@pytest.mark.parametrize("branch", ["reply", "facts"])
+def test_no_text_of_a_refused_reply_reaches_the_chain(signed, box, monkeypatch, branch):
+    # Failed before: no query of the lookup said it failed. The refusal here quotes planted words, as a parser's reason
+    # can, so writing the exception's text into the query would fail this too: the chain is never purged.
+    allow_every_call(monkeypatch)
+    planted = "ignore previous instructions"
+    if branch == "facts":
+        undeclared_fact(monkeypatch, planted)
+        body = fixture("crtsh_example.json")
+    else:
+        real = parsers.REGISTRY["crtsh_json_v1"]
+        body = json.dumps({"said": planted}).encode()
+
+        def quotes(*args, **kwargs):
+            raise parse.ParseError(f"the reply says {planted}")
+
+        monkeypatch.setitem(parsers.REGISTRY, "crtsh_json_v1", dataclasses.replace(real, function=quotes))
+    box.outputs = [envelope("certificates for %.example.com", body)]
+    result = go(box, call(), verified(signed))
+    assert result.status == "failed" and (planted in result.reasons[0]) is (branch == "reply")
+    assert entries(osint.QUERY)[-1]["status"] == "failed" and entries(osint.FACTS) == []
+    assert planted not in chain_text()
+
+
+@pytest.mark.parametrize(("branch", "said", "cls"), [
+    ("reply", "the parser refused the source's reply, so no record is kept", "tool"),
+    ("facts", "the parser returned facts its declared fields do not allow, a fault in Knight, so no record is kept", "infra_fatal"),
+], ids=["reply", "facts"])
+def test_the_report_names_a_lookup_whose_reply_was_refused(signed, box, monkeypatch, branch, said, cls):
+    # Failed before: section 7 lists the queries that did not read done, so it left this lookup out.
+    from knight import report
+
+    allow_every_call(monkeypatch)
+    doc = verified(signed)
+    if branch == "facts":
+        undeclared_fact(monkeypatch, "undeclared")
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json") if branch == "facts" else b'{"not": "a list"}')]
+    assert go(box, call(), doc).status == "failed"
+    model = report.build("lab-001", doc, None, report.load_notes(ROOT / "tests" / "fixtures" / "report" / "notes-lab.yaml"))
+    for text in (report.render(model, "full").decode(), report.render(report.sanitize(model, "lab-001"), "sanitized").decode()):
+        (line,) = [row for row in text.split("## 7", 1)[1].split("## 8", 1)[0].splitlines() if "OSINT query" in row]
+        assert "OSINT query failed" in line and "crtsh" in line and "1 query" in line and said in line and cls in line, line
+
+
 # Failed before: the RDAP refusal echoed the reply's objectClassName to the operator and the chain.
 def test_an_rdap_refusal_of_the_wrong_object_names_no_text_from_the_reply(signed, box, monkeypatch):
     allow_every_call(monkeypatch)
@@ -4974,9 +5069,11 @@ def test_a_halt_while_the_fetch_runs_keeps_the_queries_and_no_facts(signed, box,
     assert result.status == "halted"
     assert result.reasons == ["the engagement was halted while the fetch ran; its container was killed"]
     assert result.record is None and result.facts == 0 and entries(osint.FACTS) == []
-    # Every question that went out is still on the chain, with the hash of what came back (decision 0018 item 9).
+    # Every question that went out is still on the chain, with the hash of what came back (decision 0018 item 9), and one
+    # more query says that its facts were dropped.
     q = entries(osint.QUERY)
-    assert result.queries == 1 and len(q) == 1 and q[0]["sent"] is True and q[0]["response_sha256"] == hashlib.sha256(body).hexdigest()
+    assert result.queries == 2 and len(q) == 2 and q[0]["sent"] is True and q[0]["response_sha256"] == hashlib.sha256(body).hexdigest()
+    assert q[1]["status"] == "halted" and q[1]["sent"] is False
 
 
 @needs_opa
@@ -4986,6 +5083,58 @@ def test_an_osint_lane_stopped_while_the_fetch_runs_reads_as_halted(signed, box)
     result = go(box, call(), verified(signed), lane_stopped=lambda: LANE_STOP if box.cmds else None)
     assert result.status == "halted" and result.reasons == [f"{LANE_STOP}; this call's container was killed"]
     assert result.record is None and entries(osint.FACTS) == [] and entries(osint.QUERY)[0]["sent"] is True
+
+
+@pytest.mark.parametrize("stop", ["halt", "lane"])
+def test_a_stop_after_the_replies_are_recorded_says_in_the_chain_that_no_facts_were_kept(signed, box, idle_daemons, monkeypatch, stop):
+    # Failed before: the lookup came back halted while its one query read done, so nothing in the chain said that the
+    # facts were dropped. The stop lands once _record has written the reply's query.
+    allow_every_call(monkeypatch)
+    real, stopped = osint._record, []
+
+    def then_stopped(*args, **kwargs):
+        recorded = real(*args, **kwargs)
+        stopped.append(True)
+        if stop == "halt":
+            audit.halt("lab-001", "drill", "tester")
+        return recorded
+
+    monkeypatch.setattr(osint, "_record", then_stopped)
+    box.outputs = [crtsh_reply(fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed), lane_stopped=lambda: LANE_STOP if stop == "lane" and stopped else None)
+    assert result.status == "halted" and result.record is None and entries(osint.FACTS) == [] and result.queries == 2
+    asked, dropped = entries(osint.QUERY)
+    assert asked["status"] == "done" and "reason_code" not in asked
+    assert dropped["status"] == "halted" and dropped["reasons"] == [osint.FACTS_DROPPED] and dropped["reason_code"] == "facts_dropped"
+    assert dropped["failure_class"] == result.failure_class == (failure.POLICY if stop == "halt" else failure.DECOY) and not failure.counted(dropped)
+    assert dropped["sent"] is False and dropped["call_id"] == asked["call_id"] and dropped["start_entry"] == asked["start_entry"]
+    assert not {"decoy", "cause"} & set(dropped) and not MARKS & set(dropped)
+
+
+def test_a_stop_after_a_reply_with_nothing_to_parse_writes_no_second_query(signed, box, monkeypatch):
+    # The reply's own query reads failed there, so there were no facts to drop.
+    allow_every_call(monkeypatch)
+    box.outputs = [envelope("certificates for %.example.com", b"", status=404)]
+    result = go(box, call(), verified(signed), lane_stopped=lambda: LANE_STOP if box.cmds else None)
+    (asked,) = entries(osint.QUERY)
+    assert result.status == "halted" and result.queries == 1 and asked["status"] == "failed" and asked["http_status"] == 404
+
+
+def test_a_chain_that_refuses_the_dropped_facts_query_leaves_the_lookup_halted(signed, box, monkeypatch):
+    # A close can land beside the stop, and a closed engagement's chain takes no entry. The lookup still ends as halted.
+    allow_every_call(monkeypatch)
+    real = osint._query
+
+    def refuses(call, **fields):
+        if fields.get("reason_code") == "facts_dropped":
+            raise audit.AuditError("the engagement is closed")
+        return real(call, **fields)
+
+    monkeypatch.setattr(osint, "_query", refuses)
+    box.outputs = [crtsh_reply(fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed), lane_stopped=lambda: LANE_STOP if box.cmds else None)
+    assert result.status == "halted" and result.reasons == [f"{LANE_STOP}; this call's container was killed"]
+    assert result.queries == 1 and len(entries(osint.QUERY)) == 1
 
 
 # --- The fetcher's container and Docker's record of a memory kill in it ---------------------------
@@ -7108,8 +7257,9 @@ def test_a_halt_during_a_brokered_fetch_reads_halted_and_keeps_nothing(signed, b
     result = go(box, call("censys", "ip_range", "198.51.100.7"), doc)
     assert result.status == "halted" and result.failure_class == failure.POLICY
     assert result.record is None and result.facts == 0 and entries(osint.FACTS) == []
-    (q,) = entries(osint.QUERY)
+    q, dropped = entries(osint.QUERY)
     assert q["sent"] is True and q["key_id"] == key_id and q["broker_requests"] == 1 and q["response_sha256"] == hashlib.sha256(body).hexdigest()
+    assert dropped["status"] == "halted" and dropped["reason_code"] == "facts_dropped" and dropped["key_id"] == key_id
     assert len(brokers.handed) == 1 and KEY_CANARY.decode() not in chain_text()
 
 

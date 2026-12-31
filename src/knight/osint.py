@@ -199,6 +199,13 @@ QUERY, FACTS, STOPPED = "osint_query", record_store.OSINT_FACTS, "osint_source_s
 # The reason of a lookup whose parser returned facts its declaration does not allow (parsers.check_facts). It is fixed
 # text: the field error can quote what the parser wrote, which came from the reply.
 FACTS_REFUSED = "the parser returned facts its declared fields do not allow, a fault in Knight, so no record is kept"
+# What the chain says of a reply the parser refused. The parser's own reason, which can come from the reply, goes to the
+# terminal alone: the chain outlives the shred.
+REPLY_REFUSED = "the parser refused the source's reply, so no record is kept"
+# What the chain says of a lookup whose replies were recorded and never parsed.
+FACTS_DROPPED = "a halt or a lane stop ended the lookup before its replies were parsed, so no record is kept"
+# The reason codes beside those three, each on the one more query that names the lookup's end (_keep_facts, _drop_facts).
+CODE_FACTS_REFUSED, CODE_REPLY_REFUSED, CODE_FACTS_DROPPED = "facts_refused", "reply_refused", "facts_dropped"
 # The bound on one open source intelligence (OSINT) parse. parsers.facts reads
 # bytes a third party sent, so it runs in a forked child under a CPU and an address space limit, and the parent waits
 # for its answer at most OSINT_PARSE_WALL_SECONDS (_bounded_facts). Measured on the Linux build host, 2026-11-09, for 16 MiB (mebibyte)
@@ -1980,6 +1987,8 @@ def _execute(
     if audit.halted(call["engagement"]) or killed:
         result.status, result.failure_class = "halted", failure.DECOY if killed else failure.POLICY
         result.reasons = [f"{killed}; this call's container was killed" if killed else "the engagement was halted while the fetch ran; its container was killed"]
+        if recorded is not None and judged is None:
+            _drop_facts(call, recorded[0], result, call_id=call_id, **after)
         return result
     # Then the memory verdict, as run.execute judges a tool's: a fetcher whose child the memory limit killed can still
     # exit 0 with well-formed replies, so a killed verdict fails the lookup whatever it exited, as the tool's (the class
@@ -2091,12 +2100,27 @@ def _transient(tool: str, status: Any) -> bool:
     return tool in TRANSIENT_SOURCES and type(status) is int and (status == 429 or 500 <= status <= 599)
 
 
+def _drop_facts(call: dict[str, Any], envs: list[dict[str, Any]], result: Result, **after: Any) -> None:
+    """Write one more query, halted, for a lookup a halt or a lane stop ended before its recorded replies were parsed,
+    so their queries, written done, are not all the chain says of it. Nothing when no reply would have been parsed.
+
+    A halt alone refuses no entry; a closed engagement does, and so does a chain that cannot be written. The lookup
+    then still reads halted, with its replies' queries alone. `after` is what _record wrote into each of them."""
+    if not any(e["status"] == 200 and e["body"] is not None for e in envs):
+        return
+    try:
+        _query(call, status="halted", reasons=[FACTS_DROPPED], reason_code=CODE_FACTS_DROPPED, failure_class=result.failure_class, **after)
+    except (audit.AuditError, OSError):
+        return
+    result.queries += 1
+
+
 def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str, Any]], hashes: dict[str, dict[str, Any]], kind: str, selectors: list[str], result: Result, parser: str, **after: Any) -> Result:
     """Parse the replies with `parser`, the name _execute read from the catalog before the fetch, check the facts
     against its declaration and keep them in a sealed record that names it.
 
-    `after` is what _record wrote into every query of the fetch, the lookup's `call_id` among it; a parse the bound
-    refused writes it into its own query too."""
+    `after` is what _record wrote into every query of the fetch, the lookup's `call_id` among it; a parse that
+    was refused writes it into its own query too."""
     engagement = call["engagement"]
     block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
     if not any(e["status"] == 200 and e["body"] is not None for e in envs):
@@ -2127,9 +2151,16 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         result.status = "failed"
         result.reasons = [FACTS_REFUSED]
         result.failure_class = failure.INFRA_FATAL
+        _query(call, status="failed", reasons=[FACTS_REFUSED], reason_code=CODE_FACTS_REFUSED, failure_class=failure.INFRA_FATAL, **after)
+        result.queries += 1
         return result
     except parse.ParseError as exc:
+        # The parser's reason is the terminal's alone, and the result carries no class. The query is class tool, as one
+        # for output of the fetcher that Knight could not read is: the source's answer was no use, nothing counts it,
+        # and the report then names a class.
         result.status, result.reasons = "failed", [f"parser refused the reply: {exc}"]
+        _query(call, status="failed", reasons=[REPLY_REFUSED], reason_code=CODE_REPLY_REFUSED, failure_class=failure.TOOL, **after)
+        result.queries += 1
         return result
     except ParseBoundError as exc:
         # A limit of Knight's on its own parse (_bounded_facts). A reply can cost more than the bound, so a refusal
