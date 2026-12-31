@@ -12,6 +12,7 @@ What every store keeps:
 - A row moves only by `MOVES`: queued to leased (only through `lease`, which stamps the epoch and counts the lease),
   leased back to queued, to started or to any final state, and started to any final state. A final state (done,
   failed, halted, refused, abandoned) never changes, and the move to it drops the call document in the same step.
+  done says that the call ended so; its run record and chain entry say whether it did all it was asked.
 - `requeue_older(epoch)` returns the leased rows of an older epoch to queued, keeping their lease count; a started
   row is left as it is, since its call may have reached its commit.
 - `wait(sub_id, reason)` names why the submission's queued rows wait, such as `behind_submission` until the pump takes

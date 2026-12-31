@@ -10,7 +10,7 @@
 format: knight-second-images/1
 images:
   browser-signin:
-    source_sha256: 233d437c9e463705b077786c302e37a934474723cfb9a86c31bffa849ac5c309
+    source_sha256: 4b212f369faff1eb35163ef3693de7e921c453896f71517466f967fcbe14c261
     beside: browser
     pins:
       Dockerfile: 77fb4eb3ab26baca91d11cf0cefaa66c9935cf945efb89c607fae4cc261c128b

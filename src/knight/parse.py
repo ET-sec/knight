@@ -2159,7 +2159,33 @@ def _har_entry(entry: Any, i: int) -> dict[str, Any]:
     }
 
 
+# The key of a capture's log in which Knight's browser says how far its job got (containers/browser/browse.py TOLD), its
+# keys, and its words for why a step did not run whole.
+HAR_TOLD = "_knight"
+HAR_TOLD_KEYS = ("steps", "steps_run", "why", "pending", "network_changed")
+BROWSE_WHY = ("timeout", "error", "deadline")
+
+
 def playwright_har_v1(data: bytes) -> list[dict[str, Any]]:
+    """The records of playwright_har_summarized_v1 alone."""
+    records: list[dict[str, Any]] = playwright_har_summarized_v1(data)["records"]
+    return records
+
+
+def har_told(block: Any, entries: int) -> dict[str, Any]:
+    """The browser's own block, checked whole: every number a count, no more steps run than asked for, a word for why
+    exactly when fewer ran, and no more requests open or dropped than the capture holds."""
+    if not isinstance(block, dict) or set(block) != set(HAR_TOLD_KEYS):
+        raise ParseError(f"HAR {HAR_TOLD} is not a mapping of {', '.join(HAR_TOLD_KEYS)}")
+    steps, ran, why, pending, dropped = (block[k] for k in HAR_TOLD_KEYS)
+    if any(type(n) is not int or n < 0 for n in (steps, ran, pending, dropped)) or ran > steps or pending + dropped > entries:
+        raise ParseError(f"HAR {HAR_TOLD} holds a count its capture does not allow")
+    if why not in (None, *BROWSE_WHY) or (why is None) is not (ran == steps):
+        raise ParseError(f"HAR {HAR_TOLD} says a stop with no reason, a reason with no stop, or no word the browser writes")
+    return dict(block)
+
+
+def playwright_har_summarized_v1(data: bytes) -> dict[str, Any]:
     """One record per entry of an HTTP Archive (HAR 1.x) a browser wrote while it loaded a page, such as Playwright's.
 
     The capture repeats what the page made the browser send and receive, so every field is taken by name, typed and
@@ -2170,9 +2196,10 @@ def playwright_har_v1(data: bytes) -> list[dict[str, Any]]:
     and the length of each embedded body, and the capture stays in the evidence store. A Location keeps its target
     joined to the request URL without its query or a segment parameter. The status is kept when it is a whole number
     from 100 to 599, any other whole number from -1 to 999 as status_other, and any other status, an absent one
-    included, gives status_unread its fixed word in place of the value (_har_status). The one key starting with an
-    underscore the parser reads is response._failureText, kept as one fixed word of HAR_FAILURES and never as its text
-    (_har_failure). Cookies, query values, fragments, userinfo, serverIPAddress, connection, every other key starting
+    included, gives status_unread its fixed word in place of the value (_har_status). Of the keys starting with an
+    underscore the parser reads two: response._failureText, kept as one fixed word of HAR_FAILURES and never as its text
+    (_har_failure), and the log's HAR_TOLD, in which Knight's browser says how far its job got: the summary, empty for a
+    capture that holds none (parsers.SUMMARIES). Cookies, query values, fragments, userinfo, serverIPAddress, connection, every other key starting
     with an underscore, comment, pages, creator and timings are never read. A wrong type,
     a cap passed or a request URL that is not plain http or https refuses the whole capture, so nothing half-read is
     used.
@@ -2187,7 +2214,8 @@ def playwright_har_v1(data: bytes) -> list[dict[str, Any]]:
     entries = log.get("entries")
     if not isinstance(entries, list) or len(entries) > HAR_ENTRIES:
         raise ParseError(f"HAR entries must be a list of at most {HAR_ENTRIES}")
-    return [_har_entry(entry, i) for i, entry in enumerate(entries)]
+    records = [_har_entry(entry, i) for i, entry in enumerate(entries)]
+    return {"records": records, "summary": har_told(log[HAR_TOLD], len(entries)) if HAR_TOLD in log else {}}
 
 
 WS_CHANNELS = 100  # channels in one capture
@@ -4600,6 +4628,8 @@ def upgrade_v1(data: bytes) -> list[dict[str, Any]]:
 WORKFLOW = "workflow output"
 WORKFLOW_STEP_TYPES = ("sign_in", "open", "click", "fill", "capture")  # containers/browser/browse.py WORKFLOW_TYPES
 WORKFLOW_KEYS = ("workflow", "steps", "requests")
+# The key after them in a record of an image that counts the requests still open when the run ended; an older one lacks it.
+WORKFLOW_PENDING = "pending"
 WORKFLOW_STEP_KEYS = ("step", "type", "ran", "reached")
 WORKFLOW_REQUEST_KEYS = ("step", "method", "path", "status", "relay_answer", "blocked", "request_headers",
                          "response_headers", "request_body", "response_body")
@@ -4649,7 +4679,7 @@ def workflow_v1(data: bytes) -> list[dict[str, Any]]:
     among them.
     """
     doc = _workflow_doc(data)
-    if type(doc) is not dict or tuple(doc) != WORKFLOW_KEYS:
+    if type(doc) is not dict or tuple(doc) not in (WORKFLOW_KEYS, (*WORKFLOW_KEYS, WORKFLOW_PENDING)):
         raise ParseError(f"{WORKFLOW} is not one object of the browser's keys in its order, version 1")
     return _workflow_run(doc)
 
@@ -4687,7 +4717,7 @@ def workflow_variant_v1(data: bytes) -> list[dict[str, Any]]:
                 raise ParseError(f"{WORKFLOW}: skipped is not there exactly when the full run saw its marker after its last step alone and left something to show")
         if run is None and name == "skipped":
             break
-        if type(run) is not dict or tuple(run) != WORKFLOW_RUN_KEYS:
+        if type(run) is not dict or tuple(run) not in (WORKFLOW_RUN_KEYS, (*WORKFLOW_RUN_KEYS, WORKFLOW_PENDING)):
             raise ParseError(f"{WORKFLOW}: {name} does not hold exactly a run's keys in their order")
         status = run["final_status"]
         if status is not None and (type(status) is not int or not 100 <= status <= 599):
@@ -4711,6 +4741,25 @@ def workflow_variant_v1(data: bytes) -> list[dict[str, Any]]:
     if "skipped" in types and types["skipped"] != [*types["full"][:skip - 1], *types["full"][skip:]]:
         raise ParseError(f"{WORKFLOW}: skipped's steps are not the full run's less the one left out")
     return [{"kind": "variant", "skip": skip}, *records]
+
+
+def _workflow_open(runs: list[Any]) -> dict[str, Any]:
+    """How many requests were still open when the runs ended, all told, or nothing when one is of an image that did not count."""
+    counts = [run.get(WORKFLOW_PENDING) for run in runs if run is not None]
+    return {} if None in counts else {WORKFLOW_PENDING: sum(counts)}
+
+
+def workflow_summarized_v1(data: bytes) -> dict[str, Any]:
+    """workflow_v1's records and how many requests the flow left open (parsers.SUMMARIES)."""
+    records = workflow_v1(data)
+    return {"records": records, "summary": _workflow_open([_workflow_doc(data)])}
+
+
+def workflow_variant_summarized_v1(data: bytes) -> dict[str, Any]:
+    """workflow_variant_v1's records and how many requests its runs left open, all told (parsers.SUMMARIES)."""
+    records = workflow_variant_v1(data)
+    doc = _workflow_doc(data)
+    return {"records": records, "summary": _workflow_open([doc[name] for name in WORKFLOW_RUNS])}
 
 
 def _workflow_shows(records: list[dict[str, Any]], skip: Any) -> bool:
@@ -4749,6 +4798,9 @@ def _workflow_run(doc: dict[str, Any]) -> list[dict[str, Any]]:
     requests = doc["requests"]
     if type(requests) is not list or len(requests) > MAX_WORKFLOW_REQUESTS:
         raise ParseError(f"{WORKFLOW}: requests is not a list of at most {MAX_WORKFLOW_REQUESTS}")
+    pending = doc.get(WORKFLOW_PENDING, 0)
+    if type(pending) is not int or not 0 <= pending <= len(requests):
+        raise ParseError(f"{WORKFLOW}: {WORKFLOW_PENDING} is not a count of its requests")
     return steps + [_workflow_request(request, n, began) for n, request in enumerate(requests, 1)]
 
 

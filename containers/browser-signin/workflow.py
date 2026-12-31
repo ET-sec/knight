@@ -474,7 +474,9 @@ class Flow(browse.Job):
                     if answer is not None and not _answered_by_relay(answer):
                         self.reached = True
                 elif step["type"] == "click":
+                    before = dict(self.waiting)
                     self.page.get_by_role(step["role"], name=step["name"], exact=True).click(timeout=ms)
+                    self.await_answers(before)
                 elif step["type"] == "fill":
                     self.page.get_by_role(step["role"], name=step["name"], exact=True).fill(step["value"], timeout=ms)
                 else:
@@ -483,6 +485,9 @@ class Flow(browse.Job):
                 summary["failed_step"] = {"step": n, "error": type(exc).__name__}
                 break
             summary["steps_run"] += 1
+        if self.reached:
+            self.await_answers({})
+        self.still_open = len(self.waiting)
         if self.marker is not None and summary["steps_run"] == len(steps):
             self.settle()
             self.marker_seen = self.marker_came()
@@ -515,7 +520,10 @@ class Flow(browse.Job):
             out_steps.append({"step": n, "type": step["type"], "ran": n <= ran,
                               "reached": n <= ran and self.step_reached.get(n, False)})
         out_steps[-1]["marker_seen"] = self.marker_seen
-        return {"workflow": 1, "steps": out_steps, "requests": requests}
+        # The capture gives a reply its status when its head comes, so the job's own count stands where it is more.
+        replies = [entry.get("response") or {} for entry in data["log"]["entries"]]
+        unanswered = sum(1 for r in replies if r.get("status", NO_ANSWER) == NO_ANSWER and "_failureText" not in r)
+        return {"workflow": 1, "steps": out_steps, "requests": requests, "pending": min(max(unanswered, self.still_open), len(requests))}
 
     def _body(self, body: bytes | None) -> dict[str, Any]:
         return {"hmac_sha256": None if body is None else keyed(self.key, body), "bytes": None if body is None else len(body)}

@@ -108,6 +108,11 @@ from knight.parse import (
     API_METHODS,
     API_STOPPED,
     CRAWL_STOPPED,
+    BROWSE_WHY,
+    har_told,
+    playwright_har_summarized_v1,
+    workflow_summarized_v1,
+    workflow_variant_summarized_v1,
     scrapling_crawl_summarized_v1,
     api_map_summarized_v1,
     zap_summarized_v1,
@@ -1299,6 +1304,15 @@ SUMMARIES: dict[str, tuple[Callable[[bytes], dict[str, Any]], dict[str, Field]]]
     # The disguised crawl's stop, handed on the same way (a Low): its word of parse.STEALTH_STOPPED.
     "stealth_crawl_v1": (stealth_crawl_summarized_v1,
                          {"stopped": BOOL, "reason": _words(STEALTH_STOPPED), "done": INT, "listed": INT}),
+    # A browser capture's says how far its steps got, and is empty for a capture of any other browser, so a browse that
+    # stopped halfway keeps what it has and is never told as whole (run.browse_note, report._browse_cut).
+    "playwright_har_v1": (playwright_har_summarized_v1,
+                          {"steps": Field("int", optional=True), "steps_run": Field("int", optional=True),
+                           "why": _words(BROWSE_WHY, optional=True), "pending": Field("int", optional=True),
+                           "network_changed": Field("int", optional=True)}),
+    # A signed-in flow's says how many requests were still open when it ended, and is empty for an older image's record.
+    "workflow_v1": (workflow_summarized_v1, {"pending": Field("int", optional=True)}),
+    "workflow_variant_v1": (workflow_variant_summarized_v1, {"pending": Field("int", optional=True)}),
 }
 # The stop words each summary's reason is held to, by parser.
 SUMMARY_WORDS = {"api_map_v1": API_STOPPED, "stealth_crawl_v1": STEALTH_STOPPED}
@@ -1379,6 +1393,14 @@ def check_summary(name: str, summary: object, records: list[dict[str, Any]]) -> 
             raise ParseError(f"{name} summary says fewer than no records left")
         if summary and summary["passive_whole"] is not (summary.get("passive_left") == 0):
             raise ParseError(f"{name} summary calls a passive scan whole with records left or no count, or not whole with none left")
+        return
+    if name == "playwright_har_v1":
+        if summary:
+            har_told(summary, len(records))
+        return
+    if name in ("workflow_v1", "workflow_variant_v1"):
+        if not 0 <= summary.get("pending", 0) <= sum(r["kind"] == "request" for r in records):
+            raise ParseError(f"{name} summary counts more requests open than the record holds, or fewer than none")
         return
     if summary["reason"] not in (None, *SUMMARY_WORDS.get(name, ())):
         raise FieldError(f"{name} summary field 'reason' is no word its tool writes")

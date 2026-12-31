@@ -1857,3 +1857,16 @@ def test_knight_ci_exits_1_on_a_verified_finding_of_another_lane_and_leaves_no_s
     # The document it did not write held the lane as one fail result at error.
     (counted,) = [r for r in made["doc"]["runs"][0]["results"] if r["ruleId"] == "knight/other_lane_findings"]
     assert (counted["kind"], counted["level"], counted["properties"]["lane"], counted["properties"]["verified"]) == ("fail", "error", "mcp", 10)
+
+
+def test_a_call_that_stopped_halfway_makes_the_job_not_whole_and_its_line_says_partial():
+    # It counted as done before, so a job of one half browse ended at exit 0 as a clean scan.
+    from knight import ci as job
+
+    call = {"lane": "web", "tool": "playwright", "target": "app.example.test"}
+    half, whole = run.Result("done", dict(call), partial={"step": 3, "of": 5}), run.Result("done", dict(call))
+    assert job.unfinished([half, whole], []) == ["1 call was partial: it stopped halfway or did not say how far it got, so the scan is not whole"]
+    assert job.unfinished([whole], [half]) == ["1 call was partial as a replay: it stopped halfway or did not say how far it got, so the scan is not whole"]
+    assert job.unfinished([whole], []) == []
+    assert " partial  web/playwright app.example.test " in job.result_line(1, half, ("app.example.test",))
+    assert " done     web/playwright app.example.test " in job.result_line(1, whole, ("app.example.test",))

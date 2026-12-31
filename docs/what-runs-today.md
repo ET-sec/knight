@@ -118,7 +118,7 @@ To scan the lab once it is up, run the call in [examples/calls/lab-scan.json](..
 knight run --scope ~/knight-lab/lab.yaml --pub ~/knight-lab/operator.pub --call examples/calls/lab-scan.json
 ```
 
-For many calls at once, put them in a JSON array or JSON Lines file and pass `--calls calls.jsonl --workers 4 --per-target 1`; each line prints its outcome, and the exit code is 3 when a call was halted, else 4 when a worker of the dispatcher died, else 2 when one was refused, else 1 when one failed, else 0.
+For many calls at once, put them in a JSON array or JSON Lines file and pass `--calls calls.jsonl --workers 4 --per-target 1`; each line prints its outcome, and the exit code is 3 when a call was halted, else 4 when a worker of the dispatcher died, else 2 when one was refused, else 1 when one failed or ended before its last step, else 0.
 
 It prints `done`, the evidence hash, the number of port records and the run record path under `~/.knight` (or `$KNIGHT_HOME`). `knight assets lab-001 r1` then prints the inventory, read only from records the engagement's audit chain names:
 

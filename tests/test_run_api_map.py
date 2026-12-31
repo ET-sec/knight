@@ -251,6 +251,22 @@ def test_a_call_given_the_commands_reader_passes_the_real_gate_and_its_record_co
     assert len(asked) == 1
 
 
+@needs_opa
+@pytest.mark.parametrize("given", [{}, {"inputs": None}], ids=["no inputs", "null inputs"])
+def test_a_map_called_with_no_inputs_is_recorded_as_any_other(home, verified, monkeypatch, given):
+    # Its scheme and port have defaults. The mapper ran, and the call then raised with no record and no entry of its end.
+    sealed.key(ENGAGEMENT)
+    crawl([page("/", "/main.js")], egress_port=80)
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={TARGET: "172.18.0.2"}))
+    fake.answers["api-map.static"] = static_map
+    call = {k: v for k, v in MAP.items() if k != "inputs"} | given
+    reader = run.replay_reader([dict(call)], ENGAGEMENT)  # as knight run unlocks it, once, before the first call
+    result = run.execute(call, verified[0], verified[2], reader=reader)
+    assert len(fake.runs) >= 1 and result.status == "done" and [c["path_template"] for c in result.api_endpoints] == ["/rest/products/search"], result.reasons
+    assert [e["data"]["status"] for e in records.chain(ENGAGEMENT) if e.get("kind") == "call" and e["data"].get("tool") == "api-map"] == ["done"]
+
+
 def test_the_advisor_menu_offers_the_static_map_and_never_the_browser_map():
     """The gate refuses the browser map while the catalog holds it back (proposed_profiles), so the menu leaves it out, and
     offers the static map with its port and scheme."""
