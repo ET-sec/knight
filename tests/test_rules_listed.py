@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import copy
 import importlib
+import itertools
+import json
 from typing import Any
 
 import pytest
@@ -43,6 +45,10 @@ def asked(got: dict) -> list[dict]:
     return [c for c in got["candidates"] if c["rule"] in ASKED]
 
 
+def policies(got: dict) -> set[str]:
+    return {c["inputs"]["policy"] for c in asked(got) if c["rule"] == "web.zap-active"}
+
+
 def rules_of(got: dict) -> set[str]:
     return {c["rule"] for c in asked(got)}
 
@@ -57,7 +63,9 @@ def mark(*targets: str, word: str = "staging") -> list[dict]:
 def test_a_crawled_origin_gets_zaps_active_scan_and_at_a_staging_target_the_three_that_need_one():
     assert rules_of(ranked([service()])) == set()
     assert rules_of(ranked(NODES, [CRAWLED])) == {"web.zap-active"}
-    got = {c["rule"]: (c["tool"], c["profile"], c["inputs"], c["key"]) for c in asked(ranked(NODES, [CRAWLED], environments=STAGING))}
+    every = asked(ranked(NODES, [CRAWLED], environments=STAGING))
+    assert {(c["inputs"]["policy"], c["key"]) for c in every if c["tool"] == "zap"} == {(p, f"web/zap/http/{TARGET}/active/{PORT}/{p}") for p in module().POLICIES}
+    got = {c["rule"]: (c["tool"], c["profile"], c["inputs"], c["key"]) for c in every if c["tool"] != "zap"}
     where = {"scheme": "http", "port": PORT}
     assert got == {
         "web.zap-active": ("zap", "active", {**where, "policy": "lab-1"}, f"web/zap/http/{TARGET}/active/{PORT}"),
@@ -76,22 +84,27 @@ def test_a_scan_that_finished_is_not_asked_for_again_and_one_that_failed_twice_s
     lists = {"environments": STAGING, "api_definitions": [ENTRY]}
     before = ranked(NODES, [CRAWLED], **lists)
     assert rules_of(before) == ASKED
-    (one,) = [c for c in asked(before) if c["rule"] == rule]
-    assert rules_of(ranked(NODES, [CRAWLED, done_as(one)], **lists)) == ASKED - {rule}
-    failed = {**done_as(one), "failures": 2, "causes": ["tool_exit"]}
-    got = ranked(NODES, [CRAWLED], [failed], **lists)
+    its = [c for c in asked(before) if c["rule"] == rule]
+    assert len(its) == ({"web.zap-active": len(module().POLICIES), "web.zap-api": len(module().API_POLICIES)}.get(rule, 1))
+    assert rules_of(ranked(NODES, [CRAWLED, *map(done_as, its)], **lists)) == ASKED - {rule}
+    # One finished policy stops no other.
+    left = asked(ranked(NODES, [CRAWLED, *map(done_as, its[1:])], **lists))
+    assert {c["rule"] for c in left} == ASKED and [c["key"] for c in left if c["rule"] == rule] == [its[0]["key"]]
+    failed = [{**done_as(c), "failures": 2, "causes": ["tool_exit"]} for c in its]
+    got = ranked(NODES, [CRAWLED], failed, **lists)
     assert rules_of(got) == ASKED - {rule} and "failed 2 times (tool_exit)" in notes(got)
 
 
 def test_a_call_that_left_an_input_out_ran_at_the_profiles_default():
     """So a person's plain active scan counts, and a callback scan or a read-only API scan is no run of another word."""
     ran = job("web", "zap", "active", {"port": PORT})
-    assert rules_of(ranked(NODES, [CRAWLED, ran])) == set()
+    assert policies(ranked(NODES, [CRAWLED, ran])) == set(module().POLICIES) - {"lab-1"}
     assert rules_of(ranked(NODES, [CRAWLED, job("web", "zap", "active", {"port": PORT, "policy": "lab-oast-1", "oast": 1})])) == {"web.zap-active"}
+    assert "lab-1" in policies(ranked(NODES, [CRAWLED, job("web", "zap", "active", {"port": PORT, "policy": "lab-oast-1", "oast": 1})]))
     entry = {**ENTRY, "methods": ["read", "write"]}
     left = asked(ranked((), [job("web", "zap", "api", {"port": PORT, "definition": SHA})], api_definitions=[entry]))
-    assert [c["inputs"]["methods"] for c in left] == ["write"]
-    for (tool, name), words in ((("zap", "active"), ("scheme", "port", "policy")), (("zap", "api"), ("scheme", "port", "methods", "values")), (("smugglex", "scan"), ("scheme", "port")),
+    assert {(c["inputs"]["methods"], c["inputs"]["policy"]) for c in left} == set(itertools.product(("read", "write"), module().API_POLICIES)) - {("read", "lab-1")}
+    for (tool, name), words in ((("zap", "active"), ("scheme", "port", "policy")), (("zap", "api"), ("scheme", "port", "methods", "values", "policy")), (("smugglex", "scan"), ("scheme", "port")),
                                 (("web-cache-vulnerability-scanner", "scan"), ("scheme", "port")), (("param-finder", "guess"), ("scheme", "port"))):
         inputs = profile.load("web", tool, catalog_profile=name).data["inputs"]
         assert {w: inputs[w]["default"] for w in words} == {w: module().DEFAULTS[w] for w in words}, tool
@@ -105,6 +118,47 @@ def test_each_attack_is_one_its_profile_takes_in_each_scheme_it_names_and_the_we
         for scheme in row.schemes:
             prof.values({"scheme": scheme, "port": PORT, **dict(row.inputs)})
             assert f"web/{row.tool}/{scheme}" in cost
+
+
+def test_the_policies_are_every_plain_one_of_the_profile():
+    def words(name):
+        return profile.load("web", "zap", catalog_profile=name).data["inputs"]["policy"]["values"]
+    assert set(module().POLICIES) == set(words("active")) - {"lab-oast-1"} and set(module().API_POLICIES) == set(words("api"))
+
+
+def test_each_question_says_what_its_policy_sends_and_the_gravest_in_capitals():
+    """A person signs the question and cannot sign for a name alone, so a policy added without its words is red."""
+    said = module().SENDS
+    assert set(said) == {*module().POLICIES, *module().API_POLICIES} and len(set(said.values())) == len(said)
+    got = [c for c in asked(ranked(NODES, [CRAWLED], api_definitions=[ENTRY])) if c["tool"] == "zap"]
+    assert {(c["profile"], c["inputs"]["policy"]) for c in got} == {*(("active", p) for p in module().POLICIES), *(("api", p) for p in module().API_POLICIES)}
+    assert all(said[c["inputs"]["policy"]] in c["why"] for c in got)
+    for policy, words in {"lab-1": "CHANGE OR DELETE EVERY ROW OF A TABLE", "crash": "CAN STOP A WEAK PROGRAM", "methods": "MOVE OR LOCK THE PAGE ITSELF", "xss": "STAYS",
+                          "sql-time": "HOLDS A CONNECTION", "remote-file": "www.google.com"}.items():
+        assert {p for p, text in said.items() if words in text} >= {policy}, policy
+
+
+def test_the_attacks_rank_after_every_quicker_job_and_before_the_slow_ones():
+    """Outside the lab the first attack uses knight-net up, so a scan that attacks nothing must not stand behind it."""
+    got = ranked(NODES, [CRAWLED], environments=STAGING, api_definitions=[ENTRY])["candidates"]
+    place = [1 if c["rule"] in ASKED else 2 if c["rule"].startswith("scout.look") or c["rule"] == "scout.every-port" else 0 for c in got]
+    assert place == sorted(place) and {0, 1} <= set(place) and [c["rank"] for c in got] == list(range(1, len(got) + 1))
+
+
+def test_outside_the_lab_a_plan_with_attacks_says_that_one_uses_the_network_up():
+    away = "shop.example.com"
+    nodes, done = json.loads(json.dumps([NODES, [CRAWLED]]).replace(TARGET, away))
+    got = ranked(nodes, done, targets=[away])
+    assert rules_of(got) == {"web.zap-active"} and [s["entry"] for s in got["skipped"] if "uses knight-net up" in s["why"]] == [away]
+    assert "uses knight-net up" not in notes(ranked(NODES, [CRAWLED]))
+    assert "uses knight-net up" not in notes(ranked_by(nodes, done, targets=[away]))
+
+
+def test_every_question_of_one_target_stands_in_one_plan():
+    """None waits behind sixteen that nobody signs."""
+    entry = {**ENTRY, "methods": ["read", "write", "destructive"]}
+    got = ranked(NODES, [CRAWLED], environments=STAGING, api_definitions=[entry])
+    assert len(asked(got)) == len(module().POLICIES) + 3 * len(module().API_POLICIES) + 3 and "wait for the next plan" not in notes(got)
 
 
 # --- they are questions -----------------------------------------------------------------------------------------
@@ -133,13 +187,14 @@ def test_without_knight_net_none_is_planned_and_a_note_stands_only_where_the_sig
 def test_each_word_of_a_listed_definition_is_asked_for_once():
     got = asked(ranked(api_definitions=[{**ENTRY, "methods": ["write", "read"], "values": ["examples"]}]))
     where = {"scheme": "http", "port": PORT, "definition": SHA, "values": "examples"}
-    assert [(c["rule"], c["inputs"], c["key"]) for c in got] == [("web.zap-api", {**where, "methods": w}, f"web/zap/http/{TARGET}/api/{PORT}/shop-api/{w}") for w in ("read", "write")]
+    assert [(c["rule"], c["inputs"], c["key"]) for c in got] == [("web.zap-api", {**where, "methods": w, "policy": p}, f"web/zap/http/{TARGET}/api/{PORT}/shop-api/{w}/{p}")
+                                                               for w, p in sorted(itertools.product(("read", "write"), module().API_POLICIES))]
     assert all("knight input add" in c["why"] for c in got)
 
 
 def test_a_scan_that_deletes_is_asked_for_at_a_staging_target_alone():
     entry = {**ENTRY, "methods": ["read", "destructive"]}
-    assert [c["inputs"]["methods"] for c in asked(ranked(api_definitions=[entry]))] == ["read"]
+    assert {c["inputs"]["methods"] for c in asked(ranked(api_definitions=[entry]))} == {"read"}
     assert {c["inputs"]["methods"] for c in asked(ranked(api_definitions=[entry], environments=STAGING))} == {"read", "destructive"}
 
 
@@ -147,15 +202,15 @@ def test_a_scan_that_deletes_is_asked_for_at_a_staging_target_alone():
 def test_an_entry_the_harness_could_not_tell_from_another_plans_none_and_says_so(more):
     got = ranked(api_definitions=[ENTRY, {**ENTRY, **more}])
     assert asked(got) == [] and "beside another entry of the same id or the same definition" in notes(got)
-    assert len(asked(ranked(api_definitions=[ENTRY, {**ENTRY, "id": "other", "sha256": "cd" * 32}]))) == 2
+    assert len(asked(ranked(api_definitions=[ENTRY, {**ENTRY, "id": "other", "sha256": "cd" * 32}]))) == 2 * len(module().API_POLICIES)
 
 
 def test_a_person_s_scan_that_named_no_port_ran_on_port_80_and_counts():
     at_80 = [service(80), *app(80)]
     assert rules_of(ranked(at_80, [CRAWLED])) == {"web.zap-active"}
-    assert rules_of(ranked(at_80, [CRAWLED, job("web", "zap", "active", {})])) == set()
+    assert policies(ranked(at_80, [CRAWLED, job("web", "zap", "active", {})])) == set(module().POLICIES) - {"lab-1"}
     twice = [{**job("web", "zap", "active", {}), "failures": 2, "causes": ["tool_exit"]}]
-    assert rules_of(ranked(at_80, [CRAWLED], twice)) == set()
+    assert policies(ranked(at_80, [CRAWLED], twice)) == set(module().POLICIES) - {"lab-1"}
 
 
 def test_an_entry_in_another_spelling_or_for_an_ipv6_address_plans_none_and_says_so():
@@ -261,7 +316,7 @@ def test_the_real_gate_asks_for_a_signature_for_every_one_of_them(home, tmp_path
     path = signed(tmp_path, keys, web_daemon="knight-net", autonomy=autonomy, environments=STAGING, api_definitions=[{**ENTRY, "methods": ["read", "write", "destructive"]}])
     doc = plan.make("lab-001", path, keys[1], rules="all-1")
     waiting = doc["recorded"]["gate_preflight"]["needs_signature"]
-    assert rules_of(doc) == ASKED and len(asked(doc)) == 7
+    assert rules_of(doc) == ASKED and len(asked(doc)) == len(module().POLICIES) + 3 * len(module().API_POLICIES) + 3
     assert {c["rank"] for c in asked(doc)} == set(waiting)
     assert plan.check(doc, keys[1]) == [] and plan.against_chain(doc)["problems"] == []
 

@@ -4,9 +4,9 @@ Each rule here plans a question: the catalog classes its profile exploit with da
 signed-only, so no autonomy level, standing approval or allowed effect of the scope starts it, and the job stands in the plan
 until a person signs it.
 
-- `web.zap-active`: ZAP's active scanner on each origin a finished crawl gave pages for.
+- `web.zap-active`: ZAP's active scanner on each origin a finished crawl gave pages for, one job for each of its plain policies.
 - `web.zap-api`: the same scanner on each API definition the scope lists for the target under `api_definitions`, one job for each
-  word of its methods.
+  word of its methods and each policy the API scan takes.
 - `web.request-smuggling`, `web.cache-poisoning` and `web.hidden-parameters`: smugglex, the web cache vulnerability scanner and
   Knight's parameter finder, on a crawled origin of a target the scope marks staging. The finder asks about the page `/` alone,
   since another page's path is the target's own text and no such text reaches a job.
@@ -25,6 +25,7 @@ table to the catalog. Pure: no clock, no files, no network.
 
 from __future__ import annotations
 
+import itertools
 import ipaddress
 import re
 from typing import Any, NamedTuple
@@ -84,14 +85,38 @@ class Attack(NamedTuple):
     why: str
 
 
+# The plain scan policies of ZAP's active profile, one family of its attack rules each. The callback policy needs a listener.
+POLICIES = ("lab-1", "look-paths", "look-replies", "files", "xss", "code", "query", "known-holes", "requests", "sql-time", "crash", "remote-file", "methods")
+# The API scan takes the policies that test a value of a request.
+API_POLICIES = ("lab-1", "files", "xss", "code", "query", "requests", "sql-time", "crash", "remote-file")
+# What each policy sends, and in capitals what it can do to a weak target, said in the question itself, since nobody can sign for a
+# name alone (docs/tools/web.md has each family in full).
+_AGREE = ": agree on it with the owner of the target before you sign"
+SENDS = {
+    "lab-1": "SQL injection text in each value. ONE REQUEST CAN CHANGE OR DELETE EVERY ROW OF A TABLE, where a page joins the value into a statement that writes" + _AGREE,
+    "look-paths": "requests for known addresses that should not answer, such as .git, .env and backup copies",
+    "look-replies": "a known page's request again in other ways, and compares the replies",
+    "files": "file names in each value, to make the server hand out a file or its own source",
+    "xss": "script text in each value. WHAT ITS STORED CHECK WRITES STAYS in the application",
+    "code": "code and shell commands in each value, to have the server run them, some with a wait of fifteen seconds",
+    "query": "MongoDB operators and broken XPath in each value",
+    "known-holes": "the known attacks on Shellshock, PHP-CGI, Spring4Shell and React2Shell, three of them by POST too, and tries Heartbleed on the port",
+    "requests": "requests with a part changed, such as a form's POST as GET, a split header or a redirect elsewhere; the active scan also asks for a cloud's metadata address",
+    "sql-time": "database waits of fifteen seconds. EACH HOLDS A CONNECTION OF THE TARGET'S DATABASE",
+    "crash": "values meant to break a program that does not check them. IT CAN STOP A WEAK PROGRAM" + _AGREE,
+    "remote-file": "the address of a page of www.google.com in each value. A weak target fetches that page, so Google sees a request from it",
+    "methods": "the methods the server says it takes, PUT, PATCH and WebDAV's among them. IT CAN WRITE A FILE THAT STAYS, AND CHANGE, MOVE OR LOCK THE PAGE ITSELF" + _AGREE,
+}
 ATTACKS = (
-    Attack("web.zap-active", "zap", "active", ("http", "https"), (("policy", "lab-1"),), False,
-           "ZAP's active scan sends SQL injection attempts to each query string its own spider finds; name a path it cannot find in seeds"),
+    *(Attack("web.zap-active", "zap", "active", ("http", "https"), (("policy", p),), False,
+             f"ZAP's active scan with policy {p} works on what its own spider finds (name a path it cannot find in seeds). It sends {SENDS[p]}") for p in POLICIES),
     Attack("web.request-smuggling", "smugglex", "scan", ("http",), (), True, "smugglex sends requests a front end and the server behind it may read apart"),
     Attack("web.cache-poisoning", "web-cache-vulnerability-scanner", "scan", ("http",), (), True, "the cache scanner tries to have a cache keep a reply it changed"),
     Attack("web.hidden-parameters", "param-finder", "guess", ("http",), (("page", "/"),), True, "the parameter finder asks the page / about 6,453 parameter names no link shows"),
 )
 API_RULE = "web.zap-api"
+# Every rule of this module: each of its jobs is an attack that waits for a signature.
+RULES = frozenset(a.rule for a in ATTACKS) | {API_RULE}
 METHODS, VALUES, DESTRUCTIVE = ("read", "write", "destructive"), ("fixed", "examples"), "destructive"
 ENTRY_ID, SHA256 = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}"), re.compile(r"[0-9a-f]{64}")
 
@@ -191,13 +216,13 @@ def attacks(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any]]
             inputs = {"scheme": scheme, "port": port, **dict(row.inputs)}
             if scheme not in row.schemes or (row.staging and not there) or _ran(done, target, row.tool, row.profile, inputs):
                 continue
-            jobs.append({"rule": row.rule, "lane": "web", "tool": row.tool, "profile": row.profile, "mode": scheme, "inputs": inputs, "suffix": f"/{row.profile}/{port}",
+            jobs.append({"rule": row.rule, "lane": "web", "tool": row.tool, "profile": row.profile, "mode": scheme, "inputs": inputs, "suffix": f"/{row.profile}/{port}" + (f"/{inputs['policy']}" if "policy" in inputs else ""),
                          "why": f"port {port}: a crawl of the origin has finished; {row.why}"})
     return jobs, notes
 
 
 def definitions(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any]]) -> Jobs:
-    """Rule web.zap-api for one target: one scan for each word of the methods of each definition the scope lists for it."""
+    """Rule web.zap-api for one target: one scan for each policy and each word of the methods of each definition the scope lists for it."""
     lists = _lists(nodes)
     every = _rows(lists.get("api_definitions"))
     if any(isinstance(e.get("target"), str) and e["target"] != target and common._matches_one(target, e["target"]) for e in every):
@@ -218,12 +243,12 @@ def definitions(target: str, done: list[dict[str, Any]], nodes: list[dict[str, A
             continue
         words = [w for w in METHODS if w in _texts(entry.get("methods")) and (w != DESTRUCTIVE or staging(target, lists))]
         values = next((v for v in VALUES if v in _texts(entry.get("values"))), None)
-        for word in words if values is not None else ():
-            inputs = {"scheme": entry["scheme"], "port": entry["port"], "definition": entry["sha256"], "methods": word, "values": values}
+        for word, policy in itertools.product(words if values is not None else (), API_POLICIES):
+            inputs = {"scheme": entry["scheme"], "port": entry["port"], "definition": entry["sha256"], "methods": word, "values": values, "policy": policy}
             if not _ran(done, target, "zap", "api", inputs):
-                jobs.append({"rule": API_RULE, "lane": "web", "tool": "zap", "profile": "api", "mode": entry["scheme"], "inputs": inputs, "suffix": f"/api/{entry['port']}/{entry['id']}/{word}",
-                             "why": f"the signed scope lists the API definition {entry['id']} and allows {word} requests, and no such scan of it has finished; "
-                             "add its file with knight input add before you sign"})
+                jobs.append({"rule": API_RULE, "lane": "web", "tool": "zap", "profile": "api", "mode": entry["scheme"], "inputs": inputs, "suffix": f"/api/{entry['port']}/{entry['id']}/{word}/{policy}",
+                             "why": f"the signed scope lists the API definition {entry['id']} and allows {word} requests, and no such scan of it with policy {policy} has finished. "
+                             f"It sends {SENDS[policy]}. Add the definition's file with knight input add before you sign"})
     return jobs, notes
 
 
