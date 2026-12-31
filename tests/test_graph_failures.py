@@ -11,6 +11,7 @@ every call.
 import copy
 
 import pytest
+import sealed
 from opabin import needs_opa
 from test_plan import GARAK_ENDPOINT, TARGET, home, keys, scan, signed, sweep  # noqa: F401 - fixtures
 
@@ -264,6 +265,7 @@ def test_no_other_sets_plan_holds_the_list_or_moves_with_it(home, tmp_path, keys
 
 
 def test_the_list_holds_a_job_whatever_ended_its_call_and_each_job_once(home):
+    sealed.key("lab-001")
     for n, cause in enumerate(("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness", "egress_proxy")):
         failed_call("web", "scrapling", f"r{n}", failure=cause, inputs={**CRAWL_INPUTS, "port": 3000 + n}, profile="fetch")
         failed_call("web", "scrapling", f"s{n}", failure=cause, inputs={**CRAWL_INPUTS, "port": 3000 + n}, profile="fetch")
@@ -275,6 +277,7 @@ def test_the_list_holds_a_job_whatever_ended_its_call_and_each_job_once(home):
 
 
 def test_a_refused_or_halted_call_counts_when_a_plan_named_it_and_one_that_names_no_job_is_passed_over(home):
+    sealed.key("lab-001")
     ended("refused", "r1", named=True)
     ended("halted", "r2", named=True, inputs={**CRAWL_INPUTS, "port": 3001})
     ended("refused", "r3", named=False, inputs={**CRAWL_INPUTS, "port": 3002})
@@ -286,6 +289,7 @@ def test_a_refused_or_halted_call_counts_when_a_plan_named_it_and_one_that_names
 
 
 def test_a_record_that_does_not_check_out_is_refused_as_the_graph_refuses_it(home):
+    sealed.key("lab-001")
     result = failed_call("web", "scrapling", "r1", failure="knight_timeout", inputs=CRAWL_INPUTS, profile="fetch")
     del result
     (record,) = [p for p in records.run_dir("lab-001", "r1").iterdir() if p.is_file()]
