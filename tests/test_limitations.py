@@ -4831,7 +4831,7 @@ def test_limitations_says_which_tools_may_swap_and_what_a_crash_leaves():
     from knight import container
 
     lost, kept = effect.split("Every other tool", 1)
-    assert set(re.findall(r"`([a-z-]+[.][a-z_-]+)`", lost)) == container.NO_SWAP
+    assert set(re.findall(r"`([a-z-]+[.][a-z0-9_-]+)`", lost)) == container.NO_SWAP
     heavy = set()
     for path in (ROOT / "profiles").rglob("*.yaml"):
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -4840,7 +4840,7 @@ def test_limitations_says_which_tools_may_swap_and_what_a_crash_leaves():
         fed = "when" not in data.get("model_pipe", {"when": ""}) or data.get("credential_delivery") == "stdin"
         if int(size[:-1]) * {"m": 1, "g": 1024}[size[-1]] > 256 and not fed and data["id"] not in container.NO_SWAP:
             heavy.add(data["id"])
-    assert "naabu.port_discovery" in heavy and set(re.findall(r"`([a-z-]+[.][a-z_-]+)`", kept)) == heavy
+    assert "naabu.port_discovery" in heavy and set(re.findall(r"`([a-z-]+[.][a-z0-9_-]+)`", kept)) == heavy
     assert "measured" in closed
 
 
@@ -7448,7 +7448,8 @@ def test_the_change_log_row_and_the_web_page_name_every_profile_that_writes_a_ch
 
     said = {"replay": "`replay.{}`", "zap": "ZAP's {}", "smugglex": "smugglex's {}", "mcp-call": "mcp-call's {}",
             "web-cache-vulnerability-scanner": "the Web Cache Vulnerability Scanner's {}", "canary-plant": "canary-plant's {}",
-            "signin": "the sign-in tool's {}", "playwright": "playwright's {}", "param-finder": "the parameter finder's {}", "invoke-atomic": "invoke-atomic's {}", "ffuf": "ffuf's {}"}
+            "signin": "the sign-in tool's {}", "playwright": "playwright's {}", "param-finder": "the parameter finder's {}", "invoke-atomic": "invoke-atomic's {}", "ffuf": "ffuf's {}",
+            "sqlmap": "sqlmap's {}"}
     named: dict[str, list[str]] = {}
     for tool, name in changelog.KINDS:
         named.setdefault(tool, []).append(name)

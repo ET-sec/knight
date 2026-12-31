@@ -316,7 +316,8 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     # ai/garak/harmful-content, web/zap/api (with no hash until a call names its definition),
     # web/smugglex/scan and web/web-cache-vulnerability-scanner/scan, emulate/invoke-atomic/run (which signs in as a test account, so only a
     # signed approval for that call runs it), infra/nuclei/default-logins and infra/nuclei/file-read (with no hash until a call names its port),
-    # web/param-finder/guess (the same part, with no hash until a call names its page), web/ffuf/dir, web/ffuf/params and
+    # web/param-finder/guess (the same part, with no hash until a call names its page), web/ffuf/dir, web/ffuf/params,
+    # web/sqlmap/detect-risk1, detect-risk2 and detect-risk3 and
     # web/confirm/bearer (refused by the gate while its tool is proposed) as the exploit class profiles
     # with a file, and docs/scope.md and
     # docs/architecture.md name capture/tshark as the one of the capture class. web/zap/active and nuclei's two are signed-only, so docs/scope.md's standing-entry example names
@@ -332,7 +333,7 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
         "identity/oidcflow/flow",
         "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
         "web/param-finder/guess",
-        "web/ffuf/dir", "web/ffuf/params"}
+        "web/ffuf/dir", "web/ffuf/params", "web/sqlmap/detect-risk1", "web/sqlmap/detect-risk2", "web/sqlmap/detect-risk3"}
     scope_md = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")
     assert "<the hash knight run --dry-run prints for a garak harmful-content call that names its module and port>" in scope_md
     example = scope_md.split("\nstanding_approvals:\n", 1)[1].split("```", 1)[0]

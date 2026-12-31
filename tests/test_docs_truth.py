@@ -756,6 +756,12 @@ def _safety_rate(data: dict, entry: dict) -> str:
             assert match, f"{path.name} no longer caps the rate where this test reads it"
             text += f", capped at {float(match.group(1)):g}"
         return text
+    if "{smugglex.every_ms}" in argv:
+        # The run loop hands smugglex the wait between two requests: the scope's rate, shared by the calls it lets go at once.
+        from knight import run
+
+        assert run.smugglex_every(profile.DEFAULT_RATE, 1) == 1000 // profile.DEFAULT_RATE and run.smugglex_every(profile.DEFAULT_RATE, 2) == 2000 // profile.DEFAULT_RATE
+        return f"{profile.DEFAULT_RATE} a second per target"
     if "{stealth.rate}" in argv:
         # The run loop hands the crawl its share of the scope's rate, and the job stops at the browser driver's own cap.
         code = (ROOT / "src" / "knight" / "run.py").read_text(encoding="utf-8")
