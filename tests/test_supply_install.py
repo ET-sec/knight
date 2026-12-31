@@ -33,7 +33,7 @@ TARBALL = "nmap-7.993.tar.bz2"
 # The tools the consent screen lists and the install takes, in catalog order, with each one's build folder.
 FOLDERS = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "playwright": "browser", "stealth": "stealth", "scrapling": "crawler", "jwt_tool": "jwt_tool", "garak": "garak",
            "pyrit": "pyrit", "mcp-scan": "agent-scan", "nuclei": "nuclei", "rea": "rea", "ghidra": "ghidra", "re-identify": "re-identify",
-           "tshark": "tshark", "zeek": "zeek", "subfinder": "subfinder", "graphql-cop": "graphql-cop", "grpcurl": "grpcurl", "smugglex": "smugglex",
+           "tshark": "tshark", "zeek": "zeek", "subfinder": "subfinder", "s3scanner": "s3scanner", "graphql-cop": "graphql-cop", "grpcurl": "grpcurl", "smugglex": "smugglex",
            "web-cache-vulnerability-scanner": "wcvs", "sqlmap": "sqlmap", "ffuf": "ffuf", "kubescape": "kubescape",
            # Knight's own recording relay, after the catalog's tools (17B's W1a, supply.IN_HOUSE).
            "proxy": "proxy"}
@@ -426,7 +426,7 @@ def test_a_tool_whose_name_is_off_its_kinds_list_is_refused_and_builds_nothing_t
 def test_a_list_that_is_lost_shuts_every_tool_of_its_kind(repo, monkeypatch):
     """Shut unless named: a new tool of either kind is born shut."""
     rows = [row for row in supply.trust_rows(repo) if row.kind in ("gosumdb", supply.SIGNED_LIST)]
-    assert {row.tool for row in rows} == supply.GO_SOURCE_AGREED | supply.SIGNED_LIST_AGREED == {"ffuf", "grpcurl", "kubescape", "naabu", "nuclei", "subfinder", "web-cache-vulnerability-scanner", "tshark"}
+    assert {row.tool for row in rows} == supply.GO_SOURCE_AGREED | supply.SIGNED_LIST_AGREED == {"ffuf", "grpcurl", "kubescape", "naabu", "nuclei", "s3scanner", "subfinder", "web-cache-vulnerability-scanner", "tshark"}
     assert not any(supply.unasked(row) for row in rows)
     for named in ("GO_SOURCE_AGREED", "SIGNED_LIST_AGREED"):
         monkeypatch.setattr(supply, named, frozenset())

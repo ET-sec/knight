@@ -18,9 +18,10 @@ read_classes := {"recon", "scan", "analyze"}
 
 cloud_audit_tools := {name | some name, t in tools; "cloud-audit" in t.lanes}
 
-# The page's wider toolset, by the id each would take. sqlmap is left out: it is a web lane tool with a row of its own.
+# The page's wider toolset, by the id each would take. sqlmap and s3scanner are left out: a web lane tool and an osint lane
+# tool, each with a row of its own.
 wider_cloud_tools := {
-	"cloud_enum", "s3scanner", "cloudfox", "pacu", "roadtools", "azurehound", "graphrunner", "gcp_scanner",
+	"cloud_enum", "cloudfox", "pacu", "roadtools", "azurehound", "graphrunner", "gcp_scanner",
 	"kube-bench", "peirates", "trufflehog", "trivy", "docker-bench-security", "deepce", "cdk", "nosqlmap",
 	"cartography", "scoutsuite", "microburst", "kubiscan",
 	# The three of the page that have entries today, in lane emulate (exploit class): each stays proposed too.

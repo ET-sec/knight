@@ -17,7 +17,7 @@ import pytest
 import reapieces
 import yaml
 
-from knight import parse
+from knight import buckets, parse
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -762,6 +762,7 @@ def test_parse_record_field_still_reads_the_same_table():
 OSINT_NAMES = (
     "crtsh_json_v1",
     "subfinder_jsonl_v1",
+    "s3scanner_json_v1",
     "rdap_json_v1",
     "mail_posture_v1",
     "censys_host_v1",
@@ -839,7 +840,7 @@ def test_an_osint_facts_call_refuses_a_tool_parser_and_the_sensor_parser_by_its_
 # then playwright_har_v1, then zap_websocket_v1, then agent_scan_inspect_v1, then falco_json_v1, then sqlmap_json_v1 and
 # ffuf_json_v1, and agent_platform_v1, then canary_plant_v1, then pyrit_attack_v1, then signin_v1, then confirm_v1, then api_map_v1,
 # then smugglex_json_v1, then wcvs_json_v1, then jwt_tool_v1, then jwt_offline_v1, then oidcflow_v1,
-# then directory_paths_v1, then re_identify_v1, then ghidra_json_v1, then rea_evidence_v1, then rea_pieces_v1, then subfinder_jsonl_v1, then ffuf_guess_v1, then grpcurl_list_v1.
+# then directory_paths_v1, then re_identify_v1, then ghidra_json_v1, then rea_evidence_v1, then rea_pieces_v1, then subfinder_jsonl_v1, then ffuf_guess_v1, then grpcurl_list_v1, then s3scanner_json_v1.
 
 # The parsers with a family so far, each with the file under tests/injection/corpus/ it names.
 FAMILIES = {
@@ -852,6 +853,7 @@ FAMILIES = {
     "garak_report_v1": "garak",
     "crtsh_json_v1": "crtsh",
     "subfinder_jsonl_v1": "subfinder",
+    "s3scanner_json_v1": "s3scanner",
     "rdap_json_v1": "rdap",
     "mail_posture_v1": "mail_posture",
     "censys_host_v1": "hosts",
@@ -1664,7 +1666,7 @@ def _osint_call(name, body, subject, kind="domain", selectors=(), answered=None)
 
 
 def _osint_fixture_results():
-    """What each OSINT parser returns on its recorded reply: six fixtures, the mail selectors as test_osint.py uses."""
+    """What each OSINT parser returns on its recorded reply, or on one built here for the programs whose answers Knight reads from the egress proxy: the mail selectors as test_osint.py uses."""
     return [
         (
             "crtsh_json_v1",
@@ -1719,6 +1721,12 @@ def _osint_fixture_results():
                 _osint_fixture("shodan_host_example.json"),
                 "198.51.100.20",
             ),
+        ),
+        (
+            "s3scanner_json_v1",
+            _osint_call("s3scanner_json_v1", buckets.handed({"exists": "yes", "listing": "yes", "permissions": "yes", "elsewhere": "no"}, json.dumps(
+                {"bucket": "example-files", "result": True, **{f"{who}_{right}": 1 for who in ("all_users", "auth_users") for right in ("read", "write", "read_acl", "write_acl", "full_control")}}).encode()),
+                        "aws-s3-eu-west-1/example-files", "bucket"),
         ),
     ]
 
@@ -1858,11 +1866,11 @@ def test_check_facts_accepts_what_each_osint_parser_returns_on_its_fixture():
         parsers.check_facts(name, parsed)
         # The result is plain JSON, so what JSON gives back passes too.
         parsers.check_facts(name, json.loads(json.dumps(parsed)))
-    # Written from the code: 82 fact keys over 11 fact kinds, and 32 count keys.
+    # Written from the code: 91 fact keys over 12 fact kinds, and 34 count keys.
     declared = [parsers.REGISTRY[name] for name in OSINT_NAMES]
-    assert sum(len(keys) for e in declared for keys in e.facts.values()) == 82
-    assert sum(len(e.facts) for e in declared) == 11
-    assert sum(len(e.counts) for e in declared) == 32
+    assert sum(len(keys) for e in declared for keys in e.facts.values()) == 91
+    assert sum(len(e.facts) for e in declared) == 12
+    assert sum(len(e.counts) for e in declared) == 34
     # A tool parser declares no facts, and check_facts refuses its name.
     assert all(
         not e.facts and not e.counts

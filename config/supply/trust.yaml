@@ -367,6 +367,21 @@ rows:
       - https://sum.golang.org
     second_source: []
     cooldown_days: 7
+  # S3Scanner publishes no signature Knight can check: release v3.1.1 carries one checksums file and no .asc, .sig or Sigstore
+  # bundle, so Knight builds it from source at the commit tagged v3.1.1, as subfinder is built: containers/s3scanner/go.mod names
+  # that commit's module version and raises four modules past the release's pins (containers/s3scanner/Dockerfile), and go mod
+  # download checks every module against go.sum. The identity below is the Go checksum database's key line, as naabu's is.
+  # The commit is of 2024-09-17, more than 7 days before it was pinned.
+  - tool: s3scanner
+    kind: gosumdb
+    identity: sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://proxy.golang.org
+      - https://sum.golang.org
+    second_source: []
+    cooldown_days: 7
   # ffuf signs the checksum file of its release with OpenPGP, but its prebuilt binary carries the release's old modules
   # (github.com/andybalholm/brotli v1.0.5, golang.org/x/net v0.7.0, golang.org/x/sys v0.5.0), so Knight builds it from
   # source as WCVS is built: containers/ffuf/go.mod names the module at v2.3.0 and raises those past the release's pins,

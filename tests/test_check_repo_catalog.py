@@ -82,6 +82,7 @@ def _checker(tmp_path, monkeypatch, dirs):
     shutil.copy(REPO / "containers/stealth" / "Dockerfile", tmp_path / "containers/stealth" / "Dockerfile")
     (tmp_path / "containers/param-finder").mkdir(parents=True)
     (tmp_path / "containers/subfinder").mkdir(parents=True)
+    (tmp_path / "containers/s3scanner").mkdir(parents=True)
     (tmp_path / "containers/ffuf").mkdir(parents=True)
     (tmp_path / "containers/grpcurl").mkdir(parents=True)
     (tmp_path / "containers/graphql-cop").mkdir(parents=True)
