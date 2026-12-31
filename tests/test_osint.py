@@ -8875,15 +8875,19 @@ def test_a_service_knight_cannot_ask_is_refused_before_the_gate(signed, road, ty
     assert result.status == "refused" and said in result.reasons[0] and road.judged == [] and road.runs == []
 
 
+def heard(service):
+    """A scope's osint.may_hear with this one service, by the hash of its row and questions in the catalog as it ships."""
+    return [{"service": service, "row_sha256": services.row_sha256(services.table()[service], services.asked_by(service, osint.tools.catalog()))}]
+
+
 @needs_opa
 def test_the_real_gate_refuses_what_the_road_hands_it_until_the_scope_and_the_catalog_say_yes(signed):
     """The call as the road builds it, judged by the gate itself: refused while no scope lists the service or the program is
     proposed, and allowed once both are so and nothing else changed."""
     raw = (ROOT / "catalog" / "tools.yaml").read_bytes()
     built = {**asks("crtsh"), "destination": "crt.sh", "egress_port": 443}
-    row = osint.tools.catalog()["subfinder"]["osint"]["services"]["crtsh"]
     listed = verified(signed)
-    listed["osint"] = {**listed["osint"], "may_hear": [{"service": "crtsh", "row_sha256": services.row_sha256(row)}]}
+    listed["osint"] = {**listed["osint"], "may_hear": heard("crtsh")}
     refused = osint.gate.ask(built, verified(signed))
     assert not refused.allow and any("may not learn the client's name" in r for r in refused.reasons)
     at = raw.index(b"\n    subfinder:\n")
@@ -8903,8 +8907,7 @@ def test_a_subfinder_lookup_runs_to_done_with_the_real_gate_and_the_shipped_prof
     answers(road, (LISTING, http(200, b"[1]")), printed=[found("www.example.com", source="crtsh")])
     refused = look(road, verified(signed))
     assert refused.status == "refused" and any("may not learn the client's name" in r for r in refused.reasons) and road.runs == []
-    row = osint.tools.catalog()["subfinder"]["osint"]["services"]["crtsh"]
-    result = look(road, verified(signed, may_hear=[{"service": "crtsh", "row_sha256": services.row_sha256(row)}]), {**asks("crtsh"), "run_id": "r2"})
+    result = look(road, verified(signed, may_hear=heard("crtsh")), {**asks("crtsh"), "run_id": "r2"})
     assert (result.status, result.reasons, result.facts) == ("done", [], 1)
     (ran,) = road.tools
     assert ran.argv[0] == "subfinder" and ran.egress_spec.host == "crt.sh"
@@ -8921,8 +8924,7 @@ def bucket_run(road, *asked, listed=True, result=True):
 
 
 def bucket_scope(signed):
-    row = osint.tools.catalog()["s3scanner"]["osint"]["services"]["aws-s3-eu-west-1"]
-    doc = verified(signed, may_hear=[{"service": "aws-s3-eu-west-1", "row_sha256": services.row_sha256(row)}])
+    doc = verified(signed, may_hear=heard("aws-s3-eu-west-1"))
     return {**doc, "osint": {**doc["osint"], "subjects": {**doc["osint"]["subjects"], "buckets": [BUCKET]}}, "authorization": {"signature_verified": True, "mode": "self_owned", "owner_statement": "mine"}}
 
 
@@ -8984,8 +8986,7 @@ def lookup_run(road, v4, v6, below=(3, 3), line=None):
 
 
 def lookup_scope(signed, **osint_changes):
-    row = osint.tools.catalog()["dnsx"]["osint"]["services"]["cloudflare-dns"]
-    return verified(signed, may_hear=[{"service": "cloudflare-dns", "row_sha256": services.row_sha256(row)}], **osint_changes)
+    return verified(signed, may_hear=heard("cloudflare-dns"), **osint_changes)
 
 
 def named(**more):

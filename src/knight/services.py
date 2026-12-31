@@ -2,9 +2,9 @@
 
 A program such as a subdomain finder can ask dozens of services about one name. Each service is a row of the program's own entry
 in catalog/tools.yaml (`osint.services`): who runs it, its hosts, whether it is asked in clear text, what it hears, and what its terms say. The signed
-scope lists the ones that may hear the client's name (`osint.may_hear`), each with the SHA-256 of its row as the signer read it.
-The gate (policy/gate.rego, osint_service_ok) lets a program's call go to one listed service and refuses one whose row changed
-since. Missing or empty lets no program ask anybody. Knight's own lookups are listed apart, under `osint.sources`.
+scope lists the ones that may hear the client's name (`osint.may_hear`), each with one SHA-256 of its row and of what every program
+asks it, as the signer read them (row_sha256). The gate (policy/gate.rego, osint_service_ok) lets a program's call go to one listed
+service and refuses one whose row or questions changed since. Missing or empty lets no program ask anybody. Knight's own lookups are listed apart, under `osint.sources`.
 
 The rows stand in the program's own entry, since the gate reads the signed scope and the catalog's tools and nothing else. A
 service two programs can ask stands in both, the same row letter for letter (`problems`), so one entry of a scope lets both ask it.
@@ -84,9 +84,19 @@ def table(root: Path | None = None) -> dict[str, dict[str, Any]]:
     return rows
 
 
-def row_sha256(row: dict[str, Any]) -> str:
-    """The hash the gate works out for the row (crypto.sha256(json.marshal(row))): sorted keys and no spaces."""
-    return hashlib.sha256(json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+def asked_by(service: str, known: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """What each program among the catalog's tools `known` asks `service`: its own word for it, its questions and the kinds of
+    subject it asks about, by the program's name. The gate works out the same (gate.rego service_asked)."""
+    return {name: {"asks": (lane.get("asks") or {}).get(service), "forms": (lane.get("forms") or {}).get(service), "subject_kinds": lane.get("subject_kinds")}
+            for name, lane in programs(known).items() if service in (lane.get("services") or {})}
+
+
+def row_sha256(row: dict[str, Any], asked: dict[str, dict[str, Any]]) -> str:
+    """The hash a scope's entry holds: of the service's row and of what every program asks it (asked_by), so a new question to a
+    service is read and signed for like a new host. The gate works out the same number, crypto.sha256(json.marshal(...)):
+    sorted keys, no spaces, and the three signs OPA writes as escapes, which stand inside texts alone."""
+    text = json.dumps({"asked_by": asked, "row": row}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e").encode()).hexdigest()
 
 
 def problems(known: dict[str, Any]) -> list[str]:
@@ -225,7 +235,8 @@ def _entries(scope: dict[str, Any]) -> Any:
 
 def may_hear_problem(scope: dict[str, Any], root: Path | None = None) -> str | None:
     """Why the scope's osint.may_hear is refused at signing, or None: every entry names a row a scope may list, once, by the
-    hash of the row as it stands. The refusal of a hash sends the signer to the row and does not hand the right one over."""
+    hash of the row and its questions as they stand. The refusal of a hash sends the signer to the row and does not hand the right one over."""
+    from knight import tools
     from knight.passkey import quoted
 
     listed = _entries(scope)
@@ -234,7 +245,7 @@ def may_hear_problem(scope: dict[str, Any], root: Path | None = None) -> str | N
     if not listed:
         return None
     try:
-        rows = table(root)
+        rows, known = table(root), tools.catalog(root)
     except (OSError, ValueError, TypeError, ServiceError) as exc:
         return f"osint.may_hear cannot be held to the catalog's services, which cannot be read: {exc}"
     seen: set[str] = set()
@@ -253,8 +264,8 @@ def may_hear_problem(scope: dict[str, Any], root: Path | None = None) -> str | N
             return f"osint.may_hear names {shown}, whose row in the catalog is out of form, so nobody can read who hears the name"
         if row.get("listed") != MAY:
             return f"osint.may_hear names {shown}, which no scope may list: {row.get('why')}"
-        if entry["row_sha256"] != row_sha256(row):
-            return f"osint.may_hear holds another hash for {shown} than its row has now: read the row with knight osint services {name}, then write its row_sha256 there"
+        if entry["row_sha256"] != row_sha256(row, asked_by(name, known)):
+            return f"osint.may_hear holds another hash for {shown} than its row and its questions have now: read the row with knight osint services {name}, then write its row_sha256 there"
     return None
 
 
@@ -277,6 +288,7 @@ def described(row: dict[str, Any]) -> str:
 def summary_parts(scope: dict[str, Any], root: Path | None = None) -> list[str]:
     """What the signing screen says of who may learn the client's name: a part for each service a program may ask, or that there is
     none, then who hears it beside the programs."""
+    from knight import tools
     from knight.passkey import quoted
 
     lane = scope.get("osint")
@@ -284,9 +296,9 @@ def summary_parts(scope: dict[str, Any], root: Path | None = None) -> list[str]:
         return []
     listed = _entries(scope)
     try:
-        rows = table(root)
+        rows, known = table(root), tools.catalog(root)
     except (OSError, ValueError, TypeError, ServiceError):
-        rows = {}
+        rows, known = {}, {}
     parts: list[str] = []
     for entry in listed if isinstance(listed, list) else [listed]:
         name = entry.get("service") if isinstance(entry, dict) else entry
@@ -297,9 +309,9 @@ def summary_parts(scope: dict[str, Any], root: Path | None = None) -> list[str]:
             parts.append(f"a program may ask {quoted(str(name))}, which no program of this Knight can ask, so the gate refuses it")
         elif row["listed"] != MAY:
             parts.append(f"a program may ask {quoted(str(name))}, which no scope may list, so the gate refuses it: {row['why']}")
-        elif not isinstance(entry, dict) or entry.get("row_sha256") != row_sha256(row):
+        elif not isinstance(entry, dict) or entry.get("row_sha256") != row_sha256(row, asked_by(str(name), known)):
             # Printed of a scope nobody signed too (knight authorize record), so the words of a row stand beside its own hash alone.
-            parts.append(f"a program may ask {quoted(str(name))}, by the hash of another row than this Knight holds for it, so the gate refuses it")
+            parts.append(f"a program may ask {quoted(str(name))}, by the hash of another row or other questions than this Knight holds for it, so the gate refuses it")
         else:
             parts.append(f"a program may ask {quoted(str(name))}, {described(row)}")
     sources = lane.get("sources")
@@ -314,12 +326,13 @@ def services_unsound(row: dict[str, Any]) -> bool:
 
 
 def lines(name: str | None = None, root: Path | None = None) -> list[str]:
-    """What knight osint services prints: each row in the signing screen's words, with the hash a scope's entry holds."""
+    """What knight osint services prints: each row in the signing screen's words, what each program asks there, word for word, and
+    the hash over both that a scope's entry holds."""
     from knight import tools
     from knight.passkey import quoted
 
     out: list[str] = []
-    able = {service: [program for program, lane in programs(tools.catalog(root)).items() if service in lane["services"]] for service in table(root)}
+    known = tools.catalog(root)
     for service, row in sorted(table(root).items()):
         if name is not None and service != name:
             continue
@@ -328,8 +341,10 @@ def lines(name: str | None = None, root: Path | None = None) -> list[str]:
         if row["listed"] != MAY:
             out.append(f"{service}: never: {row['why']}")
             continue
-        out += [f"{service}: {described(row)}", f"  asked by {', '.join(able.get(service, []))}, at most {row['rate']['requests']} times in {row['rate']['per_seconds']} seconds",
-                f"  row_sha256: {row_sha256(row)}"]
+        asked = asked_by(service, known)
+        out += [f"{service}: {described(row)}", f"  asked by {', '.join(asked)}, at most {row['rate']['requests']} times in {row['rate']['per_seconds']} seconds",
+                *(f"  {program} asks: {quoted(form)}" for program, held in asked.items() for form in held["forms"] or []),
+                f"  row_sha256: {row_sha256(row, asked)}"]
     if not out:
         raise ServiceError(f"{quoted(name or '')} is no service a program of the catalog can ask; knight osint services lists them all")
     return out

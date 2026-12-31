@@ -15,7 +15,8 @@ store(host) := object.union(p.row, {"hosts": [host], "stops": [429]})
 
 stores := {"aws-s3-eu-west-1": store("s3.eu-west-1.example.com"), "aws-s3-us-east-1": store("s3.us-east-1.example.com")}
 
-tools := object.union(data.catalog.tools, {"looker": object.union(p.finder, {"osint": {"subject_kinds": ["bucket"], "program": true, "services": stores}})})
+# The catalog without its own program that asks these stores, whose questions would join the hash.
+tools := object.union(object.remove(data.catalog.tools, ["s3scanner"]), {"looker": object.union(p.finder, {"osint": {"subject_kinds": ["bucket"], "program": true, "services": stores}})})
 
 own := {"signature_verified": true, "mode": "self_owned", "owner_statement": "mine"}
 
@@ -23,7 +24,7 @@ own := {"signature_verified": true, "mode": "self_owned", "owner_statement": "mi
 lists(names, more) := object.union(
 	object.remove(o.scope, ["osint", "authorization"]),
 	{"authorization": own, "targets": ["juice-shop.lab.test"], "excluded": [], "flagged_decoys": [], "capture": [], "osint": object.union(
-		object.union(o.block, {"subjects": object.union(o.block.subjects, {"buckets": names}), "may_hear": [p.entry(n, r) | some n, r in stores]}),
+		object.union(o.block, {"subjects": object.union(o.block.subjects, {"buckets": names}), "may_hear": [p.entry_of(n, r, {"looker": p.silent("bucket")}) | some n, r in stores]}),
 		more,
 	)},
 )
