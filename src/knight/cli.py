@@ -5135,7 +5135,9 @@ def _lab_up(args: argparse.Namespace) -> int:
     if args.api:
         print("api service up: apishop.lab.test:8080, a practice API with one weak and one clean operation for each methods word and for GraphQL, described in lab/definitions")
     if args.staging:
-        print("staging services up: edge.lab.test:8080 (weak), edge.lab.test:8081 (clean) and edge.lab.test:8082 (a page that changes), a front end with a cache and an origin behind it "
+        print("staging services up: edge.lab.test:8080 (weak), edge.lab.test:8081 (clean), edge.lab.test:8082 (a page that changes), "
+              "edge.lab.test:8083, edge.lab.test:8084 and edge.lab.test:8085 (one more smuggling weakness each) and edge.lab.test:8086 (a cache weakness for each technique), "
+              "a front end with a cache and an origin behind it "
               "that are never targets, with planted request smuggling and cache weaknesses (lab/answers/staging.yaml)"
               + (f"; over https the weak edge on {lab.EDGE_PORTS['edge']}, and on {lab.EDGE_PORTS['edge-name']} and {lab.EDGE_PORTS['edge-untrusted']} "
                  "under a certificate for another name and one of a foreign authority" if args.https else ""))

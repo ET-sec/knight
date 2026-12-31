@@ -115,6 +115,9 @@ setup_seconds = 31
 install_seconds = 630.32
 
 [lab-5.modules]
+# A projection, never run: three runs of smugglex, each with requests that wait out its 10 s, at 80 s each, one scan by the cache
+# scanner at 100 requests a second, 120 s, and the staging lab's start, 40 s. Replaced with the measured number after its first run.
+"tests/live/test_staging_faults_live.py" = 400.0
 # Plus 60 s, projected: the clean-image probe builds and reads the signed-in browser's own image too,
 # its base already pulled, one install step and the probe. Replaced with the measured number after lab-5's first run with it.
 "tests/live/test_browser_egress_live.py" = 296.795

@@ -5306,7 +5306,7 @@ def test_the_staging_profile_is_started_by_its_own_flag_and_named_by_down_and_st
     assert cli.main(["lab", "up", "--staging"]) == 0
     assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "staging", "up"]
     out = capsys.readouterr().out
-    assert "edge.lab.test:8080" in out and "edge.lab.test:8081" in out and "edge.lab.test:8082" in out and "lab/answers/staging.yaml" in out
+    assert all(f"edge.lab.test:{port}" in out for port in _staging_server().PORTS["edge"]) and "lab/answers/staging.yaml" in out
     # The edge mounts its https pairs, so the filler makes their folders first, with --https or without.
     assert dockerargv.args(run.calls[-2])[-2:] == [lab.HTTPS_PAIR, lab.HTTPS_SLOTS_COMMAND] and "8443" not in out
     assert cli.main(["lab", "up", "--staging", "--https"]) == 0
@@ -5358,9 +5358,9 @@ def test_the_staging_services_keep_the_lure_rules_on_the_one_lab_network():
     assert doc["networks"] == {"lab": {"name": "knight-lab", "internal": True}}
     # The edge forwards to the cache alone and the cache to the origin alone, each at a fixed port; no name or address
     # comes from a request.
-    assert server.UPSTREAM == {"origin": None, "cache": (server.HOSTS["origin"], server.ORIGIN_PORT),
-                               "edge": (server.HOSTS["cache"], server.CACHE_PORT)}
-    assert server.PORTS == {"origin": (server.ORIGIN_PORT,), "cache": (server.CACHE_PORT,), "edge": (server.WEAK_PORT, server.CLEAN_PORT, server.CHANGING_PORT)}
+    assert server.UPSTREAM == {"origin": (), "cache": ((server.HOSTS["origin"], server.ORIGIN_PORT),),
+                               "edge": tuple((server.HOSTS["cache"], port) for port in server.PORTS["cache"])}
+    assert server.PORTS == {"origin": (8080,), "cache": (8080, 8081, 8082, 8083, 8084), "edge": (8080, 8081, 8082, 8083, 8084, 8085, 8086)}
     # The image is apishop's: the lure's base, pip, ensurepip and every shell removed, a non-root user.
     dockerfile = (ROOT / "lab" / "staging" / "Dockerfile").read_text()
     apishop = (ROOT / "lab" / "apishop" / "Dockerfile").read_text()
@@ -5383,16 +5383,27 @@ def test_the_staging_answer_key_matches_its_sources():
     key, server = _staging_key(), _staging_server()
     doc = yaml.safe_load(lab.compose_file().read_text())
     aliases = {name: doc["services"][name]["networks"]["lab"]["aliases"] for name in STAGING_SERVICES}
-    assert list(key) == ["version", "host", "ports", "not_targets", "smuggling", "cache", "deception", "https"] and key["version"] == 3
+    assert list(key) == ["version", "host", "ports", "not_targets", "smuggling", "cache", "deception", "https"] and key["version"] == 4
     assert [key["host"]] == aliases["edge"] and key["host"] == server.HOSTS["edge"]
-    assert key["ports"] == {"weak": server.WEAK_PORT, "clean": server.CLEAN_PORT} == {"weak": 8080, "clean": 8081}
+    assert key["ports"] == {"weak": server.WEAK_PORT, "clean": server.CLEAN_PORT, "chunks": server.CHUNKS_PORT, "twice": server.TWICE_PORT,
+                            "lengths": server.LENGTHS_PORT, "leaky": server.LEAKY_PORT}
+    assert list(key["ports"].values()) == [8080, 8081, 8083, 8084, 8085, 8086]
     check = doc["services"]["edge"]["healthcheck"]["test"][-1]
     assert all(f"('127.0.0.1', {port})" in check for port in key["ports"].values())
     assert key["not_targets"] == aliases["cache"] + aliases["origin"] == [server.HOSTS["cache"], server.HOSTS["origin"]]
     assert set(key["smuggling"]) == {"tool", "cases"} and key["smuggling"]["tool"] == "smugglex"
     assert {row["port"]: row["finding"] for row in key["smuggling"]["cases"]} == server.SMUGGLING
-    assert set(server.SMUGGLING) == set(key["ports"].values())
-    assert set(key["cache"]) == {"tool", "port", "header", "cases"} and key["cache"]["tool"] == "web-cache-vulnerability-scanner"
+    assert set(server.SMUGGLING) == set(key["ports"].values()) - {server.LEAKY_PORT}
+    # Every check of smugglex has a port where it must speak, and speaks nowhere on the clean one.
+    said = {row["port"]: row["checks"] for row in key["smuggling"]["cases"]}
+    assert {check for checks in said.values() for check in checks} == set(parse.SMUGGLEX_CHECKS)
+    assert [port for port, checks in said.items() if not checks] == [server.CLEAN_PORT]
+    # And every technique of the cache scanner that can reach the target has its fault.
+    leaks = key["cache"]["leaky"]
+    assert leaks["port"] == server.LEAKY_PORT and leaks["cases"] == server.LEAKS
+    asked = imagescript.load(ROOT / "containers/wcvs" / "cache.py", "deception", "tlspipe", "visitor").TECHNIQUES.split(",")
+    assert [t for t in asked if t not in server.LEAKS] == ["deception", "css", "headers"]
+    assert set(key["cache"]) == {"tool", "port", "header", "cases", "leaky"} and key["cache"]["tool"] == "web-cache-vulnerability-scanner"
     assert key["cache"]["port"] == server.WEAK_PORT and key["cache"]["header"] == server.UNKEYED
     assert {row["path"]: row["finding"] for row in key["cache"]["cases"]} == server.CACHE_CASES
     # The cache scanner's profile has no path input and its wrapper
@@ -5450,7 +5461,7 @@ def test_the_gate_refuses_the_cache_and_the_origin_under_the_lab_scope_and_the_s
 @contextlib.contextmanager
 def _staging_up(server):
     """The origin, the cache and the edge of lab/staging/server.py on loopback, each on a port the kernel picks, the
-    cache pointed at this origin and the edge at this cache: yields the edge's weak, clean and changing ports."""
+    cache pointed at this origin and the edge at this cache: yields the edge's ports in the order of PORTS."""
     started = []
 
     def serve(found):
@@ -5460,9 +5471,10 @@ def _staging_up(server):
         return found
 
     try:
-        (origin,) = serve(server.servers("origin", "127.0.0.1", (0,), None))
-        (cache,) = serve(server.servers("cache", "127.0.0.1", (0,), origin.server_address[:2]))
-        ports = [one.server_address[1] for one in serve(server.servers("edge", "127.0.0.1", (0, 0, 0), cache.server_address[:2]))]
+        def at(role, *upstream):
+            return tuple(one.server_address[:2] for one in serve(server.servers(role, "127.0.0.1", (0,) * len(server.PORTS[role]), upstream)))
+
+        ports = [port for _, port in at("edge", *at("cache", *at("origin")))]
         yield tuple(ports)
     finally:
         for one in started:
@@ -5532,6 +5544,140 @@ def test_the_staging_weak_port_holds_a_timing_probe_and_the_clean_port_refuses_i
         assert _status(_exchange(weak, VICTIM)) == 200
 
 
+# The first request of each smugglex check that a fault of the lab answers, with its number in smugglex 0.4.0's own list
+# (payload.rs): the header lines between Connection and the blank line, and the body.
+CHUNKED = "Transfer-Encoding: chunked"
+SMUGGLEX_ASKS = {
+    ("cl-te", 0): (["Content-Length: 6", CHUNKED], "0\r\n\r\nG"),
+    ("te-cl", 0): (["Content-Length: 4", CHUNKED], "1\r\nA\r\n0\r\n\r\n"),
+    ("te-te", 0): (["Content-Length: 4", CHUNKED, "Transfer-Encoding: identity"], "1\r\nA\r\n0\r\n\r\n"),
+    ("cl-edge", 0): (["Content-Length: 0", "Content-Length: 6"], "SMUGGL"),
+    ("cl-edge", 14): (["Content-Length: 0", CHUNKED], "1\r\nA\r\n0\r\n\r\n"),
+    ("cl-edge", 18): (["content-length: 6", CHUNKED], "0\r\n\r\nG"),
+}
+
+
+def _smugglex_ask(name: tuple[str, int]) -> bytes:
+    lines, body = SMUGGLEX_ASKS[name]
+    return "\r\n".join(["POST / HTTP/1.1", "Host: edge.lab.test", "Connection: keep-alive", *lines, "", body]).encode()
+
+
+def test_each_check_of_smugglex_waits_on_the_port_its_fault_stands_on_and_on_no_other(monkeypatch):
+    """smugglex takes a request that outlives its clock for a finding, so the fault behind each check is one side waiting for
+    bytes the other never sent. Failed before: cl-te and te-te waited nowhere, so the lab could not show that they find anything."""
+    server = _staging_server()
+    monkeypatch.setattr(server, "READ_TIMEOUT", 1.5)
+    want = {row["port"]: set(row["checks"]) for row in _staging_key()["smuggling"]["cases"]}
+    with _staging_up(server) as ports:
+        def waits(at, name):
+            began = time.monotonic()
+            status = _status(_exchange(at, _smugglex_ask(name)))
+            waited = time.monotonic() - began >= 1.5
+            assert (status == 502) == waited, (at, name, status)
+            return waited
+
+        for port, at in zip(server.PORTS["edge"], ports, strict=False):
+            if port in want:
+                assert {name[0] for name in SMUGGLEX_ASKS if waits(at, name)} == want[port], port
+                assert _status(_exchange(at, VICTIM)) == 200, port
+
+
+def test_what_a_request_leaves_over_on_the_ports_with_one_fault_reaches_no_other_client():
+    """Those three ports are for the timing alone: each request has a connection of its own to the cache, so the planted harm stays 8080's."""
+    server = _staging_server()
+    with _staging_up(server) as ports:
+        at = dict(zip(server.PORTS["edge"], ports, strict=False))
+        for port in server.APART:
+            _exchange(at[port], _smugglex_ask(("te-cl", 0)))
+            for _ in range(3):
+                reply = _exchange(at[port], VICTIM)
+                assert _status(reply) == 200 and b"<title>staging</title>" in reply, port
+
+
+# What the cache scanner sends for each technique, as WCVS 2.0.0 writes it (techniques.go), BUST for its cache buster: the
+# request that poisons, its header lines and body, then the request that must come back with the poison in it. The dos
+# technique looks for another status in place of a word.
+BUST, POISON = "knightcb=cb123456789012", "p736148717977"
+WCVS_ASKS = {
+    "cookies": (f"/?{BUST}", [f"Cookie: theme={POISON}"], "", f"/?{BUST}"),
+    "forwarding": (f"/?{BUST}", ["X-Forwarded-Port: 31337"], "", f"/?{BUST}"),
+    "dos": (f"/?{BUST}", [f"X-Oversized-Header-{n}: Big-Value-{'0' * 80}" for n in range(1, 51)], "", f"/?{BUST}"),
+    "parameters": (f"/?utm_source={POISON}&{BUST}", [], "", f"/?{BUST}"),
+    "fatget": (f"/?{BUST}", [], f"q={POISON}", f"/?{BUST}"),
+    "cloaking": (f"/?utm_source=foobar;q={POISON}&{BUST}", [], "", f"/?{BUST}"),
+    "pollution": (f"/?q=foobar&q={POISON}&{BUST}", [], "", f"/?q=foobar&{BUST}"),
+    "encoding": (f"/?q=foobar&%71={POISON}&{BUST}", [], "", f"/?q=foobar&{BUST}"),
+}
+
+
+def _poisoned(at: int, technique: str) -> bool:
+    """Whether the second request of `technique` gets what the first one put in the cache, by the way the cache scanner's own requests
+    take: its head goes through the filter of Knight's proxy (containers/wcvs/cache.py rewrite) before it goes out."""
+    wrapper = imagescript.load(ROOT / "containers/wcvs" / "cache.py", "deception", "tlspipe", "visitor")
+    poison, lines, body, again = WCVS_ASKS[technique]
+    # A cache buster of its own for each technique, as WCVS draws one for each request, so none is answered from another's entry.
+    own_bust = f"knightcb=cb{100000000000 + list(WCVS_ASKS).index(technique)}"
+    poison, again = poison.replace(BUST, own_bust), again.replace(BUST, own_bust)
+
+    def ask(target, lines=(), body=""):
+        told = [*lines, *([f"Content-Length: {len(body)}"] if body else [])]
+        head = "\r\n".join([f"GET {target} HTTP/1.1", f"Host: edge.lab.test:{at}", *told]).encode()
+        sent, size, own = wrapper.rewrite(head, "cb999999999999", f"edge.lab.test:{at}")
+        assert (size, own) == (len(body), True), technique
+        return _exchange(at, sent.rstrip(b"\r\n") + b"\r\n\r\n" + body.encode())
+
+    word = b"31337" if technique == "forwarding" else POISON.encode()
+    ask(poison, lines, body)
+    reply = ask(again)
+    if b"X-Cache: hit" not in reply:
+        return False
+    return _status(reply) == 400 if technique == "dos" else word in reply
+
+
+@pytest.mark.parametrize("technique", list(WCVS_ASKS))
+def test_each_technique_of_the_cache_scanner_poisons_the_leaky_site_and_not_the_clean_one(technique):
+    """Failed before: the lab had an unkeyed header alone, so eight techniques could find nothing there, and a scan that found
+    nothing said nothing of whether they work."""
+    server = _staging_server()
+    assert set(WCVS_ASKS) == set(server.LEAKS)
+    with _staging_up(server) as ports:
+        at = dict(zip(server.PORTS["edge"], ports, strict=False))
+        assert _poisoned(at[server.LEAKY_PORT], technique)
+        assert not _poisoned(at[server.CLEAN_PORT], technique)
+
+
+def test_each_technique_needs_its_own_fault(monkeypatch):
+    """One fault for each technique: with one closed, its technique alone falls silent, so a finding names its cause."""
+    whole = {"leaky_key": lambda query: query}
+    server = _staging_server()
+
+    def silent():
+        with _staging_up(server) as ports:
+            return {t for t in server.LEAKS if not _poisoned(ports[server.PORTS["edge"].index(server.LEAKY_PORT)], t)}
+
+    assert silent() == set()
+    # The key of the whole query closes the four that rest on what it leaves out, and touches no other.
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "leaky_key", whole["leaky_key"])
+        assert silent() == {"parameters", "cloaking", "pollution", "encoding"}
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "LEAKY_LINES", 1000)
+        assert silent() == {"dos"}
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "LEAKY_COOKIE", "other")
+        assert silent() == {"cookies"}
+
+
+def test_the_cache_scanners_key_check_passes_on_the_leaky_site(monkeypatch):
+    server = _staging_server()
+    wrapper = imagescript.load(ROOT / "containers/wcvs" / "cache.py", "deception", "tlspipe", "visitor")
+    monkeypatch.setattr(wrapper, "KEY_GAP", 0)
+    with _staging_up(server) as ports:
+        at = ports[server.PORTS["edge"].index(server.LEAKY_PORT)]
+        a, b = wrapper.key_busters()
+        assert wrapper.key_check(wrapper.Proxy(wrapper.Call("127.0.0.1", server.HOSTS["edge"], at, 1000, 5), {a, b}), a, b)
+
+
 TIMING_PROBE = b"POST / HTTP/1.1\r\nHost: edge.lab.test\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA"
 
 
@@ -5585,7 +5731,7 @@ def test_the_planted_cl_te_still_desyncs_the_next_request_on_its_upstream_connec
 
 def test_the_weak_edge_keeps_at_most_its_bound_of_idle_upstream_connections():
     server = _staging_server()
-    edge = server.Edge(("127.0.0.1", 9))
+    edge = server.Edge((("127.0.0.1", 9),))
     pairs = [socket.socketpair() for _ in range(server.POOL_IDLE + 2)]
     for ours, _ in pairs:
         edge._give_back((ours, ours.makefile("rb")))
@@ -5749,7 +5895,7 @@ def staging_https(tmp_path, monkeypatch):
     bundle = tmp_path / "bundle.pem"
     bundle.write_bytes(trust.verified(trust.CA_BUNDLE) + b"\n" + authority)
     with _staging_up(server) as ports:
-        yield dict(zip(("weak", "clean", "changing", *server.HTTPS_PORTS), ports, strict=True)), bundle
+        yield dict(zip(("weak", "clean", "changing", "chunks", "twice", "lengths", "leaky", *server.HTTPS_PORTS), ports, strict=True)), bundle
 
 
 def test_the_staging_edge_over_tls_disagrees_with_its_cache_as_its_weak_port_does(staging_https):
@@ -5809,7 +5955,8 @@ def test_the_cache_scanners_key_check_passes_over_tls_and_stops_at_the_two_bad_c
 def test_the_staging_edge_serves_http_alone_with_no_pair(tmp_path, monkeypatch):
     server = _staging_server()
     monkeypatch.setattr(server, "HTTPS_DIR", str(tmp_path))
-    assert [type(one) for one in _closed(server.servers("edge", "127.0.0.1", (0, 0, 0), ("127.0.0.1", 1)))] == [server.Server] * 3
+    upstream = (("127.0.0.1", 1),) * len(server.PORTS["cache"])
+    assert [type(one) for one in _closed(server.servers("edge", "127.0.0.1", (0,) * 7, upstream))] == [server.Server] * 7
 
 
 def _closed(found):

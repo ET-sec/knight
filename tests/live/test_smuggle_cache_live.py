@@ -65,6 +65,7 @@ Opt in with KNIGHT_LAB_TESTS=1; the capture test also needs KNIGHT_WITNESS_PCAP,
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
 import re
@@ -85,7 +86,7 @@ import fakebackend
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import witness
-from knight import audit, changelog, cli, daemons, findings, guard, images, lab, parse, profile, records
+from knight import audit, changelog, cli, daemons, findings, guard, images, lab, parse, profile, records, report, scope
 from knight import run as run_loop
 from knight.verify import web_checks
 from opabin import needs_opa
@@ -106,7 +107,8 @@ captured = pytest.mark.skipif(
 
 ANSWERS = yaml.safe_load((ROOT / "lab" / "answers" / "staging.yaml").read_text(encoding="utf-8"))
 EDGE = ANSWERS["host"]
-SMUGGLING = {case["port"]: case["finding"] for case in ANSWERS["smuggling"]["cases"]}
+# The two ports this module runs smugglex on; the ports with one more fault each are tests/live/test_staging_faults_live.py's.
+SMUGGLING = {case["port"]: case["finding"] for case in ANSWERS["smuggling"]["cases"] if case["port"] in (8080, 8081)}
 CACHE = {case["path"]: case["finding"] for case in ANSWERS["cache"]["cases"]}
 CACHE_PORT = ANSWERS["cache"]["port"]
 DECEPTION = {case["port"]: case["finding"] for case in ANSWERS["deception"]["cases"]}
@@ -214,6 +216,8 @@ class Signed:
     body: dict[str, Any]
     findings: list[dict[str, Any]]
     changes: list[dict[str, Any]]
+    engagement: str
+    scope: tuple[Path, Path]  # the signed scope and the public key it is verified with
 
 
 @pytest.fixture
@@ -256,7 +260,22 @@ def through_a_signed_run(tmp_path: Path, flags: list[str], tool: str, port: int,
     _head, vouched = records.open(eng).vouched_records(statuses=("done", "failed"), run_id="signed")
     ((_entry, _data, body),) = vouched
     changes = [row["change"] for row in changelog.entries(audit.entries(eng))]
-    return Signed(body, findings.collect(eng), changes)
+    return Signed(body, findings.collect(eng), changes, eng, (path, public))
+
+
+def in_both_reports(ran: Signed) -> None:
+    """Every finding of the run stands in section 6 of the report, in the full tier and in the sanitized one, by its title, as one no fresh
+    scan has looked at yet; and the sanitized tier does not hold the target's name."""
+    notes = report.load_notes(ROOT / "tests" / "fixtures" / "report" / "notes-lab.yaml")
+    model = report.build(ran.engagement, scope.verify(*ran.scope), None, notes)
+    full, clean = report.render(model, "full"), report.render(report.sanitize(model, ran.engagement), "sanitized")
+    for tier in (full, clean):
+        text = html.unescape(tier.decode("utf-8")).replace("\\", "")
+        six = text.split("\n## 6. ", 1)[1].split("\n## 7. ", 1)[0]
+        for f in ran.findings:
+            assert f["title"] in six, (f["title"], six[:3000])
+        assert six.count("reported by the tool and not scanned again") == len(ran.findings), six[:3000]
+    assert EDGE.encode() in full and EDGE.encode() not in clean
 
 
 def holds(ran: Signed, kind: str, port: int, words: set[str]) -> None:
@@ -536,7 +555,7 @@ def test_the_answer_key_holds_the_cases_this_module_asserts():
     assert SMUGGLING == {8080: "CL.TE", 8081: "none"} and sorted(PORT_ORDER) == sorted(SMUGGLING)
     assert SMUGGLEX_TIMEOUT == {8081: 5, 8080: 10}
     assert CACHE == {"/": "unkeyed header"}
-    assert ANSWERS["deception"]["tool"] == ANSWERS["cache"]["tool"] and DECEPTION == {8080: "page_kept", 8081: "page_kept", CHANGING_PORT: "found"}
+    assert ANSWERS["deception"]["tool"] == ANSWERS["cache"]["tool"] and DECEPTION == {port: "found" if port == CHANGING_PORT else "page_kept" for port in range(8080, 8087)}
     assert set(CACHE.values()) - {"none"} == set(CACHE_FINDINGS)
     assert ANSWERS["not_targets"] == ["cache.lab.test", "origin.lab.test"]
 

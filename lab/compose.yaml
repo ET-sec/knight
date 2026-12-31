@@ -876,7 +876,7 @@ services:
     pids_limit: 64
     restart: "no"
     healthcheck:
-      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2); socket.create_connection(('127.0.0.1', 8081), 2); socket.create_connection(('127.0.0.1', 8082), 2); socket.create_connection(('127.0.0.1', 8083), 2); socket.create_connection(('127.0.0.1', 8084), 2)"]
       interval: 5s
       timeout: 5s
       retries: 3
@@ -920,7 +920,7 @@ services:
         volume:
           subpath: edge-untrusted
     healthcheck:
-      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2); socket.create_connection(('127.0.0.1', 8081), 2); socket.create_connection(('127.0.0.1', 8082), 2)"]
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2); socket.create_connection(('127.0.0.1', 8081), 2); socket.create_connection(('127.0.0.1', 8082), 2); socket.create_connection(('127.0.0.1', 8083), 2); socket.create_connection(('127.0.0.1', 8084), 2); socket.create_connection(('127.0.0.1', 8085), 2); socket.create_connection(('127.0.0.1', 8086), 2)"]
       interval: 5s
       timeout: 5s
       retries: 3
