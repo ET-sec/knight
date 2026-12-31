@@ -136,10 +136,11 @@ class AdvisorError(Exception):
 
 def operator_named(data: dict[str, Any]) -> frozenset[str]:
     """The inputs the advisor never proposes: the operator inputs (profile.operator_inputs), such as garak's suffix,
-    brief and closing, and the inputs a model pipe bounded by a request count names, such as garak's brief_calls, which
-    counts only beside the operator's closing key model."""
+    brief and closing, the minutes a call may take (time_input), and the inputs a model pipe bounded by a request count
+    names, such as garak's brief_calls, which counts only beside the operator's closing key model."""
     pipe = data.get("model_pipe")
     counted = {pipe.get("max_requests"), pipe.get("when")} if isinstance(pipe, dict) and "when" in pipe else set()
+    counted.add(data.get("time_input"))
     return profile.operator_inputs(data) | frozenset(name for name in counted if isinstance(name, str))
 
 

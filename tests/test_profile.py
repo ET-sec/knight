@@ -56,7 +56,9 @@ def test_the_naabu_profile_is_a_connect_scan_that_never_runs_nmap():
     prof = profile.load("scout", "naabu")
     for argv in prof.data["argv_by_profile"].values():
         assert argv[argv.index("-scan-type") + 1] == "c" and "-Pn" in argv and "-duc" in argv
-    assert {"-nmap", "-nmap-cli", "-passive", "-proxy", "-up", "-o", "-port-state", "-T", "-timing"} <= set(prof.data["forbidden_flags"])
+    assert {"-nmap", "-nmap-cli", "-passive", "-proxy", "-up", "-o", "-max-runtime", "-T", "-timing"} <= set(prof.data["forbidden_flags"])
+    # Each mode says which ports refused, so a dead host is told from one with every port closed.
+    assert all(argv.count("-port-state") == 1 for argv in prof.data["argv_by_profile"].values())
     assert prof.data["parser"] == "naabu_json_v1" and prof.tool_class == "recon"
 
 
@@ -154,13 +156,13 @@ def test_a_forbidden_flag_of_only_dashes_is_refused(entry):
 
 def test_naabu_takes_a_port_list_only_from_the_calls_typed_ports():
     # -p left the forbidden list when the `listed` mode came, so this holds what the ban held: no template names ports of
-    # its own, joined on (-p80) or beside it (-p, "-"), and only that mode names any.
+    # its own, joined on (-p80) or beside it (-p, "-"), and only that mode names any. -port-state names none: it says what refused.
     argv = profile.load("scout", "naabu").data["argv_by_profile"]
-    named = {(mode, word, words[i + 1]) for mode, words in argv.items() for i, word in enumerate(words) if word.startswith("-p")}
+    named = {(mode, word, words[i + 1]) for mode, words in argv.items() for i, word in enumerate(words) if word.startswith("-p") and word != "-port-state"}
     assert named == {("listed", "-p", "{inputs.ports}")}
 
 
-@pytest.mark.parametrize("arg", ["--port", "-tp", "-ep", "-exclude-ports", "-pf", "-ports-file"])
+@pytest.mark.parametrize("arg", ["--port", "-tp", "-ep", "-pf", "-ports-file"])
 def test_naabu_never_takes_another_port_list(arg):
     data = yaml.safe_load((ROOT / "profiles" / "scout" / "naabu.yaml").read_text())
     data["argv_by_profile"]["top100"] = data["argv_by_profile"]["top100"] + [arg, "-"]
@@ -269,6 +271,15 @@ def test_naabu_keeps_its_rate_flag_beside_the_forbidden_r():
     for arg, forbid in (("-rates", ()), ("-rate5", ()), ("-rate", ("-rate",))):
         with pytest.raises(profile.ProfileError, match="is a forbidden flag$"):
             profile.validate(_with_words("scout", "naabu", [arg], forbid), "scout", "naabu")
+    # So is -retries, and -r itself, the option that names other resolvers, stays refused, alone or with a value.
+    for arg in ("-r", "-r=192.0.2.53", "-retrie", "-retries3"):
+        with pytest.raises(profile.ProfileError, match="is a forbidden flag$"):
+            profile.validate(_with_words("scout", "naabu", [arg]), "scout", "naabu")
+    # And so is -port-state, which says what refused, while -port, which names what to scan, stays refused in every spelling.
+    profile.validate(_with_words("scout", "naabu", ["-port-state"]), "scout", "naabu")
+    for arg in ("-port", "--port", "-port=1-9", "-port1-9", "-port-stat", "-port-states", "-ports-file", "-ports-file=/etc/hosts"):
+        with pytest.raises(profile.ProfileError, match="is a forbidden flag$"):
+            profile.validate(_with_words("scout", "naabu", [arg]), "scout", "naabu")
     # No other tool has it.
     with pytest.raises(profile.ProfileError, match="^argument -rate is a forbidden flag$"):
         profile.validate(_with_words("scout", "nmap", ["-rate"], ["-r"]), "scout", "nmap")
@@ -276,7 +287,7 @@ def test_naabu_keeps_its_rate_flag_beside_the_forbidden_r():
 
 def test_each_long_word_with_one_dash_is_one_a_profile_needs(monkeypatch):
     # An entry nothing needs is a hole with no reason, so each is a word its tool's profiles pass, refused without it.
-    assert {tool: set(words) for tool, words in profile.ONE_DASH_LONG_FLAGS.items()} == {"naabu": {"-rate"}, "nmap": {"-oX"}, "nmap-scripts": {"-oX"}}
+    assert {tool: set(words) for tool, words in profile.ONE_DASH_LONG_FLAGS.items()} == {"naabu": {"-rate", "-retries", "-port-state"}, "nmap": {"-oX"}, "nmap-scripts": {"-oX"}}
     monkeypatch.setattr(profile, "ONE_DASH_LONG_FLAGS", {})
     refused = set()
     for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
@@ -760,9 +771,10 @@ def _plain_sha256(argv: list[str]) -> str:
 
 def test_a_family_4_call_keeps_its_argv_and_args_sha256():
     # A family 4 call hashes the bytes an older Knight hashed, so no signed approval or batch item of an IPv4 call
-    # moves (a standing entry holds no args_sha256); the digests below were taken from the code before the change.
+    # moves (a standing entry holds no args_sha256); the digests below were taken from the code before the change. naabu's was
+    # taken again when its command came to name -port-state, which is another command and wants another signature.
     nmap, naabu = profile.load("scout", "nmap"), profile.load("scout", "naabu")
-    for prof, digest in ((nmap, "5bc8262866e399acffdb4f5db99e26ac39ad2fa1f4e6f13308000f9735ea2d31"), (naabu, "4e5a0dac8348707442bbe9f4d03a09cddda030c3be730bed467a3ddfbc45e0c1")):
+    for prof, digest in ((nmap, "5bc8262866e399acffdb4f5db99e26ac39ad2fa1f4e6f13308000f9735ea2d31"), (naabu, "d4539e51be555f9998076c1e3d96ba88389dabcf50d6f2e8b15e77d4ac834a15")):
         plain = profile.fill(list(prof.data["argv_by_profile"]["top100"]), {**SLOTS, "timeout_seconds": str(prof.timeout_seconds)})
         argv = prof.argv({"port_profile": "top100"}, SLOTS, family=4)
         assert argv == prof.argv({"port_profile": "top100"}, SLOTS) == plain
@@ -2828,7 +2840,7 @@ def test_argv_when_set_takes_an_int_a_seed_list_or_an_enum_with_no_default_and_n
     doc["argv_when_set"]["policy"] = ["--x"]
     (tmp_path / "profiles" / "web").mkdir(parents=True)
     (tmp_path / "profiles" / "web" / "zap.active.yaml").write_text(yaml.safe_dump(doc))
-    with pytest.raises(profile.ProfileError, match="^argv_when_set policy must name an int input, a seed_list input, a brief_ref input, an obtain_ref input or an enum input with no default$"):
+    with pytest.raises(profile.ProfileError, match="^argv_when_set policy must name an int input, a seed_list input, a brief_ref input, an obtain_ref input or an enum or port_list input with no default$"):
         profile.load("web", "zap", tmp_path, catalog_profile="active")
 
 
@@ -2843,7 +2855,7 @@ def _with_label(edit=None) -> dict:
     flag and its value at the end of the command line. `edit` changes the document after."""
     data = _nmap()
     data["inputs"]["label"] = {"type": "enum", "values": ["first", "second"]}
-    data["argv_when_set"] = {"label": ["--label", "{inputs.label}"]}
+    data["argv_when_set"] = {**data["argv_when_set"], "label": ["--label", "{inputs.label}"]}
     if edit is not None:
         edit(data)
     return data
@@ -2896,7 +2908,7 @@ def test_an_enum_input_with_no_default_adds_its_words_only_when_set_and_leaves_t
     (lambda d: d["argv_when_set"].update(label=["--label", "first"]),
      r"^argv_when_set label names an enum input with no default, so its entry passes \{inputs.label\} and args_sha256 binds the value$"),
     (lambda d: d["inputs"]["label"].update(default="first"),
-     "^argv_when_set label must name an int input, a seed_list input, a brief_ref input, an obtain_ref input or an enum input with no default$"),
+     "^argv_when_set label must name an int input, a seed_list input, a brief_ref input, an obtain_ref input or an enum or port_list input with no default$"),
 ], ids=["in-a-template", "in-another-template", "in-another-entry", "the-mode-input", "no-slot", "a-fixed-word", "with-a-default"])
 def test_an_enum_input_with_no_default_is_refused_at_load_when_argv_by_profile_passes_it(tmp_path, edit, message):
     profile.load("scout", "nmap", _scout_root(tmp_path / "base", _with_label()))
@@ -2908,7 +2920,7 @@ def test_an_enum_input_with_no_default_that_argv_when_set_does_not_name_is_refus
     # Such an input is one every call names, as garak harmful-content's mode input is, so it still loads, and values()
     # refuses a call without it as it did before argv_when_set took an enum.
     data = _with_label()
-    data.pop("argv_when_set")
+    del data["argv_when_set"]["label"]
     data["argv_by_profile"]["top100"].insert(-1, "{inputs.label}")
     held = profile.load("scout", "nmap", _scout_root(tmp_path, data))
     with pytest.raises(profile.ProfileError, match=re.escape("label None is not one of ['first', 'second']")):
