@@ -110,9 +110,9 @@ S3Scanner looks whether a stranger may look into a cloud storage bucket. Knight 
 |---|---|
 | a stranger can list its files | anyone on the internet can see the names of the files |
 | a stranger cannot list its files | **whether one can read a file by its exact name was not looked at** |
-| a stranger can read who holds which right | with the rights that list gives to everyone, and to anyone signed in to that cloud. A bucket's policy is a second way in, which this does not show |
+| a stranger can read who holds which right | with the rights that list gives to everyone, by their group or by Amazon's own id for a caller with no key, and to anyone signed in to that cloud. A bucket's policy is a second way in, which this does not show |
 | no bucket of this name answers there | no such bucket at that store |
-| anything else | not known, and the lookup fails. An answer that broke off counts as none, and so does a refusal with no word of the store's beside it, since something in front of the store can refuse every name. When the store sends the caller on, look whether the entry names the bucket's region |
+| anything else | not known, and the lookup fails. An answer that broke off counts as none, and so does one with no word of the store's in it, open or closed, since something in front of the store can say so for every name. When the store sends the caller on, look whether the entry names the bucket's region |
 
 An open bucket's permission list names its owner, who can be a person. That id and name are written nowhere: no reply about a bucket is kept, whatever `keep_raw` says, and the wrapper hands on neither.
 
