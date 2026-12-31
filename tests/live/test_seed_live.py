@@ -8,8 +8,8 @@ from the signed scope (run.account_slots), the profile's own command line, and t
 tool's standard input (run.stdin_frames). What the tool prints is read by the profile's parser and judged by
 verify/access.py against the key's `seed` column.
 
-It does not go through run.execute: the gate holds the profile back until this test has passed (catalog/tools.yaml,
-proposed_profiles) and holds exploit class web work to knight-net, which no lab job of the continuous integration has.
+It does not go through run.execute, so it shows what the tool writes and what its record says, and nothing of the gate, of the
+signed approval or of knight-net: exploit class web work runs there alone, and this test runs on the lab's own daemon.
 CI runs it in lab-5 with --tb=short: a long traceback prints a fixture's locals, and these hold two seeded accounts.
 """
 

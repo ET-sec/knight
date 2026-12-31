@@ -1326,7 +1326,7 @@ def test_a_profile_held_back_has_another_hash_than_the_same_profile_let_go():
     from knight import tools
 
     real = yaml.safe_load(tools.catalog_path().read_text(encoding="utf-8"))["catalog"]["tools"]["signin"]
-    assert {p for p in real["profiles"] if "proposed" in binding.projection("signin", real, p)} == {"seed"}
+    assert {p for p in real["profiles"] if "proposed" in binding.projection("signin", real, p)} == set()
 
 
 def test_a_call_with_no_network_is_bound_as_one():

@@ -16,11 +16,9 @@ reasons(i, row) := x if x := gate.deny with input as i with data.scope as s.lab_
 
 allowed(i, row) if gate.allow with input as i with data.scope as s.lab_scope with data.catalog.tools.signin.proposed_profiles as row with time.now_ns as noon
 
-test_the_real_row_holds_seed_back_and_no_other_profile if {
-	data.catalog.tools.signin.proposed_profiles == ["seed"]
-	not gate.allow with input as s.signed(s.call("seed")) with data.scope as s.lab_scope with time.now_ns as noon
-	held_reason("signin", "seed") in gate.deny with input as s.signed(s.call("seed")) with data.scope as s.lab_scope with time.now_ns as noon
-	every p in ["account", "swap", "upgrade"] {
+test_the_real_row_of_the_sign_in_tool_holds_no_profile_back if {
+	not "proposed_profiles" in object.keys(data.catalog.tools.signin)
+	every p in ["account", "swap", "seed", "upgrade"] {
 		gate.allow with input as s.signed(s.call(p)) with data.scope as s.lab_scope with time.now_ns as noon
 	}
 }

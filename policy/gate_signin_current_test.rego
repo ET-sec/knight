@@ -71,11 +71,10 @@ test_the_checked_in_catalog_lists_signin_as_current_and_never_auto_for_its_crede
 	data.catalog.tools.signin.profile_never_auto.seed == ["credential_use", "data_change"]
 }
 
-test_a_signed_sign_in_on_the_lab_runs_on_each_profile_but_the_seed_which_waits if {
-	every p in ["account", "swap", "upgrade"] {
+test_a_signed_sign_in_on_the_lab_runs_on_each_profile if {
+	every p in profiles {
 		allowed(signed(call(p)), lab_scope)
 	}
-	not allowed(signed(call("seed")), lab_scope)
 }
 
 # Unsigned, the credential is what stands in the way, never the status.

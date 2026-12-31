@@ -1476,13 +1476,13 @@ def test_a_seed_naming_a_member_out_of_the_tools_pattern_is_refused_by_the_profi
     assert any("the seed_field input must be one JSON member name" in r for r in result.reasons), result.reasons
 
 
-def seed_let_go(tmp_path, monkeypatch):
-    """The catalog as it is but for the seed's hold (proposed_profiles), for a test of what the seed does once its live test has
-    passed. The test after this one holds the hold itself."""
+def seed_held_back(tmp_path, monkeypatch):
+    """The catalog as it is, with the seed held back (proposed_profiles), for the test of what such a hold does."""
     real = tools.catalog_path
     doc = yaml.safe_load(real().read_text(encoding="utf-8"))
-    assert doc["catalog"]["tools"]["signin"].pop("proposed_profiles") == ["seed"]
-    copied = tmp_path / "let-go" / "tools.yaml"
+    assert "proposed_profiles" not in doc["catalog"]["tools"]["signin"]
+    doc["catalog"]["tools"]["signin"]["proposed_profiles"] = ["seed"]
+    copied = tmp_path / "held-back" / "tools.yaml"
     copied.parent.mkdir()
     copied.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     monkeypatch.setattr(tools, "catalog_path", lambda root=None: copied if root is None else real(root))
@@ -1490,8 +1490,9 @@ def seed_let_go(tmp_path, monkeypatch):
 
 @needs_opa
 def test_the_real_gate_refuses_a_seed_the_catalog_holds_back_signed_or_not(swap_world, monkeypatch, tmp_path):
-    """The seed writes to its target and its live test has not passed, so no signature lets it run."""
+    """A profile whose live test has not passed is held back in the catalog, and then no signature lets it run."""
     w = swap_world
+    seed_held_back(tmp_path, monkeypatch)
     path = tmp_path / "held.yaml"
     doc = accounts_doc(CUSTOMER, OWNER)
     doc["scope"].update(knowledge={"level": "gray_box"}, access_control=[seed_item()])
@@ -1520,7 +1521,6 @@ def test_the_real_gate_refuses_an_unsigned_seed_in_three_reasons_and_runs_a_sign
     from test_run import _net_rows, _two_daemons
 
     w = swap_world
-    seed_let_go(tmp_path, monkeypatch)
 
     def gray(name, **more):
         path = tmp_path / f"{name}.yaml"
