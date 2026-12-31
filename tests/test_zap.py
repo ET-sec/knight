@@ -214,13 +214,13 @@ def a_rule(number, risk, count, **changes):
     return alert(pluginid=str(number), alertRef=str(number), riskcode=str(risk), instances=[inst(uri=f"http://juice-shop.lab.test:3000/{number}/{n}", **changes) for n in range(count)])
 
 
-def test_a_report_past_the_cap_keeps_the_gravest_alerts_and_counts_the_rest(monkeypatch):
+def test_a_report_past_the_cap_keeps_one_place_of_each_alert_then_the_gravest_and_counts_the_rest(monkeypatch):
     """One page more than the cap lost the whole report, so a large site was scanned and nothing of it read. Failed before."""
     monkeypatch.setattr(parse, "MAX_ALERTS", 10)
     doc = report(a_rule(1001, 0, 9), a_rule(1002, 1, 8), a_rule(1003, 1, 2), a_rule(1004, 3, 3))
     records, said = parsers.parse_summarized("zap_json_v1", raw({**doc, "knightScan": {"passive_whole": True, "passive_left": 0, "spider_cut": False}}))
-    # The grave rule first; of two rules as grave as each other, the one found in fewer places, so a broad rule never hides a rare one.
-    assert [r["plugin_id"] for r in records] == [1004] * 3 + [1003] * 2 + [1002] * 5
+    # One place of each alert, then the grave rule first; of two rules as grave as each other, the one found in fewer places.
+    assert [r["plugin_id"] for r in records] == [1004] * 3 + [1003] * 2 + [1002] * 4 + [1001]
     assert said == {"passive_whole": True, "passive_left": 0, "spider_cut": False, "alerts_left": 12}
     assert records == parsers.parse("zap_json_v1", raw(doc))
     # A report of an older image, which holds no word of the scan, says it too.
@@ -229,6 +229,28 @@ def test_a_report_past_the_cap_keeps_the_gravest_alerts_and_counts_the_rest(monk
     exact = raw(report(a_rule(1001, 0, 7), a_rule(1004, 3, 3)))
     records, said = parsers.parse_summarized("zap_json_v1", exact)
     assert [r["plugin_id"] for r in records] == [1001] * 7 + [1004] * 3 and said == {}
+
+
+def test_a_target_that_raises_one_grave_alert_everywhere_pushes_no_other_alert_out(monkeypatch):
+    """The target decides on how many pages an alert is raised. Failed before: the grave alert took every place, and nothing of the
+    other two was read."""
+    monkeypatch.setattr(parse, "MAX_ALERTS", 10)
+    records, said = parsers.parse_summarized("zap_json_v1", raw(report(a_rule(1001, 0, 2), a_rule(1004, 3, 10), a_rule(1002, 2, 3))))
+    assert [r["plugin_id"] for r in records] == [1004] * 8 + [1002] + [1001] and said == {"alerts_left": 5}
+    # More alerts than places: one place each for the gravest, and the cap holds.
+    records, said = parsers.parse_summarized("zap_json_v1", raw(report(*(a_rule(2000 + n, n % 4, 2) for n in range(12)))))
+    assert len(records) == len({r["plugin_id"] for r in records}) == 10 and said == {"alerts_left": 14}
+    assert [r["risk"] for r in records] == ["high"] * 3 + ["medium"] * 3 + ["low"] * 3 + ["informational"]
+
+
+@pytest.mark.parametrize("risk", [0, 3])
+def test_a_place_past_the_cap_that_is_no_mapping_refuses_the_report_too(monkeypatch, risk):
+    # Failed before for the place that was left out: only the places that were kept were looked at.
+    monkeypatch.setattr(parse, "MAX_ALERTS", 4)
+    wrong = a_rule(1002, risk, 6)
+    wrong["instances"][5] = "x"
+    with pytest.raises(parse.ParseError, match="instance 5 is not a mapping"):
+        parse.zap_json_v1(raw(report(a_rule(1001, 1, 3), wrong)))
 
 
 def test_a_callback_calls_probes_keep_their_places_in_a_report_past_the_cap(monkeypatch):

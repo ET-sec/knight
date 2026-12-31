@@ -866,7 +866,7 @@ def naabu_json_v1(data: bytes) -> list[dict[str, Any]]:
     return [seen[k] for k in sorted(seen)]
 
 
-MAX_ALERTS = 5000  # alert instances read from one report; past it the gravest are kept and the rest are counted
+MAX_ALERTS = 5000  # alert instances read from one report; past it one of each alert and then the gravest are kept, the rest counted
 MAX_URL = 1024  # characters of path and query kept per instance
 ZAP_RISK = ("informational", "low", "medium", "high")
 ZAP_CONFIDENCE = ("false_positive", "low", "medium", "high", "confirmed")
@@ -1051,9 +1051,10 @@ def _zap_doc(data: bytes) -> dict[str, Any]:
 def _zap_records(doc: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
     """zap_json_v1's records from a report _zap_doc read, and how many alert instances were left out.
 
-    A report of at most MAX_ALERTS instances is read whole, in its own order. Of a longer one MAX_ALERTS are kept: the
-    alerts of the highest risk first and, of two as grave as each other, the one found in fewer places, so a rule that
-    speaks of every page never hides one that speaks of a single page. Every alert's frame is checked either way. The probes of a
+    A report of at most MAX_ALERTS instances is read whole, in its own order. Of a longer one MAX_ALERTS are kept: one of
+    each alert, so a target that raises one grave alert on thousands of pages pushes no other out, and then the
+    alerts of the highest risk first and, of two as grave as each other, the one found in fewer places. Every alert's frame is
+    checked, and that each instance is a mapping, whether it is kept or not. The probes of a
     callback call keep a place each (`_zap_probes`), since a callback is matched to the probe that was sent."""
     records: list[dict[str, Any]] = []
     alerts: list[tuple[int, str, dict[str, Any]]] = []
@@ -1064,6 +1065,9 @@ def _zap_records(doc: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
             where = f"site {s} alert {a}"
             if not isinstance(alert, dict) or not isinstance(alert.get("instances"), list):
                 raise ParseError(f"{where} is not a mapping with a list of instances")
+            for i, inst in enumerate(alert["instances"]):
+                if not isinstance(inst, dict):
+                    raise ParseError(f"{where} instance {i} is not a mapping")
             alerts.append((_code(alert.get("riskcode"), 0, 3, "riskcode", where), where, alert))
     total = sum(len(alert["instances"]) for _, _, alert in alerts)
     probes = doc.get(ZAP_PROBES)
@@ -1071,6 +1075,7 @@ def _zap_records(doc: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
     room = max(0, MAX_ALERTS - (len(sent) if isinstance(sent, list) else 0))
     if total > room:
         alerts.sort(key=lambda one: (-one[0], len(one[2]["instances"])))
+    spare = max(0, room - sum(1 for _, _, alert in alerts if alert["instances"]))  # what is left once each alert has one place
     for risk, where, alert in alerts:
         plugin = _code(alert.get("pluginid"), 0, 2**31 - 1, "pluginid", where)
         ref = alert.get("alertRef", str(plugin))
@@ -1090,10 +1095,10 @@ def _zap_records(doc: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
             "cwe": cwe if cwe > 0 else None,
             "wasc": wasc if wasc > 0 else None,
         }
-        for i, inst in enumerate(alert["instances"][:room - len(records)]):
+        kept = alert["instances"][:min(1 + spare, room - len(records))]
+        spare -= max(0, len(kept) - 1)
+        for i, inst in enumerate(kept):
             at = f"{where} instance {i}"
-            if not isinstance(inst, dict):
-                raise ParseError(f"{at} is not a mapping")
             method = _zap_text(inst.get("method"), "method", at)
             records.append({
                 **base,

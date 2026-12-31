@@ -1283,8 +1283,10 @@ def test_the_cap_on_one_reports_records_holds_over_its_alerts_and_its_probes_tog
     # A token for each record: one token at two places refuses the report before the cap is reached.
     sent = [probe(param=f"p{n}", token=PROBE_TOKEN[:-1] + str(n)) for n in range(3)]
     assert len(parse.zap_json_v1(probe_report(*sent[:2], alerts=alerts))) == 3
-    with pytest.raises(parse.ParseError, match="more than 3 alert instances"):
-        parse.zap_json_v1(probe_report(*sent, alerts=alerts))
+    # The probes keep their places, since a callback is matched to the one that was sent, and the alert that no longer fits is counted.
+    held = parse.zap_summarized_v1(probe_report(*sent, alerts=alerts))
+    assert [r["attack"] for r in held["records"]] == [p["token"] for p in sent] and held["summary"] == {"alerts_left": 1}
+    # More probes than the cap still refuse the report.
     with pytest.raises(parse.ParseError, match="more than 3 alert instances"):
         parse.zap_json_v1(probe_report(*sent, probe(param="p3", token=PROBE_TOKEN[:-1] + "3")))
 
