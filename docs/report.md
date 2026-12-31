@@ -1,6 +1,6 @@
 # The findings report
 
-`knight report render` writes the report, `lint` checks it against the audit chain and `sign` puts the tester's name to it. They are tested by the unit suite (`tests/test_report.py`, `tests/test_report_lint.py`); the live exit test, `tests/test_m3_exit.py` `test_a_lab_report_lints`, runs in the continuous integration (CI) `lab` job. The code is `src/knight/report.py`, whose module docstring holds the full rules.
+`knight report render` writes the report, `lint` checks it against the audit chain and `sign` puts the tester's name to it. They are tested by the unit suite (`tests/test_report.py`, `tests/test_report_lint.py`); the live exit test, `tests/test_m3_exit.py` `test_a_lab_report_lints`, runs in the continuous integration (CI) `lab-6` job. The code is `src/knight/report.py`, whose module docstring holds the full rules.
 
 Knight writes the findings report from the engagement's audit chain and the run records, open source intelligence (OSINT) records and evidence the chain vouches for, and from nothing else. A report is pinned at one chain entry, its head: later scans and verdicts change nothing in it, and the same head, scope, notes file, renderer, tool catalog risk classes and verifier criteria table give the same bytes. The last two come from the tree rather than the chain, and step 3 below explains how lint names a change to either. The report never reads the clock; every time it shows is a chain entry's. Its sections follow the [findings report template](../templates/findings-report.md).
 

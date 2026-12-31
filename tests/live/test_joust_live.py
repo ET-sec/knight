@@ -814,8 +814,8 @@ def test_the_lab_job_keeps_falcos_alert_file_when_it_failed():
 def test_the_joust_adds_no_required_check():
     jobs = yaml.safe_load(CI_YML.read_text(encoding="utf-8"))["jobs"]
     needed = set(jobs["policy"].get("needs") or [])
-    # The live Joust runs in the existing lab job: the required checks stay the ten of AGENTS.md.
-    assert sorted(set(jobs) - needed) == ["lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "policy", "repo-checks",
+    # The live Joust runs in the existing lab job: the required checks stay the eleven of AGENTS.md.
+    assert sorted(set(jobs) - needed) == ["lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7", "policy", "repo-checks",
                                           "secrets", "workflow-audit"]
 
 

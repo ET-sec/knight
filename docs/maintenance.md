@@ -146,7 +146,7 @@ A slice pull request adds its own entry to `merged_slices` at the top of `config
 | `review_every_days` | 180 | `catalog/tools.yaml` `catalog.review_every_days` |
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
 | `policy_tests` | 1199 | count of policy_tests |
-| `required_checks` | ten | count of required_ci_jobs |
+| `required_checks` | eleven | count of required_ci_jobs |
 | `catalog_tools` | 56 | count of catalog_tools |
 | `catalog_current` | 38 | count of catalog_status:current |
 | `catalog_proposed` | 18 | count of catalog_status:proposed |

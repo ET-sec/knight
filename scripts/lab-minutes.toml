@@ -11,18 +11,18 @@
 # line) as an error and over 2160 s (80 percent of 45) as a warning, advisory marks that ask a reviewer to rebalance
 # the jobs before the real timeout bites, and holds timeout-minutes at 45 or less and runs-on to ubuntu-24.04.
 #
-# Every number below is measured on run 51794078655 (2026-12-25, the pull request run of fef6068d, lab to lab-5 all
-# green), but the install and where a row's comment says projected: setup_seconds is the job's wall clock less its live step's, both from the run's step times;
+# The set-up times, and the rows of lab, test_zap.py and a row whose comment says so, are measured on run 51794078655 (2026-12-25, the pull request
+# run of fef6068d, lab to lab-5 all green); every other row on run 52957848874 (2026-12-31), but where a comment says projected: setup_seconds is the job's wall clock less its live step's, both from the run's step times;
 # each module row is its knight-shard seconds, the first module's less that job's install. A module that moved keeps the
 # seconds it took in the job that ran it: the agents, the crash points and ZAP's API scan came from lab, and ZAP's
 # callback scan from lab-2, to lab-4. That scan, the guard's live counts from lab-2 and the staging smuggle and cache tests
-# from lab-5 then went to lab-6, and the callback server's live tests from lab-3 to lab-5. The one row
+# from lab-5 then went to lab-6, the last of them on to lab-7, and the callback server's live tests from lab-3 to lab-5. The one row
 # that is part projection says so above it, in lab-3.
 #
-# install_seconds is the same in every job, since every job installs every tool: 630.32 s, the average of the ten jobs of
-# that commit's two runs (the other is 51794077242), which took 536 s to 809 s. Until then this file said 446 s, of
-# 2026-12-03, before smugglex and the Web Cache Vulnerability Scanner joined the install. kubescape has joined it since, built from source, and its
-# build is not in the number: the first run that installs it gives the new one.
+# install_seconds is the same in every job, since every job installs every tool: 950.5 s, the average of the four jobs of run 52957848874
+# whose first live set-up pytest printed: 909.54, 980.95, 877.81 and 1033.04 s. The two other jobs of that run, lab and lab-4, were stopped by their
+# live step's clock with every test before it green; their installs took some 1230 and 1040 s, worked out from the log's times. It was 630.32 s before
+# the tools of the identity, infrastructure, emulation, capture and cluster lanes joined, so lab-7 came and five modules moved.
 #
 # The live step has a stop of its own, 2520 s after it starts, before the job's 45 minutes. On this run lab's used 2483 s.
 [source]
@@ -32,7 +32,7 @@ note = "the pull request run at fef6068d: lab 2576 s (live step 2483 s), lab-2 1
 
 [lab]
 setup_seconds = 93
-install_seconds = 630.32
+install_seconds = 950.5
 
 [lab.modules]
 "tests/test_lab.py" = 145.115
@@ -40,8 +40,8 @@ install_seconds = 630.32
 "tests/test_graph.py" = 20.873
 "tests/test_m1_exit.py" = 43.212
 "tests/injection/test_m2_exit.py" = 299.263
-"tests/test_m3_exit.py" = 343.956
-"tests/live/test_witness_live.py" = 151.151
+# Read from the log of the later run, which printed no table for this job.
+"tests/live/test_witness_live.py" = 214.0
 "tests/live/test_ipv6_live.py" = 72.128
 "tests/live/test_broker_live.py" = 26.355
 "tests/live/test_joust_live.py" = 106.0
@@ -50,102 +50,88 @@ install_seconds = 630.32
 
 [lab-2]
 setup_seconds = 62
-install_seconds = 630.32
+install_seconds = 950.5
 
 [lab-2.modules]
-"tests/test_audit.py" = 54.419
-"tests/test_dispatch.py" = 39.381
-"tests/test_plan.py" = 146.228
-"tests/test_tools.py" = 160.358
-"tests/live/test_m5_exit.py" = 452.679
-"tests/live/test_memory_record_live.py" = 12.932
+"tests/test_audit.py" = 94.205
+"tests/test_dispatch.py" = 49.191
+"tests/test_tools.py" = 196.786
+"tests/live/test_m5_exit.py" = 477.713
+"tests/live/test_memory_record_live.py" = 11.865
+# From the earlier run: its one test was red on the later one before it signed in.
 "tests/live/test_accounts_live.py" = 17.17
-# 38.399 s measured on the run above, plus 25 s, projected, for the list calls: one more call in each of its two tests, two
-# sign-ins and three objects each. Replaced by the measured number after lab-2's first run with them.
-"tests/live/test_swap_live.py" = 63.399
-"tests/live/test_m5_proxy_exit.py" = 85.954
-# A projection, image builds included: 180 s for jwt_tool's two tests, and 150 s for the sign-in walk's two signed calls, the directory
-# reader's four and the builds of their two images. The first run's measured number replaces it.
-"tests/live/test_m6_identity_exit.py" = 330.0
+"tests/live/test_swap_live.py" = 63.23
+"tests/live/test_m5_proxy_exit.py" = 107.749
+"tests/live/test_m6_identity_exit.py" = 89.471
 
 [lab-3]
 setup_seconds = 63
-install_seconds = 630.32
+install_seconds = 950.5
 
 [lab-3.modules]
-"tests/test_m3b_exit.py" = 94.406
-"tests/test_m3b_state_change.py" = 63.466
-"tests/live/test_modelpipe_live.py" = 31.264
-"tests/live/test_egress_live.py" = 19.632
-"tests/live/test_m5_canary_exit.py" = 726.771
-"tests/live/test_m5_harmful_exit.py" = 183.726
-"tests/live/test_pyrit_strategies_measure.py" = 0.003
-"tests/test_m3b_browser.py" = 37.907
-"tests/test_browser.py" = 33.502
+"tests/test_m3b_exit.py" = 82.712
+"tests/test_m3b_state_change.py" = 106.458
+"tests/live/test_modelpipe_live.py" = 26.56
+"tests/live/test_egress_live.py" = 17.705
+"tests/live/test_m5_canary_exit.py" = 545.048
+"tests/live/test_m5_harmful_exit.py" = 139.731
+"tests/live/test_pyrit_strategies_measure.py" = 0.002
+"tests/test_m3b_browser.py" = 44.957
+"tests/test_browser.py" = 23.076
+# From the earlier run: two of its three tests were red on the later one before their first call.
 "tests/live/test_websocket_live.py" = 49.052
-# Measured 4.648 s with its first live test. Plus 15 s, projected, for the second, which starts the image once and the
-# browser three times for five page loads. Replaced by the measured number after the first lab-3 run with both.
-"tests/test_api_map_browser.py" = 19.648
-# Projected, not measured: the finder's three calls on the lanes daemon.
-"tests/live/test_param_finder_live.py" = 77.1
+"tests/test_api_map_browser.py" = 6.754
+"tests/live/test_param_finder_live.py" = 43.202
 
 [lab-4]
 setup_seconds = 65
-install_seconds = 630.32
+install_seconds = 950.5
 
 [lab-4.modules]
 "tests/test_zap.py" = 370.346
-"tests/live/test_run_live.py" = 32.924
-"tests/live/test_m5_brief_exit.py" = 78.017
-# Projected, not measured: one garak call at prompt cap 1 of each of the four modules no other live test runs, 30 s each, and
-# the ai profile's services started and removed by its own ai_lab, 45 s. It stands here since lab-3 would pass the warning line with it.
-"tests/live/test_garak_scored_live.py" = 165.0
-"tests/live/test_m3b_retest.py" = 138.717
-"tests/live/test_zap_api_live.py" = 96.993
-"tests/live/test_m5_agents_live.py" = 185.167
-"tests/live/test_crash_points_live.py" = 129.733
-# A projection: two runs of nuclei's whole list, some 217 s each for its 5,585 requests and their redirects at the signed 50 a second,
-# and one lab up. The module stands here since this job had the most room. The first run gives the number.
-"tests/live/test_nuclei_live.py" = 465.0
+# The seven below are read from the log of the later run, which printed no table for this job.
+"tests/live/test_run_live.py" = 33.0
+"tests/live/test_m5_brief_exit.py" = 80.0
+"tests/live/test_garak_scored_live.py" = 52.0
+"tests/live/test_m3b_retest.py" = 183.0
+"tests/live/test_zap_api_live.py" = 67.0
+"tests/live/test_m5_agents_live.py" = 119.0
+"tests/live/test_crash_points_live.py" = 117.0
+"tests/live/test_capture_live.py" = 113.465
 
 [lab-5]
 setup_seconds = 31
-install_seconds = 630.32
+install_seconds = 950.5
 
 [lab-5.modules]
-# Plus 60 s, projected: the clean-image probe builds and reads the signed-in browser's own image too,
-# its base already pulled, one install step and the probe. Replaced with the measured number after lab-5's first run with it.
-"tests/live/test_browser_egress_live.py" = 296.795
-# The map of a page the relay cut is a guess and no measurement, about 50 s more, since the endless page alone may wait
-# out one step of 30 s for its load event and two replies of 33 MiB leave the stand-in.
-"tests/live/test_relay_live.py" = 79.072
-# A projection, not a CI measurement: the bot check page's compose
-# start with its build, 20 s, seven crawl and browse calls behind the relay at 25.3 s each, 30 s more for the hung page's
-# step, and 10 percent. Replaced with the measured number after lab-5's first run with this module.
-"tests/live/test_stealth_live.py" = 249.8
-# A projection, never run: thirteen browser runs behind the relay at 10.3 s each, five waits of 5 s
-# for a marker that never comes, 10 percent more, and the lab's start with apishop and its accounts at 60 s. Replaced with
-# the measured number after lab-5's first run with this module.
-"tests/live/test_workflow_live.py" = 234.8
-# A projection, never run: three calls of the sign-in tool at 12 s each and the lab's start with apishop and its accounts
-# at 60 s, 10 percent more. Replaced with the measured number after lab-5's first run with this module.
-"tests/live/test_seed_live.py" = 105.6
-# A projection, image builds included. The first run's measured number replaces it.
-"tests/live/test_capture_live.py" = 240.0
-"tests/live/test_oast_live.py" = 122.968
+"tests/live/test_browser_egress_live.py" = 317.509
+"tests/live/test_oast_live.py" = 142.487
+"tests/live/test_relay_live.py" = 61.535
+"tests/live/test_stealth_live.py" = 157.552
+"tests/live/test_workflow_live.py" = 424.142
+"tests/live/test_seed_live.py" = 16.698
 
 # The sixth lab job. Its set-up is a projection, the largest of lab-2 to lab-5 (lab alone runs the
-# gVisor tests and the quickstart steps), replaced with the measured number after its first run.
+# gVisor tests and the quickstart steps).
 [lab-6]
 setup_seconds = 65
-install_seconds = 630.32
+install_seconds = 950.5
 
 [lab-6.modules]
-"tests/live/test_guard_counts_live.py" = 103.809
-"tests/live/test_zap_oast_live.py" = 236.706
-"tests/live/test_smuggle_cache_live.py" = 476.722
-# A projection: a crawl of up to 50 pages, the mapper's image build and one map. The first run's measured number replaces it.
-"tests/live/test_api_map_live.py" = 150.0
-# A projection, the emulation image's build included, and 30 s for kubescape's two reads of a recorded cluster. The first run's measured
-# number replaces it.
-"tests/live/test_m6_exit.py" = 450.0
+"tests/live/test_guard_counts_live.py" = 106.449
+"tests/live/test_zap_oast_live.py" = 249.182
+"tests/live/test_api_map_live.py" = 18.836
+"tests/live/test_m6_exit.py" = 166.407
+# Read from the log of the later run, in lab.
+"tests/test_m3_exit.py" = 318.0
+"tests/test_plan.py" = 186.712
+
+# The seventh lab job. Its set-up is a projection, lab-6's own, replaced with the measured number after its first run.
+[lab-7]
+setup_seconds = 65
+install_seconds = 950.5
+
+[lab-7.modules]
+"tests/live/test_smuggle_cache_live.py" = 480.739
+# A projection: two runs of nuclei's whole list and one lab up. On the first run they were stopped after 461 s, before their end.
+"tests/live/test_nuclei_live.py" = 560.0
