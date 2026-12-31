@@ -48,6 +48,7 @@ import os
 import posixpath
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -2442,6 +2443,32 @@ def _left(until: float) -> float:
     return left
 
 
+def _reached(where: tuple[str, int], *_rest: Any, until: float) -> socket.socket:
+    """A connection to the first address of the name in `where` that takes one, as socket.create_connection makes it, but with every
+    address of the name, and the handshake after it, inside what is left until `until`.
+
+    The look-up of the name takes the time the system's resolver gives it, since a call of the system cannot be ended from here without
+    a thread. None begins once the time is up, so at most one look-up ever runs past it."""
+    _left(until)
+    failed: OSError = OSError(f"no address found for {where[0]}")
+    for family, kind, protocol, _name, address in socket.getaddrinfo(*where, type=socket.SOCK_STREAM):
+        left = _left(until)
+        sock = None
+        try:
+            sock = socket.socket(family, kind, protocol)
+            sock.settimeout(min(FETCH_SECONDS, left))
+            sock.connect(address)
+            # The handshake is held to the timeout the connection has when it begins.
+            sock.settimeout(min(FETCH_SECONDS, _left(until)))
+            return sock
+        except OSError as exc:
+            failed = exc
+            if sock is not None:
+                sock.close()
+    _left(until)
+    raise failed
+
+
 class _Agreed(http.client.HTTPSConnection):
     """An HTTPS connection that tells the handler that made it what its handshake agreed (tlsfacts.facts)."""
 
@@ -2455,7 +2482,8 @@ class _Agreed(http.client.HTTPSConnection):
 
         until = self._handler.until
         if until is not None:
-            self.timeout = min(FETCH_SECONDS, _left(until))
+            # http.client opens its connection through this, and then makes the handshake on what it is given.
+            self._create_connection = functools.partial(_reached, until=until)
         super().connect()
         if until is not None:
             _hold_to(self.sock, until)
@@ -2468,7 +2496,7 @@ class _Agreed(http.client.HTTPSConnection):
 
 class _TrackedHTTPS(urllib.request.HTTPSHandler):
     """urllib's HTTPS handler, keeping for each host it reached each distinct thing its handshakes agreed (`links`). With `until`, a time of
-    the monotonic clock, no read of any of its connections waits past it (`_hold_to`)."""
+    the monotonic clock, no connection, handshake or read of its own waits past it (`_reached`, `_hold_to`)."""
 
     until: float | None = None
 
@@ -2625,16 +2653,34 @@ def verify_sha256(path: Path, sha256: str, what: str) -> None:
         raise VerifyError(f"{what}: SHA-256 is {got}, and the lock names {sha256}; it is {about}")
 
 
+def _hosts_alone(words: str, own: str) -> str:
+    """`words` with every address in them but `own` cut to its scheme and host.
+
+    A lock's address is a host and a plain path (URL: no user, port, query or fragment), and it stands in the public repository, so it is
+    said whole. An address a server sent on to is a stranger's, and any part of it past the host can hold a key that opens the file."""
+    def cut(found: re.Match[str]) -> str:
+        if found[0] == own:
+            return own
+        try:
+            parts = urllib.parse.urlsplit(found[0])
+            return f"{parts.scheme}://{parts.hostname}/..." if parts.hostname else "an address with no host"
+        except ValueError:
+            return "an address that cannot be read"
+
+    return re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://\S+?(?=[;,:]?(?:\s|$))", cut, words)
+
+
 def _asked_again(reason: str, entry: dict[str, Any], row: TrustRow) -> str:
     """What to add to the `reason` of a build of the tool that Docker ended over the SHA-256 of a file it fetched (ADD --checksum); "" for any other reason.
 
     Docker throws the refused file away and names its two hashes alone. So Knight asks the file's address once more, over the trust row's
     hosts as any fetch of its own, and says what came: the refused bytes again, the pinned file, or others. It is looked at as data and
     kept nowhere, and no build is tried again with it. An address that sends on to a host the row does not name, as GitHub's releases do,
-    is not followed there, and the words say so.
+    is not followed there, and the words say so, with the host alone of any address but the lock's own (`_hosts_alone`).
 
-    Nothing here raises: the build has failed, and this only says more of it. Every read of the look, over all its redirects, ends
-    LOOK_SECONDS after the look began (`_hold_to`), however slowly a server drips."""
+    Nothing here raises: the build has failed, and this only says more of it. `entry` is a lock read_lock has checked, so its artifacts
+    have the names and addresses read here. Over all its redirects the look ends LOOK_SECONDS after it began, however slowly a server
+    drips or however many addresses a name has, but for one look-up of a name (`_reached`, `_hold_to`)."""
     refused = SUM_REFUSED.search(reason)
     if refused is None:
         return ""
@@ -2643,17 +2689,20 @@ def _asked_again(reason: str, entry: dict[str, Any], row: TrustRow) -> str:
     if artifact is None:
         return ""
     address, what = artifact["url"], f"{row.tool} artifact {artifact['name']}"
-    cap = max(MAX_ARTIFACT, artifact.get("size") or 0)
     # Imported here: the repository checker loads this module without the package's dependencies.
     from knight import trust
 
     try:
         _allowed(row, address, f"{what} comes from")
-        with _open(_opener(row, trust.chosen_context(), time.monotonic() + LOOK_SECONDS), address, what, cap) as response:
-            now, about = _look(_chunks(response, address, what, cap))
+        # Never more than a fetch may keep, whatever size the lock names, and never less: a refused file is often longer than the pinned
+        # one, as an error page in the place of a small signature is, and what it is can only be said once it was read.
+        with _open(_opener(row, trust.chosen_context(), time.monotonic() + LOOK_SECONDS), address, what, MAX_ARTIFACT) as response:
+            now, about = _look(_chunks(response, address, what, MAX_ARTIFACT))
     except (FetchError, trust.TrustError, OSError, ValueError) as exc:
-        # The query of an address a server sent on to can hold a key of its own.
-        return ". Asked once more, to see what it sends: " + re.sub(r"[?]\S*", "?...", str(exc))
+        if isinstance(exc.__cause__, urllib.error.HTTPError):
+            # The words beside a status are the server's own, and those of a refused redirect hold its address in any form.
+            return f". Asked once more, to see what it sends: {address} answered {exc.__cause__.code}"
+        return ". Asked once more, to see what it sends: " + _hosts_alone(str(exc), address)
     except Exception as exc:  # noqa: BLE001 - the build has failed already, and an error nobody foresaw is not a slow server
         return f". Asked once more, but the look itself failed with {type(exc).__name__}, so what {address} sends is unknown"
     if now == pinned:

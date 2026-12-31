@@ -1005,9 +1005,33 @@ def test_an_error_nobody_foresaw_in_the_look_is_named_and_not_told_as_a_slow_ser
     assert said == f". Asked once more, but the look itself failed with RuntimeError, so what {artifact['url']} sends is unknown"
 
 
-def test_the_query_of_an_address_a_server_sent_on_to_is_not_said(repo, monkeypatch):
-    said = _refused_for_its_sum(repo, monkeypatch, supply.FetchError("a redirect to https://cdn.example.test/file?sig=made-up&until=1, and cdn.example.test is not one of the hosts"))[0]
-    assert "https://cdn.example.test/file?... and cdn.example.test is not one of the hosts" in said and "made-up" not in said
+@pytest.mark.parametrize("rest", ["file?sig=made-up&until=1", "made-up/file", "file#made-up", "file;made-up,made-up:1/file", "?made-up"])
+@pytest.mark.parametrize("host", ["cdn.example.test", "made-up:made-up@cdn.example.test", "CDN.example.test:8443"])
+def test_only_the_host_of_an_address_a_server_sent_on_to_is_said(repo, monkeypatch, host, rest):
+    # A key that opens a file can stand in any part of an address past its host, and before it.
+    said = _refused_for_its_sum(repo, monkeypatch, supply.FetchError(f"a redirect to https://{host}/{rest}, and cdn.example.test is not one of the hosts"))[0]
+    assert "a redirect to https://cdn.example.test/..., and cdn.example.test is not one of the hosts" in said and "made-up" not in said
+
+
+def test_the_locks_own_address_is_said_whole_and_words_with_no_address_stay_as_they_are(repo, monkeypatch):
+    _, artifact, _ = _refused_for_its_sum(repo, monkeypatch, PAGE)
+    for words in (f"{artifact['url']} answered nothing", f"what: {artifact['url']}; a fetch reaches https:// addresses only, with no port or user"):
+        assert _refused_for_its_sum(repo, monkeypatch, supply.FetchError(words))[0].endswith(": " + words)
+    for odd in ("https://[made-up", "file:///made-up"):
+        assert "made-up" not in _refused_for_its_sum(repo, monkeypatch, supply.FetchError(f"a redirect to {odd}; no"))[0]
+
+
+@pytest.mark.parametrize("size", [None, 1, supply.MAX_ARTIFACT + 1, supply.MAX_SIZE, "many"])
+def test_the_size_a_lock_names_moves_the_looks_own_cap_neither_up_nor_down(repo, monkeypatch, size):
+    # Up, a large size would let a server send more than any fetch may keep. Down, an error page in the place of a small signature would be
+    # refused for its length, and nobody would learn what came. A size that is no number, which read_lock refuses, is not read here at all.
+    entry = supply.read_lock("ghidra", repo)
+    artifact = next(a for a in entry["artifacts"] if a["name"].endswith(".zip.asc"))
+    artifact["size"], caps = size, []
+    monkeypatch.setattr(supply, "_open", lambda opener, address, what, cap: caps.append(cap) or io.BytesIO(PAGE))
+    row = next(row for row in supply.trust_rows(repo) if row.tool == "ghidra")
+    assert "sent the refused bytes again" in supply._asked_again(f"digest mismatch sha256:{GOT}: sha256:{artifact['sha256']}", entry, row)
+    assert caps == [supply.MAX_ARTIFACT]
 
 
 @pytest.mark.parametrize("reason", ["cannot build ghidra: failed to fetch the base image: network unreachable", f"digest mismatch sha256:{GOT}: sha256:{'0' * 64}", ""])

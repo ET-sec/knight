@@ -612,7 +612,7 @@ def test_fetch_hands_back_the_links_its_opener_kept(keys, https):
 
 class ReleaseHosts:
     """A TLS server on 127.0.0.1 that answers as each of `names` on port 443: socket.create_connection to one of those
-    names (in any case) and port 443 reaches it, and any other address fails the test. Its certificate names them all
+    names (in any case) and port 443 reaches it, as does a look-up of the name, and any other address fails the test. Its certificate names them all
     and is issued by an authority of the test's own, which trust.chosen_context trusts (with `trusted`) in place of
     the pinned bundle. `routes` maps a path to (status, headers, body)."""
 
@@ -688,8 +688,15 @@ class ReleaseHosts:
                 return _LOOPBACK[0](("127.0.0.1", port), *args, **kwargs)
             raise AssertionError(f"a test reached for {host}:{at}")
 
+        def resolve(host, at, *args, **kwargs):
+            if at == 443 and str(host).lower() in self.names:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+            if host != "127.0.0.1":
+                raise AssertionError(f"a test looked up {host}:{at}")
+            return _LOOPBACK[1](host, at, *args, **kwargs)
+
         monkeypatch.setattr(socket, "create_connection", connect)
-        monkeypatch.setattr(socket, "getaddrinfo", _LOOPBACK[1])
+        monkeypatch.setattr(socket, "getaddrinfo", resolve)
         monkeypatch.setattr(socket.socket, "connect", _LOOPBACK[2])
 
     def close(self):
@@ -733,6 +740,110 @@ def test_a_server_that_drips_holds_the_look_at_a_refused_file_no_longer_than_it_
     said, took, asked = _asked_again_of(keys, tmp_path, monkeypatch, {at: _route(b"", 302, Location="https://objects.nmap.org/real"), "/real": slow} if sent_on else {at: slow})
     assert said.startswith(". Asked once more, to see what it sends: ") and said.endswith("no whole answer in the time this look may take"), said
     assert took < 5 and len(asked) == 1 + sent_on
+
+
+class _Clock:
+    """A made-up name of `addresses` addresses, none of which answers, and the time that passes at them. A look-up takes `lookup` seconds, a
+    connect the whole of its timeout, or `connects` seconds when it is taken. `timeouts` holds what each connect was given."""
+
+    def __init__(self, monkeypatch, *, addresses, lookup=0.0, connects=None):
+        self.now, self.timeouts, self.looked, self.closed, self.made = 100.0, [], 0, 0, None
+        clock = self
+
+        class Sock:
+            def __init__(self, *_kind):
+                self.timeout = None
+
+            def settimeout(self, seconds):
+                self.timeout = seconds
+
+            def connect(self, address):
+                clock.timeouts.append(self.timeout)
+                if connects is None:
+                    clock.now += self.timeout
+                    raise TimeoutError("timed out")
+                clock.now += connects
+                clock.made = self
+
+            def close(self):
+                clock.closed += 1
+
+        def resolve(host, port, **kwargs):
+            clock.looked += 1
+            clock.now += lookup
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (f"192.0.2.{n + 1}", port)) for n in range(addresses)]
+
+        monkeypatch.setattr(supply, "time", types.SimpleNamespace(monotonic=lambda: self.now))
+        monkeypatch.setattr(supply, "socket", types.SimpleNamespace(socket=Sock, getaddrinfo=resolve, SOCK_STREAM=socket.SOCK_STREAM))
+
+
+def test_every_address_of_a_name_shares_the_time_the_look_has_left(monkeypatch):
+    """socket.create_connection gives each address of a name the whole timeout, so a name of many silent ones held the look many times over."""
+    clock = _Clock(monkeypatch, addresses=20)
+    with pytest.raises(TimeoutError, match="no whole answer in the time this look may take"):
+        supply._reached(("nmap.org", 443), 60, None, until=110.0)
+    assert clock.timeouts == [10.0] and clock.now == 110.0 and clock.closed == 1
+
+
+def test_a_connection_leaves_its_handshake_only_what_is_left(monkeypatch):
+    clock = _Clock(monkeypatch, addresses=1, connects=7.0)
+    assert supply._reached(("nmap.org", 443), 60, None, until=110.0) is clock.made
+    assert clock.timeouts == [10.0] and clock.made.timeout == 3.0 and clock.closed == 0
+
+
+def test_a_look_up_that_took_the_time_is_followed_by_no_connection_and_no_other_look_up(monkeypatch):
+    clock = _Clock(monkeypatch, addresses=2, lookup=30.0)
+    for _ in range(2):
+        with pytest.raises(TimeoutError, match="no whole answer in the time this look may take"):
+            supply._reached(("nmap.org", 443), 60, None, until=110.0)
+    assert clock.looked == 1 and clock.timeouts == []
+
+
+def test_an_address_that_refuses_is_followed_by_the_next_and_the_last_refusal_is_the_one_told(monkeypatch):
+    clock = _Clock(monkeypatch, addresses=3)
+    refusals = iter([ConnectionRefusedError("the first"), ConnectionRefusedError("the second"), None])
+    plain = supply.socket.socket.connect
+
+    def connect(sock, address):
+        if (refusal := next(refusals)) is not None:
+            raise refusal
+        plain(sock, address)
+
+    monkeypatch.setattr(supply.socket.socket, "connect", connect)
+    with pytest.raises(TimeoutError, match="no whole answer"):
+        supply._reached(("nmap.org", 443), 60, None, until=110.0)
+    assert clock.closed == 3
+    refusals = iter([ConnectionRefusedError("the first"), ConnectionRefusedError("the second"), ConnectionRefusedError("the last")])
+    clock.now = 100.0
+    with pytest.raises(ConnectionRefusedError, match="the last"):
+        supply._reached(("nmap.org", 443), 60, None, until=110.0)
+
+
+def test_only_the_look_dials_by_the_time_left_and_a_fetch_dials_as_before(keys, tmp_path, monkeypatch):
+    dialled = []
+    plain = supply._reached
+    monkeypatch.setattr(supply, "_reached", lambda where, *rest, until: dialled.append(where) or plain(where, *rest, until=until))
+    routes = {"/dist/sigs/nmap-7.993.tar.bz2.asc": _route(keys.sign("a", BODY)), "/dist/nmap-7.993.tar.bz2": _route(BODY)}
+    with monkeypatch.context() as alone:
+        hosts = ReleaseHosts(tmp_path / "fetch", alone, ("nmap.org",), routes)
+        try:
+            supply.fetch(entry(BODY, keys.fingerprint["a"]), row(keys), today=TODAY)
+        finally:
+            hosts.close()
+    assert dialled == [] and len(hosts.asked) == 2
+    said, _took, asked = _asked_again_of(keys, tmp_path, monkeypatch, {"/dist/nmap-7.993.tar.bz2": _route(BODY)})
+    assert dialled == [("nmap.org", 443)] and len(asked) == 1 and "sent the pinned file" in said
+
+
+def test_the_look_through_the_real_handler_says_only_the_host_of_an_address_it_was_sent_on_to(keys, tmp_path, monkeypatch):
+    at = "/dist/nmap-7.993.tar.bz2"
+    with monkeypatch.context() as alone:
+        said, _took, asked = _asked_again_of(keys, tmp_path, alone, {at: _route(b"", 302, Location="https://cdn.example.test/made-up-key/file#made-up")})
+    assert "answered 302 with a redirect to https://cdn.example.test/..., and cdn.example.test is not one of the hosts" in said and TARBALL in said
+    assert "made-up" not in said and len(asked) == 1
+    # urllib refuses a scheme it does not know with an error whose words hold the whole address.
+    said, _took, asked = _asked_again_of(keys, tmp_path / "scheme", monkeypatch, {at: _route(b"", 302, Location="made-up:key and more")})
+    assert said == f". Asked once more, to see what it sends: {TARBALL} answered 302" and len(asked) == 1
 
 
 def test_the_look_through_the_real_handler_tells_a_file_that_comes_in_time(keys, tmp_path, monkeypatch):
