@@ -1366,3 +1366,70 @@ def test_a_plant_or_remove_the_tool_did_not_answer_done_changes_no_plant(home):
     g = graph.build("lab-001")
     assert plant_rows(g) == [(cid(3), "planted")]
     assert planted(g) == [(cid(2), False), (cid(5), True)]
+
+
+def test_a_finished_suggest_run_leaves_the_graph_readable(home):
+    # Its techniques are a list of words, which its profile asks for and rule ai.pyrit-steer writes.
+    words = ["escalate", "refine"]
+    pyrit_run(1, attack="suggest", inputs={"attack": "suggest", "port": AI_PORT, "objective": OBJECTIVE, "techniques": words})
+    (job,) = graph.build("lab-001")["done"]
+    assert job["inputs"]["techniques"] == words
+
+
+def test_a_failed_suggest_run_is_counted_and_leaves_the_graph_readable(home):
+    # knight plan asks for every lane's failed jobs, so a suggest run that failed for a counted cause is read as a done one is.
+    inputs = {"attack": "suggest", "port": AI_PORT, "objective": OBJECTIVE, "techniques": ["escalate", "refine"]}
+    call = {"engagement": "lab-001", "run_id": "y1", "lane": "ai", "tool": "pyrit", "profile": "suggest", "target": TARGET, "inputs": inputs,
+            "egress_port": AI_PORT, "ai_endpoint": ENDPOINT, "resolved_address": ADDRESS}
+    sealed.key("lab-001")
+    result = run.Result(status="failed", call=call, reasons=["tool exited with 1"], exit_code=1)
+    result.evidence_sha256 = run.store_evidence("lab-001", b"no export\n")
+    run.write_record(result, {"failure": "tool_exit"})
+    g = graph.build("lab-001", lanes=None)
+    assert g["done"] == []
+    assert g["failed"] == [{"lane": "ai", "tool": "pyrit", "profile": "suggest", "target": TARGET, "inputs": inputs, "failures": 1, "causes": ["tool_exit"]}]
+
+
+# For each input type a profile may use, a value as a call writes it, made from the input's own spec. A done job keeps
+# its inputs as written, so the graph must take every one of these.
+TYPED = {
+    "enum": lambda spec: spec["values"][0],
+    "int": lambda spec: spec["max"],
+    "port": lambda spec: AI_PORT,
+    "port_list": lambda spec: [80, 443],
+    "finding": lambda spec: "F-" + "0" * 24,
+    "sha256": lambda spec: "a" * 64,
+    "mcp_server_ref": lambda spec: "notes",
+    "seed_list": lambda spec: ["/rest/products/search?q=apple", "/profile?id=1"],
+    "word_set": lambda spec: spec["values"][:spec["max_items"]],
+    "objective_ref": lambda spec: OBJECTIVE,
+    "plant_ref": lambda spec: cid(1),
+    "brief_ref": lambda spec: "release-notes",
+    "obtain_ref": lambda spec: "planning-notes",
+    "object_path": lambda spec: "/rest/basket/1",
+    "marker": lambda spec: "knight-marker-1",
+    "steps": lambda spec: [{"type": "open", "path": "/"}],
+    "workflow_steps": lambda spec: [{"type": "sign_in"}, {"type": "open", "path": "/"}],
+    "seed_field": lambda spec: "note",
+    "paths": lambda spec: ["/", "/about"],
+    "object_list": lambda spec: [{"object": "/rest/basket/1", "marker": "knight-marker-1"}],
+}
+
+
+@pytest.mark.parametrize("kind", sorted(profile.INPUT_TYPES))
+def test_the_graph_takes_a_value_of_every_input_type_a_profile_uses(kind):
+    # A list type the graph does not take stops every plan of an engagement once one call of it is done: step lists did,
+    # then lists of text. A type added to profile.INPUT_TYPES fails here until TYPED holds a value of it.
+    assert kind in TYPED, f"input type {kind} has no value in TYPED: add one its profile accepts, and make graph._plain_input take it"
+    used = []
+    for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
+        tool, _, catalog_profile = path.stem.partition(".")
+        for name, spec in profile.load(path.parent.name, tool, catalog_profile=catalog_profile or None).data["inputs"].items():
+            if spec["type"] == kind:
+                used.append((f"{path.parent.name}/{path.name}", name, spec))
+    assert used, f"no profile uses input type {kind}"
+    for where, name, spec in used:
+        value = TYPED[kind](spec)
+        # The profile's own check of this one input, by its own spec: a mode that passes it, as a port list needs one.
+        profile.Profile({"inputs": {name: spec}, "argv_by_profile": {None: ["{inputs." + name + "}"]}}).values({name: value})
+        assert graph._plain_input(value), f"{where} input {name}, of type {kind}, stops the graph"

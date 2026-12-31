@@ -22168,6 +22168,7 @@ def test_a_canary_plant_call_holds_its_line_to_the_signed_scheme(verified, home,
 
 TLS = {"tls_version": "tls1.3", "tls_group": "x25519mlkem768", "peer_cert_sha256": "a" * 64, "peer_key_type": "ecdsa", "peer_key_size": 256,
        "tls_fault": None, "tls_suite": "modern"}
+SUGGEST = dict(PYRIT, run_id="s1", profile="suggest", inputs={"attack": "suggest", "port": 8080, "objective": OBJECTIVE["id"], "techniques": ["escalate", "refine"]})
 
 
 def _plan(path, pub, capsys):
@@ -22177,11 +22178,12 @@ def _plan(path, pub, capsys):
 
 
 @needs_opa
-@pytest.mark.parametrize("scheme, call", [("http", PLANT), ("https", PLANT), ("http", PYRIT), ("https", PYRIT)],
-                         ids=["control-plant-http", "plant-https", "control-pyrit-http", "pyrit-https"])
+@pytest.mark.parametrize("scheme, call", [("http", PLANT), ("https", PLANT), ("http", PYRIT), ("https", PYRIT), ("http", SUGGEST)],
+                         ids=["control-plant-http", "plant-https", "control-pyrit-http", "pyrit-https", "suggest-http"])
 def test_a_finished_ai_call_leaves_the_engagement_plannable(home, tmp_path, monkeypatch, capsys, scheme, call):
     # The scope is signed on disk with the endpoint's scheme, as a client's is, and verified from there by both commands.
     # Failed before for each https call: graph._ai_sent took an http origin alone, so the second plan refused the call's own record.
+    # The suggest call failed the same way: graph._plain_input took no list of text, which its techniques are.
     from knight import modelshim
 
     path, private, public = tmp_path / "scope.yaml", tmp_path / "op.key", tmp_path / "op.pub"
@@ -22202,6 +22204,8 @@ def test_a_finished_ai_call_leaves_the_engagement_plannable(home, tmp_path, monk
     fake.answers["canary-plant.plant"] = lambda r: json.dumps({**json.loads(_plant_line("plant", _flag(r.argv, "--document"))), **facts}).encode() + b"\n"
     export = _pyrit_of(OBJECTIVE["text"], "https.jsonl" if scheme == "https" else "failure.jsonl")
     fake.answers["pyrit.red_teaming"] = lambda r: modelshim.frame(modelshim.REPORT, export)
+    suggested = b"".join(json.dumps(dict(json.loads(line), attack="suggest"), ensure_ascii=False).encode() + b"\n" for line in export.splitlines())
+    fake.answers["pyrit.suggest"] = lambda r: modelshim.frame(modelshim.REPORT, suggested)
     result = run.execute(dict(call), verified, public)
     assert result.status == "done", (result.reasons, result.detail)
     assert sealed.body(result.record)["origin"]["scheme"] == scheme

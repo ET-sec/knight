@@ -325,7 +325,8 @@ def _done_job(call: dict[str, Any], name: str, prof: str | None) -> dict[str, An
         inputs = {k: values[k] if v is None else v for k, v in inputs.items()}
     # Profiles type their inputs: a crawl's port and page budget are whole numbers, a port profile is text.
     # A port list is a list of whole numbers, and a step list (profile.STEPS_TYPES: a browse job's or a signed-in
-    # workflow's) a list of objects of text alone, the operator's signed steps.
+    # workflow's) a list of objects of text alone, the operator's signed steps. PyRIT suggest's techniques, a disguised
+    # crawl's pages and an active scan's seeds are each a list of text.
     if not isinstance(inputs, dict) or not all(isinstance(k, str) and _plain_input(v) for k, v in inputs.items()):
         raise GraphError(f"record {name} holds inputs that are not plain text, whole numbers or lists of them")
     # Only a job whose call named a catalog profile carries one, so every other job keeps the shape plans recorded.
@@ -387,13 +388,13 @@ def _reads_done(body: dict[str, Any], name: str, prof: str | None) -> list[dict[
 
 
 def _plain_input(value: Any) -> bool:
-    """Whether one input value is of a shape a job keeps: text, a whole number, a list of whole numbers, or a step list
-    of objects whose keys and values are all text."""
+    """Whether one input value is of a shape a job keeps: text, a whole number, a list of whole numbers, a list of text,
+    or a step list of objects whose keys and values are all text. A mixed list is none of these."""
     if isinstance(value, str) or type(value) is int:
         return True
     if not isinstance(value, list):
         return False
-    return all(type(p) is int for p in value) or all(
+    return all(type(p) is int for p in value) or all(isinstance(p, str) for p in value) or all(
         isinstance(step, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in step.items()) for step in value)
 
 

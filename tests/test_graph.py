@@ -565,6 +565,12 @@ def test_a_mapped_approved_address_matches_its_ipv4_asset(home):
         ({"inputs": {"port_profile": True}}, "holds inputs that are not plain text, whole numbers or lists of them"),
         ({"inputs": {"max_pages": 1.5}}, "holds inputs that are not plain text, whole numbers or lists of them"),
         ({"inputs": ["top100"]}, "holds inputs that are not plain text, whole numbers or lists of them"),
+        # A list of text is a job's own; one that holds anything beside the text is not.
+        ({"inputs": {"techniques": ["escalate", 7]}}, "holds inputs that are not plain text, whole numbers or lists of them"),
+        ({"inputs": {"techniques": ["escalate", True]}}, "holds inputs that are not plain text, whole numbers or lists of them"),
+        ({"inputs": {"techniques": ["escalate", 1.5]}}, "holds inputs that are not plain text, whole numbers or lists of them"),
+        ({"inputs": {"techniques": [["escalate"]]}}, "holds inputs that are not plain text, whole numbers or lists of them"),
+        ({"inputs": {"techniques": ["escalate", {"type": "open"}]}}, "holds inputs that are not plain text, whole numbers or lists of them"),
     ],
 )
 def test_a_done_job_that_is_not_plain_names_stops_the_build(home, change, expected):
