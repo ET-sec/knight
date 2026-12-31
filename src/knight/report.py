@@ -1348,6 +1348,8 @@ def _hidden(entries: list[dict[str, Any]], sc: dict[str, Any], found: list[dict[
     if renderer not in NO_WITHHELD:
         # With one space for each run of blanks and none at its ends: the gate and the OSINT lane trim an entry, so nobody notices one.
         named = [" ".join(text.split()) for at in (*SCOPE_NAMES, "authorization.attested.owner", "authorization.attested.cloud_account") if at not in later for text in _values_at(sc, at)]
+        # A bucket is listed with its service before it, and a person writes its name alone.
+        named += [text.partition("/")[2] for text in _values_at(sc, "osint.subjects.buckets") if "/" in text]
         out += [Value(text, SCOPE_NAME) for text in dict.fromkeys(named) if not _short(text) and text.lower() not in shown]
         for at, kind in SCOPE_IDS.items():
             out += [Value(form, f"scope_{kind}") for text in _values_at(sc, at) if at not in later for form in _id_forms(text)]
