@@ -35,9 +35,9 @@ What a target writes picks no job of ROWS: a row reads a port, a scheme, that a 
 the origin's own, and no text of a page reaches a job, its key or a note. A page can add no job beside the API map of its
 own origin. The name nmap gave a service picks among nmap's nine look sets, and nothing else (rules/ports.py).
 
-The scope may list a tool server over http or https, and both MCP tools take the scheme from the scope, so all-1 plans for
-both; the older reader in rules/agents.py is frozen and passes an https entry over, so it is handed http's word for one
-(_servers). A web-3 plan notes each target with no signed-in map; all-1 asks web-3 only about a target that has one, since a
+The scope may list a tool server or an AI endpoint over http or https, and every tool that asks one takes the scheme from the
+scope, so all-1 plans for both; the older reader in rules/agents.py is frozen and passes an https tool server over, and any AI
+endpoint that names a scheme, so it is handed a spelling it takes (_servers). A web-3 plan notes each target with no signed-in map; all-1 asks web-3 only about a target that has one, since a
 loop counts every note as a gap. Pure: no clock, no files, no network.
 """
 
@@ -127,13 +127,24 @@ def _own_script(page: Any, source: Any) -> bool:
 
 
 def _servers(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The nodes with each https entry of the scope's mcp_servers list spelt http, for the frozen reader (agents.listed),
-    which takes http alone. No job names the scheme: the harness reads it from the signed scope's own entry."""
-    def spelt(entry: Any) -> Any:
+    """The nodes with the scope's lists as the frozen reader (agents.listed) takes them: each https entry of mcp_servers spelt http,
+    and each ai_endpoints entry without the scheme it names, a key that reader does not know and passes the whole entry over for.
+    No job names the scheme: the harness reads it from the signed scope's own entry. An entry that names any other scheme is left
+    as it is, for the reader to pass over with its note."""
+    def server(entry: Any) -> Any:
         return {**entry, "scheme": agents.MCP_SCHEME} if isinstance(entry, dict) and entry.get("scheme") == "https" else entry
 
-    return [{**n, "mcp_servers": [spelt(e) for e in n["mcp_servers"]]} if isinstance(n, dict) and n.get("kind") == agents.SCOPE_LISTS and isinstance(n.get("mcp_servers"), list) else n
-            for n in nodes]
+    def endpoint(entry: Any) -> Any:
+        named = isinstance(entry, dict) and isinstance(entry.get("scheme"), str) and entry["scheme"] in naming.SCHEMES
+        return {k: v for k, v in entry.items() if k != "scheme"} if named else entry
+
+    def lists(n: Any) -> Any:
+        if not isinstance(n, dict) or n.get("kind") != agents.SCOPE_LISTS:
+            return n
+        spelt = (("mcp_servers", server), ("ai_endpoints", endpoint))
+        return {**n, **{field: [say(e) for e in n[field]] for field, say in spelt if isinstance(n.get(field), list)}}
+
+    return [lists(n) for n in nodes]
 
 
 Place = tuple[str | None, int]
@@ -237,8 +248,8 @@ def _rule_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, An
         (scans + [j for j in older if j["lane"] != "scout"], said + full + capped),
         agents.fingerprint(target, done, nodes, failed),
         mcp_1._inspect_jobs(target, done, servers, failed),
-        ai_1._garak_jobs(target, done, nodes, failed),
-        steer.jobs(target, done, nodes, failed),
+        ai_1._garak_jobs(target, done, servers, failed),
+        steer.jobs(target, done, servers, failed),
         *([web_3._rule_jobs(target, done, nodes, failed)] if mapped else []),
     ]
     places, notes = _places(target, done, servers)
