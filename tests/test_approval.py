@@ -1252,7 +1252,7 @@ def test_approve_call_says_what_the_call_will_ask_before_it_signs(lab, keys, tmp
     doc["scope"]["cloud_subjects"] = [CLOUD_ROW]
     doc["scope"].setdefault("limits", {})["requests_per_second_per_target"] = 1
     lab.write_text(yaml.safe_dump(doc))
-    # The tool is held until the vault signer stands, its dry run too, so the dry run that gives the exec hash stands in.
+    # A dry run asks the real gate and looks the provider's host up, so the dry run that gives the exec hash stands in.
     cloud_dry_run(monkeypatch)
     before, sign = [], approval.sign
     monkeypatch.setattr(approval, "sign", lambda *a, **kw: (before.append(capsys.readouterr().out), sign(*a, **kw))[1])

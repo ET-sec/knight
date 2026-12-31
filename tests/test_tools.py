@@ -228,14 +228,12 @@ def test_the_tools_index_says_which_tools_and_lanes_run_today_as_the_catalog_has
         on_net = all(d["lane"] == "web" and (d["class"] == "exploit" or d.get("catalog_profile") in marks) for d in loaded)
         if all(d["class"] == "capture" for d in loaded):
             return "yes, in the bundled practice lab alone ([capture.md](capture.md))"
-        if all(d["lane"] == "cloud-audit" for d in loaded) and not run.CLOUD_SIGNER_STANDS:
-            return "no, until Knight's vault signer stands"
         if all((d["tool"], d.get("catalog_profile")) in run.NET_OFF_LAB_SIGNIN_WAITING for d in loaded):
             return "yes, on the practice lab only"
         return held if on_net else "yes"
 
     runs = {r["tool"]: says(r) for r in rows}
-    assert runs["nmap"] == runs["zap"] == runs["signin"] == runs["nuclei"] == "yes" and runs["smugglex"] == runs["playwright"] == held and runs["tshark"].startswith("yes, in the bundled practice lab alone") and runs["kubescape"] == "yes" and runs["github-org"].startswith("no, until") and runs["stealth"] == "yes, on the practice lab only"
+    assert runs["nmap"] == runs["zap"] == runs["signin"] == runs["nuclei"] == "yes" and runs["smugglex"] == runs["playwright"] == held and runs["tshark"].startswith("yes, in the bundled practice lab alone") and runs["kubescape"] == runs["github-org"] == "yes" and runs["stealth"] == "yes, on the practice lab only"
 
     def cells(head):
         assert page.count(head) == 1, head

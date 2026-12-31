@@ -87,21 +87,10 @@ SHORT_PASSWORD = f"the secret's password, after its first colon, is shorter than
 # a Caldera server's API key alone, with no user name and no colon form:
 # records.check_key's rule is its whole form, 16 to 4096 bytes of printable ASCII with none of TOOL_KEY_REFUSED,
 # so no space, line end or zero byte reaches the `KEY` header and the watch searches the output for a key long enough
-# not to match by chance. A cloud_token reads one cloud provider and names that provider in place of a target; its whole
-# form is STAND_IN, and open_cloud alone asks for it.
+# not to match by chance. A cloud_token is one cloud provider's token alone, a real account's too, and its entry names that
+# provider in place of a target; its whole form is check_key's rule as well, and open_cloud alone asks for it.
 PASSWORD, SSH_KEY, CALDERA_KEY, CLOUD_TOKEN = "password", "ssh_key", "caldera_key", "cloud_token"
 KINDS = (PASSWORD, SSH_KEY, CALDERA_KEY, CLOUD_TOKEN)
-# The one form a cloud_token takes: a stand-in, made for Knight's own tests. No key of a
-# real account is kept by hand, and real accounts wait for the vault signer. A real GitHub token is refused by its name,
-# read from the prefix GitHub gives each kind, and whatever else is no stand-in is refused too. It is one lock of two, and
-# run.CLOUD_SIGNER_STANDS is the other: the vault signer's own change turns both, and no other change loosens this form.
-STAND_IN = re.compile(rb"knight-stand-in-[a-z0-9]{16,64}")
-REAL_TOKENS = ((b"ghp_", "a classic personal access token"), (b"github_pat_", "a fine-grained personal access token"),
-               (b"gho_", "an OAuth access token"), (b"ghu_", "a GitHub App user token"),
-               (b"ghs_", "a GitHub App installation token"), (b"ghr_", "a GitHub App refresh token"))
-WAITS_FOR_THE_VAULT = ("Knight keeps no credential of a real cloud account until its vault signer is built, so a cloud_token is a "
-                       "stand-in alone: knight-stand-in- and 16 to 64 of a-z and 0-9")
-NOT_STAND_IN = f"it is not a stand-in; {WAITS_FOR_THE_VAULT}"
 # The user name an SSH session signs in as, the pattern containers/invoke-atomic/run.ps1 holds it to, never root. The signed scope's
 # entry writes it as ssh_user, and add refuses a secret that holds another: the scope's signer reads the name a
 # test runs as, and a key file alone never picks it.
@@ -259,15 +248,6 @@ def _ssh_key_problem(secret: bytes | bytearray) -> str | None:
     return None if isinstance(key, ed25519.Ed25519PrivateKey) else NOT_SSH_KEY
 
 
-def _cloud_token_problem(secret: bytes | bytearray) -> str | None:
-    """Why `secret` is no cloud_token Knight keeps, in fixed words that quote none of it, or None for a stand-in
-    (STAND_IN). It is read in place, so no copy of it is made."""
-    for prefix, name in REAL_TOKENS:
-        if secret.startswith(prefix):
-            return f"it has the form of {name}, a real credential; {WAITS_FOR_THE_VAULT}"
-    return None if STAND_IN.fullmatch(secret) else NOT_STAND_IN
-
-
 def _bound(engagement: str, account_id: str, entry: dict[str, Any]) -> str:
     """account_sha256 of a listed entry and the kind it names, refused in fixed words for a target that spelling
     refuses. A cloud_token names no target, so its provider stands in the target's place."""
@@ -334,8 +314,8 @@ def add(engagement: str, account_id: str, secret: bytes | bytearray, verified_sc
     Refused, with nothing written, in this order: an engagement the verified scope does not name; an account id the
     scope's `accounts` does not list; a kind other than the one its entry names; a closed engagement; a password records.check_password refuses and any other kind records.check_key does, in fixed words;
     for a password, a secret with no colon, an empty user name before its first colon or fewer than PASSWORD_MIN bytes
-    after it, and for an ssh_key one out of its form (_ssh_key_problem), while a caldera_key is the key alone, which
-    check_key's rule holds whole, and a cloud_token is a stand-in alone (_cloud_token_problem); an
+    after it, and for an ssh_key one out of its form (_ssh_key_problem), while a caldera_key and a cloud_token are the key
+    alone, which check_key's rule holds whole; an
     ssh_key whose user name is not the entry's ssh_user; an
     engagement that cannot have a writer card (keystore.ensure); and the account's live password given again
     (_live_secret_again) while its added entry binds it to the account_sha256 bound now, since a second added entry
@@ -358,10 +338,8 @@ def add(engagement: str, account_id: str, secret: bytes | bytearray, verified_sc
             form = _ssh_key_problem(secret)
             if form is None and bytes(secret[:colon]) != (ssh_user(verified_scope, account_id) or "").encode():
                 form = OTHER_SSH_USER
-        elif kind == CALDERA_KEY:
+        elif kind in (CALDERA_KEY, CLOUD_TOKEN):
             form = None  # the key alone: check_key's rule, just run, is its whole form
-        elif kind == CLOUD_TOKEN:
-            form = _cloud_token_problem(secret)
         else:
             form = NO_COLON if colon < 0 else NO_USER if colon == 0 else SHORT_PASSWORD if len(secret) - colon - 1 < PASSWORD_MIN else None
         if form is not None:
@@ -656,8 +634,7 @@ def resolve(engagement: str, account_id: str, verified_scope: dict[str, Any], ki
     that moved the handle gives, a key whose failed sign-ins are one short of the entry's lockout_after
     (_locked, with `more` the sign-ins the call makes), before its file is opened, and a file that does not open, which is one
     moved from another account or engagement or changed. The password is returned in a broker.Credential, which names
-    the key id alone and which the caller zeroes, and zeroed here on every other path. A cloud_token that opens as no
-    stand-in is refused too, so one sealed past add's check is handed to no call. A chain lock that stays held past
+    the key id alone and which the caller zeroes, and zeroed here on every other path. A chain lock that stays held past
     its wait passes as audit.LockTimeout, as toolkey.open_for_call passes it.
     """
     source = sealed_source(engagement, account_id, verified_scope)
@@ -704,8 +681,6 @@ def resolve(engagement: str, account_id: str, verified_scope: dict[str, Any], ki
         if key_id != live:
             raise AccountError(f"the audit chain names key {live} for {where}, and its key file opened as key "
                                f"{key_id}, so it is not used")
-        if kind == CLOUD_TOKEN and (form := _cloud_token_problem(secret)):
-            raise AccountError(f"{where}: key {live} is not used: {form}")
         try:
             credential = broker.Credential(key_id, secret)
         except broker.BrokerError as exc:
@@ -727,12 +702,12 @@ def cloud_row(verified_scope: dict[str, Any], subject: Any) -> dict[str, Any] | 
 
 
 def open_cloud(call: dict[str, Any], verified_scope: dict[str, Any]) -> broker.Credential:
-    """The stand-in token of a cloud-audit call's account, opened by resolve for that call: the one reader of a cloud_token.
+    """The token of a cloud-audit call's account, opened by resolve for that call: the one reader of a cloud_token.
 
     Refused for a lane, tool and profile accountsource.CLOUD_READERS does not list, and unless the verified scope's
     cloud_subjects hold exactly one row of the call's subject (cloud_row), whose provider is that profile's and whose
     account is the call's cloud_account. The run loop calls it for those profiles alone (run.open_password), once the gate has
-    allowed the call, and holds every such call back before the gate until the vault signer stands (run.cloud_slots)."""
+    allowed the call."""
     asked = (call.get("lane"), call.get("tool"), call.get("profile"))
     provider = next((row[3] for row in CLOUD_READERS if row[:3] == asked), None)
     if provider is None:

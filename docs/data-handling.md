@@ -27,6 +27,7 @@ This page is for the person at a client who answers for security and privacy. It
 |---|---|---|
 | Your own systems | The test traffic itself | Only targets in the signed scope |
 | Public registries and search sources | The subject and question of a lookup, such as a domain name | Only sources and subjects your scope lists |
+| The cloud provider your scope names, such as GitHub | The name of the organization being read, and the key the tester was given for it | Only for an organization your scope lists, each read signed by a person |
 | Public name resolvers | Names being checked for ownership or reachability | During a run |
 | An AI model provider outside the tester's machine | Typed facts only: a numbered stand-in for each target with its tier, your own ranking from the scope; port and service details; counts from crawled web apps; the jobs already done on each target, as lane, tool, catalog profile and typed inputs; and the product and version strings and header technologies your systems reported. See the paragraph below the table. | Off by default. Only when your signed scope names the provider. A model on the tester's own machine is the other choice and needs no scope line. |
 | The tester's own alert address | The words "alive" or "end", nothing else | If the tester set one |

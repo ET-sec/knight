@@ -578,7 +578,7 @@ def test_limitations_says_what_the_cloud_lane_does_not_read_and_cannot_say() -> 
     rows = {line.split(" | ")[0].removeprefix("| "): line for line in lines if line.startswith("| ")}
     for gap, phrases in {
             "The cloud lane reads 7 settings of an organization and 6 of its repositories": ("no repository was read", "secret scanning", "Section 7 says", "`proposed`"),
-            "No cloud provider has answered yet": ("made up lines", "a stand-in", "vault signer", "a false critical one"),
+            "No cloud provider has answered yet": ("made up lines", "made up tokens", "a false critical one", "One read of a real account"),
             "What a cloud provider does not say is neither good nor bad": ("`unsaid`", "408", "429", "a 403", "fails the whole call", "it closes none"),
             "A cloud finding is dropped when three fresh reads each say plainly that the setting is mended": (
                 "the checked certificate", "leads to many machines", "no second tool looks", "mended in half", "the lesser one stands beside it", "no later call brings back a finding a person rejected"),

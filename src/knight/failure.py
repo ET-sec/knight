@@ -14,8 +14,7 @@ Every refusal and every failed or halted call this version writes carries one cl
   tool that exited while another process held its output pipe past daemons.READER_END_SECONDS (`output_held`).
 - `infra_fatal`: an image that cannot be built, a lookup Knight will not make, a call that raised out of its lane,
   or a `sha256` input member or an output member cap the harness refuses before anything is claimed (failure `harness`),
-  Zeek's rows refused because the capture's own record is gone or counts other packets (run.OwnRefusal), and a cloud
-  call held back while Knight has no vault signer (run.NoVaultSigner).
+  and Zeek's rows refused because the capture's own record is gone or counts other packets (run.OwnRefusal).
 - `infra_disruption`: reserved for a later version (a container disrupted after the commit point).
 - `tool`: the tool's own exit, its timeout or its output cap, a stream that broke its declared output manifest
   (`output_manifest`), a source that stopped answering, or a token call whose output held its token (`key_in_output`).

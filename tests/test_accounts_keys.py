@@ -1103,20 +1103,26 @@ def test_account_key_add_takes_the_caldera_key_kind_and_refuses_another(signed_c
     assert leaked(secret, err) == []
 
 
-# --- An account whose credential reads one cloud provider, on stand-ins alone ------------------
-# The accounts row names credential_kind cloud_token and its provider, never a target. The owner's word of 2026-12-22: no
-# key of a real account is kept by hand, and real accounts wait for the vault signer. So add keeps a stand-in alone,
-# knight-stand-in- and 16 to 64 of a-z and 0-9; a real GitHub token is refused by its name, and resolve asks the same
-# again of what it opens. Each test here failed before: the schema and accounts.KINDS knew no cloud_token.
+# --- An account whose credential reads one cloud provider ---------------------------------------
+# The accounts row names credential_kind cloud_token and its provider, never a target. The store keeps the provider's own token,
+# a real one too, under the rule of an API key (records.check_key); every token here is made up. The tests of the kind
+# failed before the schema and accounts.KINDS knew a cloud_token, and those of a real token's form while add kept a stand-in alone.
 GH_READER = {"id": "gh-reader", "provider": "github", "role": "reader", "credential_ref": "gh-reader-key", "credential_kind": "cloud_token"}
 CLOUD_SUBJECT = {"provider": "github", "id": "example-org", "host": "api.github.com", "account": "gh-reader"}
 CLOUD_READ = {"engagement": ENGAGEMENT, "run_id": "r1", "lane": "cloud-audit", "tool": "github-org", "profile": "settings",
               "subject_kind": "cloud_subject", "subject": "example-org", "target": "api.github.com", "cloud_account": "gh-reader"}
-# What each real form is called in its refusal. The prefixes stand apart from their random halves, so no text here has a
-# token's shape.
-REAL_FORMS = [("ghp" + "_", "a classic personal access token"), ("github" + "_pat_", "a fine-grained personal access token"),
-              ("gho" + "_", "an OAuth access token"), ("ghu" + "_", "a GitHub App user token"),
-              ("ghs" + "_", "a GitHub App installation token"), ("ghr" + "_", "a GitHub App refresh token")]
+# The prefix GitHub gives each kind of its tokens. Each stands apart from its random half, so no text here has a token's shape.
+PREFIXES = ["gh" + kind + "_" for kind in "pousr"] + ["github" + "_pat_"]
+
+
+def provider_token(prefix: str = PREFIXES[0]) -> bytes:
+    """A made up token in a form of GitHub's, which opens nothing: the prefix it gives a kind of token, and a random half."""
+    return prefix.encode() + secrets.token_hex(18).encode("ascii")
+
+
+def long_token() -> bytes:
+    """A made up App installation token in GitHub's longer form of 2026: about 520 characters with two dots."""
+    return PREFIXES[3].encode() + b"1234567_" + b".".join(secrets.token_hex(n).encode("ascii") for n in (20, 180, 43))
 
 
 def stand_in() -> bytes:
@@ -1141,8 +1147,15 @@ def with_subjects(verified, *rows):
     return {**verified, "cloud_subjects": list(rows)}
 
 
-def test_a_cloud_token_account_keeps_a_stand_in_and_resolve_opens_it_as_a_cloud_token_alone(signed_cloud):
-    verified, secret = signed_cloud[2], stand_in()
+@pytest.mark.parametrize("make", [
+    *(pytest.param(lambda prefix=prefix: provider_token(prefix), id=prefix) for prefix in PREFIXES),
+    pytest.param(long_token, id="GitHub's longer form"),
+    pytest.param(lambda: secrets.token_hex(20).encode("ascii"), id="GitHub's old form"),
+    pytest.param(stand_in, id="a stand-in"),
+])
+def test_a_cloud_token_account_keeps_a_real_providers_token_and_resolve_opens_it_as_a_cloud_token_alone(signed_cloud, make):
+    """Failed before for each form but the last: the key store kept a stand-in alone, and refused a real token by its name."""
+    verified, secret = signed_cloud[2], make()
     key_id = accounts.add(ENGAGEMENT, "gh-reader", bytearray(secret), verified, kind="cloud_token")
     credential = accounts.resolve(ENGAGEMENT, "gh-reader", verified, kind="cloud_token")
     try:
@@ -1158,55 +1171,31 @@ def test_a_cloud_token_account_keeps_a_stand_in_and_resolve_opens_it_as_a_cloud_
     assert leaked(secret) == []
 
 
-@pytest.mark.parametrize("prefix, name", REAL_FORMS)
-def test_a_real_provider_token_is_refused_by_name_and_never_kept_or_repeated(signed_cloud, prefix, name):
-    secret = prefix.encode() + secrets.token_hex(18).encode("ascii")
-    with pytest.raises(accounts.AccountError) as refused:
-        accounts.add(ENGAGEMENT, "gh-reader", bytearray(secret), signed_cloud[2], kind="cloud_token")
-    assert str(refused.value) == (f"engagement {ENGAGEMENT} account gh-reader: the cloud_token is refused and nothing was stored: it "
-                                  f"has the form of {name}, a real credential; {accounts.WAITS_FOR_THE_VAULT}")
-    assert key_entries() == [] and leaked(secret, str(refused.value)) == []
-
-
-@pytest.mark.parametrize("make", [
-    pytest.param(lambda: secrets.token_hex(20).encode("ascii"), id="GitHub's old form"),
-    pytest.param(lambda: b"knight-stand-in-" + b"a" * 15, id="15 characters"),
-    pytest.param(lambda: b"knight-stand-in-" + b"a" * 65, id="65 characters"),
-    pytest.param(lambda: b"knight-stand-in-" + b"A" * 20, id="upper case"),
-    pytest.param(lambda: b"x" + stand_in(), id="something before it"),
-    pytest.param(lambda: stand_in() + b":" + b"p" * 8, id="something after it"),
-    pytest.param(lambda: canary(), id="a user name and a password"),
-    pytest.param(lambda: b"knight-stand-in-" + b"ghp" + b"_" + b"a" * 36, id="a real token behind the stand-in's word"),
+# The one form a cloud_token has is the API key's own (records.check_key): long enough that the search of an output does not
+# match by chance, and no byte that could break the header it is sent in.
+@pytest.mark.parametrize("make, why", [
+    pytest.param(lambda: b"k" * 15, "shorter than 16 bytes", id="15 characters"),
+    pytest.param(lambda: b"k" * 4097, "longer than 4096 bytes", id="4097 characters"),
+    pytest.param(lambda: provider_token() + b"\n", "outside printable ASCII", id="a line end"),
+    pytest.param(lambda: b"Bearer " + provider_token(), "outside printable ASCII", id="a space"),
+    pytest.param(lambda: b'"' + provider_token() + b'"', "holds a quote", id="quoted"),
 ])
-def test_whatever_is_no_stand_in_is_refused_in_fixed_words(signed_cloud, make):
+def test_a_cloud_token_out_of_an_api_keys_form_is_refused_in_fixed_words_and_never_kept(signed_cloud, make, why):
     secret = make()
     with pytest.raises(accounts.AccountError) as refused:
         accounts.add(ENGAGEMENT, "gh-reader", bytearray(secret), signed_cloud[2], kind="cloud_token")
     said = str(refused.value)
-    assert said.startswith(f"engagement {ENGAGEMENT} account gh-reader: the cloud_token is refused and nothing was stored: ")
-    assert accounts.WAITS_FOR_THE_VAULT in said
+    assert said.startswith(f"engagement {ENGAGEMENT} account gh-reader: the cloud_token is refused and nothing was stored: ") and why in said
     assert key_entries() == [] and leaked(secret, said) == []
 
 
-def test_a_sealed_cloud_token_that_is_no_stand_in_is_never_handed_out(signed_cloud, monkeypatch):
-    """resolve asks the stand-in's rule again of what it opened: a token sealed past add's check, as by an older or a
-    changed build, opens for no call, and its bytes are zeroed."""
-    verified = signed_cloud[2]
-    secret = b"ghp" + b"_" + secrets.token_hex(18).encode("ascii")
-    with monkeypatch.context() as past:
-        past.setattr(accounts, "_cloud_token_problem", lambda given: None)
-        accounts.add(ENGAGEMENT, "gh-reader", bytearray(secret), verified, kind="cloud_token")
-    opened, real = [], records.open_tool_key
-
-    def keep(engagement, source):
-        opened.append(real(engagement, source))
-        return opened[-1]
-
-    monkeypatch.setattr(accounts.records, "open_tool_key", keep)
-    with pytest.raises(accounts.AccountError, match="a classic personal access token, a real credential") as refused:
-        accounts.resolve(ENGAGEMENT, "gh-reader", verified, kind="cloud_token")
-    assert [set(held) for _, held in opened] == [{0}]
-    assert leaked(secret, str(refused.value)) == []
+def test_a_password_accounts_store_takes_no_cloud_token_and_a_cloud_account_no_password(signed_cloud):
+    # The scope's entry names the kind, so a token given for a password account, or the other way round, is never sealed.
+    for account, secret, given, named in (("customer", provider_token(), "cloud_token", "password"), ("gh-reader", canary(), "password", "cloud_token")):
+        with pytest.raises(accounts.AccountError, match=f"names its credential as {named}, and {given} was given, so nothing was stored"):
+            accounts.add(ENGAGEMENT, account, bytearray(secret), signed_cloud[2], kind=given)
+        assert leaked(secret) == []
+    assert key_entries() == []
 
 
 def test_a_cloud_credential_is_opened_by_its_own_reader_alone(signed_cloud):
@@ -1254,8 +1243,8 @@ def test_a_cloud_reader_opens_no_password_for_a_row_that_names_one(signed_cloud)
         accounts.open_cloud(dict(CLOUD_READ, cloud_account="customer"), verified)
 
 
-def test_account_key_add_on_a_terminal_asks_for_a_stand_in_alone(signed_cloud, monkeypatch, capsys):
-    secret, asked = stand_in(), []
+def test_account_key_add_on_a_terminal_asks_for_a_cloud_providers_token(signed_cloud, monkeypatch, capsys):
+    secret, asked = provider_token(), []
 
     def typed(prompt="Password: ", stream=None):
         asked.append(prompt)
@@ -1265,7 +1254,7 @@ def test_account_key_add_on_a_terminal_asks_for_a_stand_in_alone(signed_cloud, m
     monkeypatch.setattr(getpass, "getpass", typed)
     assert cli.main(add_argv(signed_cloud, "gh-reader", "--kind", "cloud_token")) == 0
     out, err = capsys.readouterr()
-    assert asked == ["<a stand-in alone, knight-stand-in- and 16 to 64 of a-z and 0-9> for account gh-reader (not shown): "]
+    assert asked == ["<the cloud provider's token alone, best one that can only read> for account gh-reader (not shown): "]
     assert leaked(secret, out, err) == []
 
 
