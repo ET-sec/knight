@@ -54,7 +54,7 @@
   "web/ffuf/params": "sha256:430aeff3ffd5782375ea841ba8beb00b066136cf169d4568e2ba4d19d7a7ab5b",
   "web/graphql-cop/checks": "sha256:11a650548b238289b7163c815ae9684e291ff4da1fb016ca0775ef225895cc7b",
   "web/grpcurl/list": "sha256:f30094571c5327586d82a05fab8fa220b30a9901b95ce9a685f980899e143834",
-  "web/param-finder/guess": "sha256:cc1d2f9934c4d7e3e1e8c1e156a2942022ead9d5da7eee264c7941c67ae3a08b",
+  "web/param-finder/guess": "sha256:5e0db8f75db0271c8d364d3d85019a9bc0a5502b22c1aba843d8d8c7b130f640",
   "web/playwright/browse": "sha256:6e47cc72755c09fed044e8c58229d23e0c31e78e79cfc0dcbce4ff0329674e7d",
   "web/playwright/variant": "sha256:62de1b38482523a4873eb017ff1138b0b279b8fdbeb7dc8b476dac43a7ba7882",
   "web/playwright/workflow": "sha256:2a026ad61efb2d9a7e3d073704d74ac32d137fc86aadcc791eacdce308c37233",
