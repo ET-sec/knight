@@ -18,7 +18,7 @@
 # build of each package in a release branch, so when a fix lands the old
 # version disappears, this build fails loudly, and the pin is raised by hand
 # (docs/tools/scout.md, "Built images and their pins").
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS build
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS build
 RUN apk add --no-cache build-base=0.5-r4 linux-headers=7.0.0-r1 libpcap-dev=1.10.7-r0 \
       openssl-dev=3.5.10-r0 libssh2-dev=1.11.1-r4 zlib-dev=1.4-r0
 COPY artifacts/nmap-7.993.tar.bz2 /src/nmap.tar.bz2
@@ -77,7 +77,7 @@ COPY wrapper/ ./
 ENV CGO_ENABLED=0 GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off
 RUN ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "/out/knight-wrapper", "."]
 
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libssh2=1.11.1-r4", \
      "libcrypto3=3.5.10-r0", "libssl3=3.5.10-r0", "zlib=1.4-r0", "libstdc++=15.2.0-r5", "libgcc=15.2.0-r5"]
 COPY --from=build /out/usr/bin/nmap /usr/bin/nmap

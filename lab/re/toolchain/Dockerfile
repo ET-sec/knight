@@ -1,7 +1,7 @@
 # The lab/re toolchain: gcc, binutils, the cross pair for the other Linux target and MinGW-w64,
 # every package pinned to its version in one Debian snapshot, so lab/re/build.sh builds the same bytes every time.
 # lab/re/build.sh runs it with no network; it only runs make over the sources mounted at /src.
-FROM debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM debian:trixie-20261218-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 ARG SNAPSHOT=snapshot.debian.org/archive/debian/20261201T000000Z
 
