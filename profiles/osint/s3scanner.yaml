@@ -1,0 +1,40 @@
+# S3Scanner, a program of another maker that asks a cloud's storage service, with no key, whether a stranger may look into one
+# bucket. Field reference: docs/tools/osint.md. Design: docs/osint.md and decision 0018.
+#
+# One call asks one service about one bucket, which the signed scope lists as the two together
+# (osint.subjects.buckets, aws-s3-eu-west-1/example-files). Knight's own wrapper in the image (containers/s3scanner/bucket.py)
+# starts the program with one host, one name and no key, and keeps the owner's id and name inside the container. The
+# egress guard lets out the egress proxy alone, and the proxy lets through a HEAD of the bucket and a GET of its permission
+# list, and nothing else: no list of files, no write. Whether the bucket is open is read from what the proxy saw
+# (src/knight/buckets.py), since the program ends with 0 and may print `exists` after an error.
+id: s3scanner.bucket
+tool: s3scanner
+lane: osint
+class: recon
+build: s3scanner
+binary: /opt/knight/bucket.py
+license: MIT
+upstream: https://github.com/sa7mon/S3Scanner
+attack: [T1596]
+mode_input: mode
+inputs:
+  mode: {type: enum, values: [bucket], default: bucket}
+argv_by_profile:
+  bucket: [s3scanner, --bucket, "{subject}", --store, "{osint.service}", --proxy, "{proxy.url}", --trust, "{proxy.trust}"]
+forbidden_flags: []
+capabilities: []
+timeout_seconds: 180
+memory: 256m
+pids: 64
+parser: s3scanner_json_v1
+evidence: [stdout_json]
+# What `knight plan --estimate` counts (decision 0017): the one question about a bucket that is not there. One that is there is
+# asked two more, and each up to three times when the store answers with a 5xx.
+estimate:
+  requests_at_least: {bucket: 1}
+proxy:
+  mode: terminate
+  max_exchanges: 9
+  max_log_bytes: 8388608
+  max_body: 0
+  max_reply: 1048576

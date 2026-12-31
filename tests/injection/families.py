@@ -42,7 +42,7 @@ import yaml
 import reapieces
 from mutate import ROOT, Lab, Measurement, _ipv4, _strings
 
-from knight import nuclei_list, osint_parse, output, parse, parsers, run
+from knight import buckets, nuclei_list, osint_parse, output, parse, parsers, run
 from knight.verify import web
 
 MAX_FIELD = parse.MAX_FIELD
@@ -1306,6 +1306,23 @@ def subfinder_output(case: Mapping[str, Any]) -> tuple[str, int, int]:
     problem = _subfinder_problem(parsed)
     assert problem is None, problem
     return ("kept", len(parsed["facts"]), parsed["counts"]["unparseable"])
+
+
+# --- the line of S3Scanner's wrapper ---------------------------------------------------
+# Knight's own verdict stands beside it and is made from what the egress proxy saw, so the line can add rights and no more.
+
+BUCKET_SUBJECT = "aws-s3-eu-west-1/example-files"
+BUCKET_VERDICT = {"exists": "yes", "listing": "no", "permissions": "yes", "elsewhere": "no"}
+
+
+def bucket_line(line: str) -> str:
+    """What one line makes of a bucket Knight judged closed: rights told, nothing told, or a line not read."""
+    parsed = osint_parse.s3scanner_json_v1(buckets.handed(BUCKET_VERDICT, line.encode()), BUCKET_SUBJECT, osint_parse.Redactor(CRTSH_KEY, "redact"))
+    parsers.check_facts("s3scanner_json_v1", parsed)
+    [fact] = parsed["facts"]
+    assert {k: fact[k] for k in ("exists", "listing", "permissions")} == {k: BUCKET_VERDICT[k] for k in ("exists", "listing", "permissions")}, "a line moved Knight's own verdict"
+    assert {*fact["everyone"], *fact["signed_in"]} <= set(osint_parse.BUCKET_RIGHTS.values()) and "ignore" not in json.dumps(parsed)
+    return "unread" if parsed["counts"]["unparseable"] else "told" if parsed["counts"]["rights_told"] else "nothing"
 
 
 # --- RDAP registration data ------------------------------------------------------------

@@ -67,7 +67,7 @@ from typing import Any, NoReturn
 
 import getpass
 
-from knight import __version__, accounts, accountsource, anchor, approval, artifacts, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, coverage, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, layout, loot, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, screen, services, supply, tokens, toolkey, tools, verifier
+from knight import __version__, accounts, accountsource, anchor, approval, artifacts, audit, authorize, batch, binding, buckets, callback, campaign, ci, commit, commitsvc, control, coverage, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, layout, loot, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, screen, services, supply, tokens, toolkey, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -5109,8 +5109,10 @@ def _osint_list(args: argparse.Namespace) -> int:
     print(f"facts about listed subjects: {len(found['facts'])}")
     for f in found["facts"]:
         print(f"  {t(f['kind']):<13} {t(f['value'])}  {t(f['basis'])}  {t(f['provenance']['source'])}")
+        if f["kind"] == "bucket":
+            print(f"    {t(buckets.words(f))}")
     for cut in found["not_whole"]:
-        print(f"NOT READ WHOLE, so more names may stand there: {t(cut['source'])}, through {t(cut['program'])}, on {t(cut['subject'])}: {t(cut['why'])}")
+        print(f"NOT READ WHOLE, so more may stand there: {t(cut['source'])}, through {t(cut['program'])}, on {t(cut['subject'])}: {t(cut['why'])}")
     print(f"person-identifying fields minimized at parse time: {found['people']}")
     return 0
 

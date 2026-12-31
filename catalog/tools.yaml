@@ -306,7 +306,7 @@ catalog:
         reason: it signs in at the issuer and holds its live tokens
         profiles: [flow]
       last_reviewed: 2026-12-25
-      notes: Knight's own sign-in walk (containers/oidcflow/oidcflow.py), standard library only in its own image, which walks one OpenID Connect authorization code flow on the one address and port the gate approved, with no browser and no redirect followed. It reads the issuer's discovery document, asks the authorization endpoint with the registered redirect and three variants of it, and once with no code challenge, and only when a check needs the tokens sends one POST of the code to the token endpoint, which signs in. It prints a closed word for each check and never a code, a token, a state or a nonce. The flow profile is exploit class with never-auto credential_use, runs only on its own signed approval at every autonomy level, only on knight-net and only against a target the scope marks staging, and run.py keeps it in the bundled lab. It walks no SAML sign-in, which waits for a lab target that speaks it
+      notes: Knight's own sign-in walk (containers/oidcflow/oidcflow.py), standard library only in its own image, which walks one OpenID Connect authorization code flow on the one address and port the gate approved, with no browser and no redirect followed. It reads the issuer's discovery document, asks the authorization endpoint with the registered redirect and three variants of it, and once with no code challenge, and only when a check needs the tokens sends one POST of the code to the token endpoint, which signs in. It prints a closed word for each check and never a code, a token, a state or a nonce. The flow profile is exploit class with never-auto credential_use, runs only on its own signed approval at every autonomy level, only on knight-net and only against a target the scope marks staging, and run.py lets it off the bundled lab over https alone. It walks no SAML sign-in, which waits for a lab target that speaks it
     garak:
       lanes: [ai]
       class: scan
@@ -725,6 +725,309 @@ catalog:
             terms_seen: ""
             listed: may
             why: ""
+    s3scanner:
+      lanes: [osint]
+      class: recon
+      status: current
+      origin: third_party
+      wrapper: s3scanner/
+      license: MIT
+      upstream: https://github.com/sa7mon/S3Scanner
+      last_reviewed: 2026-12-31
+      osint:
+        subject_kinds: [bucket]
+        program: true
+        asks: {aws-s3-ap-northeast-1: ap-northeast-1, aws-s3-ap-northeast-2: ap-northeast-2, aws-s3-ap-northeast-3: ap-northeast-3, aws-s3-ap-south-1: ap-south-1, aws-s3-ap-southeast-1: ap-southeast-1, aws-s3-ap-southeast-2: ap-southeast-2, aws-s3-ca-central-1: ca-central-1, aws-s3-eu-central-1: eu-central-1, aws-s3-eu-north-1: eu-north-1, aws-s3-eu-west-1: eu-west-1, aws-s3-eu-west-2: eu-west-2, aws-s3-eu-west-3: eu-west-3, aws-s3-sa-east-1: sa-east-1, aws-s3-us-east-1: us-east-1, aws-s3-us-east-2: us-east-2, aws-s3-us-west-1: us-west-1, aws-s3-us-west-2: us-west-2, gcs: google}
+        forms:
+          aws-s3-ap-northeast-1:
+            - "HEAD /{bucket}"
+            - "/{bucket}?acl="
+          aws-s3-ap-northeast-2:
+            - "HEAD /{bucket}"
+            - "/{bucket}?acl="
+          aws-s3-ap-northeast-3:
+            - "HEAD /{bucket}"
+            - "/{bucket}?acl="
+          aws-s3-ap-south-1:
+            - "HEAD /{bucket}"
+            - "/{bucket}?acl="
+          aws-s3-ap-southeast-1:
+            - "HEAD /{bucket}"
+            - "/{bucket}?acl="
+          aws-s3-ap-southeast-2:
+            - "HEAD /{bucket}"
+            - "/{bucket}?acl="
+          aws-s3-ca-central-1:
+            - "HEAD /{bucket}"
+            - "/{bucket}?acl="
+          aws-s3-eu-central-1:
+            - "HEAD /{bucket}"
+            - "/{bucket}?acl="
+          aws-s3-eu-north-1:
+            - "HEAD /{bucket}"
+            - "/{bucket}?acl="
+          aws-s3-eu-west-1:
+            - "HEAD /{bucket}"
+            - "/{bucket}?acl="
+          aws-s3-eu-west-2:
+            - "HEAD /{bucket}"
+            - "/{bucket}?acl="
+          aws-s3-eu-west-3:
+            - "HEAD /{bucket}"
+            - "/{bucket}?acl="
+          aws-s3-sa-east-1:
+            - "HEAD /{bucket}"
+            - "/{bucket}?acl="
+          aws-s3-us-east-1:
+            - "HEAD /{bucket}"
+            - "/{bucket}?acl="
+          aws-s3-us-east-2:
+            - "HEAD /{bucket}"
+            - "/{bucket}?acl="
+          aws-s3-us-west-1:
+            - "HEAD /{bucket}"
+            - "/{bucket}?acl="
+          aws-s3-us-west-2:
+            - "HEAD /{bucket}"
+            - "/{bucket}?acl="
+          gcs:
+            - "HEAD /{bucket}"
+            - "/{bucket}?acl="
+        services:
+          aws-s3-ap-northeast-1:
+            run_by: Amazon Web Services
+            hosts: [s3.ap-northeast-1.amazonaws.com]
+            port: 443
+            clear_text: false
+            hears: the bucket asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+            stops: [429]
+          aws-s3-ap-northeast-2:
+            run_by: Amazon Web Services
+            hosts: [s3.ap-northeast-2.amazonaws.com]
+            port: 443
+            clear_text: false
+            hears: the bucket asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+            stops: [429]
+          aws-s3-ap-northeast-3:
+            run_by: Amazon Web Services
+            hosts: [s3.ap-northeast-3.amazonaws.com]
+            port: 443
+            clear_text: false
+            hears: the bucket asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+            stops: [429]
+          aws-s3-ap-south-1:
+            run_by: Amazon Web Services
+            hosts: [s3.ap-south-1.amazonaws.com]
+            port: 443
+            clear_text: false
+            hears: the bucket asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+            stops: [429]
+          aws-s3-ap-southeast-1:
+            run_by: Amazon Web Services
+            hosts: [s3.ap-southeast-1.amazonaws.com]
+            port: 443
+            clear_text: false
+            hears: the bucket asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+            stops: [429]
+          aws-s3-ap-southeast-2:
+            run_by: Amazon Web Services
+            hosts: [s3.ap-southeast-2.amazonaws.com]
+            port: 443
+            clear_text: false
+            hears: the bucket asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+            stops: [429]
+          aws-s3-ca-central-1:
+            run_by: Amazon Web Services
+            hosts: [s3.ca-central-1.amazonaws.com]
+            port: 443
+            clear_text: false
+            hears: the bucket asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+            stops: [429]
+          aws-s3-eu-central-1:
+            run_by: Amazon Web Services
+            hosts: [s3.eu-central-1.amazonaws.com]
+            port: 443
+            clear_text: false
+            hears: the bucket asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+            stops: [429]
+          aws-s3-eu-north-1:
+            run_by: Amazon Web Services
+            hosts: [s3.eu-north-1.amazonaws.com]
+            port: 443
+            clear_text: false
+            hears: the bucket asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+            stops: [429]
+          aws-s3-eu-west-1:
+            run_by: Amazon Web Services
+            hosts: [s3.eu-west-1.amazonaws.com]
+            port: 443
+            clear_text: false
+            hears: the bucket asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+            stops: [429]
+          aws-s3-eu-west-2:
+            run_by: Amazon Web Services
+            hosts: [s3.eu-west-2.amazonaws.com]
+            port: 443
+            clear_text: false
+            hears: the bucket asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+            stops: [429]
+          aws-s3-eu-west-3:
+            run_by: Amazon Web Services
+            hosts: [s3.eu-west-3.amazonaws.com]
+            port: 443
+            clear_text: false
+            hears: the bucket asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+            stops: [429]
+          aws-s3-sa-east-1:
+            run_by: Amazon Web Services
+            hosts: [s3.sa-east-1.amazonaws.com]
+            port: 443
+            clear_text: false
+            hears: the bucket asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+            stops: [429]
+          aws-s3-us-east-1:
+            run_by: Amazon Web Services
+            hosts: [s3.us-east-1.amazonaws.com]
+            port: 443
+            clear_text: false
+            hears: the bucket asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+            stops: [429]
+          aws-s3-us-east-2:
+            run_by: Amazon Web Services
+            hosts: [s3.us-east-2.amazonaws.com]
+            port: 443
+            clear_text: false
+            hears: the bucket asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+            stops: [429]
+          aws-s3-us-west-1:
+            run_by: Amazon Web Services
+            hosts: [s3.us-west-1.amazonaws.com]
+            port: 443
+            clear_text: false
+            hears: the bucket asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+            stops: [429]
+          aws-s3-us-west-2:
+            run_by: Amazon Web Services
+            hosts: [s3.us-west-2.amazonaws.com]
+            port: 443
+            clear_text: false
+            hears: the bucket asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+            stops: [429]
+          gcs:
+            run_by: Google
+            hosts: [storage.googleapis.com]
+            port: 443
+            clear_text: false
+            hears: the bucket asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+            stops: [429]
     agent-probe:
       lanes: [scout]
       class: recon

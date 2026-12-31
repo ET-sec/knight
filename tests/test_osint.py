@@ -8487,7 +8487,7 @@ def test_a_call_that_a_403_does_not_stop_is_told_so_in_words_of_its_own():
     assert osint._program_short(door(("/a", http(403)), ("/b", http(404))), envs, done, "x", None, (429,)) is None
     assert osint._program_short(door(("/a", http(403)), ("/b", http(404))), envs, done, "x", None) == "the service answered HTTP 403"
     odd = osint.door_envelopes(door(("/a", http(301))), told("/a", stops=(429,)))
-    assert osint._program_short(door(("/a", http(301))), odd, done, "x", None, (429,)) == "the service answered HTTP 301"
+    assert osint._program_short(door(("/a", http(301))), odd, done, "x", None, (429,)) is None
 
 
 # --- a program's lookup goes by the service it asks ------------------------------------------------------------------------
@@ -8909,6 +8909,75 @@ def test_a_subfinder_lookup_runs_to_done_with_the_real_gate_and_the_shipped_prof
     assert ran.argv[0] == "subfinder" and ran.egress_spec.host == "crt.sh"
 
 
+BUCKET = "aws-s3-eu-west-1/example-files"
+
+
+def bucket_run(road, *asked, listed=True, result=True):
+    """A store's answers through the proxy, and the line the image's wrapper prints."""
+    road.egress_report = door(*asked, host="s3.eu-west-1.amazonaws.com")
+    rights = {f"{who}_{right}": 0 for who in ("all_users", "auth_users") for right in ("read", "write", "read_acl", "write_acl", "full_control")}
+    road.answers["s3scanner.bucket"] = lambda run: (0, json.dumps({"bucket": "example-files", "result": result, **(rights if result else {})}).encode() + b"\n", b"")
+
+
+def bucket_scope(signed):
+    row = osint.tools.catalog()["s3scanner"]["osint"]["services"]["aws-s3-eu-west-1"]
+    doc = verified(signed, may_hear=[{"service": "aws-s3-eu-west-1", "row_sha256": services.row_sha256(row)}])
+    return {**doc, "osint": {**doc["osint"], "subjects": {**doc["osint"]["subjects"], "buckets": [BUCKET]}}, "authorization": {"signature_verified": True, "mode": "self_owned", "owner_statement": "mine"}}
+
+
+def about(**more):
+    return {**asks("aws-s3-eu-west-1", tool="s3scanner"), "subject_kind": "bucket", "subject": BUCKET, **more}
+
+
+NO_BODY = b"HTTP/1.1 %d X\r\nContent-Length: 243\r\n\r\n"
+HEAD_IT, ACL_IT = "HEAD /example-files", "/example-files?acl="
+
+
+@needs_opa
+def test_a_bucket_lookup_runs_to_done_with_the_real_gate_and_the_shipped_profile(signed, road, monkeypatch, capsys):
+    """Everything as it ships but the containers: the catalog, the profile and the gate. A closed bucket is an answer, and the
+    second one in the same run is asked too."""
+    monkeypatch.setattr(osint.gate, "ask", REAL_ASK)
+    monkeypatch.setattr(osint.profile, "load", REAL_LOAD)
+    scope_doc = bucket_scope(signed)
+    bucket_run(road, (HEAD_IT, NO_BODY % 403), (ACL_IT, http(403, b"<x/>")), (HEAD_IT, NO_BODY % 403))
+    unlisted = look(road, {**scope_doc, "osint": {**scope_doc["osint"], "subjects": {**scope_doc["osint"]["subjects"], "buckets": []}}}, about())
+    assert unlisted.status == "refused" and road.runs == []
+    for run_id in ("r2", "r2"):
+        result = look(road, scope_doc, about(run_id=run_id))
+        assert (result.status, result.reasons, result.facts, result.stopped) == ("done", [], 1, None)
+    ran = road.tools[0]
+    assert ran.argv == ["s3scanner", "--bucket", BUCKET, "--store", "eu-west-1", "--proxy", profile.PROXY_URL, "--trust", profile.PROXY_TRUST]
+    assert (ran.egress_spec.host, ran.egress_spec.forms, ran.egress_spec.stops) == ("s3.eu-west-1.amazonaws.com", (HEAD_IT, ACL_IT), (429,))
+    [fact] = osint.records("lab-001")[0]["facts"]
+    assert (fact["exists"], fact["listing"], fact["permissions"], fact["candidate"]) == ("yes", "no", "no", False)
+    assert [(q["question"], q["status"], q["http_status"]) for q in entries(osint.QUERY)[-3:]] == [(HEAD_IT, "done", 403), (ACL_IT, "done", 403), (f"{HEAD_IT} (question 3)", "done", 403)]
+    assert cli.main(["osint", "list", "lab-001"]) == 0
+    assert "a stranger cannot list its files; whether one can read a file by its name was not looked at" in capsys.readouterr().out
+
+
+def test_a_bucket_named_with_another_stores_service_is_refused_for_that(signed, road):
+    result = look(road, bucket_scope(signed), about(service="aws-s3-us-east-1"))
+    assert result.status == "refused" and road.runs == [] and result.reasons == [osint.ANOTHER_STORE]
+
+
+@pytest.mark.parametrize(("asked", "said"), [
+    (((HEAD_IT, NO_BODY % 301),), "look whether its entry in the scope names its region"),
+    (((HEAD_IT, NO_BODY % 200), (ACL_IT, http(403, b""))), "did not answer all three questions"),
+])
+def test_a_bucket_that_was_not_answered_whole_fails_and_says_neither_open_nor_closed(signed, road, asked, said):
+    bucket_run(road, *asked, result=False)
+    result = look(road, bucket_scope(signed), about())
+    assert result.status == "failed" and said in result.reasons[0], result.reasons
+    [record] = osint.records("lab-001")
+    assert said in record["not_whole"] and (record["facts"][0]["listing"], record["facts"][0]["permissions"]) == ("not known", "not known")
+
+
+def test_each_program_says_whether_it_counts_its_own_errors():
+    """A program in neither list would lose the check of its own count in silence."""
+    assert sorted((*osint.COUNTS_ERRORS, *osint.COUNTS_NO_ERRORS)) == sorted(services.programs(osint.tools.catalog()))
+
+
 def test_a_setting_of_the_owners_check_that_is_broken_ends_no_lookup_of_knights_own(signed, road, monkeypatch):
     def broken(*a, **k):
         raise osint.authorize.AuthorizationError("recheck_minutes must be a whole number from 1 to 15")
@@ -9043,7 +9112,7 @@ def test_a_cut_list_says_so_wherever_its_names_are_listed(signed, road, capsys):
     assert osint.summary("lab-001")["not_whole"] == [{"source": "crtsh", "program": "subfinder", "subject": "example.com", "why": said, "record": osint.records("lab-001")[0]["seq"]}]
     assert result.facts == 1 and cli.main(["osint", "list", "lab-001"]) == 0
     out = capsys.readouterr().out
-    assert "www.example.com" in out and f"NOT READ WHOLE, so more names may stand there: crtsh, through subfinder, on example.com: {said}" in out
+    assert "www.example.com" in out and f"NOT READ WHOLE, so more may stand there: crtsh, through subfinder, on example.com: {said}" in out
 
 
 def test_a_list_read_whole_says_nothing_of_it(signed, road, capsys):

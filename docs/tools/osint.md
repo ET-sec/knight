@@ -1,6 +1,6 @@
 # osint lane
 
-What runs today: the first part built and tested (M3), the `censys` source, the `shodan` source, and [subfinder](#subfinder), a program of another maker that asks one listed service a call. Beside it, five sources have `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)): `crtsh`, `rdap`, `mail_posture`, `censys` and `shodan`. Each has a profile under [profiles/osint/](../../profiles/osint/), a parser in [src/knight/osint_parse.py](../../src/knight/osint_parse.py), gate rules in [policy/gate.rego](../../policy/gate.rego) with tests, and recorded fixtures. `knight osint run` asks one source about one subject, `knight osint list` shows what was found, and `knight osint queries` shows every query; `knight osint key` keeps the operator's own API key for a source that takes one ([Keys](#keys)). The design, the legal notes and every source considered are in [osint.md](../osint.md) and [decision 0018](../decisions/0018-osint-lane.md); this page covers what runs.
+What runs today: the first part built and tested (M3), the `censys` source, the `shodan` source, and [subfinder](#subfinder) and [S3Scanner](#s3scanner), programs of other makers that ask one listed service a call. Beside it, five sources have `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)): `crtsh`, `rdap`, `mail_posture`, `censys` and `shodan`. Each has a profile under [profiles/osint/](../../profiles/osint/), a parser in [src/knight/osint_parse.py](../../src/knight/osint_parse.py), gate rules in [policy/gate.rego](../../policy/gate.rego) with tests, and recorded fixtures. `knight osint run` asks one source about one subject, `knight osint list` shows what was found, and `knight osint queries` shows every query; `knight osint key` keeps the operator's own API key for a source that takes one ([Keys](#keys)). The design, the legal notes and every source considered are in [osint.md](../osint.md) and [decision 0018](../decisions/0018-osint-lane.md); this page covers what runs.
 
 ## What this lane tests
 
@@ -13,6 +13,7 @@ Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (AT
 ```sh
 knight osint run --scope engagement.yaml --pub operator.pub --run-id r1 --source crtsh --kind domain --subject example.com
 knight osint run --scope engagement.yaml --pub operator.pub --run-id r2 --source subfinder --service hackertarget --kind domain --subject example.com
+knight osint run --scope engagement.yaml --pub operator.pub --run-id r2 --source s3scanner --service aws-s3-eu-west-1 --kind bucket --subject aws-s3-eu-west-1/example-files
 knight osint services
 knight osint list <engagement>
 knight osint queries <engagement>
@@ -94,6 +95,34 @@ subfinder is ProjectDiscovery's program for finding names under a domain. It ask
 - A service that wraps an empty list in a sentence or a form of its own fails as "no name was read", where the truth is that it knows none.
 - No run of Knight's has asked a real service. The live test runs the real program against a stand-in on Knight's own lab network.
 
+### S3Scanner
+
+S3Scanner looks whether a stranger may look into a cloud storage bucket. Knight builds release 3.1.1 from its source ([containers/s3scanner/](../../containers/s3scanner/Dockerfile)) and starts it for one bucket the signed scope names, at Amazon in the 17 regions every account has switched on, or at Google. It has no key and guesses no name.
+
+**What has to be signed first.** The bucket under `osint.subjects.buckets`, written with the service that is asked, `aws-s3-eu-west-1/example-files`, and that service under `osint.may_hear`, since the cloud hears who asks about what. Only in a scope of your own systems (`mode: self_owned`).
+
+**What it asks.** Whether the bucket is there, whether a stranger may read its permission list, and whether a stranger may list its files: two HEAD requests and one GET. Knight's egress proxy lets out these three and refuses every other, so no file is listed or read and nothing is written. The bucket's name stands in the path, never in a host name, so no name server hears it.
+
+**What the answer means.** Knight reads it from what its proxy saw and not from the program, which prints "exists" after an error too.
+
+| Knight says | It means |
+|---|---|
+| a stranger can list its files | anyone on the internet can see the names of the files |
+| a stranger cannot list its files | **whether one can read a file by its exact name was not looked at** |
+| a stranger can read who holds which right | with the rights given to everyone, and to anyone signed in to that cloud. A bucket's policy is a second way in, which this does not show |
+| no bucket of this name answers there | no such bucket at that store |
+| whether a stranger can list its files is not asked | the program leaves the last question out where anyone signed in to that cloud holds every right, which is the most open a bucket can be |
+| anything else | not known, and the lookup fails. When the store sends the caller on, look whether the entry names the bucket's region |
+
+An open bucket's permission list names its owner, who can be a person. That id and name stay in the container, and no reply about a bucket is kept, whatever `keep_raw` says.
+
+**What it cannot do yet.**
+
+- It files no finding: an open bucket stands in `knight osint list`, and you judge whether it is meant to be open.
+- A bucket with a dot in its name is refused, and so are clouds other than the two.
+- Whether Google's answer to the last question means "may list the files" has not been seen, so Knight says only that the store answers or refuses a stranger's look.
+- No run of Knight's has asked a real cloud. The live test runs the real program against a stand-in on Knight's own lab network.
+
 ## Keys
 
 A source whose profile names a `broker` map takes the operator's own API key; `censys` and `shodan` are the ones that do ([decision 0043](../decisions/0043-credential-broker.md)). The key is kept per engagement and source:
@@ -144,7 +173,7 @@ GitHub organization code and secret scanning, a slice of its own: it needs a rep
 ## Safety notes
 
 - The gate reads only the signed scope and the catalog. A call cannot carry its own destination or address: the harness refuses a call that brings either, and fills both itself.
-- `third_party_lookups: offline_only` refuses all five sources and subfinder, since each asks an outside service. No offline source is built yet.
+- `third_party_lookups: offline_only` refuses all five sources, subfinder and S3Scanner, since each asks an outside service. No offline source is built yet.
 - Tests run on recorded fixtures only, and [tests/test_osint.py](../../tests/test_osint.py) blocks every outbound socket and name lookup for its whole module, so continuous integration (CI) never asks crt.sh, a registry, a resolver, Censys or Shodan.
 
 ## Sources

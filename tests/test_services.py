@@ -48,7 +48,7 @@ def signed(may_hear):
 
 def test_the_real_table_holds_its_own_rules():
     rows = services.table()
-    assert services.problems(tools.catalog()) == [] and list(services.programs(tools.catalog())) == ["subfinder"]
+    assert services.problems(tools.catalog()) == [] and list(services.programs(tools.catalog())) == ["s3scanner", "subfinder"]
     assert {name for name, row in rows.items() if row["listed"] == "never"} >= {"hudsonrock", "intelx", "leakix", "rapiddns", "sitedossier"}
     # Nobody's terms are said to allow it unless the day they were read stands beside it.
     assert all(row["terms_seen"] for row in rows.values() if row["terms"] != "not_read")
@@ -178,14 +178,14 @@ NO_BUCKETS = ["Example-files", "example.files", "example_files", "ex", "a" * 64,
 def looker():
     """A program that asks about storage buckets."""
     row = {**ROW, "hosts": ["s3.eu-west-1.example.com"], "stops": [429]}
-    made = program({"aws-s3-eu-west-1": row}, forms={"aws-s3-eu-west-1": ["HEAD /{bucket}", "/{bucket}?acl"]})
+    made = program({"aws-s3-eu-west-1": row}, forms={"aws-s3-eu-west-1": ["HEAD /{bucket}", "/{bucket}?acl="]})
     made["osint"]["subject_kinds"] = ["bucket"]
     return {"looker": made}
 
 
 def test_a_buckets_questions_hold_its_bare_name_and_go_to_its_own_service():
     assert services.problems(looker()) == []
-    assert services.questions("looker", "aws-s3-eu-west-1", "aws-s3-eu-west-1/example-files", known=looker()) == ("HEAD /example-files", "/example-files?acl")
+    assert services.questions("looker", "aws-s3-eu-west-1", "aws-s3-eu-west-1/example-files", known=looker()) == ("HEAD /example-files", "/example-files?acl=")
     with pytest.raises(services.ServiceError, match="another service's"):
         services.questions("looker", "aws-s3-eu-west-1", "aws-s3-us-east-1/example-files", known=looker())
     for subject in ("example.com", *(f"aws-s3-eu-west-1/{name}" for name in NO_BUCKETS)):
@@ -194,8 +194,9 @@ def test_a_buckets_questions_hold_its_bare_name_and_go_to_its_own_service():
     with pytest.raises(services.ServiceError, match="holds no question"):
         services.questions("subfinder", "certspotter", "certspotter/example-files")
     odd = looker()
-    odd["looker"]["osint"]["forms"] = {"aws-s3-eu-west-1": ["/q?d={domain}"]}
-    assert "a path with {bucket} once" in services.problems(odd)[0]
+    for forms in (["/q?d={domain}"], ["/{bucket}"], ["HEAD /{bucket}", "/{bucket}"], ["HEAD /{bucket}", "/{bucket}?acl=", "/{bucket}?location="]):
+        odd["looker"]["osint"]["forms"] = {"aws-s3-eu-west-1": forms}
+        assert "a path with {bucket} once" in services.problems(odd)[0], forms
 
 
 @opabin.needs_opa
@@ -395,7 +396,8 @@ def test_the_command_shows_each_row_with_the_hash_to_sign(entries, capsys):
 def test_the_gate_reads_the_rows_from_the_catalogs_tools_and_from_no_place_of_their_own():
     text = (ROOT / "policy" / "gate.rego").read_text(encoding="utf-8")
     assert gate.CATALOG == "catalog/tools.yaml" and "data.catalog.services" not in text
-    assert services.table() == tools.catalog()["subfinder"]["osint"]["services"]
+    known = tools.catalog()
+    assert services.table() == known["subfinder"]["osint"]["services"] | known["s3scanner"]["osint"]["services"]
 
 
 def test_a_service_knights_own_lookup_asks_bears_that_lookups_name():

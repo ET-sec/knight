@@ -251,6 +251,7 @@ jobs:
           tests/live/test_pyrit_strategies_measure.py
           tests/live/test_smuggle_cache_https_live.py
           tests/live/test_smuggle_cache_live.py
+          tests/live/test_s3scanner_live.py
           tests/live/test_subfinder_live.py
           tests/live/test_staging_faults_live.py
           tests/live/test_tools_install_live.py
@@ -423,6 +424,9 @@ jobs:
           tests/test_relay_route.py
           tests/test_notes.py
           tests/test_nuclei_folder.py
+          tests/test_bucket.py
+          tests/test_buckets.py
+          tests/test_s3scanner_folder.py
           tests/test_subfinder_folder.py
           tests/test_oast.py
           tests/test_parity.py
@@ -1517,6 +1521,7 @@ jobs:
           tests/test_api_map_browser.py
           tests/live/test_param_finder_live.py
           tests/live/test_subfinder_live.py
+          tests/live/test_s3scanner_live.py
           tests/live/test_zap_policies_waits_live.py
           tests/live/test_grpcurl_live.py
           --durations=15
