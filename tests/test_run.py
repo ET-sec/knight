@@ -4677,6 +4677,7 @@ CLOUD_NO_SUBJECT = "parser refused the output: github-org output: the call names
 KUBE_NOT_THE_LANE = "parser refused the output: kubescape's output: the call is not one of the cluster-audit lane"
 # An nmap record routed as jwt_checks, in a call that names no attack (parse.jwt_check).
 JWT_NO_ATTACK = "parser refused the output: jwt_tool output: the call names no attack"
+WALK_NOT_THE_CHECKS = "parser refused the output: sign-in walk output: the walk does not answer the checks the call asked, each once"
 # An nmap call types no pages, so parse.stealth_check refuses its records ahead of the arm.
 STEALTH_NOT_TYPED = ("parser refused the output: stealth crawl output: the page lines are not the pages the operator typed "
                      "for the call, in the order typed")
@@ -4803,6 +4804,10 @@ def test_every_routed_field_has_a_branch_of_its_own(verified, home, monkeypatch,
         # tests/test_kubescape_parser.py's.
         assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.cluster_controls is None, result.reasons
         assert result.detail == [KUBE_NOT_THE_LANE], result.detail
+    elif field == "sign_in_walks":
+        # The scan's call asks no check of a sign-in walk, so the check ahead of the arm refuses its records as the parser's (parse.oidcflow_check).
+        assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.sign_in_walks is None, result.reasons
+        assert result.detail == [WALK_NOT_THE_CHECKS], result.detail
     else:
         assert result.status == "done", result.reasons
         assert getattr(result, field) and record[field] == getattr(result, field)
@@ -6273,6 +6278,9 @@ def _branch_answered(field: str, result) -> bool:
         # The scan's call names no recorded cluster file, so an nmap record is refused ahead of the arm (parse.kube_check);
         # kubescape's profile names the parser, so the shipped walk reaches it.
         return result.status == "failed" and result.reason_code == run.PARSER_REFUSED and [d.endswith("the call is not one of the cluster-audit lane") for d in result.detail] == [True]
+    if field == "sign_in_walks":
+        # The scan's call asks no check of a sign-in walk (parse.oidcflow_check); oidcflow's profile names the parser, so the shipped walk reaches it.
+        return result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.detail == [WALK_NOT_THE_CHECKS]
     return field == "tool_calls" and result.status == "failed" and result.reasons == [run.UNASKED_CALL_REASON]
 
 
@@ -14590,7 +14598,7 @@ def test_a_whole_call_of_services_is_not_named_as_unfinished_in_either_report_ti
 def test_a_services_call_is_judged_by_its_connections_and_held_to_the_checks_of_its_port(verified, home, docker, prints, status, words):
     docker.stdout = prints()
     result = run.execute(dict(NUCLEI_SERVICES), verified[0], verified[2])
-    assert result.status == status and (words is None) == (result.reasons == []) and (words is None or words in " ".join(result.reasons)), result.reasons
+    assert result.status == status and (words is None) == (result.reasons == []) and (words is None or words in " ".join([*result.reasons, *(result.detail or [])])), (result.reasons, result.detail)
 
 
 # The join with 2094: a call's summary is filed beside its matches, or alone when every request was answered,

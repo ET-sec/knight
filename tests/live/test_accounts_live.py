@@ -142,7 +142,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
 
     def resolve(engagement: str, account_id: str, verified_scope: dict[str, Any], more: int = 1, **kind: Any) -> Any:
         w.opened.append(account_id)
-        return real_resolve(engagement, account_id, verified_scope, more, **kind)
+        return real_resolve(engagement, account_id, verified_scope, more=more, **kind)
 
     monkeypatch.setattr(daemons.Daemon, "argv", argv)
     monkeypatch.setattr(daemons.Daemon, "env", env)

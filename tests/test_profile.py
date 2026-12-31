@@ -4551,7 +4551,8 @@ def test_jwt_tool_offline_loads_with_no_network_and_every_other_profile_runs_beh
     # The key takes the network away and never gives one, so no profile gets an open network by naming it.
     assert profile.NO_NETWORK == container.NONE == "none"
     named = [path.name for path in sorted((ROOT / "profiles").rglob("*.yaml")) if "network" in yaml.safe_load(path.read_text(encoding="utf-8"))]
-    assert named == ["kubescape.yaml", "directory-paths.yaml", "jwt_tool.offline.yaml", "ghidra.export.yaml", "re-identify.identify.yaml", "rea.static.yaml"]
+    assert named == ["kubescape.yaml", "directory-paths.yaml", "jwt_tool.offline.yaml", "ghidra.export.yaml", "re-identify.identify.yaml", "rea.static.yaml",
+                     "rea.unpack.yaml"]
     assert profile.load("identity", "jwt_tool", catalog_profile="live").no_network is False
 
 

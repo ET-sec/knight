@@ -1228,14 +1228,15 @@ def test_approve_signs_the_documented_cloud_call_with_its_subjects_host_and_acco
     doc = yaml.safe_load(lab.read_text())
     doc["scope"]["cloud_subjects"] = [CLOUD_ROW]
     lab.write_text(yaml.safe_dump(doc))
-    # prowler has no profile on this tree, so the dry run that gives the exec hash stands in here.
+    # prowler has no profile on this tree, so github-org's stands for it, and the dry run that gives the exec hash stands in here.
     cloud_dry_run(monkeypatch)
+    asked = dict(CLOUD_DOCUMENTED, tool="github-org", profile="settings")
     call, out = tmp_path / "cloud.json", tmp_path / "approval.json"
-    call.write_text(json.dumps(CLOUD_DOCUMENTED))
+    call.write_text(json.dumps(asked))
     assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
     signed = json.loads(out.read_text())
     assert (signed["target"], signed["subject"], signed["cloud_account"]) == ("api.github.com", "example-org", "gh-reader")
-    harness = run.cloud_target(dict(CLOUD_DOCUMENTED), doc["scope"]) | {"exec_sha256": "e" * 64}
+    harness = run.cloud_target(dict(asked), doc["scope"]) | {"exec_sha256": "e" * 64}
     assert approval.verify(signed, harness, "operator-1", keys[1])["signature_verified"] is True
     printed = capsys.readouterr().out
     assert "  subject example-org" in printed and "  cloud account gh-reader" in printed

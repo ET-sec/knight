@@ -126,7 +126,7 @@ chain entry (engagement, run, target or evidence hash) stops the reader.
 output back in the clear, under a size cap its caller gives. It has five
 callers: report lint (rules 10, 13 and 14), the quarantined reader (reader.py), the run
 loop's `capture_member`, which hands a stored capture to the call that reads
-it, and in artifacts.py `sealed_bytes`, which hands an artifact the operator added to the one
+it, and in artifacts.py the function that hands an artifact the operator added to the one
 call the gate allowed on it, and `take`, which cuts the files of a package out of the output that holds
 them. tests/test_records.py names each place that may call it. No other code in Knight unseals a call's stored
 tool output and keeps its bytes: `Reader.query_detail` and `Reader.callback_detail` open other

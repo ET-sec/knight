@@ -156,7 +156,8 @@ def test_the_report_the_coverage_map_and_the_terminal_name_the_file_and_never_a_
         monkeypatch.setitem(world.fake.answers, "kubescape.scan", lambda ran: b"no result")
         assert world.go().status == "failed"
     else:
-        records.open(ENGAGEMENT)
+        # The shareable copy's handles are made under the engagement's evidence key, which a run writes first.
+        sealed.key(ENGAGEMENT)
         start = audit.append(ENGAGEMENT, audit.CALL_STARTED, {"run_id": "c1", "lane": "cluster-audit", "tool": "kubescape", "cluster_file": SHA256, "call_id": "0" * 32})
         if status == "abandoned":
             audit.append(ENGAGEMENT, "call", reconcile._abandoned(start, "0" * 32, "nothing of it was left", [], unstopped=False))

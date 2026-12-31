@@ -133,9 +133,12 @@ def flush(pcap: Path, canary: Canary) -> tuple[witness.Capture, list[witness.Pac
     # ephemeral ports in the same range, so an old reply matched a random port once and the test judged an empty window.
     sent_ns = time.time_ns()
     probe(canary.address, port)
-    deadline = time.monotonic() + FLUSH_SECONDS
+    # The time runs from the end of the first read: a capture of a million packets takes as long as the whole wait to read once, and
+    # that read begins right behind the probe.
+    deadline = None
     while True:
         capture = witness.read_capture(pcap.read_bytes(), live=True)
+        deadline = deadline or time.monotonic() + FLUSH_SECONDS
         assert capture.malformed == [], f"the capture holds records the reader cannot read: {capture.malformed[:5]}"
         sentinel = [p.ns for p in capture.packets if p.dst == canary.address and p.dport == port and p.ns >= sent_ns]
         if sentinel:

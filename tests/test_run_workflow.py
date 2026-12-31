@@ -507,7 +507,7 @@ def test_a_password_in_the_output_is_told_whatever_the_relay_says(monkeypatch, h
     # The run loop hands it what the scan of the output found.
     import inspect
 
-    assert "leak_words(hit, bool(account)) if hit else None" in inspect.getsource(run._execute)
+    assert "leak_words(hit, kind) if hit else None" in inspect.getsource(run._execute)
 
 
 # --- The change log ----------------------------------------------------------------------------------------------

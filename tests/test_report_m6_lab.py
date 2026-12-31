@@ -28,7 +28,7 @@ import fakebackend
 import livelab
 import parity
 import test_report
-from knight import audit, cli, credential, run, signer
+from knight import audit, cli, credential, opa, run, signer
 from opabin import needs_opa
 from test_report import GOLDEN, M5_MLDSA_SEED, M5_SEED, M5_START, golden, held_clock, m5_replay, render_sign_lint, section, text_of
 from test_run import home  # noqa: F401 - a fixture
@@ -99,6 +99,8 @@ def walked(home, tmp_path, monkeypatch, capsys):  # noqa: F811 - the fixture tes
         monkeypatch.setattr(module, "datetime", Standing)
     monkeypatch.setattr(audit, "datetime", Stepping)
     monkeypatch.setattr(run.binding, "digest", lambda bound: "e" * 64)
+    # A plan names the build of OPA that ran the gate, and a release has more than one for a platform.
+    monkeypatch.setattr(opa, "identity", lambda: {"version": opa.VERSION, "platform": "linux_amd64", "sha256": "0" * 64})
     monkeypatch.setattr(os, "urandom", draw.randbytes)
     monkeypatch.setattr(secrets, "token_bytes", lambda n=32: draw.randbytes(n))
     monkeypatch.setattr(secrets, "token_hex", lambda n=32: draw.randbytes(n).hex())
