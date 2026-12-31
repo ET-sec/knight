@@ -819,3 +819,11 @@ def test_check_repo_run_calls_the_guard_rules():
     run = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "run")
     calls = {node.func.id for node in ast.walk(run) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
     assert "check_workflow_guard" in calls
+
+
+def test_no_dependabot_entry_rebases_by_itself_and_each_has_at_most_two_open():
+    """When main moved on 2026-12-27, Dependabot's open pull requests were rebased at once and each ran all of CI again, before the
+    pull request a person waited for."""
+    entries = yaml.safe_load((REPO / ".github/dependabot.yml").read_text(encoding="utf-8"))["updates"]
+    assert len(entries) >= 13
+    assert [e for e in entries if e.get("rebase-strategy") != "disabled" or e.get("open-pull-requests-limit") != 2] == []

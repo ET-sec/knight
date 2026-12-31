@@ -5,6 +5,14 @@ version: 2
 # pull request a week: one for the docker folders together, one for the stealth
 # image's own docker entry, and one for each other entry. The grouping saves GitHub Actions minutes, since each pull request
 # runs CI.
+# Automatic rebasing is off. When main moved on 2026-12-27, every open Dependabot
+# pull request was rebased and ran all of CI again, and the one a person needed waited
+# 25 minutes.
+# To rebase one, comment "@dependabot rebase" on it. Pull requests opened before this
+# line keep being rebased until they are 30 days old. Each entry has at most two
+# version updates open; security updates have a limit of their own.
+# Each Dependabot pull request still runs every job: a required check that is skipped
+# counts as passed, so a shorter run would let an update in untested.
 # The image pins inside profiles/*.yaml are not a format Dependabot reads; the
 # tool-freshness workflow covers them when it runs, and its daily timer is out
 # for now (docs/engineering/known-gaps.md).
@@ -14,65 +22,87 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+    rebase-strategy: disabled
+    open-pull-requests-limit: 2
   - package-ecosystem: pip
     directory: /scripts
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+    rebase-strategy: disabled
+    open-pull-requests-limit: 2
   # requirements-dev.txt, compiled from pyproject.toml with hashes.
   - package-ecosystem: pip
     directory: /
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+    rebase-strategy: disabled
+    open-pull-requests-limit: 2
   # The crawler's lock file, compiled from requirements.in with hashes (containers/crawler/README.md).
   - package-ecosystem: pip
     directory: /containers/crawler
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+    rebase-strategy: disabled
+    open-pull-requests-limit: 2
   # garak's lock file, compiled from requirements.in with hashes (containers/garak/README.md).
   - package-ecosystem: pip
     directory: /containers/garak
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+    rebase-strategy: disabled
+    open-pull-requests-limit: 2
   # Snyk Agent Scan's lock file, compiled from requirements.in with hashes (containers/agent-scan/README.md).
   - package-ecosystem: pip
     directory: /containers/agent-scan
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+    rebase-strategy: disabled
+    open-pull-requests-limit: 2
   # PyRIT's lock file, compiled from requirements.in and overrides.txt with hashes (containers/pyrit/README.md).
   - package-ecosystem: pip
     directory: /containers/pyrit
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+    rebase-strategy: disabled
+    open-pull-requests-limit: 2
   # The disguised crawl's lock file, compiled from requirements.in with hashes (containers/stealth/requirements.txt).
   - package-ecosystem: pip
     directory: /containers/stealth
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+    rebase-strategy: disabled
+    open-pull-requests-limit: 2
   # The recording relay's lock file, h11 alone by the wheel's hash (sandbox/proxy/requirements.txt).
   - package-ecosystem: pip
     directory: /sandbox/proxy
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+    rebase-strategy: disabled
+    open-pull-requests-limit: 2
   # naabu is built from source against this module file (containers/naabu/Dockerfile).
   - package-ecosystem: gomod
     directory: /containers/naabu
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+    rebase-strategy: disabled
+    open-pull-requests-limit: 2
   # nuclei is built from source against this module file too (containers/nuclei/Dockerfile).
   - package-ecosystem: gomod
     directory: /containers/nuclei
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+    rebase-strategy: disabled
+    open-pull-requests-limit: 2
   # The in-image wrapper's module (sandbox/wrapper/README.md). It lists no requirement today, so this entry proposes
   # nothing until one is added, and check_repo.py fails a requirement there.
   - package-ecosystem: gomod
@@ -80,16 +110,22 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+    rebase-strategy: disabled
+    open-pull-requests-limit: 2
   - package-ecosystem: npm
     directory: /
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+    rebase-strategy: disabled
+    open-pull-requests-limit: 2
   - package-ecosystem: docker-compose
     directory: /lab
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+    rebase-strategy: disabled
+    open-pull-requests-limit: 2
   # One line per folder with a Dockerfile, here or in the stealth entry below.
   # scripts/check_repo.py fails when a folder with a Dockerfile or Containerfile
   # is in no docker entry, so a new build folder cannot be forgotten.
@@ -140,6 +176,8 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+    rebase-strategy: disabled
+    open-pull-requests-limit: 2
   # The disguised crawl's image in an entry of its own: its
   # Chromium stage stays on Playwright's v1.64.0 image on purpose, for the
   # build patchright 1.64.4 drives, so Playwright's image is not bumped here,
@@ -154,3 +192,5 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+    rebase-strategy: disabled
+    open-pull-requests-limit: 2
