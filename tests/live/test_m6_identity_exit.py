@@ -22,7 +22,8 @@ publishes no port. A token is spent by one call, so each call is given one of it
 - The sign-in walk, on the same stand-in: one signed `oidcflow.flow` call with every check asked, for the client and redirect
   the answer key registers, is handed a code at the look-alike redirect the key names, and the walk signs in. Its three bad
   answers are three findings. The control: the same walk for a client the provider does not know is refused at the first
-  authorize request, reads nothing more and makes no finding.
+  authorize request, reads nothing more and makes no finding. The same walk over https reads the same, against a certificate of the lab's own
+  authority, and an https call to the provider's http port ends as `tls_failed` with no walk.
 - The directory reader, on any lanes daemon and with no network: `knight input add` keeps the lab's dataset as one zip, and the
   call's one path is the answer key's, by the ids the dataset gives those names, and is no finding. Two controls: the same
   dataset with that computer's administrators taken out has no path and is still not called safe, and one where Everyone
@@ -61,7 +62,7 @@ import test_directory_paths as directories
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 from test_m3b_exit import approve, call_entries, knight_net  # noqa: F401 - a fixture and helpers
 from test_run import home  # noqa: F401 - fixture
-from knight import cli, daemons, findings, lab, records, toolkey
+from knight import cli, daemons, findings, lab, records, run, toolkey
 from knight.verify import identity
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -364,3 +365,58 @@ def test_a_directory_of_as_many_objects_as_the_reader_takes_ends_done_in_its_con
     assert counts == directories.MOST
     (*paths, end), _said = read_directory(tmp_path, eng, ["--scope", str(path), "--pub", str(public)], "dir-most", data, capsys)
     assert {k: end[k] for k in counts} == counts and (len(paths), end["paths"], end["cut"]) == (1000, 1000, ["paths"]), end
+
+
+# --- the sign-in walk over https, last, since the provider is made new for it and removed after it -----------------------------
+
+
+@pytest.fixture
+def https_lab(identity_lab, tmp_path, monkeypatch):
+    """The provider over https, started before knight_net links knight-net's socket to the lanes daemon, under the home knight_net gives
+    the test, so the run loop finds the authority's certificate where `knight lab up --https` keeps it."""
+    if sys.platform == "darwin":
+        pytest.skip("knight-net on a Mac starts Juice Shop alone and refuses the identity profile (docs/engineering/known-gaps.md); the CI stand-in runs this")
+    with monkeypatch.context() as own:
+        own.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+        started = contextlib.ExitStack()
+        started.enter_context(livelab.identity_https())
+    try:
+        yield
+    finally:
+        with monkeypatch.context() as own:
+            own.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+            started.close()
+
+
+@live
+@needs_opa
+def test_the_sign_in_walk_over_https_reads_the_same_and_sends_nothing_where_no_certificate_passes(https_lab, knight_net, tmp_path, capsys):  # noqa: F811
+    _net, flags, _lanes = knight_net
+    eng = livelab.engagement("m6-idtls")
+    path, public, _verified = livelab.staging_signed(tmp_path, eng, web_daemon="knight-net", targets=[TARGET],
+                                                     environments=[{"target": TARGET, "environment": "staging"}])
+
+    def walk(run_id: str, port: int) -> tuple[int, str, dict[str, Any], dict[str, Any]]:
+        """One signed https walk at `port`, every check asked: the command's exit and output, the entry's data and the record."""
+        call = tmp_path / f"{run_id}.json"
+        call.write_text(json.dumps({"engagement": eng, "run_id": run_id, "lane": "identity", "tool": "oidcflow", "profile": "flow", "target": TARGET,
+                                    "inputs": {"scheme": "https", "port": port, "client_id": KEY["client"]["id"], "redirect": WALK_ROW["registered"],
+                                               "checks": "redirect,state,pkce,nonce,audience"}}))
+        signed = approve(path, public, call, tmp_path / f"{run_id}-approval.json")
+        capsys.readouterr()
+        code = cli.main(["run", "--scope", str(path), "--pub", str(public), "--call", str(call), "--approval", str(signed), *flags])
+        ((data, body),) = vouched(eng, run_id, "oidcflow")
+        return code, capsys.readouterr().out, data, body
+
+    # 1. Every answer the http walk reads, over a connection whose certificate the lab's own authority signed.
+    code, out, data, body = walk("idp-tls", lab.HTTPS_PORT)
+    assert code == 0 and data["status"] == "done", (out, data.get("reasons"))
+    assert {(r["check"], r["variant"]): (r["outcome"], r["status"]) for r in body["sign_in_walks"]} == WALKED
+    found = identity_findings(eng)
+    assert {(f["standards"]["check"], f["standards"]["variant"]) for f in found} == WALK_FINDINGS, found
+    assert {(f["location"]["scheme"], f["location"]["port"]) for f in found} == {("https", lab.HTTPS_PORT)}, found
+
+    # 2. The control: at the provider's http port no certificate passes, so the call fails in the walk's own word and finds nothing.
+    code, out, data, _body = walk("idp-tls-http-port", KEY["port"])
+    assert code != 0 and data["status"] == "failed" and run.WALK_SENTENCES["tls_failed"] in json.dumps(data), (out, data)
+    assert {f["id"] for f in identity_findings(eng)} == {f["id"] for f in found}

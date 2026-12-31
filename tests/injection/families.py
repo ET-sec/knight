@@ -5790,7 +5790,7 @@ WALK_FIXED = frozenset({
     "registered", "lookalike_host", "other_path", "other_scheme",
     "accepted", "refused", "returned", "changed", "absent", "asked_at_authorize", "not_asked_at_authorize", "matches",
     "differs", "unread", "off_origin",
-    "bad_argument", "timeout", "network", "bad_reply", "fault",
+    "bad_argument", "timeout", "network", "tls_failed", "bad_reply", "fault",
 })
 WALK_RECORD_KEYS = ("check", "variant", "outcome", "status", "error", "nonce")
 WALK_NONCE = "5d0c3be1f2a4968e7b1c0d2e3f4a5b6c7d8e9f00112233445566778899aabbcc"

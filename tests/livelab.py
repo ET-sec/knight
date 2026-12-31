@@ -301,6 +301,20 @@ def identity_profile(**profiles: bool):
 
 
 @contextmanager
+def identity_https():
+    """The lab up with the identity profile over https for the block, the identity provider made new with a pair of an authority of this
+    start, whose certificate the Knight home in force keeps (lab.authority). After the block the lab's own clean-up of a failed https start
+    takes the provider, tlsbad, the pairs and that certificate away. What it could not remove is left to the lab's end: the volume holds
+    keys of a throwaway authority for lab.test names alone, and another profile's service may still mount it.
+    """
+    try:
+        lab.up(identity=True, https=True)
+        yield
+    finally:
+        lab._drop_https((lab.IDENTITY,), ipv6=False)
+
+
+@contextmanager
 def module_home(tmp_path_factory: pytest.TempPathFactory, name: str) -> Iterator[None]:
     """A home of the block's own, made under pytest's temporary root and named from `name`, the anchor at a file that
     does not exist there, and the tripwire armed, for a fixture of a whole module.

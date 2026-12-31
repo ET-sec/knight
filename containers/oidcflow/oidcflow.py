@@ -32,8 +32,8 @@ At most MAX_AUTHORIZE authorize requests and one exchange, so an issuer's held c
 person's: three plain text arguments, the client, its registered redirect and the checks as one comma-joined word,
 checked here before anything is sent by the grammar knight/profile.py checks too, from one table
 (tests/fixtures/oidcflow/jobs.json). They are plain text so that a finished walk is a job knight/graph.py reads like any
-other. It takes plain http alone: an https issuer needs the pinned trust bundle signin's image keeps, which this image
-does not yet. Standard library only.
+other. --scheme is http or https. Over https the issuer's certificate is checked against BUNDLE and for the name of --target before
+a byte of the request is written, on every connection, and a check that fails ends the walk as `tls_failed`. Standard library only.
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ import json
 import re
 import secrets
 import socket
+import ssl
 import sys
 import urllib.parse
 from typing import Any, Callable
@@ -55,7 +56,11 @@ CHECKS = ("redirect", "state", "pkce", "nonce", "audience")
 VARIANTS = ("lookalike_host", "other_path", "other_scheme")
 OUTCOMES = ("accepted", "refused", "returned", "changed", "absent", "asked_at_authorize", "not_asked_at_authorize",
             "matches", "differs", "unread", "off_origin")
-ERRORS = ("bad_argument", "timeout", "network", "bad_reply", "fault")
+ERRORS = ("bad_argument", "timeout", "network", "tls_failed", "bad_reply", "fault")
+SCHEMES = {"http": 80, "https": 443}  # each scheme's default port, which a Host header and an origin leave out
+# The trust list an https issuer's certificate is checked against, and the only one: Mozilla's bundle, which the Dockerfile checks
+# (scripts/check_repo.py check_tool_trust). On the lab network alone the harness mounts the lab's bundle in its place (run._lab_bundle).
+BUNDLE = "/opt/knight/cacert.pem"
 KEYS = ("checks", "error", "nonce")
 FLAGS = ("--address", "--target", "--port", "--scheme", "--client-id", "--redirect", "--checks")
 MAX_AUTHORIZE = 5
@@ -72,7 +77,9 @@ CLIENT = re.compile(r"[A-Za-z0-9._-]{1,128}")
 CHECKS_WORD = re.compile(r"[a-z]+(,[a-z]+)*")
 REDIRECT_MAX = 2048
 LABEL = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
-REDIRECT = re.compile(rf"(https?)://({LABEL}(\.{LABEL})*\.test)(:(?P<port>[1-9][0-9]{{0,4}}))?(/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)")
+# A DNS name of two labels or more whose last starts with a letter, so no IP address, and short enough that LOOKALIKE after it is one too.
+# The tool looks no redirect up and connects to none: it is text for the issuer, and text to compare with the issuer's answer.
+REDIRECT = re.compile(rf"(https?)://((?=[^:/]{{1,243}}[:/])({LABEL}\.)+[a-z]([a-z0-9-]{{0,61}}[a-z0-9])?)(:(?P<port>[1-9][0-9]{{0,4}}))?(/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)")
 NAME = re.compile(rf"(?=.{{1,253}}$){LABEL}(\.{LABEL})*")
 PORT = re.compile(r"[1-9][0-9]{0,4}")
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
@@ -104,7 +111,7 @@ def job_refusal(value: Any) -> str | None:
         return f"redirect is ASCII of at most {REDIRECT_MAX} characters"
     match = REDIRECT.fullmatch(redirect)
     if match is None or (match.group("port") is not None and int(match.group("port")) > 65535):
-        return "redirect is an http or https URL of a .test name, with a path and no user info, query or fragment"
+        return "redirect is an http or https URL of a DNS name, with a path and no user info, query or fragment"
     checks = value["checks"]
     words = checks.split(",") if isinstance(checks, str) and CHECKS_WORD.fullmatch(checks) else []
     if not (1 <= len(words) <= len(CHECKS) and len(set(words)) == len(words) and all(w in CHECKS for w in words)):
@@ -115,7 +122,7 @@ def job_refusal(value: Any) -> str | None:
 def variants(redirect: str) -> dict[str, str]:
     """The three redirects the walk tries besides the registered one, each changing one part of it: the host with
     LOOKALIKE after it, which still starts with the registered host's text; another path on the same host; and the
-    other of http and https. Each is a .test name, which never resolves, and the tool dials none of them."""
+    other of http and https. The look-alike is a .test name, which never resolves, and the tool looks up and dials none of them."""
     url = urllib.parse.urlsplit(redirect)
     host = url.hostname or ""
     port = f":{url.port}" if url.port is not None else ""
@@ -294,23 +301,50 @@ def arguments(argv: list[str]) -> dict[str, Any]:
     except ValueError:
         raise Stop("bad_argument") from None
     target, port = pairs["--target"], pairs["--port"]
-    if not NAME.fullmatch(target) or not PORT.fullmatch(port) or int(port) > 65535 or pairs["--scheme"] != "http":
+    if not NAME.fullmatch(target) or not PORT.fullmatch(port) or int(port) > 65535 or pairs["--scheme"] not in SCHEMES:
         raise Stop("bad_argument")
     given = {"client_id": pairs["--client-id"], "redirect": pairs["--redirect"], "checks": pairs["--checks"]}
     if job_refusal(given) is not None:
         raise Stop("bad_argument")
     job = {**given, "checks": given["checks"].split(",")}
-    return {"address": str(address), "target": target, "port": int(port), "job": job}
+    return {"address": str(address), "target": target, "port": int(port), "scheme": pairs["--scheme"], "job": job}
+
+
+def tls_context() -> ssl.SSLContext:
+    """The context of an https walk: BUNDLE alone as its trust list, never the machine's store or a setting, TLS 1.2 or later, and the
+    certificate and the name checked, as PROTOCOL_TLS_CLIENT sets them and nothing here unsets. An unreadable BUNDLE ends the run in fault."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        context.load_verify_locations(cafile=BUNDLE)
+    except OSError:
+        raise Stop("fault") from None
+    return context
+
+
+def host_of(a: dict[str, Any]) -> str:
+    """The issuer's name as a Host header and an origin write it: with its port, but for the scheme's own."""
+    return a["target"] if a["port"] == SCHEMES[a["scheme"]] else f"{a['target']}:{a['port']}"
 
 
 def sender(a: dict[str, Any]) -> Send:
-    """A send to the gate's address and port alone, naming the call's target as the Host, following no redirect."""
-    host = a["target"] if a["port"] == 80 else f"{a['target']}:{a['port']}"
+    """A send to the gate's address and port alone, naming the call's target as the Host, following no redirect. Over https each
+    connection is wrapped before anything is written to it, its certificate checked for the call's target."""
+    host = host_of(a)
+    context = tls_context() if a["scheme"] == "https" else None
 
     def send(method: str, target: str, form: dict[str, str] | None) -> tuple[int, dict[str, str], bytes]:
         body = b"" if form is None else urllib.parse.urlencode(form).encode("ascii")
         conn = http.client.HTTPConnection(a["address"], a["port"], timeout=SOCKET_SECONDS)
         try:
+            conn.connect()
+            if context is not None:
+                try:
+                    conn.sock = context.wrap_socket(conn.sock, server_hostname=a["target"])
+                except TimeoutError:
+                    raise
+                except OSError:
+                    raise Stop("tls_failed") from None
             conn.putrequest(method, target, skip_host=True, skip_accept_encoding=True)
             conn.putheader("Host", host)
             conn.putheader("User-Agent", USER_AGENT)
@@ -346,7 +380,7 @@ def main(argv: list[str] | None = None) -> int:
     out: dict[str, Any] = {"checks": [], "error": None, "nonce": nonce}
     try:
         a = arguments(argv)
-        out["checks"] = walk(sender(a), a["job"], f"http://{a['target']}:{a['port']}")
+        out["checks"] = walk(sender(a), a["job"], f"{a['scheme']}://{a['target']}:{a['port']}")
     except Stop as stop:
         out = {"checks": [], "error": stop.word, "nonce": nonce}
     except (socket.timeout, TimeoutError):

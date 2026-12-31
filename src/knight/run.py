@@ -789,14 +789,15 @@ UPGRADE_FAILURES = {word: (SIGNIN_SENTENCES[word], *(("harness", failure.INFRA_F
                     for word in parse.UPGRADE_ERRORS if word not in parse.SIGNIN_ERRORS}
 # The sign-in walk's error words (parse.OIDCFLOW_ERRORS): a line that carries one broke off, so the call
 # fails once in that word's sentence and class and files no walk, through the sign-in arm's one exit (signin_failure),
-# as a sign-in's does. Knight's own two words are the harness's, the other three the tool's.
+# as a sign-in's does. Knight's own two words are the harness's, the other four the tool's.
 # A break can come after the walk's one POST, which it sends only when the nonce or the audience is asked, so those three say a walk
-# asked for either may have signed in.
+# asked for either may have signed in. That POST is its last request, so a check that failed on its connection means it was never sent.
 WALK_MAY_HAVE_SIGNED_IN = "; a walk asked for the nonce or the audience may have signed in first, so the issuer may hold live tokens it handed out"
 WALK_SENTENCES = {
     "bad_argument": "the sign-in walk refused an argument the harness gave it and sent nothing",
     "timeout": "a request of the sign-in walk ran past its deadline" + WALK_MAY_HAVE_SIGNED_IN,
     "network": "the sign-in walk lost its connection to the issuer before the walk was whole" + WALK_MAY_HAVE_SIGNED_IN,
+    "tls_failed": "the issuer's certificate did not pass the sign-in walk's check, or no encrypted connection came about, so nothing was sent on that connection and nobody was signed in; the issuer may hold codes it handed out before",
     "bad_reply": "the issuer sent a reply the sign-in walk does not read, or one longer than it reads" + WALK_MAY_HAVE_SIGNED_IN,
     "fault": "the sign-in walk failed in its own code",
 }
@@ -3194,12 +3195,11 @@ NET_OFF_LAB_OAST = ("an off-lab call on knight-net has no out-of-band callback (
 NET_OFF_LAB_NO_PORT = ("an off-lab call on knight-net reaches its target through the net relay as one address and one port, and this "
                        "profile names no egress_port, so it is refused off the lab")
 NET_OFF_LAB_STAND_IN = "the net relay runs only beside knight-net on macOS, so off macOS a call on knight-net is refused off the lab"
-# The sign-in walk waits in the lab until it speaks https. Its client takes http alone, so off the lab a real sign-in, its
-# code and its tokens would go in clear, which Knight refuses for every other sign-in there. The commit that teaches it https
-# takes this list out.
-NET_OFF_LAB_SIGNIN_WAITING = frozenset({("oidcflow", "flow")})
-NET_OFF_LAB_SIGNIN_WAITS = ("oidcflow's sign-in walk is refused off the lab in this version: it speaks http alone, so the sign-in and the tokens it "
-                            "is handed would go in clear; it runs in the bundled lab, and off it not until it speaks https")
+# The sign-in walk leaves the lab over https alone. Over http a real sign-in, its code and its tokens would go in clear, which Knight
+# refuses for every other sign-in there.
+NET_OFF_LAB_WALK = ("oidcflow", "flow")
+NET_OFF_LAB_WALK_HTTP = ("oidcflow's sign-in walk goes over http only in the bundled lab: off it the sign-in and the tokens it is handed would go in "
+                         "clear, so nothing was sent; ask for the issuer over https")
 NET_OFF_LAB_NO_GENERATION = ("knight-net has no generation, so an off-lab call's spend could not be kept where the guest cannot reach it; "
                              "sandbox/vm/knight-net.sh delete, then create, build and start, before any call off the lab")
 
@@ -3208,7 +3208,7 @@ NET_OFF_LAB_NO_GENERATION = ("knight-net has no generation, so an off-lab call's
 # wrote it. No target causes one, so no run credential counts a refusal for one (the mark off_lab_refused, failure.MARKS) and
 # the run's other calls go on. A generation stamp nobody can read is none of them: somebody may have changed it, so it counts.
 NET_OFF_LAB_OWN = frozenset({NET_OFF_LAB_STAND_IN, NET_OFF_LAB_NO_GENERATION, NET_OFF_LAB_IPV6, NET_OFF_LAB_OAST, NET_OFF_LAB_NO_PORT,
-                             NET_OFF_LAB_SIGNIN_WAITS})
+                             NET_OFF_LAB_WALK_HTTP})
 
 
 
@@ -3217,16 +3217,16 @@ def net_off_lab_refusal(call: dict[str, Any], values: dict[str, Any], catalog_ra
 
     Off macOS there is no relay; an IPv6 call, by its family or its literal, cannot be turned to Lima's IPv4 alias; an
     OAST scan (is_oast_call) would need a callback off the lab, which there is none of; and a profile with no
-    `egress_port` is not one address and one port. The sign-in walk (NET_OFF_LAB_SIGNIN_WAITING) waits in the lab until it
-    speaks https; nothing else holds a call the gate allowed, whatever its profile. It is said before the rest, so nobody makes
+    `egress_port` is not one address and one port. A sign-in walk (NET_OFF_LAB_WALK) goes
+    over https alone; nothing else holds a call the gate allowed, whatever its profile. It is said before the rest, so nobody makes
     knight-net new for a call that would still be refused. Each refuses
     the one call, as policy, and the run goes on (NET_OFF_LAB_OWN); a generation stamp nobody can read refuses it too, and
     counts.
     """
     if not on_macos():
         return NET_OFF_LAB_STAND_IN
-    if (call.get("tool"), call.get("profile")) in NET_OFF_LAB_SIGNIN_WAITING:
-        return NET_OFF_LAB_SIGNIN_WAITS
+    if (call.get("tool"), call.get("profile")) == NET_OFF_LAB_WALK and values.get("scheme") != "https":
+        return NET_OFF_LAB_WALK_HTTP
     try:
         if net_generation() is None:
             return NET_OFF_LAB_NO_GENERATION
@@ -4869,8 +4869,8 @@ def _lab_bundle(prof: profile.Profile, network: str, extra: dict[str, Any], sche
     approval bound; no other input and no environment value reaches the test. The run record names the bundle's SHA-256 (lab_bundle_sha256) on every call it is handed to: `extra` is
     _execute's record, written here so _execute grows by no line. `read` gives the lab's bundle (lab.bundle when None, looked up at the call). An
     authority the lab cannot vouch for raises a fatal RunError, evaluated in box.run's call, before any tool starts, and so
-    does a call on a Mac's knight-net, whose VM cannot see the file (LAB_BUNDLE_KNIGHT_NET). An identity call's scheme is
-    its signed token check's, which token_check_slots held the call's own to."""
+    does a call on a Mac's knight-net, whose VM cannot see the file (LAB_BUNDLE_KNIGHT_NET). A token check's scheme is
+    its signed entry's, which token_check_slots held the call's own to, and a sign-in walk's is its own input, which its approval binds."""
     if network != lab.NETWORK or prof.data.get("build") not in lab.BUNDLE_BUILDS or scheme != "https":
         return {}
     try:

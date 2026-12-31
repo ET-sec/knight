@@ -17,7 +17,7 @@
   "identity/directory-paths": "sha256:5231cf89b2f98607f816ebf9b3bbaed13ea842a4dc8670858978d0a68177ed24",
   "identity/jwt_tool/live": "sha256:cd1c962e485c29ef14fbbb72c55e9411cd0fa7e323462cef0d642ac916d0b80e",
   "identity/jwt_tool/offline": "sha256:18bb79952c44094b029a4df0dfa54f806f84532e9497e2e05b15e13b00fd7912",
-  "identity/oidcflow/flow": "sha256:567845ff275cf7f379f75104d528552e42bba756aade360b66c2b6c5a0183fe5",
+  "identity/oidcflow/flow": "sha256:695a34607c66a337dfbaeb6702f0871578a169a9248c38265dc444831fac9445",
   "infra/nuclei/default-logins": "sha256:606078a77a251ff093a68f69c6cb0c8136eff8212d99c77827990309bacbd445",
   "infra/nuclei/detect": "sha256:cd0f5fe40f6227b82202746a210eaa153cc9511965186b036b61b56afabb0b20",
   "infra/nuclei/file-read": "sha256:394aad2aacb69273a1f0945c49e75797a5544bbf29427e36815683c660171653",

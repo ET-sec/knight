@@ -198,7 +198,7 @@ PAIR_MAX = 16384
 # The lab's https (src/knight/lab.py HTTPS_SLOTS, held equal by tests/test_lab.py): the https volume's mount, one
 # folder per pair, and tlsbad's five cases by port, each a pair the filler wrote.
 HTTPS_DIR = "/run/https"
-HTTPS_SLOTS = ("ledgerline", "reports", "assistant", "grpc", "tlsbad-name", "tlsbad-expired", "tlsbad-untrusted",
+HTTPS_SLOTS = ("ledgerline", "reports", "assistant", "idp", "grpc", "tlsbad-name", "tlsbad-expired", "tlsbad-untrusted",
                "tlsbad-redirect", "tlsbad-legacy", "edge", "edge-name", "edge-untrusted")
 TLSBAD_PORTS = {"tlsbad-name": 8444, "tlsbad-expired": 8445, "tlsbad-untrusted": 8446, "tlsbad-redirect": 8447, "tlsbad-legacy": 8448}
 # tlsbad's legacy case: TLS 1.2 with static Rivest Shamir Adleman (RSA) key exchange alone, at OpenSSL's security level 2, which

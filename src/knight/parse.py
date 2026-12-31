@@ -4366,7 +4366,7 @@ OIDCFLOW = "sign-in walk output"
 OIDCFLOW_KEYS = ("checks", "error", "nonce")
 OIDCFLOW_CHECK_KEYS = ("check", "variant", "outcome", "status")
 OIDCFLOW_NONCE = re.compile(r"[0-9a-f]{64}")  # oidcflow.py NONCE_BYTES, 32, in lower-case hexadecimal
-OIDCFLOW_ERRORS = ("bad_argument", "timeout", "network", "bad_reply", "fault")  # oidcflow.ERRORS
+OIDCFLOW_ERRORS = ("bad_argument", "timeout", "network", "tls_failed", "bad_reply", "fault")  # oidcflow.ERRORS
 OIDCFLOW_VARIANTS = ("registered", "lookalike_host", "other_path", "other_scheme")  # the base case, then oidcflow.VARIANTS
 # Each check word with the outcome words it may give, in the walk's order; discovery only as the one record of a walk
 # that stopped there.

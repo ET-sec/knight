@@ -1437,17 +1437,18 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
         assert profile.steps_refusal(refused) is not None, refused
     assert profile.steps_refusal([{"type": "open", "path": "/rest/products?q=apple"}, {"type": "capture"}]) is None
     # What the walk's exception rests on: a client of 1 to 128 letters, digits, dots, hyphens and underscores,
-    # and a redirect that is an http or https URL of a .test name, with a path and no user info, query or fragment, at most
+    # and a redirect that is an http or https URL of a DNS name, with a path and no user info, query or fragment, at most
     # 2048 characters; the tool checks both again before it sends anything (oidcflow.job_refusal, one table).
     walk_profile = profile.load("identity", "oidcflow", catalog_profile="flow")
     assert {name: spec["type"] for name, spec in walk_profile.data["inputs"].items() if name != "scheme" and name != "port"} == {
         "client_id": "flow_client", "redirect": "flow_redirect", "checks": "flow_checks"}
     assert profile.FLOW_REDIRECT_MAX == 2048 and profile.FLOW_CHECKS == ("redirect", "state", "pkce", "nonce", "audience")
-    for kind, refused in (("flow_client", "lab app"), ("flow_client", "a" * 129), ("flow_client", "lab-app\n"), ("flow_redirect", "http://app.example.com/cb"),
+    for kind, refused in (("flow_client", "lab app"), ("flow_client", "a" * 129), ("flow_client", "lab-app\n"), ("flow_redirect", "http://192.0.2.7/cb"),
                           ("flow_redirect", "http://app.lab.test/cb?x=1"), ("flow_redirect", "http://u@app.lab.test/cb"), ("flow_redirect", "//app.lab.test/cb"),
                           ("flow_redirect", "http://app.lab.test/" + "a" * 2048), ("flow_checks", "saml"), ("flow_checks", "state,state")):
         assert profile.flow_input_refusal(kind, refused) is not None, (kind, refused)
-    assert profile.flow_input_refusal("flow_redirect", "http://app.lab.test/callback") is None
+    for redirect in ("http://app.lab.test/callback", "https://app.example.com/callback"):
+        assert profile.flow_input_refusal("flow_redirect", redirect) is None
     # A fill value: 1 to 256 characters with no control character, into a field of four roles,
     # with neither a callback token's shape nor a payment card's; and only in a list marked workflow.
     assert (profile.STEPS_MAX_VALUE, profile.STEP_FILL_ROLES) == (256, {"combobox", "searchbox", "spinbutton", "textbox"})

@@ -318,6 +318,7 @@ BEFORE = {
     "grpcurl": BUNDLE_CHECK,
     "mcp-call": BUNDLE_CHECK,
     "mcpfuzz": BUNDLE_CHECK,
+    "oidcflow": BUNDLE_CHECK,
     "signin": BUNDLE_CHECK,
     # The two images that hold the https pipe (containers/smugglex/tlspipe.py).
     "smugglex": BUNDLE_CHECK,

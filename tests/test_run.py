@@ -24880,25 +24880,29 @@ def test_a_live_token_check_goes_off_the_lab_as_every_other_call_the_gate_allows
     assert run.net_off_lab_refusal(live, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_NO_GENERATION
     monkeypatch.setattr(run, "on_macos", lambda: False)
     assert run.net_off_lab_refusal(live, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_STAND_IN
-    # Of the exploit profiles of the identity lane one is still held, for want of https. A profile that joins is asked about here.
+    # Of the exploit profiles of the identity lane one is still held, to https (NET_OFF_LAB_WALK). A profile that joins is asked about here.
     held = {(d["tool"], d["catalog_profile"]) for d in (yaml.safe_load(p.read_text(encoding="utf-8")) for p in sorted((ROOT / "profiles" / "identity").glob("*.yaml"))) if d["class"] == "exploit"}
-    assert held == {("jwt_tool", "live"), ("oidcflow", "flow")} and held & run.NET_OFF_LAB_SIGNIN_WAITING == {("oidcflow", "flow")}
+    assert held == {("jwt_tool", "live"), ("oidcflow", "flow")} and run.NET_OFF_LAB_WALK == ("oidcflow", "flow")
 
 
-def test_a_sign_in_walk_waits_in_the_lab_until_it_speaks_https(monkeypatch):
-    # The walk's client takes http alone, so off the lab a real sign-in and its tokens would go in clear. The catalog's staging_only
-    # is the operator's word; this list is the network's.
+def test_a_sign_in_walk_leaves_the_lab_over_https_alone(monkeypatch):
+    # Failed before: the walk spoke http alone and a list kept it in the lab. Over http a real sign-in and its tokens would go in clear, so
+    # that call is still refused, whatever its port, and a call that names no scheme is no https call.
     monkeypatch.setattr(run, "on_macos", lambda: True)
     monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
     cat, walk = binding.read_catalog(), {"tool": "oidcflow", "profile": "flow"}
-    assert run.NET_OFF_LAB_SIGNIN_WAITING == {("oidcflow", "flow")} and list(profile.load("identity", "oidcflow", catalog_profile="flow").data["argv_by_profile"]) == ["http"]
-    assert run.net_off_lab_refusal(walk, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_SIGNIN_WAITS
-    # Said before what else would refuse it, and said of no other call.
+    assert run.net_off_lab_refusal(walk, {"scheme": "https"}, cat, 4, "203.0.113.7", 443) is None
+    for values in ({"scheme": "http"}, {}, {"scheme": "HTTPS"}):
+        assert run.net_off_lab_refusal(walk, values, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_WALK_HTTP, values
+    # What refuses every other call refuses this one too, and http is said before it.
+    assert run.net_off_lab_refusal(walk, {"scheme": "https"}, cat, 6, "2001:db8::7", 443) == run.NET_OFF_LAB_IPV6
     monkeypatch.setattr(run, "net_generation", lambda: None)
-    assert run.net_off_lab_refusal(walk, {}, cat, 6, "2001:db8::7", None) == run.NET_OFF_LAB_SIGNIN_WAITS
-    assert run.net_off_lab_refusal({"tool": "zap", "profile": "active"}, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_NO_GENERATION
-    for words in ("off the lab", "http alone", "in clear", "in the bundled lab", "until it speaks https"):
-        assert words in run.NET_OFF_LAB_SIGNIN_WAITS, words
+    assert run.net_off_lab_refusal(walk, {"scheme": "https"}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_NO_GENERATION
+    assert run.net_off_lab_refusal(walk, {"scheme": "http"}, cat, 6, "2001:db8::7", None) == run.NET_OFF_LAB_WALK_HTTP
+    assert run.net_off_lab_refusal({"tool": "zap", "profile": "active"}, {"scheme": "http"}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_NO_GENERATION
+    assert run.NET_OFF_LAB_WALK_HTTP in run.NET_OFF_LAB_OWN
+    for words in ("over http only in the bundled lab", "in clear", "nothing was sent", "over https"):
+        assert words in run.NET_OFF_LAB_WALK_HTTP, words
 
 
 # A sign-in walk on the stand-in backend. Its three job inputs are plain text, so a finished walk leaves
@@ -24970,6 +24974,25 @@ def test_a_walk_line_with_an_error_word_fails_the_call_and_files_no_walk(home, t
     built = graph.build("lab-001", lanes=None)
     (walked,) = [job for job in built["done"] if job["tool"] == "oidcflow"]
     assert (walked["lane"], walked["inputs"]) == ("identity", dict(sorted(WALK_CALL["inputs"].items())))
+
+
+def test_a_walks_redirect_may_be_a_clients_name_which_the_run_loop_never_looks_up(home, tmp_path, monkeypatch):
+    # Failed before: the redirect was held to a .test name, so no client's walk could be asked for. The harness resolves the call's
+    # target alone; the redirect reaches the tool as one argument and nothing else, and no lookup of it is made (tests/conftest.py fails one).
+    lanes, net, _sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    signed, public = _jwt_scope(tmp_path, "walk")
+    for fake in (lanes, net):
+        fake.answers["oidcflow.flow"] = lambda r: _walk_line()
+    redirect, looked = "https://app.example.com/callback", []
+    real = socket.getaddrinfo
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, *rest, **more: looked.append(host) or real(host, *rest, **more))
+    done = run.execute(copy.deepcopy(WALK_CALL) | {"inputs": {**WALK_CALL["inputs"], "redirect": redirect}}, signed, public)
+    assert done.status == "done", done.reasons
+    (ran,) = net.tools
+    assert ran.argv.count(redirect) == 1 and not any("app.example.com" in str(word) for word in ran.argv if word != redirect)
+    assert not any("app.example.com" in str(host) for host in looked)
 
 
 def test_a_walk_that_answers_other_checks_than_the_call_asked_is_refused_as_the_parsers(home, tmp_path, monkeypatch):
