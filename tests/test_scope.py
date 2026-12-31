@@ -1125,10 +1125,12 @@ def test_environment_rows_need_a_target_and_an_environment_from_the_two_words(ro
 # it was ed25519).
 SUMMARY_BASE = {"engagement": "e", "operator": "o", "targets": ["juice-shop.lab.test", "198.51.100.0/24"], "window": {"start": "s", "end": "x"}}
 CRAWL_SAID = "; a crawl answered alike throughout asks for one address nobody has, /knight- and twelve random hex characters"
+UNPACED_SAID = ("; not held to any request rate: api-map.browser, playwright.browse, playwright.variant (two runs), playwright.workflow, "
+                "each up to 512 requests in one browser run, as fast as the browser asks")
 SUMMARY_BEFORE = (
     "scope for engagement 'e', operator 'o'; targets 'juice-shop.lab.test', '198.51.100.0/24'; window 's' to 'x'; approvers none; "
     "approval signers pair; require attestation no; autonomy ask, never-auto lifted: none; standing approvals 0; "
-    "capture none; techniques not listed; recheck 5 minutes by default" + CRAWL_SAID + "; authorization none"
+    "capture none; techniques not listed; recheck 5 minutes by default" + CRAWL_SAID + UNPACED_SAID + "; authorization none"
 )
 
 
@@ -2543,7 +2545,7 @@ def test_a_menu_without_the_notebook_key_shows_as_it_did_under_u5():
         text = scope.summary(SUMMARY_BASE | {"campaign": dict(CAMPAIGN, steer=steer), "limits": LOOP_LIMITS})
         assert "notebook" not in text, name
         # The one sentence on that address stands in every summary since; the rest is as before to the byte.
-        shown[name] = hashlib.sha256(text.replace(CRAWL_SAID, "").encode("utf-8")).hexdigest()
+        shown[name] = hashlib.sha256(text.replace(CRAWL_SAID, "").replace(UNPACED_SAID, "").encode("utf-8")).hexdigest()
     assert shown == U5_SHOWN_SHA256
     plain = scope.summary(SUMMARY_BASE | {"campaign": dict(CAMPAIGN, steer=[MENU]), "limits": LOOP_LIMITS})
     assert f", {SHOWN_MENU}; loop limits" in plain
@@ -4584,11 +4586,61 @@ def test_the_signing_summary_says_which_limits_knight_does_not_hold():
               "memory_per_lane": "2GiB", "wall_clock_max": "8h", "requests_per_second_per_target": 5, "model_calls_max": 100}
     words = ("; limits bytes_out_per_target_max '50MB' (not enforced yet), concurrent_lanes 3 (not enforced yet), cpu_per_lane 2 (not enforced yet), "
              "memory_per_lane '2GiB' (not enforced yet), model_calls_max 100, no_progress_steps 5 (not enforced yet), requests_per_second_per_target 5, "
-             "steps_per_job_max 50 (not enforced yet), wall_clock_max '8h' (model calls only); authorization none")
+             "steps_per_job_max 50 (not enforced yet), wall_clock_max '8h' (model calls only)" + UNPACED_SAID + "; authorization none")
     assert words in scope.summary(SUMMARY_BASE | {"limits": limits})
     # Beside a campaign block too, whose own limits are printed in its part and are held.
     beside = scope.summary(SUMMARY_BASE | {"campaign": {"goal": {"kind": "rules_exhausted"}, "verify": False}, "limits": LOOP_LIMITS | {"concurrent_lanes": 3}})
-    assert "; limits concurrent_lanes 3 (not enforced yet); authorization none" in beside and beside.count("not enforced") == 1
+    assert "; limits concurrent_lanes 3 (not enforced yet)" + UNPACED_SAID + "; authorization none" in beside and beside.count("not enforced") == 1
+
+
+# Each test below failed before: the summary printed the signed rate and never said which jobs do not keep it.
+@pytest.mark.parametrize("techniques, named", [
+    (None, ["api-map.browser", "playwright.browse", "playwright.variant (two runs)", "playwright.workflow"]),
+    (["web/scan"], ["api-map.browser", "playwright.browse"]),
+    (["web/exploit", "scout/recon"], ["playwright.variant (two runs)", "playwright.workflow"]),
+    (["scout/recon", "ai/scan"], []),
+    ([], []),
+    # The gate refuses every call of a scope whose list it cannot read. The signer is told all the same.
+    ("web/scan", ["api-map.browser", "playwright.browse", "playwright.variant (two runs)", "playwright.workflow"]),
+], ids=["no-list", "scans", "exploits", "neither", "empty", "malformed"])
+def test_the_signing_summary_names_each_browser_job_the_scope_could_run_that_keeps_no_rate(techniques, named):
+    for limits in ({}, {"limits": {"requests_per_second_per_target": 5}}):
+        body = SUMMARY_BASE | limits | ({} if techniques is None else {"techniques": techniques})
+        said = [part for part in scope.summary(body).split(scope.SEPARATOR) if part.startswith("not held to any request rate")]
+        assert said == ([f"not held to any request rate: {', '.join(named)}, each up to 512 requests in one browser run, as fast as the "
+                         "browser asks"] if named else []), said
+        # Right behind the rate, where a signer reads one.
+        parts = scope.summary(body).split(scope.SEPARATOR)
+        assert not (limits and named) or parts[parts.index(said[0]) - 1] == "limits requests_per_second_per_target 5"
+
+
+def test_the_jobs_the_summary_says_keep_no_rate_are_the_browser_jobs_whose_command_line_takes_none():
+    # A browser job that is given a rate, or a new one that is not, changes the summary in the same commit.
+    import ast
+
+    from knight import profile, tools
+
+    unpaced = {}
+    for name, row in tools.catalog().items():
+        for job in row.get("browser_profiles") or []:
+            prof = profile.load("web", name, catalog_profile=job).data
+            if not [word for argv in prof["argv_by_profile"].values() for word in argv if word == "--rate"]:
+                unpaced[f"{name}.{job}"] = f"web/{row['profiles'][job]}"
+    assert unpaced == scope.BROWSER_UNPACED and "api-map.browser" in unpaced
+    tree = ast.parse((REPO / "containers" / "browser" / "browse.py").read_text(encoding="utf-8"))
+    [cap] = [node.value.value for node in tree.body if isinstance(node, ast.Assign) and node.targets[0].id == "MAX_REQUESTS"]
+    assert cap == scope.BROWSER_REQUESTS
+
+
+def test_the_pages_say_which_browser_jobs_keep_no_rate():
+    pages = {name: (REPO / "docs" / name).read_text(encoding="utf-8") for name in ("scope.md", "tools/web.md", "SAFETY.md")}
+    [rate] = [line for line in pages["scope.md"].splitlines() if line.startswith("| `limits.requests_per_second_per_target` |")]
+    for job in scope.BROWSER_UNPACED:
+        assert f"`{job}`" in rate, job
+        [row] = [line for line in pages["SAFETY.md"].splitlines() if line.startswith(f"| `{job}` |")]
+        assert "no rate per second, at most 512 requests" in row, job
+    assert "up to 512 requests in one browser run, as fast as the browser asks" in rate
+    assert "It is not held to the signed request rate" in pages["tools/web.md"]
 
 
 def test_each_limit_the_summary_calls_not_enforced_is_read_by_nothing_that_could_enforce_it():

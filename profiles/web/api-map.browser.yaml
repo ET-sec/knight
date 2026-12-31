@@ -9,8 +9,9 @@
 # name, the one-origin launch switches and dead proxy rule, the target
 # tripwire, the request cap and the watchdog, in a fresh context. The catalog
 # marks the profile as a browser (browser_profiles), which runs only on
-# knight-net, in the web lane, under sandbox/seccomp/browser.json and runc,
-# and the gate refuses it until its live test has passed (proposed_profiles).
+# knight-net, in the web lane, under sandbox/seccomp/browser.json and runc.
+# It is not held to the signed request rate, by design: up to 512 requests in
+# one call, as fast as the browser asks, and the signing summary says so.
 #
 # The pages are the harness's own and the profile has no input for them: the
 # same-origin page paths of every finished scrapling fetch of this engagement

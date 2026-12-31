@@ -752,6 +752,12 @@ def _refuse_unnamed_file(call: dict) -> None:
         raise approval.ApprovalError("the call reads a recorded cluster file, and an approval names none, so nothing was signed; the signed scope alone opens such a call")
 
 
+def _said_of(call: dict[str, Any]) -> list[str]:
+    """What a signer reads of a call beside its hashes: what a seeded read writes, and that a browser job keeps no request rate, whatever
+    the scope signs."""
+    return [words for words in (profile.seed_words(call), scope.unpaced_words(call)) if words]
+
+
 def _approve(args: argparse.Namespace) -> int:
     if bool(args.call) == bool(args.plan):
         raise approval.ApprovalError("give --call for one call or --plan for a batch over a recorded plan")
@@ -780,11 +786,11 @@ def _approve(args: argparse.Namespace) -> int:
                 print(f"  {line}")
             # A step list and each path a call asks are shown whole before anything is signed: hashes alone tell a person nothing.
             for c in doc.get("candidates") or []:
-                if isinstance(c, dict) and c.get("rank") in ranks and _signed_shown(c):
-                    print(f"  rank {c['rank']}:{t(_signed_shown(c))}")
-                # So is what a seeded read writes.
-                if isinstance(c, dict) and c.get("rank") in ranks and (writes := profile.seed_words(c)):
-                    print(f"  rank {c['rank']}: this call {t(writes)}")
+                if isinstance(c, dict) and c.get("rank") in ranks:
+                    if _signed_shown(c):
+                        print(f"  rank {c['rank']}:{t(_signed_shown(c))}")
+                    for words in _said_of(c):
+                        print(f"  rank {c['rank']}: this call {t(words)}")
             # So is each command line, with the accounts it uses: the batch binds it by its hash.
             planned = {c.get("rank"): c for c in doc.get("candidates") or [] if isinstance(c, dict)}
             for rank, (item, lines) in bound.items():
@@ -853,9 +859,9 @@ def _approve(args: argparse.Namespace) -> int:
     shown = _signed_shown(call)
     if shown:
         print(f"{t(call['tool'])} on {t(call['target'])}:{t(shown)}")
-    # So is what a seeded read writes, on every route that signs, the key file alone among them.
-    if writes := profile.seed_words(call):
-        print(f"{t(call['tool'])}/{t(call['profile'])} on {t(call['target'])}: this call {t(writes)}")
+    # So is what _said_of says of it, on every route that signs, the key file alone among them.
+    for words in _said_of(call):
+        print(f"{t(call['tool'])}/{t(call['profile'])} on {t(call['target'])}: this call {t(words)}")
     # The whole command line, before anything is signed, with the accounts and the seeds: the approval binds each by hash or by
     # id, and a hash tells a person nothing.
     family, members = run.call_family(dry.call)[0], [*approval.member_lines(call), *run.sensor_lines(call, doc)]
