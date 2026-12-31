@@ -697,7 +697,7 @@ def python_image(name: str) -> str:
     third-party ones (images.ensure), Knight's own by images.ready, and the lab's by the lab's compose file, as the lab job builds
     them (Q-B), under compose's own tags. The recording relay's image (proxy) is the install's too, as
     run.relay_image readies it (17B; kept-in-step.md's new image row)."""
-    if name in ("agent-scan", "crawler", "ffuf", "garak", "nuclei", "grpcurl", "proxy", "pyrit", "re-identify", "smugglex", "wcvs"):
+    if name in ("agent-scan", "crawler", "ffuf", "garak", "nuclei", "graphql-cop", "grpcurl", "proxy", "pyrit", "re-identify", "smugglex", "sqlmap", "wcvs"):
         return images.ensure(name, daemon=daemons.lanes())
     if name in ("agent-probe", "api-map", "broker", "canary", "confirm", "egress", "mcp-call", "mcpfuzz", "oast", "osint", "param-finder", "replay", "signin"):
         return images.ready(name, daemon=daemons.lanes())

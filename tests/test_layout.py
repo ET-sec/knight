@@ -17,8 +17,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import make_seccomp  # noqa: E402
 import pins  # noqa: E402
 
-CONTAINERS = ["agent-probe", "agent-scan", "api-map", "browser", "browser-signin", "canary", "confirm", "crawler", "ffuf", "garak", "ghidra", "grpcurl", "invoke-atomic", "mcp-call",
-              "mcpfuzz", "naabu", "nmap", "nuclei", "oast", "osint", "param-finder", "pyrit", "re-identify", "rea", "replay", "signin", "smugglex", "stealth", "subfinder", "wcvs", "zap", "zap-active"]
+CONTAINERS = ["agent-probe", "agent-scan", "api-map", "browser", "browser-signin", "canary", "confirm", "crawler", "ffuf", "garak", "ghidra", "graphql-cop", "grpcurl", "invoke-atomic", "mcp-call",
+              "mcpfuzz", "naabu", "nmap", "nuclei", "oast", "osint", "param-finder", "pyrit", "re-identify", "rea", "replay", "signin", "smugglex", "sqlmap", "stealth", "subfinder", "wcvs", "zap", "zap-active"]
 SANDBOX = ["broker", "egress", "guard", "holder", "proxy", "seccomp", "vm", "wrapper"]
 
 
