@@ -23,7 +23,12 @@ ALLOWED = {"--batch", "--url", "--host", "--user-agent", "--level", "--risk", "-
 def scan():
     spec = importlib.util.spec_from_file_location("sqlmap_scan", FOLDER / "scan.py")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # Bytecode left in a build folder would keep the folder from being hashed and built.
+    before, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = before
     return module
 
 

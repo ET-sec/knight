@@ -27,7 +27,12 @@ def ask(monkeypatch):
     spec = importlib.util.spec_from_file_location("graphql_cop_ask", FOLDER / "ask.py")
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
-    spec.loader.exec_module(module)
+    # Bytecode left in a build folder would keep the folder from being hashed and built.
+    before, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = before
     monkeypatch.setattr(sys, "path", list(sys.path))
     for name in ("requests", "simplejson", "lib", "lib.tests", "lib.utils"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))

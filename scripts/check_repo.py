@@ -6831,6 +6831,8 @@ IMPORT_PATH_UNCHECKED = {
                           " yaml/ alone and those files match their SHA-256 pins",
     "/opt/jwt_tool": "a folder inside the built jwt_tool image, outside the checkout; containers/jwt_tool/Dockerfile unpacks into it"
                      " the one source archive its SHA-256 pin names, and nothing of Knight's",
+    "/opt/graphql-cop": "a folder inside the built graphql-cop image, outside the checkout; containers/graphql-cop/Dockerfile unpacks only"
+                        " graphql-cop's own source into it, at one commit whose tarball its SHA-256 pins",
 }
 # In those folders, no module, package or link takes the name of a standard library module or of a top-level module a
 # hash-locked requirement installs, since Python searches them first.

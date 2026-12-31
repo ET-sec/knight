@@ -1400,7 +1400,11 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     # The eleventh: the folder ffuf guesses names below and the page whose parameters it guesses, each a path on the
     # call's own origin, of the same type as the swap's object. What they rest on is held at the end of this test.
     guessed = {"profiles/web/ffuf.dir.yaml:base": "object_path", "profiles/web/ffuf.params.yaml:page": "object_path"}
-    named = {**send_body, **race_body, **seeds, **definition, **swap_inputs, **steps, **seed_inputs, **upgrade_inputs, **walk_inputs, **collected, **recorded, **pages, **listed, **guess_inputs, **guessed}
+    # The twelfth: the path of the endpoint graphql-cop asks, and the page sqlmap tests with the query it puts its payloads in,
+    # each a path on the call's own origin of the type of the swap's object. What they rest on is held at the end of this test.
+    endpoint = {"profiles/web/graphql-cop.checks.yaml:path": "object_path"}
+    tested = {f"profiles/web/sqlmap.detect-risk{n}.yaml:page": "object_path" for n in (1, 2, 3)}
+    named = {**send_body, **race_body, **seeds, **definition, **swap_inputs, **steps, **seed_inputs, **upgrade_inputs, **walk_inputs, **collected, **recorded, **pages, **listed, **guess_inputs, **guessed, **endpoint, **tested}
     free_text, replay_finding = {}, {}
     for f in sorted((ROOT / "profiles").glob("*/*.yaml")):
         data = yaml.safe_load(f.read_text(encoding="utf-8"))
@@ -1621,6 +1625,13 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     # Five: each call runs on knight-net alone. The gate's own test asks it of both profiles; it must stay there.
     held_alone = "test_a_guessing_call_is_refused_off_knight_net_and_without_its_one_port if {\n\tevery p in profiles {"
     assert held_alone in (ROOT / "policy/gate_ffuf_test.rego").read_text(encoding="utf-8")
+    # graphql-cop's path and sqlmap's page rest on the same: the pattern above, one origin the gate approved, and a request that
+    # goes nowhere else. graphql-cop asks eight fixed questions with it; sqlmap is exploit class and signed as such.
+    cop = profile.load("web", "graphql-cop", catalog_profile="checks").data
+    assert cop["inputs"]["path"]["type"] == "object_path" and cop["class"] == "scan" and "{resolved_ip}" in cop["argv_by_profile"]["http"]
+    for n in (1, 2, 3):
+        depth = profile.load("web", "sqlmap", catalog_profile=f"detect-risk{n}").data
+        assert depth["inputs"]["page"]["type"] == "object_path" and depth["class"] == "exploit" and "{resolved_ip}" in depth["argv_by_profile"]["http"], n
 
 
 # A canonical UUID, built from its groups so the secret scan does not read the made-up value as a key.
@@ -3617,6 +3628,11 @@ MODE_INPUT_EXCEPTIONS: dict[str, tuple[str, ...]] = {
     # own profile, as zap's and replay's do.
     "api-map": ("api-map/browser has a default 'http'", "api-map/browser shares the value 'http' with static",
                 "api-map/browser shares the value 'https' with static"),
+    # sqlmap's three depths have one scheme input, http alone, and the same inputs beside it. Each is exploit class, so none is on
+    # the menu and each runs only as signed, no rule set reads a sqlmap job, and a done job carries its own profile
+    # (graph._entry_profile).
+    "sqlmap": ("sqlmap/detect-risk2 has a default 'http'", "sqlmap/detect-risk2 shares the value 'http' with detect-risk1",
+               "sqlmap/detect-risk3 has a default 'http'", "sqlmap/detect-risk3 shares the value 'http' with detect-risk1"),
     # Playwright's signed-in workflow map, and its variant, which takes the skip input the map refuses, has the browse job's scheme input, http alone. Its call names an
     # account, which run.account_slots refuses on a browse call, and takes the marker input browse refuses as unknown, so no
     # call is read as the other's. It carries the never-auto effects credential_use and data_change, so it is off the menu

@@ -162,6 +162,8 @@ SINGLE_PORT = {
     ("api-map", "static"),
     # ffuf's two profiles, each reaching the one port of the site it guesses on.
     ("ffuf", "dir"), ("ffuf", "params"),
+    # graphql-cop's checks of one endpoint and sqlmap's three depths on one page, each reaching the one port of its site.
+    ("graphql-cop", "checks"), ("sqlmap", "detect-risk1"), ("sqlmap", "detect-risk2"), ("sqlmap", "detect-risk3"),
     # The two-account read and the seeded read, reaching the same one port.
     ("signin", "swap"),
     ("signin", "swaplist"),
