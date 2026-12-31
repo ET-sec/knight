@@ -286,6 +286,52 @@ test_an_exclusion_refuses_no_name_that_only_looks_like_it if {
 	}
 }
 
+# An excluded name and a decoy hold for every host name below them. Failed before: each held for its own spelling alone, so with
+# example.com listed and corp.example.com excluded a lookup of vpn.corp.example.com went out.
+below_held := [
+	["corp.example.com", "vpn.corp.example.com"],
+	["corp.example.com", "a.b.corp.example.com"],
+	["CORP.example.com.", "vpn.corp.example.com"],
+	["corp.example.com", "VPN.Corp.Example.COM."],
+]
+
+looked_up(name) := object.union(ct, {"subject_kind": "hostname", "subject": name})
+
+test_an_excluded_name_holds_for_the_host_names_below_it if {
+	every p in below_held {
+		[entry, name] := p
+		s := object.union(scope, {"excluded": [entry], "resolved": {entry: []}})
+		not gate.allow with input as looked_up(name) with data.scope as s with data.catalog.tools as every_kind with time.now_ns as g.noon
+		sprintf("subject %q is excluded in the scope", [name]) in gate.deny with input as looked_up(name) with data.scope as s with data.catalog.tools as every_kind with time.now_ns as g.noon
+		not gate.stop_lane with input as looked_up(name) with data.scope as s with data.catalog.tools as every_kind with time.now_ns as g.noon
+	}
+}
+
+test_a_decoy_holds_for_the_host_names_below_it_and_stops_the_lane if {
+	every p in below_held {
+		[entry, name] := p
+		s := object.union(scope, {"flagged_decoys": [entry], "resolved": {entry: []}})
+		not gate.allow with input as looked_up(name) with data.scope as s with data.catalog.tools as every_kind with time.now_ns as g.noon
+		gate.stop_lane with input as looked_up(name) with data.scope as s with data.catalog.tools as every_kind with time.now_ns as g.noon
+	}
+}
+
+# A control, true before and after: whole labels alone, never the name above an entry or beside it, and what a listed name
+# lets in is the same with an entry that does not stand above it as with none.
+test_a_name_not_below_an_excluded_one_or_a_decoy_is_let_in_as_before if {
+	every name in ["notcorp.example.com", "www.example.com", "corp.example.com.example.com", "mail.example.net"] {
+		every key in ["excluded", "flagged_decoys"] {
+			s := object.union(scope, {key: ["corp.example.com"], "resolved": {"corp.example.com": []}})
+			gate.allow with input as looked_up(name) with data.scope as scope with data.catalog.tools as every_kind with time.now_ns as g.noon
+			gate.allow with input as looked_up(name) with data.scope as s with data.catalog.tools as every_kind with time.now_ns as g.noon
+		}
+	}
+	A_with(ct, object.union(scope, {"excluded": ["corp.example.com"], "resolved": {"corp.example.com": []}}))
+	every name in ["corp.example.net", "example.net", "vpn.corp.example.org"] {
+		not gate.allow with input as looked_up(name) with data.scope as scope with data.catalog.tools as every_kind with time.now_ns as g.noon
+	}
+}
+
 # --- the source is listed, takes the kind, and lookups are allowed ----------------------
 
 test_unlisted_source_refused_with_reason if {
