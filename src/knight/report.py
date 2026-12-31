@@ -6605,7 +6605,7 @@ def capture_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, 
         lines.append(_fact(chain.claim("finding", seqs, _finding_hashes([f])), *said))
         lines += reason
     # A recording whose rows were set aside says so, never in silence: the sensor's clock and Knight's do not agree, or rows
-    # were left out as logins the recording shows no answer to, as the sensor machine's own or as Knight's own, or the
+    # were left out as logins the recording shows no answer to, as rows to port 0, as the sensor machine's own or as Knight's own, or the
     # parse states violations and gaps (findings.capture_set_aside).
     engagement = str(chain.entries[0].get("engagement")) if chain.entries else ""
     try:

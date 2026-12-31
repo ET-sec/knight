@@ -9652,6 +9652,40 @@ def test_a_login_no_server_answered_on_makes_no_candidate_and_is_said(home):
     assert ("capture.plaintext_login", "198.51.100.21", 21) in capture_by_kind()
 
 
+def at_port_0(rows):
+    """The same rows again, each connection another one whose server's port is 0."""
+    return [{**row, "uid": "C0" + row["uid"][2:], "resp_port": 0} for row in rows]
+
+
+@pytest.mark.parametrize("beside", [True, False], ids=["beside-real-ports", "alone"])
+def test_a_login_and_a_weak_session_at_port_0_are_counted_and_never_stop_the_list(home, capsys, beside):
+    """Failed before: Zeek's parser keeps port 0, a finding's place is a port from 1, and the builder raised on such a row. One login or weak
+    session anybody on the segment sends to port 0 stopped the findings and the report of the whole engagement, for good."""
+    real = parse.zeek_v1(capture_raw())
+    facts = [row for row in real if findings._capture_kind(row) is not None]
+    assert {findings._capture_kind(row) for row in facts} == {"plaintext_login", "weak_tls"}
+    zeek = recorded("c1", rows=[*(real if beside else []), *at_port_0(real)])
+    # The findings at real ports stand as they did, and a row to port 0 makes none.
+    want = {(f"capture.{findings._capture_kind(row)}", row["resp_address"], row["resp_port"]) for row in facts} if beside else set()
+    assert set(capture_by_kind()) == want
+    assert findings.capture_set_aside(ENGAGEMENT) == [(zeek["data"]["record"], zeek["seq"], findings.CAPTURE_PORT_0_LEFT, len(facts))]
+    cli.main(["findings", ENGAGEMENT])
+    assert f"set aside: record {zeek['data']['record']}: {findings.CAPTURE_PORT_0_LEFT}: {len(facts)}" in capsys.readouterr().out
+
+
+def test_zeeks_parser_keeps_a_port_of_0_so_one_packet_never_loses_a_recording():
+    raw = capture_raw().replace(b'"id.resp_p":21,', b'"id.resp_p":0,').replace(b'"id.resp_p": 21,', b'"id.resp_p": 0,')
+    assert raw != capture_raw() and 0 in {row["resp_port"] for row in parse.zeek_v1(raw)}
+
+
+def test_a_login_to_port_0_that_nobody_answered_is_counted_once_as_unanswered(home):
+    """Each row stands in the first line that takes it, as candidates_capture leaves it."""
+    logins = [row for row in parse.zeek_v1(capture_raw()) if row["kind"] == "login"]
+    zeek = recorded("c1", rows=at_port_0(logins))
+    assert logins and capture_by_kind() == {}
+    assert findings.capture_set_aside(ENGAGEMENT) == [(zeek["data"]["record"], zeek["seq"], findings.CAPTURE_UNANSWERED_LEFT, len(logins))]
+
+
 # The names of hosts outside the signed scope that core.jsonl's rows hold: a DNS query name, an HTTP host and path, and a
 # TLS server name. Zeek's rows keep them in the sealed evidence, and zeek_v1 keeps them as hashes in the sealed record.
 OUTSIDE_NAMES = ("intranet.example.test", "Intranet.Example.Test", "legacy.example.test", "/admin/users", "/admin/")

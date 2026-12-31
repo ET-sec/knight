@@ -9529,9 +9529,16 @@ def _capture_kind(row: Any) -> str | None:
     return None
 
 
+def _port_0(row: Mapping[str, Any]) -> bool:
+    """Whether a Zeek record names 0 as its server's port. The parser keeps it, since a packet can say so; it names no service, and a finding's
+    place is a port from 1."""
+    port = row.get("resp_port")
+    return type(port) is int and port == 0
+
+
 def candidates_capture(engagement: str, call: dict[str, Any], traffic: Any, source: dict[str, Any], own: CaptureOwn) -> list[dict[str, Any]]:
     """The capture candidates of one zeek parse record's rows, one per kind, server address, port and service, in the
-    order the rows first show each; a row that is Knight's own (capture_ours) makes none.
+    order the rows first show each; a row that is Knight's own (capture_ours) or whose server's port is 0 makes none.
 
     `call` is the zeek parse call whose run record's traffic holds the rows, `source` the chain entry that vouches for it,
     and `own` what the chain says is Knight's own before that entry. The target is the call's, the segment address the
@@ -9551,6 +9558,9 @@ def candidates_capture(engagement: str, call: dict[str, Any], traffic: Any, sour
         if kind is None or (kind == "plaintext_login" and not capture.login_answered(row, answers)):
             continue
         address, port = _capture_address(row.get("resp_address")), row.get("resp_port")
+        if _port_0(row):
+            # Anybody on the segment can send this, so it is left out and counted (capture_set_aside), and never stops the engagement's list.
+            continue
         if address is None or type(port) is not int or not 1 <= port <= 65535:
             raise FindingError("a Zeek record of the zeek parse does not name its server's address and port in the parser's shape, so it makes no finding")
         if capture_ours(row, own):
@@ -9635,7 +9645,8 @@ def _capture_set_aside_why(entries: Sequence[dict[str, Any]], before: int, reade
 def capture_set_aside(engagement: str, upto: int | None = None, reader: records.Reader | None = None) -> list[tuple[str, int, str, int]]:
     """Each vouched zeek parse record whose rows of a built kind were not all judged, in chain order: its record name,
     its chain entry, and either the fixed words of why none was (`_capture_set_aside_why`) with a count of 0, or
-    CAPTURE_UNANSWERED_LEFT and how many login rows the recording shows no answer to, or CAPTURE_SENSOR_LEFT and how many
+    CAPTURE_UNANSWERED_LEFT and how many login rows the recording shows no answer to, or CAPTURE_PORT_0_LEFT and how many other
+    such rows name port 0 as their server's, or CAPTURE_SENSOR_LEFT and how many
     other such rows have an end at the sensor's own addresses, or CAPTURE_OWN_LEFT and how many other such rows were left
     out as Knight's own (capture_ours), one line each, and each row counted in the first of them that takes it, as
     candidates_capture leaves it; and CAPTURE_NOT_WHOLE and how many protocol violations and
@@ -9664,11 +9675,15 @@ def capture_set_aside(engagement: str, upto: int | None = None, reader: records.
             continue
         answers = capture.server_answers(traffic)
         # Each row in the first line that takes it, in candidates_capture's order: a login the recording shows no answer
-        # to, then a row at the sensor's own addresses, then a row of Knight's own.
+        # to, then a row to port 0, then a row at the sensor's own addresses, then a row of Knight's own.
         silent = [row for row in facts if _capture_kind(row) == "plaintext_login" and not capture.login_answered(row, answers)]
         if silent:
             out.append((str(data.get("record")), entry["seq"], CAPTURE_UNANSWERED_LEFT, len(silent)))
         taken = {id(row) for row in silent}
+        nowhere = [row for row in facts if id(row) not in taken and _port_0(row)]
+        if nowhere:
+            out.append((str(data.get("record")), entry["seq"], CAPTURE_PORT_0_LEFT, len(nowhere)))
+        taken |= {id(row) for row in nowhere}
         rest = [row for row in facts if id(row) not in taken]
         own = capture_own(entries, entry["seq"], drift, sensor)
         machine = [row for row in rest if {_capture_address(row.get("orig_address")), _capture_address(row.get("resp_address"))} & sensor]
@@ -9684,6 +9699,8 @@ def capture_set_aside(engagement: str, upto: int | None = None, reader: records.
 CAPTURE_OWN_LEFT = "rows of a login or a weak session left out as Knight's own"
 # What they say of rows with an end at the sensor interface's own addresses.
 CAPTURE_SENSOR_LEFT = "rows of a login or a weak session left out as the sensor machine's own"
+# What they say of rows whose server's port is 0. Such traffic crossed the wire, so a person should look at the recording.
+CAPTURE_PORT_0_LEFT = "rows of a login or a weak session left out since their server's port is 0, which no finding can name"
 # What they say of a record whose last row states protocol violations or stream gaps.
 CAPTURE_NOT_WHOLE = "protocol violations and stream gaps, on whose connections a login may be missed"
 # What a login finding says of itself, in the report.
