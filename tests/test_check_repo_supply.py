@@ -119,8 +119,8 @@ def test_a_proposed_tools_install_without_a_day_or_the_words_of_its_yes_fails(ch
         return [e for e in errors if "PROPOSED_AGREED" in e]
 
     assert said() == []
-    monkeypatch.setattr(check.mod.supply, "PROPOSED_AGREED", {"ffuf": ("", "", ""), "nmap": ("2026-12-22", "the owner said yes", "a test")})
-    assert len(said()) == 2 and [sum(tool in e for e in said()) for tool in ("nmap", "ffuf")] == [1, 1]
+    monkeypatch.setattr(check.mod.supply, "PROPOSED_AGREED", {"testssl": ("", "", ""), "nmap": ("2026-12-22", "the owner said yes", "a test")})
+    assert len(said()) == 2 and [sum(tool in e for e in said()) for tool in ("nmap", "testssl")] == [1, 1]
 
 
 def test_a_line_of_the_maintainers_order_that_opens_nothing_or_holds_other_bytes_fails(check, monkeypatch):

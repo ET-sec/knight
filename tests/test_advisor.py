@@ -918,7 +918,7 @@ def test_the_menu_never_offers_ffuf_whose_guessed_page_can_delete_something(monk
 def test_every_not_on_menu_name_is_a_catalog_entry():
     from knight import tools
 
-    assert advisor.NOT_ON_MENU == frozenset({"mcp-call", "canary-plant", "pyrit", "nuclei", "zeek", "directory-paths", "kubescape"})
+    assert advisor.NOT_ON_MENU == frozenset({"mcp-call", "canary-plant", "pyrit", "nuclei", "nmap-scripts", "zeek", "directory-paths", "kubescape"})
     catalog = tools.catalog()
     for name in sorted(advisor.NOT_ON_MENU):
         assert name in catalog and catalog[name]["status"] == "current", name

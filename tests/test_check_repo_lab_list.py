@@ -215,8 +215,8 @@ def test_the_real_lab_list_passes():
 
 def test_a_live_module_left_off_its_lab_list_is_reported(lab_list):
     # A module dropped from lab's list (and on no other lab job) would never run in CI.
-    errors = lab_list(lambda run: run.replace(" tests/test_guard.py", ""))
-    assert len(errors) == 1 and "tests/test_guard.py" in errors[0] and "KNIGHT_LAB_TESTS" in errors[0]
+    errors = lab_list(lambda run: run.replace(" tests/test_graph.py", ""))
+    assert len(errors) == 1 and "tests/test_graph.py" in errors[0] and "KNIGHT_LAB_TESTS" in errors[0]
 
 
 def test_a_listed_module_that_is_gone_is_reported(lab_list):
@@ -254,7 +254,7 @@ def test_a_live_module_on_no_lab_job_is_reported(lab_list):
 
 def test_a_live_module_listed_on_two_lab_jobs_is_reported(lab_list):
     # A module on lab is also put on lab-2, so it is on two jobs and would run twice.
-    victim = "tests/test_guard.py"  # on lab in the real tree
+    victim = "tests/test_graph.py"  # on lab in the real tree
 
     def duplicate(doc):
         _set_live_modules(doc["jobs"]["lab-2"], _lab_modules(doc, "lab-2") + [victim])
@@ -483,12 +483,11 @@ def test_the_run_loops_live_tests_have_a_module_of_their_own():
     assert not [n for n in _lab_jobs(doc) if "tests/test_run.py" in _lab_modules(doc, n)]
 
 
-def test_the_three_modules_that_left_lab_run_in_lab_4_and_lab_6():
+def test_the_three_modules_that_left_lab_run_in_lab_4_and_the_loop_in_lab_7():
     # On run 51794078655 lab's live step used 2483 of its 2520 seconds, and lab-4's 1179. These three
-    # moved; what the pages tie to lab stays there. Failed before: they ran in lab. The agents' went on to lab-6, to leave
-    # room in lab-4 for one run of the campaign loop.
+    # moved; what the pages tie to lab stays there. Failed before: they ran in lab. The campaign loop's run came later, to lab-7.
     doc = yaml.safe_load((REPO / CI).read_text())
-    for module, job in (("m5_agents", "lab-6"), ("crash_points", "lab-4"), ("zap_api", "lab-4"), ("loop_all_1", "lab-4")):
+    for module, job in (("m5_agents", "lab-4"), ("crash_points", "lab-4"), ("zap_api", "lab-4"), ("loop_all_1", "lab-7")):
         holding = [n for n in _lab_jobs(doc) if f"tests/live/test_{module}_live.py" in _lab_modules(doc, n)]
         assert holding == [job], (module, holding)
     kept = {"tests/injection/test_m2_exit.py", "tests/live/test_witness_live.py", "tests/live/test_ipv6_live.py", "tests/live/test_joust_live.py"}
@@ -497,13 +496,13 @@ def test_the_three_modules_that_left_lab_run_in_lab_4_and_lab_6():
 
 def test_the_three_modules_of_the_sixth_job_run_there_alone():
     # ZAP's callback scan from lab-4 and the guard's live counts from lab-2, with the static map's own. The staging smuggle
-    # and cache tests, which came from lab-5, went on to lab-7. Failed before: ci.yml held no lab-6, and then no lab-7.
+    # and cache tests, which came from lab-5, went on to lab-7, and their run over https to lab-5. Failed before: ci.yml held no lab-6, and then no lab-7.
     doc = yaml.safe_load((REPO / CI).read_text())
     three = {f"tests/live/test_{m}_live.py" for m in ("zap_oast", "api_map", "guard_counts")}
     assert three <= set(_lab_modules(doc, "lab-6"))
     assert not [(n, m) for n in _lab_jobs(doc) if n != "lab-6" for m in three & set(_lab_modules(doc, n))]
-    for module in ("smuggle_cache", "smuggle_cache_https"):
-        assert [n for n in _lab_jobs(doc) if f"tests/live/test_{module}_live.py" in _lab_modules(doc, n)] == ["lab-7"], module
+    for module, job in (("smuggle_cache", "lab-7"), ("smuggle_cache_https", "lab-5")):
+        assert [n for n in _lab_jobs(doc) if f"tests/live/test_{module}_live.py" in _lab_modules(doc, n)] == [job], module
 
 
 # The one live module that runs knight tools install for itself (tests/test_livelab.py INSTALLS_ITSELF).
@@ -986,15 +985,15 @@ def _lab_at(total):
 
 
 def test_a_lab_job_over_the_stop_line_is_an_error(lab_minutes):
-    # One module's seconds are raised so lab's recorded total (1500 puts it at ~3329 s) passes the 2400 s stop line.
-    errors, _ = lab_minutes.toml(_lab_at('"tests/injection/test_m2_exit.py" = 299.263', '"tests/injection/test_m2_exit.py" = 1500.0'))
+    # One module's seconds are raised until lab's recorded total passes the 2400 s stop line.
+    errors, _ = lab_minutes.toml(_lab_at(3300))
     assert any("the lab job's recorded minutes total" in e and "stop line" in e for e in errors), errors
 
 
 def test_over_the_warning_line_is_a_warning_not_an_error(lab_minutes):
-    # 360 puts lab at ~2189 s, inside the 2160 to 2400 band (lab's recorded base is ~2128 s). It is chosen close to a check that dropping
-    # setup_seconds or install_seconds (950.5) from the total would fall below 2160: both are load-bearing in the check.
-    errors, warnings = lab_minutes.toml(_lab_at('"tests/injection/test_m2_exit.py" = 299.263', '"tests/injection/test_m2_exit.py" = 360.0'))
+    # 2190 s is inside the 2160 to 2400 band and so close to its foot that a check which left setup_seconds or install_seconds out
+    # of the total would fall below it: both are load-bearing in the check.
+    errors, warnings = lab_minutes.toml(_lab_at(2190))
     assert any("the lab job's recorded minutes total" in w and "warning line" in w for w in warnings), (errors, warnings)
     assert not any("stop line" in e for e in errors), errors
 

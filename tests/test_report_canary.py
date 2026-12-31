@@ -590,6 +590,7 @@ CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1"
 # A parser the canary has no record of, with why the report reads nothing it wrote.
 LISTED = {
     "zap_websocket_v1": "its records go to the field frames, which run.REFUSED_FIELDS keeps out of every run record",
+    "kept_output_v1": "the parser of a tool Knight has no reader for: its record holds two counts and true or false, and no word of the output",
     # The run keeps a Caldera operation's steps apart from assets; until the exit test (2.5) scores them,
     # no report section reads them; parsers.py declares the parser's corpus family, caldera, and only parse and run name
     # the field.

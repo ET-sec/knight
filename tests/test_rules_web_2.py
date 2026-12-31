@@ -91,7 +91,7 @@ def test_no_frozen_sets_job_rule_sees_the_access_control_node(monkeypatch):
     # the same nodes. No access_control node among them. Each re set ranks the scope's artifacts with a ranking of its
     # own rule module (re_1._rank, which the later re sets call whole), which never calls common._rank.
     own = {id: s.rank for id, s in rules.RULE_SETS.items() if s.rank is not None}
-    assert [id for id in own if id.startswith("web-")] == ["all-1", "web-2", "web-3"]
+    assert [id for id in own if id.startswith(("all-", "web-"))] == ["all-1", "web-2", "web-3"]
     assert {id for id in rules.RULE_SETS if id.startswith("re-")} == {id for id in own if id.startswith("re-")}
     assert all(own[id].__module__.startswith("knight.rules.re_") for id in own if id.startswith("re-"))
     seen = []

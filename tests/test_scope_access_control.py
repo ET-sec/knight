@@ -387,7 +387,8 @@ def test_every_check_of_a_scope_is_asked_at_the_signature_and_at_the_verificatio
     functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
     checks = {name for name in functions if name.endswith("_problem") and name != "sign_problem"} | {"cloud_subject_unlisted"}
     asked = {name: [ast.unparse(call.func) for call in ast.walk(functions[name]) if isinstance(call, ast.Call)] for name in ("sign_problem", "sign", "verify")}
-    assert "access_control_problem" in checks and {name for name in asked["sign_problem"]} == checks
+    # services.may_hear_problem reads the services' own table, so it stands beside that; the gate asks the same at each call.
+    assert "access_control_problem" in checks and {name for name in asked["sign_problem"]} == checks | {"services.may_hear_problem"}
     assert asked["sign"].count("sign_problem") == 1 and not checks & set(asked["sign"])
     assert checks & set(asked["verify"]) == checks - SIGN_ALONE
 

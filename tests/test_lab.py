@@ -7765,6 +7765,9 @@ def test_the_capture_services_keep_the_lure_rules_and_hold_no_sensor_and_no_key(
     # The image is staging's: the lure's base, pip, ensurepip and every shell removed, a non-root user, and one file.
     dockerfile = (ROOT / "lab" / "capture" / "Dockerfile").read_text()
     staging = (ROOT / "lab" / "staging" / "Dockerfile").read_text()
+    # Staging's one more step makes the folder its https pairs are mounted on, which these services have none of.
+    staging, pairs = re.subn(r"# The https pairs' volume [^\n]*\nRUN mkdir -m 0700 /run/https [^\n]*\n", "", staging)
+    assert pairs == 1
     assert dockerfile[dockerfile.index("\nFROM "):] == staging[staging.index("\nFROM "):]
     assert sorted(path.name for path in (ROOT / "lab" / "capture").iterdir() if path.name != "__pycache__") == ["Dockerfile", "server.py"]
     assert not set(CAPTURE_SERVICES) & set(yaml.safe_load(lab.ipv6_file().read_text())["services"])

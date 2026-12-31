@@ -24809,7 +24809,8 @@ def test_no_web_profile_is_kept_in_the_lab_for_what_it_is(monkeypatch):
         seen.add((call["tool"], call["profile"]))
         assert run.net_off_lab_refusal(call, {}, cat, 4, "203.0.113.7", 443) is None, path.name
     assert FREED < seen
-    assert run.NET_OFF_LAB_OWN == {run.NET_OFF_LAB_STAND_IN, run.NET_OFF_LAB_NO_GENERATION, run.NET_OFF_LAB_IPV6, run.NET_OFF_LAB_OAST, run.NET_OFF_LAB_NO_PORT}
+    assert run.NET_OFF_LAB_OWN == {run.NET_OFF_LAB_STAND_IN, run.NET_OFF_LAB_NO_GENERATION, run.NET_OFF_LAB_IPV6, run.NET_OFF_LAB_OAST, run.NET_OFF_LAB_NO_PORT,
+                                   run.NET_OFF_LAB_SIGNIN_WAITS}  # the identity lane's sign-in walk, for want of https
 
 
 def _writing_replay(profile_, target):

@@ -221,14 +221,15 @@ def test_the_tools_index_says_which_tools_and_lanes_run_today_as_the_catalog_has
     def says(r):
         if r["status"] != "current" or not r["runnable"]:
             return "no"
-        loaded = [profile.load(*name.split("/")[:2], catalog_profile=(name.split("/")[2:] or [None])[0]) for name in r["runnable"]]
+        profiles = [profile.load(*name.split("/")[:2], catalog_profile=(name.split("/")[2:] or [None])[0]) for name in r["runnable"]]
+        loaded = [p.data for p in profiles]
         if all(d["class"] == "capture" for d in loaded):
             return "yes, in the bundled practice lab alone ([capture.md](capture.md))"
         if all(d["lane"] == "cloud-audit" for d in loaded) and not run.CLOUD_SIGNER_STANDS:
             return "no, until Knight's vault signer stands"
         if all((d["tool"], d.get("catalog_profile")) in run.NET_OFF_LAB_SIGNIN_WAITING for d in loaded):
             return "yes, on the practice lab only"
-        return held if all(profile.behind_relay(p) for p in loaded) else "yes"
+        return held if all(profile.behind_relay(p) for p in profiles) else "yes"
 
     runs = {r["tool"]: says(r) for r in rows}
     assert runs["nmap"] == runs["zap"] == runs["signin"] == runs["nuclei"] == runs["smugglex"] == runs["playwright"] == "yes" and runs["tshark"].startswith("yes, in the bundled practice lab alone") and runs["kubescape"] == "yes" and runs["github-org"].startswith("no, until") and runs["stealth"] == held
@@ -763,7 +764,7 @@ def test_every_python_image_has_one_way_to_be_built_for_its_probe(monkeypatch):
     monkeypatch.setattr(images, "ensure", lambda name, **_: ways.setdefault(name, "ensure"))
     monkeypatch.setattr(images, "ready", lambda name, **_: ways.setdefault(name, "ready"))
     monkeypatch.setattr(daemons, "lanes", lambda *_, **__: None)
-    services = {"sink", "counter", "accounts", "canary", "ledgerapi", "ledgerline", "n8n", "apishop", "idp", "login", "oast-listener", "origin"}
+    services = {"sink", "counter", "accounts", "canary", "ledgerapi", "ledgerline", "n8n", "apishop", "idp", "login", "oast-listener", "origin", "grpc"}
     built: list[str] = []
 
     def compose(*argv, **_):

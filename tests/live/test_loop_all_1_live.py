@@ -93,7 +93,8 @@ def recorded_lab(monkeypatch: pytest.MonkeyPatch) -> fakebackend.FakeBackend:
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={TARGET: ADDRESS}))
     monkeypatch.setattr(images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
     unanswered = {"status": 404, "content_type": "text", "challenge": "none", "body_sha256": "4" * 64, "body_length": 12, "truncated": False, "markers": [], "version": None}
-    nuclei = {"knight-summary": dict.fromkeys(parse.NUCLEI_TEMPLATES["detect"], {"404": 2})}
+    picked = len(parse.NUCLEI_TEMPLATES["detect"])
+    nuclei = {"knight-summary": {"picked": picked, "reached": picked, "lost": 0, "short": 0, "over": False, "stopped": None, "firewall": False, "codes": {"404": 2 * picked}}}
 
     def mapped(r: Any) -> bytes:
         scripts = r.argv[r.argv.index("--scripts") + 1].split(",")
@@ -111,7 +112,8 @@ def recorded_lab(monkeypatch: pytest.MonkeyPatch) -> fakebackend.FakeBackend:
         "nmap.service_scan": lambda r: (FIXTURES / "nmap" / "juice-shop.xml").read_bytes(),
         "scrapling.fetch": lambda r: (FIXTURES / "scrapling" / "juice-shop.jsonl").read_bytes(),
         "agent-probe.fingerprint": lambda r: b"".join(json.dumps({"index": n, **unanswered}).encode() + b"\n" for n in range(len(parse.AGENT_PATHS))),
-        "nuclei.detect": lambda r: json.dumps(nuclei).encode() + b'\n{"knight-requests":{"asked":14,"unanswered":0}}\n',
+        # The two closing lines as the wrapper prints them, with no space (parse.NUCLEI_RUN, NUCLEI_COUNT).
+        "nuclei.detect": lambda r: b"".join(json.dumps(x, separators=(",", ":")).encode() + b"\n" for x in (nuclei, {"knight-requests": {"asked": 2 * picked, "unanswered": 0}})),
         "zap.baseline": lambda r: (FIXTURES / "zap" / "juice-shop-baseline.json").read_bytes(),
         "api-map.static": mapped,
         "replay.request": replayed,

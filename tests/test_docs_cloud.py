@@ -11,7 +11,7 @@ from pathlib import Path
 
 import yaml
 
-from knight import findings, parse
+from knight import findings, parse, tools
 from knight.verify import cloud
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -134,8 +134,9 @@ def test_the_roadmap_promises_each_of_the_37_tools_by_name_in_the_row_under_m6()
     for name in PROMISED:
         assert len(re.findall(rf"(?<![\w-]){re.escape(name)}(?![\w-])", row)) == 1, name
         assert name not in m6, name
-    for words in ("Supabase and Firebase", "(WinRM)", "(SAML)", "None runs yet"):
+    for words in ("Supabase and Firebase", "(WinRM)", "(SAML)", "Five run today"):
         assert words in row, words
+    assert sum(tools.catalog().get(name.lower(), {}).get("status") == "current" for name in PROMISED) == 5
     assert not re.search(r"optional|dropped|taken off", row, re.I) and "M6b, the row below" in m6
     assert "Optional tools" not in PAGE and "planned for M6b" in PAGE
     # One promise for each: no other milestone's row names one of them as its own.

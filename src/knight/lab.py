@@ -1253,7 +1253,7 @@ def down() -> None:
     folder and the emulate host's key folder on the host. The next `up` starts clean, and the next `up(tls=True)` or
     `up(emulate=True)` makes new keys."""
     # The profiles are named so their services, if started, come down too.
-    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, AGENTS, INFRA, TLS, TLS_PAIR, OAST, API, STAGING, GRPC, IDENTITY, CAPTURE, ACCOUNTS,
+    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, AGENTS, INFRA, TLS, TLS_PAIR, OAST, API, STAGING, IDENTITY, CAPTURE, GRPC, ACCOUNTS,
                                                                  RETEST_SWITCH, HTTPS, HTTPS_PAIR, EMULATE, EMULATE_KEYS))
     if proc.returncode != 0:
         raise LabError(f"lab did not stop: {proc.stderr.strip()}")
@@ -1274,7 +1274,7 @@ def down() -> None:
 
 def status() -> dict[str, str]:
     """Map each lab service to its health: healthy, starting, unhealthy, or the container state."""
-    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, AGENTS, INFRA, TLS, TLS_PAIR, OAST, API, STAGING, GRPC, IDENTITY, CAPTURE, ACCOUNTS,
+    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, AGENTS, INFRA, TLS, TLS_PAIR, OAST, API, STAGING, IDENTITY, CAPTURE, GRPC, ACCOUNTS,
                                                                  RETEST_SWITCH, HTTPS, HTTPS_PAIR, EMULATE, EMULATE_KEYS))
     if proc.returncode != 0:
         raise LabError(f"cannot read lab status: {proc.stderr.strip()}")

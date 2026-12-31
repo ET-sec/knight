@@ -1447,7 +1447,7 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
     assert "pins an identity (nmap, naabu, nuclei, tshark, kubescape and grpcurl, the Web Cache Vulnerability Scanner and ffuf) is built" in scan
     # Which tools the install takes and refuses, asked of the code.
     rows = {row.tool: row for row in supply.trust_rows(ROOT)}
-    assert {tool for tool, row in rows.items() if row.identity} == {"nmap", "naabu", "nuclei", "tshark", "kubescape", "web-cache-vulnerability-scanner"}
+    assert {tool for tool, row in rows.items() if row.identity} == {"nmap", "naabu", "nuclei", "tshark", "kubescape", "web-cache-vulnerability-scanner", "subfinder", "grpcurl", "ffuf"}
     assert [tool for tool, row in rows.items() if supply.unfetchable(row)] == ["metasploit"]
     assert "Metasploit it refuses for another reason: Knight pins no identity for its upstream" in install
     assert not [tool for tool, row in rows.items() if supply.status_refusal(row, ROOT)] and "Today that is none of them." in scan
