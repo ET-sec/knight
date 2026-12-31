@@ -2534,10 +2534,11 @@ def test_a_flood_of_key_shaped_import_names_past_the_cap_is_dropped_and_counted_
 ])
 def test_a_key_inside_an_import_name_between_word_characters_is_found_and_dropped(name, kind):
     # An import name is a C identifier, so a key inside one stands between word characters, where the shapes' \b
-    # never forms: detect() missed it and the name was kept whole. The field's row detector reads the shapes unbounded.
+    # never formed: detect() missed it and the name was kept whole. detect() finds it behind and before an underscore now, and the
+    # field's row detector reads the shapes unbounded.
     from knight import parsers
 
-    assert parse.GHIDRA_IMPORT_NAME.fullmatch(name) and loot.detect(name) == []
+    assert parse.GHIDRA_IMPORT_NAME.fullmatch(name) and [k for k, _ in loot.detect(name)] == [kind]
     assert [k for k, _ in loot._detect_in("functions[].imports[].name", name, {})] == [kind]
     rows = ghidra_rows(name)
     out, count = loot.scrub(ENGAGEMENT, "g5", "ghidra", rows, loot.FIELDS["ghidra_json_v1"])

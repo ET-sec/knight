@@ -139,6 +139,6 @@ def test_the_roadmap_promises_each_of_the_37_tools_by_name_in_the_row_under_m6()
     assert sum(tools.catalog().get(name.lower(), {}).get("status") == "current" for name in PROMISED) == 5
     assert not re.search(r"optional|dropped|taken off", row, re.I) and "M6b, the row below" in m6
     assert "Optional tools" not in PAGE and "planned for M6b" in PAGE
-    # One promise for each: no other milestone's row names one of them as its own.
+    # One promise for each: no other milestone's row names one of them as its own. A profile such as `subfinder.names` is no promise.
     others = "\n".join(line for line in lines if line.startswith("| M") and line != row)
-    assert [name for name in PROMISED if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", others)] == []
+    assert [name for name in PROMISED if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-]|\.\w)", others)] == []

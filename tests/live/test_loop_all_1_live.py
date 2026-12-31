@@ -96,7 +96,8 @@ def recorded_lab(monkeypatch: pytest.MonkeyPatch) -> fakebackend.FakeBackend:
     monkeypatch.setattr(images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
     unanswered = {"status": 404, "content_type": "text", "challenge": "none", "body_sha256": "4" * 64, "body_length": 12, "truncated": False, "markers": [], "version": None}
     picked = len(parse.NUCLEI_TEMPLATES["detect"])
-    nuclei = {"knight-summary": {"picked": picked, "reached": picked, "lost": 0, "short": 0, "over": False, "stopped": None, "firewall": False, "codes": {"404": 2 * picked}}}
+    asked = picked + 100  # a few checks send more than one, and all of them no more than nuclei_list.requests says
+    nuclei = {"knight-summary": {"picked": picked, "reached": picked, "lost": 0, "short": 0, "over": False, "stopped": None, "firewall": False, "codes": {"404": asked}}}
 
     def mapped(r: Any) -> bytes:
         scripts = r.argv[r.argv.index("--scripts") + 1].split(",")
@@ -115,7 +116,7 @@ def recorded_lab(monkeypatch: pytest.MonkeyPatch) -> fakebackend.FakeBackend:
         "scrapling.fetch": lambda r: (FIXTURES / "scrapling" / "juice-shop.jsonl").read_bytes(),
         "agent-probe.fingerprint": lambda r: b"".join(json.dumps({"index": n, **unanswered}).encode() + b"\n" for n in range(len(parse.AGENT_PATHS))),
         # The two closing lines as the wrapper prints them, with no space (parse.NUCLEI_RUN, NUCLEI_COUNT).
-        "nuclei.detect": lambda r: b"".join(json.dumps(x, separators=(",", ":")).encode() + b"\n" for x in (nuclei, {"knight-requests": {"asked": 2 * picked, "unanswered": 0}})),
+        "nuclei.detect": lambda r: b"".join(json.dumps(x, separators=(",", ":")).encode() + b"\n" for x in (nuclei, {"knight-requests": {"asked": asked, "unanswered": 0}})),
         "zap.baseline": lambda r: (FIXTURES / "zap" / "juice-shop-baseline.json").read_bytes(),
         "api-map.static": mapped,
         "replay.request": replayed,
