@@ -212,9 +212,9 @@ Order matters, and every step fails closed:
    call's chain entry names its failure class (failure.py, decision 0039),
    so a Docker daemon that does not answer, a gate that cannot answer or
    an owner's proof Knight could not check never counts against the run. A
-   tool the run's own stop killed (an owner's proof that went stale, as
-   `run_killed` says) is recorded halted with that cause. A tool's timeout
-   is cut to the seconds left before the call's hard deadline
+   tool the run's own stop killed (an owner's proof that went stale or no
+   longer holds, as `run_killed` says) is recorded halted with that cause.
+   A tool's timeout is cut to the seconds left before the call's hard deadline
    (commit.hard_deadline: the end of the call's budget plus the profile's
    timeout and a grace, never past the engagement window's end), on the
    wall clock once its commit is written. A tool whose hard deadline has
@@ -1931,7 +1931,7 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             **({"family_untested": True} if extra.get("family_untested") else {}),
             # Only a call Knight itself keeps in the lab carries it (NET_OFF_LAB_OWN).
             **({"off_lab_refused": True} if extra.get("off_lab_refused") else {}),
-            # Only a call the run's own stop killed carries its cause (proof_stale), so every other entry keeps its shape.
+            # Only a call the run's own stop killed carries its cause (Prover._stop_now), so every other entry keeps its shape.
             **({"cause": extra["cause"]} if extra.get("cause") else {}),
             # Only a call that did not run or did not finish carries it, so every `done` entry keeps its shape.
             **({"failure_class": result.failure_class} if result.failure_class else {}),
@@ -4165,8 +4165,8 @@ def execute(
     commits of this engagement, naming them; that refusal is `infra_transient`, so no run credential counts it.
     `prover` holds the run's owner proofs; without one the call checks them afresh, as a new run does.
     `run_killed`, when given, is asked once after the tool returns, unless a halt or a lane stop answers first: a
-    cause and a reason when the run's own stop killed its running work (`proof_stale`), so the call is recorded
-    halted with that cause, or None.
+    cause and a reason when the run's own stop killed its running work (`proof_stale` or
+    `authorization_revoked`), so the call is recorded halted with that cause, or None.
     `reader` is the engagement's reader its command unlocked (replay_reader), which a replay call reads its finding
     through; a replay call without one is refused `infra_fatal`, since the run never asks for a passphrase. A dry run
     with no reader opens its own.

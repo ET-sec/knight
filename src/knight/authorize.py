@@ -200,6 +200,10 @@ RETRY_SECONDS = (5, 10, 20)
 PROOF_UNKNOWN = "proof_unknown"
 # The cause a run credential and a killed call carry when a proof that could not be checked reached the bound.
 PROOF_STALE = "proof_stale"
+# The cause they carry when any other stop for the run's authorization killed it (Prover._stop_now): a proof that is gone,
+# expired or weaker, a callback withdrawn, or a scope signed again with another summary. It is named for the entry each
+# of these stops writes, and blames nobody, since a pinned file of Knight's own that changed stops a run here too.
+AUTHORIZATION_REVOKED = "authorization_revoked"
 # The `entry` of the authorization_revoked that stops a run whose scope file was signed again with another summary.
 SUMMARY_ENTRY = "summary_sha256"
 # How a proof refused because a file Knight pins changed reads, and how its stop is worded: never as the owner's.
@@ -771,8 +775,8 @@ class Prover:
         self._now = now
         self._resolvers = resolver_urls
         self._lock = threading.Lock()
-        # Called with the reason when a proof stops holding, and with kills=True and the cause when a proof that could
-        # not be checked reached decision 0014's bound; the dispatcher points it at the run credential.
+        # Called with the reason, kills=True and the cause at every stop (_stop_now): PROOF_STALE when a proof that could not
+        # be checked reached decision 0014's bound, else AUTHORIZATION_REVOKED. The dispatcher points it at the run credential.
         self.on_revoke: Callable[..., None] | None = None
         # The entries the chain did not take, by kind, oldest first: each is tried again before the next check's own
         # (_write_late) and as the run ends (finish).
@@ -1272,12 +1276,9 @@ class Prover:
                     unwritten.append(own)
 
         if self.on_revoke is not None:
-            # No new calls start: the run credential every worker checks is revoked first. A stale proof's revocation
-            # also says it kills, so a call whose tool the kill ends is recorded halted with its cause.
-            if stale:
-                self.on_revoke(why, kills=True, cause=PROOF_STALE, after=kill)
-            else:
-                self.on_revoke(why, after=kill)
+            # No new calls start: the run credential every worker checks is revoked first. The revocation also says it
+            # kills, so a call whose tool the kill ends is recorded halted with its cause, never as a tool that failed.
+            self.on_revoke(why, kills=True, cause=PROOF_STALE if stale else AUTHORIZATION_REVOKED, after=kill)
         kill()
         # Read whole, not by its number, so the walk over the reasons (tests/test_authorize.py) follows it to the kill above.
         killed = next(iter(done))

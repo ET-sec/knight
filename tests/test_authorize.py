@@ -4570,6 +4570,10 @@ def test_a_commands_own_recheck_kills_what_runs_when_its_letter_is_signed_again(
     # The credential was revoked first, for the scope itself, and once; the stop stands beside it with its own reason.
     assert "signed again" in cred.revoked_reason or "another than --expect-scope names" in cred.revoked_reason
     assert "no longer verifies" not in cred.revoked_reason and len(_kinds("credential_revoke")) == 1
+    # A call whose tool this kill ended is recorded halted with the stop's own reason, for a withdrawn callback and for a scope
+    # signed again alike.
+    cause, why = cred.killed()
+    assert cause == authorize.AUTHORIZATION_REVOKED and stop["reason"] in why
 
 
 def _edit(path: Path) -> None:
@@ -6235,6 +6239,7 @@ def test_a_strong_proof_that_falls_to_a_weak_one_stops_the_run(monkeypatch):
     assert after["verified"] is True and after["strength"] == "well_known"
     said = f"the owner's proof for {HOST} fell from strength validated to well_known, which {authorize.opens('well_known')}, so work it no longer opens may be running"
     assert cred.revoked_reason is not None and said in cred.revoked_reason and killed == ["eng-1"]
+    assert cred.killed() == (authorize.AUTHORIZATION_REVOKED, cred.revoked_reason)
     (stop,) = _kinds("authorization_revoked")
     assert stop["entry"] == HOST and stop["reason"] == said
 
@@ -7750,7 +7755,7 @@ _CALLERS_FILL: dict[str, str] = {
     "port": "the port Knight dials, 443, or a test's local server",
     "run_ids": "the run's own ids, which Knight made",
     "reason": "what revoke is given: the prover's _lost words, credential.py's own, or dispatch.py's PAUSED words",
-    "cause": "the prover's PROOF_STALE, the only cause any caller gives",
+    "cause": "the prover's PROOF_STALE or AUTHORIZATION_REVOKED, the only causes any caller gives",
     "family": "the call's address family, which run.call_family holds to the number 4 or 6",
     "outside": "nothing from a caller outside these files; in them the registry's blocks in Knight's canonical form, which the walk reads",
     # gate.py matches a call's own fields through _tripwire when the policy gave no answer, and reads only whether it hit.

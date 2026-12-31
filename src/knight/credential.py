@@ -31,11 +31,12 @@ chain; a revocation the chain cannot take still holds in memory. A halt
 revokes at once, because a credential checks the halt file every time it is
 used, and so does the end of the window, which it checks against the last
 scope that verified. A revocation also pauses the run's ids in every
-process until the operator acknowledges it (audit.paused). An owner's proof
-that held and could not be checked again within decision 0014's bound
-revokes with `kills` and the cause `proof_stale` (authorize.py): the
-engagement's running containers are killed, and a call whose tool that kill
-ended asks `killed` once and is recorded halted with the cause.
+process until the operator acknowledges it (audit.paused). A stop for the
+run's authorization revokes with `kills` and a cause (authorize.py): `proof_stale`
+for a proof that held and could not be checked again within decision 0014's
+bound, `authorization_revoked` for any other, such as a proof that is gone.
+The engagement's running containers are killed, and a call whose tool that
+kill ended asks `killed` once and is recorded halted with the cause.
 
 A renewal that fails on Knight's own infrastructure, a chain write or a scope
 read that raised OSError or a chain lock that stayed held (audit.LockTimeout),
@@ -208,8 +209,9 @@ class RunCredential:
         that must wait for no lock (authorize.Prover._stop). It is called for a credential revoked before as well.
 
         `kills` says the revocation also kills the run's running containers, for `cause` (`proof_stale` when an
-        owner's proof could not be checked within decision 0014's bound), so a call whose tool that kill ended is
-        recorded halted with the cause (killed), never as a tool that failed.
+        owner's proof could not be checked within decision 0014's bound, `authorization_revoked` at any other stop for
+        the run's authorization), so a call whose tool that kill ended is recorded halted with the cause (killed), never as a tool
+        that failed.
         """
         with self._state:
             if kills and self._killed is None:

@@ -43,10 +43,12 @@ starts, and that check also answers for a credential revoked by a renewal
 or by an owner's proof that stopped holding. Once a tool returns, the call
 asks `run_killed` once: when the credential's revocation killed the run's
 running work (an owner's proof that could not be checked within decision
-0014's bound, cause `proof_stale`), the call is recorded halted with that
-cause, never as a tool that failed. Nothing prompts: the operator
-reads the reasons with `knight audit attempts`, and the result list's
-`paused` says why the run paused, or None. The pause outlives the process:
+0014's bound, cause `proof_stale`, or one that stopped holding, a callback
+withdrawn or a scope signed again, cause `authorization_revoked`), the call
+is recorded halted with that cause, never as a tool that failed. Nothing
+prompts: the operator reads the reasons with `knight audit attempts`, and
+the result list's `paused` says why the run paused, or None. The pause
+outlives the process:
 `run.execute` and `osint.execute` refuse every call and lookup of a run id
 named by an `injection_suspected` or `credential_revoke` entry, in any
 process, until the operator signs a `pause_acknowledged` entry with

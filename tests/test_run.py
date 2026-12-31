@@ -10586,6 +10586,44 @@ def test_a_call_killed_by_a_stale_proof_is_halted_with_that_cause(tmp_path, home
     assert fake.tools[0].tool_box.state == "removed"
 
 
+@needs_opa
+def test_a_call_killed_by_a_withdrawn_proof_is_halted_and_never_reads_as_the_tools_own_failure(tmp_path, home, monkeypatch, real_stop_containers):
+    # The owner takes the record away while the tool runs. The renewal reads that, and the run kills the tool.
+    from knight import dispatch
+    from test_authorize import CALL, LAB, confirm, lab_letter, on_the_clock, rec, value, write_scope
+
+    sc = lab_letter()
+    path, pub = write_scope(tmp_path, sc)
+    verified = scope.verify(path, pub)
+    sealed.key(verified["engagement"], verified)
+    confirm(pub, verified)
+    world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
+    on_the_clock(monkeypatch, lambda: world.clock[0])
+    prover = authorize.Prover(fetch=world.web, fetch_at=world.web.at, now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors(), public_key=pub)
+    monkeypatch.setattr(credential, "Renewer", _NoRenewer)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+
+    def withdrawn_while_the_tool_runs(r):
+        if r.resolving:
+            return
+        world.records = {}
+        world.publish()
+        world.clock[0] += prover.recheck_after
+        prover.on_revoke.__self__.renew()
+
+    fake.on_tool = withdrawn_while_the_tool_runs
+    (result,) = dispatch.execute_many([dict(CALL)], verified, pub, workers=1, prover=prover, recheck=lambda: prover.recheck(verified))
+    assert [e["data"]["entry"] for e in audit.read("eng-1") if e["kind"] == "authorization_revoked"] == ["juice-shop.lab.test"]
+    assert fake.tools[0].tool_box.state == "removed"
+    assert result.status == "halted" and "the owner's proof for" in result.reasons[0], (result.status, result.reasons)
+    assert "memory limit" not in " ".join(result.reasons)
+    entry = [e["data"] for e in audit.read("eng-1") if e["kind"] == "call"][-1]
+    assert entry["status"] == "halted" and entry["cause"] == "authorization_revoked" and entry["failure_class"] == "policy"
+    (revoke,) = [e["data"] for e in audit.read("eng-1") if e["kind"] == "credential_revoke"]
+    assert revoke["kills"] is True and revoke["cause"] == "authorization_revoked"
+
+
 # --- A tool is capped at the window end, and a kill there is a halt with cause window_closed ---
 
 
