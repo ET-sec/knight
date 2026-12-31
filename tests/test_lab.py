@@ -280,12 +280,12 @@ def test_a_lab_that_fails_ipv4_only_too_says_both(monkeypatch):
 def test_down_removes_the_project(fake, capsys):
     run = fake()
     assert cli.main(["lab", "down"]) == 0
-    # The injection, verify, joust, ai, mcp, agents, tls, tls-pair, oast, api, staging, accounts, retest-switch, https and
+    # The injection, verify, joust, ai, mcp, agents, tls, tls-pair, oast, api, staging, grpc, accounts, retest-switch, https and
     # https-pair profiles are named so their services come down too, and the tls, retest and https volumes go with what
     # they hold (agents; oast; https and https-pair; api; accounts; retest-switch; staging).
     assert dockerargv.args(run.calls[0])[5:] == ["--profile", "injection", "--profile", "verify", "--profile", "joust",
                                                 "--profile", "ai", "--profile", "mcp", "--profile", "agents", "--profile", "tls", "--profile", "tls-pair",
-                                                "--profile", "oast", "--profile", "api", "--profile", "staging", "--profile", "accounts", "--profile", "retest-switch",
+                                                "--profile", "oast", "--profile", "api", "--profile", "staging", "--profile", "grpc", "--profile", "accounts", "--profile", "retest-switch",
                                                 "--profile", "https", "--profile", "https-pair", "down", "--remove-orphans",
                                                 "--volumes"]
     assert "lab is down" in capsys.readouterr().out
@@ -847,7 +847,7 @@ def test_the_ai_profile_is_outside_the_default_services_and_named_by_up_down_and
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.GRPC, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def test_the_lab_down_line_names_every_profile(monkeypatch):
@@ -874,18 +874,19 @@ def test_the_lab_down_line_names_every_profile(monkeypatch):
     assert words[6:-2] == [word for name in lab.PROFILES for word in ("--profile", name)]
     assert lab.AI not in lab.PROFILES and lab.MCP not in lab.PROFILES and lab.AGENTS not in lab.PROFILES
     # Every compose profile but the self-removing ones and the ones nothing in CI starts (ai, mcp, agents, tls,
-    # tls-pair, oast, api, staging, and accounts, whose seeder runs as a one-off container removed when it ends) is one
+    # tls-pair, oast, api, staging, grpc, and accounts, whose seeder runs as a one-off container removed when it ends) is one
     # the line names. Failed before its change: lab.py had no TLS or
     # TLS_PAIR profile.
     assert lab.TLS not in lab.PROFILES and lab.TLS_PAIR not in lab.PROFILES and lab.OAST not in lab.PROFILES
     assert lab.HTTPS not in lab.PROFILES and lab.HTTPS_PAIR not in lab.PROFILES and lab.API not in lab.PROFILES
     assert lab.ACCOUNTS not in lab.PROFILES and lab.RETEST_SWITCH not in lab.PROFILES and lab.STAGING not in lab.PROFILES
+    assert lab.GRPC not in lab.PROFILES
     doc = yaml.safe_load(lab.compose_file().read_text())
     profiles = {name for service in doc["services"].values() for name in service.get("profiles", [])}
     # botcheck removes itself as crash does: tests/live/test_stealth_live.py starts it and
     # removes it in its fixture's finally.
-    assert {"crash", "botcheck", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS} <= profiles
-    assert (profiles - {"crash", "botcheck", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.HTTPS,
+    assert {"crash", "botcheck", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.GRPC, lab.ACCOUNTS} <= profiles
+    assert (profiles - {"crash", "botcheck", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.GRPC, lab.ACCOUNTS, lab.HTTPS,
                         lab.HTTPS_PAIR, lab.RETEST_SWITCH}
             == set(lab.PROFILES))
     # No CI step names the tls profile: the lab jobs never start the responder, so their pinned down line need not name it.
@@ -1499,7 +1500,7 @@ def test_the_mcp_profile_is_outside_the_default_services_and_named_by_up_down_an
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.GRPC, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def _ledgerline_server():
@@ -1828,7 +1829,7 @@ def test_the_agents_profile_is_outside_the_default_services_and_named_by_up_down
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.GRPC, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def test_the_agents_answer_key_rows_match_their_one_source():
@@ -2031,7 +2032,7 @@ def test_lab_up_net_with_no_knight_net_socket_is_refused(net, capsys):
     assert fake.calls == []
 
 
-@pytest.mark.parametrize("flag", ["--injection", "--verify", "--ai", "--mcp", "--agents", "--api", "--staging"])
+@pytest.mark.parametrize("flag", ["--injection", "--verify", "--ai", "--mcp", "--agents", "--api", "--staging", "--grpc"])
 def test_lab_up_net_refuses_the_other_profiles(net, capsys, flag):
     # The other services are built by compose, and knight-net builds no image (D-new 11).
     _, install = net
@@ -2905,7 +2906,7 @@ def test_the_lab_makes_a_fresh_pair_at_start_in_an_owner_only_folder_mounted_rea
     lab.down()
     named = dockerargv.args(run.calls[-1])
     assert named[-3:] == ["down", "--remove-orphans", "--volumes"]
-    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
+    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.GRPC, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
     assert not folder.exists() and lab.trust() == b""
 
 
@@ -3603,7 +3604,7 @@ def test_the_lab_authority_permits_lab_test_alone_and_each_leaf_verifies_under_i
         leaf = x509.load_pem_x509_certificate(pair)
         assert leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName) == [lab.HTTPS_SLOTS[slot]]
     good = [slot for slot in lab.HTTPS_SLOTS if "-" not in slot or slot == "tlsbad-redirect"]
-    assert good == ["ledgerline", "reports", "assistant", "tlsbad-redirect", "edge"]
+    assert good == ["ledgerline", "reports", "assistant", "grpc", "tlsbad-redirect", "edge"]
     for slot in good:
         assert _lab_handshake(pairs[slot], authority_pem, lab.HTTPS_SLOTS[slot]) is None, slot
     # tlsbad's three: another name (62, hostname mismatch), expired (10), signed by no lab authority (18, self signed).
@@ -3708,7 +3709,7 @@ def test_tlsbad_and_the_https_filler_have_the_lures_hardening_and_only_the_https
         elif name not in (lab.TLSBAD_SERVICE, lab.HTTPS_PAIR):
             assert lab.HTTPS_VOLUME not in mounts, name
     # A fresh volume takes the owner and mode of the first mounting image's folder, so each image makes it owner only.
-    for folder in ("lure", "ledgerline", "assistant", "staging"):
+    for folder in ("lure", "ledgerline", "assistant", "staging", "grpc"):
         dockerfile = (lab.compose_file().parent / folder / "Dockerfile").read_text()
         assert f"\nRUN mkdir -m 0700 {lab.HTTPS_MOUNT} && chown 65534:65534 {lab.HTTPS_MOUNT}\n" in dockerfile, folder
     server = _lure_server()
@@ -3893,7 +3894,7 @@ def test_the_https_answer_key_rows_match_their_one_source(tmp_path):
     assert key["version"] == 1 and list(key) == ["version", "https"]
     https = key["https"]
     assert https["port"] == lab.HTTPS_PORT
-    assert https["hosts"] == [lab.HTTPS_SLOTS[slot] for slot in ("ledgerline", "reports", "assistant")]
+    assert https["hosts"] == [lab.HTTPS_SLOTS[slot] for slot in ("ledgerline", "reports", "assistant", "grpc")]
     doc = yaml.safe_load(lab.compose_file().read_text())
     nets = [service["networks"] for service in doc["services"].values() if isinstance(service.get("networks"), dict)]
     aliases = {alias for net in nets for alias in (net.get("lab") or {}).get("aliases", [])}
@@ -4552,7 +4553,7 @@ def test_the_accounts_profile_is_one_of_the_known_profiles(fake):
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
         assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [
-            *lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
+            *lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.GRPC, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def test_the_seeder_service_names_no_secret_in_its_image_environment_or_command():
@@ -5320,7 +5321,7 @@ def test_the_staging_profile_is_started_by_its_own_flag_and_named_by_down_and_st
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
         assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [
-            *lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
+            *lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.GRPC, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def test_the_staging_services_keep_the_lure_rules_on_the_one_lab_network():
@@ -6725,3 +6726,155 @@ def test_the_clean_page_answers_alike_with_and_without_the_hidden_name():
     assert got(drift) != got(drift)
     # A write to any of them is 405.
     assert {server.answer(m, p, b"").status for m in ("POST", "PUT", "DELETE") for p in server.PARAM_PATHS} == {405}
+
+
+# --- The grpc profile: a gRPC server that lists its interface over reflection, for grpcurl's list profile --------------
+# Each test below failed before the change: the compose file had no grpc service, lab.py no GRPC profile, and lab/grpc and
+# lab/answers/grpc.yaml did not exist. None of them starts the server: its packages are in its image alone, so what gRPC
+# itself does with it is shown by tests/live/test_grpcurl_live.py and nowhere else.
+
+
+def _grpc_server():
+    return _apishop_module("grpc_server_under_test", ROOT / "lab" / "grpc" / "server.py")
+
+
+def _grpc_key() -> dict:
+    return yaml.safe_load((ROOT / "lab" / "answers" / "grpc.yaml").read_text())
+
+
+def test_the_grpc_profile_is_started_by_its_own_flag_and_named_by_down_and_status(fake, capsys):
+    assert lab.GRPC == "grpc" and lab.GRPC not in lab.PROFILES
+    run = fake()
+    assert lab.up() is None
+    assert lab.GRPC not in dockerargv.args(run.calls[-1])
+    lab.up(grpc=True)
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "grpc", "up"]
+    assert cli.main(["lab", "up", "--grpc"]) == 0
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "grpc", "up"]
+    out = capsys.readouterr().out
+    ports = _grpc_key()["ports"]
+    assert f"grpc.lab.test:{ports['clear']}" in out and f"grpc.lab.test:{ports['bare']}" in out and "lab/answers/grpc.yaml" in out
+    # With --https the service is made again once its pair is there, since it reads the pair only when it starts.
+    lab.up(grpc=True, https=True)
+    assert dockerargv.args(run.calls[-1])[-2:] == [lab.TLSBAD_SERVICE, "grpc"] and "--force-recreate" in dockerargv.args(run.calls[-1])
+    lab.down()
+    lab.status()
+    for argv in run.calls[-2:]:
+        assert dockerargv.args(argv).count(lab.GRPC) == 1
+
+
+def test_the_grpc_service_keeps_the_lure_rules_on_the_one_lab_network():
+    # It installs packages, which no other lab image does, so it gets every one of the lure's rules: its own profile, no
+    # published or exposed port, a read-only root, no capability, no new privileges, the memory and process limits, and
+    # the one internal lab network.
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    server, key, lure = _grpc_server(), _grpc_key(), doc["services"]["lure"]
+    assert [name for name, s in doc["services"].items() if lab.GRPC in s.get("profiles", [])] == ["grpc"]
+    service = doc["services"]["grpc"]
+    assert service["profiles"] == [lab.GRPC]
+    assert service["networks"] == {"lab": {"aliases": [key["host"], key["other_name"]]}}
+    assert (service["build"], service["image"], service["pull_policy"]) == ("grpc", "knight-lab-grpc:local", "build")
+    for absent in ("ports", "expose", "network_mode", "sysctls", "cap_add", "privileged", "user", "environment", "command", "depends_on"):
+        assert absent not in service, absent
+    for name in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
+        assert service[name] == lure[name], name
+    assert (service["read_only"], service["cap_drop"], service["security_opt"]) == (True, ["ALL"], ["no-new-privileges:true"])
+    assert _only_the_https_mount("grpc", service)
+    check = service["healthcheck"]["test"]
+    assert check[:3] == ["CMD", "/usr/local/bin/python", "-c"]
+    assert [int(port) for port in re.findall(r"\('127\.0\.0\.1', (\d+)\)", check[-1])] == [server.PORT, server.BARE_PORT]
+    assert "grpc" not in yaml.safe_load(lab.ipv6_file().read_text())["services"]
+    # The lure's base, a non-root user, and packages by hash and from built wheels alone.
+    dockerfile = (ROOT / "lab" / "grpc" / "Dockerfile").read_text()
+    assert [line for line in dockerfile.splitlines() if line.startswith("FROM ")] == [
+        line for line in (ROOT / "lab" / "lure" / "Dockerfile").read_text().splitlines() if line.startswith("FROM ")]
+    assert "\nUSER 65534:65534\n" in dockerfile and 'ENTRYPOINT ["/opt/lab/server.py"]' in dockerfile
+    installs = [line for line in dockerfile.splitlines() if "pip install" in line]
+    assert installs == ["RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/lab/requirements.txt"]
+    # The lock holds the three packages of requirements.in at its versions, and the one more grpcio asks for, by hash.
+    lock = (ROOT / "lab" / "grpc" / "requirements.txt").read_text()
+    pinned = re.findall(r"^([a-z-]+==[0-9.]+) \\((?:\n    --hash=sha256:[0-9a-f]{64}(?: \\)?)+)$", lock, re.M)
+    names = [name for name, _ in pinned]
+    assert len(names) == len(re.findall(r"==", lock)) == 4
+    assert names[:3] == (ROOT / "lab" / "grpc" / "requirements.in").read_text().split() and names[3].startswith("typing-extensions==")
+    watched = yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text())["updates"]
+    assert [e for e in watched if e["package-ecosystem"] == "docker" and "/lab/grpc" in e.get("directories", [])] != []
+    assert [e for e in watched if e["package-ecosystem"] == "pip" and e.get("directory") == "/lab/grpc"] != []
+
+
+def _shown_type(message: dict, field: dict) -> dict:
+    """A field's type as the answer key writes it: a scalar's word, a full name after a dot, or a map's two types."""
+    def word(one: dict) -> str:
+        return one["type_name"] if one["type"] in ("TYPE_MESSAGE", "TYPE_ENUM") else one["type"].removeprefix("TYPE_").lower()
+
+    for nested in message.get("nested_type", []):
+        if nested.get("options", {}).get("map_entry") and field.get("type_name", "").endswith(f".{message['name']}.{nested['name']}"):
+            key, value = nested["field"]
+            return {"type": f"map<{word(key)},{word(value)}>", "repeated": False}
+    return {"type": word(field), "repeated": field["label"] == "LABEL_REPEATED"}
+
+
+def test_the_grpc_answer_key_matches_its_sources():
+    # lab/answers/grpc.yaml, version 1: a closed field set, each value tied to the one place it comes from. This holds the
+    # interface as data; it is no proof that grpcurl reads it so.
+    key, server = _grpc_key(), _grpc_server()
+    assert list(key) == ["version", "host", "other_name", "ports", "not_a_method", "services", "messages"] and key["version"] == 1
+    assert key["ports"] == {"clear": server.PORT, "bare": server.BARE_PORT, "https": server.HTTPS_PORT}
+    assert server.HTTPS_PORT == lab.HTTPS_PORT and server.HTTPS_DIR == lab.HTTPS_MOUNT
+    assert key["host"] == lab.HTTPS_SLOTS[server.SLOT] and key["other_name"] not in lab.HTTPS_SLOTS.values()
+    # None of the three is the port its scheme means when none is named.
+    assert not {80, 443} & set(key["ports"].values())
+    services = {f"{file['package']}.{service['name']}": {
+        m["name"]: {"input": m["input_type"][1:], "output": m["output_type"][1:],
+                    "client_streaming": m["client_streaming"], "server_streaming": m["server_streaming"]} for m in service["method"]}
+        for file in server.FILES.values() for service in file["service"]}
+    assert key["services"] == services and tuple(sorted(services)) == server.SERVICES
+    messages = {f"{file['package']}.{message['name']}": message for file in server.FILES.values() for message in file["message_type"]}
+    named = {method[end] for service in services.values() for method in service.values() for end in ("input", "output")}
+    assert key["messages"] == {name: {f["name"]: _shown_type(messages[name], f) for f in messages[name]["field"]} for name in named}
+    # One of everything the program reads: each kind of call, a map, a group, an enum, a one-of and a nested message.
+    calls = {(m["client_streaming"], m["server_streaming"]) for service in services.values() for m in service.values()}
+    assert calls == {(False, False), (False, True), (True, False), (True, True)}
+    types = {f["type"] for fields in key["messages"].values() for f in fields.values()}
+    assert {"group", "string", ".knight.lab.v1.Kind", ".knight.lab.v1.Item.Size"} <= types and any(t.startswith("map<") for t in types)
+    item = messages["knight.lab.v1.Item"]
+    assert [f["name"] for f in item["field"] if "oneof_index" in f] == ["shelf", "loan"] and item["oneof_decl"] == [{"name": "place"}]
+    # The comment ends a block comment and goes on as a method would; no service holds that method.
+    assert f"*/ rpc {key['not_a_method']}(" in server.COMMENT and not any(key["not_a_method"] in methods for methods in services.values())
+    [placed] = server.FILES["knight/lab/v1/shelf.proto"]["source_code_info"]["location"]
+    assert placed["path"] == [6, 0, 2, 1] and placed["leading_comments"] == server.COMMENT
+    assert server.FILES["knight/lab/v1/shelf.proto"]["service"][0]["method"][1]["name"] == "WatchItems"
+
+
+def test_the_grpc_server_answers_reflection_from_its_own_files_and_nothing_else():
+    server = _grpc_server()
+    past, shelf = "knight/lab/v1/past.proto", "knight/lab/v1/shelf.proto"
+    assert server.answer("list_services", "") == ("services", ["knight.lab.v1.Past", "knight.lab.v1.Shelf"])
+    assert server.answer("file_by_filename", past) == ("files", [past])
+    # A file goes out with the one it imports, so a reader has every type it names.
+    assert server.answer("file_by_filename", shelf) == ("files", [shelf, past])
+    for name in ("Shelf", "Shelf.GetItem", "Item", "Item.Size", "Item.PricesEntry", "Kind"):
+        assert server.answer("file_containing_symbol", f"knight.lab.v1.{name}") == ("files", [shelf, past]), name
+    for name in ("Past", "Past.ReadPast", "PastRecord", "PastRecord.Section"):
+        assert server.answer("file_containing_symbol", f"knight.lab.v1.{name}") == ("files", [past]), name
+    for kind, asked in (("file_containing_symbol", "knight.lab.v1.Shelf.Extra"), ("file_containing_symbol", ""), ("file_by_filename", "../server.py"),
+                        ("all_extension_numbers_of_type", "knight.lab.v1.Item"), ("file_containing_extension", ""), (None, "")):
+        assert server.answer(kind, asked) == ("error", ["not found"]), (kind, asked)
+    # Every type a field or a method names is one the files declare, or the descriptors would not build in any reader.
+    declared = {f".{name}" for file in server.FILES.values() for name in server.symbols(file)}
+    named = set(re.findall(r"'type_name': '([^']+)'|'(?:in|out)put_type': '([^']+)'", repr(server.FILES)))
+    assert named and {a or b for a, b in named} <= declared
+
+
+def test_the_grpc_server_reads_its_own_pair_when_the_volume_holds_one(tmp_path, monkeypatch):
+    server = _grpc_server()
+    monkeypatch.setattr(server, "HTTPS_DIR", str(tmp_path))
+    assert server.pair() is None
+    _, pairs = lab.make_https_pairs()
+    _lure_server().make_slots(str(tmp_path))
+    # An empty folder, as a start without --https leaves it, is no pair.
+    assert server.pair() is None
+    _lure_server().write_pairs(json.dumps({s: p.decode("ascii") for s, p in pairs.items()}).encode(), str(tmp_path))
+    held = server.pair()
+    assert held is not None and _pem_blocks(held[0]) == [b"PRIVATE KEY"] and _pem_blocks(held[1]) == [b"CERTIFICATE"]
+    assert b"".join(sorted(held)) == b"".join(sorted(((tmp_path / "grpc" / n).read_bytes()) for n in ("key.pem", "cert.pem")))

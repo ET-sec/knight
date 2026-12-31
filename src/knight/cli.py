@@ -5097,7 +5097,7 @@ def _lab_up(args: argparse.Namespace) -> int:
         # D-new 11: the other services are compose builds from lab/lure, and knight-net builds no image.
         asked = [name for name, on in (("injection", args.injection), ("verify", args.verify), ("ai", args.ai), ("mcp", args.mcp),
                                        ("tls", args.tls), ("agents", args.agents), ("oast", args.oast), ("https", args.https), ("api", args.api),
-                                       ("staging", args.staging)) if on]
+                                       ("staging", args.staging), ("grpc", args.grpc)) if on]
         if asked:
             raise lab.LabError(f"knight lab up --net starts Juice Shop alone; the {' and '.join(asked)} services are built by compose, and no image is built on knight-net")
         net = lab.net_daemon()
@@ -5109,7 +5109,7 @@ def _lab_up(args: argparse.Namespace) -> int:
             print(f"the lab carries IPv4 only: {t(ipv4_only)}")
         return 0
     ipv4_only = lab.up(injection=args.injection, verify=args.verify, ai=args.ai, mcp=args.mcp, tls=args.tls, agents=args.agents, oast=args.oast,
-                       https=args.https, api=args.api, staging=args.staging)
+                       https=args.https, api=args.api, staging=args.staging, grpc=args.grpc)
     print(f"lab is up: juice-shop.lab.test:3000 on the {lab.NETWORK} network (internal, no internet)")
     if ipv4_only is not None:
         print(f"the lab carries IPv4 only: {t(ipv4_only)}")
@@ -5125,7 +5125,7 @@ def _lab_up(args: argparse.Namespace) -> int:
         print(f"tls service up: {lab.TLS_HOST}:{lab.TLS_PORT}, the egress proxy's lab responder, under a lab certificate made "
               "at this start that no lane trusts")
     if args.https:
-        print(f"https up: port {lab.HTTPS_PORT} beside each mcp or ai service started, and beside the staging edge's, and {lab.TLSBAD_HOST} on "
+        print(f"https up: port {lab.HTTPS_PORT} beside each mcp, ai or grpc service started, and beside the staging edge's, and {lab.TLSBAD_HOST} on "
               f"{', '.join(str(p) for p in lab.TLSBAD_PORTS.values())}, under leaves of a lab authority made at this start, "
               "whose key is gone and which no production image trusts")
     if args.agents:
@@ -5141,6 +5141,9 @@ def _lab_up(args: argparse.Namespace) -> int:
               "that are never targets, with planted request smuggling and cache weaknesses (lab/answers/staging.yaml)"
               + (f"; over https the weak edge on {lab.EDGE_PORTS['edge']}, and on {lab.EDGE_PORTS['edge-name']} and {lab.EDGE_PORTS['edge-untrusted']} "
                  "under a certificate for another name and one of a foreign authority" if args.https else ""))
+    if args.grpc:
+        print("grpc service up: grpc.lab.test:50051, a gRPC server that lists its interface over server reflection and serves none of it, "
+              "and grpc.lab.test:50052, the same server with no reflection (lab/answers/grpc.yaml)")
     return 0
 
 
@@ -5370,11 +5373,12 @@ def _lab_up_parser(lab_sub: argparse._SubParsersAction[argparse.ArgumentParser])
     lab_up.add_argument("--verify", action="store_true", help="also start the verifier's flip service, flip.lab.test (lab/lure/README.md)")
     lab_up.add_argument("--ai", action="store_true", help="also start the ai lane's scripted assistant, assistant.lab.test, and its canary listener, canary.lab.test (lab/assistant/server.py)")
     lab_up.add_argument("--mcp", action="store_true", help="also start the mcp lane's hostile server, ledgerline.lab.test, with its poisoned description and rug pull (lab/ledgerline/server.py)")
-    lab_up.add_argument("--https", action="store_true", help=f"also serve https on port {lab.HTTPS_PORT} beside each mcp or ai service and the staging edge, when started, and tlsbad.lab.test's four fail-closed cases, under leaves of a lab authority made at this start (lab/lure/README.md)")
+    lab_up.add_argument("--https", action="store_true", help=f"also serve https on port {lab.HTTPS_PORT} beside each mcp, ai or grpc service and the staging edge, when started, and tlsbad.lab.test's four fail-closed cases, under leaves of a lab authority made at this start (lab/lure/README.md)")
     lab_up.add_argument("--tls", action="store_true", help="also start the egress proxy's TLS responder, tls.lab.test:443, under a lab certificate made at this start (lab/lure/README.md)")
     lab_up.add_argument("--agents", action="store_true", help="also start the scout lane's static agent platform responders, n8n.lab.test and five more (lab/agents/server.py)")
     lab_up.add_argument("--api", action="store_true", help="also start apishop.lab.test, the practice API ZAP's API scan reads lab/definitions for (lab/answers/api.yaml)")
     lab_up.add_argument("--staging", action="store_true", help="also start edge.lab.test, a front end with planted request smuggling and cache weaknesses, and the cache and origin behind it (lab/answers/staging.yaml)")
+    lab_up.add_argument("--grpc", action="store_true", help="also start grpc.lab.test, a gRPC server that lists its interface over server reflection and serves none of it (lab/answers/grpc.yaml)")
     lab_up.add_argument("--oast", action="store_true", help="also start Knight's callback listener, knight-oast.lab.test, and the blind fixture that calls back to it, beacon.lab.test (lab/oast/README.md)")
     lab_up.add_argument("--net", action="store_true", help="start Juice Shop alone inside knight-net, from the same compose file, with plain docker commands")
     lab_up.set_defaults(func=_lab_up)

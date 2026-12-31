@@ -486,6 +486,74 @@ def test_staging_profile_removes_the_staging_services_when_the_body_fails_and_wh
         pass
 
 
+# --- the grpc profile removes its own services ------------------------------------------------------
+# main's pinned down line leaves grpc out as it leaves staging out, so the live test that starts the grpc profile removes
+# the gRPC server itself, through livelab.grpc_profile, by the staging profile's rules above. Each test below failed before
+# livelab.grpc_profile existed.
+# The calls that may name the grpc profile in lab.up: livelab's own, and a unit test that runs it against a stand-in.
+GRPC_STARTERS = {
+    "livelab.py::grpc_profile",
+    "test_lab.py::test_the_grpc_profile_is_started_by_its_own_flag_and_named_by_down_and_status",
+}
+
+
+def _starts_grpc(node: ast.AST) -> bool:
+    """Whether `node` is a call of lab.up that names the grpc profile with anything but a literal False."""
+    return (isinstance(node, ast.Call) and ast.unparse(node.func) == "lab.up"
+            and any(k.arg == "grpc" and not (isinstance(k.value, ast.Constant) and k.value.value is False) for k in node.keywords))
+
+
+def test_only_livelab_starts_the_grpc_profile():
+    found = set()
+    for path in sorted(TESTS.rglob("*.py")):
+        tree = ast.parse(path.read_text())
+        for function in ast.walk(tree):
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(_starts_grpc(n) for n in ast.walk(function)):
+                found.add(f"{path.relative_to(TESTS).as_posix()}::{function.name}")
+        if any(_starts_grpc(n) for n in ast.walk(ast.Module(body=[n for n in tree.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))], type_ignores=[]))):
+            found.add(f"{path.relative_to(TESTS).as_posix()}::<module>")
+    assert found == GRPC_STARTERS
+
+
+def test_grpc_profile_removes_the_grpc_services_when_the_body_fails_and_when_the_lab_does_not_come_up(monkeypatch):
+    from knight import lab
+
+    asked: list[object] = []
+
+    def docker(*args: str, daemon: object = None, **options: object) -> types.SimpleNamespace:
+        asked.append(args)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def up(**profiles: bool) -> None:
+        asked.append(("up", profiles))
+
+    monkeypatch.setattr(lab, "up", up)
+    monkeypatch.setattr(livelab, "docker", docker)
+    services = ["grpc"]
+    assert livelab.profile_services(lab.GRPC) == services
+    removed = ("compose", "-p", lab.PROJECT, "-f", str(lab.compose_file()), "--profile", lab.GRPC,
+               "rm", "--stop", "--force", *services)
+    for profiles in ({}, {"injection": True}):
+        asked.clear()
+        with pytest.raises(BodyFailed), livelab.grpc_profile(**profiles):
+            raise BodyFailed("forced in the middle of the test")
+        assert asked == [("up", {**profiles, "grpc": True}), removed], profiles
+
+    def failed_up(**profiles: bool) -> None:
+        asked.append(("up", profiles))
+        raise lab.LabError("lab did not become healthy")
+
+    monkeypatch.setattr(lab, "up", failed_up)
+    asked.clear()
+    with pytest.raises(lab.LabError), livelab.grpc_profile():
+        pass
+    assert asked == [("up", {"grpc": True}), removed]
+    monkeypatch.setattr(lab, "up", up)
+    monkeypatch.setattr(livelab, "docker", lambda *a, **o: types.SimpleNamespace(returncode=1, stdout="", stderr="no such service"))
+    with pytest.raises(AssertionError, match="the grpc services were not removed: no such service"), livelab.grpc_profile():
+        pass
+
+
 # --- the mcp profile removes its own services -----------------------
 # main's pinned down line leaves mcp out as it leaves ai out, so a live test that starts the mcp profile removes its
 # services itself, through livelab.mcp_profile, by the ai profile's rules above. Each test below failed before
@@ -751,7 +819,7 @@ def test_an_install_that_fails_or_leaves_a_tool_out_fails_every_live_test_that_a
 
     monkeypatch.setattr(cli, "main", main)
     for _ in range(2):
-        with pytest.raises(pytest.fail.Exception, match=rf"exited {code} and left \['ffuf', 'garak', 'mcp-scan', 'naabu', 'nmap', 'nuclei', 'playwright', 'proxy', 'pyrit', 'scrapling', 'smugglex', 'stealth', 'subfinder', 'web-cache-vulnerability-scanner', 'zap'\]"
+        with pytest.raises(pytest.fail.Exception, match=rf"exited {code} and left \['ffuf', 'garak', 'grpcurl', 'mcp-scan', 'naabu', 'nmap', 'nuclei', 'playwright', 'proxy', 'pyrit', 'scrapling', 'smugglex', 'stealth', 'subfinder', 'web-cache-vulnerability-scanner', 'zap'\]"
                                                         r" out of the manifest:\nthe install said this"):
             livelab.installed_tools(tmp_path_factory)
     assert len(calls) == 1 and calls[0][:3] == ["tools", "install", "--accept-lock"]

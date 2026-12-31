@@ -69,6 +69,7 @@ def _checker(tmp_path, monkeypatch, dirs):
     (tmp_path / "containers/param-finder").mkdir(parents=True)
     (tmp_path / "containers/subfinder").mkdir(parents=True)
     (tmp_path / "containers/ffuf").mkdir(parents=True)
+    (tmp_path / "containers/grpcurl").mkdir(parents=True)
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, ".")
     spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")

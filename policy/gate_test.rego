@@ -497,6 +497,43 @@ test_api_map_stays_in_the_web_lane if not allowed(object.union(api_map, {"lane":
 
 test_api_map_needs_its_one_port if not allowed(object.remove(api_map, ["egress_port"]))
 
+# The gRPC listing on its real catalog row: its one profile is recon in the web lane on one port.
+grpcurl := object.union(recon, {"lane": "web", "tool": "grpcurl", "profile": "list", "egress_port": 50051})
+
+test_grpcurl_is_one_recon_profile_on_one_port if {
+	data.catalog.tools.grpcurl.profiles == {"list": "recon"}
+	data.catalog.tools.grpcurl.single_port == ["list"]
+	data.catalog.tools.grpcurl.lanes == ["web"]
+}
+
+test_grpcurl_list_runs_on_its_current_row if {
+	data.catalog.tools.grpcurl.status == "current"
+	allowed(grpcurl)
+}
+
+# A row that is no longer current is refused again: the status alone switches the tool.
+test_grpcurl_is_refused_once_its_row_is_proposed if {
+	row := object.union(data.catalog.tools.grpcurl, {"status": "proposed"})
+	not gate.allow with input as grpcurl
+		with data.scope as scope
+		with time.now_ns as noon
+		with data.catalog.tools as object.union(data.catalog.tools, {"grpcurl": row})
+}
+
+test_grpcurl_needs_its_profile if not allowed(object.remove(grpcurl, ["profile"]))
+
+test_grpcurl_has_no_profile_that_calls_a_method if {
+	not allowed(object.union(grpcurl, {"profile": "call"}))
+	not allowed(object.union(grpcurl, {"profile": "invoke"}))
+}
+
+test_grpcurl_stays_in_the_web_lane if {
+	not allowed(object.union(grpcurl, {"lane": "scout"}))
+	not allowed(object.union(grpcurl, {"lane": "ai"}))
+}
+
+test_grpcurl_needs_its_one_port if not allowed(object.remove(grpcurl, ["egress_port"]))
+
 test_caller_cannot_set_class if not allowed(object.union(zap, {"profile": "active", "class": "scan"}))
 
 # --- standing approvals ----------------------------------------------------

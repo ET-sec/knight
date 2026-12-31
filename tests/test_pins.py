@@ -608,24 +608,24 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
     # scripts; the workflow guard's; the browser; the crawler; the dev requirements in each of the milestone Windows workflow's
     # two jobs, x64 and arm64; garak's two, its build backend and then its requirements; Snyk
     # Agent Scan's one; and PyRIT's two, its build backend and then its requirements;
-    # the recording relay's one, h11 alone; and the disguised crawl's one,
-    # its hashed wheels; and re-identify's one, LIEF alone.
+    # the recording relay's one, h11 alone; the disguised crawl's one,
+    # its hashed wheels; and re-identify's one, LIEF alone; and the practice lab's gRPC server's one.
     assert sorted({i.file for i in installs}) == [".github/workflows/ci.yml", ".github/workflows/image-arch.yml",
                                                   ".github/workflows/milestone-macos.yml",
                                                   ".github/workflows/milestone-windows.yml",
                                                   ".github/workflows/tool-freshness.yml",
                                                   ".github/workflows/workflow-guard.yml", "containers/agent-scan/Dockerfile",
                                                   "containers/browser-signin/Dockerfile", "containers/browser/Dockerfile", "containers/crawler/Dockerfile", "containers/garak/Dockerfile",
-                                                  "containers/pyrit/Dockerfile", "containers/re-identify/Dockerfile", "containers/stealth/Dockerfile", "sandbox/proxy/Dockerfile"]
+                                                  "containers/pyrit/Dockerfile", "containers/re-identify/Dockerfile", "containers/stealth/Dockerfile", "lab/grpc/Dockerfile", "sandbox/proxy/Dockerfile"]
     # Twenty-seven: the fourth unit shard brought two, and PyRIT two. Thirty since
     # the fourth lab job, lab-4, brought one, thirty-one with the browser's one,
     # and thirty-two since the fifth lab job, lab-5, brought one,
     # thirty-three with the recording relay's one, thirty-four with the disguised crawl's one,
     # thirty-five with the signed-in browser's one, the browser's own over again, thirty-six with the sixth lab job's one,
-    # and thirty-eight with the milestone macOS workflow's two, the dev requirements and the Semgrep environment;
+    # thirty-eight with the milestone macOS workflow's two, the dev requirements and the Semgrep environment;
     # thirty-nine with re-identify's one, LIEF alone, and forty-one with the freshness workflow's arm64 check, whose two are the
-    # check job's; and forty-two with the seventh lab job's one.
-    assert len(installs) == 42
+    # check job's; forty-two with the seventh lab job's one, and forty-three with the one of the practice lab's gRPC server.
+    assert len(installs) == 43
 
 
 def apk(root, rel, text):

@@ -659,8 +659,12 @@ PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
 # their builds are not three more of lab-2's. The disguised crawl's image
 # is built on the same Playwright base and cleaned word for word as containers/browser/, so it is probed there too.
 LAB_5_IMAGES = ("browser", "browser-signin", "stealth")
+# The Python images of proposed tools the install refuses until the maintainer agrees (supply.PROPOSED_AGREED), of which
+# there is none today: no job holds such an image, so the live probe would leave it out, and the test below fails once one
+# may be installed and is still named here.
+NOT_INSTALLABLE: tuple[str, ...] = ()
 # The images whose cleanup compiles the standard library first (the lab's ten do not).
-COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "ffuf", "garak", "graphql-cop", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder",
+COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "ffuf", "garak", "graphql-cop", "grpcurl", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder",
             "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "sqlmap", "wcvs"}
 
 
@@ -695,7 +699,7 @@ def python_image(name: str) -> str:
     third-party ones (images.ensure), Knight's own by images.ready, and the lab's by the lab's compose file, as the lab job builds
     them (Q-B), under compose's own tags. The recording relay's image (proxy) is the install's too, as
     run.relay_image readies it (17B; kept-in-step.md's new image row)."""
-    if name in ("agent-scan", "crawler", "ffuf", "garak", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "wcvs"):
+    if name in ("agent-scan", "crawler", "ffuf", "garak", "nuclei", "grpcurl", "proxy", "pyrit", "re-identify", "smugglex", "wcvs"):
         return images.ensure(name, daemon=daemons.lanes())
     if name in ("agent-probe", "api-map", "broker", "canary", "confirm", "egress", "mcp-call", "mcpfuzz", "oast", "osint", "param-finder", "replay", "signin"):
         return images.ready(name, daemon=daemons.lanes())
@@ -712,8 +716,9 @@ def python_image(name: str) -> str:
                     "lab/agents": ("n8n", "knight-lab-agents:local"),
                     "lab/apishop": ("apishop", "knight-lab-apishop:local"),
                     "lab/oast": ("oast-listener", "knight-lab-oast:local"),
-                    "lab/staging": ("origin", "knight-lab-staging:local")}[name]
-    built = lab._compose("build", service, profiles=("injection", "crash", "ai", "mcp", "agents", "oast", "api", "accounts", "staging"))
+                    "lab/staging": ("origin", "knight-lab-staging:local"),
+                    "lab/grpc": ("grpc", "knight-lab-grpc:local")}[name]
+    built = lab._compose("build", service, profiles=("injection", "crash", "ai", "mcp", "agents", "oast", "api", "accounts", "staging", "grpc"))
     assert built.returncode == 0, built.stderr[-1500:]
     return tag
 
@@ -732,10 +737,13 @@ def test_every_python_image_the_live_probe_builds_has_a_road_and_its_compiled_se
     roads = {name: python_image(name) for name in PYTHON_IMAGES if name not in LAB_5_IMAGES}
     assert roads["proxy"] == "knight-proxy:installed" and roads["lab/botcheck"] == "knight-lab-botcheck:built" and all(roads.values())
     assert COMPILED == test_check_python_cleanup.COMPILED
+    catalog = supply._catalog_tools(ROOT)
+    rows = {row.tool: row for row in supply.trust_rows(ROOT)}
+    assert [name for name in PYTHON_IMAGES if name in rows and supply.refusal(rows[name], catalog) is not None] == list(NOT_INSTALLABLE)
 
 
 @live
-@pytest.mark.parametrize("name", [n for n in PYTHON_IMAGES if n not in LAB_5_IMAGES])
+@pytest.mark.parametrize("name", [n for n in PYTHON_IMAGES if n not in LAB_5_IMAGES + NOT_INSTALLABLE])
 def test_each_built_python_image_has_no_shell_no_pip_no_ensurepip_and_no_pip_wheel(name):
     # Failed before its change: ensurepip and its bundled pip-25.0.1 wheel were left in every image.
     if supply.not_for_here(tools.catalog().get(name)):

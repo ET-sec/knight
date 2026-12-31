@@ -8773,6 +8773,178 @@ def rea_pieces_check(records: list[dict[str, Any]], artifact_sha256: Any, begin:
         raise ParseError(f"{REA}: the output does not begin where the call asked it to")
 
 
+# --- grpcurl_list_v1: what a gRPC server says of itself over reflection ---------------------------------------------
+# Knight's program containers/grpcurl/describe.py runs grpcurl's list and describe and prints one JSON document
+# (knight_grpc). Every name in it is the server's own text, so each is held to the protobuf name grammar here again,
+# and every count to the program's caps; tests/test_grpcurl.py holds the two files to the same words, caps and grammar.
+GRPC = "the gRPC listing"
+GRPC_MAX_INPUT = 16 * 1024 * 1024
+GRPC_REFLECTION = ("offered", "absent", "refused")
+# Whether the server's certificate was held to the target's name: checked for https, none for http, which has none.
+GRPC_CERTIFICATES = ("checked", "none")
+GRPC_CUTS = ("bytes", "fields", "messages", "methods", "seconds", "services")
+GRPC_STATES = ("read", "failed", "unread", "not_asked")
+GRPC_KINDS = ("reflection", "service", "message")
+GRPC_MAX_SERVICES = 100
+GRPC_MAX_METHODS = 200  # of one service
+GRPC_MAX_MESSAGES = 300
+GRPC_MAX_FIELDS = 300  # of one message
+GRPC_NAME_MAX = 512
+# The longest type: map<, a scalar's word, a comma, a dot, a name and >.
+GRPC_TYPE_MAX = GRPC_NAME_MAX + 15
+GRPC_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+GRPC_SCALARS = frozenset(("double", "float", "int32", "int64", "uint32", "uint64", "sint32", "sint64", "fixed32", "fixed64",
+                          "sfixed32", "sfixed64", "bool", "string", "bytes"))
+
+
+def _grpc_keys(value: Any, keys: set[str], what: str) -> dict[str, Any]:
+    if type(value) is not dict or set(value) != keys:
+        raise ParseError(f"{GRPC}: {what} does not hold exactly the keys Knight's program writes")
+    return value
+
+
+def _grpc_list(value: Any, most: int, what: str) -> list[Any]:
+    if type(value) is not list or len(value) > most:
+        raise ParseError(f"{GRPC}: {what} are not a list of at most {most}")
+    return value
+
+
+def _grpc_word(value: Any, words: tuple[str, ...], what: str) -> str:
+    if type(value) is not str or value not in words:
+        raise ParseError(f"{GRPC}: {what} is not a word Knight's program writes")
+    return value
+
+
+def _grpc_name(value: Any, what: str, *, one_part: bool = False) -> str:
+    if type(value) is not str or len(value) > GRPC_NAME_MAX or not GRPC_NAME.fullmatch(value) or (one_part and "." in value):
+        raise ParseError(f"{GRPC}: {what} is not a protobuf name")
+    return value
+
+
+def _grpc_flag(value: Any, what: str) -> bool:
+    if type(value) is not bool:
+        raise ParseError(f"{GRPC}: {what} is not true or false")
+    return value
+
+
+def _grpc_type(value: Any) -> str:
+    """A field's type: a scalar's word, group, a full name after a dot, or a map of a scalar to a scalar or a full name."""
+    words = "a field's type"
+    if type(value) is not str:
+        raise ParseError(f"{GRPC}: {words} is not text")
+    inner = value
+    if value.startswith("map<") and value.endswith(">"):
+        key, comma, inner = value[4:-1].partition(",")
+        if not comma or key not in GRPC_SCALARS:
+            raise ParseError(f"{GRPC}: {words} is a map whose key is no scalar")
+    elif value == "group":
+        return value
+    if inner not in GRPC_SCALARS:
+        if not inner.startswith("."):
+            raise ParseError(f"{GRPC}: {words} is no scalar, no map and no full name")
+        _grpc_name(inner[1:], words)
+    return value
+
+
+def _grpc_method(value: Any) -> dict[str, Any]:
+    value = _grpc_keys(value, {"name", "input", "output", "client_streaming", "server_streaming"}, "a method")
+    return {
+        "name": _grpc_name(value["name"], "a method's name", one_part=True),
+        "input": _grpc_name(value["input"], "a method's input type"),
+        "output": _grpc_name(value["output"], "a method's output type"),
+        "client_streaming": _grpc_flag(value["client_streaming"], "a method's client_streaming"),
+        "server_streaming": _grpc_flag(value["server_streaming"], "a method's server_streaming"),
+    }
+
+
+def _grpc_field(value: Any) -> dict[str, Any]:
+    value = _grpc_keys(value, {"name", "type", "repeated"}, "a field")
+    return {
+        "name": _grpc_name(value["name"], "a field's name", one_part=True),
+        "type": _grpc_type(value["type"]),
+        "repeated": _grpc_flag(value["repeated"], "a field's repeated"),
+    }
+
+
+def _grpc_state(value: dict[str, Any], held: list[dict[str, Any]], cut: list[str], what: str) -> str:
+    state = _grpc_word(value["state"], GRPC_STATES, f"{what}'s state")
+    if state != "read" and held:
+        raise ParseError(f"{GRPC}: {what} that was not read holds entries")
+    if state == "not_asked" and not {"bytes", "seconds"} & set(cut):
+        raise ParseError(f"{GRPC}: {what} was not asked for, and cut names no byte cap and no deadline")
+    if len({entry["name"] for entry in held}) != len(held):
+        raise ParseError(f"{GRPC}: {what} holds one name twice")
+    return state
+
+
+def _grpc_service(value: Any, cut: list[str]) -> dict[str, Any]:
+    value = _grpc_keys(value, {"name", "state", "methods"}, "a service")
+    methods = [_grpc_method(entry) for entry in _grpc_list(value["methods"], GRPC_MAX_METHODS, "a service's methods")]
+    return {"name": _grpc_name(value["name"], "a service's name"), "state": _grpc_state(value, methods, cut, "a service"), "methods": methods}
+
+
+def _grpc_message(value: Any, cut: list[str]) -> dict[str, Any]:
+    value = _grpc_keys(value, {"name", "state", "fields"}, "a message")
+    fields = [_grpc_field(entry) for entry in _grpc_list(value["fields"], GRPC_MAX_FIELDS, "a message's fields")]
+    state = _grpc_state(value, fields, cut, "a message")
+    return {"name": _grpc_name(value["name"], "a message's name"), "state": state, "fields": fields}
+
+
+def _grpc_record(kind: str, **keys: Any) -> dict[str, Any]:
+    """One record: every key always there, None where it belongs to another kind."""
+    empty = dict.fromkeys(("reflection", "certificate", "calls", "cut", "services", "messages", "name", "state", "methods", "fields"))
+    return {"record": kind, **empty, **keys}
+
+
+def grpcurl_list_v1(data: bytes) -> list[dict[str, Any]]:
+    """What a gRPC server says of itself over reflection: first one record of the run, with the server's answer to the
+    question for reflection (offered, absent or refused), whether its certificate was checked, how many grpcurl
+    processes ran, what a cap or the deadline cut and the counts; then one record for each service with its methods, and
+    one for each message type a method names with its fields, in the document's order.
+
+    Refused whole: an empty document, one over GRPC_MAX_INPUT bytes, one with a byte order mark or that is not UTF-8 or
+    not one JSON object, a key repeated, added or missing at any level, a list over its cap, a name off the protobuf
+    name grammar or over GRPC_NAME_MAX characters, a type or a word the program does not write, a name given twice in
+    one list, a service or a message of a server that offers no reflection, one that was not read and holds entries, a
+    count of processes that disagrees with the names asked for, and messages that are not exactly the ones the methods
+    name. A refusal names a key, never a value. The names are the server's own text, held to the grammar; its
+    comments and its options are not in the document.
+    """
+    if not data:
+        raise ParseError(f"{GRPC} is empty")
+    if len(data) > GRPC_MAX_INPUT:
+        raise ParseError(f"{GRPC} is larger than {GRPC_MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{GRPC} starts with a byte order mark")
+    doc = _grpc_keys(loads(utf8(data, GRPC), GRPC, unique_keys=True),
+                     {"knight_grpc", "reflection", "certificate", "calls", "cut", "services", "messages"}, "the document")
+    if type(doc["knight_grpc"]) is not int or doc["knight_grpc"] != 1:
+        raise ParseError(f"{GRPC} is not a document of form 1")
+    reflection = _grpc_word(doc["reflection"], GRPC_REFLECTION, "reflection")
+    certificate = _grpc_word(doc["certificate"], GRPC_CERTIFICATES, "certificate")
+    cut = [_grpc_word(word, GRPC_CUTS, "a word of cut") for word in _grpc_list(doc["cut"], len(GRPC_CUTS), "the words of cut")]
+    if cut != sorted(set(cut)):
+        raise ParseError(f"{GRPC}: the words of cut are not in order, each once")
+    services = [_grpc_service(entry, cut) for entry in _grpc_list(doc["services"], GRPC_MAX_SERVICES, "the services")]
+    messages = [_grpc_message(entry, cut) for entry in _grpc_list(doc["messages"], GRPC_MAX_MESSAGES, "the messages")]
+    if reflection != "offered" and (cut or services or messages):
+        raise ParseError(f"{GRPC} names a service, a message or a cut of a server that offers no reflection")
+    if len({service["name"] for service in services}) != len(services):
+        raise ParseError(f"{GRPC} names a service twice")
+    # The program asks for the types the methods name, each once and in order, up to its cap.
+    wanted = list(dict.fromkeys(method[side] for service in services for method in service["methods"] for side in ("input", "output")))
+    if [message["name"] for message in messages] != wanted[:GRPC_MAX_MESSAGES] or ("messages" in cut) != (len(wanted) > GRPC_MAX_MESSAGES):
+        raise ParseError(f"{GRPC}: the messages are not the ones the methods name")
+    # One grpcurl process for the list, and one for each name that was asked for.
+    calls = 1 + sum(entry["state"] != "not_asked" for entry in (*services, *messages))
+    if type(doc["calls"]) is not int or doc["calls"] != calls:
+        raise ParseError(f"{GRPC}: calls is not one for the list and one for each name asked for")
+    return [_grpc_record("reflection", reflection=reflection, certificate=certificate, calls=calls, cut=cut, services=len(services),
+                         messages=len(messages)),
+            *(_grpc_record("service", **service) for service in services),
+            *(_grpc_record("message", **message) for message in messages)]
+
+
 PARSERS = {
     "nmap_xml_v1": nmap_xml_v1,
     "scrapling_crawl_v1": scrapling_crawl_v1,
@@ -8814,6 +8986,7 @@ PARSERS = {
     "rea_evidence_v1": rea_evidence_v1,
     "rea_pieces_v1": rea_pieces_v1,
     "kept_output_v1": kept_output_v1,
+    "grpcurl_list_v1": grpcurl_list_v1,
 }
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
 # `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, probes hold
@@ -8854,6 +9027,7 @@ PARSERS = {
 # re_pieces hold the line of the same driver on the files REA took out of a package: counts, closed words, and the SHA-256 and size of
 # each file handed back, never a name out of the package; run.ARTIFACT_FIELDS files it likewise, and artifacts.take reads it.
 # kept_output holds the size of an output Knight has no reader for, and whether it is text, and nothing out of it.
+# grpc_api holds what a gRPC server says of itself over reflection: whether it offers it, its services with their methods and the message types those name, by name alone.
 RECORD_FIELD = {
     "nmap_xml_v1": "assets",
     "scrapling_crawl_v1": "pages",
@@ -8895,6 +9069,7 @@ RECORD_FIELD = {
     "rea_evidence_v1": "re_overviews",
     "rea_pieces_v1": "re_pieces",
     "kept_output_v1": "kept_output",
+    "grpcurl_list_v1": "grpc_api",
 }
 
 

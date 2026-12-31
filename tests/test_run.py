@@ -3708,10 +3708,11 @@ def test_the_routed_fields_still_land_where_they_did(verified, home, monkeypatch
     # upgrades arm. The confirm_results arm (plan commits 19 and 20 of the brief plan) runs with its real parser in
     # test_an_obtained_value_reaches_the_confirm_tool_on_its_standard_input_alone. The api_endpoints arm
     # runs in test_every_routed_field_has_a_branch_of_its_own; no profile names its parser here.
-    # Exchanges in test_a_browse_call_files_its_exchanges_on_the_origin_in_the_record below.
+    # Exchanges in test_a_browse_call_files_its_exchanges_on_the_origin_in_the_record below, and the grpc_api arm in
+    # test_what_a_grpc_server_says_of_itself_lands_in_a_field_of_its_own.
     assert run.ROUTED_FIELDS == ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms",
                                  "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints",
-                                 "exchanges", "web_checks", "disguised_pages", "workflows", "workflow_variants", "nuclei_matches",
+                                 "exchanges", "web_checks", "grpc_api", "disguised_pages", "workflows", "workflow_variants", "nuclei_matches",
                                  "re_identities", "re_functions", "re_overviews", "re_pieces")
     # The re_identities arm (2.5's arm) runs with its real parser in tests/test_artifact.py
     # test_a_re_identify_record_is_filed_in_its_own_field_under_the_artifact, and the re_functions arm (3.3's arm) in
@@ -4159,6 +4160,18 @@ def test_the_word_list_is_asked_of_the_param_finders_records_alone(verified, hom
     monkeypatch.setattr(run.tools, "param_names", lambda root=None: frozenset())
     _parsed_by(monkeypatch, parser, stdout())
     assert _kept_only(run.execute(dict(ZAP_SCAN), verified[0], verified[2]), "web_checks")["web_checks"]
+
+
+def test_what_a_grpc_server_says_of_itself_lands_in_a_field_of_its_own(verified, home, monkeypatch):
+    # Failed before the field had its arm: the records reached no field. The ZAP profile stands in (_parsed_by). A record
+    # names no address, only what the server calls its services and messages, so nothing else is held to the call here.
+    stdout = (ROOT / "tests" / "fixtures" / "grpcurl" / "made-up.json").read_bytes()
+    _parsed_by(monkeypatch, "grpcurl_list_v1", stdout)
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    record = _kept_only(result, "grpc_api")
+    assert result.grpc_api == [{"target": "juice-shop.lab.test", **r} for r in parse.grpcurl_list_v1(stdout)]
+    assert [(r["record"], r["name"]) for r in record["grpc_api"]] == [
+        ("reflection", None), ("service", "lab.v1.Shop"), ("message", "lab.v1.Order"), ("message", "lab.v1.Receipt")]
 
 
 # A web scan's wrapper checks the target's certificate itself, and says how far a run the clock stopped came.

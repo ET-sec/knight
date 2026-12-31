@@ -61,6 +61,7 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
         "rea_evidence_v1": "re_overviews",
         "rea_pieces_v1": "re_pieces",
         "kept_output_v1": "kept_output",
+        "grpcurl_list_v1": "grpc_api",
     }
     entries = parsers.REGISTRY.items()
     assert all(e.kind in ("tool", "osint", "sensor") and e.name == n for n, e in entries)
@@ -468,6 +469,9 @@ OUTPUTS = {
     # What the parameter finder printed for a made-up page that honours four names and for one that honours none
     # (tests/fixtures/param_finder/): each key a page's record leaves empty is seen both ways.
     "param_finder_v1": [(FIXTURES / "param_finder" / f"{name}.json").read_bytes() for name in ("found", "clean")],
+    # The document Knight's gRPC listing program prints, made from hand-written text in the form grpcurl 1.9.4's source
+    # gives it and not recorded from a run: its three kinds of record set every key and leave every key empty.
+    "grpcurl_list_v1": [(FIXTURES / "grpcurl" / "made-up.json").read_bytes()],
     # Built by hand as signin.py --seed prints them: a seeded read whole, one whose write
     # timed out (the canary's hash kept, no write status, no rounds), and one refused before any connection.
     "seed_v1": [
@@ -621,6 +625,7 @@ def test_parse_record_field_still_reads_the_same_table():
         "rea_evidence_v1": "re_overviews",
         "rea_pieces_v1": "re_pieces",
         "kept_output_v1": "kept_output",
+        "grpcurl_list_v1": "grpc_api",
     }
 
 
@@ -707,7 +712,7 @@ def test_an_osint_facts_call_refuses_a_tool_parser_and_the_sensor_parser_by_its_
 # then playwright_har_v1, then zap_websocket_v1, then agent_scan_inspect_v1, then falco_json_v1, then sqlmap_json_v1 and
 # ffuf_json_v1, and agent_platform_v1, then canary_plant_v1, then pyrit_attack_v1, then signin_v1, then confirm_v1, then api_map_v1,
 # then smugglex_json_v1, then wcvs_json_v1, then re_identify_v1, then ghidra_json_v1, then
-# rea_evidence_v1, then rea_pieces_v1, then subfinder_jsonl_v1, then ffuf_guess_v1.
+# rea_evidence_v1, then rea_pieces_v1, then subfinder_jsonl_v1, then ffuf_guess_v1, then grpcurl_list_v1.
 
 # The parsers with a family so far, each with the file under tests/injection/corpus/ it names.
 FAMILIES = {
@@ -757,6 +762,7 @@ FAMILIES = {
     "rea_evidence_v1": "rea",
     "rea_pieces_v1": "rea_pieces",
     "kept_output_v1": "banners",
+    "grpcurl_list_v1": "grpc",
 }
 
 

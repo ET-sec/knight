@@ -478,7 +478,7 @@ UNCOUNTED = {("mcp", "mcp-fuzz", name) for name in ("audience", "authorization",
     ("web", "playwright", "browse"), ("web", "playwright", "workflow"), ("web", "playwright", "variant"), ("web", "smugglex", "scan"),
     ("web", "graphql-cop", "checks"),
     ("web", "sqlmap", "detect-risk1"), ("web", "sqlmap", "detect-risk2"), ("web", "sqlmap", "detect-risk3"),
-    ("web", "ffuf", "dir"), ("web", "ffuf", "params")}
+    ("web", "ffuf", "dir"), ("web", "ffuf", "params"), ("web", "grpcurl", "list")}
 # The profiles whose own records hold the count beside the key (asked.held).
 IN_ITS_RECORDS = {("web", "web-cache-vulnerability-scanner", "scan"), ("web", "stealth", "crawl"), ("infra", "nuclei", "detect")}
 

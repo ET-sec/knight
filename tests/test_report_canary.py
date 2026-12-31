@@ -531,6 +531,9 @@ LISTED = {
     # WebSocket Origin finding, never the field.
     "upgrade_v1": "the upgrade mode's parser: its records go to the field upgrades, which the report never reads, and "
                   "hold statuses, digests, byte counts, true or false, words from closed sets and a random nonce",
+    # What a gRPC server says of itself goes to a field no report section reads yet, held by the same check.
+    "grpcurl_list_v1": ("its records go to the field grpc_api, which no module under src/knight but parse, parsers and run "
+                        "names, so no section reads it"),
 }
 
 
@@ -569,11 +572,12 @@ def test_every_lane_source_and_parser_has_a_canary_record(made):
             # graph reads it for the plant rows the steer rule reads (a marker hash and closed words), which no report
             # section reads either.
             # The modules each such field may be named in, and no other: M6 1.4's atomic_runs is read by none, and
-            # declared in parsers.py's corpus families as well, and so is web_checks, of which asked.py reads
+            # declared in parsers.py's corpus families as well, and so are grpc_api, which nothing else names, and web_checks, of which asked.py reads
             # since knight.report/14 the two proxy counts, and cli.py names the field to print the parameter finder's result under its call, and whether a status is there, and hands the report numbers alone.
             allowed = {"invoke_atomic_v1": ("parse.py", "parsers.py", "run.py"), "kept_output_v1": ("cli.py", "parse.py", "parsers.py", "run.py"), "smugglex_json_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py"),
                        "wcvs_json_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py"), "re_identify_v1": ("parse.py", "parsers.py", "run.py"),
-                       "ghidra_json_v1": ("parse.py", "parsers.py", "run.py", "graph.py"), "rea_evidence_v1": ("parse.py", "parsers.py", "run.py"), "rea_pieces_v1": ("artifacts.py", "parse.py", "parsers.py", "run.py")}.get(parser, ("parse.py", "run.py", "verifier.py", "findings.py", "graph.py"))
+                       "ghidra_json_v1": ("parse.py", "parsers.py", "run.py", "graph.py"), "rea_evidence_v1": ("parse.py", "parsers.py", "run.py"), "rea_pieces_v1": ("artifacts.py", "parse.py", "parsers.py", "run.py"),
+                       "grpcurl_list_v1": ("parse.py", "parsers.py", "run.py")}.get(parser, ("parse.py", "run.py", "verifier.py", "findings.py", "graph.py"))
             readers = [p.name for p in sorted((ROOT / "src" / "knight").rglob("*.py"))
                        if entry.record_field in p.read_text(encoding="utf-8") and p.name not in allowed]
             assert findings.AI_VERDICT == verifier.AI_VERDICT and entry.record_field not in report_kinds(), parser

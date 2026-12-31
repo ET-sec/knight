@@ -260,8 +260,8 @@ def at(check_repo, folder):
     return folder if folder.startswith("lab/") else check_repo.layout.place(folder)
 
 
-PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "browser", "browser-signin", "canary", "confirm", "crawler", "egress", "ffuf", "garak", "graphql-cop", "lab/accounts", "lab/agents",
-                 "lab/apishop", "lab/assistant", "lab/botcheck", "lab/counter", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "lab/staging",
+PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "browser", "browser-signin", "canary", "confirm", "crawler", "egress", "ffuf", "garak", "graphql-cop", "grpcurl", "lab/accounts", "lab/agents",
+                 "lab/apishop", "lab/assistant", "lab/botcheck", "lab/counter", "lab/grpc", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "lab/staging",
                  "mcp-call",
                  "mcpfuzz", "nuclei", "oast", "osint", "param-finder", "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "sqlmap", "stealth", "wcvs")
 
@@ -304,6 +304,7 @@ BEFORE = {
     # again, as the five whose cleanup shares the install's RUN do.
     "agent-scan": BUNDLE_CHECK,
     "canary": BUNDLE_CHECK,
+    "grpcurl": BUNDLE_CHECK,
     "mcp-call": BUNDLE_CHECK,
     "mcpfuzz": BUNDLE_CHECK,
     "signin": BUNDLE_CHECK,
@@ -383,11 +384,11 @@ BETWEEN = {
              '&& rm /opt/knight/knight_suffix.py '
              '&& rm /opt/knight/knight_brief.py && ',
 }
-COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "ffuf", "garak", "graphql-cop", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder", "proxy", "pyrit",
+COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "ffuf", "garak", "graphql-cop", "grpcurl", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder", "proxy", "pyrit",
             "re-identify", "replay", "signin", "smugglex", "sqlmap", "wcvs"}
-# The flags each image's cleanup RUN carries before its command: every RUN of graphql-cop, nuclei, smugglex, sqlmap, wcvs and ffuf but the one download
+# The flags each image's cleanup RUN carries before its command: every RUN of graphql-cop, nuclei, grpcurl, smugglex, sqlmap, wcvs and ffuf but the one download
 # runs with --network=none, its cleanup's included.
-FLAGS = {"graphql-cop": "--network=none ", "nuclei": "--network=none ", "smugglex": "--network=none ", "sqlmap": "--network=none ", "wcvs": "--network=none ", "ffuf": "--network=none "}
+FLAGS = {"graphql-cop": "--network=none ", "nuclei": "--network=none ", "grpcurl": "--network=none ", "smugglex": "--network=none ", "sqlmap": "--network=none ", "wcvs": "--network=none ", "ffuf": "--network=none "}
 
 
 @pytest.mark.parametrize("folder", PYTHON_IMAGES)

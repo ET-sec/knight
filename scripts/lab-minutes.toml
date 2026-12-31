@@ -168,3 +168,5 @@ install_seconds = 630.32
 # A projection from runs by hand on 2026-12-29: the cache scanner 438 s and smugglex 46 s; the staging lab over https, 60 s; four
 # calls a certificate ends, 8 s each; and 10 percent more. Replaced with the measured number after its first run.
 "tests/live/test_smuggle_cache_https_live.py" = 634.0
+# A projection (the gRPC server's image build and start, the lab's https start and four lists), replaced with the measured number after its first run.
+"tests/live/test_grpcurl_live.py" = 120.0

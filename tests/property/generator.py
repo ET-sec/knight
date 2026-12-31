@@ -181,6 +181,8 @@ SINGLE_PORT = {
     ("stealth", "crawl"),
     # nuclei's three profiles, each reaching the one port of its call.
     ("nuclei", "detect"), ("nuclei", "default-logins"), ("nuclei", "kev-verify"),
+    # The gRPC listing, reaching the one port of the server it asks.
+    ("grpcurl", "list"),
 }
 # The lane/class pairs the catalog's tools reach, the list a letter scope signs when the client's rules of engagement
 # allow every technique. A letter scope needs a list; the cases that are not about it carry this one.
