@@ -71,10 +71,24 @@ def run_ci(verified, jobs, out, *extra):
     return cli.main(["ci", "--scope", str(verified[3]), "--pub", str(verified[2]), "--calls", str(jobs), "--run-id", "c1", "--sarif", str(out), *extra])
 
 
-def scanning(docker, monkeypatch):
-    """The fake Docker answers the ZAP run with the Juice Shop baseline report; images resolve to test names."""
+def scanning(docker, monkeypatch, one=False):
+    """The fake Docker answers the ZAP run with the Juice Shop baseline report; images resolve to test names.
+
+    The report holds ten medium findings on eight requests, and knight ci sends three fresh calls for each request, 24 in all,
+    each through the whole run loop and the real gate. With `one` it is one_finding's, which takes three: for a test whose claim
+    does not rest on how many findings there are or of which kinds, since the other 21 only repeat the same road."""
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
-    docker.stdout = ZAP_JUICE_SHOP.read_bytes()
+    docker.stdout = one_finding() if one else ZAP_JUICE_SHOP.read_bytes()
+
+
+def one_finding():
+    """The recorded report cut to one instance of its one medium alert that a reply's header shows, so knight verify has one
+    finding to reproduce (OPEN) or not (CLOSED)."""
+    doc = json.loads(ZAP_JUICE_SHOP.read_bytes())
+    (site,) = doc["site"]
+    (alert,) = [a for a in site["alerts"] if a["pluginid"] == "10098"]
+    site["alerts"] = [{**alert, "instances": alert["instances"][:1], "count": "1"}]
+    return json.dumps(doc).encode()
 
 
 def calls():
@@ -158,7 +172,7 @@ def test_knight_ci_writes_a_sarif_file_that_validates(verified, home, docker, mo
     {"lane": "web", "tool": "no-such-tool", "target": TARGET, "inputs": {}},
 ], ids=["exploit", "approval", "plan", "own-run", "osint", "replay", "verify-class", "unknown"])
 def test_knight_ci_runs_only_recon_scan_and_verify_classes(verified, home, docker, monkeypatch, tmp_path, bad):
-    scanning(docker, monkeypatch)
+    scanning(docker, monkeypatch, one=True)
     answer(docker, monkeypatch, OPEN)
     out = tmp_path / "knight.sarif"
     # One job outside recon and scan refuses the whole run before any call: no container, no call entry, no file.
@@ -199,7 +213,7 @@ def test_a_job_the_run_loop_would_refuse_refuses_the_whole_run(verified, home, d
 @pytest.mark.parametrize("target", ["offscope.lab.test", "JUICE-SHOP.LAB.TEST", "juice-shop.lab.test.", "172.18.0.2", None, ["juice-shop.lab.test"]],
                          ids=["off-scope", "case", "trailing-dot", "address", "missing", "list"])
 def test_knight_ci_takes_targets_only_from_the_signed_scope(verified, home, docker, monkeypatch, tmp_path, target):
-    scanning(docker, monkeypatch)
+    scanning(docker, monkeypatch, one=True)
     answer(docker, monkeypatch, OPEN)
     out = tmp_path / "knight.sarif"
     job = copy.deepcopy(ZAP)
@@ -244,7 +258,7 @@ def test_knight_report_sarif_writes_the_document_owner_only(verified, home, dock
 def test_knight_report_sarif_never_writes_into_the_knight_home(verified, home, docker, monkeypatch, tmp_path, capsys):
     # The home check sat in knight ci alone, so knight report sarif --out could replace the key
     # encryption key, or any file in the home, with a SARIF document. ci.write now refuses it for both commands.
-    scanning(docker, monkeypatch)
+    scanning(docker, monkeypatch, one=True)
     answer(docker, monkeypatch, OPEN)
     monkeypatch.setattr(ci_mode, "shred", lambda engagement, custody: None)
     assert ci(verified, write_jobs(tmp_path, ZAP), tmp_path / "ci.sarif", "--fail-on", "critical") == 0
@@ -368,7 +382,7 @@ def test_a_run_that_is_not_whole_is_a_problem_and_a_run_with_no_job_left_is_none
 @needs_opa
 def test_a_target_that_turns_one_call_away_makes_the_job_exit_1(verified, home, docker, monkeypatch, tmp_path, capsys):
     # ZAP ran, and the sweep's own lookup answered another address, so half the scan never happened.
-    scanning(docker, monkeypatch)
+    scanning(docker, monkeypatch, one=True)
     answer(docker, monkeypatch, CLOSED)
     inner = run.subprocess.run
 
@@ -756,7 +770,7 @@ ALLOWED_EVENTS = {
 @needs_opa
 @pytest.mark.parametrize("case", ["outside-github-actions", "pull-request-in-a-forked-repository", *sorted(ALLOWED_EVENTS)])
 def test_the_event_checks_do_not_apply_outside_github_actions_and_pass_a_same_repository_event(verified, home, docker, monkeypatch, tmp_path, case):
-    scanning(docker, monkeypatch)
+    scanning(docker, monkeypatch, one=True)
     answer(docker, monkeypatch, OPEN)
     jobs, out = write_jobs(tmp_path, ZAP), tmp_path / "knight.sarif"
     if case == "outside-github-actions":
@@ -837,7 +851,7 @@ def at_job_end(monkeypatch, read):
 
 @needs_opa
 def test_a_diff_target_not_in_the_signed_scope_is_never_scanned(verified, home, docker, monkeypatch, tmp_path, capsys):
-    scanning(docker, monkeypatch)
+    scanning(docker, monkeypatch, one=True)
     answer(docker, monkeypatch, OPEN)
     out = tmp_path / "knight.sarif"
     off = ["offscope.lab.test", "http://offscope.lab.test:3000/login", "203.0.113.9", "../../etc/passwd"]
@@ -867,7 +881,7 @@ def test_a_diff_target_not_in_the_signed_scope_is_never_scanned(verified, home, 
     (None, {"zap": ["frontend/*"], "naabu": ["infra/*"]}, {"zap", "naabu"}),
 ], ids=["one-route", "the-other-route", "both-routes", "no-route", "a-job-without-focus-runs", "empty-diff", "no-diff"])
 def test_the_diff_can_narrow_focus_to_a_scope_route(verified, home, docker, monkeypatch, tmp_path, capsys, changed, focus, ran):
-    scanning(docker, monkeypatch)
+    scanning(docker, monkeypatch, one=True)
     answer(docker, monkeypatch, OPEN)
     out = tmp_path / "knight.sarif"
     jobs = [{**job, "focus": focus[job["tool"]]} if job["tool"] in focus else job for job in (ZAP, NAABU)]
@@ -887,7 +901,7 @@ def test_the_diff_reads_the_paths_git_quotes_and_a_nul_separated_file(verified, 
     # git diff --name-only writes a path with a byte outside printable ASCII in C quotes, with octal
     # escapes, and the diff file was read line by line as written, so such a path matched no focus and the job was
     # left out. A file from git diff --name-only -z is read as NUL-separated paths.
-    scanning(docker, monkeypatch)
+    scanning(docker, monkeypatch, one=True)
     answer(docker, monkeypatch, OPEN)
     out = tmp_path / "knight.sarif"
     diff = tmp_path / "changed.txt"
@@ -943,7 +957,7 @@ ENDINGS = {
 @needs_opa
 @pytest.mark.parametrize("ending", sorted(ENDINGS))
 def test_the_ephemeral_evidence_key_is_shredded_at_job_end(verified, home, docker, monkeypatch, tmp_path, ending):
-    scanning(docker, monkeypatch)
+    scanning(docker, monkeypatch, one=True)
     answer(docker, monkeypatch, OPEN)
     fail_on, fault, expected = ENDINGS[ending]
     if fault == "unbuildable":
@@ -1009,7 +1023,7 @@ IP_LITERAL = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b|\b[0-9a-fA-F]{0,4}(?::[0-9
 def test_the_job_log_carries_no_reason_or_exception_text(verified, home, docker, monkeypatch, tmp_path, capsys, case):
     # Each result line printed the call's reasons and a refusal printed the exception's text, so
     # a lookup that answered a cloud metadata address put that address in a job log anyone with read access sees.
-    scanning(docker, monkeypatch)
+    scanning(docker, monkeypatch, one=True)
     answer(docker, monkeypatch, OPEN)
     out = tmp_path / "knight.sarif"
     if case == "lookup":
@@ -1066,7 +1080,7 @@ def test_a_refusal_before_any_call_never_points_to_the_audit_chain(verified, hom
 @needs_opa
 def test_each_call_line_carries_its_number_among_the_jobs_run_from_1(verified, home, docker, monkeypatch, tmp_path, capsys):
     # The call lines counted from 0, while the diff names the jobs it left out counting from 1.
-    scanning(docker, monkeypatch)
+    scanning(docker, monkeypatch, one=True)
     answer(docker, monkeypatch, OPEN)
     assert ci(verified, write_jobs(tmp_path, ZAP, NAABU), tmp_path / "knight.sarif", "--fail-on", "critical") == 0
     shown = capsys.readouterr().out
@@ -1135,7 +1149,8 @@ FAULTS = {
 def test_an_error_exits_1_over_a_finding_that_reaches_fail_on(verified, home, docker, monkeypatch, tmp_path, capsys, fault):
     # With verified medium findings and --fail-on medium the run exits 2, unless it met a halt, a
     # pause, an infrastructure failure in the replays or a verdict it could not record: 1 wins over 2.
-    scanning(docker, monkeypatch)
+    # One verdict of ten is left unrecorded in its case, so the run must exit 1 on any and not on all alone.
+    scanning(docker, monkeypatch, one=fault != "unrecorded-verdict")
     answer(docker, monkeypatch, OPEN)
     inject, problem = FAULTS[fault]
     inject(monkeypatch)
@@ -1173,7 +1188,7 @@ def test_three_gate_refusals_pause_a_ci_run_and_exit_1(verified, home, docker, m
 def test_a_shred_that_fails_exits_1_and_still_drops_the_keys_in_memory(verified, home, docker, monkeypatch, tmp_path, capsys, step):
     # A key file that cannot be deleted at job end is named on stderr and exits 1; the run never
     # says the key was shredded, and every key the process holds is dropped all the same.
-    scanning(docker, monkeypatch)
+    scanning(docker, monkeypatch, one=True)
     answer(docker, monkeypatch, OPEN)
     if step == "wrapped-root":
         monkeypatch.setattr(ci_mode.keystore.FileCustody, "destroy", _raise(OSError("read-only file system")))
@@ -1802,7 +1817,7 @@ def test_a_verified_active_scan_finding_sets_the_exit_code_at_its_risk(verified,
     # leaves it out and counts it in one coverage note; the exit code still reads it at the risk ZAP gave it. The
     # baseline's replies are closed, so the active finding is the run's only verified finding. Before the fix each
     # tier exited 0 with "highest verified finding: none".
-    scanning(docker, monkeypatch)
+    scanning(docker, monkeypatch, one=True)
     answer(docker, monkeypatch, CLOSED)
     monkeypatch.setattr(test_sarif, "ACTIVE_REPORT", _active_report(risk))
     real_build = ci_mode.report.build
