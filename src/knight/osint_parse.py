@@ -40,6 +40,7 @@ import re
 from collections import Counter
 from typing import Any
 
+import dns.edns
 import dns.exception
 import dns.flags
 import dns.message
@@ -367,7 +368,7 @@ def subfinder_jsonl_v1(body: bytes, subject: str, red: Redactor, under: list[str
     return {"facts": facts, "counts": counts}
 
 
-BUCKET_ANSWERS = ("yes", "no", "not known", "not asked")
+BUCKET_ANSWERS = ("yes", "no", "not known")
 # The rights S3Scanner names for each of the two groups of strangers, and Knight's words for them.
 BUCKET_RIGHTS = {"read": "list its files", "write": "write files", "read_acl": "read the rights", "write_acl": "change the rights", "full_control": "everything"}
 
@@ -377,7 +378,9 @@ def s3scanner_json_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any
     read the permission list, the rights the two groups of strangers hold in it, from the line of the image's wrapper.
 
     That line is held to its whole form, and one that is not in it gives no right and is counted, and so is one with no result
-    where a stranger may read the list, since no right told would read as no right held. It holds nothing of the
+    where a stranger may read the list, since no right told would read as no right held. So is one that calls a right
+    unknown (2): the program prints that line after a scan that failed too, and a list it read leaves none unknown. And so is each line
+    about a bucket at Google, whose list is written in a form the program passes over. It holds nothing of the
     bucket's owner, and nor does the fact."""
     doc = loads(utf8(body, "bucket answer"), "bucket answer", unique_keys=True)
     verdict = doc.get("verdict") if isinstance(doc, dict) else None
@@ -393,7 +396,7 @@ def s3scanner_json_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any
     sound = isinstance(line, dict) and line.get("bucket") == name and (
         (line.get("result") is True and set(line) == {"bucket", "result", *keys} and all(type(line[k]) is int and line[k] in (0, 1, 2) for k in keys))
         or (line.get("result") is False and set(line) == {"bucket", "result"}))
-    told = sound and line["result"] and verdict["permissions"] == "yes"
+    told = sound and line["result"] and verdict["permissions"] == "yes" and not subject.startswith("gcs/") and all(line[k] != 2 for k in keys)
     held = {key: [said for right, said in BUCKET_RIGHTS.items() if told and line[f"{who}_{right}"] == 1] for key, who in groups.items()}
     fact = {"kind": "bucket", "value": subject, "basis": "derived", "name": name, **{k: verdict[k] for k in ("exists", "listing", "permissions")}, **held}
     return {"facts": [fact], "counts": {"rights_told": sum(len(v) for v in held.values()), "unparseable": 0 if sound and (told or verdict["permissions"] != "yes") else 1}}
@@ -410,7 +413,7 @@ def _looked_up(answer: Any, name: str, kind: str) -> tuple[str, list[str], list[
         at, rdtype = dns.name.from_text(name), dns.rdatatype.from_text(kind)
         if not got.flags & dns.flags.QR or got.flags & dns.flags.TC or len(got.question) != 1 or got.question[0].name != at or got.question[0].rdtype != rdtype:
             return None
-        if got.rcode() not in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN):
+        if got.rcode() not in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN) or any(isinstance(o, dns.edns.EDEOption) and int(o.code) in BENT_ANSWERS for o in got.options):
             return None
         aliases: list[str] = []
         while (alias := next((r for r in got.answer if r.name == at and r.rdclass == dns.rdataclass.IN and r.rdtype == dns.rdatatype.CNAME), None)) is not None:
@@ -437,13 +440,16 @@ def _there(*both: tuple[str, list[str], list[str]] | None) -> str:
 
 
 MAX_ALIASES = 16
+# What a resolver says beside an answer it was told to bend: blocked, censored or filtered (RFC 8914). Such a one says nothing of the name.
+BENT_ANSWERS = (15, 16, 17)
 # More than two whole answers can hold (65,535 bytes each, 16 for an address), and the line that repeats them: nothing is cut in silence.
 MAX_ADDRESSES, MAX_LOOKUP_LINE = 8_192, 1 << 19
 
 
 def dnsx_json_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any]:
     """One fact about one host name, read from the resolver's four answers as the egress proxy saw them (dnsnames.handed): whether
-    the name is there, where it leads, and whether a name nobody set up below it answers too.
+    the name is there, where it leads, and whether a name nobody set up below it answers too. When it does, nobody can tell
+    whether the name itself was set up, and the fact says that.
 
     Two answers about the name that speak against each other count as unanswered, since they settle nothing.
 
@@ -461,7 +467,9 @@ def dnsx_json_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any]:
     aliases = [a for a in chain if HOST.fullmatch(a)]
     leads = dnsnames.YES if addresses else dnsnames.NOT_KNOWN if v4 is None or v6 is None else dnsnames.NO
     below = _there(*rest)
-    fact = {"kind": "host_name", "value": subject, "basis": "derived", "exists": _there(v4, v6), "leads": leads, "addresses": addresses, "aliases": aliases,
+    exists = _there(v4, v6)
+    # A name nobody set up is answered by a catch-all above it, and then so is the one below it (RFC 4592, 2.2.1).
+    fact = {"kind": "host_name", "value": subject, "basis": "derived", "exists": dnsnames.ANY if exists == below == dnsnames.YES else exists, "leads": leads, "addresses": addresses, "aliases": aliases,
             "any_below": dnsnames.NO if below == dnsnames.NO_ADDRESS else below}
     try:
         line = loads(doc["printed"], "the wrapper's line", unique_keys=True) if len(doc["printed"]) <= MAX_LOOKUP_LINE else None

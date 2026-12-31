@@ -5,9 +5,11 @@ its image (containers/dnsx/resolve.py) hears it on the loopback address and pass
 Every byte of those is written here, before the program starts, so the proxy lets out these four and no other: a name the
 program made up would reach nobody.
 
-Two questions are about the name, its IPv4 and its IPv6 addresses. Two are about a name below it that nobody has set up: when
-that one answers too, every name there answers, and the first answer proves nothing. It stands below the name and not beside
-it, since a name beside it could be somebody else's.
+Two questions are about the name, its IPv4 and its IPv6 addresses. Two are about a name below it that nobody has set up. When
+that one does not answer, the first answer is the name's own: a catch-all above a name answers for the names below it too, as long
+as nobody set the name up (RFC 4592). When it does answer, either there is a catch-all below the name, or nobody set the name
+up and one above it answers for both, and Knight cannot tell which. It stands below the name and not beside it, since a name
+beside it could be somebody else's.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ FORMS = [f"{PATH}{{a}}", f"{PATH}{{aaaa}}", f"{PATH}{{below_a}}", f"{PATH}{{belo
 LONGEST = 253
 # An option that asks the resolver to pass none of the asker's address on to the name's own servers (RFC 7871, 7.1.2).
 NO_SUBNET = struct.pack("!HHHBB", 8, 4, 1, 0, 0)
-YES, NO, NOT_KNOWN, NO_ADDRESS = "yes", "no", "not known", "no address"
+YES, NO, NOT_KNOWN, NO_ADDRESS, ANY = "yes", "no", "not known", "no address", "any name answers"
 
 
 def below(name: str) -> str:
@@ -72,9 +74,10 @@ def words(fact: dict[str, Any]) -> str:
         return "no such name today"
     if fact["exists"] == NO_ADDRESS:
         return "no address stands there today; whether the name is there with other records was not asked"
-    if fact["exists"] != YES:
+    if fact["exists"] not in (YES, ANY):
         return "not known: the resolver's answers do not settle it"
     where = f"leads to {', '.join(fact['addresses'])}" if fact["addresses"] else "is there and leads to no address" if fact["leads"] == NO else "is there, and whether it leads to an address is not known"
     through = f" through {', '.join(fact['aliases'])}" if fact["aliases"] else ""
-    every = {YES: "; EVERY name below it answers", NO: ""}.get(fact["any_below"], "; whether every name below it answers is not known")
-    return where + through + every
+    if fact["exists"] == ANY:
+        return f"answers with {', '.join(fact['addresses']) or 'no address'}{through}, and so does every name below it: whether anyone set this name up is not known"
+    return where + through + ("" if fact["any_below"] == NO else "; whether every name below it answers is not known")

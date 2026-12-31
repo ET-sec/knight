@@ -1003,9 +1003,10 @@ def _osint(block: Any) -> str:
 
 
 def outranked(scope: dict[str, Any]) -> list[str]:
-    """A line for each domain and host name the osint block lists at or below a name the scope excludes or flags as a decoy, in
-    the scope's order. The entry wins (gate.rego osint_subject_in), so every lookup of such a name is refused: the
-    signer and whoever verifies the scope read it here, and nobody learns it from the refusal. Folded as the gate folds."""
+    """A line for each domain and host name the osint block lists at or below a name the scope excludes or flags as a decoy, and
+    for each bucket it lists whose name or web address stands there, in the scope's order. The entry wins (gate.rego
+    osint_subject_in), so every lookup of such a name is refused: the signer and whoever verifies the scope read it here, and
+    nobody learns it from the refusal. Folded as the gate folds."""
     block = scope.get("osint")
     subjects = block.get("subjects") if isinstance(block, dict) else None
 
@@ -1016,11 +1017,25 @@ def outranked(scope: dict[str, Any]) -> list[str]:
     def fold(name: str) -> str:
         return name.lower().removesuffix(".")
 
-    return [f"osint.subjects.{field} lists {_shown(name)}, which {'is' if fold(name) == fold(entry) else 'stands below'} the {said} {_shown(entry)}: {wins}"
+    told = [f"osint.subjects.{field} lists {_shown(name)}, which {'is' if fold(name) == fold(entry) else 'stands below'} the {said} {_shown(entry)}: {wins}"
             for field in ("domains", "hostnames") for name in names(subjects, field)
             for against, said, wins in (("excluded", "excluded name", "the exclusion wins, so every lookup of it is refused"),
                                         ("flagged_decoys", "decoy", "the decoy wins, so a lookup of it is refused and stops the osint lane"))
             for entry in names(scope, against) if fold(entry) and f".{fold(name)}".endswith(f".{fold(entry)}")]
+    # A bucket is held by its bare name. An entry that is its web address holds nothing (gate.rego osint_bucket), so the signer reads that.
+    for listed in names(subjects, "buckets"):
+        name = listed.partition("/")[2]
+        for owner, against, field, wins in ((block, "excluded_buckets", "osint.excluded_buckets", "the exclusion wins, so every lookup of it is refused"),
+                                            (block, "decoy_buckets", "osint.decoy_buckets", "the decoy wins, so a lookup of it is refused and stops the osint lane"),
+                                            (scope, "excluded", "excluded", "the exclusion wins, so every lookup of it is refused"),
+                                            (scope, "flagged_decoys", "flagged_decoys", "the decoy wins, so a lookup of it is refused and stops the osint lane")):
+            for entry in names(owner, against):
+                if fold(entry) == name:
+                    told.append(f"osint.subjects.buckets lists {_shown(listed)}, whose name stands under {field}: {wins}")
+                elif fold(entry).startswith(f"{name}.") and fold(entry).endswith((".amazonaws.com", ".storage.googleapis.com")):
+                    told.append(f"osint.subjects.buckets lists {_shown(listed)}, and {field} holds its web address {_shown(entry)}, which takes no bucket out: write its bare name under "
+                                f"{'osint.decoy_buckets' if 'decoy' in against else 'osint.excluded_buckets'}")
+    return told
 
 
 def _limits(scope: dict[str, Any]) -> str:

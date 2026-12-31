@@ -159,7 +159,7 @@ def test_a_name_that_is_not_there_and_a_lost_answer_are_told_apart(looked) -> No
 
 def test_a_domain_where_every_name_answers_and_an_answer_too_long_for_a_packet(looked) -> None:
     _, fact, short = looked(EVERY)
-    assert (fact["exists"], fact["any_below"], short) == ("yes", "yes", None)
+    assert (fact["exists"], fact["any_below"], fact["addresses"], short) == ("any name answers", "yes", ["192.0.2.20"], None)
     _, fact, short = looked(LONG)
     assert len(fact["addresses"]) == 398 and short is None
 

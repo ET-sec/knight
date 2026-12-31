@@ -131,7 +131,7 @@ def looked(store: Standin) -> Callable[..., tuple[container.Outcome, dict[str, s
         assert outcome.proc is not None and not outcome.unstopped, outcome
         assert outcome.egress is not None and outcome.egress.complete and not outcome.egress.garbled, outcome.egress
         print(outcome.proc.stdout, outcome.proc.stderr[-800:], outcome.egress)
-        verdict = buckets.judged(osint.door_envelopes(outcome.egress, spec) if outcome.egress.exchanges else [])
+        verdict = buckets.judged(osint.door_envelopes(outcome.egress, spec) if outcome.egress.exchanges else [], subject)
         [fact] = osint_parse.s3scanner_json_v1(buckets.handed(verdict, outcome.proc.stdout), subject, osint_parse.Redactor(b"0" * 32, "redact"))["facts"]
         return outcome, verdict, fact
     return look
@@ -139,7 +139,7 @@ def looked(store: Standin) -> Callable[..., tuple[container.Outcome, dict[str, s
 
 def test_a_closed_bucket_is_asked_three_questions_and_reads_as_closed(looked, store) -> None:
     outcome, verdict, fact = looked("closed-files")
-    assert (fact["exists"], fact["listing"], fact["permissions"], fact["everyone"]) == ("yes", "no", "no", []) and buckets.short(verdict) is None
+    assert (fact["exists"], fact["listing"], fact["permissions"], fact["everyone"]) == ("yes", "no", "no", []) and buckets.short(verdict, STORE + "/") is None
     assert [line[:2] for line in store.seen()] == [["HEAD", "/closed-files"], ["GET", "/closed-files?acl="], ["HEAD", "/closed-files"]]
     # The proxy writes the request itself: no word of the program's or of its library's reaches the store.
     assert {tuple(line[2]) for line in store.seen()} == {("accept", "accept-encoding", "connection", "host")}
@@ -154,11 +154,11 @@ def test_an_open_bucket_reads_as_open_and_its_owner_stays_in_the_container(looke
 
 def test_a_name_nobody_holds_a_busy_store_and_a_moved_bucket_each_read_as_what_they_are(looked, store) -> None:
     _, verdict, _ = looked("no-such-files")
-    assert verdict["exists"] == "no" and buckets.short(verdict) is None
+    assert verdict["exists"] == "no" and buckets.short(verdict, STORE + "/") is None
     _, verdict, _ = looked("busy-files")
-    assert (verdict["listing"], buckets.short(verdict)) == ("no", None), "the library's second try after a 503 counts"
+    assert (verdict["listing"], buckets.short(verdict, STORE + "/")) == ("no", None), "the library's second try after a 503 counts"
     outcome, verdict, _ = looked("moved-files")
-    assert verdict["elsewhere"] == "yes" and "sent the caller on" in (buckets.short(verdict) or "")
+    assert verdict["elsewhere"] == "yes" and "sent the caller on" in (buckets.short(verdict, STORE + "/") or "")
     # It follows the redirect, and the proxy lets it reach nobody else.
     assert outcome.egress.refused.get("host", 0) >= 1, outcome.egress
     assert not any(line[1].startswith("/moved-files?") for line in store.seen())

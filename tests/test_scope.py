@@ -4707,6 +4707,17 @@ def test_the_signing_summary_says_which_listed_name_an_exclusion_or_a_decoy_take
         assert said == [], calm
 
 
+def test_the_signing_summary_says_which_listed_bucket_an_entry_takes_out_and_which_entry_takes_none():
+    """A web address in the common lists holds no bucket, so the signer reads what to write in its place."""
+    doc = {"osint": {"subjects": {"buckets": ["aws-s3-eu-west-1/example-files", "gcs/example-trap", "gcs/example-open"]}, "excluded_buckets": ["example-files"], "decoy_buckets": ["example-trap"]},
+           "excluded": ["example-files.s3.eu-west-1.amazonaws.com", "example.com"], "flagged_decoys": ["example-trap"]}
+    assert scope.outranked(doc) == [
+        "osint.subjects.buckets lists 'aws-s3-eu-west-1/example-files', whose name stands under osint.excluded_buckets: the exclusion wins, so every lookup of it is refused",
+        "osint.subjects.buckets lists 'aws-s3-eu-west-1/example-files', and excluded holds its web address 'example-files.s3.eu-west-1.amazonaws.com', which takes no bucket out: write its bare name under osint.excluded_buckets",
+        "osint.subjects.buckets lists 'gcs/example-trap', whose name stands under osint.decoy_buckets: the decoy wins, so a lookup of it is refused and stops the osint lane",
+        "osint.subjects.buckets lists 'gcs/example-trap', whose name stands under flagged_decoys: the decoy wins, so a lookup of it is refused and stops the osint lane"]
+
+
 def test_scope_verify_says_it_too(monkeypatch, capsys):
     monkeypatch.setattr(cli.scope, "verify", lambda path, pub: OUTRANKED)
     assert cli.main(["scope", "verify", "engagement.yaml", "--pub", "operator.pub"]) == 0

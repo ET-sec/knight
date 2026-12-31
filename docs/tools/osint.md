@@ -112,15 +112,16 @@ S3Scanner looks whether a stranger may look into a cloud storage bucket. Knight 
 | a stranger cannot list its files | **whether one can read a file by its exact name was not looked at** |
 | a stranger can read who holds which right | with the rights given to everyone, and to anyone signed in to that cloud. A bucket's policy is a second way in, which this does not show |
 | no bucket of this name answers there | no such bucket at that store |
-| whether a stranger can list its files is not asked | the program leaves the last question out where anyone signed in to that cloud holds every right, which is the most open a bucket can be |
 | anything else | not known, and the lookup fails. When the store sends the caller on, look whether the entry names the bucket's region |
 
-An open bucket's permission list names its owner, who can be a person. That id and name stay in the container, and no reply about a bucket is kept, whatever `keep_raw` says.
+An open bucket's permission list names its owner, who can be a person. That id and name are written nowhere: no reply about a bucket is kept, whatever `keep_raw` says, and the wrapper hands on neither.
 
 **What it cannot do yet.**
 
 - It files no finding: an open bucket stands in `knight osint list`, and you judge whether it is meant to be open.
 - A bucket with a dot in its name is refused, and so are clouds other than the two.
+- At Google the rights are not read: its list comes in a form of its own, which the program passes over. A lookup that finds such a list open says so and fails, with the look at the files kept.
+- Amazon asks a caller to slow down with a 503, which does not stop the service for the run as a 429 does. The program tries a question three times at most.
 - Whether Google's answer to the last question means "may list the files" has not been seen, so Knight says only that the store answers or refuses a stranger's look.
 - No run of Knight's has asked a real cloud. The live test runs the real program against a stand-in on Knight's own lab network.
 
@@ -130,7 +131,7 @@ dnsx is ProjectDiscovery's program for looking up host names: is the name there 
 
 **What has to be signed first.** The name, or a domain above it, under `osint.subjects`, and the resolver under `osint.may_hear`: `cloudflare-dns` or `google-dns`. In `letter` mode the owner's proof is needed as for subfinder.
 
-**What it asks.** Four questions, each once, over https: the name's IPv4 and IPv6 addresses, and the same of a made up name below it. When the made up one answers too, every name there answers, and the first answer says little. Knight writes all four before the program starts and its egress proxy lets out these alone, so a name the program made up would reach nobody. The questions ask the resolver not to pass the operator's address on to the name's own servers. Those servers do see both names, from the resolver. For a name the scope lists alone, with no domain above it, the made up one below it is asked all the same.
+**What it asks.** Four questions, each once, over https: the name's IPv4 and IPv6 addresses, and the same of a made up name below it. When the made up one does not answer, the first answer is the name's own. When it does, a catch-all answers for every name there, and whether anyone set this one up is not known. Knight writes all four before the program starts and its egress proxy lets out these alone, so a name the program made up would reach nobody. The questions ask the resolver not to pass the operator's address on to the name's own servers. Those servers do see both names, from the resolver. For a name the scope lists alone, with no domain above it, the made up one below it is asked all the same.
 
 **What the answer means.** Knight reads it from what its proxy saw. dnsx prints nothing for a name that is not there and nothing for one whose answer was lost, and Knight tells the two apart.
 
@@ -140,14 +141,14 @@ dnsx is ProjectDiscovery's program for looking up host names: is the name there 
 | is there and leads to no address through another name | an alias whose end is gone. **Look at it:** where the other name can be registered by anyone, so can what stands under yours |
 | no such name today | the resolver says it does not exist |
 | no address stands there today | the resolver names no error and no record. The name may hold others, such as mail, and some zones answer so for every name they do not hold |
-| every name below it answers | a catch-all is set up below the name |
-| not known | an answer was lost or could not be read, and the lookup fails |
+| answers, and so does every name below it | a catch-all is set up below the name, or nobody set the name up and a catch-all above it answers for both. Knight cannot tell which. In a list of old names the second is the common one |
+| not known | an answer was lost, could not be read, or came from a resolver that says it blocks the name, and the lookup fails |
 
 **What it cannot do yet.**
 
 - One name a call. A list of names is one call for each.
 - Addresses and aliases alone. dnsx can ask for mail, text and other records; Knight does not let it yet.
-- A catch-all beside the name is not looked for, since a name there could be somebody else's.
+- Whether a catch-all stands above the name or below it is not told apart: that takes a question about a name beside it, which could be somebody else's.
 - It files no finding, a dead alias included.
 - No run of Knight's has asked a real resolver through it. The live test runs the real program against a stand-in on Knight's own lab network.
 

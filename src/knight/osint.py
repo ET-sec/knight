@@ -1029,7 +1029,7 @@ def _program_short(report: egress.Report, envs: list[dict[str, Any]], proc: Any,
     """Why the names a program printed are not all its service holds, as far as its run shows: the service answered a question
     with a status that is no answer to it (answers_of), a question got no whole answer (door_short), the program failed, or it
     counts an error of its own or does not give its count. `word` is None for a program that gives none. None when nothing speaks against the list; what its names show is _names_short's to say."""
-    # Of a bucket's three questions buckets.py says what each status means, a try after a 5xx among them.
+    # Of a bucket's questions buckets.py says what each status means, a try after a 5xx among them.
     odd = next((env["status"] for env in envs if env["status"] not in (None, 200)), None) if 403 in stops else None
     if odd is not None:
         return f"the service answered HTTP {odd}"
@@ -2427,7 +2427,7 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
     it has and fails, in the record, in one more query and in its result, so a list cut short never reads as a whole one."""
     engagement = call["engagement"]
     block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
-    verdict = buckets.judged(envs) if kind == "bucket" else None
+    verdict = buckets.judged(envs, call["subject"]) if kind == "bucket" else None
     if verdict is None and not any(e["status"] == 200 and e["body"] is not None for e in envs):
         result.status = "failed"
         setup = [s for e in envs if not e["skipped"] and not e["error"] and (s := SETUP_STATUSES.get(call["tool"], {}).get(e["status"])) is not None]
@@ -2472,7 +2472,7 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         _query(call, status="failed", reasons=[PARSE_BOUND], reason_code=exc.code, failure_class=failure.INFRA_FATAL, **after)
         result.queries += 1
         return result
-    short = None if printed is None else (buckets.short(verdict, bool(parsed["counts"]["unparseable"])) if verdict is not None else None) or printed[1] or (dnsnames.short(parsed["counts"]) if call["tool"] == LOOKS_UP else _names_short(parsed["counts"], envs) if verdict is None else None)
+    short = None if printed is None else (buckets.short(verdict, call["subject"], bool(parsed["counts"]["unparseable"])) if verdict is not None else None) or printed[1] or (dnsnames.short(parsed["counts"]) if call["tool"] == LOOKS_UP else _names_short(parsed["counts"], envs) if verdict is None else None)
     facts = []
     for fact in parsed["facts"]:
         question = fact.pop("question", None)
