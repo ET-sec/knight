@@ -815,12 +815,11 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None, chain: Ite
     prints, and SUMMARY_LEAVES_OUT names the fields no part shows. Right behind the limits stands which browser jobs keep
     no request rate (_unpaced), whether the scope signs a rate or not.
     The caldera_servers entries show in one part, each with the test account whose key it takes (_caldera_server).
+    A name the osint block lists and an exclusion or a decoy takes out again has a part of its own (outranked).
 
-    With the engagement's pin, the approvers the scope adds and removes are
-    named with a credential ID prefix, so a passkey slipped in under a
-    familiar name shows. With the engagement's audit `chain` too, or None for one
-    that does not read, the answers on findings that lapse with a removed signer
-    are counted (_lapses).
+    With the engagement's pin, the approvers the scope adds and removes are named with a credential ID prefix, so a passkey
+    slipped in under a familiar name shows. With the engagement's audit `chain` too, or None for one that does not read, the
+    answers on findings that lapse with a removed signer are counted (_lapses).
     """
     window = scope.get("window") if isinstance(scope.get("window"), dict) else {}
     autonomy = scope.get("autonomy") if isinstance(scope.get("autonomy"), dict) else {}
@@ -915,7 +914,7 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None, chain: Ite
     # The lookup lane's block, whether typed data may go to a hosted model and to which, the daemon web calls run on,
     # and the kill switch the scope starts with, each only when the scope holds it.
     if "osint" in scope:
-        parts += _osint_shown(scope)
+        parts += [*_osint_shown(scope), *outranked(scope)]
     if "model_policy" in scope or "model_providers" in scope:
         policy = _word(scope["model_policy"], MODEL_POLICIES) if "model_policy" in scope else "local_only by default"
         providers = (_items(scope["model_providers"]) or "none") if "model_providers" in scope else "none"
@@ -1001,6 +1000,27 @@ def _osint(block: Any) -> str:
     # may_hear stands in parts of its own, a service each (services.summary_parts).
     keys = [k for k in OSINT_KEYS if k in block and k != "may_hear"] + sorted((k for k in block if k not in OSINT_KEYS), key=repr)
     return ", ".join(f"{_word(k, OSINT_KEYS)} {_shown(block[k])}" for k in keys) or "none"
+
+
+def outranked(scope: dict[str, Any]) -> list[str]:
+    """A line for each domain and host name the osint block lists at or below a name the scope excludes or flags as a decoy, in
+    the scope's order. The entry wins (gate.rego osint_subject_in), so every lookup of such a name is refused: the
+    signer and whoever verifies the scope read it here, and nobody learns it from the refusal. Folded as the gate folds."""
+    block = scope.get("osint")
+    subjects = block.get("subjects") if isinstance(block, dict) else None
+
+    def names(owner: Any, field: str) -> list[str]:
+        value = owner.get(field) if isinstance(owner, dict) else None
+        return [x for x in value if isinstance(x, str)] if isinstance(value, list) else []
+
+    def fold(name: str) -> str:
+        return name.lower().removesuffix(".")
+
+    return [f"osint.subjects.{field} lists {_shown(name)}, which {'is' if fold(name) == fold(entry) else 'stands below'} the {said} {_shown(entry)}: {wins}"
+            for field in ("domains", "hostnames") for name in names(subjects, field)
+            for against, said, wins in (("excluded", "excluded name", "the exclusion wins, so every lookup of it is refused"),
+                                        ("flagged_decoys", "decoy", "the decoy wins, so a lookup of it is refused and stops the osint lane"))
+            for entry in names(scope, against) if fold(entry) and f".{fold(name)}".endswith(f".{fold(entry)}")]
 
 
 def _limits(scope: dict[str, Any]) -> str:

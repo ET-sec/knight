@@ -673,8 +673,10 @@ def _approver_list(args: argparse.Namespace) -> int:
 
 
 def _verify(args: argparse.Namespace) -> int:
-    scope.verify(Path(args.scope), Path(args.pub))
+    verified = scope.verify(Path(args.scope), Path(args.pub))
     print(f"signature on {args.scope} is valid")
+    for line in scope.outranked(verified):
+        print(t(line))
     return 0
 
 

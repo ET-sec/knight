@@ -316,6 +316,36 @@ test_a_decoy_holds_for_the_host_names_below_it_and_stops_the_lane if {
 	}
 }
 
+# A domain listed by itself below an entry is held as a host name is: the scope contradicts itself, and the exclusion wins.
+# Failed before: the domain was held by its own spelling alone, so its lookup went out.
+listing(domains) := with_block(object.union(block, {"subjects": object.union(block.subjects, {"domains": domains})}))
+
+test_a_domain_listed_below_an_excluded_name_or_a_decoy_is_refused if {
+	every p in below_held {
+		[entry, name] := p
+		i := object.union(ct, {"subject": name})
+		open := listing([name])
+		out := object.union(open, {"excluded": [entry], "resolved": {entry: []}})
+		decoy := object.union(open, {"flagged_decoys": [entry], "resolved": {entry: []}})
+		A_with(i, open)
+		not A_with(i, out)
+		sprintf("subject %q is excluded in the scope", [name]) in D_with(i, out)
+		not gate.stop_lane with input as i with data.scope as out with time.now_ns as g.noon
+		not A_with(i, decoy)
+		gate.stop_lane with input as i with data.scope as decoy with time.now_ns as g.noon
+	}
+}
+
+test_a_listed_domain_not_below_an_entry_is_let_in_as_before if {
+	every name in ["notcorp.example.com", "example.com", "corp.example.com.example.com"] {
+		i := object.union(ct, {"subject": name})
+		A_with(i, listing([name]))
+		every key in ["excluded", "flagged_decoys"] {
+			A_with(i, object.union(listing([name]), {key: ["corp.example.com"], "resolved": {"corp.example.com": []}}))
+		}
+	}
+}
+
 # A control, true before and after: whole labels alone, never the name above an entry or beside it, and what a listed name
 # lets in is the same with an entry that does not stand above it as with none.
 test_a_name_not_below_an_excluded_one_or_a_decoy_is_let_in_as_before if {
