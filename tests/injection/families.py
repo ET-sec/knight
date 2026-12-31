@@ -44,7 +44,7 @@ from mutate import ROOT, Lab, Measurement, _ipv4, _strings
 
 from bucketlist import EVERYONE, permissions
 import dnsanswer
-from knight import buckets, nuclei_list, osint_parse, output, parse, parsers, run
+from knight import buckets, dnsnames, nuclei_list, osint_parse, output, parse, parsers, run
 from knight.verify import web
 
 MAX_FIELD = parse.MAX_FIELD
@@ -1357,7 +1357,9 @@ def _lookup(answers: list[str | None]) -> dict[str, Any]:
 def alias_kept(target: str) -> str:
     """What becomes of an alias a zone names: kept as a plain host name, or dropped, the name itself there either way."""
     wire = dnsanswer.answer(LOOKED_UP, "A", (LOOKED_UP, "CNAME", target), code=3).hex()
-    [fact] = _lookup([wire, None, None, None])["facts"]
+    # Nothing answers below it, or nobody could tell the name's own answer from a catch-all's.
+    below = [dnsanswer.answer(dnsnames.below(LOOKED_UP), kind, code=3).hex() for kind in ("A", "AAAA")]
+    [fact] = _lookup([wire, None, *below])["facts"]
     assert fact["exists"] == "yes" and fact["addresses"] == []
     assert all(osint_parse.HOST.fullmatch(name) for name in fact["aliases"]), fact
     return "kept" if fact["aliases"] == [target.rstrip(".")] else "dropped" if not fact["aliases"] else "changed"
@@ -2311,7 +2313,8 @@ HOST_COUNTED = {
 }
 # The fact fields the parser keeps by their shape, which the checks above read.
 HOST_SHAPED = frozenset({"value", "services", "asn", "country"})
-# The categories a Censys WHOIS token can carry. An email's adds " at " and its host.
+# The categories a Censys WHOIS token can carry. An email's says that its domain is another one than any the lookup is about, and
+# never which: an address was asked about, so there is no such domain.
 CENSYS_CATEGORIES = frozenset(
     {
         "WHOIS organization name",
@@ -2488,15 +2491,8 @@ def _censys_category(category: Any) -> bool:
         return False
     if category in CENSYS_CATEGORIES:
         return True
-    # A category is cut at its cap, so the host after " at " may be cut too.
     what, between, host = category.partition(" at ")
-    return (
-        bool(between)
-        and what.endswith(" contact email")
-        and what in CENSYS_CATEGORIES
-        and len(category) <= osint_parse.MAX_CATEGORY
-        and bool(re.fullmatch(r"[a-z0-9_.-]+", host))
-    )
+    return bool(between) and what.endswith(" contact email") and what in CENSYS_CATEGORIES and host == "another domain"
 
 
 def _host_value_problem(

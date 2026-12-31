@@ -3466,7 +3466,7 @@ def test_the_crtsh_measurement_reports_an_issuer_that_keeps_control_characters(
     assert violation is not None and "kept" in violation
 
 
-def _issuer_as_written(dn, red):
+def _issuer_as_written(dn, red, roots):
     """_issuer as it once was: the O= value kept, a mailbox in it too."""
     m = re.search(r'(?:^|,\s*)O=(?:"([^"]{1,256})"|([^,]{1,256}))', dn[:2048])
     return osint_parse.clean(m.group(1) or m.group(2)) if m else None

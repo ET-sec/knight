@@ -554,7 +554,7 @@ SENSOR_INTERFACE = re.compile(r"(?!(?i:any)\Z|nflog|nfqueue|usbmon|bluetooth|dbu
 # tests/test_scope.py holds the tuple equal to the schema's.
 # The osint block's keys, in the order the summary prints them; any other key prints after them, sorted, as _shown
 # writes it. tests/test_scope.py holds the tuple equal to the schema's.
-OSINT_KEYS = ("subjects", "sources", "may_hear", "third_party_lookups", "personal_data", "keep_raw", "dkim_selectors", "key_max_age_days")
+OSINT_KEYS = ("subjects", "excluded_buckets", "decoy_buckets", "sources", "may_hear", "third_party_lookups", "personal_data", "keep_raw", "dkim_selectors", "key_max_age_days")
 MODEL_POLICIES = ("local_only", "allowlist")
 WEB_DAEMONS = ("lanes", "knight-net")
 # The top-level fields of a scope the signing summary does not print, each because it grants nothing a call may do:
