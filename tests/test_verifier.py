@@ -52,14 +52,27 @@ OPEN = [["Server", "lab"], ["Access-Control-Allow-Origin", "*"]]
 CLOSED = [["Content-Security-Policy", "default-src 'self'"], ["Access-Control-Allow-Origin", "https://app.example.com"]]
 
 
-def scanned(verified, docker, monkeypatch):
-    """Juice Shop's baseline, run through the loop; the candidates the chain then vouches for."""
+def few_findings():
+    """The recorded baseline cut to the two requests that each show all three of its alerts: six findings, four of them medium, so
+    knight verify sends six fresh calls where the whole report takes 24. More than one request and more than one finding of a
+    kind stay, so a test still tells one of them from all."""
+    doc = json.loads(ZAP_JUICE_SHOP.read_bytes())
+    (site,) = doc["site"]
+    for alert in site["alerts"]:
+        alert["instances"] = [i for i in alert["instances"] if i["uri"].endswith((":3000/", ":3000/sitemap.xml"))]
+        alert["count"] = str(len(alert["instances"]))
+    return json.dumps(doc).encode()
+
+
+def scanned(verified, docker, monkeypatch, few=False):
+    """Juice Shop's baseline, run through the loop; the candidates the chain then vouches for. With `few` it is few_findings', for
+    a test whose claim does not rest on the number of requests."""
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
-    docker.stdout = ZAP_JUICE_SHOP.read_bytes()
+    docker.stdout = few_findings() if few else ZAP_JUICE_SHOP.read_bytes()
     result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
     assert result.status == "done", result.reasons
     found = findings.collect(ENGAGEMENT)
-    assert len(found) == 15 and {f["status"] for f in found} == {"candidate"}
+    assert len(found) == (6 if few else 15) and {f["status"] for f in found} == {"candidate"}
     return found
 
 
@@ -199,14 +212,14 @@ def test_a_target_that_blocks_every_replay_drops_no_finding(verified, home, dock
 
 
 def dropped_on_blocks(verified, docker, monkeypatch):
-    """A chain as knight verify left it before ten findings dropped on three 403s each. Their ids."""
-    scanned(verified, docker, monkeypatch)
+    """A chain as knight verify left it before the rule: the four medium findings of few_findings dropped on three 403s each. Their ids."""
+    scanned(verified, docker, monkeypatch, few=True)
     answer(docker, monkeypatch, CLOSED, status=403)
     with monkeypatch.context() as before:
         before.setattr(web, "_inconclusive_if_unsettled", lambda verdict, payload: verdict, raising=False)
         assert verify(verified) == 0
     dropped = {e["data"]["finding"] for e in verdicts()}
-    assert len(dropped) == 10 and {e["kind"] for e in verdicts()} == {"finding_dropped"}
+    assert len(dropped) == 4 and {e["kind"] for e in verdicts()} == {"finding_dropped"}
     return dropped
 
 
@@ -253,7 +266,7 @@ def test_a_finding_dropped_on_blocks_is_replayed_by_the_next_verify_with_no_new_
         assert states(dropped, upto=head) == {"dropped"}
     # The last verdict stands on replies that arrived: no further verify takes the finding, and a later scan reopens only a drop.
     assert verifier.plan(ENGAGEMENT)[0] == []
-    docker.stdout = ZAP_JUICE_SHOP.read_bytes()
+    docker.stdout = few_findings()
     assert run.execute(dict(ZAP_SCAN, run_id="z2"), verified[0], verified[2]).status == "done"
     assert states(dropped) == {"candidate" if state == "dropped" else "verified"}
 
@@ -286,7 +299,7 @@ def test_an_older_drop_written_over_a_rejection_that_counts_wakes_nothing(verifi
     """The rejection's signer was off the list when an older knight verify dropped the finding on
     blocked replies, and is listed again. knight verify sets such a drop aside, and the finding then stands as the person left it.
     Failed before: the walk left it in the state it has without the person's word, a candidate, and replayed it."""
-    scanned(verified, docker, monkeypatch)
+    scanned(verified, docker, monkeypatch, few=True)
     fid = min(f["id"] for f in findings.collect(ENGAGEMENT) if f["standards"]["zap_plugin_id"] == 10038)
     assert cli.main(["findings", "reject", ENGAGEMENT, fid, "--reason", "a false positive", "--scope", str(verified[3]),
                      "--key", str(verified[1]), "--pub", str(verified[2]), "--no-passkey"]) == 0
@@ -317,7 +330,7 @@ def test_the_listing_takes_what_it_sets_aside_and_the_scope_by_name_alone():
 def test_a_report_names_an_older_drop_that_a_no_of_a_signer_no_longer_listed_would_hide(verified, home, docker, monkeypatch, tmp_path, capsys):
     """Failed before: the report's own search for such drops had no scope, so it counted a no that the scope does not bear
     out, read the finding as dropped by a person and named nothing."""
-    scanned(verified, docker, monkeypatch)
+    scanned(verified, docker, monkeypatch, few=True)
     fid = min(f["id"] for f in findings.collect(ENGAGEMENT) if f["standards"]["zap_plugin_id"] == 10038)
     assert cli.main(["findings", "reject", ENGAGEMENT, fid, "--reason", "a false positive", "--scope", str(verified[3]),
                      "--key", str(verified[1]), "--pub", str(verified[2]), "--no-passkey"]) == 0
@@ -377,7 +390,7 @@ def test_two_verifies_of_one_drop_on_blocks_write_one_verdict_that_moves_it(veri
 @pytest.mark.parametrize("part", ["reason", "met"])
 def test_a_drop_on_blocked_replies_that_is_not_word_for_word_the_older_rules_stops_the_listing(verified, home, docker, monkeypatch, part):
     # The near forgery: a drop on three 403s, as the older rule gave, with one part of the verdict changed.
-    scanned(verified, docker, monkeypatch)
+    scanned(verified, docker, monkeypatch, few=True)
     answer(docker, monkeypatch, CLOSED, status=403)
     changed = {"reason": "three replies", "met": [False, False, None]}[part]
     with monkeypatch.context() as forged:
@@ -396,12 +409,12 @@ ANOTHER = b'<address addr="172.18.0.9" addrtype="ipv4"/>'
 @pytest.mark.parametrize("headers", [CLOSED, OPEN], ids=["would drop", "would verify"])
 def test_a_replay_another_machine_answered_moves_no_finding(verified, home, docker, monkeypatch, headers):
     # Failed before the fix: three clean replies of a copy at another address dropped the finding, and three open ones verified it.
-    scanned(verified, docker, monkeypatch)
+    scanned(verified, docker, monkeypatch, few=True)
     answer(docker, monkeypatch, headers)
     docker.address = ANOTHER
     assert verify(verified) == 1
     got = verdicts()
-    assert len(got) == 10 and {(e["kind"], e["data"]["reason"]) for e in got} == {("finding_replay_inconclusive", web.ELSEWHERE)}
+    assert len(got) == 4 and {(e["kind"], e["data"]["reason"]) for e in got} == {("finding_replay_inconclusive", web.ELSEWHERE)}
     older = []
     assert {f["status"] for f in findings.collect(ENGAGEMENT, older=older)} == {"candidate"} and older == []
 
@@ -424,7 +437,7 @@ def test_one_replay_call_of_three_at_another_address_is_enough_to_settle_nothing
 def test_a_verdict_written_on_another_machines_replies_before_the_rule_still_reads_and_a_drop_is_replayed(verified, home, docker, monkeypatch):
     # An older chain must never stop its listing: such a verdict reads as it was written and is named, and a drop is open
     # to the next knight verify with no new scan, as one on replies that settle nothing is.
-    scanned(verified, docker, monkeypatch)
+    scanned(verified, docker, monkeypatch, few=True)
     docker.address, here = ANOTHER, docker.address
     answer(docker, monkeypatch, CLOSED)
     with monkeypatch.context() as before:
@@ -433,7 +446,7 @@ def test_a_verdict_written_on_another_machines_replies_before_the_rule_still_rea
     dropped = {e["data"]["finding"] for e in verdicts()}
     older = []
     assert {f["id"]: f["status"] for f in findings.collect(ENGAGEMENT, older=older) if f["id"] in dropped} == dict.fromkeys(dropped, "dropped")
-    assert set(older) == dropped and len(dropped) == 10
+    assert set(older) == dropped and len(dropped) == 4
     docker.address = here
     answer(docker, monkeypatch, OPEN)
     assert verify_as(verified, "v2") == 0
@@ -445,7 +458,7 @@ def test_a_verdict_written_on_another_machines_replies_before_the_rule_still_rea
 def test_a_scan_that_lands_before_the_first_replay_counts_for_the_writer_as_for_the_reader(verified, home, docker, monkeypatch):
     # The writer plans on the scans it read, and the reader holds each one up to the first replay. Judged on the plan's scans
     # alone, the verdict written here would not hold when read, and would stop the engagement's listing for good.
-    found = scanned(verified, docker, monkeypatch)
+    found = scanned(verified, docker, monkeypatch, few=True)
     real, scans = dispatch.execute_many, []
 
     def scan_first(calls, *args, **kwargs):
@@ -493,7 +506,7 @@ def test_a_verdict_that_settles_nothing_keeps_its_own_reason_when_the_replies_ca
 @needs_opa
 def test_a_finding_verified_on_a_filters_403_before_the_rule_still_reads_and_is_named(verified, home, docker, monkeypatch):
     # A verdict written before it stands as it was recorded and is named; today's judge writes none so.
-    found = scanned(verified, docker, monkeypatch)
+    found = scanned(verified, docker, monkeypatch, few=True)
     answer(docker, monkeypatch, OPEN, status=403)
     real = web.judge_replays
     with monkeypatch.context() as before:
@@ -508,7 +521,7 @@ def test_a_finding_verified_on_a_filters_403_before_the_rule_still_reads_and_is_
 @needs_opa
 def test_verify_writes_no_verified_finding_on_a_403_that_holds_the_header(verified, home, docker, monkeypatch):
     # Failed before the fix: finding_replayed, on what may be a web filter's own page.
-    found = scanned(verified, docker, monkeypatch)
+    found = scanned(verified, docker, monkeypatch, few=True)
     answer(docker, monkeypatch, OPEN, status=403)
     verify(verified)
     held = {f["id"] for f in by_path(found, 10098).values()}
@@ -520,7 +533,7 @@ def test_verify_writes_no_verified_finding_on_a_403_that_holds_the_header(verifi
 @needs_opa
 def test_a_drop_neither_rule_gives_still_stops_the_listing(verified, home, docker, monkeypatch):
     # Reading an older verdict opens no way for one the replies never gave: a drop on replies that meet the row is refused.
-    scanned(verified, docker, monkeypatch)
+    scanned(verified, docker, monkeypatch, few=True)
     answer(docker, monkeypatch, OPEN, status=403)
     real = web.judge_replays
     with monkeypatch.context() as forged:
@@ -535,7 +548,7 @@ def test_a_drop_a_newer_scan_reopens_is_replayed_and_dropped_again(verified, hom
     # A scan newer than the drop verdict reopens the finding to candidate, as a stale replay
     # leaves a verdict moving nothing, so the next knight verify replays it and writes a second finding_dropped.
     # Before the reopen the drop was permanent: the second scan left it dropped and no replay ran again.
-    found = scanned(verified, docker, monkeypatch)
+    found = scanned(verified, docker, monkeypatch, few=True)
     answer(docker, monkeypatch, CLOSED)
     assert verify(verified) == 0
     dropped = {f["id"] for f in by_path(found, 10038).values()}
@@ -7701,7 +7714,7 @@ def test_a_rejection_that_lands_between_a_retests_read_and_its_append_stops_the_
 
 @needs_opa
 def test_retest_refuses_before_any_call_a_finding_it_does_not_retest(verified, home, docker, monkeypatch, tmp_path, capsys):
-    found = scanned(verified, docker, monkeypatch)
+    found = scanned(verified, docker, monkeypatch, few=True)
     sent = answer(docker, monkeypatch, OPEN)
     candidate = found[0]["id"]
     # A candidate, an id the chain does not vouch for, and two ids at once.
@@ -8220,7 +8233,7 @@ def test_a_planned_retest_cannot_be_changed_after_it_is_made():
 
 @needs_opa
 def test_knight_verify_reads_a_chain_holding_a_signed_rejection_with_the_operators_key(verified, home, docker, monkeypatch, tmp_path, capsys):
-    found = scanned(verified, docker, monkeypatch)
+    found = scanned(verified, docker, monkeypatch, few=True)
     rejected = found[0]
     assert cli.main(["findings", "reject", ENGAGEMENT, rejected["id"], "--reason", "a false positive", "--scope", str(verified[3]),
                      "--key", str(verified[1]), "--pub", str(verified[2]), "--no-passkey"]) == 0
