@@ -27,7 +27,7 @@
   "scout/nmap-scripts/chosen": "sha256:cf70ab391ab366014f3ed93aa7bc3cb5a9c0d091b3ba7298145ba4ed75360cc4",
   "scout/nmap-scripts/fragile": "sha256:e672e4b59275dc79622ae4e54d48c3c7288c231d60ac0dff8e9032404c33895f",
   "scout/nmap-scripts/look": "sha256:abad3a93879f651bf4a0c73fa113e9aeb273453856313393a57ca230bcbe3769",
-  "web/api-map/browser": "sha256:973f5be63ac762409c51375e57fb06c57e3952689f82eea64b91a42d987418f6",
+  "web/api-map/browser": "sha256:6b72d2423849818a7c288090f3b78a4d11d564b28fa90c19d0a23ec569e6f472",
   "web/api-map/static": "sha256:a00a653084f942cba5c881fe11d53f17475b96cd6e468525350ce1ad78d6879d",
   "web/confirm/bearer": "sha256:3ca401a33f73aaa9d8114b93097082060ed50da0f5cd9ef9e8f81e8c60985921",
   "web/param-finder/guess": "sha256:cc1d2f9934c4d7e3e1e8c1e156a2942022ead9d5da7eee264c7941c67ae3a08b",

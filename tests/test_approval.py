@@ -654,6 +654,61 @@ WORKFLOW_STEPS = [{"type": "sign_in"}, {"type": "open", "path": "/shop/weak/cart
                   {"type": "fill", "role": "textbox", "name": "Note", "value": "leave at the door"}, {"type": "click", "role": "button", "name": "Pay"}]
 WORKFLOW_CALL = {"engagement": "lab-001", "run_id": "w1", "lane": "web", "tool": "playwright", "profile": "workflow", "target": "juice-shop.lab.test",
                  "account": "customer", "inputs": {"scheme": "http", "port": 3000, "steps": WORKFLOW_STEPS, "marker": "knight-lab-order-confirmed"}}
+UNPACED = "this call is not held to any request rate: up to 512 requests in one browser run, as fast as the browser asks"
+
+
+def test_approve_says_of_each_browser_job_before_the_signature_that_it_keeps_no_rate(lab, keys, tmp_path, capsys, monkeypatch):
+    # Failed before: the person who signs one call saw its steps and its command line, and nothing of its speed.
+    call, out = tmp_path / "call.json", tmp_path / "approval.json"
+    call.write_text(json.dumps(file_call(lab, keys, BROWSE_CALL)))
+    capsys.readouterr()
+    seen, real = [], approval.sign
+    monkeypatch.setattr(approval, "sign", lambda *a, **k: seen.append(capsys.readouterr().out) or real(*a, **k))
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
+    assert len(seen) == 1 and f"playwright/browse on juice-shop.lab.test: {UNPACED}\n" in seen[0]
+    # The four, by the scope's own table, and no other job; a value that is no call says nothing.
+    for job in scope.BROWSER_UNPACED:
+        tool, prof = job.split(".")
+        # The variant's call is two browser runs, so it says so: 1,024 requests and not 512.
+        twice = ", and it is two such runs" if job == "playwright.variant" else ""
+        assert "this call " + scope.unpaced_words({"lane": "web", "tool": tool, "profile": prof}) == UNPACED + twice, job
+    for other in (ZAP_CALL, {**BROWSE_CALL, "profile": "none"}, {**BROWSE_CALL, "lane": "ai"}, {"lane": "web", "tool": "stealth", "profile": "crawl"}, None, "x"):
+        assert scope.unpaced_words(other) == "", other
+
+
+def test_the_passkeys_own_text_says_which_calls_keep_no_rate():
+    # Failed before: the terminal said it, and the text the person touches the passkey for did not.
+    from knight import batch
+
+    held = {"engagement": "lab-001", "run_id": "r1", "target": "juice-shop.lab.test", "args_sha256": "a" * 64, "exec_sha256": "b" * 64, "expires": "later"}
+    said = {name: approval.summary({**held, "lane": "web", "tool": tool, "profile": prof}, None)
+            for name, tool, prof in (("map", "api-map", "browser"), ("browse", "playwright", "browse"), ("variant", "playwright", "variant"),
+                                     ("static", "api-map", "static"))}
+    words = UNPACED.replace("this call", "THIS CALL")
+    assert words + ", for run" in said["map"] and words in said["browse"] and f"{words}, and it is two such runs" in said["variant"]
+    assert "THIS CALL" not in said["static"]
+    items = [{**held, "rank": n, "lane": "web", "tool": tool, "profile": prof} for n, (tool, prof) in enumerate((("api-map", "static"), ("api-map", "browser")), 1)]
+    page = batch.summary({"items": items, "plan_sha256": "c" * 64, "plan_entry": 1, "run_id": "r1", "engagement": "lab-001", "expires": "later"})
+    assert page.count(words) == 1 and page.index(words) > page.index("rank 2 ")
+
+
+def test_approve_plan_says_which_of_its_calls_keep_no_rate(lab, keys, tmp_path, capsys, monkeypatch):
+    doc = {"candidates": [dict(BROWSE_CALL, rank=1), dict(ZAP_CALL, rank=2), dict(BROWSE_CALL, rank=3)]}
+    seen = []
+
+    def sign(*args, before_signing, **kwargs):
+        before_signing([1, 2])
+        seen.append(capsys.readouterr().out)
+        return {"items": [], "plan_sha256": "a" * 64, "plan_entry": 1, "expires": "later"}
+
+    monkeypatch.setattr(cli, "_read_plan", lambda path: doc)
+    monkeypatch.setattr(cli.batch, "sign", sign)
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--pub", str(keys[1]), "--plan", "p.json", "--run-id", "r1",
+                     "--out", str(tmp_path / "batch.json")]) == 0
+    # A rank that is not signed for is not shown.
+    assert [line for line in seen[0].splitlines() if UNPACED in line] == [f"  rank 1: {UNPACED}"]
+
+
 KINDS = {"steps": (BROWSE_CALL, f"steps {BROWSE_WORD}"),
          "paths": (CRAWL_CALL, 'pages ["/","/login?next=/basket"]'),
          "workflow_steps": (WORKFLOW_CALL, 'steps [{"type":"sign_in"},{"path":"/shop/weak/cart","type":"open"},'

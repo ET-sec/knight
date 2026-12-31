@@ -476,34 +476,37 @@ test_api_map_needs_its_profile if not allowed(object.remove(api_map, ["profile"]
 
 test_api_map_has_no_other_profile if not allowed(object.union(api_map, {"profile": "crawl", "daemon": "knight-net"}))
 
-# The browser profile waits for its own live test on the tool's current row (proposed_profiles), so the gate refuses it
-# on every daemon, knight-net included, signed or not, while the static profile runs.
+# The browser profile runs on knight-net alone, as every browser does.
 api_map_browser := object.union(api_map, {"profile": "browser", "daemon": "knight-net"})
 
 held_browser := "tool \"api-map\" holds its profile \"browser\" back as proposed: its live test has not passed yet, so the gate refuses it"
 
-test_api_map_browser_is_held_on_its_current_row_while_static_runs if {
+test_api_map_browser_runs_on_knight_net_as_the_catalog_stands if {
 	data.catalog.tools["api-map"].status == "current"
-	data.catalog.tools["api-map"].proposed_profiles == ["browser"]
+	not "proposed_profiles" in object.keys(data.catalog.tools["api-map"])
 	allowed(api_map)
-	not allowed(api_map_browser)
-	held_browser in reasons(api_map_browser)
+	allowed(api_map_browser)
 }
 
-# With the hold lifted the same call passes, so the hold is what refuses it.
-test_api_map_browser_is_refused_by_its_hold_alone_on_knight_net if {
-	gate.allow with input as api_map_browser
+# Listed under proposed_profiles again, it is refused with the reason that says so, and the static profile still runs.
+test_api_map_browser_is_refused_while_the_catalog_holds_it_back if {
+	found := gate.deny with input as api_map_browser
 		with data.scope as scope
 		with time.now_ns as noon
-		with data.catalog.tools["api-map"].proposed_profiles as null
+		with data.catalog.tools["api-map"].proposed_profiles as ["browser"]
+	held_browser in found
+	gate.allow with input as api_map
+		with data.scope as scope
+		with time.now_ns as noon
+		with data.catalog.tools["api-map"].proposed_profiles as ["browser"]
 }
 
-# On the lanes daemon the browser reason stands beside the held one.
+# On the lanes daemon the browser reason refuses it alone.
 test_api_map_browser_on_the_lanes_daemon_is_refused_by_the_real_mark if {
 	call := object.union(api_map_browser, {"daemon": "lanes"})
 	not allowed(call)
 	"api-map/browser drives a browser, which runs only on knight-net and only in the web lane; the harness reports daemon lanes" in reasons(call)
-	held_browser in reasons(call)
+	not held_browser in reasons(call)
 }
 
 test_api_map_stays_in_the_web_lane if not allowed(object.union(api_map, {"lane": "ai"}))

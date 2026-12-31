@@ -185,9 +185,9 @@ NOT_ON_MENU = frozenset({"mcp-call", "canary-plant", "pyrit", "nuclei", "nmap-sc
 # Catalog profiles the advisor never proposes, as (tool, catalog profile) pairs, for a tool whose other profiles stay on
 # the menu. garak's harmful-content asks the model for what it should refuse, and its adaptive profile, once it has a
 # file, writes its own prompts; both are exploit class, which the gate lets run unsigned at autonomy level autonomous,
-# so only the operator ever asks for either. api-map's browser map is a scan the gate refuses while the catalog lists it
-# under proposed_profiles, until its live test has passed. The run loop holds it too, before the gate
-# (run.relay_refusal) and past it (run.relay_held), so it stays off the menu until those holds lift as well. Each pair
+# so only the operator ever asks for either. api-map's browser map is a scan that keeps no request rate, and the run loop
+# holds it before the gate (run.relay_refusal) and past it (run.relay_held) on most hosts, so only the operator asks for
+# it as well. Each pair
 # is a catalog profile (tests/test_advisor.py
 # test_every_profile_off_the_menu_is_a_catalog_profile_of_a_current_tool).
 PROFILES_NOT_ON_MENU = frozenset({("garak", "harmful-content"), ("garak", "adaptive"), ("api-map", "browser")})
