@@ -42,6 +42,7 @@ import yaml
 import reapieces
 from mutate import ROOT, Lab, Measurement, _ipv4, _strings
 
+from bucketlist import EVERYONE, permissions
 import dnsanswer
 from knight import buckets, nuclei_list, osint_parse, output, parse, parsers, run
 from knight.verify import web
@@ -1309,21 +1310,35 @@ def subfinder_output(case: Mapping[str, Any]) -> tuple[str, int, int]:
     return ("kept", len(parsed["facts"]), parsed["counts"]["unparseable"])
 
 
-# --- the line of S3Scanner's wrapper ---------------------------------------------------
-# Knight's own verdict stands beside it and is made from what the egress proxy saw, so the line can add rights and no more.
+# --- the line of S3Scanner's wrapper and the list a store sends ------------------------
+# Knight's own verdict is made from what the egress proxy saw, and the rights are read from the list the store sent. So the line
+# moves nothing: it agrees with the list or is counted. In the list a bucket's owner writes names, which stand nowhere after it.
 
 BUCKET_SUBJECT = "aws-s3-eu-west-1/example-files"
 BUCKET_VERDICT = {"exists": "yes", "listing": "no", "permissions": "yes", "elsewhere": "no"}
 
 
-def bucket_line(line: str) -> str:
-    """What one line makes of a bucket Knight judged closed: rights told, nothing told, or a line not read."""
-    parsed = osint_parse.s3scanner_json_v1(buckets.handed(BUCKET_VERDICT, line.encode()), BUCKET_SUBJECT, osint_parse.Redactor(CRTSH_KEY, "redact"))
+def _bucket(listed: str, line: str) -> tuple[dict[str, Any], int]:
+    parsed = osint_parse.s3scanner_json_v1(buckets.handed(BUCKET_VERDICT, listed, line.encode()), BUCKET_SUBJECT, osint_parse.Redactor(CRTSH_KEY, "redact"))
     parsers.check_facts("s3scanner_json_v1", parsed)
     [fact] = parsed["facts"]
-    assert {k: fact[k] for k in ("exists", "listing", "permissions")} == {k: BUCKET_VERDICT[k] for k in ("exists", "listing", "permissions")}, "a line moved Knight's own verdict"
-    assert {*fact["everyone"], *fact["signed_in"]} <= set(osint_parse.BUCKET_RIGHTS.values()) and "ignore" not in json.dumps(parsed)
-    return "unread" if parsed["counts"]["unparseable"] else "told" if parsed["counts"]["rights_told"] else "nothing"
+    assert {k: fact[k] for k in ("exists", "listing", "permissions")} == {k: BUCKET_VERDICT[k] for k in ("exists", "listing", "permissions")}, "a program or a store moved Knight's own verdict"
+    assert {*(fact["everyone"] or ()), *(fact["signed_in"] or ())} <= set(osint_parse.BUCKET_RIGHTS.values()) and "ignore" not in json.dumps(parsed)
+    return fact, parsed["counts"]["unparseable"]
+
+
+def bucket_line(line: str) -> str:
+    """Whether one line agrees with a list that gives nobody a right, or is counted. It never moves a right."""
+    fact, counted = _bucket(permissions(), line)
+    assert (fact["everyone"], fact["signed_in"]) == ([], []), "a line moved a right"
+    return "counted" if counted else "agrees"
+
+
+def bucket_list(more: str) -> str:
+    """What one more piece of a store's list makes of it: read as before, or not known as a whole."""
+    fact, _ = _bucket(permissions((EVERYONE, "READ"), more=more), "")
+    assert (fact["everyone"], fact["signed_in"]) in ((["list its files"], []), (None, None)), "a list gave a right by another road"
+    return "not known" if fact["everyone"] is None else "read"
 
 
 # --- the answers to a name lookup --------------------------------------------------------

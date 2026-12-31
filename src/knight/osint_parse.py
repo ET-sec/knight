@@ -37,9 +37,11 @@ import hashlib
 import hmac
 import ipaddress
 import re
+import xml.etree.ElementTree as ET
 from collections import Counter
 from typing import Any
 
+import defusedxml
 import dns.edns
 import dns.exception
 import dns.flags
@@ -49,7 +51,7 @@ import dns.rcode
 import dns.rdataclass
 import dns.rdatatype
 
-from knight import dnsnames
+from knight import dnsnames, parse
 from knight.parse import MAX_INPUT, MAX_ITEMS, ParseError, clean, loads, utf8
 
 # Certificate entries read from one crt.sh reply, and distinct names kept from it.
@@ -375,22 +377,87 @@ def subfinder_jsonl_v1(body: bytes, subject: str, red: Redactor, under: list[str
 BUCKET_ANSWERS = ("yes", "no", "not known")
 # The rights S3Scanner names for each of the two groups of strangers, and Knight's words for them.
 BUCKET_RIGHTS = {"read": "list its files", "write": "write files", "read_acl": "read the rights", "write_acl": "change the rights", "full_control": "everything"}
+# Amazon's permission list: its own namespace, the attribute that says what kind of grantee stands there, the two groups any stranger
+# is in, the one group that is no stranger, the elements each other kind holds, and the word for each right. At most 100 grants fit in one.
+LIST_SPACE, GRANTEE_KIND = "{http://s3.amazonaws.com/doc/2006-03-01/}", "{http://www.w3.org/2001/XMLSchema-instance}type"
+GROUP_NAMES = {"everyone": "http://acs.amazonaws.com/groups/global/AllUsers", "signed_in": "http://acs.amazonaws.com/groups/global/AuthenticatedUsers"}
+LOG_WRITERS = "http://acs.amazonaws.com/groups/s3/LogDelivery"
+OTHER_GRANTEES = {"CanonicalUser": {"ID", "DisplayName"}, "AmazonCustomerByEmail": {"EmailAddress"}}
+LIST_RIGHTS = {"READ": "read", "WRITE": "write", "READ_ACP": "read_acl", "WRITE_ACP": "write_acl", "FULL_CONTROL": "full_control"}
+MAX_LIST, MAX_GRANTS = 1 << 17, 1_000
+
+
+class _OtherForm(Exception):
+    """The permission list is not in the form Amazon writes it in."""
+
+
+def _held_in(element: ET.Element, space: str, names: set[str], once: bool = True) -> list[tuple[str, ET.Element]]:
+    """The elements right below `element`, by their names, all of them among `names`, each at most once when `once`, no text beside them."""
+    if (element.text or "").strip() or any((child.tail or "").strip() for child in element):
+        raise _OtherForm
+    found = [(child.tag[len(space):], child) for child in element if isinstance(child.tag, str) and child.tag.startswith(space)]
+    if len(found) != len(element) or not {name for name, _ in found} <= names or once and len({name for name, _ in found}) != len(found):
+        raise _OtherForm
+    return found
+
+
+def _word(element: ET.Element) -> str:
+    if len(element) or element.attrib:
+        raise _OtherForm
+    return (element.text or "").strip()
+
+
+def _granted(listed: Any) -> dict[str, set[str]] | None:
+    """The rights a bucket's permission list, as Amazon's store sent it, gives to everyone and to anyone signed in, or None for one
+    that is not whole in Amazon's own form. Of the owner and of any other grantee nothing leaves here. The reading is strict: a
+    list with an element, a kind of grantee, a group or a right Knight does not know could give a stranger something this does not
+    see, so it reads as not known and never as no right."""
+    if not isinstance(listed, str) or len(listed) > MAX_LIST or "<!DOCTYPE" in listed:
+        return None
+    declared = parse.DECLARED_ENCODING.match(listed.encode())
+    if declared and declared.group(1).lower() not in (b"utf-8", b"utf8"):
+        return None
+    held: dict[str, set[str]] = {who: set() for who in GROUP_NAMES}
+    try:
+        root = parse._xml(listed)
+        space = LIST_SPACE if root.tag.startswith(LIST_SPACE) else ""
+        if root.tag != f"{space}AccessControlPolicy" or root.attrib:
+            return None
+        grants = _held_in(dict(_held_in(root, space, {"Owner", "AccessControlList"}))["AccessControlList"], space, {"Grant"}, once=False)
+        if len(grants) > MAX_GRANTS:
+            return None
+        for _, grant in grants:
+            parts = dict(_held_in(grant, space, {"Grantee", "Permission"}))
+            grantee, right = parts["Grantee"], LIST_RIGHTS[_word(parts["Permission"])]
+            kind = grantee.attrib[GRANTEE_KIND]
+            if len(grantee.attrib) != 1:
+                return None
+            if kind != "Group":
+                _held_in(grantee, space, OTHER_GRANTEES[kind])
+                continue
+            group = _word(dict(_held_in(grantee, space, {"URI"}))["URI"])
+            if group != LOG_WRITERS:
+                held[next(who for who, name in GROUP_NAMES.items() if name == group)].add(right)
+    except (ET.ParseError, defusedxml.DefusedXmlException, _OtherForm, KeyError, StopIteration, ValueError):
+        return None
+    return held
 
 
 def s3scanner_json_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any]:
     """One fact about one bucket: Knight's own verdict on what the store answered (buckets.judged), and, where a stranger may
-    read the permission list, the rights the two groups of strangers hold in it, from the line of the image's wrapper.
+    read the permission list, the rights the two groups of strangers hold in the list the store sent (_granted). They are None,
+    not known, where there is no list or one Knight could not read whole, each one at Google among them, and an empty list says that the
+    group holds none.
 
-    That line is held to its whole form, and one that is not in it gives no right and is counted, and so is one with no result
-    where a stranger may read the list, since no right told would read as no right held. So is one that calls a right
-    unknown (2): the program prints that line after a scan that failed too, and a list it read leaves none unknown. And so is each line
-    about a bucket at Google, whose list is written in a form the program passes over. It holds nothing of the
-    bucket's owner, and nor does the fact."""
+    The line of the image's wrapper, S3Scanner's own reading, gives nothing. It is held to its whole form and against the list, and one that
+    is missing, that is not in its form, that calls a right unknown (2) or that names other rights is counted. Two of its ten
+    numbers are not compared: after it read the list, S3Scanner writes over them what its other two questions said, that everyone may
+    read the rights and whether everyone may list the files. No word of the bucket's owner is in the fact."""
     doc = loads(utf8(body, "bucket answer"), "bucket answer", unique_keys=True)
     verdict = doc.get("verdict") if isinstance(doc, dict) else None
     if not isinstance(verdict, dict) or set(verdict) != {"exists", "listing", "permissions", "elsewhere"} or not all(v in BUCKET_ANSWERS for v in verdict.values()) or not isinstance(doc.get("printed"), str):
         raise ParseError("the bucket answer holds no verdict of Knight's")
-    name = subject.partition("/")[2]
+    name, open_list = subject.partition("/")[2], verdict["permissions"] == "yes"
     groups = {"everyone": "all_users", "signed_in": "auth_users"}
     try:
         line = loads(doc["printed"], "the wrapper's line", unique_keys=True) if len(doc["printed"]) <= MAX_LINE else None
@@ -400,10 +467,16 @@ def s3scanner_json_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any
     sound = isinstance(line, dict) and line.get("bucket") == name and (
         (line.get("result") is True and set(line) == {"bucket", "result", *keys} and all(type(line[k]) is int and line[k] in (0, 1, 2) for k in keys))
         or (line.get("result") is False and set(line) == {"bucket", "result"}))
-    told = sound and line["result"] and verdict["permissions"] == "yes" and not subject.startswith("gcs/") and all(line[k] != 2 for k in keys)
-    held = {key: [said for right, said in BUCKET_RIGHTS.items() if told and line[f"{who}_{right}"] == 1] for key, who in groups.items()}
+    given = _granted(doc.get("listed")) if open_list else None
+    held = {key: None if given is None else [said for right, said in BUCKET_RIGHTS.items() if right in given[key]] for key in groups}
+    same = sound and line["result"] and given is not None and all(
+        line[f"{who}_{right}"] == (1 if right in given[key] else 0) for key, who in groups.items() for right in BUCKET_RIGHTS if (key, right) not in WRITTEN_OVER)
     fact = {"kind": "bucket", "value": subject, "basis": "derived", "name": name, **{k: verdict[k] for k in ("exists", "listing", "permissions")}, **held}
-    return {"facts": [fact], "counts": {"rights_told": sum(len(v) for v in held.values()), "unparseable": 0 if sound and (told or verdict["permissions"] != "yes") else 1}}
+    return {"facts": [fact], "counts": {"rights_told": sum(len(v or ()) for v in held.values()), "unparseable": 0 if sound and (same or not open_list) else 1}}
+
+
+# The two numbers of S3Scanner's line that are not the list's (its checkPermissions).
+WRITTEN_OVER = {("everyone", "read"), ("everyone", "read_acl")}
 
 
 def _looked_up(answer: Any, name: str, kind: str) -> tuple[str, list[str], list[str]] | None:

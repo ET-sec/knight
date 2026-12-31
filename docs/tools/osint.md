@@ -104,15 +104,15 @@ S3Scanner looks whether a stranger may look into a cloud storage bucket. Knight 
 
 **What it asks.** Whether the bucket is there, whether a stranger may read its permission list, and whether a stranger may list its files: two HEAD requests and one GET. Knight's egress proxy lets out these three and refuses every other, so no file is listed or read and nothing is written. The bucket's name stands in the path, never in a host name, so no name server hears it.
 
-**What the answer means.** Knight reads it from what its proxy saw and not from the program, which prints "exists" after an error too.
+**What the answer means.** Knight reads it from what its proxy saw and not from the program, which prints "exists" after an error too. The rights are read from the list the store sent. S3Scanner's own reading of that list is only held against Knight's: where the two differ, the list's rights stand, and the lookup fails and says so. A list in a form Knight does not know, as each one at Google is, reads as not known and never as a list that gives no right.
 
 | Knight says | It means |
 |---|---|
 | a stranger can list its files | anyone on the internet can see the names of the files |
 | a stranger cannot list its files | **whether one can read a file by its exact name was not looked at** |
-| a stranger can read who holds which right | with the rights given to everyone, and to anyone signed in to that cloud. A bucket's policy is a second way in, which this does not show |
+| a stranger can read who holds which right | with the rights that list gives to everyone, and to anyone signed in to that cloud. A bucket's policy is a second way in, which this does not show |
 | no bucket of this name answers there | no such bucket at that store |
-| anything else | not known, and the lookup fails. When the store sends the caller on, look whether the entry names the bucket's region |
+| anything else | not known, and the lookup fails. An answer that broke off counts as none, and so does a refusal with no word of the store's beside it, since something in front of the store can refuse every name. When the store sends the caller on, look whether the entry names the bucket's region |
 
 An open bucket's permission list names its owner, who can be a person. That id and name are written nowhere: no reply about a bucket is kept, whatever `keep_raw` says, and the wrapper hands on neither.
 

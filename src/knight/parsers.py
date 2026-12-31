@@ -1573,8 +1573,8 @@ OSINT_FACTS: dict[str, dict[str, dict[str, Field]]] = {
     },
     "subfinder_jsonl_v1": {"name": _fact(found_in=_text(), under_subject=BOOL, wildcard=BOOL)},
     "dnsx_json_v1": {"host_name": _fact(exists=_text(), leads=_text(), addresses=_list(_text(), osint_parse.MAX_ADDRESSES), aliases=_list(_text(), 2 * osint_parse.MAX_ALIASES), any_below=_text())},
-    "s3scanner_json_v1": {"bucket": _fact(name=_text(), exists=_text(), listing=_text(), permissions=_text(), everyone=_list(_text(), len(osint_parse.BUCKET_RIGHTS)),
-                                          signed_in=_list(_text(), len(osint_parse.BUCKET_RIGHTS)))},
+    "s3scanner_json_v1": {"bucket": _fact(name=_text(), exists=_text(), listing=_text(), permissions=_text(), everyone=Field("list", len(osint_parse.BUCKET_RIGHTS), nullable=True, items=_text()),
+                                          signed_in=Field("list", len(osint_parse.BUCKET_RIGHTS), nullable=True, items=_text()))},
     "rdap_json_v1": {
         "registration": _fact(
             status=_list(_text(), len(osint_parse.RDAP_STATUS)),

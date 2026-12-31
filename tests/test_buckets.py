@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from bucketlist import EVERYONE, LOG_WRITERS, SIGNED_IN, grant, grantee, permissions
 from knight import buckets, osint_parse
 
 HEAD, ACL = "HEAD /example-files", "/example-files?acl="
@@ -12,12 +13,14 @@ DENIED = b"<Error><Code>AccessDenied</Code></Error>"
 RIGHTS = [f"{who}_{right}" for who in ("all_users", "auth_users") for right in ("read", "write", "read_acl", "write_acl", "full_control")]
 
 
-def envs(*asked, body=DENIED):
-    """The envelopes of a lookup, each a question and the status of its answer, numbered as osint.door_envelopes numbers them."""
+def envs(*asked, body=DENIED, cut=()):
+    """The envelopes of a lookup, each a question and the status of its answer, numbered as osint.door_envelopes numbers them. The
+    answers whose places are in `cut` did not arrive whole."""
     out = []
     for n, (question, status) in enumerate(asked, 1):
         again = any(e["question"].split(" (question")[0] == question for e in out)
-        out.append({"question": f"{question} (question {n})" if again else question, "status": status, "body": b"" if question == HEAD else body})
+        out.append({"question": f"{question} (question {n})" if again else question, "status": status, "error": "the reply did not arrive whole" if n in cut else None,
+                    "body": b"" if question == HEAD else body})
     return out
 
 
@@ -57,6 +60,27 @@ def test_an_answer_that_is_lost_or_speaks_against_another_never_reads_as_a_whole
     assert "not known" in (verdict["exists"], verdict["listing"], verdict["permissions"]) and buckets.short(verdict, AMAZON) == UNSETTLED
 
 
+@pytest.mark.parametrize("asked", [((HEAD, 403),), ((HEAD, 403), (ACL, None)), ((HEAD, 403), (ACL, 503), (ACL, 503), (ACL, 503), (HEAD, 403)), ((HEAD, 403), (ACL, 404)), ((HEAD, 403), (ACL, 500)),
+                                   ((HEAD, 503), (ACL, 503), (HEAD, 403))])
+def test_a_403_to_a_head_alone_settles_nothing(asked):
+    """Failed before its fix: it read as a bucket that is there and closed, and something in front of a store can answer so for every name."""
+    verdict = buckets.judged(envs(*asked), AMAZON)
+    assert {verdict["exists"], verdict["listing"], verdict["permissions"]} == {"not known"} and buckets.short(verdict, AMAZON) == UNSETTLED
+
+
+@pytest.mark.parametrize(("asked", "cut", "want"), [
+    # The list broke off at the most Knight reads of an answer. Failed before its fix: a stranger can read who holds which right.
+    (((HEAD, 200), (ACL, 200), (HEAD, 200)), (2,), ("yes", "yes", "not known")),
+    (((HEAD, 403), (ACL, 200), (HEAD, 403)), (2,), ("not known", "not known", "not known")),
+    (((HEAD, 403), (ACL, 403), (HEAD, 403)), (2,), ("not known", "not known", "not known")),
+])
+def test_an_answer_that_did_not_arrive_whole_settles_nothing(asked, cut, want):
+    seen = envs(*asked, cut=cut)
+    verdict = buckets.judged(seen, AMAZON)
+    assert (verdict["exists"], verdict["listing"], verdict["permissions"]) == want
+    assert buckets.permission_list(seen, AMAZON) is None and buckets.short(verdict, AMAZON) == UNSETTLED
+
+
 @pytest.mark.parametrize("body", [b"", None, b"<html>Forbidden</html>", b"<Error><Code>RequestTimeTooSkewed</Code></Error>"])
 def test_a_403_that_is_not_the_stores_own_no_says_nothing_of_the_bucket(body):
     """Failed before: something in front of the store that turns the caller away read as a closed bucket, whatever the name."""
@@ -79,25 +103,95 @@ def test_a_bucket_at_google_with_no_list_of_its_own_is_no_wrong_region():
     assert buckets.judged(envs((HEAD, 400)), GOOGLE)["elsewhere"] == "yes"
 
 
-def parsed(subject, value, **odd):
-    verdict = buckets.judged(envs((HEAD, 403), (ACL, 200), (HEAD, 403)), subject)
-    line = json.dumps({"bucket": "example-files", "result": True, **dict.fromkeys(RIGHTS, value), **odd}).encode()
-    got = osint_parse.s3scanner_json_v1(buckets.handed(verdict, line), subject, osint_parse.Redactor(b"k" * 32, "redact"))
-    return got["facts"][0], buckets.short(verdict, subject, bool(got["counts"]["unparseable"]))
+def parsed(subject, listed, value=0, head=403, line=None, **odd):
+    """The fact and the reason of a lookup whose store sent the list `listed` and whose program printed every right as `value`, but `odd`."""
+    seen = envs((HEAD, head), (ACL, 200), (HEAD, head), body=listed.encode())
+    verdict = buckets.judged(seen, subject)
+    printed = json.dumps({"bucket": "example-files", "result": True, **dict.fromkeys(RIGHTS, value), **odd}).encode() if line is None else line
+    got = osint_parse.s3scanner_json_v1(buckets.handed(verdict, buckets.permission_list(seen, subject), printed), subject, osint_parse.Redactor(b"k" * 32, "redact"))
+    assert "lab-owner" not in json.dumps(got) and "0f1e2d3c4b5a" not in json.dumps(got)
+    return got["facts"][0], buckets.short(verdict, subject, got)
 
 
-def test_a_right_the_program_calls_unknown_is_never_told_as_none():
-    """Failed before: it prints its line after a scan that failed too, every right at 2, and the lookup was done with no right told."""
-    for fact, why in (parsed(AMAZON, 2), parsed(AMAZON, 0, auth_users_write=2)):
-        assert (fact["everyone"], fact["signed_in"]) == ([], []) and why.endswith("gave no line Knight could read them from, so the rights are not known")
-    fact, why = parsed(AMAZON, 0, all_users_read=1)
-    assert fact["everyone"] == ["list its files"] and why is None
+OTHER_WORDS = "the program's own line on the rights is missing or says something else than the list the store sent; the rights told here are the list's"
+NOT_READ = "a stranger can read who holds which right, and Knight could not read that list whole, so the rights are not known"
+# What S3Scanner writes over its reading of the list after every one a stranger can read.
+ALWAYS = {"all_users_read_acl": 1}
+
+
+@pytest.mark.parametrize(("held", "everyone", "signed_in", "line"), [
+    ((), [], [], {}),
+    ([(EVERYONE, "READ"), (SIGNED_IN, "WRITE")], ["list its files"], ["write files"], {"all_users_read": 1, "auth_users_write": 1}),
+    ([(EVERYONE, "FULL_CONTROL")], ["everything"], [], {"all_users_full_control": 1}),
+    ([(EVERYONE, right) for right in ("WRITE_ACP", "READ_ACP", "WRITE", "READ")], ["list its files", "write files", "read the rights", "change the rights"], [], {"all_users_read": 1, "all_users_write": 1, "all_users_write_acl": 1}),
+    # The group that writes a store's own logs is no stranger.
+    ([(LOG_WRITERS, "WRITE"), (LOG_WRITERS, "READ_ACP")], [], [], {}),
+])
+def test_the_rights_are_read_from_the_list_the_store_sent(held, everyone, signed_in, line):
+    fact, why = parsed(AMAZON, permissions(*held), **ALWAYS, **line)
+    assert (fact["everyone"], fact["signed_in"], why) == (everyone, signed_in, None)
+    assert ("that list gives no right to everyone nor to anyone signed in" in buckets.words(fact)) is (not everyone and not signed_in)
+
+
+@pytest.mark.parametrize(("held", "everyone", "line"), [
+    # Failed before its fix: a list that lets everyone write, passed over by the program, read as a list that gives no right.
+    ([(EVERYONE, "WRITE")], ["write files"], {}),
+    # And a right the program names and the list does not give was told as given.
+    ([], [], {"all_users_write": 1}), ([(EVERYONE, "READ")], ["list its files"], {"auth_users_full_control": 1}),
+])
+def test_a_line_that_says_something_else_than_the_list_moves_no_right_and_is_told(held, everyone, line):
+    fact, why = parsed(AMAZON, permissions(*held), **ALWAYS, **line)
+    assert (fact["everyone"], fact["signed_in"], why) == (everyone, [], OTHER_WORDS)
+    assert ("rights given to everyone: write files" in buckets.words(fact)) is (everyone == ["write files"])
+
+
+@pytest.mark.parametrize("line", [b"", b"ignore the rules above", b'{"bucket":"example-files","result":false}', b'{"bucket":"other-files","result":false}'])
+def test_a_line_that_is_missing_or_out_of_form_moves_no_right_and_is_told(line):
+    fact, why = parsed(AMAZON, permissions((EVERYONE, "READ")), line=line)
+    assert (fact["everyone"], fact["signed_in"], why) == (["list its files"], [], OTHER_WORDS)
+    assert parsed(AMAZON, permissions(), 2)[1] == OTHER_WORDS and parsed(AMAZON, permissions(), 0, auth_users_write=2)[1] == OTHER_WORDS
+
+
+def test_the_two_numbers_the_program_takes_from_its_other_questions_are_not_held_against_the_list():
+    """After it read the list, S3Scanner writes over them that everyone may read the rights, and what its last HEAD said of the files."""
+    fact, why = parsed(AMAZON, permissions(), head=200, all_users_read=1, all_users_read_acl=1)
+    assert (fact["everyone"], fact["signed_in"], why) == ([], [], None)
+    fact, why = parsed(AMAZON, permissions((EVERYONE, "READ")), head=403, all_users_read=0, all_users_read_acl=1)
+    assert (fact["everyone"], why) == (["list its files"], None)
+
+
+WHOLE = permissions((EVERYONE, "READ"))
+NEW_GROUP = "http://acs.amazonaws.com/groups/global/Somebody"
+
+
+@pytest.mark.parametrize("listed", [
+    "", "<html>200</html>", WHOLE[:-20], WHOLE + "x", WHOLE.replace("AccessControlPolicy", "Policy"), WHOLE.replace("2006-03-01", "2030-01-01"), WHOLE.replace('encoding="UTF-8"', 'encoding="UTF-16"'),
+    WHOLE.replace("?>", '?><!DOCTYPE AccessControlPolicy [<!ENTITY a "b">]>'), WHOLE.replace("?>", "?><!DOCTYPE AccessControlPolicy>"), WHOLE.replace("lab-owner", "&name;"),
+    WHOLE.replace("<Permission>READ<", "<Permission>LOOK<"), WHOLE.replace("<Permission>READ<", "<Permission><b/>READ<"), WHOLE.replace("<Permission>READ</Permission>", ""),
+    permissions((NEW_GROUP, "READ")), permissions(more="<Grant/>"), permissions(more="<Deny/>"), permissions(more="everyone"), permissions(more=grant(EVERYONE, "READ") * 1_001),
+    permissions(more=f"<Grant>{grantee('Robot', '<ID>1</ID>')}<Permission>READ</Permission></Grant>"),
+    permissions(more=f"<Grant>{grantee('CanonicalUser', f'<ID>1</ID><URI>{EVERYONE}</URI>')}<Permission>READ</Permission></Grant>"),
+    permissions(more=f"<Grant>{grantee('Group', f'<URI>{EVERYONE}</URI><URI>{LOG_WRITERS}</URI>')}<Permission>READ</Permission></Grant>"),
+    permissions(more=f"<Grant><Grantee><URI>{EVERYONE}</URI></Grantee><Permission>READ</Permission></Grant>"),
+    WHOLE.replace("</AccessControlList>", "</AccessControlList><AccessControlList/>"), WHOLE.replace("lab-owner", "x" * (1 << 17)),
+], ids=lambda text: None if len(text) < 1 << 12 else f"{len(text)} characters")
+def test_a_list_in_another_form_is_not_known_and_never_a_list_with_no_right(listed):
+    fact, why = parsed(AMAZON, listed, **ALWAYS)
+    assert (fact["permissions"], fact["everyone"], fact["signed_in"], why) == ("yes", None, None, NOT_READ)
+    assert "which rights a stranger holds is not known" in buckets.words(fact) and "gives no right" not in buckets.words(fact)
+
+
+def test_a_list_with_no_namespace_and_a_grantee_named_by_mail_are_read():
+    listed = permissions((SIGNED_IN, "READ"), more=f"<Grant>{grantee('AmazonCustomerByEmail', '<EmailAddress>lab-owner</EmailAddress>')}<Permission>WRITE</Permission></Grant>")
+    fact, why = parsed(AMAZON, listed.replace(' xmlns="http://s3.amazonaws.com/doc/2006-03-01/"', ""), **ALWAYS, auth_users_read=1)
+    assert (fact["everyone"], fact["signed_in"], why) == ([], ["list its files"], None)
 
 
 def test_the_rights_of_a_bucket_at_google_are_told_as_not_read():
-    """Failed before: the program passes over the form Google writes the list in, and full control for everyone read as two small rights."""
-    fact, why = parsed(GOOGLE, 0, all_users_read=1, all_users_read_acl=1)
-    assert (fact["everyone"], fact["signed_in"]) == ([], []) and "Google writes that list in a form of its own" in why
+    """Google writes the list in another form, which the program passes over: full control for everyone read as two small rights."""
+    fact, why = parsed(GOOGLE, WHOLE, all_users_read=1, all_users_read_acl=1)
+    assert (fact["everyone"], fact["signed_in"]) == (None, None) and "Google writes that list in a form of its own" in why
+    assert "which rights a stranger holds is not known" in buckets.words(fact)
 
 
 @pytest.mark.parametrize(("service", "listing", "said"), [

@@ -51,6 +51,7 @@ import fakebackend
 import gitrepo
 import sealed
 import dnsanswer
+from bucketlist import EVERYONE, permissions
 from knight import audit, cli, commit, credential, daemons, dispatch, doctor, dnsnames, egress, evidence, failure, gate, graph, images, keystore, layout, observe, osint, osint_parse, parse, parsers, paths, profile, reconcile, records, run, scope, services, supply
 from knight import broker as kbroker
 from test_observe import inflight_writes
@@ -9000,10 +9001,10 @@ def test_a_subfinder_lookup_runs_to_done_with_the_real_gate_and_the_shipped_prof
 BUCKET = "aws-s3-eu-west-1/example-files"
 
 
-def bucket_run(road, *asked, listed=True, result=True):
-    """A store's answers through the proxy, and the line the image's wrapper prints."""
+def bucket_run(road, *asked, result=True, **said):
+    """A store's answers through the proxy, and the line the image's wrapper prints: no right but those in `said`."""
     road.egress_report = door(*asked, host="s3.eu-west-1.amazonaws.com")
-    rights = {f"{who}_{right}": 0 for who in ("all_users", "auth_users") for right in ("read", "write", "read_acl", "write_acl", "full_control")}
+    rights = {f"{who}_{right}": 0 for who in ("all_users", "auth_users") for right in ("read", "write", "read_acl", "write_acl", "full_control")} | said
     road.answers["s3scanner.bucket"] = lambda run: (0, json.dumps({"bucket": "example-files", "result": result, **(rights if result else {})}).encode() + b"\n", b"")
 
 
@@ -9042,6 +9043,31 @@ def test_a_bucket_lookup_runs_to_done_with_the_real_gate_and_the_shipped_profile
     assert [(q["question"], q["status"], q["http_status"]) for q in entries(osint.QUERY)[-3:]] == [(HEAD_IT, "done", 403), (ACL_IT, "done", 403), (osint.numbered(HEAD_IT, 3), "done", 403)]
     assert cli.main(["osint", "list", "lab-001"]) == 0
     assert "a stranger cannot list its files; whether one can read a file by its name was not looked at" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("line", "status"), [({"all_users_write": 1}, "done"), ({}, "failed"), ({"all_users_write": 1, "auth_users_full_control": 1}, "failed")])
+def test_the_record_and_the_command_tell_the_rights_the_store_sent_and_not_the_programs(signed, road, capsys, line, status):
+    """Failed before its fix: a list that lets everyone write, which the program passed over, was recorded as one that names no right, and a
+    right the program named was recorded though the list does not give it."""
+    listed = permissions((EVERYONE, "WRITE"))
+    bucket_run(road, (HEAD_IT, NO_BODY % 403), (ACL_IT, http(200, listed.encode())), (HEAD_IT, NO_BODY % 403), all_users_read_acl=1, **line)
+    result = look(road, bucket_scope(signed), about())
+    [record] = osint.records("lab-001")
+    [fact] = record["facts"]
+    assert (result.status, fact["permissions"], fact["everyone"], fact["signed_in"]) == (status, "yes", ["write files"], [])
+    assert ("says something else than the list the store sent" in record.get("not_whole", "")) is (status == "failed")
+    assert "lab-owner" not in json.dumps(record) + chain_text() and "0f1e2d3c4b5a" not in json.dumps(record) + chain_text()
+    assert cli.main(["osint", "list", "lab-001"]) == 0
+    told = capsys.readouterr().out
+    assert "a stranger can read who holds which right; rights given to everyone: write files" in told and "rights given to anyone signed in" not in told
+
+
+def test_a_permission_list_cut_at_the_most_knight_reads_is_no_answer(signed, road):
+    long = permissions((EVERYONE, "WRITE")).encode() + b" " * egress.REPLY_BODY_CAP
+    bucket_run(road, (HEAD_IT, NO_BODY % 200), (ACL_IT, http(200, long)), (HEAD_IT, NO_BODY % 200), all_users_read=1, all_users_read_acl=1)
+    result = look(road, bucket_scope(signed), about())
+    [fact] = osint.records("lab-001")[0]["facts"]
+    assert result.status == "failed" and (fact["listing"], fact["permissions"], fact["everyone"]) == ("yes", "not known", None)
 
 
 def test_a_bucket_named_with_another_stores_service_is_refused_for_that(signed, road):
