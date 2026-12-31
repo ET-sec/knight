@@ -20,7 +20,7 @@ import pytest
 
 import fakebackend
 import sealed
-from knight import audit, cli, findings, nuclei_list, parse, records, run, verifier
+from knight import audit, cli, findings, nuclei_list, parse, records, run, schema, verifier
 from knight.verify import infra
 from opabin import needs_opa
 from test_run import verified  # noqa: F401 - a fixture
@@ -76,6 +76,27 @@ def only() -> dict[str, Any]:
 
 
 # --- A match becomes a candidate. Each test failed before: no lane read nuclei_matches ---------------------------
+
+
+def test_the_schema_holds_a_match_of_a_web_address_and_one_of_a_service_each_to_its_own_way() -> None:
+    """Failed before: the schema asked for http or https of every lane but capture, so one match of a mail, file or database server stopped every
+    reader of the engagement's findings."""
+    nuclei("n1", recorded("detect-grafana"))
+    web = only()
+    talk = findings.candidate_infra(ENGAGEMENT, {"lane": "infra", "tool": "nuclei", "profile": "services", "target": TARGET}, "ftp-detect", web["sources"][0],
+                                    {"scheme": "tcp", "port": 21})
+    assert (talk["location"]["url"], talk["location"]["method"], web["location"]["method"]) == (f"tcp://{TARGET}:21", "OTHER", "GET")
+
+    def wrong(f: dict[str, Any], **change: Any) -> list[str]:
+        rules, out = findings.finding_schema(), []
+        schema.validate({**f, "location": {**f["location"], **change}}, rules, rules, "finding", out)
+        return out
+
+    assert wrong(web) == wrong(talk) == []
+    for change in ({"url": f"tcp://{TARGET}:3000"}, {"scheme": "tcp"}, {"method": "OTHER"}, {"port": None}):
+        assert wrong(web, **change), change
+    for change in ({"url": f"http://{TARGET}:21/"}, {"scheme": "http"}, {"method": "GET"}, {"port": None}):
+        assert wrong(talk, **change), change
 
 
 @pytest.mark.parametrize("name", RECORDED)

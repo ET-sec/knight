@@ -2357,7 +2357,10 @@
         "properties": {
           "lane": {
             "not": {
-              "const": "capture"
+              "enum": [
+                "capture",
+                "infra"
+              ]
             }
           }
         }
@@ -2375,6 +2378,93 @@
               },
               "url": {
                 "pattern": "^https?://[\\x21-\\x7e]+$"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "location"
+        ],
+        "properties": {
+          "lane": {
+            "const": "infra"
+          },
+          "location": {
+            "type": "object",
+            "required": [
+              "method"
+            ],
+            "properties": {
+              "method": {
+                "const": "GET"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "location": {
+            "properties": {
+              "scheme": {
+                "enum": [
+                  "http",
+                  "https"
+                ]
+              },
+              "url": {
+                "type": "string",
+                "pattern": "^https?://[\\x21-\\x7e]+$"
+              },
+              "port": {
+                "type": "integer"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "location"
+        ],
+        "properties": {
+          "lane": {
+            "const": "infra"
+          },
+          "location": {
+            "type": "object",
+            "required": [
+              "method"
+            ],
+            "properties": {
+              "method": {
+                "const": "OTHER"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "location": {
+            "properties": {
+              "scheme": {
+                "const": "tcp"
+              },
+              "url": {
+                "type": "string",
+                "pattern": "^tcp://[\\x21-\\x7e]+$"
+              },
+              "port": {
+                "type": "integer"
               }
             }
           }
