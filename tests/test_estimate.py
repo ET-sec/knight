@@ -129,6 +129,10 @@ def test_the_floors_are_the_ports_each_command_scans(tool, option):
             # Every TCP port: nmap writes that as -p-, naabu as the word full after its own option.
             assert "-p-" in argv or argv[argv.index(option) + 1] == "full"
             assert prof.data["estimate"]["requests_at_least"][mode] == 65535
+        elif mode == "udp_listed":
+            assert prof.data["estimate"]["requests_at_least"][mode] == "udp_ports" and argv[argv.index("-p") + 1] == "{inputs.udp_ports}"
+        elif mode == "udp_common":
+            assert prof.data["estimate"]["requests_at_least"][mode] == len(argv[argv.index("-p") + 1].split(","))
         else:
             assert prof.data["estimate"]["requests_at_least"][mode] == int(argv[argv.index(option) + 1])
 

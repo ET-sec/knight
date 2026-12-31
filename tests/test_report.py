@@ -14928,6 +14928,29 @@ def test_a_naabu_sweep_that_counted_says_how_many_ports_were_silent_and_sends_no
     assert [r for r in rows_with(rendered(signed), 7, "Not fully tested: ") if "tool naabu" in r[0]] == []
 
 
+def test_a_sweep_cut_at_its_own_time_is_named_as_cut_and_a_whole_one_is_not(home, signed):
+    # Failed before: the line said only that some ports gave no answer, as of a sweep that had asked each of them.
+    report = importlib.import_module("knight.report")
+    asked_of("n1", tool="naabu", requests={"asked": 100, "unanswered": 40, "stopped": True})
+    (row,) = [r for r in rows_with(rendered(signed), 7, "Not fully tested: ") if "tool naabu" in r[0]]
+    assert "40 of 100 checks got no answer" in row[0] and report.SWEEP_CUT in row[0]
+    # A later whole sweep of the same job that nobody cut is not called so.
+    asked_of("n2", tool="naabu", requests={"asked": 100, "unanswered": 3})
+    (row,) = [r for r in rows_with(rendered(signed), 7, "Not fully tested: ") if "tool naabu" in r[0]]
+    assert "for 1 of them " + report.SWEEP_CUT in row[0]
+
+
+def test_a_host_that_never_answered_a_cut_sweep_is_told_apart_from_one_that_was_asked_in_full(home, signed):
+    report = importlib.import_module("knight.report")
+    asked_of("n1", tool="naabu", requests={"asked": 100, "unanswered": 100, "stopped": True})
+    (row,) = rows_with(rendered(signed), 7, "No answer shown: ")
+    assert "none of them shows that it answered; " + report.SWEEP_CUT in row[0]
+    # A later sweep that ran to its end asked each port, so nothing is left that was never asked.
+    asked_of("n2", tool="naabu", requests={"asked": 100, "unanswered": 100})
+    (row,) = rows_with(rendered(signed), 7, "No answer shown: ")
+    assert report.SWEEP_CUT not in row[0]
+
+
 def test_a_host_silent_on_every_port_naabu_asked_is_named_as_one_that_never_answered(home, signed):
     # Failed before: the line said that nobody knew whether its ports were closed or silent, though the sweep had counted.
     report = importlib.import_module("knight.report")

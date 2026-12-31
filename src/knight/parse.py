@@ -880,6 +880,10 @@ def api_map_check(records: list[dict[str, Any]], listed: Any, *, pages: bool = F
 MAX_PORTS = 65535 * 2
 
 
+# What a port's record says of the service it names, and of no other.
+OF_ONE_SERVICE = ("product", "version", "conf", "fingerprint_unmatched")
+
+
 def merge_port(old: dict[str, Any], new: dict[str, Any], fields: Any) -> dict[str, Any]:
     """One port as two records describe it, the later one second, over `fields`.
 
@@ -887,32 +891,57 @@ def merge_port(old: dict[str, Any], new: dict[str, Any], fields: Any) -> dict[st
     earlier record said, so a sweep that finds the door open again never erases
     the service nmap identified there. When the port's state changed, what was
     said about the old state no longer holds, so nothing carries over. The
-    graph and `knight assets` both read ports through this one rule.
+    graph and `knight assets` both read ports through this one rule. Nor does the product or the version of one service carry over to
+    another: a record that names a new service says nothing of the old one's.
     """
     same = new.get("state", old.get("state")) == old.get("state")
-    out = {k: new[k] if k in new else (old.get(k) if same else None) for k in fields}
+    renamed = "service" in new and new["service"] != old.get("service")
+    kept = {k for k in fields if same and not (renamed and k in OF_ONE_SERVICE)}
+    out = {k: new[k] if k in new else (old.get(k) if k in kept else None) for k in fields}
     if same and isinstance(old.get("basis"), dict) and isinstance(new.get("basis"), dict):
         out["basis"] = {**old["basis"], **new["basis"]}
     return out
 
 
-def naabu_ports(data: bytes) -> dict[tuple[str, int, str], str]:
-    """The state of each port naabu's JSON Lines name, `open` or `closed`, by address, port and protocol, for the parser and for the
-    counter (counts.naabu_counts_v1), so the two never read one line in two ways.
+# The line Knight's build of naabu prints when the sweep reached the time the call gave it (containers/naabu/knight.go).
+NAABU_STOPPED = {"knight-stopped": "max-runtime"}
+
+
+class NaabuPort(NamedTuple):
+    """What naabu's lines say of one port: `state`, and with versions asked its `service`, `product` and `version`, each None when
+    naabu names none."""
+
+    state: str
+    service: str | None = None
+    product: str | None = None
+    version: str | None = None
+
+
+def naabu_ports(data: bytes) -> tuple[dict[tuple[str, int, str], NaabuPort], bool]:
+    """What naabu's JSON Lines say of each port, by address, port and protocol, and whether the sweep was cut (NAABU_STOPPED), for the
+    parser and for the counter (counts.naabu_counts_v1), so the two never read one line in two ways.
 
     From 2.8.0 a line can name its port's state (-port-state): one that names none is open, `closed` is a tcp port that refused, and
     any other word is refused. naabu can print one port twice (once more with a media access control (MAC) address), and it goes over the ports more than
-    once: a port that is open in one line is open, whatever another says."""
+    once: a port that is open in one line is open, whatever another says, and a line that names its service stands before one
+    that names none. A banner, which is the target's own text, is never read."""
     if len(data) > MAX_INPUT:
         raise ParseError("naabu output is larger than the input cap")
     text = utf8(data, "naabu output")
-    seen: dict[tuple[str, int, str], str] = {}
-    for n, line in enumerate(text.splitlines(), 1):
+    seen: dict[tuple[str, int, str], NaabuPort] = {}
+    cut = False
+    # A line ends at the line feed alone. splitlines would cut at a character a target can put into a name, U+0085 among them.
+    for n, line in enumerate(text.split("\n"), 1):
         if not line.strip():
             continue
         item = loads(line, f"naabu output line {n}")
         if not isinstance(item, dict):
             raise ParseError(f"naabu output line {n} is not an object")
+        if "knight-stopped" in item:
+            if item != NAABU_STOPPED or cut:
+                raise ParseError(f"naabu output line {n} says in no known way that the sweep was cut")
+            cut = True
+            continue
         address, port, protocol = item.get("ip"), item.get("port"), item.get("protocol", "tcp")
         if not isinstance(address, str) or not address or len(address) > 64 or CONTROL.search(address):
             raise ParseError(f"naabu output line {n} has no usable address")
@@ -921,22 +950,44 @@ def naabu_ports(data: bytes) -> dict[tuple[str, int, str], str]:
         state = item.get("state", "open")
         if state != "open" and (state != "closed" or protocol != "tcp"):
             raise ParseError(f"naabu output line {n} names a port that is neither open nor closed")
-        if seen.get((address, port, protocol)) != "open":
-            seen[(address, port, protocol)] = state
+        said = _naabu_said(item, n) if state == "open" else NaabuPort(state)
+        had = seen.get((address, port, protocol))
+        if had is None or had.state != "open" or (had.service is None and said.service is not None):
+            seen[(address, port, protocol)] = said
         if len(seen) > MAX_PORTS:
             raise ParseError("naabu output holds more ports than one host has")
-    return seen
+    return seen, cut
+
+
+def _naabu_said(item: dict[str, Any], n: int) -> NaabuPort:
+    """An open port's line. A service naabu reached inside TLS is named `ssl/<name>`, as nmap's is (_service_name)."""
+    name, product, version = (item.get(key) for key in ("name", "product", "version"))
+    if any(value is not None and not isinstance(value, str) for value in (name, product, version)) or type(item.get("tls", False)) is not bool:
+        raise ParseError(f"naabu output line {n} names a service that is not text")
+    service = clean(name)
+    if service is None or service == "tcpwrapped":  # a connection that was closed at once names no service
+        return NaabuPort("open")
+    if item.get("tls") and not service.startswith("ssl/"):
+        service = clean("ssl/" + service)
+    return NaabuPort("open", service, clean(product), clean(version))
 
 
 def naabu_json_v1(data: bytes) -> list[dict[str, Any]]:
     """naabu JSON Lines: one record for each open port, once. Only the address, port, protocol and state are read (naabu_ports). A port
     naabu found closed is no record: the run record counts those and names none.
 
-    Its records say only that the port answered: no service, product or version, so the graph keeps whatever nmap later
-    finds on that port (graph.py).
+    A call that asked for no versions says only that the port answered, so the graph keeps whatever nmap later finds on that port
+    (graph.py). One that asked names the service it matched as nmap's records do, found by asking and never guessed from the port.
     """
-    return [{"address": address, "port": port, "protocol": protocol, "state": "open", "basis": {"state": "observed"}}
-            for (address, port, protocol), state in sorted(naabu_ports(data).items()) if state == "open"]
+    records = []
+    for (address, port, protocol), said in sorted(naabu_ports(data)[0].items()):
+        if said.state == "open":
+            named = {} if said.service is None else {"service": said.service, "service_method": "probed"}
+            # What naabu did not name is left out, so it takes nothing from what nmap recorded there (merge_port).
+            named.update({key: value for key, value in (("product", said.product), ("version", said.version)) if named and value is not None})
+            basis = {"state": "observed", **({"service": "derived"} if named else {}), **({"version": "inferred"} if "version" in named else {})}
+            records.append({"address": address, "port": port, "protocol": protocol, "state": "open", **named, "basis": basis})
+    return records
 
 
 MAX_ALERTS = 5000  # alert instances read from one report; past it one of each alert and then the gravest are kept, the rest counted

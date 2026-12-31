@@ -6949,7 +6949,8 @@ def _names_evidence_folder(node: ast.AST) -> bool:
     return False
 
 
-# The folders that may hold Go: the in-image wrapper's module, the module file naabu's image builds from, and the module
+# The folders that may hold Go: the in-image wrapper's module, the module file naabu's image builds from with Knight's three
+# additions to naabu's package beside it (knight.go), and the module
 # nuclei's image builds from, whose screen/ is Knight's template screen in Go. A folder
 # of GO_MODULE_ONLY holds a module file and no Go source: the one the Web Cache Vulnerability Scanner's image builds
 # from.

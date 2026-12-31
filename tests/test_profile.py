@@ -56,9 +56,10 @@ def test_the_naabu_profile_is_a_connect_scan_that_never_runs_nmap():
     prof = profile.load("scout", "naabu")
     for argv in prof.data["argv_by_profile"].values():
         assert argv[argv.index("-scan-type") + 1] == "c" and "-Pn" in argv and "-duc" in argv
-    assert {"-nmap", "-nmap-cli", "-passive", "-proxy", "-up", "-o", "-max-runtime", "-T", "-timing"} <= set(prof.data["forbidden_flags"])
-    # Each mode says which ports refused, so a dead host is told from one with every port closed.
-    assert all(argv.count("-port-state") == 1 for argv in prof.data["argv_by_profile"].values())
+    assert {"-nmap", "-nmap-cli", "-passive", "-proxy", "-up", "-o", "-cp", "-connect-payload", "-T", "-timing"} <= set(prof.data["forbidden_flags"])
+    # Each mode of TCP ports says which ports refused, so a dead host is told from one with every port closed. naabu says that of no UDP port.
+    assert {mode: argv.count("-port-state") for mode, argv in prof.data["argv_by_profile"].items()} == {
+        "top100": 1, "top1000": 1, "all": 1, "listed": 1, "udp_common": 0, "udp_listed": 0}
     assert prof.data["parser"] == "naabu_json_v1" and prof.tool_class == "recon"
 
 
@@ -159,7 +160,10 @@ def test_naabu_takes_a_port_list_only_from_the_calls_typed_ports():
     # its own, joined on (-p80) or beside it (-p, "-"), and only that mode names any. -port-state names none: it says what refused.
     argv = profile.load("scout", "naabu").data["argv_by_profile"]
     named = {(mode, word, words[i + 1]) for mode, words in argv.items() for i, word in enumerate(words) if word.startswith("-p") and word != "-port-state"}
-    assert named == {("listed", "-p", "{inputs.ports}")}
+    # The one list a template writes itself is the common UDP ports, each named as one.
+    [common] = [word for mode, _flag, word in named if mode == "udp_common"]
+    assert all(port.startswith("u:") and port[2:].isdigit() for port in common.split(","))
+    assert named == {("listed", "-p", "{inputs.ports}"), ("udp_listed", "-p", "{inputs.udp_ports}"), ("udp_common", "-p", common)}
 
 
 @pytest.mark.parametrize("arg", ["--port", "-tp", "-ep", "-pf", "-ports-file"])
@@ -287,7 +291,9 @@ def test_naabu_keeps_its_rate_flag_beside_the_forbidden_r():
 
 def test_each_long_word_with_one_dash_is_one_a_profile_needs(monkeypatch):
     # An entry nothing needs is a hole with no reason, so each is a word its tool's profiles pass, refused without it.
-    assert {tool: set(words) for tool, words in profile.ONE_DASH_LONG_FLAGS.items()} == {"naabu": {"-rate", "-retries", "-port-state"}, "nmap": {"-oX"}, "nmap-scripts": {"-oX"}}
+    assert {tool: set(words) for tool, words in profile.ONE_DASH_LONG_FLAGS.items()} == {
+        "naabu": {"-rate", "-retries", "-port-state", "-max-runtime", "-service-version", "-sV-probes", "-sV-fast", "-sV-timeout", "-sV-workers", "-udp-probes"},
+        "nmap": {"-oX"}, "nmap-scripts": {"-oX"}}
     monkeypatch.setattr(profile, "ONE_DASH_LONG_FLAGS", {})
     refused = set()
     for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
