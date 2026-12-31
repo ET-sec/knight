@@ -86,7 +86,7 @@ Knight's guard opens the one approved address, on every port, so a script can re
 
 **With no account.** Knight gives no script a user name or a password, and in these three profiles tells nmap not to try the Windows account `guest`. These open a session without an account, which the target may log:
 
-- `iscsi-info` asks for the list of disks, then opens each one to see whether it wants a password. `ldap-rootdse`, `rpcap-info` and `daap-get-library` open a session that gives no name.
+- `iscsi-info` asks for the list of disks, then opens each one to see whether it wants a password. `ldap-rootdse`, `rpcap-info` and `daap-get-library` open a session that gives no name. So do `ncp-serverinfo` and `ncp-enum-users` with a NetWare server, and the second reads the users' names there. `x11-access` asks a screen of the X Window System to let it in, and closes the connection at the first byte of the answer.
 - `irc-info` and `irc-botnet-channels` join a chat server under a made up name, and enter no channel.
 - `nfs-ls` and `nfs-statfs` mount each folder a file server offers, read it and let it go.
 - `ms-sql-dac`, `ms-sql-info` and `ms-sql-ntlm-info` open a nameless session with Windows file sharing when the call also names an open port 139 or 445. The last starts a sign-in to the database and stops before its end.

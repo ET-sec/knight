@@ -7612,8 +7612,8 @@ def script_slots(prof: profile.Profile, values: dict[str, Any], target: Any, rat
     said += [f"httpspider.maxpagecount={int(values['pages'])}"] if "pages" in values else []
     said += ["smb2-vuln-uptime.skip-os=true", "http.useragent=knight-nmap-scripts"]
     # Where a call names an open port 139 or 445, the ms-sql scripts have nmap sign in as the Windows account guest with an empty password.
-    # A profile that only looks tells nmap to leave that out; the guest profile, which a signature covers, is the one that does it.
-    said += [] if prof.data["class"] == "exploit" else ["smbnoguest=true"]
+    # The guest profile, which a signature covers, is the one that does it; by its name, so any other tells nmap to leave that out.
+    said += [] if prof.data.get("catalog_profile") == "guest" else ["smbnoguest=true"]
     return {profile.SCRIPT_SLOT: ",".join(said)}
 
 

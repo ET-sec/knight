@@ -160,6 +160,12 @@ def test_the_guest_profile_alone_tries_the_windows_guest_account(target):
     assert not [w for w in words if w.startswith(("smbnoguest", "httpspider"))] and words[-1] == "http.useragent=knight-nmap-scripts"
 
 
+def test_another_exploit_profile_of_this_tool_would_not_try_the_guest_account():
+    # Failed before its fix: the run loop went by the class, so an exploit profile written for something else would have signed in unsaid.
+    other = profile.Profile({**prof("guest").data, "catalog_profile": "other"})
+    assert "smbnoguest=true" in run.script_slots(other, {"at_once": 1}, "192.0.2.10", 50)["nmap.script_args"].split(",")
+
+
 def test_the_guest_profile_runs_the_three_scripts_that_look_for_a_database_through_file_sharing_and_no_other():
     argv = prof("guest").argv({"mode": "guest", "ports": [445, 1433]}, SLOTS)
     assert named(argv) == ["ms-sql-dac", "ms-sql-info", "ms-sql-ntlm-info"] and argv[argv.index("-p") + 1] == "445,1433"
@@ -226,7 +232,7 @@ OTHER_PORTS = {
     "http-cross-domain-policy", "http-mobileversion-checker", "http-security-headers", "http-useragent-tester",
 }
 NO_ACCOUNT = {
-    "iscsi-info", "ldap-rootdse", "rpcap-info", "daap-get-library", "irc-info", "irc-botnet-channels", "nfs-ls", "nfs-statfs",
+    "x11-access", "ncp-serverinfo", "ncp-enum-users", "iscsi-info", "ldap-rootdse", "rpcap-info", "daap-get-library", "irc-info", "irc-botnet-channels", "nfs-ls", "nfs-statfs",
     "ms-sql-dac", "ms-sql-info", "ms-sql-ntlm-info",
 }
 
