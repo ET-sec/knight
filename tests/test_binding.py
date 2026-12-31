@@ -523,8 +523,11 @@ def inputs_for(lane, tool, prof):
             "workflow_steps": [{"type": "sign_in"}, {"type": "open", "path": "/"}],
             "int": 3}  # the variant's skip, the one whole number no profile gives a default
     listed = {k: [80] for k, s in specs.items() if s["type"] == "port_list" and all("{inputs." + k + "}" in argv for argv in data["argv_by_profile"].values())}
-    return listed | {k: (s["values"][0] if s["type"] == "enum" else [s["values"][0]] if s["type"] == "word_set" else fill[s["type"]]) for k, s in specs.items()
+    filled = listed | {k: (s["values"][0] if s["type"] == "enum" else [s["values"][0]] if s["type"] == "word_set" else fill[s["type"]]) for k, s in specs.items()
             if "default" not in s and (s["type"] in fill or s["type"] in ("enum", "word_set"))}
+    # An input that means something only beside another the call leaves at its default is left out, as a person's call would.
+    needs = data.get("only_with") or {}
+    return {k: v for k, v in filled.items() if k not in needs or needs[k] in filled}
 
 
 @pytest.mark.parametrize("lane,tool,prof", list(runnable()))
