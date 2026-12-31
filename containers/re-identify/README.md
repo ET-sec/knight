@@ -192,15 +192,14 @@ release's 77 files. LIEF signs its source tag `1.0.0`, which covers no wheel.
 It installs by the maintainer's order of 2026-12-27 to turn on every tool:
 `supply.ORDERED` holds `re-identify` by its fingerprint, both wheels' hashes, and
 pip checks each wheel against its pinned SHA-256 alone. A lock that names
-another wheel is refused until a person writes the new line there. No call can
-use it yet, so the install leaves it out unless you ask:
-`knight tools install --also re-identify`.
+another wheel is refused until a person writes the new line there. The install
+takes it with the other tools.
 
-## Nothing runs yet
+## Where it runs
 
-The catalog lists `re-identify` as proposed, and the gate refuses a proposed
-tool. Nothing in this folder runs until then. That
-profile gives the container no network at all, and the tool is passed no
+The catalog holds `re-identify` as `current` by the maintainer's decision of
+2026-12-31, before its limits were measured, and a call to it runs on knight-re
+alone. Its profile gives the container no network at all, and the tool is passed no
 argument: it needs neither, and each would be a way for a hostile file's
 reader to reach out or be steered.
 
@@ -211,9 +210,9 @@ first install is also the first build.
 
 `identify.py`'s `read` is the one function that calls LIEF, and no unit test
 runs it with LIEF: the tests give it a stand-in with the names LIEF's source
-has. A wrong name would make every real binary exit 2 while the tests pass. No
-image has been built from this folder. Before `re-identify` can leave
-`proposed`:
+has. A wrong name would make every real binary exit 2 while the tests pass. An
+image of this folder has been built for x86-64. `re-identify` was turned on before
+the rest of this list was done, so it is owed still:
 
 - the image built for linux/amd64 and for linux/arm64;
 - in each image, under Knight's container flags, one x86-64 and one arm64

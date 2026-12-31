@@ -66,7 +66,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | SYN | The first packet of a Transmission Control Protocol (TCP) connection, the one that asks to open it |
 | PTES | Penetration Testing Execution Standard |
 | SIEM | Security information and event management, the defender's central log and alert system |
-| REA | An open source reverse engineering toolkit; `proposed` for Knight's `re` lane, so it does not run |
+| REA | An open source reverse engineering toolkit; in Knight's `re` lane it reads a file inside `knight-re`, on a Mac alone |
 | Engagement | One signed scope with its targets, window and authorization |
 | Run | One execution of an engagement's plan, with its own id, credentials and records |
 | Authorization mode | How a scope proves its authority: `letter` (a signed authorization letter), `internal` (an approver and a ticket) or `self_owned` (the tester owns the systems) |

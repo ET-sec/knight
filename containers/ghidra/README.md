@@ -1,8 +1,8 @@
 # ghidra
 
-Knight's Ghidra image for the reverse engineering lane (milestone M7): the National Security Agency's Ghidra 12.2, run headless, which imports one binary, analyses it and runs a script over the result. The gate refuses `ghidra` until the catalog holds it as `current`, and a test lets the catalog say so only when the profile names what was measured on knight-re.
+Knight's Ghidra image for the reverse engineering lane (milestone M7): the National Security Agency's Ghidra 12.2, run headless, which imports one binary, analyses it and runs a script over the result. `ghidra` is `current` by the maintainer's decision of 2026-12-31, before its limits were measured on knight-re, and a call to it runs there alone.
 
-**This folder lands together with that profile, not before**. `knight tools install` builds every folder that holds a tool lock, and the daily scan builds every folder that holds a Dockerfile, so an earlier landing would make every operator, every continuous integration (CI) lab job and every daily scan fetch 708 MB for a tool the gate refuses.
+**This folder lands together with that profile, not before**. `knight tools install` builds every folder that holds a tool lock, and the daily scan builds every folder that holds a Dockerfile, so an earlier landing would make every operator, every continuous integration (CI) lab job and every daily scan fetch 708 MB for a tool with no profile to run it.
 
 ## What it holds
 
@@ -50,7 +50,7 @@ Gradle signs its zip, and the build checks that signature: the `unpack` stage ru
 
 All three releases were past the 7<!--fact:dependabot_cooldown_days--> day cooldown when they were pinned: Ghidra 12.2, pinned on 2026-12-22, came out on 2026-10-22 and cleared it on 2026-10-29, Gradle 9.9.4, pinned on 2026-12-27, came out on 2026-12-10 and cleared it on 2026-12-17, and guava 33.7.2, pinned on 2026-12-30, came out on 2026-09-29 and cleared it on 2026-10-06.
 
-A trust row holds one signer for the whole tool, and Ghidra has none. It installs by the maintainer's order of 2026-12-27 to turn on every tool: `supply.ORDERED` holds `ghidra` by its fingerprint, every hash `tool.lock` names, and the install takes Ghidra's zip and guava by their pinned SHA-256 alone. A lock that names another file is refused until a person writes the new line there. No call can use it yet, so the install leaves it out unless you ask: `knight tools install --also ghidra`.
+A trust row holds one signer for the whole tool, and Ghidra has none. It installs by the maintainer's order of 2026-12-27 to turn on every tool: `supply.ORDERED` holds `ghidra` by its fingerprint, every hash `tool.lock` names, and the install takes Ghidra's zip and guava by their pinned SHA-256 alone. A lock that names another file is refused until a person writes the new line there. The install takes it with the other tools.
 
 ## How it runs
 
@@ -138,9 +138,9 @@ The action `contents` prints the export and behind it what the program holds (`e
 
 ## Still owed
 
-An image of this folder has been built for x86-64, and both actions ran in it over one small program with no network, a read only root and no rights, under Docker's own runtime and not under gVisor. Before `ghidra` can leave `proposed`: the build on both architectures, the arm64 natives among them; the decompile check on each under Knight's container flags; and a Grype scan of the image and of the toolchain base with no fixable Critical or High finding.
+An image of this folder has been built for x86-64, and both actions ran in it over one small program with no network, a read only root and no rights, under Docker's own runtime and not under gVisor. `ghidra` was turned on before the rest was done. Owed still: the build on both architectures, the arm64 natives among them; the decompile check on each under Knight's container flags; and a Grype scan of the image and of the toolchain base with no fixable Critical or High finding.
 
-The first export the image printed is recorded under `tests/fixtures/ghidra/` and the parser reads it. Before `ghidra` turns current, one run is made with an analyzer that throws, one with a decompiler that ends at once, over a small program whose `switch` can start from three known numbers, one over a stripped Thumb program and one over a file with a segment at a place Ghidra cannot load, and all four say `in_part`. One more runs over a function that goes on into bytes no processor reads, and one over a file whose dynamic table points past its end: the first must raise `error_marks` and the second `import_lines`. What honest programs show in the measuring run says whether either count can turn the word later.
+The first export the image printed is recorded under `tests/fixtures/ghidra/` and the parser reads it. Owed too: one run with an analyzer that throws, one with a decompiler that ends at once, over a small program whose `switch` can start from three known numbers, one over a stripped Thumb program and one over a file with a segment at a place Ghidra cannot load, and all four say `in_part`. One more runs over a function that goes on into bytes no processor reads, and one over a file whose dynamic table points past its end: the first must raise `error_marks` and the second `import_lines`. What honest programs show in the measuring run says whether either count can turn the word later.
 
 The profile says `NOT MEASURED` until its memory, its `/tmp`, its processes and its time are. `tests/live/test_ghidra_memory_live.py` measures them on knight-re, run by the maintainer and never by an agent, with programs of Knight's own (`tests/bigelf.py`) of 64 kibibytes, 8 and 64 mebibytes. It opens at `KNIGHT_RE_MEMORY=the-maintainer-said-yes` alone, which says that the maintainer agreed to fill the machine's memory, and the part that runs Ghidra wants the image's full id in `KNIGHT_GHIDRA_IMAGE` too. It prints the line that takes the place of `NOT MEASURED` in `profiles/re/ghidra.export.yaml`.
 

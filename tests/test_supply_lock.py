@@ -4040,8 +4040,11 @@ NOT_ITS_LINE = "containers/labtool/package.json: its overrides are not exactly w
      "containers/labtool/package-lock.json: installs @scope/part at 1.0.3, and supply.NPM_OVERRULED holds it at 1.0.4"),
     (lambda f, m: (f.tree["packages"].update({"node_modules/@scope/part": npm_package("@scope/part", "1.0.3", "B")}),
                    f.dates.update({"node_modules/@scope/part": {"version": "1.0.3", "day": "2026-11-30"}})), "installs @scope/part at 1.0.4, 1.0.3, and"),
+    (lambda f, m: (f.tree["packages"]["node_modules/lab-tool"]["dependencies"].update({"old-scoped": "npm:@scope/part@^1.0.0"}),
+                   f.tree["packages"].update({"node_modules/old-scoped": npm_package("@scope/part", "1.0.3", "B", name="@scope/part")}),
+                   f.dates.update({"node_modules/old-scoped": {"version": "1.0.3", "day": "2026-11-30"}})), "installs @scope/part at 1.0.4, 1.0.3, and"),
     (lambda f, m: (f.tree["packages"].pop(PART), f.dates.pop(PART)), "installs @scope/part at no version, and"),
-], ids=["no-line", "another-tools-line", "another-version", "a-range", "an-address", "one-more", "nested", "not-asked", "another-version-of-the-tool", "the-lock-kept-the-old", "a-second-copy",
+], ids=["no-line", "another-tools-line", "another-version", "a-range", "an-address", "one-more", "nested", "not-asked", "another-version-of-the-tool", "the-lock-kept-the-old", "a-second-copy", "under-another-name",
         "not-installed"])
 def test_a_package_raised_in_any_other_way_than_its_line_says_is_refused(npm_folder, monkeypatch, change, said):
     _overruled(npm_folder, monkeypatch)

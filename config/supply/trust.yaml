@@ -194,8 +194,8 @@ rows:
   # npm step of one exact form installs what it names and runs no package's script. containers/rea/tool.lock pins REA's own
   # package by the same SHA-512, and Ghidra's zip, Gradle's zip, Gradle's signature and guava by SHA-256 and size as
   # containers/ghidra/tool.lock does; the Dockerfile fetches those four by an ADD --checksum line each, and Gradle's signature
-  # is checked as in ghidra's image. REA 7.2.0 was published 2026-12-17, past its 7 day cooldown on 2026-12-24, and no other
-  # package of the tree is newer (containers/rea/package-dates.json). GitHub's and Gradle's redirects are ghidra's row's.
+  # is checked as in ghidra's image. REA 7.2.0 was published 2026-12-17, past its 7 day cooldown on 2026-12-24, and one
+  # package of the tree is newer: ws 8.23.4, of 2026-12-18, past it on 2026-12-25 (containers/rea/package-dates.json). GitHub's and Gradle's redirects are ghidra's row's.
   - tool: rea
     kind: npm_lock
     identity: ""

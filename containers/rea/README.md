@@ -4,10 +4,10 @@ REA (npm `rea-agents`) is a Model Context Protocol (MCP) server that drives
 Ghidra. This folder holds Knight's own client of it, `driver/driver.mjs`, the
 image's Dockerfile and the lock of every package REA needs. The profile
 `rea.static` (`profiles/re/rea.static.yaml`) names the driver with seven
-actions and `rea.unpack` (`profiles/re/rea.unpack.yaml`) with an eighth. An image
-of this folder has been built for x86-64. The seven ran in it over small files
-under Docker's own runtime, and the eighth over six small packages, under that one
-and under gVisor. Neither has run on knight-re yet.
+actions and `rea.unpack` (`profiles/re/rea.unpack.yaml`) with an eighth. Images
+of this folder have been built for x86-64, before `ws` was raised (below). The
+seven ran in one over small files under Docker's own runtime, and the eighth over
+small packages, under that one and under gVisor. Neither has run on knight-re yet.
 
 **What one run does.** The file arrives on standard input, and the call names an
 action. The driver writes the file to a place of its own, starts REA and asks the
@@ -136,8 +136,8 @@ Instead:
 
 - `package-lock.json` pins each package by its address on the npm registry and its
   SHA-512, and `package-dates.json` gives the day each came out. The newest is held
-  to the cooldown of 7 days: it is REA itself, of 2026-12-17, which cleared it on
-  2026-12-24, and the newest of the others is `ws` 8.23.4, of 2026-12-18.
+  to the cooldown of 7 days: it is `ws` 8.23.4, of 2026-12-18, which cleared it on
+  2026-12-25. REA itself is of 2026-12-17.
 - One package is another version than REA asks for. REA 7.2.0 wants `ws` at
   exactly 8.23.2, and on 2026-12-31 a flaw in it was made public
   (GHSA-25qv-j4h4-x525): a peer on a websocket can keep it busy. The container has

@@ -297,6 +297,15 @@ def test_ghidra_says_its_release_is_unsigned_and_that_the_build_checks_gradles_s
         assert f"Artifact {artifact['name']}: {artifact['url']}" in found and artifact["sha256"] in found, artifact["name"]
 
 
+# REA's fingerprint was written anew after the order it stands on, so the screen says so, and says it of no other tool.
+def test_rea_says_that_its_fingerprint_is_newer_than_the_order_and_that_nobody_looked_at_it(no_install):
+    words = (f"installs by its fingerprint alone, {supply.ORDER}; its fingerprint was written anew on 2026-12-31 for a mend, and the maintainer has not "
+             "looked at it: Knight checks no signature on it")
+    assert words in block(supply.screen().text, "rea") and set(supply.ORDERED_ANEW) == {"rea"} <= set(supply.ORDERED)
+    for tool in ("ghidra", "re-identify"):
+        assert "written anew" not in block(supply.screen().text, tool)
+
+
 def test_invoke_atomic_shows_its_own_words_and_never_the_pypi_sentence(no_install, monkeypatch):
     # The garak sentence names PyPI and would be false for invoke-atomic, whose upstreams are
     # a GitHub release, the PowerShell Gallery, a git commit and the Ubuntu archive.

@@ -200,7 +200,8 @@ ORDERED: dict[str, str] = {
                     "packages:00d61e5ca275ffeb9f42cc1026288a7e3f1bc73430e2a474953d4c02f45cce7f"),
 }
 # rea's line was written anew on 2026-12-31 for ws 8.23.4 (NPM_OVERRULED), under the maintainer's general permission; the maintainer has not
-# looked at that fingerprint.
+# looked at that fingerprint. So the consent screen says it beside the order (`_exempt_words`). The words go out once the maintainer has.
+ORDERED_ANEW = {"rea": "its fingerprint was written anew on 2026-12-31 for a mend, and the maintainer has not looked at it"}
 # What the tools chain's tool_installed entry for such a tool says, under "exempt".
 EXEMPT_BY_NAME = "no signer identity, exempt by name"
 # What the consent screen says after the tool's name of why it installs with no signer identity, as its trust row
@@ -1501,7 +1502,7 @@ def _npm_stands(place: str, name: str, packages: Mapping[str, object]) -> object
 
 def _npm_overruled(path: packed.Tree, entry: dict[str, Any], package: dict[str, Any], lock: dict[str, Any]) -> list[str]:
     """What is wrong with the `overrides` of the npm tool's package.json: it holds exactly what NPM_OVERRULED says for this tool at this
-    version, and nothing when that says nothing, and the lock installs each package it names at that version wherever it stands."""
+    version, and nothing when that says nothing, and the lock installs each package it names at that version wherever it stands, under another name too."""
     if not package:
         return []
     shown, (version, wanted) = layout.place(path.name), NPM_OVERRULED.get(entry["tool"], (entry["version"], {}))
@@ -1512,7 +1513,7 @@ def _npm_overruled(path: packed.Tree, entry: dict[str, Any], package: dict[str, 
         return [f"{shown}/package.json: its overrides are not exactly what supply.NPM_OVERRULED holds for {entry['tool']}, {wanted or 'none'}; "
                 "a package at another version than the tool asks for wants its line there"]
     packages = lock.get("packages")
-    stands = {name: [one.get("version") for place, one in packages.items() if place.endswith(f"node_modules/{name}") and isinstance(one, dict)]
+    stands = {name: [one.get("version") for place, one in packages.items() if isinstance(one, dict) and name in (one.get("name"), place.rpartition("node_modules/")[2])]
               for name in wanted} if isinstance(packages, dict) else {}
     return [f"{shown}/package-lock.json: installs {name} at {', '.join(map(str, held)) or 'no version'}, and supply.NPM_OVERRULED holds it at {wanted[name]}"
             for name, held in stands.items() if not held or set(held) != {wanted[name]}]
@@ -2746,7 +2747,10 @@ def _signs(row: TrustRow) -> str:
 
 def _exempt_words(tool: str) -> str:
     """Why `tool` installs with no signer identity, for the consent screen."""
-    return EXEMPT_WORDS[tool] if tool in EXEMPT_WORDS else f"installs by its fingerprint alone, {ORDER}: Knight checks no signature on it"
+    if tool in EXEMPT_WORDS:
+        return EXEMPT_WORDS[tool]
+    anew = f"; {ORDERED_ANEW[tool]}" if tool in ORDERED_ANEW else ""
+    return f"installs by its fingerprint alone, {ORDER}{anew}: Knight checks no signature on it"
 
 
 def exempt(row: TrustRow) -> bool:
