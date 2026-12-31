@@ -144,7 +144,7 @@ def test_the_shipped_profiles_pass():
     # the identity lane's. kubescape is the cluster-audit lane's one, and reads a recorded file. re-identify's identify, Ghidra's export and REA's static
     # and unpack are the profiles of lane re, which read a file and name no technique.
     # nmap's look scripts are three scout scans, and the profile that tries the Windows guest account is a fourth and names T1078.001.
-    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 80
+    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 81
 
 
 def test_the_checker_and_the_loader_hold_one_pattern_and_one_cap():
