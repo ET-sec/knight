@@ -523,8 +523,8 @@ def test_the_page_says_which_pages_not_to_name():
 def test_the_page_says_what_runs_the_finder_and_what_has_not_been_done():
     page = " ".join((FOLDER / "README.md").read_text(encoding="utf-8").split())
     for phrase in ("The catalog lists it as `current` with one profile, `guess`", "each call needs its own signed approval", "`param_finder_v1`",
-                   "holds each name to `names.txt`", "No `knight run` of it has run end to end, and the image has not been built.",
-                   "`tests/live/test_param_finder_live.py`", "`lab/answers/params.yaml`", "**That run has not been made yet.**"):
+                   "holds each name to `names.txt`", "No `knight run` of it has run end to end.", "passed its live test in the CI `lab-3` job on 2026-12-31",
+                   "`tests/live/test_param_finder_live.py`", "`lab/answers/params.yaml`", "**That run passed in the CI `lab-3` job on 2026-12-31.**"):
         assert phrase in page, phrase
 
 

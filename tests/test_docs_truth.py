@@ -3206,7 +3206,7 @@ def test_web_md_names_the_signin_profile_and_no_longer_says_vault_handles():
     is sealed in the engagement's key store, not a vault handle, and the replay section says the `signin` tool and its
     `account` profile exist, need a signed approval for each call, and record the session by its hash alone. The tool
     is current by docs/maintenance.md: the section says so, never calls it proposed,
-    and says its live tests have not yet passed with the checked-in catalog; this failed while the tool was proposed."""
+    and says its live tests passed with the checked-in catalog; this failed while the tool was proposed."""
     web = (ROOT / "docs" / "tools" / "web.md").read_text()
     architecture = (ROOT / "docs" / "architecture.md").read_text()
     assert "vault handles" not in web
@@ -3220,7 +3220,7 @@ def test_web_md_names_the_signin_profile_and_no_longer_says_vault_handles():
     for phrase in ("`signin`", "`account`", "[profiles/web/signin.account.yaml](../../profiles/web/signin.account.yaml)",
                    "the catalog lists `signin` as `current`", "the gate may allow a sign-in",
                    "signed approval", "`credential_use`", "[maintenance.md](../maintenance.md#attaching-a-tool)",
-                   "have not yet passed", "`session_sha256`", "SHA-256", "`signin_v1`",
+                   "passed with it in the CI `lab-2` and `lab-3` jobs on 2026-12-31", "`session_sha256`", "SHA-256", "`signin_v1`",
                    "[scope.md](../scope.md#test-accounts)"):
         assert phrase in signin, phrase
     assert "`proposed`" not in signin and "so the gate refuses it" not in signin
@@ -4347,19 +4347,18 @@ def test_the_pages_on_the_akira_profile_say_what_its_file_holds():
 
 def test_the_infra_page_and_the_roadmap_say_what_m6_pull_request_3_built_and_what_waits():
     """docs/tools/infra.md's first words and the roadmap's M6 row name nuclei's half as built and
-    the lab's services for it, and say what waits: no service of the lab has answered the whole list."""
+    the lab's services for it, and say which list two of them answered whole."""
     first = next(line for line in (ROOT / "docs" / "tools" / "infra.md").read_text(encoding="utf-8").splitlines() if line.startswith("**Knight runs"))
     for phrase in ("A check that matched is a finding, which `knight verify` looks at again with three fresh calls and the report prints", "[lab/infra/README.md](../../lab/infra/README.md)",
-                   "no service of the practice lab has answered the whole list yet", "Each call of these last three needs a signature of its own"):
+                   "two services of the practice lab answered the whole `detect` list in CI on 2026-12-31", "Each call of these last three needs a signature of its own"):
         assert phrase in first, phrase
     row = next(line for line in (ROOT / "docs" / "roadmap.md").read_text(encoding="utf-8").splitlines()
                if line.startswith("| M6 |"))
-    for phrase in ("nuclei (**built but for its lab run**, 2026-12-17:",
+    for phrase in ("nuclei (**built**, 2026-12-17:",
                    "five template sets, screened by a program of Knight's in the build", "the `detect`, `services`, `default-logins`, `file-read` and `kev-verify` profiles",
                    "`nuclei_jsonl_v1`", "the lab's infra profile with three deliberately vulnerable targets",
-                   "no call has run a set against the lab",
                    "a match is a finding of the infra lane",
-                   "the exit test's infra finding, with its place in the report, has not passed in a lab job yet", "[tools/infra.md](tools/infra.md)"):
+                   "the exit test's infra finding, with its place in the report, passed in the CI `lab-6` job on 2026-12-31", "[tools/infra.md](tools/infra.md)"):
         assert phrase in row, phrase
 
 

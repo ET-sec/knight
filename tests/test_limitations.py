@@ -5863,7 +5863,7 @@ def test_known_gaps_says_how_far_nucleis_four_jobs_go() -> None:
 def test_the_infra_page_says_what_detect_asks_and_when_it_says_less_than_it_seems() -> None:
     text = (ROOT / "docs" / "tools" / "infra.md").read_text(encoding="utf-8")
     for phrase in ("**Knight runs five jobs in this lane, all nuclei's.** `detect` is some 4,300 checks that only look.", "can lock it, `admin` above all", "No line of the file leaves the container", "The job signs in nowhere, changes nothing and runs no command",
-                   "the call fails as turned away", "nuclei checks no certificate", "`knight-nuclei (authorized security test)`", "no service of the practice lab has answered the whole list yet", "Up to some 5,600 requests", "after 20 requests in a row with no answer Knight ends the run",
+                   "the call fails as turned away", "nuclei checks no certificate", "`knight-nuclei (authorized security test)`", "two services of the practice lab answered the whole `detect` list in CI on 2026-12-31", "Up to some 5,600 requests", "after 20 requests in a row with no answer Knight ends the run",
                    "No person has read them all",
                    "nuclei fetches nothing", "It never reads as \"nothing found\"", "A check that matched is a finding"):
         assert phrase in text, phrase
@@ -10701,29 +10701,19 @@ def test_the_jwt_tool_rows_say_what_its_slot_its_record_and_its_placements_leave
     gap, effect, closed = _row_with(_gap_rows(), "The identity lab does not start on a Mac's knight-net")
     for phrase in ("exploit class identity work runs on knight-net alone", "`knight lab up --net` starts Juice Shop alone", "refuses `--identity`",
                    "`idp.lab.test`", "`ci_stand_in`", "rootful override", "Juice Shop, which does start there", "has not been tried",
-                   "`tests/live/test_m6_identity_exit.py` does so", "the first run of jwt_tool's own forging functions against a server",
-                   "Until that test has passed in the lab job"):
+                   "`tests/live/test_m6_identity_exit.py` does so", "the one run of jwt_tool's own forging functions against a server, and it passed on 2026-12-31"):
         assert phrase in effect, phrase
     assert "no live test does so yet" not in effect
     assert "a knight-net that loads the lab's built images" in closed, closed
     assert not PLAIN_WORDS.search(" ".join((gap, effect, closed)))
-    gap, effect, closed = _row_with(_gap_rows(), "No lab run has shown any of the identity lab's three planted weaknesses yet")
-    for phrase in ("The `offline` profile shows the weak signing key", "read back from the sealed evidence alone",
-                   "The identity half of the M6 exit test is written to hold a run of each profile against the lab to the answer key",
-                   "it has not yet passed in the lab job", "the look-alike redirect that `oidcflow.flow` is handed a code at, which a client the provider does not know is not",
-                   "the word the offline call reads by its SHA-256", "taken at `/legacy/userinfo` and refused at `/userinfo`",
-                   "decision 0044", "`alg_none`", "is a finding of the identity lane, which `knight verify` judges on one fresh call of three rounds"):
-        assert phrase in effect, phrase
-    assert "No recorded run of either profile against the lab is held to the answer key yet" not in effect
-    assert "The first green run of `tests/live/test_m6_identity_exit.py` in the lab job" in closed, closed
-    assert not PLAIN_WORDS.search(" ".join((gap, effect, closed)))
-    # The identity page says the same, in its status line and beside the live profile, and that nothing of it has run
-    # yet; that half sentence and the rows' go after the first green run. Failed before: it named
-    # no live test.
+    # The row that said no lab run had shown the lab's three planted weaknesses went with the first green run of that test.
+    assert not [row for row in _gap_rows() if "three planted weaknesses" in row[0]]
+    # The identity page names the live test in its status line and beside the live profile, and says when it passed. Failed before: it
+    # named no live test.
     page = (ROOT / "docs" / "tools" / "identity.md").read_text(encoding="utf-8")
     status = page.split("\n\n## ")[0]
     assert "`tests/live/test_m6_identity_exit.py`" in status and "CI runner's stand-in for knight-net" in status, status
-    assert "it has not yet passed in the lab job" in status, status
+    assert "it passed in the CI `lab-2` job on 2026-12-31" in status and "not yet passed" not in status, status
     for phrase in ("runs the live call there", "taken at `/legacy/userinfo` and refused at `/userinfo`", "`knight verify` verifies it",
                    "does not ask the lab job's capture witness"):
         assert phrase in page, phrase
@@ -10763,7 +10753,7 @@ def test_the_directory_readers_row_says_what_it_does_not_follow_and_that_no_path
                    "(`not_read`)", '"is not shown to be safe"', "It is a finding only when a group that holds every account of a kind leads to the computer", "security identifiers and no name",
                    "**Unconstrained delegation is not followed:**", "(`UnconstrainedDelegation`)", f"**A path longer than {parse.DIRECTORY_HOPS_MAX} steps is not shown:**",
                    "`hops` under `cut`", "is taken as enabled", "is counted and not followed",
-                   "Nothing ties the file to the call's target", "not sealed", "never a collector's own output", "`tests/live/test_m6_identity_exit.py`", "has not passed in the lab job yet", "200,000 objects"):
+                   "Nothing ties the file to the call's target", "not sealed", "never a collector's own output", "`tests/live/test_m6_identity_exit.py`", "passed in the CI `lab-2` job on 2026-12-31", "200,000 objects"):
         assert phrase in effect, phrase
     assert "BloodHound itself waits for the owner's word" in closed, closed
     page = " ".join((ROOT / "docs" / "tools" / "identity.md").read_text(encoding="utf-8").split())

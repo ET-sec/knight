@@ -160,7 +160,7 @@ def test_the_capture_page_shows_the_call_the_profile_takes_and_what_it_cannot_sh
     (record,) = parse.tshark_v1((ROOT / "tests" / "fixtures" / "capture" / "first128.pcapng").read_bytes())
     assert set(call) - {"lane", "tool", "target", "inputs"} <= set(record)
     for phrase in ("its run record says `guarded` is false", "a login is found over FTP and HTTP Basic alone", "Name another host than the machine Knight runs on",
-                   "has not run in CI", "Zeek is class `analyze` and has one too, whose image is taken by its digest", "no Zeek has read a recording yet"):
+                   "passed in CI on 2026-12-31", "Zeek is class `analyze` and has one too, whose image is taken by its digest", "no Zeek has read a recording yet"):
         assert phrase in page, phrase
 
 

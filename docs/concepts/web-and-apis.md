@@ -162,7 +162,7 @@ The server answers `101 Switching Protocols`, and from then on both sides send m
 
 Why it matters: the browser sends cookies with the upgrade request, and the same-origin policy (below) does not stop another site from opening a WebSocket. If the server does not check the `Origin` header, a malicious page can open a connection with the victim's cookies and read the replies. This is **cross-site WebSocket hijacking**. Testers also check whether authorization is enforced on each message, not only at the upgrade.
 
-> **In Knight:** The sign-in tool's upgrade mode is built to check one socket for cross-site WebSocket hijacking at the handshake, signed in as a test account with a session cookie ([tools/web.md](../tools/web.md)). The catalog lists the sign-in tool as `current`, so the gate may allow an upgrade call under its own signed approval, and its live test has not yet passed in CI with the checked-in catalog. Missing authorization after the upgrade and message injection are not tested, since Knight sends and reads no frame and ZAP's WebSocket capture is not built ([known-gaps.md](../engineering/known-gaps.md)).
+> **In Knight:** The sign-in tool's upgrade mode is built to check one socket for cross-site WebSocket hijacking at the handshake, signed in as a test account with a session cookie ([tools/web.md](../tools/web.md)). The catalog lists the sign-in tool as `current`, so the gate may allow an upgrade call under its own signed approval, and its live test passed in CI with the checked-in catalog on 2026-12-31. Missing authorization after the upgrade and message injection are not tested, since Knight sends and reads no frame and ZAP's WebSocket capture is not built ([known-gaps.md](../engineering/known-gaps.md)).
 
 ## Webhooks
 

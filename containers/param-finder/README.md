@@ -2,7 +2,7 @@
 
 Knight's own parameter finder. It guesses the names of query parameters that a page honours and no link shows, such as `?debug=`, so that a person can point the active scan at them.
 
-**What runs it.** The catalog lists it as `current` with one profile, `guess` ([profiles/web/param-finder.guess.yaml](../../profiles/web/param-finder.guess.yaml)): exploit class with the never-auto effect `data_change`, so each call needs its own signed approval, on knight-net, against a target the signed scope marks staging. Its parser, `param_finder_v1`, reads the document into the run record field `web_checks`, one record for the page and one for each name, and refuses a line that does not agree with itself. The run loop then holds each name to `names.txt`. No `knight run` of it has run end to end, and the image has not been built.
+**What runs it.** The catalog lists it as `current` with one profile, `guess` ([profiles/web/param-finder.guess.yaml](../../profiles/web/param-finder.guess.yaml)): exploit class with the never-auto effect `data_change`, so each call needs its own signed approval, on knight-net, against a target the signed scope marks staging. Its parser, `param_finder_v1`, reads the document into the run record field `web_checks`, one record for the page and one for each name, and refuses a line that does not agree with itself. The run loop then holds each name to `names.txt`. No `knight run` of it has run end to end. Its image passed its live test in the CI `lab-3` job on 2026-12-31, started by hand behind the egress guard.
 
 ## Why Knight wrote one
 
@@ -49,7 +49,7 @@ It sends 650 requests at the most, controls included, worked out in `budget` bef
 
 ## How it is checked
 
-`tests/live/test_param_finder_live.py` runs the image by hand behind the egress guard against three pages of the bundled lab, which `lab/answers/params.yaml` lists: one that honours `debug` and says so nowhere, one that ignores every name, and one that changes by itself. The finder must name `debug` alone on the first, nothing on the second, and say the third was not tested. **That run has not been made yet.** The same check holds in every unit shard with no lab, on this script's own code and the answers the lab page's own code gives: 229 requests on the first page, 212 on the second.
+`tests/live/test_param_finder_live.py` runs the image by hand behind the egress guard against three pages of the bundled lab, which `lab/answers/params.yaml` lists: one that honours `debug` and says so nowhere, one that ignores every name, and one that changes by itself. The finder must name `debug` alone on the first, nothing on the second, and say the third was not tested. **That run passed in the CI `lab-3` job on 2026-12-31.** The same check holds in every unit shard with no lab, on this script's own code and the answers the lab page's own code gives: 229 requests on the first page, 212 on the second.
 
 ## What it does not find
 
