@@ -12,7 +12,7 @@
 # carries are raised to the fixed revision the egress guard pins, by exact
 # revision as sandbox/guard/Dockerfile does (docs/tools/scout.md, "Built images and
 # their pins"), so the holder carries no fixable Critical or High the guard does not.
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 RUN apk add --no-cache --upgrade libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 zlib=1.4-r0 \
       busybox=1.37.0-r35 busybox-binsh=1.37.0-r35 ssl_client=1.37.0-r35
 COPY holder.sh /usr/local/bin/holder.sh
