@@ -7,7 +7,7 @@
 # each package in a release branch, so when a fix lands the old version
 # disappears, this build fails loudly, and the pin is raised by hand
 # (docs/tools/scout.md, "Built images and their pins").
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 RUN apk add --no-cache --upgrade iptables=1.8.13-r0 \
       libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 zlib=1.4-r0 \
       busybox=1.37.0-r35 busybox-binsh=1.37.0-r35 ssl_client=1.37.0-r35
