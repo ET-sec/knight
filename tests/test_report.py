@@ -3663,6 +3663,8 @@ OSINT_RECORD_KEPT = {
     "parser": "Knight's", "subject_kind": "Knight's word", "subject": "learned from the osint_query entry (TARGET_SIDE)",
     "destination": "the OSINT source's server, never the target", "destination_address": "the OSINT source's server's address",
     "daemon": "Knight's", "start_entry": "a chain entry number", "counts": "numbers",
+    "program": "the program's name in Knight's catalog",
+    "not_whole": "Knight's own sentence with counts, never a word of the service or the program",
 }
 
 

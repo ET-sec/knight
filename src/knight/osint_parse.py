@@ -314,6 +314,56 @@ def crtsh_json_v1(body: bytes, subject: str, red: Redactor, under: list[str] | N
     return {"facts": facts, "counts": counts}
 
 
+# --- subfinder -----------------------------------------------------------------
+
+SUBFINDER_KEYS = frozenset({"host", "input", "source", "wildcard_certificate"})
+MAX_LINES = 50_000
+MAX_LINE = 4_096
+
+
+def subfinder_jsonl_v1(body: bytes, subject: str, red: Redactor, under: list[str] | None = None) -> dict[str, Any]:
+    """Names from subfinder's lines (-oJ): one JSON object a line, one fact per distinct host name under a listed subject.
+
+    What a line holds was written by the service subfinder asked. A name outside the listed subjects is counted and not
+    kept, an email address is a person's and is counted as one, and any other text that is no host name is counted and kept
+    nowhere. A line that is no such object, that speaks of another domain than the one asked about, or that is too long is
+    counted as unparseable: Knight started the program for one domain, so no other can be meant.
+    """
+    if len(body) > MAX_INPUT:
+        raise ParseError(f"subfinder wrote more than {MAX_INPUT} bytes")
+    lines = utf8(body, "subfinder output").split("\n")
+    names: dict[str, bool] = {}
+    read = unparseable = outside = 0
+    roots = under or [subject]
+    for line in lines[:MAX_LINES]:
+        if not line.strip():
+            continue
+        read += 1
+        try:
+            entry = loads(line, "subfinder line", unique_keys=True) if len(line) <= MAX_LINE else None
+        except ParseError:
+            entry = None
+        if not isinstance(entry, dict) or not set(entry) <= SUBFINDER_KEYS or _host(entry.get("input")) != subject or not isinstance(entry.get("host"), str):
+            unparseable += 1
+            continue
+        text = entry["host"].strip()
+        if "@" in text:
+            red.person(text, _email_category(text, "email among found names"))
+            continue
+        wildcard = text.startswith("*.")
+        name = _host(text[2:] if wildcard else text)
+        if name is None:
+            unparseable += 1
+        elif not any(_under(name, r) for r in roots):
+            outside += 1
+        elif name in names or len(names) < MAX_NAMES:
+            names[name] = names.get(name, False) or wildcard or entry.get("wildcard_certificate") is True
+    facts = [{"kind": "name", "value": name, "basis": "derived", "found_in": "an outside service, through subfinder", "under_subject": _under(name, subject), "wildcard": wildcard}
+             for name, wildcard in sorted(names.items())]
+    counts = {"lines": read, "names": len(facts), "outside_listed_subjects": outside, "unparseable": unparseable, "truncated": len(lines) > MAX_LINES or len(names) >= MAX_NAMES}
+    return {"facts": facts, "counts": counts}
+
+
 # --- RDAP ----------------------------------------------------------------------
 
 

@@ -518,7 +518,7 @@ CANARY_PRINTED = ("id", "endpoint", "title", "body")
 # tests/test_scope.py holds the tuple equal to the schema's.
 # The osint block's keys, in the order the summary prints them; any other key prints after them, sorted, as _shown
 # writes it. tests/test_scope.py holds the tuple equal to the schema's.
-OSINT_KEYS = ("subjects", "sources", "third_party_lookups", "personal_data", "keep_raw", "dkim_selectors", "key_max_age_days")
+OSINT_KEYS = ("subjects", "sources", "may_hear", "third_party_lookups", "personal_data", "keep_raw", "dkim_selectors", "key_max_age_days")
 MODEL_POLICIES = ("local_only", "allowlist")
 WEB_DAEMONS = ("lanes", "knight-net")
 # The top-level fields of a scope the signing summary does not print, each because it grants nothing a call may do:
@@ -838,6 +838,9 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None, chain: Ite
     # and the kill switch the scope starts with, each only when the scope holds it.
     if "osint" in scope:
         parts.append(f"osint {_osint(scope['osint'])}")
+        from knight import services
+
+        parts += services.summary_parts(scope)
     if "model_policy" in scope or "model_providers" in scope:
         policy = _word(scope["model_policy"], MODEL_POLICIES) if "model_policy" in scope else "local_only by default"
         providers = (_items(scope["model_providers"]) or "none") if "model_providers" in scope else "none"
@@ -889,7 +892,8 @@ def _osint(block: Any) -> str:
     is no mapping shown whole, and an empty one as none."""
     if not isinstance(block, dict):
         return _shown(block)
-    keys = [k for k in OSINT_KEYS if k in block] + sorted((k for k in block if k not in OSINT_KEYS), key=repr)
+    # may_hear stands in parts of its own, a service each (services.summary_parts).
+    keys = [k for k in OSINT_KEYS if k in block and k != "may_hear"] + sorted((k for k in block if k not in OSINT_KEYS), key=repr)
     return ", ".join(f"{_word(k, OSINT_KEYS)} {_shown(block[k])}" for k in keys) or "none"
 
 
@@ -1210,16 +1214,19 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
     with a time Knight cannot read (time_problem), one
     whose campaign block is unsound (campaign_problem), one with an unsound
     brief (brief_problem) or obtain block (obtain_problem), one with a repeated or client_letter artifact
-    (artifacts_problem), one that lists neither a target nor an artifact (subjects_problem), and one whose text could
-    pass for a part of the summary its signer reads (separator_problem), which verify does not refuse.
+    (artifacts_problem), one that lists neither a target nor an artifact (subjects_problem), one whose text could
+    pass for a part of the summary its signer reads (separator_problem), and one that lets a service hear the client's name whose row the signer
+    cannot have read (services.may_hear_problem), which verify does not refuse.
     """
     doc = load(scope_path)
     document = canonical_bytes(doc)
+    from knight import services
+
     # After canonical_bytes, which refuses a value that is not plain JSON, so the reason's ids are plain JSON too.
     duplicate = (time_problem(doc) or ai_endpoint_problem(doc) or mcp_server_problem(doc) or api_definition_problem(doc)
                  or account_problem(doc) or access_control_problem(doc) or campaign_problem(doc) or brief_problem(doc)
                  or obtain_problem(doc) or artifacts_problem(doc) or subjects_problem(doc) or separator_problem(doc)
-                 or tripwire_problem(doc))
+                 or tripwire_problem(doc) or services.may_hear_problem(doc))
     if duplicate is not None:
         raise ScopeError(f"{scope_path}: {duplicate}")
     # Imported here: audit imports approval, which imports this module.
