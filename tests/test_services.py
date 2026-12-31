@@ -257,7 +257,8 @@ def test_sign_refuses_an_unsound_list_and_writes_nothing(tmp_path, table):
     private, pub = tmp_path / "op.key", tmp_path / "op.pub"
     scope.generate_key(private, pub)
     path = tmp_path / "scope.yaml"
-    window = {"window": {"start": "2026-12-27T00:00:00Z", "end": "2026-12-28T00:00:00Z"}}
+    # A scope that names no target is refused for that before anybody reads its list.
+    window = {"targets": ["app.example.test"], "window": {"start": "2026-12-27T00:00:00Z", "end": "2026-12-28T00:00:00Z"}}
     path.write_text(json.dumps({"scope": {**signed([{"service": "ct", "row_sha256": "0" * 64}]), **window}}), encoding="utf-8")
     with pytest.raises(scope.ScopeError, match="knight osint services ct"):
         scope.sign(path, private)

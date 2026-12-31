@@ -657,10 +657,10 @@ PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
 # their builds are not three more of lab-2's. The disguised crawl's image
 # is built on the same Playwright base and cleaned word for word as containers/browser/, so it is probed there too.
 LAB_5_IMAGES = ("browser", "browser-signin", "stealth")
-# The Python images of proposed tools the install refuses until the maintainer agrees (supply.PROPOSED_AGREED), of which
-# there is none today: no job holds such an image, so the live probe would leave it out, and the test below fails once one
-# may be installed and is still named here.
-NOT_INSTALLABLE: tuple[str, ...] = ()
+# The Python images the install leaves out on the machine a lab job runs on, so no job holds one and the live probe leaves
+# it out: re-identify's, whose calls run on a Mac alone (supply.not_for_here). The test below fails once the install takes one
+# there and it is still named here.
+NOT_INSTALLABLE: tuple[str, ...] = ("re-identify",)
 # The images whose cleanup compiles the standard library first (the lab's ten do not).
 COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "ffuf", "garak", "graphql-cop", "grpcurl", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder",
             "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "sqlmap", "wcvs"}
@@ -735,6 +735,7 @@ def test_every_python_image_the_live_probe_builds_has_a_road_and_its_compiled_se
     roads = {name: python_image(name) for name in PYTHON_IMAGES if name not in LAB_5_IMAGES}
     assert roads["proxy"] == "knight-proxy:installed" and roads["lab/botcheck"] == "knight-lab-botcheck:built" and all(roads.values())
     assert COMPILED == test_check_python_cleanup.COMPILED
+    monkeypatch.setattr(supply, "on_a_mac", lambda: False)
     catalog = supply._catalog_tools(ROOT)
     rows = {row.tool: row for row in supply.trust_rows(ROOT)}
     assert [name for name in PYTHON_IMAGES if name in rows and supply.refusal(rows[name], catalog) is not None] == list(NOT_INSTALLABLE)

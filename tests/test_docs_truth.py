@@ -3127,7 +3127,7 @@ def test_decision_0043_notes_the_signin_reuse_and_keeps_its_pinned_phrases():
     assert [n.split(":", 1)[0] for n in notes] == ["- Note, 2026-11-23", "- Note, 2026-11-24", "- Note, 2026-11-27",
                                                    "- Note, 2026-11-30", "- Note, 2026-12-01",
                                                    "- Note, 2026-12-23", "- Note, 2026-12-23",
-                                                   "- Note, 2026-12-26",
+                                                   "- Note, 2026-12-26", "- Note, 2026-12-31",
                                                    ]
     [note] = [n for n in notes if n.startswith("- Note, 2026-12-01:")]
     for phrase in ("`profiles/web/signin.account.yaml`", "third", "a third profile takes its secret", "`accounts.PROFILES`",

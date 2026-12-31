@@ -269,7 +269,7 @@ def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_i
         assert not rows[tool].identity and (rows[tool].kind == "pypi_hash" or not (unattested or no_verifier))
         no_signature = (f"no upstream of {tool} publishes a signature Knight can check" in comment
                         or f"{tool} publishes no signature Knight can check" in comment)
-        assert no_signature == (tool in ("invoke-atomic", "smugglex")), tool
+        assert no_signature == (tool in ("invoke-atomic", "smugglex", "graphql-cop", "sqlmap")), tool
         own = {"proxy": relay}
         words = own[tool] if tool in own else pypi if unattested else unverified if no_verifier else unsigned \
             if no_signature else p3

@@ -915,14 +915,14 @@ def unsigned_repo(tmp_path, monkeypatch, tool, edit=None):
     return root
 
 
-def test_the_exemption_list_holds_exactly_zap_the_scrapling_crawler_garak_mcp_scan_pyrit_invoke_atomic_playwright_smugglex_and_proxy():
+def test_the_exemption_list_holds_exactly_zap_the_scrapling_crawler_garak_mcp_scan_pyrit_invoke_atomic_playwright_smugglex_proxy_stealth_graphql_cop_and_sqlmap():
     # One list for the daily scan and knight tools install (default D-A): supply's, which the scan
     # reads, with no copy of its own. garak, mcp-scan (Snyk Agent Scan), PyRIT, invoke-atomic and smugglex joined later.
     # The Web Cache Vulnerability Scanner is not among them, since Knight builds it from source
     # under the Go checksum database. Playwright joined it with its hash-only row. re-identify and ghidra are held by
     # supply.ORDERED, each by its fingerprint.
     assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic",
-                                                   "playwright", "smugglex", "proxy", "stealth"})
+                                                   "playwright", "smugglex", "proxy", "stealth", "graphql-cop", "sqlmap"})
     assert supply.EXEMPT_WORDS["smugglex"] == supply._NO_SIGNATURE
     assert "web-cache-vulnerability-scanner" not in supply.EXEMPT_WORDS
     assert not hasattr(tf, "NO_IDENTITY_EXEMPT")
@@ -932,7 +932,7 @@ def test_the_exemption_list_holds_exactly_zap_the_scrapling_crawler_garak_mcp_sc
     assert {folder: tool for folder, tool in supply.locked_folders(REPO).items() if tool in supply.NO_IDENTITY_EXEMPT} == \
         {"zap": "zap", "crawler": "scrapling", "garak": "garak", "agent-scan": "mcp-scan", "pyrit": "pyrit",
          "invoke-atomic": "invoke-atomic", "browser": "playwright", "smugglex": "smugglex", "proxy": "proxy",
-         "stealth": "stealth"}
+         "stealth": "stealth", "graphql-cop": "graphql-cop", "sqlmap": "sqlmap"}
 
 
 @pytest.mark.parametrize("folder", ["ghidra", "re-identify", "rea"])
@@ -1138,8 +1138,8 @@ def test_a_tool_off_the_list_with_no_identity_fails_the_job(tmp_path, monkeypatc
     assert [u for h in routes["seen"] for u in h.seen] == []
     [error] = [e for e in r["errors"] if e.startswith("containers/probe/Dockerfile: ")]
     assert "fetch refused, not built" in error and "pins no identity" in error
-    assert "not one of the tools the daily scan builds without one (garak, invoke-atomic, mcp-scan, playwright, proxy, pyrit, " \
-           "scrapling, smugglex, stealth, zap)" in error
+    assert "not one of the tools the daily scan builds without one (garak, graphql-cop, invoke-atomic, mcp-scan, playwright, proxy, pyrit, " \
+           "scrapling, smugglex, sqlmap, stealth, zap)" in error
     # The refused row stays loud: its own row and the list of what could not be checked both say so.
     assert r["rows"][0]["not_scanned"].startswith("fetch refused, not built: ")
     body = (tmp_path / "out" / "issue.md").read_text()

@@ -8911,12 +8911,16 @@ def test_the_owner_of_the_subject_is_asked_before_the_gate_and_for_a_program_alo
     assert len(owner.asked) == 1 and road.judged and all("proof_of" not in s for _, s in road.judged)
 
 
-@pytest.mark.parametrize("kind", ["organization", "code_org", "hostname"])
-def test_no_owner_is_asked_about_a_subject_of_a_kind_the_program_does_not_take(signed, road, kind):
-    # Failed before: a company's name shaped like a domain went to the public resolvers before the gate refused its kind.
-    owner = Owner()
-    look(road, {**verified(signed), "authorization": {"mode": "letter", "domain_proofs": {"example.com": {"verified": True}}}}, {**asks("crtsh"), "subject_kind": kind}, prover=owner)
-    assert owner.asked == [] and road.judged and all(s["authorization"] == {"mode": "letter"} and not s["halted"] for _, s in road.judged)
+@pytest.mark.parametrize(("kind", "listed"), [("organization", "organizations"), ("code_org", "code_orgs"), ("hostname", "hostnames")])
+def test_no_owner_is_asked_about_a_subject_of_a_kind_the_program_does_not_take(signed, road, monkeypatch, kind, listed):
+    """Failed before: a company's name shaped like a domain went to the public resolvers before the gate refused its kind. The
+    scope lists the name under that kind, since a subject it does not list never comes as far as the owner or the gate."""
+    monkeypatch.setattr(osint.gate, "ask", lambda c, s, **k: road.judged.append((dict(c), s)) or osint.gate.Decision(False, ["the gate refuses the kind"]))
+    owner, doc = Owner(), verified(signed)
+    doc = {**doc, "osint": {**doc["osint"], "subjects": {**doc["osint"]["subjects"], listed: ["example.com"]}}, "authorization": {"mode": "letter", "domain_proofs": {"example.com": {"verified": True}}}}
+    result = look(road, doc, {**asks("crtsh"), "subject_kind": kind}, prover=owner)
+    assert (result.status, result.reasons) == ("refused", ["the gate refuses the kind"]) and road.tools == []
+    assert owner.asked == [] and road.judged and all(s["authorization"] == {"mode": "letter"} and not s.get("halted") for _, s in road.judged)
 
 
 @pytest.mark.parametrize("subject", ["_dmarc.example.com", "example"])

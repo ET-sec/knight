@@ -83,9 +83,9 @@ def test_the_relays_trust_row_is_pypi_hash_with_no_identity_and_proxy_is_exempt_
     assert row.hosts == ("pypi.org", "files.pythonhosted.org")
     assert row.cooldown_days == 7 and row.second_source
     assert supply.exempt(row) and supply.unfetchable(row) is None
-    # proxy was the one new name, beside the eight that were there.
+    # proxy was the one new name, beside the ones that were there; graphql-cop and sqlmap came after it.
     assert supply.NO_IDENTITY_EXEMPT - {"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic",
-                                        "playwright", "smugglex", "stealth"} == {"proxy"}
+                                        "playwright", "smugglex", "stealth", "graphql-cop", "sqlmap"} == {"proxy"}
     assert supply.EXEMPT_WORDS["proxy"] == ("installs h11 0.16.0 by pinned hash only: PyPI publishes no attestation for "
                                             "that release, so there is no signer to check")
 

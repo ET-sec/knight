@@ -831,7 +831,7 @@ def test_the_exempt_list_is_one_constant_that_nothing_extends():
                     and getattr(node.func.value, "attr", getattr(node.func.value, "id", None)) == "NO_IDENTITY_EXEMPT":
                 bound.append((path.relative_to(root).as_posix(), ast.unparse(node)))
     assert bound == [("src/knight/supply.py",
-                      "frozenset({'zap', 'scrapling', 'garak', 'mcp-scan', 'pyrit', 'invoke-atomic', 'playwright', 'smugglex', 'proxy', 'stealth'})")], bound
+                      "frozenset({'zap', 'scrapling', 'garak', 'mcp-scan', 'pyrit', 'invoke-atomic', 'playwright', 'smugglex', 'proxy', 'stealth', 'graphql-cop', 'sqlmap'})")], bound
     assert type(supply.NO_IDENTITY_EXEMPT) is frozenset
     body = inspect.getsource(supply.exempt)
     assert not any(word in body for word in ("environ", "getenv", "open(", "read_", "argv", "config")), body
