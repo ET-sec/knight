@@ -322,7 +322,7 @@ register(
             "knight.rules.caps": "bf63114f372b372df1a3773921313f878eb67c3db97d6d0a2ed4c9ffeff49637",
             "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
             "knight.rules.common_v2": "d73b201ece673ae00143ef9ca37280b3817e8f5b5bf63538f08f76d88680bda8",
-            "knight.rules.listed": "9b3e905fbd4bd962934170129ef5da5c797a6b92bee1493a289d8d54a8d134ad",
+            "knight.rules.listed": "5f0216883b8c2bcb6fbca634e0d955c88ed61ceebb2dbfa671101cd4162cb845",
             "knight.rules.mcp_1": "774e04aa9467e4830d8d75676ab6559a22e6e7cce1b346c7adf1971c5df0eba7",
             "knight.rules.ports": "a9437a1f2c2e82c66fa6b2386d8e85d06cfb97fd419a6c1eb97d1facfc3b3138",
             "knight.rules.steer": "a509efe2c630fd4c8917a090947274720d91fc04da3c43dcdf12ac53e3505e3f",

@@ -247,7 +247,9 @@ def test_a_web_port_is_crawled_probed_and_asked_by_nuclei_and_the_crawl_opens_za
     assert jobs_of(first) == {("scrapling", "fetch", PORT), ("agent-probe", "fingerprint", PORT), ("nuclei", "detect", PORT)}
     then = ranked([service(), *app()], [CRAWLED])
     assert jobs_of(then) - jobs_of(first) == {("zap", "baseline", PORT), ("api-map", "static", PORT)}
-    assert {c["rule"]: c["inputs"] for c in new_of(then)} == dict.fromkeys(("infra.nuclei-detect", "web.zap-baseline", "web.api-map-static"), {"scheme": "http", "port": PORT})
+    assert {c["rule"]: c["inputs"] for c in new_of(then)} == {
+        "infra.nuclei-detect": {"scheme": "http", "port": PORT}, "web.api-map-static": {"scheme": "http", "port": PORT},
+        "web.zap-baseline": {"scheme": "http", "port": PORT, "threshold": "DEFAULT"}}
 
 
 def test_a_port_that_is_no_web_port_gets_none_of_them():

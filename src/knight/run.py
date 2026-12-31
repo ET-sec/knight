@@ -7252,7 +7252,7 @@ def _execute(
         # An ai lane profile's objective, brief and obtain form, from the signed scope entries its objective_ref, brief_ref
         # and obtain_ref inputs name (entry_slots), and a planting profile's canary, the scope's one entry for the endpoint the harness set on the call.
         # The canary field holds that entry's id and is set here alone; a profile that plants nothing carries none.
-        slots |= entry_slots(prof, values, call, egress_port, signed_scope) | script_slots(prof, values, call["target"], rate)
+        slots |= entry_slots(prof, values, call, egress_port, signed_scope) | script_slots(prof, values, call.get("target"), rate)
         # So is the id of the one document a canary-plant call writes or deletes (document_slots).
         planted = canary_slots(prof.template(inputs, family=family), call.get("ai_endpoint"), signed_scope)
         if planted is not None:
