@@ -2487,8 +2487,8 @@ def test_the_goldens_cover_six_renderers_and_the_checker_reads_each_as_knight_do
     # reports moved to /11, and 30 with the /10 demo pair;
     # reports moved to /12, and 32 with the /11 demo pair; reports moved to /13, and 34 with the /12 demo pair;
     # reports moved to /15, and 36 with the /13 demo pair; reports moved to /16, and 38 with the /15 demo pair; reports moved to /17, and
-    # 40 with M7's lab pair).
-    assert len(GOLDENS) == 40
+    # 40 with M7's lab pair, and 42 with the /16 demo pair).
+    assert len(GOLDENS) == 42
     seen = {}
     for path in GOLDENS:
         seen.setdefault(_agrees_with_knight(path.read_bytes()), []).append(path.name)
