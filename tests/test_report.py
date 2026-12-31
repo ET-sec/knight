@@ -11452,7 +11452,7 @@ def test_section_7_says_what_a_signed_in_flow_left_open(home, signed, partial, l
         assert seven.count("Not looked at whole: ") == len(lines) and all(line in seven for line in lines), seven
 
 
-# A smugglex or cache scanner call the clock stopped, or whose https pipe met trouble, is named in section 7 in both tiers: what
+# A smugglex or cache scanner call the clock stopped, or whose pipe met trouble, is named in section 7 in both tiers: what
 # ended and how, what was stopped, what never began, and what the scanner had confirmed, which files nothing.
 def web_scanned(run_id: str, tool: str, checks: list[dict], note: dict) -> None:
     asked_of(run_id, lane="web", tool=tool, profile="scan", inputs={"scheme": "https", "port": 8443}, web_checks=checks,
@@ -11490,11 +11490,11 @@ def test_section_7_names_each_check_the_https_pipe_met_trouble_in(home, signed):
                                                            "pipe": {"cl-te": {"refused": 2}, "te-cl": {"left": 1, "cut": 3}}})
     skips = "smugglex skips the request of each, so what the check did not find is not shown absent."
     for raw in both_tiers(signed):
-        rows = [row[0].partition("1 call: ")[2] for row in rows_with(raw, 7, "Judged in part on Knight's own https pipe: ")]
+        rows = [row[0].partition("1 call: ")[2] for row in rows_with(raw, 7, "Judged in part on Knight's own pipe: ")]
         assert rows == [
             f"2 connections of smugglex's cl-te check could not be made (refused); {skips}",
-            "1 connection of smugglex's te-cl check ran out of smugglex's time in the TLS handshake, before a request was sent (left); smugglex reads such a wait as a sign of a "
-            "hole, so what the check found may be a slow handshake.",
+            "1 connection of smugglex's te-cl check ran out of smugglex's time before a request was sent (left); smugglex reads such a wait as a sign of a "
+            "hole, so what the check found may be a slow connection.",
             "3 connections of smugglex's te-cl check ended with no TLS close message (cut); a reply that was cut there reads to smugglex as a whole one."]
         assert rows_with(raw, 7, "Not scanned whole: ") == []
 

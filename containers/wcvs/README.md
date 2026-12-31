@@ -9,7 +9,8 @@ The image of the web lane's `web-cache-vulnerability-scanner` tool. It runs Hack
 | wcvs, built from source at the commit tagged 2.0.0 for x86_64 or aarch64 | 2.0.0 (module version v0.0.0-20250824140513-dcbff2215b7a), published 2025-08-24 | https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner | Apache-2.0 |
 | `cache.py`, Knight's wrapper, proxy and the image's entry point | Knight's own | this repository | Apache-2.0 |
 | `deception.py`, Knight's own cache deception check | Knight's own | this repository | Apache-2.0 |
-| `tlspipe.py`, Knight's https pipe, and `cacert.pem`, the trust list it reads | Knight's own; Mozilla's bundle as `config/authorization/sources.toml` pins it | this repository | Apache-2.0; the bundle's own |
+| `visitor.py`, which looks whether the site's cache keeps the run's pages from its visitors | Knight's own | this repository | Apache-2.0 |
+| `tlspipe.py`, Knight's pipe, and `cacert.pem`, the trust list it reads | Knight's own; Mozilla's bundle as `config/authorization/sources.toml` pins it | this repository | Apache-2.0; the bundle's own |
 
 The first stage builds WCVS with Go on `golang:1.27.5-alpine3.24`, naabu's Go builder by the same digest; the image Knight runs builds from `python:3.15-slim-trixie`, the base smugglex and the replay tool use. Both are pinned by the digest of their multi-platform index. The binary is built with `CGO_ENABLED=0`, so it is static on both architectures. The image Knight runs has pip, ensurepip and every shell removed, and runs as user 65534. WCVS's wordlists are compiled into the binary, so nothing is fetched at run time.
 
@@ -48,13 +49,15 @@ What it saw is printed under `knight_deception` beside every report, stopped or 
 
 ### The cache key check
 
-WCVS judges a poisoning by a second, ordinary request that gets the changed reply back from the cache. If the cache does not key the buster WCVS adds, every probe lands on the entry real users get. So before WCVS sends a probe the wrapper proves the cache keys the `knightcb` query parameter. It draws two random values, A and B, for the run, and sends three GET requests for `/` to the approved address at the scope's rate:
+WCVS judges a poisoning by a second, ordinary request that gets the changed reply back from the cache. If the cache does not key the buster WCVS adds, every probe lands on the entry real users get. So before WCVS sends a probe the wrapper proves the cache keys the `knightcb` query parameter (`visitor.py`, `apart`). It draws random values and sends up to twelve GET requests for `/` to the approved address at the scope's rate:
 
 1. `/?knightcb=A` must be a miss;
 2. `/?knightcb=A` again, `KEY_GAP` (2) seconds later, must be a hit;
-3. `/?knightcb=B` must be a miss.
+3. five times over, `/?knightcb=B` with a new B must be a miss, and `/?knightcb=A` right after it still a hit.
 
-Each is read from a cache header WCVS itself reads (`x-cache`, `cf-cache-status`, `cache-status` and the rest of its list), as a value holding `hit` or `cached`, or from `age`. When any of the three does not hold, WCVS never runs. When the deception check asked for its paths, the wrapper prints what it saw beside `{"knight_run": {"no_key": true}}` and exits 0. Otherwise the call ends with the one line `not tested: no isolating cache key`, or, over https with no connection through its handshake, `not tested: no connection to the port got through a TLS handshake`.
+The third step is what makes a miss mean something. Where one entry stands for every address, B is a miss only when that entry ran out just then, and A is no hit after it; and where several cache machines each hold one such entry, a B that met an empty machine fills it, so one of the next is a hit.
+
+Only the cache's own word counts: a header WCVS itself reads (`x-cache`, `cf-cache-status`, `cache-status` and the rest of its list), as a value holding `hit` or `cached`, or `age`. An answer with no such header is no miss, so a cache that writes `age` on its copies alone is not tested. Every answer must be a page, a 2xx, with one and the same status. When any of it does not hold, WCVS never runs. When the deception check asked for its paths, the wrapper prints what it saw beside `{"knight_run": {"no_key": true}}` and exits 0. Otherwise the call ends with the one line `not tested: no isolating cache key`, or, over https with no connection through its handshake, `not tested: no connection to the port got through a TLS handshake`.
 
 ### The run
 
@@ -65,6 +68,10 @@ Then it starts its proxy on 127.0.0.1 and runs one command, with no shell and no
 The URL is an http one over https too, since WCVS checks no certificate: it speaks plain http to the proxy, and the proxy https to the target ([The https side](#the-https-side)). Its port is left out for 443 over https alone, as in a browser's `Host` header.
 
 Request smuggling and response splitting are left out: WCVS's smuggling test dials the target on its own, past any proxy, and smugglex covers it. No header, cookie, parameter, body, wordlist, crawl, recursion or file of the caller's is ever passed, and the profile lists those flags in `forbidden_flags`.
+
+### The page as a visitor gets it
+
+Before WCVS starts, after every 250 requests of its own or 60 seconds, and at its end, the wrapper asks for `/` as a visitor does, with no word of the run. When a word WCVS sent stands in the answer, or the cache kept it and its status, its redirect or its media type is another than before the scan, a page of the scan is what every visitor gets: the wrapper stops WCVS and prints `{"knight_run": {"refused": "page_left", "opened": <the connections made>}}`, and the harness fails the call with words that say to clear the front page from that cache. Knight cannot take it out itself. A text that changed by itself, or an error or a redirect the cache did not keep, ends nothing. When no page comes at the end, three askings long, the call ends with `not_looked`. A call that is killed from outside makes no last look. The look sees one cache machine and one kind of visitor, one that takes gzip, reads English and names no browser.
 
 ### The proxy
 

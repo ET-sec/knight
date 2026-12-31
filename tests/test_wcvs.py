@@ -10,6 +10,7 @@ target, and a stand-in script for WCVS. Each test below failed before the fix: c
 
 from __future__ import annotations
 
+import gzip
 import json
 import re
 import shutil
@@ -43,7 +44,7 @@ NEVER = {"f", "force", "sh", "setheaders", "sc", "setcookies", "sp", "setparamet
 
 @pytest.fixture
 def cache(tmp_path, monkeypatch):
-    mod = imagescript.load(SCRIPT, "deception", "tlspipe")
+    mod = imagescript.load(SCRIPT, "deception", "tlspipe", "visitor")
     monkeypatch.setattr(mod, "OUT", str(tmp_path / "out"))
     monkeypatch.setattr(mod, "KEY_GAP", 0)
     return mod
@@ -62,8 +63,8 @@ def _names(argv: list[str]) -> set[str]:
 # --- a stand-in target -------------------------------------------------------------------------------------------------
 
 
-def reply(cache_header: bytes | None = b"X-Cache: MISS", body: bytes = b"ok", extra: bytes = b"") -> bytes:
-    head = b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: keep-alive\r\n"
+def reply(cache_header: bytes | None = b"X-Cache: MISS", body: bytes = b"ok", extra: bytes = b"", status: bytes = b"200 OK") -> bytes:
+    head = b"HTTP/1.1 " + status + b"\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: keep-alive\r\n"
     return head + (cache_header + b"\r\n" if cache_header else b"") + extra + b"\r\n" + body
 
 
@@ -519,34 +520,59 @@ def test_the_added_buster_is_one_per_run_and_never_the_key_checks_a_or_b(cache, 
 HIT, MISS = reply(b"X-Cache: HIT"), reply(b"X-Cache: MISS")
 
 
+def pair(first: bytes, then: bytes, rounds: int = 5) -> tuple[bytes, ...]:
+    """A new address that is `first`, asked for again and kept as `then`, and `rounds` more new ones with the first still kept after each."""
+    return (first, then, *((first, then) * rounds))
+
+
+# What a cache that keys the whole address answers the look before the start with.
+KEYED = pair(MISS, HIT)
+
+
 def _key_check(cache, server: Upstream) -> bool:
     proxy = cache.Proxy(call_for(cache, server), avoid=set())
     return cache.key_check(proxy, "cb111111111111", "cb222222222222")
 
 
-@pytest.mark.parametrize(("replies", "isolated"), [
-    ((MISS, HIT, MISS), True),
-    ((reply(b"Age: 0"), reply(b"Age: 3"), reply(None)), True),
-    ((reply(b"cf-cache-status: MISS"), reply(b"cf-cache-status: HIT"), reply(b"cf-cache-status: MISS")), True),
-    ((reply(b"Cache-Status: lab; fwd=miss"), reply(b"Cache-Status: lab; hit"), reply(b"Cache-Status: lab; fwd=miss")), True),
+GONE, FAILED = reply(b"X-Cache: MISS", status=b"404 Not Found"), reply(b"X-Cache: MISS", status=b"503 Service Unavailable")
+
+
+@pytest.mark.parametrize(("replies", "isolated", "asked"), [
+    (KEYED, True, 12),
+    (pair(reply(b"Age: 0"), reply(b"Age: 3")), True, 12),
+    (pair(reply(b"cf-cache-status: MISS"), reply(b"cf-cache-status: HIT")), True, 12),
+    (pair(reply(b"Cache-Status: lab; fwd=miss"), reply(b"Cache-Status: lab; hit")), True, 12),
     # The cache ignores the query string: B is served from A's entry.
-    ((MISS, HIT, HIT), False),
-    # No cache answers at all.
-    ((MISS, MISS, MISS), False),
-    ((reply(None), reply(None), reply(None)), False),
+    ((MISS, HIT, HIT), False, 3),
+    # No cache keeps the page, or no cache answers at all.
+    ((MISS, MISS, MISS), False, 2),
+    ((reply(None), reply(None), reply(None)), False, 2),
     # A is already cached before Knight sent it.
-    ((HIT, HIT, MISS), False),
+    ((HIT, HIT, MISS), False, 2),
     # A header WCVS reads by a rule of its own is not taken as a hit.
-    ((reply(b"X-Cache-Hits: 0"), reply(b"X-Cache-Hits: 1"), reply(b"X-Cache-Hits: 0")), False),
+    ((reply(b"X-Cache-Hits: 0"), reply(b"X-Cache-Hits: 1"), reply(b"X-Cache-Hits: 0")), False, 2),
     # No reply head.
-    ((b"lab-canary",), False),
+    ((b"lab-canary",), False, 1),
+    # Each of these four read as a cache that keeps the two apart before the fix. An answer to B with no cache header says nothing,
+    (((MISS, HIT, reply(None), HIT)), False, 3),
+    # nor does an error page, whatever its header says,
+    ((MISS, HIT, FAILED, HIT), False, 3),
+    # and where the one entry for every address ran out as B was asked, B is new and A is no longer A's own: new too, or B's copy.
+    ((MISS, HIT, MISS, MISS), False, 4),
+    # Two cache machines, each with one entry for every address: the first B meets the empty one, the next B meets one that is full.
+    ((MISS, HIT, MISS, HIT, HIT), False, 5),
+    # A page that is an error from the start is no page to test, and a cache that names itself on its copies alone proves nothing.
+    ((GONE, GONE), False, 1),
+    ((reply(None), reply(b"Age: 3")), False, 2),
 ])
-def test_the_key_check_needs_a_miss_then_a_hit_on_a_and_a_miss_on_b(cache, upstream, replies, isolated):
+def test_the_key_check_goes_by_the_caches_own_word_with_a_kept_between_five_new_addresses(cache, upstream, replies, isolated, asked):
     server = upstream(*replies)
     assert _key_check(cache, server) is isolated
     lines = [seen.split(b"\r\n", 1)[0] for seen in server.seen]
-    assert lines[:3] == [b"GET /?knightcb=cb111111111111 HTTP/1.1", b"GET /?knightcb=cb111111111111 HTTP/1.1",
-                         b"GET /?knightcb=cb222222222222 HTTP/1.1"][:len(lines)]
+    a, b = b"GET /?knightcb=cb111111111111 HTTP/1.1", b"GET /?knightcb=cb222222222222 HTTP/1.1"
+    assert len(lines) == asked and lines[:4] == [a, a, b, a][:len(lines)]
+    # A stands at every second place, and each other address is asked for once.
+    assert set(lines[1::2]) <= {a} and len(set(lines[2::2])) == len(lines[2::2]) and all(seen != a for seen in lines[2::2])
     assert all(seen.endswith(b"\r\nHost: edge.lab.test:%d\r\nConnection: close\r\n\r\n" % server.port) for seen in server.seen)
 
 
@@ -554,10 +580,10 @@ def test_the_key_checks_probes_send_the_one_host_the_proxy_forwards(cache, upstr
     # The key check proves the cache keys knightcb for requests with this Host, so WCVS's requests must carry the same
     # one (finding M1): each probe as the target saw it passes the proxy's own Host rule, and its Host line is the
     # call's authority.
-    server = upstream(MISS, HIT, MISS)
+    server = upstream(*KEYED)
     call = call_for(cache, server)
     assert _key_check(cache, server) is True
-    assert len(server.seen) == 3
+    assert len(server.seen) == 12
     for seen in server.seen:
         head = seen.split(b"\r\n\r\n", 1)[0]
         out, length, kept = cache.rewrite(head, "cb123456789012", call.authority)
@@ -641,16 +667,21 @@ def own_of(out: bytes) -> dict:
 @pytest.fixture
 def run(cache, upstream, tmp_path, monkeypatch, capfdbinary):
     """main() against a stand-in target whose front page is kept (KEPT), so Knight's own deception check ends after two requests, and
-    whose next three replies pass the key check, with WCVS replaced by `body`."""
+    whose next twelve replies pass the key check, with WCVS replaced by `body`. `replies` start with the three a key check begins with, and
+    what follows them is what WCVS gets: the other nine, and the page as a visitor gets it before WCVS starts, are put between. Of the
+    requests the target saw the same are taken out again, with every later look at that page."""
 
-    def go(body: str, replies: tuple[bytes, ...] = (MISS, HIT, MISS, MISS)) -> tuple[int, bytes, bytes, Upstream]:
-        server = upstream(*KEPT, *replies)
+    def go(body: str, replies: tuple[bytes, ...] = (MISS, HIT, MISS, MISS), page: bytes = MISS) -> tuple[int, bytes, bytes, Upstream]:
+        assert replies[:3] == (MISS, HIT, MISS)
+        server = upstream(*KEPT, *KEYED, page, *replies[3:])
         monkeypatch.setattr(cache, "BINARY", str(stand_in(tmp_path, body)))
         code = cache.main(flags(address="127.0.0.1", port=str(server.port), rate="10000"))
         out, err = capfdbinary.readouterr()
         # The deception check's two askings: the bare page as anybody asks for it, with no knightcb, no cookie and no word of Knight's.
         assert server.seen[:2] == [f"GET / HTTP/1.1\r\nHost: {TARGET}:{server.port}\r\nConnection: close\r\n\r\n".encode()] * 2
         del server.seen[:2]
+        assert [s.split(b"\r\n", 1)[0] for s in server.seen[12:13]] in ([b"GET / HTTP/1.1"], [])
+        server.seen[:] = [*server.seen[:3], *(s for s in server.seen[13:] if not s.startswith(b"GET / HTTP/1.1\r\n"))]
         return code, out, err, server
 
     return go
@@ -683,10 +714,98 @@ def test_a_finished_report_of_the_calls_url_is_printed_whatever_wcvs_exits_with(
     assert WELL_FORMED.fullmatch(added) and added not in (a, b)
     assert lines[4] == "GET /?knightcb=cb000000000001 HTTP/1.1"
     # One line of counts on standard error, which quotes no value.
-    assert err == b"cache: proxy own_checks=2 key_checks=3 connects=2 forwarded=2 buster_added=1 buster_kept=1 refused=0 upstream_failed=0\n"
+    assert err == b"cache: proxy own_checks=2 key_checks=12 looks=2 connects=2 forwarded=2 buster_added=1 buster_kept=1 refused=0 upstream_failed=0\n"
 
 
 CLEAN_COOKIES = "{'technique': 'Cookies', 'hasError': False, 'errorMessages': None, 'isVulnerable': False, 'checks': None}"
+
+
+@pytest.mark.parametrize(("name", "after"), [
+    # What WCVS planted stands in the page, plain and packed;
+    ("a word", lambda word: reply(b"X-Cache: HIT", body=b"<link href='" + word + b"'>")),
+    ("a packed word", lambda word: reply(b"X-Cache: HIT", extra=b"Content-Encoding: gzip\r\n", body=gzip.compress(b"<link href='" + word + b"'>"))),
+    ("a word in a header", lambda word: reply(b"X-Cache: HIT", extra=b"Location: http://" + word + b"/\r\n")),
+    # the cache keeps an error, or a redirect to the page itself, on which every browser goes round in a circle.
+    ("an error", lambda word: reply(b"X-Cache: HIT", status=b"400 Bad Request")),
+    ("a circle", lambda word: reply(b"X-Cache: HIT", status=b"301 Moved Permanently", extra=b"Location: https://edge.lab.test/\r\n")),
+])
+def test_a_page_of_the_scans_that_a_visitor_gets_ends_the_call_and_names_it(run, name, after):
+    """Failed before: the scan ended done, and nobody heard that every visitor of the site gets its page."""
+    body = "fetch('/?knightcb=cb000000000001&x=p123456789012'); report()"
+    code, out, err, _ = run(body, replies=(MISS, HIT, MISS, MISS, after(b"p123456789012")))
+    assert code == 0 and json.loads(out) == {"knight_run": {"refused": "page_left", "opened": 17}}, err
+    assert parse.wcvs_summarized_v1(out) == {"records": [], "summary": {"refused": "page_left", "opened": 17}}
+
+
+@pytest.mark.parametrize("after", [
+    reply(b"X-Cache: HIT", body=b"another text, and an article p999999999999 of the shop"),
+    # An error or a redirect no cache gave, and the page as it was right after: the site's own of that moment.
+    reply(b"X-Cache: MISS", status=b"503 Service Unavailable"), reply(b"X-Cache: MISS", status=b"302 Found", extra=b"Location: /login\r\n"),
+    reply(b"X-Cache: HIT", extra=b"Content-Encoding: gzip\r\n", body=gzip.compress(b"a page")),
+], ids=["a page that changed by itself", "an error of the moment", "a redirect of the moment", "a packed page"])
+def test_a_page_the_scan_did_not_leave_ends_no_call(run, after):
+    code, out, _err, _ = run("fetch('/?knightcb=cb000000000001&x=p123456789012'); report()", replies=(MISS, HIT, MISS, MISS, after, MISS))
+    assert code == 0 and "knight_run" not in json.loads(out)
+
+
+def test_a_broken_page_the_cache_stored_for_the_look_itself_is_found(run):
+    """A miss is the moment a cache stores. Failed before: the look took a broken page called a miss for the site's own, ended clean, and the
+    next visitor got that very copy."""
+    broken = b"400 Bad Request"
+    code, out, _err, _ = run("fetch(); report()", replies=(MISS, HIT, MISS, MISS, reply(b"X-Cache: MISS", status=broken), reply(b"X-Cache: HIT", status=broken)))
+    assert code == 0 and json.loads(out)["knight_run"]["refused"] == "page_left"
+    code, out, _err, _ = run("fetch(); report()", replies=(MISS, HIT, MISS, MISS, reply(b"X-Cache: MISS", status=broken)))
+    assert code == 0 and json.loads(out)["knight_run"]["refused"] == "not_looked"
+
+
+@pytest.mark.parametrize("before", [b"", reply(b"X-Cache: MISS", extra=b"Content-Encoding: br\r\n", body=b"\x0b\x02")], ids=["no answer", "brotli"])
+def test_a_page_nobody_can_read_before_the_scan_ends_the_call_before_wcvs_starts(run, before):
+    """Failed before: the scan ran whole, and only its last look said that it could not be judged."""
+    code, out, _err, server = run("fetch(); report()", replies=(MISS, HIT, MISS, before, MISS))
+    assert code == 0 and json.loads(out)["knight_run"]["refused"] == "not_looked" and server.seen[-1].startswith(b"GET / HTTP/1.1")
+
+
+@pytest.mark.parametrize("after", [
+    b"", reply(b"X-Cache: HIT", extra=b"Content-Encoding: gzip\r\n", body=gzip.compress(b"p123456789012")[:-9]),
+    reply(b"X-Cache: HIT", extra=b"Content-Encoding: gzip\r\n", body=gzip.compress(b"a page") + gzip.compress(b"p123456789012")),
+    reply(b"X-Cache: HIT", extra=b"Content-Encoding: gzip\r\n", body=b"no gzip at all"), reply(b"X-Cache: HIT", extra=b"Content-Encoding: br\r\n", body=b"\x0b\x02"),
+    reply(None, status=b"500 Internal Server Error"), reply(None, status=b"301 Moved Permanently", extra=b"Location: /\r\n"),
+], ids=["no answer", "gzip cut short", "a second gzip part", "gzip in name alone", "brotli", "an error and no cache's word", "a redirect and no cache's word"])
+def test_a_scan_that_ends_with_no_page_it_can_read_says_that_nobody_looked(run, after):
+    """Nothing of these says that a page of the scan stands there, and nothing says that none does."""
+    code, out, _err, _ = run("fetch(); report()", replies=(MISS, HIT, MISS, MISS, after))
+    assert code == 0 and json.loads(out) == {"knight_run": {"refused": "not_looked", "opened": 19}}
+
+
+def test_the_looks_are_no_answers_of_the_scans(run):
+    """A target that answers the page alone and none of WCVS's requests was not tested. The looks have a count of their own."""
+    code, out, err, _ = run("fetch(); fetch(); report()", replies=(MISS, HIT, MISS, b"", b"", MISS))
+    assert code == 2 and out == b"" and b"cache: no request the proxy forwarded got a reply from the target" in err
+
+
+def test_the_page_is_looked_at_while_the_scan_runs_and_a_page_left_there_stops_it(run, cache, monkeypatch):
+    """At a client's rate a scan takes half an hour and more, too long for a page to stand there until its end."""
+    monkeypatch.setattr(cache, "LOOK_EVERY", 2)
+    bad = reply(b"X-Cache: HIT", body=b"p123456789012")
+    started = time.monotonic()
+    code, out, _err, server = run("fetch('/?x=p123456789012'); fetch(); __import__('time').sleep(30); report()", replies=(MISS, HIT, MISS, MISS, MISS, bad))
+    assert time.monotonic() - started < 15 and code == 0 and json.loads(out)["knight_run"]["refused"] == "page_left"
+
+
+def test_a_visitors_look_asks_as_a_browser_does_and_carries_no_word_of_the_run(cache, upstream):
+    server = upstream(MISS)
+    assert cache.Proxy(call_for(cache, server), set()).probe(None).body == b"ok"
+    assert server.seen == [b"GET / HTTP/1.1\r\nHost: edge.lab.test:%d\r\nAccept: text/html,application/xhtml+xml,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.5\r\n"
+                           b"Accept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n" % server.port]
+
+
+def test_both_images_hold_the_one_look_at_a_sites_cache():
+    ours = SCRIPT.with_name("visitor.py")
+    assert ours.read_bytes() == (ROOT / "containers/smugglex" / "visitor.py").read_bytes()
+    for folder, entry in (("smugglex", "smuggle.py"), ("wcvs", "cache.py")):
+        lines = (ROOT / "containers" / folder / "Dockerfile").read_text(encoding="utf-8").splitlines()
+        assert "COPY --chmod=0555 visitor.py /opt/knight/visitor.py" in lines, folder
+        assert "\nimport visitor\n" in (ROOT / "containers" / folder / entry).read_text(encoding="utf-8"), folder
 
 
 def test_a_refused_request_shows_in_the_records_beside_a_technique_that_found_nothing(run):
@@ -796,7 +915,7 @@ def test_the_exit_code_and_the_claim_come_from_the_report_and_the_proxys_counts(
     code, out, err, _ = run(body)
     assert code == 2 and out == b""
     lines = err.decode().splitlines()
-    assert len(lines) == 2 and lines[0].startswith("cache: proxy own_checks=2 key_checks=3 ") and lines[1] == words
+    assert len(lines) == 2 and lines[0].startswith("cache: proxy own_checks=2 key_checks=12 looks=2 ") and lines[1] == words
     assert "lab-canary" not in err.decode() and "edge.lab.test" not in err.decode()
 
 
@@ -1180,7 +1299,7 @@ def over_https(cache, tmp_path, monkeypatch, capfdbinary):
     made: list[TLSStandIn] = []
 
     def go(body: str, context, replies: tuple[bytes, ...] = (MISS, HIT, MISS, MISS), kept: tuple[bytes, ...] = KEPT) -> tuple[int, bytes, bytes, TLSStandIn]:
-        left = [*kept, *replies]
+        left = [*kept, *(KEYED + (MISS,) if replies[:3] == (MISS, HIT, MISS) else replies[:3]), *replies[3:]]
         made.append(TLSStandIn(context, lambda _message, _raw: left.pop(0) if len(left) > 1 else left[0]))
         monkeypatch.setattr(cache, "BINARY", str(stand_in(tmp_path, body)))
         code = cache.main(flags(address="127.0.0.1", port=str(made[-1].port), rate="10000", scheme="https"))
@@ -1198,9 +1317,9 @@ def test_over_https_each_request_has_a_connection_and_a_checked_certificate_of_i
     context.sni_callback = lambda _sock, name, _context: asked.append(name)
     code, out, err, s = over_https(f"fetch(); fetch('/?knightcb=cb000000000001'); report(site={{'results': [{CLEAN_COOKIES}]}})", context)
     assert code == 0, err
-    # The deception check's two, the three key checks and the two WCVS sent, no request more: each asked for the target by name, never
-    # by its address.
-    assert len(s.requests) == s.handshakes == 7 and asked == [TARGET] * 7
+    # The deception check's two, the twelve key checks, the page as a visitor gets it before and after, and the two WCVS sent, no
+    # request more: each asked for the target by name, never by its address.
+    assert len(s.requests) == s.handshakes == 18 and asked == [TARGET] * 18
     assert all(b"\r\nHost: edge.lab.test:%d\r\n" % s.port in each for each in s.requests)
     # WCVS itself was handed http, for the proxy, and the document says what was reached.
     assert json.loads((tmp_path / "seen.json").read_text())["argv"][1] == f"http://edge.lab.test:{s.port}/"
@@ -1231,15 +1350,15 @@ def test_a_certificate_that_fails_while_wcvs_runs_stops_it(authority, over_https
 
     def turn(sock, _name, _context):
         turned.append(1)
-        if len(turned) > 6:
+        if len(turned) > 16:
             sock.context = bad
 
     good.sni_callback = turn
     started = time.monotonic()
     code, out, _err, s = over_https("fetch(); fetch(); fetch(); __import__('time').sleep(30); report()", good)
     assert time.monotonic() - started < 15 and code == 0
-    assert json.loads(out) == {"knight_run": {"refused": "cert_name", "opened": 6}}
-    assert len(s.requests) == 6 and s.settled(7) and s.refused == 1 and len(turned) == 7
+    assert json.loads(out) == {"knight_run": {"refused": "cert_name", "opened": 16}}
+    assert len(s.requests) == 16 and s.settled(17) and s.refused == 1 and len(turned) == 17
 
 
 def test_a_port_that_speaks_no_tls_is_said_so_and_is_sent_no_request(cache, authority, capfdbinary):

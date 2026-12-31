@@ -1,23 +1,25 @@
-"""Knight's https pipe, for a tool that cannot check a certificate the way Knight needs it checked.
+"""Knight's pipe, for a tool that cannot check a certificate the way Knight needs it checked, or hold the signed rate.
 
 The tool speaks plain http to this pipe on the container's own loopback
-address, and the pipe speaks https to the target. smugglex 0.4.0 checks a
+address, and the pipe speaks http or https to the target. smugglex 0.4.0 checks a
 certificate for the address it dials and never for the site's name, and the
 Web Cache Vulnerability Scanner checks none at all, so the check is made
 here. A wrapper makes one Pipe for its call:
 
     pipe = Pipe(address, port, name)   the approved address, the call's port
-                                       and the call's target
+                                       and the call's target; `scheme`, https
+                                       unless it says http; `wait`, the
+                                       seconds before each dial
     port = pipe.start()                it listens on 127.0.0.1 at this port
     ...                                the tool runs
     pipe.stop()                        after this `fault` and `counts` are final
 
 One connection in is one connection out. For each connection the tool makes,
-the pipe dials the approved address, makes the TLS handshake and checks the
-certificate for the call's target against BUNDLE alone. Only then does a byte
-the tool wrote go out. After that it copies bytes both ways as they come. It
-reads none of them, changes none and keeps none, so a request that is wrong on
-purpose reaches the target as the tool wrote it.
+the pipe waits `wait`, dials the approved address, and over https makes the TLS
+handshake and checks the certificate for the call's target against BUNDLE
+alone. Only then does a byte the tool wrote go out. After that it copies bytes
+both ways as they come. It reads none of them, changes none and keeps none, so a
+request that is wrong on purpose reaches the target as the tool wrote it.
 
 A certificate that fails its check ends the call. The pipe sends nothing,
 resets the tool's connection, stops listening, and names the reason in `fault`
@@ -26,11 +28,18 @@ resets the tool's connection, stops listening, and names the reason in `fault`
 How a connection ends is passed on, since smugglex reads it: a wait that runs
 out is a sign of a hole to it, and a quiet close with no reply is a normal
 answer. So where the pipe could not reach the target it resets the tool's
-connection at once, which smugglex reads as an error, and never waits or
-closes it quietly. A target's own close reaches the tool as a close, and its
-reset as a reset. The pipe has no clock of its own: a target that is slow is
-as slow through it, and the tool's own timeout ends the wait. A tool that left
-before the handshake was done sends nothing, whatever it had written.
+connection at once, which smugglex reads as an error, and never waits for
+the target or closes it quietly. A target's own close reaches the tool as a
+close, and its reset as a reset. A target that is slow is as slow through the
+pipe, and the tool's own timeout ends the wait.
+
+The rate. smugglex 0.4.0 starts its clock before it connects and judges an
+answer late by the answers before the attack. So the wait before the dial is
+the same for every connection, whatever came before it: it lengthens the
+answers it compares by one and the same time, and two dials are never closer
+together than the wait. A wait that filled up what was left of a second would
+make some answers late and others not. A tool that left before the dial or the
+handshake was done sends nothing, whatever it had written.
 
 One connection at a time: a second one while the first is open is reset, and
 nothing is dialled for it. A second dial would go out beside the first, which
@@ -51,6 +60,7 @@ import socket
 import ssl
 import struct
 import threading
+import time
 
 # The one list a certificate is checked against: Mozilla's bundle, config/authorization/cacert.pem byte for byte, which
 # the image build checks (scripts/check_repo.py check_tool_trust). On the lab network alone the harness mounts the
@@ -62,7 +72,7 @@ CERT_FAULTS = {2: "cert_untrusted", 18: "cert_untrusted", 19: "cert_untrusted", 
 # Every reason the pipe ends a call for: a certificate that failed its check, or an error of the pipe's own.
 PIPE_FAILED = "pipe_failed"
 FAULTS = ("cert_untrusted", "cert_name", "cert_expired", "cert_other", PIPE_FAILED)
-# connections: the tool's, second ones left out. opened: those whose certificate passed. left: the tool was gone before
+# connections: the tool's, second ones left out. opened: those that reached the target and, over https, whose certificate passed. left: the tool was gone before
 # that. refused: no connection to the target. tls_failed: a handshake that failed for another reason than the
 # certificate. second: reset, as another was open. cut: the target closed without the TLS close message.
 COUNTS = ("connections", "opened", "left", "refused", "tls_failed", "second", "cut")
@@ -139,9 +149,9 @@ def _reset(sock: socket.socket) -> None:
 
 
 class Pipe:
-    """One call's pipe: a listener on 127.0.0.1, one connection at a time, each to one address over https."""
+    """One call's pipe: a listener on 127.0.0.1, one connection at a time, each to one address."""
 
-    def __init__(self, address: str, port: int, name: str) -> None:
+    def __init__(self, address: str, port: int, name: str, scheme: str = "https", wait: float = 0.0) -> None:
         ip = _ip(address)
         if ip is None:
             raise Refused("the address is not an IP address")
@@ -150,7 +160,10 @@ class Pipe:
         self._to = (ip.compressed, port)
         self._family = socket.AF_INET if ip.version == 4 else socket.AF_INET6
         self._name = _name(name)
-        self._context = tls_context()
+        if scheme not in ("http", "https"):
+            raise Refused("the scheme is not http or https")
+        self._context = tls_context() if scheme == "https" else None
+        self._before_dial = wait
         self.fault: str | None = None
         self.faulted = threading.Event()
         self.counts = dict.fromkeys(COUNTS, 0)
@@ -215,20 +228,23 @@ class Pipe:
             target.setblocking(False)
             target.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             try:
+                self._pause(tool)
                 self._dial(tool, target)
-                try:
-                    target = tls = self._context.wrap_socket(target, server_hostname=self._name,
-                                                             do_handshake_on_connect=False, suppress_ragged_eofs=False)
-                except OSError:
-                    raise _Failed("tls_failed") from None
-                self._shake(tool, tls)
+                if self._context is not None:
+                    try:
+                        target = tls = self._context.wrap_socket(target, server_hostname=self._name,
+                                                                 do_handshake_on_connect=False, suppress_ragged_eofs=False)
+                    except OSError:
+                        raise _Failed("tls_failed") from None
+                    self._shake(tool, tls)
                 # The last look before a byte goes out: a tool that has left sends nothing.
                 self._hear(tool)
             except _Left:
+                # Before a request could go out. A tool that leaves later has sent one and waited, and is counted nowhere.
                 self.counts["left"] += 1
                 return
             self.counts["opened"] += 1
-            quiet = self._copy(tool, tls)
+            quiet = self._copy(tool, target)
         except _Left:
             pass
         except _Failed as failed:
@@ -240,6 +256,12 @@ class Pipe:
                 tool.close()
             else:
                 _reset(tool)
+
+    def _pause(self, tool: socket.socket) -> None:
+        """The wait before a dial, the same for every connection. A tool that leaves in it is _Left, and nothing is dialled."""
+        until = time.monotonic() + self._before_dial
+        while (left := until - time.monotonic()) > 0:
+            self._wait(tool, select.POLLIN if len(self._asked) < HELD else 0, most=int(left * 1000) + 1)
 
     def _dial(self, tool: socket.socket, target: socket.socket) -> None:
         """Connect `target` to the approved address, or _Failed."""
@@ -266,7 +288,7 @@ class Pipe:
                 raise _Failed("tls_failed") from None
             self._wait(tool, select.POLLIN, tls, want)
 
-    def _copy(self, tool: socket.socket, tls: ssl.SSLSocket) -> bool:
+    def _copy(self, tool: socket.socket, tls: socket.socket) -> bool:
         """Copy bytes both ways until one side ends: True when the target closed, False when it reset, _Left when the
         tool did either. What the target sent before its end has reached the tool by then."""
         asked, answered = self._asked, bytearray()
@@ -281,7 +303,7 @@ class Pipe:
                     moved = True
                     if not chunk:
                         ended = True
-                except ssl.SSLWantReadError:
+                except (ssl.SSLWantReadError, BlockingIOError):
                     want |= select.POLLIN
                 except ssl.SSLWantWriteError:
                     want |= select.POLLOUT
@@ -308,7 +330,7 @@ class Pipe:
                     moved = True
                 except ssl.SSLWantReadError:
                     want |= select.POLLIN
-                except ssl.SSLWantWriteError:
+                except (ssl.SSLWantWriteError, BlockingIOError):
                     want |= select.POLLOUT
                 except OSError:
                     # The target takes no more, but what it said before that may still be read.
