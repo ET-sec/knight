@@ -8206,10 +8206,20 @@ PIP_GUARD = (
 # `exit 0 &&`, `set -n &&` or `exec true &&` before the guard, fails tests/test_check_python_cleanup.py.
 _PATHS = ("""std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" """
           """&& pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" """)
+_LAST_SHELLS = "rm -f /usr/bin/sh /usr/bin/bash /usr/bin/dash /usr/bin/rbash /bin/sh /bin/bash /bin/dash"
 _REMOVE = ("""rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" && """ + PIP_GUARD
-           + " && rm -f /usr/bin/sh /usr/bin/bash /usr/bin/dash /usr/bin/rbash /bin/sh /bin/bash /bin/dash")
+           + " && " + _LAST_SHELLS)
 PYTHON_CLEANUP = _PATHS + "&& " + _REMOVE
 PYTHON_CLEANUP_COMPILED = _PATHS + """&& python -m compileall -q "$std" && """ + _REMOVE
+# The names a shell goes by. The cleanup removes the seven paths the base keeps one at; check_shells_laid reads the build
+# file of each Python image for a shell laid at any other, and the live probe in tests/test_tools.py walks the built image for
+# these names, so a shell a copied folder or a package brings unnamed is found there.
+SHELLS = ("ash", "bash", "busybox", "csh", "dash", "fish", "ksh", "lksh", "mksh", "pdksh", "posh", "rbash", "sh", "tcsh", "toybox", "yash", "zsh")
+# A shell's own name as a file or a package has it: bash, bash-5.2, bash=5.2-1, bash-static, busybox.static, bash.real. A script such as
+# fish.py bears the name and is none. The live probe reads a built image's programs by the same pattern.
+_SHELL_NAME = re.compile(r"(?:%s)(?:[-=].+|[.](?:[0-9].*|static|real|orig|old|bak|distrib))?" % "|".join(SHELLS))
+# The program an exec form RUN starts, a shell for one: that runs what is there and lays nothing.
+_EXEC_FORM = re.compile(r"""(\[\s*)"[^"]*"(\s*,\s*"-c")""")
 # A Python library path written by hand, such as /usr/local/lib/python3.12.
 PYTHON_LIB = re.compile(r"/usr/local/lib/python(\d+\.\d+)(?![\d.])")
 # The tag of a Python image names its minor first: 3.12-slim-trixie, 3.12.16, 3.12.
@@ -8296,6 +8306,40 @@ def check_json_keys(errors: list[str], tree: facts.Tree | None = None) -> None:
                            for key in sorted(twice)]
         except (OSError, ValueError, RecursionError) as exc:
             errors.append(f"{name}: cannot be read as JSON: {str(exc)[:200]}")
+
+
+def _shells_named(words: str) -> list[str]:
+    """The words that name a shell by the last part of a path, a wildcard that matches one included, once each. A script such as
+    entry.sh is none, nor is a lone *."""
+    said = []
+    for word in re.split(r"""[\s"'`;&|()<>,\[\]{}]+""", words):
+        name = re.split(r"[/:]", word.rstrip("/"))[-1].lower()
+        if _SHELL_NAME.fullmatch(name) or (name.strip("*") and any(c in name for c in "*?") and any(fnmatch.fnmatchcase(s, name) for s in SHELLS)):
+            said.append(word)
+    return list(dict.fromkeys(said))
+
+
+def check_shells_laid(errors: list[str], tree: facts.Tree | None = None) -> None:
+    """No line of a Python image's build file names a shell but the cleanup that removes it, in any stage and in no
+    variable a line could take: a shell copied, linked or installed to an eighth path would pass the cleanup, which removes seven. A line that starts a shell in exec form lays
+    none, so its program is not read and what it runs is. A shell inside a folder that is copied whole, or that a package
+    brings under another name, shows in no line; the live probe walks the image for it."""
+    source = tree or facts.Tree(ROOT)
+    guarded: list[str] = []
+    check_python_cleanup([], tree, guarded)
+    for rel in guarded:
+        for n, inst in _docker_instructions(source.path(rel).read_text(encoding="utf-8")):
+            verb, _, rest = inst.partition(" ")
+            if verb.upper() not in ("RUN", "COPY", "ADD", "ARG", "ENV"):
+                continue
+            rest = rest.replace(_LAST_SHELLS, " ")
+            if verb.upper() in ("ARG", "ENV"):  # a value another line may take by its variable
+                rest = rest.replace("=", " ")
+            if verb.upper() == "RUN":
+                rest = _EXEC_FORM.sub(r"\1\2", rest, count=1)
+            for word in _shells_named(rest):
+                errors.append(f"{rel}:{n}: {word} names a shell, and a Python image keeps none: the cleanup removes the ones its base "
+                              "brings, at their own paths, and would leave this one")
 
 
 def check_python_cleanup(errors: list[str], tree: facts.Tree | None = None, guarded_images: list[str] | None = None) -> None:
@@ -8696,6 +8740,7 @@ def run(args: argparse.Namespace) -> int:
     check_pins(errors)
     check_yaml_keys(errors)
     check_python_cleanup(errors)
+    check_shells_laid(errors)
     check_python_base(errors)
     check_sensors(errors)
     check_json_keys(errors)

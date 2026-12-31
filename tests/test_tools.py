@@ -7,6 +7,7 @@ import os
 import secrets
 import shutil
 import subprocess
+import sys
 import tarfile
 import time
 import types
@@ -16,6 +17,7 @@ import pytest
 import yaml
 from opabin import needs_opa
 
+import childenv
 import dockerargv
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
@@ -633,18 +635,19 @@ def test_the_crawler_image_has_no_shell_and_no_pip():
 
 # Run in each image by its own Python, as its entrypoint, as root and with -B, so every folder can be read and the
 # probe's own imports write no bytecode: what the Python images must not hold. The whole filesystem is
-# walked for a pip wheel, since ensurepip bundles one and a cleanup could leave one anywhere.
+# walked for a pip wheel, since ensurepip bundles one and a cleanup could leave one anywhere, and for a program that goes
+# by a shell's name: seven usual paths were asked before, so a shell at an eighth was not seen.
 PROBE = (
-    "import glob, importlib.util, json, os\n"
-    "shells = [p for p in ('/bin/sh', '/usr/bin/sh', '/usr/bin/bash', '/usr/bin/dash', '/usr/bin/rbash', '/bin/bash',"
-    " '/bin/dash') if os.path.exists(p)]\n"
-    "wheels, infos = [], []\n"
+    "import glob, importlib.util, json, os, re\n"
+    "shell = re.compile(r'(?:ash|bash|busybox|csh|dash|fish|ksh|lksh|mksh|pdksh|posh|rbash|sh|tcsh|toybox|yash|zsh)(?:[-=].+|[.](?:[0-9].*|static|real|orig|old|bak|distrib))?')\n"
+    "shells, wheels, infos = [], [], []\n"
     "for top, dirs, files in os.walk('/'):\n"
     "    if top == '/':\n"
     "        dirs[:] = [d for d in dirs if d not in ('proc', 'sys', 'dev')]\n"
+    "    shells += [p for f in files if shell.fullmatch(f.lower()) and os.access(p := os.path.join(top, f), os.X_OK)]\n"
     "    wheels += [os.path.join(top, f) for f in files if f.startswith('pip-') and f.endswith('.whl')]\n"
     "    infos += [os.path.join(top, d) for d in dirs if d.startswith('pip-') and d.endswith('.dist-info')]\n"
-    "print(json.dumps({'shells': shells, 'pip': importlib.util.find_spec('pip') is not None,"
+    "print(json.dumps({'shells': sorted(shells), 'pip': importlib.util.find_spec('pip') is not None,"
     " 'ensurepip': importlib.util.find_spec('ensurepip') is not None, 'commands': sorted(glob.glob('/usr/local/bin/pip*')),"
     " 'wheels': sorted(wheels), 'infos': sorted(infos), 'compiled': os.path.exists(importlib.util.cache_from_source(json.__file__))}))\n"
 )
@@ -658,6 +661,21 @@ LAB_5_IMAGES = ("browser", "browser-signin", "stealth")
 # The images whose cleanup compiles the standard library first (the lab's ten do not).
 COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder",
             "proxy", "pyrit", "replay", "signin", "smugglex", "wcvs"}
+
+
+def test_the_probe_finds_a_shell_at_any_path_and_takes_no_script_or_folder_for_one(tmp_path):
+    """Run here on a folder in place of the image's /. Failed before: only the seven paths of a Debian base were asked."""
+    laid = ("opt/knight/bash", "srv/busybox.static", "usr/local/bin/zsh", "x/BASH", "x/bash-5.2")
+    for name in (*laid, "usr/share/bash", "app/entry.sh", "app/dashboard", "app/fish.py"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("")
+        (tmp_path / name).chmod(0o644 if name == "usr/share/bash" else 0o755)
+    (tmp_path / "usr/share/fish").mkdir()
+    here = PROBE.replace("os.walk('/')", f"os.walk({str(tmp_path)!r})")
+    assert here != PROBE and f"re.compile(r'{test_check_python_cleanup.load()._SHELL_NAME.pattern}')" in PROBE
+    out = subprocess.run([sys.executable, "-B", "-c", here], capture_output=True, text=True, timeout=60, check=False, env=childenv.child_env(tmp_path / "home"))
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout)["shells"] == [str(tmp_path / name) for name in laid]
 
 
 def probed(tag: str) -> dict:

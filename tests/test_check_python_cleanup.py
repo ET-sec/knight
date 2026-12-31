@@ -207,6 +207,54 @@ def test_the_repository_passes(check_repo, monkeypatch):
     assert errors == []
 
 
+def laid(tmp_path, monkeypatch, check_repo, line, before=""):
+    """What check_shells_laid says of a Python image whose build file holds `line` before the cleanup."""
+    written(tmp_path, monkeypatch, check_repo, f"{before}FROM {D312}\n{line}\nRUN {check_repo.PYTHON_CLEANUP}\nUSER 65534:65534\n")
+    errors: list[str] = []
+    check_repo.check_shells_laid(errors)
+    return errors
+
+
+# The cleanup removes a shell at seven paths, and nothing read a build file for one at an eighth. Failed before: each passed.
+@pytest.mark.parametrize("line, word", [
+    ("COPY --from=build /bin/bash /opt/knight/shell", "/bin/bash"), ("COPY tool /opt/knight/bash", "/opt/knight/bash"), ("ADD busybox /b", "busybox"),
+    ("RUN cp /bin/dash /opt/knight/run", "/bin/dash"), ("RUN ln -s /opt/x /usr/local/bin/sh", "/usr/local/bin/sh"), ("RUN mv /usr/bin/rbash /x", "/usr/bin/rbash"),
+    ("RUN apt-get install -y zsh", "zsh"), ("RUN apt-get install -y bash=5.2.37-2", "bash=5.2.37-2"), ("RUN apt-get install -y busybox-static", "busybox-static"),
+    ("RUN cp /bin/d*sh /x/", "/bin/d*sh"), ('RUN ["/bin/sh", "-c", "cp /bin/sh /x"]', "/bin/sh"), ('RUN ["cp", "/bin/bash", "/x"]', "/bin/bash"),
+    ("ARG T=/bin/bash", "/bin/bash"), ("ENV A=1 T=dash", "dash"), ("ENV T /bin/ksh", "/bin/ksh"), ("COPY bash.real /x", "bash.real"), ("RUN apk add toybox", "toybox"),
+    ('COPY ["bash", "/x"]', "bash"), ("RUN cp \\\n  /bin/BASH \\\n  /x", "/bin/BASH"),
+])
+def test_a_shell_laid_at_another_path_is_refused(tmp_path, monkeypatch, check_repo, line, word):
+    errors = laid(tmp_path, monkeypatch, check_repo, line)
+    assert len(errors) == 1 and errors[0].startswith(f"img/Dockerfile:2: {word} names a shell"), errors
+
+
+@pytest.mark.parametrize("line", [
+    "COPY entry.sh /opt/knight/entry.sh", "RUN rm -rf /var/lib/apt/lists/*", 'RUN --network=none ["/bin/sh", "-c", "echo built"]', "COPY dashboard fish.py bash.txt /x/",
+    "ENV PATH=/usr/bin:/bin", "ARG TARGETARCH",
+    "# cp /bin/bash /x", "LABEL shell=bash",
+])
+def test_a_line_that_lays_no_shell_passes(tmp_path, monkeypatch, check_repo, line):
+    assert laid(tmp_path, monkeypatch, check_repo, line) == []
+
+
+def test_a_shell_in_a_stage_before_the_last_is_refused_and_an_image_with_no_python_is_not_read(tmp_path, monkeypatch, check_repo):
+    before = f"FROM {ALPINE} AS build\nRUN cp /bin/busybox /out\n"
+    assert laid(tmp_path / "a", monkeypatch, check_repo, "COPY --from=build /out /x", before)[0].startswith("img/Dockerfile:2: /bin/busybox names a shell")
+    errors: list[str] = []
+    (tmp_path / "b").mkdir()
+    assert written(tmp_path / "b", monkeypatch, check_repo, f"FROM {ALPINE}\nRUN apk add bash\n") == []
+    check_repo.check_shells_laid(errors)
+    assert errors == []
+
+
+def test_no_build_file_of_the_repository_lays_a_shell_and_the_check_is_run(check_repo, monkeypatch):
+    monkeypatch.setattr(check_repo, "ROOT", REPO)
+    errors: list[str] = []
+    check_repo.check_shells_laid(errors)
+    assert errors == [] and "check_shells_laid" in check_repo.run.__code__.co_names
+
+
 def at(check_repo, folder):
     """Where an image's folder stands: the practice lab's under lab/, every other at its place."""
     return folder if folder.startswith("lab/") else check_repo.layout.place(folder)
