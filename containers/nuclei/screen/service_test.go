@@ -141,19 +141,24 @@ func TestAServiceIsNotAskedForItsSetupMenuNorNamesAFieldOfTheLine(t *testing.T) 
 		return "id: x\ninfo:\n  name: x\n  severity: info\ntcp:\n  - inputs:\n" + inputs + "    host: ['{{Hostname}}']\n    port: 9999\n" + more + "    matchers:\n      - type: word\n        words: ['x']\n"
 	}
 	const enter = "      - data: \"\\r\\n\"\n"
-	for inputs, passes := range map[string]bool{
-		enter: true, enter + "      - read: 2048\n": false, "      - read: 1024\n        name: hostname\n": true, "      - read: 1024\n        name: template-id\n": false,
-		"      - read: 1024\n        name: Matched\n": false,
+	// Each named input sends a known greeting, so what refuses it is its name, and each refusal is held to its own words.
+	named := func(name string) string { return enter + "        read: 1024\n        name: " + name + "\n" }
+	kept := func(name string) string {
+		return "services/bad.yaml: an answer kept as " + name + ", a field nuclei makes the line of a match from"
+	}
+	for inputs, want := range map[string]string{
+		enter: "", enter + "      - read: 2048\n": "services/bad.yaml: it sends a service what no person has read as a greeting",
+		named("hostname"): "", named("template-id"): kept("template-id"), named("Matched"): kept("Matched"),
 	} {
-		if got := refusals(t, services, text(inputs, "")); (len(got) == 0) != passes {
-			t.Errorf("%q: %q", inputs, got)
+		if got := refusals(t, services, text(inputs, "")); strings.Join(got, "\n") != want {
+			t.Errorf("%q: got %q, want %q", inputs, got, want)
 		}
 	}
-	if got := refusals(t, services, text(enter, "    extractors:\n      - type: regex\n        name: host\n        regex: ['v([0-9.]+)']\n")); len(got) == 0 {
-		t.Error("an extractor named host passes")
+	if got := refusals(t, services, text(enter, "    extractors:\n      - type: regex\n        name: host\n        regex: ['v([0-9.]+)']\n")); strings.Join(got, "\n") != kept("host") {
+		t.Errorf("an extractor named host: got %q", got)
 	}
-	if got := refusals(t, services, strings.Replace(text(enter, ""), "      - type: word\n", "      - 1: x\n        type: word\n", 1)); len(got) == 0 {
-		t.Error("a matcher with a key that is no word passes")
+	if got := refusals(t, services, strings.Replace(text(enter, ""), "      - type: word\n", "      - 1: x\n        type: word\n", 1)); !slices.Contains(got, "services/bad.yaml: one of its matchers is not a mapping of plain keys") {
+		t.Errorf("a matcher with a key that is no word: got %q", got)
 	}
 }
 
