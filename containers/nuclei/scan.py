@@ -76,7 +76,8 @@ no answer it stops nuclei, and so it does SPARE_SECONDS before the call's time i
 answers, as from http to an https port the call may not reach, is logged as lost too, and the answer that sent it there stands nowhere. So
 before the script calls an http target silent in a start whose templates follow redirects, it asks the front page once itself (answers), at
 most MAX_LOOKS times a call: any status is no
-silence, and the row begins anew. The summary counts those requests of its own as "looks". Every match made until then is kept,
+silence, and the row begins anew. Such a request comes beside nuclei's, in the two a second its turns leave free (interval); below a rate of
+four a second can hold one more. The summary counts those requests of its own as "looks". Every match made until then is kept,
 the output says why the run was stopped, and each template it never reached is named. A reply whose body stops part way is logged as
 answered, since nuclei writes its line once the headers are in. Nothing of the log itself is passed on.
 
@@ -646,7 +647,7 @@ def answers(call: Call) -> bool:
     try:
         with socket.create_connection((call.address, call.port), timeout=call.timeout) as line:
             line.sendall(ask.encode("ascii"))
-            while b"\n" not in got and len(got) < 1024:
+            while b"\n" not in got and len(got) < 1024 and time.monotonic() < ends:
                 line.settimeout(max(0.01, ends - time.monotonic()))
                 part = line.recv(1024 - len(got))
                 if not part:

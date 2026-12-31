@@ -595,6 +595,33 @@ def test_a_front_page_answers_with_any_status_and_nothing_else(tool, reply, hear
     assert sent.startswith(b"GET / HTTP/1.1\r\nHost: grafana.knight-lab.test:") and b"User-Agent: knight-nuclei (authorized security test)\r\n" in sent
 
 
+def test_a_front_page_that_drips_is_given_one_requests_time(tool, monkeypatch):
+    """A server that sends one byte a moment and never ends the line held the look for a thousand reads after its time."""
+    class Drip:
+        reads = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_said: object) -> None:
+            pass
+
+        def sendall(self, _said: object) -> None:
+            pass
+
+        settimeout = sendall
+
+        def recv(self, _size: int) -> bytes:
+            Drip.reads += 1
+            clock[0] += 1.0
+            return b"H"
+
+    clock = [100.0]
+    monkeypatch.setattr(tool.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(tool.socket, "create_connection", lambda *_a, **_k: Drip())
+    assert tool.answers(tool.parse_flags(_given(timeout="10"))) is False and Drip.reads == 10
+
+
 def test_the_second_start_never_comes_after_a_silent_first(image):
     for n in range(30):
         image.add(f"panel-{n:02}", hops=n % 2)
