@@ -30,6 +30,10 @@ def row(tool, folder, context="a" * 64):
                               image_id="sha256:" + "c" * 64, docker={"name": "default", "host": "unix:///x"}, built="2026-12-31T00:00:00+00:00")
 
 
+# Where the tests below say which test runs: pytest writes its own variable anew when a test begins.
+STAGED = "KNIGHT_STAGED_TEST"
+
+
 @pytest.fixture
 def watched(monkeypatch, tmp_path):
     """The watch over a manifest that holds nmap and zap, for a live test whose file names nmap alone."""
@@ -43,9 +47,16 @@ def watched(monkeypatch, tmp_path):
     monkeypatch.setattr(supply, "install", lambda: supply.manifest())
     monkeypatch.setattr(supply, "tool_set", supply.tool_set)  # put back when the test ends, as the two above
     labimages.watch({"nmap": "nmap", "zap": "zap", "proxy": "proxy", "playwright": "browser"}, tmp_path / "asked")
-    monkeypatch.setenv("PYTEST_CURRENT_TEST", f"{NODE} (call)")
+    monkeypatch.setattr(labimages, "CURRENT", STAGED)
+    monkeypatch.setenv(STAGED, f"{NODE} (call)")
     yield held
     assert labimages.judge() == [], "a question was asked and not judged by the test"
+
+
+def test_the_running_test_is_the_one_pytest_names(monkeypatch, request):
+    assert labimages.CURRENT == "PYTEST_CURRENT_TEST" and labimages.asking() is None
+    monkeypatch.setattr(labimages, "LIVE", {request.node.nodeid: "tests/live/test_one.py"})
+    assert labimages.asking() == request.node.nodeid
 
 
 def asked_for(tool):
@@ -99,7 +110,7 @@ def test_a_question_of_a_forked_child_is_told_too(watched):
 def test_a_fixture_of_the_whole_module_asks_in_the_name_of_the_test_it_is_set_up_for(watched, monkeypatch):
     from knight import supply
 
-    monkeypatch.setenv("PYTEST_CURRENT_TEST", f"{NODE} (setup)")
+    monkeypatch.setenv(STAGED, f"{NODE} (setup)")
     supply.manifest().get("zap")
     asked_for("zap")
 
@@ -112,7 +123,7 @@ def test_a_tool_the_file_names_is_found_as_before_and_any_other_test_reads_the_m
     # A look at another tag of a tool it names, as after its folder moved, is Knight's to answer and no question for a row.
     assert not any(r.tag == "knight-nmap:" + "d" * 16 for r in mine.values())
     assert supply.install() == watched, "knight tools install reads and writes the manifest as it is"
-    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/test_unit.py::test_other (call)")
+    monkeypatch.setenv(STAGED, "tests/test_unit.py::test_other (call)")
     assert supply.manifest() == watched and type(supply.manifest()) is dict
 
 
@@ -158,6 +169,19 @@ def labimages_reads(supply, body):
         body()
     finally:
         labimages._READING.as_ = before
+
+
+def test_a_fixture_that_readies_every_image_readies_its_own_files_alone(watched, monkeypatch):
+    # Failed before the fix, by name in a lab job: the walled network's stand-in made ready every image a call there can run, the browser's first.
+    from knight import supply
+
+    every = ("browser", "nmap", "browser-signin", "zap", "replay", "guard")
+    assert labimages.may_start(every) == ("nmap", "replay", "guard") and labimages.judge() == []
+    # What it left out is still told when a test asks for it.
+    supply.manifest().get("playwright")
+    asked_for("playwright")
+    monkeypatch.setenv(STAGED, "tests/test_unit.py::test_other (call)")
+    assert labimages.may_start(every) == every
 
 
 def test_the_home_of_a_live_test_holds_its_own_files_rows_alone(watched):
@@ -259,12 +283,13 @@ def held(tmp_path):
         ".github/workflows/ci.yml": "jobs:\n" + "".join(
             f"  {job}:\n    steps:\n      - env:\n          KNIGHT_LAB_TESTS: \"1\"\n        run: python -m pytest tests/live/{file}\n" for job, file in (("lab", "test_a.py"), ("lab-2", "test_b.py"))),
         "catalog/tools.yaml": "catalog:\n  tools:\n    nmap: {lanes: [scout], status: current}\n    playwright: {lanes: [web], status: current}\n    rea: {lanes: [re], status: current}\n",
+        "src/knight/binding.py": 'RESOLVER = ("scout", "nmap")\n',
         "containers/nmap/tool.lock": '{"tool": "nmap"}', "containers/browser/tool.lock": '{"tool": "playwright"}', "containers/rea/tool.lock": '{"tool": "rea"}',
         "tests/helper.py": "FOLDER = 'browser'\n\n\ndef page():\n    return FOLDER\n",
         "tests/live/test_a.py": "import os\nimport pytest\nlive = pytest.mark.skipif(os.environ.get('KNIGHT_LAB_TESTS') != '1', reason='x')\n\n\ndef scan():\n    return {'tool': 'nmap'}\n\n\n"
                                 "@live\ndef test_scan():\n    scan()\n\n\ndef test_unit():\n    assert 'browser'\n",
         "tests/live/test_b.py": "import os\nimport helper\nimport pytest\npytestmark = pytest.mark.skipif(os.environ.get('KNIGHT_LAB_TESTS') != '1', reason='x')\n\n\ndef test_page():\n    helper.page()\n",
-        MINUTES: '[images]\n"tests/live/test_a.py" = ["nmap"]\n"tests/live/test_b.py" = ["playwright"]\n',
+        MINUTES: '[images]\n"tests/live/test_a.py" = ["nmap"]\n"tests/live/test_b.py" = ["nmap", "playwright"]\n',
     }
     for name, text in put.items():
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
@@ -281,6 +306,7 @@ def held(tmp_path):
         check.check_lab_images(errors, check.facts.Tree(tmp_path))
         return errors
 
+    run.root = tmp_path
     return run
 
 
@@ -291,21 +317,151 @@ def test_rows_that_fit_pass_and_a_unit_tests_words_ask_for_no_row(held):
 @pytest.mark.parametrize(("old", "new", "said"), [
     ('"tests/live/test_a.py" = ["nmap"]\n', "", "has no row for tests/live/test_a.py, which a lab job runs"),
     ("test_a.py", "test_gone.py", "has a row for tests/live/test_gone.py, which no lab job runs"),
-    ('["nmap"]', "[]", "test_a.py does not name nmap, which its live tests name (test_a:7)"),
-    ('["playwright"]', '["nmap"]', "test_b.py does not name playwright, which its live tests name (helper:1)"),
-    ('["nmap"]', '["nmap", "rea"]', "names rea, which is no tool a lab job's machine installs"),
-    ('["nmap"]', '["nmap", "nmap"]', "must be a list of tools, each once"),
-    ('["nmap"]', '["every", "nmap"]', 'or ["every"] alone'),
+    ('test_a.py" = ["nmap"]', 'test_a.py" = []', "test_a.py does not name nmap, which its live tests name (test_a:7)"),
+    ('["nmap", "playwright"]', '["nmap"]', "test_b.py does not name playwright, which its live tests name (helper:1)"),
+    # Failed before the fix, by name in a lab job: a test of nuclei whose file named nuclei alone, since each call on a lab name asks nmap's image first.
+    ('["nmap", "playwright"]', '["playwright"]', "test_b.py does not name nmap, whose image looks a lab name up before a call"),
+    ('test_a.py" = ["nmap"]', 'test_a.py" = ["nmap", "rea"]', "names rea, which is no tool a lab job's machine installs"),
+    ('test_a.py" = ["nmap"]', 'test_a.py" = ["nmap", "nmap"]', "must be a list of tools, each once"),
+    ('test_a.py" = ["nmap"]', 'test_a.py" = ["every", "nmap"]', 'or ["every"] alone'),
     ("[images]", "[pictures]", "[images] must be a table"),
-], ids=["no-row", "row-for-no-file", "own-word", "a-helpers-word", "mac-alone", "twice", "every-and-one", "no-table"])
+], ids=["no-row", "row-for-no-file", "own-word", "a-helpers-word", "the-look-up", "mac-alone", "twice", "every-and-one", "no-table"])
 def test_a_row_that_does_not_fit_is_an_error(held, old, new, said):
     assert any(said in e for e in held(old, new)), held()
 
 
+@pytest.mark.parametrize(("body", "said"), [
+    ("    for name in images.net_images():\n        images.ensure(name)\n", ["images.net_images"]),
+    ("    for name in listed():\n        images.ready(name, daemon=1)\n", ["listed"]),
+    ("    return [images.ensure(n) for _, n in images.net_images()]\n", ["images.net_images"]),
+    ("    for name in set(images.net_images()) | {'x'}:\n        images.ensure(name)\n", ["set"]),
+    ("    for row in images.net_images():\n        images.ensure(row[1])\n", ["images.net_images"]),
+    ("    for n in listed():\n        images.ensure(name=n)\n", ["listed"]),
+    ("    list(map(images.ensure, listed()))\n", ["listed"]),
+    ("    for name in NAMES:\n        images.ensure(name)\n", ["images.net_images"]),
+    ("    names = sorted(listed()); [images.ready(n) for n in names]\n", ["sorted"]),
+    ("    for name in labimages.may_start(listed()):\n        images.ensure(name)\n", []),
+    ("    names = labimages.may_start(NAMES); [images.ready(n) for n in names]\n", []),
+    ("    for name in ('browser',):\n        images.ensure(name)\n", []),
+    ("    for name in listed():\n        print(name)\n", []),
+], ids=["knights-list", "a-helpers-list", "comprehension", "in-an-expression", "a-part-of-the-row", "by-keyword", "map", "a-modules-name", "a-functions-name", "kept-to-the-row", "kept-in-a-name", "names", "no-image"])
+def test_a_list_of_images_a_live_test_computes_is_found_with_no_tool_named(held, body, said):
+    # Missed before the fix: a fixture of tests/test_m3b_exit.py readied images.net_images(), the browser's first, for three files
+    # whose rows had no browser, and the check read their code for names alone. A run told it, by name.
+    helper = held.root / "tests/helper.py"
+    helper.write_text("FOLDER = 'browser'\nNAMES = images.net_images()\n\ndef listed():\n    return images.net_images()\n\n\ndef page():\n" + body)
+    found = [e for e in held() if "over a list" in e]
+    assert len(found) == len(said) and all(f"over a list {call}() computes (helper:9)" in e and "test_b.py" in e for call, e in zip(said, found, strict=True)), found
+
+
+HEAD = "import os\nimport pytest\nlive = pytest.mark.skipif(os.environ.get('KNIGHT_LAB_TESTS') != '1', reason='x')\n"
+
+
+@pytest.mark.parametrize("text", [
+    """from helper import net  # noqa: F401
+
+
+@live
+def test_page(request):
+    request.getfixturevalue('net')
+""",
+    """from helper import net  # noqa: F401
+
+
+@live
+@pytest.mark.usefixtures('net')
+def test_page():
+    pass
+""",
+    """
+
+@live
+def test_page():
+    from helper import page
+    page()
+""",
+    """
+
+@live
+def test_page():
+    import helper as h
+    h.page()
+""",
+    """from helper import own  # noqa: F401
+
+
+@live
+def test_page():
+    pass
+""",
+    """from helper import page as shown
+
+
+def deeper():
+    return shown()
+
+
+@live
+def test_page(deeper):
+    pass
+""",
+], ids=["getfixturevalue", "usefixtures", "import-in-the-test", "module-in-the-test", "runs-by-itself", "renamed-import"])
+def test_every_way_a_live_test_reaches_a_helper_is_followed(held, text):
+    # The first two and the imports in a function were missed before the fix, so two files of the first lab run asked for the browser's
+    # image and the check had not said so.
+    (held.root / "tests/helper.py").write_text("""import pytest
+
+
+def page():
+    return 'browser'
+
+
+@pytest.fixture
+def net():
+    return page()
+
+
+@pytest.fixture(autouse=True)
+def own():
+    return page()
+""")
+    (held.root / "tests/live/test_b.py").write_text(HEAD + text)
+    assert [e for e in held('["nmap", "playwright"]', '["nmap"]') if "does not name playwright, which its live tests name (helper:5)" in e]
+
+
+def test_the_rows_name_what_the_profiles_of_the_named_calls_start():
+    """The tool of a profile's own image, the first tool of a second image, and the recording relay behind it, by Knight's own
+    code: a row that lacks one is found here and not first in a lab job."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import livemods
+
+    from knight import profile, relaycall, supply
+
+    tool = {folder: name for folder, name in supply.locked_folders(ROOT).items()}
+    tool |= {second: tool[first] for second, first in supply.SECOND_IMAGES.items()}
+    starts = {}
+    for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
+        name, _, which = path.stem.partition(".")
+        made = profile.load(path.parent.name, name, catalog_profile=which or None)
+        starts[name, which] = {tool[made.data["build"]]} & set(tool.values()) if made.data.get("build") in tool else set()
+        starts[name, which] |= {relaycall.FOLDER} if profile.behind_relay(made) else set()
+    assert {k for k, v in starts.items() if relaycall.FOLDER in v} >= {("api-map", "browser"), ("playwright", "workflow"), ("stealth", "crawl")}
+    words = {w: w for key in starts for w in key if w}
+    module = {p.stem: p for p in sorted((ROOT / "tests").rglob("*.py"), reverse=True)}
+    excused = tomllib.loads((ROOT / MINUTES).read_text(encoding="utf-8"))["not_started"]
+    short = {}
+    for file, row in labimages.rows().items():
+        said = livemods.named_by_live_tests(file, words, lambda m: module[m].read_text(encoding="utf-8") if m in module else None)
+        wants = set().union(*(v for (name, which), v in starts.items() if name in said and (not which or which in said)))
+        if row != (labimages.EVERY,) and (lacks := wants - set(row) - set(excused.get(file, {}))):
+            short[file] = sorted(lacks)
+    assert short == {}
+
+
 def test_a_tool_in_no_row_is_built_by_no_job_and_is_an_error(held):
     reason = '\n[not_started."tests/live/test_b.py"]\nplaywright = "a word alone"\n'
-    assert held('["playwright"]\n', "[]\n" + reason) == [f"{MINUTES}: no row of [images] names playwright, so no lab job builds its image"]
-    assert held('["nmap"]', '["every"]') == []
+    assert held('["nmap", "playwright"]\n', '["nmap"]\n' + reason) == [f"{MINUTES}: no row of [images] names playwright, so no lab job builds its image"]
+    assert held('test_a.py" = ["nmap"]', 'test_a.py" = ["every"]') == []
 
 
 @pytest.mark.parametrize(("table", "said"), [
@@ -315,7 +471,7 @@ def test_a_tool_in_no_row_is_built_by_no_job_and_is_an_error(held):
     ('[not_started."tests/live/test_x.py"]\nnmap = "why"\n', "[not_started] names tests/live/test_x.py, which has no row"),
 ], ids=["both", "not-named", "no-reason", "no-file"])
 def test_an_excuse_that_says_nothing_is_an_error(held, table, said):
-    assert any(said in e for e in held('["playwright"]\n', '["playwright"]\n\n' + table))
+    assert any(said in e for e in held('["nmap", "playwright"]\n', '["nmap", "playwright"]\n\n' + table))
 
 
 def test_the_real_rows_hold_and_every_job_but_lab_builds_a_part():
@@ -338,10 +494,15 @@ def test_no_unit_test_of_a_live_file_takes_a_fixture_of_the_whole_module():
     sys.path.insert(0, str(ROOT / "scripts"))
     import livemods
 
-    taken = []
+    taken, modules = [], sorted((ROOT / "tests").rglob("*.py"))
     for file in labimages.rows():
         tree = ast.parse((ROOT / file).read_text(encoding="utf-8"))
         made = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        # A fixture a file imports from another module of tests/ is its own as much as one it defines.
+        for n in tree.body:
+            if isinstance(n, ast.ImportFrom) and n.module and (there := [p for p in modules if p.stem == n.module.rpartition(".")[2]]):
+                theirs = {x.name: x for x in ast.parse(there[0].read_text(encoding="utf-8")).body if isinstance(x, ast.FunctionDef)}
+                made |= {a.asname or a.name: theirs[a.name] for a in n.names if a.name in theirs}
         fixture = {name: ast.unparse(d) for name, n in made.items() for d in n.decorator_list if "fixture" in ast.unparse(d)}
         wide = {name for name, how in fixture.items() if "scope" in how}
         live = {n.name for n in livemods.live_functions(tree)}

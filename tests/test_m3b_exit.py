@@ -40,6 +40,7 @@ from typing import Any
 
 import pytest
 
+import labimages
 import livelab
 import witness
 from knight import anchor, audit, ci, cli, confine, daemons, findings, images, lab, records, run, scope
@@ -65,7 +66,8 @@ def net_images() -> tuple[str, ...]:
     """Every image a call on knight-net can run, by build folder, as images.net_images() reads it from the profiles:
     the web tools, the resolver, the egress guard and the holder every call that carries an id runs its tool under
     (OOM-FC). The CI stand-in makes each ready on the lanes daemon before knight-net's socket names it; on the Mac
-    sandbox/vm/knight-net.sh build loaded each, and no build runs on knight-net. tests/test_livelab.py fails when this leaves out
+    sandbox/vm/knight-net.sh build loaded each, and no build runs on knight-net. In a lab job the stand-in leaves out a tool
+    the running test's file does not name (labimages.may_start), whose image that job did not build. tests/test_livelab.py fails when this leaves out
     an image images.net_images() names."""
     return tuple(name for kind, name in images.net_images() if kind == "build")
 
@@ -105,7 +107,7 @@ def knight_net(tmp_path, monkeypatch):
         if not lanes.host.startswith("unix://"):
             _skip_off_ci(f"the lanes daemon {lanes.host} is not a unix socket, so knight-net's socket cannot be linked to it")
         lab.up()
-        for name in net_images():
+        for name in labimages.may_start(net_images()):
             images.ensure(name, daemon=lanes)
         sock = tmp_path / "vms" / "knight-net" / "sock" / "docker.sock"
         sock.parent.mkdir(parents=True)
@@ -127,7 +129,7 @@ def mac_net() -> daemons.Daemon:
     assert problems == [], f"knight-net cannot run a call now: {problems}"
     net = lab.net_daemon()
     assert net.on_knight_net
-    for name in net_images():
+    for name in labimages.may_start(net_images()):  # every one, since no lab job's watch runs on a Mac
         images.ensure(name, daemon=net)
     lab.up_net(net)
     assert lab.status_net(net) == {"juice-shop": "healthy"}

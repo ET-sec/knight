@@ -4421,6 +4421,9 @@ def check_lab_minutes(errors: list[str], warnings: list[str], tree: facts.Tree |
 # Knight's build folders of outside tools, each with the lock that names its tool.
 TOOL_LOCK = re.compile(r"(?:containers|sandbox)/([a-z0-9_-]+)/tool\.lock")
 LAB_EVERY = "every"
+# The profile that looks a lab name up before a call, as src/knight/binding.py names it: its lane and its tool.
+BINDING = "src/knight/binding.py"
+LAB_RESOLVER = re.compile(r'^RESOLVER = \("[a-z-]+", "([a-z0-9_-]+)"\)$', re.M)
 
 
 def _lab_tools(source: facts.Tree, names: Collection[str]) -> tuple[dict[str, str], set[str]]:
@@ -4448,10 +4451,15 @@ def check_lab_images(errors: list[str], tree: facts.Tree | None = None) -> None:
     - a row names tools a lab job's machine installs, each once, or the one word `every`;
     - a tool the file's live tests name in their own code (livemods.named_by_live_tests) stands in the row, or in
       `[not_started."<file>"]` with the reason why no image of it is started, and nowhere else;
+    - the tool whose image looks a lab name up before a call, which src/knight/binding.py names (RESOLVER), stands in every
+      row, since no test says its name for that;
+    - a live test that readies images over a list it computes, where no name of a tool stands to be read, hands the list to
+      tests/labimages.py, which keeps it to the file's row, in the ways of writing livemods.computed_by_live_tests names;
     - every tool such a machine installs stands in at least one row, so every image is built in every run of the jobs. While a
       row says `every`, that row alone carries the rule: the lab job then builds a tool that no live test starts, as Zeek is.
 
-    What a test reaches without naming it is seen when it runs, and fails it there."""
+    What a call starts beside its tool, as the recording relay, is held to the profiles by tests/test_labimages.py, and what
+    no reading finds is seen when the test runs, and fails it there."""
     source = tree or facts.Tree(ROOT)
     names = set(source.names())
     if LAB_MINUTES not in names or CI not in names:
@@ -4460,6 +4468,7 @@ def check_lab_images(errors: list[str], tree: facts.Tree | None = None) -> None:
         jobs = (facts.load_yaml(source.read(CI), CI) or {}).get("jobs") or {}
         table = tomllib.loads(source.read(LAB_MINUTES))
         folders, apart = _lab_tools(source, names)
+        looks_up = LAB_RESOLVER.findall(source.read(BINDING)) if BINDING in names else []
     except (facts.FactError, tomllib.TOMLDecodeError, OSError) as exc:
         errors.append(f"{LAB_MINUTES}: the images of the lab jobs cannot be read: {exc}")
         return
@@ -4473,6 +4482,8 @@ def check_lab_images(errors: list[str], tree: facts.Tree | None = None) -> None:
     errors += [f"{LAB_MINUTES}: [images] has a row for {f}, which no lab job runs" for f in sorted(set(rows) - live)]
     errors += [f"{LAB_MINUTES}: [not_started] names {f}, which has no row in [images]" for f in sorted(set(excused) - set(rows))]
     installs = set(folders.values()) - apart
+    if len(looks_up) != 1:
+        errors.append(f"{BINDING}: names no one RESOLVER, whose tool every row of [images] in {LAB_MINUTES} needs")
     words = {**{f: t for f, t in folders.items() if t in installs}, **{t: t for t in installs}}
     modules = {PurePosixPath(n).stem: n for n in sorted(names, reverse=True) if n.startswith("tests/") and n.endswith(".py")}
     built: set[str] = set()
@@ -4486,7 +4497,14 @@ def check_lab_images(errors: list[str], tree: facts.Tree | None = None) -> None:
             built |= installs
             continue
         built |= set(row)
-        said = livemods.named_by_live_tests(file, words, lambda m: source.read(modules[m]) if m in modules else None)
+        errors += [f"{LAB_MINUTES}: [images] {file} does not name {t}, whose image looks a lab name up before a call, whatever tool the call starts ({BINDING} RESOLVER)"
+                   for t in looks_up if t not in row]
+        def read(m: str) -> str | None:
+            return source.read(modules[m]) if m in modules else None
+
+        said = livemods.named_by_live_tests(file, words, read)
+        errors += [f"{LAB_MINUTES}: the live tests of {file} ready images over a list {call}() computes ({at}), so no name tells which; hand the list to "
+                   f"{livemods.KEEPS}, which keeps to the file's row" for at, call in sorted(livemods.computed_by_live_tests(file, read).items())]
         if not isinstance(why, dict) or not all(isinstance(r, str) and r.strip() for r in why.values()):
             errors.append(f"{LAB_MINUTES}: [not_started.\"{file}\"] must give a reason in words for each tool")
             why = {}

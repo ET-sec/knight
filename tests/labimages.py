@@ -77,13 +77,18 @@ def left_out(tool: Mapping[str, str]) -> dict[str, Any]:
                       "helper left it out and nothing was fetched for it"}
 
 
+# The variable pytest keeps the running test's name and phase in. It writes it anew at each phase, so a test of this module
+# names another one here: a value a fixture put in pytest's own is gone when its test begins.
+CURRENT = "PYTEST_CURRENT_TEST"
+
+
 def asking() -> str | None:
     """The live lab test that runs now, a fixture of its set up or torn down included; None for any other.
 
     A fixture of a whole module asks in the name of the test it is first set up for. In a file with unit tests beside its live
     ones that could be a unit test, which asks for nobody, so none of them may take such a fixture (tests/test_labimages.py
     test_no_unit_test_of_a_live_file_takes_a_fixture_of_the_whole_module)."""
-    node = os.environ.get("PYTEST_CURRENT_TEST", "").rpartition(" (")[0]
+    node = os.environ.get(CURRENT, "").rpartition(" (")[0]
     return node if node in LIVE else None
 
 
@@ -232,6 +237,20 @@ def own_manifest(data: bytes) -> bytes:
     if not _WATCH or node is None or EVERY in (names := _WATCH["rows"][LIVE[node]]):
         return data
     return json.dumps({tool: row for tool, row in json.loads(data).items() if tool in names}, indent=2, sort_keys=True).encode() + b"\n"
+
+
+def may_start(folders: Iterable[str]) -> tuple[str, ...]:
+    """Of the build folders a fixture makes ready ahead of its tests, those the running live test's file may start: each of
+    Knight's own images, and a tool's when the file names the tool. A call to one left out here is refused and told as any other
+    (`shown`), so a fixture that readies every image there is asks for no more than its file does. All, outside the watch."""
+    from knight import supply
+
+    node = asking()
+    if not _WATCH or node is None or EVERY in (names := _WATCH["rows"][LIVE[node]]):
+        return tuple(folders)
+    tool = {folder: name for name, folder in _WATCH["folders"].items()}
+    tool |= {second: tool[first] for second, first in supply.SECOND_IMAGES.items() if first in tool}
+    return tuple(folder for folder in folders if folder not in tool or tool[folder] in names)
 
 
 def questions() -> Iterator[tuple[str, str]]:
