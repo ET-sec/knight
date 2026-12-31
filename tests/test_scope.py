@@ -4687,6 +4687,32 @@ def test_the_signing_summary_shows_the_addresses_resolved_for_the_excluded_and_d
     assert ("resolved", resolved) in scope._printed(SUMMARY_BASE | {"resolved": resolved})
 
 
+OUTRANKED = {
+    "osint": {"subjects": {"domains": ["example.com", "VPN.Corp.example.com.", "notcorp.example.com"], "hostnames": ["a.b.corp.example.com", "trap.example.com", "www.example.com"]}},
+    "excluded": ["corp.example.com", "198.51.100.7"], "flagged_decoys": ["Trap.example.com"]}
+OUTRANKED_SAID = [
+    "osint.subjects.domains lists 'VPN.Corp.example.com.', which stands below the excluded name 'corp.example.com': the exclusion wins, so every lookup of it is refused",
+    "osint.subjects.hostnames lists 'a.b.corp.example.com', which stands below the excluded name 'corp.example.com': the exclusion wins, so every lookup of it is refused",
+    "osint.subjects.hostnames lists 'trap.example.com', which is the decoy 'Trap.example.com': the decoy wins, so a lookup of it is refused and stops the osint lane"]
+
+
+def test_the_signing_summary_says_which_listed_name_an_exclusion_or_a_decoy_takes_out_again():
+    """Failed before: the signer learned it from the first refusal."""
+    assert scope.outranked(OUTRANKED) == OUTRANKED_SAID
+    shown = scope.summary(SUMMARY_BASE | OUTRANKED)
+    assert all(f"; {line}" in shown for line in OUTRANKED_SAID)
+    # A scope that does not contradict itself has no such part, and a field of another shape is no reason to fail.
+    for calm in ({"excluded": []}, {"excluded": ["corp.example.net", "example"], "flagged_decoys": []}, {"osint": {"subjects": []}}, {"osint": "x"}, {"excluded": "corp.example.com", "flagged_decoys": [5, ""]}):
+        said = scope.outranked({**OUTRANKED, "flagged_decoys": [], **calm})
+        assert said == [], calm
+
+
+def test_scope_verify_says_it_too(monkeypatch, capsys):
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: OUTRANKED)
+    assert cli.main(["scope", "verify", "engagement.yaml", "--pub", "operator.pub"]) == 0
+    assert capsys.readouterr().out.splitlines() == ["signature on engagement.yaml is valid", *OUTRANKED_SAID]
+
+
 def test_the_new_parts_sit_after_the_test_accounts_and_before_the_briefs():
     # The order test's scope held none of the parts around the new ones.
     loop = {"loop_turns_max": 10, "loop_calls_max": 20, "loop_tool_seconds_max": 30, "loop_requests_max": 40}

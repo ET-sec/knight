@@ -4740,10 +4740,11 @@ osint_subject_in(entries) if {
 	canonical(e) == canonical(input.subject)
 }
 
-# An excluded name and a decoy hold for every host name below them, by whole labels: a listed domain lets in the names below
-# it, so what is taken out of it takes out the names below that.
+# An excluded name and a decoy hold for every name below them, by whole labels: a listed domain lets in the host names below
+# it, so what is taken out of it takes out the names below that. A domain listed by itself below an entry is a scope that
+# contradicts itself, and the narrower reading wins there too.
 osint_subject_in(entries) if {
-	input.subject_kind == "hostname"
+	input.subject_kind in {"domain", "hostname"}
 	some e in entries
 	endswith(canonical(input.subject), concat("", [".", canonical(e)]))
 }
