@@ -717,7 +717,7 @@ WRAPPER_MOVES ={"ai/canary-plant/plant", "ai/canary-plant/remove", "ai/garak/fix
                  "web/scrapling/fetch", "web/signin/account", "web/signin/seed", "web/signin/swap", "web/signin/swaplist", "web/signin/upgrade", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/zap/active", "web/zap/api", "web/zap/baseline", "web/confirm/bearer",
                  "web/api-map/static", "web/api-map/browser", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant", "infra/nuclei/detect",
                  "web/param-finder/guess", "re/re-identify/identify", "re/ghidra/export", "re/rea/static", "re/rea/unpack",
-                 "scout/nmap-scripts/look", "scout/nmap-scripts/chosen", "scout/nmap-scripts/fragile"}
+                 "scout/nmap-scripts/look", "scout/nmap-scripts/chosen", "scout/nmap-scripts/fragile", "web/graphql-cop/checks"}
 
 
 def test_a_wrapper_edit_moves_the_exec_sha256_of_every_profile_that_builds_nmap_or_naabu(whole_root):

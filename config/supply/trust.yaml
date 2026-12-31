@@ -348,3 +348,18 @@ rows:
     second_source:
       - the matching release tag in the upstream repository, github.com/python-hyper/h11
     cooldown_days: 7
+  # Checked 2026-12-31: graphql-cop publishes no signature Knight can check: its repository has tags and no release file.
+  # containers/graphql-cop/tool.lock pins the source tarball of the commit tagged 1.16 by SHA-256 and size, the Dockerfile fetches
+  # it by an ADD --checksum line the build checks, and nothing else is fetched at build or at run time. The commit was published
+  # 2025-11-07, more than 7 days before it was pinned. The exemption (supply.NO_IDENTITY_EXEMPT) is the maintainer's order of
+  # 2026-12-27 to turn on every tool. A second place to compare: the commit id, which names every file of the source.
+  - tool: graphql-cop
+    kind: none
+    identity: ""
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://codeload.github.com
+    second_source:
+      - the commit id 2b7e086efae672f28b419c7fcdfe6b48d846c9dc of github.com/dolevf/graphql-cop, which names every file
+    cooldown_days: 7

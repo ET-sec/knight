@@ -260,7 +260,7 @@ def at(check_repo, folder):
     return folder if folder.startswith("lab/") else check_repo.layout.place(folder)
 
 
-PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "browser", "browser-signin", "canary", "confirm", "crawler", "egress", "garak", "lab/accounts", "lab/agents",
+PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "browser", "browser-signin", "canary", "confirm", "crawler", "egress", "garak", "graphql-cop", "lab/accounts", "lab/agents",
                  "lab/apishop", "lab/assistant", "lab/botcheck", "lab/counter", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "lab/staging",
                  "mcp-call",
                  "mcpfuzz", "nuclei", "oast", "osint", "param-finder", "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "stealth", "wcvs")
@@ -381,11 +381,11 @@ BETWEEN = {
              '&& rm /opt/knight/knight_suffix.py '
              '&& rm /opt/knight/knight_brief.py && ',
 }
-COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder", "proxy", "pyrit",
+COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "graphql-cop", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder", "proxy", "pyrit",
             "re-identify", "replay", "signin", "smugglex", "wcvs"}
-# The flags each image's cleanup RUN carries before its command: every RUN of nuclei, smugglex and wcvs but the one download
+# The flags each image's cleanup RUN carries before its command: every RUN of graphql-cop, nuclei, smugglex and wcvs but the one download
 # runs with --network=none, its cleanup's included.
-FLAGS = {"nuclei": "--network=none ", "smugglex": "--network=none ", "wcvs": "--network=none "}
+FLAGS = {"graphql-cop": "--network=none ", "nuclei": "--network=none ", "smugglex": "--network=none ", "wcvs": "--network=none "}
 
 
 @pytest.mark.parametrize("folder", PYTHON_IMAGES)

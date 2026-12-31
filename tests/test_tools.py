@@ -659,7 +659,7 @@ PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
 # is built on the same Playwright base and cleaned word for word as containers/browser/, so it is probed there too.
 LAB_5_IMAGES = ("browser", "browser-signin", "stealth")
 # The images whose cleanup compiles the standard library first (the lab's ten do not).
-COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder",
+COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "graphql-cop", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder",
             "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "wcvs"}
 
 
