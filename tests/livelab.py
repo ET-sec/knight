@@ -216,9 +216,9 @@ def agents_profile(**profiles: bool):
     """The lab up with the agents profile and `profiles` for the block, and the six agent platform responders removed
     after it.
 
-    Main's pinned down line names lab.PROFILES and leaves agents out, as it leaves ai out, so the one live module that
-    starts the agents profile (tests/live/test_m5_agents_live.py) does it here, in its agents_run fixture, and the
-    removal is in a finally, so it runs when the block raises and when the lab does not come up
+    Main's pinned down line names lab.PROFILES and leaves agents out, as it leaves ai out, so a live module that
+    starts the agents profile (tests/live/test_m5_agents_live.py, in its agents_run fixture, and test_nmap_look_live.py)
+    does it here, and the removal is in a finally, so it runs when the block raises and when the lab does not come up
     (tests/test_livelab.py test_only_livelab_starts_the_agents_profile).
     """
     try:
