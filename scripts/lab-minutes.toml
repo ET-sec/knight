@@ -49,8 +49,8 @@ install_seconds = 1070.0
 "tests/live/test_ipv6_live.py" = 72.128
 "tests/live/test_joust_live.py" = 106.0
 "tests/live/test_tools_install_live.py" = 25.613
-# A projection: one start of each of ten images and two exports. Its images were probed in lab-2 until each job built its own.
-"tests/live/test_image_look_live.py" = 28.0
+# A projection: one start of each of fourteen images and two exports. Its images were probed in lab-2 until each job built its own.
+"tests/live/test_image_look_live.py" = 40.0
 
 [lab-2]
 setup_seconds = 62

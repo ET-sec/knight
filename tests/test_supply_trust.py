@@ -64,7 +64,7 @@ def table(tmp_path):
 def test_the_trust_table_in_the_checkout_has_no_problem():
     assert supply.problems() == []
     assert [row.tool for row in supply.trust_rows()] == ["nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan",
-                                                               "pyrit", "re-identify", "ghidra", "rea", "invoke-atomic", "kubescape", "nuclei", "metasploit", "jwt_tool", "smugglex", "web-cache-vulnerability-scanner",
+                                                               "pyrit", "re-identify", "ghidra", "rea", "invoke-atomic", "kubescape", "nuclei", "metasploit", "jwt_tool", "smugglex", "web-cache-vulnerability-scanner", "subfinder", "ffuf", "grpcurl",
                                                                "playwright", "stealth", "proxy", "tshark", "zeek", "graphql-cop", "sqlmap"]
 
 
@@ -84,10 +84,10 @@ def test_every_third_party_build_folder_has_a_trust_row():
     # The defaults spike P3 confirms or replaces (plan, Stop and ask 3).
     assert {tool: row.kind for tool, row in rows.items()} == {
         "nmap": "openpgp", "naabu": "gosumdb", "zap": "registry_digest", "scrapling": "pypi_hash", "garak": "pypi_hash",
-        "mcp-scan": "pypi_hash", "pyrit": "pypi_hash", "re-identify": "pypi_hash", "ghidra": "none", "rea": "npm_lock", "invoke-atomic": "none", "kubescape": "gosumdb",  "graphql-cop": "none", "sqlmap": "none",
+        "mcp-scan": "pypi_hash", "pyrit": "pypi_hash", "re-identify": "pypi_hash", "ghidra": "none", "rea": "npm_lock", "invoke-atomic": "none", "kubescape": "gosumdb", "graphql-cop": "none", "sqlmap": "none",
         "nuclei": "gosumdb", "metasploit": "registry_digest", "jwt_tool": "none", "smugglex": "none",
         "web-cache-vulnerability-scanner": "gosumdb", "ffuf": "gosumdb",
-        "grpcurl": "gosumdb",
+        "grpcurl": "gosumdb", "subfinder": "gosumdb",
         "playwright": "pypi_hash",
         # The disguised crawl's image.
         "stealth": "pypi_hash",

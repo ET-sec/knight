@@ -112,8 +112,8 @@ def test_the_rule_set_docs_say_what_the_registry_does():
     assert "The graph lists failed crawls by job" not in decides
     assert "rule set registry" in arch and "`knight-plan/2`" in arch and "Failed jobs" in arch
     assert "Today the only planner rule set" not in arch and "**Failed crawls.**" not in arch
-    # Thirteen sets: six plan exploit-class calls, web-2 and web-3 sign in, and five plan calls that need no signature, and all-1, which holds the rules of all but verify-ai-1, re-1 and re-2. The three pages said no set plans one, which stopped being
-    # true when the set ai-2 joined. Failed before for all three.
+    # Fourteen sets: seven plan exploit-class calls, all-1 among them, web-2 and web-3 sign in, and five plan calls that need no
+    # signature. The three pages said no set plans one, which stopped being true when the set ai-2 joined. Failed before for all three.
     from knight import rules
 
     assert set(rules.RULE_SETS) == {"web-1", "web-2", "web-3", "ai-1", "ai-2", "all-1", "mcp-1", "re-1", "re-2", "verify-ai-1", "emulate-1", "actor-1", "infra-1", "infra-2"}
@@ -126,7 +126,7 @@ def test_the_rule_set_docs_say_what_the_registry_does():
         assert "yet is not signed-only" not in text, page
         assert "`web-2` also plans a read with two test accounts, and `web-3` a signed-in flow with one step left out: both sign in" in text, page
         assert "`re-1` and `re-2` plan analyze-class calls alone, on the artifacts a scope lists, and their tools run on `knight-re` alone" in text, page
-        assert "`all-1` plans the work of all of these but `verify-ai-1`, `re-1` and `re-2` together, and eight more tools. The calls of five are recon or scan class: ZAP's `baseline`, the static API map, nuclei's `detect`, the four mcp-fuzz checks" in text, page
+        assert "`all-1` plans the work of all of these but `verify-ai-1`, `re-1`, `re-2`, `infra-1`, `infra-2`, `emulate-1` and `actor-1` together, and eight more tools. The calls of five are recon or scan class: ZAP's `baseline`, the static API map, nuclei's `detect`, the four mcp-fuzz checks" in text, page
         assert "are exploit class work that can change data, so each such call needs a signed approval, its own or a plan batch's" in text, page
     # The new set's own bullet names each of its rules, and the set a plan uses when none is named.
     from knight.rules import all_1, listed, ports
@@ -155,7 +155,7 @@ def test_the_page_of_who_decides_counts_and_names_every_rule_set_the_registry_ho
     [said] = re.findall(r"this version holds (\w+) sets, (.+?), and `knight plan` plans with", text)
     named = re.findall(r"`([a-z0-9-]+)`", said[1])
     assert sorted(named) == sorted(rules.RULE_SETS), named
-    words = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen")
+    words = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen")
     assert said[0] == words[len(rules.RULE_SETS)], said[0]
     bullets = [line for line in text.splitlines() if re.match(r"- \*\*(Rules?|Rule set) `", line)]
     assert not [name for name in rules.RULE_SETS if name != "ai-2" and not any(f"`{name}`" in line.split("**")[1] for line in bullets)]
@@ -4109,7 +4109,7 @@ def test_web_md_describes_the_smuggling_and_cache_profiles_and_the_staging_rule(
                        "The staging mark is the operator's claim, signed with the scope, and not proof the host is staging",
                        "Knight keeps no log of what a call changed except the change log",
                        "knight-net's lab holds Juice Shop alone, with no staging front end",
-                       "has run on a Mac yet", "in CI's lab-7 job, from the signed approval to the finding", "`knight lab up --staging`", "the lanes daemon",
+                       "has run on a Mac yet", f"in CI's {'lab-7' if name == 'smugglex' else 'lab-5'} job, from the signed approval to the finding", "`knight lab up --staging`", "the lanes daemon",
                        "by hand behind the egress guard", "`policy/gate_staging_test.rego`", "a change of its own"):
             assert phrase in text, f"web.md's {name} section does not say {phrase!r}"
     cache = sections["Web Cache Vulnerability Scanner"]
@@ -4127,7 +4127,7 @@ def test_web_md_describes_the_smuggling_and_cache_profiles_and_the_staging_rule(
         text = " ".join((ROOT / readme).read_text(encoding="utf-8").split())
         # What web.md says: a live test takes each tool through `knight run` in CI, and none has run on a Mac.
         for phrase in ("knight-net's lab holds Juice Shop alone, with no staging front end", "has run on a Mac yet",
-                       "`knight lab up --staging`", "in CI's lab-7 job, from the signed approval to the finding", "Still to do: a staging front end on a Mac's knight-net"):
+                       "`knight lab up --staging`", f"in CI's {'lab-7' if 'smugglex' in readme else 'lab-5'} job, from the signed approval to the finding", "Still to do: a staging front end on a Mac's knight-net"):
             assert phrase in text, f"{readme} does not say {phrase!r}"
     # Every current exploit class profile that changes data is on the page's list of signed-only ones.
     tools = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]

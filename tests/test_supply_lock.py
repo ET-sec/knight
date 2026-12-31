@@ -3180,7 +3180,7 @@ def test_check_tool_locks_reports_an_exempt_lock_released_inside_its_cooldown(re
     # Eight: seven with smugglex, and playwright is the eighth. Nine with
     # proxy, the recording relay's build. Ten with jwt_tool, exempt by name. Then stealth, the disguised crawl's image, and eleven with
     # invoke-atomic. Twelve: graphql-cop and sqlmap. re-identify, ghidra, rea and zeek are held by supply.ORDERED.
-    assert len(EXEMPT_FOLDERS) == len(supply.NO_IDENTITY_EXEMPT) == 11
+    assert len(EXEMPT_FOLDERS) == len(supply.NO_IDENTITY_EXEMPT) == 13
     want = []
     for name in EXEMPT_FOLDERS:
         tool, days = LOCKED[name], rows[LOCKED[name]].cooldown_days

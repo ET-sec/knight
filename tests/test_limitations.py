@@ -576,7 +576,7 @@ def test_decision_0041_records_frames_inputs_and_the_bake() -> None:
     index = (decisions / "README.md").read_text()
     row = next(line for line in index.splitlines() if line.startswith(f"| [0041]({name}) |"))
     # The index row names the dated notes, as the rows of 0023 and 0030 do.
-    assert row.endswith("| Proposed, its first two parts built; notes of 2026-11-04, 2026-11-05, 2026-11-06 and 2026-12-27 and 2026-12-31 |")
+    assert row.endswith("| Proposed, its first two parts built; notes of 2026-11-04, 2026-11-05, 2026-11-06, 2026-12-27 and 2026-12-31 |")
     assert index.index("[0039]") < index.index("[0041]") < index.index("## Format")
     # The dated notes are bullets under one Notes heading, as in every other decision.
     assert "\n## Note," not in adr, "ADR 0041 still gives a dated note a heading of its own"
@@ -4269,8 +4269,9 @@ def test_decisions_0016_notes_the_garak_family() -> None:
     # M3b part 6 added `swap`, so thirty-two; M3b part 14 added `smugglex`, so thirty-three; M3b part 14
     # added `wcvs`, so thirty-four; then came `seed`, so thirty-five; M3b part 10
     # added `upgrade`, so thirty-six; re-identify, Ghidra and REA four more, so forty; the disguised crawl, the signed-in map and the parameter finder three, so forty-three; and the ten of Caldera, nuclei, jwt_tool, the capture
-    # lane, the cloud lane, the directory reader and the sign-in walk, so fifty-three; and `rea_pieces`, so fifty-five, and subfinder's parser `subfinder`, so forty-six, ffuf `path_guess`, so forty-seven.
-    assert len(corpus) == 54 and "garak" in corpus and families <= set(corpus), corpus
+    # lane, the cloud lane, the directory reader and the sign-in walk, `rea_pieces`,
+    # subfinder's `subfinder`, ffuf's `path_guess` and grpcurl's `grpc`, so fifty-seven.
+    assert len(corpus) == 57 and "garak" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4779,8 +4780,8 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
     # `api_map` on M3b part 17, so thirty one, `swap` on M3b part 6, so
     # thirty two, `smugglex` on M3b part 14, so thirty three, `wcvs` on M3b part 14, so thirty four,
     # `seed`, so thirty five, `upgrade` on M3b, so thirty six, and with
-    # the five of the re lane and the thirteen of the other lanes, so fifty-four.
-    assert len(corpus) == 54, corpus
+    # the five of the re lane, the thirteen of the other lanes, `subfinder`, `path_guess` and `grpc`, so fifty-seven.
+    assert len(corpus) == 57, corpus
     for name, family in NOVEMBER_FIXTURE_ONLY.items():
         assert parsers.REGISTRY[name].family == family
         assert family in corpus, family
@@ -4998,8 +4999,9 @@ def test_decisions_0016_notes_the_tool_descriptions_family() -> None:
     # M3b part 6 added `swap`, so thirty-two; M3b part 14 added `smugglex`, so thirty-three; M3b part 14
     # added `wcvs`, so thirty-four; then came `seed`, so thirty-five; M3b part 10
     # added `upgrade`, so thirty-six; re-identify, Ghidra and REA four more, so forty; the disguised crawl, the signed-in map and the parameter finder three, so forty-three; and the ten of Caldera, nuclei, jwt_tool, the capture
-    # lane, the cloud lane, the directory reader and the sign-in walk, so fifty-three; and `rea_pieces`, so fifty-five, and subfinder's parser `subfinder`, so forty-six, ffuf `path_guess`, so forty-seven.
-    assert len(corpus) == 54 and "tool_descriptions" in corpus and families <= set(corpus), corpus
+    # lane, the cloud lane, the directory reader and the sign-in walk, `rea_pieces`,
+    # subfinder's `subfinder`, ffuf's `path_guess` and grpcurl's `grpc`, so fifty-seven.
+    assert len(corpus) == 57 and "tool_descriptions" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -5237,8 +5239,8 @@ def test_decisions_0016_notes_the_falco_family() -> None:
     # `api_map`, `swap`, `smugglex` and `wcvs`, `seed`,
     # `upgrade`, `stealth`, `workflow`, `param_finder`, `section_names` and `pe_resources`, `ghidra`, and
     # `rea` with `rea_pieces`, `caldera`, `nuclei`, `jwt_tool` and `captures` and `zeek`,
-    # the cloud lane's three, and `directory_paths` `rea` and `oidcflow`, so fifty-six, `path_guess`, so forty-seven now.
-    assert len(corpus) == 54 and "falco" in corpus, corpus
+    # the cloud lane's three, `directory_paths`, `rea`, `oidcflow`, `subfinder`, `path_guess` and `grpc`, so fifty-seven now.
+    assert len(corpus) == 57 and "falco" in corpus, corpus
     assert parsers.REGISTRY["falco_json_v1"].family == "falco"
     for phrase in (
         "adds a fifteenth family",
@@ -5272,7 +5274,7 @@ def test_decisions_0016_notes_the_exploits_and_content_discovery_families() -> N
     corpus = sorted(
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
-    assert len(corpus) == 54 and {"exploits", "content_discovery"} <= set(corpus), corpus
+    assert len(corpus) == 57 and {"exploits", "content_discovery"} <= set(corpus), corpus
     assert parsers.REGISTRY["sqlmap_json_v1"].family == "exploits"
     assert parsers.REGISTRY["ffuf_json_v1"].family == "content_discovery"
     for phrase in (
@@ -5684,13 +5686,13 @@ def test_scout_md_says_the_agents_lab_is_tested_in_the_unit_suite_and_by_the_liv
         "each handler driven in process",
         "the compose services checked as a file",
         "`tests/live/test_m5_agents_live.py`",
-        "the continuous integration `lab-6` job",
+        "the continuous integration `lab-4` job",
         "removes the six responders after it",
     ):
         assert phrase in lab, phrase
     assert "`knight lab up --agents` starts" not in lab, lab
     workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
-    # The live module is on the lab-6 job's list, and the workflow names the profile only to take it down: the module's
+    # The live module is on the lab-4 job's list, and the workflow names the profile only to take it down: the module's
     # own fixture starts it (tests/livelab.py agents_profile).
     assert "lab up --agents" not in workflow
     jobs = yaml.safe_load(workflow)["jobs"]
@@ -5712,7 +5714,7 @@ def test_the_opening_paragraph_says_the_agent_probe_its_parser_and_the_agents_la
         "the agent fingerprint probe (`agent-probe`), its parser `agent_platform_v1` and the agents lab "
         "(`knight lab up --agents`) are built and tested in the unit suite",
         "the tool is current in the catalog",
-        "`tests/live/test_m5_agents_live.py`, runs in the CI `lab-6` job",
+        "`tests/live/test_m5_agents_live.py`, runs in the CI `lab-4` job",
         "`knight run` for the nmap scout profile and the agent-probe `fingerprint` profile",
         "from MCP tool descriptions and from the agent probe's records of an exposed agent platform (`knight findings`)",
         "and for exposed agent platform findings (a second agent probe of the origin)",
@@ -5810,7 +5812,7 @@ def test_decisions_0016_notes_the_platforms_family() -> None:
 
     assert parsers.REGISTRY["agent_platform_v1"].family == "platforms"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "platforms" in corpus, corpus
+    assert len(corpus) == 57 and "platforms" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -5997,7 +5999,7 @@ def test_decisions_0016_notes_the_channels_family() -> None:
     files, every one of which a suite module loads; what channel_plan measures, its ten stand-ins, and the run leg.
     The record stays proposed."""
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "channels" in corpus, corpus
+    assert len(corpus) == 57 and "channels" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     stand_ins = re.findall(r"(?m)^def (test_a_stand_in_\w+|test_an_operator_that_changes_nothing\w*)\(", (ROOT / "tests" / "injection" / "test_channels.py").read_text())
@@ -6051,7 +6053,7 @@ def test_decisions_0016_notes_the_callback_family() -> None:
     # thirty-six with `api_map`, `swap`, `smugglex`, `wcvs`, `seed` and `upgrade`, forty with the
     # four of the re lane, and fifty with the ten of the other lanes; the dated note keeps the
     # twenty-four it counted.
-    assert len(corpus) == 54 and "callback" in corpus, corpus
+    assert len(corpus) == 57 and "callback" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
@@ -7010,7 +7012,7 @@ def test_limitations_names_the_mcp_call_family_and_says_no_reply_text_is_kept():
     for phrase in ("`mcp_call_v1`", "`mcp_call`", "`mcp_fuzz`", "twenty one", "tests/injection/corpus/mcp_call.yaml"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "mcp_call" in corpus, corpus
+    assert len(corpus) == 57 and "mcp_call" in corpus, corpus
 
 
 # canary_plant_v1 joins the registry with the family canary_plant. The test below failed before its fix:
@@ -7033,7 +7035,7 @@ def test_limitations_names_the_canary_plant_family_and_says_no_marker_or_reply_t
                    "`parse.canary_plant_check`"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "canary_plant" in corpus, corpus
+    assert len(corpus) == 57 and "canary_plant" in corpus, corpus
 
 
 # pyrit_attack_v1 joins the registry with the family pyrit. The test below failed before its fix: the row
@@ -7057,7 +7059,7 @@ def test_limitations_names_the_pyrit_family_and_says_no_turn_text_or_marker_is_k
     ):
         assert phrase in effect, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "pyrit" in corpus, corpus
+    assert len(corpus) == 57 and "pyrit" in corpus, corpus
 
 
 # --- The limits of mcp-call, and the docs say what it runs ----------------------------------
@@ -7743,7 +7745,7 @@ def test_decisions_0016_notes_the_pyrit_family() -> None:
     # thirty-six with `api_map`, `swap`, `smugglex`, `wcvs`, `seed` and `upgrade`, forty with the
     # four of the re lane, and fifty with the ten of the other lanes; the dated note keeps the
     # twenty-five it counted.
-    assert len(corpus) == 54 and "pyrit" in corpus, corpus
+    assert len(corpus) == 57 and "pyrit" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8")
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -8587,7 +8589,7 @@ def test_decisions_0016_and_limitations_note_the_atomic_runs_family() -> None:
 
     assert parsers.REGISTRY["invoke_atomic_v1"].family == "atomic_runs"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "atomic_runs" in corpus, corpus
+    assert len(corpus) == 57 and "atomic_runs" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-05:")]
     for phrase in ("`invoke_atomic_v1`", "`atomic_runs`", "tests/injection/corpus/atomic_runs.yaml", "twenty seven",
@@ -8606,7 +8608,7 @@ def test_decisions_0016_and_limitations_note_the_caldera_family_and_the_tool_tha
 
     assert parsers.REGISTRY["caldera_import_v1"].family == "caldera" and "caldera_steps" in run.ROUTED_FIELDS
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "caldera" in corpus, corpus
+    assert len(corpus) == 57 and "caldera" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-13:")]
     for phrase in ("`caldera_import_v1`", "`caldera`", "tests/injection/corpus/caldera.yaml", "thirty seven",
@@ -8636,7 +8638,7 @@ def test_decisions_0016_and_limitations_note_the_nuclei_family_and_the_profiles_
     assert all(profile.load("infra", "nuclei", catalog_profile=name).data["parser"] == "nuclei_jsonl_v1" for name in profile.NUCLEI_SETS)
     assert callable(parse.nuclei_check)
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "nuclei" in corpus, corpus
+    assert len(corpus) == 57 and "nuclei" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-16:")]
     for phrase in ("`nuclei_jsonl_v1`", "`nuclei`", "tests/injection/corpus/nuclei.yaml", "thirty eight",
@@ -8661,7 +8663,7 @@ def test_decisions_0016_and_limitations_note_the_jwt_tool_family() -> None:
 
     assert parsers.REGISTRY["jwt_tool_v1"].family == "jwt_tool"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "jwt_tool" in corpus, corpus
+    assert len(corpus) == 57 and "jwt_tool" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, ") and "`jwt_tool_v1`" in line]
     for phrase in ("`jwt_tool_v1`", "`knight-jwt/1`", "`jwt_tool`", "tests/injection/corpus/jwt_tool.yaml",
@@ -10265,7 +10267,7 @@ def test_decisions_0016_and_limitations_note_the_section_names_family() -> None:
 
     assert parsers.REGISTRY["re_identify_v1"].family == "section_names"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and {"section_names", "pe_resources"} <= set(corpus), corpus
+    assert len(corpus) == 57 and {"section_names", "pe_resources"} <= set(corpus), corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     # The 3.3 note shares the date, so the 2.5 note is found by its pull request.
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-22: milestone M7 adds the parser `re_identify_v1`")]
@@ -10414,7 +10416,7 @@ def test_decisions_0016_and_limitations_note_the_ghidra_family() -> None:
 
     assert parsers.REGISTRY["ghidra_json_v1"].family == "ghidra"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "ghidra" in corpus, corpus
+    assert len(corpus) == 57 and "ghidra" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-22: milestone M7 adds `ghidra_json_v1`")]
     for phrase in ("`ghidra_json_v1`", "`ghidra`", "tests/injection/corpus/ghidra.yaml", "thirty nine",
@@ -10433,7 +10435,7 @@ def test_decisions_0016_and_limitations_note_the_rea_family() -> None:
 
     assert parsers.REGISTRY["rea_evidence_v1"].family == "rea"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "rea" in corpus, corpus
+    assert len(corpus) == 57 and "rea" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-23: milestone M7 adds `rea_evidence_v1`")]
     for phrase in ("`rea_evidence_v1`", "`rea`", "tests/injection/corpus/rea.yaml", "number forty", "`families.rea_records`",

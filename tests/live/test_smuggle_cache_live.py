@@ -56,7 +56,7 @@ is the output of the built image on 8082, by hand on a network with no way out, 
 before, which asked for no path a third time.
 
 The same two runs over https, and the two certificates that end a call, are tests/live/test_smuggle_cache_https_live.py, which
-runs in lab-7 too and takes through_a_signed_run and the checks of a run from here.
+runs in lab-5 and takes through_a_signed_run and the checks of a run from here.
 
 Opt in with KNIGHT_LAB_TESTS=1; the capture test also needs KNIGHT_WITNESS_PCAP, which each of CI's lab jobs records
 (this module runs in lab-7, and ran in lab-6, lab-5 and lab-3 before).

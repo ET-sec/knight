@@ -625,8 +625,8 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
     # thirty-five with the signed-in browser's one, the browser's own over again, thirty-six with the sixth lab job's one,
     # thirty-eight with the milestone macOS workflow's two, the dev requirements and the Semgrep environment;
     # thirty-nine with re-identify's one, LIEF alone, and forty-one with the freshness workflow's arm64 check, whose two are the
-    # check job's; forty-three with jwt_tool's image's two, and forty-four with the seventh lab job's one, and forty-three with the one of the practice lab's gRPC server.
-    assert len(installs) == 44
+    # check job's; forty-three with jwt_tool's image's two, and forty-four with the seventh lab job's one, and forty-five with the one of the practice lab's gRPC server.
+    assert len(installs) == 45
 
 
 def apk(root, rel, text):

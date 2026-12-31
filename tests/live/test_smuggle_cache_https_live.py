@@ -17,7 +17,7 @@ record names by hash. The scope signs a higher rate than the http runs', so the 
 minutes for their handshakes and not for their pace.
 
 The same path runs with no Docker in every unit shard, on the fake container backend, with the reports recorded in the lab
-named as over https. Opt in to the live tests with KNIGHT_LAB_TESTS=1; they run in lab-7.
+named as over https. Opt in to the live tests with KNIGHT_LAB_TESTS=1; they run in lab-5.
 """
 
 from __future__ import annotations
