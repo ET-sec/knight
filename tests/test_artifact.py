@@ -1366,6 +1366,87 @@ def test_re_identify_is_current_on_limits_its_profile_marks_as_not_measured_and_
     assert confine.MEMORY_RECORD == "exit_137" and confine.MEMORY_RECORDS == ("exit_137",)
 
 
+# The record of the Mac's evening is the line the gauge prints into a profile in place of its mark, as the maintainer's sheet
+# for that evening has it: ghidragauge.unmeasured holds its form (this folder's fingerprint, the tool's own program, four fifths
+# of every limit). Until each profile of a tool of lane re holds that line, every place that speaks of the tool goes on saying
+# its limits are not measured, so the words go with the record and never by a change of words alone.
+OWED_ROW = "| Artifact calls run on limits not yet measured on `knight-re` |"
+CATALOG_WORDS = "before they were measured on knight-re"
+RE_NAMES = {"ghidra": r"\bGhidra\b|`ghidra`", "re-identify": r"\bre-identify\b", "rea": r"\bREA\b|`rea`"}
+NOT_YET = re.compile(r"\bnot\b|\bunmeasured\b|\bbefore\b|\bnobody\b|\bno one\b|\bnever\b|\bnothing\b")
+
+
+def measured_claims(root: Path) -> list[str]:
+    """Each place under `root` that calls the limits of a tool of lane re measured, or stops saying they are not, while a
+    profile of that tool holds no line of the gauge. It reads words: a sentence of a page that names the tool and the word
+    measured passes only with a word of NOT_YET in it, so a claim beside some other "not" passes too; the catalog's notes and
+    the row of what is owed are held to their exact words. Dated history, docs/research/ and the decision records, is not read."""
+    catalog = yaml.safe_load((root / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
+    lane = sorted(name for name, tool in catalog.items() if "re" in tool["lanes"])
+    assert lane == sorted(RE_NAMES), lane
+    problems: list[str] = []
+    pending: list[str] = []
+    for name in lane:
+        held = sorted((root / "profiles" / "re").glob(f"{name}.*.yaml"))
+        whys = [ghidragauge.unmeasured(path.read_text(encoding="utf-8"), ghidragauge.folder(root, name)) for path in held]
+        # A profile's mark goes for the gauge's line alone: one with neither is named.
+        problems += [f"profiles/re/{path.name}: {why}" for path, why in zip(held, whys, strict=True) if why not in ("the mark stands", None)]
+        if not held or any(why is not None for why in whys):
+            pending.append(name)
+    docs = root / "docs"
+    pages = [page for page in sorted(docs.rglob("*.md")) if not page.relative_to(docs).as_posix().startswith(("research/", "decisions/0"))]
+    pages += [root / name for name in ("README.md", "LIMITATIONS.md", *(f"containers/{tool}/README.md" for tool in lane))]
+    owed = next((line for line in (docs / "engineering" / "known-gaps.md").read_text(encoding="utf-8").splitlines() if line.startswith(OWED_ROW)), "")
+    for name in pending:
+        if CATALOG_WORDS not in " ".join(str(catalog[name].get("notes", "")).split()):
+            problems.append(f"catalog/tools.yaml: the notes of {name} no longer say it is current {CATALOG_WORDS}")
+        if not re.search(RE_NAMES[name], owed):
+            problems.append(f"docs/engineering/known-gaps.md: no row of what is owed names {name}")
+        for page in (page for page in pages if page.is_file()):
+            for number, line in enumerate(page.read_text(encoding="utf-8").splitlines(), 1):
+                for sentence in re.split(r"(?<=[.;|])\s+", line):
+                    if re.search(RE_NAMES[name], sentence) and re.search(r"\bmeasured\b|\bmeasurement", sentence) and not NOT_YET.search(sentence):
+                        problems.append(f"{page.relative_to(root).as_posix()}:{number}: calls the limits of {name} measured")
+    return problems
+
+
+def test_no_page_or_catalog_entry_calls_a_re_tools_limits_measured_until_each_of_its_profiles_holds_the_gauges_line():
+    assert measured_claims(REPO) == []
+
+
+def test_a_re_tool_called_measured_before_its_profiles_hold_the_gauges_line_is_named_by_its_place(tmp_path):
+    for name in ("catalog", "docs", "profiles/re", "containers/ghidra", "containers/rea", "containers/re-identify", "sandbox/wrapper"):
+        shutil.copytree(REPO / name, tmp_path / name)
+    for name in ("README.md", "LIMITATIONS.md"):
+        shutil.copyfile(REPO / name, tmp_path / name)
+    assert measured_claims(tmp_path) == []
+    # Each word that goes before the record, and the place that names it. REA's entry is the catalog's first of the three.
+    for place, old, new, said in (
+            ("catalog/tools.yaml", CATALOG_WORDS, "and they were measured on knight-re", ["catalog/tools.yaml: the notes of rea"]),
+            ("docs/architecture.md", "on limits not yet measured on knight-re", "on limits measured on knight-re", ["docs/architecture.md:"] * 3),
+            ("docs/engineering/known-gaps.md", OWED_ROW, "| Artifact calls run on limits measured on `knight-re` |", ["docs/engineering/known-gaps.md: no row"] * 3),
+            ("profiles/re/rea.unpack.yaml", "# NOT MEASURED:", "# Measured:", ["profiles/re/rea.unpack.yaml: one line in the form of MEASURED"]),
+            ("docs/tools/README.md", "\n## Tools\n", "\nREA's memory was measured on knight-re on 2027-01-02.\n\n## Tools\n", ["docs/tools/README.md:"])):
+        page = tmp_path / place
+        text = page.read_text(encoding="utf-8")
+        assert old in text, place
+        page.write_text(text.replace(old, new, 1), encoding="utf-8")
+        found = measured_claims(tmp_path)
+        assert len(found) == len(said) and all(problem.startswith(start) for problem, start in zip(found, said, strict=True)), found
+        page.write_text(text, encoding="utf-8")
+    # The gauge's own line in Ghidra's one profile frees Ghidra's words, and no other tool's.
+    export = tmp_path / "profiles" / "re" / "ghidra.export.yaml"
+    body = "\n".join(line for line in export.read_text(encoding="utf-8").splitlines() if not line.startswith("# NOT MEASURED"))
+    export.write_text(f"# MEASURED: 2027-01-02 on knight-re, image sha256:{'a' * 64}, folder {ghidragauge.folder(tmp_path)}, runsc release-20261214.0 as typed, "
+                      "a plain program of 64 MiB, asked contents, finished with 2867 of 3584 MiB of memory, 819 of 1024 MiB in /tmp, 204 of 256 processes, "
+                      f"in 960 of 1200 seconds\n{body}\n", encoding="utf-8")
+    # REA's notes stand; Ghidra's and re-identify's are reworded, and only re-identify, which has no line, is named.
+    catalog = tmp_path / "catalog" / "tools.yaml"
+    rea, ghidra, identify, rest = catalog.read_text(encoding="utf-8").split(CATALOG_WORDS)
+    catalog.write_text(rea + CATALOG_WORDS + ghidra + "measured on knight-re" + identify + "measured on knight-re" + rest, encoding="utf-8")
+    assert measured_claims(tmp_path) == ["catalog/tools.yaml: the notes of re-identify no longer say it is current " + CATALOG_WORDS]
+
+
 # --- Ghidra's export is taken in ---------------------------------------------------------
 # Each test below failed before the arm: re_functions was refused as unrouted, and nothing called ghidra_check.
 
