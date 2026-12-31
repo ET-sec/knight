@@ -157,7 +157,7 @@ except ModuleNotFoundError as missing:
 if __name__ != "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from knight.schema import validate  # noqa: E402  the checker and the harness share one validator
-from knight import layout, supply  # noqa: E402  the checker and the harness find a build folder, and read the trust root table, one way
+from knight import layout, services, supply  # noqa: E402  the checker and the harness find a build folder, and read the trust root table and the programs' services, one way
 
 SCRIPTS = Path(__file__).resolve().parent
 if __name__ != "__main__" and str(SCRIPTS) not in sys.path:
@@ -1301,6 +1301,8 @@ PARSER_NAME = re.compile(r"[a-z][a-z0-9_]*_v[0-9]+")
 # egress_port: the port an online source is reached on, which the harness hands the gate. The fetcher dials 443 and
 # the egress guard opens that port alone (osint.EGRESS_PORT), so an online source carries 443 and an offline one none.
 OSINT_OPTIONAL = {"egress_port"}
+# The keys of a program of another maker, which can ask many outside services.
+OSINT_PROGRAM_KEYS = {"subject_kinds", "program", "services", "asks", "forms"}
 ENDPOINT = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+")
 
 
@@ -1310,6 +1312,9 @@ def check_osint_source(errors: list[str], name: str, t: dict) -> None:
     o = t.get("osint")
     if t["lanes"] != ["osint"] or not isinstance(o, dict):
         errors.append(f"catalog: {name} is an osint source only when it lists lane osint alone and carries an osint map")
+        return
+    if "program" in o:
+        check_osint_program(errors, name, t, o)
         return
     if not OSINT_KEYS <= set(o) <= OSINT_KEYS | OSINT_OPTIONAL:
         errors.append(f"catalog: {name} osint fields: {_difference(set(o) - OSINT_OPTIONAL, OSINT_KEYS) or _difference(set(o), OSINT_KEYS | OSINT_OPTIONAL)}")
@@ -1339,6 +1344,36 @@ def check_osint_source(errors: list[str], name: str, t: dict) -> None:
         errors.append(
             f"catalog: {name} osint parser must name the parser of its replies, such as crtsh_json_v1"
         )
+
+
+def check_osint_program(errors: list[str], name: str, t: dict, o: dict) -> None:
+    """A program of another maker says which subject kinds it takes and which outside services it can ask, and nothing a
+    lookup of Knight's own says of itself: it has no endpoint, port, rate or parser beside its services' rows."""
+    if set(o) != OSINT_PROGRAM_KEYS or o["program"] is not True:
+        errors.append(f"catalog: {name} osint fields: a program of another maker has program: true, {', '.join(sorted(OSINT_PROGRAM_KEYS - {'program'}))} and nothing else")
+        return
+    if t["class"] != "recon" or t.get("profiles"):
+        errors.append(f"catalog: {name} is an osint program, which is recon class with no profiles")
+    kinds = o["subject_kinds"]
+    if not isinstance(kinds, list) or not kinds or not set(kinds) <= OSINT_KINDS or len(set(kinds)) != len(kinds):
+        errors.append(f"catalog: {name} osint subject_kinds must list some of {', '.join(sorted(OSINT_KINDS))}, each once")
+
+
+def check_services(errors: list[str]) -> None:
+    """The outside services in the programs' catalog entries: every row in form, no host in two services, one service the
+    same row in every program that can ask it, letter for letter, and a word of the program's own for each
+    (src/knight/services.py problems)."""
+    try:
+        loader = _GateReader((ROOT / "catalog/tools.yaml").read_text(encoding="utf-8"))  # driven by hand, as check_catalog does
+        try:
+            held = loader.get_single_data()["catalog"]
+        finally:
+            loader.dispose()
+        errors.extend(services.problems(held["tools"]))
+    except (_KeyRepeated, _KeyNotText, _KeyNotName) as exc:
+        errors.append(f"catalog/tools.yaml line {exc.args[0]}: the key there is repeated or is no plain name, so the programs' services are not read")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError) as exc:
+        errors.append(f"catalog/tools.yaml: cannot read the programs' services: {exc}")
 
 
 def check_lane_index(errors: list[str], lanes: set[str]) -> None:
@@ -8811,6 +8846,7 @@ def run(args: argparse.Namespace) -> int:
     check_links(errors)
     check_facts(errors)
     check_catalog(errors, warnings, args.strict_freshness)
+    check_services(errors)
     check_profiles(errors)
     check_attack_ids(errors)
     check_key_delivery(errors)

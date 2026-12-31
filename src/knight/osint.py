@@ -139,7 +139,7 @@ from typing import Any, NoReturn
 
 import dns.rdata
 
-from knight import anchor, audit, authorize, binding, commit, container, credential, daemons, eventlog, failure, gate, guard, images, keystore, loot, observe, osint_parse, parse, parsers, paths, profile, reconcile, run, supply, tools
+from knight import anchor, audit, authorize, binding, commit, container, credential, daemons, egress, eventlog, failure, gate, guard, images, keystore, loot, observe, osint_parse, parse, parsers, paths, profile, reconcile, run, services, supply, tools
 # Imported under other names: `records` below is this module's own public reader, and `broker` a profile's map.
 from knight import broker as brokers
 from knight import records as record_store
@@ -185,6 +185,9 @@ SETUP_STATUSES: dict[str, dict[int, str]] = {
 TRANSIENT_SOURCES = ("shodan",)
 # Fields a call may carry. The destination and its address are the harness's to fill.
 CALL_FIELDS = {"engagement", "run_id", "lane", "tool", "subject_kind", "subject"}
+# The one field more a lookup by a program of another maker carries: the outside service it asks, a row of the program's own
+# entry in the catalog. The gate refuses a program's lookup without it, and one of Knight's own with it.
+SERVICE = "service"
 MAX_SUBJECT = 253
 MAX_LINES = 64
 MAX_QUESTION = 300
@@ -304,6 +307,10 @@ class OsintError(Exception):
     """The call cannot be run or read, for the reason given."""
 
 
+class SubjectError(OsintError):
+    """The lookup's subject is one no question of a program can hold, whatever service it goes to."""
+
+
 @dataclass
 class Result:
     status: str  # "done", "refused", "failed" or "halted"
@@ -384,7 +391,46 @@ def source(tool: str) -> dict[str, Any]:
     entry = tools.catalog().get(tool)
     if not isinstance(entry, dict) or entry.get("lanes") != [LANE] or not isinstance(entry.get("osint"), dict):
         raise OsintError(f"{tool!r} is not an osint source in the catalog")
+    if "program" in entry["osint"]:
+        raise OsintError(f"{tool!r} is a program of another maker, whose lookup names the one service it asks")
     return entry["osint"]
+
+
+# The reasons of a program's lookup that is refused before the gate is asked. Fixed text: the service is the caller's word.
+NO_QUESTION = "a program's question holds a plain domain alone: lower case letters, digits and hyphens, in two labels or more"
+NO_SERVICE = "the call names no program of the catalog with a sound row for the service it names"
+KEY_WANTED = "the service answers only with a key, and this version hands a program none, so nothing was asked"
+
+
+def asked_row(call: dict[str, Any]) -> dict[str, Any]:
+    """The catalog's map of who a lookup asks: for one of Knight's own its source's (source), and for a program of another
+    maker the row of the one service the call names, in the same shape, with `program` true.
+
+    A program's map holds the service's one host as `endpoints`, its rate and its port, the `scheme` the row says, the
+    program's own `word` for the service, whether it wants a `key`, and the `questions` the program may ask it about the
+    subject. A service no scope may list has no questions: the gate refuses it, and _door makes no proxy without one.
+    OsintError for a program or a service the catalog does not hold, a row out of form, and a service with several hosts,
+    since a call's guard opens one."""
+    if SERVICE not in call:
+        return source(call["tool"])
+    known = tools.catalog()
+    lane = services.programs(known).get(call["tool"])
+    if lane is None:
+        # One of Knight's own that names a service: the gate refuses it in its own words.
+        return source(call["tool"])
+    rows, asks = lane.get("services"), lane.get("asks")
+    row = rows.get(call[SERVICE]) if isinstance(rows, dict) else None
+    word = asks.get(call[SERVICE]) if isinstance(asks, dict) else None
+    if not isinstance(row, dict) or not isinstance(word, str) or services.services_unsound(row) or len(row["hosts"]) != 1:
+        raise OsintError(NO_SERVICE)
+    try:
+        questions = services.questions(call["tool"], call[SERVICE], call["subject"], known=known) if row["listed"] == services.MAY else ()
+    except services.ServiceError as exc:
+        if services.HOST.fullmatch(call["subject"]) is None:
+            raise SubjectError(NO_QUESTION) from exc
+        raise OsintError(NO_SERVICE) from exc
+    return {"program": True, "endpoints": row["hosts"], "rate": row["rate"], "egress_port": row["port"], "scheme": "http" if row["clear_text"] else "https",
+            "word": word, "key": row["key"], "questions": questions, "subject_kinds": lane.get("subject_kinds") or []}
 
 
 def interval_seconds(src: dict[str, Any]) -> float:
@@ -458,7 +504,10 @@ def rdap_bases() -> set[str]:
 
 
 def destination(tool: str, src: dict[str, Any], kind: str, subject: str, scope: dict[str, Any], via: str | None = None) -> tuple[str, str]:
-    """(endpoint host, URL) for this call. The gate, not this function, decides whether the host may be reached."""
+    """(endpoint host, URL) for this call. The gate, not this function, decides whether the host may be reached. A program
+    makes its own questions and takes no URL."""
+    if src.get("program"):
+        return src["endpoints"][0], ""
     if via is not None:
         url = via
     elif tool == "rdap":
@@ -642,6 +691,31 @@ def recordable(scope: dict[str, Any], kind: str, subject: str) -> bool:
         return False
 
 
+def asked_as(call: dict[str, Any]) -> str:
+    """Who a lookup asks, by the one name its lock, its pace and its stop go by: the service a program's lookup names, and the
+    source itself for one of Knight's own. A service both can ask bears one name (services.problems), so the two never ask it
+    side by side, and one that stopped the one is stopped for the other."""
+    return str(call.get(SERVICE, call["tool"]))
+
+
+def _sourced(call: dict[str, Any]) -> dict[str, str]:
+    """`source`, who was asked, as an entry of the chain names it, and for a program's lookup `program` beside it, who asked.
+    Each is the caller's word, so one the catalog does not hold is withheld (_is_source)."""
+    if SERVICE not in call:
+        return {"source": call["tool"] if _is_source(call["tool"]) else WITHHELD}
+    try:
+        lane = services.programs(tools.catalog()).get(call["tool"])
+    except (tools.CatalogError, *run.CATALOG_UNREAD):
+        lane = None
+    rows = lane.get("services") if lane is not None else None
+    return {"source": call[SERVICE] if isinstance(rows, dict) and call[SERVICE] in rows else WITHHELD, "program": call["tool"] if lane is not None else WITHHELD}
+
+
+def _asker(call: dict[str, Any]) -> dict[str, str]:
+    """`source`, and for a program's lookup `program`, of a lookup the gate has passed: the catalog held both by then."""
+    return {"source": asked_as(call), **({"program": call["tool"]} if SERVICE in call else {})}
+
+
 def _is_source(tool: str) -> bool:
     # A catalog the strict reader refuses (tools.CatalogError), or one that cannot be read (run.CATALOG_UNREAD), vouches
     # for no source, so a query records the source as withheld and the error's message, which can quote a tool name or a
@@ -682,7 +756,7 @@ def _query_body(call: dict[str, Any], call_id: str | None, **data: Any) -> dict[
         **({"call_id": call_id} if call_id is not None else {}),
         "run_id": call["run_id"],
         # The kind and the source are the caller's words too: recorded only when they are the lane's own.
-        "source": call["tool"] if _is_source(call["tool"]) else WITHHELD,
+        **_sourced(call),
         "subject_kind": call["subject_kind"] if call["subject_kind"] in KINDS else WITHHELD,
         "subject": call["subject"],
         "destination": call.get("destination"),
@@ -750,6 +824,7 @@ def abandon(
         "engagement": engagement,
         "run_id": data.get("run_id"),
         "tool": str(data.get("tool")),
+        **({SERVICE: data[SERVICE]} if isinstance(data.get(SERVICE), str) else {}),
         "subject_kind": None,
         "subject": None,
         "destination_address": data.get("address"),
@@ -849,6 +924,185 @@ def envelopes(stdout: bytes) -> list[dict[str, Any]]:
     return out
 
 
+def door_envelopes(report: egress.Report | None, spec: egress.Spec) -> list[dict[str, Any]]:
+    """What a program asked through the call's egress proxy, one envelope a question in the shape `envelopes` gives, so
+    _record writes a program's questions as it writes the fetcher's. Read from the proxy's own frames and never from what
+    the program printed: each request frame is one question whole, which the harness held to the call's list
+    (egress.Handle). A question whose reply did not arrive whole has no status and says so. Raises ParseError for no
+    report, for one that is not believed and for one whose frames and exchanges do not match.
+
+    A question is named as the call's list spells it. One with a place left open is asked once a page, and what stood
+    there was the service's word, so the place stays open and the question's number tells the pages apart: nothing a
+    service wrote reaches the audit chain."""
+    if report is None:
+        raise parse.ParseError("the egress proxy gave no report")
+    if report.garbled:
+        raise parse.ParseError("the egress proxy said something it never writes")
+    asked, at = [], 0
+    while at < len(report.log):
+        size = int.from_bytes(report.log[at:at + 4], "big")
+        frame = report.log[at + 4:at + 4 + size]
+        at += 4 + size
+        if frame[:1] == b"Q":
+            asked.append(frame[1:])
+    replies = [reply for (request, _), reply in zip(report.hashes, report.replies, strict=True) if request is not None]
+    if len(asked) != len(replies):
+        raise parse.ParseError("the egress proxy's log does not hold each question it reported")
+    listed = list(zip(spec.forms, egress.question_patterns(spec), strict=True))
+    out: list[dict[str, Any]] = []
+    for n, (request, reply) in enumerate(zip(asked, replies, strict=True), 1):
+        form = next((form for form, whole in listed if whole.fullmatch(request)), None)
+        if form is None:
+            raise parse.ParseError("the egress proxy's log holds a request that is no question")
+        read = egress.parse_reply(reply) if reply is not None else None
+        whole = read is not None and not read[3]
+        out.append({"question": f"{form} (question {n})" if any(place in form for place in egress.OPEN_WORDS) else form, "skipped": None, "status": read[0] if read is not None else None,
+                    "error": None if whole else "the reply did not arrive whole", "started": None, "location": None, "location_sent": None,
+                    "body": read[2] if read is not None else None, **dict.fromkeys(ENVELOPE_INT_FIELDS, 0),
+                    "request_bytes": len(request), "response_bytes": len(read[2]) if read is not None else 0})
+    return out
+
+
+def door_short(report: egress.Report) -> str | None:
+    """Why the names a program printed are not all its service holds, or None when every question was asked and answered. The
+    program itself ends well on each of these, so its own exit says nothing: a refused, stopped or broken question must never
+    read as a domain with no names."""
+    refused = {code: n for code, n in sorted(report.refused.items()) if n}
+    if not report.complete:
+        return f"the call's egress proxy did not finish ({report.error or 'no reason given'}), so it is not known what was asked"
+    if refused.get("stopped"):
+        return "the service answered 403 or 429, and the program asked again, which the egress proxy did not let through"
+    if refused.get("form"):
+        return f"the program asked {refused['form']} time(s) for something its catalog row does not list, which was refused"
+    if refused:
+        return "a question got no whole answer (" + ", ".join(f"{code} {n}" for code, n in refused.items()) + ")"
+    if not report.exchanges:
+        return "the program asked nothing"
+    return None
+
+
+# The errors a program always meets at a service: subfinder tries crt.sh's database before its page, and the guard lets no such
+# call out.
+ALWAYS_FAILED = {"crtsh": 1}
+
+
+def own_errors(said: bytes, word: str) -> int | None:
+    """How many errors subfinder counted at the service it calls `word`, from the table it ends its standard error with under
+    -stats, or None when no such row or more than one is there. By itself it ends with exit 0 and no word of an error when the
+    service never answered: it prints a warning only when it is asked to be verbose, and then every name too. Nothing else of
+    what it says is read, since the rest quotes the service."""
+    rows = re.findall(rb"(?m)^ " + re.escape(word.encode()) + rb" +[0-9a-z.]{1,20} +-?[0-9]{1,10} +[0-9]{1,10} +([0-9]{1,10})[ \r]*$", said)
+    return int(rows[0]) if len(rows) == 1 else None
+
+
+# An answer that says in full that there is nothing.
+EMPTY = re.compile(rb"\s*(\[\s*\]|\{\s*\}|null)?\s*")
+
+
+def _program_short(report: egress.Report, envs: list[dict[str, Any]], proc: Any, service: str, word: str) -> str | None:
+    """Why the names a program printed are not all its service holds, as far as its run shows: the service answered a question
+    with anything but 200, a question got no whole answer (door_short), the program failed, or it counts an error of its
+    own or does not give its count. None when nothing speaks against the list; what its names show is _names_short's to say."""
+    odd = next((env["status"] for env in envs if env["status"] not in (None, 200)), None)
+    if odd is not None:
+        return f"the service answered HTTP {odd}"
+    if (why := door_short(report)) is not None:
+        return why
+    if proc.returncode:
+        return f"the program exited with {proc.returncode}"
+    errors = own_errors(proc.stderr, word)
+    if errors is None:
+        return "the program did not say how many errors it met at this service, so its list may not be whole"
+    more = errors - ALWAYS_FAILED.get(service, 0)
+    return f"the program itself counts {more} error(s) at this service, so its list may not be whole" if more > 0 else None
+
+
+def _names_short(counts: dict[str, Any], envs: list[dict[str, Any]]) -> str | None:
+    """Why the names Knight read from a program's lines are not all its service holds, or None: Knight's own caps cut them, a
+    line was no name it could read, or nothing was printed though the service answered with something. A refusal can come as
+    a 200 in a sentence, which the program passes over without a word."""
+    if counts.get("truncated"):
+        return "Knight keeps no more names or lines of one answer than this"
+    if counts.get("unparseable"):
+        return f"{counts['unparseable']} line(s) the program printed were no name Knight could read"
+    if not counts.get("lines") and not all(EMPTY.fullmatch(env["body"] or b"") for env in envs):
+        return "the service answered, and no name was read in its answer"
+    return None
+
+
+def _judged_scope(call: dict[str, Any], src: dict[str, Any], scope: dict[str, Any], prover: authorize.Prover | None, public_key: Path | None) -> dict[str, Any]:
+    """The scope the gate judges a lookup by: for a program's, a copy that holds the owner's proof for the lookup's own
+    subject (authorize.Prover.attach_subject), and for one of Knight's own the scope as it is, with no prover made. A halted
+    engagement asks no resolver either: its copy is halted and holds no proof, so the gate refuses it. Nor is anyone asked
+    about a subject of a kind the program does not take, a company's name shaped like a domain, say: the gate refuses it."""
+    if not src.get("program"):
+        return scope
+    halted = audit.halted(call["engagement"])
+    if halted or call["subject_kind"] not in src["subject_kinds"]:
+        auth = scope.get("authorization")
+        kept = {k: v for k, v in auth.items() if k not in ("domain_proofs", "address_proofs", "admin_ranges", "authority_check")} if isinstance(auth, dict) else auth
+        return {**scope, **({"halted": True} if halted else {}), "authorization": kept}
+    return (prover or authorize.Prover(public_key=public_key)).attach_subject(scope, call["subject_kind"], call["subject"])
+
+
+def _held_to_its_road(call: dict[str, Any], src: dict[str, Any], prof: profile.Profile) -> profile.Profile:
+    """The profile, once a program's goes through the egress proxy and one of Knight's own does not: nothing but the proxy
+    holds a program to the questions the catalog lists. ProfileError otherwise."""
+    if (prof.proxy is not None) is not bool(src.get("program")):
+        what = "names no egress proxy, and a program asks through it alone" if src.get("program") else "names an egress proxy, and one of Knight's own lookups asks through none"
+        raise profile.ProfileError(f"the profile of {call['tool']} {what}")
+    return prof
+
+
+def _door(call: dict[str, Any], call_id: str, prof: profile.Profile, src: dict[str, Any], until: datetime, interval: float, image: str) -> egress.Launch:
+    """The egress proxy one program's lookup goes out through: to the one host, address and port the gate passed, for the
+    listed questions about the subject alone, at the pace of the service's row, until the guard's end. Its authority is made
+    and dropped here, each in the chain (egress.issue). A lookup with no question listed gets none, since a proxy with no
+    list holds a tool to its host alone."""
+    if not src["questions"] or prof.proxy is None:
+        raise egress.ProxyError("the catalog lists no question of the program to this service")
+    caps = prof.proxy
+    spec = egress.Spec(call["destination"], call["destination_address"], call["egress_port"], caps["max_exchanges"], caps["max_log_bytes"], caps["max_body"], caps["max_reply"],
+                       until=int(until.timestamp()), scheme=src["scheme"], forms=src["questions"], interval=interval)
+    issued = egress.issue(
+        call["engagement"], call_id, call["destination"], until,
+        made=lambda authority: run.authority_entry(call, call_id, egress.AUTHORITY, {"name": authority.name, **authority.made()}),
+        ended=lambda authority: run.authority_entry(call, call_id, egress.AUTHORITY_END, {"certificate_sha256": authority.certificate_sha256, **authority.ended()}))
+    return egress.Launch(spec, issued, b"", image)
+
+
+def _not_ready(exc: brokers.BrokerError | egress.ProxyError, engagement: str, killed: str | None) -> tuple[str, str, str, dict[str, bool]]:
+    """The reason, status, class and marks of a lookup whose broker, or whose program's egress proxy, did not say it was
+    ready, so no fetcher started and nothing was sent. `killed` is why the lane stopped, or None.
+
+    A broker's text names the key id alone, and its key was zeroed. One whose kill its daemon did not confirm may still run
+    holding the key, and when the daemon did not confirm the guard gone its text says so too (`left`); either way the query
+    keeps the start open (audit.open_starts) for a halt or knight reconcile to find. A halt or a lane stop in its ready wait
+    kills it; a kill the daemon did not confirm lets the error through, filed as that stop all the same and naming the kill:
+    the kill switch reads halted, a lane stop refused, as before the fetch. Only a fetch a lane stop killed as it ran reads
+    halted."""
+    gone = {"unstopped": True} if exc.left is not None else {}
+    beside, it = ("broker", "fetch") if isinstance(exc, brokers.BrokerError) else ("egress proxy", "program")
+    if audit.halted(engagement):
+        return f"the engagement was halted while the call's {beside} started, so no {it} ran: {exc}", "halted", failure.POLICY, gone
+    if killed:
+        return f"{killed}; the call's {beside} was killed before it was ready, so no {it} ran: {exc}", "refused", failure.DECOY, {"lane_stopped": True, **gone}
+    return f"the call's {beside} did not start, so no {it} ran: {exc}", "failed", failure.INFRA_TRANSIENT, gone
+
+
+def _asked_before(call: dict[str, Any], scope: dict[str, Any], report: egress.Report | None, spec: egress.Spec, result: Result, why: str, cls: str, **after: Any) -> int:
+    """Record what a program asked before its run failed, a failed query for each question the proxy let out, and the stop a
+    403 or 429 among them means; how many entries that wrote. A run that has no report of the proxy's writes none here: the
+    caller's own entry says that questions may have gone out."""
+    if report is None:
+        return 0
+    asked = Result("failed", call)
+    if report.exchanges or report.garbled:
+        _record(call, scope, None, asked, judged=(why, cls), door=(report, spec), **after)
+    result.stopped = asked.stopped
+    return asked.queries
+
+
 def _listed_names(scope: dict[str, Any]) -> list[str]:
     """The domains and hostnames the scope lists: a name found in a certificate is kept only under one of them."""
     block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
@@ -866,6 +1120,15 @@ def parser_name(tool: str, src: dict[str, Any] | None = None) -> str:
     the two must agree here as well as in scripts/check_repo.py: a catalog edited in an installed tree raises
     OsintError rather than have a reply read by a parser the bound profile does not name.
     """
+    if src is not None and src.get("program"):
+        # A program's entry in the catalog names no parser, so its profile alone does.
+        try:
+            printed = profile.load(LANE, tool).data.get("parser")
+        except profile.ProfileError as exc:
+            raise OsintError(str(exc)) from exc
+        if not isinstance(printed, str) or printed not in parsers.REGISTRY or parsers.REGISTRY[printed].kind != "osint":
+            raise OsintError(f"the profile of {tool!r} names no registered osint parser")
+        return printed
     name = (source(tool) if src is None else src).get("parser")
     entry = parsers.REGISTRY.get(name) if isinstance(name, str) else None
     if entry is None or entry.kind != "osint":
@@ -1214,7 +1477,7 @@ def _count(value: object) -> bool:
 def _check_call(call: Any) -> dict[str, Any]:
     if not isinstance(call, dict):
         raise OsintError("a call is a mapping")
-    extra = sorted(set(call) - CALL_FIELDS)
+    extra = sorted(set(call) - CALL_FIELDS - {SERVICE})
     if extra:
         raise OsintError(f"an osint call takes only {', '.join(sorted(CALL_FIELDS))}; {extra[0]!r} is not one of them")
     missing = [f for f in sorted(CALL_FIELDS) if not isinstance(call.get(f), str) or not call[f]]
@@ -1222,6 +1485,9 @@ def _check_call(call: Any) -> dict[str, Any]:
         raise OsintError(f"call is missing {', '.join(missing)}")
     if call["lane"] != LANE:
         raise OsintError(f"an osint call is in lane {LANE}, not {call['lane']!r}")
+    # It names the service's lock file (source_lock), so nothing but a plain name gets past here.
+    if SERVICE in call and not (isinstance(call[SERVICE], str) and services.NAME.fullmatch(call[SERVICE])):
+        raise OsintError("an osint call's service is one name in lower case letters, digits and hyphens")
     for key in ("engagement", "run_id"):
         if not paths.safe_id(call[key]):
             raise OsintError(f"call {key} {call[key]!r} must be letters, digits, dot, dash or underscore")
@@ -1363,8 +1629,12 @@ def execute(
     held: Callable[[], bool] | None = None,
     at_decoy: Callable[[], None] | None = None,
     scope_moved: Callable[[], tuple[str, bool] | None] | None = None,
+    prover: authorize.Prover | None = None,
 ) -> Result:
     """Check and run one osint call, record every query, and keep what it found as candidate facts.
+
+    `prover` holds the run's owner proofs, as run.execute takes it; without one a program's lookup checks its subject's
+    afresh. Knight's own lookups need none.
 
     `pinned` is the root-owned anchor as the caller read it: dispatch.py `execute_many` passes its read for each
     lookup knight run starts. When its admin mode is on (decision B10), the lookup's call_started entry carries
@@ -1396,10 +1666,10 @@ def execute(
     # A lookup for an engagement the scope does not name takes no lease under it either; _execute refuses it.
     if not isinstance(engagement, str) or not paths.safe_id(engagement) or keystore.scope_refusal(engagement, verified_scope):
         return _execute(call, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=via, redirects=redirects, public_key=public_key, call_id=call_id,
-                        pinned=pinned, held=held, at_decoy=at_decoy, scope_moved=scope_moved)
+                        pinned=pinned, held=held, at_decoy=at_decoy, scope_moved=scope_moved, prover=prover)
     with reconcile.lease(engagement, call_id):
         return _execute(call, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=via, redirects=redirects, public_key=public_key, call_id=call_id,
-                        pinned=pinned, held=held, at_decoy=at_decoy, scope_moved=scope_moved)
+                        pinned=pinned, held=held, at_decoy=at_decoy, scope_moved=scope_moved, prover=prover)
 
 
 def _refusal(call: dict[str, Any], call_id: str, result: Result, reasons: list[str], status: str, marks: dict[str, bool], absent: dict[str, str],
@@ -1473,6 +1743,7 @@ def _execute(
     held: Callable[[], bool] | None = None,
     at_decoy: Callable[[], None] | None = None,
     scope_moved: Callable[[], tuple[str, bool] | None] | None = None,
+    prover: authorize.Prover | None = None,
 ) -> Result:
     """Check and run one osint call under the call id `call_id` (execute), record every query, and keep what it found.
 
@@ -1496,6 +1767,7 @@ def _execute(
     on a prefix this machine is on (own_destination), in either family.
     A lookup whose profile names a broker checks its key id against the chain before the source's lock, opens its key
     only after its start entry, and runs through the call's broker (broker.Launch), the one place the key is handed.
+    A program's lookup (asked_row) is judged by its subject's own proof and runs through the call's egress proxy (_door).
     """
     call = _check_call(call)
     mismatch = keystore.scope_refusal(call["engagement"], verified_scope)
@@ -1555,12 +1827,12 @@ def _execute(
         return refuse([WITHHELD_REASON], cls=failure.TARGET_CAUSED)
     verified_scope = audit.apply_halt(verified_scope)
     try:
-        halted_status = stopped_by(chain(call["engagement"]), call["run_id"], call["tool"], call["engagement"])
+        halted_status = stopped_by(chain(call["engagement"]), call["run_id"], asked_as(call), call["engagement"])
     except audit.LockTimeout as exc:
         # Knight's own lock, so never counted; the query entry is written if the lock is free by then.
         return refuse([str(exc)], "failed", cls=exc.failure_class)
     if halted_status is not None:
-        return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"], cls=failure.TOOL, source_stopped=True)
+        return refuse([f"source {asked_as(call)} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"], cls=failure.TOOL, source_stopped=True)
     # The bundled Public Suffix List and RDAP bootstrap files are Knight's own: one it cannot read refuses the query as
     # infra_fatal, recorded and never counted at renewal, where an older Knight let it escape the lane unrecorded.
     suffixes_read = False
@@ -1576,11 +1848,11 @@ def _execute(
         # and code (run.CATALOG_REFUSED), so nothing read from it reaches the chain; a tool that is no osint source
         # keeps its fixed reason.
         try:
-            src = source(call["tool"])
+            src = asked_row(call)
         except (tools.CatalogError, *run.CATALOG_UNREAD):
             return refuse([run.CATALOG_REFUSED_REASON], cls=failure.POLICY, code=run.CATALOG_REFUSED)
-        except OsintError:
-            raise OsintError("the call names no osint source in the catalog") from None
+        except OsintError as exc:
+            raise exc if isinstance(exc, SubjectError) else OsintError(NO_SERVICE if SERVICE in call else "the call names no osint source in the catalog") from None
         # The parser that reads the replies, named by that map: a source with no registered osint parser, or one its
         # profile does not name, is refused before the gate and the fetch, so nothing is sent for replies no parser
         # would read. Knight's own catalog and profile, so never counted.
@@ -1596,20 +1868,26 @@ def _execute(
             return refuse([ONE_ADDRESS], cls=failure.INFRA_FATAL)
         if call["tool"] in IPV4_ONLY_SOURCES and ":" in call["subject"]:
             return refuse([IPV4_ONLY], cls=failure.INFRA_FATAL)
+        if src.get("key") == "required" and src["questions"]:
+            return refuse([KEY_WANTED], cls=failure.INFRA_FATAL)
         if src.get("offline"):
             raise OsintError(f"{call['tool']} is an offline source, and no offline source is built yet")
         call["destination"], url = destination(call["tool"], src, kind, call["subject"], verified_scope, via)
         # The gate judges the call on the port the guard opens, which the catalog names for the source.
-        call |= profile.egress_fields(LANE, call["tool"], None, {})
-        if call.get("egress_port") != EGRESS_PORT:
+        call |= {"egress_port": src["egress_port"]} if src.get("program") else profile.egress_fields(LANE, call["tool"], None, {})
+        if call.get("egress_port") != EGRESS_PORT and not src.get("program"):
             raise OsintError(f"the catalog gives {call['tool']} no egress_port of {EGRESS_PORT}, the one port the osint guard opens")
     except OSError as exc:
         return refuse([f"cannot read a file Knight bundles: {exc}"], cls=failure.INFRA_FATAL)
     except (OsintError, authorize.AuthorizationError, ValueError) as exc:
         return refuse([str(exc)], cls=failure.POLICY if suffixes_read else failure.INFRA_FATAL)
+    try:
+        judged_by = _judged_scope(call, src, verified_scope, prover, public_key)
+    except (audit.AuditError, authorize.AuthorizationError, UnicodeDecodeError) as exc:
+        return refuse([f"the subject's owner could not be checked, so nobody is asked: {exc}"], "failed", cls=failure.of_error(exc, failure.POLICY))
     # A lookup bound to this thread (observe.bind, knightd's pump) is named in its qualify stage, its opa eval in flight.
     with observe.stage("qualify"), observe.in_flight("opa eval"):
-        verdict = gate.ask(call, verified_scope)
+        verdict = gate.ask(call, judged_by)
     if not verdict.allow:
         return refuse_gate(verdict)
     # A run paused or a lane stopped since this call was handed over: nothing resolved, no wait, nothing sent.
@@ -1623,7 +1901,7 @@ def _execute(
     except OsintError as exc:
         return refuse([str(exc)], "failed", cls=failure.INFRA_TRANSIENT)
     with observe.stage("qualify"), observe.in_flight("opa eval"):
-        verdict = gate.ask(call, verified_scope)
+        verdict = gate.ask(call, judged_by)
     if not verdict.allow:
         # A destination address the gate refuses is the kind of refusal a poisoned answer causes, so the dispatcher counts it.
         return refuse_gate(verdict)
@@ -1650,7 +1928,7 @@ def _execute(
     try:
         # The backend names its daemon once for the lookup, so its image, guard, broker and fetcher all reach that one.
         box = container.backend()
-        prof = profile.load(LANE, call["tool"])
+        prof = _held_to_its_road(call, src, profile.load(LANE, call["tool"]))
     except (daemons.DaemonError, profile.ProfileError, images.ImageError, guard.GuardError) as exc:
         return unready(exc)
     if prof.broker is not None:
@@ -1703,6 +1981,7 @@ def _execute(
             "resolved_ip": call["destination_address"],
             # The fetcher of a brokered lookup asks the call's broker on loopback, at the broker module's one address.
             **({profile.BROKER_SLOT: brokers.URL} if prof.broker is not None else {}),
+            **({profile.SERVICE_SLOT: src["word"], **run.PROXY_SLOTS} if prof.proxy is not None else {}),
         })
         with observe.stage("prepare"), images.builds_until(credential.window_end(verified_scope)):
             image = box.image(prof, call["engagement"])
@@ -1712,6 +1991,7 @@ def _execute(
             holder_image = box.holder_image(call["engagement"])
             if prof.broker is not None:
                 broker_image = _broker_image(box, call["engagement"])
+            proxy_image = run.proxy_image(box, call["engagement"], None) if prof.proxy is not None else ""
         # After the images and before the rate wait, as run.execute asks it before its claim: a daemon that is not
         # there costs no wait, and every query from here on names the one that runs the fetcher.
         ident = box.identity()
@@ -1751,11 +2031,12 @@ def _execute(
         return refuse([f"the audit chain cannot take the tool set, so no lookup runs: {exc}"], "failed", cls=failure.of_error(exc, failure.POLICY))
 
     marks: dict[str, bool] = {}
+    it = "program" if src.get("program") else "fetch"  # what runs, in the reasons below
 
     def stopped(guard_up: bool) -> str | None:
         # Asked just before the guard starts and again once it is up, in one order: the halt, the run, the lane.
         if audit.halted(call["engagement"]):
-            return "engagement halted by kill switch before the fetch started"
+            return f"engagement halted by kill switch before the {it} started"
         stop = run_or_lane()
         if stop is None:
             return None
@@ -1766,7 +2047,7 @@ def _execute(
     # From reading the chain for the rate to recording the reply, one holder per source, across processes.
     with contextlib.ExitStack() as holding:
         try:
-            lock = holding.enter_context(source_lock(call["tool"], src))
+            lock = holding.enter_context(source_lock(asked_as(call), src))
         except audit.LockTimeout as exc:
             # Nothing was read for the rate and nothing sent: Knight's own lock, so the refusal is never counted.
             return refuse([str(exc)], "failed", cls=exc.failure_class)
@@ -1774,9 +2055,9 @@ def _execute(
             entries = chain(call["engagement"])
         except audit.LockTimeout as exc:
             return refuse([str(exc)], "failed", cls=exc.failure_class)
-        halted_status = stopped_by(entries, call["run_id"], call["tool"], call["engagement"])
+        halted_status = stopped_by(entries, call["run_id"], asked_as(call), call["engagement"])
         if halted_status is not None:
-            return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"], cls=failure.TOOL, source_stopped=True)
+            return refuse([f"source {asked_as(call)} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"], cls=failure.TOOL, source_stopped=True)
         if prof.broker is not None:
             # Read again under the lock, so a lookup of the same key that took it first and spent the budget is counted.
             spent = budget_refusal(entries, call["tool"], call["key_id"], prof.broker, now())
@@ -1785,7 +2066,7 @@ def _execute(
                 return refuse([spent], cls=failure.OPERATOR, code=KEY_BUDGET_SPENT)
         # The longer of two waits: from this engagement's last query, and from the last send by any engagement.
         at = now()
-        wait = wait_needed(entries, call["tool"], interval, at)
+        wait = wait_needed(entries, asked_as(call), interval, at)
         last = lock.last_sent(at.timestamp())
         if last is not None:
             wait = max(wait, interval - (at.timestamp() - last))
@@ -1825,7 +2106,7 @@ def _execute(
         try:
             with observe.stage("commit"), observe.in_flight("chain lock wait"):
                 started = audit.append(call["engagement"], audit.CALL_STARTED, {
-                    "call_id": call_id, "run_id": call["run_id"], "lane": LANE, "tool": call["tool"], "plan": None, "daemon": call["daemon"],
+                    "call_id": call_id, "run_id": call["run_id"], "lane": LANE, "tool": call["tool"], "plan": None, "daemon": call["daemon"], **({SERVICE: call[SERVICE]} if SERVICE in call else {}),
                     "address": call["destination_address"], "deadline": hard.strftime(commit.DEADLINE_FORMAT),
                     # Only under admin mode, so every other start keeps its shape (commit.py entry_data).
                     **({"anchor_admin": True, "anchor_sha256": pinned.sha256} if pinned is not None and pinned.admin else {}),
@@ -1840,11 +2121,11 @@ def _execute(
                 return refuse(unanswered, cls=failure.POLICY, run_stopped=True)
             raise
         call["start_entry"] = started["seq"]
-        # One construction site for every source and every redirect hop, so each guard opens 443 and nothing else. The
+        # One construction site for every source and every redirect hop: each guard opens the port the gate passed alone. The
         # guard drops all traffic and exits commit.GUARD_GRACE_SECONDS after the hard deadline, never past the window end.
         until = commit.guard_until(hard, window_end)
         isolation = container.Isolation(
-            guard.EGRESS_NETWORK, call["run_id"], call["engagement"], LANE, allowed=call["destination_address"], port=EGRESS_PORT, guard_image=guard_image,
+            guard.EGRESS_NETWORK, call["run_id"], call["engagement"], LANE, allowed=call["destination_address"], port=call["egress_port"], guard_image=guard_image,
             call_id=call_id, attempt=ATTEMPT, deadline=hard, until=until, holder_image=holder_image,
         )
         launch = None
@@ -1865,6 +2146,13 @@ def _execute(
                 key[:] = bytes(len(key))
                 return refuse([str(exc)], cls=failure.INFRA_FATAL)
             eventlog.emit("key_opened", engagement=call["engagement"], call_id=call_id, source=call["tool"], key_id=key_id)
+        door = None
+        if prof.proxy is not None:
+            try:
+                door = _door(call, call_id, prof, src, until, interval, proxy_image)
+            except (egress.EgressError, egress.ProxyError, audit.AuditError, UnicodeDecodeError) as exc:
+                return refuse([f"the lookup's egress proxy could not be made, so nothing was asked: {exc}"], cls=failure.of_error(exc, failure.INFRA_FATAL))
+            holding.callback(door.issued.leaf.zero)
         try:
             # No fetch runs past its hard deadline, as run.execute caps a tool: box.run cuts the profile's timeout to the
             # seconds left before it, measured once the guard is up, and starts no fetch once it has passed. The
@@ -1879,26 +2167,14 @@ def _execute(
 
             outcome = box.run(
                 prof, argv, image, isolation, name=f"knight-{call_id}-{ATTEMPT}", timeout=prof.timeout_seconds, stopped=stopped,
-                ran=ran, deadline=hard, clock=now, broker=launch,
+                ran=ran, deadline=hard, clock=now, broker=launch, **({} if door is None else {"egress": door}),
             )
         except (guard.GuardError, daemons.DaemonError) as exc:
             # A guard that failed to start and may still stand keeps the start open, named (guard.left_of).
             return refuse([guard.words_with_left(exc)], "failed", cls=failure.INFRA_TRANSIENT, **({"unstopped": True} if guard.left_of(exc) else {}))
-        except brokers.BrokerError as exc:
-            # The broker did not say it was ready, so no fetcher started and nothing was sent; its text names the key id
-            # alone, and its key was zeroed. A broker whose kill its daemon did not confirm may still run holding the
-            # key, and when the daemon did not confirm the guard gone its text says so too (BrokerError.left); either
-            # way its query keeps the start open (audit.open_starts) for a halt or knight reconcile to find.
-            gone = {"unstopped": True} if exc.left is not None else {}
-            # A halt or a lane stop in its ready wait kills the broker; a kill the daemon did not confirm lets this error
-            # through, filed as that stop all the same and naming the kill: the kill switch reads halted, a lane stop
-            # refused, as before the fetch. Only a fetch a lane stop killed as it ran reads halted.
-            killed = lane_stopped() if lane_stopped else None
-            if audit.halted(call["engagement"]):
-                return refuse([f"the engagement was halted while the call's broker started, so no fetch ran: {exc}"], "halted", cls=failure.POLICY, **gone)
-            if killed:
-                return refuse([f"{killed}; the call's broker was killed before it was ready, so no fetch ran: {exc}"], cls=failure.DECOY, lane_stopped=True, **gone)
-            return refuse([f"the call's broker did not start, so no fetch ran: {exc}"], "failed", cls=failure.INFRA_TRANSIENT, **gone)
+        except (brokers.BrokerError, egress.ProxyError) as exc:
+            said, status, cls, gone = _not_ready(exc, call["engagement"], lane_stopped() if lane_stopped else None)
+            return refuse([said], status, cls=cls, **gone)
         except container.RunError as exc:
             # The container ran, so questions may have gone out: recorded as sent, so the rate holds for the next call.
             # A fetch whose only failure was its guard's removal finished; one whose kill or guard removal its daemon
@@ -1917,20 +2193,22 @@ def _execute(
             if exc.window_cut and window_bound:
                 # The fetch ran into the window end and was killed there: the window stopped it, as a halt would. A cut
                 # at a hard deadline before the window end is the fetcher's own timeout, as the profile's would be.
-                said = f"the engagement window ended at {verified_scope['window']['end']} while the fetch ran: {exc}"
+                said = f"the engagement window ended at {verified_scope['window']['end']} while the {it} ran: {exc}"
+                before = _asked_before(call, verified_scope, exc.egress, door.spec, result, said, failure.POLICY, call_id=call_id, **unstopped) if door is not None else 0
                 _query(call, call_id=call_id, sent=bool(fetched), status="halted", reasons=[said], cause=credential.WINDOW_CLOSED, **unstopped, **reported, failure_class=failure.POLICY)
-                result.status, result.reasons, result.queries, result.failure_class = "halted", [said], 1, failure.POLICY
+                result.status, result.reasons, result.queries, result.failure_class = "halted", [said], before + 1, failure.POLICY
                 return result
             if not fetched:
-                said = f"no fetch ran: {exc}"
+                said = f"no {it} ran: {exc}"
             elif isinstance(exc.__cause__, guard.GuardError):
-                said = f"the fetch ran, but {exc}"
+                said = f"the {it} ran, but {exc}"
             else:
-                said = f"the fetch was cut off: {exc}"
+                said = f"the {it} was cut off: {exc}"
             # Cut off at its timeout is the fetcher's own failure, as a tool's is; anything else is the guard or the daemon.
             cls = failure.TOOL if isinstance(exc.__cause__, subprocess.TimeoutExpired) else failure.INFRA_TRANSIENT
+            before = _asked_before(call, verified_scope, exc.egress, door.spec, result, said, cls, call_id=call_id, **unstopped) if door is not None else 0
             _query(call, call_id=call_id, sent=bool(fetched), status="failed", reasons=[said], **unstopped, **reported, failure_class=cls)
-            result.status, result.reasons, result.queries, result.failure_class = "failed", [str(exc)], 1, cls
+            result.status, result.reasons, result.queries, result.failure_class = "failed", [str(exc)], before + 1, cls
             return result
         if prof.broker is not None:
             # Every query written from here on says what the call's broker reported, or that its report was lost.
@@ -1940,11 +2218,11 @@ def _execute(
             # The guard came up after a hard deadline before the window end, which only a wall clock that jumped (a sleep
             # of the host) or a guard that took longer than the fetcher's whole timeout can do: Knight's own timing, so
             # nothing was sent and the lookup can be run again.
-            said = f"the call's hard deadline {hard.strftime(commit.DEADLINE_FORMAT)} passed before its fetch started"
+            said = f"the call's hard deadline {hard.strftime(commit.DEADLINE_FORMAT)} passed before its {it} started"
             return refuse([said], cls=failure.INFRA_TRANSIENT, unstopped=outcome.unstopped)
         if outcome.closed:
             # The guard came up after the window ended, so the fetch never started and nothing was sent.
-            said = f"the engagement window ended at {verified_scope['window']['end']} before the fetch started"
+            said = f"the engagement window ended at {verified_scope['window']['end']} before the {it} started"
             _query(call, call_id=call_id, sent=False, status="halted", reasons=[said], cause=credential.WINDOW_CLOSED, **({"unstopped": True} if outcome.unstopped else {}), **reported, failure_class=failure.POLICY)
             result.status, result.reasons, result.failure_class = "halted", [said], failure.POLICY
             return result
@@ -1972,14 +2250,14 @@ def _execute(
             detail = run._unreadable_detail(memory)
             judged = (reason, failure.INFRA_TRANSIENT, reason + (f" ({'; '.join(detail)})" if detail else ""))
         with observe.stage("collect"):
-            recorded = _record(call, verified_scope, outcome.proc, result, judged=judged[:2] if judged is not None else None, call_id=call_id, **after)
+            recorded = _record(call, verified_scope, outcome.proc, result, judged=judged[:2] if judged is not None else None, door=(outcome.egress, door.spec) if door is not None else None, call_id=call_id, **after)
     # A halt or a lane stop kills the lane's containers, this fetcher's among them. What it wrote before it died is
     # recorded as queries and never kept as facts, as run.execute stores a killed tool's output and parses none of it.
     # When its memory record named a kill or could not be read, _record wrote those queries failed, so none reads done.
     killed = lane_stopped() if lane_stopped else None
     if audit.halted(call["engagement"]) or killed:
         result.status, result.failure_class = "halted", failure.DECOY if killed else failure.POLICY
-        result.reasons = [f"{killed}; this call's container was killed" if killed else "the engagement was halted while the fetch ran; its container was killed"]
+        result.reasons = [f"{killed}; this call's container was killed" if killed else f"the engagement was halted while the {it} ran; its container was killed"]
         return result
     # Then the memory verdict, as run.execute judges a tool's: a fetcher whose child the memory limit killed can still
     # exit 0 with well-formed replies, so a killed verdict fails the lookup whatever it exited, as the tool's (the class
@@ -2018,28 +2296,31 @@ def _execute(
             _query(again, call_id=call_id, sent=False, status="refused", reasons=[run.HELD_BEFORE_COMMIT], failure_class=failure.OPERATOR)
             hop.held_back, hop.queries = False, 1
         return hop
-    return _keep_facts(call, verified_scope, envs, hashes, kind, selectors, result, parser, call_id=call_id, **after)
+    printed = None if outcome.egress is None else (outcome.proc.stdout[: container.MAX_OUTPUT], _program_short(outcome.egress, envs, outcome.proc, call[SERVICE], src["word"]))
+    return _keep_facts(call, verified_scope, envs, hashes, kind, selectors, result, parser, printed=printed, call_id=call_id, **after)
 
 
-def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Result, judged: tuple[str, str] | None = None, **after: Any) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None:
+def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Result, judged: tuple[str, str] | None = None, door: tuple[egress.Report | None, egress.Spec] | None = None, **after: Any) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None:
     """Record every question the fetcher reports, and stop the source on a 403 or 429. None when nothing usable came back.
 
     `judged` is the reason and the failure class _execute read from the fetcher's memory record, when it named a kill
     or could not be read: each reply's query is then written failed with that reason first and that class, and keeps
     its hash and its kept raw body as a clean fetch's does. `after` is written into every query recorded here: the
     lookup's `call_id`, `unstopped` and `cleanup` for a fetch whose guard's removal was not confirmed, and a brokered
-    lookup's broker counts (broker_counts).
+    lookup's broker counts (broker_counts). `door` is what a program's egress proxy reported and was told: the questions of
+    such a lookup are read from it (door_envelopes) and never from what the program printed.
     """
     engagement = call["engagement"]
     block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
     try:
-        envs = envelopes(proc.stdout[: container.MAX_OUTPUT])
+        envs = envelopes(proc.stdout[: container.MAX_OUTPUT]) if door is None else door_envelopes(*door)
     except parse.ParseError as exc:
-        _query(call, sent=True, status="failed", reasons=[f"the fetcher's output was refused: {exc}"], failure_class=failure.TOOL, **after)
+        what = "the fetcher's output" if door is None else "the egress proxy's report"
+        _query(call, sent=True, status="failed", reasons=[f"{what} was refused: {exc}"], failure_class=failure.TOOL, **after)
         result.status, result.reasons, result.queries, result.failure_class = "failed", [str(exc)], 1, failure.TOOL
         return None
     if not envs:
-        why = f"the fetcher exited with {proc.returncode} and asked nothing"
+        why = f"the fetcher exited with {proc.returncode} and asked nothing" if door is None or door[0] is None else str(door_short(door[0]))
         _query(call, status="failed", reasons=[why], failure_class=failure.TOOL, **after)
         result.status, result.reasons, result.queries, result.failure_class = "failed", [why], 1, failure.TOOL
         return None
@@ -2047,7 +2328,7 @@ def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Resu
     stop = next((env["status"] for env in envs if env["status"] in STOP_STATUSES), None)
     if stop is not None:
         # The stop first: each entry below can fail, and the one that says the source is stopped comes last.
-        _STOPPED_HERE.setdefault((str(audit.chain_path(engagement)), call["run_id"], call["tool"]), stop)
+        _STOPPED_HERE.setdefault((str(audit.chain_path(engagement)), call["run_id"], asked_as(call)), stop)
     for env in envs:
         body = env["body"]
         digest = hashlib.sha256(body).hexdigest() if body is not None else None
@@ -2057,6 +2338,9 @@ def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Resu
         setup = SETUP_STATUSES.get(call["tool"], {}).get(env["status"]) if not env["skipped"] and not env["error"] else None
         if env["skipped"]:
             status, reasons, coded["reason_code"] = "skipped", ["the fetcher skipped the question"], FETCH_SKIPPED
+        elif env["error"] and door is not None:
+            # The harness's own words (door_envelopes), which hold nothing a service wrote.
+            status, reasons = "failed", [env["error"]]
         elif env["error"]:
             # A reply cut off at its deadline keeps its status line and the bytes that arrived.
             status, reasons, coded["reason_code"] = "failed", ["the fetcher reported an error"], FETCH_ERROR
@@ -2081,7 +2365,7 @@ def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Resu
         hashes[env["question"]] = {"response_sha256": digest, "audit_seq": entry["seq"]}
     result.queries = len(envs)
     if stop is not None:
-        audit.append(engagement, STOPPED, {"run_id": call["run_id"], "source": call["tool"], "http_status": stop})
+        audit.append(engagement, STOPPED, {"run_id": call["run_id"], **_asker(call), "http_status": stop})
         result.stopped = stop
     return envs, hashes
 
@@ -2091,12 +2375,15 @@ def _transient(tool: str, status: Any) -> bool:
     return tool in TRANSIENT_SOURCES and type(status) is int and (status == 429 or 500 <= status <= 599)
 
 
-def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str, Any]], hashes: dict[str, dict[str, Any]], kind: str, selectors: list[str], result: Result, parser: str, **after: Any) -> Result:
+def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str, Any]], hashes: dict[str, dict[str, Any]], kind: str, selectors: list[str], result: Result, parser: str, printed: tuple[bytes, str | None] | None = None, **after: Any) -> Result:
     """Parse the replies with `parser`, the name _execute read from the catalog before the fetch, check the facts
     against its declaration and keep them in a sealed record that names it.
 
     `after` is what _record wrote into every query of the fetch, the lookup's `call_id` among it; a parse the bound
-    refused writes it into its own query too."""
+    refused writes it into its own query too. `printed` is what a program wrote on its standard output, which its parser
+    reads in place of the replies, and why its names are not all the service holds, or None (_program_short; what the names
+    themselves show joins it here, _names_short): such a lookup keeps the names
+    it has and fails, in the record, in one more query and in its result, so a list cut short never reads as a whole one."""
     engagement = call["engagement"]
     block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
     if not any(e["status"] == 200 and e["body"] is not None for e in envs):
@@ -2114,7 +2401,8 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
     red = osint_parse.Redactor(token_key(engagement), block.get("personal_data", "redact"))
     try:
         started = time.monotonic()
-        parsed = _facts(parser, envs, call["subject"], kind, selectors, red, _listed_names(scope))
+        read = envs if printed is None else [{"question": call["tool"], "status": 200, "body": printed[0]}]
+        parsed = _facts(parser, read, call["subject"], kind, selectors, red, _listed_names(scope))
         # How long the bounded parse took, its fork, wait and reap included, in whole milliseconds.
         # The query entries are already in the chain, so the time goes in the facts entry written below.
         parse_ms = round((time.monotonic() - started) * 1000)
@@ -2142,14 +2430,15 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         _query(call, status="failed", reasons=[PARSE_BOUND], reason_code=exc.code, failure_class=failure.INFRA_FATAL, **after)
         result.queries += 1
         return result
+    short = None if printed is None else printed[1] or _names_short(parsed["counts"], envs)
     facts = []
     for fact in parsed["facts"]:
         question = fact.pop("question", None)
-        asked = [question] if question else ([q for q in hashes if hashes[q]["response_sha256"]] if call["tool"] == "mail_posture" else [envs[0]["question"]])
+        asked = [question] if question else ([q for q in hashes if hashes[q]["response_sha256"]] if call["tool"] == "mail_posture" or printed is not None else [envs[0]["question"]])
         # Names and address ranges are candidates: found, never targets until the scope lists them and is signed again.
         fact["candidate"] = fact["kind"] in ("name", "address_range")
         fact["provenance"] = {
-            "source": call["tool"],
+            **_asker(call),
             "subject_kind": kind,
             "subject": call["subject"],
             "destination": call["destination"],
@@ -2161,7 +2450,9 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         "time": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         "engagement": engagement,
         "run_id": call["run_id"],
-        "source": call["tool"],
+        "source": asked_as(call),
+        "program": call["tool"],
+        "not_whole": short,
         # The parser _facts ran on the reply; the facts entry covers it through the record's hash.
         "parser": parser,
         "subject_kind": kind,
@@ -2174,12 +2465,16 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         "counts": parsed["counts"],
         "people": people,
     }
+    # Only a program's record says who asked, and only a list that was cut short says why.
+    for key, said in (("program", SERVICE in call), ("not_whole", bool(short))):
+        if not said:
+            del record[key]
     raw = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode()
     # The record is stored once, sealed; evidence_sha256 names that same record (records.Reader.vouched_osint checks it).
     path, record_sha256 = record_store.write_osint_record(engagement, f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}-{call['tool']}.json", raw)
     candidates = sum(f["candidate"] for f in facts)
     audit.append(engagement, FACTS, {
-        "run_id": call["run_id"], "source": call["tool"], "subject_kind": kind, "subject": call["subject"],
+        "run_id": call["run_id"], **_asker(call), "subject_kind": kind, "subject": call["subject"],
         "record": path.name, "record_sha256": record_sha256, "evidence_sha256": record_sha256,
         "facts": len(facts), "candidates": candidates, "people": sum(people["people_by_category"].values()),
         "parse_ms": parse_ms,
@@ -2188,6 +2483,10 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
     result.status = "failed" if failed and not facts else "done"
     result.reasons = [f"{e['question']}: {e['skipped'] or e['error'] or ('HTTP ' + str(e['status']))}" for e in failed]
     result.facts, result.candidates, result.people, result.record = len(facts), candidates, sum(people["people_by_category"].values()), path
+    if short:
+        said = f"{short}, so the list of {asked_as(call)} was not read whole; the names read before that are kept: {len(facts)}"
+        _query(call, status="failed", reasons=[said], failure_class=failure.TOOL, **after)
+        result.status, result.reasons, result.failure_class, result.queries = "failed", [said], failure.TOOL, result.queries + 1
     return result
 
 
@@ -2511,10 +2810,13 @@ def records(engagement: str) -> list[dict[str, Any]]:
 
 
 def summary(engagement: str) -> dict[str, Any]:
-    """Candidates merged by kind and value with every source that found them, the other facts, and people counts."""
+    """Candidates merged by kind and value with every source that found them, the other facts, people counts, and each
+    program's list that was not read whole, so nobody takes its names for all there are."""
     merged: dict[tuple[str, str], dict[str, Any]] = {}
-    facts, people = [], 0
+    facts, people, not_whole = [], 0, []
     for rec in records(engagement):
+        if rec.get("not_whole"):
+            not_whole.append({"source": rec["source"], "program": rec.get("program"), "subject": rec["subject"], "why": rec["not_whole"], "record": rec["seq"]})
         people += sum((rec.get("people") or {}).get("people_by_category", {}).values())
         for f in rec.get("facts") or []:
             if f.get("candidate") is not True:
@@ -2526,7 +2828,7 @@ def summary(engagement: str) -> dict[str, Any]:
     candidates = [merged[k] for k in sorted(merged)]
     for c in candidates:
         c.pop("provenance", None)
-    return {"candidates": candidates, "facts": facts, "people": people}
+    return {"candidates": candidates, "facts": facts, "people": people, "not_whole": not_whole}
 
 
 def queries(engagement: str) -> list[dict[str, Any]]:

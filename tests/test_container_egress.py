@@ -202,7 +202,7 @@ def test_the_proxys_user_and_codes_are_its_images_and_its_programs():
     source = (ROOT / "sandbox/egress" / "serve.py").read_text()
     for code in (*egress.REFUSAL_CODES, *egress.ERROR_CODES):
         assert f'"{code}"' in source, code
-    assert len(set(egress.REFUSAL_CODES)) == 17 and len(set(egress.ERROR_CODES)) == 10
+    assert len(set(egress.REFUSAL_CODES)) == 19 and len(set(egress.ERROR_CODES)) == 10
 
 
 # --- the order: guard, commit, proxy, tool; the proxy closed before the guard ---------------------------------------
@@ -1191,7 +1191,7 @@ def held_reader_reuse(tmp_path, monkeypatch, module, make) -> None:
 def test_the_proxys_readers_own_their_pipes_and_never_read_a_number_a_new_pipe_took(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    held_reader_reuse(tmp_path, monkeypatch, egress, lambda proc: egress.Handle(proc, "held-egress", daemons.lanes(), SimpleNamespace(host="h")))
+    held_reader_reuse(tmp_path, monkeypatch, egress, lambda proc: egress.Handle(proc, "held-egress", daemons.lanes(), SimpleNamespace(host="h", forms=())))
 
 
 def test_the_brokers_readers_own_their_pipes_and_never_read_a_number_a_new_pipe_took(tmp_path, monkeypatch):
@@ -1215,7 +1215,7 @@ def test_a_handle_whose_reader_cannot_start_stops_the_other_and_kills_its_proces
     # The kill's answer is kept; here the daemon does not confirm it, so the error says what may run.
     monkeypatch.setattr(mod, "_kill", lambda daemon, name: killed.append(name) or "docker kill did not finish in 10 seconds")
     proc = subprocess.Popen(["/bin/sh", "-c", "exec sleep 30"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-    spec = SimpleNamespace(host="h", key_id="k", max_requests=1)
+    spec = SimpleNamespace(host="h", key_id="k", max_requests=1, forms=())
     handle = egress.Handle(proc, "late-egress", daemons.lanes(), spec) if module == "egress" else kbroker.Handle(proc, "late-broker", daemons.lanes(), spec)
     calls = _second_start_fails(monkeypatch)
     error = egress.ProxyError if module == "egress" else kbroker.BrokerError

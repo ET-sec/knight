@@ -2679,6 +2679,14 @@ owner_reason := concat("; ", sort(reasons)) if {
 	count(reasons) > 0
 } else := "Knight has not checked it"
 
+subject_reason := r if {
+	r := proof_for(input.subject).reason
+	is_string(r)
+} else := class_reason(canonical(input.subject), p) if {
+	p := proof_for(input.subject)
+	proof_holds_for(input.subject, p)
+} else := "Knight has not checked it"
+
 # Why a proof that holds does not open this call's class, naming the strength
 # and the class. Only asked when owner_proven or address_owner_ok failed, so a
 # proof that opens the class gives no reason here.
@@ -3793,6 +3801,22 @@ osint_sound if {
 	osint.third_party_lookups in {"allowed", "offline_only"}
 	osint.personal_data in {"redact", "drop"}
 	is_boolean(object.get(osint, "keep_raw", false))
+	may_hear_sound
+}
+
+# The outside services a program of another maker may ask, each a row of that program's catalog entry by its name, with the
+# SHA-256 of the row as the signer read it. Missing or empty lets no program ask anybody. Knight's own lookups are listed
+# under sources and never here.
+may_hear := object.get(osint, "may_hear", [])
+
+may_hear_sound if {
+	is_array(may_hear)
+	every e in may_hear {
+		is_object(e)
+		object.keys(e) == {"service", "row_sha256"}
+		is_string(e.service)
+		is_string(e.row_sha256)
+	}
 }
 
 osint_listed(key) := l if {
@@ -3897,11 +3921,70 @@ osint_name(t) := regex.replace(canonical(trim_space(t)), `^as0+([0-9])`, "as$1")
 # endpoints, and whether it works offline from data bundled with Knight.
 osint_source := object.get(tools[input.tool], "osint", {})
 
-osint_offline if osint_source.offline == true
+osint_offline if {
+	osint_source.offline == true
+	not osint_program
+}
 
-osint_endpoints := {canonical(e) | some e in object.get(osint_source, "endpoints", []); is_string(e)}
+osint_endpoints := {canonical(e) | some e in object.get(osint_source, "endpoints", []); is_string(e)} if not osint_program
+
+# A program goes to the hosts of the one service its call names, and to no host of its own.
+osint_endpoints := {canonical(h) | some h in object.get(service_row, "hosts", []); is_string(h)} if osint_program
+
+# A program of another maker (the catalog's osint map says program: true). It can ask many services, so each call names one,
+# and that service must be a row of the program's own entry, listed in the signed scope with the hash of that very row.
+# The gate works the hash out itself, from the table it judges by, so an update that changes who hears what is asked anew.
+osint_program if osint_source.program == true
+
+service_row := object.get(osint_source, ["services", input.service], {}) if is_string(input.service)
+
+osint_service_ok if {
+	service_row.listed == "may"
+	service_signed
+	osint_owner_ok
+	letter_authority_ok
+}
+
+# In letter mode a program asks about a domain only while its owner's proof for that very name holds, and opens recon: a
+# program tells the name to services of many kinds, and the owner's record binds which (authorize.summary). The proof is
+# the one the harness wrote for the subject; a name with none is refused, whether or not it is a target. The program also
+# waits for the call back that confirms the letter (letter_authority_ok), as every call against a target does: a name once
+# told cannot be taken back. Knight's own lookups ask for neither (decision 0018, point 6).
+osint_owner_ok if auth.mode != "letter"
+
+osint_owner_ok if entry_proven(input.subject)
+
+# Exactly one entry names the service, and it holds the hash of the row as it stands.
+service_named if {
+	some e in may_hear
+	e.service == input.service
+}
+
+service_signed if [e.row_sha256 | some e in may_hear; e.service == input.service] == [crypto.sha256(json.marshal(service_row))]
+
+# 443, or 80 for a row that says clear text and so was read as clear text by the signer.
+service_port_ok if {
+	service_row.port == 443
+	service_row.clear_text == false
+	input.egress_port == 443
+}
+
+service_port_ok if {
+	service_row.port == 80
+	service_row.clear_text == true
+	input.egress_port == 80
+}
 
 osint_source_ok if {
+	osint_program
+	osint_service_ok
+	input.subject_kind in object.get(osint_source, "subject_kinds", [])
+	osint_lookups_ok
+}
+
+osint_source_ok if {
+	not osint_program
+	not "service" in object.keys(input)
 	input.tool in osint.sources
 	input.subject_kind in object.get(osint_source, "subject_kinds", [])
 	osint_lookups_ok
@@ -3927,8 +4010,14 @@ osint_port_ok if {
 
 osint_port_ok if {
 	not osint_offline
+	not osint_program
 	object.get(osint_source, "egress_port", null) == 443
 	object.get(input, "egress_port", null) == 443
+}
+
+osint_port_ok if {
+	osint_program
+	service_port_ok
 }
 
 # An offline source reaches nothing, so its call names no destination. Every
@@ -4208,8 +4297,79 @@ deny contains msg if {
 deny contains msg if {
 	osint_call
 	present("tool")
+	not osint_program
 	not input.tool in object.get(osint, "sources", [])
 	msg := sprintf("source %q is not listed under osint.sources in the signed scope", [input.tool])
+}
+
+deny contains msg if {
+	osint_call
+	tools[input.tool]
+	not osint_program
+	"service" in object.keys(input)
+	msg := sprintf("source %q is Knight's own lookup and names no service; remove service", [input.tool])
+}
+
+deny contains msg if {
+	osint_call
+	osint_program
+	not present("service")
+	msg := sprintf("program %q names no service, and one call lets it speak to one: name a row of its services in the catalog", [input.tool])
+}
+
+deny contains msg if {
+	osint_call
+	osint_program
+	present("service")
+	service_row == {}
+	msg := sprintf("service %q is no service of program %q in the catalog", [input.service, input.tool])
+}
+
+deny contains msg if {
+	osint_call
+	osint_program
+	service_row.listed != "may"
+	msg := sprintf("service %q is never asked: %v", [input.service, object.get(service_row, "why", "")])
+}
+
+deny contains msg if {
+	osint_call
+	osint_program
+	is_string(input.subject)
+	not osint_owner_ok
+	msg := sprintf("letter mode lets a program ask about %q only with proof from its owner: %s", [input.subject, subject_reason])
+}
+
+deny contains msg if {
+	osint_call
+	osint_program
+	authority_unconfirmed
+	msg := sprintf("letter mode lets a program ask only once the client confirmed the letter by a call back: %s", [authority_reason])
+}
+
+deny contains msg if {
+	osint_call
+	osint_program
+	service_row != {}
+	not service_named
+	msg := sprintf("service %q may not learn the client's name: osint.may_hear in the signed scope does not list it", [input.service])
+}
+
+deny contains msg if {
+	osint_call
+	osint_program
+	service_named
+	service_row != {}
+	not service_signed
+	msg := sprintf("the row of service %q changed since the scope was signed: look at it again with knight osint services and sign the scope again", [input.service])
+}
+
+deny contains msg if {
+	osint_call
+	osint_program
+	service_row != {}
+	not service_port_ok
+	msg := sprintf("service %q is asked on port %v, and the call carries another", [input.service, object.get(service_row, "port", "missing")])
 }
 
 deny contains msg if {
@@ -4224,6 +4384,7 @@ deny contains msg if {
 	osint_call
 	tools[input.tool]
 	not osint_offline
+	not osint_program
 	osint.third_party_lookups == "offline_only"
 	msg := sprintf("third_party_lookups is offline_only, so source %q, which asks an outside service, is refused", [input.tool])
 }
@@ -4238,8 +4399,25 @@ deny contains msg if {
 
 deny contains msg if {
 	osint_call
+	osint_program
+	osint.third_party_lookups == "offline_only"
+	msg := sprintf("third_party_lookups is offline_only, so program %q, which asks an outside service, is refused", [input.tool])
+}
+
+deny contains msg if {
+	osint_call
+	osint_program
+	service_row != {}
+	present("destination")
+	not canonical(input.destination) in osint_endpoints
+	msg := sprintf("destination %q is not a host of service %q", [input.destination, input.service])
+}
+
+deny contains msg if {
+	osint_call
 	tools[input.tool]
 	not osint_offline
+	not osint_program
 	present("destination")
 	not canonical(input.destination) in osint_endpoints
 	msg := sprintf("destination %q is not an endpoint the catalog lists for source %q", [input.destination, input.tool])
@@ -4278,6 +4456,7 @@ deny contains msg if {
 	osint_call
 	is_object(tools[input.tool].osint)
 	not osint_offline
+	not osint_program
 	object.get(osint_source, "egress_port", null) != 443
 	msg := sprintf("the catalog gives source %q at %q no egress_port of 443, the only port the egress guard opens", [input.tool, object.get(input, "destination", "")])
 }
@@ -4286,6 +4465,7 @@ deny contains msg if {
 	osint_call
 	is_object(tools[input.tool].osint)
 	not osint_offline
+	not osint_program
 	not "egress_port" in object.keys(input)
 	msg := sprintf("source %q at %q is reached on port 443, and the call carries no egress_port for the egress guard", [input.tool, object.get(input, "destination", "")])
 }
@@ -4294,6 +4474,7 @@ deny contains msg if {
 	osint_call
 	is_object(tools[input.tool].osint)
 	not osint_offline
+	not osint_program
 	"egress_port" in object.keys(input)
 	input.egress_port != 443
 	msg := sprintf("source %q at %q is reached on port 443 only, so egress_port %v is refused", [input.tool, object.get(input, "destination", ""), input.egress_port])

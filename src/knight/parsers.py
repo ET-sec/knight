@@ -1277,6 +1277,7 @@ OSINT_FACTS: dict[str, dict[str, dict[str, Field]]] = {
             issuers=_list(_text(), 8),
         ),
     },
+    "subfinder_jsonl_v1": {"name": _fact(found_in=_text(), under_subject=BOOL, wildcard=BOOL)},
     "rdap_json_v1": {
         "registration": _fact(
             status=_list(_text(), len(osint_parse.RDAP_STATUS)),
@@ -1358,6 +1359,7 @@ OSINT_COUNTS: dict[str, dict[str, Field]] = {
         "unparseable",
         flags=("truncated",),
     ),
+    "subfinder_jsonl_v1": _counts("lines", "names", "outside_listed_subjects", "unparseable", flags=("truncated",)),
     "rdap_json_v1": _counts("contacts", "unknown_roles"),
     "mail_posture_v1": _counts("questions", "unanswered", "unparseable"),
     "censys_host_v1": _counts(
@@ -1383,7 +1385,7 @@ OSINT_COUNTS: dict[str, dict[str, Field]] = {
     ),
 }
 
-# The most facts one OSINT call may return: crtsh_json_v1 keeps at most MAX_NAMES names, and the other parsers far fewer.
+# The most facts one OSINT call may return: crtsh_json_v1 and subfinder_jsonl_v1 keep at most MAX_NAMES names, and the other parsers far fewer.
 MAX_FACTS = osint_parse.MAX_NAMES + 100
 
 
@@ -1427,6 +1429,7 @@ _FAMILIES = {
     "invoke_atomic_v1": "atomic_runs",
     "confirm_v1": "confirm",
     "crtsh_json_v1": "crtsh",
+    "subfinder_jsonl_v1": "subfinder",
     "rdap_json_v1": "rdap",
     "mail_posture_v1": "mail_posture",
     "censys_host_v1": "hosts",
@@ -1461,6 +1464,7 @@ _FAMILIES = {
 # one shape, so their `fields` is empty and OSINT_FACTS and OSINT_COUNTS declare what they return.
 _OSINT = (
     osint_parse.crtsh_json_v1,
+    osint_parse.subfinder_jsonl_v1,
     osint_parse.rdap_json_v1,
     osint_parse.mail_posture_v1,
     osint_parse.censys_host_v1,
@@ -1646,7 +1650,7 @@ def facts(
     if not answered:
         return {"facts": [], "counts": {}}
     body = next(iter(answered.values()))
-    if name == "crtsh_json_v1":
+    if name in ("crtsh_json_v1", "subfinder_jsonl_v1"):
         result = entry.function(body, subject, red, under or [subject])
     elif name == "rdap_json_v1":
         result = entry.function(body, subject, kind, red)

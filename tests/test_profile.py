@@ -2707,14 +2707,14 @@ def _proxied(proxy=PROXY_MAP, *, lane: str = "web", slots: bool = False, **extra
     return {k: v for k, v in data.items() if v is not None}
 
 
-@pytest.mark.parametrize("lane", ["scout", "osint"])
-def test_the_opt_in_key_is_refused_on_a_scout_or_osint_profile(lane):
-    with pytest.raises(profile.ProfileError, match=rf"^proxy is a map for the web, identity, ai and mcp lanes only, and this profile is in the {lane} lane$"):
-        profile.validate(_proxied(lane=lane), lane, "replay")
-    # The same map loads in each of the four lanes, so the refusal is the lane's alone.
+def test_the_opt_in_key_is_refused_on_a_scout_profile():
+    with pytest.raises(profile.ProfileError, match=r"^proxy is a map for the web, identity, ai, mcp and osint lanes only, and this profile is in the scout lane$"):
+        profile.validate(_proxied(lane="scout"), "scout", "replay")
+    # The same map loads in each of the four lanes, so the refusal is the lane's alone. An osint profile's own rules for it
+    # are tried in tests/test_osint.py.
     for allowed in ("web", "identity", "ai", "mcp"):
         profile.validate(_proxied(lane=allowed, slots=True), allowed, "replay")
-    assert profile.PROXY_LANES == frozenset({"web", "identity", "ai", "mcp"})
+    assert profile.PROXY_LANES == frozenset({"web", "identity", "ai", "mcp", "osint"})
 
 
 def test_a_profile_with_the_opt_in_key_and_an_added_capability_is_refused_at_load():

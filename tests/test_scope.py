@@ -4466,7 +4466,9 @@ L1_OSINT = {"subjects": {"domains": ["example.test"]}, "sources": ["crtsh"], "th
 L1_FIVE = {
     "resolved": ({"db.test": ["198.51.100.5"], "a.test": ["198.51.100.6", "2001:db8::1"]},
                  "resolved 'a.test' to ['198.51.100.6', '2001:db8::1'], 'db.test' to ['198.51.100.5']"),
-    "osint": (L1_OSINT, "osint subjects {'domains': ['example.test']}, sources ['crtsh'], third_party_lookups 'allowed', personal_data 'redact'"),
+    "osint": (L1_OSINT, "osint subjects {'domains': ['example.test']}, sources ['crtsh'], third_party_lookups 'allowed', personal_data 'redact'"
+              "; no program may ask any outside service; beside the programs, Knight's own lookups ask 'crtsh', and every target name off the lab "
+              "goes to the resolvers knight.toml names"),
     "model_providers": (["anthropic"], "model policy local_only by default, hosted providers 'anthropic'"),
     "model_policy": ("allowlist", "model policy allowlist, hosted providers none"),
     "web_daemon": ("knight-net", "web daemon knight-net"),

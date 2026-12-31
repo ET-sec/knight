@@ -144,7 +144,7 @@ A slice pull request adds its own entry to `merged_slices` at the top of `config
 | `scan_max_days` | 14 | `src/knight/images.py` `SCAN_MAX_DAYS` |
 | `review_every_days` | 180 | `catalog/tools.yaml` `catalog.review_every_days` |
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
-| `policy_tests` | 988 | count of policy_tests |
+| `policy_tests` | 1009 | count of policy_tests |
 | `required_checks` | ten | count of required_ci_jobs |
 | `catalog_tools` | 54 | count of catalog_tools |
 | `catalog_current` | 35 | count of catalog_status:current |
