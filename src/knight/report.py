@@ -199,6 +199,8 @@ a not found (`findings.scout_untold`), which makes no finding,
 a "Not mapped whole" line for each done API map call whose record says the
 cap cut its script or page list (`_map_cut`), with the count of paths found
 and the count handed to the mapper, or that the count was not recorded,
+a "Not named" line for each done naabu call that asked for versions and named
+no service on some open port (`_versions_unnamed`),
 a "Not scanned whole" line for each done ZAP call whose record says its
 passive scan left pages unexamined, whose spider was cut, or whose report was read in part (`_zap_cut`),
 from `knight.report/11` on a "The site refused the crawl" line for each done
@@ -5530,6 +5532,7 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
         lines += _platform_untold(chain, calls)
     lines += _map_cut(chain, calls)
     lines += _zap_cut(chain, calls)
+    lines += _versions_unnamed(chain, calls)
     if renderer not in NO_REFUSED:
         lines += _refused_crawls(chain, calls)
     lines += _list_cut(chain, calls)
@@ -6032,6 +6035,30 @@ def _map_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
             groups.setdefault((*place, whole, said), []).append(c)
     return [_fact(chain.claim("call", _done(group), _call_hashes(group)), key[4], *_where(group[0][1]),
                   f", {_plural(len(group), 'call', 'calls')}: {key[5]}")
+            for key, group in groups.items()]
+
+
+# The TCP ports naabu asks no version question, since a printer there would print it.
+PRINTER_PORTS = range(9100, 9108)
+
+
+def _versions_unnamed(chain: _Chain, calls: list[Ran]) -> list[Line]:
+    """Section 7's lines for each done naabu call that asked for versions and named no service on some open port. naabu's own output reads
+    the same for a port it asked and could not name as for a sweep that asked nothing, so the count stands here, one line a place."""
+    groups: dict[tuple[str, ...], list[Ran]] = {}
+    for c in calls:
+        d, ports = c[1], c[2].get("assets")
+        if d.get("tool") != "naabu" or not (d.get("inputs") or {}).get("versions") or not isinstance(ports, list):
+            continue
+        unnamed = [port for port in ports if isinstance(port, dict) and port.get("service") is None]
+        if unnamed:
+            passed = sum(port.get("protocol") == "tcp" and port.get("port") in PRINTER_PORTS for port in unnamed)
+            said = f"naabu was to ask for versions and named no service on {len(unnamed)} of {_plural(len(ports), 'open port', 'open ports')}"
+            if passed:
+                said += f", {passed} of them among TCP ports 9100 to 9107, which it asks nothing"
+            groups.setdefault((str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")), said + "."), []).append(c)
+    return [_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not named: ", *_where(group[0][1]),
+                  f", {_plural(len(group), 'call', 'calls')}: {key[4]}")
             for key, group in groups.items()]
 
 
