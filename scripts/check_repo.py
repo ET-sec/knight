@@ -8975,6 +8975,9 @@ SHELLS = ("ash", "bash", "busybox", "csh", "dash", "elvish", "fish", "hush", "ks
 # A shell's own name as a file or a package has it: bash, bash-5.2, bash=5.2-1, bash-static, busybox.static, bash.real, ksh93, sh2. A script such as
 # fish.py bears the name and is none. The live probe reads a built image's programs by the same pattern.
 _SHELL_NAME = re.compile(r"(?:%s)(?:[-=].+|[0-9].*|[.](?:[0-9].*|static|real|orig|old|bak|distrib))?" % "|".join(SHELLS))
+# What a package manager is asked to install: a package there may carry its architecture, its release or a version after its name
+# (zsh:amd64, bash/trixie, bash~5), which is no part of a path.
+_INSTALLED = re.compile(r"\b(?:apt|apt-get|aptitude|apk)\s[^;&|]*?\b(?:install|add)\s([^;&|]*)")
 # The program an exec form RUN starts, a shell for one: that runs what is there and lays nothing.
 _EXEC_FORM = re.compile(r"""(\[\s*)"[^"]*"(\s*,\s*"-c")""")
 # A Python library path written by hand, such as /usr/local/lib/python3.12.
@@ -9076,6 +9079,7 @@ def _shells_named(words: str) -> list[str]:
         name = re.split(r"[/:]", word.rstrip("/"))[-1].lower()
         if _SHELL_NAME.fullmatch(name) or (name.strip("*") and any(c in name for c in "*?[") and any(fnmatch.fnmatchcase(s, name) for s in SHELLS)):
             said.append(word)
+    said += [word for asked in _INSTALLED.findall(as_read) for word in asked.split() if _SHELL_NAME.fullmatch(re.split("[:/~]", word.lower())[0])]
     return list(dict.fromkeys(said))
 
 
