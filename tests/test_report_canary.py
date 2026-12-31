@@ -683,7 +683,8 @@ def test_every_lane_source_and_parser_has_a_canary_record(made):
             # declared in parsers.py's corpus families as well, and so are grpc_api, which nothing else names, and web_checks, of which asked.py reads
             # since knight.report/14 the two proxy counts, and cli.py names the field to print the parameter finder's result under its call, and whether a status is there, and hands the report numbers alone. jwt_checks by
             # none either.
-            allowed = {"re_identify_v1": ("parse.py", "parsers.py", "run.py"), "ghidra_json_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py", "graph.py"),
+            # kept.py reads the size in kept_output, to unseal no more than that for knight output, and hands the report nothing.
+            allowed = {"re_identify_v1": ("parse.py", "parsers.py", "run.py"), "ghidra_json_v1": ("asked.py", "cli.py", "kept.py", "parse.py", "parsers.py", "run.py", "graph.py"),
                        "rea_evidence_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py"), "rea_pieces_v1": ("artifacts.py", "parse.py", "parsers.py", "run.py"),
                        "invoke_atomic_v1": ("parse.py", "parsers.py", "run.py"), "caldera_import_v1": ("parse.py", "parsers.py", "run.py"), "smugglex_json_v1": ("parse.py", "parsers.py", "run.py"),
                        "wcvs_json_v1": ("parse.py", "parsers.py", "run.py"),
