@@ -463,5 +463,5 @@ def test_every_rule_set_but_the_ones_before_the_names_is_held_to_the_chains_acco
     from knight import rules
 
     # re-1 and re-2 came after the names and plan no account at all, so they are held as well.
-    assert set(rules.RULE_SETS) - plan.UNNAMED_ACCOUNT_RULES == {"web-2", "web-3", "re-1", "re-2"}
+    assert set(rules.RULE_SETS) - plan.UNNAMED_ACCOUNT_RULES == {"web-2", "web-3", "re-1", "re-2", "all-1"}
     assert plan.UNNAMED_ACCOUNT_RULES <= set(rules.RULE_SETS)

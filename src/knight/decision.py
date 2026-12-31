@@ -349,7 +349,7 @@ def silent_targets(recorded: dict[str, Any]) -> list[str]:
     return sorted(t for t in common._targets(sc)[0] if t in swept and f"host:{t}" not in answered)
 
 
-PART_SWEPT_WORDS = "it answered, and no finished sweep tried every port of the wider look, since each was a slice, left ports out or had a time to stop at; no rule plans another, so sweep the rest by hand"
+PART_SWEPT_WORDS = "it answered, and no finished sweep tried every port of the wider look, since each was a slice, left ports out or had a time to stop at; rule set all-1 sweeps every port last, unless a call left some out by hand, and under any other set you sweep the rest by hand"
 
 
 def part_swept(recorded: dict[str, Any]) -> list[str]:
