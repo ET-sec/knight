@@ -39,7 +39,7 @@ def entries(monkeypatch, table):
 
 
 def held(*names):
-    return [{"service": n, "row_sha256": services.row_sha256(TABLE[n])} for n in names]
+    return [{"service": n, "row_sha256": services.row_sha256(TABLE[n], {})} for n in names]
 
 
 def signed(may_hear):
@@ -238,14 +238,38 @@ def test_a_program_is_no_lookup_of_knights_own():
 
 
 @opabin.needs_opa
-def test_the_gate_and_the_signer_work_out_one_hash_for_each_row():
-    """The gate hashes the row it judges by, and the signer the row it shows: two programs, two languages, one number."""
+def test_the_gate_and_the_signer_work_out_one_hash_for_each_row_and_its_questions():
+    """The gate hashes the row it judges by and what the programs ask there, the signer what it shows: two programs, two languages, one
+    number, a question with the signs OPA writes as escapes included. Asked of the gate's own rule over the real catalog."""
     from knight import opa
 
-    rows = {**services.table(), **TABLE}
-    out = subprocess.run([str(opa.path()), "eval", "--format", "json", "--stdin-input", "{n: h | some n, r in input; h := crypto.sha256(json.marshal(r))}"],
-                         input=json.dumps(rows), capture_output=True, text=True, timeout=60, check=True)
-    assert json.loads(out.stdout)["result"][0]["expressions"][0]["value"] == {n: services.row_sha256(r) for n, r in rows.items()}
+    known = {**tools.catalog(), "finder": program(TABLE, forms={"ct": ["/q?d={domain}&all=<1>"], "old": ["/{domain}"], "young": ["/{domain}"]})}
+    known = json.loads(json.dumps(known, default=str))
+    # One question to OPA a service, as the gate is asked for one call: in a loop of one question OPA keeps the first answer.
+    query = """crypto.sha256(json.marshal({"asked_by": data.knight.gate.service_asked, "row": data.knight.gate.service_row}))
+        with data.catalog.tools as input.known"""
+    for tool, service in (("finder", "ct"), ("finder", "old"), ("subfinder", "certspotter"), ("s3scanner", "aws-s3-eu-west-1"), ("dnsx", "google-dns")):
+        out = subprocess.run([str(opa.path()), "eval", "--format", "json", "-d", str(ROOT / "policy" / "gate.rego"), "--stdin-input", query],
+                             input=json.dumps({"tool": tool, "service": service, "known": known}), capture_output=True, text=True, timeout=60, check=True)
+        asked = services.asked_by(service, known)
+        assert list(asked) == [tool] and asked[tool]["forms"], service
+        row = known[tool]["osint"]["services"][service]
+        assert json.loads(out.stdout)["result"][0]["expressions"][0]["value"] == services.row_sha256(row, asked), service
+
+
+def test_a_new_question_moves_the_hash_the_scope_signs(entries, monkeypatch):
+    """Failed before its fix: the hash covered the service's row alone, so an update could ask a listed service something else under the
+    old signature, and neither the signer nor the gate noticed."""
+    signs = signed([{"service": "ct", "row_sha256": services.row_sha256(ROW, services.asked_by("ct", tools.catalog()))}])
+    assert services.may_hear_problem(signs) is None and "run by Example Certificates" in services.summary_parts(signs)[0]
+    forms = {n: ["/q?d={domain}"] for n in ("ct", "old", "young")}
+    for changed in ({"finder": program(TABLE, forms={**forms, "ct": ["/q?d={domain}", "/people?d={domain}"]})}, {"finder": program(TABLE, asks={n: n + "x" for n in TABLE})},
+                    {"finder": program(TABLE), "second": program(TABLE)}):
+        monkeypatch.setattr(tools, "catalog", lambda root=None, known=changed: known)
+        assert "holds another hash for 'ct' than its row and its questions have now" in services.may_hear_problem(signs)
+        assert "by the hash of another row or other questions" in services.summary_parts(signs)[0]
+    monkeypatch.setattr(tools, "catalog", lambda root=None: {"finder": program(TABLE, forms={**forms, "old": ["/other/{domain}"]})})
+    assert services.may_hear_problem(signs) is None
 
 
 @pytest.mark.parametrize(("may_hear", "said"), [
@@ -260,7 +284,7 @@ def test_a_list_the_signer_could_not_have_read_is_refused_before_anything_is_sig
 def test_a_changed_row_is_refused_by_name_and_the_right_hash_is_not_handed_over(table):
     """A hash in the refusal could be pasted without a look at the row it stands for."""
     said = services.may_hear_problem(signed([{"service": "ct", "row_sha256": "0" * 64}]))
-    assert services.row_sha256(ROW) not in said and "read the row" in said
+    assert services.row_sha256(ROW, {}) not in said and "read the row" in said
 
 
 def test_a_sound_list_an_empty_one_and_none_pass(table):
@@ -343,7 +367,7 @@ def test_the_record_command_names_each_listener_the_owner_agrees_to(tmp_path, ta
     out = capsys.readouterr().out
     assert "  osint.may_hear, who may learn the client's name from a program:\n" in out
     assert "    a program may ask 'ct', run by Example Certificates, at api.ct.example.com over https" in out
-    assert "at old.example.org IN CLEAR TEXT" in out and services.row_sha256(ROW) in out
+    assert "at old.example.org IN CLEAR TEXT" in out and services.row_sha256(ROW, {}) in out
     path.write_text(json.dumps({"scope": owned([])}), encoding="utf-8")
     assert cli.main(["authorize", "record", str(path)]) == 0
     assert "may_hear" not in capsys.readouterr().out
@@ -357,7 +381,7 @@ def test_a_row_out_of_form_is_never_signed_nor_shown_as_refused_by_the_gate(tmp_
 
     row = {k: v for k, v in {**ROW, **change}.items() if v is not None}
     monkeypatch.setattr(tools, "catalog", lambda root=None: {"finder": program({"ct": row})})
-    asked = signed([{"service": "ct", "row_sha256": services.row_sha256(row)}])
+    asked = signed([{"service": "ct", "row_sha256": services.row_sha256(row, services.asked_by("ct", tools.catalog()))}])
     assert services.may_hear_problem(asked) == "osint.may_hear names 'ct', whose row in the catalog is out of form, so nobody can read who hears the name"
     [part, _own] = services.summary_parts(asked)
     assert part == "a program may ask 'ct', whose row in the catalog is out of form, so no scope that lists it can be signed"
@@ -376,7 +400,7 @@ def test_the_words_of_a_row_are_shown_only_beside_its_own_hash(table):
     """The owner's record is printed from a scope nobody has signed, so its list may hold a hash that is not the row's, or a service
     no scope may list. Failed before its fix: both read as a service that may be asked, in the words of a row the scope does not name."""
     [other, _own] = services.summary_parts(signed([{"service": "ct", "row_sha256": "0" * 64}]))
-    assert other == "a program may ask 'ct', by the hash of another row than this Knight holds for it, so the gate refuses it"
+    assert other == "a program may ask 'ct', by the hash of another row or other questions than this Knight holds for it, so the gate refuses it"
     [listed, _own] = services.summary_parts(signed(held("leaks")))
     assert listed == "a program may ask 'leaks', which no scope may list, so the gate refuses it: it serves leaked data"
 
@@ -386,7 +410,9 @@ def test_the_command_shows_each_row_with_the_hash_to_sign(entries, capsys):
 
     assert cli.main(["osint", "services", "ct"]) == 0
     out = capsys.readouterr().out
-    assert f"row_sha256: {services.row_sha256(ROW)}" in out and "asked by finder, at most 5 times in 60 seconds" in out and "run by Example Certificates" in out and "old" not in out
+    asked = {"finder": {"asks": "ct", "forms": ["/q?d={domain}"], "subject_kinds": ["domain"]}}
+    assert services.asked_by("ct", tools.catalog()) == asked and "  finder asks: '/q?d={domain}'\n" in out
+    assert f"row_sha256: {services.row_sha256(ROW, asked)}" in out and "asked by finder, at most 5 times in 60 seconds" in out and "run by Example Certificates" in out and "old" not in out
     assert cli.main(["osint", "services"]) == 0
     out = capsys.readouterr().out
     assert all(name in out for name in TABLE) and "never: it serves leaked data" in out and out.count("row_sha256: ") == 3
