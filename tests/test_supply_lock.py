@@ -4006,6 +4006,56 @@ def test_an_npm_tools_folder_held_by_its_lock_has_no_problem_and_its_lock_reads(
     assert supply.parse_lock(data, "containers/labtool/tool.lock") == npm_folder.entry
 
 
+# A package below the tool at another version than the tool asks for: npm takes it from package.json, and Knight only as supply.NPM_OVERRULED says it.
+PART = "node_modules/lab-tool/node_modules/@scope/part"
+
+
+def _overruled(folder: NpmFolder, monkeypatch, version: str = "1.0.4") -> None:
+    """The folder with @scope/part raised to `version` in package.json and in the lock, and the line that lets it."""
+    monkeypatch.setattr(supply, "NPM_OVERRULED", {"labtool": ("7.2.0", {"@scope/part": version})})
+    folder.package["overrides"] = {"@scope/part": version}
+    folder.tree["packages"][PART] = npm_package("@scope/part", version, "E")
+    folder.dates[PART] = {"version": version, "day": "2026-12-01"}
+
+
+def test_a_package_raised_by_its_line_has_no_problem(npm_folder, monkeypatch):
+    _overruled(npm_folder, monkeypatch)
+    assert npm_folder.problems() == []
+
+
+NOT_ITS_LINE = "containers/labtool/package.json: its overrides are not exactly what supply.NPM_OVERRULED holds for labtool, "
+
+
+@pytest.mark.parametrize(("change", "said"), [
+    (lambda f, m: m.setattr(supply, "NPM_OVERRULED", {}), NOT_ITS_LINE + "none; "),
+    (lambda f, m: m.setattr(supply, "NPM_OVERRULED", {"other": ("7.2.0", {"@scope/part": "1.0.4"})}), NOT_ITS_LINE + "none; "),
+    (lambda f, m: f.package["overrides"].update({"@scope/part": "1.0.5"}), NOT_ITS_LINE),
+    (lambda f, m: f.package["overrides"].update({"@scope/part": "^1.0.4"}), NOT_ITS_LINE),
+    (lambda f, m: f.package["overrides"].update({"@scope/part": "https://npm.example.com/part.tgz"}), NOT_ITS_LINE),
+    (lambda f, m: f.package["overrides"].update(hook="2.0.1"), NOT_ITS_LINE),
+    (lambda f, m: f.package["overrides"].update({"@scope/part": {".": "1.0.4", "hook": "2.0.1"}}), NOT_ITS_LINE),
+    (lambda f, m: f.package.pop("overrides"), NOT_ITS_LINE),
+    (lambda f, m: m.setattr(supply, "NPM_OVERRULED", {"labtool": ("7.1.0", {"@scope/part": "1.0.4"})}), "supply.NPM_OVERRULED was written for labtool 7.1.0, and the lock installs 7.2.0"),
+    (lambda f, m: (f.tree["packages"].update({PART: npm_package("@scope/part", "1.0.3", "B")}), f.dates[PART].update(version="1.0.3")),
+     "containers/labtool/package-lock.json: installs @scope/part at 1.0.3, and supply.NPM_OVERRULED holds it at 1.0.4"),
+    (lambda f, m: (f.tree["packages"].update({"node_modules/@scope/part": npm_package("@scope/part", "1.0.3", "B")}),
+                   f.dates.update({"node_modules/@scope/part": {"version": "1.0.3", "day": "2026-11-30"}})), "installs @scope/part at 1.0.4, 1.0.3, and"),
+    (lambda f, m: (f.tree["packages"].pop(PART), f.dates.pop(PART)), "installs @scope/part at no version, and"),
+], ids=["no-line", "another-tools-line", "another-version", "a-range", "an-address", "one-more", "nested", "not-asked", "another-version-of-the-tool", "the-lock-kept-the-old", "a-second-copy",
+        "not-installed"])
+def test_a_package_raised_in_any_other_way_than_its_line_says_is_refused(npm_folder, monkeypatch, change, said):
+    _overruled(npm_folder, monkeypatch)
+    change(npm_folder, monkeypatch)
+    [problem] = npm_folder.problems()
+    assert said in problem
+
+
+def test_an_empty_list_of_raised_packages_is_refused_too(npm_folder):
+    npm_folder.package["overrides"] = {}
+    [problem] = npm_folder.problems()
+    assert problem.startswith(NOT_ITS_LINE)
+
+
 def _drop(entry, key):
     del entry[key]
 

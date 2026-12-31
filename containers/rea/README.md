@@ -4,10 +4,10 @@ REA (npm `rea-agents`) is a Model Context Protocol (MCP) server that drives
 Ghidra. This folder holds Knight's own client of it, `driver/driver.mjs`, the
 image's Dockerfile and the lock of every package REA needs. The profile
 `rea.static` (`profiles/re/rea.static.yaml`) names the driver with seven
-actions and `rea.unpack` (`profiles/re/rea.unpack.yaml`) with an eighth, and the
-gate refuses both while `rea` is proposed. An image of this folder has been built
-for x86-64. The seven ran in it over small files, and the eighth over six small
-packages, all of them under Docker's own runtime.
+actions and `rea.unpack` (`profiles/re/rea.unpack.yaml`) with an eighth. An image
+of this folder has been built for x86-64. The seven ran in it over small files
+under Docker's own runtime, and the eighth over six small packages, under that one
+and under gVisor. Neither has run on knight-re yet.
 
 **What one run does.** The file arrives on standard input, and the call names an
 action. The driver writes the file to a place of its own, starts REA and asks the
@@ -137,7 +137,13 @@ Instead:
 - `package-lock.json` pins each package by its address on the npm registry and its
   SHA-512, and `package-dates.json` gives the day each came out. The newest is held
   to the cooldown of 7 days: it is REA itself, of 2026-12-17, which cleared it on
-  2026-12-24, and the newest of the others is `ws` 8.23.2, of 2026-12-09.
+  2026-12-24, and the newest of the others is `ws` 8.23.4, of 2026-12-18.
+- One package is another version than REA asks for. REA 7.2.0 wants `ws` at
+  exactly 8.23.2, and on 2026-12-31 a flaw in it was made public
+  (GHSA-25qv-j4h4-x525): a peer on a websocket can keep it busy. The container has
+  no network, so nobody reaches it there. 8.23.4 is the first version without the
+  flaw, and `overrides` in `package.json` puts it in. `supply.NPM_OVERRULED` holds
+  that one line, for REA 7.2.0 alone, and any other is refused.
 - `tool.lock` pins REA's own package by the same SHA-512, and Ghidra's zip, Gradle's
   zip, Gradle's signature and guava by the SHA-256 and size `containers/ghidra/tool.lock`
   gives them.
@@ -149,8 +155,9 @@ It installs by the maintainer's order of 2026-12-27 to turn on every tool:
 `supply.ORDERED` holds `rea` by its fingerprint, every hash `tool.lock` names and
 all that `package-lock.json` says: each package with its version, address, SHA-512
 and marks. A lock that says anything else is refused until a person writes the new line
-there. No call can use it yet, so the install leaves it out unless you ask:
-`knight tools install --also rea`.
+there. The line was written anew on 2026-12-31 for `ws` 8.23.4, under the
+maintainer's general permission; the maintainer has not looked at that fingerprint. The install takes it like any
+other tool.
 
 ## REA's own copies of its packages
 
@@ -160,8 +167,8 @@ with no network. Another package could bring copies in the same way, and npm say
 nothing of them, so the same step holds every package that stands anywhere in the
 tree to a place of the lock, and the build stops and names the first that has
 none. One archive, pino's, holds tests with made-up packages; the step takes that
-folder away first. What runs is what the lock names, each package by its own hash. If REA does not start that way, `rea` stays
-proposed. The copies are not put back.
+folder away first. What runs is what the lock names, each package by its own hash. If a REA does not start that way, `rea` goes
+back to proposed. The copies are not put back.
 
 ## How the lock was made
 
@@ -175,8 +182,8 @@ since Knight has no Sigstore verifier. Nothing was installed, unpacked or starte
 The lock has 195 places. The build installs 134 of them and leaves out 61 that are
 optional. By the marks in the lock no package but REA brings copies of others, and
 the build holds that. One mark was taken out:
-`workspaces`, on `@xterm/headless`. One version is another than in REA's list:
-`minimatch` 10.2.6 and not 11.0.10. frida asks for version 10, REA's list sets that
+`workspaces`, on `@xterm/headless`. Two versions are others than in REA's list:
+`ws`, as said above, and `minimatch` 10.2.6 and not 11.0.10. frida asks for version 10, REA's list sets that
 aside by a word this shorter lock does not carry, and `npm ci` refuses a lock that
 disagrees with itself. Both are optional, so neither is installed. The one package with an install script is
 frida. It is optional, so it is left out.
@@ -197,7 +204,10 @@ each such entry.
 3. No place in the lock lies under `node_modules/rea-agents/node_modules/`, since
    the image removes that folder.
 4. Read the day each package came out from the registry into `package-dates.json`.
-5. Write the version, the day and REA's SHA-512 into `tool.lock`. A change in
+5. See whether that REA still asks for a `ws` with the flaw. If not, take the line
+   out of `supply.NPM_OVERRULED` and `overrides` out of `package.json`; else write
+   the line anew for it.
+6. Write the version, the day and REA's SHA-512 into `tool.lock`. A change in
    either lock wants its new line in `supply.ORDERED`.
 
 Nothing here follows REA's releases by itself. The daily freshness check names new

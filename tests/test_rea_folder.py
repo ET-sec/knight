@@ -118,11 +118,13 @@ def test_the_lock_the_days_and_the_trust_row_agree_and_a_moved_version_is_refuse
 
     day = (f"containers/rea/package-dates.json: node_modules/ws: gives the day of version '{held}', and package-lock.json installs '0.0.1'; "
            "read the day of that one from the registry")
+    # ws is the one package Knight raises (supply.NPM_OVERRULED), so the line that raises it says so too.
+    raised = f"containers/rea/package-lock.json: installs ws at 0.0.1, and supply.NPM_OVERRULED holds it at {held}"
     assert said() == [
-        f"containers/rea/package-lock.json: node_modules/ws: resolved {ws['resolved']} is not the address of ws 0.0.1", day]
+        raised, f"containers/rea/package-lock.json: node_modules/ws: resolved {ws['resolved']} is not the address of ws 0.0.1", day]
     ws["resolved"] = ws["resolved"].replace(held, "0.0.1")
     (copy / "package-lock.json").write_text(json.dumps(lock), encoding="utf-8")
-    assert said() == [day]
+    assert said() == [raised, day]
 
 
 def test_the_last_stage_takes_node_alone_from_its_base_and_starts_the_driver() -> None:
@@ -146,4 +148,8 @@ def test_rea_is_asked_for_at_one_exact_version_the_one_the_profile_and_the_drive
     held = yaml.safe_load((ROOT / "profiles" / "re" / "rea.static.yaml").read_text(encoding="utf-8"))
     assert asked["private"] is True and asked["dependencies"] == {"rea-agents": held["version"]}
     assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", held["version"])
+    # One package is another version than REA asks for, and that one is past the flaw it was raised for.
+    lock = json.loads((REA / "package-lock.json").read_text(encoding="utf-8"))["packages"]
+    assert asked["overrides"] == {"ws": "8.23.4"} and supply.NPM_OVERRULED == {"rea": (held["version"], {"ws": "8.23.4"})}
+    assert lock["node_modules/ws"]["version"] == "8.23.4" and lock["node_modules/rea-agents"]["dependencies"]["ws"] == "8.23.2"
     assert f"REA {held['version']}" in (REA / "driver" / "driver.mjs").read_text(encoding="utf-8")

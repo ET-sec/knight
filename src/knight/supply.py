@@ -194,11 +194,13 @@ ORDERED: dict[str, str] = {
             "b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b, "
             "b530942257fb935f8b2cfaa5f8eb5bd59c555fd8e8d01b8ce98912e077ea606c, "
             "sha512-cI5q3PhNHIhvpKtY3tqkIDcdfo79S2gcM3xtzzkkz1YYqEyfk7uvu20niLCqvMqyS4Eel03cEfxzg3xj8Ku4pg==, "
-            "npm:3b3b4da88e5bac5ca1afc795bc731b5ecd287ef720c1a30f7633a4c1646f4ece"),
+            "npm:3db12e096521e5f44f75b5f9aec4f4f50626b6482ea652558309de13458482e0"),
     "re-identify": ("41ff868f5328fc8e5237a9e1f4718590e0ee9180c1422b3e4948b7116ba4517c, "
                     "a9e4b9e165bde0163624e159c8c7a096e3d6f671371c70d008baac7ac1f04f0d, "
                     "packages:00d61e5ca275ffeb9f42cc1026288a7e3f1bc73430e2a474953d4c02f45cce7f"),
 }
+# rea's line was written anew on 2026-12-31 for ws 8.23.4 (NPM_OVERRULED), under the maintainer's general permission; the maintainer has not
+# looked at that fingerprint.
 # What the tools chain's tool_installed entry for such a tool says, under "exempt".
 EXEMPT_BY_NAME = "no signer identity, exempt by name"
 # What the consent screen says after the tool's name of why it installs with no signer identity, as its trust row
@@ -1232,6 +1234,12 @@ NPM_FILES_REFUSED = (".npmrc", "npm-shrinkwrap.json")
 # that version's day, so a package that moves up does not keep the day of the one before it.
 NPM_DATES = "package-dates.json"
 NPM_PACKAGE_JSON = frozenset({"name", "version", "private", "dependencies"})
+# The packages of an npm tool's tree that Knight installs at another version than the tool asks for, by tool: the version of the tool the
+# line was written for, and each package with its one exact version. npm calls it `overrides` and takes it from package.json, which may hold
+# it in no other case and must hold it in this one (`_npm_overruled`). With another version of the tool the line is refused, so somebody
+# looks whether it is still needed. rea: REA 7.2.0, the newest of 2026-12-31, asks for ws at exactly 8.23.2, whose flaw
+# GHSA-25qv-j4h4-x525 (a peer can keep it busy) was made public that day; 8.23.4, of 2026-12-18, is the first without it.
+NPM_OVERRULED: dict[str, tuple[str, dict[str, str]]] = {"rea": ("7.2.0", {"ws": "8.23.4"})}
 NPM_LOCK_KEYS = frozenset({"name", "version", "lockfileVersion", "requires", "packages"})
 NPM_ROOT_KEYS = frozenset({"name", "version", "dependencies"})
 # What an entry of the tree may say. hasShrinkwrap and _hasShrinkwrap are not here: with either, npm unpacks the package, reads
@@ -1381,7 +1389,7 @@ def _npm_json(path: packed.Tree, found: list[str]) -> dict[str, Any]:
 
 def _npm_tree(path: packed.Tree, shown: str, entry: dict[str, Any], hosts: tuple[str, ...]) -> list[str]:
     """The whole tree npm installs in the folder at `path` is held by hash: package.json asks for the tool alone at the lock's
-    one version, and every package of package-lock.json, installed or left out, comes from the npm registry, which the trust
+    one version, and for another version of a package below it where NPM_OVERRULED says so, and every package of package-lock.json, installed or left out, comes from the npm registry, which the trust
     row names, by the address of its own name and version and by one SHA-512, which `npm ci` checks. No package is a link, a
     folder or a git address, or asks for one, and none that is installed asks to run an install script. The one package tool.lock names is
     the tree's own entry for the tool.
@@ -1404,7 +1412,8 @@ def _npm_tree(path: packed.Tree, shown: str, entry: dict[str, Any], hosts: tuple
                         "package-lock.json's"]
     wanted, asked = own[0], {own[0]["name"]: entry["version"]}
     package, lock = _npm_json(path / "package.json", found), _npm_json(path / "package-lock.json", found)
-    if package and (not set(package) <= NPM_PACKAGE_JSON or package.get("private") is not True or package.get("dependencies") != asked):
+    found.extend(_npm_overruled(path, entry, package, lock))
+    if package and (not set(package) - {"overrides"} <= NPM_PACKAGE_JSON or package.get("private") is not True or package.get("dependencies") != asked):
         found.append(f"{layout.place(path.name)}/package.json: must be private and ask for {wanted['name']} at exactly {entry['version']} and nothing "
                      f"else, with no key but {', '.join(sorted(NPM_PACKAGE_JSON))}")
     if not lock:
@@ -1488,6 +1497,25 @@ def _npm_stands(place: str, name: str, packages: Mapping[str, object]) -> object
             return one
         place = place.rpartition("/node_modules/")[0]
     return packages.get(f"node_modules/{name}")
+
+
+def _npm_overruled(path: packed.Tree, entry: dict[str, Any], package: dict[str, Any], lock: dict[str, Any]) -> list[str]:
+    """What is wrong with the `overrides` of the npm tool's package.json: it holds exactly what NPM_OVERRULED says for this tool at this
+    version, and nothing when that says nothing, and the lock installs each package it names at that version wherever it stands."""
+    if not package:
+        return []
+    shown, (version, wanted) = layout.place(path.name), NPM_OVERRULED.get(entry["tool"], (entry["version"], {}))
+    if version != entry["version"]:
+        return [f"{shown}: supply.NPM_OVERRULED was written for {entry['tool']} {version}, and the lock installs {entry['version']}: see whether "
+                "that one still needs it, then write the line anew or take it out"]
+    if package.get("overrides", {}) != wanted or ("overrides" in package) != bool(wanted):
+        return [f"{shown}/package.json: its overrides are not exactly what supply.NPM_OVERRULED holds for {entry['tool']}, {wanted or 'none'}; "
+                "a package at another version than the tool asks for wants its line there"]
+    packages = lock.get("packages")
+    stands = {name: [one.get("version") for place, one in packages.items() if place.endswith(f"node_modules/{name}") and isinstance(one, dict)]
+              for name in wanted} if isinstance(packages, dict) else {}
+    return [f"{shown}/package-lock.json: installs {name} at {', '.join(map(str, held)) or 'no version'}, and supply.NPM_OVERRULED holds it at {wanted[name]}"
+            for name, held in stands.items() if not held or set(held) != {wanted[name]}]
 
 
 def _npm_requests(place: str, one: Mapping[str, Any], packages: Mapping[str, object]) -> list[str]:
