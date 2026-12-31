@@ -284,6 +284,24 @@ def test_keygen_prints_the_new_keys_fingerprint(tmp_path, capsys):
     assert f"fingerprint {anchor.fingerprint_file(tmp_path / 'op.pub')}" in out
 
 
+def test_a_second_keygen_refuses_in_words_and_leaves_both_files_as_they_are(tmp_path, capsys):
+    # Failed before: the same command given twice, as a person does who walks the quickstart again, ended in a Python traceback.
+    argv = ["scope", "keygen", "--private", str(tmp_path / "op.key"), "--public", str(tmp_path / "op.pub")]
+    assert cli.main(argv) == 0
+    kept = [(tmp_path / name).read_bytes() for name in ("op.key", "op.pub")]
+    capsys.readouterr()
+    assert cli.main(argv) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and said.err.startswith("refuse: ") and "op.key is there already, so no new key was made and nothing was changed" in said.err
+    assert [(tmp_path / name).read_bytes() for name in ("op.key", "op.pub")] == kept
+
+
+def test_a_keygen_into_a_folder_that_is_not_there_refuses_in_words(tmp_path, capsys):
+    argv = ["scope", "keygen", "--private", str(tmp_path / "none" / "op.key"), "--public", str(tmp_path / "op.pub")]
+    assert cli.main(argv) == 2
+    assert capsys.readouterr().err.startswith("refuse: cannot write the key pair: ") and list(tmp_path.iterdir()) == []
+
+
 def _ed25519_key_files(tmp_path):
     """An operator key as knight scope keygen wrote it before the pair, one Ed25519 key in each file: (key, private, public)."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey

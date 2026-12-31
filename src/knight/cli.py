@@ -157,7 +157,16 @@ def _keygen(args: argparse.Namespace) -> int:
         print(f"signer pair fingerprint {anchor.fingerprint(pair.public())}, kept Ed25519 key fingerprint "
               f"{anchor.fingerprint(pair.ed25519.public_key())}; the owner installs an anchor that pins the pair before it signs on an anchored host")
         return _upgrade_entries(args, pair, wanting, broken)
-    scope.generate_key(Path(args.private), Path(args.public))
+    try:
+        scope.generate_key(Path(args.private), Path(args.public))
+    except FileExistsError:
+        # The quickstart walked a second time: the key there may have signed scopes and may be the one the anchor names.
+        print(f"refuse: {t(args.private)} is there already, so no new key was made and nothing was changed; go on with that key, or name "
+              "another file with --private", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"refuse: cannot write the key pair: {t(str(exc))}", file=sys.stderr)
+        return 2
     print(f"wrote {args.private} (keep it private) and {args.public}")
     print(f"signer pair fingerprint {anchor.fingerprint_file(Path(args.public))}; record it, so you can tell this key when the anchor names it")
     return 0
