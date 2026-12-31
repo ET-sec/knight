@@ -139,7 +139,7 @@ A **connect scan** asks the operating system to open a normal connection with th
 
 A **SYN scan**, sometimes called a half-open scan, sends only the SYN, reads the reply, and never sends the final ACK. The normal socket interface cannot do this, because the kernel insists on managing the handshake itself. The scanner must build the packets by hand and read raw replies through a **raw socket**. Operating systems restrict raw sockets to privileged users because they can forge any packet. On Linux that means root or the `CAP_NET_RAW` capability.
 
-> **In Knight:** The container of a tool holds no Linux capabilities, so it cannot send raw packets. nmap and naabu open full TCP connections. Knight has no SYN scan, no UDP scan and no guess at the operating system (architecture.md section 24).
+> **In Knight:** The container of a tool holds no Linux capabilities, so it cannot send raw packets. nmap and naabu open full TCP connections. naabu asks UDP ports over ordinary sockets when a person asks for it. Knight has no SYN scan and no guess at the operating system (architecture.md section 24).
 
 ## DNS
 

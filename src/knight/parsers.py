@@ -333,7 +333,18 @@ FIELDS: dict[str, dict[str, Field]] = {
         "fingerprint_unmatched": BOOL,
         "basis": _basis("state", "service", "version"),
     },
-    "naabu_json_v1": {"address": _text(), "port": INT, "protocol": _text(), "state": _text(), "basis": _basis("state")},
+    # The keys of a service stand only in the record of a port naabu was asked the version of and matched, each when naabu named it.
+    "naabu_json_v1": {
+        "address": _text(),
+        "port": INT,
+        "protocol": _text(),
+        "state": _text(),
+        "service": _text(optional=True),
+        "service_method": _text(optional=True),
+        "product": _text(optional=True),
+        "version": _text(optional=True),
+        "basis": Field("map", keys={"state": _text(), "service": _text(optional=True), "version": _text(optional=True)}),
+    },
     "scrapling_crawl_v1": {
         "path": _text(),
         "status": INT,

@@ -6051,9 +6051,12 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
             continue
         silent = any(_covers(entry, str(c[1].get("target"))) for c in calls)
         tried = [e for e in calls_at if _covers(entry, str(e["data"].get("target")))]
+        # Said only while every sweep of it was cut: one that ran to its end asked each of its ports.
+        sweeps = [c[2] for c in calls if c[1].get("tool") in ("naabu", "nmap") and _covers(entry, str(c[1].get("target")))]
+        cut = bool(sweeps) and all(asked.sweep_cut(body) for body in sweeps)
         lines.append(_fact(chain.claim("call", [e["seq"] for e in tried], [e["data"].get("record_sha256") for e in tried]),
                            "No answer shown: target " if silent else "Target ", _v(entry, "host"),
-                           ": calls finished, and none of them shows that it answered." if silent else ": no call ran to completion."))
+                           ": calls finished, and none of them shows that it answered" + (f"; {SWEEP_CUT}." if cut else ".") if silent else ": no call ran to completion."))
     added = {e["data"].get("sha256"): e["seq"] for e in chain.entries if e.get("kind") in (artifacts.ADDED, artifacts.DERIVED) and isinstance(e.get("data"), dict)}
     if _listed(sc, renderer):
         lines.append(_text(NO_FLAW_SOUGHT))
@@ -6944,6 +6947,14 @@ def _alike_said(group: list[Ran]) -> list[str]:
     return [("" if words.count(word) == len(group) else f"for {words.count(word)} of the calls ") + said for word, said in ALIKE_SAID.items() if word in words]
 
 
+# What section 7 says of a port sweep that ended at the time its call gave it (asked.sweep_cut).
+SWEEP_CUT = "the sweep was cut at the time the call gave it, so a port with no answer may never have been asked"
+
+
+# And of one that asked UDP ports (asked.of_udp), whose count reads otherwise.
+UDP_PORTS = "the ports asked were UDP (User Datagram Protocol) ports, where one that is shut and one that says nothing look alike"
+
+
 # What the line says of a PyRIT call whose attack stopped early (asked.attack_short), which has no count, from knight.report/15 on.
 ATTACK_STOPPED = "the attack stopped before its last message, or its record was cut to fit"
 
@@ -6971,6 +6982,12 @@ def _not_whole(chain: _Chain, calls: list[Ran], left: list[Ran], attacks: bool =
         if refusals:
             rest = f" ({len(refusals) - COUNTS_LISTED} more such counts are not listed)" if len(refusals) > COUNTS_LISTED else ""
             said.append(f"the endpoint, or a filter in front of it, refused {_said_in_order(refusals[:COUNTS_LISTED])} checks{rest}")
+        udp = sum(asked.of_udp(body) for _entry, _data, body in group)
+        if udp:
+            said.append(("" if udp == len(group) else f"for {udp} of them ") + UDP_PORTS)
+        cut = sum(asked.sweep_cut(body) for _entry, _data, body in group)
+        if cut:
+            said.append(("" if cut == len(group) else f"for {cut} of them ") + SWEEP_CUT)
         said += _by_status_said(group) + _alike_said(group)
         idle = sum(not pair["asked"] for pair in pairs)
         if idle:
