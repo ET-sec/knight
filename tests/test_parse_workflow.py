@@ -429,3 +429,26 @@ def test_the_registry_holds_the_parser_to_its_fields_on_every_fixture():
     assert (entry.kind, entry.function, entry.record_field, entry.family) == \
         ("tool", parse.workflow_v1, "workflows", "workflow")
     assert parse.WORKFLOW_STEP_TYPES == load_workflow().browse.WORKFLOW_TYPES
+
+
+@pytest.mark.parametrize("name", ["workflow_v1", "workflow_variant_v1"])
+def test_a_record_says_how_many_requests_were_still_open_and_an_older_images_says_nothing(name):
+    d = doc() if name == "workflow_v1" else variant()
+    runs = [d] if name == "workflow_v1" else [d["full"], d["skipped"]]
+
+    def read():
+        return parsers.parse_summarized(name, json.dumps(d).encode())
+
+    whole, said = read()
+    assert said == {"pending": 0}
+    runs[0]["pending"] = 1
+    runs[-1]["pending"] = 2
+    assert read() == (whole, {"pending": 2 if len(runs) == 1 else 3})
+    for wrong in (-1, len(runs[0]["requests"]) + 1, True, "1", None):
+        runs[0]["pending"] = wrong
+        with pytest.raises(parse.ParseError, match="pending is not a count"):
+            read()
+    del runs[0]["pending"]
+    assert read() == (whole, {})
+    with pytest.raises(parse.ParseError, match="more requests open"):
+        parsers.check_summary(name, {"pending": 10_000}, whole)

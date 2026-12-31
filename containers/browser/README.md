@@ -48,6 +48,16 @@ waits for the kernel to finish testing the container's addresses. That takes a
 second or two; after about ten seconds the browser starts all the same. An
 address that becomes valid while a page loads makes Chromium drop the requests
 it is just starting, and the summary's `network_changed` counts them.
+After a click the job waits for the answers to the requests the click began,
+and at its end for every request still open, until nothing has been open or
+begun for half a second, and at most 5 seconds each time. So the record does not
+depend on how fast the machine is, but for a request a script sends more than half a
+second after everything else went quiet: that one is in the record or not, by chance. A page
+that polls, or keeps a stream open, uses up both waits: 5 seconds more for each
+click, of up to 32 steps, and always one request still open at the end. The summary's `pending` counts the requests
+still open when the job ended: no answer, no failure, or an answer whose body
+had not ended, which the capture shows with its status. `knight run` prints the count
+beneath the call, and its exit code stays that of a done call.
 
 ## Output
 
@@ -71,6 +81,12 @@ it is just starting, and the summary's `network_changed` counts them.
   call keeps it as evidence. Every other reason wins over it and writes no HAR.
   A listener that never answers holds the job for the step's 30 seconds, 44
   seconds in all.
+- The HAR's log holds one key of Knight's own, `_knight`: how many steps the
+  job was asked for, how many ran whole, why the next one did not (`timeout`,
+  `error` or `deadline`), how many requests were still open at the end, and
+  how many the browser itself dropped as its network changed.
+  Knight reads it there, since it reads nothing of standard error, and never
+  tells a job that stopped halfway as done.
 - What the check proves: against a hostile page the browser's own record can
   be made to miss requests the browser sent to the approved origin. The egress
   guard holds every such request to the approved address and port, so a browse
