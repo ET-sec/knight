@@ -39,7 +39,7 @@ REPO = Path(__file__).resolve().parents[1]
 # Each third-party build folder and the trust row its lock answers to.
 LOCKED = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "crawler": "scrapling", "garak": "garak",
           "agent-scan": "mcp-scan", "pyrit": "pyrit", "nuclei": "nuclei", "subfinder": "subfinder", "invoke-atomic": "invoke-atomic", "kubescape": "kubescape", "browser": "playwright",
-          "smugglex": "smugglex", "wcvs": "web-cache-vulnerability-scanner",
+          "smugglex": "smugglex", "wcvs": "web-cache-vulnerability-scanner", "graphql-cop": "graphql-cop", "sqlmap": "sqlmap",
           "ffuf": "ffuf", "grpcurl": "grpcurl", "proxy": "proxy", "jwt_tool": "jwt_tool", "tshark": "tshark",
           "zeek": "zeek", "stealth": "stealth", "re-identify": "re-identify", "ghidra": "ghidra", "rea": "rea"}
 
@@ -2509,8 +2509,8 @@ def test_the_consent_screen_lists_garak_so_the_lab_job_installs_it():
     # installs exempt by name, the Web Cache Vulnerability Scanner too, which builds from source as
     # naabu does, and jwt_tool, exempt by name.
     assert [t["tool"] for t in supply.screen(REPO).tools] == ["nmap", "naabu", "zap", "playwright", "stealth", "scrapling", "jwt_tool", "garak", "pyrit",
-                                                                  "mcp-scan", "nuclei", "rea", "ghidra", "re-identify", "tshark", "zeek", "subfinder", "grpcurl", "smugglex", "web-cache-vulnerability-scanner",
-                                                                  "ffuf", "invoke-atomic", "kubescape", "proxy"]
+                                                                  "mcp-scan", "nuclei", "rea", "ghidra", "re-identify", "tshark", "zeek", "subfinder", "graphql-cop", "grpcurl", "smugglex", "web-cache-vulnerability-scanner",
+                                                                  "sqlmap", "ffuf", "invoke-atomic", "kubescape", "proxy"]
 
 
 def test_the_live_install_test_holds_the_screens_tools_exempt_by_name_and_verifies_the_rest(monkeypatch):
@@ -3179,7 +3179,7 @@ def test_check_tool_locks_reports_an_exempt_lock_released_inside_its_cooldown(re
     rows = {row.tool: row for row in supply.trust_rows(repo)}
     # Eight: seven with smugglex, and playwright is the eighth. Nine with
     # proxy, the recording relay's build. Ten with jwt_tool, exempt by name. Then stealth, the disguised crawl's image, and eleven with
-    # invoke-atomic. re-identify, ghidra, rea and zeek are held by supply.ORDERED.
+    # invoke-atomic. Twelve: graphql-cop and sqlmap. re-identify, ghidra, rea and zeek are held by supply.ORDERED.
     assert len(EXEMPT_FOLDERS) == len(supply.NO_IDENTITY_EXEMPT) == 11
     want = []
     for name in EXEMPT_FOLDERS:

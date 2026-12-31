@@ -65,7 +65,7 @@ def test_the_trust_table_in_the_checkout_has_no_problem():
     assert supply.problems() == []
     assert [row.tool for row in supply.trust_rows()] == ["nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan",
                                                                "pyrit", "re-identify", "ghidra", "rea", "invoke-atomic", "kubescape", "nuclei", "metasploit", "jwt_tool", "smugglex", "web-cache-vulnerability-scanner",
-                                                               "playwright", "stealth", "proxy", "tshark", "zeek"]
+                                                               "playwright", "stealth", "proxy", "tshark", "zeek", "graphql-cop", "sqlmap"]
 
 
 def test_every_third_party_build_folder_has_a_trust_row():
@@ -78,13 +78,14 @@ def test_every_third_party_build_folder_has_a_trust_row():
     # nuclei joins, whose profiles build from its folder.
     # jwt_tool joins; its row is kind none too.
     assert built == {"nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan", "pyrit", "playwright", "smugglex",
-                     "stealth", "web-cache-vulnerability-scanner", "invoke-atomic", "nuclei", "jwt_tool", "tshark", "zeek", "kubescape", "re-identify", "ghidra", "rea", "subfinder", "ffuf", "grpcurl"}
+                     "stealth", "web-cache-vulnerability-scanner", "invoke-atomic", "nuclei", "jwt_tool", "tshark", "zeek", "kubescape", "re-identify", "ghidra", "rea", "subfinder", "ffuf", "grpcurl", "graphql-cop", "sqlmap"}
     assert built <= set(rows)
     assert not {r["tool"] for r in catalog if r["origin"] != "third_party"} & set(rows)
     # The defaults spike P3 confirms or replaces (plan, Stop and ask 3).
     assert {tool: row.kind for tool, row in rows.items()} == {
         "nmap": "openpgp", "naabu": "gosumdb", "zap": "registry_digest", "scrapling": "pypi_hash", "garak": "pypi_hash",
-        "mcp-scan": "pypi_hash", "pyrit": "pypi_hash", "re-identify": "pypi_hash", "ghidra": "none", "rea": "npm_lock", "invoke-atomic": "none", "kubescape": "gosumdb", "nuclei": "gosumdb", "metasploit": "registry_digest", "jwt_tool": "none", "smugglex": "none",
+        "mcp-scan": "pypi_hash", "pyrit": "pypi_hash", "re-identify": "pypi_hash", "ghidra": "none", "rea": "npm_lock", "invoke-atomic": "none", "kubescape": "gosumdb",  "graphql-cop": "none", "sqlmap": "none",
+        "nuclei": "gosumdb", "metasploit": "registry_digest", "jwt_tool": "none", "smugglex": "none",
         "web-cache-vulnerability-scanner": "gosumdb", "ffuf": "gosumdb",
         "grpcurl": "gosumdb",
         "playwright": "pypi_hash",
@@ -215,7 +216,7 @@ def test_the_exempt_set_holds_exactly_the_tools_the_plan_names():
     # signature Knight can check. The Web Cache Vulnerability Scanner was on it until Knight built it from source, as it
     # builds naabu. re-identify and ghidra, whose makers sign no wheel and no release, are held by supply.ORDERED instead.
     assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic",
-                                                   "jwt_tool", "playwright", "smugglex", "proxy", "stealth"})
+                                                   "jwt_tool", "playwright", "smugglex", "proxy", "stealth", "graphql-cop", "sqlmap"})
 
 
 def test_a_ghidra_trust_row_is_kind_none_with_its_exemption_and_its_three_second_sources():

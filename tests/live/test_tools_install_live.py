@@ -77,9 +77,11 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("tshark", "tshark", "GPL-2.0-or-later", "https://www.wireshark.org"),
          ("zeek", "zeek", "BSD-3-Clause", "https://zeek.org"),
          ("subfinder", "subfinder", "MIT", "https://github.com/projectdiscovery/subfinder"),
+         ("graphql-cop", "graphql-cop", "MIT", "https://github.com/dolevf/graphql-cop"),
          ("grpcurl", "grpcurl", "MIT", "https://github.com/fullstorydev/grpcurl"),
          ("smugglex", "smugglex", "MIT", "https://github.com/hahwul/smugglex"),
          ("web-cache-vulnerability-scanner", "wcvs", "Apache-2.0", "https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner"),
+         ("sqlmap", "sqlmap", "GPL-2.0-or-later", "https://github.com/sqlmapproject/sqlmap"),
          ("ffuf", "ffuf", "MIT", "https://github.com/ffuf/ffuf"),
          ("invoke-atomic", "invoke-atomic", "MIT", "https://github.com/redcanaryco/invoke-atomicredteam"),
          ("kubescape", "kubescape", "Apache-2.0", "https://github.com/kubescape/kubescape"),
@@ -87,7 +89,7 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("proxy", "proxy", "MIT", "https://github.com/python-hyper/h11"))
 # The tools this install verifies against a pinned signer, and the ones it takes exempt by name with no identity.
 VERIFIED, EXEMPT = ("nmap", "naabu", "grpcurl", "nuclei", "subfinder", "web-cache-vulnerability-scanner", "tshark", "kubescape", "ffuf"), ("zap", "playwright", "scrapling", "jwt_tool", "garak", "mcp-scan",
-                                                                                    "pyrit", "smugglex", "invoke-atomic", "zeek", "stealth", "proxy")
+                                                                                    "pyrit", "smugglex", "invoke-atomic", "zeek", "stealth", "proxy", "graphql-cop", "sqlmap")
 # The screen's tools this install refuses in words, fetching and building nothing: the calls of rea, ghidra and
 # re-identify run on a Mac alone, so on this Linux runner each waits until it is asked for by name.
 REFUSED = ("rea", "ghidra", "re-identify")
