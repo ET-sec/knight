@@ -1226,7 +1226,7 @@ jobs:
       # The lab account test and the swap test run here, together (they ran in lab-3 until the staging live test took
       # lab-3 past the advisory line; scripts/lab-minutes.toml gives what they add). The step prints short tracebacks
       # (scripts/check_repo.py SHORT_TRACEBACK_MODULES): the long form prints each frame's arguments, and those tests'
-      # frames hold the lab's seeded accounts.
+      # frames hold the lab's seeded accounts. The recording relay's live tests came from lab-5 and garak's scored ones from lab-4.
       - name: Live tests against the bundled lab, the M5 exit tests and the modules no doc ties to lab
         env:
           PYTHONPATH: src
@@ -1245,7 +1245,8 @@ jobs:
           tests/live/test_accounts_live.py
           tests/live/test_swap_live.py
           tests/live/test_m5_proxy_exit.py
-          tests/live/test_nmap_look_live.py
+          tests/live/test_relay_live.py
+          tests/live/test_garak_scored_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -1483,6 +1484,7 @@ jobs:
           tests/live/test_websocket_live.py
           tests/test_api_map_browser.py
           tests/live/test_param_finder_live.py
+          tests/live/test_zap_policies_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -1689,8 +1691,7 @@ jobs:
       # scripts/lab-minutes.toml: tests/test_zap.py from lab-2, tests/test_run.py from lab-3 (where it had come from lab)
       # and tests/live/test_crash_points_live.py from lab. The two live tests of tests/test_run.py
       # have a module of their own since, tests/live/test_run_live.py, and the unit shards alone run the offline ones. U2b's brief exit test,
-      # tests/live/test_m5_brief_exit.py, runs here too, so lab stays under that line, and so does
-      # tests/live/test_garak_scored_live.py, which would put lab-3 over it.
+      # tests/live/test_m5_brief_exit.py, runs here too, so lab stays under that line.
       # The browser egress live tests (re-anchored onto 2e1e40269) ran here in place of
       # tests/live/test_crash_points_live.py, which went to lab-2 then and to lab. The live retest test, tests/live/test_m3b_retest.py, went
       # back to lab-2, where it had run before. Later the browser egress tests moved on to lab-5, and the retest test back here.
@@ -1709,7 +1710,6 @@ jobs:
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/test_zap.py
           tests/live/test_run_live.py
           tests/live/test_m5_brief_exit.py
-          tests/live/test_garak_scored_live.py
           tests/live/test_m3b_retest.py
           tests/live/test_zap_api_live.py
           tests/live/test_loop_all_1_live.py
@@ -1921,8 +1921,7 @@ jobs:
       # 2160 s warning line in scripts/lab-minutes.toml: the browser egress live tests from lab-4,
       # and the staging lab's live test of smugglex and the Web Cache Vulnerability Scanner from lab-3,
       # which went on to lab-6. The callback server's live tests came from lab-3 when lab-6 did.
-      # The recording relay's live tests join them, beside the browser's own, and so
-      # do the signed-in workflow browser's, whose frames hold a seeded account, so the step prints short
+      # The signed-in workflow browser's join them, whose frames hold a seeded account, so the step prints short
       # tracebacks (scripts/check_repo.py SHORT_TRACEBACK_MODULES).
       - name: Live tests against the bundled lab, the browser egress, relay and callback server tests
         env:
@@ -1935,12 +1934,10 @@ jobs:
         run: >-
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v --tb=short tests/live/test_browser_egress_live.py
           tests/live/test_oast_live.py
-          tests/live/test_relay_live.py
           tests/live/test_stealth_live.py
           tests/live/test_workflow_live.py
           tests/live/test_seed_live.py
           tests/live/test_staging_faults_live.py
-          tests/live/test_zap_policies_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -2153,12 +2150,12 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: >-
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/live/test_guard_counts_live.py
-          tests/live/test_nuclei_live.py
           tests/live/test_zap_oast_live.py
           tests/live/test_api_map_live.py
           tests/live/test_ffuf_live.py
           tests/live/test_m5_agents_live.py
           tests/live/test_zap_policies_waits_live.py
+          tests/live/test_nmap_look_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -2372,6 +2369,7 @@ jobs:
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/live/test_smuggle_cache_live.py
           tests/live/test_smuggle_cache_https_live.py
           tests/live/test_grpcurl_live.py
+          tests/live/test_nuclei_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
