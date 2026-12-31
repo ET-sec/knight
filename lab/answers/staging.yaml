@@ -1,8 +1,8 @@
 # The answer key for the bundled lab's staging profile (`knight lab up --staging`): what the front end at edge.lab.test
 # holds, and which findings smugglex and the web cache scanner must report there and which they must leave alone.
-# Version 1, every value tied by tests/test_lab.py to the one place it comes from: the host and the two hosts that are
+# Version 3, every value tied by tests/test_lab.py to the one place it comes from: the host and the two hosts that are
 # not targets from the network aliases in lab/compose.yaml, the ports from the edge's healthcheck and
-# lab/staging/server.py, and each case from the server's SMUGGLING and CACHE_CASES tables.
+# lab/staging/server.py, and each case from the server's SMUGGLING, CACHE_CASES, DECEPTION and CERTIFICATES tables.
 #
 # The edge is the one target. On its weak port it reads a body by Content-Length alone and sends the request's bytes to
 # the cache on a pooled connection that a later request takes again, while the cache reads Transfer-Encoding: chunked
@@ -10,10 +10,18 @@
 # On its clean port it refuses a request that carries both headers and sends each request on its own connection, so
 # smugglex reports nothing there. Behind the edge, the cache keys each reply on the host, the path and the whole query
 # string. The origin answers / as public and writes the X-Forwarded-Host header, which the key leaves out, into its
-# link: the cache finding, at the one URL the web cache scanner's profile reaches (it tests / alone, with no crawl).
-# The deception case is out of this key: the profile has no path input, and a signed path input is not built now.
+# link: the cache finding, at the one URL the web cache scanner tests (/ alone, with no crawl).
+# On 8082 the edge serves another site, whose one page is never kept under its own path and changes with each answer, and which
+# answers every path with it. The cache keeps it under a path that ends like a file: Knight's own cache deception check finds that, and
+# on the two other ports it says that the front page itself is kept.
+# The deception at /account/x.css is out of this key: the profile has no path input, and a signed path input is not built now.
 # /poison/, /clean/, /vary/ and the account page under /account/ stay in the server as pages the unit
 # tests hold, and are not in this key for the same reason.
+#
+# With `knight lab up --staging --https` the edge answers over TLS too, as its weak port does, in front of the same cache and
+# origin. On 8443 its certificate is for its own name by the lab's own authority, so both tools find there what they find on
+# 8080. On 8444 the certificate is for another lab name and on 8446 a foreign authority signed it: there each tool ends its call
+# with the word below, before a byte of a request goes out.
 #
 # cache.lab.test and origin.lab.test are behind the edge and are never targets: the gate refuses a call to either
 # under the lab scope and under the staging scope a test signs. A test marks edge.lab.test staging in the scope it
@@ -21,7 +29,7 @@
 #
 # It is a regression key for this lab. The edge, the cache and the origin are one script with planted weaknesses; the
 # key makes no claim about any real proxy or cache.
-version: 1
+version: 3
 host: edge.lab.test
 ports: {weak: 8080, clean: 8081}
 not_targets: [cache.lab.test, origin.lab.test]
@@ -37,3 +45,16 @@ cache:
   header: X-Forwarded-Host
   cases:
     - {path: /, finding: unkeyed header}
+deception:
+  tool: web-cache-vulnerability-scanner
+  cases:
+    - {port: 8080, finding: page_kept}
+    - {port: 8081, finding: page_kept}
+    - {port: 8082, finding: found}
+https:
+  port: 8443
+  smuggling: CL.TE
+  cache: {path: /, finding: unkeyed header}
+  refused:
+    8444: cert_name
+    8446: cert_untrusted

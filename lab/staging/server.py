@@ -13,7 +13,9 @@ No name or address ever comes from a request.
   on a connection in use, so a probe the cache is still reading holds no other client's request. On CLEAN_PORT it
   answers 400 to a request that carries both headers or a Transfer-Encoding other than exactly chunked, reads a
   chunked body itself, and sends each request on a fresh connection that closes after the reply, so nothing is left
-  over.
+  over. On CHANGING_PORT it does the same for another site (SITE_HEADER, which it sets itself and takes from no client). When `knight lab up --https` wrote its pairs, it answers over TLS too, on HTTPS_PORTS, each as WEAK_PORT does, in
+  front of the same cache and origin and on the same pool: under a certificate for its own name, for another lab name, and
+  for its own name by an authority nothing trusts.
 - cache, at cache.lab.test, keeps the replies to GET in memory only, keyed on the Host header, the path and the whole
   query string, for CACHE_SECONDS each and at most CACHE_ENTRIES of them, empty at start, and marks every reply
   X-Cache: hit or miss. It keeps a reply the origin marks public, and any reply on a path that ends in a STATIC suffix,
@@ -22,9 +24,11 @@ No name or address ever comes from a request.
   one planted case the web cache scanner's profile reaches, since it tests / alone. /poison/ writes the X-Forwarded-Host header, which no cache key
   holds, into a link on a public page; /clean/ ignores the header; /vary/ writes it too and answers Vary:
   X-Forwarded-Host. /account/ and every path under it answer the same private account page with Cache-Control:
-  no-store, so the cache keeps it at /account/x.css by the suffix alone: the planted deception.
+  no-store, so the cache keeps it at /account/x.css by the suffix alone: the planted deception. The other site has one page, its
+  front page, and answers every path with it: no-store, with a token drawn for each answer. The cache keeps it too under any path
+  that ends like a file, the deception Knight's own check finds at / (DECEPTION).
 
-lab/answers/staging.yaml names what each tool must report here (SMUGGLING and CACHE_CASES below). Every read is bounded:
+lab/answers/staging.yaml names what each tool must report here (SMUGGLING, CACHE_CASES and DECEPTION below). Every read is bounded:
 a request or reply head by HEADER_CAP, a body by BODY_CAP, a socket read by READ_TIMEOUT from a client and by
 UPSTREAM_TIMEOUT from the next role. It keeps nothing on disk and logs no request. Standard library only.
 """
@@ -33,9 +37,12 @@ from __future__ import annotations
 
 import collections
 import html
+import os
+import secrets
 import select
 import socket
 import socketserver
+import ssl
 import sys
 import threading
 import time
@@ -47,10 +54,18 @@ HOSTS = {"origin": "origin.lab.test", "cache": "cache.lab.test", "edge": "edge.l
 ROLES = tuple(HOSTS)
 WEAK_PORT = 8080
 CLEAN_PORT = 8081
+CHANGING_PORT = 8082
 CACHE_PORT = 8080
 ORIGIN_PORT = 8080
-PORTS = {"origin": (ORIGIN_PORT,), "cache": (CACHE_PORT,), "edge": (WEAK_PORT, CLEAN_PORT)}
+PORTS = {"origin": (ORIGIN_PORT,), "cache": (CACHE_PORT,), "edge": (WEAK_PORT, CLEAN_PORT, CHANGING_PORT)}
 UPSTREAM = {"origin": None, "cache": (HOSTS["origin"], ORIGIN_PORT), "edge": (HOSTS["cache"], CACHE_PORT)}
+# The lab's https (src/knight/lab.py EDGE_PORTS, held equal by a test): the https volume's mount, and the port the edge serves
+# each of its pairs on, each read only at start. With no pair there it serves http alone.
+HTTPS_DIR = "/run/https"
+HTTPS_PORTS = {"edge": 8443, "edge-name": 8444, "edge-untrusted": 8446}
+# What a client that checks the certificate against the lab's own authority must end each https port's call with, or None for the
+# one it goes through (lab/answers/staging.yaml).
+CERTIFICATES = {8443: None, 8444: "cert_name", 8446: "cert_untrusted"}
 HEADER_CAP = 8 * 1024
 HEADER_LINES = 100
 BODY_CAP = 64 * 1024
@@ -63,6 +78,8 @@ POOL_IDLE = 8
 CACHE_SECONDS = 30
 CACHE_ENTRIES = 256
 UNKEYED = "X-Forwarded-Host"
+# The header by which the edge tells the origin which site a request is for, and its one value.
+SITE_HEADER, CHANGING = "X-Lab-Site", "changing"
 STATIC = (".css", ".js", ".png", ".svg", ".ico")
 ACCOUNT = "Signed in as lab-user. Saved address: 1 Lab Street, Testville."
 # The planted cases, which lab/answers/staging.yaml lists and tests/test_lab.py ties to it: on each edge port, the
@@ -71,6 +88,8 @@ ACCOUNT = "Signed in as lab-user. Saved address: 1 Lab Street, Testville."
 # and are out of the key: the profile has no path input, and a signed path input is not built now.
 SMUGGLING = {WEAK_PORT: "CL.TE", CLEAN_PORT: "none"}
 CACHE_CASES = {"/": "unkeyed header"}
+# What Knight's own cache deception check must say at / of the port, and why it asks for nothing on the two others: their front page is kept.
+DECEPTION = {WEAK_PORT: "page_kept", CLEAN_PORT: "page_kept", CHANGING_PORT: "found"}
 # Headers that belong to one connection: never sent on, and set afresh by the role that writes.
 HOP = frozenset({"connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade",
                  "content-length"})
@@ -280,6 +299,10 @@ def origin(request: Request) -> Reply:
     """The origin's answer to any method: the pages the module docstring lists, and 404 elsewhere."""
     path = request.target.split("?", 1)[0]
     public = ("Cache-Control", "public, max-age=30")
+    if request.header(SITE_HEADER) == CHANGING:
+        words = "".join(f"<li>Notice {n}: the lab changes nothing on this page but its token.</li>\n" for n in range(1, 9))
+        return _page(200, "changing", f"<h1>A page that is never the same</h1>\n<ul>\n{words}</ul>\n<p>token {secrets.token_hex(16)}</p>",
+                     ("Cache-Control", "no-store"))
     if path == "/poison/":
         return _page(200, "poison", _link(request.header(UNKEYED) or HOSTS["edge"]), public)
     if path == "/clean/":
@@ -395,7 +418,7 @@ def serve_origin(rfile, wfile) -> bool:
 
 
 class Edge:
-    """The edge's two ports: weak on a pool of keep-alive connections to the cache, clean on a fresh one per request.
+    """The edge's three ports: weak on a pool of keep-alive connections to the cache, clean and changing on a fresh one per request.
 
     The weak port takes the idle connection given back last, or opens one when none is idle, and gives it back after a
     reply that leaves it open. So a request that takes a connection after a smuggled request reads the bytes that
@@ -478,6 +501,13 @@ class Edge:
             return False
         return self._send(request, _exchange(self.upstream, request_bytes(request, close=True), request.method == "HEAD"), wfile)
 
+    def changing(self, rfile, wfile) -> bool:
+        request = read_request(rfile, "clean")
+        if request is None:
+            return False
+        named = request._replace(headers=[(n, v) for n, v in request.headers if n.lower() != SITE_HEADER.lower()] + [(SITE_HEADER, CHANGING)])
+        return self._send(request, _exchange(self.upstream, request_bytes(named, close=True), request.method == "HEAD"), wfile)
+
 
 class Handler(socketserver.StreamRequestHandler):
     """One client connection: requests in turn until the client or the role ends it."""
@@ -506,11 +536,19 @@ class Handler(socketserver.StreamRequestHandler):
             pass
         # A lingering close: end the sending half, then read what the client still sends, a bounded amount for a
         # bounded time, so closing over unread bytes does not reset the connection before the client reads the reply.
+        # Over TLS the close message goes first, so a client can tell this end from a cut, and what follows is read as it lies on
+        # the wire.
+        conn = self.connection
         try:
-            self.connection.shutdown(socket.SHUT_WR)
-            self.connection.settimeout(LINGER_SECONDS)
+            conn.settimeout(LINGER_SECONDS)
+            if isinstance(conn, ssl.SSLSocket):
+                try:
+                    conn.unwrap()
+                except OSError:
+                    pass
+            socket.socket.shutdown(conn, socket.SHUT_WR)
             taken = 0
-            while taken <= 2 * BODY_CAP and (chunk := self.connection.recv(65536)):
+            while taken <= 2 * BODY_CAP and (chunk := socket.socket.recv(conn, 65536)):
                 taken += len(chunk)
         except OSError:
             pass
@@ -525,14 +563,45 @@ class Server(socketserver.ThreadingTCPServer):
         super().__init__(address, Handler)
 
 
+class TLSServer(Server):
+    """The same over TLS: a connection whose handshake does not end well is closed, and nothing is read or said on it."""
+
+    def __init__(self, address: tuple[str, int], one: Callable[..., bool], context: ssl.SSLContext) -> None:
+        self.context = context
+        super().__init__(address, one)
+
+    def finish_request(self, request, client_address) -> None:
+        try:
+            request.settimeout(self.read_timeout)
+            conn = self.context.wrap_socket(request, server_side=True)
+        except OSError:
+            return
+        with conn:
+            super().finish_request(conn, client_address)
+
+
+def https_context(slot: str) -> ssl.SSLContext | None:
+    """The server context for `slot`'s pair under HTTPS_DIR, TLS 1.2 or later, or None when the volume holds no pair."""
+    folder = os.path.join(HTTPS_DIR, slot)
+    if not os.path.exists(os.path.join(folder, "cert.pem")):
+        return None
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(os.path.join(folder, "cert.pem"), os.path.join(folder, "key.pem"))
+    return context
+
+
 def servers(role: str, bind: str, ports: tuple[int, ...], upstream: tuple[str, int] | None) -> list[Server]:
-    """The listening servers of `role` on `bind` at `ports`, sending on to `upstream`; none is started."""
+    """The listening servers of `role` on `bind` at `ports`, sending on to `upstream`; none is started. The edge's https ones
+    follow its three, each on its port of HTTPS_PORTS, or on one the kernel picks when `ports` asks for that."""
     if role == "origin":
         return [Server((bind, ports[0]), serve_origin)]
     if role == "cache":
         return [Server((bind, ports[0]), Cache(upstream_fetch(upstream)).serve)]
     edge = Edge(upstream)
-    return [Server((bind, ports[0]), edge.weak), Server((bind, ports[1]), edge.clean)]
+    pairs = [(port, context) for slot, port in HTTPS_PORTS.items() if (context := https_context(slot)) is not None]
+    return [Server((bind, ports[0]), edge.weak), Server((bind, ports[1]), edge.clean), Server((bind, ports[2]), edge.changing),
+            *(TLSServer((bind, port if ports[0] else 0), edge.weak, context) for port, context in pairs)]
 
 
 def main(argv: list[str]) -> int:

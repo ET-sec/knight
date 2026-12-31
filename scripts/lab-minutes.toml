@@ -15,8 +15,8 @@
 # green), but the install and where a row's comment says projected: setup_seconds is the job's wall clock less its live step's, both from the run's step times;
 # each module row is its knight-shard seconds, the first module's less that job's install. A module that moved keeps the
 # seconds it took in the job that ran it: the agents, the crash points and ZAP's API scan came from lab, and ZAP's
-# callback scan from lab-2, to lab-4. The agents went on to lab-6. That scan, the guard's live counts from lab-2 and the staging smuggle and cache tests
-# from lab-5 then went to lab-6 and from there to lab-7, and the callback server's live tests from lab-3 to lab-5. The one row
+# callback scan from lab-2, to lab-4. The agents went on to lab-6. That scan and the guard's live counts from lab-2 then went to lab-6,
+# the staging smuggle and cache tests from lab-5 to lab-6 and on to lab-7, and the callback server's live tests from lab-3 to lab-5. The one row
 # that is part projection says so above it, in lab-3.
 #
 # install_seconds is the same in every job, since every job installs every tool: 630.32 s, the average of the ten jobs of
@@ -155,4 +155,10 @@ setup_seconds = 65
 install_seconds = 630.32
 
 [lab-7.modules]
-"tests/live/test_smuggle_cache_live.py" = 476.722
+# 476.722 measured with the runs by hand alone; the two signed runs of smugglex, 50 s each by a run by hand, and 10 s for the https
+# pairs' filler, which now runs before the edge starts, are a projection, replaced by the first run's number. So are 25 s for the signed
+# run of the cache scanner on the page that changes: 75 requests at 30 a second, eight waits of 2 s and its containers.
+"tests/live/test_smuggle_cache_live.py" = 612.0
+# A projection from runs by hand on 2026-12-29: the cache scanner 438 s and smugglex 46 s; the staging lab over https, 60 s; four
+# calls a certificate ends, 8 s each; and 10 percent more. Replaced with the measured number after its first run.
+"tests/live/test_smuggle_cache_https_live.py" = 634.0

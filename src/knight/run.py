@@ -270,7 +270,7 @@ import ipaddress
 
 import yaml
 
-from knight import accounts, accountsource, addresses, anchor, approval, artifacts, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, counting, credential, daemons, decision, egress, evidence, failure, findings, frames, gate, guard, images, keystore, lab, layout, loot, mac_ranges, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, relaycall, sandbox, scope, supply, toolkey, tools, vmstamp, wire
+from knight import accounts, accountsource, addresses, anchor, approval, artifacts, asked, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, counting, credential, daemons, decision, egress, evidence, failure, findings, frames, gate, guard, images, keystore, lab, layout, loot, mac_ranges, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, relaycall, sandbox, scope, supply, toolkey, tools, vmstamp, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.verify import VerifyError, access, web
@@ -4377,9 +4377,10 @@ def _lab_bundle(prof: profile.Profile, network: str, extra: dict[str, Any], sche
     """box.run's `bundle` for a call: {"bundle": lab.bundle()}, read in the tool's pinned bundle's place,
     when the call runs on the lab network, the predicate network_for gives and the harness's other lab-only behaviour
     reads (`network == lab.NETWORK`), its image ships the pinned bundle (lab.BUNDLE_BUILDS) and the lab keeps an
-    authority, and the call's signed `scheme` is https (an http lab call reads nothing of the lab's, so an
-    expired authority never refuses one); else {}, and the tool reads the pinned bundle alone. No input or environment
-    value reaches the test, and of the scope only the entry's signed scheme. The run record names the bundle's SHA-256 (lab_bundle_sha256) on every call it is handed to: `extra` is
+    authority, and the call's `scheme` is https (an http lab call reads nothing of the lab's, so an
+    expired authority never refuses one); else {}, and the tool reads the pinned bundle alone. The scheme is the scope entry's signed
+    one, or, for a sign-in and every web lane call, whose scope names none, the call's own typed input, which the gate and the
+    approval bound; no other input and no environment value reaches the test. The run record names the bundle's SHA-256 (lab_bundle_sha256) on every call it is handed to: `extra` is
     _execute's record, written here so _execute grows by no line. `read` gives the lab's bundle (lab.bundle when None, looked up at the call). An
     authority the lab cannot vouch for raises a fatal RunError, evaluated in box.run's call, before any tool starts."""
     if network != lab.NETWORK or prof.data.get("build") not in lab.BUNDLE_BUILDS or scheme != "https":
@@ -5811,6 +5812,36 @@ def relay_facts(engagement: str, report: relaycall.Report, counted: object, mark
             **({"guard_disagrees": True} if differs else {})}
 
 
+# The parsers whose summary is a web scan wrapper's word on its own run (parsers.SUMMARIES).
+SCAN_RUN_PARSERS = ("smugglex_json_v1", "wcvs_json_v1")
+# Why a web scan's own check of the target's certificate ended its call, by its closed word (parse.SCAN_FAULTS).
+SCAN_REFUSED = {
+    "cert_untrusted": "the target's certificate was signed by no authority of the trust list the tool ships",
+    "cert_name": "the target's certificate is for another name than the call's target",
+    "cert_expired": "the target's certificate is not valid at this time",
+    "cert_other": "the target's certificate failed its check",
+    "pipe_failed": "Knight's own https pipe failed",
+}
+
+
+def scan_refused(result: Result, extra: dict[str, Any]) -> bool:
+    """Fail a smugglex or cache scanner call whose wrapper ended it over the target's certificate, or over a fault of its https pipe
+    (the `refused` of the record's scan_run note), and whether it did. The reason holds the closed word and says whether a request
+    had gone out before, and how many of smugglex's checks had ended, whose results are dropped with the call. A certificate is the tool's own failed result, filed as a sign-in's failed handshake is; a fault of the
+    pipe is Knight's."""
+    note = extra.get(asked.SCAN_NOTE) or {}
+    if "refused" not in note:
+        return False
+    before = "before any request was sent" if not note["opened"] else f"after {counted(note['opened'], 'connection', 'connections')} had been made to it"
+    dropped = f"{counted(note['dropped'], 'finished check is', 'finished checks are')} dropped with it, and " if "dropped" in note else ""
+    result.status, result.reasons = "failed", [f"{SCAN_REFUSED[note['refused']]} ({note['refused']}), so the call ended {before}; {dropped}nothing from it is used"]
+    if note["refused"] == "pipe_failed":
+        extra["failure"], result.failure_class = "harness", failure.INFRA_FATAL
+    else:
+        extra["failure"], result.failure_class = "tool_exit", failure.TOOL
+    return True
+
+
 def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: dict[str, Any] | None,
                  parser: str) -> list[dict[str, Any]]:
     """`records`, after the summary a parser declares beside them (parsers.SUMMARIES), checked by the sandbox's parent,
@@ -5836,7 +5867,12 @@ def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: 
     whole (report._zap_cut).
 
     A browser capture's summary, how far its steps got, waits in `browse` for browse_note, which holds it to the call.
-    A signed-in flow's becomes `flow`: how many requests were still open when it ended. Its steps say how far it got."""
+    A signed-in flow's becomes `flow`: how many requests were still open when it ended. Its steps say how far it got.
+
+    A smugglex or cache scanner summary, which holds something only for a run that did not go its whole way or whose https
+    pipe met trouble, and for a cache scan what Knight's own deception check saw, becomes the record's `scan_run`: the
+    certificate's word, on which the call fails (scan_refused), how far a run the clock stopped came, or which made-up paths the
+    cache kept, which section 7 says (report._scan_cut)."""
     if summary is not None and parser == "scrapling_crawl_v1":
         extra["crawl_stopped"] = [{"reason": summary["stopped"]}]
     elif summary is not None and parser == "zap_json_v1":
@@ -5846,6 +5882,8 @@ def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: 
     elif summary is not None and parser in ("workflow_v1", "workflow_variant_v1"):
         if summary:
             extra["flow"] = dict(summary)
+    elif parser in SCAN_RUN_PARSERS:
+        extra.update({asked.SCAN_NOTE: dict(summary)} if summary else {})
     elif summary is not None:
         key = "stealth" if parser in parsers.DISGUISED_PARSERS else "api_map"  # by the parser's name
         noted = extra.get(key)
@@ -8322,7 +8360,7 @@ def _execute(
                 prof, argv, image, isolation, name=tool_name, timeout=time_limit, stopped=stopped, deadline=hard, clock=lambda: credential._now(),
                 commit=commit_call, step=budget.step, **({} if capture is None else {"consume": capture}), **({"inputs": sent} if sent else {}),
                 **({} if token is None and password is None else {"credential": token if token is not None else stdin_frames(password, owner_password, relay_key, kept)}),
-                **({} if launch is None else {"egress": launch}), **_lab_bundle(prof, network, extra, inputs.get("scheme") if account else _signed_scheme(call.get("lane"), mcp, ai)),
+                **({} if launch is None else {"egress": launch}), **_lab_bundle(prof, network, extra, inputs.get("scheme") if account or call.get("lane") == "web" else _signed_scheme(call.get("lane"), mcp, ai)),
                 **({} if model_pipe is None else {"consume": model_pipe.consume, "pipe": model_pipe.feed}), **({} if relay_tag is None else {"relay": relay_for(prof, relay_tag, address, egress_port, target, call_markers(prof), slots.get("account.path"), relay_key)}),
             ), daemon_id=ident["id"], spend=call_class(call, prof, catalog_raw) == "exploit", deadline=hard, stopped=stopped, call_id=call_id, credential=bool(account or token_row), filed=lambda: bool(audit.halted(call["engagement"]) or (lane_stopped and lane_stopped()) or (run_killed and run_killed())), keep_output=unparsed_cap(output_cap, token=token, password=password, piped=model_pipe is not None, framed=prof.output_manifest is not None or capture is not None), wait=budget.left))
         except (guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
@@ -8753,6 +8791,8 @@ def _execute(
                 result.reasons, result.reason_code = [UNROUTED_REASON], UNROUTED_FIELD
             elif entry.record_field == "pages":
                 result.pages = named
+            elif entry.record_field == "web_checks" and scan_refused(result, extra):
+                pass  # the call's own certificate check ended it, and it holds no record
             elif entry.record_field in ("alerts", "web_checks"):  # a ZAP alert, a smugglex check and a WCVS result each name their scheme, host and port, held alike
                 origin = {"scheme": values.get("scheme"), "port": values.get("port")}
                 extra["origin"] = origin

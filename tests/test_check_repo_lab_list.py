@@ -471,7 +471,8 @@ def test_the_three_modules_of_the_sixth_job_run_there_alone():
     three = {f"tests/live/test_{m}_live.py" for m in ("zap_oast", "api_map", "guard_counts")}
     assert three <= set(_lab_modules(doc, "lab-6"))
     assert not [(n, m) for n in _lab_jobs(doc) if n != "lab-6" for m in three & set(_lab_modules(doc, n))]
-    assert [n for n in _lab_jobs(doc) if "tests/live/test_smuggle_cache_live.py" in _lab_modules(doc, n)] == ["lab-7"]
+    for module in ("smuggle_cache", "smuggle_cache_https"):
+        assert [n for n in _lab_jobs(doc) if f"tests/live/test_{module}_live.py" in _lab_modules(doc, n)] == ["lab-7"], module
 
 
 # The one live module that runs knight tools install for itself (tests/test_livelab.py INSTALLS_ITSELF).

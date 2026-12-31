@@ -8250,7 +8250,8 @@ _SMUGGLEX_REFUSED = [
     ("two results", _smugglex_edit(lambda d: d["results"].append(d["results"][0])), "does not hold exactly one result"),
     ("an error", _smugglex_edit(_set_result("error", "lab-canary-aa11 connection refused")), "reports an error"),
     ("a name", _smugglex_edit(_set_result("target", "http://lab-canary.lab.test:8080/")), "target is not"),
-    ("https", _smugglex_edit(_set_result("target", "https://10.89.0.23:8080/")), "target is not"),
+    ("another scheme", _smugglex_edit(_set_result("target", "ftp://10.89.0.23:8080/")), "target is not"),
+    ("the scheme in capitals", _smugglex_edit(_set_result("target", "HTTPS://10.89.0.23:8080/")), "target is not"),
     ("a path", _smugglex_edit(_set_result("target", "http://10.89.0.23:8080/lab-canary")), "target is not"),
     ("a user", _smugglex_edit(_set_result("target", "http://lab-canary@10.89.0.23:8080/")), "target is not"),
     ("port zero", _smugglex_edit(_set_result("target", "http://10.89.0.23:0/")), "target is not"),
@@ -8492,6 +8493,142 @@ def _wcvs_check(index: int, key: str, value):
     return change
 
 
+# --- a web scan's wrapper on its own run ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("target", "scheme", "port"), [
+    ("https://10.89.0.23:8443/", "https", 8443), ("https://10.89.0.23/", "https", 443), ("https://[fd00::17]/", "https", 443),
+    ("http://10.89.0.23/", "http", 80), ("https://10.89.0.23:80/", "https", 80)])
+def test_smugglex_records_name_the_scheme_and_a_missing_port_is_the_schemes_own(target, scheme, port):
+    records = parse.smugglex_json_v1(_smugglex_edit(_set_result("target", target)))
+    assert {(r["scheme"], r["port"]) for r in records} == {(scheme, port)}
+
+
+def _smugglex_run(run, checks: int = 4) -> bytes:
+    """The made-up report with its first `checks` checks alone, its summary counted over them, and `run` as the wrapper's word."""
+    def change(doc):
+        kept = doc["results"][0]["checks"][:checks]
+        doc["results"][0]["checks"] = kept
+        found = sum(c["vulnerable"] for c in kept)
+        doc["summary"].update(vulnerable_targets=int(found > 0), total_checks=len(kept), vulnerable_checks=found)
+        doc["knight_run"] = run
+    return _smugglex_edit(change)
+
+
+def _run(ended: int, stopped: bool = True, pipe=None):
+    names = list(parse.SMUGGLEX_CHECKS)
+    return {"ended": names[:ended], "stopped": names[ended] if stopped else None, "not_run": names[ended + stopped:], "pipe": pipe or {}}
+
+
+def test_a_stopped_smugglex_call_gives_the_ended_checks_alone_and_says_which_did_not():
+    said = _run(2)
+    both = parse.smugglex_summarized_v1(_smugglex_run(said, 2))
+    assert [r["check"] for r in both["records"]] == ["cl-te", "te-cl"] and both["summary"] == said
+    # The parsers' child hands the summary on, and the parent holds it to the same rules.
+    records, summary = parsers.parse_summarized("smugglex_json_v1", _smugglex_run(said, 2))
+    assert records == both["records"] and summary == said
+    # A clock that ran out between two checks stopped none.
+    assert parse.smugglex_summarized_v1(_smugglex_run(_run(3, stopped=False), 3))["summary"]["stopped"] is None
+    # A whole call whose https pipe met trouble keeps its four checks and says what it met.
+    met = _run(4, stopped=False, pipe={"cl-edge": {"refused": 2, "left": 1}})
+    assert parsers.parse_summarized("smugglex_json_v1", _smugglex_run(met))[1] == met
+
+
+@pytest.mark.parametrize(("run", "checks"), [
+    # A cut call read as whole: four checks beside a word that says two ended, or fewer than four with no word at all.
+    (_run(2), 4), (_run(2), 3), (_run(3), 2),
+    # A stopped check, named as one that ended.
+    ({**_run(2), "ended": ["cl-te", "te-cl", "te-te"]}, 3),
+    ({**_run(2), "stopped": None}, 2), ({**_run(2), "not_run": []}, 2), ({**_run(2), "stopped": "cl-edge"}, 2), ({**_run(2), "ended": ["te-cl", "cl-te"]}, 2),
+    # Nothing to say, or more than there is.
+    (_run(4, stopped=False), 4), ({**_run(2), "more": 1}, 2), (None, 4), ([], 4), ({}, 4),
+    (_run(2, pipe={"te-te": {"cut": 1}}), 2), (_run(2, pipe={"cl-te": {}}), 2), (_run(2, pipe={"cl-te": {"cut": 0}}), 2),
+    (_run(2, pipe={"cl-te": {"cut": True}}), 2), (_run(2, pipe={"cl-te": {"lab-canary": 1}}), 2), (_run(2, pipe={"cl-te": 1}), 2),
+    ({"refused": "cert_name", "opened": 0}, 4), (_run(0), 1), (_run(0), 0),
+], ids=str)
+def test_the_wrappers_word_on_a_smugglex_call_is_held_to_its_report(run, checks):
+    with pytest.raises(parse.ParseError) as caught:
+        parse.smugglex_summarized_v1(_smugglex_run(run, checks))
+    assert "lab-canary" not in str(caught.value)
+
+
+@pytest.mark.parametrize("name", ["smugglex_json_v1", "wcvs_json_v1"])
+def test_a_certificate_that_ended_a_scan_is_a_closed_word_and_no_record(name):
+    for word in parse.SCAN_FAULTS:
+        assert parsers.parse_summarized(name, json.dumps({"knight_run": {"refused": word, "opened": 3}}).encode()) == ([], {"refused": word, "opened": 3})
+    for bad in ({"refused": "lab-canary", "opened": 0}, {"refused": ["cert_name"], "opened": 0}, {"refused": "cert_name"}, {"refused": "cert_name", "opened": -1},
+                {"refused": "cert_name", "opened": True}, {"refused": "cert_name", "opened": 0, "at": "lab-canary"}, {"refused": None, "opened": 0}):
+        with pytest.raises(parse.ParseError) as caught:
+            parsers.parse_summarized(name, json.dumps({"knight_run": bad}).encode())
+        assert "lab-canary" not in str(caught.value)
+
+
+def test_only_smugglex_counts_the_finished_checks_a_certificate_dropped():
+    said = {"refused": "cert_name", "opened": 9}
+    for n in (1, 2, 3):
+        assert parsers.parse_summarized("smugglex_json_v1", json.dumps({"knight_run": {**said, "dropped": n}}).encode()) == ([], {**said, "dropped": n})
+    for name, n in (("smugglex_json_v1", 0), ("smugglex_json_v1", 4), ("smugglex_json_v1", True), ("smugglex_json_v1", "lab-canary"), ("wcvs_json_v1", 1)):
+        with pytest.raises(parse.ParseError) as caught:
+            parsers.parse_summarized(name, json.dumps({"knight_run": {**said, "dropped": n}}).encode())
+        assert "lab-canary" not in str(caught.value)
+
+
+def _stopped_scan(**over) -> dict:
+    counts = {"forwarded": 9, "upstream_failed": 1, "refused": {reason: 0 for reason in parse.WCVS_REFUSALS}}
+    return {"knight_proxy": counts, "knight_run": {"began": ["deception", "css"], "confirmed": {"deception": 0, "css": 2}}, **over}
+
+
+def test_a_stopped_cache_scan_gives_no_record_and_says_how_far_it_came():
+    records, summary = parsers.parse_summarized("wcvs_json_v1", json.dumps(_stopped_scan()).encode())
+    assert records == [] and summary == {"began": ["deception", "css"], "confirmed": {"deception": 0, "css": 2}, "proxy_forwarded": 9,
+                                         "proxy_upstream_failed": 1, "proxy_refused": {reason: 0 for reason in parse.WCVS_REFUSALS}}
+    none = _stopped_scan(knight_run={"began": [], "confirmed": {}})
+    assert parsers.parse_summarized("wcvs_json_v1", json.dumps(none).encode())[1]["began"] == []
+
+
+@pytest.mark.parametrize("doc", [
+    _stopped_scan(knight_run={"began": ["css", "deception"], "confirmed": {"deception": 0, "css": 2}}),
+    _stopped_scan(knight_run={"began": ["css", "css"], "confirmed": {"css": 2}}),
+    _stopped_scan(knight_run={"began": ["css"], "confirmed": {"css": 2, "dos": 1}}),
+    _stopped_scan(knight_run={"began": ["css", "dos"], "confirmed": {"css": 2}}),
+    _stopped_scan(knight_run={"began": ["lab-canary"], "confirmed": {"lab-canary": 2}}),
+    _stopped_scan(knight_run={"began": ["css"], "confirmed": {"css": "lab-canary"}}),
+    _stopped_scan(knight_run={"began": ["css"], "confirmed": {"css": -1}}),
+    _stopped_scan(knight_run={"began": ["css"], "confirmed": {"css": 1}, "stopped": "css"}),
+    _stopped_scan(knight_proxy=None), _stopped_scan(name="Web_Cache_Vulnerability_Scanner"),
+    _stopped_scan(knight_proxy={**_stopped_scan()["knight_proxy"], "forwarded": 1}),
+    _stopped_scan(knight_proxy={**_stopped_scan()["knight_proxy"], "url": "https://lab-canary/"}),
+    {"knight_run": _stopped_scan()["knight_run"]},
+], ids=["backwards", "twice", "a count too many", "a count too few", "no technique", "text", "below none", "one key more", "no counts", "a report's key",
+        "none answered", "an origin", "alone"])
+def test_the_wrappers_word_on_a_stopped_cache_scan_is_held_to_its_form(doc):
+    with pytest.raises(parse.ParseError) as caught:
+        parse.wcvs_summarized_v1(json.dumps(doc).encode())
+    assert "lab-canary" not in str(caught.value)
+
+
+def test_the_parent_refuses_a_summary_of_a_web_scan_its_records_do_not_bear_out():
+    records, said = parsers.parse_summarized("smugglex_json_v1", _smugglex_run(_run(2), 2))
+    scan = parsers.parse_summarized("wcvs_json_v1", json.dumps(_stopped_scan()).encode())[1]
+    whole = parsers.parse_summarized("wcvs_json_v1", (WCVS_FIXTURES / "made-up.json").read_bytes())[0]
+    parsers.check_summary("smugglex_json_v1", {}, records)
+    for name, summary, held in (("smugglex_json_v1", said, records[:1]), ("smugglex_json_v1", {**said, "refused": "cert_name", "opened": 0}, records),
+                                ("smugglex_json_v1", {"refused": "cert_name", "opened": 0}, records), ("wcvs_json_v1", scan, whole),
+                                ("wcvs_json_v1", {**scan, "opened": 1}, []), ("wcvs_json_v1", {**scan, "proxy_upstream_failed": 9}, [])):
+        with pytest.raises(parse.ParseError):
+            parsers.check_summary(name, summary, held)
+
+
+@pytest.mark.parametrize(("site", "origin", "port"), [("http://edge.lab.test:8443/", "https://edge.lab.test:8443/", 8443),
+                                                     ("http://edge.lab.test/", "https://edge.lab.test/", 443), ("http://[fd00::17]/", "https://[fd00::17]/", 443)])
+def test_a_cache_scan_over_https_names_the_origin_its_proxy_reached(site, origin, port):
+    def change(doc):
+        doc["websites"][0]["url"] = site
+        doc["knight_proxy"]["url"] = origin
+    records = parse.wcvs_json_v1(_wcvs_edit(change))
+    assert {(r["scheme"], r["port"]) for r in records} == {("https", port)} and "url" not in records[0]
+
+
 def _wcvs_quiet(doc):
     # A report with no finding: every result clean, so the site and the report say so too.
     for result in doc["websites"][0]["results"]:
@@ -8524,6 +8661,10 @@ _WCVS_REFUSED = [
     ("null websites", _wcvs_edit(lambda d: d.update(websites=None)), "does not hold exactly one website"),
     ("two websites", _wcvs_edit(lambda d: d["websites"].append(d["websites"][0])), "does not hold exactly one website"),
     ("https", _wcvs_edit(_wcvs_site("url", "https://edge.lab.test:8080/")), "url is not"),
+    ("the https origin of another host", _wcvs_edit(lambda d: d["knight_proxy"].update(url="https://lab-canary.lab.test:8080/")), "https origin is not"),
+    ("the https origin of another port", _wcvs_edit(lambda d: d["knight_proxy"].update(url="https://edge.lab.test:8443/")), "https origin is not"),
+    ("an http origin", _wcvs_edit(lambda d: d["knight_proxy"].update(url="http://edge.lab.test:8080/")), "https origin is not"),
+    ("no https origin", _wcvs_edit(lambda d: d["knight_proxy"].update(url=None)), "https origin is not"),
     ("a path", _wcvs_edit(_wcvs_site("url", "http://edge.lab.test:8080/lab-canary")), "url is not"),
     ("a user", _wcvs_edit(_wcvs_site("url", "http://lab-canary@edge.lab.test:8080/")), "url is not"),
     ("no port", _wcvs_edit(_wcvs_site("url", "http://edge.lab.test/")), "url is not"),

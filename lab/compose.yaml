@@ -243,8 +243,8 @@ services:
   # signed on 8446, a good leaf answering a redirect to the http port on 8447, and a good RSA leaf behind TLS 1.2 with
   # static RSA key exchange alone on 8448 (a Knight client reaches it and records it legacy), and prints each request that
   # reaches it. https-pair is the one-shot service that writes every pair, tlsbad's and the https listeners' of
-  # ledgerline, reports and the assistant, into the https-pairs volume from its standard input. Both run from the
-  # lure's image under the lure's hardening; tlsbad listens above 1024, so it needs no port sysctl.
+  # ledgerline, reports, the assistant and the staging edge, into the https-pairs volume from its standard input. Both
+  # run from the lure's image under the lure's hardening; tlsbad listens above 1024, so it needs no port sysctl.
   tlsbad:
     profiles: [https]
     build: lure
@@ -834,7 +834,8 @@ services:
   # All three sit on the one internal lab network, each under its own alias, and run under the lure's rules: no
   # published or exposed port, no capabilities, read-only root, a non-root user. The edge sends on only to
   # cache.lab.test and the cache only to origin.lab.test, at fixed ports; the edge is the one target, and the cache and
-  # the origin are never targets. The cache keeps its entries in memory only, so none needs a writable layer.
+  # the origin are never targets. With `--https` the edge answers over TLS too, on 8443, 8444 and 8446, one of its three
+  # pairs each. The cache keeps its entries in memory only, so none needs a writable layer.
   origin:
     profiles: [staging]
     build: staging
@@ -898,8 +899,28 @@ services:
     mem_limit: 128m
     pids_limit: 64
     restart: "no"
+    # Its https pairs, when `knight lab up --https` wrote them (lab.HTTPS_SERVICES): its own slots alone, read only.
+    volumes:
+      - type: volume
+        source: https-pairs
+        target: /run/https/edge
+        read_only: true
+        volume:
+          subpath: edge
+      - type: volume
+        source: https-pairs
+        target: /run/https/edge-name
+        read_only: true
+        volume:
+          subpath: edge-name
+      - type: volume
+        source: https-pairs
+        target: /run/https/edge-untrusted
+        read_only: true
+        volume:
+          subpath: edge-untrusted
     healthcheck:
-      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2); socket.create_connection(('127.0.0.1', 8081), 2)"]
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2); socket.create_connection(('127.0.0.1', 8081), 2); socket.create_connection(('127.0.0.1', 8082), 2)"]
       interval: 5s
       timeout: 5s
       retries: 3

@@ -3413,7 +3413,7 @@
       }
     },
     "standards_poisoning": {
-      "description": "A cache poisoning finding, a web finding one technique of the Web Cache Vulnerability Scanner files: its type, CWE 349 and the technique's word. It names no header, request or reply.",
+      "description": "A cache poisoning finding, a web finding one technique of the Web Cache Vulnerability Scanner files: its type, CWE 349, or CWE 436 for Knight's own cache deception check, and the technique's word. It names no header, request or reply.",
       "type": "object",
       "required": [
         "type",
@@ -3426,7 +3426,10 @@
           "const": "web.cache_poisoning"
         },
         "cwe": {
-          "const": 349
+          "enum": [
+            349,
+            436
+          ]
         },
         "technique": {
           "enum": [
