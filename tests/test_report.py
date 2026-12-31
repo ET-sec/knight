@@ -15318,6 +15318,62 @@ def test_a_target_no_call_shows_an_answer_of_stays_in_section_7(home, signed, to
     assert ("100 of 100 checks got no answer" if extra.get("requests") else NO_COUNT) in named[0]
 
 
+# The tools Knight has no reader for, with the output each ends a finished call on when its target said nothing: sqlmap's wrapper ends with 0
+# whether or not the target answered, and graphql-cop's counts a gateway's 502 as a reply.
+SILENT_SQLMAP = (b"[CRITICAL] connection timed out to the target URL\n\n[knight] sqlmap ended by itself; read above whether the target answered "
+                 b"and what was tested\n")
+GATEWAYS_GRAPHQL = (b'{"tool":"graphql-cop","said":"the first question was answered with status 502, which says nothing of a GraphQL service, so no check '
+                    b'was sent","first_status":502,"graphql_before":false,"checks":[],"requests":1,"unanswered":0}\n')
+KEPT_CALLS = [*(("sqlmap", name, SILENT_SQLMAP) for name in ("detect-risk1", "detect-risk2", "detect-risk3")), ("graphql-cop", "checks", GATEWAYS_GRAPHQL)]
+KEPT_IDS = ["sqlmap-1", "sqlmap-2", "sqlmap-3", "graphql-cop"]
+UNREAD = ("Knight reads none of this tool's output, and whether the target answered it and what it found stand there alone, for a person to read with "
+          "knight output")
+
+
+def kept_call(run_id, tool, profile, stdout, **extra):
+    """A finished call of a tool Knight has no reader for, its record's one row written by the parser itself."""
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": tool, "profile": profile, "target": SCAN["target"],
+            "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED}
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, stdout)
+    rows = [{"target": SCAN["target"], **row} for row in parse.kept_output_v1(stdout)]
+    run.write_record(run.Result("done", call, evidence_sha256=ev, kept_output=rows), extra)
+
+
+# Failed before: the size of an output counted as an answer of the target, so a call whose target never said a word took it off the list.
+@pytest.mark.parametrize(("tool", "profile", "stdout"), [*KEPT_CALLS, ("sqlmap", "detect-risk1", b"")], ids=[*KEPT_IDS, "nothing-printed"])
+def test_a_finished_call_whose_output_nobody_reads_leaves_its_target_with_no_answer_shown(home, signed, tool, profile, stdout):
+    kept_call("k1", tool, profile, stdout)
+    for raw in both_tiers(signed):
+        (row,) = rows_with(raw, 7, "No answer shown: ")
+        assert row[0].endswith(": calls finished, and none of them shows that it answered."), row[0]
+        assert index_rows(raw)[row[1]][1] == "`call`"
+
+
+# Failed before: the line said that no count of the checks was on record, and not that nobody had read what the tool found.
+@pytest.mark.parametrize(("tool", "profile", "stdout"), KEPT_CALLS, ids=KEPT_IDS)
+def test_a_finished_call_whose_output_nobody_reads_never_reads_as_a_look_that_found_nothing(home, signed, tool, profile, stdout):
+    # Beside a scan its target answered in full: the target is off the list, and the call keeps its line all the same.
+    asked_of("n1", requests={"asked": 100, "unanswered": 0})
+    kept_call("k1", tool, profile, stdout)
+    for raw in both_tiers(signed):
+        assert rows_with(raw, 7, "No answer shown: ") == []
+        (row,) = rows_with(raw, 7, "Not fully tested: ")
+        assert row[0].endswith(f"lane web, tool {tool}, profile {profile}, 1 call on port 3000: {UNREAD}{NOT_SHOWN}"), row[0]
+        (summary,) = rows_with(raw, 1, "Finished calls: ")
+        assert "Of the 2 that looked for something, 1 was answered in full, 0 in part and 0 not at all, and 1 left no count of answers." in summary[0]
+    # A second run of the same job that finishes is read by nobody either, so it answers for nothing.
+    kept_call("k2", tool, profile, stdout)
+    (row,) = rows_with(rendered(signed), 7, "Not fully tested: ")
+    assert f"2 calls on port 3000: {UNREAD}{NOT_SHOWN}" in row[0]
+
+
+def test_an_unread_call_whose_connections_were_lost_says_both(home, signed):
+    kept_call("k1", "sqlmap", "detect-risk1", SILENT_SQLMAP, net_relay={"connections": 9, "refused": 0, "failed": 9, "local": 0})
+    (row,) = rows_with(rendered(signed), 7, "Not fully tested: ")
+    assert UNREAD in row[0] and "9 connections could not be made" in row[0] and NO_COUNT not in row[0], row[0]
+
+
 def ranged(tmp_path, keys, targets, **more):  # noqa: F811 - the fixture's value
     """The lab scope with these targets, signed with the test's throwaway key."""
     doc = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))

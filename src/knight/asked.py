@@ -227,6 +227,13 @@ def tests_nothing(data: dict[str, Any]) -> bool:
     return _stands_in(data, TESTS_NOTHING)
 
 
+def unread(body: dict[str, Any]) -> bool:
+    """Whether a record is a call's of a tool Knight has no reader for (parse.kept_output_v1). It holds the size of the output alone, so
+    nothing on record says whether the target answered, how much was tested or what the tool found. Such a tool looks for something all the
+    same and stands in no table above, so section 7 names each of its calls. Read from the record, so a new such tool needs no row."""
+    return isinstance(body.get(parse.RECORD_FIELD["kept_output_v1"]), list)
+
+
 def tokens_left(body: dict[str, Any]) -> bool:
     """Whether a finished live token check met an answer to a forged token that says nothing of it, a gateway's or a limit's
     (parse.no_word_of_the_targets), as the verifier reads one: such a token was not judged."""
@@ -412,7 +419,8 @@ def _gateways(row: dict[str, Any]) -> bool:
 def _came_back(body: dict[str, Any]) -> bool:
     """Whether a run record holds something only the target's answer can have put there. A port nmap calls filtered got
     none, a replay keeps a line for a send that got none, smugglex and the MCP fuzz client keep one for a check that
-    failed, a confirm keeps one that says no_answer, and a gateway answers for a target that is gone.
+    failed, a confirm keeps one that says no_answer, and a gateway answers for a target that is gone. An output Knight has no reader for
+    keeps its size, which a tool that met silence prints too (unread).
     A web check keeps the status it met as `normal_status`, or as `status`; and an MCP fuzz check that ended as an
     error keeps the status of the reply it could not use, a 403 to everyone among them, which is an answer."""
     def met(r: dict[str, Any], key: str) -> bool:
@@ -426,6 +434,7 @@ def _came_back(body: dict[str, Any]) -> bool:
             "web_checks": lambda r: met(r, "normal_status") or met(r, "status"),
             "confirm_results": lambda r: r.get("state") != "no_answer",
             "sign_in_walks": lambda r: met(r, "status"),
+            "kept_output": lambda _r: False,
             "inventory": lambda r: r.get("record") == "tool" or (r.get("record") == "server" and r.get("error") is None),
             "fuzz": lambda r: r.get("status") == "ok" or r.get("state") in ("pass", "fail") or met(r, "http_status")}
     return any(not _gateways(row) and (field not in told or told[field](row)) for field, row in _rows(body))

@@ -8221,6 +8221,11 @@ UDP_PORTS = "the ports asked were UDP (User Datagram Protocol) ports, where one 
 ATTACK_STOPPED = "the attack stopped before its last message, or its record was cut to fit"
 
 
+# What it says of a call whose output Knight has no reader for (asked.unread), in place of the words on a missing count.
+OUTPUT_UNREAD = ("Knight reads none of this tool's output, and whether the target answered it and what it found stand there alone, for a person to read with "
+                 "knight output")
+
+
 def _not_whole(chain: _Chain, calls: list[Ran], left: list[Ran], attacks: bool = True, plain: bool = False) -> list[Line]:
     """Section 7's line for each target, lane, tool and profile a finished call of `left` is not shown to have tested in full
     (asked.left_open among all finished `calls`): how many of its checks got no answer, that no sound count is on
@@ -8259,8 +8264,11 @@ def _not_whole(chain: _Chain, calls: list[Ran], left: list[Ran], attacks: bool =
         said += _nuclei_plain_said(group) if plain else []
         looked = asked.looks(group[0][1])
         # A call whose tool fails on one silence was counted by its finishing (asked.counted), and one that looks for
-        # nothing never counts, so neither lacks a count. A sign-in walk is read by its own rows and has words of its own.
-        uncounted = sum(asked.held(body)[1] is None and asked.walk_word(body) is None and asked.counted(data, body) != "whole" for _entry, data, body in group) if looked else 0
+        # nothing never counts, so neither lacks a count. A sign-in walk is read by its own rows and has words of its own, and so has an output nobody read.
+        unread = sum(asked.unread(body) for _entry, _data, body in group)
+        if unread:
+            said.append(("" if unread == len(group) else f"for {unread} of them ") + OUTPUT_UNREAD)
+        uncounted = sum(asked.held(body)[1] is None and not asked.unread(body) and asked.walk_word(body) is None and asked.counted(data, body) != "whole" for _entry, data, body in group) if looked else 0
         if uncounted:
             said.append(("" if not said else f"for {uncounted} of them ") + "no sound count of the checks that got an answer is on record")
         tokens = sum(asked.tokens_left(body) for _entry, _data, body in group) if plain else 0

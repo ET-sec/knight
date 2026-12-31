@@ -590,7 +590,7 @@ CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1"
 # A parser the canary has no record of, with why the report reads nothing it wrote.
 LISTED = {
     "zap_websocket_v1": "its records go to the field frames, which run.REFUSED_FIELDS keeps out of every run record",
-    "kept_output_v1": "the parser of a tool Knight has no reader for: its record holds two counts and true or false, and no word of the output",
+    "kept_output_v1": "the parser of a tool Knight has no reader for: its record holds two counts and true or false, and no word of the output, so no section reads it",
     # The run keeps a Caldera operation's steps apart from assets; until the exit test (2.5) scores them,
     # no report section reads them; parsers.py declares the parser's corpus family, caldera, and only parse and run name
     # the field.
@@ -685,7 +685,9 @@ def test_every_lane_source_and_parser_has_a_canary_record(made):
             # since knight.report/14 the two proxy counts, and cli.py names the field to print the parameter finder's result under its call, and whether a status is there, and hands the report numbers alone. jwt_checks by
             # none either.
             # kept.py reads the size in kept_output, to unseal no more than that for knight output, and hands the report nothing.
-            allowed = {"re_identify_v1": ("parse.py", "parsers.py", "run.py"), "ghidra_json_v1": ("asked.py", "cli.py", "kept.py", "parse.py", "parsers.py", "profile.py", "run.py", "graph.py"),
+            # asked.py asks whether a record holds one, so that section 7 can say that nobody read it, and report.py names the parser alone.
+            allowed = {"re_identify_v1": ("parse.py", "parsers.py", "run.py"), "ghidra_json_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py", "graph.py"),
+                       "kept_output_v1": ("asked.py", "cli.py", "kept.py", "parse.py", "parsers.py", "profile.py", "report.py", "run.py"),
                        "rea_evidence_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py"), "rea_pieces_v1": ("artifacts.py", "parse.py", "parsers.py", "run.py"),
                        "invoke_atomic_v1": ("parse.py", "parsers.py", "run.py"), "caldera_import_v1": ("parse.py", "parsers.py", "run.py"), "smugglex_json_v1": ("parse.py", "parsers.py", "run.py"),
                        "wcvs_json_v1": ("parse.py", "parsers.py", "run.py"),

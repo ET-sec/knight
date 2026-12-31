@@ -19,7 +19,7 @@ import yaml
 
 from knight import asked, audit, cli, output, records, report, run, scope
 from test_findings import APPROVED, ENGAGEMENT, SCAN, csp_at_root, probe_scan, replay, scan, verdict
-from test_report import EXAMPLE, NOTES, OPEN_PORT, asked_of, keys, older_fixed, refused_call, signed, verified_csp  # noqa: F401 - fixtures
+from test_report import EXAMPLE, NOTES, OPEN_PORT, asked_of, kept_call, keys, older_fixed, refused_call, signed, verified_csp  # noqa: F401 - fixtures
 from test_run import home  # noqa: F401 - fixture
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -185,6 +185,14 @@ def test_every_tool_with_a_profile_is_judged_as_one_that_looks_for_a_weakness_or
         assert ways.count(True) == 1, (data, ways)
         seen.add((lane, tool, data["profile"]))
     assert only_finds <= seen and all(any(row == one[: len(row)] for one in seen) for row in coverage().SEEKS)
+
+
+# Failed before: a call whose output nobody reads made its target read as scanned, though nothing shows that it said a word.
+@pytest.mark.parametrize(("tool", "profile"), [("sqlmap", "detect-risk1"), ("graphql-cop", "checks")])
+def test_a_target_only_an_unread_call_named_reads_as_one_that_gave_no_answer(home, signed, tool, profile):  # noqa: F811 - the fixture's value
+    kept_call("k1", tool, profile, b"")
+    doc = doc_of(signed)
+    assert (the_target(doc)["word"], box(doc, 3000)["word"]) == ("no_answer", "no_answer")
 
 
 # Section 7 said that the planner had left something out at the target, and the target read as tested.

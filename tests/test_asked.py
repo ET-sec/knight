@@ -233,6 +233,29 @@ def test_nmap_is_not_owed_for_a_sweep_whose_own_count_tells_closed_from_silent()
     assert asked().nmap_owed([(naabu, told), (naabu, old)], [(naabu, told), (naabu, old)]) is True
 
 
+def test_an_output_nobody_reads_shows_no_answer_and_its_tool_still_looks_for_something():
+    # Every profile that names the parser of a tool Knight has no reader for, so a new one is held to this on the day it lands. Failed before:
+    # the row that holds the output's size was taken for an answer of the target.
+    import yaml
+
+    from knight import kept
+
+    rows = [{"target": "a.lab.test", **row} for row in parse().kept_output_v1(b"whatever the tool printed\n")]
+    found = set()
+    for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
+        prof = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if prof["parser"] != kept.PARSER:
+            continue
+        name = path.stem.removeprefix(prof["tool"]).removeprefix(".") or None
+        data, record = {"lane": prof["lane"], "tool": prof["tool"], "profile": name}, {**body(), "kept_output": rows}
+        assert asked().answered(data, record) is False and asked().unread(record) is True, data
+        # It looks for something, so section 7 keeps a line of it whatever else its target answered.
+        assert asked().looks(data) is True and asked().state(data, record) == "not_known" and asked().left_open([(3, data, record)]) == [3], data
+        found.add((prof["lane"], prof["tool"], name))
+    assert {("web", "graphql-cop", "checks"), *(("web", "sqlmap", f"detect-risk{n}") for n in (1, 2, 3))} <= found
+    assert asked().unread(body()) is False and asked().unread(body(kept_output=None)) is False
+
+
 def test_every_table_names_only_what_the_catalog_and_the_profiles_hold():
     # A tool or a profile that is renamed falls out of its table and reads as not known, so the table must follow it.
     from knight import profile, tools
