@@ -171,6 +171,20 @@ def test_docker_daemon_down_fails(monkeypatch):
     assert doctor.rootless().status == doctor.FAIL
 
 
+@pytest.mark.parametrize(("said", "denied"), [
+    ("permission denied while trying to connect to the docker API at unix:///var/run/docker.sock", True),
+    ("Got permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock", True),
+    ("failed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon is running", False),
+    ("", False)], ids=["denied", "denied by an older docker", "not running", "no words"])
+def test_a_user_who_may_not_use_docker_is_not_told_to_start_it(monkeypatch, said, denied):
+    # Failed before: every failure of docker info read as a daemon that is not answering, and "start it" is no help to a Linux user whom the
+    # running daemon's socket turns away.
+    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: subprocess.CompletedProcess(argv, 1, "", said))
+    check = doctor.docker()
+    assert check.status == doctor.FAIL
+    assert ("your user may not use the Docker daemon" in check.detail) is denied and ("is not answering; start it" in check.detail) is not denied
+
+
 def test_docker_missing_fails(monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda name: None)
     assert doctor.docker().status == doctor.FAIL
