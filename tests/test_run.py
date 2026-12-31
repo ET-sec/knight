@@ -5188,6 +5188,65 @@ def test_the_word_list_is_asked_of_the_param_finders_records_alone(verified, hom
     assert _kept_only(run.execute(dict(ZAP_SCAN), verified[0], verified[2]), "web_checks")["web_checks"]
 
 
+# A web scan's wrapper checks the target's certificate itself, and says how far a run the clock stopped came.
+@pytest.mark.parametrize("parser", ["smugglex_json_v1", "wcvs_json_v1"])
+@pytest.mark.parametrize(("word", "opened", "said"), [
+    ("cert_name", 0, "the target's certificate is for another name than the call's target (cert_name), so the call ended before any request was sent; nothing from it is used"),
+    ("cert_untrusted", 0, "the target's certificate was signed by no authority of the trust list the tool ships (cert_untrusted), so the call ended before any request was sent; "
+                          "nothing from it is used"),
+    ("cert_expired", 1, "the target's certificate is not valid at this time (cert_expired), so the call ended after 1 connection had been made to it; nothing from it is used"),
+    ("cert_other", 7, "the target's certificate failed its check (cert_other), so the call ended after 7 connections had been made to it; nothing from it is used"),
+    ("pipe_failed", 0, "Knight's own https pipe failed (pipe_failed), so the call ended before any request was sent; nothing from it is used"),
+])
+def test_a_scan_its_own_certificate_check_ended_fails_with_the_word_and_files_nothing(verified, home, monkeypatch, parser, word, opened, said):
+    _parsed_by(monkeypatch, parser, json.dumps({"knight_run": {"refused": word, "opened": opened}}).encode())
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    own = word == "pipe_failed"
+    assert (result.status, result.reasons, result.web_checks) == ("failed", [said], None)
+    assert result.failure_class == (failure.INFRA_FATAL if own else failure.TOOL) and _failure(result) == ("harness" if own else "tool_exit")
+    record = sealed.body(result.record)
+    assert record["scan_run"] == {"refused": word, "opened": opened} and "web_checks" not in record and "api_map" not in record
+
+
+@pytest.mark.parametrize(("dropped", "said"), [(1, "1 finished check is dropped with it"), (3, "3 finished checks are dropped with it")])
+def test_a_smugglex_call_a_later_certificate_ended_says_how_many_finished_checks_are_dropped(verified, home, monkeypatch, dropped, said):
+    _parsed_by(monkeypatch, "smugglex_json_v1", json.dumps({"knight_run": {"refused": "cert_name", "opened": 40, "dropped": dropped}}).encode())
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.web_checks is None and result.reasons == [
+        "the target's certificate is for another name than the call's target (cert_name), so the call ended after 40 connections had been made to it; "
+        f"{said}, and nothing from it is used"]
+
+
+def test_a_smugglex_call_the_clock_stopped_is_done_with_the_checks_that_ended_and_says_which_did_not(verified, home, monkeypatch):
+    doc = json.loads(_smugglex_on("http://172.18.0.2:3000/"))
+    said = {"ended": ["cl-te", "te-cl"], "stopped": "te-te", "not_run": ["cl-edge"], "pipe": {}}
+    checks = doc["results"][0]["checks"] = doc["results"][0]["checks"][:2]
+    doc["summary"].update(total_checks=2, vulnerable_checks=sum(c["vulnerable"] for c in checks))
+    _parsed_by(monkeypatch, "smugglex_json_v1", json.dumps({**doc, "knight_run": said}).encode())
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    record = _kept_only(result, "web_checks")
+    assert result.status == "done" and record["scan_run"] == said and [c["check"] for c in record["web_checks"]] == ["cl-te", "te-cl"]
+
+
+def test_a_cache_scan_the_clock_stopped_is_done_with_no_record_and_its_counts_in_the_note(verified, home, monkeypatch):
+    refused = {reason: 0 for reason in parse.WCVS_REFUSALS}
+    _parsed_by(monkeypatch, "wcvs_json_v1", json.dumps({"knight_proxy": {"forwarded": 40, "upstream_failed": 2, "refused": refused}, "knight_run": {
+        "began": ["deception", "cookies"], "confirmed": {"deception": 0, "cookies": 1}}}).encode())
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    record = sealed.body(result.record)
+    assert result.status == "done" and result.web_checks == record["web_checks"] == [], result.reasons
+    assert record["scan_run"] == {"began": ["deception", "cookies"], "confirmed": {"deception": 0, "cookies": 1}, "proxy_forwarded": 40,
+                                  "proxy_upstream_failed": 2, "proxy_refused": refused}
+
+
+@pytest.mark.parametrize("target", ["https://127.0.0.1:41234/", "http://127.0.0.1:3000/", "https://172.18.0.2:3000/"])
+def test_a_smugglex_report_that_names_the_pipe_or_another_scheme_fails_the_call(verified, home, monkeypatch, target):
+    # The wrapper writes the approved origin in place of its pipe's. Were one to print the pipe's own, no record would hold it.
+    _parsed_by(monkeypatch, "smugglex_json_v1", _smugglex_on(target))
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    _refused_as_foreign(result, "web_checks", target.removesuffix("/"))
+
+
 # smugglex paces only the delay between one check's
 # payloads, so the baseline, the probes after a suspicious payload and the probes between two checks go out one after
 # another with no pause. The test below failed before the fix: run sent such a call under any scope rate.

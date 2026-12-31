@@ -11637,6 +11637,150 @@ def test_section_7_says_what_a_signed_in_flow_left_open(home, signed, partial, l
         assert seven.count("Not looked at whole: ") == len(lines) and all(line in seven for line in lines), seven
 
 
+# A smugglex or cache scanner call the clock stopped, or whose https pipe met trouble, is named in section 7 in both tiers: what
+# ended and how, what was stopped, what never began, and what the scanner had confirmed, which files nothing.
+def web_scanned(run_id: str, tool: str, checks: list[dict], note: dict) -> None:
+    asked_of(run_id, lane="web", tool=tool, profile="scan", inputs={"scheme": "https", "port": 8443}, web_checks=checks,
+             origin={"scheme": "https", "port": 8443}, scan_run=note)
+
+
+def smuggling_rows(**ended: tuple[str, bool]) -> list[dict]:
+    rows = {r["check"]: r for r in parse.smugglex_json_v1((ROOT / "tests" / "fixtures" / "smugglex" / "lab.json").read_bytes())}
+    return [{**rows[name.replace("_", "-")], "target": SCAN["target"], "scheme": "https", "host": APPROVED, "port": 8443, "run": run_word, "vulnerable": found}
+            for name, (run_word, found) in ended.items()]
+
+
+@pytest.mark.parametrize(("ended", "note", "said"), [
+    ({"cl_te": ("ran", False), "te_cl": ("ran", True)}, {"ended": ["cl-te", "te-cl"], "stopped": "te-te", "not_run": ["cl-edge"], "pipe": {}},
+     "cl-te found nothing and te-cl says vulnerable; te-te was stopped before its end; cl-edge never began"),
+    ({"cl_te": ("failed", False), "te_cl": ("abandoned", False), "te_te": ("ran", False)}, {"ended": ["cl-te", "te-cl", "te-te"], "stopped": None, "not_run": ["cl-edge"], "pipe": {}},
+     "cl-te could not be run, te-cl gave up part of the way and te-te found nothing; cl-edge never began"),
+    ({}, {"ended": [], "stopped": "cl-te", "not_run": ["te-cl", "te-te", "cl-edge"], "pipe": {}},
+     "none of its checks ran to its end; cl-te was stopped before its end; te-cl, te-te and cl-edge never began"),
+])
+def test_section_7_says_which_smugglex_checks_ended_and_how_in_both_tiers(home, signed, ended, note, said):
+    web_scanned("s1", "smugglex", smuggling_rows(**ended), note)
+    for raw in both_tiers(signed):
+        (row,) = rows_with(raw, 7, "Not scanned whole: ")
+        assert row[0].endswith(f"lane web, tool smugglex, profile scan, 1 call: the clock stopped smugglex: {said}. What a check that did not end would have found is not in "
+                               "the report, and nothing here says that it is absent."), row[0]
+    # The ended check that says vulnerable is a finding as in any call, and nothing is made of the others.
+    found = {f["standards"].get("check") for f in findings.collect(ENGAGEMENT)}
+    assert found == {name.replace("_", "-") for name, (_run, vulnerable) in ended.items() if vulnerable}
+
+
+def test_section_7_names_each_check_the_https_pipe_met_trouble_in(home, signed):
+    whole = {"cl_te": ("ran", False), "te_cl": ("ran", True), "te_te": ("ran", False), "cl_edge": ("ran", False)}
+    web_scanned("s1", "smugglex", smuggling_rows(**whole), {"ended": list(parse.SMUGGLEX_CHECKS), "stopped": None, "not_run": [],
+                                                           "pipe": {"cl-te": {"refused": 2}, "te-cl": {"left": 1, "cut": 3}}})
+    skips = "smugglex skips the request of each, so what the check did not find is not shown absent."
+    for raw in both_tiers(signed):
+        rows = [row[0].partition("1 call: ")[2] for row in rows_with(raw, 7, "Judged in part on Knight's own https pipe: ")]
+        assert rows == [
+            f"2 connections of smugglex's cl-te check could not be made (refused); {skips}",
+            "1 connection of smugglex's te-cl check ran out of smugglex's time in the TLS handshake, before a request was sent (left); smugglex reads such a wait as a sign of a "
+            "hole, so what the check found may be a slow handshake.",
+            "3 connections of smugglex's te-cl check ended with no TLS close message (cut); a reply that was cut there reads to smugglex as a whole one."]
+        assert rows_with(raw, 7, "Not scanned whole: ") == []
+
+
+@pytest.mark.parametrize(("confirmed", "said"), [
+    ({"deception": 0, "cookies": 2, "css": 1}, "after 40 requests, in its css technique; deception and cookies began before that; forwarding, dos, headers, parameters, fatget, cloaking, "
+     "pollution and encoding did not begin. It had confirmed poisonings by then (cookies 2, css 1). They are no findings, since the scanner writes its evidence at its end alone: "
+     "a scan under a scope with a higher rate comes further."),
+    ({}, "after 40 requests, before its first technique; deception, cookies, css, forwarding, dos, headers, parameters, fatget, cloaking, pollution and encoding did not begin. "
+     "It had confirmed no poisoning by then, which does not say that there is none."),
+])
+def test_section_7_says_how_far_a_stopped_cache_scan_came_and_nothing_of_it_is_a_finding(home, signed, confirmed, said):
+    counts = {"proxy_forwarded": 40, "proxy_upstream_failed": 0, "proxy_refused": dict.fromkeys(parse.WCVS_REFUSALS, 0)}
+    web_scanned("w1", "web-cache-vulnerability-scanner", [], {"began": list(confirmed), "confirmed": confirmed, **counts})
+    assert rows_with(rendered(signed), 7, "Not tried: ") == []  # a run from before the deception check renders as it did
+    for raw in both_tiers(signed):
+        (row,) = rows_with(raw, 7, "Not scanned whole: ")
+        assert row[0].endswith(f"tool web-cache-vulnerability-scanner, profile scan, 1 call: the clock stopped the cache scanner {said}"), row[0]
+        # Every request it sent was answered, so there is no more to say of the call, and it is counted as tested in part.
+        assert rows_with(raw, 7, "Not fully tested: ") == [] and rows_with(raw, 7, "No answer shown: ") == []
+        assert "0 were answered in full, 1 in part and 0 not at all" in text_of(section(raw, 1).encode())
+    assert findings.collect(ENGAGEMENT) == []
+    # One whose proxy refused some keeps the line that says so.
+    web_scanned("w2", "web-cache-vulnerability-scanner", [], {"began": [], "confirmed": {}, **counts, "proxy_refused": {**counts["proxy_refused"], "host": 5}})
+    (row,) = rows_with(rendered(signed), 7, "Not fully tested: ")
+    assert "Knight's own proxy refused 5 of the scanner's requests (host 5)" in row[0], row[0]
+
+
+def deception_seen(**ended: list[int]) -> dict:
+    """What Knight's own cache deception check saw, with `ended` endings under each word and the rest not kept."""
+    forms = {word: ended.get(word, []) for word in parse.DECEPTION_FORMS}
+    forms["not_kept"] = [n for n in range(1, 35) if not any(n in rows for rows in ended.values())]
+    return {"word": "kwzqbcdf", "page": "asked", "forms": forms, "signs": dict.fromkeys(parse.DECEPTION_SIGNS, 0)}
+
+
+def deception_row(found: int) -> dict:
+    row = parse.wcvs_json_v1((ROOT / "tests" / "fixtures" / "wcvs" / "lab.json").read_bytes())[0]
+    return {**row, "technique": "deception", **CACHE_COUNTS, "scheme": "https", "host": SCAN["target"], "port": 8443, "vulnerable": found > 0, "checks": found, "cached": found, "void": 0,
+            "reflected": 0, "status_changed": 0, "length_changed": 0}
+
+
+CACHE_COUNTS = {"proxy_forwarded": 71, "proxy_upstream_failed": 0, "proxy_refused": dict.fromkeys(parse.WCVS_REFUSALS, 0)}
+
+
+@pytest.mark.parametrize(("page", "said"), [
+    ("page_kept", "the cache keeps the front page itself, as it does for every visitor, so a made-up path that is kept as well would show nothing."),
+    ("page_refused", "the target or a filter in front of it refused the front page."),
+    ("page_other", "the front page did not answer with a page: a status of 200 and a body, small enough to compare."),
+    ("page_unanswered", "the front page gave no whole answer."),
+])
+def test_section_7_says_why_the_cache_deception_check_could_not_begin(home, signed, page, said):
+    from knight import report
+
+    web_scanned("w1", "web-cache-vulnerability-scanner", [{**deception_row(0), "technique": "cookies"}], {"deception": {"word": "kwzqbcdf", "page": page}})
+    for raw in both_tiers(signed):
+        (row,) = rows_with(raw, 7, "Not tested for cache deception: ")
+        assert row[0].endswith(f"tool web-cache-vulnerability-scanner, profile scan, 1 call: {said}"), row[0]
+        # The scanner ran, and one of its tests never can: its record's no is no answer.
+        (css,) = rows_with(raw, 7, "Not tried: ")
+        assert css[0].endswith(f"1 call: {report.CSS_NOT_TRIED}"), css[0]
+        assert "0 were answered in full, 1 in part and 0 not at all" in text_of(section(raw, 1).encode())
+        # Nothing was asked for, so no copy can lie in the target's cache.
+        assert "made-up paths, each beginning with" not in text_of(section(raw, 9).encode())
+
+
+def test_section_7_counts_each_made_up_path_the_check_did_not_settle_and_section_9_names_their_word(home, signed):
+    seen = deception_seen(found=[1, 2], kept=[3, 4, 5], untold=[6], refused=[7], unanswered=[8], first_hit=[9], unsent=[10])
+    seen["signs"] |= {"changed": 2, "not_page": 1}
+    web_scanned("w1", "web-cache-vulnerability-scanner", [deception_row(2)], {"no_key": True, **CACHE_COUNTS, "deception": seen})
+    full, sanitized = both_tiers(signed)
+    for raw in (full, sanitized):
+        (row,) = rows_with(raw, 7, "Not settled for cache deception: ")
+        assert row[0].partition("1 call: ")[2] == (
+            "of 34 made-up paths 8: 3 kept by the cache, and not shown to be the page (2 since its two answers differ and 1 since what the page always holds is not all in it); "
+            "1 answered with no cache header, so nobody can tell; 1 said to come from the cache on the first asking, so the header cannot be believed; "
+            "1 refused by the target or a filter in front of it; 1 without a whole answer; 1 not asked for, since a cache could read the path as one a visitor asks for. "
+            "None of these says that the cache is safe."), row[0]
+        (never,) = rows_with(raw, 7, "Not scanned whole: ")
+        assert rows_with(raw, 7, "Not tried: ") == []  # the line above says it of every test of the scanner's
+        assert "the cache scanner itself never ran, since the cache did not show that it keeps two requests with different queries apart" in never[0]
+        assert "for 33 made-up paths, each beginning with" in text_of(section(raw, 9).encode())
+    assert "/kwzqbcdf" in full.decode() and "kwzqbcdf" not in sanitized.decode()
+    (found,) = findings.collect(ENGAGEMENT)
+    assert found["title"] == "The cache keeps an ordinary page under a path that looks like a file at this port" and findings.problems(found) == []
+    # Nothing was poisoned, so the finding is filed under two parts of a site that read one request two ways.
+    assert found["standards"] == {"type": "web.cache_poisoning", "cwe": 436, "technique": "deception"}
+    assert any("standards.cwe" in line for line in findings.problems({**found, "standards": {**found["standards"], "cwe": 349}}))
+
+
+def test_a_cache_deception_check_that_settled_every_path_gets_no_line_in_section_7(home, signed):
+    web_scanned("w1", "web-cache-vulnerability-scanner", [deception_row(0)], {"deception": deception_seen()})
+    raw = rendered(signed)
+    (clean,) = rows_with(raw, 7, "What a clean answer leaves open: ")
+    assert clean[0].partition("1 call: ")[2] == (
+        "34 made-up paths of the cache deception check came from no cache in two askings, and one of them in six. That says nothing of a page behind a sign-in, of a cache that "
+        "waits for more askings or stands on more than two machines, or of another page than the front page."), clean[0]
+    assert rows_with(raw, 7, "Not settled for cache deception: ") == rows_with(raw, 7, "Not tested for cache deception: ") == rows_with(raw, 7, "Not scanned whole: ") == []
+    assert "1 was answered in full, 0 in part and 0 not at all" in text_of(section(raw, 1).encode())
+    assert "for 34 made-up paths, each beginning with" in text_of(section(raw, 9).encode())
+
+
 # A crawl of a site that refused its every page ended done and got no line, so a site behind a filter, or one
 # that wants to look clean, read as tested. From knight.report/11 on section 7 names such a crawl, in both tiers, from the
 # statuses its record keeps. Each case failed before for want of the line.

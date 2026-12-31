@@ -10,17 +10,20 @@ target, and a stand-in script for WCVS. Each test below failed before the fix: c
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import re
 import shutil
 import socket
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
 import yaml
+
+import imagescript
+from tlsstandin import Authority, PlainHTTP, TLSStandIn
 
 from knight import parse
 
@@ -38,22 +41,9 @@ NEVER = {"f", "force", "sh", "setheaders", "sc", "setcookies", "sp", "setparamet
          "parameterseparator", "ct", "contenttype", "http", "usehttp"}
 
 
-def _load():
-    spec = importlib.util.spec_from_file_location("cache_under_test", SCRIPT)
-    mod = importlib.util.module_from_spec(spec)
-    # No __pycache__ in the build folder: the image hash leaves it out, and the binding refuses a folder that holds one.
-    before = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
-    try:
-        spec.loader.exec_module(mod)
-    finally:
-        sys.dont_write_bytecode = before
-    return mod
-
-
 @pytest.fixture
 def cache(tmp_path, monkeypatch):
-    mod = _load()
+    mod = imagescript.load(SCRIPT, "deception", "tlspipe")
     monkeypatch.setattr(mod, "OUT", str(tmp_path / "out"))
     monkeypatch.setattr(mod, "KEY_GAP", 0)
     return mod
@@ -223,6 +213,20 @@ def test_the_wrapper_builds_exactly_the_wcvs_argv(cache):
     assert cache.parse_flags(flags(address="fd00:0:0::17")).address == "fd00::17"
 
 
+@pytest.mark.parametrize(("over", "authority", "tunnel", "origin"), [
+    ({"port": "8443", "scheme": "https"}, "edge.lab.test:8443", "edge.lab.test:8443", "https://edge.lab.test:8443/"),
+    # 443 stands in no Host header over https, as in a browser's; WCVS, handed an http URL with no port, opens its tunnel to 80.
+    ({"port": "443", "scheme": "https"}, "edge.lab.test", "edge.lab.test:80", "https://edge.lab.test/"),
+    ({"port": "443", "scheme": "https", "target": "fd00::17"}, "[fd00::17]", "[fd00::17]:80", "https://[fd00::17]/"),
+    ({"port": "80", "scheme": "https"}, "edge.lab.test:80", "edge.lab.test:80", "https://edge.lab.test:80/"),
+    ({"port": "443"}, "edge.lab.test:443", "edge.lab.test:443", "http://edge.lab.test:443/"),
+])
+def test_wcvs_is_handed_an_http_url_whose_host_is_the_calls_own(cache, over, authority, tunnel, origin):
+    call = cache.parse_flags(flags(**over))
+    assert (call.authority, call.tunnel, call.origin, call.url) == (authority, tunnel, origin, f"http://{authority}/")
+    assert cache.command(call, 1)[2] == call.url
+
+
 def test_no_built_argv_ever_holds_a_forbidden_flag_and_the_profile_forbids_every_one(cache):
     for rate in ("1", "10000"):
         argv = cache.command(cache.parse_flags(flags(rate=rate)), 1)
@@ -230,9 +234,9 @@ def test_no_built_argv_ever_holds_a_forbidden_flag_and_the_profile_forbids_every
         assert "file:" not in " ".join(argv)
     profile = yaml.safe_load(PROFILE.read_text(encoding="utf-8"))
     assert {flag.lstrip("-") for flag in profile["forbidden_flags"]} == NEVER
-    assert profile["argv_by_profile"]["http"] == [
+    assert profile["argv_by_profile"] == {scheme: [
         "web-cache-vulnerability-scanner", "--address", "{resolved_ip}", "--target", "{target}", "--port", "{inputs.port}",
-        "--scheme", "http", "--rate", "{limits.requests_per_second_per_target}", "--timeout", "{inputs.timeout}"]
+        "--scheme", scheme, "--rate", "{limits.requests_per_second_per_target}", "--timeout", "{inputs.timeout}"] for scheme in ("http", "https")}
 
 
 @pytest.mark.parametrize("argv", [
@@ -250,7 +254,8 @@ def test_no_built_argv_ever_holds_a_forbidden_flag_and_the_profile_forbids_every
     flags(port="0"),
     flags(port="65536"),
     flags(port="08080"),
-    flags(scheme="https"),
+    flags(scheme="HTTPS"),
+    flags(scheme="ftp"),
     flags(rate="0"),
     flags(rate="10001"),
     flags(rate="1.5"),
@@ -317,6 +322,16 @@ REFUSED_REQUESTS = [
     ("a dot segment", b"GET /. HTTP/1.1\r\nHost: <authority>\r\n\r\n", "path"),
     ("a POST to another path", b"POST /api HTTP/1.1\r\nHost: <authority>\r\nContent-Length: 0\r\n\r\n", "path"),
 ]
+
+
+@pytest.mark.parametrize("method", ["DELETE", "PUT", "PATCH"])
+def test_the_proxy_holds_a_requests_own_method_and_sends_one_a_header_names(proxied, method):
+    # containers/wcvs/README.md says both: the refusal is of the request's own method, and an override header is one like any other.
+    server, proxy, send = proxied()
+    assert send(f"{method} / HTTP/1.1\r\nHost: <authority>\r\n\r\n".encode())[1] == b"" and server.seen == []
+    assert send(f"GET / HTTP/1.1\r\nHost: <authority>\r\nX-HTTP-Method-Override: {method}\r\n\r\n".encode())[1] != b""
+    proxy.stop()
+    assert proxy.counts["refused"] == {"method": 1} and f"\r\nX-HTTP-Method-Override: {method}\r\n".encode() in server.seen[0]
 
 
 @pytest.mark.parametrize(("request_bytes", "reason"), [c[1:] for c in REFUSED_REQUESTS], ids=[c[0] for c in REFUSED_REQUESTS])
@@ -566,6 +581,11 @@ with open({log!r}, "w") as out:
 url, gp, purl = args[args.index("-u") + 1], args[args.index("-gp") + 1], args[args.index("-purl") + 1]
 
 
+def begins(*headings):
+    for heading in headings:
+        print("\\n " + "-" * 62 + "\\n| " + heading + "\\n " + "-" * 62, flush=True)
+
+
 def fetch(path="/", with_host=None):
     host, port = purl.removeprefix("http://").rsplit(":", 1)
     authority = url.removeprefix("http://").rstrip("/")
@@ -607,15 +627,30 @@ def stand_in(tmp_path: Path, body: str) -> Path:
     return path
 
 
+# What a front page every visitor gets from the cache answers the deception check's two askings with.
+KEPT = (MISS, HIT)
+
+
+def own_of(out: bytes) -> dict:
+    """What the deception check saw of such a page, with the word this run drew taken out once its form is held."""
+    own = json.loads(out)["knight_deception"]
+    assert parse.DECEPTION_WORD.fullmatch(own.pop("word"))
+    return own
+
+
 @pytest.fixture
 def run(cache, upstream, tmp_path, monkeypatch, capfdbinary):
-    """main() against a stand-in target whose first three replies pass the key check, with WCVS replaced by `body`."""
+    """main() against a stand-in target whose front page is kept (KEPT), so Knight's own deception check ends after two requests, and
+    whose next three replies pass the key check, with WCVS replaced by `body`."""
 
     def go(body: str, replies: tuple[bytes, ...] = (MISS, HIT, MISS, MISS)) -> tuple[int, bytes, bytes, Upstream]:
-        server = upstream(*replies)
+        server = upstream(*KEPT, *replies)
         monkeypatch.setattr(cache, "BINARY", str(stand_in(tmp_path, body)))
         code = cache.main(flags(address="127.0.0.1", port=str(server.port), rate="10000"))
         out, err = capfdbinary.readouterr()
+        # The deception check's two askings: the bare page as anybody asks for it, with no knightcb, no cookie and no word of Knight's.
+        assert server.seen[:2] == [f"GET / HTTP/1.1\r\nHost: {TARGET}:{server.port}\r\nConnection: close\r\n\r\n".encode()] * 2
+        del server.seen[:2]
         return code, out, err, server
 
     return go
@@ -627,12 +662,14 @@ def test_a_finished_report_of_the_calls_url_is_printed_whatever_wcvs_exits_with(
     assert code == 0
     doc = json.loads(out)
     assert doc["duration"] == "2m3.25s" and doc["websites"][0]["url"] == f"http://edge.lab.test:{server.port}/"
-    # The report's bytes, with one key put first: the proxy's forwarded count, the count of those the target
-    # did not answer and its refused count for
+    # The report's bytes, with two keys put first: what the deception check saw, and the proxy's forwarded count, which holds WCVS's
+    # requests alone, the count of those the target did not answer and its refused count for
     # every reason it has, closed words and whole numbers only.
     counts = {"forwarded": 2, "upstream_failed": 0, "refused": {reason: 0 for reason in cache.REASONS}}
     report_bytes = (tmp_path / "out" / "WCVS_2026-12-10_10-00-00_aB3dE5gH_Report.json").read_bytes()
-    assert out == b'{"knight_proxy":' + json.dumps(counts, separators=(",", ":")).encode() + b"," + report_bytes[1:]
+    own = json.dumps(doc["knight_deception"], separators=(",", ":")).encode()
+    assert own_of(out) == {"url": f"http://edge.lab.test:{server.port}/", "page": "page_kept"}
+    assert out == b'{"knight_deception":' + own + b',"knight_proxy":' + json.dumps(counts, separators=(",", ":")).encode() + b"," + report_bytes[1:]
     assert doc["knight_proxy"] == counts
     seen = json.loads((tmp_path / "seen.json").read_text())
     assert seen["stdin"] == "" and seen["argv"][:2] == ["-u", f"http://edge.lab.test:{server.port}/"]
@@ -646,7 +683,7 @@ def test_a_finished_report_of_the_calls_url_is_printed_whatever_wcvs_exits_with(
     assert WELL_FORMED.fullmatch(added) and added not in (a, b)
     assert lines[4] == "GET /?knightcb=cb000000000001 HTTP/1.1"
     # One line of counts on standard error, which quotes no value.
-    assert err == b"cache: proxy key_checks=3 connects=2 forwarded=2 buster_added=1 buster_kept=1 refused=0 upstream_failed=0\n"
+    assert err == b"cache: proxy own_checks=2 key_checks=3 connects=2 forwarded=2 buster_added=1 buster_kept=1 refused=0 upstream_failed=0\n"
 
 
 CLEAN_COOKIES = "{'technique': 'Cookies', 'hasError': False, 'errorMessages': None, 'isVulnerable': False, 'checks': None}"
@@ -759,7 +796,7 @@ def test_the_exit_code_and_the_claim_come_from_the_report_and_the_proxys_counts(
     code, out, err, _ = run(body)
     assert code == 2 and out == b""
     lines = err.decode().splitlines()
-    assert len(lines) == 2 and lines[0].startswith("cache: proxy key_checks=3 ") and lines[1] == words
+    assert len(lines) == 2 and lines[0].startswith("cache: proxy own_checks=2 key_checks=3 ") and lines[1] == words
     assert "lab-canary" not in err.decode() and "edge.lab.test" not in err.decode()
 
 
@@ -772,11 +809,453 @@ def test_without_an_isolating_cache_key_wcvs_never_runs_and_the_call_ends_with_t
     assert len(server.seen) <= 3
 
 
-def test_the_wrapper_stops_wcvs_at_its_wall_clock(run, cache, monkeypatch):
-    monkeypatch.setattr(cache, "WALL_SECONDS", 1)
-    code, out, err, _ = run("fetch(); report(duration='Not finished yet'); import time; time.sleep(30)")
-    assert code == 2 and out == b""
-    assert err.decode().splitlines()[1] == "cache: wcvs ran past 1 seconds and was stopped"
+# --- Knight's own deception check, through the wrapper ---------------------------------------------------------------------
+
+
+class Kept:
+    """A site of one page that changes with each answer, behind a cache that keeps it under a path that ends in .css and nowhere else,
+    or, with `whole`, under any path and query: every answer says hit or miss, and `seen` holds each request's own line."""
+
+    def __init__(self, words: bytes = b"An ordinary page anybody may read. " * 8, chunked: bool = False) -> None:
+        self.seen: list[str] = []
+        self.held: dict[str, bytes] = {}
+        self.words, self.chunked, self.count = words, chunked, 0
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.sock.settimeout(0.2)
+        self.port, self.stopping = self.sock.getsockname()[1], False
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def answer(self, path: str) -> tuple[bytes, bytes]:
+        if path in self.held:
+            return b"HIT", self.held[path]
+        self.count += 1
+        body = b"<html><body>\n<p>" + self.words + b"</p>\n<p>token %032d</p>\n</body></html>\n" % self.count
+        if path.partition("?")[0].endswith(".css"):
+            self.held[path] = body
+        return b"MISS", body
+
+    def _serve(self) -> None:
+        while not self.stopping:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                continue
+            with conn:
+                conn.settimeout(5)
+                data = b""
+                while b"\r\n\r\n" not in data and (chunk := conn.recv(65536)):
+                    data += chunk
+                self.seen.append(data.split(b"\r\n", 1)[0].decode())
+                word, body = self.answer(self.seen[-1].split(" ")[1])
+                head = b"HTTP/1.1 200 OK\r\nContent-Type: Text/HTML; charset=utf-8\r\nX-Cache: " + word + b"\r\n"
+                if self.chunked:
+                    half = len(body) // 2
+                    sent = b"".join(b"%x;a=b\r\n%s\r\n" % (len(part), part) for part in (body[:half], body[half:])) + b"0\r\n\r\n"
+                    conn.sendall(head + b"Transfer-Encoding: chunked\r\n\r\n" + sent)
+                else:
+                    conn.sendall(head + b"Content-Length: %d\r\n\r\n" % len(body) + body)
+
+    def close(self) -> None:
+        self.stopping = True
+        self.thread.join()
+        self.sock.close()
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_a_page_the_cache_keeps_under_a_files_name_is_found_where_the_scanner_itself_cannot_run(cache, tmp_path, monkeypatch, capfdbinary, chunked):
+    monkeypatch.setattr(cache, "BINARY", str(stand_in(tmp_path, "fetch(); report()")))
+    site = Kept(chunked=chunked)
+    try:
+        code = cache.main(flags(address="127.0.0.1", port=str(site.port), rate="10000"))
+    finally:
+        site.close()
+    out, err = capfdbinary.readouterr()
+    # The cache keeps no two queries of / apart, so WCVS never ran, and the call says so beside what Knight's own check found.
+    assert code == 0 and not (tmp_path / "seen.json").exists() and err.decode().splitlines()[-1] == "not tested: no isolating cache key"
+    both = parse.wcvs_summarized_v1(out)
+    own = both["summary"]["deception"]
+    files = [n for n, path in enumerate(cache.deception.paths(own["word"]), 1) if path.partition("?")[0].endswith(".css")]
+    assert own["page"] == "asked" and own["forms"]["found"] == files and len(files) == 22 and len(own["forms"]["not_kept"]) == 12
+    assert both["summary"]["no_key"] is True and both["summary"]["proxy_forwarded"] == 75 and both["summary"]["proxy_upstream_failed"] == 0
+    [record] = both["records"]
+    assert (record["technique"], record["vulnerable"], record["checks"], record["cached"], record["void"]) == ("deception", True, 22, 22, 0)
+    assert (record["scheme"], record["host"], record["port"], record["proxy_forwarded"]) == ("http", TARGET, site.port, 75)
+    # Every path but the page's own holds the word, and the key check stopped at its second request.
+    asked = [line.split(" ")[1] for line in site.seen]
+    assert len(asked) == 77 and asked.count("/") == 3 and sum("knightcb" in path for path in asked) == 2
+    assert all(path.startswith(f"/{own['word']}") for path in asked if path != "/" and "knightcb" not in path)
+
+
+@pytest.mark.parametrize(("answer", "word"), [
+    (MISS, "not_kept"), (reply(None), "untold"), (reply(b"Server-Timing: app;dur=12"), "untold"), (reply(b"Server-Timing: db;desc=cached"), "untold"),
+    (reply(b"Server-Timing: app;dur=12, cdn-cache; desc=MISS"), "not_kept"),
+], ids=["a cache that keeps nothing", "no cache header at all", "an application's timing", "an application's own cache", "a delivery network's miss"])
+def test_a_check_that_asked_for_its_paths_is_a_result_and_clean_only_where_a_cache_says_so(cache, upstream, tmp_path, monkeypatch, capfdbinary, answer, word):
+    monkeypatch.setattr(cache, "BINARY", str(stand_in(tmp_path, "fetch(); report()")))
+    server = upstream(answer)
+    assert cache.main(flags(address="127.0.0.1", port=str(server.port), rate="10000")) == 0
+    out, err = capfdbinary.readouterr()
+    assert err.decode().splitlines()[-1] == cache.NO_KEY and not (tmp_path / "seen.json").exists()
+    both = parse.wcvs_summarized_v1(out)
+    assert both["summary"]["no_key"] is True and both["summary"]["deception"]["forms"][word] == list(range(1, 35))
+    assert f"cache: made-up paths are asked for, each beginning with /{both['summary']['deception']['word']}" in err.decode().splitlines()
+    assert [(r["technique"], r["vulnerable"]) for r in both["records"]] == [("deception", False)]
+
+
+@pytest.mark.parametrize(("headers", "kept"), [
+    ([("x-cache", "Hit from cdn")], True), ([("age", "12")], True), ([("age", "0")], False), ([("x-cache", "Miss")], False), ([("cf-cache-status", "DYNAMIC")], False),
+    *(([(name, value)], True) for name, value in (("x-cache-status", "STALE"), ("cf-cache-status", "EXPIRED"), ("x-cache-status", "UPDATING"), ("cf-cache-status", "REVALIDATED"))),
+    ([("cache-status", "edge; fwd=uri-miss; stored")], False), ([("server-timing", "cdn-cache; desc=HIT")], True), ([("server-timing", "db;desc=hit")], None), ([("server-timing", "my-cdn-cache;desc=hit")], None),
+    ([("content-type", "text/html")], None), ([], None),
+])
+def test_a_header_says_that_a_copy_was_kept_only_when_it_is_a_caches(cache, headers, kept):
+    assert cache.copy_kept(headers) is kept
+
+
+@pytest.mark.parametrize(("scheme", "port", "host"), [("http", "80", TARGET), ("https", "443", TARGET), ("http", "443", f"{TARGET}:443"), ("http", "8080", f"{TARGET}:8080")])
+def test_the_check_asks_with_the_host_a_browser_sends(cache, scheme, port, host):
+    # A site may answer another Host with a redirect to itself, and a cache keyed on the path alone would give that to every visitor.
+    assert cache.parse_flags(flags(scheme=scheme, port=port)).visitor == host
+
+
+def test_the_word_of_the_paths_is_said_before_the_first_of_them_is_asked_for(cache, monkeypatch, capfdbinary):
+    # A call that is killed in the check has named it then too, since copies may lie in the target's cache.
+    monkeypatch.setattr(cache.deception, "drawn", lambda: "kwzqbcdf")
+    proxy = cache.Proxy(cache.Call("127.0.0.1", TARGET, 8080, 1000, 5), set())
+    asked: list[str] = []
+
+    def ask(path):
+        if path != "/" and set(asked) <= {"/"}:
+            assert capfdbinary.readouterr().err == b"cache: made-up paths are asked for, each beginning with /kwzqbcdf\n"
+        asked.append(path)
+        return cache.deception.Answer(200, "text/html", b"<p>a page</p>", False, True)
+
+    monkeypatch.setattr(proxy, "ask", ask)
+    assert cache.deceive(proxy)["word"] == "kwzqbcdf" and len(asked) == 75 and capfdbinary.readouterr().err == b""
+
+
+def test_a_certificate_that_fails_during_the_check_sends_nothing_more_and_names_the_word(authority, over_https):
+    good, bad = authority.leaf(TARGET)[0], authority.leaf("other.lab.test")[0]
+    turned: list[int] = []
+
+    def turn(sock, _name, _context):
+        turned.append(1)
+        if len(turned) > 5:
+            sock.context = bad
+
+    good.sni_callback = turn
+    page = reply(b"X-Cache: MISS")
+    code, out, err, s = over_https("fetch(); report()", good, replies=(page,), kept=())
+    assert code == 0 and json.loads(out) == {"knight_run": {"refused": "cert_name", "opened": 5}} and len(s.requests) == 5 and len(turned) == 6
+    assert re.search(rb"cache: made-up paths are asked for, each beginning with /[a-z]{8}\n", err)
+
+
+def test_a_head_that_drips_ends_the_key_check_at_the_calls_timeout(cache):
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def drip() -> None:
+        conn, _ = listener.accept()
+        with conn:
+            conn.recv(65536)
+            try:
+                for _ in range(80):
+                    conn.sendall(b"H")
+                    time.sleep(0.1)
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=drip, daemon=True)
+    thread.start()
+    started = time.monotonic()
+    proxy = cache.Proxy(cache.Call("127.0.0.1", TARGET, listener.getsockname()[1], 1000, 1), set())
+    assert proxy.probe("cb123456789012") is None and time.monotonic() - started < 4
+    thread.join()
+    listener.close()
+
+
+@pytest.mark.parametrize(("rate", "at_once"), [(1, 2), (3, 6), (4, 8), (50, 8)])
+def test_a_low_rate_asks_for_fewer_paths_at_once_so_none_waits_long(cache, monkeypatch, rate, at_once):
+    monkeypatch.setattr(cache, "KEY_GAP", 2.0)
+    asked: list[int] = []
+    monkeypatch.setattr(cache.deception, "check", lambda ask, word, gap, blocks, at_once, begins: asked.append(at_once) or {})
+    cache.deceive(cache.Proxy(cache.Call("127.0.0.1", TARGET, 8080, rate, 5), set()))
+    assert asked == [at_once]
+
+
+def test_an_answer_tells_its_date_and_whether_the_cache_stores_it(cache, upstream):
+    server = upstream(reply(b"Cache-Status: edge; fwd=uri-miss; stored", extra=b"Date: Wed, 30 Dec 2026 10:00:00 GMT\r\n"),
+                      reply(b"Cache-Status: edge; fwd=uri-miss; detail=stored-not"), reply(b"X-Cache: MISS; stored"))
+    proxy = cache.Proxy(call_for(cache, server), set())
+    first, second, third = proxy.ask("/"), proxy.ask("/"), proxy.ask("/")
+    assert (first.date, first.stored, first.hit, first.told) == ("Wed, 30 Dec 2026 10:00:00 GMT", True, False, True)
+    assert (second.date, second.stored) == (None, False) and third.stored is False
+
+
+def test_an_answer_that_was_cut_off_is_none_to_the_check_and_still_the_targets(cache, upstream):
+    server = upstream(b"HTTP/1.1 200 OK\r\nX-Cache: HIT\r\nContent-Length: 50\r\n\r\nhalf a page")
+    proxy = cache.Proxy(call_for(cache, server), set())
+    assert proxy.ask("/") is None and (proxy.counts["forwarded"], proxy.counts["upstream_failed"]) == (1, 0)
+
+
+def test_a_found_page_stands_beside_the_scanners_own_results(run, cache, monkeypatch):
+    # The same check beside a finished report: its word goes into the record of the scanner's own test, which found nothing.
+    forms = {word: [] for word in parse.DECEPTION_FORMS} | {"found": [1, 2], "not_kept": list(range(3, 35))}
+    seen = {"word": "kwzqbcdf", "page": "asked", "forms": forms, "signs": dict.fromkeys(parse.DECEPTION_SIGNS, 0)}
+    real = cache.deceive
+    monkeypatch.setattr(cache, "deceive", lambda proxy: {**real(proxy), **seen})
+    both = CLEAN_COOKIES.replace("Cookies", "Cache Deception") + ", " + CLEAN_COOKIES
+    code, out, _err, _ = run(f"fetch(); report(site={{'results': [{both}]}})")
+    assert code == 0
+    said = parse.wcvs_summarized_v1(out)
+    assert [(r["technique"], r["vulnerable"], r["checks"], r["cached"]) for r in said["records"]] == [("deception", True, 2, 2), ("cookies", False, 0, 0)]
+    assert said["summary"] == {"deception": seen}
+
+
+def test_a_target_that_refuses_only_the_scanner_is_still_said_to_refuse_every_request(run):
+    refused = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+    code, out, _err, _ = run(f"fetch(); report(site={{'results': [{CLEAN_COOKIES}]}})", replies=(MISS, HIT, MISS, refused))
+    assert code == 0 and json.loads(out)["knight_proxy"]["target"] == {"refused": {"403": 1}, "blocked": True}
+
+
+def whole(cache, *parts: bytes, close: bool = True, wait: float = 0.3):
+    """cache._whole_answer of bytes a peer sends in `parts`, then closes, or, not `close`, says no more."""
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        for part in parts:
+            theirs.sendall(part)
+        if close:
+            theirs.shutdown(socket.SHUT_WR)
+        return cache._whole_answer(ours, time.monotonic() + wait)
+
+
+HEAD = b"HTTP/1.1 200 OK\r\n"
+
+
+@pytest.mark.parametrize(("parts", "close", "body", "came"), [
+    ((HEAD + b"Content-Length: 4\r\n\r\n", b"page"), False, b"page", True),
+    ((HEAD + b"Content-Length: 5\r\n\r\n", b"page"), True, None, False),
+    ((HEAD + b"\r\npa", b"ge"), True, b"page", True),
+    ((HEAD + b"\r\npa", b"ge"), False, None, False),
+    ((HEAD + b"Transfer-Encoding: chunked\r\n\r\n4\r\npage\r\n0\r\n\r\n",), False, b"page", True),
+    ((HEAD + b"Transfer-Encoding: chunked\r\n\r\n2;a=b\r\npa\r\n2\r\nge\r\n0\r\nX-T: 1\r\n\r\n",), False, b"page", True),
+    ((HEAD + b"Transfer-Encoding: chunked\r\n\r\n4\r\npage\r\n",), True, None, False),
+    ((HEAD + b"Transfer-Encoding: chunked\r\n\r\n+4\r\npage\r\n0\r\n\r\n",), True, None, False),
+    ((HEAD + b"Transfer-Encoding: gzip, chunked\r\n\r\n",), True, None, False),
+    ((HEAD + b"Content-Length: 4\r\nContent-Length: 5\r\n\r\npages",), True, None, False),
+    ((HEAD + b"Content-Length: 999999999\r\n\r\npage",), True, None, True),
+])
+def test_an_answer_is_read_whole_or_not_judged(cache, parts, close, body, came):
+    head, got, whole_ = whole(cache, *parts, close=close)
+    assert head.startswith(b"HTTP/1.1 200") and (got, whole_) == (body, came)
+
+
+@pytest.mark.parametrize(("parts", "close"), [((b"HTTP/1.1 200 OK\r\n",), True), ((b"SSH-2.0-x\r\n\r\n",), True)])
+def test_what_is_no_http_answer_is_none(cache, parts, close):
+    assert whole(cache, *parts, close=close) is None
+
+
+def test_a_page_over_the_cap_is_not_read_to_its_end(cache, monkeypatch):
+    monkeypatch.setattr(cache.deception, "MAX_PAGE", 10)
+    monkeypatch.setattr(cache, "MAX_ANSWER", 20)
+    assert whole(cache, HEAD + b"\r\n" + b"x" * 30, close=False)[1:] == (None, True)
+    assert whole(cache, HEAD + b"\r\n" + b"x" * 15)[1:] == (None, True)
+    assert whole(cache, HEAD + b"Transfer-Encoding: chunked\r\n\r\nb\r\n" + b"x" * 11 + b"\r\n0\r\n\r\n")[1:] == (None, True)
+
+
+# --- a run the clock stopped ----------------------------------------------------------------------------------------------
+
+
+NONE_REFUSED = {reason: 0 for reason in parse.WCVS_REFUSALS}
+
+
+def test_a_run_the_clock_stopped_says_how_far_it_came_and_what_it_had_confirmed(run, cache, monkeypatch):
+    monkeypatch.setattr(cache, "WALL_SECONDS", 2)
+    started = time.monotonic()
+    code, out, err, server = run(
+        "begins('Web Cache Deception', 'Cookie Poisoning'); fetch(); print('[+] Cookie lab-canary was successfully poisoned! cachebuster x', flush=True)\n"
+        "print('[+] Reason: lab-canary was successfully poisoned!', flush=True); print('[+] Cookie b was successfully poisoned! cachebuster y', flush=True); print('[*] a cookie', flush=True); begins('CSS Poisoning'); fetch(); fetch('/', 'lab-canary.lab.test')\n"
+        "report(duration='Not finished yet'); time.sleep(30)".replace("time.sleep", "__import__('time').sleep"))
+    assert time.monotonic() - started < 20 and code == 0
+    counts = {"forwarded": 2, "upstream_failed": 0, "refused": {**NONE_REFUSED, "host": 1}}
+    own = json.loads(out)["knight_deception"]
+    assert own_of(out)["page"] == "page_kept" and json.loads(out) == {"knight_deception": own, "knight_proxy": counts, "knight_run": {
+        "began": ["deception", "cookies", "css"], "confirmed": {"deception": 0, "cookies": 2, "css": 0}}}
+    assert b"lab-canary" not in out + err and err.decode().splitlines()[1:] == ["cache: wcvs ran past 2 seconds and was stopped"]
+    # No record: nothing of a stopped scan is a finding, and nothing of it reads as clean.
+    both = parse.wcvs_summarized_v1(out)
+    assert both["records"] == [] and both["summary"] == {
+        "began": ["deception", "cookies", "css"], "confirmed": {"deception": 0, "cookies": 2, "css": 0},
+        "proxy_forwarded": 2, "proxy_upstream_failed": 0, "proxy_refused": {**NONE_REFUSED, "host": 1}, "deception": {"word": own["word"], "page": "page_kept"}}
+    assert len(server.seen) == 5
+
+
+def test_a_stopped_run_whose_target_answered_nothing_prints_no_word_of_how_far_it_came(run, cache, monkeypatch):
+    monkeypatch.setattr(cache, "WALL_SECONDS", 1.5)
+    code, out, err, _ = run("begins('Web Cache Deception'); fetch(); __import__('time').sleep(30)", replies=(MISS, HIT, MISS, b""))
+    assert code == 2 and out == b"" and err.decode().splitlines()[1] == "cache: no request the proxy forwarded got a reply from the target"
+
+
+def test_a_run_that_ends_goes_by_its_report_whatever_it_printed(run):
+    # More than a pipe holds, so a WCVS nobody read would hang.
+    code, out, _err, _ = run(f"begins('Header Poisoning'); print('[+] x\\n' * 40000, flush=True); fetch(); report(site={{'results': [{CLEAN_COOKIES}]}})")
+    assert code == 0 and "knight_run" not in json.loads(out)
+    assert [(r["technique"], r["vulnerable"]) for r in parse.wcvs_json_v1(out)] == [("cookies", False)]
+
+
+LINE = b" " + b"-" * 62 + b"\n"  # as tests/fixtures/wcvs/printed.txt holds it
+FOUND = b"[+] Header x-a was successfully poisoned! cachebuster knightcb: cb000000000001 poison: p1\n"
+
+
+def heading(text: str) -> bytes:
+    return LINE + b"| " + text.encode() + b"\n" + LINE
+
+
+@pytest.mark.parametrize(("printed", "confirmed"), [
+    (heading("Web Cache Deception") + heading("CSS Poisoning"), {"deception": 0, "css": 0}),
+    # A style sheet's address is the target's text and can stand at the start of a line: one line of the three is no heading.
+    (heading("CSS Poisoning") + b"| Header Poisoning\n" + FOUND, {"css": 1}),
+    (heading("CSS Poisoning") + LINE + b"| Header Poisoning\n" + FOUND, {"css": 1}),
+    (heading("CSS Poisoning") + b"| Header Poisoning\n" + LINE + FOUND, {"css": 1}),
+    (heading("CSS Poisoning") + LINE + b"| Header Poisoning\nhttp://lab-canary/\n" + LINE + FOUND, {"css": 1}),
+    (heading("CSS Poisoning") + LINE + b"| Header Poisoning and more\n" + LINE + FOUND, {"css": 1}),
+    (heading("CSS Poisoning") + LINE + b" | Header Poisoning\n" + LINE + FOUND, {"css": 1}),
+    # Never backwards, and never the same one twice, so no count starts again.
+    (heading("Header Poisoning") + FOUND + heading("Cookie Poisoning") + heading("Header Poisoning") + FOUND, {"headers": 2}),
+    # A confirmation is the start of a line alone, and one before any technique belongs to none.
+    (FOUND + heading("Fat GET Poisoning") + b"x " + FOUND + FOUND.replace(b"] ", b"]") + FOUND, {"fatget": 1}),
+    # What WCVS prints behind it starts alike and can quote the page, and a deception it words otherwise.
+    (heading("Header Poisoning") + FOUND + b"".join(b"[+] " + word + FOUND[4:] for word in (b"URL: ", b"Reason: ", b"Reflections: ", b"Curl 1st Request: ")) + b"[+] a\n",
+     {"headers": 1}),
+    (heading("Web Cache Deception") + b"[+] /x.css was successfully decepted! appended: x\n", {"deception": 1}),
+    # A few words of the page that look like a heading: fewer dashes, or none of WCVS's own space before them.
+    (heading("CSS Poisoning") + b" ------\n| Header Poisoning\n ------\n" + FOUND, {"css": 1}),
+    (heading("CSS Poisoning") + LINE[1:] + b"| Header Poisoning\n" + LINE[1:] + FOUND, {"css": 1}),
+    (heading("Fat GET Poisoning") + b"y" * 9000 + FOUND, {"fatget": 0}),
+    (b"\n\n" + heading("Parameter Encoding Poisoning").replace(b"\n", b"\r\n") + FOUND.replace(b"\n", b"\r\n"), {"encoding": 1}),
+    (LINE + b"| Web Cache Deception\n", {}),
+])
+def test_only_wcvss_own_blocks_in_their_order_say_how_far_it_came(cache, printed, confirmed):
+    for step in (len(printed), 1, 7):
+        progress = cache.Progress()
+        for at in range(0, len(printed), step):
+            progress.feed(printed[at:at + step])
+        assert progress.confirmed == confirmed and list(progress.confirmed) == list(confirmed), step
+        assert len(progress._line) <= cache.MAX_LINE
+
+
+def test_what_wcvs_really_printed_on_the_lab_is_read_as_far_as_it_came(cache):
+    """All that WCVS 2.0.0 printed in its image on the staging lab over https, on a network with no way out. Failed before: the lines of dashes start with a space, so no technique had begun, and each of the six lines WCVS
+    prints for one poisoning counted as one."""
+    printed = (ROOT / "tests" / "fixtures" / "wcvs" / "printed.txt").read_bytes()
+    progress = cache.Progress()
+    progress.feed(printed)
+    assert progress.confirmed == {"deception": 0, "cookies": 0, "css": 0, "forwarding": 2, "dos": 0, "headers": 1, "parameters": 0, "fatget": 0,
+                                  "cloaking": 0, "pollution": 0, "encoding": 0}
+    # As many as the report of the same run holds checks of each.
+    report = parse.wcvs_json_v1((ROOT / "tests" / "fixtures" / "wcvs" / "lab-https.json").read_bytes())
+    assert {r["technique"]: r["checks"] for r in report if r["vulnerable"]} == {"forwarding": 2, "headers": 1}
+    # WCVS says so of a technique it was not asked for in the same form, and that one is none of the run's.
+    assert b"| Skipping HTTP Request Smuggling Poisoning\n" in printed
+
+
+def test_the_headings_are_the_techniques_the_run_asks_for_in_the_parsers_words_and_order(cache):
+    assert tuple(cache.HEADINGS) == tuple(cache.TECHNIQUES.split(",")) == tuple(parse.WCVS_TECHNIQUES.values())
+    assert cache.RUN_KEY == parse.SCAN_RUN_KEY and cache.PROXY_KEY == parse.WCVS_PROXY
+
+
+# --- https: every connection's certificate first --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def authority(cache, tmp_path, monkeypatch):
+    made = Authority(tmp_path)
+    monkeypatch.setattr(cache.tlspipe, "BUNDLE", str(made.bundle))
+    return made
+
+
+@pytest.fixture
+def over_https(cache, tmp_path, monkeypatch, capfdbinary):
+    """main() over https against `context`, whose front page is kept and whose next three replies pass the key check, with WCVS replaced by `body`."""
+    made: list[TLSStandIn] = []
+
+    def go(body: str, context, replies: tuple[bytes, ...] = (MISS, HIT, MISS, MISS), kept: tuple[bytes, ...] = KEPT) -> tuple[int, bytes, bytes, TLSStandIn]:
+        left = [*kept, *replies]
+        made.append(TLSStandIn(context, lambda _message, _raw: left.pop(0) if len(left) > 1 else left[0]))
+        monkeypatch.setattr(cache, "BINARY", str(stand_in(tmp_path, body)))
+        code = cache.main(flags(address="127.0.0.1", port=str(made[-1].port), rate="10000", scheme="https"))
+        out, err = capfdbinary.readouterr()
+        return code, out, err, made[-1]
+
+    yield go
+    for each in made:
+        each.close()
+
+
+def test_over_https_each_request_has_a_connection_and_a_checked_certificate_of_its_own(authority, over_https, tmp_path):
+    asked: list[str] = []
+    context = authority.leaf(TARGET)[0]
+    context.sni_callback = lambda _sock, name, _context: asked.append(name)
+    code, out, err, s = over_https(f"fetch(); fetch('/?knightcb=cb000000000001'); report(site={{'results': [{CLEAN_COOKIES}]}})", context)
+    assert code == 0, err
+    # The deception check's two, the three key checks and the two WCVS sent, no request more: each asked for the target by name, never
+    # by its address.
+    assert len(s.requests) == s.handshakes == 7 and asked == [TARGET] * 7
+    assert all(b"\r\nHost: edge.lab.test:%d\r\n" % s.port in each for each in s.requests)
+    # WCVS itself was handed http, for the proxy, and the document says what was reached.
+    assert json.loads((tmp_path / "seen.json").read_text())["argv"][1] == f"http://edge.lab.test:{s.port}/"
+    assert json.loads(out)["knight_proxy"]["url"] == f"https://edge.lab.test:{s.port}/"
+    [record] = parse.wcvs_json_v1(out)
+    assert (record["scheme"], record["host"], record["port"]) == ("https", TARGET, s.port)
+
+
+@pytest.mark.parametrize(("case", "word"), [("name", "cert_name"), ("expired", "cert_expired"), ("self_signed", "cert_untrusted"),
+                                            ("other_authority", "cert_untrusted")])
+def test_a_certificate_that_fails_ends_the_call_before_the_key_check_sends_a_byte(authority, over_https, tmp_path, case, word):
+    signer = authority
+    if case == "other_authority":
+        (tmp_path / "other").mkdir()
+        signer = Authority(tmp_path / "other", "Another test authority")
+    context = signer.leaf("other.lab.test" if case == "name" else TARGET, expired=case == "expired", self_signed=case == "self_signed")[0]
+    code, out, err, s = over_https("fetch(); report()", context)
+    assert code == 0 and json.loads(out) == {"knight_run": {"refused": word, "opened": 0}}
+    # One connection, and no second one after it.
+    assert s.settled(1) and s.requests == [] and (s.handshakes, s.refused) == (0, 1)
+    assert not (tmp_path / "seen.json").exists() and err.decode().count("\n") == 1 and b" forwarded=0 " in err and b" upstream_failed=0" in err
+    assert parse.wcvs_summarized_v1(out) == {"records": [], "summary": {"refused": word, "opened": 0}}
+
+
+def test_a_certificate_that_fails_while_wcvs_runs_stops_it(authority, over_https):
+    good, bad = authority.leaf(TARGET)[0], authority.leaf("other.lab.test")[0]
+    turned: list[int] = []
+
+    def turn(sock, _name, _context):
+        turned.append(1)
+        if len(turned) > 6:
+            sock.context = bad
+
+    good.sni_callback = turn
+    started = time.monotonic()
+    code, out, _err, s = over_https("fetch(); fetch(); fetch(); __import__('time').sleep(30); report()", good)
+    assert time.monotonic() - started < 15 and code == 0
+    assert json.loads(out) == {"knight_run": {"refused": "cert_name", "opened": 6}}
+    assert len(s.requests) == 6 and s.settled(7) and s.refused == 1 and len(turned) == 7
+
+
+def test_a_port_that_speaks_no_tls_is_said_so_and_is_sent_no_request(cache, authority, capfdbinary):
+    plain = PlainHTTP()
+    try:
+        code = cache.main(flags(address="127.0.0.1", port=str(plain.port), scheme="https"))
+    finally:
+        plain.close()
+    out, err = capfdbinary.readouterr()
+    assert (code, out, err) == (2, b"", b"not tested: no connection to the port got through a TLS handshake\n") and not any(b"GET" in read for read in plain.read)
+
+
+def test_a_trust_list_that_cannot_be_read_runs_nothing(cache, tmp_path, monkeypatch, capfdbinary):
+    monkeypatch.setattr(cache.tlspipe, "BUNDLE", str(tmp_path / "none.pem"))
+    assert cache.main(flags(address="127.0.0.1", scheme="https")) == 2
+    assert capfdbinary.readouterr() == (b"", b"cache: the trust list could not be read\n")
 
 
 def test_a_refused_flag_runs_nothing(cache, tmp_path, monkeypatch, capfdbinary):

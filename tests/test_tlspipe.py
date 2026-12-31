@@ -20,9 +20,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 import pytest
+import imagescript
 from tlsstandin import Authority, LabBundle, PlainHTTP
 
-from knight import lab
+from knight import lab, parse, report, run
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "containers/smugglex" / "tlspipe.py"
@@ -658,12 +659,22 @@ def test_a_name_is_checked_in_lower_case_and_an_address_in_its_short_form(mod):
 # --- the two images ----------------------------------------------------------------------------------------------------
 
 
-def test_both_images_hold_the_one_pipe_and_the_pinned_list_and_neither_starts_it_yet():
+def test_both_images_hold_the_one_pipe_and_the_pinned_list_and_each_entry_point_reads_it():
     # Two copies, so that check_tool_trust, which reads a folder's own files alone, reads the pipe in both.
     assert (ROOT / "containers/wcvs" / "tlspipe.py").read_bytes() == SCRIPT.read_bytes()
     for folder, entry in (("smugglex", "smuggle.py"), ("wcvs", "cache.py")):
         lines = (ROOT / "containers" / folder / "Dockerfile").read_text(encoding="utf-8").splitlines()
         assert "COPY --chmod=0555 tlspipe.py /opt/knight/tlspipe.py" in lines, folder
         assert "COPY cacert.pem /opt/knight/cacert.pem" in lines and folder in lab.BUNDLE_BUILDS, folder
-        # Neither tool speaks through the pipe yet; each takes it with a scheme line and a proof of its own.
-        assert "tlspipe" not in (ROOT / "containers" / folder / entry).read_text(encoding="utf-8"), folder
+        # smugglex speaks through the pipe, and the cache scanner's own proxy takes the pipe's context for the one dial it makes.
+        text = (ROOT / "containers" / folder / entry).read_text(encoding="utf-8")
+        assert "\nimport tlspipe\n" in text and ("tlspipe.Pipe(" if folder == "smugglex" else "tlspipe.tls_context()") in text, folder
+
+
+def test_the_parser_holds_the_words_the_wrappers_end_a_call_with(mod):
+    assert parse.SCAN_FAULTS == mod.FAULTS and set(run.SCAN_REFUSED) == set(mod.FAULTS)
+    wrapper = imagescript.load(SCRIPT.with_name("smuggle.py"), "tlspipe")
+    assert wrapper.TROUBLE == parse.SMUGGLEX_TROUBLE and set(wrapper.TROUBLE) < set(mod.COUNTS)
+    assert wrapper.RUN_KEY == parse.SCAN_RUN_KEY and set(report.PIPE_SAID) == set(wrapper.TROUBLE)
+    # Every count that is no plain connection is one of them.
+    assert set(mod.COUNTS) - set(wrapper.TROUBLE) == {"connections", "opened"}

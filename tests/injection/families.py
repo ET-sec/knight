@@ -6149,8 +6149,8 @@ def seed_document(case: Mapping[str, Any]) -> tuple[str, int]:
 # recorded from a run.
 
 SMUGGLEX_FIXTURE = ROOT / "tests" / "fixtures" / "smugglex" / "made-up.json"
-SMUGGLEX_WORDS = frozenset({"http", "cl-te", "te-cl", "te-te", "cl-edge", "ran", "failed", "abandoned", "high", "medium", "low"})
-SMUGGLEX_URL = re.compile(r"http://(\[[0-9a-f:.]+\]|[0-9.]+)(?::([1-9][0-9]*))?/")
+SMUGGLEX_WORDS = frozenset({"http", "https", "cl-te", "te-cl", "te-te", "cl-edge", "ran", "failed", "abandoned", "high", "medium", "low"})
+SMUGGLEX_URL = re.compile(r"(https?)://(\[[0-9a-f:.]+\]|[0-9.]+)(?::([1-9][0-9]*))?/")
 # A status line, written again here from the parser's rule: HTTP/1.0 or HTTP/1.1, a space, three ASCII digits,
 # then a space or the end.
 SMUGGLEX_CODE = re.compile(r"HTTP/1\.[01] ([0-9][0-9][0-9])(?: |\Z)")
@@ -6160,20 +6160,20 @@ def smugglex_doc() -> dict[str, Any]:
     return json.loads(SMUGGLEX_FIXTURE.read_text(encoding="utf-8"))
 
 
-def _smugglex_origin(value: str) -> tuple[str, int] | None:
-    """The address and port a target URL names, written again here from the wrapper's own URL form, or None."""
+def _smugglex_origin(value: str) -> tuple[str, str, int] | None:
+    """The scheme, address and port a target URL names, written again here from the wrapper's own URL form, or None."""
     match = SMUGGLEX_URL.fullmatch(value)
     if match is None:
         return None
-    host = match.group(1)
+    scheme, host = match.group(1), match.group(2)
     try:
         ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
             ipaddress.IPv6Address(host[1:-1]) if host.startswith("[") else ipaddress.IPv4Address(host)
         )
     except ValueError:
         return None
-    port = int(match.group(2)) if match.group(2) else 80
-    return (ip.compressed, port) if port <= 65535 else None
+    port = int(match.group(3)) if match.group(3) else 443 if scheme == "https" else 80
+    return (scheme, ip.compressed, port) if port <= 65535 else None
 
 
 def _smugglex_with(records: list[dict[str, Any]], index: int | None = None, **keys: Any) -> list[dict[str, Any]]:
@@ -6192,7 +6192,12 @@ def _smugglex_result(doc: dict[str, Any], key: str, value: Any) -> None:
 def _smugglex_target_records(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
     origin = _smugglex_origin(value)
     assert origin is not None
-    return _smugglex_with(base, host=origin[0], port=origin[1])
+    return _smugglex_with(base, scheme=origin[0], host=origin[1], port=origin[2])
+
+
+def _smugglex_run(doc: dict[str, Any], **keys: Any) -> None:
+    """The wrapper's own word on a whole call beside its report, with `keys` in it: every check ended and the pipe cut one reply."""
+    doc["knight_run"] = {"ended": ["cl-te", "te-cl", "te-te", "cl-edge"], "stopped": None, "not_run": [], "pipe": {"cl-te": {"cut": 1}}, **keys}
 
 
 def _smugglex_payload_records(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
@@ -6258,6 +6263,16 @@ SMUGGLEX_SLOTS: tuple[tuple[str, Callable[[dict[str, Any], str], None], Callable
     ("error", lambda d, v: _smugglex_result(d, "error", v), _never, _smugglex_same),
     ("a body", lambda d, v: _smugglex_check(d, "response_body", v), _never, _smugglex_same),
     ("a header", lambda d, v: _smugglex_result(d, "headers", v), _never, _smugglex_same),
+    # The wrapper's word on the run, which is Knight's own: no value of the target's stands in it but as one of its closed words, and
+    # none of it is a record's.
+    ("run", lambda d, v: d.__setitem__("knight_run", v), _never, _smugglex_same),
+    ("run refused", lambda d, v: d.__setitem__("knight_run", {"refused": v, "opened": 0}), _never, _smugglex_same),
+    ("run stopped", lambda d, v: _smugglex_run(d, stopped=v), _never, _smugglex_same),
+    ("run ended", lambda d, v: _smugglex_run(d, ended=[v, "te-cl", "te-te", "cl-edge"]), lambda v: v == "cl-te", _smugglex_same),
+    ("run pipe check", lambda d, v: _smugglex_run(d, pipe={v: {"cut": 1}}), lambda v: v in ("cl-te", "te-cl", "te-te", "cl-edge"), _smugglex_same),
+    ("run pipe word", lambda d, v: _smugglex_run(d, pipe={"cl-te": {v: 1}}), lambda v: v in ("refused", "tls_failed", "second", "left", "cut"),
+     _smugglex_same),
+    ("run pipe count", lambda d, v: _smugglex_run(d, pipe={"cl-te": {"cut": v}}), _never, _smugglex_same),
 )
 SMUGGLEX_NAMED = frozenset({"target", "confidence", "status"})
 
@@ -6385,7 +6400,7 @@ WCVS_HEADERS = frozenset({
     "x-kinsta-cache", "x-ac", "cache-status", "ki-cf-cache-status", "eo-cache-status", "x-77-cache", "x-cache-lookup",
     "x-cc-via", "age",
 })
-WCVS_WORDS = frozenset({"http"}) | WCVS_TECHNIQUE_WORDS | WCVS_HEADERS
+WCVS_WORDS = frozenset({"http", "https"}) | WCVS_TECHNIQUE_WORDS | WCVS_HEADERS
 WCVS_URL = re.compile(r"http://([a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\]):([1-9][0-9]{0,4})/")
 WCVS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 WCVS_NAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
@@ -6555,8 +6570,14 @@ WCVS_SLOTS: tuple[tuple[str, Callable[[dict[str, Any], str], None], Callable[[st
      lambda base, v: _wcvs_with(base, proxy_target_refused={v: 1}, proxy_target_blocked=False)),
     ("target count", lambda d, v: _wcvs_proxy(d).__setitem__("target", {"refused": {"403": v}, "blocked": False}), _never, _wcvs_same),
     ("target flag", lambda d, v: _wcvs_proxy(d).__setitem__("target", {"refused": {"403": 1}, "blocked": v}), _never, _wcvs_same),
+    # The https origin the wrapper names: the report's own place under https and nothing else. And its word on a stopped run, which
+    # never stands beside a report.
+    ("origin", lambda d, v: _wcvs_proxy(d).__setitem__("url", v), lambda v: v == "https" + wcvs_doc()["websites"][0]["url"].removeprefix("http"),
+     lambda base, v: _wcvs_with(base, scheme="https")),
+    ("run", lambda d, v: d.__setitem__("knight_run", v), _never, _wcvs_same),
+    ("run began", lambda d, v: d.__setitem__("knight_run", {"began": [v], "confirmed": {v: 1}}), _never, _wcvs_same),
 )
-WCVS_NAMED = frozenset({"url", "indicator"})
+WCVS_NAMED = frozenset({"url", "indicator", "origin"})
 
 
 def wcvs_bytes(doc: Any) -> bytes:

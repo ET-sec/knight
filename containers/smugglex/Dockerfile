@@ -1,5 +1,5 @@
 # smugglex for the web lane, built by Knight: hahwul's request smuggling checker, release v0.4.0, and Knight's wrapper
-# smuggle.py, which builds the one command line Knight allows and prints smugglex's JSON unchanged.
+# smuggle.py, which runs the one command line Knight allows once for each check and joins the reports into one.
 # Upstream: https://github.com/hahwul/smugglex (MIT).
 #
 # smugglex signs no release (config/supply/trust.yaml), so the folder is held by its pins alone: both release
@@ -32,8 +32,8 @@ COPY cacert.pem /opt/knight/cacert.pem
 RUN --network=none chmod 0444 /opt/knight/cacert.pem && echo "796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe  /opt/knight/cacert.pem" | /usr/bin/sha256sum -c - && std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" && pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" && python -m compileall -q "$std" && rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" && python -c "import importlib.util, os, sys; left = [m for m in ('pip', 'ensurepip') if importlib.util.find_spec(m)] + sorted(os.path.join(d, f) for d, ds, fs in os.walk('/') if d.split('/')[1] not in ('dev', 'proc', 'sys') for f in fs + ds if (f.startswith('pip-') and f.endswith(('.whl', '.dist-info'))) or (d == '/usr/local/bin' and f.startswith('pip'))); sys.exit('pip remains in the image: ' + ', '.join(left) if left else 0)" && rm -f /usr/bin/sh /usr/bin/bash /usr/bin/dash /usr/bin/rbash /bin/sh /bin/bash /bin/dash
 # A fixed mode whatever the builder's umask: read and run, never written, by any user.
 COPY --chmod=0555 smuggle.py /opt/knight/smuggle.py
-# Knight's https pipe: it checks the target's certificate, which smugglex cannot do for the site's
-# name. containers/wcvs/ holds the same file, and a test holds the two equal.
+# Knight's https pipe, which smuggle.py starts for a call over https: it checks the target's certificate, which smugglex cannot
+# do for the site's name. containers/wcvs/ holds the same file, and a test holds the two equal.
 COPY --chmod=0555 tlspipe.py /opt/knight/tlspipe.py
 USER 65534:65534
 ENTRYPOINT ["/opt/knight/smuggle.py"]

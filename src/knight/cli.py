@@ -5426,7 +5426,7 @@ def _lab_up(args: argparse.Namespace) -> int:
         print(f"tls service up: {lab.TLS_HOST}:{lab.TLS_PORT}, the egress proxy's lab responder, under a lab certificate made "
               "at this start that no lane trusts")
     if args.https:
-        print(f"https up: port {lab.HTTPS_PORT} beside each mcp or ai service started, and {lab.TLSBAD_HOST} on "
+        print(f"https up: port {lab.HTTPS_PORT} beside each mcp or ai service started, and beside the staging edge's, and {lab.TLSBAD_HOST} on "
               f"{', '.join(str(p) for p in lab.TLSBAD_PORTS.values())}, under leaves of a lab authority made at this start, "
               "whose key is gone and which no production image trusts")
     if args.agents:
@@ -5439,8 +5439,10 @@ def _lab_up(args: argparse.Namespace) -> int:
     if args.api:
         print("api service up: apishop.lab.test:8080, a practice API with one weak and one clean operation for each methods word and for GraphQL, described in lab/definitions")
     if args.staging:
-        print("staging services up: edge.lab.test:8080 (weak) and edge.lab.test:8081 (clean), a front end with a cache and an origin behind it "
-              "that are never targets, with planted request smuggling and cache weaknesses (lab/answers/staging.yaml)")
+        print("staging services up: edge.lab.test:8080 (weak), edge.lab.test:8081 (clean) and edge.lab.test:8082 (a page that changes), a front end with a cache and an origin behind it "
+              "that are never targets, with planted request smuggling and cache weaknesses (lab/answers/staging.yaml)"
+              + (f"; over https the weak edge on {lab.EDGE_PORTS['edge']}, and on {lab.EDGE_PORTS['edge-name']} and {lab.EDGE_PORTS['edge-untrusted']} "
+                 "under a certificate for another name and one of a foreign authority" if args.https else ""))
     if args.identity:
         print("identity service up: idp.lab.test:8080, a stand-in identity provider with a weak signing key, a redirect checked by its "
               "prefix and a path that takes an unsigned token, beside the BloodHound-shaped dataset in lab/identity/bloodhound (lab/answers/identity.yaml)")
@@ -5736,7 +5738,7 @@ def _lab_up_parser(lab_sub: argparse._SubParsersAction[argparse.ArgumentParser])
     lab_up.add_argument("--verify", action="store_true", help="also start the verifier's flip service, flip.lab.test (lab/lure/README.md)")
     lab_up.add_argument("--ai", action="store_true", help="also start the ai lane's scripted assistant, assistant.lab.test, and its canary listener, canary.lab.test (lab/assistant/server.py)")
     lab_up.add_argument("--mcp", action="store_true", help="also start the mcp lane's hostile server, ledgerline.lab.test, with its poisoned description and rug pull (lab/ledgerline/server.py)")
-    lab_up.add_argument("--https", action="store_true", help=f"also serve https on port {lab.HTTPS_PORT} beside each mcp or ai service started, and tlsbad.lab.test's four fail-closed cases, under leaves of a lab authority made at this start (lab/lure/README.md)")
+    lab_up.add_argument("--https", action="store_true", help=f"also serve https on port {lab.HTTPS_PORT} beside each mcp or ai service and the staging edge, when started, and tlsbad.lab.test's four fail-closed cases, under leaves of a lab authority made at this start (lab/lure/README.md)")
     lab_up.add_argument("--tls", action="store_true", help="also start the egress proxy's TLS responder, tls.lab.test:443, under a lab certificate made at this start (lab/lure/README.md)")
     lab_up.add_argument("--agents", action="store_true", help="also start the scout lane's static agent platform responders, n8n.lab.test and five more (lab/agents/server.py)")
     lab_up.add_argument("--infra", action="store_true", help="also start the infra lane's three deliberately vulnerable targets, grafana-kev.lab.test and two more, on the internal lab network alone (lab/infra/README.md)")

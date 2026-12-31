@@ -67,13 +67,13 @@ The profile `https` holds tlsbad.lab.test and the
 profile `https-pair` the one-shot service that fills its volume.
 `up(https=True)` makes a lab authority whose name constraint permits
 lab.test alone (make_https_pairs), signs a leaf for ledgerline, reports,
-the assistant and tlsbad's cases, drops the authority's key, pipes every
+the assistant, the staging edge and tlsbad's cases, drops the authority's key, pipes every
 pair to the filler, keeps the authority's certificate alone on the host,
 and starts tlsbad and recreates the https services of the profiles it
 starts, which serve their pair on HTTPS_PORT beside their http port.
 Each of those services mounts its own slot of the volume by subpath,
 which the daemon refuses while the folder is missing, so every start of
-an ai or mcp profile, https or not, first runs the filler, on no
+an ai, mcp or staging profile, https or not, first runs the filler, on no
 network, with its https-slots command, which makes each slot's empty
 folder and writes no pair.
 
@@ -91,7 +91,11 @@ request smuggling and cache weaknesses: edge.lab.test, the one target, a
 cache behind it and an origin behind that, one image of lab/staging in three
 roles on the one lab network. `up(staging=True)` starts them, and
 lab/answers/staging.yaml says what smugglex and the web cache scanner must
-find there.
+find there; on a third port the edge serves a page that changes with each
+answer, for the cache deception check. With `https=True` the edge answers on EDGE_PORTS too, the weak
+port's behaviour over TLS in front of the same cache and origin: under a leaf
+of its own name, under one for another name and under one a foreign authority
+signed.
 
 The profile `emulate` holds emulate.lab.test, the
 emulate lane's SSH test host with PowerShell 7 as its powershell subsystem,
@@ -238,9 +242,12 @@ HTTPS = "https"
 HTTPS_PAIR = "https-pair"
 TLSBAD_SERVICE = "tlsbad"
 TLSBAD_HOST = "tlsbad.lab.test"
+HTTPS_PORT = 8443
+EDGE_HOST = "edge.lab.test"
+# The staging edge's https ports by the slot each serves: its own name, another lab name, and its name signed by a foreign authority.
+EDGE_PORTS = {"edge": HTTPS_PORT, "edge-name": 8444, "edge-untrusted": 8446}
 # The domain the authority's name constraint permits, and nothing outside it.
 LAB_DOMAIN = "lab.test"
-HTTPS_PORT = 8443
 # tlsbad's five cases: a leaf for another lab name, an expired leaf, a leaf no lab authority signed, a good leaf whose
 # answer is a redirect to the http port, which no client follows, and (the rule: record, never refuse)
 # a good Rivest Shamir Adleman (RSA) leaf behind TLS 1.2 with static RSA key exchange alone, which a client reaches and records legacy.
@@ -248,24 +255,25 @@ TLSBAD_PORTS = {"tlsbad-name": 8444, "tlsbad-expired": 8445, "tlsbad-untrusted":
 # Each pair the filler writes, by its folder in the volume, and the name its leaf is for.
 HTTPS_SLOTS = {"ledgerline": "ledgerline.lab.test", "reports": "reports.lab.test", "assistant": "assistant.lab.test",
                "tlsbad-name": "other.lab.test", "tlsbad-expired": TLSBAD_HOST, "tlsbad-untrusted": TLSBAD_HOST,
-               "tlsbad-redirect": TLSBAD_HOST, "tlsbad-legacy": TLSBAD_HOST}
+               "tlsbad-redirect": TLSBAD_HOST, "tlsbad-legacy": TLSBAD_HOST,
+               "edge": EDGE_HOST, "edge-name": "other.lab.test", "edge-untrusted": EDGE_HOST}
 # The services that serve a pair beside their http port, by the profile that starts them; up(https=True) recreates
 # those of the profiles it starts, so each reads its pair (it reads it only when it starts).
-HTTPS_SERVICES = {MCP: ("ledgerline", "reports-server"), AI: ("assistant",)}
+HTTPS_SERVICES = {MCP: ("ledgerline", "reports-server"), AI: ("assistant",), STAGING: ("edge",)}
 # Each https service's own slots of the pairs: compose mounts each one read only, alone, at
 # its folder under HTTPS_MOUNT, so no service reads another slot's key; the filler alone mounts the whole volume.
-HTTPS_SLOTS_OF = {"ledgerline": ("ledgerline",), "reports-server": ("reports",), "assistant": ("assistant",),
+HTTPS_SLOTS_OF = {"ledgerline": ("ledgerline",), "reports-server": ("reports",), "assistant": ("assistant",), "edge": tuple(EDGE_PORTS),
                   TLSBAD_SERVICE: ("tlsbad-name", "tlsbad-expired", "tlsbad-untrusted", "tlsbad-redirect", "tlsbad-legacy")}
 # The daemon refuses a subpath mount whose folder the volume does not hold, so up() runs the filler with this command
 # before a start of any profile of HTTPS_SERVICES, an https start or not: it makes every slot's empty folder and writes
-# no pair (before, an ai or mcp start with no https pair written never came up).
+# no pair (without it an ai, mcp or staging start with no https pair written never comes up).
 HTTPS_SLOTS_COMMAND = "https-slots"
 HTTPS_VOLUME = "https-pairs"
 HTTPS_VOLUME_NAME = "knight-lab-https"
 HTTPS_MOUNT = "/run/https"
 # The authority's certificate in tls_folder(), the one copy on the host; its key is never kept.
 AUTHORITY_CERT = "authority.pem"
-# What the filler reads: seven pairs of a P-256 leaf and its key, as JSON, are well under this.
+# What the filler reads: eleven pairs of a leaf and its key, as JSON, are well under this.
 HTTPS_PAIRS_MAX = 65536
 # The images that ship the pinned bundle at /opt/knight/cacert.pem (scripts/check_repo.py TOOL_TRUST_FOLDERS, held equal
 # by tests/test_lab.py). On the lab network alone a call of one reads bundle() in that file's place.
@@ -501,7 +509,7 @@ def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: 
     targets (INFRA_SERVICES), with `oast`, Knight's callback listener and the blind fixture that calls back to it, with `api`, the practice API apishop, with `staging`, the
     edge, the cache and the origin of the staging front end, with `identity`, the stand-in identity provider idp, with
     `capture`, the plain text login, its client and the weak TLS service, with `tls`, the egress proxy's TLS responder under a fresh
-    lab pair, with `https`, tlsbad and an https listener beside the http port of each mcp or ai service started, under
+    lab pair, with `https`, tlsbad and an https listener beside the http port of each mcp, ai or staging edge service started, under
     leaves of a lab authority made at this start (_start_https), with `emulate`, the emulate lane's SSH test host under
     keys made at this start (_start_emulate), and with `joust`, Falco, after the lanes daemon says it runs rootful.
 
@@ -530,7 +538,7 @@ def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: 
     if tls:
         _start_tls(ipv6=why is None)
     if https:
-        _start_https(tuple(name for name, on in ((MCP, mcp), (AI, ai)) if on), ipv6=why is None)
+        _start_https(tuple(name for name, on in ((MCP, mcp), (AI, ai), (STAGING, staging)) if on), ipv6=why is None)
     if emulate:
         _start_emulate(ipv6=why is None)
     if joust:
@@ -674,9 +682,9 @@ def _excluded_ip() -> list[Any]:
     return [x509.IPAddress(ipaddress.ip_network("0.0.0.0/0")), x509.IPAddress(ipaddress.ip_network("::/0"))]
 
 
-def _name_constrained_authority(now: dt.datetime) -> tuple[Any, Any]:
+def _name_constrained_authority(now: dt.datetime, called: str = "Knight lab authority") -> tuple[Any, Any]:
     """A fresh P-256 authority for the lab alone: its name constraint permits LAB_DOMAIN and nothing else and excludes
-    every IP address (_excluded_ip), it signs leaves only (path length 0), and it lasts TLS_DAYS. Returns (certificate,
+    every IP address (_excluded_ip), it signs leaves only (path length 0), and it lasts TLS_DAYS. `called` is its name. Returns (certificate,
     key) as cryptography objects."""
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes
@@ -684,7 +692,7 @@ def _name_constrained_authority(now: dt.datetime) -> tuple[Any, Any]:
     from cryptography.x509.oid import NameOID
 
     key = ec.generate_private_key(ec.SECP256R1())
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Knight lab authority")])
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, called)])
     usage = x509.KeyUsage(digital_signature=False, content_commitment=False, key_encipherment=False, data_encipherment=False,
                           key_agreement=False, key_cert_sign=True, crl_sign=True, encipher_only=False, decipher_only=False)
     cert = (
@@ -734,7 +742,7 @@ def _leaf(name: str, issuer: Any, issuer_key: Any, start: dt.datetime, end: dt.d
 def make_https_pairs(now: dt.datetime | None = None) -> tuple[bytes, dict[str, bytes]]:
     """A fresh lab authority and a pair for each of HTTPS_SLOTS: (the authority's certificate as PEM, each slot's leaf
     certificate and key as PEM). The authority signs every leaf but tlsbad-untrusted's, which signs itself, and
-    tlsbad-expired's leaf ended a day ago; its key is dropped once they are signed, so it signs nothing after this
+    edge-untrusted's, which a second authority of the same shape signs that nothing keeps; tlsbad-expired's leaf ended a day ago; its key is dropped once they are signed, so it signs nothing after this
     returns. Nothing is written anywhere here. `now` is the time the pairs start from (the clock when None)."""
     from cryptography.hazmat.primitives import serialization
 
@@ -745,6 +753,9 @@ def make_https_pairs(now: dt.datetime | None = None) -> tuple[bytes, dict[str, b
     for slot, name in HTTPS_SLOTS.items():
         if slot == "tlsbad-untrusted":
             pairs[slot] = _leaf(name, None, None, start, end)
+        elif slot == "edge-untrusted":
+            # Under a name of its own: with the lab authority's, a client would read a bad signature and not a stranger's.
+            pairs[slot] = _leaf(name, *_name_constrained_authority(now, "Another lab authority"), start, end)
         elif slot == "tlsbad-legacy":
             pairs[slot] = _leaf(name, authority, key, start, end, rsa_key=True)
         elif slot == "tlsbad-expired":

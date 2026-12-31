@@ -246,6 +246,7 @@ jobs:
           tests/live/test_nuclei_live.py
           tests/live/test_param_finder_live.py
           tests/live/test_pyrit_strategies_measure.py
+          tests/live/test_smuggle_cache_https_live.py
           tests/live/test_smuggle_cache_live.py
           tests/live/test_subfinder_live.py
           tests/live/test_tools_install_live.py
@@ -540,6 +541,7 @@ jobs:
           tests/test_zeek.py
           tests/test_sqlmap.py
           tests/test_wcvs.py
+          tests/test_deception.py
           tests/test_upgrade.py
           tests/test_parse_stealth.py
           tests/test_stealth.py
@@ -1965,6 +1967,7 @@ jobs:
           tests/live/test_stealth_live.py
           tests/live/test_workflow_live.py
           tests/live/test_seed_live.py
+          tests/live/test_smuggle_cache_https_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a

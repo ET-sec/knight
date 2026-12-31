@@ -109,7 +109,7 @@ install_seconds = 320.0
 
 [lab-5]
 setup_seconds = 31
-install_seconds = 270.0
+install_seconds = 350.0
 
 [lab-5.modules]
 "tests/live/test_browser_egress_live.py" = 317.509
@@ -118,6 +118,7 @@ install_seconds = 270.0
 "tests/live/test_stealth_live.py" = 157.552
 "tests/live/test_workflow_live.py" = 424.142
 "tests/live/test_seed_live.py" = 16.698
+"tests/live/test_smuggle_cache_https_live.py" = 618.6
 
 # The sixth lab job. Its set-up is a projection, the largest of lab-2 to lab-5 (lab alone runs the
 # gVisor tests and the quickstart steps).
@@ -214,6 +215,7 @@ install_seconds = 425.0
 "tests/live/test_nmap_look_live.py" = ["naabu", "nmap"]
 "tests/live/test_loop_all_1_live.py" = ["naabu", "nmap", "nuclei", "scrapling", "zap"]
 "tests/live/test_subfinder_live.py" = ["nmap", "subfinder"]
+"tests/live/test_smuggle_cache_https_live.py" = ["nmap", "smugglex", "web-cache-vulnerability-scanner"]
 
 # A tool a file's live tests name in their code though no image of it is started, with the reason.
 [not_started."tests/test_m3b_exit.py"]

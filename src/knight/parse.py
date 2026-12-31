@@ -6180,11 +6180,38 @@ def atomic_ran(records: list[dict[str, Any]], technique: Any, guid: Any) -> bool
     return record.get("technique") == technique and record.get("guid") == guid and type(code) is int and code not in (126, 127)
 
 
-# --- smugglex's --json report (containers/smugglex/smuggle.py prints it unchanged) and its parser --------
+# --- what a wrapper of a web scan says of its own run, beside or in place of the scanner's report --------
+# containers/smugglex/smuggle.py and containers/wcvs/cache.py put it in the printed document under one key of Knight's own.
+SCAN_RUN_KEY = "knight_run"
+# Why Knight's side ended a call over https before or between requests: the certificate's closed words, or a fault of the https
+# pipe's own (containers/smugglex/tlspipe.py FAULTS, held equal by a test).
+SCAN_FAULTS = ("cert_untrusted", "cert_name", "cert_expired", "cert_other", "pipe_failed")
+SCAN_MAX_COUNT = 2**63 - 1
+
+
+def _scan_count(value: Any, least: int, what: str) -> int:
+    if type(value) is not int or not least <= value <= SCAN_MAX_COUNT:
+        raise ParseError(f"{what}: a count of Knight's own is not a whole number in its range")
+    return value
+
+
+def _scan_refused(value: dict[str, Any], what: str, most: int = 0) -> dict[str, Any]:
+    """A run Knight's side ended over a certificate or its own fault: the word, how many connections had passed before it and, for a
+    tool that runs in parts, how many of them had ended by then, from 1 to `most`, when any had."""
+    dropped = {"dropped": value["dropped"]} if most and "dropped" in value else {}
+    if dropped and not (type(value["dropped"]) is int and 1 <= value["dropped"] <= most):
+        raise ParseError(f"{what}: {SCAN_RUN_KEY} does not count parts of the call that can have ended")
+    if set(value) - set(dropped) != {"refused", "opened"} or type(value["refused"]) is not str or value["refused"] not in SCAN_FAULTS:
+        raise ParseError(f"{what}: {SCAN_RUN_KEY} names no reason Knight ends a call for")
+    return {"refused": value["refused"], "opened": _scan_count(value["opened"], 0, what), **dropped}
+
+
+# --- smugglex's --json reports, joined (containers/smugglex/smuggle.py), and their parser --------
 # smugglex 0.4.0 prints one JSON document: its version and a time, one result per target with the target's URL, the
 # method, a time, an optional fingerprint of the front end's headers, the checks and an optional error, and a summary of
-# counts. Knight's wrapper hands it one target and asks for exactly four checks, so a document of another shape is
-# refused whole. A check holds the check's word, whether smugglex judged it vulnerable, the index of the payload that
+# counts. Knight's wrapper hands it one target, runs it once for each of four checks and joins the four reports into one
+# document of that shape, so a document of another shape is refused whole. A call the clock stopped holds the checks that ended
+# and Knight's own word on the rest (SCAN_RUN_KEY, smugglex_run). A check holds the check's word, whether smugglex judged it vulnerable, the index of the payload that
 # showed it, two statuses and two durations, and optionally the payload, a confidence word, detection signals and
 # diagnostics. The fingerprint, the statuses' text, the signals and the diagnostics quote what the target sent, and the
 # payload names the target, so a record keeps none of that text: the target's scheme, address and port as Knight
@@ -6217,10 +6244,10 @@ SMUGGLEX_CHECK_REQUIRED = {"check_type", "vulnerable", "payload_index", "normal_
                            "attack_duration_ms", "timestamp"}
 SMUGGLEX_CHECK_KEYS = SMUGGLEX_CHECK_REQUIRED | {"payload", "confidence", "detection_signals", "diagnostics"}
 SMUGGLEX_SUMMARY_KEYS = ("total_targets", "vulnerable_targets", "total_checks", "vulnerable_checks")
-# smugglex prints the target URL as it was given (main.rs), not a normalized one: http:// and the IP address, as the
-# wrapper wrote it. The wrapper always writes the port; a URL with none is read as port 80, the port http means. The
-# address is an IPv4 address, or an IPv6 one in brackets; nothing else.
-SMUGGLEX_TARGET = re.compile(r"http://(?:(?P<v4>[0-9.]{7,15})|\[(?P<v6>[0-9a-f:.]{2,45})\])(?::(?P<port>[1-9][0-9]{0,4}))?/")
+# smugglex prints the target URL as it was given (main.rs), not a normalized one, and over https the wrapper writes the
+# approved origin in place of its own pipe's: the scheme and the IP address. The wrapper always writes the port; a URL with none
+# is read as the port its scheme means, 80 or 443. The address is an IPv4 address, or an IPv6 one in brackets; nothing else.
+SMUGGLEX_TARGET = re.compile(r"(?P<scheme>https?)://(?:(?P<v4>[0-9.]{7,15})|\[(?P<v6>[0-9a-f:.]{2,45})\])(?::(?P<port>[1-9][0-9]{0,4}))?/")
 # Every key a smugglex record holds, in this order.
 SMUGGLEX_KEYS = ("scheme", "host", "port", "check", "run", "vulnerable", "confidence", "normal_status", "attack_status",
                  "normal_ms", "attack_ms", "payload_index", "payload_sha256", "payload_bytes", "silent", "followup", "control")
@@ -6232,6 +6259,10 @@ SMUGGLEX_FOLLOWUP, SMUGGLEX_SECOND_REQUEST = "followup_divergence:", "second_req
 SMUGGLEX_SHARE = re.compile(r"followup_divergence:([0-9]{1,3})/([0-9]{1,3})", re.ASCII)
 SMUGGLEX_CONTROL = ("body_divergence_vs_control", "header_divergence_vs_control:")
 SMUGGLEX_SILENCE = "Connection Timeout"  # what it writes for an attack that got no answer in time
+# What of the https pipe's counts may have changed what a check judged by (containers/smugglex/smuggle.py TROUBLE, held equal by
+# a test): connections it could not make, whose handshake failed or that came while another was open, which smugglex skips, ones
+# whose handshake smugglex did not wait for, and ones the target closed with no TLS close message.
+SMUGGLEX_TROUBLE = ("refused", "tls_failed", "second", "left", "cut")
 
 
 def _smugglex_later(signals: list[str]) -> bool:
@@ -6272,8 +6303,29 @@ def _smugglex_run(normal_status: str, diagnostics: list[str]) -> str:
     return "abandoned" if any(d.startswith(SMUGGLEX_ABANDONED) for d in diagnostics) else "ran"
 
 
-def _smugglex_target(value: Any) -> tuple[str, int]:
-    words = f"{SMUGGLEX}: the result's target is not http:// and an IP address with an optional port"
+def smugglex_run(value: Any) -> dict[str, Any]:
+    """What the wrapper says of a call that did not go its whole way or whose https pipe met trouble, checked: either the word its
+    certificate was refused with (_scan_refused), or the checks that ended, the one the clock stopped or None, the ones never
+    started, which together are the four in their order, and for each ended check the pipe's counts above 0."""
+    if type(value) is not dict:
+        raise ParseError(f"{SMUGGLEX}: {SCAN_RUN_KEY} is not an object")
+    if "refused" in value:
+        return _scan_refused(value, SMUGGLEX, len(SMUGGLEX_CHECKS) - 1)
+    if set(value) != {"ended", "stopped", "not_run", "pipe"} or type(value["ended"]) is not list or type(value["not_run"]) is not list or type(value["pipe"]) is not dict:
+        raise ParseError(f"{SMUGGLEX}: {SCAN_RUN_KEY} is not the four keys the wrapper writes")
+    ended, stopped, pipe = value["ended"], value["stopped"], value["pipe"]
+    if [*ended, *([] if stopped is None else [stopped]), *value["not_run"]] != list(SMUGGLEX_CHECKS):
+        raise ParseError(f"{SMUGGLEX}: {SCAN_RUN_KEY} does not name the four checks once each, in their order")
+    if len(ended) == len(SMUGGLEX_CHECKS) and not pipe:
+        raise ParseError(f"{SMUGGLEX}: {SCAN_RUN_KEY} says nothing a whole call needs said")
+    if not set(pipe) <= set(ended) or any(type(met) is not dict or not met or not set(met) <= set(SMUGGLEX_TROUBLE) for met in pipe.values()):
+        raise ParseError(f"{SMUGGLEX}: the https pipe's counts name no check that ended, or no word the wrapper writes")
+    counts = {check: {word: _scan_count(n, 1, SMUGGLEX) for word, n in met.items()} for check, met in pipe.items()}
+    return {"ended": list(ended), "stopped": stopped, "not_run": list(value["not_run"]), "pipe": counts}
+
+
+def _smugglex_target(value: Any) -> tuple[str, str, int]:
+    words = f"{SMUGGLEX}: the result's target is not http:// or https:// and an IP address with an optional port"
     match = SMUGGLEX_TARGET.fullmatch(value) if type(value) is str else None
     if match is None:
         raise ParseError(words)
@@ -6283,10 +6335,10 @@ def _smugglex_target(value: Any) -> tuple[str, int]:
         raise ParseError(words) from None
     if (match["v4"] is not None) != (ip.version == 4):
         raise ParseError(words)
-    port = int(match["port"]) if match["port"] is not None else 80
+    port = int(match["port"]) if match["port"] is not None else {"http": 80, "https": 443}[match["scheme"]]
     if port > 65535:
         raise ParseError(words)
-    return ip.compressed, port
+    return match["scheme"], ip.compressed, port
 
 
 def _smugglex_texts(value: Any, key: str) -> None:
@@ -6295,7 +6347,7 @@ def _smugglex_texts(value: Any, key: str) -> None:
         raise ParseError(f"{SMUGGLEX}: {key} is not a list of text")
 
 
-def _smugglex_check(check: Any, host: str, port: int) -> dict[str, Any]:
+def _smugglex_check(check: Any, scheme: str, host: str, port: int) -> dict[str, Any]:
     check = _smugglex_keys(check, SMUGGLEX_CHECK_KEYS, SMUGGLEX_CHECK_REQUIRED, "a check")
     if type(check["check_type"]) is not str or check["check_type"] not in SMUGGLEX_CHECKS:
         raise ParseError(f"{SMUGGLEX}: a check_type is not one of the four checks Knight asks for")
@@ -6318,7 +6370,7 @@ def _smugglex_check(check: Any, host: str, port: int) -> dict[str, Any]:
     attack = _smugglex_whole(check["attack_duration_ms"], "attack_duration_ms", 2**63 - 1, nullable=True)
     raw = payload.encode("utf-8") if isinstance(payload, str) else None
     return {
-        "scheme": "http",
+        "scheme": scheme,
         "host": host,
         "port": port,
         "check": check["check_type"],
@@ -6339,14 +6391,23 @@ def _smugglex_check(check: Any, host: str, port: int) -> dict[str, Any]:
 
 
 def smugglex_json_v1(data: bytes) -> list[dict[str, Any]]:
-    """One record for each of the four checks of the one result smugglex's --json report holds, in the report's order.
+    """The check records of smugglex_summarized_v1 alone."""
+    records: list[dict[str, Any]] = smugglex_summarized_v1(data)["records"]
+    return records
+
+
+def smugglex_summarized_v1(data: bytes) -> dict[str, Any]:
+    """One record for each check of the one result the joined report holds, in the report's order, and the wrapper's word on
+    the run (smugglex_run), empty for a call all of whose four checks ended with nothing to say of its https pipe.
 
     Refused whole: an empty report, one over SMUGGLEX_MAX_INPUT bytes, one with a byte order mark or that is not UTF-8
     or not one JSON object, a key repeated, added or missing at any level, anything but exactly one result, a result
-    that reports an error, a target that is not http:// and an IP address with an optional port, anything but the four
-    checks Knight asks for each once, a value of the wrong type or out of range, and a summary whose counts disagree
+    that reports an error, a target that is not http:// or https:// and an IP address with an optional port, anything but the
+    four checks Knight asks for each once, or, in a call the clock stopped, anything but the checks the wrapper says ended, a
+    value of the wrong type or out of range, and a summary whose counts disagree
     with the checks. A refusal names a key, never a value. A status is kept only as the code of a status line,
-    and a duration over SMUGGLEX_MS_CAP is kept as the cap.
+    and a duration over SMUGGLEX_MS_CAP is kept as the cap. A check that did not end has no record, so nothing reads it as one
+    that found nothing.
     """
     if not data:
         raise ParseError(f"{SMUGGLEX} is empty")
@@ -6357,6 +6418,11 @@ def smugglex_json_v1(data: bytes) -> list[dict[str, Any]]:
     doc = loads(utf8(data, SMUGGLEX), SMUGGLEX, unique_keys=True)
     if type(doc) is not dict:
         raise ParseError(f"{SMUGGLEX} is not one JSON object")
+    run = smugglex_run(doc.pop(SCAN_RUN_KEY)) if SCAN_RUN_KEY in doc else {}
+    if not doc and not run.get("ended"):
+        return {"records": [], "summary": run}  # a refused certificate, or a call stopped before any check ended
+    if "refused" in run or run.get("ended") == []:
+        raise ParseError(f"{SMUGGLEX}: a report stands beside the wrapper's word that no check ended")
     doc = _smugglex_keys(doc, SMUGGLEX_TOP_KEYS, SMUGGLEX_TOP_REQUIRED, "the document")
     if "smugglex_version" in doc and type(doc["smugglex_version"]) is not str:
         raise ParseError(f"{SMUGGLEX}: smugglex_version is not text")
@@ -6372,13 +6438,14 @@ def smugglex_json_v1(data: bytes) -> list[dict[str, Any]]:
         raise ParseError(f"{SMUGGLEX}: the result's method or timestamp is not text")
     if "fingerprint" in result and result["fingerprint"] is not None and type(result["fingerprint"]) is not dict:
         raise ParseError(f"{SMUGGLEX}: the fingerprint is not an object")
-    host, port = _smugglex_target(result["target"])
-    checks = result["checks"]
-    if type(checks) is not list or len(checks) != len(SMUGGLEX_CHECKS):
-        raise ParseError(f"{SMUGGLEX}: the result does not hold the four checks Knight asks for, each once")
-    records = [_smugglex_check(check, host, port) for check in checks]
-    if sorted(r["check"] for r in records) != sorted(SMUGGLEX_CHECKS):
-        raise ParseError(f"{SMUGGLEX}: the result does not hold the four checks Knight asks for, each once")
+    scheme, host, port = _smugglex_target(result["target"])
+    checks, asked = result["checks"], run.get("ended", SMUGGLEX_CHECKS)
+    words = f"{SMUGGLEX}: the result does not hold the four checks Knight asks for, each once" + (", or those the wrapper says ended" if run else "")
+    if type(checks) is not list or len(checks) != len(asked):
+        raise ParseError(words)
+    records = [_smugglex_check(check, scheme, host, port) for check in checks]
+    if sorted(r["check"] for r in records) != sorted(asked):
+        raise ParseError(words)
     summary = doc["summary"]
     if type(summary) is not dict or tuple(sorted(summary)) != tuple(sorted(SMUGGLEX_SUMMARY_KEYS)):
         raise ParseError(f"{SMUGGLEX}: the summary does not hold exactly its four counts")
@@ -6386,7 +6453,7 @@ def smugglex_json_v1(data: bytes) -> list[dict[str, Any]]:
     want = {"total_targets": 1, "vulnerable_targets": int(vulnerable > 0), "total_checks": len(records), "vulnerable_checks": vulnerable}
     if any(type(summary[k]) is not int or summary[k] != want[k] for k in SMUGGLEX_SUMMARY_KEYS):
         raise ParseError(f"{SMUGGLEX}: the summary does not agree with the result's checks")
-    return records
+    return {"records": records, "summary": run}
 
 
 # --- WCVS's JSON report (containers/wcvs/cache.py prints it with its proxy's counts first) and its parser
@@ -6401,6 +6468,10 @@ def smugglex_json_v1(data: bytes) -> list[dict[str, Any]]:
 # flags, the cache header as a closed word, the count of checks and the counts of each kind of reason, and the wrapper's
 # proxy counts it put first in the report: requests forwarded, the forwarded ones the target never answered with an
 # HTTP head, and requests refused under each closed reason (WCVS_REFUSALS). A refusal names a key, never a value.
+# A scan the clock stopped left no report: the wrapper prints its proxy's counts and its own word on the run alone
+# (SCAN_RUN_KEY, wcvs_run), which make no record. Neither did one whose cache keeps no two requests apart, on which WCVS never ran.
+# What Knight's own cache deception check saw stands beside each of the three (WCVS_OWN): it is the word on the technique
+# `deception`, whose own test WCVS never comes to behind the wrapper's key check.
 WCVS = "wcvs output"
 # The wrapper reads at most 32 MiB of WCVS's report (containers/wcvs/cache.py MAX_REPORT) and puts its proxy's counts first, which
 # take well under 4096 bytes.
@@ -6449,12 +6520,22 @@ WCVS_DURATION = re.compile(r"0s|(?:[0-9]+h)?(?:[0-9]+m)?[0-9]+(?:\.[0-9]+)?s|[0-
 # The URL as the wrapper writes it: http://, a lower-case host name, an IPv4 address or an IPv6 one in brackets, a
 # port with no leading zero, and /.
 WCVS_URL = re.compile(r"http://(?:(?P<name>[a-z0-9.-]{1,253})|\[(?P<v6>[0-9a-f:.]{2,45})\]):(?P<port>[1-9][0-9]{0,4})/")
+# The origin of a scan over https, which the wrapper puts under its own key: WCVS speaks plain http to the wrapper's proxy, and the
+# proxy https to the target, so WCVS's report names the same host and port under http. 443 is left out.
+WCVS_ORIGIN = re.compile(r"https(?P<rest>://(?:(?P<name>[a-z0-9.-]{1,253})|\[(?P<v6>[0-9a-f:.]{2,45})\])(?::(?P<port>[1-9][0-9]{0,4}))?/)")
 WCVS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 # The key the wrapper puts first in the report: its proxy's forwarded count,
 # every request it sent on, the count of those the target did not answer, always fewer, and
 # its refused count under each reason, the closed words containers/wcvs/cache.py REASONS names, in its order. WCVS never writes
 # it, and the wrapper refuses a report that holds it, so a report that names it twice is refused as any repeated key is.
 WCVS_PROXY = "knight_proxy"
+# What Knight's own check for cache deception saw, by the closed words of containers/wcvs/deception.py, held equal by a test.
+WCVS_OWN = "knight_deception"
+DECEPTION_ENDINGS = 34
+DECEPTION_PAGE = ("asked", "page_kept", "page_refused", "page_other", "page_unanswered")
+DECEPTION_FORMS = ("found", "kept", "not_kept", "untold", "first_hit", "refused", "unanswered", "unsent")
+DECEPTION_SIGNS = ("changed", "status", "type", "not_page", "thin", "large", "page_gone")
+DECEPTION_WORD = re.compile(r"[bcdfghjklmnpqrstvwxz]{8}")
 WCVS_REFUSALS = ("connect", "line_break", "head_size", "incomplete", "request_line", "method", "path", "header", "host",
                  "transfer_encoding", "content_length", "buster", "pipelined")
 # The most a count can be: a record keeps whole numbers that fit a signed 64-bit integer.
@@ -6500,12 +6581,23 @@ def _wcvs_texts(value: Any, key: str) -> None:
         raise ParseError(f"{WCVS}: {key} is not a list of text or null")
 
 
-def _wcvs_url(value: Any) -> tuple[str, int]:
-    words = f"{WCVS}: the website's url is not http://, a lower-case host name or an IP address, a port and /"
-    match = WCVS_URL.fullmatch(value) if type(value) is str else None
-    if match is None or int(match["port"]) > 65535:
+def _wcvs_origin(site: Any, named: list[Any]) -> tuple[str, str, int]:
+    """The scheme, host and port the scan reached: those of the website's url, or of the one https origin the wrapper `named`, which
+    must be that url's own under https."""
+    if not named:
+        words = f"{WCVS}: the website's url is not http://, a lower-case host name or an IP address, a port and /"
+        return "http", *_wcvs_place(WCVS_URL.fullmatch(site) if type(site) is str else None, words)
+    words = f"{WCVS}: the https origin is not https://, a lower-case host name or an IP address, an optional port and /, or the website's url is another place"
+    match = WCVS_ORIGIN.fullmatch(named[0]) if type(named[0]) is str else None
+    if match is None or match["port"] == "443" or site != f"http{match['rest']}":
         raise ParseError(words)
-    port = int(match["port"])
+    return "https", *_wcvs_place(match, words)
+
+
+def _wcvs_place(match: re.Match[str] | None, words: str) -> tuple[str, int]:
+    port = 443 if match is not None and match["port"] is None else int(match["port"]) if match is not None else 0
+    if match is None or port > 65535:
+        raise ParseError(words)
     if match["v6"] is not None:
         try:
             ip = ipaddress.ip_address(match["v6"])
@@ -6533,6 +6625,93 @@ def _wcvs_count(value: Any) -> int:
     if type(value) is not int or not 0 <= value <= WCVS_MAX_COUNT:
         raise ParseError(f"{WCVS}: a proxy count is not a whole number from 0 to 2**63 - 1")
     return value
+
+
+def wcvs_run(value: Any) -> dict[str, Any]:
+    """What the wrapper says of a scan with no report, checked: the word its certificate was refused with (_scan_refused); that the
+    cache keeps no two requests apart, so WCVS never ran; or the techniques that began, in their order, the last of which the clock stopped, and how many poisonings each had confirmed."""
+    if type(value) is not dict:
+        raise ParseError(f"{WCVS}: {SCAN_RUN_KEY} is not an object")
+    if "refused" in value:
+        return _scan_refused(value, WCVS)
+    if "no_key" in value:
+        if value != {"no_key": True} or value["no_key"] is not True:
+            raise ParseError(f"{WCVS}: {SCAN_RUN_KEY} does not say in the wrapper's one form that the cache keeps no two requests apart")
+        return {"no_key": True}
+    if set(value) != {"began", "confirmed"} or type(value["began"]) is not list or type(value["confirmed"]) is not dict:
+        raise ParseError(f"{WCVS}: {SCAN_RUN_KEY} is not the two keys the wrapper writes")
+    began, confirmed = value["began"], value["confirmed"]
+    if began != [word for word in WCVS_TECHNIQUES.values() if word in began] or set(confirmed) != set(began):
+        raise ParseError(f"{WCVS}: {SCAN_RUN_KEY} does not name techniques Knight asks for once each, in their order, each with its count")
+    return {"began": list(began), "confirmed": {word: _scan_count(confirmed[word], 0, WCVS) for word in began}}
+
+
+def wcvs_deception(value: Any) -> dict[str, Any]:
+    """What Knight's own deception check saw, checked, without the origin beside it: the run's word, what it could do with the page and,
+    when it asked for the endings, which of them ended how, each once, and how many kept answers failed by each sign."""
+    asked = type(value) is dict and value.get("page") == DECEPTION_PAGE[0]
+    if type(value) is not dict or set(value) != {"word", "page", *(("forms", "signs") if asked else ())}:
+        raise ParseError(f"{WCVS}: {WCVS_OWN} is not the keys the wrapper writes")
+    if type(value["word"]) is not str or not DECEPTION_WORD.fullmatch(value["word"]) or type(value["page"]) is not str or value["page"] not in DECEPTION_PAGE:
+        raise ParseError(f"{WCVS}: {WCVS_OWN} holds no word the wrapper draws, or no word for the page")
+    said = {"word": value["word"], "page": value["page"]}
+    if not asked:
+        return said
+    forms, signs = value["forms"], value["signs"]
+    if type(forms) is not dict or set(forms) != set(DECEPTION_FORMS) or any(type(row) is not list or any(type(n) is not int for n in row) for row in forms.values()):
+        raise ParseError(f"{WCVS}: {WCVS_OWN} does not hold one list of endings for each way one ends")
+    if any(row != sorted(row) for row in forms.values()) or sorted(n for row in forms.values() for n in row) != list(range(1, DECEPTION_ENDINGS + 1)):
+        raise ParseError(f"{WCVS}: {WCVS_OWN} does not name each ending once, in their order")
+    if type(signs) is not dict or set(signs) != set(DECEPTION_SIGNS) or sum(_scan_count(n, 0, WCVS) for n in signs.values()) != len(forms["kept"]):
+        raise ParseError(f"{WCVS}: {WCVS_OWN} does not name one sign for each kept answer that is not shown to be the page")
+    return {**said, "forms": {word: list(forms[word]) for word in DECEPTION_FORMS}, "signs": {word: signs[word] for word in DECEPTION_SIGNS}}
+
+
+def _wcvs_own(value: Any) -> tuple[tuple[str, str, int], dict[str, Any]]:
+    """The origin Knight's own deception check asked, and what it saw."""
+    if type(value) is not dict or type(value.get("url")) is not str:
+        raise ParseError(f"{WCVS}: {WCVS_OWN} names no origin")
+    url, rest = value["url"], {key: held for key, held in value.items() if key != "url"}
+    words = f"{WCVS}: the origin beside {WCVS_OWN} is not http:// or https://, a lower-case host name or an IP address, a port and /"
+    scheme, form = ("https", WCVS_ORIGIN) if url.startswith("https:") else ("http", WCVS_URL)
+    return (scheme, *_wcvs_place(form.fullmatch(url), words)), wcvs_deception(rest)
+
+
+def _wcvs_judged(records: list[dict[str, Any]], own: tuple[tuple[str, str, int], dict[str, Any]], proxy: tuple[int, int, dict[str, int], dict[str, Any]]) -> None:
+    """Put what Knight's own check found into the record of the technique `deception`, made here when WCVS gave none. A check that asked
+    for no ending judged nothing, so it changes and makes none."""
+    (scheme, host, port), said = own
+    if "forms" not in said:
+        return
+    held = next((r for r in records if r["technique"] == "deception"), None)
+    if held is None:
+        held = {"scheme": scheme, "host": host, "port": port, "technique": "deception", "vulnerable": False, "error": False, "indicator": None, "checks": 0,
+                "reflected": 0, "status_changed": 0, "length_changed": 0, "cached": 0, "void": 0, **_wcvs_counts(proxy)}
+        records.insert(0, held)
+    found = len(said["forms"]["found"])
+    held["vulnerable"] = held["vulnerable"] or found > 0
+    held["checks"] += found
+    held["cached"] += found
+
+
+def wcvs_summary(value: dict[str, Any]) -> dict[str, Any]:
+    """A summary of wcvs_summarized_v1 that is not empty, checked: a refused certificate; or what Knight's own deception check saw, and
+    for a scan with no report the wrapper's word on it with its proxy's counts under the names a record keeps them by."""
+    if "refused" in value:
+        return wcvs_run(value)
+    own = {"deception": wcvs_deception(value["deception"])} if "deception" in value else {}
+    if own and set(value) == {"deception"}:
+        return own
+    run = {**wcvs_run({key: value[key] for key in ("no_key", "began", "confirmed") if key in value}), **own}
+    counts = _wcvs_proxy({"forwarded": value.get("proxy_forwarded"), "upstream_failed": value.get("proxy_upstream_failed"), "refused": value.get("proxy_refused"),
+                          **({"target": {"refused": value.get("proxy_target_refused"), "blocked": value.get("proxy_target_blocked")}}
+                             if "proxy_target_refused" in value or "proxy_target_blocked" in value else {})})
+    return {**run, **_wcvs_counts(counts)}
+
+
+def _wcvs_counts(proxy: tuple[int, int, dict[str, int], dict[str, Any]]) -> dict[str, Any]:
+    """The proxy's counts as a record keeps them, in maps of its own."""
+    return {"proxy_forwarded": proxy[0], "proxy_upstream_failed": proxy[1], "proxy_refused": dict(proxy[2]), **copy.deepcopy(proxy[3])}
 
 
 def _wcvs_proxy(value: Any) -> tuple[int, int, dict[str, int], dict[str, Any]]:
@@ -6614,7 +6793,7 @@ def _wcvs_check(check: Any, counts: dict[str, int]) -> None:
         counts[kind[1]] += 1
 
 
-def _wcvs_result(result: Any, host: str, port: int, indicator: str | None, proxy: tuple[int, int, dict[str, int], dict[str, Any]]) -> dict[str, Any]:
+def _wcvs_result(result: Any, scheme: str, host: str, port: int, indicator: str | None, proxy: tuple[int, int, dict[str, int], dict[str, Any]]) -> dict[str, Any]:
     result = _wcvs_keys(result, WCVS_RESULT_KEYS, WCVS_RESULT_KEYS, "a result")
     technique = result["technique"]
     if type(technique) is not str or technique not in WCVS_TECHNIQUES:
@@ -6630,7 +6809,7 @@ def _wcvs_result(result: Any, host: str, port: int, indicator: str | None, proxy
     for check in checks:
         _wcvs_check(check, counts)
     return {
-        "scheme": "http",
+        "scheme": scheme,
         "host": host,
         "port": port,
         "technique": WCVS_TECHNIQUES[technique],
@@ -6639,16 +6818,22 @@ def _wcvs_result(result: Any, host: str, port: int, indicator: str | None, proxy
         "indicator": indicator,
         "checks": len(checks),
         **counts,
-        # The proxy's counts are of the whole run, so each record holds them, in a map of its own.
-        "proxy_forwarded": proxy[0],
-        "proxy_upstream_failed": proxy[1],
-        "proxy_refused": dict(proxy[2]),
-        **copy.deepcopy(proxy[3]),
+        # The proxy's counts are of the whole run, so each record holds them.
+        **_wcvs_counts(proxy),
     }
 
 
 def wcvs_json_v1(data: bytes) -> list[dict[str, Any]]:
-    """One record for each technique result of the one website WCVS's report holds, in the report's order.
+    """The technique records of wcvs_summarized_v1 alone."""
+    records: list[dict[str, Any]] = wcvs_summarized_v1(data)["records"]
+    return records
+
+
+def wcvs_summarized_v1(data: bytes) -> dict[str, Any]:
+    """One record for each technique result of the one website WCVS's report holds, in the report's order, and an empty summary; or,
+    for a scan with no report, no record of WCVS's and the wrapper's word on the run with its proxy's counts (wcvs_run, wcvs_summary). What a
+    stopped scan had confirmed is a count alone: WCVS wrote no evidence of it, so it is no record and no finding. What Knight's own
+    deception check saw (WCVS_OWN) is in the summary whenever the wrapper wrote it, and in the record of that technique.
 
     Refused whole: an empty report, one over WCVS_MAX_INPUT bytes, one with a byte order mark or that is not UTF-8 or
     not one JSON object, a key repeated, added or missing at any level, another tool's report, a report of a scan that
@@ -6669,10 +6854,27 @@ def wcvs_json_v1(data: bytes) -> list[dict[str, Any]]:
     doc = loads(utf8(data, WCVS), WCVS, unique_keys=True)
     if type(doc) is not dict:
         raise ParseError(f"{WCVS} is not one JSON object")
+    own = _wcvs_own(doc.pop(WCVS_OWN)) if WCVS_OWN in doc else None
+    seen = {} if own is None else {"deception": own[1]}
+    if SCAN_RUN_KEY in doc:
+        said = wcvs_run(doc.pop(SCAN_RUN_KEY))
+        if set(doc) != (set() if "refused" in said else {WCVS_PROXY}) or ("refused" in said and own is not None):
+            raise ParseError(f"{WCVS}: a report stands beside the wrapper's word that there is none, or its proxy's counts are missing")
+        if "refused" in said:
+            return {"records": [], "summary": said}
+        counts = _wcvs_proxy(doc[WCVS_PROXY])
+        alone: list[dict[str, Any]] = []
+        if own is not None:
+            _wcvs_judged(alone, own, counts)
+        if "no_key" in said and not alone:
+            raise ParseError(f"{WCVS}: the wrapper says that nothing was tested, which it ends a call for")
+        return {"records": alone, "summary": {**said, **_wcvs_counts(counts), **seen}}
     doc = _wcvs_keys(doc, WCVS_TOP_KEYS | {"config"}, WCVS_TOP_KEYS, "the report")
     if doc["name"] != WCVS_NAME:
         raise ParseError(f"{WCVS} is not a WCVS report")
-    proxy = _wcvs_proxy(doc[WCVS_PROXY])
+    counted = doc[WCVS_PROXY]
+    named_origin = [counted.pop("url")] if type(counted) is dict and "url" in counted else []
+    proxy = _wcvs_proxy(counted)
     for key in ("version", "date"):
         if type(doc[key]) is not str:
             raise ParseError(f"{WCVS}: the report's {key} is not text")
@@ -6690,7 +6892,7 @@ def wcvs_json_v1(data: bytes) -> list[dict[str, Any]]:
     if type(sites) is not list or len(sites) != 1:
         raise ParseError(f"{WCVS} does not hold exactly one website")
     site = _wcvs_keys(sites[0], WCVS_SITE_KEYS, WCVS_SITE_KEYS, "the website")
-    host, port = _wcvs_url(site["url"])
+    scheme, host, port = _wcvs_origin(site["url"], named_origin)
     if site["cacheBusterFound"] is not True or site["cacheBuster"] != "knightcb":
         raise ParseError(f"{WCVS}: the website did not test with the knightcb cache buster")
     named = site["cacheIndicator"]
@@ -6707,13 +6909,17 @@ def wcvs_json_v1(data: bytes) -> list[dict[str, Any]]:
     # Each technique is named once at most, so more results than techniques are refused before a record is made of any.
     if len(results) > len(WCVS_TECHNIQUES):
         raise ParseError(f"{WCVS}: the website holds more results than the techniques Knight asks for")
-    records = [_wcvs_result(result, host, port, indicator, proxy) for result in results]
+    records = [_wcvs_result(result, scheme, host, port, indicator, proxy) for result in results]
     if len({r["technique"] for r in records}) != len(records):
         raise ParseError(f"{WCVS}: the website names a technique twice")
     any_found = any(r["vulnerable"] for r in records)
     if vulnerable != any_found or found != any_found:
         raise ParseError(f"{WCVS}: the website or the report does not agree with its results")
-    return records
+    if own is not None:
+        if own[0] != (scheme, host, port):
+            raise ParseError(f"{WCVS}: {WCVS_OWN} is of another origin than the website")
+        _wcvs_judged(records, own, proxy)
+    return {"records": records, "summary": seen}
 
 
 # --- the disguised browser crawl -------------------------------------------------

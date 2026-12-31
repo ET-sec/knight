@@ -341,6 +341,19 @@ def test_the_cache_scanners_refusals_are_read_from_its_checks():
     assert asked().held(body(web_checks=[{**refused, "proxy_target_refused": {"403": 39}}])) == (True, None)
 
 
+def test_a_web_scan_the_clock_stopped_is_never_whole_and_gives_its_proxys_counts():
+    wcvs = {"lane": "web", "tool": "web-cache-vulnerability-scanner", "profile": "scan"}
+    note = {"began": ["deception"], "confirmed": {"deception": 0}, "proxy_forwarded": 40, "proxy_upstream_failed": 0, "proxy_refused": {"host": 3, "path": 0}}
+    stopped = body(web_checks=[], scan_run=note)
+    assert asked().held(stopped) == (True, {"asked": 40, "unanswered": 0}) and asked().state(wcvs, stopped) == "partial"
+    assert asked().held_back(stopped) == {"host": 3} and asked().answered(wcvs, stopped)
+    # The stop alone keeps it from whole: one whose every request went out and was answered is short all the same.
+    assert asked().state(wcvs, body(web_checks=[], scan_run={**note, "proxy_refused": {"host": 0, "path": 0}})) == "partial"
+    # A scan with neither a record nor the note says nothing of its count.
+    assert asked().held(body(web_checks=[])) == (False, None)
+    assert asked().scan_cut(stopped) and not asked().scan_cut(body(web_checks=[]))
+
+
 def test_a_call_answered_with_one_reply_never_reads_as_whole():
     # Failed before: it was `whole`.
     data = {"lane": "web", "tool": "zap", "profile": "active", "target": "juice-shop.lab.test"}

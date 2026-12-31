@@ -1510,16 +1510,16 @@ def test_limitations_says_the_cache_scanner_is_built_from_its_release_commit_wit
     assert tool not in supply.NO_IDENTITY_EXEMPT and tool not in supply.EXEMPT_WORDS
 
 
-def test_limitations_says_no_knight_run_of_the_staging_tools_has_run_end_to_end() -> None:
+def test_limitations_says_no_knight_run_of_the_staging_tools_has_run_on_a_mac() -> None:
     """The gate runs smugglex and the Web Cache Vulnerability Scanner only on
-    knight-net, whose lab holds Juice Shop alone, so the row says no `knight run` of either has run end to end, where
-    the staging lab runs, what is proven without it and by which tests, and that a live `knight run` on knight-net is
-    owed. Each test it names exists. Failed before the fix: no row said it."""
+    knight-net, whose lab holds Juice Shop alone, so the row says no `knight run` of either has run on a Mac, where
+    the staging lab runs, which live test takes each through `knight run` on CI's stand-in, what is proven without it and by which
+    tests, and that a live `knight run` on a Mac's knight-net is owed. Each test it names exists. Failed before the fix: no row said it."""
     gap, effect, closed = _row_with(_gap_rows(), "No `knight run` of smugglex or the Web Cache Vulnerability Scanner")
-    assert "has run end to end" in gap
+    assert "has run on a Mac" in gap
     for named in ("only on knight-net", "marks staging under `environments`",
                   "knight-net's lab holds Juice Shop alone, with no staging front end", "`knight lab up --staging`",
-                  "the lanes daemon", "by hand behind the egress guard", "`tests/live/test_zap_api_live.py`",
+                  "the lanes daemon", "`tests/live/test_smuggle_cache_live.py`", "from the signed approval to the finding",
                   "`policy/gate_staging_test.rego`", "`tests/test_changelog.py`", "fake container backend"):
         assert named in effect, named
     assert "live `knight run`" in closed and "knight-net" in closed and "a change of its own" in closed

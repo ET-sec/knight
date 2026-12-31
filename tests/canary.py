@@ -251,6 +251,10 @@ def vocabulary() -> tuple[frozenset[str], re.Pattern[str]]:
     return frozenset(s.casefold() for s in literals), pattern
 
 
+# The word the cache deception check draws for a run: Knight's own, as a run id is, and no word of the target's.
+DRAWN = "kwzqbcdf"
+
+
 @functools.cache
 def own() -> frozenset[str]:
     """The run ids, the lab scope's values and the other names the test itself chose: operator words it never marks. It also holds two
@@ -264,7 +268,8 @@ def own() -> frozenset[str]:
                       # The cloud lane's runs, and the three fields the parser of the repositories' settings names from a state and `_ids`,
                       # which vocabulary() cannot read: a template needs four fixed letters.
                       "gh1", "gh2", "gh3", "gh4", "failed_ids", "passed_ids", "unsaid_ids", "st1", "w1", "w2", "w3", "w4", "pf1",
-                      *(row.title.format(word=word) for kind, row in findings.SCAN_KINDS.items() for word in web_checks.KINDS[kind].words),
+                      DRAWN,
+                      *(findings.scan_title(kind, word) for kind in findings.SCAN_KINDS for word in web_checks.KINDS[kind].words),
                       *(f"{n} of {n} fresh scans show it" for n in map(web_checks.scans, web_checks.KINDS)),
                       findings.scout_title(SCOUT_PLATFORM), f"http://{TARGET}:3000/", MCP_SERVER, MCP_PATH,
                       # The titles Knight writes for M6's lanes, and an identity finding's origin, which has no path.
@@ -873,7 +878,8 @@ def cache_scan(ledger: Ledger) -> None:
     reads: the constant start of a reason, the two statuses in the reason of a status change, the protocol and status of an
     answer, and the cache header's name. Five techniques say vulnerable, so collect lists five candidates of the web lane. The
     verdict moves one to verified, which section 4 prints, and section 6 prints the other four, in both tiers. The parser keeps none
-    of the marked texts, so no mark may reach a report."""
+    of the marked texts, so no mark may reach a report. Beside the report stands what Knight's own deception check saw, one ending under
+    each of its words, which section 7 counts, and section 9 names the word it drew."""
     def mark() -> str:
         return ledger.issue("S", "cache_scan", "text")
 
@@ -893,10 +899,14 @@ def cache_scan(ledger: Ledger) -> None:
                 status = parse.WCVS_STATUS_LINE.match(answer["response"])
                 assert status is not None
                 answer.update(curlCommand=mark(), request=mark(), response=f"{status[0]}{mark()}\r\n\r\n{mark()}")
+    forms = {word: [n] for n, word in enumerate(parse.DECEPTION_FORMS, 1)}
+    forms["not_kept"] += list(range(len(forms) + 1, parse.DECEPTION_ENDINGS + 1))
+    doc["knight_deception"] = {"url": f"{ORIGIN}/", "word": DRAWN, "page": "asked", "forms": forms, "signs": {**dict.fromkeys(parse.DECEPTION_SIGNS, 0), "not_page": 1}}
+    note = parse.wcvs_summarized_v1(json.dumps(doc).encode())["summary"]
     call = {"engagement": ENGAGEMENT, "lane": "web", "tool": "web-cache-vulnerability-scanner", "profile": "scan", "target": TARGET,
             "resolved_address": APPROVED, "inputs": {"scheme": "http", "port": 3000}}
-    first, fresh = (keep_record(ledger, "wcvs_json_v1", json.dumps(doc).encode(), {**call, "run_id": run_id}, {"origin": {"scheme": "http", "port": 3000}},
-                                {"target": TARGET}) for run_id in ("w3", "w4"))
+    first, fresh = (keep_record(ledger, "wcvs_json_v1", json.dumps(doc).encode(), {**call, "run_id": run_id},
+                                {"origin": {"scheme": "http", "port": 3000}, "scan_run": note}, {"target": TARGET}) for run_id in ("w3", "w4"))
     scan_verdict(next(g for g in findings.collect(ENGAGEMENT, first["seq"]) if g["standards"].get("technique") == "deception"), [fresh])
 
 

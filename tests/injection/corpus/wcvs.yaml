@@ -183,3 +183,20 @@ documents:
   - expect: refused
     records: 0
     drop: [[knight_proxy]]
+  # The https origin the wrapper names is the report's own place under https; another place, a 443 written out and
+  # one with no value are refused, and so is the wrapper's word on a stopped scan beside a report.
+  - expect: kept
+    records: 11
+    set: [{path: [knight_proxy, url], value: "https://edge.lab.test:8080/"}]
+  - expect: refused
+    records: 0
+    set: [{path: [knight_proxy, url], value: "https://lab-canary.lab.test:8080/"}]
+  - expect: refused
+    records: 0
+    set: [{path: [knight_proxy, url], value: "https://edge.lab.test:443/"}, {path: [websites, 0, url], value: "http://edge.lab.test:443/"}]
+  - expect: refused
+    records: 0
+    set: [{path: [knight_proxy, url], value: null}]
+  - expect: refused
+    records: 0
+    set: [{path: [knight_run], value: {began: [deception], confirmed: {deception: 0}}}]

@@ -349,6 +349,11 @@ def test_the_full_tier_never_reads_hidden(made):
 # 1123 -> 1124, nuclei's list: seven out and eight in. Out: Knight's own six template ids, which a summary by template named, and the
 # finding's title as it was. In: the count's field names (firewall, lost, picked, reached, sent, short; over is a leaf already), a match's (matcher), and the
 # title as it is.
+# 726 to 739, what Knight's own cache deception check says beside the cache scanner's two scans: two field names of the record's note
+# (scan_run, signs), the word drawn for the run, six of the eight ways a made-up path ends (parse.DECEPTION_FORMS) and four of the seven
+# signs a kept answer fails by (parse.DECEPTION_SIGNS), the other field names and words being leaves already. And the title of a deception
+# finding is a sentence of its own now, in place of the one the ten other techniques share. With the thirteen taken out and
+# the old title put back the 726 and their hash come back.
 EXCUSED_COUNT = 1124
 EXCUSED_SHA256 = "27f1434eca6232886278d11896e456b7ba5c3ce1d8bef87aad9886f1bbcaa498"
 

@@ -682,7 +682,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 ### lab-https-pairs
 
 - Where: `key.pem and cert.pem, 0400, in a folder per pair of the Docker volume knight-lab-https (lab.HTTPS_VOLUME_NAME), a folder on the lanes daemon host's disk that the https-pair filler writes from the pipe _start_https gives it; and H/lab-tls/authority.pem, in an owner-only folder`
-- Holds: the private keys and certificates of the lab's https leaves (ledgerline, reports, the assistant and tlsbad's four cases), made at knight lab up --https under a lab authority whose own key is dropped once they are signed; the Knight home holds the authority's certificate alone, never a key
+- Holds: the private keys and certificates of the lab's https leaves (ledgerline, reports, the assistant, tlsbad's cases and the staging edge's three), made at knight lab up --https under a lab authority whose own key is dropped once they are signed; the Knight home holds the authority's certificate alone, never a key
 - Cap: lab.TLS_CERT_MAX for the host copy; lab/lure/server.py HTTPS_PAIRS_MAX for the pairs
 - Lifetime: removed by knight lab down, and by a knight lab up --https whose filler or services fail (lab._drop_https); replaced at each knight lab up --https
 - Written by: `src/knight/lab.py` `_start_https`
