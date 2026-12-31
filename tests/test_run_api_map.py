@@ -268,8 +268,8 @@ def test_a_map_called_with_no_inputs_is_recorded_as_any_other(home, verified, mo
 
 
 def test_the_advisor_menu_offers_the_static_map_and_never_the_browser_map():
-    """The gate refuses the browser map while the catalog holds it back (proposed_profiles), so the menu leaves it out, and
-    offers the static map with its port and scheme."""
+    """The browser map keeps no request rate, so only the operator asks for it: the menu leaves it out, and offers the static map
+    with its port and scheme."""
     (item,) = [m for m in advisor.menu() if m["tool"] == "api-map"]
     assert (item["lane"], item["profile"], item["class"]) == ("web", "static", "recon")
     assert set(item["inputs"]) == {"port", "scheme"}

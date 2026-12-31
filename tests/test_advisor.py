@@ -1000,7 +1000,7 @@ def test_every_profile_off_the_menu_is_a_catalog_profile_of_a_current_tool():
     for name, prof in sorted(advisor.PROFILES_NOT_ON_MENU):
         assert name in catalog and catalog[name]["status"] == "current" and name not in advisor.NOT_ON_MENU, name
         assert prof in catalog[name]["profiles"], (name, prof)
-        # garak's are exploit class; api-map's browser map is a scan the gate holds until its live test has passed.
+        # garak's are exploit class; api-map's browser map is a scan that keeps no request rate, which only the operator asks for.
         assert catalog[name]["profiles"][prof] == {"garak": "exploit", "api-map": "scan"}[name], (name, prof)
         assert not [m for m in advisor.menu() if (m["tool"], m["profile"]) == (name, prof)], (name, prof)
 

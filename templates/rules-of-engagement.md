@@ -59,7 +59,7 @@ Knight's policy gate uses its own clock and refuses any call outside the main wi
 | Maximum model spend for the engagement | [value] |
 | Maximum wall clock per run | [value] |
 
-These values become the `limits` block in the scope file. Knight reads `requests_per_second_per_target` today: a whole number from 1 to 10000<!--fact:rate_max-->, 50<!--fact:default_rate--> when the scope sets none, and the crawler caps itself at 10<!--fact:crawler_rate_cap-->. The other limits are planned and nothing reads them yet.
+These values become the `limits` block in the scope file. Knight reads `requests_per_second_per_target` today: a whole number from 1 to 10000<!--fact:rate_max-->, 50<!--fact:default_rate--> when the scope sets none, and the crawler caps itself at 10<!--fact:crawler_rate_cap-->. The rate does not hold Knight's browser jobs (`api-map.browser`, `playwright.browse`, `playwright.variant` and `playwright.workflow`): each may send up to 512 requests in one browser run, as fast as the browser asks. For a system that cannot take that, leave `web/scan` and `web/exploit` out of the scope's `techniques`, which turns off every other web scan and web attack as well. The other limits are planned and nothing reads them yet.
 
 ## 6. Techniques and approvals
 

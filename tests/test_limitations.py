@@ -9102,9 +9102,9 @@ def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relays_ima
     from knight import run
 
     effect, closed = _api_map_row("The browser API mapper refuses every call until the relay's image is installed")
-    # The tool is current and its browser profile is proposed (proposed_profiles), so the gate refuses it. The run
-    # loop's own holds, below, stand before and past the gate.
-    assert "`proposed`" not in effect and "the catalog lists the profile under `proposed_profiles`, so the gate refuses it" in effect.lower()
+    # The gate allows the profile, so the page says no more that it is held back. The run loop's own holds, below, stand
+    # before and past the gate.
+    assert "proposed" not in effect and "The gate allows the profile on knight-net, under a scope whose techniques hold `web/scan`." in effect
     for phrase in ("`api-map/browser`", "before the gate", "nothing of the call is started", "`sandbox/proxy/relay.py` with no mode word, since read-only is its default",
                    # 17B's relay wiring, W3a: the refusals before the page list, in their order; W3b: past them, the relay.
                    "an https map (`run.RELAY_HTTPS`)", "`run.RELAY_KNIGHT_NET_UNMEASURED`",
