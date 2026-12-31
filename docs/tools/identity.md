@@ -8,7 +8,7 @@ The lane is meant for sign-in and access: forged tokens, single sign-on flows, a
 |------|----------------|------------|---------------------|
 | [jwt_tool](https://github.com/ticarpi/jwt_tool) | Reads, changes and attacks JSON Web Tokens, the signed strings many sites use for a session | `offline` is analyze; `live` is exploit | It has both profiles. The live test passed in the CI `lab-2` job on 2026-12-31 |
 | [BloodHound Community Edition](https://github.com/SpecterOps/BloodHound) | Draws who can reach what in a Windows domain | analyze | It is `proposed` in the catalog, so the policy gate refuses it |
-| [oidcflow](#sign-in-flows) | Knight's own walk of one sign-in, to see where a sign-in service sends its codes | exploit | Yes, on a signature for each call, against a target the scope marks staging, and off the bundled practice lab over https alone. The live test over http passed in the CI `lab-2` job on 2026-12-31, and the one over https has not run in CI yet |
+| [oidcflow](#sign-in-flows) | Knight's own walk of one sign-in, to see where a sign-in service sends its codes | exploit | Yes, on a signature for each call, against a target the scope marks staging, and off the bundled practice lab over https alone. The live tests over http and over https passed in the CI `lab-2` job on 2026-12-31 |
 | [directory-paths](#directory-paths-knights-own-reader-of-a-collected-windows-directory) | Knight's own reader of a Windows directory somebody collected: who reaches a computer as its administrator | analyze | Yes, with no network. The live test passed in the CI `lab-2` job on 2026-12-31 |
 
 [The roadmap](../roadmap.md) has the lane in milestone M6.
