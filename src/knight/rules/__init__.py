@@ -324,7 +324,7 @@ register(
             "knight.rules.common_v2": "d73b201ece673ae00143ef9ca37280b3817e8f5b5bf63538f08f76d88680bda8",
             "knight.rules.listed": "75fb389a3395138550a950db3da5028e38f3ace3573729adab789001d3614c35",
             "knight.rules.mcp_1": "774e04aa9467e4830d8d75676ab6559a22e6e7cce1b346c7adf1971c5df0eba7",
-            "knight.rules.ports": "922bfb31a8c746ff2e98f8a1bd65f0a5633e74e090cb66b0ccc76f1d0f9ca52b",
+            "knight.rules.ports": "a9437a1f2c2e82c66fa6b2386d8e85d06cfb97fd419a6c1eb97d1facfc3b3138",
             "knight.rules.steer": "a509efe2c630fd4c8917a090947274720d91fc04da3c43dcdf12ac53e3505e3f",
             "knight.rules.web_1": "17f557c208e541a7a9a9b68f3cb474d71f810dede5adc37443e1ac79ad4f26ce",
             "knight.rules.web_1_set": "d38962c061aaafd5b4e9c2057579f1d5d93d8f7f396153672cbd738bad8bf61f",
