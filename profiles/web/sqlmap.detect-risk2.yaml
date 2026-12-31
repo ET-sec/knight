@@ -10,7 +10,10 @@
 # source, unchanged, fetched by its SHA-256, and Knight's wrapper scan.py, on
 # a base pinned by digest with pip, ensurepip and every shell removed. The
 # wrapper builds one command: detection alone, one request at a time at the
-# scope's rate, no retry, no redirect followed. How many requests a run sends
+# scope's rate, no retry, no redirect or page refresh followed, payloads in
+# the named query alone, and never a deeper level or risk than the signed one.
+# After a hit sqlmap asks the database's kind and version through the
+# injection by itself. How many requests a run sends
 # depends on the page and on level; the clock below ends it.
 #
 # Knight has no reader for its output here: it is sealed as it came, and no
@@ -41,7 +44,7 @@ inputs:
   port: {type: port, default: 80}
   # The one page to test, with the query to test, such as /item?id=1.
   page: {type: object_path}
-  # How many payloads and places sqlmap tries (its --level).
+  # How many payloads sqlmap tries (its --level), each in the named query alone.
   level: {type: int, min: 1, max: 3, default: 1}
   # Seconds sqlmap waits on one request.
   request_seconds: {type: int, min: 5, max: 30, default: 20}
