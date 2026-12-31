@@ -15,7 +15,7 @@
 # green), but the install and where a row's comment says projected: setup_seconds is the job's wall clock less its live step's, both from the run's step times;
 # each module row is its knight-shard seconds, the first module's less that job's install. A module that moved keeps the
 # seconds it took in the job that ran it: the agents, the crash points and ZAP's API scan came from lab, and ZAP's
-# callback scan from lab-2, to lab-4. That scan, the guard's live counts from lab-2 and the staging smuggle and cache tests
+# callback scan from lab-2, to lab-4. The agents went on to lab-6. That scan, the guard's live counts from lab-2 and the staging smuggle and cache tests
 # from lab-5 then went to lab-6, and the callback server's live tests from lab-3 to lab-5. The one row
 # that is part projection says so above it, in lab-3.
 #
@@ -100,8 +100,12 @@ install_seconds = 630.32
 "tests/live/test_garak_scored_live.py" = 165.0
 "tests/live/test_m3b_retest.py" = 138.717
 "tests/live/test_zap_api_live.py" = 96.993
-"tests/live/test_m5_agents_live.py" = 185.167
 "tests/live/test_crash_points_live.py" = 129.733
+# A projection, never run: one campaign loop on Juice Shop. ZAP's baseline at 166 s (test_joust_live.py's whole 106 s, which
+# holds one with a one minute spider, and a minute more for its two), seven short calls at 12 s, and one round of replays at
+# 150 s, under what test_m3_exit.py's 344 s leave for its three beside its baselines; 10 percent more. Replaced with the
+# measured number after lab-4's first run with this module.
+"tests/live/test_loop_all_1_live.py" = 440.0
 
 [lab-5]
 setup_seconds = 31
@@ -134,6 +138,7 @@ setup_seconds = 65
 install_seconds = 630.32
 
 [lab-6.modules]
+"tests/live/test_m5_agents_live.py" = 185.167
 "tests/live/test_guard_counts_live.py" = 103.809
 # A projection, three short calls and one lab up; the first run in this job gives the number.
 "tests/live/test_nuclei_live.py" = 60.0

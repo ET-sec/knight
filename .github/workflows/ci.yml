@@ -215,6 +215,7 @@ jobs:
           tests/injection/test_m2_exit.py
           tests/live/test_guard_counts_live.py
           tests/live/test_joust_live.py
+          tests/live/test_loop_all_1_live.py
           tests/live/test_m5_canary_exit.py
           tests/live/test_m5_proxy_exit.py
           tests/live/test_memory_record_live.py
@@ -277,6 +278,9 @@ jobs:
           tests/test_ranges.py
           tests/test_report_canary.py
           tests/test_rules_ai_mcp.py
+          tests/test_rules_all_1.py
+          tests/test_rules_listed.py
+          tests/test_rules_ports.py
           tests/test_rules_hashing.py
           tests/test_rules_rank_hook.py
           tests/test_rules_common_v2.py
@@ -1654,9 +1658,10 @@ jobs:
       # The browser egress live tests (re-anchored onto 2e1e40269) ran here in place of
       # tests/live/test_crash_points_live.py, which went to lab-2 then and to lab. The live retest test, tests/live/test_m3b_retest.py, went
       # back to lab-2, where it had run before. Later the browser egress tests moved on to lab-5, and the retest test back here.
-      # ZAP's API scan, the agents' and the crash point tests came here from
-      # lab, once lab's live step had used 2483 of its 2520 seconds.
-      - name: Live tests against the bundled lab, the ZAP, run, brief exit, garak probe, retest, agents and crash point tests
+      # ZAP's API scan and the crash point tests came here from
+      # lab, once lab's live step had used 2483 of its 2520 seconds. The agents' came with them and went on to lab-6, to
+      # leave room for one run of the campaign loop, tests/live/test_loop_all_1_live.py.
+      - name: Live tests against the bundled lab, the ZAP, run, brief exit, garak probe, retest, campaign loop and crash point tests
         env:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
@@ -1671,7 +1676,7 @@ jobs:
           tests/live/test_garak_scored_live.py
           tests/live/test_m3b_retest.py
           tests/live/test_zap_api_live.py
-          tests/live/test_m5_agents_live.py
+          tests/live/test_loop_all_1_live.py
           tests/live/test_crash_points_live.py
           --durations=15
           -o faulthandler_timeout=900
@@ -2113,6 +2118,7 @@ jobs:
           tests/live/test_zap_oast_live.py
           tests/live/test_smuggle_cache_live.py
           tests/live/test_api_map_live.py
+          tests/live/test_m5_agents_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a

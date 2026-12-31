@@ -74,9 +74,9 @@ def variant_job(skip=5, account="owner", steps=STEPS, marker=MARKER, **more) -> 
             "inputs": {"marker": marker, "port": 3000, "scheme": "http", "skip": skip, "steps": copy.deepcopy(steps)}, **more}
 
 
-def test_web_3_is_registered_last_with_common_v2s_ranking_and_a_frozen_table():
+def test_web_3_is_registered_with_common_v2s_ranking_and_a_frozen_table():
     web = rules.get("web-3")
-    assert list(rules.RULE_SETS)[-1] == "web-3"
+    assert list(rules.RULE_SETS)[-2:] == ["web-3", "all-1"]
     assert web.modules == ("knight.rules.web_3_set", "knight.rules.web_3", "knight.rules.common_v2", "knight.rules.web_1_set",
                            "knight.rules.web_1", "knight.rules.common", "knight.naming", "knight.addresses")
     assert web.jobs is web_3._rule_jobs and web.rank is common_v2._rank and web.score is web_1._score

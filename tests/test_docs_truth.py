@@ -112,17 +112,28 @@ def test_the_rule_set_docs_say_what_the_registry_does():
     assert "The graph lists failed crawls by job" not in decides
     assert "rule set registry" in arch and "`knight-plan/2`" in arch and "Failed jobs" in arch
     assert "Today the only planner rule set" not in arch and "**Failed crawls.**" not in arch
-    # Seven sets exist, and four of them plan calls that need a signature: ai-2's steer rule, verify-ai-1, and web-2 and web-3, which
-    # sign in. The three pages that said no set does name each, and a set registered later fails here until they name it too.
+    # Eight sets exist, and five of them plan calls that need a signature: ai-2's steer rule, verify-ai-1, web-2 and web-3, which
+    # sign in, and all-1, which holds the rules of all but verify-ai-1. The three pages that said no set does name each, and a set registered later fails here until they name it too.
     from knight import rules
 
-    assert sorted(rules.RULE_SETS) == ["ai-1", "ai-2", "mcp-1", "verify-ai-1", "web-1", "web-2", "web-3"]
+    assert sorted(rules.RULE_SETS) == ["ai-1", "ai-2", "all-1", "mcp-1", "verify-ai-1", "web-1", "web-2", "web-3"]
     for page in (ROOT / "docs" / "what-runs-today.md", ROOT / "docs" / "threat-model.md", ROOT / "docs" / "tools" / "README.md"):
         text = page.read_text()
         assert "Today the only planner rule set" not in text, page
         assert "no planner rule set plans an exploit-class call" not in text, page
         assert "Rule sets `web-1`, `ai-1` and `mcp-1` plan recon, the crawl and scan-class calls. `ai-2`, under a scope with a `steer` menu, and `verify-ai-1` also plan exploit-class work" in text, page
         assert "`web-2` also plans a read with two test accounts, and `web-3` a signed-in flow with one step left out: both sign in" in text, page
+        assert "`all-1` plans the work of all of these but `verify-ai-1` together, and eight more tools. The calls of five are recon or scan class: ZAP's `baseline`, the static API map, nuclei's `detect`, the four mcp-fuzz checks" in text, page
+        assert "are exploit class work that can change data, so each such call needs a signed approval, its own or a plan batch's" in text, page
+    # The new set's own bullet names each of its rules, and the set a plan uses when none is named.
+    from knight.rules import all_1, listed, ports
+
+    (bullet,) = [line for line in decides.splitlines() if line.startswith("- **Rule set `all-1`.**")]
+    own = {*(row.rule for row in all_1.ROWS), *(row.rule for row in listed.ATTACKS), listed.API_RULE, ports.LOOK_RULE, ports.EVERY_RULE}
+    assert len(own) == 14 and "adds fourteen rules of its own" in bullet and all(f"`{rule}`" in bullet for rule in own)
+    assert f"at most {ports.SET_PORTS} ports of a target for one set" in bullet and f"more than {ports.MAX_NAMED:,} ports" in bullet
+    assert f"failure cap of {all_1.FAILURE_CAP}" in bullet
+    assert f"`{rules.DEFAULT}` stays the set `knight plan` uses when no `--rules` is given" in bullet
     assert "`knight plan --rules <id>`" in decides
     assert "always plans with it" not in decides and "this version holds one set" not in decides
     assert "knight plan --rules" not in arch and "`--rules`" not in arch

@@ -5403,7 +5403,7 @@ def test_limitations_says_a_get_cannot_show_an_mcp_endpoint_without_authenticati
 
 def test_scout_md_says_the_agents_lab_is_tested_in_the_unit_suite_and_by_the_live_test_in_lab_4() -> None:
     """The responders are driven in process and the compose services are read as a file. The
-    probe's live test starts the `agents` profile in the `lab-2` job and removes its services itself,
+    probe's live test starts the `agents` profile in the `lab-6` job and removes its services itself,
     and no workflow line starts the profile. So the Lab paragraph says how far it is tested, as the roadmap note does,
     and does not say plainly that the command starts six responders."""
     [lab] = [p for p in _agent_probe_section().split("\n\n") if p.startswith("**Lab.**")]
@@ -5413,13 +5413,13 @@ def test_scout_md_says_the_agents_lab_is_tested_in_the_unit_suite_and_by_the_liv
         "each handler driven in process",
         "the compose services checked as a file",
         "`tests/live/test_m5_agents_live.py`",
-        "the continuous integration `lab-4` job",
+        "the continuous integration `lab-6` job",
         "removes the six responders after it",
     ):
         assert phrase in lab, phrase
     assert "`knight lab up --agents` starts" not in lab, lab
     workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
-    # The live module is on the lab-4 job's list, and the workflow names the profile only to take it down: the module's
+    # The live module is on the lab-6 job's list, and the workflow names the profile only to take it down: the module's
     # own fixture starts it (tests/livelab.py agents_profile).
     assert "lab up --agents" not in workflow
     assert "tests/live/test_m5_agents_live.py" in workflow
@@ -5438,7 +5438,7 @@ def test_the_opening_paragraph_says_the_agent_probe_its_parser_and_the_agents_la
         "the agent fingerprint probe (`agent-probe`), its parser `agent_platform_v1` and the agents lab "
         "(`knight lab up --agents`) are built and tested in the unit suite",
         "the tool is current in the catalog",
-        "`tests/live/test_m5_agents_live.py`, runs in the CI `lab-4` job",
+        "`tests/live/test_m5_agents_live.py`, runs in the CI `lab-6` job",
         "`knight run` for the nmap scout profile and the agent-probe `fingerprint` profile",
         "from MCP tool descriptions and from the agent probe's records of an exposed agent platform (`knight findings`)",
         "and for exposed agent platform findings (a second agent probe of the origin)",
@@ -5615,6 +5615,9 @@ def test_limitations_says_an_engagement_with_both_lists_plans_twice() -> None:
                    "still claimed it is refused", "proposes them again", "(../decisions/0045-ai-1-and-mcp-1-rule-sets.md)"):
         assert phrase in effect, phrase
     assert closed.startswith("By design: two ids"), closed
+    # One set plans both lists at once.
+    assert "`--rules all-1` plans both lists in one plan" in effect and "`all-1` is the set for an engagement that lists both" in closed
+    assert {"knight.rules.ai_1", "knight.rules.mcp_1"} <= set(rules.get("all-1").modules)
     ai, mcp = rules.get("ai-1").modules, rules.get("mcp-1").modules
     assert "knight.rules.ai_1" in ai and "knight.rules.mcp_1" not in ai
     assert "knight.rules.mcp_1" in mcp and "knight.rules.ai_1" not in mcp
