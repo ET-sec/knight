@@ -100,6 +100,8 @@ install_seconds = 630.32
 "tests/live/test_zap_api_live.py" = 96.993
 "tests/live/test_m5_agents_live.py" = 185.167
 "tests/live/test_crash_points_live.py" = 129.733
+# projected from trials on a workstation, 2026-12-29, until its first lab run
+"tests/live/test_zap_policies_sound_live.py" = 240
 
 [lab-5]
 setup_seconds = 31
@@ -127,6 +129,9 @@ install_seconds = 630.32
 
 # The sixth lab job. Its set-up is a projection, the largest of lab-2 to lab-5 (lab alone runs the
 # gVisor tests and the quickstart steps), replaced with the measured number after its first run.
+# projected from trials on a workstation, 2026-12-29, until its first lab run
+"tests/live/test_zap_policies_live.py" = 304
+
 [lab-6]
 setup_seconds = 65
 install_seconds = 630.32
@@ -139,3 +144,5 @@ install_seconds = 630.32
 "tests/live/test_smuggle_cache_live.py" = 476.722
 # A projection: a crawl of up to 50 pages, the mapper's image build and one map. The first run's measured number replaces it.
 "tests/live/test_api_map_live.py" = 150.0
+# projected from trials on a workstation, 2026-12-29, until its first lab run
+"tests/live/test_zap_policies_waits_live.py" = 360

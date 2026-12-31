@@ -44,7 +44,7 @@
   "web/smugglex/scan": "262c68368b6e1b2202c958af62038b8cb0a39d5b6c7075982be8f91018f32e4d",
   "web/stealth/crawl": "96b08ff2d72fdaa6c0910d9c2c6598b657426c0b54aeb6afa53032de8b63d4d3",
   "web/web-cache-vulnerability-scanner/scan": "7c5ec8418b44a580c1a4df5ea5dd52bc39d4ce5d21343f6ba78cdefddf59e285",
-  "web/zap/active": "e6caf80310bbff5a7c787ac7bc6ed03c60c22c28f825198deae17b0095303197",
-  "web/zap/api": "55dcc28bd0e1f477ca0c41a742e87c78deb6f236bfdf5c45334a7f23afecd562",
-  "web/zap/baseline": "d6b6a48bcc054a33fb1861104f939358bfe66720ba723a1163babf4a334d9972"
+  "web/zap/active": "56bf90f45ea81353af9191ccaafc7f5de6437e950461c84103dabaa91e4bb2f1",
+  "web/zap/api": "d06c892ea2862ebf2a781f425098208f6bd0368fdc9bf1c106b0c17961ea6b56",
+  "web/zap/baseline": "c64ff0eeb76b0ae5fac079356a5d6d9fe1557d98a03a6c7314b77caa57712c61"
 }
