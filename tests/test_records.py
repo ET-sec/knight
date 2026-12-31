@@ -2404,7 +2404,7 @@ def test_report_lint_the_reader_the_artifacts_and_the_show_command_are_the_only_
     assert not [node for node in ast.walk(kept_tree) if isinstance(node, ast.Constant) and node.value == "evidence_bytes"]
     taken = {path: [f.name for f in ast.walk(ast.parse(text)) if isinstance(f, ast.FunctionDef) for n in ast.walk(f)
                     if isinstance(n, ast.ImportFrom) and n.module == "knight" and "kept" in [a.name for a in n.names]]
-             for path, text in files.items() if re.search(r"\bimport .*\bkept\b|knight\.kept\b", text)}
+             for path, text in files.items() if re.search(r"\bimport [\w, ]*\bkept\b|knight\.kept\b", text)}
     assert taken == {"src/knight/cli.py": ["_output"]}, taken
     # reader.py calls it once, in the one function that opens a call's evidence, which the read alone calls, and holds
     # no string of the name for a getattr to take it by.

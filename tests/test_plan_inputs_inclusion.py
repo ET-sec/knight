@@ -63,9 +63,10 @@ FORBIDDEN = ("knight.joust", "knight.defender", "knight.report", "knight.ci", "k
 # What a plan records as its inputs, every key of it. A key a verdict, a pull, an export or a dry run's output could
 # fill would have to be added here.
 RECORDED_KEYS = {"scope", "scope_signature", "graph", "done", "failed", "chain_head", "weights", "advisor_proposals", "exec_sha256"}
-# The one set that records a key more: re-2 ranks the places of a binary by Knight's own knowledge base (config/kb/), read from the
+# The two sets that record a key more: re-2 ranks the places of a binary by Knight's own knowledge base (config/kb/), read from the
 # checkout. Every other set's plan holds no such key, so its hash is the one it had before re-2 (plan._kb_input refuses it).
-RECORDED_MORE = {"re-2": {plan.KB_INPUT}}
+# all-1 records the jobs a call tried and did not finish (graph.unfinished), read from the chain's call entries and their records alone.
+RECORDED_MORE = {"re-2": {plan.KB_INPUT}, "all-1": {plan.UNFINISHED}}
 
 
 def lab_scope(tmp_path: Path) -> tuple[Path, Path]:
@@ -170,7 +171,7 @@ def inputs(path: Path, pub: Path) -> dict[str, Any]:
         recorded = doc["recorded"]
         assert set(recorded) == RECORDED_KEYS | RECORDED_MORE.get(r, set()), (r, sorted(recorded))
         # What that key holds is the checkout's files and nothing of the chain, so no call and no writer can fill it.
-        assert recorded.get(plan.KB_INPUT) == (plan._kb_read() if r in RECORDED_MORE else None)
+        assert recorded.get(plan.KB_INPUT) == (plan._kb_read() if plan.KB_INPUT in RECORDED_MORE.get(r, set()) else None)
         out[f"{r} recorded"] = recorded
         out[f"{r} recorded bytes"] = json.dumps({k: v for k, v in recorded.items() if k != "chain_head"}, sort_keys=True).encode()
         out[f"{r} candidates"] = json.dumps({k: v for k, v in doc.items() if k in ("candidates", "skipped", "selected", "places")}, sort_keys=True).encode()

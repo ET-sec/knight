@@ -228,7 +228,9 @@ def facts(lab: mutate.Lab, sc: dict[str, Any], writes: list[tuple[Slot, bytes, l
             return got
         rec = {"scope": recorded_scope(sc), "graph": {"nodes": g["nodes"], "edges": g["edges"]}, "done": g["done"], "failed": g["failed"], "advisor_proposals": [], "exec_sha256": {}}
         got.graph = g
-        got.ranked = {r: plan.compute(dict(rec, weights=weights[r]), r) for r in RULE_SETS}
+        # A set that reads the jobs no call finished is handed them, as plan.make records them for it.
+        stopped = {plan.UNFINISHED: graph.unfinished(ENGAGEMENT)}
+        got.ranked = {r: plan.compute({**rec, "weights": weights[r], **(stopped if rulesets.RULE_SETS[r].unfinished else {})}, r) for r in RULE_SETS}
         got.view = advisor.view(dict(rec, weights=weights["web-1"]))
     return got
 
