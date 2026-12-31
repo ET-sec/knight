@@ -973,15 +973,12 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: >-
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/test_lab.py
-          tests/test_guard.py
           tests/test_graph.py
           tests/test_m1_exit.py
           tests/injection/test_m2_exit.py
           tests/live/test_witness_live.py
           tests/live/test_ipv6_live.py
-          tests/live/test_broker_live.py
           tests/live/test_joust_live.py
-          tests/test_wrapper_live.py
           tests/live/test_image_look_live.py
           tests/live/test_tools_install_live.py
           --durations=15
@@ -1724,6 +1721,8 @@ jobs:
           tests/live/test_m5_agents_live.py
           tests/live/test_crash_points_live.py
           tests/live/test_capture_live.py
+          tests/test_guard.py
+          tests/test_wrapper_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -2166,6 +2165,7 @@ jobs:
           tests/live/test_m6_exit.py
           tests/test_m3_exit.py
           tests/test_plan.py
+          tests/live/test_broker_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a

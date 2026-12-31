@@ -23,6 +23,9 @@
 # 52957848874 whose first live set-up pytest printed: 909.54, 980.95, 877.81 and 1033.04 s. The two other jobs of that run, lab and lab-4, were stopped by
 # their live step's clock with every test before it green; their installs took some 1230 and 1040 s, worked out from the log's times. It was 630.32 s
 # before the tools of the identity, infrastructure, emulation, capture and cluster lanes joined.
+# To that come some 120 s for graphql-cop, sqlmap, subfinder, ffuf and grpcurl: with them the install took 682 s on average in the eight jobs of
+# run 52963371026, and 566 s without them on run 52955446159. The guard's tests, the in-image wrapper's and the credential broker's left lab
+# for that.
 # In every other job it is a projection: the job builds the tools of its own files' [images] rows, each reckoned from its
 # seconds built alone on one machine, scaled to that average, with some 100 s for the base images. The first run gives the numbers.
 #
@@ -34,20 +37,17 @@ note = "the pull request run at fef6068d: lab 2576 s (live step 2483 s), lab-2 1
 
 [lab]
 setup_seconds = 93
-install_seconds = 950.5
+install_seconds = 1070.0
 
 [lab.modules]
 "tests/test_lab.py" = 145.115
-"tests/test_guard.py" = 60.735
 "tests/test_graph.py" = 20.873
 "tests/test_m1_exit.py" = 43.212
 "tests/injection/test_m2_exit.py" = 299.263
 # Read from the log of the later run, which printed no table for this job.
 "tests/live/test_witness_live.py" = 214.0
 "tests/live/test_ipv6_live.py" = 72.128
-"tests/live/test_broker_live.py" = 26.355
 "tests/live/test_joust_live.py" = 106.0
-"tests/test_wrapper_live.py" = 71.814
 "tests/live/test_tools_install_live.py" = 25.613
 # A projection: one start of each of ten images and two exports. Its images were probed in lab-2 until each job built its own.
 "tests/live/test_image_look_live.py" = 28.0
@@ -102,6 +102,8 @@ install_seconds = 320.0
 "tests/live/test_m5_agents_live.py" = 119.0
 "tests/live/test_crash_points_live.py" = 117.0
 "tests/live/test_capture_live.py" = 113.465
+"tests/test_guard.py" = 60.735
+"tests/test_wrapper_live.py" = 71.814
 
 [lab-5]
 setup_seconds = 31
@@ -129,6 +131,7 @@ install_seconds = 780.0
 # Read from the log of the later run, in lab.
 "tests/test_m3_exit.py" = 318.0
 "tests/test_plan.py" = 186.712
+"tests/live/test_broker_live.py" = 26.355
 
 # The seventh lab job. Its set-up is a projection, lab-6's own, replaced with the measured number after its first run.
 [lab-7]
