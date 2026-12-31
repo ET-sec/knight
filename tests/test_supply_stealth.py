@@ -138,7 +138,7 @@ def test_the_trust_row_is_pypi_hash_and_stealth_is_exempt_by_name_with_playwrigh
     assert row.cooldown_days == 7 and row.second_source
     assert supply.exempt(row) and supply.unfetchable(row) is None
     assert supply.NO_IDENTITY_EXEMPT - {"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic",
-                                        "jwt_tool", "playwright", "smugglex", "proxy"} == {"stealth"}
+                                        "jwt_tool", "playwright", "smugglex", "proxy", "graphql-cop", "sqlmap"} == {"stealth"}
     assert supply.EXEMPT_WORDS["stealth"] == supply.EXEMPT_WORDS["playwright"]
 
 

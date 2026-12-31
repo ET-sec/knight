@@ -5276,7 +5276,7 @@ TARGETS_READERS = {
     "cli.py:_authorize_record": "guarded", "cli.py:_authorize_check": "guarded",
     "estimate.py:_budgets": "batch", "estimate.py:lines": "batch",
     "report.py:_scope": "guarded", "report.py:_not_tested": "guarded",
-    "rules/common.py:_targets": "call", "rules/common.py:_advisor_target": "call",
+    "rules/common.py:_targets": "call", "rules/common.py:_advisor_target": "call", "rules/listed.py:staging": "call",
     "sarif.py:_named": "call",
     "scope.py:summary": "call", "scope.py:target_lines": "call", "scope.py:account_problem": "call", "scope.py:access_control_problem": "call",
     "scope.py:_target_names": "call", "scope.py:_obtain_fault": "guarded", "scope.py:subjects_problem": "call",
@@ -5287,7 +5287,7 @@ def test_every_reader_of_targets_takes_an_empty_list(lab, keys):
     import ipaddress
 
     from knight import advisor, authorize, ci, estimate, ranges, report, sarif
-    from knight.rules import common
+    from knight.rules import common, listed
 
     src = REPO / "src" / "knight"
     reads = {}
@@ -5316,6 +5316,8 @@ def test_every_reader_of_targets_takes_an_empty_list(lab, keys):
         "ci.py:_refusals": (ci._refusals([], verified), []),
         "rules/common.py:_targets": (common._targets(verified), ([], [])),
         "rules/common.py:_advisor_target": (common._advisor_target(host, verified), "is outside the scope"),
+        # The scope marks the host staging and lists no target, so the host is none of its targets.
+        "rules/listed.py:staging": (listed.staging(host, {**verified, "environments": [{"target": host, "environment": "staging"}]}), False),
         "sarif.py:_named": (sarif._named(verified, host), None),
         # A capture segment is held by one entry of the targets, so with none no recording is planned for it.
         "estimate.py:_capture_unheld": (estimate._capture_unheld({"target": "198.51.100.7", "inputs": {}}, {**verified, "capture": ["198.51.100.0/24"]}),
@@ -5352,6 +5354,8 @@ ALL_OF_TARGETS = {
     "policy/gate.rego:authorized": True,
     # Every scope target must be ASCII: an empty list holds none to check, which is harmless.
     "policy/gate.rego:scope_targets_ascii": True,
+    # Every target must be a text, and a target among them, so an empty list holds no staging target.
+    "src/knight/rules/listed.py:staging": False,
     # Not any of the blocks built from the targets holds the range, so with none the range is refused.
     "src/knight/advisor.py:_range_forbidden": "a range that reaches outside the scope",
     # all() over a job's focus words, not over the targets, inside a function that reads them: unchanged.
@@ -5441,6 +5445,7 @@ def test_every_all_of_check_over_targets_is_listed_with_its_empty_answer(lab, ke
     import ipaddress
 
     from knight import advisor, ci
+    from knight.rules import listed
 
     found = set()
     unguarded = []
@@ -5510,6 +5515,8 @@ def test_every_all_of_check_over_targets_is_listed_with_its_empty_answer(lab, ke
         assert got == wanted and type(got) is type(wanted), rule
     assert advisor._range_forbidden(ipaddress.ip_network("198.51.100.0/24"), verified) == ALL_OF_TARGETS["src/knight/advisor.py:_range_forbidden"]
     assert ci._refusals([], verified) == ALL_OF_TARGETS["src/knight/ci.py:_refusals"]
+    marked = {**verified, "environments": [{"target": "juice-shop.lab.test", "environment": "staging"}]}
+    assert listed.staging("juice-shop.lab.test", marked) is ALL_OF_TARGETS["src/knight/rules/listed.py:staging"]
     assert ALL_OF_TARGETS["src/knight/scope.py:summary"] in scope.summary(verified)
 
 

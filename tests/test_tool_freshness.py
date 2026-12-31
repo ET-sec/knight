@@ -923,7 +923,7 @@ def test_the_exemption_list_holds_exactly_the_tools_agreed_by_name():
     # under the Go checksum database. Playwright joined it with its hash-only row. re-identify, ghidra, rea and zeek are held by
     # supply.ORDERED, each by its fingerprint.
     assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic",
-                                                   "jwt_tool", "playwright", "smugglex", "proxy", "stealth"})
+                                                   "jwt_tool", "playwright", "smugglex", "proxy", "stealth", "graphql-cop", "sqlmap"})
     assert supply.EXEMPT_WORDS["smugglex"] == supply._NO_SIGNATURE
     assert supply.EXEMPT_WORDS["jwt_tool"] == supply._NO_SIGNATURE
     assert "web-cache-vulnerability-scanner" not in supply.EXEMPT_WORDS
@@ -934,7 +934,7 @@ def test_the_exemption_list_holds_exactly_the_tools_agreed_by_name():
     assert {folder: tool for folder, tool in supply.locked_folders(REPO).items() if tool in supply.NO_IDENTITY_EXEMPT} == \
         {"zap": "zap", "crawler": "scrapling", "garak": "garak", "agent-scan": "mcp-scan", "pyrit": "pyrit",
          "invoke-atomic": "invoke-atomic", "browser": "playwright", "smugglex": "smugglex", "proxy": "proxy", "jwt_tool": "jwt_tool",
-         "stealth": "stealth"}
+         "stealth": "stealth", "graphql-cop": "graphql-cop", "sqlmap": "sqlmap"}
 
 
 @pytest.mark.parametrize("folder", ["ghidra", "re-identify", "rea"])
@@ -1147,8 +1147,8 @@ def test_a_tool_off_the_list_with_no_identity_fails_the_job(tmp_path, monkeypatc
     assert [u for h in routes["seen"] for u in h.seen] == []
     [error] = [e for e in r["errors"] if e.startswith("containers/probe/Dockerfile: ")]
     assert "fetch refused, not built" in error and "pins no identity" in error
-    assert "not one of the tools the daily scan builds without one (garak, invoke-atomic, jwt_tool, mcp-scan, playwright, " \
-           "proxy, pyrit, scrapling, smugglex, stealth, zap)" in error
+    assert "not one of the tools the daily scan builds without one (garak, graphql-cop, invoke-atomic, jwt_tool, mcp-scan, playwright, " \
+           "proxy, pyrit, scrapling, smugglex, sqlmap, stealth, zap)" in error
     # The refused row stays loud: its own row and the list of what could not be checked both say so.
     assert r["rows"][0]["not_scanned"].startswith("fetch refused, not built: ")
     body = (tmp_path / "out" / "issue.md").read_text()

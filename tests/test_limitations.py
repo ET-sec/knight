@@ -1265,7 +1265,7 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     # wheel, so a tool added to the list without a row here fails.
     names = {"zap": "ZAP", "scrapling": "crawler", "garak": "garak", "mcp-scan": "Snyk Agent Scan", "pyrit": "PyRIT",
              "invoke-atomic": "invoke-atomic", "playwright": "Playwright", "smugglex": "smugglex", "jwt_tool": "jwt_tool",
-             "proxy": "the recording relay", "stealth": "the stealth image"}
+             "proxy": "the recording relay", "stealth": "the stealth image", "graphql-cop": "graphql-cop", "sqlmap": "sqlmap"}
     assert set(names) == supply.NO_IDENTITY_EXEMPT
     # re-identify and Ghidra are held by their fingerprint, by the maintainer's order, and the row says so.
     assert "re-identify" not in gap and "Ghidra" not in gap
@@ -1277,6 +1277,11 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
                   "publishes no signature Knight can check (checked 2026-12-07):", "a `.sha256` file beside each release tarball", "`containers/smugglex/tool.lock`"):
         assert named in effect, named
     assert "smugglex leaves it in the commit that pins a release its upstream signs in a form Knight checks" in closed
+    # graphql-cop and sqlmap publish tags alone: each is taken at one commit, whose tarball the lock holds.
+    for named in ("graphql-cop's and sqlmap's rows pin none because neither publishes a release file or a signature Knight can check (checked 2026-12-31)",
+                  "`containers/graphql-cop/tool.lock` and `containers/sqlmap/tool.lock`"):
+        assert named in effect, named
+    assert "graphql-cop and sqlmap leave it in the commit that pins a release their makers sign in a form Knight checks" in closed
     # The Web Cache Vulnerability Scanner, on the list, left it, and
     # the row says so, so nobody reads it as exempt.
     assert "The Web Cache Vulnerability Scanner was on the list from 2026-12-10 until " \
@@ -1403,10 +1408,11 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
     readme_names = {"zap": "ZAP", "scrapling": "Scrapling", "playwright": "Playwright", "garak": "garak",
                     "mcp-scan": "Snyk Agent Scan (mcp-scan)", "pyrit": "PyRIT (pyrit)",
                     "invoke-atomic": "Invoke-AtomicRedTeam (invoke-atomic)", "smugglex": "smugglex", "jwt_tool": "jwt_tool",
-                    "proxy": "the recording relay's h11 (proxy)", "stealth": "the stealth image's patchright (stealth)"}
+                    "proxy": "the recording relay's h11 (proxy)", "stealth": "the stealth image's patchright (stealth)",
+                    "graphql-cop": "graphql-cop", "sqlmap": "sqlmap"}
     scan_names = {"zap": "ZAP", "scrapling": "the crawler", "playwright": "Playwright", "garak": "garak",
                   "mcp-scan": "Snyk Agent Scan", "pyrit": "PyRIT", "invoke-atomic": "invoke-atomic", "smugglex": "smugglex", "jwt_tool": "jwt_tool",
-                  "proxy": "the recording relay (proxy)", "stealth": "the stealth image (stealth)"}
+                  "proxy": "the recording relay (proxy)", "stealth": "the stealth image (stealth)", "graphql-cop": "graphql-cop", "sqlmap": "sqlmap"}
     assert set(readme_names) == set(scan_names) == supply.NO_IDENTITY_EXEMPT
     exempt = install.split(" pin no signer identity yet, so they install exempt by name", 1)[0].rsplit(". ", 1)[1]
     listed = scan.split(", whose trust rows pin no identity", 1)[0].rsplit(". ", 1)[1]
@@ -1431,6 +1437,8 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
     # smugglex's reason is its own as well, and its tarballs are held by the same ADD --checksum lines.
     assert "smugglex publishes no signature Knight can check (checked 2026-12-07)" in install
     assert "smugglex because it publishes only a `.sha256` file beside each release tarball" in scan
+    assert "graphql-cop and sqlmap publish no signature Knight can check (checked 2026-12-31)" in install
+    assert "graphql-cop and sqlmap because their repositories carry tags and no release file" in scan
     # The Web Cache Vulnerability Scanner left the list, and ffuf and grpcurl were never on it; both pages name the three beside
     # naabu, built from source and checked against each one's go.sum.
     assert "those of grpcurl, the Web Cache Vulnerability Scanner and ffuf, which are built from source the same way, " \
