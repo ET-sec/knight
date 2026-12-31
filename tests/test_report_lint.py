@@ -1461,6 +1461,13 @@ def test_every_name_the_signed_scope_holds_is_learned_from_the_scope_alone() -> 
         assert r._hidden([], _held(at, "Acme Example Bank"), [], r.RENDERER, frozenset({"acme example bank"})) == (), at
 
 
+def test_a_bucket_is_learned_by_its_bare_name_too() -> None:
+    """Failed before: a note that names the bucket without its service showed the name in the shareable copy."""
+    r = report()
+    learned = r._hidden([], _held("osint.subjects.buckets", "aws-s3-eu-west-1/example-files"), [], r.RENDERER)
+    assert [(v.text, v.kind) for v in learned] == [("aws-s3-eu-west-1/example-files", r.SCOPE_NAME), ("example-files", r.SCOPE_NAME)]
+
+
 def test_a_client_the_scope_names_and_no_lookup_asked_for_is_not_in_the_shareable_copy(home: Path, tmp_path: Path, keys: tuple[Path, Path],
                                                                                          signed: tuple[Path, Path]) -> None:
     lab()

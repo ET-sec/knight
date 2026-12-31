@@ -3,6 +3,7 @@
 import base64
 import json
 
+import dns.edns
 import dns.message
 import dns.rdata
 import dns.rdatatype
@@ -115,9 +116,28 @@ def test_a_long_answer_is_kept_whole():
     assert len(fact["addresses"]) == 398 and dnsnames.short(counts) is None
 
 
-def test_a_domain_where_every_name_answers_is_told_as_one():
+@pytest.mark.parametrize("code", [15, 16, 17])
+def test_a_resolver_that_says_it_blocked_the_name_says_nothing_of_it(code):
+    """Failed before: a filtered answer read as "no such name today"."""
+    def bent(name, kind):
+        got = dns.message.from_wire(answer(name, kind, code=NXDOMAIN))
+        got.use_edns(options=[dns.edns.EDEOption(code)])
+        return got.to_wire()
+
+    fact, counts = looked(bent(NAME, "A"), bent(NAME, "AAAA"))
+    assert fact["exists"] == "not known" and dnsnames.short(counts) is not None
+
+
+def test_a_name_only_a_catch_all_answers_for_is_not_told_as_there():
+    """Failed before: with a catch-all above it a name nobody set up answers, and so does the one below it (RFC 4592), and Knight
+    said that the name is there. When the one below it does not answer, the name is there by itself."""
     fact, _ = looked(answer(NAME, "A", A), answer(NAME, "AAAA"), below=[answer(BELOW, "A", (BELOW, "A", "192.0.2.10")), answer(BELOW, "AAAA")], line=printed("192.0.2.10"))
-    assert fact["any_below"] == "yes" and "EVERY name below it answers" in dnsnames.words(fact)
+    assert (fact["exists"], fact["any_below"], fact["addresses"]) == ("any name answers", "yes", ["192.0.2.10"])
+    assert dnsnames.words(fact) == "answers with 192.0.2.10, and so does every name below it: whether anyone set this name up is not known"
+    # An alias a catch-all gives to every name is told the same way: it may not be the name's own dead end.
+    alias = lambda name: (name, "CNAME", "gone.example.net.")  # noqa: E731
+    fact, _ = looked(answer(NAME, "A", alias(NAME), code=NXDOMAIN), answer(NAME, "AAAA", alias(NAME), code=NXDOMAIN), below=[answer(BELOW, k, alias(BELOW), code=NXDOMAIN) for k in ("A", "AAAA")])
+    assert fact["exists"] == "any name answers" and dnsnames.words(fact).startswith("answers with no address through gone.example.net, and so does every name below it")
     fact, counts = looked(answer(NAME, "A", A), answer(NAME, "AAAA"), below=[None, None], line=printed("192.0.2.10"))
     assert "whether every name below it answers is not known" in dnsnames.words(fact) and dnsnames.short(counts) is not None
 

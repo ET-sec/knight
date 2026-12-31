@@ -8932,6 +8932,7 @@ def about(**more):
 
 NO_BODY = b"HTTP/1.1 %d X\r\nContent-Length: 243\r\n\r\n"
 HEAD_IT, ACL_IT = "HEAD /example-files", "/example-files?acl="
+CLOSED = b"<Error><Code>AccessDenied</Code></Error>"
 
 
 @needs_opa
@@ -8941,7 +8942,7 @@ def test_a_bucket_lookup_runs_to_done_with_the_real_gate_and_the_shipped_profile
     monkeypatch.setattr(osint.gate, "ask", REAL_ASK)
     monkeypatch.setattr(osint.profile, "load", REAL_LOAD)
     scope_doc = bucket_scope(signed)
-    bucket_run(road, (HEAD_IT, NO_BODY % 403), (ACL_IT, http(403, b"<x/>")), (HEAD_IT, NO_BODY % 403))
+    bucket_run(road, (HEAD_IT, NO_BODY % 403), (ACL_IT, http(403, CLOSED)), (HEAD_IT, NO_BODY % 403))
     unlisted = look(road, {**scope_doc, "osint": {**scope_doc["osint"], "subjects": {**scope_doc["osint"]["subjects"], "buckets": []}}}, about())
     assert unlisted.status == "refused" and road.runs == []
     for run_id in ("r2", "r2"):
@@ -8964,7 +8965,7 @@ def test_a_bucket_named_with_another_stores_service_is_refused_for_that(signed, 
 
 @pytest.mark.parametrize(("asked", "said"), [
     (((HEAD_IT, NO_BODY % 301),), "look whether its entry in the scope names its region"),
-    (((HEAD_IT, NO_BODY % 200), (ACL_IT, http(403, b""))), "did not answer all three questions"),
+    (((HEAD_IT, NO_BODY % 403), (ACL_IT, http(403, b"<html>Forbidden</html>"))), "did not answer both questions with a word that settles them"),
 ])
 def test_a_bucket_that_was_not_answered_whole_fails_and_says_neither_open_nor_closed(signed, road, asked, said):
     bucket_run(road, *asked, result=False)
