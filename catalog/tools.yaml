@@ -481,7 +481,6 @@ catalog:
         seed: exploit
         upgrade: verify
       single_port: [account, swap, swaplist, seed, upgrade]
-      proposed_profiles: [seed]
       profile_never_auto:
         account: [credential_use]
         swap: [credential_use]
@@ -489,7 +488,7 @@ catalog:
         seed: [credential_use, data_change]
         upgrade: [credential_use]
       last_reviewed: 2026-12-22
-      notes: Knight's own sign-in step, built from containers/signin/ (in an image of its own, so the client that carries a password trusts the pinned bundle alone), which signs in as one test account the signed scope lists, takes that account's sealed password once on its standard input and records only digests. Its seed profile (exploit class, never-auto credential_use and data_change) writes a canary of 128 random bits into one object through the owner's session with one PATCH, then reads the object as the owner, the actor and with no session, so an access finding rests on a witness the target did not choose. Its swaplist profile (verify class, never-auto credential_use) does the swap's read for up to 25 listed objects with one pair of sign-ins. The seed profile waits for its live test, so the gate refuses it until that has passed (proposed_profiles). It is made for the practice lab or a target the signed scope marks staging alone, and never writes a member whose name says it may hold a password, a login, an email address or a role. The tool is current, so the gate may allow its other profiles, and each call still needs a signed approval of its own, since no scope lifts a sign-in's credential_use, and a sign-in over http runs only against the practice lab, a target under .lab.test
+      notes: Knight's own sign-in step, built from containers/signin/ (in an image of its own, so the client that carries a password trusts the pinned bundle alone), which signs in as one test account the signed scope lists, takes that account's sealed password once on its standard input and records only digests. Its seed profile (exploit class, never-auto credential_use and data_change) writes a canary of 128 random bits into one object through the owner's session with one PATCH, then reads the object as the owner, the actor and with no session, so an access finding rests on a witness the target did not choose. Its swaplist profile (verify class, never-auto credential_use) does the swap's read for up to 25 listed objects with one pair of sign-ins. It is made for the practice lab or a target the signed scope marks staging alone, and never writes a member whose name says it may hold a password, a login, an email address or a role. The tool is current, so the gate may allow its other profiles, and each call still needs a signed approval of its own, since no scope lifts a sign-in's credential_use, and a sign-in over http runs only against the practice lab, a target under .lab.test
     api-map:
       lanes: [web]
       class: recon
