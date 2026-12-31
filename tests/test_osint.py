@@ -8507,7 +8507,7 @@ def test_a_reply_to_head_is_whole_with_no_body_and_a_question_asked_again_keeps_
     got = osint.door_envelopes(door(("HEAD /lab-bucket", no_body % 503), ("HEAD /lab-bucket", no_body % 403), ("/lab-bucket?acl", http(403, b"<x/>")), ("HEAD /lab-bucket", no_body % 200)),
                                told("HEAD /lab-bucket", "/lab-bucket?acl", stops=(429,)))
     assert [(e["question"], e["status"], e["body"], e["error"]) for e in got] == [
-        ("HEAD /lab-bucket", 503, b"", None), ("HEAD /lab-bucket (question 2)", 403, b"", None), ("/lab-bucket?acl", 403, b"<x/>", None), ("HEAD /lab-bucket (question 4)", 200, b"", None)]
+        ("HEAD /lab-bucket", 503, b"", None), (osint.numbered("HEAD /lab-bucket", 2), 403, b"", None), ("/lab-bucket?acl", 403, b"<x/>", None), (osint.numbered("HEAD /lab-bucket", 4), 200, b"", None)]
 
 
 def test_a_question_with_no_whole_reply_says_so_and_a_refused_one_is_no_envelope():
@@ -8796,7 +8796,7 @@ def test_a_page_after_the_first_is_told_by_its_number_and_never_by_the_services_
     answers(road, (PAGES[0], http(200)), (second, http(200, b"[2]")), (third, http(200, b"[3]")), host="scanmalware.com", printed=[found("a.example.com", source="scanmalware")])
     result = look(road, verified(signed), asks("scanmalware"))
     assert result.status == "done" and result.queries == 3
-    assert [q["question"] for q in entries(osint.QUERY)] == [PAGES[0], *(f"{PAGES[2]} (question {n})" for n in (2, 3))]
+    assert [q["question"] for q in entries(osint.QUERY)] == [PAGES[0], *(osint.numbered(PAGES[2], n) for n in (2, 3))]
     assert len(osint.records("lab-001")[0]["facts"][0]["provenance"]["queries"]) == 3
 
 
@@ -9027,7 +9027,7 @@ def test_a_bucket_lookup_runs_to_done_with_the_real_gate_and_the_shipped_profile
     assert (ran.egress_spec.host, ran.egress_spec.forms, ran.egress_spec.stops) == ("s3.eu-west-1.amazonaws.com", (HEAD_IT, ACL_IT), (429,))
     [fact] = osint.records("lab-001")[0]["facts"]
     assert (fact["exists"], fact["listing"], fact["permissions"], fact["candidate"]) == ("yes", "no", "no", False)
-    assert [(q["question"], q["status"], q["http_status"]) for q in entries(osint.QUERY)[-3:]] == [(HEAD_IT, "done", 403), (ACL_IT, "done", 403), (f"{HEAD_IT} (question 3)", "done", 403)]
+    assert [(q["question"], q["status"], q["http_status"]) for q in entries(osint.QUERY)[-3:]] == [(HEAD_IT, "done", 403), (ACL_IT, "done", 403), (osint.numbered(HEAD_IT, 3), "done", 403)]
     assert cli.main(["osint", "list", "lab-001"]) == 0
     assert "a stranger cannot list its files; whether one can read a file by its name was not looked at" in capsys.readouterr().out
 
