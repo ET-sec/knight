@@ -245,6 +245,13 @@ def _range_of(value: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
     return found
 
 
+def _decoy_buckets(verified_scope: dict[str, Any]) -> list[Any]:
+    """The bare names of the storage buckets the scope flags as decoys (osint.decoy_buckets)."""
+    lane = verified_scope.get("osint")
+    names = lane.get("decoy_buckets") if isinstance(lane, dict) else None
+    return names if isinstance(names, list) else []
+
+
 def _decoy_words(call: dict[str, Any], verified_scope: dict[str, Any]) -> list[str]:
     """The reasons the gate gives when `call` reaches a flagged decoy, one per field that does, or none.
 
@@ -253,7 +260,8 @@ def _decoy_words(call: dict[str, Any], verified_scope: dict[str, Any]) -> list[s
     resolved address carries (the ones with_carried hands the gate); in the OSINT lane the subject, by spelling for a
     domain or hostname, and the destination address. Each of those is matched through authorize._tripwire with the
     scope's resolved map, as the screen matches an answer. An ip_range subject is matched outside it, by its overlap
-    with each address or range entry of flagged_decoys, as the gate's net.cidr_intersects reads them (_range_of).
+    with each address or range entry of flagged_decoys, as the gate's net.cidr_intersects reads them (_range_of). A bucket is
+    matched by its bare name, against osint.decoy_buckets and flagged_decoys.
     Raises whatever the match raises.
     """
     from knight import authorize  # authorize imports this module at load
@@ -283,7 +291,7 @@ def _decoy_words(call: dict[str, Any], verified_scope: dict[str, Any]) -> list[s
     target, subject, kind = call.get("target"), call.get("subject"), call.get("subject_kind")
     # Only the fields the match reads: the target in any lane, and the subject in the OSINT lane when its kind is one the
     # gate matches against the decoys. Any other subject, an organization's name included, may hold any letters.
-    read = [target, subject] if call.get("lane") == "osint" and kind in ("domain", "hostname", "ip_range") else [target]
+    read = [target, subject] if call.get("lane") == "osint" and kind in ("domain", "hostname", "ip_range", "bucket") else [target]
     if any(isinstance(v, str) and not v.isascii() for v in read):
         # The gate refuses every such target and subject, but its lower() folds some letters to ASCII ones (the dotted
         # capital I becomes i) where Python's does not, so Knight cannot match the spelling as the gate does.
@@ -308,6 +316,11 @@ def _decoy_words(call: dict[str, Any], verified_scope: dict[str, Any]) -> list[s
         return sorted(words)
     if isinstance(subject, str) and kind in ("domain", "hostname") and named(subject):
         words.append(f"subject {_quoted(subject)} is flagged as a decoy in the scope, so the OSINT lane stops")
+    if isinstance(subject, str) and kind == "bucket":
+        # Its own list and the common one, by the bare name, as the gate reads them (gate.rego osint_bucket).
+        name = subject.partition("/")[2]
+        if name in _decoy_buckets(verified_scope) or named(name):
+            words.append(f"subject {_quoted(subject)} is flagged as a decoy in the scope, so the OSINT lane stops")
     if isinstance(subject, str) and kind == "ip_range":
         wanted = _range_of(subject)
         for entry in entries:
@@ -340,7 +353,8 @@ def _decoy_hold(call: dict[str, Any], verified_scope: dict[str, Any], why: str, 
     """
     tail = DOWN if down else ""
     decoys = verified_scope.get("flagged_decoys") if isinstance(verified_scope, dict) else None
-    if not isinstance(decoys, list) or not any(isinstance(e, str) for e in decoys):
+    about_bucket = isinstance(call, dict) and call.get("subject_kind") == "bucket" and isinstance(verified_scope, dict) and bool(_decoy_buckets(verified_scope))
+    if (not isinstance(decoys, list) or not any(isinstance(e, str) for e in decoys)) and not about_bucket:
         return None
     try:
         words = _decoy_words(call, verified_scope)

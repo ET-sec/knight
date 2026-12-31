@@ -654,6 +654,11 @@ def decoy_scope(decoys=(DECOY,), excluded=(), resolved=None):
       'target "Decoy.Example.Test" is flagged as a decoy, lane stops']),
     ({"lane": "osint", "tool": "rdap", "subject_kind": "ip_range", "subject": "203.0.113.64/28"}, decoy_scope([DECOY, "203.0.113.67"]),
      ['subject "203.0.113.64/28" is flagged as a decoy in the scope, so the OSINT lane stops']),
+    # A storage bucket, by its bare name: in the list of its own, which may be the scope's only decoy, and in the common one.
+    ({"lane": "osint", "tool": "s3scanner", "subject_kind": "bucket", "subject": "gcs/example-files"}, {**decoy_scope([]), "osint": {"decoy_buckets": ["example-files"]}},
+     ['subject "gcs/example-files" is flagged as a decoy in the scope, so the OSINT lane stops']),
+    ({"lane": "osint", "tool": "s3scanner", "subject_kind": "bucket", "subject": "gcs/example-files"}, decoy_scope(["example-files"]),
+     ['subject "gcs/example-files" is flagged as a decoy in the scope, so the OSINT lane stops']),
     (dict(CALL, target=HOST, resolved_address="2001:DB8::66."), decoy_scope(["2001:db8::66"]),
      [f'resolved address "2001:db8::66" of "{HOST}" is flagged as a decoy, lane stops']),
     # An address target with a trailing dot inside a
@@ -723,6 +728,8 @@ def test_a_scope_with_no_decoy_text_never_reaches_the_matcher(monkeypatch):
     no_answer(monkeypatch)
     for flagged in (decoy_scope([]), decoy_scope([5])):
         assert gate.ask(dict(CALL, target=DECOY), flagged) == gate.Decision(False, ["x"])
+    # A decoy bucket is none for a call about anything else.
+    assert gate.ask(dict(CALL, target=DECOY), {**decoy_scope([]), "osint": {"decoy_buckets": ["example-files"]}}) == gate.Decision(False, ["x"])
 
 
 @pytest.mark.parametrize(("call", "kind"), [

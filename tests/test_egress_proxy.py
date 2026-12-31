@@ -1648,8 +1648,8 @@ FORMS = (ASKED, ASKED + "&after={seen}", "/search?q=example.com&page={number}")
 GO = "User-Agent: Mozilla/5.0 (X11)\r\nAccept: */*\r\nAccept-Language: en\r\nAccept-Encoding: gzip\r\n"
 
 
-def with_forms(*, forms=FORMS, interval="0.001", **kw) -> list[str]:
-    return argv(**kw, extra=("--forms", json.dumps(list(forms)), "--interval", interval))
+def with_forms(*, forms=FORMS, interval="0.001", stops="403,429", **kw) -> list[str]:
+    return argv(**kw, extra=("--forms", json.dumps(list(forms)), "--interval", interval, "--stops", stops))
 
 
 def test_a_question_of_a_given_form_is_sent_as_the_program_wrote_it(start):
@@ -1675,6 +1675,57 @@ def test_a_question_of_no_given_form_is_refused_and_nothing_is_sent(start, reque
     """Another domain, one word more, another method, a body, or a header that could carry a word to the service."""
     proxy = start(with_forms())
     refused_with(through(proxy, request_), "form")
+    assert proxy.dialled == [] and proxy.upstream.seen() == []
+
+
+HEADS = ("HEAD /lab-bucket", "/lab-bucket?acl")
+
+
+def head(path) -> bytes:
+    return get(path).replace(b"GET ", b"HEAD ", 1)
+
+
+def test_a_question_asked_by_head_goes_up_as_head_and_its_reply_has_no_body(start):
+    proxy = start(with_forms(forms=HEADS, max_exchanges=8))
+    proxy.upstream.reply = b"HTTP/1.1 200 OK\r\nContent-Length: 243\r\n\r\n"
+    assert through(proxy, head("/lab-bucket")) == proxy.upstream.reply
+    proxy.upstream.reply = OK_REPLY
+    assert through(proxy, get("/lab-bucket?acl")).startswith(b"HTTP/1.1 200")
+    assert [r.split(b"\r\n")[0] for r in proxy.upstream.seen()] == [b"HEAD /lab-bucket HTTP/1.1", b"GET /lab-bucket?acl HTTP/1.1"]
+
+
+@pytest.mark.parametrize("request_", [
+    get("/lab-bucket"), head("/lab-bucket?acl"), head("/other-bucket"), get("/HEAD%20/lab-bucket"),
+    *(head("/lab-bucket").replace(b"HEAD ", method + b" ", 1) for method in (b"DELETE", b"OPTIONS")),
+    get("/lab-bucket?acl").replace(b"GET ", b"DELETE ", 1),
+])
+def test_the_method_belongs_to_the_question(start, request_):
+    """GET of a bucket's own path is the list of its files, which no call was signed for: only HEAD of it stands in the list."""
+    proxy = start(with_forms(forms=HEADS))
+    refused_with(through(proxy, request_), "form")
+    assert proxy.dialled == [] and proxy.upstream.seen() == []
+
+
+SDK = ("User-Agent: m/E aws-sdk-go-v2/1.30.5 os/linux lang/go#1.27.5\r\nAccept-Encoding: identity\r\nAmz-Sdk-Invocation-Id: 0d322602-7ee5-4aa5-a80c-47d2bf7eb583\r\n"
+       "Amz-Sdk-Request: attempt=1; max=3\r\nX-Amz-Content-Sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\r\n")
+
+
+def test_the_headers_of_a_storage_library_are_taken_for_such_a_call_alone_and_none_goes_on(start):
+    """The five S3Scanner sends beside Host, read from a run of it against a stand-in on a loopback."""
+    proxy = start(with_forms(forms=HEADS, stops="429", max_exchanges=8))
+    assert through(proxy, get("/lab-bucket?acl", extra=SDK)).startswith(b"HTTP/1.1 200")
+    assert proxy.upstream.seen() == [f"GET /lab-bucket?acl HTTP/1.1\r\nHost: {HOST}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n".encode()]
+    for more in ("Authorization: AWS4-HMAC-SHA256 x\r\n", "X-Amz-Security-Token: x\r\n", "X-Amz-Date: x\r\n"):
+        refused_with(through(proxy, get("/lab-bucket?acl", extra=SDK + more)), "form")
+    other = start(with_forms())
+    refused_with(through(other, get(ASKED, extra="Amz-Sdk-Request: attempt=1; max=3\r\n")), "form")
+
+
+def test_a_write_to_a_bucket_never_leaves(start):
+    """A PUT is refused before its question is looked at: with no length, and with one for its body or for its method."""
+    proxy = start(with_forms(forms=HEADS, max_exchanges=8))
+    refused_with(through(proxy, head("/lab-bucket").replace(b"HEAD ", b"PUT ", 1)), "length")
+    refused_with(through(proxy, head("/lab-bucket").replace(b"HEAD ", b"PUT ", 1).replace(b"Connection", b"Content-Length: 0\r\nConnection")), "form")
     assert proxy.dialled == [] and proxy.upstream.seen() == []
 
 
@@ -1739,6 +1790,15 @@ def test_the_harness_takes_from_the_door_no_question_the_call_does_not_list(serv
     assert egress.OPEN_WORDS == serve.OPEN_WORDS
 
 
+def test_the_harness_holds_the_method_of_a_question_too(serve):
+    reply = (b"A", b"HTTP/1.1 403 Forbidden\r\n\r\n")
+    for form, other in (("HEAD /lab-bucket", b"GET"), ("/lab-bucket?acl", b"HEAD")):
+        path = form.removeprefix("HEAD ").encode()
+        right = serve.question_head(path, HOST, 443, "https", b"HEAD" if form.startswith("HEAD ") else b"GET")
+        assert says(handle_of(forms=HEADS, interval=1.0, stops=(429,)), (b"Q", right), reply)
+        assert not says(handle_of(forms=HEADS, interval=1.0, stops=(429,)), (b"Q", serve.question_head(path, HOST, 443, "https", other)), reply)
+
+
 def test_a_call_with_no_forms_asks_for_compression_as_its_tool_did(start):
     proxy = start()
     assert through(proxy, get("/", extra=GO)).startswith(b"HTTP/1.1 200")
@@ -1769,6 +1829,18 @@ def test_no_question_follows_a_reply_that_says_stop(start, status):
     assert len(proxy.dialled) == 1
 
 
+def test_a_call_whose_403_is_an_answer_goes_on_after_one_and_stops_at_a_429(start):
+    """A closed storage bucket answers 403, and that is what the call asks to know. A 429 stops every call."""
+    proxy = start(with_forms(forms=HEADS, stops="429", max_exchanges=8))
+    proxy.upstream.reply = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+    for request_ in (head("/lab-bucket"), get("/lab-bucket?acl"), head("/lab-bucket")):
+        assert through(proxy, request_).startswith(b"HTTP/1.1 403")
+    proxy.upstream.reply = b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n"
+    assert through(proxy, head("/lab-bucket")).startswith(b"HTTP/1.1 429")
+    refused_with(through(proxy, head("/lab-bucket")), "stopped")
+    assert len(proxy.dialled) == 4
+
+
 def test_a_call_with_no_forms_goes_on_after_a_403_with_any_header(start):
     proxy = start(argv())
     proxy.upstream.reply = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
@@ -1795,12 +1867,15 @@ def test_a_stop_ends_the_wait_between_two_questions(start):
 
 
 @pytest.mark.parametrize("extra", [
-    ("--forms", json.dumps([ASKED])), ("--interval", "1"), ("--interval", "1", "--interval", "1"),
-    *(("--forms", text, "--interval", "1") for text in (
+    ("--forms", json.dumps([ASKED])), ("--interval", "1"), ("--interval", "1", "--interval", "1"), ("--stops", "429"),
+    ("--forms", json.dumps([ASKED]), "--interval", "1"),
+    *(("--forms", json.dumps([ASKED]), "--interval", "1", "--stops", text) for text in ("", "403", "429,403", "429,", "200,429", "x")),
+    *(("--forms", text, "--interval", "1", "--stops", "429") for text in (
+        json.dumps(["PUT /a"]), json.dumps(["HEAD  /a"]), json.dumps(["head /a"]), json.dumps(["HEAD a"]), json.dumps(["GET /a"]),
         "[]", "x", json.dumps({"a": ASKED}), json.dumps([3]), json.dumps(["v1"]), json.dumps(["/a b"]), json.dumps(["/a#b"]),
         json.dumps(["/{number}/{seen}"]), json.dumps(["/{seen}/{seen}"]), json.dumps(["/{domain}"]), json.dumps(["/" + "a" * 1024]),
         json.dumps(["/a", "/a"]), json.dumps([f"/{n}" for n in range(9)]))),
-    *(("--forms", json.dumps([ASKED]), "--interval", text) for text in ("0", "-1", "nan", "3601", "x")),
+    *(("--forms", json.dumps([ASKED]), "--interval", text, "--stops", "429") for text in ("0", "-1", "nan", "3601", "x")),
 ])
 def test_forms_out_of_shape_end_the_proxy_before_standard_input_is_read(serve, extra):
     out = Out()
@@ -1814,13 +1889,16 @@ def test_the_harness_holds_a_calls_forms_to_the_same_shape(serve):
     bare = egress.proxy_args(egress.Spec(**base))
     assert "--forms" not in bare and "--interval" not in bare
     given = egress.proxy_args(egress.Spec(**base, forms=FORMS, interval=0.5))
-    assert given == [*bare, "--forms", json.dumps(list(FORMS), separators=(",", ":")), "--interval", "0.5"]
+    assert given == [*bare, "--forms", json.dumps(list(FORMS), separators=(",", ":")), "--interval", "0.5", "--stops", "403,429"]
     assert serve.arguments(given).forms == list(FORMS) and serve.arguments(bare).forms == []
+    assert egress.proxy_args(egress.Spec(**base, forms=HEADS, interval=0.5, stops=(429,)))[-1] == "429"
+    assert {",".join(map(str, held)) for held in egress.STOPS} == set(serve.STOPS)
     assert (egress.FORM.pattern, egress.FORMS_MAX, egress.FORM_MAX, egress.INTERVAL_MAX) == (serve.FORM.pattern, serve.FORMS_MAX, serve.FORM_MAX, serve.INTERVAL_MAX)
     for bad in ({"forms": ("v1",)}, {"forms": ("/a b",)}, {"forms": ("/{number}/{seen}",)}, {"forms": ("/{domain}",)}, {"forms": ("/a", "/a")},
                 {"forms": [ASKED]}, {"forms": tuple(f"/{n}" for n in range(9))}, {"interval": 1.0}, {"forms": FORMS}, {"forms": FORMS, "interval": 0}, {"forms": FORMS, "interval": -1.0},
                 {"forms": FORMS, "interval": float("nan")}, {"forms": FORMS, "interval": 3601.0}, {"forms": FORMS, "interval": True},
-                {"forms": FORMS, "max_body": 1}):
+                {"forms": ("PUT /a",)}, {"forms": FORMS, "interval": 1.0, "stops": ()}, {"forms": FORMS, "interval": 1.0, "stops": (403,)},
+                {"forms": FORMS, "interval": 1.0, "stops": [429]}, {"stops": (429,)}, {"forms": FORMS, "max_body": 1}):
         with pytest.raises(egress.ProxyError, match="spec is refused"):
             egress.Spec(**{**base, **bad})
 

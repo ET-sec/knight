@@ -3,6 +3,7 @@ lets one learn the client's name (osint.may_hear)."""
 
 import copy
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -59,6 +60,7 @@ def test_the_real_table_holds_its_own_rules():
     ({"port": 8443}, "port must be 443"), ({"terms": "fine"}, "terms must be"), ({"terms_seen": ""}, "terms_seen must be the day"),
     ({"terms": "not_read"}, "terms_seen must be empty"), ({"listed": "yes"}, "listed must be"), ({"listed": "never"}, "why must say"),
     ({"why": "x"}, "why must be empty"),
+    *(({"stops": held}, "stops must be [429]") for held in ([403, 429], [], [403], 429, [429.0], None)),
     ({"rate": {"requests": 0, "per_seconds": 1}}, "rate must be"), ({"key": "maybe"}, "key must be"), ({"run_by": ""}, "run_by must be"),
     ({"hears": "a; b"}, "hears must be"), ({"hears": "x;"}, "hears must be"), ({"hears": "a <b>"}, "hears must be"), ({"run_by": "Müller"}, "run_by must be"), ({"note": "x"}, "fields")])
 def test_a_row_out_of_form_is_named(change, said):
@@ -166,6 +168,51 @@ def test_subfinders_questions_are_the_ones_its_own_code_asks_and_the_proxy_takes
 def test_a_question_is_made_for_a_plain_domain_alone(domain):
     with pytest.raises(services.ServiceError, match="no domain a question can hold"):
         services.questions("subfinder", "certspotter", domain)
+
+
+BUCKETS = ["example-files", "a1b", "0example", "a" * 63]
+NO_BUCKETS = ["Example-files", "example.files", "example_files", "ex", "a" * 64, "-example", "example-", "xn--example", "example-s3alias", "example--ol-s3", "example--x-s3",
+              "example--table-s3", "example?acl", "example/files", "example-files\n", "\u0435xample", ""]
+
+
+def looker():
+    """A program that asks about storage buckets."""
+    row = {**ROW, "hosts": ["s3.eu-west-1.example.com"], "stops": [429]}
+    made = program({"aws-s3-eu-west-1": row}, forms={"aws-s3-eu-west-1": ["HEAD /{bucket}", "/{bucket}?acl"]})
+    made["osint"]["subject_kinds"] = ["bucket"]
+    return {"looker": made}
+
+
+def test_a_buckets_questions_hold_its_bare_name_and_go_to_its_own_service():
+    assert services.problems(looker()) == []
+    assert services.questions("looker", "aws-s3-eu-west-1", "aws-s3-eu-west-1/example-files", known=looker()) == ("HEAD /example-files", "/example-files?acl")
+    with pytest.raises(services.ServiceError, match="another service's"):
+        services.questions("looker", "aws-s3-eu-west-1", "aws-s3-us-east-1/example-files", known=looker())
+    for subject in ("example.com", *(f"aws-s3-eu-west-1/{name}" for name in NO_BUCKETS)):
+        with pytest.raises(services.ServiceError):
+            services.questions("looker", "aws-s3-eu-west-1", subject, known=looker())
+    with pytest.raises(services.ServiceError, match="holds no question"):
+        services.questions("subfinder", "certspotter", "certspotter/example-files")
+    odd = looker()
+    odd["looker"]["osint"]["forms"] = {"aws-s3-eu-west-1": ["/q?d={domain}"]}
+    assert "a path with {bucket} once" in services.problems(odd)[0]
+
+
+@opabin.needs_opa
+def test_the_gate_the_schema_and_the_harness_read_one_shape_of_a_buckets_name():
+    """Three places judge a name, so one that a single place takes would be listed and never asked, or worse."""
+    from knight import opa
+
+    defs = json.loads((ROOT / "config/schemas/scope.schema.json").read_text(encoding="utf-8"))["$defs"]
+    bare, listed = defs["bucket_name"]["pattern"], defs["osint"]["properties"]["subjects"]["properties"]["buckets"]["items"]["pattern"]
+    out = subprocess.run([str(opa.path()), "eval", "--format", "json", "--stdin-input", "-d", str(ROOT / "policy/gate.rego"), "[n | some n in input; data.knight.gate.bucket_name(n)]"],
+                         input=json.dumps([*BUCKETS, *NO_BUCKETS]), capture_output=True, text=True, timeout=60, check=True)
+    assert json.loads(out.stdout)["result"][0]["expressions"][0]["value"] == BUCKETS
+    for name in (*BUCKETS, *NO_BUCKETS):
+        fits = name in BUCKETS
+        assert (services.BUCKET_NAME.fullmatch(name) is not None) is fits, name
+        if not name.endswith("\n"):
+            assert (re.search(bare, name) is not None) is fits and (re.search(listed, f"aws-s3-eu-west-1/{name}") is not None) is fits, name
 
 
 def test_the_shape_of_a_question_is_the_proxys_own():
