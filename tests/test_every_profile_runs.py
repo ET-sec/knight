@@ -358,6 +358,7 @@ ROWS = {
                                shown_first("customer", "owner"), signed=True),
     "web/signin.upgrade": Job(accounts_lab.UPGRADE, lambda w, r: accounts_lab.upgrade_line(), accounts_scope(accounts_lab.COOKIE_CUSTOMER),
                               shown_first("customer"), signed=True),
+    "web/graphql-cop.checks": Job(web("graphql-cop", "checks"), lambda w, r: b"{\"tool\":\"graphql-cop\",\"checks\":[]}\n"),
     "web/smugglex.scan": Job(run_lab.SMUGGLEX_CALL, lambda w, r: run_lab._smugglex_on(f"http://{ADDRESS}:3000/"), STAGING, signed=True),
     "web/stealth.crawl": Job(crawling.CRAWL, lambda w, r: crawling.stealth_output(), {"disguise_accepted": [TARGET]},
                              relayed(CRAWL_REPORT), signed=True, relay=True),

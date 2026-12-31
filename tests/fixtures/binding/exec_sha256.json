@@ -46,6 +46,7 @@
   "web/api-map/browser": "sha256:119975288aa8f820accb1c640cab1894fd66c40fdf0383cb09962d4d34f93cad",
   "web/api-map/static": "sha256:55a453e1fd7cfc6d71545764cf7fdb5ab936bed3077a7dc7b258077b90a7f54c",
   "web/confirm/bearer": "sha256:602336920a700bdb570a01c27b1582674bf1c8fcaced0076ad813641e617be70",
+  "web/graphql-cop/checks": "sha256:85ebf0649c371e57861f238535bbdb23b59fc8f71cb37d2714688fb3ae2e2954",
   "web/param-finder/guess": "sha256:92eadca7aa40819e8a8daa49f6144eae42895145b2103f395b8652035beeba0b",
   "web/playwright/browse": "sha256:c7a40fa77637980da7dea7e2984080cf4b956d429f5a9b8846d5d13cd7401fa9",
   "web/playwright/variant": "sha256:efb0dabb073d2b0f5a81c49f9dbcadd7e9bf2c10b6fbfc26849fa96ba5f106ab",

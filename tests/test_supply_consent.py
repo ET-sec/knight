@@ -46,6 +46,7 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("re-identify", "re-identify", "Apache-2.0", "https://github.com/lief-project/LIEF"),
          ("tshark", "tshark", "GPL-2.0-or-later", "https://www.wireshark.org"),
          ("zeek", "zeek", "BSD-3-Clause", "https://zeek.org"),
+         ("graphql-cop", "graphql-cop", "MIT", "https://github.com/dolevf/graphql-cop"),
          ("smugglex", "smugglex", "MIT", "https://github.com/hahwul/smugglex"),
          ("web-cache-vulnerability-scanner", "wcvs", "Apache-2.0", "https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner"),
          ("invoke-atomic", "invoke-atomic", "MIT", "https://github.com/redcanaryco/invoke-atomicredteam"),
@@ -250,7 +251,7 @@ def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_i
     ordered = f"installs by its fingerprint alone, {supply.ORDER}"
     assert set(supply.EXEMPT_WORDS) == supply.NO_IDENTITY_EXEMPT == {"zap", "scrapling", "garak", "mcp-scan", "pyrit",
                                                                        "invoke-atomic", "playwright", "smugglex", "proxy", "jwt_tool",
-                                                                       "stealth"}
+                                                                       "stealth", "graphql-cop"}
     assert supply.EXEMPT_WORDS["smugglex"] == supply._NO_SIGNATURE == unsigned
     assert supply.EXEMPT_WORDS["jwt_tool"] == supply._NO_SIGNATURE == unsigned
     for tool in sorted(supply.NO_IDENTITY_EXEMPT):

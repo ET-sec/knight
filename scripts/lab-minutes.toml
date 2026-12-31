@@ -230,6 +230,7 @@ zap = "the active profile runs zap-active, which Knight builds itself from its o
 proxy = "the word is a key of a call's record, and no recording relay runs"
 
 [not_started."tests/test_tools.py"]
+graphql-cop = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
 jwt_tool = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
 kubescape = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
 nuclei = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"

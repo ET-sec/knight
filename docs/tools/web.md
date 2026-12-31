@@ -432,7 +432,13 @@ On a Mac the list also saves machines. Off the lab, a call that carries a passwo
 
 ### graphql-cop and grpcurl
 
-graphql-cop runs 12 checks for common GraphQL misconfigurations, such as introspection left on and batching, and prints curl reproductions; MIT license [16]. Class `scan`. grpcurl lists and calls gRPC services through server reflection; MIT license [17]. Class `recon`, limited to `list` and `describe` so it cannot call methods. Both are in the catalog as `proposed`.
+graphql-cop looks for common GraphQL misconfigurations, such as introspection left on; MIT license [16]. Class `scan`.
+
+**What runs today: the `checks` profile.** [profiles/web/graphql-cop.checks.yaml](../../profiles/web/graphql-cop.checks.yaml) asks one GraphQL endpoint over http eight of its 12 questions: field suggestions, introspection, trace mode, unhandled errors, GraphiQL, queries and mutations over GET, and a query sent as a form. A call sends at most 10 requests, at the scope's rate, to the approved address alone, and follows no redirect. Its checks that load a server are never sent. [containers/graphql-cop/](../../containers/graphql-cop/README.md) says how it is built.
+
+Knight has no reader for graphql-cop. Its output is sealed as it came, no finding is made of it, and the report says nothing of what it holds: read it with `knight output <engagement> --call <id> --scope <file> --pub <key>`. Its image has not been built yet, and no live test has run it.
+
+grpcurl lists and calls gRPC services through server reflection; MIT license [17]. Class `recon`, limited to `list` and `describe` so it cannot call methods. It is in the catalog as `proposed`.
 
 ### smugglex
 

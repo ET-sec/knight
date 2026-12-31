@@ -750,7 +750,7 @@ WRAPPER_MOVES ={"cloud-audit/github-org/settings", "cloud-audit/github-org/repos
                  "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
                  "web/param-finder/guess", "re/re-identify/identify", "re/ghidra/export", "re/rea/static", "re/rea/unpack",
                  "cluster-audit/kubescape",
-                 "scout/nmap-scripts/look", "scout/nmap-scripts/chosen", "scout/nmap-scripts/fragile"}
+                 "scout/nmap-scripts/look", "scout/nmap-scripts/chosen", "scout/nmap-scripts/fragile", "web/graphql-cop/checks"}
 
 
 def test_a_wrapper_edit_moves_the_exec_sha256_of_every_profile_that_builds_nmap_or_naabu(whole_root):

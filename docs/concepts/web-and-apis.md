@@ -142,7 +142,7 @@ The server returns that shape and nothing more. This is convenient for clients a
 - **Batching.** Many operations in one request can slip past rate limits that count HTTP requests, for example a thousand login attempts in one POST.
 - **Authorization per field.** Each field needs its own access check; a check on the top-level object is not enough.
 
-> **In Knight:** ZAP's `api` scan takes a GraphQL schema too, in the practice lab only. The tool for introspection, depth and batches, graphql-cop, is `proposed`, so the gate refuses it.
+> **In Knight:** ZAP's `api` scan takes a GraphQL schema too, in the practice lab only. graphql-cop's `checks` asks whether introspection is open, among eight questions; Knight never sends its checks of depth and batches, which load the server.
 
 ## WebSockets
 

@@ -1,0 +1,47 @@
+# graphql-cop profile: eight questions to one GraphQL endpoint (scan class).
+# Field reference: docs/tools/web.md.
+#
+# Built by Knight from containers/graphql-cop/: graphql-cop 1.16's own source,
+# unchanged, fetched by its SHA-256, and Knight's wrapper ask.py, on a base
+# pinned by digest with pip, ensurepip and every shell removed. The wrapper
+# sends every request itself, to the approved address alone, at the scope's
+# rate, and follows no redirect. It sends at most 10 requests. None changes
+# anything: the one mutation it sends asks for __typename alone. Its checks
+# that load a server are never called.
+#
+# Knight has no reader for its output: it is sealed as it came, and no
+# finding is made of it (parse.kept_output_v1).
+id: graphql-cop.checks
+tool: graphql-cop
+lane: web
+catalog_profile: checks
+class: scan
+build: graphql-cop
+binary: /opt/knight/ask.py
+version: "1.16"
+upstream: https://github.com/dolevf/graphql-cop
+license: MIT
+attack: [T1595.002]
+mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
+inputs:
+  # http only: the image holds no trust store.
+  scheme: {type: enum, values: [http], default: http}
+  port: {type: port, default: 80}
+  # The GraphQL endpoint's path. The tool guesses five when it is given none, so it is always named.
+  path: {type: object_path, default: /graphql}
+argv_by_profile:
+  http: [graphql-cop, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, http, --path, "{inputs.path}", --rate, "{limits.requests_per_second_per_target}", --timeout, "{timeout_seconds}"]
+forbidden_flags: []
+capabilities: []
+timeout_seconds: 300
+memory: 128m
+pids: 32
+parser: kept_output_v1
+evidence: [stdout_json, stderr_summary]
+# What `knight plan --estimate` counts (decision 0017).
+estimate:
+  requests_at_least: {http: 1}
+  more_when: "a GraphQL service that answers the first question is asked nine more"

@@ -138,6 +138,7 @@ jobs:
           tests/test_ghidra_folder.py
           tests/test_graph_web.py
           tests/test_graph_workflow.py
+          tests/test_graphql_cop.py
           tests/test_guard_checks.py
           tests/test_knightd_crash.py
           tests/test_limitations.py
