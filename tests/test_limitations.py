@@ -8756,12 +8756,12 @@ def test_the_pages_say_the_road_off_the_lab_is_open_and_not_shown_and_what_each_
     assert "On a Mac that road is open, and it has not been shown there" in _row_with(rows, "knight-net runs only on a Mac")[1]
     assert failure.POLICY in failure.COUNTED and "off_lab_refused" in credential.UNCOUNTED
     assert "the signature decide" in closed
-    # So does a live token check, for a reason of its own.
-    gap, effect, closed = _row_with(rows, "A live token check does not leave the lab")
-    for phrase in ("`jwt_tool.live`", "`run.NET_OFF_LAB_TOKEN_WAITS`", "the operator's own token", "after the gate allowed it", "before the token is spent",
-                   "runs in the bundled lab as before"):
+    # A live token check takes that road too, and the row says what leaves with it.
+    gap, effect, closed = _row_with(rows, "A live token check sends the operator's token off the lab")
+    for phrase in ("`jwt_tool.live`", "by the maintainer's decision of 2026-12-31", "the operator's own token", "Over `http` the token goes in clear", "At level `ask` each call is signed",
+                   "with no signature of its own"):
         assert phrase in effect, phrase
-    assert "the maintainer's word" in closed and run.NET_OFF_LAB_TOKEN_WAITING == {("jwt_tool", "live")}
+    assert "the signed scope decides" in closed and not hasattr(run, "NET_OFF_LAB_TOKEN_WAITING")
     # The row on what stays in the lab names this one, so it is found by its first cell.
     gap, effect, closed = _row_with([row for row in rows if row[0].startswith("ZAP's SQL injection rule")], "ZAP's SQL injection rule can change rows its request never named")
     for phrase in ("Rule 40018", "`lab-1`", "`OR 1=1`, which fits every row", "`-- `, which has SQL ignore", "a `WHERE` that names one row",
@@ -8796,7 +8796,7 @@ def test_the_pages_say_the_road_off_the_lab_is_open_and_not_shown_and_what_each_
         assert "Off the lab" in line and "goes to a target the signed scope lists" in line, start
     runtime = (ROOT / "docs" / "runtime.md").read_text(encoding="utf-8")
     assert "**The road off the lab is open and has not been shown on a Mac in this version**" in runtime
-    assert "jwt_tool's `live`, until the maintainer says that the operator's token may leave the lab (`run.NET_OFF_LAB_TOKEN_WAITS`);" in runtime
+    assert "NET_OFF_LAB_TOKEN_WAITS" not in runtime
     safety = (ROOT / "docs" / "SAFETY.md").read_text(encoding="utf-8")
     assert "Off the bundled lab a call on knight-net goes to a target the signed scope lists, by a road that has not been shown on a Mac in this version" in safety
     assert "The road off the lab has not been shown on a Mac in this version" in page
@@ -8810,11 +8810,11 @@ def test_the_pages_say_the_sign_in_walk_waits_in_the_lab_walks_no_saml_and_that_
 
     rows = _gap_rows()
     gap, effect, closed = _row_with(rows, "A sign-in walk does not leave the lab")
-    for phrase in ("`oidcflow.flow`", "`run.NET_OFF_LAB_SIGNIN_WAITS`", "after the gate allowed it", "before any route opens",
-                   "signs in at the issuer and holds the tokens it hands out", "runs in the bundled lab", "marks staging"):
+    for phrase in ("`oidcflow.flow`", "`run.NET_OFF_LAB_SIGNIN_WAITS`", "after the gate allowed it", "before any route opens", "speaks plain http alone",
+                   "would go in clear", "runs in the bundled lab", "marks staging"):
         assert phrase in effect, phrase
-    assert "the maintainer's word" in closed and run.NET_OFF_LAB_SIGNIN_WAITING == {("oidcflow", "flow")}
-    assert rows.index((gap, effect, closed)) == rows.index(_row_with(rows, "A live token check does not leave the lab")) + 1
+    assert "speaks https" in closed and run.NET_OFF_LAB_SIGNIN_WAITING == {("oidcflow", "flow")}
+    assert rows.index((gap, effect, closed)) == rows.index(_row_with(rows, "A live token check sends the operator's token off the lab")) + 1
     gap, effect, closed = _row_with(rows, "The sign-in walk walks no SAML sign-in")
     for phrase in ("Security Assertion Markup Language (SAML)", "submits by its own script", "wants a browser", "decision 0044", "no lab target speaks"):
         assert phrase in effect, phrase
@@ -8829,7 +8829,7 @@ def test_the_pages_say_the_sign_in_walk_waits_in_the_lab_walks_no_saml_and_that_
     gap, effect, closed = _row_with(rows, "A recorded cluster file is one moment")
     assert '"left out"' in effect and parse.KUBE_LEFT_OUT == "left out"
     runtime = (ROOT / "docs" / "runtime.md").read_text(encoding="utf-8")
-    assert "oidcflow's `flow`, until the maintainer says that a client's issuer may be signed in at through the net relay (`run.NET_OFF_LAB_SIGNIN_WAITS`);" in runtime
+    assert "oidcflow's `flow`, until it speaks https (`run.NET_OFF_LAB_SIGNIN_WAITS`);" in runtime
     # Its parser joins the injection suite with a family of its own, and decision 0016 says so in a dated note.
     _, effect, _ = _row_with(rows, "The injection suite covers the channels its families reach")
     assert "`oidcflow_v1` for the one line the sign-in walk prints (`oidcflow`)" in effect

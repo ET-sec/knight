@@ -24868,44 +24868,36 @@ def test_the_five_that_change_data_or_browse_run_in_the_lab_with_no_route(name, 
     assert [r.profile_id for r in net.tools] == [name] and lanes.tools == [] and seen == []
 
 
-def test_a_live_token_check_waits_in_the_lab_though_the_road_off_it_is_open(monkeypatch):
-    # Failed before: with the road open nothing held it,
-    # so the client's own token would have left the lab with the web calls, by nobody's decision.
+def test_a_live_token_check_goes_off_the_lab_as_every_other_call_the_gate_allows(monkeypatch):
+    # Failed before: a list in run.py kept jwt_tool.live in the lab, whatever the signed scope allowed. What refuses every such call
+    # refuses it too: IPv6, a knight-net with no generation, a host that is no Mac.
     monkeypatch.setattr(run, "on_macos", lambda: True)
     monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
     cat, live = binding.read_catalog(), {"tool": "jwt_tool", "profile": "live"}
-    assert run.net_off_lab_refusal(live, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_TOKEN_WAITS
-    # Said before what else would refuse it, as for the web calls that wait, and said of no other call.
+    assert run.net_off_lab_refusal(live, {}, cat, 4, "203.0.113.7", 443) is None
+    assert run.net_off_lab_refusal(live, {}, cat, 6, "2001:db8::7", 443) == run.NET_OFF_LAB_IPV6
     monkeypatch.setattr(run, "net_generation", lambda: None)
-    assert run.net_off_lab_refusal(live, {}, cat, 6, "2001:db8::7", None) == run.NET_OFF_LAB_TOKEN_WAITS
-    assert run.net_off_lab_refusal({"tool": "zap", "profile": "active"}, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_NO_GENERATION
-    # Every identity profile of exploit class, the ones knight-net runs, is on one of the two lists, so a new one is asked
-    # about here. oidcflow's flow has its own.
-    held = {(d["tool"], d.get("catalog_profile")) for d in (yaml.safe_load(p.read_text(encoding="utf-8")) for p in sorted((ROOT / "profiles" / "identity").glob("*.yaml")))
-            if d["class"] == "exploit"}
-    assert run.NET_OFF_LAB_TOKEN_WAITING == {("jwt_tool", "live")}
-    assert run.NET_OFF_LAB_TOKEN_WAITING | run.NET_OFF_LAB_SIGNIN_WAITING == held == {("jwt_tool", "live"), ("oidcflow", "flow")}
-    for words in ("off the lab", "the operator's own token", "in the bundled lab", "until"):
-        assert words in run.NET_OFF_LAB_TOKEN_WAITS, words
+    assert run.net_off_lab_refusal(live, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_NO_GENERATION
+    monkeypatch.setattr(run, "on_macos", lambda: False)
+    assert run.net_off_lab_refusal(live, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_STAND_IN
+    # Of the exploit profiles of the identity lane one is still held, for want of https. A profile that joins is asked about here.
+    held = {(d["tool"], d["catalog_profile"]) for d in (yaml.safe_load(p.read_text(encoding="utf-8")) for p in sorted((ROOT / "profiles" / "identity").glob("*.yaml"))) if d["class"] == "exploit"}
+    assert held == {("jwt_tool", "live"), ("oidcflow", "flow")} and held & run.NET_OFF_LAB_SIGNIN_WAITING == {("oidcflow", "flow")}
 
 
-def test_a_sign_in_walk_waits_in_the_lab_though_the_road_off_it_is_open(monkeypatch):
-    # Failed before: with the road open
-    # nothing held oidcflow's flow in the lab, so it would have signed in at a client's issuer through the net relay, by
-    # nobody's decision. The catalog's staging_only is the operator's word; this list is the network's.
+def test_a_sign_in_walk_waits_in_the_lab_until_it_speaks_https(monkeypatch):
+    # The walk's client takes http alone, so off the lab a real sign-in and its tokens would go in clear. The catalog's staging_only
+    # is the operator's word; this list is the network's.
     monkeypatch.setattr(run, "on_macos", lambda: True)
     monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
     cat, walk = binding.read_catalog(), {"tool": "oidcflow", "profile": "flow"}
-    assert run.NET_OFF_LAB_SIGNIN_WAITING == {("oidcflow", "flow")}
+    assert run.NET_OFF_LAB_SIGNIN_WAITING == {("oidcflow", "flow")} and list(profile.load("identity", "oidcflow", catalog_profile="flow").data["argv_by_profile"]) == ["http"]
     assert run.net_off_lab_refusal(walk, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_SIGNIN_WAITS
-    # Said before what else would refuse it, and said of no other call: each waiting list keeps its own words.
+    # Said before what else would refuse it, and said of no other call.
     monkeypatch.setattr(run, "net_generation", lambda: None)
     assert run.net_off_lab_refusal(walk, {}, cat, 6, "2001:db8::7", None) == run.NET_OFF_LAB_SIGNIN_WAITS
-    assert run.net_off_lab_refusal({"tool": "jwt_tool", "profile": "live"}, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_TOKEN_WAITS
     assert run.net_off_lab_refusal({"tool": "zap", "profile": "active"}, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_NO_GENERATION
-    assert run.NET_OFF_LAB_SIGNIN_WAITS != run.NET_OFF_LAB_TOKEN_WAITS
-    assert not run.NET_OFF_LAB_SIGNIN_WAITING & run.NET_OFF_LAB_TOKEN_WAITING
-    for words in ("off the lab", "signs in at the issuer", "its tokens", "in the bundled lab", "until"):
+    for words in ("off the lab", "http alone", "in clear", "in the bundled lab", "until it speaks https"):
         assert words in run.NET_OFF_LAB_SIGNIN_WAITS, words
 
 

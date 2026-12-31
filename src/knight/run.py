@@ -3194,21 +3194,12 @@ NET_OFF_LAB_OAST = ("an off-lab call on knight-net has no out-of-band callback (
 NET_OFF_LAB_NO_PORT = ("an off-lab call on knight-net reaches its target through the net relay as one address and one port, and this "
                        "profile names no egress_port, so it is refused off the lab")
 NET_OFF_LAB_STAND_IN = "the net relay runs only beside knight-net on macOS, so off macOS a call on knight-net is refused off the lab"
-# The live token check waits in the lab, for a reason of its own. It sends the operator's own token to the
-# application, by the relay, and nobody has said that a client's token may take that road. Taking it off
-# this list is one line, and somebody's word.
-NET_OFF_LAB_TOKEN_WAITING = frozenset({("jwt_tool", "live")})
-NET_OFF_LAB_TOKEN_WAITS = ("jwt_tool's live token check is refused off the lab in this version: it sends the operator's own token to the application, "
-                           "and nobody has yet said that such a token may leave by the net relay; it runs in the bundled lab, and off it not "
-                           "until that is said")
-# The sign-in walk waits in the lab for a reason of its own. It
-# signs in at an issuer and holds the tokens it hands out, and the catalog's staging_only is the operator's word alone,
-# which a client's own issuer marked staging would pass. This list is the network's. Taking it off is one line, and
-# somebody's word.
+# The sign-in walk waits in the lab until it speaks https. Its client takes http alone, so off the lab a real sign-in, its
+# code and its tokens would go in clear, which Knight refuses for every other sign-in there. The commit that teaches it https
+# takes this list out.
 NET_OFF_LAB_SIGNIN_WAITING = frozenset({("oidcflow", "flow")})
-NET_OFF_LAB_SIGNIN_WAITS = ("oidcflow's sign-in walk is refused off the lab in this version: it signs in at the issuer and holds its tokens, and "
-                            "nobody has yet said that a client's issuer may be signed in at through the net relay; it runs in the bundled lab, and "
-                            "off it not until that is said")
+NET_OFF_LAB_SIGNIN_WAITS = ("oidcflow's sign-in walk is refused off the lab in this version: it speaks http alone, so the sign-in and the tokens it "
+                            "is handed would go in clear; it runs in the bundled lab, and off it not until it speaks https")
 NET_OFF_LAB_NO_GENERATION = ("knight-net has no generation, so an off-lab call's spend could not be kept where the guest cannot reach it; "
                              "sandbox/vm/knight-net.sh delete, then create, build and start, before any call off the lab")
 
@@ -3217,7 +3208,7 @@ NET_OFF_LAB_NO_GENERATION = ("knight-net has no generation, so an off-lab call's
 # wrote it. No target causes one, so no run credential counts a refusal for one (the mark off_lab_refused, failure.MARKS) and
 # the run's other calls go on. A generation stamp nobody can read is none of them: somebody may have changed it, so it counts.
 NET_OFF_LAB_OWN = frozenset({NET_OFF_LAB_STAND_IN, NET_OFF_LAB_NO_GENERATION, NET_OFF_LAB_IPV6, NET_OFF_LAB_OAST, NET_OFF_LAB_NO_PORT,
-                             NET_OFF_LAB_TOKEN_WAITS, NET_OFF_LAB_SIGNIN_WAITS})
+                             NET_OFF_LAB_SIGNIN_WAITS})
 
 
 
@@ -3226,17 +3217,14 @@ def net_off_lab_refusal(call: dict[str, Any], values: dict[str, Any], catalog_ra
 
     Off macOS there is no relay; an IPv6 call, by its family or its literal, cannot be turned to Lima's IPv4 alias; an
     OAST scan (is_oast_call) would need a callback off the lab, which there is none of; and a profile with no
-    `egress_port` is not one address and one port. The live token check (NET_OFF_LAB_TOKEN_WAITING) and the sign-in walk
-    (NET_OFF_LAB_SIGNIN_WAITING) wait in the lab, each until somebody has said its word; nothing else holds a call the gate
-    allowed, whatever its profile. Both are said before the rest, so nobody makes knight-net new for a call that would still be
-    refused. Each refuses
+    `egress_port` is not one address and one port. The sign-in walk (NET_OFF_LAB_SIGNIN_WAITING) waits in the lab until it
+    speaks https; nothing else holds a call the gate allowed, whatever its profile. It is said before the rest, so nobody makes
+    knight-net new for a call that would still be refused. Each refuses
     the one call, as policy, and the run goes on (NET_OFF_LAB_OWN); a generation stamp nobody can read refuses it too, and
     counts.
     """
     if not on_macos():
         return NET_OFF_LAB_STAND_IN
-    if (call.get("tool"), call.get("profile")) in NET_OFF_LAB_TOKEN_WAITING:
-        return NET_OFF_LAB_TOKEN_WAITS
     if (call.get("tool"), call.get("profile")) in NET_OFF_LAB_SIGNIN_WAITING:
         return NET_OFF_LAB_SIGNIN_WAITS
     try:
