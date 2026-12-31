@@ -22955,6 +22955,7 @@ def test_every_knight_net_call_the_gate_allows_goes_off_the_lab_through_its_own_
     _net_rows(monkeypatch)
     seen = _route(monkeypatch, net)
     net.answers["zap.active"] = net.answers["zap.api"] = net.answers["zap.baseline"]
+    net.answers["scrapling.fetch"] = lambda r: (ROOT / "tests" / "fixtures" / "scrapling" / "juice-shop.jsonl").read_bytes()
     net.answers["playwright.browse"] = lambda r: _har(("http://203.0.113.7:3000/", 200))
     asked = []
     real = run.gate.ask
