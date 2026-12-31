@@ -210,8 +210,8 @@ verification:
     # interactions itself (src/knight/verifier.py); these rows name the blind
     # rules the mechanism judges.
     callback:
-      # Server Side Request Forgery (SSRF), from the one beta rule the active
-      # image takes (the ascanrulesBeta add-on). ZAP plants a callback URL in the
+      # Server Side Request Forgery (SSRF), from rule 40046 of the
+      # ascanrulesBeta add-on. ZAP plants a callback URL in the
       # request and raises no alert of its own for it, and no reply confirms it;
       # only a callback carrying the call's token does.
       40046:
