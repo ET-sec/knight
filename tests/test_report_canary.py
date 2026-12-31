@@ -373,6 +373,7 @@ EXCUSED_SHA256 = "0f56e2ecd01b4fe6dc06aee671b68cdbd455a89903ae499c3e6f7af0247a02
 # 7 -> 8, the import excuse: the name of a function a binary imports, which no tier may print at all.
 # With the import's value taken out, the 7 and their hash come back, measured from the canary's own output.
 # Milestone M6 adds no excuse. The import's name takes a later marker, since the records of M6's lanes are marked before it.
+# The run of grpcurl (canary.grpc_scan) draws five markers before the import's, so the name moves on by five and the hash with it.
 EXCUSES_COUNT = 8
 EXCUSES_SHA256 = "bb2cc414cbf991c0d45bf063d668518a995d266081209dea33f82e0a75915277"
 # The leaves taken for Knight's or the clock's own by their shape alone, by shape (`canary.own_shape`): the
