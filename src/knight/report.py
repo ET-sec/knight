@@ -7670,8 +7670,8 @@ def _zap_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
             continue
         place = (str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")))
         left = note.get("passive_left")
-        # A record that says only how many alerts were left out is of an image that says nothing of its passive scanner.
-        if note.get("passive_whole") is not True and set(note) != {"alerts_left"}:
+        # An image that says nothing of its passive scanner gets this line too, whether its report was read whole or in part.
+        if note.get("passive_whole") is not True:
             said = (f"{left} fetched pages were never examined by its passive scanner, so an alert only they would raise is "
                     "not in the report." if type(left) is int and left > 0 else "ZAP did not say how many fetched pages its "
                     "passive scanner had left, so the scan is not taken as whole.")

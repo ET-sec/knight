@@ -11568,7 +11568,10 @@ def test_section_7_names_a_zap_report_that_was_read_in_part_in_both_tiers(home, 
         seven = text_of(section(tier, 7).encode())
         for said in ("1200 alert places are not in this report", "1 alert place is not in this report"):
             assert f", lane web, tool zap, profile baseline, 1 call: {said}, since Knight reads at most 5000 of one ZAP report, the gravest first; the scan's sealed evidence holds them all." in seven, seven
-        assert seven.count("Not scanned whole: ") == 2, seven
+        # z2 is an older image's, which says nothing of its passive scanner: read in part, it keeps the word a report read whole gets.
+        # Failed before: the line was left out.
+        assert ", lane web, tool zap, profile baseline, 1 call: ZAP did not say how many fetched pages its passive scanner had left, so the scan is not taken as whole." in seven, seven
+        assert seven.count("Not scanned whole: ") == 3, seven
 
 
 # A browse whose record says it stopped before its last step, does not say how far it got, or ended with requests still open
