@@ -905,14 +905,15 @@ def test_a_long_token_is_never_kept_in_part_in_any_field_of_a_page(crawl, capsys
 
 def test_the_crawler_cuts_a_token_as_the_parser_does(crawler):
     # The image holds no copy of parse.py, so the crawler has the shapes and the cut once more, held equal here.
-    bounded = {form: pattern for form, pattern in parse.SHAPES.items() if form != "private_key"}
+    bounded = {form: pattern for form, pattern in parse.SCRUBBED.items() if form != "private_key"}
     assert {form: (shape.pattern, starts and starts.pattern) for form, (shape, starts) in crawler.TOKENS.items()} == {
-        form: (pattern.pattern, parse.SHAPE_STARTS[form].pattern if form in parse.SHAPE_STARTS else None) for form, pattern in bounded.items()}
+        form: (pattern.pattern, parse.SCRUBBED_STARTS[form].pattern if form in parse.SCRUBBED_STARTS else None) for form, pattern in bounded.items()}
     for token in ("eyJ" + "a" * 40 + ".eyJ" + "b" * 90 + "." + "c" * 43, "AKIA" + "Q" * 16, "gh" + "p_" + "d" * 36, "github" + "_pat_" + "e" * 60,
                   "gh" + "s_1234567_ey" + "f" * 34 + ".ey" + "g" * 90 + "." + "h" * 43, "xox" + "b-" + "1" * 30):
         for before in range(120, 260):
-            text = "w" * before + "/" + token + "/ey-" + "z" * 300
-            assert crawler.cut(text, 256) == parse.cut(text, 256)
+            for edge in ("/", "%20"):
+                text = "w" * before + edge + token + "/ey-" + "z" * 300
+                assert crawler.cut(text, 256) == parse.cut(text, 256)
     for before in range(180, 260):
         text = "w" * before + "/" + ".".join("ey" + c * 20 for c in "abcdef")
         assert crawler.cut(text, 256) == parse.cut(text, 256)

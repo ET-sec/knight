@@ -677,9 +677,11 @@ def test_a_cut_never_leaves_the_first_part_of_a_token(name):
         assert loot.detect(kept) if whole else token[:5] not in kept
     # A text that is one long token and nothing else keeps nothing; a text without one is cut where it always was.
     assert parse.clean("eyJ" + "a" * 200 + ".eyJ" + "b" * 200 + "." + "c" * 43) is None
-    # Four parts in a row read as two tokens: the cut before the second would leave the first one's head.
+    # Four parts in a row are one run: a cut before its second part would leave the head of the first.
     head = "eyJ" + "a" * 20
     assert parse.clean("w" * 150 + " " + head + ".eyJ" + "b" * 20 + ".eyJ" + "c" * 20 + "." + "d" * 90) == "w" * 150 + " "
+    # Behind an escape too, as an address holds one: failed before, the cut saw no token there and left its start.
+    assert parse.clean("/a?q=" + "w" * 200 + "%20" + token * (len(token) > 60) + " end") == ("/a?q=" + "w" * 200 + "%20" + " end" * (len(token) <= 60))
     for plain in ("eyebrow " * 60, "ey" + "e" * 400, "ghp_short " * 60, "AKIA " * 100):
         assert parse.clean(plain) == plain.strip()[:256]
 
@@ -7303,6 +7305,10 @@ def test_the_six_shapes_are_one_table_in_parse_that_loot_reads_and_parse_imports
         assert pattern.pattern not in source, kind
         assert loot.DETECTORS[n](f"seen: {samples[kind]} ;") == [(kind, samples[kind])], kind
     assert len(loot.DETECTORS) == 9
+    # What the scrub reads is the same six by wider edges: each finds its sample, and the search is the pattern's own from its first
+    # beginning (test_loot holds them find by find).
+    assert tuple(parse.SCRUBBED) == tuple(parse.SHAPES) and set(parse.SCRUBBED_STARTS) == set(parse.SHAPE_STARTS)
+    assert all(parse.SCRUBBED[kind].search(f"seen: {sample} ;")[0] == sample for kind, sample in samples.items())
     # parse imports no loot, so the parser child holds the table without the loot store.
     tree = ast.parse(Path(parse.__file__).read_text(encoding="utf-8"))
     named = [alias.name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names]

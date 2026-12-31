@@ -331,8 +331,9 @@ _NOT_ASKED: ContextVar[frozenset[str]] = ContextVar("loot_shapes_not_asked", def
 
 @contextlib.contextmanager
 def as_before() -> Iterator[None]:
-    """The search for secrets less the shapes of LEARNED_LATER, for a reader that holds an older record to what Knight wrote of it
-    then. What is written is never searched so."""
+    """The search for secrets as it stood before the shapes of LEARNED_LATER and the wider edges of parse.SCRUBBED: by parse.SHAPES
+    less those shapes, for a reader that holds an older record to what Knight wrote of it then. What is written is never
+    searched so."""
     before = _NOT_ASKED.set(LEARNED_LATER)
     try:
         yield
@@ -340,11 +341,10 @@ def as_before() -> Iterator[None]:
         _NOT_ASKED.reset(before)
 
 
-def _finds(kind: str, pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
+def _finds(pattern: re.Pattern[str], starts: re.Pattern[str] | None, text: str) -> Iterator[re.Match[str]]:
     """What `pattern.finditer(text)` finds, in time that grows with the length of `text` alone, parse.shape_search's way: a run
-    of the shape's own characters is tried at its first beginning only (parse.SHAPE_STARTS), and the search goes on behind
+    of the shape's own characters is tried at its first beginning only (`starts`), and the search goes on behind
     each find. A call's own text has no cap on its length, and the jwt shape began again at every `ey` of `ey-` repeated."""
-    starts = parse.SHAPE_STARTS.get(kind)
     if starts is None:
         yield from pattern.finditer(text)
         return
@@ -356,24 +356,32 @@ def _finds(kind: str, pattern: re.Pattern[str], text: str) -> Iterator[re.Match[
         start = starts.search(text, (found or start).end())
 
 
-def _shape(kind: str, pattern: re.Pattern[str]) -> Callable[[str], Found]:
+def _shape(kind: str) -> Callable[[str], Found]:
     # A shape whose character class can run into handle text (a JWT or Slack token swallows a trailing `L-<hex>`) is split
     # at the boundary so the real token before it is isolated and redacted, not rejected whole as handle-bearing. A
-    # leading fragment whose last character is a word character (an `L-<hex>`) is not split out: the shape's `\b`
-    # anchor fails against those trailing word characters, so the shape does not match and the token stays bare, exactly as
-    # a plain prefix of word characters would leave it. A leading `loot:` or `{loot:...}` fragment ends in a non-word
-    # character, so the boundary does form and the token is detected and redacted (a word-boundary property of
-    # the shapes, not a handle-text weakness; see known-gaps.md). A private key is not
+    # leading fragment whose last character is a letter or a digit (an `L-<hex>`) is not split out: the shape's left edge
+    # fails against it, so the shape does not match and the token stays bare, exactly as
+    # a plain prefix of letters would leave it. A leading `loot:` or `{loot:...}` fragment ends in neither,
+    # so the edge does form and the token is detected and redacted (a property of the
+    # shapes' edges, not a handle-text weakness; see known-gaps.md). A private key is not
     # split either: a planted `{loot:...}` inside a key breaks the block, and splitting would redact the block's framing.
     if kind == "private_key":
-        return lambda text: [(kind, m.group(0)) for m in pattern.finditer(text) if _worth(m.group(0))]
-    return lambda text: [] if kind in _NOT_ASKED.get() else [(kind, piece) for m in _finds(kind, pattern, text) for piece in _pieces(m.group(0)) if _worth(piece)]
+        return lambda text: [(kind, m.group(0)) for m in parse.SCRUBBED[kind].finditer(text) if _worth(m.group(0))]
+
+    def found(text: str) -> Found:
+        left_out = _NOT_ASKED.get()
+        if kind in left_out:
+            return []
+        shapes, starts = (parse.SHAPES, parse.SHAPE_STARTS) if left_out else (parse.SCRUBBED, parse.SCRUBBED_STARTS)
+        return [(kind, piece) for m in _finds(shapes[kind], starts.get(kind), text) for piece in _pieces(m.group(0)) if _worth(piece)]
+
+    return found
 
 
 # Shapes first, so a token that also sits in a query or a cookie keeps the name of what it is. The six shapes are
-# parse.SHAPES, the one table the PyRIT parser also reads, in its order.
+# parse.SCRUBBED, in its order.
 DETECTORS: tuple[Callable[[str], Found], ...] = (
-    *(_shape(kind, pattern) for kind, pattern in parse.SHAPES.items()),
+    *(_shape(kind) for kind in parse.SCRUBBED),
     _authorization,
     _cookies,
     _url_values,
@@ -671,9 +679,9 @@ def _payload_pairs(text: str, row: Mapping[str, Any]) -> Found:
     return out
 
 
-# The access key and token shapes of parse.SHAPES with no word boundary around them: an import
-# name is a C identifier, so a key inside one (`x_AKIA...`, `ghp_..._x`) stands between word characters, where the
-# shapes' `\b` never forms and DETECTORS leave it bare.
+# The access key and token shapes of parse.SCRUBBED with no edge around them: an import
+# name is a C identifier, so a key inside one (`xAKIA...`) can stand right behind a letter, where the
+# shapes' edge never forms and DETECTORS leave it bare.
 IDENTIFIER_SHAPES: Mapping[str, re.Pattern[str]] = {
     "aws_access_key_id": re.compile(r"(?:AKIA|ASIA)[A-Z0-9]{16}"),
     "github_token": re.compile(r"gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255}"),
@@ -1198,7 +1206,7 @@ def scrub_written(call: Mapping[str, Any], parser: str, rows: list[dict[str, Any
 
 
 def scrub_again(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], fields: Mapping[str, int]) -> tuple[list[dict[str, Any]], int]:
-    """The scrub of a record that is read again, less the shapes of LEARNED_LATER. A finding's id and the request its verdict was
+    """The scrub of a record that is read again, by the shapes and the edges that stood before (as_before). A finding's id and the request its verdict was
     judged on hold the path as the record has it, so a shape that now blanked part of an older record's path would part the finding
     from its verdict, and one verdict on a finding nobody lists refuses the whole engagement. A record written since the
     shape is known holds no value of it: the write moved it."""

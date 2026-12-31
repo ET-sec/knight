@@ -62,7 +62,7 @@
   "web/replay/race": "sha256:d1342a0c15a5e829e08611e0e7d6c88718a0fde41a29cd0a9c08e9a904c94d69",
   "web/replay/request": "sha256:cfb590958575a616de5c73f04d4de0cf2d05efd4c0d2b18074563ab03935944d",
   "web/replay/send": "sha256:5965f524d09fb83171ea76f5a7fb8ac0529cb147e6e81f65784adb63dcb0bacb",
-  "web/scrapling/fetch": "sha256:f90156ab897178d76af079fc9a607f96740d4d10143a0907729d1368446661e2",
+  "web/scrapling/fetch": "sha256:9b1fa28b67a75f3032699d9f55b185376b5a337f3a204236299e41d0b6db557a",
   "web/signin/account": "sha256:5792ff8af3bd9c16114e1cb9d5ce9cd5d79fd79de43233a863266897826cd590",
   "web/signin/seed": "sha256:92b86a91656a0fb79d07c723c765a8805bd2a15b2f9394bf3cc4dd4d5ce91cd4",
   "web/signin/swap": "sha256:29be41cf82a788240c67b4961039c29a11cac171faefdbcefaaf25cc4f5c9df8",

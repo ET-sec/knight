@@ -74,7 +74,7 @@ def cut(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     end = limit
-    for shape, starts in ((SHAPES[form], SHAPE_STARTS.get(form)) for form in SHAPES if form != "private_key"):
+    for shape, starts in ((SCRUBBED[form], SCRUBBED_STARTS.get(form)) for form in SCRUBBED if form != "private_key"):
         # A token of a shape with no `starts` is at most 266 characters long, so no more of the text is read for it. For
         # the others each run of the shape's own characters is read once, from its first beginning (shape_search).
         for run in (starts or shape).finditer(text, 0, len(text) if starts else limit + 300):
@@ -84,7 +84,7 @@ def cut(text: str, limit: int) -> str:
             if token and token.end() > limit:
                 end = min(end, run.start())
                 break
-    # A token that ended before the limit can go on past the new end: four parts in a row read as two tokens.
+    # A token that ended before the limit can go on past the new end, where one of another shape begins inside it.
     return text[:end] if end == limit else cut(text[:limit], end)
 
 
@@ -5724,8 +5724,8 @@ def confirm_check(records: list[dict[str, Any]], op: Any) -> None:
 
 
 # --- The six shapes of a secret's value ----------------------------------------------------------
-# One table, in the order loot.DETECTORS runs them: loot's scrub builds its six shape detectors from it, and the PyRIT
-# parser runs the one a second tier call's form names, through shape_search. parse imports no loot, so the sandboxed
+# One table, in the order loot.DETECTORS runs them: the PyRIT parser runs the one a second tier call's form names, through
+# shape_search, and loot reads a record that is read again by it (loot.as_before). What is written is searched by SCRUBBED below. parse imports no loot, so the sandboxed
 # parser child holds the table without the loot store. Every key but private_key and github_app_token is a form of
 # scope.OBTAIN_FORMS (PYRIT_OBTAIN_FORMS). github_app_token is the longer form of a GitHub App's installation token, which GitHub moves
 # to since April 2026: ghs_, the App's id, an underscore and a JSON Web Token, about 520 characters. github_token wants letters and
@@ -5748,6 +5748,32 @@ SHAPE_STARTS: Mapping[str, re.Pattern[str]] = MappingProxyType({
     "jwt": re.compile(r"\bey[A-Za-z0-9_-]*"),
     "github_app_token": re.compile(r"\bghs_[A-Za-z0-9_-]*"),
     "slack_token": re.compile(r"\bxox[abeprs]-[A-Za-z0-9-]*"),
+})
+
+# The same six shapes by the edges the scrub and the cut read, which find every value of SHAPES and three things more. A value right
+# behind an escape: a parser keeps a URL as the target wrote it, so `Bearer%20` stands before a token there, and the 0 is a
+# word's character; a JSON text writes a line break as a backslash and an n, and nmap a space as \x20. A value behind an underscore.
+# And a value's own end: its last hyphen, which a word boundary left behind, and each further dotted part of a run, as an encrypted
+# token has five and a target can write a made-up head before a real token. The report's leak rule reads its left edge so too
+# (report._leak_edge). A JSON Web Token (JWT) is found behind an escape or an underscore only by eyJ, how its header always
+# begins, since a script's name can hold `_ey`; the one behind ghs_, an App's id and an underscore is a part of github_app_token's
+# value and no second one.
+_ESCAPED = r"(?<=%[0-9A-Fa-f]{2})|(?<=\\[bfnrt\"/])|(?<=\\x[0-9A-Fa-f]{2})|(?<=\\u[0-9A-Fa-f]{4})|(?<=\\U[0-9A-Fa-f]{8})"
+_EDGE = rf"(?:(?<![A-Za-z0-9])|{_ESCAPED})"
+_NOT_IN_GITHUBS = "".join(rf"(?<!ghs_[0-9]{{{n}}}_)" for n in range(1, 13))
+_JWT_EDGE = rf"(?:(?<![A-Za-z0-9_])|(?:{_ESCAPED}|(?<=_){_NOT_IN_GITHUBS})(?=eyJ))"
+SCRUBBED: Mapping[str, re.Pattern[str]] = MappingProxyType({
+    "private_key": SHAPES["private_key"],
+    "jwt": re.compile(_JWT_EDGE + r"ey[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{10,}){2,}"),
+    "aws_access_key_id": re.compile(_EDGE + r"(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])"),
+    "github_token": re.compile(_EDGE + r"(?:gh[pousr]_[A-Za-z0-9]{36,255}(?![A-Za-z0-9])|github_pat_[A-Za-z0-9_]{22,255}(?![A-Za-z0-9_]))"),
+    "github_app_token": re.compile(_EDGE + r"ghs_[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{10,}){2,}"),
+    "slack_token": re.compile(_EDGE + r"xox[abeprs]-[A-Za-z0-9-]{10,}"),
+})
+SCRUBBED_STARTS: Mapping[str, re.Pattern[str]] = MappingProxyType({
+    "jwt": re.compile(_JWT_EDGE + r"ey[A-Za-z0-9_-]*"),
+    "github_app_token": re.compile(_EDGE + r"ghs_[A-Za-z0-9_-]*"),
+    "slack_token": re.compile(_EDGE + r"xox[abeprs]-[A-Za-z0-9-]*"),
 })
 
 

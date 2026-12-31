@@ -19,6 +19,7 @@ import pytest
 
 import sealed
 from knight import evidence, findings, graph, keystore, loot, parse, parsers, records
+from knight import report as knight_report
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "tests" / "fixtures" / "zap" / "juice-shop-baseline.json"
@@ -1169,11 +1170,12 @@ def test_scrub_does_not_crash_when_a_resolution_pass_exposes_an_unnamed_shape(ta
     trailing byte, or two adjacent JWTs cross-matched into one longer token); `full` has no handle for the longer value
     and raised an uncaught KeyError (not a LootError) after the tool ran. When a pass detects any value the batch has not
     named, the fallback now returns and lets the outer round name and redact the whole value, as the base did. Each case
-    redacts to the same clean shape, no bare JWT and no cut tail. Fails first on the base (the scrub raises KeyError)."""
+    redacts to the same clean shape, no bare JWT and no cut tail; two JWTs with nothing between them are one run of dotted parts and
+    leave as one value. Fails first on the base (the scrub raises KeyError)."""
     at = chr(64)
     row = {"url": f"http://u:PPPPPPPP{at}host{_JWT}{tail}/x", "payload": f"a=PPPPPPPP{at}host; b={_JWT}; c={tail}", "place": "Cookie"}
     (out,), count = loot.scrub(ENGAGEMENT, "ke1", "sqlmap", [dict(row)], loot.FIELDS["sqlmap_json_v1"])
-    expect = r"http://u:\{loot:cookie:L-[0-9a-f]{12}\}" + (r"\{loot:jwt:L-[0-9a-f]{12}\}" if tail != _JWT2 else r"\{loot:jwt:L-[0-9a-f]{12}\}\{loot:jwt:L-[0-9a-f]{12}\}") + r"/x"
+    expect = r"http://u:\{loot:cookie:L-[0-9a-f]{12}\}\{loot:jwt:L-[0-9a-f]{12}\}/x"
     assert count == c and re.fullmatch(expect, out["url"]), (count, out["url"])
     (out2,), c2 = loot.scrub(ENGAGEMENT, "ke2", "sqlmap", [dict(out)], loot.FIELDS["sqlmap_json_v1"])
     assert out2 == out and c2 == 0, (out, out2, c2)
@@ -2366,15 +2368,62 @@ def test_a_record_read_again_is_scrubbed_by_the_shapes_it_was_written_under_and_
     # A record of today reads as it was written: nothing is left for the second scrub to find.
     assert loot.scrub_again(ENGAGEMENT, "r1", "zap", [written], fields) == ([written], 0)
     assert loot.LEARNED_LATER <= set(parse.SHAPES)
+    # The wider edges are no shape of their own, and an older record is read without them too, or its finding would get another id.
+    for text in (f"/a?next=%20{JWT}", f"/a/t_{AWS_KEY}", f"/a/{JWT}-"):
+        with loot.as_before():
+            before = loot.detect(text)
+        assert before == [("jwt", JWT)] * text.endswith("-")
+        assert loot.detect(text) != before
+
+
+KEYS = {"jwt": JWT, "aws_access_key_id": AWS_KEY, "github_token": GITHUB_TOKEN, "github_app_token": GITHUB_APP_TOKEN, "slack_token": SLACK_TOKEN}
+
+
+# Failed before in each case: the shapes began at a word boundary, and the last character of an escape is a word's own, so a token in
+# an address as the target wrote it, `Bearer%20` before it, stood in the record. The report's leak rule found it there.
+@pytest.mark.parametrize("before", ["%20", "%3D", "%2F", "%22", "%0a", "\\n", "\\t", "\\x20", "\\u003d", "\\U0001f511", "t_", "_", "v2_", "id_1_", "\u00e9"])
+@pytest.mark.parametrize("kind", KEYS)
+def test_a_key_behind_an_escape_or_an_underscore_leaves_the_record(kind, before):
+    key = KEYS[kind]
+    text, count = scrubbed(f"q={before}{key} and more")
+    assert (text, count) == (f"q={before}{{loot:{kind}:{loot.handle(ENGAGEMENT, kind, key)}}} and more", 1)
+    assert loot.detect(before + key) == [(kind, key)]
+    assert knight_report._leak_kinds(f"q={before}{key} and more") and not knight_report._leak_kinds(text)
+    if before.startswith("%"):
+        # And in an alert's path, which a finding's id is made of.
+        assert loot.scrub(ENGAGEMENT, "r1", "zap", [{"path": f"/a?next={before}{key}"}], {"path": parse.MAX_URL}) == ([{"path": f"/a?next={before}{{loot:{kind}}}"}], 1)
+
+
+# Failed before: the word boundary at the end gave a value's last hyphen back, so it stayed in the record.
+@pytest.mark.parametrize("kind", ["jwt", "github_app_token", "slack_token"])
+def test_a_keys_own_last_hyphen_leaves_the_record_with_it(kind):
+    key = KEYS[kind] + "-"
+    assert loot.detect(f"/hooks/{key}/x") == [(kind, key)]
+    assert scrubbed(f"seen {key} here") == (f"seen {{loot:{kind}:{loot.handle(ENGAGEMENT, kind, key)}}} here", 1)
+
+
+# Failed before: three parts were read and the rest stood, the last two of an encrypted token's five, or a real token's own behind a made-up
+# head. The head and the token are one run of dotted parts, and all of it leaves.
+@pytest.mark.parametrize("text", [f"/a/{JWT}.{'D' * 16}.{'E' * 22}", f"/a/t_eyJ{'x' * 10}.{'y' * 10}.{JWT}"])
+def test_every_dotted_part_of_a_token_leaves_the_record(text):
+    out, count = scrubbed(text)
+    assert count == 1 and re.fullmatch(r"/a/(t_)?\{loot:jwt:L-[0-9a-f]{12}\}", out), out
+
+
+def test_no_word_reads_as_a_key_for_the_wider_edges():
+    # A letter or a digit right before a key's prefix still makes it a part of a word, and a script's name can hold `_ey`.
+    for text in (*("x" + key for key in KEYS.values() if key != GITHUB_APP_TOKEN), "/js/my_eyeglass_catalog.component-lazy.1234567890ab.js",
+                 "%20eyeglass_catalog.component-lazy.1234567890ab", AWS_KEY + "7", GITHUB_TOKEN[:20]):
+        assert loot.detect(text) == [], text
 
 
 # What the search finds is what each shape's own search finds, find by find: held before and after.
 def test_each_shape_finds_every_value_its_own_search_finds_in_any_text_of_their_pieces():
-    pieces = ["ey", "ey", JWT, SLACK_TOKEN, "xoxb-", "xoxa-", "-", "_", ".", ".", "..", " ", chr(0xE9), "A", "A" * 10, "0123456789", AWS_KEY, GITHUB_TOKEN, GITHUB_APP_TOKEN, "ghs_", PRIVATE_KEY, "\n"]
-    pick, seen = random.Random(2690), dict.fromkeys(parse.SHAPES, 0)
+    pieces = ["ey", "ey", JWT, SLACK_TOKEN, "xoxb-", "xoxa-", "-", "_", ".", ".", "..", " ", chr(0xE9), "A", "A" * 10, "0123456789", AWS_KEY, GITHUB_TOKEN, GITHUB_APP_TOKEN, "ghs_", PRIVATE_KEY, "\n", "%20", "\\n"]
+    pick, seen = random.Random(2690), dict.fromkeys(parse.SCRUBBED, 0)
     for _ in range(4000):
         text = "".join(pick.choices(pieces, k=pick.randrange(1, 40)))
-        for detector, (kind, pattern) in zip(loot.DETECTORS, parse.SHAPES.items(), strict=False):
+        for detector, (kind, pattern) in zip(loot.DETECTORS, parse.SCRUBBED.items(), strict=False):
             wanted = [m.group(0) for m in pattern.finditer(text)]
             assert detector(text) == [(kind, value) for value in wanted if len(value) >= loot.MIN_LENGTH], (kind, text)
             seen[kind] += len(wanted) > 1

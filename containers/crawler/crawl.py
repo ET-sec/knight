@@ -128,13 +128,17 @@ URL_SAFE = "!#$%&'()*+,/:;=?@[]~|"
 UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 
 
-# The shapes of a token and where a run of each begins: `SHAPES` and `SHAPE_STARTS` of parse.py, which this image does not hold.
+# The shapes of a token and where a run of each begins: `SCRUBBED` and `SCRUBBED_STARTS` of parse.py, which this image does not hold.
+_ESCAPED = r"(?<=%[0-9A-Fa-f]{2})|(?<=\\[bfnrt\"/])|(?<=\\x[0-9A-Fa-f]{2})|(?<=\\u[0-9A-Fa-f]{4})|(?<=\\U[0-9A-Fa-f]{8})"
+_EDGE = rf"(?:(?<![A-Za-z0-9])|{_ESCAPED})"
+_NOT_IN_GITHUBS = "".join(rf"(?<!ghs_[0-9]{{{n}}}_)" for n in range(1, 13))
+_JWT_EDGE = rf"(?:(?<![A-Za-z0-9_])|(?:{_ESCAPED}|(?<=_){_NOT_IN_GITHUBS})(?=eyJ))"
 TOKENS = {
-    "jwt": (re.compile(r"\bey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), re.compile(r"\bey[A-Za-z0-9_-]*")),
-    "aws_access_key_id": (re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"), None),
-    "github_token": (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b"), None),
-    "github_app_token": (re.compile(r"\bghs_[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), re.compile(r"\bghs_[A-Za-z0-9_-]*")),
-    "slack_token": (re.compile(r"\bxox[abeprs]-[A-Za-z0-9-]{10,}\b"), re.compile(r"\bxox[abeprs]-[A-Za-z0-9-]*")),
+    "jwt": (re.compile(_JWT_EDGE + r"ey[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{10,}){2,}"), re.compile(_JWT_EDGE + r"ey[A-Za-z0-9_-]*")),
+    "aws_access_key_id": (re.compile(_EDGE + r"(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])"), None),
+    "github_token": (re.compile(_EDGE + r"(?:gh[pousr]_[A-Za-z0-9]{36,255}(?![A-Za-z0-9])|github_pat_[A-Za-z0-9_]{22,255}(?![A-Za-z0-9_]))"), None),
+    "github_app_token": (re.compile(_EDGE + r"ghs_[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{10,}){2,}"), re.compile(_EDGE + r"ghs_[A-Za-z0-9_-]*")),
+    "slack_token": (re.compile(_EDGE + r"xox[abeprs]-[A-Za-z0-9-]{10,}"), re.compile(_EDGE + r"xox[abeprs]-[A-Za-z0-9-]*")),
 }
 
 
@@ -155,7 +159,7 @@ def cut(text: str, limit: int) -> str:
             if token and token.end() > limit:
                 end = min(end, run.start())
                 break
-    # A token that ended before the limit can go on past the new end: four parts in a row read as two tokens.
+    # A token that ended before the limit can go on past the new end, where one of another shape begins inside it.
     return text[:end] if end == limit else cut(text[:limit], end)
 
 
