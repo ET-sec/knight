@@ -262,6 +262,8 @@ def test_a_new_question_moves_the_hash_the_scope_signs(entries, monkeypatch):
     old signature, and neither the signer nor the gate noticed."""
     signs = signed([{"service": "ct", "row_sha256": services.row_sha256(ROW, services.asked_by("ct", tools.catalog()))}])
     assert services.may_hear_problem(signs) is None and "run by Example Certificates" in services.summary_parts(signs)[0]
+    # The signer is told that questions go with the name, and where to read them.
+    assert services.summary_parts(signs)[0].endswith(", and is asked 1 form of question, which knight osint services ct shows word for word")
     forms = {n: ["/q?d={domain}"] for n in ("ct", "old", "young")}
     for changed in ({"finder": program(TABLE, forms={**forms, "ct": ["/q?d={domain}", "/people?d={domain}"]})}, {"finder": program(TABLE, asks={n: n + "x" for n in TABLE})},
                     {"finder": program(TABLE), "second": program(TABLE)}):
@@ -411,12 +413,19 @@ def test_the_command_shows_each_row_with_the_hash_to_sign(entries, capsys):
     assert cli.main(["osint", "services", "ct"]) == 0
     out = capsys.readouterr().out
     asked = {"finder": {"asks": "ct", "forms": ["/q?d={domain}"], "subject_kinds": ["domain"]}}
-    assert services.asked_by("ct", tools.catalog()) == asked and "  finder asks: '/q?d={domain}'\n" in out
+    assert services.asked_by("ct", tools.catalog()) == asked and "  finder calls it 'ct' and asks about: domain\n  finder asks: '/q?d={domain}'\n" in out
     assert f"row_sha256: {services.row_sha256(ROW, asked)}" in out and "asked by finder, at most 5 times in 60 seconds" in out and "run by Example Certificates" in out and "old" not in out
     assert cli.main(["osint", "services"]) == 0
     out = capsys.readouterr().out
     assert all(name in out for name in TABLE) and "never: it serves leaked data" in out and out.count("row_sha256: ") == 3
     assert cli.main(["osint", "services", "nobody"]) == 2
+
+
+def test_the_command_says_what_the_open_words_of_a_name_lookup_stand_for():
+    assert services.LOOKUP_WORDS in services.lines("google-dns") and services.LOOKUP_WORDS not in services.lines("crtsh")
+    from knight import dnsnames
+
+    assert all(form.split("=")[1] in services.LOOKUP_WORDS for form in dnsnames.FORMS)
 
 
 def test_the_gate_reads_the_rows_from_the_catalogs_tools_and_from_no_place_of_their_own():

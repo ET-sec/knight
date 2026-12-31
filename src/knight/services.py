@@ -54,6 +54,10 @@ NOT_KNOWN = "not known"
 TEXT = re.compile(r"(?!.*;( |$))[ -%'-;=?-~]{1,300}")
 
 
+# What the open words of a name lookup's questions stand for (dnsnames.questions fills them), for whoever reads them.
+LOOKUP_WORDS = "  there {a} and {aaaa} ask for the name's IPv4 and IPv6 addresses, {below_a} and {below_aaaa} for those of a made up name below it"
+
+
 class ServiceError(Exception):
     """The programs' services cannot be read."""
 
@@ -309,11 +313,13 @@ def summary_parts(scope: dict[str, Any], root: Path | None = None) -> list[str]:
             parts.append(f"a program may ask {quoted(str(name))}, which no program of this Knight can ask, so the gate refuses it")
         elif row["listed"] != MAY:
             parts.append(f"a program may ask {quoted(str(name))}, which no scope may list, so the gate refuses it: {row['why']}")
-        elif not isinstance(entry, dict) or entry.get("row_sha256") != row_sha256(row, asked_by(str(name), known)):
+        elif not isinstance(entry, dict) or entry.get("row_sha256") != row_sha256(row, asked := asked_by(str(name), known)):
             # Printed of a scope nobody signed too (knight authorize record), so the words of a row stand beside its own hash alone.
             parts.append(f"a program may ask {quoted(str(name))}, by the hash of another row or other questions than this Knight holds for it, so the gate refuses it")
         else:
-            parts.append(f"a program may ask {quoted(str(name))}, {described(row)}")
+            count = sum(len(held["forms"] or []) for held in asked.values())
+            shown = f", and is asked {count} form{'s' if count > 1 else ''} of question, which knight osint services {name} shows word for word" if count else ""
+            parts.append(f"a program may ask {quoted(str(name))}, {described(row)}{shown}")
     sources = lane.get("sources")
     own = ", ".join(quoted(str(s)) for s in sources) if isinstance(sources, list) and sources else "nobody"
     return [*(parts or ["no program may ask any outside service"]),
@@ -343,7 +349,9 @@ def lines(name: str | None = None, root: Path | None = None) -> list[str]:
             continue
         asked = asked_by(service, known)
         out += [f"{service}: {described(row)}", f"  asked by {', '.join(asked)}, at most {row['rate']['requests']} times in {row['rate']['per_seconds']} seconds",
+                *(f"  {program} calls it {quoted(str(held['asks']))} and asks about: {', '.join(held['subject_kinds'] or [])}" for program, held in asked.items()),
                 *(f"  {program} asks: {quoted(form)}" for program, held in asked.items() for form in held["forms"] or []),
+                *([LOOKUP_WORDS] if any(held["forms"] == dnsnames.FORMS for held in asked.values()) else []),
                 f"  row_sha256: {row_sha256(row, asked)}"]
     if not out:
         raise ServiceError(f"{quoted(name or '')} is no service a program of the catalog can ask; knight osint services lists them all")
