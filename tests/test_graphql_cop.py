@@ -187,13 +187,15 @@ def test_an_error_of_the_services_own_is_its_answer(ask, site, monkeypatch, caps
     assert (said["checks"][2]["result"], said["checks"][2]["status"]) == ("not_found", status)
 
 
-@pytest.mark.parametrize("answer, ended, words", [((200, {}, b"<html>"), 0, "no GraphQL service answered"), ((404, {}, b"{}"), 0, "no GraphQL service answered"),
-                                                  ((None, {}, b""), 3, "nothing came back whole")], ids=["html", "404", "nothing"])
+@pytest.mark.parametrize("answer, ended, words", [((200, {}, b"<html>"), 0, "no GraphQL service answered"), ((404, {}, b"{}"), 0, "no GraphQL service answered at this path (status 404)"),
+                                                  ((429, {}, b"slow down"), 0, "status 429, which says nothing of a GraphQL service"),
+                                                  ((302, {}, b""), 0, "status 302, which says nothing of a GraphQL service"),
+                                                  ((None, {}, b""), 3, "nothing came back whole")], ids=["html", "404", "429", "302", "nothing"])
 def test_a_target_with_no_graphql_service_is_asked_once_and_the_output_says_so(ask, site, monkeypatch, capsys, answer, ended, words):
     # A call that ended in 0 is a finished one, whose output knight output shows; a target that gave nothing at all fails it.
     site.answers[1] = answer
     code, said, _, called = called_with(ask, site, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == ended and words in said["said"] and called == [] and len(site.seen) == 1
+    assert code == ended and words in said["said"] and called == [] and len(site.seen) == 1 and said["first_status"] == answer[0]
     assert (said["graphql_before"], said["graphql_after"], said["checks"]) == (False, None, [])
 
 
