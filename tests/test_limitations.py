@@ -3801,7 +3801,7 @@ def test_known_gaps_says_zeeks_image_is_taken_by_its_digest_and_that_nobody_sign
 
     gap, effect, closed = _row_with(_gap_rows(), "Zeek's image is taken by its digest, since Zeek signs none")
     for named in ("`containers/zeek/tool.lock`", "`registry_digest`", "`ORDERED`", "by the maintainer's order of 2026-12-27", "takes that image and no other",
-                  "not who made it", "`registry-1.docker.io`", "`scripts/check_images_arch.py`", "`public.ecr.aws/zeek/zeek`", "was not read by Knight and is to be checked"):
+                  "four Debian packages", "`snapshot.debian.org`", "not who made it", "`registry-1.docker.io`", "`scripts/check_images_arch.py`", "`public.ecr.aws/zeek/zeek`", "was not read by Knight and is to be checked"):
         assert named in effect, named
     assert "build Zeek from its signed source" in closed
     [row] = [row for row in supply.trust_rows() if row.tool == "zeek"]

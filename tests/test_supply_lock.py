@@ -2812,6 +2812,63 @@ def test_a_lock_that_no_longer_matches_its_folders_pin_fails(repo, edit):
     assert len(found) == 1 and found[0].startswith(message), found
 
 
+# --- files beside an image pinned by digest -------------------------------------------------------------------------
+# Zeek's image holds four Debian packages with holes Debian has mended. The lock names each newer build with its address and
+# SHA-256, and the build fetches each by one ADD line Docker checks. Before, a lock of this kind could name the image alone.
+
+LIBC = "https://snapshot.debian.org/archive/debian-security/20261231T000000Z/pool/updates/main/g/glibc/libc6_2.41-12+deb13u6_amd64.deb"
+LIBC_SUM = "e9bb3497fa0def62266ef6300d07ce830ef52d52922352723417d3719ef87f0e"
+LIBC_ADD = f"ADD --checksum=sha256:{LIBC_SUM} {LIBC} /opt/knight/debs/libc6_2.41-12+deb13u6_amd64.deb\n"
+# What stands in the Dockerfile, what takes its place, and what the check says of it.
+BESIDE_ZEEK = {
+    "another sum": (LIBC_SUM, "0" * 64, f"ADD fetches {LIBC} with a SHA-256 no artifact of containers/zeek/tool.lock pins"),
+    "another day": (LIBC, LIBC.replace("20261231T", "20270101T"), "with a SHA-256 no artifact of containers/zeek/tool.lock pins for that address"),
+    "not fetched": (LIBC_ADD, "", "artifact libc6_2.41-12+deb13u6_amd64.deb is fetched by 0 ADD lines"),
+    "fetched twice": (LIBC_ADD, LIBC_ADD * 2, "artifact libc6_2.41-12+deb13u6_amd64.deb is fetched by 2 ADD lines"),
+    "no sum": (f"ADD --checksum=sha256:{LIBC_SUM} {LIBC}", f"ADD {LIBC}", "an ADD that is not one HTTPS file with --checksum=sha256"),
+    "a file the lock does not name": (LIBC_ADD, LIBC_ADD + f"ADD --checksum=sha256:{'1' * 64} https://snapshot.debian.org/y.deb /opt/knight/debs/y.deb\n",
+                                      "ADD fetches https://snapshot.debian.org/y.deb with a SHA-256 no artifact"),
+    "a step with the network": ('RUN --network=none ["/usr/bin/python3"', 'RUN ["/usr/bin/python3"', "a RUN without --network=none as its one flag"),
+    "another image": ("FROM zeek/zeek:9.0.2@sha256:3e411089", "FROM zeek/zeek:9.0.2@sha256:4e411089", "is not a base containers/zeek/Dockerfile builds from"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(BESIDE_ZEEK))
+def test_a_package_beside_zeeks_image_is_fetched_only_as_its_lock_says(repo, case):
+    old, new, said = BESIDE_ZEEK[case]
+    path = repo / "containers/zeek/Dockerfile"
+    text = path.read_text(encoding="utf-8")
+    assert text.count(old) == 1, old
+    path.write_text(text.replace(old, new), encoding="utf-8")
+    found = supply.lock_problems(repo)
+    assert found and all(p.startswith("containers/zeek/") for p in found) and any(said in p for p in found), found
+
+
+@pytest.mark.parametrize(("change", "said"), [
+    (lambda a: a[1:], "a tool pinned by an image digest names that image first among its artifacts"),
+    (lambda a: [a[1], a[0]], "a tool pinned by an image digest names that image first among its artifacts"),
+    (lambda a: [a[0], {**a[1], "sha256": "short"}], "sha256 must be 64 lower-case hexadecimal digits"),
+    (lambda a: [a[0], {k: v for k, v in a[1].items() if k != "sha256"}], "must hold exactly name, ref"),
+    (lambda a: [a[0], a[1], a[1]], "is listed twice")], ids=["no-image", "image-second", "bad-sum", "no-sum", "twice"])
+def test_zeeks_lock_holds_its_image_and_beside_it_only_files_with_a_sum(repo, change, said):
+    edit_lock(repo, "zeek", lambda e: e.update(artifacts=change(e["artifacts"])))
+    found = supply.lock_problems(repo)
+    assert len(found) == 1 and said in found[0], found
+
+
+def test_an_image_whose_lock_names_no_file_still_fetches_nothing_at_build(repo, monkeypatch):
+    # The older, stricter reading stands for a lock of the image alone: no ADD of an address at all, however it is checked.
+    edit_lock(repo, "zeek", lambda e: e.update(artifacts=e["artifacts"][:1]))
+    monkeypatch.setitem(supply.ORDERED, "zeek", supply.fingerprint(repo / "containers/zeek", lock(repo, "zeek")))
+    found = supply.lock_problems(repo)
+    assert len(found) == 8 and all(p.startswith("containers/zeek/Dockerfile: ADD fetches during the build (://)") for p in found), found
+
+
+@pytest.mark.parametrize("name, taken", [("a_1~deb13u1.deb", True), ("~a.deb", False), ("a/~b.deb", False), ("a b.deb", False)])
+def test_a_tilde_may_stand_inside_a_files_name_and_never_first(name, taken):
+    assert (supply.FILE_NAME.fullmatch(name) is not None) is taken
+
+
 def test_an_artifact_on_a_host_its_trust_row_does_not_name_fails(repo):
     def move(entry):
         entry["artifacts"][0]["url"] = entry["artifacts"][0]["url"].replace("https://nmap.org/", "https://mirror.example.com/")

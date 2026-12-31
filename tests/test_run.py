@@ -2096,7 +2096,7 @@ def test_the_zeek_profile_pins_password_capture_off():
     assert prof.data["build"] == "zeek" and script_at in argv
     lines = [line for line in supply_lines(ROOT / "containers/zeek" / "Dockerfile") if not line.startswith("#")]
     assert "COPY --chmod=0555 knight_rows.zeek harden.py /opt/knight/" in lines
-    assert f'RUN ["/usr/local/zeek/bin/zeek", "--parse-only", "{script_at}"]' in lines
+    assert f'RUN --network=none ["/usr/local/zeek/bin/zeek", "--parse-only", "{script_at}"]' in lines
     script = (ROOT / "containers/zeek" / "knight_rows.zeek").read_text(encoding="utf-8")
     assert re.findall(r"^redef (\w+)::default_capture_password = ([TF]);$", script, re.M) == [("FTP", "F"), ("HTTP", "F"), ("SOCKS", "F")]
     assert not re.search(r"capture_password\s*=\s*T", script)

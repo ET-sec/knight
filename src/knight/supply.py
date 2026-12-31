@@ -223,7 +223,15 @@ ORDERED: dict[str, str] = {
     "re-identify": ("41ff868f5328fc8e5237a9e1f4718590e0ee9180c1422b3e4948b7116ba4517c, "
                     "a9e4b9e165bde0163624e159c8c7a096e3d6f671371c70d008baac7ac1f04f0d, "
                     "packages:00d61e5ca275ffeb9f42cc1026288a7e3f1bc73430e2a474953d4c02f45cce7f"),
-    "zeek": "sha256:3e411089767bdcb3c5e6c07c1326d8bbad95a7a5515c7fc345ca48373ca66366",
+    "zeek": ("0637cf06d62cb22ef7b285b2e9b43a2ad6c27efcd6cc477e4b17115ded573031, "
+             "4974b72a1dbe563e3331c9072a670707773bd4c416cb06d3aad7c1962703e468, "
+             "4b4eaf64e5c5eccbbd561f30620f4e37e66b32de0cde5f90c7c44f5c2a42fc56, "
+             "7d13d05db22254e52543a80774e1218ac0acb1a8cb95a492090467d60263c489, "
+             "d31c57efd9f75dbc86732f016ef7fb244edd9d0908186aaeddc7b6fb9109ff99, "
+             "dd40c7d860e114b554160c0c2834b91dd2d8f01d0ed20c7c429621aee15dd3b0, "
+             "e9bb3497fa0def62266ef6300d07ce830ef52d52922352723417d3719ef87f0e, "
+             "ebcfd639bfc151e63d4826ea573aebc2a1cda2e0558b544fe712ea0fbd58ac30, "
+             "sha256:3e411089767bdcb3c5e6c07c1326d8bbad95a7a5515c7fc345ca48373ca66366"),
 }
 # rea's line was written anew on 2026-12-31 for ws 8.23.4 (NPM_OVERRULED), under the maintainer's general permission; the maintainer has not
 # looked at that fingerprint. So the consent screen says it beside the order (`_exempt_words`). The words go out once the maintainer has.
@@ -521,7 +529,8 @@ LOCK = "tool.lock"
 TIERS = ("repo", "latest")
 LOCK_KEYS = ("format", "tool", "version", "tier", "artifacts", "signer", "signature", "released", "folder")
 # What a lock's artifacts are, by the kind of its trust row: a file fetched by address (a tarball, a wheel), a Go
-# module checked against the Go checksum database, or an image pinned by digest.
+# module checked against the Go checksum database, or an image pinned by digest. Beside its image, and only there, a lock of
+# kind registry_digest may name files the image lacks (`_shape_of`), each held as a file of kind none is.
 FILE_KEYS = frozenset({"name", "url", "sha256", "size"})
 MODULE_KEYS = frozenset({"name", "path", "version", "h1"})
 IMAGE_KEYS = frozenset({"name", "ref"})
@@ -534,7 +543,8 @@ ARTIFACT_SHAPE = {"openpgp": "file", "openpgp_list": "file", "gosumdb": "module"
 # A build folder's name, as images.FOLDER reads it.
 FOLDER = re.compile(r"[a-z0-9_-]+")
 VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}")
-FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,199}")
+# A tilde may stand inside a name, as in a Debian package's version, and never first, where a shell reads it as a home folder.
+FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~+-]{0,199}")
 # An HTTPS address with a host name and a plain path: no port, user, query or fragment.
 URL = re.compile(rf"https://(?P<host>{HOST_NAME.pattern})/(?P<path>[A-Za-z0-9._~/+-]+)")
 MODULE_PATH = re.compile(r"[a-z0-9.-]+\.[a-z]+(?:/[A-Za-z0-9._~-]+)+")
@@ -687,7 +697,10 @@ def _lock_shape(entry: dict[str, Any]) -> list[str]:
     else:
         names: set[str] = set()
         for index, artifact in enumerate(artifacts):
-            found.extend(_artifact(index, artifact, ARTIFACT_SHAPE.get(kind or ""), names))
+            found.extend(_artifact(index, artifact, _shape_of(kind, artifact), names))
+        if kind == "registry_digest" and not (isinstance(artifacts[0], dict) and "ref" in artifacts[0]):
+            # By its place and its key, not by its name: a file may be called image, and scripts/check_repo.py reads the first one.
+            found.append("a tool pinned by an image digest names that image first among its artifacts")
     return found
 
 
@@ -699,6 +712,14 @@ def _date(text: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _shape_of(kind: str | None, artifact: object) -> str | None:
+    """What `artifact` must be in a lock whose signer is of `kind`: ARTIFACT_SHAPE's word, but a file where a lock of kind
+    registry_digest names one with a file's keys, all of them and no other."""
+    if kind == "registry_digest" and isinstance(artifact, dict) and frozenset(artifact) == FILE_KEYS:
+        return "file"
+    return ARTIFACT_SHAPE.get(kind or "")
 
 
 def _artifact(index: int, artifact: object, shape: str | None, names: set[str]) -> list[str]:
@@ -872,7 +893,7 @@ def pin_problems(path: packed.Tree, entry: dict[str, Any], row: TrustRow) -> lis
     artifacts, with no ADD fetching anything during the build; for gosumdb the module line of go.sum and go.mod, with one download from the
     Go module proxy alone, go.sum held unchanged across it, every other RUN sealed but a pinned Alpine package install
     (`_go_runs`), every base pinned by digest (`_digest_bases`) and nothing else fetched (`_fetches`); for registry_digest the
-    Dockerfile's base; for pypi_hash a hash requirements.txt pins for the same version; and for none, an upstream that
+    Dockerfile's base, and each file the lock names beside it as for none; for pypi_hash a hash requirements.txt pins for the same version; and for none, an upstream that
     signs nothing, an ADD line that fetches the artifact's url checked against its SHA-256 (`_checked_adds`), with no
     RUN that fetches (`_fetches`) and every base pinned by digest (`_digest_bases`). A folder whose kind pins
     no signer identity is held by its pins alone, so for registry_digest and pypi_hash every base the Dockerfile builds
@@ -910,7 +931,11 @@ def pin_problems(path: packed.Tree, entry: dict[str, Any], row: TrustRow) -> lis
         elif row.kind == "gosumdb":
             found.extend(_modules(path, shown, entry) + _go_runs(path) + _digest_bases(path) + _fetches(path, go=True))
         elif row.kind == "registry_digest":
-            found.extend(_bases(path, shown, entry) + _digest_bases(path) + _fetches(path))
+            # A lock that names files beside its image is held by kind none's rules for them, all of these: one checked ADD line a
+            # file, no step with the network. One that names the image alone fetches nothing at build.
+            beside = any("url" in a for a in entry["artifacts"])
+            found.extend(_bases(path, shown, entry) + _digest_bases(path) + _fetches(path, adds_checked=beside)
+                         + (_checked_adds(path, shown, entry) + _sealed_runs(path) if beside else []))
         elif row.kind == "pypi_hash":
             found.extend(_wheels(path, shown, entry) + _hashed_tree(path, row.hosts) + _digest_bases(path) + _fetches(path))
         elif row.kind == "npm_lock":
@@ -1118,6 +1143,8 @@ def _bases(path: packed.Tree, shown: str, entry: dict[str, Any]) -> list[str]:
              if (m := FROM_LINE.fullmatch(line))}
     found = []
     for a in entry["artifacts"]:
+        if "ref" not in a:
+            continue  # a file beside the image: `_checked_adds` holds it
         if a["ref"] not in bases:
             found.append(f"{shown}: artifact image {a['ref']} is not a base {layout.place(path.name)}/Dockerfile builds from")
         match = IMAGE_REF.fullmatch(a["ref"])
@@ -2714,7 +2741,7 @@ SECOND_SHOWN = "config/supply/" + SECOND_TABLE
 # The files of a tool's own folder that name its base image and its packages.
 PIN_FILES = ("Dockerfile", "requirements.txt", LOCK)
 # What the hash in the lock pins, for a row whose upstream signs nothing Knight checks.
-PINNED_BY_HASH = {"registry_digest": "the image digest", "pypi_hash": "each wheel's SHA-256",
+PINNED_BY_HASH = {"registry_digest": "the image digest, and the SHA-256 of any file the lock names beside it", "pypi_hash": "each wheel's SHA-256",
                   "npm_lock": "each package's SHA-512 and each other file's SHA-256", "none": "each file's SHA-256",
                   "sigstore": "each file's SHA-256"}
 

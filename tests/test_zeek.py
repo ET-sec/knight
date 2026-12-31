@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -118,7 +119,7 @@ def test_a_profile_that_sends_nothing_estimates_exactly_no_request(lane, tool):
 def test_the_image_is_zeeks_own_by_the_digest_its_lock_pins_with_the_script_and_the_wrapper(dockerfile):
     lines = dockerfile()
     lock = supply.read_lock("zeek", ROOT)
-    (artifact,) = lock["artifacts"]
+    artifact, *packages = lock["artifacts"]
     froms = [line.split(" ")[1] for line in lines if line.startswith("FROM ")]
     # The wrapper's Go builder is nmap's, digest for digest, so one bump moves both; the last stage is Zeek's own image.
     nmaps = [line.split(" ")[1] for line in supply._logical_lines((ROOT / "containers/nmap" / "Dockerfile").read_text(encoding="utf-8")) if line.startswith("FROM golang:")]
@@ -126,11 +127,104 @@ def test_the_image_is_zeeks_own_by_the_digest_its_lock_pins_with_the_script_and_
     final = lines[max(n for n, line in enumerate(lines) if line.startswith("FROM ")):]
     assert [line for line in final if line.startswith(("COPY ", "RUN "))] == [
         "COPY --chmod=0555 knight_rows.zeek harden.py /opt/knight/",
-        'RUN ["/usr/bin/python3", "-I", "-B", "/opt/knight/harden.py"]',
-        'RUN ["/usr/local/zeek/bin/zeek", "--parse-only", "/opt/knight/knight_rows.zeek"]',
+        'RUN --network=none ["/usr/bin/python3", "-I", "-B", "/opt/knight/harden.py"]',
+        'RUN --network=none ["/usr/local/zeek/bin/zeek", "--parse-only", "/opt/knight/knight_rows.zeek"]',
         "COPY --from=wrapper --chmod=0555 /out/knight-wrapper /usr/local/bin/knight-wrapper"]
     assert final[-2:] == ["USER 65534:65534", 'ENTRYPOINT ["/usr/local/zeek/bin/zeek"]']
-    assert not [line for line in lines if line.startswith("ADD ") or "http" in line]
+    # What the build fetches is the lock's Debian packages, each by its hash, and nothing else names an address.
+    adds = [f"ADD --checksum=sha256:{p['sha256']} {p['url']} /opt/knight/debs/{p['name']}" for p in packages]
+    assert len(adds) == 8 and [line for line in lines if line.startswith("ADD ") or "http" in line] == adds
+
+
+def test_the_lock_and_the_build_script_name_the_same_four_debian_packages_for_both_architectures():
+    """Failed before: the image kept its makers' builds of libc6, libc-bin, libssl3t64 and libdbus-1-3, each with a hole Debian had mended."""
+    harden, (_, *packages) = _harden(), supply.read_lock("zeek", ROOT)["artifacts"]
+    assert {p["name"] for p in packages} == {f"{name}_{version}_{arch}.deb" for name, version in harden.RAISED.items() for arch in ("amd64", "arm64")}
+    assert all(p["url"].startswith("https://snapshot.debian.org/archive/debian-security/2") for p in packages)
+    assert set(harden.UNNEEDED) == {"login.defs", "node-undici", "openssl", "openssl-provider-legacy", "passwd"}
+
+
+class Dpkg:
+    """Stands in for dpkg: keeps a list of packages, installs what a file's name says and takes out what it is told to."""
+
+    def __init__(self, arch="amd64", skips=(), keeps=(), fails=None, newer=None):
+        self.arch, self.skips, self.keeps, self.fails, self.newer, self.ran, self.words = arch, skips, keeps, fails, newer or {}, [], []
+        self.has = {"libc6": "2.41-12+deb13u5", "libc-bin": "2.41-12+deb13u5", "libssl3t64": "3.5.9-1~deb13u1", "libdbus-1-3": "1.16.2-2", "openssl": "3.5.9-1~deb13u1",
+                    "openssl-provider-legacy": "3.5.9-1~deb13u1", "passwd": "1:4.17.4-2", "login.defs": "1:4.17.4-2", "node-undici": "7.3.0", "zlib1g": "1", **self.newer}
+
+    def __call__(self, words, **_):
+        self.ran.append(words[1])
+        self.words.append(words)
+        if words[1] == self.fails:
+            return subprocess.CompletedProcess(words, 1, "", "dpkg: error: made up")
+        out = ""
+        if words[1] == "--print-architecture":
+            out = self.arch + "\n"
+        elif words[1] == "--install":
+            # dpkg puts an older build over a newer one unless it is told not to.
+            held = set(self.newer) if "--refuse-downgrade" in words else set()
+            for name, version, _arch in (Path(w).name.split("_") for w in words[2:] if not w.startswith("--")):
+                self.has.update({} if name in held | set(self.skips) else {name: version})
+        elif words[1] == "--purge":
+            self.has = {k: v for k, v in self.has.items() if k not in words or k in self.keeps}
+        elif words[1] == "--show":
+            out = "".join(f"{k} {v} installed\n" for k, v in self.has.items())
+        return subprocess.CompletedProcess(words, 0, out, "")
+
+
+@pytest.fixture
+def debs(tmp_path, monkeypatch):
+    """The build script with the lock's eight files in a folder of its own, and a way to run its first step on a stand-in for dpkg."""
+    harden, folder = _harden(), tmp_path / "debs"
+    folder.mkdir()
+    for package in supply.read_lock("zeek", ROOT)["artifacts"][1:]:
+        (folder / package["name"]).write_bytes(b"x")
+    monkeypatch.setattr(harden, "DEBS", str(folder))
+
+    def run(dpkg):
+        monkeypatch.setattr(harden.subprocess, "run", dpkg)
+        return harden.raise_packages()
+    return folder, run
+
+
+@pytest.mark.parametrize("arch", ["amd64", "arm64"])
+def test_the_four_packages_are_raised_the_unneeded_ones_go_and_the_fetched_files_with_them(debs, arch):
+    folder, run = debs
+    dpkg = Dpkg(arch)
+    assert run(dpkg) == [] and not folder.exists()
+    assert dpkg.has == {"libc6": "2.41-12+deb13u6", "libc-bin": "2.41-12+deb13u6", "libssl3t64": "3.5.10-1~deb13u1", "libdbus-1-3": "1.16.6-0+deb13u1", "zlib1g": "1"}
+    assert dpkg.ran == ["--print-architecture", "--install", "--purge", "--show"]
+    # Without --force-depends dpkg keeps a package that another one names; the three words of --show are what the check reads.
+    assert dpkg.words[2] == ("dpkg", "--purge", "--force-depends", "--force-remove-essential", "login.defs", "node-undici", "openssl", "openssl-provider-legacy", "passwd")
+    assert dpkg.words[3] == ("dpkg-query", "--show", "--showformat=${Package} ${Version} ${db:Status-Status}\\n")
+
+
+def test_a_base_that_holds_a_newer_package_keeps_it_and_fails_the_build(debs):
+    # Failed before: the older build went over the newer one, its version was the wanted one, and the hole was back in silence.
+    dpkg = Dpkg(newer={"libssl3t64": "3.5.11-1~deb13u1"})
+    assert debs[1](dpkg) == ["libssl3t64 is 3.5.11-1~deb13u1 installed, and not 3.5.10-1~deb13u1 installed"]
+    assert dpkg.has["libssl3t64"] == "3.5.11-1~deb13u1"
+
+
+def test_a_package_dpkg_did_not_raise_or_did_not_take_out_fails_the_build(debs):
+    _, run = debs
+    assert run(Dpkg(skips=("libc6",), keeps=("openssl",))) == [
+        "libc6 is 2.41-12+deb13u5 installed, and not 2.41-12+deb13u6 installed", "the package openssl is left: 3.5.9-1~deb13u1 installed"]
+
+
+@pytest.mark.parametrize("step", ["--print-architecture", "--install", "--purge", "--show"])
+def test_a_dpkg_step_that_fails_ends_the_build_in_dpkgs_own_words(debs, step):
+    with pytest.raises(SystemExit, match="ended 1: dpkg: error: made up"):
+        debs[1](Dpkg(fails=step))
+
+
+def test_an_architecture_without_its_four_files_installs_nothing(debs):
+    folder, run = debs
+    (folder / "libc6_2.41-12+deb13u6_amd64.deb").unlink()
+    for arch in ("amd64", "riscv64"):
+        dpkg = Dpkg(arch)
+        [problem] = run(dpkg)
+        assert f"for {arch}, and not one file for each of" in problem and dpkg.ran == ["--print-architecture"]
 
 
 def test_harden_names_the_programs_the_plan_takes_out():

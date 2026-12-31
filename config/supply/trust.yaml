@@ -17,7 +17,7 @@
 #                    list, checked against that key, names the file's SHA-256 and the lock holds the same one.
 #                  gosumdb: the Go checksum database vouches for the module; identity is its verifier key line.
 #                  registry_digest: the image is pinned by the digest in the tool lock; the registry signs nothing
-#                    Knight checks.
+#                    Knight checks. Files the image lacks may stand beside it in the lock, each pinned by its SHA-256.
 #                  pypi_hash: the Python Package Index (PyPI) files are pinned by the hashes in the tool lock; PyPI
 #                    signs nothing Knight checks.
 #                  npm_lock: every package of the tool's tree is pinned by the SHA-512 in its folder's
@@ -422,9 +422,14 @@ rows:
     cooldown_days: 2
   # Zeek's image, which containers/zeek/ builds from. Zeek signs its source archive and no image:
   # checked on 2026-12-22, no signature, attestation or package list stands beside zeek/zeek:9.0.2 on Docker Hub.
-  # containers/zeek/tool.lock pins the image by the digest of its multi-platform index, and the Dockerfile builds from it by digest
-  # and fetches nothing else. This row pins no identity, and supply.ORDERED holds zeek by its
-  # fingerprint, that digest, by the maintainer's order of 2026-12-27. The host,
+  # containers/zeek/tool.lock pins the image by the digest of its multi-platform index, and the Dockerfile builds from it by digest.
+  # Beside it the lock pins four Debian packages, for amd64 and arm64 each, by SHA-256 and size: newer builds of libc6, libc-bin,
+  # libssl3t64 and libdbus-1-3, whose builds in the image have holes Debian has mended. The Dockerfile fetches each from Debian's snapshot archive
+  # by an ADD --checksum line the build checks. Debian's signed package lists for trixie-security give the same eight SHA-256s: on
+  # 2026-12-31 the InRelease file of that day verified with gpgv against the Debian Security key of release 13 that
+  # the pinned Zeek image itself carries, and named the lists read. The lock's released date is the newest package's, 2026-12-15, so the cooldown
+  # is counted from there. This row pins no identity, and supply.ORDERED holds zeek by its
+  # fingerprint, that digest and those eight hashes, by the maintainer's order of 2026-12-27; the eight hashes were added on 2026-12-31. The host,
   # registry-1.docker.io, is where Docker Hub's images are read from, as scripts/check_images_arch.py says. The second
   # source's path, public.ecr.aws/zeek/zeek, was not read by Knight and is to be checked.
   - tool: zeek
@@ -434,6 +439,8 @@ rows:
     file_sha256: ""
     hosts:
       - https://registry-1.docker.io
+      - https://snapshot.debian.org
     second_source:
       - the same release's image index digest on Amazon's public registry, public.ecr.aws/zeek/zeek
+      - the SHA-256 of each package in Debian's signed package lists, deb.debian.org/debian-security, suite trixie-security
     cooldown_days: 7

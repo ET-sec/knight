@@ -93,7 +93,7 @@ def test_every_third_party_build_folder_has_a_trust_row():
     assert set(rows) - built - {"metasploit"} == set(supply.IN_HOUSE)
     assert rows["nmap"].hosts == ("nmap.org",)
     assert rows["tshark"].hosts == ("www.wireshark.org",)
-    assert rows["zeek"].hosts == ("registry-1.docker.io",)
+    assert rows["zeek"].hosts == ("registry-1.docker.io", "snapshot.debian.org")
     assert rows["naabu"].hosts == ("proxy.golang.org", "sum.golang.org")
     assert rows["zap"].hosts == ("ghcr.io",)
     assert rows["scrapling"].hosts == ("pypi.org", "files.pythonhosted.org")
@@ -181,22 +181,24 @@ def test_a_tshark_trust_row_pins_the_key_that_signs_wiresharks_hash_list_and_nee
 def test_a_zeek_trust_row_pins_its_image_by_digest_and_its_line_holds_that_digest():
     """Zeek signs its source archive and no image, so its row is registry_digest with no identity, as ZAP's
     is, with a second registry named and a 7 day cooldown. zeek is not on the exempt list: its line in
-    supply.ORDERED holds the digest its lock names, and nothing else of Zeek's gets in by it."""
+    supply.ORDERED holds the digest its lock names and the SHA-256 of each Debian package beside it, and nothing else gets in by it."""
     [row] = [row for row in supply.trust_rows() if row.tool == "zeek"]
     assert (row.kind, row.identity, row.key_file, row.file_sha256, row.cooldown_days) == ("registry_digest", "", "", "", 7)
-    assert row.hosts == ("registry-1.docker.io",) and "Amazon's public registry" in " ".join(row.second_source)
+    assert row.hosts == ("registry-1.docker.io", "snapshot.debian.org")
+    assert "Amazon's public registry" in row.second_source[0] and "Debian's signed package lists" in row.second_source[1]
     assert "zeek" not in supply.NO_IDENTITY_EXEMPT and supply.exempt(row) and supply.unfetchable(row) is None
     lock = supply.read_lock("zeek", REPO)
-    (artifact,) = lock["artifacts"]
+    artifact, *packages = lock["artifacts"]
     assert artifact["name"] == "image" and artifact["ref"].startswith(f"zeek/zeek:{lock['version']}@sha256:")
     assert supply.pin_problems(REPO / "containers/zeek", lock, row) == []
-    # The image was published at least the cooldown before it was pinned (published 2026-12-02).
-    assert datetime.date.fromisoformat(lock["released"]) <= datetime.date(2026, 12, 25) - datetime.timedelta(days=row.cooldown_days)
-    assert supply.ORDERED["zeek"] == supply.fingerprint(REPO / "containers/zeek", lock) == artifact["ref"].rpartition("@")[2]
+    # The newest of what the lock names, a Debian package of 2026-12-15, came out at least the cooldown before it was pinned.
+    assert datetime.date.fromisoformat(lock["released"]) == datetime.date(2026, 12, 15) <= datetime.date(2026, 12, 31) - datetime.timedelta(days=row.cooldown_days)
+    assert supply.ORDERED["zeek"] == supply.fingerprint(REPO / "containers/zeek", lock) == ", ".join([*sorted(p["sha256"] for p in packages), artifact["ref"].rpartition("@")[2]])
+    assert len(packages) == 8
     # The row's comment says which part of it nobody has checked.
     text = (REPO / "config" / "supply" / "trust.yaml").read_text(encoding="utf-8")
     comment = " ".join(text[text.index("  # Zeek's image"):text.index("  - tool: zeek")].replace("  #", " ").split())
-    for named in ("supply.ORDERED holds zeek by its fingerprint, that digest, by the maintainer's order of 2026-12-27", "scripts/check_images_arch.py",
+    for named in ("supply.ORDERED holds zeek by its fingerprint, that digest and those eight hashes, by the maintainer's order of 2026-12-27; the eight hashes were added on 2026-12-31", "scripts/check_images_arch.py",
                   "public.ecr.aws/zeek/zeek, was not read by Knight and is to be checked"):
         assert named in comment, named
 

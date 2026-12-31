@@ -395,7 +395,7 @@ def test_zeek_installs_by_its_fingerprint_and_is_refused_and_builds_nothing_with
         other.setattr(supply, "ORDERED", supply.ORDERED | {"zeek": "sha256:" + "0" * 64})
         (row,) = [row for row in supply.trust_rows(repo) if row.tool == "zeek"]
         (problem,) = supply.pin_problems(layout.folder("zeek", repo), lock(repo, "zeek"), row)
-        assert "its fingerprint is sha256:3e411089" in problem and "supply.ORDERED holds zeek by sha256:0000" in problem, problem
+        assert "its fingerprint is 0637cf06d62c" in problem and ", sha256:3e411089" in problem and "supply.ORDERED holds zeek by sha256:0000" in problem, problem
     assert install(repo)["zeek"]["status"] == "installed" and "zeek" in supply.manifest()
 
 
