@@ -415,8 +415,6 @@ facts:
     source: {yaml: profiles/web/zap.baseline.yaml, path: inputs.max_depth.max}
     copies:
       - {python: containers/zap/baseline.py, name: MAX_DEPTH}
-  zap_rate_cap:
-    source: {python: containers/zap/baseline.py, name: MAX_RATE}
   zap_timeout_minutes:
     source: {yaml: profiles/web/zap.baseline.yaml, path: timeout_seconds, divide_by: 60}
   zap_tmp_mb:
@@ -541,6 +539,9 @@ facts:
       - {file: containers/zap/Dockerfile, regex: 'everything else: (\w+) add-on files'}
     untagged:
       - '\b(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|\d+) (?:ZAP )?add-on (?:files|ids)\b'
+  zap_reading_rules:
+    # The passive rules the baseline reads with; tests/test_zap.py holds the number to the wrapper's own list.
+    source: {python: containers/zap/baseline.py, name: RULES_ON}
   juice_shop_version:
     format: version
     source: {file: lab/compose.yaml, regex: 'juice-shop:v(\S+)@'}

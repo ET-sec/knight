@@ -68,7 +68,7 @@ evidence: [stdout_json, stderr_summary]
 output:
   report.json: {max_bytes: 16777216}
 # What `knight plan --estimate` counts (decision 0017): one request for each operation the definition names, at the
-# least, and the policy's attack requests for each, at the scope's rate capped at 10 a second.
+# least, and the policy's attack requests for each, at the scope's rate.
 estimate:
   requests_at_least: {http: 1, https: 1}
-  more_when: one request for each operation the definition names, up to 200, then the policy's requests for each query and body value of each, JSON or form, for at most scan_minutes, at the scope's rate capped at 10 a second
+  more_when: one request for each operation the definition names, up to 200, then the policy's requests for each query and body value of each, JSON or form, for at most scan_minutes, at the scope's rate
