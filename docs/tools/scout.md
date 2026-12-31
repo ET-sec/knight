@@ -1,6 +1,6 @@
 # scout lane
 
-What runs today: nmap built and tested (M1, graph in M2), naabu built and tested (M3); agent-probe, Knight's own fingerprint probe for agent platforms, built and tested, current in the catalog since its live test (M5); the other tools are design. nmap, naabu and agent-probe are the scout tools with `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. subfinder, dnsx and testssl.sh (catalog id `testssl`) are proposed, so the gate refuses them. The nmap service scan runs today through `knight run`: profile [profiles/scout/nmap.yaml](../../profiles/scout/nmap.yaml), parser `nmap_xml_v1` in [src/knight/parse.py](../../src/knight/parse.py), `knight assets <engagement> <run_id>` for the inventory, and `knight graph <engagement>` for the attack graph built from it. Each scan runs behind a per-call egress guard open only to the approved address.
+What runs today: nmap built and tested (M1, graph in M2), naabu built and tested (M3); agent-probe, Knight's own fingerprint probe for agent platforms, built and tested, current in the catalog since its live test (M5); the other tools are design. nmap, naabu and agent-probe are the scout tools with `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. dnsx and testssl.sh (catalog id `testssl`) are proposed, so the gate refuses them. The nmap service scan runs today through `knight run`: profile [profiles/scout/nmap.yaml](../../profiles/scout/nmap.yaml), parser `nmap_xml_v1` in [src/knight/parse.py](../../src/knight/parse.py), `knight assets <engagement> <run_id>` for the inventory, and `knight graph <engagement>` for the attack graph built from it. Each scan runs behind a per-call egress guard open only to the approved address.
 
 ## What this lane tests
 
@@ -149,7 +149,7 @@ Knight's six nuclei templates for the platforms the agent probe names run in the
 
 **Why this one.** It queries many sources in one run and never sends traffic to the target. amass covers similar ground with more features and more setup.
 
-**Gate class.** `recon`. It is in the catalog as `proposed`, in the `osint` lane, since it asks outside services about a name and never the target, so the gate refuses it until it is promoted. Which of those services may learn the name is a list in the signed scope ([osint.md](../osint.md#who-may-learn-the-clients-name)).
+**Gate class.** `recon`. It runs in the `osint` lane, since it asks outside services about a name and never the target ([osint.md](osint.md#subfinder)). Which of those services may learn the name is a list in the signed scope ([osint.md](../osint.md#who-may-learn-the-clients-name)).
 
 ### dnsx
 

@@ -78,7 +78,7 @@ def test_every_third_party_build_folder_has_a_trust_row():
     # nuclei joins, whose profiles build from its folder.
     # jwt_tool joins; its row is kind none too.
     assert built == {"nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan", "pyrit", "playwright", "smugglex",
-                     "stealth", "web-cache-vulnerability-scanner", "invoke-atomic", "nuclei", "jwt_tool", "tshark", "zeek", "kubescape", "re-identify", "ghidra", "rea"}
+                     "stealth", "web-cache-vulnerability-scanner", "invoke-atomic", "nuclei", "jwt_tool", "tshark", "zeek", "kubescape", "re-identify", "ghidra", "rea", "subfinder"}
     assert built <= set(rows)
     assert not {r["tool"] for r in catalog if r["origin"] != "third_party"} & set(rows)
     # The defaults spike P3 confirms or replaces (plan, Stop and ask 3).

@@ -71,7 +71,7 @@ install_seconds = 335.0
 
 [lab-3]
 setup_seconds = 63
-install_seconds = 370.0
+install_seconds = 400.0
 
 [lab-3.modules]
 "tests/test_m3b_exit.py" = 82.712
@@ -87,6 +87,7 @@ install_seconds = 370.0
 "tests/live/test_websocket_live.py" = 49.052
 "tests/test_api_map_browser.py" = 6.754
 "tests/live/test_param_finder_live.py" = 43.202
+"tests/live/test_subfinder_live.py" = 15.0
 
 [lab-4]
 setup_seconds = 65
@@ -212,6 +213,7 @@ install_seconds = 425.0
 "tests/live/test_nuclei_live.py" = ["nmap", "nuclei"]
 "tests/live/test_nmap_look_live.py" = ["naabu", "nmap"]
 "tests/live/test_loop_all_1_live.py" = ["naabu", "nmap", "nuclei", "scrapling", "zap"]
+"tests/live/test_subfinder_live.py" = ["nmap", "subfinder"]
 
 # A tool a file's live tests name in their code though no image of it is started, with the reason.
 [not_started."tests/test_m3b_exit.py"]

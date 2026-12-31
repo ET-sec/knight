@@ -1000,7 +1000,7 @@ def test_an_install_that_fails_or_leaves_a_tool_out_fails_every_live_test_that_a
 
     monkeypatch.setattr(cli, "main", main)
     for _ in range(2):
-        with pytest.raises(pytest.fail.Exception, match=rf"exited {code} and left \['garak', 'invoke-atomic', 'jwt_tool', 'kubescape', 'mcp-scan', 'naabu', 'nmap', 'nuclei', 'playwright', 'proxy', 'pyrit', 'scrapling', 'smugglex', 'stealth', 'tshark', 'web-cache-vulnerability-scanner', 'zap', 'zeek'\]"
+        with pytest.raises(pytest.fail.Exception, match=rf"exited {code} and left \['garak', 'invoke-atomic', 'jwt_tool', 'kubescape', 'mcp-scan', 'naabu', 'nmap', 'nuclei', 'playwright', 'proxy', 'pyrit', 'scrapling', 'smugglex', 'stealth', 'tshark', 'subfinder', 'web-cache-vulnerability-scanner', 'zap', 'zeek'\]"
                                                         r" out of the manifest:\nthe install said this"):
             livelab.installed_tools(tmp_path_factory)
     assert len(calls) == 1 and calls[0][:3] == ["tools", "install", "--accept-lock"]

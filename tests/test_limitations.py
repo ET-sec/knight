@@ -3855,7 +3855,7 @@ def test_limitations_says_zeeks_rows_are_taken_from_an_ethernet_recording_alone(
 # The pages once said the egress proxy was not built and the guard stood in for it. It is built for the profiles
 # that opt in, so the pages say what runs through it and what still runs guard only. Each test
 # below failed before 1b.9: the row it reads said the proxy was not built, or the text it asks for did not exist.
-OPTED_IN = "Built for the profiles that opt in: `replay.request`; guard only, no payload evidence, for every other profile"
+OPTED_IN = "Built for the profiles that opt in: `replay.request` and `subfinder.names`; guard only, no payload evidence, for every other profile"
 
 
 def _proxied_profiles() -> list[str]:
@@ -3885,9 +3885,9 @@ def _threat_cells(prefix: str) -> list[str]:
     return cells
 
 
-def test_the_egress_proxy_row_says_it_runs_for_replay_request_alone_and_the_guard_for_the_rest() -> None:
-    # The pages name one opted-in profile; a second one opting in fails here until they name it too.
-    assert _proxied_profiles() == ["replay.request"]
+def test_the_egress_proxy_row_names_the_profiles_it_runs_for_and_the_guard_for_the_rest() -> None:
+    # The pages name the opted-in profiles; another one opting in fails here until they name it too.
+    assert _proxied_profiles() == ["subfinder.names", "replay.request"]
     rows = _gap_rows()
     assert not [row for row in rows if "The egress proxy is not built" in " ".join(row)]
     assert not [row for row in rows if "the next M5 pull request" in " ".join(row)]
@@ -3895,7 +3895,8 @@ def test_the_egress_proxy_row_says_it_runs_for_replay_request_alone_and_the_guar
     for phrase in (
         "`sandbox/egress/serve.py`",
         "`proxy` map",
-        "`replay.request` alone",
+        "`replay.request` and `subfinder.names` alone",
+        "refuses any question the catalog does not list",
         "Knight's own program in a confined container, holding one leaf key, outside the harness process",
         "to the proxy's user alone",
         "the tool reaches only loopback",
@@ -3922,9 +3923,9 @@ def test_the_egress_proxy_row_says_it_runs_for_replay_request_alone_and_the_guar
                    # replay.request defaults to http, which the proxy sends upstream in plain HTTP.
                    "for `http`, `replay.request`'s default scheme, the proxy sends the request upstream as plain HTTP"):
         assert phrase in effect, f"the witness row does not say {phrase!r}"
-    # What exists today names the proxy with its one profile.
+    # What exists today names the proxy with its profiles.
     exists = (ROOT / "docs/engineering/known-gaps.md").read_text().split("## What exists today", 1)[1].split("###", 1)[0]
-    assert "the egress proxy for the profiles that opt in (`replay.request`)" in exists
+    assert "the egress proxy for the profiles that opt in (`replay.request` and `subfinder.names`)" in exists
 
 
 def test_the_roadmaps_m5_row_marks_the_proxy_done_for_the_profiles_that_opt_in() -> None:
@@ -3948,7 +3949,7 @@ def test_the_roadmaps_m5_row_marks_the_proxy_done_for_the_profiles_that_opt_in()
     # The proxy has landed, so no row of the roadmap, M1's included, still calls it the next one.
     assert "the next M5 pull request" not in roadmap
     [m1] = [line for line in roadmap.splitlines() if line.startswith("| M1 |")]
-    assert "with the forward proxy built in M5 for the profiles that opt in (`replay.request`) and the guard alone for every other profile" in m1
+    assert "with the forward proxy built in M5 for the profiles that opt in (`replay.request` and `subfinder.names`) and the guard alone for every other profile" in m1
 
 
 @pytest.mark.parametrize(("prefix", "cited"), [
@@ -4042,7 +4043,7 @@ def test_the_ai_page_says_the_proxy_is_built_and_names_the_relay() -> None:
     # The status line, the first thing the page says, says the same.
     [status] = [line for line in ai_page.splitlines() if line.startswith("What runs today: ")]
     assert "The egress proxy is not built" not in status, status
-    assert ("The egress proxy is built for `replay.request` alone; no ai profile opts in yet, so garak runs behind the "
+    assert ("The egress proxy is built for `replay.request` and `subfinder.names` alone; no ai profile opts in yet, so garak runs behind the "
             "per-call egress guard") in status, status
 
 

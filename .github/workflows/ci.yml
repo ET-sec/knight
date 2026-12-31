@@ -247,6 +247,7 @@ jobs:
           tests/live/test_param_finder_live.py
           tests/live/test_pyrit_strategies_measure.py
           tests/live/test_smuggle_cache_live.py
+          tests/live/test_subfinder_live.py
           tests/live/test_tools_install_live.py
           tests/test_advisor_eval.py
           tests/test_agents_lab.py
@@ -415,6 +416,7 @@ jobs:
           tests/test_relay_route.py
           tests/test_notes.py
           tests/test_nuclei_folder.py
+          tests/test_subfinder_folder.py
           tests/test_oast.py
           tests/test_parity.py
           tests/test_parser_registry.py
@@ -1504,6 +1506,7 @@ jobs:
           tests/live/test_websocket_live.py
           tests/test_api_map_browser.py
           tests/live/test_param_finder_live.py
+          tests/live/test_subfinder_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a

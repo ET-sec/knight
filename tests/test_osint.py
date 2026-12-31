@@ -8568,15 +8568,8 @@ def test_an_abandoned_lookup_of_a_program_names_its_service(monkeypatch):
 # --- the profile of a program of another maker ----------------------------------------------------------------------------
 
 # subfinder's profile as its image will ship it. The file comes with the image; the rules and the road are tried on this.
-SUBFINDER = {
-    "id": "subfinder.names", "tool": "subfinder", "lane": "osint", "class": "recon", "build": "subfinder", "binary": "/usr/local/bin/subfinder",
-    "license": "MIT", "upstream": "https://github.com/projectdiscovery/subfinder", "attack": ["T1596"], "mode_input": "mode",
-    "inputs": {"mode": {"type": "enum", "values": ["names"], "default": "names"}},
-    "argv_by_profile": {"names": ["subfinder", "-d", "{subject}", "-s", "{osint.service}", "-oJ", "-duc", "-timeout", "90", "-max-time", "10", "-proxy", "{proxy.url}"]},
-    "forbidden_flags": [], "capabilities": [], "timeout_seconds": 300, "memory": "256m", "pids": 64, "parser": "subfinder_jsonl_v1", "evidence": ["stdout_jsonl"],
-    "estimate": {"requests_at_least": {"names": 1}},
-    "proxy": {"mode": "terminate", "max_exchanges": 64, "max_log_bytes": 64 * 1024 * 1024, "max_body": 0, "max_reply": 16 * 1024 * 1024},
-}
+REAL_ASK, REAL_LOAD = osint.gate.ask, osint.profile.load  # before any fixture stands in for them
+SUBFINDER = yaml.safe_load((ROOT / "profiles" / "osint" / "subfinder.yaml").read_text(encoding="utf-8"))
 
 
 def program_profile(**changed):
@@ -8656,7 +8649,7 @@ def test_a_programs_lookup_goes_out_through_the_door_alone(signed, road):
     result = look(road, verified(signed))
     assert (result.status, result.reasons, result.facts, result.queries) == ("done", [], 1, 1)
     (ran,) = road.tools
-    assert ran.argv == ["subfinder", "-d", "example.com", "-s", "crtsh", "-oJ", "-duc", "-timeout", "90", "-max-time", "10", "-proxy", profile.PROXY_URL]
+    assert ran.argv == ["subfinder", "-d", "example.com", "-s", "crtsh", "-oJ", "-duc", "-timeout", "90", "-max-time", "10", "-stats", "-proxy", profile.PROXY_URL]
     spec = ran.egress_spec
     assert (spec.host, spec.address, spec.port, spec.scheme, spec.forms, spec.interval) == ("crt.sh", PUBLIC, 443, "https", (LISTING,), 12.0)
     assert (ran.isolation.allowed, ran.isolation.port, ran.egress_image) == (PUBLIC, 443, "knight-egress:fake") and road.proxies == [("lab-001", None)]
@@ -8843,20 +8836,37 @@ def test_a_service_knight_cannot_ask_is_refused_before_the_gate(signed, road, ty
 
 @needs_opa
 def test_the_real_gate_refuses_what_the_road_hands_it_until_the_scope_and_the_catalog_say_yes(signed):
-    """The call as the road builds it, judged by the gate itself: refused today, since the program is proposed and no scope lists
-    the service, and allowed once both are so and nothing else changed."""
+    """The call as the road builds it, judged by the gate itself: refused while no scope lists the service or the program is
+    proposed, and allowed once both are so and nothing else changed."""
     raw = (ROOT / "catalog" / "tools.yaml").read_bytes()
     built = {**asks("crtsh"), "destination": "crt.sh", "egress_port": 443}
     row = osint.tools.catalog()["subfinder"]["osint"]["services"]["crtsh"]
     listed = verified(signed)
     listed["osint"] = {**listed["osint"], "may_hear": [{"service": "crtsh", "row_sha256": services.row_sha256(row)}]}
     refused = osint.gate.ask(built, verified(signed))
-    assert not refused.allow and any("may not learn the client's name" in r for r in refused.reasons) and any("proposed" in r for r in refused.reasons)
+    assert not refused.allow and any("may not learn the client's name" in r for r in refused.reasons)
     at = raw.index(b"\n    subfinder:\n")
-    current = raw[:at] + raw[at:].replace(b"status: proposed", b"status: current", 1)
-    allowed = osint.gate.ask(built, listed, catalog=current)
+    proposed = raw[:at] + raw[at:].replace(b"status: current", b"status: proposed", 1)
+    refused = osint.gate.ask(built, listed, catalog=proposed)
+    assert not refused.allow and any("proposed" in r for r in refused.reasons)
+    allowed = osint.gate.ask(built, listed)
     assert allowed.allow, allowed.reasons
-    assert not osint.gate.ask({**built, "egress_port": 80}, listed, catalog=current).allow
+    assert not osint.gate.ask({**built, "egress_port": 80}, listed).allow
+
+
+@needs_opa
+def test_a_subfinder_lookup_runs_to_done_with_the_real_gate_and_the_shipped_profile(signed, road, monkeypatch):
+    """Everything as it ships but the containers: the catalog, the profile and the gate. A scope that lists no service runs nothing."""
+    monkeypatch.setattr(osint.gate, "ask", REAL_ASK)
+    monkeypatch.setattr(osint.profile, "load", REAL_LOAD)
+    answers(road, (LISTING, http(200, b"[1]")), printed=[found("www.example.com", source="crtsh")])
+    refused = look(road, verified(signed))
+    assert refused.status == "refused" and any("may not learn the client's name" in r for r in refused.reasons) and road.runs == []
+    row = osint.tools.catalog()["subfinder"]["osint"]["services"]["crtsh"]
+    result = look(road, verified(signed, may_hear=[{"service": "crtsh", "row_sha256": services.row_sha256(row)}]), {**asks("crtsh"), "run_id": "r2"})
+    assert (result.status, result.reasons, result.facts) == ("done", [], 1)
+    (ran,) = road.tools
+    assert ran.argv[0] == "subfinder" and ran.egress_spec.host == "crt.sh"
 
 
 def test_a_setting_of_the_owners_check_that_is_broken_ends_no_lookup_of_knights_own(signed, road, monkeypatch):
