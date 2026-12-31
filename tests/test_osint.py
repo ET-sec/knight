@@ -8435,8 +8435,9 @@ def test_each_question_a_program_asked_is_an_envelope_like_the_fetchers():
                                told("/v1/issuances?domain=example.com", "/v1/issuances?domain=example.com&after={seen}"))
     mine = osint.envelopes(json.dumps({"question": "x", "status": 200, "body_b64": "W10="}).encode())
     assert set(got[0]) == set(mine[0])
+    second = 2
     assert [(e["question"], e["status"], e["body"], e["error"], e["response_bytes"]) for e in got] == [
-        ("/v1/issuances?domain=example.com", 200, b"[1]", None, 3), ("/v1/issuances?domain=example.com&after={seen} (question 2)", 429, b"", None, 0)]
+        ("/v1/issuances?domain=example.com", 200, b"[1]", None, 3), (f"/v1/issuances?domain=example.com&after={{seen}} (question {second})", 429, b"", None, 0)]
     assert got[0]["request_bytes"] == len(b"GET /v1/issuances?domain=example.com HTTP/1.1\r\nHost: api.example.net\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
 
 
@@ -8683,7 +8684,7 @@ def test_a_page_after_the_first_is_told_by_its_number_and_never_by_the_services_
     answers(road, (PAGES[0], http(200)), (second, http(200, b"[2]")), (third, http(200, b"[3]")), host="scanmalware.com", printed=[found("a.example.com", source="scanmalware")])
     result = look(road, verified(signed), asks("scanmalware"))
     assert result.status == "done" and result.queries == 3
-    assert [q["question"] for q in entries(osint.QUERY)] == [PAGES[0], f"{PAGES[2]} (question 2)", f"{PAGES[2]} (question 3)"]
+    assert [q["question"] for q in entries(osint.QUERY)] == [PAGES[0], *(f"{PAGES[2]} (question {n})" for n in (2, 3))]
     assert len(osint.records("lab-001")[0]["facts"][0]["provenance"]["queries"]) == 3
 
 
