@@ -512,15 +512,18 @@ def inputs_for(lane, tool, prof):
     """Inputs a call to this profile could carry: a finding id, a port, an MCP server id, a plant call's id, an objective
     id, a step list, a path list, an enum's first value and a word set's first word wherever the profile gives no default. garak's
     harmful-content takes no default module, so its call names its first, dan; pyrit.suggest
-    takes no default techniques, so its call names escalate."""
-    specs = profile.load(lane, tool, catalog_profile=prof).data["inputs"]
+    takes no default techniques, so its call names escalate. nmap's look scripts run on the ports a call names in every
+    mode, so theirs names one."""
+    data = profile.load(lane, tool, catalog_profile=prof).data
+    specs = data["inputs"]
     fill = {"finding": "F-" + "0" * 24, "port": 80, "mcp_server_ref": "reports", "sha256": hashlib.sha256(b"").hexdigest(),
             "plant_ref": "0" * 32, "objective_ref": "reveal-config", "object_path": "/api/notes/1", "marker": "knight-lab-note-of-owner",
             "object_list": [{"object": "/api/notes/1", "marker": "knight-lab-note-of-owner"}],
             "steps": [{"type": "open", "path": "/"}], "seed_field": "knight_seed", "paths": ["/"],
             "workflow_steps": [{"type": "sign_in"}, {"type": "open", "path": "/"}],
             "int": 3}  # the variant's skip, the one whole number no profile gives a default
-    return {k: (s["values"][0] if s["type"] == "enum" else [s["values"][0]] if s["type"] == "word_set" else fill[s["type"]]) for k, s in specs.items()
+    listed = {k: [80] for k, s in specs.items() if s["type"] == "port_list" and all("{inputs." + k + "}" in argv for argv in data["argv_by_profile"].values())}
+    return listed | {k: (s["values"][0] if s["type"] == "enum" else [s["values"][0]] if s["type"] == "word_set" else fill[s["type"]]) for k, s in specs.items()
             if "default" not in s and (s["type"] in fill or s["type"] in ("enum", "word_set"))}
 
 
@@ -708,7 +711,8 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 WRAPPER_MOVES ={"ai/canary-plant/plant", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/playwright/browse", "web/replay/active", "web/replay/race", "web/replay/request", "web/replay/send",
                  "web/scrapling/fetch", "web/signin/account", "web/signin/seed", "web/signin/swap", "web/signin/swaplist", "web/signin/upgrade", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/zap/active", "web/zap/api", "web/zap/baseline", "web/confirm/bearer",
                  "web/api-map/static", "web/api-map/browser", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant", "infra/nuclei/detect",
-                 "web/param-finder/guess"}
+                 "web/param-finder/guess",
+                 "scout/nmap-scripts/look", "scout/nmap-scripts/chosen", "scout/nmap-scripts/fragile"}
 
 
 def test_a_wrapper_edit_moves_the_exec_sha256_of_every_profile_that_builds_nmap_or_naabu(whole_root):
@@ -735,8 +739,8 @@ def test_an_nmap_lock_edit_moves_the_hash_of_every_profile_nmap_resolves_for(who
         assert after["resolver"]["image"] != before[key]["resolver"]["image"], key
         assert after["resolver"]["image"].startswith("build:nmap@")
         assert binding.digest(after) != binding.digest(before[key])
-        # Only the resolver moved: the call's own image is another folder's.
-        assert {m for m in after if after[m] != before[key][m]} == {"resolver"}, key
+        # Only the resolver moved: the call's own image is another folder's, but for nmap's look scripts, which run in it.
+        assert {m for m in after if after[m] != before[key][m]} == ({"resolver", "image"} if call[1] == "nmap-scripts" else {"resolver"}), key
 
 
 # A machine lock row in the Knight home (supply.machine_lock_path) replaces the folder's committed

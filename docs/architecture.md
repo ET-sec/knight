@@ -188,7 +188,7 @@ What the folder [config/kb/](../config/kb/README.md) holds is small: five weakne
 
 | Lane | What it looks at | Runs today | Does not run yet |
 |------|------------------|------------|------------------|
-| scout | Hosts, open ports, services, agent platforms | nmap, naabu, agent-probe | dnsx, subfinder, testssl |
+| scout | Hosts, open ports, services, agent platforms | nmap, nmap-scripts, naabu, agent-probe | dnsx, subfinder, testssl |
 | web | Web sites and their programming interfaces | Scrapling, ZAP `baseline`, replay `request`, api-map `static`; on the practice lab only: ZAP `active` and `api`, replay `active`, replay `send` and `race` (whose answers no code judges), smugglex, Web Cache Vulnerability Scanner, Playwright | signin, api-map `browser`, confirm, schemathesis, graphql-cop, grpcurl, sqlmap, ffuf; Burp Suite Professional is for use by hand only |
 | ai | Chatbots and agents | garak, PyRIT, canary-plant | |
 | mcp | Model Context Protocol (MCP) servers | mcp-scan, mcp-fuzz, mcp-call | |

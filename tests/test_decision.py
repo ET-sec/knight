@@ -1439,6 +1439,12 @@ def test_a_swept_target_nothing_answered_from_is_silent_and_any_answer_ends_that
     assert decision.silent_targets(_recorded()) == ["a.lab.test"]
     # nmap's sweep counts, by its default width too.
     assert decision.silent_targets(_recorded(done=[("nmap", None)])) == ["a.lab.test"]
+    # So does a sweep of every port, and one slice of it does not: the ports of the other slices were never tried.
+    # Failed before the `all` mode counted as a sweep: a host that kept silent on all 65,535 ports was named nowhere.
+    every = _recorded(done=[("naabu", "all")])
+    assert decision.silent_targets(every) == ["a.lab.test"]
+    every["done"][0]["inputs"]["slice"] = "1/2"
+    assert decision.silent_targets(every) == []
     # An open port answers, and so does one the target refused. A filtered one, or a word nobody knows, does not.
     for state, silent in (("open", False), ("closed", False), ("unfiltered", False), ("filtered", True), ("open|filtered", True), (None, True)):
         assert bool(decision.silent_targets(_recorded(*_service(state)))) is silent, state

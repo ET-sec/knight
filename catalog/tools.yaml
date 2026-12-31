@@ -25,6 +25,10 @@
 #         in_house (written for Knight; upstream is this repository).
 # wrapper: optional folder in this repository holding Knight's own code
 #         around a third-party tool (for example crawler/ around Scrapling).
+# image_of: optional, for a third-party tool with no wrapper of its own: the
+#         tool whose wrapper folder builds the image this one runs in, so one
+#         program can have two rows where its calls differ in class. The
+#         folder's lock and trust row are that tool's.
 # extra_builds: optional list of further folders whose images Knight builds
 #         around the same third-party tool, beside its wrapper (zap-active/
 #         beside zap/). A profile may build from one. Each holds no tool.lock,
@@ -142,6 +146,22 @@ catalog:
       upstream: https://nmap.org
       last_reviewed: 2026-10-16
       notes: counsel to confirm whether the NPSL covers Knight's adapter before release; an OEM license exists
+    nmap-scripts:
+      lanes: [scout]
+      class: scan
+      profiles: {look: scan, chosen: scan, fragile: scan}
+      status: current
+      origin: third_party
+      image_of: nmap
+      license: Nmap Public Source License
+      license_terms: https://nmap.org/npsl/
+      upstream: https://nmap.org
+      last_reviewed: 2026-12-29
+      # Plant controllers, building gateways and medical image servers can stop on a question they do not expect.
+      staging_only:
+        profiles: [fragile]
+        reason: these scripts only read, but the devices they ask can stop on a question they do not expect, so they run against a staging target alone
+      notes: nmap's scripts that only look, each read at the pinned version, on the ports a sweep found; a row of its own because reading a service this closely is a scan and the port scan is recon (docs/tools/scout.md)
     naabu:
       lanes: [scout]
       class: recon

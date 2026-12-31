@@ -151,7 +151,15 @@ def test_a_forbidden_flag_of_only_dashes_is_refused(entry):
         profile.validate(data, "scout", "nmap")
 
 
-@pytest.mark.parametrize("arg", ["-p", "--port", "-tp", "-ep", "-exclude-ports"])
+def test_naabu_takes_a_port_list_only_from_the_calls_typed_ports():
+    # -p left the forbidden list when the `listed` mode came, so this holds what the ban held: no template names ports of
+    # its own, joined on (-p80) or beside it (-p, "-"), and only that mode names any.
+    argv = profile.load("scout", "naabu").data["argv_by_profile"]
+    named = {(mode, word, words[i + 1]) for mode, words in argv.items() for i, word in enumerate(words) if word.startswith("-p")}
+    assert named == {("listed", "-p", "{inputs.ports}")}
+
+
+@pytest.mark.parametrize("arg", ["--port", "-tp", "-ep", "-exclude-ports", "-pf", "-ports-file"])
 def test_naabu_never_takes_another_port_list(arg):
     data = yaml.safe_load((ROOT / "profiles" / "scout" / "naabu.yaml").read_text())
     data["argv_by_profile"]["top100"] = data["argv_by_profile"]["top100"] + [arg, "-"]
@@ -267,7 +275,7 @@ def test_naabu_keeps_its_rate_flag_beside_the_forbidden_r():
 
 def test_each_long_word_with_one_dash_is_one_a_profile_needs(monkeypatch):
     # An entry nothing needs is a hole with no reason, so each is a word its tool's profiles pass, refused without it.
-    assert {tool: set(words) for tool, words in profile.ONE_DASH_LONG_FLAGS.items()} == {"naabu": {"-rate"}, "nmap": {"-oX"}}
+    assert {tool: set(words) for tool, words in profile.ONE_DASH_LONG_FLAGS.items()} == {"naabu": {"-rate"}, "nmap": {"-oX"}, "nmap-scripts": {"-oX"}}
     monkeypatch.setattr(profile, "ONE_DASH_LONG_FLAGS", {})
     refused = set()
     for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
@@ -276,7 +284,8 @@ def test_each_long_word_with_one_dash_is_one_a_profile_needs(monkeypatch):
             profile.validate(data, data["lane"], data["tool"])
         except profile.ProfileError as exc:
             refused.add((path.name, str(exc)))
-    assert refused == {("naabu.yaml", "argument -rate is a forbidden flag"), ("nmap.yaml", "argument -oX is a forbidden flag")}
+    assert refused == {("naabu.yaml", "argument -rate is a forbidden flag"), ("nmap.yaml", "argument -oX is a forbidden flag"),
+                       *((f"nmap-scripts.{name}.yaml", "argument -oX is a forbidden flag") for name in ("look", "chosen", "fragile"))}
 
 
 # --- flags that write a file, read one by name, or bring in another host ---------------------
@@ -621,11 +630,17 @@ def test_the_shipped_scout_profiles_declare_a_member_the_call_cap_allows():
         assert prof.may_be_empty == (frozenset({name}) if empty else frozenset()), tool
         keep = binding.output_cap({"limits": {"max_output_mb": binding.max_output_mb(tool, catalog[tool])}})
         assert run.check_output_manifest(prof, keep) is None, tool
+    # nmap's look scripts run in the service scan's image and fill the same member under the same cap.
+    for name in ("look", "chosen", "fragile"):
+        prof = profile.load("scout", "nmap-scripts", catalog_profile=name)
+        assert prof.data["build"] == "nmap" and prof.output_manifest == profile.load("scout", "nmap").output_manifest and not prof.may_be_empty
+        assert run.check_output_manifest(prof, binding.output_cap({"limits": {"max_output_mb": binding.max_output_mb("nmap-scripts", catalog["nmap-scripts"])}})) is None
     # One other shipped profile declares a member: ZAP's API scan, whose definition reaches active.py as an
     # input frame and whose report is the one member it fills. It builds from zap-active, the active scan's folder.
     declared = {path.relative_to(ROOT / "profiles").as_posix() for path in sorted((ROOT / "profiles").rglob("*.yaml"))
                 if "output" in (yaml.safe_load(path.read_text(encoding="utf-8")) or {})}
-    assert declared == {"scout/nmap.yaml", "scout/naabu.yaml", "web/zap.api.yaml"}
+    assert declared == {"scout/nmap.yaml", "scout/naabu.yaml", "web/zap.api.yaml",
+                        *(f"scout/nmap-scripts.{name}.yaml" for name in ("look", "chosen", "fragile"))}
     api = profile.load("web", "zap", catalog_profile="api")
     assert api.data["build"] == "zap-active" and list(api.output_manifest or {}) == ["report.json"] and api.may_be_empty == frozenset()
 
@@ -3592,8 +3607,8 @@ def test_a_model_pipe_temperature_is_an_int_input_of_tenths_the_approval_binds(c
 # --- The word_set input type ---------------------------------
 # Each test below failed before it: no word_set type existed.
 WORDS = ["escalate", "refine", "branch", "direct"]
-WORD_SET_SHAPE = ("word_set input techniques needs values, a list of distinct words of lower-case letters and underscores, "
-                  "and a whole-number max_items from 1 to their count, and a default, if any, of its own words")
+WORD_SET_SHAPE = ("word_set input techniques needs values, a list of distinct words of lower-case letters, digits, underscores, dots "
+                  "and dashes that start with a letter, and a whole-number max_items from 1 to their count, and a default, if any, of its own words")
 
 
 def _worded(**spec) -> dict:
@@ -3625,7 +3640,8 @@ def test_a_word_set_input_is_held_to_distinct_words_in_table_order():
     assert given.values(base)["techniques"] == ["direct"]
 
 
-@pytest.mark.parametrize("spec", [{"values": []}, {"values": ["a", "a"]}, {"values": ["Bad"]}, {"values": "escalate"}, {"max_items": 0},
+@pytest.mark.parametrize("spec", [{"values": []}, {"values": ["a", "a"]}, {"values": ["Bad"]}, {"values": ["-x"]}, {"values": ["a,b"]}, {"values": ["a b"]}, {"values": ["9a"]},
+                                  {"values": "escalate"}, {"max_items": 0},
                                   {"max_items": 5}, {"max_items": "4"}, {"default": ["exfiltrate"]}, {"default": ["direct", "refine"]},
                                   {"default": []}])
 def test_a_word_set_input_s_own_rules_in_the_profile_file(spec):

@@ -192,9 +192,14 @@ from knight.parse import (
     PYRIT_VALUE_MAX,
     RECORD_FIELD,
     REPLAY_HEADERS_MAX,
+    SCRIPT_LINE,
+    SCRIPT_LINES,
+    SCRIPT_NAME,
+    SCRIPT_PLACES,
     ParseError,
     clean,
     garak_probe_known,
+    nmap_script,
     NUCLEI_MAX_IDS,
     NUCLEI_MAX_STATUSES,
     NUCLEI_SEVERITIES,
@@ -998,6 +1003,21 @@ FIELDS["nuclei_jsonl_v1"] = {
 }
 
 
+# A result of one of nmap's scripts (parse.nmap_script), which nmap_xml_v1 returns beside its ports: the run loop files
+# these rows apart, as script_results. They hold the target's own text in `lines`, cleaned and capped, so no planner
+# reads them; the address and the port are None where nmap ran the script for no one host or port.
+NMAP_SCRIPT_FIELDS: dict[str, Field] = {
+    "script": _text(64),
+    "place": _words(tuple(SCRIPT_PLACES.values()), nullable=False),
+    "address": _text(nullable=True),
+    "port": Field("int", nullable=True),
+    "protocol": _text(nullable=True),
+    "lines": _list(_text(SCRIPT_LINE), SCRIPT_LINES),
+    "cut": BOOL,
+    "basis": _basis("lines"),
+}
+
+
 def _fact(**keys: Field) -> dict[str, Field]:
     """A fact kind's keys: every fact has a kind, the value it is about and a basis, then its own keys."""
     return {"kind": _text(), "value": _text(), "basis": _text(), **keys}
@@ -1440,7 +1460,8 @@ def check_records(name: str, records: object) -> None:
     """Refuse (FieldError) records the named parser's declaration does not allow, wherever they came from.
 
     Past the declared fields: at most MAX_RECORDS records, each a plain dict, and inside it only plain lists, dicts
-    with text keys, text, whole numbers, true or false and None. No text, key or value, holds a lone surrogate. A
+    with text keys, text, whole numbers, true or false and None. No text, key or value, holds a lone surrogate. An
+    nmap_xml_v1 record that names a script is held to NMAP_SCRIPT_FIELDS in place of a port's fields. A
     garak_report_v1 record's probe is one parse.garak_probe_known takes, and its suffix None or a key of
     parse.GARAK_SUFFIXES.
     """
@@ -1451,7 +1472,15 @@ def check_records(name: str, records: object) -> None:
         raise FieldError(f"{name} returned {len(records)} records, more than the cap of {MAX_RECORDS}")
     for n, record in enumerate(records):
         where = f"{name} record {n}"
-        _check(record, entry.fields, where)
+        scripted = name == "nmap_xml_v1" and isinstance(record, dict) and nmap_script(record)
+        _check(record, NMAP_SCRIPT_FIELDS if scripted else entry.fields, where)
+        # A script row written past the parser is held to the parser's own two closed shapes, in words that quote neither.
+        if scripted and (record["place"] not in SCRIPT_PLACES.values() or not SCRIPT_NAME.fullmatch(record["script"])):
+            raise FieldError(f"{where} names no script or no place nmap writes one")
+        # A row about a host with no address would pass the run loop's check of the address the gate approved.
+        if scripted and ((record["address"] is None) is not (record["place"] in ("before", "after"))
+                         or (record["port"] is None) is not (record["place"] != "port") or (record["protocol"] is None) is not (record["port"] is None)):
+            raise FieldError(f"{where} names a host or a port its place does not have, or lacks one it has")
         if type(record) is not dict:
             raise FieldError(f"{where} is not a plain mapping")
         for key, value in record.items():
