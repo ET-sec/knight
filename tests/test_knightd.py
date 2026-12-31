@@ -368,13 +368,17 @@ def test_a_signal_during_the_wait_is_followed_by_no_further_pass(monkeypatch):
 
 # What each file hands to signal.signal: a handler of its own, by name; the one that stood there before, put back; or the system's.
 # re-identify's identify.py hands its alarm signal to _deadline, which only raises Deadline: it takes no lock and calls nothing, so
-# the read it cuts short ends where it stands, and main turns the exception into the tool's own exit.
+# the read it cuts short ends where it stands, and main turns the exception into the tool's own exit. knight_jwt.py's _alarm does the
+# same with Stop, an exception that keeps one word.
 HANDED = {"relay.py": {"stop"}, "cli.py": {"_interrupt", "handler"}, "knightd.py": {"stop.signalled", "handler"},
-          "netrelay.py": {"on_signal(box)"}, "osint.py": {"signal.SIG_IGN", "signal.SIG_DFL"}, "identify.py": {"_deadline"}}
+          "netrelay.py": {"on_signal(box)"}, "osint.py": {"signal.SIG_IGN", "signal.SIG_DFL"}, "identify.py": {"_deadline"},
+          "knight_jwt.py": {"_alarm"}}
 HANDLERS = {"relay.py": ["stop"], "cli.py": ["_interrupt"], "knightd.py": ["signalled", "signalled"], "netrelay.py": ["stop"], "osint.py": [],
-            "identify.py": ["_deadline"]}
+            "identify.py": ["_deadline"], "knight_jwt.py": ["_alarm"]}
 # What a handler may call: the way out of the process, the exception it raises, and knightd's own mark.
 MAY_CALL = {"_exit_now", "signal.Signals", "KeyboardInterrupt", "self.stop.signalled"}
+# And the exception one file makes: Stop is another class in knightd.py, so its name is allowed in this file alone.
+MAKES = {"knight_jwt.py": {"Stop"}}
 
 
 def test_no_signal_handler_of_knight_takes_a_lock():
@@ -399,7 +403,7 @@ def test_no_signal_handler_of_knight_takes_a_lock():
         handed[path.name], held[path.name] = to, [n.name for n in own]
         for body in own:
             wrong += [f"{path.name}:{n.lineno}: {ast.unparse(n)[:60]}" for n in ast.walk(body)
-                      if isinstance(n, (ast.With, ast.Await)) or isinstance(n, ast.Call) and ast.unparse(n.func) not in MAY_CALL]
+                      if isinstance(n, (ast.With, ast.Await)) or isinstance(n, ast.Call) and ast.unparse(n.func) not in MAY_CALL | MAKES.get(path.name, set())]
     assert handed == HANDED and held == HANDLERS
     assert wrong == []
 

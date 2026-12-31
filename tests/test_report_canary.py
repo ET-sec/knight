@@ -338,19 +338,19 @@ def test_the_full_tier_never_reads_hidden(made):
 # field names (answered, begin, empty, files, large, over, parent, pieces, question, same, unasked), the kind of the entry, and the call's own
 # words (unpack, re_pieces, rea_pieces_v1 and the run id re4). Measured from the canary's own output: with the 26 taken out the 814 and
 # their hash come back.
-# 840 -> 1041, milestone M6: the field names, the closed words and the sentences of the identity, infrastructure, emulation,
+# 840 -> 1040, milestone M6: the field names, the closed words and the sentences of the identity, infrastructure, emulation,
 # capture and cloud records, their verdicts and their findings, and the names tests/canary.py chose for its sensor, its runs and
-# the lab's URL. The recorded client's address and Zeek's three connection ids are among the 201 too: the judge asks for each of
-# those on its own that no tier prints it (canary.CAPTURE_UNPRINTED). None of the 840 is dropped.
-# 1041 -> 1124, the sign-in walk, the collected directory and the recorded cluster (canary.unjudged_scans): the field names, the closed words and
+# the lab's URL. The recorded client's address and Zeek's three connection ids are among the 200 too: the judge asks for each of
+# those on its own that no tier prints it (canary.CAPTURE_UNPRINTED). None of the 840 is dropped; answered, a field name of these records, is a leaf already.
+# 1040 -> 1123, the sign-in walk, the collected directory and the recorded cluster (canary.unjudged_scans): the field names, the closed words and
 # the three findings' types, titles and weaknesses, and what tests/canary.py chose: three run ids, the checks the walk was asked for, the uid of a
 # made-up cluster and the four ids of a made-up directory, each of which the judge asks for on its own that no tier prints it. The kinds of
-# network policy are among them, as the cluster file held none (not_held). None of the 1015 is dropped.
-# 1124 -> 1126, nuclei's list: seven out and nine in. Out: Knight's own six template ids, which a summary by template named, and the
-# finding's title as it was. In: the count's field names (firewall, lost, over, picked, reached, sent, short), a match's (matcher), and the
+# network policy are among them, as the cluster file held none (not_held). None of the 1040 is dropped.
+# 1123 -> 1124, nuclei's list: seven out and eight in. Out: Knight's own six template ids, which a summary by template named, and the
+# finding's title as it was. In: the count's field names (firewall, lost, picked, reached, sent, short; over is a leaf already), a match's (matcher), and the
 # title as it is.
-EXCUSED_COUNT = 1126
-EXCUSED_SHA256 = "6c9d2b08324c732419fd75559830df922c82a3d19c37de895b3d20673021bdb1"
+EXCUSED_COUNT = 1124
+EXCUSED_SHA256 = "27f1434eca6232886278d11896e456b7ba5c3ce1d8bef87aad9886f1bbcaa498"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
@@ -425,7 +425,8 @@ OWN_MARKED = {"number": 24, "time": 8, "hash": 1}
 # 2 signer pairs. The numbers grow by 43: the reply codes nuclei's record counts its answers by, the rounds two token calls
 # asked for, and the zeros of a chain's first entry and of an unsigned document. Measured from the canary's own output.
 # The three readers whose findings a person closes add 219 hashes and 51 times, and 40 numbers: the two made-up file hashes of tests/canary.py are digits alone.
-OWN_READ = {"hash": 9796, "number": 107, "time": 2279, "signature": 258, "signer pair": 18}
+# A leaf counts once for each reader that meets it, so the lanes of M6 and M7 together hold more than the two sums: 24 hashes and 4 times.
+OWN_READ = {"hash": 9820, "number": 107, "time": 2283, "signature": 258, "signer pair": 18}
 
 
 def test_every_excuse_is_named_and_pinned(made):
