@@ -93,6 +93,8 @@ knight run --scope ~/knight-lab/lab.yaml --pub ~/knight-lab/operator.pub --call 
 knight assets lab-001 r1
 ```
 
+If a step stops, `knight doctor --role lanes` checks this machine and names what is missing.
+
 | Next | Command |
 |---|---|
 | See what Knight would run next | `knight plan lab-001 --scope ~/knight-lab/lab.yaml --pub ~/knight-lab/operator.pub` |
