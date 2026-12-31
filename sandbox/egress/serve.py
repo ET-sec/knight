@@ -27,7 +27,7 @@ REPLY_SECONDS, before any of it is logged or sent on; a call that ends while it 
 call_ended.
 
 Every refusal is answered HTTP 421 (502 for upstream and certificate) with header `X-Knight-Egress: <code>`, and
-sends nothing upstream, except upstream, reply_cap and call_ended, which can end an exchange whose request was
+sends nothing upstream, except upstream, reply_cap, call_ended, cut_403 and cut_429, which can end an exchange whose request was
 already sent (egress.EXCHANGE_REFUSALS). The codes: call_ended (standard input closed or --until passed), malformed (bytes that are no
 HTTP/1 head, or a head that does not arrive), http2 (the HTTP/2 preface or version), target (a form other than the two
 above, or the form of the scheme the call's --scheme does not name: a tunnel when it is http, an absolute http target
@@ -35,7 +35,8 @@ when it is https, so a tool whose handshake failed cannot send the request again
 or absolute target names another), host_header, chunked, upgrade, length, body_cap,
 second_request (bytes past the one request), sni and handshake (the tool's handshake failed; nothing can be answered),
 upstream, certificate (the upstream certificate did not verify for the name), reply_cap, and, for a call with forms
-alone, form and stopped.
+alone, form, stopped, and cut_403 and cut_429: the reply began with a status --stops names and did not arrive whole, whatever
+broke it off, so whoever reads the report knows that the service said stop.
 
 A call whose tool asks an outside service about the client's name brings three options more, --forms, --interval and
 --stops. Each form is the whole path and query of a question the tool may ask, letter for letter, with `HEAD ` before it
@@ -656,13 +657,13 @@ class Proxy:
         self.markers_sent = 0
         self.markers_refused = 0
         # A call with forms: its questions' patterns, when the last one opened its connection, the last reply while a form
-        # takes a word of it, and whether a reply said stop.
+        # takes a word of it, and the status by which a reply said stop.
         self.questions = [_question(f) for f in a.forms]
         self.asked_headers = {*ASKED_HEADERS, *(STORE_HEADERS if a.stops == "429" else ())}
-        self.stop_reply = re.compile(b"HTTP/1\\.[01] (?:%s)(?![0-9])" % a.stops.replace(",", "|").encode("ascii"))
+        self.stop_reply = re.compile(b"HTTP/1\\.[01] (%s)(?![0-9])" % a.stops.replace(",", "|").encode("ascii"))
         self.dialled: float | None = None
         self.last_reply = b""
-        self.told_to_stop = False
+        self.told_to_stop: int | None = None
         server.sni_callback = self._sni
 
     def _sni(self, sock: ssl.SSLSocket, name: str | None, context: ssl.SSLContext) -> int | None:
@@ -768,7 +769,7 @@ class Proxy:
         if (len(set(names)) != len(names) or not set(names) <= self.asked_headers
                 or not any(method == asks and self.fits(q, seen, asked) for asks, q, seen in self.questions)):
             raise Refused("form")
-        if self.told_to_stop:
+        if self.told_to_stop is not None:
             raise Refused("stopped")
 
     def fits(self, question: re.Pattern[bytes], seen: bool, asked: bytes) -> bool:
@@ -999,7 +1000,11 @@ class Proxy:
                 self.send_all(up, request, time.monotonic() + UPSTREAM_SECONDS)
                 reply, status = self.read_reply(up, method)
             except OSError:
+                self.say_stop()
                 raise Refused("upstream") from None
+            except Refused:
+                self.say_stop()
+                raise
         finally:
             # A close after a failed open takes its bound from what OPEN_SECONDS left, so an open that stalled to its
             # end resets at once and the open and its close together stay within OPEN_SECONDS.
@@ -1017,6 +1022,13 @@ class Proxy:
         except OSError:
             pass
         self.out.event(exchanged=self.exchanges, request_bytes=len(request), response_bytes=len(reply), status=status)
+
+    def say_stop(self) -> None:
+        """Refuses an answer to a question that broke off by the status it began with, when that status says stop."""
+        if self.questions and self.told_to_stop == 403:
+            raise Refused("cut_403") from None
+        if self.questions and self.told_to_stop == 429:
+            raise Refused("cut_429") from None
 
     def read_reply(self, up: socket.socket, method: bytes) -> tuple[bytes, int]:
         """The whole reply: to the end its Content-Length gives, to its terminating zero chunk and trailer end when it
@@ -1046,8 +1058,8 @@ class Proxy:
                     raise Refused("upstream")
                 break
             buf += chunk
-            if status is None and self.stop_reply.match(buf):
-                self.told_to_stop = True
+            if status is None and (said := self.stop_reply.match(buf)):
+                self.told_to_stop = int(said[1])
             if len(buf) > self.a.max_reply:
                 raise Refused("reply_cap")
             while status is None and (at := buf.find(b"\r\n\r\n")) >= 0:
@@ -1056,8 +1068,8 @@ class Proxy:
                     # An interim 1xx reply (not a 101 upgrade) carries no body and is not the reply: drop its head and
                     # read on for the real reply, so its status is never framed as the reply's.
                     del buf[:at + 4]
-                    if self.stop_reply.match(buf):
-                        self.told_to_stop = True
+                    if said := self.stop_reply.match(buf):
+                        self.told_to_stop = int(said[1])
                     continue
                 status, end, chunked, body_at = shaped, shaped_end, shaped_chunked, at + 4
                 if end is not None and end > self.a.max_reply:
@@ -1140,7 +1152,7 @@ class Proxy:
             self.tell(code)
 
     def tell(self, code: str) -> None:
-        status = b"502 Bad Gateway" if code in ("upstream", "certificate") else b"421 Misdirected Request"
+        status = b"502 Bad Gateway" if code in ("upstream", "certificate", "cut_403", "cut_429") else b"421 Misdirected Request"
         reply = (
             b"HTTP/1.1 %s\r\nX-Knight-Egress: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             % (status, code.encode("ascii"))

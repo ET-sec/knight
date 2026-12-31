@@ -8723,6 +8723,22 @@ def test_a_programs_lookup_goes_out_through_the_door_alone(signed, road):
     assert len(entries(egress.AUTHORITY)) == len(entries(egress.AUTHORITY_END)) == 1 and audit.open_starts(audit.read("lab-001")) == []
 
 
+@needs_opa
+@pytest.mark.parametrize("status", [403, 429])
+def test_a_stop_that_broke_off_stops_the_service_for_the_run_too(signed, road, status):
+    """Failed before its fix: the proxy refused the cut answer as any other, so the next lookup of the run asked a service that had
+    said stop once more."""
+    answers(road, (LISTING, None), refused={f"cut_{status}": 1})
+    result = look(road, verified(signed))
+    assert (result.status, result.stopped, result.facts) == ("failed", status, 0)
+    assert entries(osint.STOPPED) == [{"run_id": "r1", "source": "crtsh", "program": "subfinder", "http_status": status}]
+    (query,) = entries(osint.QUERY)
+    assert (query["status"], query["http_status"], query["reasons"]) == ("failed", None, ["the reply did not arrive whole"])
+    assert osint.door_short(road.egress_report) == f"the service answered HTTP {status} and its answer broke off, so it is not asked again in this run"
+    again = look(road, verified(signed))
+    assert again.status == "refused" and f"answered HTTP {status} earlier in run r1" in again.reasons[0] and len(road.tools) == 1
+
+
 def test_a_service_whose_403_is_an_answer_is_asked_again_in_the_same_run_and_a_429_still_stops_it(signed, road, monkeypatch):
     """A closed storage bucket answers 403. Failed before: the first one shut the service for the whole run, and the chain said
     the service had stopped Knight."""

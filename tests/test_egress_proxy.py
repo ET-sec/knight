@@ -73,7 +73,7 @@ OK_REPLY = reply_with(b'{"ok": true}')
 # The fixed codes, written once in sandbox/egress/serve.py and held to this table (the broker's method, tests/test_broker.py).
 REFUSALS = {"call_ended", "malformed", "http2", "target", "host", "port", "host_header", "chunked", "length",
             "body_cap", "upgrade", "second_request", "sni", "handshake", "upstream", "certificate", "reply_cap",
-            "form", "stopped"}
+            "form", "stopped", "cut_403", "cut_429"}
 ERRORS = {"arguments", "undumpable_failed", "leaf_frame", "leaf_load", "trust_load", "listen_failed", "refusal_cap",
           "exchange_cap", "log_bytes_cap", "internal"}
 
@@ -424,7 +424,7 @@ def through(proxy: Running, request: bytes, **kw) -> bytes:
 
 
 def refused_with(answer: bytes, code: str) -> None:
-    status = b"502 Bad Gateway" if code in ("upstream", "certificate") else b"421 Misdirected Request"
+    status = b"502 Bad Gateway" if code in ("upstream", "certificate", "cut_403", "cut_429") else b"421 Misdirected Request"
     assert answer.startswith(b"HTTP/1.1 " + status + b"\r\n"), answer
     assert b"\r\nX-Knight-Egress: " + code.encode() + b"\r\n" in answer, answer
 
@@ -1805,14 +1805,15 @@ def test_a_call_with_no_forms_asks_for_compression_as_its_tool_did(start):
     assert b"\r\nAccept-Encoding: gzip\r\n" in proxy.upstream.seen()[0]
 
 
-@pytest.mark.parametrize("reply", [
-    b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 50\r\n\r\ncut", b"HTTP/1.1 403 Forbidden\r\nContent-Length: 99999999999\r\n\r\n",
-    b"HTTP/1.1 429 Too Many Requests\r\nRetry-", b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 429 Too Many Requests\r\nContent-Length: x\r\n\r\n",
+@pytest.mark.parametrize(("reply", "code"), [
+    (b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 50\r\n\r\ncut", "cut_429"), (b"HTTP/1.1 403 Forbidden\r\nContent-Length: 99999999999\r\n\r\n", "cut_403"),
+    (b"HTTP/1.1 429 Too Many Requests\r\nRetry-", "cut_429"), (b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 429 Too Many Requests\r\nContent-Length: x\r\n\r\n", "cut_429"),
 ], ids=["cut-body", "too-long", "cut-head", "after-an-interim-reply"])
-def test_a_broken_reply_that_says_stop_ends_the_questions_too(start, reply):
+def test_a_broken_reply_that_says_stop_ends_the_questions_too(start, reply, code):
+    """The refusal names the status. Failed before its fix: it said upstream or reply_cap, so nobody after the proxy knew of the stop."""
     proxy = start(with_forms(max_exchanges=8))
     proxy.upstream.reply = reply
-    through(proxy, get(ASKED))
+    refused_with(through(proxy, get(ASKED)), code)
     proxy.upstream.reply = reply_with(b"[]")
     refused_with(through(proxy, get(ASKED)), "stopped")
     assert len(proxy.dialled) == 1
@@ -1839,6 +1840,17 @@ def test_a_call_whose_403_is_an_answer_goes_on_after_one_and_stops_at_a_429(star
     assert through(proxy, head("/lab-bucket")).startswith(b"HTTP/1.1 429")
     refused_with(through(proxy, head("/lab-bucket")), "stopped")
     assert len(proxy.dialled) == 4
+
+
+def test_a_broken_reply_that_says_no_stop_is_refused_as_before(start):
+    """A 403 is an answer where the call says so, and a call with no forms has no stop."""
+    cut = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 50\r\n\r\ncut"
+    proxy = start(with_forms(forms=HEADS, stops="429", max_exchanges=8))
+    proxy.upstream.reply = cut
+    refused_with(through(proxy, get("/lab-bucket?acl")), "upstream")
+    proxy = start(argv())
+    proxy.upstream.reply = cut
+    refused_with(through(proxy, get()), "upstream")
 
 
 def test_a_call_with_no_forms_goes_on_after_a_403_with_any_header(start):
@@ -1913,7 +1925,7 @@ def test_the_fixed_codes_are_written_once_and_are_this_table():
     assert refusals == REFUSALS and errors == ERRORS
     # The docstring names the refusals that can come after a request went upstream, and no others.
     head = " ".join(ast.get_docstring(ast.parse(text)).split())
-    sent = re.search(r"sends nothing upstream, except ([a-z_, ]+), which can end an exchange whose request was already "
+    sent = re.search(r"sends nothing upstream, except ([a-z0-9_, ]+), which can end an exchange whose request was already "
                      r"sent \(egress\.EXCHANGE_REFUSALS\)", head)
     assert sent, "the proxy's docstring does not name the refusals that can come after a request was sent"
     assert re.split(r", | and ", sent.group(1)) == list(egress.EXCHANGE_REFUSALS)
