@@ -10345,7 +10345,8 @@ def test_a_lab_address_at_a_lab_subnets_gateway_is_refused_before_the_claim(home
 class _ProofGiven:
     """A prover whose owner's proof stands, so a letter scope's call gets as far as an internal one's."""
 
-    def attach(self, doc, target):
+    def attach(self, doc, target, artifact=None):
+        # authorize.Prover.attach's own form: a call on an artifact names it in place of a target.
         return doc
 
     def attach_address(self, doc, address, host=None):

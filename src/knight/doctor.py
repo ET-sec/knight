@@ -1029,7 +1029,7 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
         rows = {row.tool: row for row in supply.trust_rows(root)}
         held = supply.manifest()
         catalog = supply._catalog_tools(supply._repo(root))
-        # A tool no call can use yet is asked for by name (supply.left_out): it is wanted here once somebody installed it.
+        # A tool no call can use yet, or on this machine, is asked for by name (supply.left_out): it is wanted here once somebody installed it.
         apart = [tool for tool in listed if tool in rows and supply.left_out(rows[tool], catalog)]
         later = [tool for tool in listed if tool not in rows or (tool in shown.refused and not (tool in apart and tool in held))]
         wanted = [tool for tool in listed if tool not in later]
@@ -1083,7 +1083,8 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
     if unpinned := [tool for tool in later if tool not in rows or supply.unfetchable(rows[tool]) is not None]:
         notes.append(f"not installable yet: {', '.join(unpinned)}, whose trust row pins no identity Knight verifies")
     if named := [tool for tool in later if tool in apart]:
-        notes.append(f"left out of the install: {', '.join(named)}, which no call can use yet; knight tools install --also NAME takes one")
+        notes.append(f"left out of the install: {', '.join(named)}, which no call can use {'on this machine' if all(supply.not_for_here(catalog.get(tool)) for tool in named) else 'yet'}; "
+                     "knight tools install --also NAME takes one")
     if asked := [tool for tool in later if tool not in unpinned and tool not in apart]:
         notes.append(f"not installable yet: {', '.join(asked)}, whose install Knight's maintainer has not agreed to yet")
     detail = "; ".join([*failing, *warning, *notes])

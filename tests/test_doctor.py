@@ -1460,6 +1460,7 @@ def test_the_tools_row_names_a_missing_gpgv_an_uninstalled_tool_and_a_moved_id(t
     daemon = daemons.lanes()
     held: dict[str, str] = {}
     monkeypatch.setattr(images, "image_id", lambda wanted, *, daemon: held.get(wanted))
+    monkeypatch.setattr(supply, "on_a_mac", lambda: False)
     # gpgv on PATH and at none of the fixed places the install looks.
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}")
     monkeypatch.setattr(supply, "GPGV_PATHS", (str(tmp_path / "bin" / "gpgv"),), raising=False)
@@ -1469,8 +1470,8 @@ def test_the_tools_row_names_a_missing_gpgv_an_uninstalled_tool_and_a_moved_id(t
     # ZAP, Playwright, Scrapling, garak, PyRIT and mcp-scan pin no identity and install as the tools exempt by name
     # (default D-A), so the row wants every one. smugglex installs
     # exempt by name too, and the Web Cache Vulnerability Scanner installs as naabu does, by its go.sum.
-    # No call can use rea, ghidra and re-identify yet, so the row wants none of them and says how to ask for one.
-    later = "left out of the install: rea, ghidra, re-identify, which no call can use yet; knight tools install --also NAME takes one"
+    # No call can use rea, ghidra and re-identify on a machine that is no Mac, so the row wants none of them there and says how to ask for one.
+    later = "left out of the install: rea, ghidra, re-identify, which no call can use on this machine; knight tools install --also NAME takes one"
     assert later in row.detail
     assert "not installed: nmap, naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, nuclei, smugglex, " \
            "web-cache-vulnerability-scanner, proxy; run knight tools install" in row.detail

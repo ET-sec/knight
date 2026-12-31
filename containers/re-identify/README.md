@@ -192,8 +192,9 @@ release's 77 files. LIEF signs its source tag `1.0.0`, which covers no wheel.
 It installs by the maintainer's order of 2026-12-27 to turn on every tool:
 `supply.ORDERED` holds `re-identify` by its fingerprint, both wheels' hashes, and
 pip checks each wheel against its pinned SHA-256 alone. A lock that names
-another wheel is refused until a person writes the new line there. The install
-takes it with the other tools.
+another wheel is refused until a person writes the new line there. On a Mac
+the install takes it with the other tools; on any other machine only
+`--also re-identify` does.
 
 ## Where it runs
 

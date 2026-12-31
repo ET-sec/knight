@@ -2500,7 +2500,9 @@ def test_the_consent_screen_lists_garak_so_the_lab_job_installs_it():
                                                                   "invoke-atomic", "proxy"]
 
 
-def test_the_live_install_test_holds_the_screens_tools_exempt_by_name_and_verifies_the_rest():
+def test_the_live_install_test_holds_the_screens_tools_exempt_by_name_and_verifies_the_rest(monkeypatch):
+    # The live install runs in a lab job, on a machine that is no Mac, so the screen it is held to is that one's.
+    monkeypatch.setattr(supply, "on_a_mac", lambda: False)
     # The live install test held the Web Cache Vulnerability Scanner to the "exempt" marker after it was built from
     # source and taken off supply.NO_IDENTITY_EXEMPT, and that
     # test runs only in a lab job. This one reads its two tuples from the source, without running it, and holds them
@@ -4298,3 +4300,9 @@ def test_rea_alone_is_of_the_npm_kind_and_a_tool_of_it_with_no_exemption_is_not_
     assert "rea" not in supply.NO_IDENTITY_EXEMPT
     row = supply.TrustRow("labtool", "npm_lock", "", "", "", b"", ("registry.npmjs.org",), ("x",), 7)
     assert "Knight pins no identity for labtool's upstream" in str(supply.unfetchable(row)) and "each package's SHA-512" in supply._signs(row)
+
+
+@pytest.mark.parametrize(("platform", "mac"), [("darwin", True), ("linux", False), ("win32", False)])
+def test_a_mac_is_what_the_platform_says_it_is(monkeypatch, platform, mac):
+    monkeypatch.setattr(supply.sys, "platform", platform)
+    assert supply.on_a_mac() is mac

@@ -50,7 +50,7 @@ Gradle signs its zip, and the build checks that signature: the `unpack` stage ru
 
 All three releases were past the 7<!--fact:dependabot_cooldown_days--> day cooldown when they were pinned: Ghidra 12.2, pinned on 2026-12-22, came out on 2026-10-22 and cleared it on 2026-10-29, Gradle 9.9.4, pinned on 2026-12-27, came out on 2026-12-10 and cleared it on 2026-12-17, and guava 33.7.2, pinned on 2026-12-30, came out on 2026-09-29 and cleared it on 2026-10-06.
 
-A trust row holds one signer for the whole tool, and Ghidra has none. It installs by the maintainer's order of 2026-12-27 to turn on every tool: `supply.ORDERED` holds `ghidra` by its fingerprint, every hash `tool.lock` names, and the install takes Ghidra's zip and guava by their pinned SHA-256 alone. A lock that names another file is refused until a person writes the new line there. The install takes it with the other tools.
+A trust row holds one signer for the whole tool, and Ghidra has none. It installs by the maintainer's order of 2026-12-27 to turn on every tool: `supply.ORDERED` holds `ghidra` by its fingerprint, every hash `tool.lock` names, and the install takes Ghidra's zip and guava by their pinned SHA-256 alone. A lock that names another file is refused until a person writes the new line there. On a Mac the install takes it with the other tools; on any other machine only `--also ghidra` does.
 
 ## How it runs
 

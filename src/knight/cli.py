@@ -5430,7 +5430,7 @@ def build_parser() -> argparse.ArgumentParser:
     tools_scan.set_defaults(func=_tools_scan)
     tools_install = tools_sub.add_parser("install", help="show the consent screen for every third-party tool Knight builds, record the answer in the tools chain, and install nothing without a yes")
     tools_install.add_argument("--accept-lock", metavar="SHA256", help="in CI mode only, consent without a terminal to exactly the lock hash the screen shows")
-    tools_install.add_argument("--also", action="append", default=[], metavar="TOOL", help="install this tool too, which the install leaves out because no call can use it yet; the screen names each such tool, and the option may be given once for each; the lock hash is the same with it and without it")
+    tools_install.add_argument("--also", action="append", default=[], metavar="TOOL", help="install this tool too, which the install leaves out because no call can use it yet, or not on this machine; the screen names each such tool, and the option may be given once for each; the lock hash is the same with it and without it")
     tools_install.set_defaults(func=_tools_install)
     tools_lock_hash = tools_sub.add_parser("lock-hash", help="print only the lock hash the consent screen shows and --accept-lock takes; write "
                                            "nothing, fetch nothing, and exit 2 when it cannot be read")

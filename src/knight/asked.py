@@ -51,7 +51,7 @@ LOOKS_FOR_NOTHING: Table = frozenset({
     ("web", "signin", "account"), ("web", "signin", "swap"), ("web", "signin", "swaplist"), ("web", "signin", "seed"), ("web", "signin", "upgrade"),
     ("web", "confirm", "bearer"), ("mcp", "mcp-call", "call"), ("mcp", "mcp-call", "call_token"),
     ("ai", "canary-plant", "plant"), ("ai", "canary-plant", "remove"),
-    ("re", "re-identify", "identify"), ("re", "ghidra", "export"), ("re", "rea", "static"),
+    ("re", "re-identify", "identify"), ("re", "ghidra", "export"), ("re", "rea", "static"), ("re", "rea", "unpack"),
 })
 # The profiles whose run fails when nothing at all came back, by lane, tool and profile (None for a tool with no catalog
 # profile): the call finished, so the target answered at least once, whatever it did later. ZAP's active profile is one

@@ -50,6 +50,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.parse
@@ -2642,7 +2643,7 @@ def tools_chain() -> Path:
 
 def screen(root: Path | None = None, also: Sequence[str] = ()) -> Screen:
     """The consent screen for every tool Knight builds from a folder with a tool lock in the checkout (`root`). A tool no call can
-    use yet is left out, and its lines say how to ask for it, unless `also` names it (`left_out`).
+    use yet, or ever on this machine, is left out, and its lines say how to ask for it, unless `also` names it (`left_out`).
 
     Raises ConsentError when `also` names a tool this install would not leave out, or when the trust table, the catalog or a lock cannot be read, or a lock breaks its trust row or
     its folder's pins (`lock_problems`): Knight asks nothing about a lock it would refuse.
@@ -2808,27 +2809,44 @@ def unfetchable(row: TrustRow) -> str | None:
     return None
 
 
+def on_a_mac() -> bool:
+    """Whether this machine can hold knight-re, the sealed virtual machine every call of the re lane runs in."""
+    return sys.platform == "darwin"
+
+
+def not_for_here(listed: Any) -> bool:
+    """Whether no call can ever use the tool on this machine: its catalog entry `listed` names no lane but re, whose calls run in
+    knight-re, on a Mac alone, and this is none. What it is on a Mac does not change."""
+    return isinstance(listed, dict) and listed.get("lanes") == ["re"] and not on_a_mac()
+
+
 def left_out(row: TrustRow, catalog: Any) -> bool:
     """Whether the install takes `row`'s tool only when a person asks for it by name (knight tools install --also): one the catalog
-    calls proposed, so no call can use it yet, with a whole line in PROPOSED_AGREED and a way to check it."""
+    calls proposed, so no call can use it yet, with a whole line in PROPOSED_AGREED, or a current one no call can use on this machine
+    (`not_for_here`); and a way to check it. A build that fails is never left out: the install says so and ends with 1."""
     listed = catalog.get(row.tool) if isinstance(catalog, dict) else None
-    return (row.tool not in IN_HOUSE and isinstance(listed, dict) and listed.get("status") == "proposed"
-            and unfetchable(row) is None and agreed_problem(row.tool) is None)
+    if row.tool in IN_HOUSE or not isinstance(listed, dict) or unfetchable(row) is not None:
+        return False
+    if listed.get("status") in RUNNABLE:
+        return not_for_here(listed)
+    return listed.get("status") == "proposed" and agreed_problem(row.tool) is None
 
 
 def refusal(row: TrustRow, catalog: Any, also: Sequence[str] = ()) -> str | None:
     """Why the install refuses `row`'s tool, or None: `unfetchable`'s reason, or a status in `catalog` the gate does not let
-    run. A proposed tool passes only with a whole line in PROPOSED_AGREED and its name in `also` (`left_out`). Knight's own builds (IN_HOUSE) have no status."""
+    run. A tool the install leaves out passes only with its name in `also` (`left_out`). Knight's own builds (IN_HOUSE) have no status."""
     why = unfetchable(row)
     if why is not None or row.tool in IN_HOUSE:
         return why
     listed = catalog.get(row.tool) if isinstance(catalog, dict) else None
     status = listed.get("status") if isinstance(listed, dict) else None
+    if left_out(row, catalog):
+        why = (f"a call to {row.tool} runs on a Mac alone, in knight-re, and this machine is none" if status in RUNNABLE
+               else f"no call can use {row.tool} yet")
+        return None if row.tool in also else (f"{why}, so this install leaves it out and fetches nothing for it; "
+                                              f"to install it all the same, run knight tools install --also {row.tool}")
     if status in RUNNABLE:
         return None
-    if left_out(row, catalog):
-        return None if row.tool in also else (f"no call can use {row.tool} yet, so this install leaves it out and fetches nothing for it; "
-                                              f"to install it all the same, run knight tools install --also {row.tool}")
     return (f"{row.tool} is {status or 'not listed'} in the catalog and Knight's maintainer has not agreed yet to install it, so this install "
             f"refuses {row.tool} and fetches nothing for it")
 

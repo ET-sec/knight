@@ -156,8 +156,8 @@ It installs by the maintainer's order of 2026-12-27 to turn on every tool:
 all that `package-lock.json` says: each package with its version, address, SHA-512
 and marks. A lock that says anything else is refused until a person writes the new line
 there. The line was written anew on 2026-12-31 for `ws` 8.23.4, under the
-maintainer's general permission; the maintainer has not looked at that fingerprint. The install takes it like any
-other tool.
+maintainer's general permission; the maintainer has not looked at that fingerprint. On a Mac the install
+takes it with the other tools; on any other machine only `--also rea` does.
 
 ## REA's own copies of its packages
 

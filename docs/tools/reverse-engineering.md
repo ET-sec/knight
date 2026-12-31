@@ -1,6 +1,6 @@
 # re lane (reverse engineering)
 
-**Knight has three tools in this lane, and they run on a Mac alone.** The policy gate allows a call to re-identify, Ghidra or REA on a file the signed scope lists, and only inside `knight-re`, the sealed virtual machine ([runtime.md](../runtime.md)). They are on by the maintainer's decision of 2026-12-31, before their memory limits were measured there and before the milestone's exit test ran on a Mac ([known-gaps.md](../engineering/known-gaps.md)). `knight tools install` takes them with the other tools; Ghidra is 721 MB to download, and REA is the same and its own packages.
+**Knight has three tools in this lane, and they run on a Mac alone.** The policy gate allows a call to re-identify, Ghidra or REA on a file the signed scope lists, and only inside `knight-re`, the sealed virtual machine ([runtime.md](../runtime.md)). They are on by the maintainer's decision of 2026-12-31, before their memory limits were measured there and before the milestone's exit test ran on a Mac ([known-gaps.md](../engineering/known-gaps.md)). On a Mac `knight tools install` takes them with the other tools; Ghidra is 721 MB to download, and REA is the same and its own packages. On any other machine it leaves them out, unless `--also NAME` asks for one.
 
 The lane is meant for reading programs, apps and firmware without running them: passwords and keys left inside, hidden addresses, unsafe code.
 

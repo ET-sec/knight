@@ -22,7 +22,7 @@ import yaml
 import dockerargv
 from knight import credential, daemons, images, layout, packed, paths, supply
 from test_supply_lock import copy_repo, edit_lock, lock, replace
-from test_supply_consent import _no_run_credential_left_by_another_test  # noqa: F401 - an autouse fixture
+from test_supply_consent import _a_mac, _no_run_credential_left_by_another_test  # noqa: F401 - autouse fixtures
 
 # What the stand-in fetch keeps for nmap's tarball; the copied checkout's nmap lock names its SHA-256.
 BODY = b"nmap source tarball, a stand-in\n"

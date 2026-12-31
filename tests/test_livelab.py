@@ -734,9 +734,10 @@ def test_seed_writes_each_tools_folder_once_with_what_the_install_wrote(tmp_path
 @pytest.mark.parametrize("code", [1, 0])
 def test_an_install_that_fails_or_leaves_a_tool_out_fails_every_live_test_that_asks(tmp_path_factory, monkeypatch, code):
     # The install runs once in a process; a failed one is not tried again for each test, and no test runs on half. A tool the
-    # install leaves out by design, invoke-atomic, rea, ghidra and re-identify today, is not missed.
+    # install leaves out by design, invoke-atomic and, on the Linux machines the live lab runs on, rea, ghidra and re-identify, is not missed.
     from knight import cli, supply
 
+    monkeypatch.setattr(supply, "on_a_mac", lambda: False)
     monkeypatch.setattr(livelab, "_INSTALLED", {})
     monkeypatch.setattr(livelab, "_INSTALL_FAILED", [])
     calls = []

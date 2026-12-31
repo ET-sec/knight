@@ -53,6 +53,12 @@ SCOPE = {"engagement": "lab-001", "halted": False, "window": {"start": "2026-01-
 
 
 @pytest.fixture(autouse=True)
+def _a_mac(monkeypatch):
+    """A Mac, wherever the tests run, so the install takes the re lane's tools with the others. The tests of a machine that is none say so themselves."""
+    monkeypatch.setattr(supply, "on_a_mac", lambda: True)
+
+
+@pytest.fixture(autouse=True)
 def _outside_github_actions(monkeypatch):
     # Knight's own CI runs these tests inside a GitHub Actions job, whose event would otherwise reach ci.mode_refusal.
     monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
@@ -294,6 +300,40 @@ def test_ghidra_says_its_release_is_unsigned_and_that_the_build_checks_gradles_s
     assert supply._NO_SIGNATURE not in found
     for artifact in supply.read_lock("ghidra")["artifacts"]:
         assert f"Artifact {artifact['name']}: {artifact['url']}" in found and artifact["sha256"] in found, artifact["name"]
+
+
+# A Linux runner fetched 721 MB twice for tools whose calls run on a Mac alone, and one of those fetches failing took every other live test with it.
+NOT_HERE = "a call to {0} runs on a Mac alone, in knight-re, and this machine is none, so this install leaves it out and fetches nothing for it; to install it all the " \
+           "same, run knight tools install --also {0}"
+
+
+def test_a_machine_that_is_no_mac_leaves_the_re_lanes_tools_out_by_name_and_no_other(no_install, monkeypatch):
+    on_a_mac = supply.screen()
+    monkeypatch.setattr(supply, "on_a_mac", lambda: False)
+    here = supply.screen()
+    assert set(here.refused) - set(on_a_mac.refused) == {"ghidra", "re-identify", "rea"} and here.lock_sha256 == on_a_mac.lock_sha256
+    for tool in ("ghidra", "re-identify", "rea"):
+        assert here.refused[tool] == NOT_HERE.format(tool) and f"Not installed yet: {NOT_HERE.format(tool)}" in block(here.text, tool)
+    # Asked for by name, one is taken, and the two others stay out.
+    asked = supply.screen(also=("ghidra",))
+    assert "ghidra" not in asked.refused and {"re-identify", "rea"} <= set(asked.refused) and "Not installed yet" not in block(asked.text, "ghidra")
+
+
+def test_only_a_tool_whose_one_lane_is_re_is_left_out_for_the_machine(monkeypatch):
+    monkeypatch.setattr(supply, "on_a_mac", lambda: False)
+    row = next(row for row in supply.trust_rows() if row.tool == "ghidra")
+    for listed, out in (({"status": "current", "lanes": ["re"]}, True), ({"status": "deprecated", "lanes": ["re"]}, True), ({"status": "current", "lanes": ["re", "web"]}, False),
+                        ({"status": "current", "lanes": ["web"]}, False), ({"status": "current"}, False), ({"status": "retired", "lanes": ["re"]}, False), (None, False)):
+        assert supply.left_out(row, {"ghidra": listed}) is out, listed
+    monkeypatch.setattr(supply, "on_a_mac", lambda: True)
+    assert supply.left_out(row, {"ghidra": {"status": "current", "lanes": ["re"]}}) is False
+
+
+def test_the_daily_scan_builds_the_re_lanes_tools_on_a_machine_that_is_no_mac_too(monkeypatch):
+    # The scan runs on Linux alone, so what it leaves out nobody would look at (scripts/tool_freshness.py asks status_refusal).
+    monkeypatch.setattr(supply, "on_a_mac", lambda: False)
+    rows = {row.tool: row for row in supply.trust_rows()}
+    assert [supply.status_refusal(rows[tool]) for tool in ("ghidra", "re-identify", "rea")] == [None, None, None]
 
 
 # REA's fingerprint was written anew after the order it stands on, so the screen says so, and says it of no other tool.

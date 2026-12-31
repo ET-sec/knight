@@ -79,8 +79,8 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
 # The tools this install verifies against a pinned signer, and the ones it takes exempt by name with no identity.
 VERIFIED, EXEMPT = ("nmap", "naabu", "nuclei", "web-cache-vulnerability-scanner"), ("zap", "playwright", "scrapling", "garak", "mcp-scan",
                                                                          "pyrit", "smugglex", "stealth", "proxy")
-# The screen's tools this install refuses in words, fetching and building nothing: nobody agreed to invoke-atomic, and no call can
-# use rea, ghidra and re-identify yet, so each waits until it is asked for by name.
+# The screen's tools this install refuses in words, fetching and building nothing: nobody agreed to invoke-atomic, and the calls of
+# rea, ghidra and re-identify run on a Mac alone, so on this Linux runner each waits until it is asked for by name.
 REFUSED = ("invoke-atomic", "rea", "ghidra", "re-identify")
 LOCK_HASH = re.compile(r"^Lock hash: ([0-9a-f]{64})$", re.MULTILINE)
 
