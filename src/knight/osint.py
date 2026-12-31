@@ -875,9 +875,12 @@ class SourceLock:
             return now
 
     def sent(self, when: float) -> None:
+        """Written over the last stamp and then cut to length, so a full disk leaves the last one and never an empty file, which
+        reads as never asked."""
+        stamp = f"{when:.6f}".encode("ascii")
         os.lseek(self._fd, 0, os.SEEK_SET)
-        os.ftruncate(self._fd, 0)
-        os.write(self._fd, f"{when:.6f}".encode("ascii"))
+        os.write(self._fd, stamp)
+        os.ftruncate(self._fd, len(stamp))
         os.fsync(self._fd)
 
 

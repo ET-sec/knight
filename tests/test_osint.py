@@ -4588,6 +4588,15 @@ def test_the_lock_file_records_the_last_send_and_a_garbled_one_waits_in_full(tmp
         assert held.last_sent(100.0) is None
         held.sent(42.5)
         assert held.last_sent(100.0) == 42.5
+    # Failed before its fix: the file was emptied first, so a write that found no room left the source as never asked.
+    with osint.source_lock("crtsh") as held, monkeypatch.context() as patch:
+        patch.setattr(osint.os, "write", lambda fd, data: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+        with pytest.raises(OSError, match="No space"):
+            held.sent(99.5)
+        assert held.last_sent(100.0) == 42.5
+    with osint.source_lock("crtsh") as held:
+        held.sent(7.5)
+        assert held.last_sent(100.0) == 7.5
     (tmp_path / "osint-locks" / "crtsh.lock").write_text("not a time")
     with osint.source_lock("crtsh") as held:
         assert held.last_sent(100.0) == 100.0
