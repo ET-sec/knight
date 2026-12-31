@@ -206,7 +206,7 @@ passive scan left pages unexamined, whose spider was cut, or whose report was re
 from `knight.report/16` on a "Not looked at whole" line for each done browse
 whose record says it stopped before its last step, does not say, or ended
 with requests still open (`_browse_cut`),
-and for each smugglex or cache scanner call the clock stopped, whose https pipe met trouble, whose scanner never ran or whose
+and for each smugglex or cache scanner call the clock stopped, whose pipe met trouble, whose scanner never ran or whose
 cache deception check left something open (`_scan_cut`),
 from `knight.report/11` on a "The site refused the crawl" line for each done
 crawl whose target refused its home page, or refused pages and opened none
@@ -6733,12 +6733,12 @@ def _zap_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
 
 # How one smugglex check ended, in plain words, by its record's `run` and, for one that ran, its verdict.
 CHECK_ENDED = {"failed": "could not be run", "abandoned": "gave up part of the way"}
-# What the https pipe counted for a check (parse.SMUGGLEX_TROUBLE), and what it may have changed of the check's word.
+# What the pipe counted for a check (parse.SMUGGLEX_TROUBLE), and what it may have changed of the check's word.
 PIPE_SAID = {
     "refused": ("could not be made", "smugglex skips the request of each, so what the check did not find is not shown absent"),
     "tls_failed": ("failed in the TLS handshake", "smugglex skips the request of each, so what the check did not find is not shown absent"),
     "second": ("came while another was open and was turned away", "smugglex skips the request of each, so what the check did not find is not shown absent"),
-    "left": ("ran out of smugglex's time in the TLS handshake, before a request was sent", "smugglex reads such a wait as a sign of a hole, so what the check found may be a slow handshake"),
+    "left": ("ran out of smugglex's time before a request was sent", "smugglex reads such a wait as a sign of a hole, so what the check found may be a slow connection"),
     "cut": ("ended with no TLS close message", "a reply that was cut there reads to smugglex as a whole one"),
 }
 
@@ -6759,7 +6759,7 @@ def _smuggling_cut(note: dict[str, Any], rows: Any) -> Iterable[tuple[str, str]]
         n = note["pipe"].get(check, {}).get(word)
         if n:
             what, so = PIPE_SAID[word]
-            yield "Judged in part on Knight's own https pipe: ", f"{_plural(n, 'connection', 'connections')} of smugglex's {check} check {what} ({word}); {so}."
+            yield "Judged in part on Knight's own pipe: ", f"{_plural(n, 'connection', 'connections')} of smugglex's {check} check {what} ({word}); {so}."
 
 
 # Why Knight's own cache deception check asked for none of its made-up paths, by parse.DECEPTION_PAGE's word.
@@ -6838,7 +6838,7 @@ def _cache_cut(note: dict[str, Any]) -> Iterable[tuple[str, str]]:
 
 def _scan_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
     """Section 7's lines for each done smugglex or cache scanner call whose record says that it did not go its whole way, or that its
-    https pipe did not carry every connection (`scan_run`, run.note_summary), one per place and saying: which checks ended and how,
+    pipe did not carry every connection (`scan_run`, run.note_summary), one per place and saying: which checks ended and how,
     which was stopped and which never began; how far the cache scanner came and how many poisonings it had confirmed, which are no
     findings; what Knight's own cache deception check left open; and each count of the pipe's that may have changed a check's word. Closed words and counts alone, so both tiers print
     it. No call before had the note, so every renderer prints what it printed."""

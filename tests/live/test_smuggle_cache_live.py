@@ -113,7 +113,7 @@ DECEPTION = {case["port"]: case["finding"] for case in ANSWERS["deception"]["cas
 (CHANGING_PORT,) = (port for port, finding in DECEPTION.items() if finding == "found")
 # The techniques a record of the cache finding is reported under, and the count it adds to (parse.WCVS_REASONS).
 CACHE_FINDINGS = {"unkeyed header": ({"forwarding", "headers"}, "reflected")}
-COUNTS = re.compile(r"cache: proxy own_checks=\d+ key_checks=(\d+) connects=(\d+) forwarded=(\d+) buster_added=(\d+) buster_kept=(\d+) "
+COUNTS = re.compile(r"cache: proxy own_checks=\d+ key_checks=(\d+) looks=\d+ connects=(\d+) forwarded=(\d+) buster_added=(\d+) buster_kept=(\d+) "
                     r"refused=(\d+) upstream_failed=(\d+)((?: refused_[a-z_]+=\d+)*)")
 # The scope's default rate: livelab's scopes set no limits.
 RATE = profile.DEFAULT_RATE
@@ -314,7 +314,7 @@ SMUGGLEX_TIMEOUT = {8081: SMUGGLEX["inputs"]["timeout"]["default"], 8080: SMUGGL
 
 def smugglex(staging: Staging, port: int, reports: Path) -> Run:
     inputs = {name: row.get("default") for name, row in SMUGGLEX["inputs"].items()}
-    flags = ["--address", staging.edge, "--host-header", EDGE, "--port", str(port), "--scheme", "http", "--rate", str(RATE),
+    flags = ["--address", staging.edge, "--host-header", EDGE, "--port", str(port), "--scheme", "http", "--every-ms", str(-(-1000 // RATE)),
              "--max-payloads", str(inputs["max_payloads"]), "--timeout", str(SMUGGLEX_TIMEOUT[port])]
     return run_tool(f"smugglex-{port}", "smugglex", SMUGGLEX, staging.edge, port, flags, reports)
 
@@ -372,7 +372,7 @@ def test_wcvs_passes_its_key_check_and_reports_the_answer_keys_findings(staging,
     cache_records(run.stdout)
     # The front page here is one everybody's cache keeps, so Knight's own deception check ends after its first two requests.
     assert parse.wcvs_summarized_v1(run.stdout)["summary"]["deception"]["page"] == DECEPTION[CACHE_PORT] == "page_kept"
-    assert "own_checks=2 key_checks=3 " in run.stderr, run.stderr[-2000:]
+    assert "own_checks=2 key_checks=12 looks=" in run.stderr, run.stderr[-2000:]
 
 
 @live
@@ -406,7 +406,7 @@ def test_wcvs_sends_to_the_edge_alone_and_every_forwarded_request_carried_a_knig
     assert found is not None, run.stderr[-2000:]
     key_checks, _, forwarded, added, kept = (int(n) for n in found.groups()[:5])
     refused = dict(item.removeprefix("refused_").split("=") for item in found[8].split())
-    assert key_checks == 3 and forwarded > 0, found[0]
+    assert key_checks == 12 and forwarded > 0, found[0]
     assert forwarded <= added + kept and "buster" not in refused, found[0]
 
 
