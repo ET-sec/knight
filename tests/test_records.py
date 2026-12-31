@@ -2378,22 +2378,34 @@ def uses_of(tree: ast.AST, name: str) -> list[ast.AST]:
             or isinstance(node, ast.alias) and name in (node.name, node.asname)]
 
 
-def test_report_lint_and_the_reader_are_the_only_callers_of_evidence_bytes_in_src_knight():
+def test_report_lint_the_reader_the_artifacts_and_the_show_command_are_the_only_callers_of_evidence_bytes_in_src_knight():
     # Reader.evidence_bytes is the one place a tool call's evidence is handed back in the clear. Report lint's rule 10
     # is one caller, and the quarantined reader (reader.py), which decodes a PyRIT call's report frame for the
     # local model, is the second. The third hands an artifact the operator added, never a tool's output, to the one call
     # the gate allowed on it (artifacts.sealed_bytes, milestone M7). The fourth cuts the files of a package out of the output of the call that took
-    # them out, for the person who takes them in (artifacts._pieces). A fifth caller is a fifth place: it fails here first.
+    # them out, for the person who takes them in (artifacts._pieces). The fifth is knight output (kept.py), which shows an operator the
+    # output of a tool Knight has no reader for. A sixth caller is a sixth place hostile output is read: it fails here first.
     files = shipped_python()
     assert "src/knight/records.py" in files and len(files) > 50 and {name.split("/")[0] for name in files} == set(SHIPPED)
-    # No shipped file but records.py, report.py and reader.py spells the method's name, in code, a comment or a string.
+    # No shipped file but records.py, report.py, reader.py, artifacts.py and kept.py spells the method's name, in code, a comment or a string.
     named = {path for path, text in files.items() if USE.search(text)}
-    assert "src/knight/records.py" in named and named <= {"src/knight/records.py", "src/knight/report.py", "src/knight/reader.py", "src/knight/artifacts.py"}, sorted(named)
+    assert "src/knight/records.py" in named and named <= {"src/knight/records.py", "src/knight/report.py", "src/knight/reader.py", "src/knight/artifacts.py", "src/knight/kept.py"}, sorted(named)
     artifacts_tree = ast.parse(files["src/knight/artifacts.py"])
     artifact_functions = [node for node in ast.walk(artifacts_tree) if isinstance(node, ast.FunctionDef)]
     assert [f.name for f in artifact_functions if uses_of(f, "evidence_bytes")] == ["_pieces", "sealed_bytes"] and len(uses_of(artifacts_tree, "evidence_bytes")) == 2
     assert not [node for node in ast.walk(artifacts_tree) if isinstance(node, ast.Constant) and node.value == "evidence_bytes"]
     assert {path for path, text in files.items() if "sealed_bytes" in text} == {"src/knight/artifacts.py", "src/knight/run.py"}
+    # kept.py calls it once, in the one function that opens a call's output, which `lines` alone calls, and only the knight
+    # output command imports the module.
+    kept_tree = ast.parse(files["src/knight/kept.py"])
+    kept_functions = [node for node in ast.walk(kept_tree) if isinstance(node, ast.FunctionDef)]
+    assert [f.name for f in kept_functions if uses_of(f, "evidence_bytes")] == ["_opened"] and len(uses_of(kept_tree, "evidence_bytes")) == 1
+    assert [f.name for f in kept_functions if uses_of(f, "_opened")] == ["lines"] and len(uses_of(kept_tree, "_opened")) == 1
+    assert not [node for node in ast.walk(kept_tree) if isinstance(node, ast.Constant) and node.value == "evidence_bytes"]
+    taken = {path: [f.name for f in ast.walk(ast.parse(text)) if isinstance(f, ast.FunctionDef) for n in ast.walk(f)
+                    if isinstance(n, ast.ImportFrom) and n.module == "knight" and "kept" in [a.name for a in n.names]]
+             for path, text in files.items() if re.search(r"\bimport .*\bkept\b|knight\.kept\b", text)}
+    assert taken == {"src/knight/cli.py": ["_output"]}, taken
     # reader.py calls it once, in the one function that opens a call's evidence, which the read alone calls, and holds
     # no string of the name for a getattr to take it by.
     reader_tree = ast.parse(files["src/knight/reader.py"])

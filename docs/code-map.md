@@ -23,6 +23,7 @@ Which file to open first, for each part of Knight. The parts stand in the order 
 | `canary.py` and `containers/canary/` | The shape of a planted test marker, and the tool that plants a document holding one. |
 | `loot.py` | Takes secrets out of tool output and seals them away. It attacks nothing. |
 | `reader.py` | Asks a local model to read one finished conversation with an AI system under test. |
+| `kept.py` | Shows an operator the sealed output of a tool Knight has no reader for. |
 | `checker/` | The program a client runs to check a report without Knight. The check of this repository is `scripts/check_repo.py`. |
 
 ## 1. Permission: who said yes
@@ -79,7 +80,7 @@ Which file to open first, for each part of Knight. The parts stand in the order 
 ## 7. Parsers: reading hostile output
 
 - **Does:** turns raw tool output into small typed records, seals secrets away, and cleans text before it is shown.
-- **Files:** `parse.py` `parsers.py` `parserchild.py` `sandbox.py` `osint.py` `osint_parse.py` `loot.py` `output.py` `canary.py` `brief.py` `reader.py`
+- **Files:** `parse.py` `parsers.py` `parserchild.py` `sandbox.py` `osint.py` `osint_parse.py` `loot.py` `output.py` `canary.py` `brief.py` `reader.py` `kept.py`
 - **Tests:** `test_parse*.py` `test_parser_registry.py` `test_sandbox.py` `test_osint*.py` `test_loot.py` `test_output.py` `test_brief.py` `test_reader.py`, `injection/`
 - **Start:** `nmap_xml_v1` in [`parse.py`](../src/knight/parse.py), then the table in [`parsers.py`](../src/knight/parsers.py).
 - **If it is wrong:** text from a target steers Knight, or a secret lands in a record.

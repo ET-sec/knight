@@ -124,7 +124,9 @@ chain entry (engagement, run, target or evidence hash) stops the reader.
 `Reader.evidence_digest` checks a record's stored evidence the same way, and
 `Reader.evidence_bytes` makes that check and then hands a call's stored tool
 output back in the clear, under a size cap its caller gives. It is there for
-report lint's rule 10, for the quarantined reader (`reader._replies`), and for
+report lint's rule 10, for the quarantined reader (`reader._replies`), for `knight output`
+(kept.py), which shows an operator the output of a tool Knight has no reader
+for, and for
 `artifacts.take`, which cuts the files of a package out of the output that holds
 them; tests/test_records.py names each place that may call it. No other code in Knight unseals a call's stored tool
 output and keeps its bytes: `Reader.query_detail` and `Reader.callback_detail` open other
@@ -2249,7 +2251,7 @@ class Reader:
         `limit` is the most bytes the caller takes. A stored file larger than any plaintext of that size seals to
         (`sealed_bound`) is refused before it is opened, with no more asked of the file than that and one byte,
         and one that opens to more than `limit` bytes is refused too. The method is there for report lint's rule 10, `reader._replies` and `artifacts.take`.
-        No other code in Knight unseals a call's stored tool output and keeps its bytes (`query_detail` and
+        for `knight read` (reader.py) and for `knight output` (kept.py). No other code in Knight unseals a call's stored tool output and keeps its bytes (`query_detail` and
         `callback_detail` open other objects of this store), and tests/test_records.py fails when another shipped file
         names this method.
         """
