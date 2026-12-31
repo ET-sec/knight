@@ -243,7 +243,7 @@ services:
   # signed on 8446, a good leaf answering a redirect to the http port on 8447, and a good RSA leaf behind TLS 1.2 with
   # static RSA key exchange alone on 8448 (a Knight client reaches it and records it legacy), and prints each request that
   # reaches it. https-pair is the one-shot service that writes every pair, tlsbad's and the https listeners' of
-  # ledgerline, reports, the assistant and the staging edge, into the https-pairs volume from its standard input. Both
+  # ledgerline, reports, the assistant, the staging edge and the gRPC server, into the https-pairs volume from its standard input. Both
   # run from the lure's image under the lure's hardening; tlsbad listens above 1024, so it needs no port sysctl.
   tlsbad:
     profiles: [https]
@@ -795,6 +795,43 @@ services:
     restart: "no"
     healthcheck:
       test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # The grpc profile's one service (lab/grpc/server.py): a gRPC server that lists its interface over server reflection and
+  # serves none of it, the target of grpcurl's list profile (lab/answers/grpc.yaml). Clear text on 50051, clear text with
+  # no reflection on 50052, and TLS on 8443 when its https pair is there; grpc-other.lab.test is a second name its
+  # certificate does not hold. It starts only with the `grpc` profile: `knight lab up --grpc`. Built here from lab/grpc
+  # (base pinned by digest, the lure's; gRPC needs packages, so it is the one lab image that installs any, each by hash)
+  # and run under the lure's rules: internal network, no published ports, no capabilities, read-only root, a non-root
+  # user. It opens no connection and prints the name of each method called.
+  grpc:
+    profiles: [grpc]
+    build: grpc
+    image: knight-lab-grpc:local
+    pull_policy: build
+    networks:
+      lab:
+        aliases: [grpc.lab.test, grpc-other.lab.test]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    # Its https pair, when `knight lab up --https` wrote one (lab.HTTPS_SERVICES).
+    volumes:
+      # Its own slot of the https pairs alone, read only (no service reads another's key).
+      - type: volume
+        source: https-pairs
+        target: /run/https/grpc
+        read_only: true
+        volume:
+          subpath: grpc
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 50051), 2); socket.create_connection(('127.0.0.1', 50052), 2)"]
       interval: 5s
       timeout: 5s
       retries: 3

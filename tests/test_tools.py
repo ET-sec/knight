@@ -672,9 +672,9 @@ PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
 LAB_5_IMAGES = ("browser", "browser-signin", "stealth")
 # The ones knight tools install builds, probed by tests/live/test_image_look_live.py in the one job that installs every
 # tool, so that lab-2 builds the images its own tests start and not these for a look inside.
-INSTALLED_IMAGES = ("agent-scan", "crawler", "ffuf", "garak", "graphql-cop", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "sqlmap", "wcvs")
+INSTALLED_IMAGES = ("agent-scan", "crawler", "ffuf", "garak", "graphql-cop", "grpcurl", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "sqlmap", "wcvs")
 # The images whose cleanup compiles the standard library first (the lab's eleven do not).
-COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "caldera-import", "canary", "confirm", "crawler", "directory-paths", "egress", "ffuf", "garak", "github-org", "jwt_tool", "kubescape", "graphql-cop", "mcp-call", "mcpfuzz", "nuclei", "oast", "oidcflow", "osint", "param-finder",
+COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "caldera-import", "canary", "confirm", "crawler", "directory-paths", "egress", "ffuf", "garak", "github-org", "jwt_tool", "kubescape", "graphql-cop", "grpcurl", "mcp-call", "mcpfuzz", "nuclei", "oast", "oidcflow", "osint", "param-finder",
             "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "sqlmap", "wcvs"}
 
 
@@ -728,8 +728,9 @@ def python_image(name: str) -> str:
                     "lab/identity": ("idp", "knight-lab-identity:local"),
                     "lab/oast": ("oast-listener", "knight-lab-oast:local"),
                     "lab/capture": ("login", "knight-lab-capture:local"),
-                    "lab/staging": ("origin", "knight-lab-staging:local")}[name]
-    built = lab._compose("build", service, profiles=("injection", "crash", "ai", "mcp", "agents", "oast", "api", "identity", "accounts", "staging", "capture"))
+                    "lab/staging": ("origin", "knight-lab-staging:local"),
+                    "lab/grpc": ("grpc", "knight-lab-grpc:local")}[name]
+    built = lab._compose("build", service, profiles=("injection", "crash", "ai", "mcp", "agents", "oast", "api", "identity", "accounts", "staging", "capture", "grpc"))
     assert built.returncode == 0, built.stderr[-1500:]
     return tag
 
@@ -778,7 +779,7 @@ def test_every_python_image_has_one_way_to_be_built_for_its_probe(monkeypatch):
     for name in probed_here:
         tag = python_image(name)
         assert tag and (name.startswith("lab/") or ways[name] in ("ensure", "ready")), name
-    assert {name for name, way in ways.items() if way == "ensure"} == {"agent-scan", "crawler", "ffuf", "garak", "graphql-cop", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "sqlmap", "wcvs"}
+    assert {name for name, way in ways.items() if way == "ensure"} == {"agent-scan", "crawler", "ffuf", "garak", "graphql-cop", "grpcurl", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "sqlmap", "wcvs"}
     assert {name for name, way in ways.items() if way == "ready"} == {"agent-probe", "api-map", "broker", "caldera-import", "canary", "confirm", "directory-paths", "egress", "github-org", "mcp-call",
                                                                        "mcpfuzz", "oast", "oidcflow", "osint", "param-finder", "replay", "signin"}
     assert plain == ["botcheck"] and len(ways) + len(built) + len(plain) == len(probed_here) and set(built) == services and len(built) == len(services)

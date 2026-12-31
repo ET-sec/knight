@@ -322,6 +322,19 @@ def module_home(tmp_path_factory: pytest.TempPathFactory, name: str) -> Iterator
         yield
 
 
+@contextmanager
+def grpc_profile(**profiles: bool):
+    """The lab up with the grpc profile and `profiles` for the block, and the gRPC server removed after it, by the staging
+    profile's rules: main's pinned down line leaves grpc out, so the removal is in a finally here
+    (tests/test_livelab.py test_only_livelab_starts_the_grpc_profile).
+    """
+    try:
+        lab.up(grpc=True, **profiles)
+        yield
+    finally:
+        remove_services(lab.GRPC)
+
+
 # The staging scope's targets: Juice Shop as in the lab scope, and the staging profile's edge, the one target of its
 # three services (lab/answers/staging.yaml names the cache and the origin as never targets).
 STAGING_TARGETS = ["juice-shop.lab.test", "edge.lab.test"]

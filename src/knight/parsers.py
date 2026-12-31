@@ -95,6 +95,9 @@ kubescape_json_v1's name an object of the cluster by its namespace, kind and nam
 no value of its settings.
 directory_paths_v1's records hold Windows security identifiers of one fixed shape, step words, counts and closed words,
 and never a name.
+grpcurl_list_v1's records do hold text the server chose: the names of its services, methods, message types and
+fields, each kept only in the protobuf name grammar, letters, digits, underscores and dots, and within a cap; the rest
+is closed words, counts and true or false.
 
 An OSINT parser returns facts of several kinds and a set of counts, which
 OSINT_FACTS and OSINT_COUNTS declare in the same style, and check_facts holds
@@ -271,6 +274,15 @@ from knight.parse import (
     GARAK_NAME_MAX,
     GARAK_CLOSINGS,
     GARAK_SUFFIXES,
+    GRPC_CERTIFICATES,
+    GRPC_CUTS,
+    GRPC_KINDS,
+    GRPC_MAX_FIELDS,
+    GRPC_MAX_METHODS,
+    GRPC_NAME_MAX,
+    GRPC_REFLECTION,
+    GRPC_STATES,
+    GRPC_TYPE_MAX,
     FALCO_MAX_TAGS,
     HAR_QUERY_NAME,
     HAR_QUERY_NAMES,
@@ -1440,6 +1452,28 @@ FIELDS["zeek_v1"] = {
     "reply_code": _COUNT,
 }
 
+# What a gRPC server says of itself over reflection (parse.grpcurl_list_v1). One shape for the three kinds of record, as
+# for the inspect records: the reflection record holds the server's answer to the question for reflection, how its
+# certificate was held, how many grpcurl processes ran, what was cut and the counts, a service its methods and a message
+# its fields, and each leaves every key of the others None. The names are the server's own, in the protobuf name grammar
+# alone.
+FIELDS["grpcurl_list_v1"] = {
+    "record": _words(GRPC_KINDS, nullable=False),
+    "reflection": _words(GRPC_REFLECTION),
+    "certificate": _words(GRPC_CERTIFICATES),
+    "calls": _COUNT,
+    "cut": Field("list", len(GRPC_CUTS), nullable=True, items=_words(GRPC_CUTS, nullable=False)),
+    "services": _COUNT,
+    "messages": _COUNT,
+    "name": _text(GRPC_NAME_MAX, nullable=True),
+    "state": _words(GRPC_STATES),
+    "methods": Field("list", GRPC_MAX_METHODS, nullable=True, items=_map({
+        "name": _text(GRPC_NAME_MAX), "input": _text(GRPC_NAME_MAX), "output": _text(GRPC_NAME_MAX),
+        "client_streaming": BOOL, "server_streaming": BOOL})),
+    "fields": Field("list", GRPC_MAX_FIELDS, nullable=True, items=_map({
+        "name": _text(GRPC_NAME_MAX), "type": _text(GRPC_TYPE_MAX), "repeated": BOOL})),
+}
+
 
 # A result of one of nmap's scripts (parse.nmap_script), which nmap_xml_v1 returns beside its ports: the run loop files
 # these rows apart, as script_results. They hold the target's own text in `lines`, cleaned and capped, so no planner
@@ -1729,6 +1763,7 @@ _FAMILIES = {
     "kubescape_json_v1": "kubescape",
     # It keeps no text, so the hostile texts of the port scan's family, each a whole output, show that.
     "kept_output_v1": "banners",
+    "grpcurl_list_v1": "grpc",
 }
 
 # The OSINT parsers, after the tool ones. Each returns facts of several kinds where a tool parser returns records of

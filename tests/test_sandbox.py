@@ -1619,6 +1619,19 @@ def _hostile():
                 place = place[step]
             place[key] = value
             cache_docs.append(json.dumps(word).encode())
+    # The gRPC listing: the server's own text lands in a service's, a method's and a field's name and in a type, each held
+    # to the protobuf name grammar.
+    listing = json.loads((FIXTURES / "grpcurl" / "made-up.json").read_text(encoding="utf-8"))
+    grpc_docs = []
+    for value in fields:
+        for at, key in ((("services", 0), "name"), (("services", 0, "methods", 0), "name"), (("services", 0, "methods", 0), "input"),
+                        (("messages", 0, "fields", 0), "name"), (("messages", 0, "fields", 0), "type")):
+            word = json.loads(json.dumps(listing))
+            place = word
+            for step in at:
+                place = place[step]
+            place[key] = value
+            grpc_docs.append(json.dumps(word).encode())
     # The seed parser too, and the canary's hash beside them.
     seed = json.loads(_seed_lines()[0])
     seed_docs = [json.dumps({**seed, key: value}).encode() + b"\n" for value in fields for key in ("error", "nonce", "canary_sha256")]
@@ -1811,6 +1824,7 @@ def _hostile():
         "tshark_v1": capture_docs,
         "zeek_v1": zeek_docs,
         "kept_output_v1": [value.encode() for value in fields],
+        "grpcurl_list_v1": grpc_docs,
     }
 
 
@@ -1874,7 +1888,7 @@ def _samples():
              "workflow_variant_v1": "workflow_variant/*.json", "nuclei_jsonl_v1": "nuclei/*.jsonl",
              "param_finder_v1": "param_finder/*.json", "re_identify_v1": "re-identify/*.json", "ghidra_json_v1": "ghidra/*.jsonl",
              "rea_evidence_v1": "rea/*.txt", "caldera_import_v1": "caldera-import/*.json", "jwt_tool_v1": "jwt_tool/*.jsonl", "tshark_v1": "capture/*.pcapng",
-             "zeek_v1": "zeek/*.jsonl"}
+             "zeek_v1": "zeek/*.jsonl", "grpcurl_list_v1": "grpcurl/*.json"}
     hostile = _hostile()
     recorded = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] for name, pattern in globs.items()}
     recorded["signin_v1"] = _signin_lines()
@@ -1985,6 +1999,7 @@ def test_the_tool_parsers_confined_return_what_they_return_in_process(name, chil
     # whole numbers, true or false, closed words, two hashes and import names of [A-Za-z0-9_], and a REA record closed words,
     # whole numbers and hashes, the one on a package's files as well, and the
     # record of an output with no reader two counts and true or false.
+    # a gRPC listing's record names in the protobuf grammar, which is ASCII, closed words, true or false and counts.
     assert beyond_ascii or name in ASCII_ONLY, name
     # Every parse, the refused ones too, ran in a child of its own.
     assert len(children) == parses and [pid for pid in children if pid in (None, os.getpid())] == []

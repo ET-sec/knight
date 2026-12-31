@@ -4610,14 +4610,15 @@ def test_the_routed_fields_still_land_where_they_did(verified, home, monkeypatch
     # upgrades arm. The confirm_results arm runs with its real parser in
     # test_an_obtained_value_reaches_the_confirm_tool_on_its_standard_input_alone. The api_endpoints arm
     # runs in test_every_routed_field_has_a_branch_of_its_own; no profile names its parser here.
-    # Exchanges in test_a_browse_call_files_its_exchanges_on_the_origin_in_the_record below.
+    # Exchanges in test_a_browse_call_files_its_exchanges_on_the_origin_in_the_record below, and the grpc_api arm in
+    # test_what_a_grpc_server_says_of_itself_lands_in_a_field_of_its_own.
     # The nuclei_matches arm runs with its real parser in test_a_nuclei_record_is_never_stored_as_assets.
     # The jwt_checks arm runs with its real parser on the live call's own lines in
     # test_live_needs_a_signature_unless_scope_names_credential_use, and the jwt_keys arm on the offline
     # call's one line in test_an_offline_call_runs_with_no_network_and_its_record_says_the_algorithm_and_found_alone.
     assert run.ROUTED_FIELDS == ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms",
                                  "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints",
-                                 "exchanges", "web_checks", "disguised_pages", "workflows", "workflow_variants",
+                                 "exchanges", "web_checks", "grpc_api", "disguised_pages", "workflows", "workflow_variants",
                                  "re_identities", "re_functions", "re_overviews", "caldera_steps", "nuclei_matches", "jwt_checks", "jwt_keys", "directory_paths", "captures", "traffic",
                                  "cloud_settings", "cloud_repositories", "cluster_controls", "sign_in_walks", "re_pieces")
     # The sign-in walk's field has an arm of its own, the sign-in arm, which runs with the walk's real parser in
@@ -5187,6 +5188,18 @@ def test_the_word_list_is_asked_of_the_param_finders_records_alone(verified, hom
     monkeypatch.setattr(run.tools, "param_names", lambda root=None: frozenset())
     _parsed_by(monkeypatch, parser, stdout())
     assert _kept_only(run.execute(dict(ZAP_SCAN), verified[0], verified[2]), "web_checks")["web_checks"]
+
+
+def test_what_a_grpc_server_says_of_itself_lands_in_a_field_of_its_own(verified, home, monkeypatch):
+    # Failed before the field had its arm: the records reached no field. The ZAP profile stands in (_parsed_by). A record
+    # names no address, only what the server calls its services and messages, so nothing else is held to the call here.
+    stdout = (ROOT / "tests" / "fixtures" / "grpcurl" / "made-up.json").read_bytes()
+    _parsed_by(monkeypatch, "grpcurl_list_v1", stdout)
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    record = _kept_only(result, "grpc_api")
+    assert result.grpc_api == [{"target": "juice-shop.lab.test", **r} for r in parse.grpcurl_list_v1(stdout)]
+    assert [(r["record"], r["name"]) for r in record["grpc_api"]] == [
+        ("reflection", None), ("service", "lab.v1.Shop"), ("message", "lab.v1.Order"), ("message", "lab.v1.Receipt")]
 
 
 # A web scan's wrapper checks the target's certificate itself, and says how far a run the clock stopped came.

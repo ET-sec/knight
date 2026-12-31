@@ -189,7 +189,7 @@ What the folder [config/kb/](../config/kb/README.md) holds is small: five weakne
 | Lane | What it looks at | Runs today | Does not run yet |
 |------|------------------|------------|------------------|
 | scout | Hosts, open ports, services, agent platforms | nmap, nmap-scripts, naabu, agent-probe | dnsx, testssl |
-| web | Web sites and their programming interfaces | Scrapling, ZAP `baseline`, replay `request`, api-map `static`, graphql-cop; on the practice lab only: ZAP `active` and `api`, replay `active`, replay `send` and `race` (whose answers no code judges), smugglex, Web Cache Vulnerability Scanner, sqlmap, ffuf, Playwright | signin, api-map `browser`, confirm, schemathesis, grpcurl; Burp Suite Professional is for use by hand only |
+| web | Web sites and their programming interfaces | Scrapling, ZAP `baseline`, replay `request`, api-map `static`, graphql-cop, grpcurl `list`; on the practice lab only: ZAP `active` and `api`, replay `active`, replay `send` and `race` (whose answers no code judges), smugglex, Web Cache Vulnerability Scanner, sqlmap, ffuf, Playwright | signin, api-map `browser`, confirm, schemathesis; Burp Suite Professional is for use by hand only |
 | ai | Chatbots and agents | garak, PyRIT, canary-plant | |
 | mcp | Model Context Protocol (MCP) servers | mcp-scan, mcp-fuzz, mcp-call | |
 | osint | What public sources show of an organization | crtsh, rdap, mail_posture, censys, shodan, subfinder | |

@@ -748,7 +748,7 @@ WRAPPER_MOVES ={"cloud-audit/github-org/settings", "cloud-audit/github-org/repos
                  "web/scrapling/fetch", "web/signin/account", "web/signin/seed", "web/signin/swap", "web/signin/swaplist", "web/signin/upgrade", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/zap/active", "web/zap/api", "web/zap/baseline", "web/confirm/bearer",
                  "web/api-map/static", "web/api-map/browser", "infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/file-read", "infra/nuclei/kev-verify", "infra/nuclei/services", "capture/tshark", "capture/zeek",
                  "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
-                 "web/param-finder/guess", "re/re-identify/identify", "re/ghidra/export", "re/rea/static", "re/rea/unpack", "web/ffuf/dir", "web/ffuf/params",
+                 "web/param-finder/guess", "re/re-identify/identify", "re/ghidra/export", "re/rea/static", "re/rea/unpack", "web/ffuf/dir", "web/ffuf/params", "web/grpcurl/list",
                  "cluster-audit/kubescape",
                  "scout/nmap-scripts/look", "scout/nmap-scripts/chosen", "scout/nmap-scripts/fragile", "web/graphql-cop/checks",
                  "web/sqlmap/detect-risk1", "web/sqlmap/detect-risk2", "web/sqlmap/detect-risk3"}

@@ -67,6 +67,12 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+  # The lab's gRPC server's lock file, wheels alone and each by its hash (lab/grpc/Dockerfile).
+  - package-ecosystem: pip
+    directory: /lab/grpc
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
   # naabu is built from source against this module file (containers/naabu/Dockerfile).
   - package-ecosystem: gomod
     directory: /containers/naabu
@@ -94,6 +100,12 @@ updates:
   # ffuf is built from source against this module file as well (containers/ffuf/Dockerfile).
   - package-ecosystem: gomod
     directory: /containers/ffuf
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
+  # And grpcurl is built from source against this one (containers/grpcurl/Dockerfile).
+  - package-ecosystem: gomod
+    directory: /containers/grpcurl
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
@@ -135,6 +147,7 @@ updates:
       - /containers/garak
       - /containers/ghidra
       - /containers/github-org
+      - /containers/grpcurl
       - /sandbox/guard
       - /sandbox/holder
       - /containers/invoke-atomic
@@ -150,6 +163,7 @@ updates:
       - /lab/emulate-host
       - /lab/falco
       - /lab/identity
+      - /lab/grpc
       - /lab/ledgerapi
       - /lab/ledgerline
       - /lab/lure

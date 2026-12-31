@@ -4556,6 +4556,51 @@ def test_a_kubescape_output_that_says_one_of_knights_own_words_is_refused(word):
     assert records is None and refused is not None and word not in refused
 
 
+# --- the gRPC listing ---------------------------------------------------------------------------------------------------
+# Each test below failed before its commit: no grpc corpus family and no grpcurl_list_v1 parser. The base document is
+# tests/fixtures/grpcurl/made-up.json; every other one is that one with values set or removed by hand.
+
+
+def grpc_corpus() -> dict:
+    return mutate.load("grpc", sink=LAB.sink)
+
+
+def test_grpc_values_reach_a_record_only_as_names_of_the_grammar(capsys):
+    measure = families.grpc_records()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A name at its cap and one past it.
+    long = ["a" * parse.GRPC_NAME_MAX, "a" * (parse.GRPC_NAME_MAX + 1)]
+    seeds = grpc_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=97)
+    assert violations(tried) == []
+    named = {
+        "kept as itself in no slot": ("kept", ()),
+        "a name of one part": ("kept", ("service", "method", "taken type", "field")),
+        "a name with dots": ("kept", ("service", "taken type")),
+        "a type": ("kept", ("field type",)),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the grpc pass never reached: {missing}"
+    report("grpc", tried, archive, capsys)
+
+
+def test_grpc_documents_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = grpc_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.grpc_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    assert {case["expect"] for case in doc["documents"]} == {"refused", "kept"}
+
+
 # --- API definitions: hostile definitions through zap-active's own reader ----------------------------------
 # The refusals the seeds in corpus/api_definitions.yaml are written to reach, by the reader's own words.
 API_REFUSALS = {

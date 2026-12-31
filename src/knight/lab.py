@@ -67,13 +67,13 @@ The profile `https` holds tlsbad.lab.test and the
 profile `https-pair` the one-shot service that fills its volume.
 `up(https=True)` makes a lab authority whose name constraint permits
 lab.test alone (make_https_pairs), signs a leaf for ledgerline, reports,
-the assistant, the staging edge and tlsbad's cases, drops the authority's key, pipes every
+the assistant, the staging edge, the gRPC server and tlsbad's cases, drops the authority's key, pipes every
 pair to the filler, keeps the authority's certificate alone on the host,
 and starts tlsbad and recreates the https services of the profiles it
 starts, which serve their pair on HTTPS_PORT beside their http port.
 Each of those services mounts its own slot of the volume by subpath,
 which the daemon refuses while the folder is missing, so every start of
-an ai, mcp or staging profile, https or not, first runs the filler, on no
+an ai, mcp, staging or grpc profile, https or not, first runs the filler, on no
 network, with its https-slots command, which makes each slot's empty
 folder and writes no pair.
 
@@ -126,6 +126,12 @@ login-client.lab.test, which logs in to the first and opens a session to
 the second every two seconds, one image of lab/capture in three roles.
 `up(capture=True)` starts them, and lab/answers/capture.yaml says what must
 be found. No sensor runs in the lab.
+
+The profile `grpc` holds grpc.lab.test, a gRPC server that lists its
+interface over reflection and serves none of it (lab/grpc/server.py), in
+clear text on one port, with no reflection on a second, and over https as the
+services above. `up(grpc=True)` starts it, and lab/answers/grpc.yaml says what
+grpcurl must record there.
 """
 
 from __future__ import annotations
@@ -199,6 +205,10 @@ IDENTITY = "identity"
 # starts it, and the pinned down line does not name it. down and status name it beside, so `knight lab up --capture`
 # has a teardown.
 CAPTURE = "capture"
+# The grpc profile: a gRPC server with server reflection, which grpcurl's list profile is checked against
+# (lab/answers/grpc.yaml). Out of PROFILES, as staging is: the one live module that starts it removes it, and the pinned
+# down line does not name it. down and status name it beside, so `knight lab up --grpc` has a teardown.
+GRPC = "grpc"
 JOUST = "joust"
 # The profiles CI's lab jobs name when they take the lab down with main's pinned line (tests/test_lab.py
 # test_the_lab_down_line_names_every_profile), joust among them since the lab jobs run the live Joust test. crash, ai
@@ -236,8 +246,8 @@ RETEST_VOLUME = "retest"
 RETEST_VOLUME_NAME = "knight-lab-retest"
 RETEST_MOUNT = "/run/retest"
 # The lab's https: an authority made at `knight lab up --https` and kept only by its certificate, whose
-# leaves the https listeners serve on HTTPS_PORT (ledgerline, reports and the assistant, each beside its http port) and
-# tlsbad serves on TLSBAD_PORTS, one fail-closed case each. Out of PROFILES, as ai and mcp are: no CI step starts them.
+# leaves the https listeners serve on HTTPS_PORT (ledgerline, reports, the assistant and the gRPC server, each beside its
+# http port) and tlsbad serves on TLSBAD_PORTS, one fail-closed case each. Out of PROFILES, as ai and mcp are: no CI step starts them.
 HTTPS = "https"
 HTTPS_PAIR = "https-pair"
 TLSBAD_SERVICE = "tlsbad"
@@ -254,30 +264,31 @@ LAB_DOMAIN = "lab.test"
 TLSBAD_PORTS = {"tlsbad-name": 8444, "tlsbad-expired": 8445, "tlsbad-untrusted": 8446, "tlsbad-redirect": 8447, "tlsbad-legacy": 8448}
 # Each pair the filler writes, by its folder in the volume, and the name its leaf is for.
 HTTPS_SLOTS = {"ledgerline": "ledgerline.lab.test", "reports": "reports.lab.test", "assistant": "assistant.lab.test",
-               "tlsbad-name": "other.lab.test", "tlsbad-expired": TLSBAD_HOST, "tlsbad-untrusted": TLSBAD_HOST,
+               "grpc": "grpc.lab.test", "tlsbad-name": "other.lab.test", "tlsbad-expired": TLSBAD_HOST, "tlsbad-untrusted": TLSBAD_HOST,
                "tlsbad-redirect": TLSBAD_HOST, "tlsbad-legacy": TLSBAD_HOST,
                "edge": EDGE_HOST, "edge-name": "other.lab.test", "edge-untrusted": EDGE_HOST}
 # The services that serve a pair beside their http port, by the profile that starts them; up(https=True) recreates
 # those of the profiles it starts, so each reads its pair (it reads it only when it starts).
-HTTPS_SERVICES = {MCP: ("ledgerline", "reports-server"), AI: ("assistant",), STAGING: ("edge",)}
+HTTPS_SERVICES = {MCP: ("ledgerline", "reports-server"), AI: ("assistant",), STAGING: ("edge",), GRPC: ("grpc",)}
 # Each https service's own slots of the pairs: compose mounts each one read only, alone, at
 # its folder under HTTPS_MOUNT, so no service reads another slot's key; the filler alone mounts the whole volume.
 HTTPS_SLOTS_OF = {"ledgerline": ("ledgerline",), "reports-server": ("reports",), "assistant": ("assistant",), "edge": tuple(EDGE_PORTS),
+                  "grpc": ("grpc",),
                   TLSBAD_SERVICE: ("tlsbad-name", "tlsbad-expired", "tlsbad-untrusted", "tlsbad-redirect", "tlsbad-legacy")}
 # The daemon refuses a subpath mount whose folder the volume does not hold, so up() runs the filler with this command
 # before a start of any profile of HTTPS_SERVICES, an https start or not: it makes every slot's empty folder and writes
-# no pair (without it an ai, mcp or staging start with no https pair written never comes up).
+# no pair (without it an ai, mcp, staging or grpc start with no https pair written never comes up).
 HTTPS_SLOTS_COMMAND = "https-slots"
 HTTPS_VOLUME = "https-pairs"
 HTTPS_VOLUME_NAME = "knight-lab-https"
 HTTPS_MOUNT = "/run/https"
 # The authority's certificate in tls_folder(), the one copy on the host; its key is never kept.
 AUTHORITY_CERT = "authority.pem"
-# What the filler reads: eleven pairs of a leaf and its key, as JSON, are well under this.
+# What the filler reads: twelve pairs of a leaf and its key, as JSON, are well under this.
 HTTPS_PAIRS_MAX = 65536
 # The images that ship the pinned bundle at /opt/knight/cacert.pem (scripts/check_repo.py TOOL_TRUST_FOLDERS, held equal
 # by tests/test_lab.py). On the lab network alone a call of one reads bundle() in that file's place.
-BUNDLE_BUILDS = ("agent-scan", "caldera-import", "browser-signin", "canary", "ffuf", "garak", "github-org", "jwt_tool", "mcp-call", "mcpfuzz", "pyrit", "signin", "smugglex", "wcvs")
+BUNDLE_BUILDS = ("agent-scan", "caldera-import", "browser-signin", "canary", "ffuf", "garak", "github-org", "jwt_tool", "grpcurl", "mcp-call", "mcpfuzz", "pyrit", "signin", "smugglex", "wcvs")
 # The lab's two test accounts: the seeder's profile and its one service. Out of PROFILES, as tls-pair is:
 # no CI step starts it, the seeder runs as a one-off container removed when it ends, and down and status name it beside.
 ACCOUNTS = "accounts"
@@ -491,26 +502,27 @@ class SeederOutput:
 @overload
 def up(*, injection: bool = ..., verify: bool = ..., ai: bool = ..., mcp: bool = ..., agents: bool = ...,
        infra: bool = ..., oast: bool = ..., joust: bool = ..., tls: bool = ..., https: bool = ..., api: bool = ...,
-       staging: bool = ..., identity: bool = ..., capture: bool = ..., accounts: Literal[False] = ..., emulate: bool = ...) -> str | None: ...
+       staging: bool = ..., identity: bool = ..., capture: bool = ..., grpc: bool = ..., accounts: Literal[False] = ..., emulate: bool = ...) -> str | None: ...
 
 
 @overload
 def up(*, injection: bool = ..., verify: bool = ..., ai: bool = ..., mcp: bool = ..., agents: bool = ...,
        infra: bool = ..., oast: bool = ..., joust: bool = ..., tls: bool = ..., https: bool = ..., api: bool = ...,
-       staging: bool = ..., identity: bool = ..., capture: bool = ..., accounts: Literal[True], emulate: bool = ...) -> tuple[str | None, LabAccounts]: ...
+       staging: bool = ..., identity: bool = ..., capture: bool = ..., grpc: bool = ..., accounts: Literal[True], emulate: bool = ...) -> tuple[str | None, LabAccounts]: ...
 
 
 def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: bool = False, agents: bool = False,
        infra: bool = False, oast: bool = False, joust: bool = False, tls: bool = False, https: bool = False, api: bool = False,
-       staging: bool = False, identity: bool = False, capture: bool = False, accounts: bool = False, emulate: bool = False) -> str | None | tuple[str | None, LabAccounts]:
+       staging: bool = False, identity: bool = False, capture: bool = False, grpc: bool = False, accounts: bool = False, emulate: bool = False) -> str | None | tuple[str | None, LabAccounts]:
     """Start the lab and return once every service reports healthy; with `injection`, the hostile services too, with
     `verify`, the flip service, with `ai`, the scripted assistant and its canary listener, with `mcp`, the hostile
     server ledgerline, with `agents`, the six static agent platform responders, with `infra`, the infra lane's three
     targets (INFRA_SERVICES), with `oast`, Knight's callback listener and the blind fixture that calls back to it, with `api`, the practice API apishop, with `staging`, the
     edge, the cache and the origin of the staging front end, with `identity`, the stand-in identity provider idp, with
-    `capture`, the plain text login, its client and the weak TLS service, with `tls`, the egress proxy's TLS responder under a fresh
-    lab pair, with `https`, tlsbad and an https listener beside the http port of each mcp, ai or staging edge service started, under
-    leaves of a lab authority made at this start (_start_https), with `emulate`, the emulate lane's SSH test host under
+    `capture`, the plain text login, its client and the weak TLS service, with `grpc`, the gRPC server that lists its interface over
+    reflection, with `tls`, the egress proxy's TLS responder under a fresh lab pair, with `https`, tlsbad and an https
+    listener beside the http port of each mcp, ai, grpc or staging edge service started, under leaves of a lab authority made at this
+    start (_start_https), with `emulate`, the emulate lane's SSH test host under
     keys made at this start (_start_emulate), and with `joust`, Falco, after the lanes daemon says it runs rootful.
 
     With `accounts`, once all of that is up, the seeder runs once (_seed), and up returns a pair: the value below, and
@@ -531,14 +543,14 @@ def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: 
     if joust:
         _refuse_rootless()
     asked = ((INJECTION, injection), (VERIFY, verify), (AI, ai), (MCP, mcp), (AGENTS, agents), (INFRA, infra), (OAST, oast), (API, api),
-             (STAGING, staging), (IDENTITY, identity), (CAPTURE, capture))
+             (STAGING, staging), (IDENTITY, identity), (CAPTURE, capture), (GRPC, grpc))
     if any(on for name, on in asked if name in HTTPS_SERVICES):
         _make_https_slots()
     why = _up_lab(tuple(name for name, on in asked if on))
     if tls:
         _start_tls(ipv6=why is None)
     if https:
-        _start_https(tuple(name for name, on in ((MCP, mcp), (AI, ai), (STAGING, staging)) if on), ipv6=why is None)
+        _start_https(tuple(name for name, on in ((MCP, mcp), (AI, ai), (STAGING, staging), (GRPC, grpc)) if on), ipv6=why is None)
     if emulate:
         _start_emulate(ipv6=why is None)
     if joust:
@@ -1241,7 +1253,7 @@ def down() -> None:
     folder and the emulate host's key folder on the host. The next `up` starts clean, and the next `up(tls=True)` or
     `up(emulate=True)` makes new keys."""
     # The profiles are named so their services, if started, come down too.
-    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, AGENTS, INFRA, TLS, TLS_PAIR, OAST, API, STAGING, IDENTITY, CAPTURE, ACCOUNTS,
+    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, AGENTS, INFRA, TLS, TLS_PAIR, OAST, API, STAGING, GRPC, IDENTITY, CAPTURE, ACCOUNTS,
                                                                  RETEST_SWITCH, HTTPS, HTTPS_PAIR, EMULATE, EMULATE_KEYS))
     if proc.returncode != 0:
         raise LabError(f"lab did not stop: {proc.stderr.strip()}")
@@ -1262,7 +1274,7 @@ def down() -> None:
 
 def status() -> dict[str, str]:
     """Map each lab service to its health: healthy, starting, unhealthy, or the container state."""
-    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, AGENTS, INFRA, TLS, TLS_PAIR, OAST, API, STAGING, IDENTITY, CAPTURE, ACCOUNTS,
+    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, AGENTS, INFRA, TLS, TLS_PAIR, OAST, API, STAGING, GRPC, IDENTITY, CAPTURE, ACCOUNTS,
                                                                  RETEST_SWITCH, HTTPS, HTTPS_PAIR, EMULATE, EMULATE_KEYS))
     if proc.returncode != 0:
         raise LabError(f"cannot read lab status: {proc.stderr.strip()}")

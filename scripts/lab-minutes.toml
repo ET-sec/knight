@@ -140,7 +140,7 @@ install_seconds = 780.0
 # The seventh lab job. Its set-up is a projection, lab-6's own, replaced with the measured number after its first run.
 [lab-7]
 setup_seconds = 65
-install_seconds = 455.0
+install_seconds = 485.0
 
 [lab-7.modules]
 "tests/live/test_smuggle_cache_live.py" = 480.739
@@ -148,6 +148,7 @@ install_seconds = 455.0
 "tests/live/test_nuclei_live.py" = 560.0
 "tests/live/test_loop_all_1_live.py" = 341.2
 "tests/live/test_ffuf_live.py" = 105.4
+"tests/live/test_grpcurl_live.py" = 45.4
 
 # The tools each live test file starts (tests/labimages.py): a job builds the ones its own files name and no other, and
 # scripts/check_repo.py check_lab_images holds the table to the job lists, to what the tests name in their code and to
@@ -220,6 +221,7 @@ install_seconds = 455.0
 "tests/live/test_smuggle_cache_https_live.py" = ["nmap", "smugglex", "web-cache-vulnerability-scanner"]
 "tests/live/test_staging_faults_live.py" = ["nmap", "smugglex", "web-cache-vulnerability-scanner"]
 "tests/live/test_ffuf_live.py" = ["ffuf", "nmap"]
+"tests/live/test_grpcurl_live.py" = ["grpcurl", "nmap"]
 
 # A tool a file's live tests name in their code though no image of it is started, with the reason.
 [not_started."tests/test_m3b_exit.py"]
@@ -240,6 +242,7 @@ proxy = "the word is a key of a call's record, and no recording relay runs"
 [not_started."tests/test_tools.py"]
 ffuf = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
 graphql-cop = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
+grpcurl = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
 jwt_tool = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
 kubescape = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
 nuclei = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"

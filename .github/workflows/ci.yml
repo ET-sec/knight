@@ -374,6 +374,7 @@ jobs:
           tests/live/test_api_map_live.py
           tests/live/test_ghidra_memory_live.py
           tests/live/test_ffuf_live.py
+          tests/live/test_grpcurl_live.py
           tests/live/test_isolation_live.py
           tests/live/test_m3b_retest.py
           tests/live/test_m5_exit.py
@@ -545,6 +546,7 @@ jobs:
           tests/test_wcvs.py
           tests/test_deception.py
           tests/test_ffuf.py
+          tests/test_grpcurl.py
           tests/test_upgrade.py
           tests/test_parse_stealth.py
           tests/test_stealth.py
@@ -2405,6 +2407,7 @@ jobs:
           tests/live/test_nuclei_live.py
           tests/live/test_loop_all_1_live.py
           tests/live/test_ffuf_live.py
+          tests/live/test_grpcurl_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a

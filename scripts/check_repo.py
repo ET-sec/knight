@@ -1563,7 +1563,7 @@ def check_authority_tls(errors: list[str]) -> None:
 # the folder a COPY makes the COPY's mode, so a first COPY --chmod=0444 into /opt/knight leaves it unenterable by the
 # image's user (the in-image pyrit proof of 2026-12-03). A profile that takes a credential
 # (credential_delivery) builds from one of them, so a secret never goes out on a client that cannot check a certificate.
-TOOL_TRUST_FOLDERS = ("agent-scan", "caldera-import", "browser-signin", "canary", "ffuf", "garak", "github-org", "jwt_tool", "mcp-call", "mcpfuzz", "pyrit", "signin", "smugglex", "wcvs")
+TOOL_TRUST_FOLDERS = ("agent-scan", "caldera-import", "browser-signin", "canary", "ffuf", "garak", "github-org", "jwt_tool", "grpcurl", "mcp-call", "mcpfuzz", "pyrit", "signin", "smugglex", "wcvs")
 # The folders of those whose upstream signs nothing (config/supply/trust.yaml, kind none): supply._checked_adds has each
 # fetch its tool by an ADD line that names the file's SHA-256, which BuildKit checks and never unpacks. Such a line is
 # taken in a stage before the last, for one plain file name in /tmp (_checked_fetch). What it fetched has one way into
@@ -7629,9 +7629,9 @@ def _names_evidence_folder(node: ast.AST) -> bool:
 # The folders that may hold Go: the in-image wrapper's module, the module file naabu's image builds from with Knight's three
 # additions to naabu's package beside it (knight.go), and the
 # module nuclei's image builds from, whose screen/ is Knight's template screen in Go. A folder of GO_MODULE_ONLY holds a
-# module file and no Go source: the ones the images of ffuf, subfinder, kubescape and the Web Cache Vulnerability Scanner build from.
+# module file and no Go source: the ones the images of grpcurl, ffuf, subfinder, kubescape and the Web Cache Vulnerability Scanner build from.
 GO_FOLDERS = (layout.place("wrapper"), layout.place("naabu"), layout.place("nuclei"))
-GO_MODULE_ONLY = (layout.place("wcvs"), layout.place("kubescape"), layout.place("subfinder"), layout.place("ffuf"))
+GO_MODULE_ONLY = (layout.place("wcvs"), layout.place("kubescape"), layout.place("subfinder"), layout.place("ffuf"), layout.place("grpcurl"))
 WRAPPER_GO_MOD = f"{GO_FOLDERS[0]}/go.mod"
 GO_MOD_DIRECTIVE = re.compile(r"^\s*(require|toolchain)\b")
 # Go's lexical tokens as far as the import check needs them: comments, the three string forms, rune literals,
@@ -9085,7 +9085,7 @@ def check_pins(errors: list[str], tree: facts.Tree | None = None) -> None:
 
 
 # The guard each Python image runs after removing pip and ensurepip and before the shells go, word for word in each one
-# (agent-scan, broker, crawler, garak, lab/assistant, lab/counter, lab/ledgerline, lab/lure, osint and replay). It exits
+# (agent-scan, broker, crawler, garak, lab/assistant, lab/counter, lab/grpc, lab/ledgerline, lab/lure, osint and replay). It exits
 # non-zero, naming what it found, while the interpreter can still find pip or ensurepip, a pip command is left in
 # /usr/local/bin, or a pip wheel or a pip dist-info folder is left anywhere in the image's filesystem, / itself
 # included, as the live probe walks it (ensurepip bundles a wheel; a dist-info left alone makes importlib.metadata

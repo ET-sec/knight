@@ -1034,7 +1034,9 @@ UNASKED_FUZZ_REASON = ("the fuzz report holds a record or a check the profile th
 # them to the call's own origin as it holds an alert, in the same words. A WCVS technique result (parse.wcvs_json_v1) names
 # the scheme, host and port WCVS echoed of its one URL, and is held the same way. nuclei_matches hold what nuclei matched
 # (parse.nuclei_jsonl_v1): a match names no address, so its arm holds it to the foreign check as the probes arm does, and
-# parse.nuclei_check holds it first to a template of the list the call ran.
+# parse.nuclei_check holds it first to a template of the list the call ran. grpc_api holds what a gRPC server says of
+# itself over reflection (parse.grpcurl_list_v1); a record names no address, so its arm holds it to the foreign check as the
+# signins arm does.
 # re_identities hold the one record Knight's re-identify tool printed of an artifact (parse.re_identify_v1),
 # re_functions the one of Ghidra's export (parse.ghidra_json_v1), re_overviews the one of REA's overview
 # (parse.rea_evidence_v1) and re_pieces the one of the files REA took out of a package (parse.rea_pieces_v1); ARTIFACT_FIELDS
@@ -1058,7 +1060,7 @@ ROUTED_FIELDS = ("assets", "pages", "alerts", "responses", "probes", "inventory"
                  "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints",
                  "exchanges", "web_checks", "disguised_pages", "workflows", "workflow_variants",
                  "re_identities", "re_functions", "re_overviews", "caldera_steps", "nuclei_matches", "jwt_checks", "jwt_keys", "directory_paths", "captures", "traffic",
-                 "cloud_settings", "cloud_repositories", "cluster_controls", "sign_in_walks", "re_pieces", "kept_output")
+                 "cloud_settings", "cloud_repositories", "cluster_controls", "sign_in_walks", "re_pieces", "kept_output", "grpc_api")
 # cluster_controls hold what kubescape said of one recorded cluster file (parse.kubescape_json_v1), for a call
 # of the cluster-audit lane alone: parse.kube_check holds them to it and to the framework the call named.
 # disguised_pages hold the disguised crawl's pages (parse.stealth_crawl_v1), routed since its run arm came,
@@ -1073,7 +1075,7 @@ CLUSTER_FIELDS = ("cluster_controls",)
 _BRANCHED = ("pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms", "canary_documents",
              "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints", "exchanges", "web_checks", "caldera_steps", "nuclei_matches",
              "jwt_checks", "jwt_keys", "directory_paths", "captures", "traffic", "cloud_settings", "cloud_repositories", "cluster_controls", "sign_in_walks",
-             "disguised_pages", "workflows", "workflow_variants", "kept_output", "assets")
+             "disguised_pages", "workflows", "workflow_variants", "kept_output", "grpc_api", "assets")
 # A frame violation: the reader's message can quote a member name or bytes the tool wrote, so the chain keeps only the
 # reader's reason code (frames.REASONS, or the harness's own `status`).
 OUTPUT_MANIFEST = "output_manifest"
@@ -1398,6 +1400,9 @@ class Result:
     script_results: list[dict[str, Any]] | None = None
     # The size of the output of a tool Knight has no reader for (parse.kept_output_v1), and nothing out of it.
     kept_output: list[dict[str, Any]] | None = None
+    # What a gRPC server says of itself over reflection (parse.grpcurl_list_v1): kept apart from `assets` too, and holding
+    # the names the server gives its services, methods, message types and fields, in the protobuf name grammar alone.
+    grpc_api: list[dict[str, Any]] | None = None
     # A failure whose full text quotes the tool's output: that text, kept only in the sealed run record, and its code
     # (FOREIGN_ADDRESSES and the rest), which the chain entry carries beside the fixed reason in `reasons`.
     detail: list[str] | None = None
@@ -2199,6 +2204,7 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         # Only an nmap scan whose scripts said something adds what they said, likewise.
         **({"script_results": result.script_results} if result.script_results is not None else {}),
         **({"kept_output": result.kept_output} if result.kept_output is not None else {}),
+        **({"grpc_api": result.grpc_api} if result.grpc_api is not None else {}),
         # Only a failure whose full text quotes the tool's output keeps that text, here and never in the chain.
         **({"detail": result.detail} if result.detail else {}),
         # The daemon the call asked before its claim, or None for a call refused before that.
@@ -2598,14 +2604,14 @@ def workflow_stop(records: Sequence[dict[str, Any]], asked: Any) -> dict[str, An
 
 
 def _file_pages(result: Result, extra: dict[str, Any], records: Sequence[dict[str, Any]], named: Any, field: str, asked: Any) -> None:
-    """File a map's, a disguised crawl's or a signed-in workflow map's records under their own field of the result, the
-    others none, with how each sign-in of the call fared noted for its closing entry (noted_sign_ins). A workflow's records are
+    """File a map's, a disguised crawl's, a signed-in workflow map's or a gRPC listing's records under their own field of the
+    result, the others none, with how each sign-in of the call fared noted for its closing entry (noted_sign_ins). A workflow's records are
     held to `asked`, the call's steps (workflow_stop)."""
     noted_sign_ins(extra, records)
     result.partial = workflow_stop(records, asked) if field in ("workflows", "workflow_variants") else None
     result.requests_open = (extra.get("flow") or {}).get("pending") or 0
-    result.api_endpoints, result.disguised_pages, result.workflows, result.workflow_variants = (
-        named if field == f else None for f in ("api_endpoints", "disguised_pages", "workflows", "workflow_variants"))
+    result.api_endpoints, result.disguised_pages, result.workflows, result.workflow_variants, result.grpc_api = (
+        named if field == f else None for f in ("api_endpoints", "disguised_pages", "workflows", "workflow_variants", "grpc_api"))
 
 
 def browse_note(told: Any, asked: Any) -> tuple[dict[str, Any], dict[str, Any] | None]:
@@ -10671,7 +10677,7 @@ def _route_records(entry: parsers.Parser, records: list[dict[str, Any]], named: 
     elif entry.record_field in ("confirm_results", "jwt_checks") and not foreign:
         # A confirm record and a jwt record name no address, so the foreign check below holds for each as for a probe.
         result.confirm_results, result.jwt_checks = (named, None) if entry.record_field == "confirm_results" else (None, jwt_filed(named, extra, values, call, egress_port, {**slots, **late}))
-    elif entry.record_field in ("api_endpoints", "disguised_pages", "workflows", "workflow_variants") and not foreign:  # none names an address; each held to the call above
+    elif entry.record_field in ("api_endpoints", "disguised_pages", "workflows", "workflow_variants", "grpc_api") and not foreign:  # none names an address; each held to the call above
         _file_pages(result, extra, records, named, entry.record_field, (call.get("inputs") or {}).get("steps"))
     elif entry.record_field in (*ARTIFACT_FIELDS, "kept_output") and not foreign:  # none names an address: a kept output is two counts and a yes or no
         _file_as_named(result, entry.record_field, named)

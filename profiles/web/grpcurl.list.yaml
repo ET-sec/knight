@@ -1,0 +1,64 @@
+# grpcurl profile for the web lane: what one gRPC server says of itself over
+# reflection, its services, their methods and the message types those name.
+# Field reference: docs/tools/web.md.
+#
+# Built by Knight from containers/grpcurl/: grpcurl built from source at
+# v1.9.4 and Knight's program, describe.py, standard library only, on a base
+# pinned by digest with pip, ensurepip and every shell removed. The program
+# checks each flag below and builds every grpcurl command line itself, from
+# the words list and describe alone: list first, then describe for each
+# service and for each message type its methods name. A name the server gives
+# reaches a command line only after describe and only in the protobuf name
+# grammar, so it can be neither a flag nor a method to call. No method of the
+# server's own is ever called.
+#
+# grpcurl connects to {resolved_ip}, the address the gate approved, and sends
+# the in-scope name as the authority. Over https it holds the server's
+# certificate to that name with the certificate bundle in the image; there is
+# no input that turns this off.
+#
+# The scope's rate holds the starts of grpcurl, one connection each, and not
+# the requests inside one start: the server decides how many files one
+# describe must fetch, so one start can send requests with no pause for up to
+# 30 seconds, and each start fetches them again. A server that offers no
+# reflection, or denies it, is an answer of its own in the record, never an
+# empty list.
+id: grpcurl.list
+tool: grpcurl
+lane: web
+catalog_profile: list
+class: recon
+build: grpcurl
+binary: /opt/knight/describe.py
+version: "1.9.4"
+upstream: https://github.com/fullstorydev/grpcurl
+license: MIT
+attack: [T1595, T1592]
+mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
+inputs:
+  scheme: {type: enum, values: [http, https], default: https}
+  port: {type: port, default: 443}
+  # The most seconds the whole run may take; what it did not reach is named in the record.
+  seconds: {type: int, min: 10, max: 600, default: 120}
+# --cap is the most bytes of grpcurl's output the program reads in the whole run.
+argv_by_profile:
+  http: [grpcurl, --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, http, --rate, "{limits.requests_per_second_per_target}", --seconds, "{inputs.seconds}", --cap, "4194304"]
+  https: [grpcurl, --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, https, --rate, "{limits.requests_per_second_per_target}", --seconds, "{inputs.seconds}", --cap, "4194304"]
+# Every grpcurl flag the program never passes, in both spellings, those that skip the certificate check, carry a header, a
+# body or a file, or write one among them. The program builds grpcurl's command line itself, so none can reach it from
+# here; the list holds any template edit to the same rule.
+forbidden_flags: [-help, --help, -version, --version, -insecure, --insecure, -cert, --cert, -key, --key, -alts, --alts, -alts-handshaker-service, --alts-handshaker-service, -expand-headers, --expand-headers, -user-agent, --user-agent, -d, --d, -format, --format, -allow-unknown-fields, --allow-unknown-fields, -format-error, --format-error, -keepalive-time, --keepalive-time, -emit-defaults, --emit-defaults, -protoset-out, --protoset-out, -proto-out-dir, --proto-out-dir, -v, --v, -vv, --vv, -servername, --servername, -H, --H, -rpc-header, --rpc-header, -reflect-header, --reflect-header, -protoset, --protoset, -proto, --proto, -import-path, --import-path, -use-reflection, --use-reflection, -alts-target-service-account, --alts-target-service-account, -msg-template, --msg-template]
+capabilities: []
+# The program ends itself at --seconds, so Docker's stop cuts no run the program would let finish.
+timeout_seconds: 660
+memory: 256m
+pids: 64
+parser: grpcurl_list_v1
+evidence: [stdout_json, stderr_summary]
+# What `knight plan --estimate` counts (decision 0017).
+estimate:
+  requests_at_least: {http: 1, https: 1}
+  more_when: "the server offers reflection; one grpcurl start then follows for each service, at most 100, and for each message type its methods name, at most 300. The scope's rate holds the starts alone: the server decides how many files one describe must fetch, so one start can send requests with no pause for up to 30 seconds, and each start fetches them again"
