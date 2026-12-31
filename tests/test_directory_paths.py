@@ -7,7 +7,6 @@ Each test failed before: there was no such folder.
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import io
 import json
 import subprocess
@@ -17,6 +16,7 @@ from pathlib import Path
 
 import pytest
 from childenv import child_env
+import imagescript
 import yaml
 
 from knight import findings, images, parse, parsers, profile, run, supply
@@ -27,12 +27,21 @@ LAB = ROOT / "lab" / "identity" / "bloodhound"
 BASE = "S-1-5-21-1-2-3"
 
 
+def _paths():
+    return imagescript.load(FOLDER / "paths.py")
+
+
 @pytest.fixture(scope="module")
 def reader():
-    spec = importlib.util.spec_from_file_location("directory_paths_under_test", FOLDER / "paths.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _paths()
+
+
+def test_loading_the_script_leaves_nothing_in_its_build_folder(monkeypatch):
+    """Failed before its fix: Python kept its compiled copy there, and Knight refuses a build folder that holds one, so a test that
+    hashes the folder later in the same run would fail."""
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    _paths()
+    assert not (FOLDER / "__pycache__").exists()
 
 
 def packed(docs, names=None):

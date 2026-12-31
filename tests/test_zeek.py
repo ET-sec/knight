@@ -9,13 +9,15 @@ recording's hash inside a word.
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 import yaml
+
+import imagescript
 
 from knight import estimate, parse, profile, supply
 
@@ -38,10 +40,15 @@ def dockerfile():
 
 def _harden():
     """containers/zeek/harden.py as a module, loaded from its path, so a test can run its strip step on a folder of its own."""
-    spec = importlib.util.spec_from_file_location("zeek_harden_under_test", ROOT / "containers/zeek" / "harden.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return imagescript.load(ROOT / "containers/zeek" / "harden.py")
+
+
+def test_loading_the_script_leaves_nothing_in_its_build_folder(monkeypatch):
+    """Failed before its fix: Python kept its compiled copy there, and Knight refuses a build folder that holds one, so a test that
+    hashes the folder later in the same run would fail."""
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    _harden()
+    assert not (ROOT / "containers/zeek" / "__pycache__").exists()
 
 
 def test_the_profile_reads_one_stored_recording_on_standard_input_with_no_network():
