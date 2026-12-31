@@ -4989,6 +4989,12 @@ def test_a_sqlmap_target_url_that_carries_a_session_value_keeps_a_handle(verifie
     assert "KNIGHTCANARY" not in json.dumps(record)
 
 
+def _call_id_of(result):
+    """The call id the audit chain gives the finished call `result` is of."""
+    [data] = [e["data"] for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"].get("record") == result.record.name]
+    return data["call_id"]
+
+
 # A tool Knight has no reader for (parse.kept_output_v1). Failed before: no parser took an output it could not read, so such a tool
 # could not run at all.
 @pytest.mark.parametrize("stdout, kept, words", [
@@ -5011,6 +5017,52 @@ def test_the_output_of_a_tool_with_no_reader_is_sealed_whole_and_nothing_of_it_r
     # It never reads as a clean target or a tested place: no count, and no row among the tools that look for a weakness.
     data = {"lane": "web", "tool": "x", "profile": "y"}
     assert asked.state(data, record) == "not_known" and not coverage._seeks(data)
+
+
+def test_knight_output_shows_a_kept_output_escaped_and_no_other_tools(verified, home, monkeypatch, capsys):
+    # Failed before: a tool with no reader could run, and nobody could read what it printed.
+    from knight import cli, kept
+
+    stdout = b"open admin\x1b[2J\xe2\x80\xae panel\n\xffraw\n\nlast"
+    fake = _parsed_by(monkeypatch, "kept_output_v1", stdout)
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    call_id = _call_id_of(result)
+    assert kept.lines("lab-001", call_id) == ["open admin\\x1b[2J\\u202e panel", "\\xffraw", "", "last"]
+    monkeypatch.setattr(cli, "_verify_expected", lambda *a, **k: verified[0])
+    asked = ["output", "lab-001", "--call", call_id, "--scope", "s.yaml", "--pub", "p.pem"]
+    capsys.readouterr()
+    assert cli.main(asked) == 0
+    said = capsys.readouterr()
+    assert said.out.splitlines() == ["open admin\\x1b[2J\\u202e panel", "\\xffraw", "", "last"] and "\x1b" not in said.out
+    assert said.err.startswith(kept.STRANGERS)
+    # An empty output is shown as nothing, and is no error.
+    fake.answers["zap.baseline"] = lambda r: b""
+    quiet = run.execute(dict(ZAP_SCAN, run_id="r-quiet"), verified[0], verified[2])
+    assert quiet.kept_output[0]["bytes"] == 0 and kept.lines("lab-001", _call_id_of(quiet)) == []
+    # No call of that id, and a call whose tool has a reader: refused in fixed words, with nothing of either on the screen.
+    with pytest.raises(kept.OutputError, match="holds no one call of that id"):
+        kept.lines("lab-001", "no-such-call")
+
+
+def test_knight_output_never_opens_the_output_of_a_tool_that_has_a_reader(verified, home, monkeypatch, capsys):
+    # Its reader kept what may be shown, and may have dropped a secret or a marker (kept.HAS_A_READER).
+    from knight import cli, kept, records
+
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake.answers["zap.baseline"] = lambda r: ZAP_JUICE_SHOP.read_bytes()
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    monkeypatch.setattr(records.Reader, "evidence_bytes", lambda *a, **k: pytest.fail("the output was opened"))
+    monkeypatch.setattr(cli, "_verify_expected", lambda *a, **k: verified[0])
+    capsys.readouterr()
+    assert cli.main(["output", "lab-001", "--call", _call_id_of(result), "--scope", "s.yaml", "--pub", "p.pem"]) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and said.err == f"refuse: {kept.HAS_A_READER}\n"
+    # A scope of another engagement opens nothing either.
+    monkeypatch.setattr(cli, "_verify_expected", lambda *a, **k: dict(verified[0], engagement="other"))
+    assert cli.main(["output", "lab-001", "--call", _call_id_of(result), "--scope", "s.yaml", "--pub", "p.pem"]) != 0
+    assert capsys.readouterr().out == ""
 
 
 # The two tests below failed before it: parse had no smugglex_json_v1, and Result no web_checks.

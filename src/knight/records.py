@@ -123,12 +123,12 @@ no longer matches its hash, whose shape is wrong, or that disagrees with its
 chain entry (engagement, run, target or evidence hash) stops the reader.
 `Reader.evidence_digest` checks a record's stored evidence the same way, and
 `Reader.evidence_bytes` makes that check and then hands a call's stored tool
-output back in the clear, under a size cap its caller gives. It has five
+output back in the clear, under a size cap its caller gives. It has six
 callers: report lint (rules 10, 13 and 14), the quarantined reader (reader.py), the run
 loop's `capture_member`, which hands a stored capture to the call that reads
 it, and in artifacts.py the function that hands an artifact the operator added to the one
 call the gate allowed on it, and `take`, which cuts the files of a package out of the output that holds
-them. tests/test_records.py names each place that may call it. No other code in Knight unseals a call's stored
+them, and `knight output` (kept.py), which shows an operator the output of a tool Knight has no reader for. tests/test_records.py names each place that may call it. No other code in Knight unseals a call's stored
 tool output and keeps its bytes: `Reader.query_detail` and `Reader.callback_detail` open other
 objects of the same store, and `Reader.sealed` a raw OSINT reply.
 `Reader.vouched_osint` does the same for OSINT facts records, and
@@ -2259,7 +2259,7 @@ class Reader:
         (`sealed_bound`) is refused before it is opened, with no more asked of the file than that and one byte,
         and one that opens to more than `limit` bytes is refused too. The method is there for report lint (rules 10,
         13 and 14), the quarantined reader (reader.py), run.capture_member, which sends a stored capture to the call that reads
-        it, and artifacts.py, which hands over an artifact and takes the files of a package. No other code in Knight unseals a call's stored tool output and keeps its bytes (`query_detail` and
+        it, artifacts.py, which hands over an artifact and takes the files of a package, and `knight output` (kept.py). No other code in Knight unseals a call's stored tool output and keeps its bytes (`query_detail` and
         `callback_detail` open other objects of this store), and tests/test_records.py fails when another shipped file
         names this method.
         """
