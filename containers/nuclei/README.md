@@ -74,7 +74,8 @@ To bump nuclei, run these inside the builder image:
   with that second's whole number. nuclei does not count a redirect, so a turn is longer by the redirects a request may follow.
 - It reads nuclei's request log while nuclei writes it. After 20 requests in a row with no answer, or 30 seconds before the call's
   time is over, it stops nuclei, keeps every match and names each template it never reached. nuclei itself would drop a silent
-  host and say nothing, so the command passes `-nmhe`.
+  host and say nothing, so the command passes `-nmhe`. A site that sends every address on to https, where the call may not go, reads as
+  silent in that log, so `scan.py` first asks an http target's front page itself, once for each such row, and goes on when it answers.
 - It has nuclei store each reply (`-sresp`, cut at 2 MB by `-rsr`), counts its status, keeps a hash of the page, and removes the
   file once nuclei is at the next template. So it can tell a target that refused everything, and one page given for every address but
   the front page. Every reply stays in the container.
@@ -124,8 +125,7 @@ and the sets reach the image only once it passes. It fails the build on any of t
 - an interactsh address, in any case; a look for the header an interactsh server sends is none.
 
 **The `services` set** has rules of its own (`screen/service.go`), since no list of words tells bytes that ask for a name from bytes that set
-a dial. A template there is one `tcp` block. It asks the target at the call's own port, in the open or inside TLS (`redis-detect` and `exposed-redis` name both, and nuclei
-asks only the first, in the open), and everything it sends in one
+a dial. A template there is one `tcp` block. It asks the target at the call's own port, in the open or inside TLS, and everything it sends in one
 connection is nothing at all or one of 63 sequences of bytes a person has read against the protocol they speak (`greetings`). A sign-in, a
 session, a query, a file, a setting and a request to a third host are in none of them. PostgreSQL's
 greeting begins a sign-in as a made-up user, sends no password and stops there. `rtl-tcp-server-detect`, which calls itself a
@@ -203,7 +203,7 @@ repo-checks job of CI runs.
 
 `templates.lock` names every template of the image, one a line: its set, its path, the SHA-256 of its bytes, its id, severity, CVE
 and CWE ids, the most requests it sends and redirects one of them follows, the product it names and the names of its matchers. A
-template with a flow may end early, so its line gives the fewest requests too, as in `1-3`; a line of `services` counts connections and ends with the ports its template names. `held-` before the redirects marks one
+template with a flow may end early, so its line gives the fewest requests too, as in `1-3`; a line of `services` counts connections and ends with the ports its template names, in whose place the script writes the call's own in the copy nuclei is handed. `held-` before the redirects marks one
 the wrapper holds to the target's own host. This
 folder holds none of the makers' templates but that list.
 - The build takes https://github.com/projectdiscovery/nuclei-templates v10.5.0 (2026-10-05), commit

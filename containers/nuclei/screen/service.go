@@ -118,6 +118,9 @@ func serviceTemplate(at string, data []byte, doc map[string]any) []string {
 	if err := yaml.Unmarshal(data, &read); err != nil || len(read.TCP) != len(list) {
 		return append(found, at+": its tcp block does not read as nuclei reads it")
 	}
+	if !onLines(data, read) {
+		found = append(found, at+": a port that does not stand on a line of its own as plain numbers")
+	}
 	for _, request := range read.TCP {
 		if len(request.Host) == 0 || slices.ContainsFunc(request.Host, func(host string) bool { return !serviceHosts[host] }) {
 			found = append(found, at+": a host that is not the target at the call's own port")
@@ -209,19 +212,29 @@ func greets(sent []string) bool {
 	return len(sent) == 0 || slices.ContainsFunc(greetings, func(known []string) bool { return slices.Equal(known, sent) })
 }
 
-// connections is the most connections nuclei opens for a template of the set: one for each request, and, for one that names more
-// ports than one, one more for each, by which it asks first whether that port is open (pkg/protocols/network/request.go getOpenPorts).
-// Each goes to the call's own port, which a host:port target keeps whatever a template names. A second host of a request, the target
-// inside TLS, is the same address to nuclei, which skips it.
+// connections is the most connections nuclei opens for a template of the set: one for each host of each request. The wrapper hands nuclei a
+// copy that names the call's one port alone (scan.py, at_one_port): for a list of ports nuclei first opens one more connection for each, all at
+// the call's own port (pkg/protocols/network/request.go getOpenPorts), and logs none.
 func connections(read service) int {
 	count := 0
 	for _, request := range read.TCP {
-		count++
-		if ports, _ := portsOf(request.Port); len(ports) > 1 {
-			count += len(ports)
-		}
+		count += len(request.Host)
 	}
 	return count
+}
+
+// portLine is a request's port as the wrapper finds it: on a line of its own, plain numbers with commas between.
+var portLine = regexp.MustCompile(`(?m)^ +port: [0-9][0-9, ]*\r?$`)
+
+// onLines is whether each port a template names stands on such a line, and nothing else does, so that the wrapper changes every one.
+func onLines(data []byte, read service) bool {
+	named := 0
+	for _, request := range read.TCP {
+		if request.Port != "" {
+			named++
+		}
+	}
+	return len(portLine.FindAll(data, -1)) == named
 }
 
 // portsColumn is the ports the requests of a template name between them, in rising order with commas between, or a dash when one of them

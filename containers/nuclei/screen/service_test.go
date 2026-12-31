@@ -114,7 +114,7 @@ func TestTheListSaysWhichPortsACheckOfAServiceIsFor(t *testing.T) {
 		cells := strings.Split(line, "\t")
 		got = append(got, strings.Join(append([]string{cells[0], cells[3], cells[7]}, cells[11:]...), " "))
 	}
-	if want := []string{"detect e 1", "services a 1 21", "services b 1-3 25,465", "services c 1 -", "services d 1-2 7001,7002"}; !slices.Equal(got, want) || aside != "" {
+	if want := []string{"detect e 1", "services a 1 21", "services b 1 25,465", "services c 1 -", "services d 1-2 7001,7002"}; !slices.Equal(got, want) || aside != "" {
 		t.Errorf("want %q, got %q and %q", want, got, aside)
 	}
 	if read, _, err := rows(text); err != nil || len(read) != 5 || read[2].ports != "25,465" || read[2].String() != strings.Split(text, "\n")[2] {
@@ -154,5 +154,17 @@ func TestAServiceIsNotAskedForItsSetupMenuNorNamesAFieldOfTheLine(t *testing.T) 
 	}
 	if got := refusals(t, services, strings.Replace(text(enter, ""), "      - type: word\n", "      - 1: x\n        type: word\n", 1)); len(got) == 0 {
 		t.Error("a matcher with a key that is no word passes")
+	}
+}
+
+// The wrapper writes the call's port over each port a template names, so one it would not find is refused.
+func TestAPortStandsOnALineOfItsOwn(t *testing.T) {
+	const want = "services/bad.yaml: a port that does not stand on a line of its own as plain numbers"
+	for port, passes := range map[string]bool{
+		"    port: 21\n": true, "    port: 25, 465,587\n": true, "    port: 21\r\n": true, "": true, "    port: \"21\"\n": false, "    port:  21\n": false, "    \"port\": 21\n": false, "    port: 21 # ftp\n": false,
+	} {
+		if got := slices.Contains(refusals(t, services, talk("", port)), want); got == passes {
+			t.Errorf("%q: %v", port, got)
+		}
 	}
 }

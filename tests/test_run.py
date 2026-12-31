@@ -14555,6 +14555,21 @@ def test_a_check_of_a_service_runs_unsigned_at_its_port_and_a_match_becomes_a_fi
 
 
 @needs_opa
+@pytest.mark.parametrize(("name", "port", "found"), [("ftp", 21, ["ftp-detect", "vsftpd-detect"]), ("mail", 25, ["esmtp-detect", "smtp-detect", "smtp-commands-enum"]), ("redis", 6379, ["exposed-redis"])])
+def test_what_nuclei_printed_for_a_service_becomes_its_findings(verified, home, docker, name, port, found):
+    """The lines above were written from nuclei's source. These it printed itself (tests/fixtures/nuclei-services/README.md)."""
+    printed = (Path(__file__).parent / "fixtures" / "nuclei-services" / f"{name}.jsonl").read_bytes()
+    docker.stdout = services_print(printed, port=port)
+    result = run.execute({**NUCLEI_SERVICES, "inputs": {"port": port}}, verified[0], verified[2])
+    assert (result.status, result.reasons) == ("done", []), result.reasons
+    held = sealed.body(result.record)["nuclei_matches"]
+    assert [m["template"] for m in held] == [*found, None]
+    assert {f["standards"]["template"] for f in findings.collect("lab-001")} == set(found)
+    # Nothing a service or a template said stands in a record.
+    assert not any(word in json.dumps([m | {"template": None} for m in held]) for word in ("3.0.5", "site.test", "Redis", "SMTP", "pdteam"))
+
+
+@needs_opa
 def test_a_whole_call_of_services_is_not_named_as_unfinished_in_either_report_tier(verified, home, docker):
     """No answer of a service has a status, and section 7 said of every whole call that what the target answered is not on record."""
     from test_report import mcp_both_tiers, section, text_of

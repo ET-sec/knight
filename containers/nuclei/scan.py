@@ -32,10 +32,11 @@ The services set runs apart (spoken). Its checks open a connection to the call's
 comes back, and a call runs those whose template names that port, or none. nuclei keeps no rate for such a check: no word of its network
 code takes a turn of the limiter (v3.11.1, pkg/protocols/network/request.go). So the script starts nuclei once for each check, and waits
 before each start as long as the connections it may open take at the signed rate. The target stands on that command line as host:port with
-no scheme, which nuclei asks at that port whatever a template names (pkg/protocols/common/contextargs/contextargs.go UseNetworkPort). Such an
+no scheme, which nuclei asks at that port whatever a template names (pkg/protocols/common/contextargs/contextargs.go UseNetworkPort). For a
+template that names several ports it would first open one connection for each, all at that one port and in one instant, and log none, so
+the copy it is handed names the call's port alone (at_one_port). Such an
 answer has no status, so "codes" is null for the set, and what is counted is connections: one that was refused, or that nobody took,
-is unanswered; one that opened is answered, though the service may say nothing. nuclei looks whether each port of a longer list is open before
-it asks, and logs none of those looks.
+is unanswered; one that opened is answered, though the service may say nothing.
 
 The rate is kept request by request. nuclei's own -rl opens each second with that second's whole number of requests, so two loads could
 fall into one second. Here -rl 1 gives one request a turn, and the turns (-rld) are two a second fewer than the signed rate, since nuclei keeps
@@ -72,8 +73,10 @@ row, or after a single one it holds permanent, such as a refused connection, sen
 itself: -tlog has nuclei log each request it sent, as it is sent, with the error word none for one that got a reply
 (pkg/output/output.go, JSONLogRequest). The script reads the log while nuclei writes it. After SILENT requests in a row with
 no answer it stops nuclei, and so it does SPARE_SECONDS before the call's time is over. A request whose redirect led where nobody
-answers, as from http to an https port the call may not reach, is logged as lost too, though the target did answer it: its reply is stored
-(below), so a row of those is no silence. Every match made until then is kept,
+answers, as from http to an https port the call may not reach, is logged as lost too, and the answer that sent it there stands nowhere. So
+before the script calls an http target silent in a start whose templates follow redirects, it asks the front page once itself (answers), at
+most MAX_LOOKS times a call: any status is no
+silence, and the row begins anew. The summary counts those requests of its own as "looks". Every match made until then is kept,
 the output says why the run was stopped, and each template it never reached is named. A reply whose body stops part way is logged as
 answered, since nuclei writes its line once the headers are in. Nothing of the log itself is passed on.
 
@@ -110,7 +113,7 @@ Its standard output is nuclei's JSON lines and then the script's own, which Knig
 The first stands only when there is one to name. The second says how many templates were picked and how many nuclei came to, how
 many of them lost a request, how many matched nothing and sent fewer requests than the list says, whether one sent more or was not
 picked, why the script stopped the run ("silent" or "time") or null, whether nuclei named a firewall, and what the target answered;
-"unnamed":<count> follows the counts only when some replies bore no status. The third, the last of all
+"unnamed":<count> follows the counts only when some replies bore no status, and "looks":<count> when the script asked the front page itself. The third, the last of all
 (parse.nuclei_requests), counts the whole call; for a log that is missing or holds a line off its form, it is
 {"knight-requests":null}. "one-page":true follows the two counts only when it is so. A line that is neither a match nor nuclei's counts is
 one the script cannot read.
@@ -129,6 +132,7 @@ import math
 import mmap
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -158,6 +162,8 @@ MAX_WALL = 86400
 SPARE_SECONDS = 30
 # So many requests in a row with no answer end the run: a target that fell silent would cost the wait of every request left.
 SILENT = 20
+# The most times a call the script asks the front page itself.
+MAX_LOOKS = 400
 # Between two looks at what nuclei has written while it runs.
 LOOK_SECONDS = 0.2
 MAX_OUTPUT = 16 * 1024 * 1024
@@ -176,6 +182,7 @@ REFUSED = "nuclei-run: refused: "
 SUMMARY = "knight-summary"
 LISTED = re.compile(r"[a-z0-9-]+")
 HASH = re.compile(r"[0-9a-f]{64}")
+PORT_LINE = re.compile(rb"^( +port: )[0-9][0-9, ]*(\r?)$", re.MULTILINE)
 NOT_REACHED = "knight-not-reached"
 # What stands before the redirects of a template in the list that would follow one to any host.
 HELD = "held-"
@@ -191,7 +198,6 @@ MAX_HEADINGS = 100_000
 SLASHES = ("/", "%2F", "%2f", "\\/", "&#x2F;", "&#x2f;", "&#47;")
 # A heading of a stored request or reply, and the parts of a reply a page is known by.
 STORED = re.compile(rb"^\[[A-Za-z0-9._-]{1,100}\] Dumped HTTP (request for|response(?: \(Truncated\))?) (\S+)\n\n", re.MULTILINE)
-SPOKEN = re.compile(rb"^\[([A-Za-z0-9._-]{1,100})\] Dumped HTTP response(?: \(Truncated\))? \S+\n\nHTTP/[0-9.]{1,3} [1-5][0-9]{2}\b", re.MULTILINE)
 STATUS = re.compile(rb"HTTP/[0-9.]{1,3} ([1-5][0-9]{2})\b")
 LOCATION = re.compile(rb"^location:[ \t]*([^\r\n]*)", re.MULTILINE | re.IGNORECASE)
 # What -hps prints: a heading nuclei paints whatever -nc says, and a row for each status code.
@@ -384,7 +390,16 @@ def laid(templates: list[Template], call: Call, folder: str) -> None:
         to = os.path.join(folder, one.path)
         os.makedirs(os.path.dirname(to), exist_ok=True)
         with open(to, "xb") as copy:
-            copy.write(data)
+            copy.write(at_one_port(data, one, call) if call.set == SERVICES else data)
+
+
+def at_one_port(data: bytes, one: Template, call: Call) -> bytes:
+    """A check of a service with the call's port in the place of each port it names. The build's screen let in only templates whose every port
+    stands on such a line (screen/service.go, onLines)."""
+    data, n = PORT_LINE.subn(rb"\g<1>%d\g<2>" % call.port, data)
+    if bool(n) != bool(one.ports):
+        raise Refused("a check does not name its ports as the list does")
+    return data
 
 
 def interval(rate: int, hops: int) -> str:
@@ -406,10 +421,10 @@ def command(call: Call, folder: str, log: str, replies: str, hops: int, held: bo
 
 
 def greeting(call: Call, folder: str, log: str) -> list[str]:
-    """The one nuclei command line for one check of a service. It passes no -dc, without which nuclei asks the one address once, however many
-    ports the template names."""
+    """The one nuclei command line for one check of a service. With -dc nuclei asks each host a check names, the target in the open and inside
+    TLS, which it would else take for one address and ask once."""
     return [BINARY, "-duc", "-ni", "-nc", "-silent", "-jsonl", "-or", "-ot", "-tlog", log, "-t", folder, "-ud", f"{TEMPLATES}/{call.set}", "-u", call.url,
-            "-c", "1", "-bs", "1", "-timeout", str(call.timeout), "-retries", "0", "-nmhe"]
+            "-dc", "-c", "1", "-bs", "1", "-timeout", str(call.timeout), "-retries", "0", "-nmhe"]
 
 
 class Log:
@@ -420,8 +435,6 @@ class Log:
         self.path, self.folder = path, folder.rstrip("/") + "/"
         self.sent: dict[str, int] = {}
         self.lost: dict[str, int] = {}
-        # The templates of the requests that got no answer since the last one that did.
-        self.quiet: set[str] = set()
         self.silent, self.last, self.error, self.sound = 0, "", "", True
         self._at, self._rest = 0, b""
 
@@ -449,10 +462,9 @@ class Log:
     def _heard(self, answered: bool) -> None:
         self.sent[self.last] = self.sent.get(self.last, 0) + 1
         if answered:
-            self.silent, self.quiet = 0, set()
+            self.silent = 0
         else:
             self.silent += 1
-            self.quiet.add(self.last)
             self.lost[self.last] = self.lost.get(self.last, 0) + 1
 
     def ended(self) -> None:
@@ -492,10 +504,10 @@ class Pages:
     template's requests and replies in a file of its own; a file is read and removed once nuclei is at another, so the store never
     grows with the list. None of a reply's text is kept, but its status and a hash."""
 
-    def __init__(self, folder: str, names: dict[str, str] | None = None) -> None:
-        # `names` is the id of each template by its path, under which nuclei stores what it was answered.
-        self.folder, self.names = folder, names or {}
-        self.spoke: set[str] = set()
+    def __init__(self, folder: str) -> None:
+        self.folder = folder
+        # How often the script asked the front page itself.
+        self.looks = 0
         self.front: set[tuple[bytes, str]] = set()
         self.others: set[str] = set()
         # What every page but the front one has been known by so far; None before the first.
@@ -516,7 +528,6 @@ class Pages:
                     # Read where it lies, one reply in memory at a time: a template of 1,300 requests has as many replies here.
                     with mmap.mmap(stored.fileno(), 0, access=mmap.ACCESS_READ) as text:
                         found = pages(text)
-                        self.spoke |= speakers(text)
                 for path, code, page in found:
                     if code:
                         self.codes[code] = self.codes.get(code, 0) + 1
@@ -525,22 +536,6 @@ class Pages:
                     self._add(path, page)
         except OSError:
             self.missed, self.nameless = True, self.nameless + 1
-
-    def heard(self, log: Log) -> bool:
-        """Whether the target answered a check every request of which the log calls lost, among those of the silence so far."""
-        ids = {self.names[path] for path in log.quiet if path in self.names and log.sent.get(path) == log.lost.get(path)}
-        if ids & self.spoke:
-            return True
-        # The file nuclei is at is not read yet. It stays where it is.
-        try:
-            for file in Path(self.folder).rglob("*"):
-                if file.is_file() and file.stat().st_size:
-                    with open(file, "rb") as stored, mmap.mmap(stored.fileno(), 0, access=mmap.ACCESS_READ) as text:
-                        if ids & speakers(text):
-                            return True
-        except OSError:
-            pass
-        return False
 
     def _add(self, path: str, page: set[tuple[bytes, str]]) -> None:
         if not page:
@@ -559,11 +554,6 @@ class Pages:
         alike = self.alike or set()
         return (not self.missed and bool(self.front) and len(self.others) >= 2 and bool(alike)
                 and not alike & self.front and min(alike)[0][:1] in (b"2", b"3"))
-
-
-def speakers(text: bytes | mmap.mmap) -> set[str]:
-    """The ids of the templates one stored file holds a reply with a status for."""
-    return {found[1].decode("ascii") for found in itertools.islice(SPOKEN.finditer(text), MAX_HEADINGS)}
 
 
 def pages(text: bytes | mmap.mmap) -> list[tuple[str, str, set[tuple[bytes, str]]]]:
@@ -647,9 +637,30 @@ class Run(NamedTuple):
     stopped: str | None
 
 
-def watched(argv: list[str], env: dict[str, str], own: str, log: Log, pages_: Pages, ends: float) -> Run:
+def answers(call: Call) -> bool:
+    """Whether the target answers a GET of its front page with any status, read from the first line alone and within one request's time. It
+    follows nothing and keeps nothing."""
+    name = call.target if call.by_name else f"[{call.address}]" if ":" in call.address else call.address
+    ask = f"GET / HTTP/1.1\r\nHost: {name}:{call.port}\r\nUser-Agent: {USER_AGENT}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    ends, got = time.monotonic() + call.timeout, b""
+    try:
+        with socket.create_connection((call.address, call.port), timeout=call.timeout) as line:
+            line.sendall(ask.encode("ascii"))
+            while b"\n" not in got and len(got) < 1024:
+                line.settimeout(max(0.01, ends - time.monotonic()))
+                part = line.recv(1024 - len(got))
+                if not part:
+                    break
+                got += part
+    except (OSError, ValueError):
+        return False
+    return STATUS.match(got) is not None
+
+
+def watched(argv: list[str], env: dict[str, str], own: str, log: Log, pages_: Pages, ends: float, front: Call | None = None) -> Run:
     """Run nuclei and read what it writes while it runs, so that a target gone silent, or the call's time, ends it early with every
-    match it had made. What it had half written when it was stopped is left out."""
+    match it had made. What it had half written when it was stopped is left out. `front` is the call when its target can be asked for its
+    front page before it is called silent."""
     out, err = os.path.join(own, "out"), os.path.join(own, "err")
     stopped = None
     with open(out, "xb") as to, open(err, "xb") as told:
@@ -659,8 +670,10 @@ def watched(argv: list[str], env: dict[str, str], own: str, log: Log, pages_: Pa
                 time.sleep(LOOK_SECONDS)
                 log.read()
                 pages_.read()
-                if log.silent >= SILENT and pages_.heard(log):
-                    log.silent, log.quiet = 0, set()
+                if log.silent >= SILENT and front is not None and pages_.looks < MAX_LOOKS:
+                    pages_.looks += 1
+                    if answers(front):
+                        log.silent = 0
                 if log.silent >= SILENT:
                     stopped = "silent"
                 elif time.monotonic() >= ends:
@@ -727,7 +740,8 @@ def told(picks: list[Template], logs: list[Log], lines: bytes, store: Pages, wal
     unnamed = max(store.nameless, asked - unanswered - sum(codes.values())) if codes else 0
     said: list[dict[str, object]] = [{NOT_REACHED: missing}] if missing and sound else []
     said.append({SUMMARY: {"picked": len(picks), "reached": len(picks) - len(missing) if sound else None, "lost": len(lost), "short": len(short),
-                           "over": over, "stopped": stopped, "firewall": walled, "codes": codes, **({"unnamed": unnamed} if unnamed > 0 else {})}})
+                           "over": over, "stopped": stopped, "firewall": walled, "codes": codes, **({"unnamed": unnamed} if unnamed > 0 else {}),
+                           **({"looks": store.looks} if store.looks else {})}})
     said.append({"knight-requests": requests if sound else None})
     return "".join(json.dumps(line, separators=(",", ":")) + "\n" for line in said)
 
@@ -761,7 +775,7 @@ def ran(call: Call, picks: list[Template]) -> int:
             env["HOSTS_PATH"] = hosts
         if call.set == SERVICES:
             return spoken(call, picks, own, env, ends)
-        store = Pages(os.path.join(own, "replies"), {one.path: one.id for one in picks})
+        store = Pages(os.path.join(own, "replies"))
         # Those that follow a redirect run apart, at a slower turn, so the others lose nothing by them.
         for n, (hops, held) in enumerate(sorted({(one.hops, one.held) for one in picks})):
             part = os.path.join(own, str(n))
@@ -770,11 +784,10 @@ def ran(call: Call, picks: list[Template]) -> int:
             laid([one for one in picks if (one.hops, one.held) == (hops, held)], call, folder)
             log = Log(os.path.join(part, "log"), folder)
             # Silence goes on from one start to the next.
-            if logs:
-                log.silent, log.quiet = logs[-1].silent, set(logs[-1].quiet)
+            log.silent = logs[-1].silent if logs else 0
             if n:
                 time.sleep((1 + hops) / max(call.rate - 2, call.rate / 2))
-            got = watched(command(call, folder, log.path, store.folder, hops, held), env, part, log, store, ends)
+            got = watched(command(call, folder, log.path, store.folder, hops, held), env, part, log, store, ends, call if call.scheme == "http" and hops else None)
             logs.append(log)
             lines += got.lines
             if len(lines) > MAX_OUTPUT:
@@ -795,7 +808,7 @@ def ran(call: Call, picks: list[Template]) -> int:
 
 def spoken(call: Call, picks: list[Template], own: str, env: dict[str, str], ends: float) -> int:
     """Run the checks of a service, one start of nuclei for each. Each start waits as long as the most connections of its check take at the
-    signed rate, so the average holds; those of one check, ten at most, go out one behind the other."""
+    signed rate; those of one check, two at most, go out one behind the other."""
     lines, logs, stopped, store = b"", [], None, Pages(os.path.join(own, "none"))
     for n, one in enumerate(picks):
         part = os.path.join(own, str(n))
@@ -807,14 +820,9 @@ def spoken(call: Call, picks: list[Template], own: str, env: dict[str, str], end
         if n:
             time.sleep(one.requests / call.rate)
         got = watched(greeting(call, folder, log.path), env, part, log, store, ends)
-        # nuclei writes no line for a talk that opened and broke off before its last answer. For a check of several ports it first looks whether
-        # one is open (getOpenPorts), and writes none either when nobody took any of those looks. The two cannot be told apart there, so such a
-        # check counts as lost.
-        if not got.status and not got.stopped and log.sound and one.path not in log.sent:
-            log.sent[one.path] = 1
-            if one.requests > 1:
-                log.lost[one.path] = 1
-                log.silent += 1
+        # nuclei writes no line for a talk that opened and broke off before its last answer, and one for each that never opened.
+        if not got.status and not got.stopped and log.sound:
+            log.sent.setdefault(one.path, 1)
         logs.append(log)
         lines += got.lines
         if len(lines) > MAX_OUTPUT:

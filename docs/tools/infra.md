@@ -29,7 +29,7 @@ echo '{"engagement": "lab-001", "run_id": "n1", "lane": "infra", "tool": "nuclei
 
 **When it says less than it seems.**
 - Some requests got no answer: the call is done and not whole, and says how many.
-- The site sends http on to https: a call reaches one port, so nuclei cannot follow, and such checks count as not answered. Ask the https port with a call of its own.
+- The site sends http on to https: a call reaches one port, so nuclei cannot follow, and such checks count as not answered. Ask the https port with a call of its own. Before Knight takes such a site for a silent one it asks the front page itself, once for every 20 such requests; the record counts those as `looks`.
 - The target stops answering: after 20 requests in a row with no answer Knight ends the run. It keeps every match, the call is done and not whole, and it says after how many checks it stopped. The stored output names each check that never ran. A call out of time does the same.
 - None got an answer: the call fails as inconclusive. It never reads as "nothing found".
 - Every answer was a refusal (401, 403, 407 or 429) or a server's error: the call fails as turned away, with the numbers it got. A filter, a rate limit or a sign-in page in front does that, and so does a service that is down.
@@ -46,9 +46,8 @@ echo '{"engagement": "lab-001", "run_id": "n1", "lane": "infra", "tool": "nuclei
 **What to know.**
 - Most checks tell a product or a version. Some tell a known hole by the version alone, so a fixed copy that keeps its old number still matches.
 - On a port the makers did not expect, such as a file server on 2100, only the two written for any port run.
-- The count is of the times nuclei tried to talk. A service that opens and says nothing counts as asked. A check that names several ports first looks at each, up to eight short connections more that are not in the count. When nuclei writes nothing of such a check, it counts as not answered. A finding of this set is never dropped by itself, since such an answer has no status; look again before you reject it.
+- The count is of the times nuclei tried to talk. A service that opens and says nothing counts as asked. A finding of this set is never dropped by itself, since such an answer has no status; look again before you reject it.
 - Controllers of machines and buildings are among the ports it knows (102, 502, 1911, 44818). The greetings only ask who the device is, but an old one can stumble over any stranger. Ask its owner first. `knight plan` proposes no call to one of their ports; you start it yourself.
-- Redis inside TLS, on port 6380, is not looked at: `redis-detect` and `exposed-redis` name both ways, and nuclei takes only the open one. A clean result there says nothing.
 - The check of PostgreSQL knocks as a user called `nuclei` with no password. It gets no further, and the server's log shows a failed sign-in.
 - Any port is asked by `java-rmi-detect` and `weblogic-iiop-detect`. A printer on port 9100 prints what those two send.
 - Certificates are not checked: for each one nuclei calls an address the certificate names, and Knight does not let a target choose a host to call.

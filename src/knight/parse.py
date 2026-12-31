@@ -6802,7 +6802,8 @@ NUCLEI_COUNT = re.compile(r'\{"knight-requests":(?:null|\{"asked":(0|[1-9][0-9]{
 NUCLEI_SUMMARY = "knight-summary"
 NUCLEI_RUN = re.compile(r'\{"knight-summary":\{"picked":([1-9][0-9]{0,5}),"reached":(null|0|[1-9][0-9]{0,5}),"lost":(0|[1-9][0-9]{0,5}),"short":(0|[1-9][0-9]{0,5}),'
                         r'"over":(true|false),"stopped":(null|"silent"|"time"),"firewall":(true|false),'
-                        r'"codes":(?:null|(\{"[1-5][0-9]{2}":[1-9][0-9]{0,6}(?:,"[1-5][0-9]{2}":[1-9][0-9]{0,6}){0,499}\})(?:,"unnamed":([1-9][0-9]{0,6}))?)\}\}', re.ASCII)
+                        r'"codes":(?:null|(\{"[1-5][0-9]{2}":[1-9][0-9]{0,6}(?:,"[1-5][0-9]{2}":[1-9][0-9]{0,6}){0,499}\})(?:,"unnamed":([1-9][0-9]{0,6}))?)'
+                        r'(?:,"looks":([1-9][0-9]{0,2}))?\}\}', re.ASCII)
 # The line before that, when there is one to name: the ids of the picked templates nuclei never came to.
 NUCLEI_NOT_REACHED = "knight-not-reached"
 # Every key a nuclei record holds, in the registry's order.
@@ -6975,6 +6976,9 @@ def nuclei_requests(data: bytes) -> dict[str, Any] | None:
             raise ParseError(f"{NUCLEI} counts its requests and not its templates")
         counts |= {"picked": int(run[1]), "reached": reached, "lost": int(run[3]), "short": int(run[4]), "over": run[5] == "true",
                    "stopped": None if run[6] == "null" else run[6].strip('"'), "firewall": run[7] == "true"}
+        # What the wrapper asked itself, the front page before it called the target silent. No check of the list is among them.
+        if run[10] is not None:
+            counts["looks"] = int(run[10])
         # Each redirect nuclei followed is a request too, which its log leaves out and the answers show.
         if run[8] is not None:
             answers, unnamed = json.loads(run[8]), int(run[9] or 0)

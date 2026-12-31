@@ -4903,7 +4903,7 @@ services	network/cves/2023/CVE-2023-51713.yaml	5f3192c9d4bb0c6ea5e0bf7e258bf623d
 services	network/cves/2024/CVE-2024-48208.yaml	39dab63e6fc38ded26bfbc4d75b99f5c81af16fdca8feb6a342c2f349df9d374	CVE-2024-48208	high	CVE-2024-48208	CWE-125	1	0	-	-	21
 services	network/cves/2024/CVE-2024-48651.yaml	1e1907bbdffd28709f79dcafb06c9bf2203a8a8c72a3beac54de7a51a514c480	CVE-2024-48651	high	CVE-2024-48651	CWE-863	1	0	-	-	21
 services	network/cves/2025/CVE-2025-14847.yaml	2c8b7e58e5cb5f280cf3093fbc5b4789a9779fb0c5e2116bb562ba5b386b0c57	CVE-2025-14847	high	CVE-2025-14847	CWE-908	1	0	mongodb	-	27017
-services	network/detection/activemq-openwire-transport-detect.yaml	9d286ae384ce08d34b5f8ad34f44034cfae37cd57599f67a3d70f65b504b4d1c	activemq-openwire-transport-detect	info	-	-	1-3	0	-	-	6835,61616
+services	network/detection/activemq-openwire-transport-detect.yaml	9d286ae384ce08d34b5f8ad34f44034cfae37cd57599f67a3d70f65b504b4d1c	activemq-openwire-transport-detect	info	-	-	1	0	-	-	6835,61616
 services	network/detection/adsb-ultrafeeder-detect.yaml	6b7b8b1ec0c48687fad643e44ff0bb2f9a51efe8fb76c4fb79ffb88f21614761	adsb-ultrafeeder-detect	info	-	-	1	0	-	-	30005
 services	network/detection/afp-server-detect.yaml	16849b486e3ba999d5c72773290d1dc902df372280e134422c1b0e2b8992ee8c	afp-server-detect	info	-	-	1	0	-	-	548
 services	network/detection/aix-websm-detect.yaml	252e6977b36d0140cbdcec3336ec738d6371cd2737521ba1d99818b72fe0867d	aix-websm-detect	info	-	-	1	0	-	-	9090
@@ -4921,8 +4921,8 @@ services	network/detection/detect-jabber-xmpp.yaml	2a7a2143a06994cc6d0c46a84c940
 services	network/detection/direct-connect-detect.yaml	9894721be540c9b7ce62a139099e3266b637228e115d99d03de6b935646492d6	direct-connect-detect	info	-	-	1	0	-	-	548
 services	network/detection/dotnet-remoting-service-detect.yaml	452c800fb6570e6853ab5d2d319a4f2b7c65d568272a40cd24e5ee00e48a9cbc	dotnet-remoting-service-detect	info	-	CWE-200	1	0	-	-	8080
 services	network/detection/erlang-otp-ssh-detect.yaml	ddfe20d8cfe1a92ead83ac76987018f3fc2b4d6adc6ae7b8b45328ac5d694f33	erlang-otp-ssh-detect	info	-	-	1	0	-	-	22
-services	network/detection/esmtp-detect.yaml	9d5cf33e1f52a2c73d13e8c9e2ef556d9feb2d98266e5808e2b1534c098af200	esmtp-detect	info	-	CWE-200	1-5	0	-	-	25,465,587,2525
-services	network/detection/exim-detect.yaml	3dfe1f2d25910432ba1800ab9dd8c12f18b13b433c9f3358060618fab6c2a636	exim-detect	info	-	CWE-200	1-3	0	-	-	465,587
+services	network/detection/esmtp-detect.yaml	9d5cf33e1f52a2c73d13e8c9e2ef556d9feb2d98266e5808e2b1534c098af200	esmtp-detect	info	-	CWE-200	1	0	-	-	25,465,587,2525
+services	network/detection/exim-detect.yaml	3dfe1f2d25910432ba1800ab9dd8c12f18b13b433c9f3358060618fab6c2a636	exim-detect	info	-	CWE-200	1	0	-	-	465,587
 services	network/detection/famatech-radmin-detect.yaml	25fe3216010de5a2114fa7b7871a61844fae0859b03cfbb418fb90a35e697595	famatech-radmin-detect	info	-	-	1	0	-	-	4899
 services	network/detection/finger-detect.yaml	ca744883b6159629c1d2fdc0967eb7611d9b68019b7fdc61a237cf1a1255f072	finger-detect	info	-	-	1	0	-	-	79
 services	network/detection/fortinet-fgfm-detect.yaml	9bc0c2c99459a3cda59fe519151c78291d090a24ee333e63f210848703432e6f	fortinet-fgfm-detect	info	-	-	1	0	-	-	541
@@ -5034,7 +5034,7 @@ services	network/detection/pop3-detect.yaml	403f23f954bea21e4f5ef35dbf86a8e606d1
 services	network/detection/proftpd-server-detect.yaml	98b50eb9fd7299e28d263adda8b0ad9ef907f2b094af146f8ca4cbb1d6f63f2d	proftpd-server-detect	info	-	-	1	0	-	-	21
 services	network/detection/rabbitmq-detect.yaml	eb81b6915088bab0a12ee068928e9cdf70b7b0c2f3434e226e7fe952e4429fd3	rabbitmq-detect	info	-	-	1	0	-	-	5672
 services	network/detection/rdp-detection.yaml	1207f5fff4c51b0fa5395cb252a1c32cf51583efdbe3a7c53cf81204164a38be	rdp-detection	info	-	CWE-200	1	0	-	rdp|win10|win2000/winxp|win2003|win2008|win2008R2DC|win2012R2|win2012R2OR8|win2016|win7or2008R2	3389
-services	network/detection/redis-detect.yaml	c96d0c06c624e41a4c2709e23894093b9dd3df04d4e52c10fb28a06e90df1e53	redis-detect	info	-	CWE-200	1-3	0	airflow	-	6379,6380
+services	network/detection/redis-detect.yaml	c96d0c06c624e41a4c2709e23894093b9dd3df04d4e52c10fb28a06e90df1e53	redis-detect	info	-	CWE-200	1-2	0	airflow	-	6379,6380
 services	network/detection/riak-detect.yaml	ae2f7af9b3221d1efff0785f1e216821cf9dee403896321cae54187a4cc63fb8	riak-detect	info	-	-	1	0	-	-	8087
 services	network/detection/rpcbind-portmapper-detect.yaml	a4237c5747901b78c2a0742a436d2029a81eed8bb1a9ab140e39689789ed13fb	rpcbind-portmapper-detect	info	-	CWE-200	1	0	-	-	111
 services	network/detection/rsyncd-service-detect.yaml	fa23568876afa5e354fa834ae2fc82ac251b78a0eaf6444aa41cc3dfdfb8a33f	rsyncd-service-detect	info	-	CWE-200	1	0	-	-	873
@@ -5042,12 +5042,12 @@ services	network/detection/rtsp-detect.yaml	7d4132bbd617a21efa639f85bf4fa871cd42
 services	network/detection/sap-dispatcher-detect.yaml	d54ae8161250c90a5483df56f4cc9f199cd17e63253e61a78909f0f3012a9c83	sap-dispatcher-detect	info	-	-	1	0	-	-	3200
 services	network/detection/sap-router-detect.yaml	ad093bdc496d75fc7a2a45bdbec5ee35409bfab46c4bc5c4d90d69e1d49832ad	sap-router-detect	info	-	-	1	0	-	-	3200
 services	network/detection/sap-router.yaml	972d2c80f4dd51bd7afb6dfbc301bdefb18a62bdca6030c7ee97fa807e1e8a18	sap-router	info	-	-	1	0	-	-	3299
-services	network/detection/smtp-detect.yaml	73ce13aca65846473526faeef361d56404aedbfe59637672d6b712d31dff39ca	smtp-detect	info	-	-	1-5	0	-	-	25,465,587,2525
+services	network/detection/smtp-detect.yaml	73ce13aca65846473526faeef361d56404aedbfe59637672d6b712d31dff39ca	smtp-detect	info	-	-	1	0	-	-	25,465,587,2525
 services	network/detection/sshd-dropbear-detect.yaml	d690759be00d5c2a335d437acfb5c4c35891647099539de83a458451aa261433	sshd-dropbear-detect	info	-	-	1	0	-	-	22
-services	network/detection/starttls-mail-detect.yaml	7ad3d6b2d46c9be8305d19b0f33cc5eddb523619dad81a3d4e7ccf56fbe7a891	starttls-mail-detect	info	-	-	1-5	0	-	-	25,465,587,2525
+services	network/detection/starttls-mail-detect.yaml	7ad3d6b2d46c9be8305d19b0f33cc5eddb523619dad81a3d4e7ccf56fbe7a891	starttls-mail-detect	info	-	-	1	0	-	-	25,465,587,2525
 services	network/detection/teamspeak3-detect.yaml	d3e9b7e85169efac1826acae7c0d3ae3b05826c342ef11f8495963b97ee26d52	teamspeak3-detect	info	-	-	1	0	-	-	2002
 services	network/detection/telnet-detect.yaml	b9c689c2ac418a59422d09a5f953fc419d9440035fd4bb414dc840e631e48fa8	telnet-detect	info	-	-	1	0	-	-	23
-services	network/detection/totemomail-smtp-detect.yaml	63e1cf51abfd4fa03bf5fe4a7b91fd547b3c906e54ab8a5a5a2af3239e7f582b	totemomail-smtp-detect	info	-	-	1-4	0	-	-	25,465,587
+services	network/detection/totemomail-smtp-detect.yaml	63e1cf51abfd4fa03bf5fe4a7b91fd547b3c906e54ab8a5a5a2af3239e7f582b	totemomail-smtp-detect	info	-	-	1	0	-	-	25,465,587
 services	network/detection/unauth-java-message-broker-detect.yaml	588777d0123265932a9c5b69718d846d9935a1ca90634bc3a6d729c3eb003252	unauth-java-message-broker-detect	low	-	-	1	0	-	-	7676
 services	network/detection/vmware-authentication-daemon-detect.yaml	6fa33cc3458cc8209812e55e055c4c2be8883481a5b1a67f661666117b69478a	vmware-authentication-daemon	info	-	-	1	0	-	-	902
 services	network/detection/vnc-service-detect.yaml	8a1acf8e97276b2d7f0e8ce1dcff21e4036e69867cc46947b9c4460709ebb108	vnc-service-detect	info	-	CWE-200	1	0	-	-	5900
@@ -5062,10 +5062,10 @@ services	network/enumeration/kafka-topics-list.yaml	55fe34059a57227d25ac7048d494
 services	network/enumeration/modicon-info.yaml	393f1388e954aee7a9ed8a18a7811c7bfe56f5cdd7560873edd3cba449ce9bc8	modicon-info	info	-	-	1	0	-	-	502
 services	network/enumeration/mongodb-info-enum.yaml	0470f5797d3aeaed5f3ae374b02ec99301fddcc15a3878260361e9afdc299f6b	mongodb-info-enum	info	-	CWE-200	1	0	-	-	27017
 services	network/enumeration/niagara-fox-info-enum.yaml	4ce168b3d61939cc86a0449885c3b8d7ba9ab83567c5e8e89ab8a8e2cf47bdcb	niagara-fox-info-enum	info	-	-	1-2	0	-	-	1911,4911
-services	network/enumeration/smtp/smtp-commands-enum.yaml	74efbc62bdb60bfda9df154ddba02ea8fb3815f7becee25adcfc0a8b44646429	smtp-commands-enum	info	-	-	1-10	0	-	ehlo|help	25,465,587,2525
+services	network/enumeration/smtp/smtp-commands-enum.yaml	74efbc62bdb60bfda9df154ddba02ea8fb3815f7becee25adcfc0a8b44646429	smtp-commands-enum	info	-	-	1-2	0	-	ehlo|help	25,465,587,2525
 services	network/exposures/cisco-smi-exposure.yaml	084b7dc6b092151213af1cccd656b422087088cea7159cf216e5f9e016838763	cisco-smi-exposure	medium	-	CWE-200	1	0	-	-	4786
 services	network/exposures/exposed-dockerd.yaml	41556299c099d7e925f0cb5e26e26f7e6a1781091b4d798c0e5389c4cd8c6ff1	exposed-dockerd	critical	-	-	1	0	-	-	2375
-services	network/exposures/exposed-redis.yaml	7ad8fe0c466ae8313944773bd73f1882db6b0762a48abc77e06c3644d966c827	exposed-redis	high	-	CWE-306	1-3	0	-	-	6379,6380
+services	network/exposures/exposed-redis.yaml	7ad8fe0c466ae8313944773bd73f1882db6b0762a48abc77e06c3644d966c827	exposed-redis	high	-	CWE-306	1-2	0	-	-	6379,6380
 services	network/honeypot/conpot-siemens-honeypot-detect.yaml	e554ba27a11c131950a8ad67fdd6c2f93550100f917506eaa428b9584ac5708f	conpot-siemens-honeypot-detect	info	-	-	1	0	siemens	-	102
 services	network/honeypot/cowrie-ssh-honeypot-detect.yaml	ac09adabdf08970092653d45d68800ffabb3b2a3334bc6143769161ad9eb7589	cowrie-ssh-honeypot-detect	info	-	-	1	0	ssh	-	22
 services	network/honeypot/cpppo-ethernetip-cip-honeypot.yaml	0a781e6686f340a1b375418ccf6032b7a210baad51ccbf5caedfae6e62604cc0	cpppo-ethernetip-cip-honeypot	info	-	-	1	0	-	-	44818

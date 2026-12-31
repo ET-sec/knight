@@ -8781,6 +8781,13 @@ def _run_line(codes=None, **changed) -> bytes:
     return json.dumps({"knight-summary": said}, separators=(",", ":")).encode() + b"\n"
 
 
+def test_what_the_nuclei_wrapper_asked_itself_is_counted_apart():
+    end = b'{"knight-requests":{"asked":9,"unanswered":2}}\n'
+    for codes in ({"404": 7}, None):
+        plain = _run_line(codes) + end
+        assert parse.nuclei_requests(plain.replace(b"}}\n{", b',"looks":3}}\n{')) == parse.nuclei_requests(plain) | {"looks": 3} and "looks" not in parse.nuclei_requests(plain)
+
+
 def _answers_record(codes) -> dict:
     return {"template": None, "matcher": None, "severity": None, "cve": [], "cwe": [], "matched_sha256": None, "command_sha256": None,
             "basis": {"record": "derived"}, "answers": codes}

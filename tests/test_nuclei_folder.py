@@ -210,7 +210,11 @@ for file in files:
                                                      error="i/o timeout" if lost else "none")) + "\\n")
         status, body, place, end = (plan["reply"].get(path) or plan["reply"].get("*") or [200, {front!r}, None, None]) if "reply" in plan else [404, "", None, None]
         moved = "\\r\\nLocation: " + place if place else ""
-        if not lost or plan.get("spoke"):
+        if lost and plan.get("moved"):
+            # nuclei stores the request alone when the step behind a redirect fails (v3.11.1, seen on 2026-12-31).
+            with open(store / (file.replace("/", "_") + ".txt"), "a", newline="") as out:
+                out.write("[%s] Dumped HTTP request for %s%s\\n\\n\\nGET %s HTTP/1.1\\r\\n\\r\\n\\n" % (file.split("/")[-1][:-5], {site!r}, path, path))
+        if not lost:
             with open(store / (file.replace("/", "_") + ".txt"), "a", newline="") as out:
                 out.write("[%s] Dumped HTTP request for %s%s\\n\\n\\nGET %s HTTP/1.1\\r\\n\\r\\n\\n" % (file.split("/")[-1][:-5], {site!r}, path, path)
                           + "[%s] Dumped HTTP response %s%s\\n\\nHTTP/1.1 %s X\\r\\nDate: %d%s%s%s\\n" % (
@@ -273,6 +277,8 @@ class Image:
 @pytest.fixture
 def image(tool, tmp_path, capsys, monkeypatch) -> Image:
     monkeypatch.setattr(tool, "LOOK_SECONDS", 0.01)
+    # Nobody is asked for a front page here but by a test of its own.
+    monkeypatch.setattr(tool, "answers", lambda call: False)
     return Image(tool, tmp_path, capsys)
 
 
@@ -357,7 +363,7 @@ folder = Path(at("-t"))
 [file] = [path.relative_to(folder).as_posix() for path in folder.rglob("*.yaml")]
 hosts = os.environ.get("HOSTS_PATH")
 with open({seen!r}, "a") as seen:
-    seen.write(json.dumps(dict(argv=sys.argv, file=file, hosts=Path(hosts).read_text() if hosts else None)) + "\\n")
+    seen.write(json.dumps(dict(argv=sys.argv, file=file, text=(folder / file).read_text(), hosts=Path(hosts).read_text() if hosts else None)) + "\\n")
 what = json.loads(Path({plan!r}).read_text()).get(file, dict())
 with open(at("-tlog"), "w") as log:
     for error in what.get("log", ["none"]):
@@ -383,7 +389,7 @@ class Services:
         path = f"network/{name}.yaml"
         file = self.folder / "templates" / "services" / path
         file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(f"id: {name}\n", encoding="utf-8")
+        file.write_text(f"id: {name}\n" + ("" if ports == "-" else f"tcp:\n  - inputs: []\n    port: {ports}\n"), encoding="utf-8")
         self.rows.append("\t".join(["services", path, hashlib.sha256(file.read_bytes()).hexdigest(), name, "info", "-", "-", requests, "0", "-", "-", ports]))
         (self.folder / "templates.lock").write_text("".join(row + "\n" for row in sorted(self.rows)), encoding="ascii")
 
@@ -399,7 +405,7 @@ class Services:
 def talks(tool, tmp_path, capsys, monkeypatch) -> Services:
     monkeypatch.setattr(tool, "LOOK_SECONDS", 0.01)
     held = Services(tool, tmp_path, capsys)
-    for name, ports, requests in (("any", "-", "1"), ("ftp-a", "21", "1"), ("ftp-b", "21,2121", "1-3"), ("mail", "25", "1")):
+    for name, ports, requests in (("any", "-", "1"), ("ftp-a", "21", "1"), ("ftp-b", "21,2121", "1-2"), ("mail", "25", "1")):
         held.add(name, ports, requests)
     return held
 
@@ -408,10 +414,10 @@ def test_a_call_of_services_runs_the_checks_of_its_port_one_start_each_at_the_si
     """nuclei takes no turn of its limiter for a connection, so each check waits as long as the connections it may open take."""
     lines, starts = talks.run(rate="2")
     assert [start["file"] for start in starts] == ["network/any.yaml", "network/ftp-a.yaml", "network/ftp-b.yaml"]
-    assert [pause for pause in talks.tool.slept if pause > 0.01] == [0.5, 1.5]
+    assert [pause for pause in talks.tool.slept if pause > 0.01] == [0.5, 1.0]
     [argv] = {tuple("-" if at in (start["argv"].index("-t") + 1, start["argv"].index("-tlog") + 1) else word for at, word in enumerate(start["argv"])) for start in starts}
     assert list(argv) == [talks.tool.BINARY, "-duc", "-ni", "-nc", "-silent", "-jsonl", "-or", "-ot", "-tlog", "-", "-t", "-", "-ud", f"{talks.tool.TEMPLATES}/services",
-                          "-u", "grafana.knight-lab.test:21", "-c", "1", "-bs", "1", "-timeout", "10", "-retries", "0", "-nmhe"]
+                          "-u", "grafana.knight-lab.test:21", "-dc", "-c", "1", "-bs", "1", "-timeout", "10", "-retries", "0", "-nmhe"]
     assert {start["hosts"] for start in starts} == {"10.77.0.21 grafana.knight-lab.test\n"}
     assert [json.loads(line) for line in lines] == [
         {"knight-summary": {"picked": 3, "reached": 3} | WHOLE | {"codes": None}}, {"knight-requests": {"asked": 3, "unanswered": 0}}]
@@ -428,20 +434,25 @@ def test_the_address_of_a_service_has_no_scheme_so_nuclei_keeps_the_calls_port(t
 
 
 @pytest.mark.parametrize(("log", "asked", "lost"), [
-    (["none"], 1, 0), (["none", "i/o timeout"], 1, 0), ([], 1, 1), (["connection refused"], 1, 1), (["none", "connection refused"], 2, 1), (["none", "none"], 2, 0), (["none", "EOF", "connection refused"], 2, 1)],
-    ids=["said", "opened-and-silent", "no-line-for-several-ports", "refused", "then-refused", "two-talks", "one-of-two"])
+    (["none"], 1, 0), (["none", "i/o timeout"], 1, 0), ([], 1, 0), (["connection refused"], 1, 1), (["none", "connection refused"], 2, 1), (["none", "none"], 2, 0), (["none", "EOF", "connection refused"], 2, 1)],
+    ids=["said", "opened-and-silent", "broke-off", "refused", "then-refused", "two-talks", "one-of-two"])
 def test_a_service_that_opened_and_said_nothing_was_asked_and_one_that_refused_was_not(talks, log, asked, lost):
     lines, _ = talks.run({"ftp-b": {"log": log}})
     assert _requests(lines) == {"asked": 2 + asked, "unanswered": lost} and _summary(lines)["lost"] == bool(lost)
     assert _summary(lines)["reached"] == 3 and _summary(lines)["short"] == 0 and _summary(lines)["over"] is False
 
 
-def test_a_check_nuclei_wrote_no_line_for_is_asked_when_it_names_one_port_and_lost_when_it_names_more(talks):
-    """nuclei looks first whether one of several ports is open and, when nobody takes a look, ends without a word. Such a check read as answered."""
-    assert _requests(talks.run({"ftp-a": {"log": []}})[0]) == {"asked": 3, "unanswered": 0}
-    nobody = {name: {"log": ["connection refused"]} for name in ("any", "ftp-a")} | {"ftp-b": {"log": []}}
-    lines, _ = talks.run(nobody)
-    assert _requests(lines) == {"asked": 3, "unanswered": 3} and _summary(lines)["lost"] == 3
+def test_nuclei_is_handed_a_check_that_names_the_calls_port_alone(talks):
+    """For a list of ports nuclei opened one connection each, all at the call's one port and at once, and logged none: 33 where the count said 10."""
+    texts = {start["file"]: start["text"] for start in talks.run()[1]}
+    assert texts["network/ftp-b.yaml"] == "id: ftp-b\ntcp:\n  - inputs: []\n    port: 21\n" and texts["network/any.yaml"] == "id: any\n"
+    # One whose port the wrapper does not find, though the list names one, is never run.
+    talks.add("odd", "21")
+    odd = talks.folder / "templates/services/network/odd.yaml"
+    odd.write_text(odd.read_text(encoding="utf-8").replace("port: 21", 'port: "21"'), encoding="utf-8")
+    talks.rows[-1] = talks.rows[-1].replace(talks.rows[-1].split("\t")[2], hashlib.sha256(odd.read_bytes()).hexdigest())
+    (talks.folder / "templates.lock").write_text("".join(row + "\n" for row in sorted(talks.rows)), encoding="ascii")
+    assert "network/odd.yaml" not in {start["file"] for start in talks.run(status=2)[1]}
 
 
 def test_a_port_nobody_opens_ends_the_run_and_a_nuclei_that_fails_gives_no_summary(talks, monkeypatch):
@@ -534,16 +545,54 @@ def test_answers_in_between_start_the_count_of_silence_again(image):
     assert _requests(lines) == {"asked": 60, "unanswered": 57}
 
 
-@pytest.mark.parametrize("asks", [[1] * 40, [40]], ids=["forty-checks", "one-check-of-forty-requests"])
-def test_a_target_that_sends_every_request_to_a_place_nobody_answers_is_not_silent(image, asks):
-    """A site whose port 80 leads to its port 443, which the call may not reach: nuclei calls each request lost, and a third of the list never ran."""
+@pytest.mark.parametrize("asks", [[1] * 45, [45]], ids=["many-checks", "one-check-of-many-requests"])
+def test_a_site_that_sends_every_request_to_a_place_nobody_answers_is_not_silent(image, monkeypatch, asks):
+    """A site whose port 80 leads to its port 443, which the call may not reach: nuclei calls each request lost and keeps no answer, and a third
+    of the list never ran. The front page tells such a site from one that is gone."""
     for n, many in enumerate(asks):
         image.add(f"panel-{n:02}", [f"/{n}/{m}" for m in range(many)], hops=2)
-    lines, _ = image.run({"lost_from": 1, "spoke": True, "pause": 0.03, "reply": {"*": [302, "", "https://grafana.knight-lab.test/", None]}}, rate="1000")
-    said = _summary(lines)
-    assert said["stopped"] is None and said["reached"] == len(asks) and _requests(lines) == {"asked": 40, "unanswered": 40}
-    # The same run with no reply at all is a silent target.
-    assert _summary(image.run({"lost_from": 1, "pause": 0.03}, rate="1000")[0])["stopped"] == "silent"
+    plan, asked = {"lost_from": 1, "moved": True, "pause": 0.03}, []
+    monkeypatch.setattr(image.tool, "answers", lambda call: asked.append(call.port) or True)
+    said, count = _summary((lines := image.run(plan, rate="1000")[0])), _requests(lines)
+    assert said["stopped"] is None and said["reached"] == len(asks) and count == {"asked": 45, "unanswered": 45} and said["looks"] == len(asked) == 2
+    # One that does not answer there either is gone. An https target is never asked in the open, nor one whose checks follow nothing.
+    monkeypatch.setattr(image.tool, "answers", lambda call: False)
+    gone = _summary(image.run(plan, rate="1000")[0])
+    assert (gone["stopped"], gone["looks"]) == ("silent", 1)
+    monkeypatch.setattr(image.tool, "answers", lambda call: pytest.fail("an https target was asked in the open"))
+    assert _summary(image.run(plan, rate="1000", scheme="https")[0])["stopped"] == "silent"
+    image.rows.clear()
+    image.asks.clear()
+    image.add("still", [f"/{n}" for n in range(45)])
+    assert _summary(image.run(plan, rate="1000")[0])["stopped"] == "silent"
+
+
+@pytest.mark.parametrize(("reply", "heard"), [(b"HTTP/1.1 302 Found\r\nLocation: https://x/\r\n\r\n", True), (b"HTTP/1.0 500 no\r\n", True), (b"220 mail ready\r\n", False), (b"", False), (None, False)],
+                         ids=["a-redirect", "an-error", "another-service", "closed-without-a-word", "nobody-there"])
+def test_a_front_page_answers_with_any_status_and_nothing_else(tool, reply, heard):
+    import socket
+    import threading
+
+    got: list[bytes] = []
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        call = tool.parse_flags(_given(address="127.0.0.1", port=str(server.getsockname()[1]), timeout="2"))
+
+        def one() -> None:
+            line, _ = server.accept()
+            with line:
+                got.append(line.recv(4096))
+                line.sendall(reply)
+
+        if reply is None:
+            server.close()
+            assert tool.answers(call) is False
+            return
+        served = threading.Thread(target=one)
+        served.start()
+        assert tool.answers(call) is heard
+        served.join(5)
+    [sent] = got
+    assert sent.startswith(b"GET / HTTP/1.1\r\nHost: grafana.knight-lab.test:") and b"User-Agent: knight-nuclei (authorized security test)\r\n" in sent
 
 
 def test_the_second_start_never_comes_after_a_silent_first(image):
