@@ -2273,7 +2273,7 @@ jobs:
             command -v runsc >/dev/null || { echo "runsc is not installed; a self-hosted runner is provisioned ahead of this job"; exit 1; }
             docker info --format '{{json .Runtimes}}' | grep -q '"runsc"' || { echo "runsc is not a registered docker runtime on this runner"; exit 1; }
           fi
-      # Slice 1.8, the capture witness. Docker gets an address range of this run's own, picked at random from
+      # The capture witness. Docker gets an address range of this run's own, picked at random from
       # 172.18.0.0 to 172.31.240.0 in /20 blocks and rerolled while a route already covers it, so a lab address is not
       # fixed across runs; the capture below and the first witness test read the range. The runsc install step above edited daemon.json
       # too and does not restart docker, so the pool is merged into the file it left and docker is restarted once, here,
