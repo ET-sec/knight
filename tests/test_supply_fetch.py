@@ -13,6 +13,7 @@ tests sign with throwaway keys `gpg --batch` makes in a temporary folder; they s
 and fail under CI instead.
 """
 
+import contextlib
 import datetime
 import hashlib
 import http.client
@@ -26,6 +27,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.request
 import urllib.response
 from pathlib import Path
@@ -656,7 +658,11 @@ class ReleaseHosts:
 
             def do_GET(self):
                 asked.append((self.headers.get("Host", ""), self.path))
-                status, headers, body = routes.get(self.path, (404, {}, b""))
+                if callable(route := routes.get(self.path)):
+                    # A route that writes to the connection itself, and as slowly as it likes.
+                    route(self.wfile)
+                    return
+                status, headers, body = route or (404, {}, b"")
                 self.send_response(status)
                 for key, value in {"Content-Length": str(len(body)), **headers}.items():
                     self.send_header(key, value)
@@ -694,6 +700,44 @@ class ReleaseHosts:
 
 def _route(body: bytes, status: int = 200, **headers):
     return (status, headers, body)
+
+
+def _asked_again_of(keys, tmp_path, monkeypatch, routes) -> tuple[str, float, list[tuple[str, str]]]:
+    """What the look at a refused file says of the servers `routes` stands for, how long it took, and what it asked."""
+    hosts = ReleaseHosts(tmp_path / "tls", monkeypatch, ("nmap.org", "objects.nmap.org"), routes)
+    began = time.monotonic()
+    try:
+        said = supply._asked_again(f"digest mismatch sha256:{'1' * 64}: sha256:{sha256(BODY)}", entry(BODY, keys.fingerprint["a"]), row(keys, hosts=("nmap.org", "objects.nmap.org")))
+        return said, time.monotonic() - began, hosts.asked
+    finally:
+        hosts.close()
+
+
+def _drips(first: bytes):
+    """A route that sends `first` and then a byte every twentieth of a second, for ten seconds or until the caller has gone."""
+    def write(out) -> None:
+        with contextlib.suppress(OSError):
+            for part in (first, *[b"x"] * 200):
+                out.write(part)
+                out.flush()
+                time.sleep(0.05)
+    return write
+
+
+@pytest.mark.parametrize("first", [b"HTTP/1.1 200 OK\r\nX-Slow: ", b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n"], ids=["the-head", "the-body"])
+@pytest.mark.parametrize("sent_on", [False, True], ids=["at-once", "after-a-redirect"])
+def test_a_server_that_drips_holds_the_look_at_a_refused_file_no_longer_than_it_may_take(keys, tmp_path, monkeypatch, first, sent_on):
+    """Each byte comes well inside a read's own timeout, so only an end for the whole look stops it, and supply starts no thread or timer to do so."""
+    monkeypatch.setattr(supply, "LOOK_SECONDS", 1)
+    slow, at = _drips(first), "/dist/nmap-7.993.tar.bz2"
+    said, took, asked = _asked_again_of(keys, tmp_path, monkeypatch, {at: _route(b"", 302, Location="https://objects.nmap.org/real"), "/real": slow} if sent_on else {at: slow})
+    assert said.startswith(". Asked once more, to see what it sends: ") and said.endswith("no whole answer in the time this look may take"), said
+    assert took < 5 and len(asked) == 1 + sent_on
+
+
+def test_the_look_through_the_real_handler_tells_a_file_that_comes_in_time(keys, tmp_path, monkeypatch):
+    said, _took, asked = _asked_again_of(keys, tmp_path, monkeypatch, {"/dist/nmap-7.993.tar.bz2": _route(BODY)})
+    assert f"https://nmap.org/dist/nmap-7.993.tar.bz2 sent the pinned file, {len(BODY)} bytes that begin with" in said and len(asked) == 1
 
 
 def test_the_fetch_through_the_real_handler_records_each_host_of_each_hop_in_lower_case(keys, tmp_path, monkeypatch):

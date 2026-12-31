@@ -52,7 +52,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -2411,6 +2411,31 @@ def _allowed(row: TrustRow, address: str, how: str) -> None:
                          f"names ({', '.join(row.hosts) or 'none'})")
 
 
+def _hold_to(sock: Any, until: float) -> None:
+    """Let no read of `sock` wait past `until` by the monotonic clock. A server that drips keeps each read inside a timeout of its own, so
+    each one, of the reply's head too, is given only what is left."""
+    read = sock.recv_into
+
+    def held(*args: Any, **kwargs: Any) -> int:
+        sock.settimeout(min(FETCH_SECONDS, _left(until)))
+        try:
+            return int(read(*args, **kwargs))
+        except TimeoutError:
+            # In the words of the look's own end when that is what the read met.
+            _left(until)
+            raise
+
+    sock.recv_into = held
+
+
+def _left(until: float) -> float:
+    """The seconds left until `until` by the monotonic clock; TimeoutError when there are none."""
+    left = until - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("no whole answer in the time this look may take")
+    return left
+
+
 class _Agreed(http.client.HTTPSConnection):
     """An HTTPS connection that tells the handler that made it what its handshake agreed (tlsfacts.facts)."""
 
@@ -2422,7 +2447,12 @@ class _Agreed(http.client.HTTPSConnection):
         # Imported here: the repository checker loads this module without the package's dependencies.
         from knight import tlsfacts
 
+        until = self._handler.until
+        if until is not None:
+            self.timeout = min(FETCH_SECONDS, _left(until))
         super().connect()
+        if until is not None:
+            _hold_to(self.sock, until)
         # By the lower-cased host, as _allowed compares it: a redirect may spell a row's host in any case.
         agreed = self._handler.links.setdefault(self.host.lower(), [])
         found = tlsfacts.facts(self.sock)
@@ -2431,7 +2461,10 @@ class _Agreed(http.client.HTTPSConnection):
 
 
 class _TrackedHTTPS(urllib.request.HTTPSHandler):
-    """urllib's HTTPS handler, keeping for each host it reached each distinct thing its handshakes agreed (`links`)."""
+    """urllib's HTTPS handler, keeping for each host it reached each distinct thing its handshakes agreed (`links`). With `until`, a time of
+    the monotonic clock, no read of any of its connections waits past it (`_hold_to`)."""
+
+    until: float | None = None
 
     def __init__(self, context: Any) -> None:
         super().__init__(context=context)
@@ -2481,10 +2514,13 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _opener(row: TrustRow, context: Any) -> urllib.request.OpenerDirector:
+def _opener(row: TrustRow, context: Any, until: float | None = None) -> urllib.request.OpenerDirector:
     """An opener with HTTPS as its only scheme and redirects held to the row's hosts; no proxy, file or FTP handler."""
-    opener = urllib.request.OpenerDirector()
-    for handler in (_https_handler(context), _Redirects(row), urllib.request.HTTPDefaultErrorHandler(),
+    # `until` is _TrackedHTTPS's: the time by which every read of the opener's connections ends.
+    opener, https = urllib.request.OpenerDirector(), _https_handler(context)
+    if isinstance(https, _TrackedHTTPS):
+        https.until = until
+    for handler in (https, _Redirects(row), urllib.request.HTTPDefaultErrorHandler(),
                     urllib.request.HTTPErrorProcessor()):
         opener.add_handler(handler)
     return opener
@@ -2591,8 +2627,8 @@ def _asked_again(reason: str, entry: dict[str, Any], row: TrustRow) -> str:
     kept nowhere, and no build is tried again with it. An address that sends on to a host the row does not name, as GitHub's releases do,
     is not followed there, and the words say so.
 
-    Nothing here raises: the build has failed, and this only says more of it. A server that drips holds one read after the other within
-    FETCH_SECONDS, so the look runs on a thread of its own, which nobody waits for longer than LOOK_SECONDS."""
+    Nothing here raises: the build has failed, and this only says more of it. Every read of the look, over all its redirects, ends
+    LOOK_SECONDS after the look began (`_hold_to`), however slowly a server drips."""
     refused = SUM_REFUSED.search(reason)
     if refused is None:
         return ""
@@ -2602,32 +2638,21 @@ def _asked_again(reason: str, entry: dict[str, Any], row: TrustRow) -> str:
         return ""
     address, what = artifact["url"], f"{row.tool} artifact {artifact['name']}"
     cap = max(MAX_ARTIFACT, artifact.get("size") or 0)
-    said: list[str] = []
+    # Imported here: the repository checker loads this module without the package's dependencies.
+    from knight import trust
 
-    def look() -> None:
-        # Imported here: the repository checker loads this module without the package's dependencies.
-        from knight import trust
-
-        try:
-            _allowed(row, address, f"{what} comes from")
-            with _open(_opener(row, trust.chosen_context()), address, what, cap) as response:
-                now, about = _look(_chunks(response, address, what, cap))
-        except (FetchError, trust.TrustError, OSError, ValueError) as exc:
-            # The query of an address a server sent on to can hold a key of its own.
-            said.append("to see what it sends: " + re.sub(r"[?]\S*", "?...", str(exc)))
-            return
-        except Exception as exc:  # noqa: BLE001 - the build has failed already, and an error nobody foresaw is not a slow server
-            said.append(f"but the look itself failed with {type(exc).__name__}, so what {address} sends is unknown")
-            return
-        if now == pinned:
-            said.append(f"{address} sent the pinned file, {about}: the first answer was another, so run knight tools install again")
-        else:
-            said.append(f"{address} sent {'the refused bytes again' if now == got else f'others, with SHA-256 {now}'}: {about}")
-
-    looking = threading.Thread(target=look, name="knight-look", daemon=True)
-    looking.start()
-    looking.join(LOOK_SECONDS)
-    return f". Asked once more, {said[0] if said else f'{address} sent no whole answer in {LOOK_SECONDS} seconds'}"
+    try:
+        _allowed(row, address, f"{what} comes from")
+        with _open(_opener(row, trust.chosen_context(), time.monotonic() + LOOK_SECONDS), address, what, cap) as response:
+            now, about = _look(_chunks(response, address, what, cap))
+    except (FetchError, trust.TrustError, OSError, ValueError) as exc:
+        # The query of an address a server sent on to can hold a key of its own.
+        return ". Asked once more, to see what it sends: " + re.sub(r"[?]\S*", "?...", str(exc))
+    except Exception as exc:  # noqa: BLE001 - the build has failed already, and an error nobody foresaw is not a slow server
+        return f". Asked once more, but the look itself failed with {type(exc).__name__}, so what {address} sends is unknown"
+    if now == pinned:
+        return f". Asked once more, {address} sent the pinned file, {about}: the first answer was another, so run knight tools install again"
+    return f". Asked once more, {address} sent {'the refused bytes again' if now == got else f'others, with SHA-256 {now}'}: {about}"
 
 
 def verify_openpgp(signature: bytes, path: Path, row: TrustRow) -> None:

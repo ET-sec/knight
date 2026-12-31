@@ -14,7 +14,6 @@ import os
 import re
 import subprocess
 import sys
-import threading
 import warnings
 from pathlib import Path
 
@@ -998,33 +997,6 @@ def test_a_second_answer_that_is_another_one_or_none_is_said_as_that(repo, monke
         assert _refused_for_its_sum(repo, monkeypatch, no)[0] == ". Asked once more, to see what it sends: no answer"
     monkeypatch.setattr(supply, "_look", lambda chunks: (artifact["sha256"], "7 bytes"))
     assert "sent the pinned file, 7 bytes: the first answer was another, so run knight tools install again" in _refused_for_its_sum(repo, monkeypatch, PAGE)[0]
-
-
-def test_an_address_that_never_ends_its_answer_holds_the_install_for_no_longer_than_the_look_may_take(repo, monkeypatch):
-    # A server that sends a byte now and then keeps each read inside its own limit, so the limit is the whole look's.
-    held = threading.Event()
-
-    class Drips:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_):
-            return False
-
-        def read(self, _):
-            held.wait(30)
-            return b""
-
-    entry = supply.read_lock("ghidra", repo)
-    artifact = next(a for a in entry["artifacts"] if a["name"].endswith(".zip.asc"))
-    row = next(row for row in supply.trust_rows(repo) if row.tool == "ghidra")
-    monkeypatch.setattr(supply, "LOOK_SECONDS", 0.05)
-    monkeypatch.setattr(supply, "_open", lambda *args: Drips())
-    try:
-        said = supply._asked_again(f"digest mismatch sha256:{GOT}: sha256:{artifact['sha256']}", entry, row)
-        assert not held.is_set() and said == f". Asked once more, {artifact['url']} sent no whole answer in 0.05 seconds"
-    finally:
-        held.set()
 
 
 def test_an_error_nobody_foresaw_in_the_look_is_named_and_not_told_as_a_slow_server(repo, monkeypatch):
