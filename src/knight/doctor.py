@@ -205,6 +205,11 @@ def resolvers(path: Path | None = None) -> Check:
     return Check("resolvers", OK, f"{len(urls)} DNS over HTTPS resolvers on different hosts, {len(anchors)} root trust anchor{plural} valid now, the Public Suffix List readable")
 
 
+# What the docker command line says, in lower case, when the socket is there and this user may not open it: "permission denied while
+# trying to connect to the docker API at unix:///..." (29.10.1).
+DOCKER_DENIED = "permission denied"
+
+
 def docker(daemon: daemons.Daemon | None = None) -> Check:
     """The lanes daemon, or `daemon`: it answers, runs Docker Engine 26 or later with runc as its default runtime, and is
     pinned in knight.toml.
@@ -223,6 +228,10 @@ def docker(daemon: daemons.Daemon | None = None) -> Check:
     except daemons.DaemonError as exc:
         return Check("docker", FAIL, str(exc))
     proc = _run(argv, 20, env=daemon.env())
+    if proc is not None and proc.returncode != 0 and DOCKER_DENIED in proc.stderr.lower():
+        return Check("docker", FAIL, f"your user may not use the Docker daemon {daemon.name} at {daemon.host} (permission denied), so starting it again "
+                                     "does not help; set up rootless Docker, which runs as your own user (docs/decisions/0007-rootless-containers.md), or have "
+                                     "this machine's administrator give your user access, which is as good as root here, then run doctor again")
     if proc is None or proc.returncode != 0:
         return Check("docker", FAIL, f"the Docker daemon {daemon.name} at {daemon.host} is not answering; start it and run doctor again")
     said = json.loads(proc.stdout)
