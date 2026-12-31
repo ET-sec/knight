@@ -17,7 +17,7 @@ Each page below covers one lane: what it tests, the free default tools, paid alt
 | mcp | yes | Model Context Protocol servers, which give AI agents their tools | [mcp.md](mcp.md) |
 | infra | yes | Known weaknesses in network services | [infra.md](infra.md) |
 | emulate | no | Attacker techniques a defender should notice | [emulate.md](emulate.md) |
-| re | no | Programs, apps and firmware, read without running them | [reverse-engineering.md](reverse-engineering.md) |
+| re | yes | Programs, apps and firmware, read without running them | [reverse-engineering.md](reverse-engineering.md) |
 | cicd | no | Build pipelines | [cicd-and-cloud.md](cicd-and-cloud.md) |
 | cloud-audit | no | Cloud accounts and Kubernetes clusters | [cicd-and-cloud.md](cicd-and-cloud.md) |
 | capture | no | Traffic on a network | [capture.md](capture.md) |
@@ -25,7 +25,7 @@ Each page below covers one lane: what it tests, the free default tools, paid alt
 
 ## Tools
 
-A `yes` means that the policy gate may allow the tool and that Knight has a profile to run it by. Tools marked for the practice lab only run in `knight-net`, a virtual machine on a Mac, and Knight refuses them against any other target in this version; so it does with ZAP's `active` and `api` scans and replay's `active`, `send` and `race`. `knight tools list` prints what your own copy holds.
+A `yes` means that the policy gate may allow the tool and that Knight has a profile to run it by. Tools marked for the practice lab only run in `knight-net`, a virtual machine on a Mac, and Knight refuses them against any other target in this version; so it does with ZAP's `active` and `api` scans and replay's `active`, `send` and `race`. The tools of the re lane run on `knight-re` alone, the confined virtual machine on a Mac. `knight tools list` prints what your own copy holds.
 
 | Tool | Lane | Runs today |
 |------|------|------------|
@@ -67,9 +67,9 @@ A `yes` means that the policy gate may allow the tool and that Knight has a prof
 | iam-vulnerable | emulate | no |
 | invoke-atomic | emulate | no |
 | stratus-red-team | emulate | no |
-| ghidra | re | no |
-| re-identify | re | no |
-| rea | re | no |
+| ghidra | re | yes |
+| re-identify | re | yes |
+| rea | re | yes |
 | gato-x-enum | cicd | no |
 | poutine | cicd | no |
 | zizmor | cicd | no |
@@ -176,6 +176,7 @@ Some tools have modes with different risk. Those tools carry a `profiles` map in
 | confirm | `bearer` | exploit |
 | ghidra | `export` | analyze |
 | rea | `static` | analyze |
+| rea | `unpack` | analyze |
 
 Any other profile named on the lane pages is a proposal until it appears in this table and the catalog.
 

@@ -195,7 +195,9 @@ def disguised(entry: dict[str, Any], prof: Any) -> bool:
 def menu(root: Path | None = None) -> list[dict[str, Any]]:
     """The jobs the advisor may propose: every current catalog tool with a profile file the harness can run.
 
-    The osint lane is left out: its calls name a subject, never a target, and reach the planner in a later slice. A
+    The osint lane is left out: its calls name a subject, never a target, and reach the planner in a later slice. So is
+    the re lane (profile.ARTIFACT_LANE): its calls name an artifact in place of a target, a proposal names a target
+    reference and never an artifact, and the gate refuses an artifact call that carries a target. A
     tool in NOT_ON_MENU is left out too, and a profile in PROFILES_NOT_ON_MENU, and one the catalog marks disguised
     (disguised), which the gate also refuses whenever it names a plan. So is a profile that takes its key on standard input (mcp-fuzz's audience):
     each call spends a token the operator adds for it, so menu() skips every profile that names credential_delivery
@@ -207,7 +209,8 @@ def menu(root: Path | None = None) -> list[dict[str, Any]]:
     """
     items = []
     for name, entry in sorted(tools.catalog(root).items()):
-        if entry.get("status") != "current" or "osint" in (entry.get("lanes") or []) or name in NOT_ON_MENU:
+        lanes = entry.get("lanes") or []
+        if entry.get("status") != "current" or "osint" in lanes or profile.ARTIFACT_LANE in lanes or name in NOT_ON_MENU:
             continue
         for p in tools.runnable(name, entry, root):
             if "credential_delivery" in p.data:

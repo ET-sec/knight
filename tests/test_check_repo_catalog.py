@@ -92,17 +92,23 @@ def _checker(tmp_path, monkeypatch, dirs):
 BARE = ("catalog", "profiles", "docs/tools")
 
 
+def _re_stand_ins(root: Path) -> None:
+    """A stand-in policy test and lab fixture, staged under `root`, for each tool of lane re the real catalog holds as
+    current, so a copied tree with neither clears the bar such a tool must clear (check_repo.py _re_bar)."""
+    for name, tool in yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"].items():
+        if "re" in tool["lanes"] and tool["status"] == "current":
+            for path, text in ((f"policy/{name}_test.rego", f"test_re_allows_{name.replace('-', '_')} if true\n"), (f"tests/fixtures/{name}/stand-in", "a stand-in\n")):
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(text)
+                gitrepo.stage(root, path)
+
+
 @pytest.fixture
 def check(tmp_path, monkeypatch):
     """The checker over a tree with no policy test and no lab fixture, but for a stand-in of both for each tool of lane re
     the catalog holds as current, so a test of another tool's entry reads the same on the day one turns current."""
     run = _checker(tmp_path, monkeypatch, BARE)
-    for name, tool in yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"].items():
-        if "re" in tool["lanes"] and tool["status"] == "current":
-            for path, text in ((f"policy/{name}_test.rego", f"test_re_allows_{name.replace('-', '_')} if true\n"), (f"tests/fixtures/{name}/stand-in", "a stand-in\n")):
-                (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
-                (tmp_path / path).write_text(text)
-                gitrepo.stage(tmp_path, path)
+    _re_stand_ins(tmp_path)
     return run
 
 

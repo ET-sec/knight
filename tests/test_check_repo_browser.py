@@ -17,7 +17,7 @@ import gitrepo
 import pytest
 import yaml
 from knight import layout
-from test_check_repo_catalog import _checker
+from test_check_repo_catalog import _checker, _re_stand_ins
 
 REPO = Path(__file__).resolve().parents[1]
 ARGS = argparse.Namespace(record_renders=False, strict_freshness=False)
@@ -124,6 +124,8 @@ def marks(tmp_path, monkeypatch):
     its browse profile shipped and given a browse profile; `marks(files, **entry)` writes each profile file, sets the
     keys on Playwright's entry and returns the errors."""
     run = _checker(tmp_path, monkeypatch, ("catalog", "profiles", "docs/tools"))
+    # Each current tool of lane re needs a policy test and a lab fixture, which this copied tree does not hold.
+    _re_stand_ins(tmp_path)
     shutil.rmtree(tmp_path / "containers/browser")
     shutil.copytree(REPO / "containers/browser", tmp_path / "containers/browser")
     # Its signed-in profiles came later still, from an image of their own, so none of its files is here.
@@ -294,8 +296,11 @@ DCLASS = ("catalog: {name} disguised_profiles names {profile}, which the tool's 
 
 @pytest.fixture
 def catalog(tmp_path, monkeypatch):
-    """check_catalog over a copy of the real catalog, profiles/ and docs/tools/, with an edit on the tools map."""
-    return _checker(tmp_path, monkeypatch, ("catalog", "profiles", "docs/tools"))
+    """check_catalog over a copy of the real catalog, profiles/ and docs/tools/, with an edit on the tools map, and a
+    stand-in policy test and lab fixture for each current tool of lane re."""
+    run = _checker(tmp_path, monkeypatch, ("catalog", "profiles", "docs/tools"))
+    _re_stand_ins(tmp_path)
+    return run
 
 
 def test_the_real_catalog_marks_stealth_crawl_alone_as_disguised(catalog):
