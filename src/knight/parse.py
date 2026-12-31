@@ -880,7 +880,7 @@ def api_map_check(records: list[dict[str, Any]], listed: Any, *, pages: bool = F
 MAX_PORTS = 65535 * 2
 
 
-# What a port's record says of the service it names, and of no other.
+# What a port's record says of the service and the product it names, and of no other.
 OF_ONE_SERVICE = ("product", "version", "conf", "fingerprint_unmatched")
 
 
@@ -892,10 +892,10 @@ def merge_port(old: dict[str, Any], new: dict[str, Any], fields: Any) -> dict[st
     the service nmap identified there. When the port's state changed, what was
     said about the old state no longer holds, so nothing carries over. The
     graph and `knight assets` both read ports through this one rule. Nor does the product or the version of one service carry over to
-    another: a record that names a new service says nothing of the old one's.
+    another: a record that names a new service says nothing of the old one's, and one that names a new product nothing of the old one's version.
     """
     same = new.get("state", old.get("state")) == old.get("state")
-    renamed = "service" in new and new["service"] != old.get("service")
+    renamed = ("service" in new and new["service"] != old.get("service")) or new.get("product") not in (None, old.get("product"))
     kept = {k for k in fields if same and not (renamed and k in OF_ONE_SERVICE)}
     out = {k: new[k] if k in new else (old.get(k) if k in kept else None) for k in fields}
     if same and isinstance(old.get("basis"), dict) and isinstance(new.get("basis"), dict):

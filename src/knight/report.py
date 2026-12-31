@@ -6081,9 +6081,8 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
             continue
         silent = any(_covers(entry, str(c[1].get("target"))) for c in calls)
         tried = [e for e in calls_at if _covers(entry, str(e["data"].get("target")))]
-        # Said only while every sweep of it was cut: one that ran to its end asked each of its ports.
         sweeps = [c[2] for c in calls if c[1].get("tool") in ("naabu", "nmap") and _covers(entry, str(c[1].get("target")))]
-        cut = bool(sweeps) and all(asked.sweep_cut(body) for body in sweeps)
+        cut = _still_cut(sweeps)
         lines.append(_fact(chain.claim("call", [e["seq"] for e in tried], [e["data"].get("record_sha256") for e in tried]),
                            "No answer shown: target " if silent else "Target ", _v(entry, "host"),
                            ": calls finished, and none of them shows that it answered" + (f"; {SWEEP_CUT}." if cut else ".") if silent else ": no call ran to completion."))
@@ -7180,6 +7179,20 @@ def _alike_said(group: list[Ran]) -> list[str]:
 
 # What section 7 says of a port sweep that ended at the time its call gave it (asked.sweep_cut).
 SWEEP_CUT = "the sweep was cut at the time the call gave it, so a port with no answer may never have been asked"
+
+
+def _still_cut(sweeps: list[dict[str, Any]]) -> bool:
+    """Whether a port sweep of a target was cut and none of the same mode ran to its end, by either tool: that one alone asked each of the
+    ports the cut one left. A call on a few listed ports, a slice or a sweep that left ports out takes the word off none."""
+    def mode(body: dict[str, Any]) -> str:
+        call = body.get("call")
+        given = call.get("inputs") if isinstance(call, dict) else None
+        if not isinstance(given, dict) or given.get("slice") or given.get("exclude_ports"):
+            return ""
+        return str(given.get("port_profile"))
+
+    whole = {mode(body) for body in sweeps if not asked.sweep_cut(body)} - {"", "listed", "udp_listed"}
+    return any(asked.sweep_cut(body) and mode(body) not in whole for body in sweeps)
 
 
 # And of one that asked UDP ports (asked.of_udp), whose count reads otherwise.

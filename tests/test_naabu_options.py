@@ -201,6 +201,14 @@ def test_what_naabu_did_not_name_takes_nothing_from_what_nmap_recorded():
     [row] = parsers.parse("naabu_json_v1", lines(port(22, name="http", tls=True)))
     merged = parse.merge_port(nmaps, row, fields)
     assert merged["service"] == "ssl/http" and [merged[key] for key in ("product", "version", "conf", "fingerprint_unmatched")] == [None] * 4
+    # Another product under the same service name: failed before, and the port read as Apache httpd 1.18.0, which nobody saw.
+    nginx = nmaps | {"service": "http", "product": "nginx", "version": "1.18.0"}
+    [row] = parsers.parse("naabu_json_v1", lines(port(22, name="http", product="Apache httpd")))
+    merged = parse.merge_port(nginx, row, fields)
+    assert (merged["service"], merged["product"], merged["version"], merged["conf"]) == ("http", "Apache httpd", None, None)
+    # The same product named without a version keeps the one nmap saw.
+    [row] = parsers.parse("naabu_json_v1", lines(port(22, name="http", product="nginx")))
+    assert parse.merge_port(nginx, row, fields) == nginx
 
 
 def test_the_line_that_names_the_service_stands_whichever_comes_first():
