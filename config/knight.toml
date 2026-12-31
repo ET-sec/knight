@@ -418,7 +418,9 @@ low = "1"
 # few hundred requests, the cache scanner's techniques one by one, and one page
 # asked about 6,453 parameter names.
 "web/smugglex/http" = 6
+"web/smugglex/https" = 6
 "web/web-cache-vulnerability-scanner/http" = 7
+"web/web-cache-vulnerability-scanner/https" = 7
 "web/param-finder/http" = 7
 # nmap's scripts that only look, one set at a time, each up to an hour. The set
 # plans none while a quicker job is left (rules/all_1.py WAITS).

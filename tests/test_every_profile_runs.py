@@ -55,7 +55,7 @@ REAL_ASK = run.gate.ask
 # re-identify, ghidra and rea left it when they turned current, by the maintainer's decision of 2026-12-31.
 PROPOSED: set[str] = set()
 # The profiles a current tool of the table still holds back as proposed, by tool. One that is let go leaves in that commit.
-HELD_BACK = {"signin": ["seed"]}
+HELD_BACK: dict[str, list[str]] = {}
 
 World = SimpleNamespace
 

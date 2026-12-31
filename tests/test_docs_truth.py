@@ -126,7 +126,7 @@ def test_the_rule_set_docs_say_what_the_registry_does():
         assert "yet is not signed-only" not in text, page
         assert "`web-2` also plans a read with two test accounts, and `web-3` a signed-in flow with one step left out: both sign in" in text, page
         assert "`re-1` and `re-2` plan analyze-class calls alone, on the artifacts a scope lists, and their tools run on `knight-re` alone" in text, page
-        assert "`all-1` plans the work of all of these but `verify-ai-1` together, and eight more tools. The calls of five are recon or scan class: ZAP's `baseline`, the static API map, nuclei's `detect`, the four mcp-fuzz checks" in text, page
+        assert "`all-1` plans the work of all of these but `verify-ai-1`, `re-1` and `re-2` together, and eight more tools. The calls of five are recon or scan class: ZAP's `baseline`, the static API map, nuclei's `detect`, the four mcp-fuzz checks" in text, page
         assert "are exploit class work that can change data, so each such call needs a signed approval, its own or a plan batch's" in text, page
     # The new set's own bullet names each of its rules, and the set a plan uses when none is named.
     from knight.rules import all_1, listed, ports

@@ -25,7 +25,6 @@ table to the catalog. Pure: no clock, no files, no network.
 
 from __future__ import annotations
 
-import itertools
 import ipaddress
 import re
 from typing import Any, NamedTuple
@@ -110,8 +109,8 @@ SENDS = {
 ATTACKS = (
     *(Attack("web.zap-active", "zap", "active", ("http", "https"), (("policy", p),), False,
              f"ZAP's active scan with policy {p} works on what its own spider finds (name a path it cannot find in seeds). It sends {SENDS[p]}") for p in POLICIES),
-    Attack("web.request-smuggling", "smugglex", "scan", ("http",), (), True, "smugglex sends requests a front end and the server behind it may read apart"),
-    Attack("web.cache-poisoning", "web-cache-vulnerability-scanner", "scan", ("http",), (), True, "the cache scanner tries to have a cache keep a reply it changed"),
+    Attack("web.request-smuggling", "smugglex", "scan", ("http", "https"), (), True, "smugglex sends requests a front end and the server behind it may read apart"),
+    Attack("web.cache-poisoning", "web-cache-vulnerability-scanner", "scan", ("http", "https"), (), True, "the cache scanner tries to have a cache keep a reply it changed"),
     Attack("web.hidden-parameters", "param-finder", "guess", ("http",), (("page", "/"),), True, "the parameter finder asks the page / about 6,453 parameter names no link shows"),
 )
 API_RULE = "web.zap-api"
@@ -243,7 +242,7 @@ def definitions(target: str, done: list[dict[str, Any]], nodes: list[dict[str, A
             continue
         words = [w for w in METHODS if w in _texts(entry.get("methods")) and (w != DESTRUCTIVE or staging(target, lists))]
         values = next((v for v in VALUES if v in _texts(entry.get("values"))), None)
-        for word, policy in itertools.product(words if values is not None else (), API_POLICIES):
+        for word, policy in [(w, p) for w in words for p in API_POLICIES] if values is not None else ():
             inputs = {"scheme": entry["scheme"], "port": entry["port"], "definition": entry["sha256"], "methods": word, "values": values, "policy": policy}
             if not _ran(done, target, "zap", "api", inputs):
                 jobs.append({"rule": API_RULE, "lane": "web", "tool": "zap", "profile": "api", "mode": entry["scheme"], "inputs": inputs, "suffix": f"/api/{entry['port']}/{entry['id']}/{word}/{policy}",

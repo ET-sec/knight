@@ -68,7 +68,6 @@ def test_a_crawled_origin_gets_zaps_active_scan_and_at_a_staging_target_the_thre
     got = {c["rule"]: (c["tool"], c["profile"], c["inputs"], c["key"]) for c in every if c["tool"] != "zap"}
     where = {"scheme": "http", "port": PORT}
     assert got == {
-        "web.zap-active": ("zap", "active", {**where, "policy": "lab-1"}, f"web/zap/http/{TARGET}/active/{PORT}"),
         "web.request-smuggling": ("smugglex", "scan", where, f"web/smugglex/http/{TARGET}/scan/{PORT}"),
         "web.cache-poisoning": ("web-cache-vulnerability-scanner", "scan", where, f"web/web-cache-vulnerability-scanner/http/{TARGET}/scan/{PORT}"),
         "web.hidden-parameters": ("param-finder", "guess", {**where, "page": "/"}, f"web/param-finder/http/{TARGET}/guess/{PORT}")}
@@ -76,7 +75,7 @@ def test_a_crawled_origin_gets_zaps_active_scan_and_at_a_staging_target_the_thre
 
 def test_an_https_origin_gets_the_scans_whose_profile_takes_https_and_no_other():
     got = ranked([service(8443, "ssl/http"), *app(8443, "https")], [CRAWLED], environments=STAGING)
-    assert {(c["rule"], c["inputs"]["scheme"]) for c in asked(got)} == {("web.zap-active", "https")}
+    assert {(c["rule"], c["inputs"]["scheme"]) for c in asked(got)} == {(rule, "https") for rule in ("web.zap-active", "web.request-smuggling", "web.cache-poisoning")}
 
 
 @pytest.mark.parametrize("rule", sorted(ASKED))
