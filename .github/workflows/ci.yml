@@ -101,6 +101,7 @@ jobs:
           tests/live/test_egress_live.py
           tests/live/test_relay_live.py
           tests/live/test_stealth_live.py
+          tests/live/test_stealth_net_live.py
           tests/live/test_workflow_live.py
           tests/live/test_ipv6_live.py
           tests/live/test_m5_agents_live.py
