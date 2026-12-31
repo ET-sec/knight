@@ -2904,17 +2904,17 @@ def test_limitations_says_knight_net_runs_only_on_the_mac() -> None:
 
 
 def test_limitations_says_what_zap_active_runs_and_where() -> None:
-    """ZAP's active profile runs in its smallest form, one rule family under one named
+    """ZAP's active profile runs one rule family a call, under one named
     policy, on knight-net alone and under its own signed approval, and a replay of what it finds needs a signed
     approval for each of its three calls. Its one criteria row is a prediction until the first run against the lab.
     One row says so, the roadmap's M3b exit cell holds both sentences of the exit, and config/facts.yaml lists this pull
     request as merged."""
     from knight import verifier
 
-    gap, effect, closed = _row_with(_gap_rows(), "ZAP's `active` profile runs one rule family")
+    gap, effect, closed = _row_with(_gap_rows(), "ZAP's `active` profile runs one rule family a call")
     for phrase in ("`web/zap/active`", "exploit class", "its own signed approval", "`autonomy.allow_never_auto`",
                    "runs only on knight-net", "`lab-1`", "40018", "`lab-oast-1`", "40046", "server-side request forgery",
-                   "ranks beta", "only when a callback to Knight's listener confirms it", "never on the alert alone",
+                   "ranks beta", "54 of ZAP's 82 attack rules", "A person can start 53 of the 54 today", "stays a candidate", "nothing takes it out again", "only when a callback to Knight's listener confirms it", "never on the alert alone",
                    "query string of GET requests", "POST form",
                    "`sandbox/seccomp/zap-active.json`", "`knight verify --emit-calls`", "`knight verify --approvals`", verifier.NEEDS_APPROVALS,
                    "prediction", "`ci_stand_in`", "test evidence"):
@@ -2929,7 +2929,7 @@ def test_limitations_says_what_zap_active_runs_and_where() -> None:
     assert "callback server" not in closed and "OAST" not in closed
     prof = yaml.safe_load((ROOT / "profiles" / "web" / "zap.active.yaml").read_text())
     assert prof["class"] == "exploit" and prof["seccomp"] == "zap-active"
-    assert prof["inputs"]["policy"]["values"] == ["lab-1", "lab-oast-1"]
+    assert len(prof["inputs"]["policy"]["values"]) == 11 and prof["inputs"]["policy"]["values"][:2] == ["lab-1", "lab-oast-1"]
     table = yaml.safe_load((ROOT / "catalog" / "verification.yaml").read_text())["verification"]["web"]["zap_active"]
     assert list(table) == [40018] and table[40018]["only_with_status_evidence"] == "500"
     roadmap = (ROOT / "docs" / "roadmap.md").read_text()
@@ -8397,7 +8397,7 @@ def test_the_api_scan_row_says_what_it_leaves_out():
     assert "Swagger 2.0 is not read" in active and "Swagger 2.0 is not read" in effect
     # No credential: the profile has no input that could carry one, and its argument templates name none.
     profile = yaml.safe_load((ROOT / "profiles" / "web" / "zap.api.yaml").read_text())
-    assert set(profile["inputs"]) == {"scheme", "port", "scan_minutes", "definition", "methods", "values"}
+    assert set(profile["inputs"]) == {"scheme", "port", "scan_minutes", "definition", "methods", "values", "policy", "threshold", "strength"}
     assert not any(re.search(r"auth|token|cookie|header|credential", " ".join(argv), re.IGNORECASE)
                    for argv in profile["argv_by_profile"].values())
     assert "sends no credential" in effect
@@ -8445,8 +8445,9 @@ def test_the_pages_say_which_web_calls_wait_in_the_lab_and_what_each_could_chang
     # Each claim, held to the code: the policy's one rule, the strength nobody sets, the add-on release the source was
     # read at, and the one methods word the gate holds to staging.
     active = (ROOT / "containers/zap-active" / "active.py").read_text(encoding="utf-8")
-    assert '\nPOLICIES = {"lab-1": ("40018",), ' in active
-    assert "Knight sets no strength for the rule" in effect and not re.search(r"attack_?strength", active, re.IGNORECASE)
+    assert '\nPOLICIES = {\n    "lab-1": ("40018",),\n' in active
+    assert "Knight sets no strength for the rule unless the call names one" in effect and '        if strength != "DEFAULT":\n' in active
+    assert yaml.safe_load((ROOT / "profiles" / "web" / "zap.active.yaml").read_text())["inputs"]["strength"]["default"] == "DEFAULT"
     assert "release the image pins, 84" in effect and '"ascanrules-release-84.zap"' in (ROOT / "containers/zap" / "harden.py").read_text(encoding="utf-8")
     gate = (ROOT / "policy" / "gate.rego").read_text(encoding="utf-8")
     assert 'api_staging_ok if input.api_methods != "destructive"\n' in gate

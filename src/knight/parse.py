@@ -1239,14 +1239,15 @@ def _zap_records(doc: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
     return records, max(0, total - room)
 
 
-# What the baseline's wrapper adds to ZAP's report (containers/zap/baseline.py SCAN_KEY): whether the passive scan was whole,
-# how many records its queue still held when ZAP gave a count, and whether the spider was cut at its limit.
+# What Knight's two wrappers add to ZAP's report (SCAN_KEY in containers/zap/baseline.py and containers/zap-active/active.py):
+# whether the passive scan was whole, how many records its queue still held when ZAP gave a count, whether the spider was cut
+# at its limit, and, from an attack scan alone, whether the attack was.
 ZAP_SCAN = "knightScan"
 
 
 def zap_summarized_v1(data: bytes) -> dict[str, Any]:
     """zap_json_v1's records and the scan's summary, read once: the report's knightScan key, checked whole, or an empty
-    summary for a report with none (zap-active's, an older baseline's). `alerts_left`, how many instances past MAX_ALERTS were left out, is the
+    summary for a report with none (an older image's). `alerts_left`, how many instances past MAX_ALERTS were left out, is the
     parser's own word and stands only when there are some. Every alert stays whatever the key says; the
     run loop notes the summary as zap_scan and section 7 names a scan that was not whole (parsers.SUMMARIES)."""
     doc = _zap_doc(data)
@@ -1255,8 +1256,8 @@ def zap_summarized_v1(data: bytes) -> dict[str, Any]:
     block = doc.get(ZAP_SCAN)
     if block is None:
         return {"records": records, "summary": cut}
-    if not isinstance(block, dict) or not {"passive_whole", "spider_cut"} <= set(block) <= {"passive_whole", "passive_left", "spider_cut"}:
-        raise ParseError(f"ZAP report {ZAP_SCAN} is not a mapping of passive_whole, spider_cut and an optional passive_left")
+    if not isinstance(block, dict) or not {"passive_whole", "spider_cut"} <= set(block) <= {"passive_whole", "passive_left", "spider_cut", "attack_cut"}:
+        raise ParseError(f"ZAP report {ZAP_SCAN} is not a mapping of passive_whole, spider_cut and an optional passive_left and attack_cut")
     return {"records": records, "summary": {**block, **cut}}
 
 

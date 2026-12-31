@@ -109,6 +109,8 @@ install_seconds = 630.32
 # 150 s, under what test_m3_exit.py's 344 s leave for its three beside its baselines; 10 percent more. Replaced with the
 # measured number after lab-4's first run with this module.
 "tests/live/test_loop_all_1_live.py" = 440.0
+# measured on its first lab run, 52912642626, 2026-12-31
+"tests/live/test_zap_policies_sound_live.py" = 136.684
 
 [lab-5]
 setup_seconds = 31
@@ -139,11 +141,16 @@ install_seconds = 630.32
 
 # The sixth lab job. Its set-up is a projection, the largest of lab-2 to lab-5 (lab alone runs the
 # gVisor tests and the quickstart steps), replaced with the measured number after its first run.
+# measured on its first lab run, 52912642626, 2026-12-31
+"tests/live/test_zap_policies_live.py" = 179.378
+
 [lab-6]
 setup_seconds = 65
 install_seconds = 630.32
 
 [lab-6.modules]
+# measured on its first lab run, 52912642626, 2026-12-31
+"tests/live/test_zap_policies_waits_live.py" = 300.072
 "tests/live/test_m5_agents_live.py" = 185.167
 "tests/live/test_guard_counts_live.py" = 103.809
 # A projection, three short calls and one lab up; the first run in this job gives the number.

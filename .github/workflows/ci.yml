@@ -110,6 +110,9 @@ jobs:
           tests/live/test_witness_live.py
           tests/live/test_zap_api_live.py
           tests/live/test_zap_oast_live.py
+          tests/live/test_zap_policies_live.py
+          tests/live/test_zap_policies_sound_live.py
+          tests/live/test_zap_policies_waits_live.py
           tests/property/test_gate_properties.py
           tests/test_audit.py
           tests/test_audit_workflows.py
@@ -1711,6 +1714,7 @@ jobs:
           tests/live/test_zap_api_live.py
           tests/live/test_loop_all_1_live.py
           tests/live/test_crash_points_live.py
+          tests/live/test_zap_policies_sound_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -1936,6 +1940,7 @@ jobs:
           tests/live/test_workflow_live.py
           tests/live/test_seed_live.py
           tests/live/test_staging_faults_live.py
+          tests/live/test_zap_policies_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -2153,6 +2158,7 @@ jobs:
           tests/live/test_api_map_live.py
           tests/live/test_ffuf_live.py
           tests/live/test_m5_agents_live.py
+          tests/live/test_zap_policies_waits_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
