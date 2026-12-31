@@ -140,9 +140,13 @@ REFUSAL_CODES = (
     "reply_cap",
     "form",
     "stopped",
+    "cut_403",
+    "cut_429",
 )
+# A reply that began with a status that says stop and did not arrive whole: the code by which the proxy refuses it, and the status.
+CUT_STOPS = {"cut_403": 403, "cut_429": 429}
 # The refusals that can end an exchange already said: its request went upstream and no reply was framed.
-EXCHANGE_REFUSALS = ("upstream", "reply_cap", "call_ended")
+EXCHANGE_REFUSALS = ("upstream", "reply_cap", "call_ended", *CUT_STOPS)
 ERROR_CODES = (
     "arguments",
     "undumpable_failed",

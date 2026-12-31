@@ -984,6 +984,11 @@ def door_envelopes(report: egress.Report | None, spec: egress.Spec) -> list[dict
     return out
 
 
+def cut_stop(report: egress.Report) -> int | None:
+    """The status by which a service said stop in an answer that did not arrive whole, which no envelope can show, or None."""
+    return next((status for code, status in egress.CUT_STOPS.items() if report.refused.get(code)), None)
+
+
 def door_short(report: egress.Report, stops: tuple[int, ...] = STOP_STATUSES) -> str | None:
     """Why the names a program printed are not all its service holds, or None when every question was asked and answered. The
     program itself ends well on each of these, so its own exit says nothing: a refused, stopped or broken question must never
@@ -991,6 +996,8 @@ def door_short(report: egress.Report, stops: tuple[int, ...] = STOP_STATUSES) ->
     refused = {code: n for code, n in sorted(report.refused.items()) if n}
     if not report.complete:
         return f"the call's egress proxy did not finish ({report.error or 'no reason given'}), so it is not known what was asked"
+    if (status := cut_stop(report)) is not None:
+        return f"the service answered HTTP {status} and its answer broke off, so it is not asked again in this run"
     if refused.get("stopped"):
         return f"the service answered {' or '.join(map(str, stops))}, and the program asked again, which the egress proxy did not let through"
     if refused.get("form"):
@@ -2366,7 +2373,7 @@ def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Resu
         result.status, result.reasons, result.queries, result.failure_class = "failed", [why], 1, failure.TOOL
         return None
     hashes: dict[str, dict[str, Any]] = {}
-    stop = next((env["status"] for env in envs if env["status"] in stops), None)
+    stop = next((env["status"] for env in envs if env["status"] in stops), None if door is None or door[0] is None else cut_stop(door[0]))
     if stop is not None:
         # The stop first: each entry below can fail, and the one that says the source is stopped comes last.
         _STOPPED_HERE.setdefault((str(audit.chain_path(engagement)), call["run_id"], asked_as(call)), stop)
