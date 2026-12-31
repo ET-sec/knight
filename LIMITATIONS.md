@@ -23,7 +23,8 @@ Gaps that can affect a real test. The full technical list is in the [engineering
 - When the client says stop, run `knight halt NAME --reason "why"`, with the engagement's name from your scope file. If it says INCOMPLETE, a tool may still be running: follow the message and halt again.
 - If Knight crashes, a tool can keep running. Run `knight halt`, then check `docker ps`.
 - A running tool does not notice a new scope. Halt before you change it.
-- Outside the practice lab, Knight refuses ZAP's active and API scans, the browser, smugglex, the web cache scanner and resending a request that changes data.
+- ZAP's active and API scans, the browser and resending a request that changes data go outside the practice lab by a road that has not been shown on a Mac in this version. So do smugglex and the web cache scanner, only against a target the scope marks staging.
+- On a Mac, start the practice lab once on each new `knight-net` and leave it up. Until then Knight refuses every target given as an address.
 - Knight reads what a target sends back inside a sandbox. A fault in the kernel could still let it out, so use a machine that holds nothing else.
 - Documents planted to test a chatbot can stay behind. Section 9 of the report names them.
 

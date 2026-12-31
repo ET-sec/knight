@@ -14901,12 +14901,6 @@ REAL_MARK_GENERATION_SPENT = run.mark_generation_spent
 REAL_MARK_GENERATION_TOUCHED = getattr(run, "mark_generation_touched", None)
 
 
-def _road_open(monkeypatch):
-    """The road off the lab opened by hand, as the commit that follows its showing on a Mac will open it:
-    it ships shut, and test_the_road_off_the_lab_ships_shut_and_nothing_but_a_commit_opens_it holds that."""
-    monkeypatch.setattr(run, "NET_OFF_LAB_SHOWN", True, raising=False)
-
-
 def _a_generation(monkeypatch):
     """knight-net with a generation of its own, as sandbox/vm/knight-net.sh create writes one on a Mac, its two marks stood in
     as _route and _routed stand them in. On macOS route_waits refuses every off-lab route on a
@@ -14944,7 +14938,6 @@ def _route(monkeypatch, net, *, fail=None, problems=(), off_lab=True):
     # knight lab up --net pinned the lab subnets the stand-in daemon reports (tested on its own).
     monkeypatch.setattr(run, "pinned_lab_subnets", lambda box: box.lab_subnets())
     if off_lab:
-        _road_open(monkeypatch)
         # ZAP's report for the off-lab target names that origin, as the scanner would.
         net.answers["zap.baseline"] = lambda r: ZAP_JUICE_SHOP.read_bytes().replace(b"juice-shop.lab.test", b"203.0.113.7")
     return seen
@@ -15015,9 +15008,6 @@ def test_an_off_lab_call_is_refused_per_call_for_ipv6_an_oast_scan_a_profile_wit
     cat = binding.read_catalog()
     monkeypatch.setattr(run, "on_macos", lambda: True)
     monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
-    # The active scan off the lab is refused for itself; with nothing waiting, what refuses it is as before.
-    monkeypatch.setattr(run, "NET_OFF_LAB_WAITING", frozenset(), raising=False)
-    _road_open(monkeypatch)
     zap = {"tool": "zap", "profile": "active"}
     assert run.net_off_lab_refusal(zap, {"oast": 0}, cat, 4, "203.0.113.7", 443) is None
     assert run.net_off_lab_refusal(zap, {"oast": 1}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_OAST
@@ -22941,41 +22931,74 @@ def _arg(argv, flag):
     return argv[argv.index(flag) + 1]
 
 
-# Until the limits on what each may change are built, ZAP's two attacking scans and a Playwright browse
-# do not leave the lab. Without this refusal nothing but an approval, or for the browse the scope alone, kept them in it
-# once knight-net had its road off the lab: the hold on a Mac (relay_refusal, relay_held) is for the browser map alone.
-WAITING = {("zap", "active"), ("zap", "api"), ("playwright", "browse"), ("stealth", "crawl"), ("replay", "send"), ("replay", "race")}
+# The web calls that change data or drive a browser. The gate, the signed scope and, for all but the browse, a signature decide
+# whether one leaves the lab, and Knight adds no hold of its own.
+FREED = {("zap", "active"), ("zap", "api"), ("playwright", "browse"), ("stealth", "crawl"), ("replay", "send"), ("replay", "race")}
 
 
-def _shipped_call(name, net_scope, home, tmp_path):
-    """As _waiting_call, off the lab, with two that no list names: ZAP's baseline and the crawler."""
+def _off_lab_call(name, net_scope, home, tmp_path):
+    """As _changing_call, off the lab, with two that change nothing: ZAP's baseline and the crawler."""
     if name == "zap.baseline":
         return dict(OFF_LAB_ZAP), _net_off_lab_scope(), None
     if name == "scrapling.fetch":
         return {"engagement": "lab-001", "run_id": "s1", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": "203.0.113.7",
                 "inputs": {"scheme": "http", "port": 3000}}, _net_off_lab_scope(), None
-    return _waiting_call(name, net_scope, home, tmp_path, "203.0.113.7")
+    return _changing_call(name, net_scope, home, tmp_path, "203.0.113.7")
 
 
 @needs_opa
-@pytest.mark.parametrize("name", ["zap.baseline", "scrapling.fetch", "zap.active", "zap.api", "playwright.browse"])
-def test_as_shipped_every_knight_net_call_off_the_lab_is_refused_before_any_route(name, net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
-    # The road was not yet shown on a Mac, so it ships shut. The gate allows the call, signed where it
-    # must be, and the run loop refuses it for itself, as policy, before a claim, a route or a container. The road is not
-    # opened by hand here. Failed before: each call reached its container.
+@pytest.mark.parametrize("name", ["zap.baseline", "scrapling.fetch", "zap.active", "zap.api", "playwright.browse", "replay.send", "replay.race"])
+def test_every_knight_net_call_the_gate_allows_goes_off_the_lab_through_its_own_route(name, net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+    # The gate allows the call, signed where it must be, and it opens one route, runs its tool on knight-net and closes the
+    # route. Failed before: the run loop refused each for itself after the gate, and no route opened.
     lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
     _net_rows(monkeypatch)
-    seen = _route(monkeypatch, net, off_lab=False)
+    seen = _route(monkeypatch, net)
+    net.answers["zap.active"] = net.answers["zap.api"] = net.answers["zap.baseline"]
+    net.answers["playwright.browse"] = lambda r: _har(("http://203.0.113.7:3000/", 200))
     asked = []
     real = run.gate.ask
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: asked.append(real(*a, **k)) or asked[-1])
-    call, held, signed = _shipped_call(name, net_scope, home, tmp_path)
+    call, held, signed = _off_lab_call(name, net_scope, home, tmp_path)
+    sent = call.get("inputs", {}).get("finding") and findings.request_bytes("POST", "/api/BasketItems", "203.0.113.7:3000")[1]
+    net.answers["replay.send"], net.answers["replay.race"] = (lambda r: replies(sent, sends=1)), (lambda r: replies(sent, sends=5))
     asked.clear()
-    result = run.execute(dict(call), held, net_scope[1], prover=World().prover(), approval_doc=signed)
+    result = run.execute(dict(call), held, net_scope[1], prover=World().prover(), approval_doc=signed, reader=_reads(call))
     assert asked and all(a.allow for a in asked), [a.reasons for a in asked]
-    assert result.status == "refused" and result.reasons == [run.NET_OFF_LAB_UNSHOWN], result.reasons
-    assert result.failure_class == failure.POLICY and result.run_wide is False
-    assert seen == [] and net.tools == [] and lanes.tools == [] and "call_started" not in [e["kind"] for e in audit.read("lab-001")]
+    assert result.status != "refused", result.reasons
+    assert [s[0] for s in seen] == ["open", "close"] and [r.profile_id for r in net.tools] == [name] and lanes.tools == []
+
+
+@needs_opa
+@pytest.mark.parametrize("name", ["zap.active", "zap.api", "replay.send", "replay.race"])
+def test_an_attack_off_the_lab_without_its_signature_is_refused_by_the_gate_and_opens_no_route(name, net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+    # The road is open, and the signature is what holds an attack: the same call with no approval never reaches it.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    seen = _route(monkeypatch, net)
+    call, held, signed = _off_lab_call(name, net_scope, home, tmp_path)
+    assert signed is not None
+    result = run.execute(dict(call), held, net_scope[1], prover=World().prover(), reader=_reads(call))
+    assert result.status == "refused" and "signed approval" in " ".join(result.reasons), result.reasons
+    assert seen == [] and net.tools == [] and lanes.tools == []
+
+
+@needs_opa
+@pytest.mark.parametrize(("accepted", "words"), [(True, "it runs only on its own signed approval"), (False, "disguise_accepted does not name \"203.0.113.7\"")])
+def test_a_disguised_crawl_off_the_lab_waits_for_its_signature_and_for_the_clients_word(accepted, words, net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+    # The crawl had a refusal of its own off the lab, which is gone. The gate holds it there: with no signature it opens no route, and a
+    # target the scope's disguise_accepted does not name is refused in those words, signed or not.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    seen = _route(monkeypatch, net)
+    monkeypatch.setattr(run, "relay_installed", lambda: True)
+    call = {"engagement": "lab-001", "run_id": "c1", "lane": "web", "tool": "stealth", "profile": "crawl", "target": "203.0.113.7",
+            "inputs": {"scheme": "http", "port": 3000, "pages": ["/"]}}
+    held = {**_net_off_lab_scope(), **({"disguise_accepted": ["203.0.113.7"]} if accepted else {})}
+    result = run.execute(call, held, net_scope[1], prover=World().prover())
+    assert result.status == "refused" and result.gate_refused and words in " ".join(result.reasons), result.reasons
+    assert ("disguise_accepted does not name" in " ".join(result.reasons)) is not accepted
+    assert seen == [] and net.tools == [] and lanes.tools == []
 
 
 def _marked():
@@ -22985,7 +23008,7 @@ def _marked():
 
 
 @needs_opa
-def test_a_browse_refused_off_the_lab_does_not_end_the_run_the_baseline_after_it_belongs_to(net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+def test_a_call_knight_keeps_in_the_lab_does_not_end_the_run_the_baseline_after_it_belongs_to(net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
     # The run credential is renewed every minute, and it counted this refusal, so the run
     # took no call after it. One renewal between the two calls here. Failed before: the credential was revoked and the baseline
     # never started.
@@ -22994,8 +23017,11 @@ def test_a_browse_refused_off_the_lab_does_not_end_the_run_the_baseline_after_it
     lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
     _net_rows(monkeypatch)
     _route(monkeypatch, net)
-    browse, held, signed = _waiting_call("playwright.browse", net_scope, home, tmp_path, "203.0.113.7")
+    browse, held, signed = _changing_call("playwright.browse", net_scope, home, tmp_path, "203.0.113.7")
     assert signed is None
+    # The browse stands for a call Knight keeps in the lab for a reason of its own, here a profile that names no port.
+    asked = run.net_off_lab_refusal
+    monkeypatch.setattr(run, "net_off_lab_refusal", lambda call, *a: run.NET_OFF_LAB_NO_PORT if call["tool"] == "playwright" else asked(call, *a))
     made, renewed, real, execute = [], [], credential.RunCredential, run.execute
 
     class Kept(real):
@@ -23013,7 +23039,7 @@ def test_a_browse_refused_off_the_lab_does_not_end_the_run_the_baseline_after_it
     monkeypatch.setattr(run, "execute", one)
     prover = World().prover()
     first, second = dispatch.execute_many([browse, dict(OFF_LAB_ZAP)], held, net_scope[1], workers=1, prover=prover, recheck=lambda: held)
-    assert (first.status, first.reasons, first.failure_class) == ("refused", [run.NET_OFF_LAB_WAITS], failure.POLICY)
+    assert (first.status, first.reasons, first.failure_class) == ("refused", [run.NET_OFF_LAB_NO_PORT], failure.POLICY)
     assert renewed == [True], made[0].revoked_reason
     assert second.status == "done", second.reasons
     assert [e.get("off_lab_refused") for e in _calls()] == [True, None]
@@ -23050,26 +23076,28 @@ def test_a_generation_stamp_nobody_can_read_still_counts_off_the_lab(net_scope, 
 
 
 @needs_opa
-@pytest.mark.parametrize(("tool", "shown", "target"), [("baseline", False, "10.77.100.20"), ("browse", True, "10.77.100.20"), ("baseline", True, "2001:db8:1:100::20"),
-                                                       ("baseline", False, "10.77.100.30"), ("baseline", False, "unread")],
-                         ids=["this-machine-road-shut", "this-machine-a-browse", "this-machine-over-ipv6", "a-network-it-is-on", "its-addresses-cannot-be-read"])
-def test_an_address_of_the_operators_own_machine_still_counts_whatever_knight_says_first(tool, shown, target, home, tmp_path, monkeypatch):
-    # Off knight-net this address is refused as the target's own and ends the run (literal_refusal). On knight-net the
-    # off-lab question comes first, and its reason took the mark, so a page that sends the agent at the operator could try again and again.
+@pytest.mark.parametrize(("tool", "target"), [("baseline", "10.77.100.20"), ("browse", "10.77.100.20"), ("baseline", "2001:db8:1:100::20"), ("baseline", "10.77.100.30"),
+                                              ("baseline", "unread")],
+                         ids=["this-machine", "this-machine-a-browse", "this-machine-over-ipv6", "a-network-it-is-on", "its-addresses-cannot-be-read"])
+def test_an_address_of_the_operators_own_machine_never_opens_the_road(tool, target, home, tmp_path, monkeypatch):
+    # Off knight-net this address is refused as the target's own and ends the run (literal_refusal), and so it is on knight-net with
+    # the road open. The off-lab question comes first there, and over IPv6 its reason once took the mark, so a page that sends the agent
+    # at the operator could try again and again. Addresses that cannot be read open no road either, and no target causes that.
     def unreadable():
         raise authorize.AuthorizationError("cannot read this machine's own addresses")
 
     lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
     _net_rows(monkeypatch)
-    _route(monkeypatch, net, off_lab=shown)
+    seen = _route(monkeypatch, net)
     allow_every_call(monkeypatch)
     monkeypatch.setattr(authorize, "host_networks", unreadable if target == "unread" else lambda: list(HOST_OWN))
     monkeypatch.setattr(run.container.Docker, "egress_subnets", lambda self: [])
     held = {**off_lab_scope("10.0.0.0/8", "203.0.113.0/24", "2001:db8:1::/48"), "web_daemon": "knight-net", "address_families": [4, 6]}
     call = dict(ZAP_SCAN if tool == "baseline" else BROWSE, target="203.0.113.7" if target == "unread" else target, **({"address_family": 6} if ":" in target else {}))
     result = run.execute(call, held, Path("unused.pub"), prover=World().prover())
-    assert result.status == "refused" and result.reasons[0] in run.NET_OFF_LAB_OWN and result.failure_class == failure.POLICY, result.reasons
-    assert _marked() == (None, True) and net.tools == []
+    said = {"unread": failure.INFRA_TRANSIENT, "2001:db8:1:100::20": failure.POLICY}.get(target, failure.TARGET_CAUSED)
+    assert result.status == "refused" and result.failure_class == said and (result.reasons[0] == run.NET_OFF_LAB_IPV6) is (":" in target), result.reasons
+    assert _marked() == (None, target != "unread") and seen == [] and net.tools == []
 
 
 @needs_opa
@@ -23085,23 +23113,20 @@ def test_no_call_and_no_target_can_put_the_off_lab_mark_on_a_refusal(net_scope, 
     assert source.count('extra["off_lab_refused"] = True') == 1 and source.count("in NET_OFF_LAB_OWN") == 1
 
 
-def test_the_road_off_the_lab_ships_shut_and_nothing_but_a_commit_opens_it(monkeypatch):
-    # The shipped word is no. It stands once, as code: no other module of Knight names it, nothing sets it a second time,
-    # and no fixture opens the road for every test, which would make this one prove nothing.
-    assert run.NET_OFF_LAB_SHOWN is False
-    sources = {path.name: path.read_text(encoding="utf-8") for path in sorted((ROOT / "src" / "knight").glob("**/*.py"))}
-    assert [name for name, text in sources.items() if "NET_OFF_LAB_SHOWN" in text] == ["run.py"]
-    assert [x for x in sources["run.py"].splitlines() if re.search(r"NET_OFF_LAB_SHOWN[ ]*(:[^=]*)?=(?!=)", x)] == ["NET_OFF_LAB_SHOWN = False"]
-    assert "NET_OFF_LAB_SHOWN" not in (ROOT / "tests" / "conftest.py").read_text(encoding="utf-8")
-    # On a Mac with a knight-net made new, so with nothing else to refuse it, no web profile gets past the shut road.
+def test_no_web_profile_is_kept_in_the_lab_for_what_it_is(monkeypatch):
+    # On a Mac with a knight-net made new, no web profile the repository holds is refused for its name. What is left of Knight's own
+    # refusals names a piece the road lacks: no relay off macOS, no generation, IPv6, a callback scan, no port. Failed before: every one
+    # was refused, since the road shipped shut.
     monkeypatch.setattr(run, "on_macos", lambda: True)
     monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    cat, seen = binding.read_catalog(), set()
     for path in sorted((ROOT / "profiles" / "web").glob("*.yaml")):
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
         call = {"tool": data["tool"], "profile": data.get("catalog_profile")}
-        assert run.net_off_lab_refusal(call, {}, binding.read_catalog(), 4, "203.0.113.7", 443) == run.NET_OFF_LAB_UNSHOWN, path.name
-    for words in ("knight-net", "off the lab", "ships shut", "shown on a Mac"):
-        assert words in run.NET_OFF_LAB_UNSHOWN, words
+        seen.add((call["tool"], call["profile"]))
+        assert run.net_off_lab_refusal(call, {}, cat, 4, "203.0.113.7", 443) is None, path.name
+    assert FREED < seen
+    assert run.NET_OFF_LAB_OWN == {run.NET_OFF_LAB_STAND_IN, run.NET_OFF_LAB_NO_GENERATION, run.NET_OFF_LAB_IPV6, run.NET_OFF_LAB_OAST, run.NET_OFF_LAB_NO_PORT}
 
 
 def _writing_replay(profile_, target):
@@ -23125,8 +23150,8 @@ def _reads(call):
     return run.replay_reader([call], "lab-001") if call["tool"] == "replay" else None
 
 
-def _waiting_call(name, net_scope, home, tmp_path, target):
-    """(the call, its scope, its approval) for one waiting profile on `target`: ZAP's two and the two replays that write
+def _changing_call(name, net_scope, home, tmp_path, target):
+    """(the call, its scope, its approval) for one of the profiles that change data or browse on `target`: ZAP's two and the two replays that write
     are signed, a browse needs none. A replay resends what a finished API scan of the target found with POST."""
     held = dict(net_scope[0]) if target == "juice-shop.lab.test" else _net_off_lab_scope()
     if name == "zap.api":
@@ -23144,102 +23169,36 @@ def _waiting_call(name, net_scope, home, tmp_path, target):
 
 @needs_opa
 @pytest.mark.parametrize("name", ["zap.active", "zap.api", "playwright.browse", "replay.send", "replay.race"])
-def test_zaps_attacks_a_replay_that_writes_and_a_browse_the_gate_allows_are_refused_off_the_lab_before_any_route(name, net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
-    # Through the run loop with the real gate: the gate allows the call, signed where it must be, and the run loop refuses
-    # it for itself, as policy, before its approval is claimed, a route opens or a container starts. The road is opened by
-    # hand (_route), as on the day it was shown: the next call, a baseline scan of the same target, goes out. Failed
-    # before: each opened the route.
-    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
-    _net_rows(monkeypatch)
-    seen = _route(monkeypatch, net)
-    asked = []
-    real = run.gate.ask
-    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: asked.append(real(*a, **k)) or asked[-1])
-    call, held, signed = _waiting_call(name, net_scope, home, tmp_path, "203.0.113.7")
-    asked.clear()
-    result = run.execute(dict(call), held, net_scope[1], prover=World().prover(), approval_doc=signed, reader=_reads(call))
-    assert asked and all(a.allow for a in asked), [a.reasons for a in asked]
-    assert result.status == "refused" and result.reasons == [run.NET_OFF_LAB_WAITS], result.reasons
-    assert result.failure_class == failure.POLICY and result.run_wide is False
-    assert seen == [] and net.tools == [] and lanes.tools == [] and "call_started" not in [e["kind"] for e in audit.read("lab-001")]
-    nxt = run.execute(dict(OFF_LAB_ZAP, run_id="z2"), _net_off_lab_scope(), net_scope[1], prover=World().prover())
-    assert nxt.status == "done", nxt.reasons
-    assert [s[0] for s in seen] == ["open", "close"] and [r.profile_id for r in net.tools] == ["zap.baseline"]
-
-
-@needs_opa
-@pytest.mark.parametrize("name", ["zap.active", "zap.api", "playwright.browse", "replay.send", "replay.race"])
-def test_the_same_five_still_run_in_the_lab(name, net_scope, home, tmp_path, monkeypatch):
-    # As shipped, the road shut, the lab is as it was: each reaches its container on knight-net, with no route opened. The API scan's stand-in
+def test_the_five_that_change_data_or_browse_run_in_the_lab_with_no_route(name, net_scope, home, tmp_path, monkeypatch):
+    # In the lab each reaches its container on knight-net, with no route opened. The API scan's stand-in
     # answers with no frame, so its call fails past its start; that it started is what is asked here.
     lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
     _net_rows(monkeypatch)
     seen = _route(monkeypatch, net, off_lab=False)
     net.answers["zap.active"] = net.answers["zap.api"] = lambda r: ZAP_JUICE_SHOP.read_bytes()
     net.answers["playwright.browse"] = lambda r: _har(("http://juice-shop.lab.test:3000/", 200))
-    call, held, signed = _waiting_call(name, net_scope, home, tmp_path, "juice-shop.lab.test")
+    call, held, signed = _changing_call(name, net_scope, home, tmp_path, "juice-shop.lab.test")
     sent = call.get("inputs", {}).get("finding") and findings.request_bytes("POST", "/api/BasketItems", "juice-shop.lab.test:3000")[1]
     net.answers["replay.send"], net.answers["replay.race"] = (lambda r: replies(sent, sends=1)), (lambda r: replies(sent, sends=5))
     result = run.execute(dict(call), held, net_scope[1], approval_doc=signed, reader=_reads(call))
-    assert getattr(run, "NET_OFF_LAB_WAITS", "off the lab") not in " ".join(result.reasons) and (name == "zap.api" or result.status == "done"), result.reasons
+    assert "off the lab" not in " ".join(result.reasons) and (name == "zap.api" or result.status == "done"), result.reasons
     assert [r.profile_id for r in net.tools] == [name] and lanes.tools == [] and seen == []
-
-
-def test_every_other_web_profile_still_goes_off_the_lab_through_the_net_relay(monkeypatch):
-    # With the road opened by hand, the set behind it is exactly the five, each a profile the repository holds, and no
-    # other web profile is refused for it.
-    _road_open(monkeypatch)
-    monkeypatch.setattr(run, "on_macos", lambda: True)
-    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
-    assert run.NET_OFF_LAB_WAITING == WAITING
-    cat, seen = binding.read_catalog(), set()
-    for path in sorted((ROOT / "profiles" / "web").glob("*.yaml")):
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        call = {"tool": data["tool"], "profile": data.get("catalog_profile")}
-        refused = run.net_off_lab_refusal(call, {}, cat, 4, "203.0.113.7", 443)
-        seen.add((call["tool"], call["profile"]))
-        waits = run.NET_OFF_LAB_OLD_BROWSER if (call["tool"], call["profile"]) == ("stealth", "crawl") else run.NET_OFF_LAB_WAITS
-        assert refused == (waits if (call["tool"], call["profile"]) in WAITING else None), path.name
-    assert WAITING < seen
-    # Said before what else would refuse them, so nobody makes knight-net new, or drops the callback, for a call that waits.
-    monkeypatch.setattr(run, "net_generation", lambda: None)
-    assert run.net_off_lab_refusal({"tool": "zap", "profile": "active"}, {"oast": 1}, cat, 6, "2001:db8::7", None) == run.NET_OFF_LAB_WAITS
-    for words in ("off the lab", "ZAP's active and API scans", "(send, race)", "Playwright browse", "every row", "as it opens", "until"):
-        assert words in run.NET_OFF_LAB_WAITS, words
-
-
-def test_with_the_road_open_the_disguised_crawl_is_still_refused_off_the_lab_in_its_own_words(monkeypatch):
-    """The road opened by hand, on a Mac with knight-net made new, the disguised crawl to a target off the
-    lab is refused for its old browser, before anything else that might refuse it. Failed before 2391: nothing refused
-    it, so it went out through the net relay."""
-    _road_open(monkeypatch)
-    monkeypatch.setattr(run, "on_macos", lambda: True)
-    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
-    cat, crawl = binding.read_catalog(), {"tool": "stealth", "profile": "crawl"}
-    assert run.net_off_lab_refusal(crawl, {}, cat, 4, "203.0.113.7", 3000) == run.NET_OFF_LAB_OLD_BROWSER
-    monkeypatch.setattr(run, "net_generation", lambda: None)
-    assert run.net_off_lab_refusal(crawl, {}, cat, 6, "2001:db8::7", None) == run.NET_OFF_LAB_OLD_BROWSER
-    for words in ("disguised crawl", "off the lab", "Chromium 156", "patchright", "used in real attacks", "stranger's", "bundled lab"):
-        assert words in run.NET_OFF_LAB_OLD_BROWSER, words
 
 
 # The Chromium build each patchright release drives, read from its own browsers.json (revision 1248 for 1.64.4).
 PATCHRIGHT_CHROMIUM = {"1.64.4": "156.0.8078.4"}
 
 
-def test_the_crawl_waits_in_the_lab_while_its_chromium_is_older_than_the_mended_build():
-    """The crawl may leave NET_OFF_LAB_WAITING only once its browser is at least STEALTH_CHROMIUM_MENDED.
-    STEALTH_CHROMIUM is held to the patchright containers/stealth/requirements.txt pins, so a new pin must name its Chromium here.
-    Failed before 2391: run.py named no Chromium and the crawl was in no list."""
+def test_the_pages_name_the_old_chromium_the_pinned_patchright_drives():
+    """The disguised crawl may leave the lab with an old browser, so known-gaps.md names its build. The row is held to the patchright
+    containers/stealth/requirements.txt pins, so a new pin must name its Chromium here and there."""
     [pin] = [line.split("==")[1].split()[0] for line in (ROOT / "containers/stealth" / "requirements.txt").read_text(encoding="utf-8").splitlines()
              if line.startswith("patchright==")]
-    assert PATCHRIGHT_CHROMIUM.get(pin) == run.STEALTH_CHROMIUM, f"patchright {pin} is pinned: name its Chromium build here and in run.STEALTH_CHROMIUM"
-
-    def version(text):
-        return tuple(int(part) for part in text.split("."))
-
-    if version(run.STEALTH_CHROMIUM) < version(run.STEALTH_CHROMIUM_MENDED):
-        assert ("stealth", "crawl") in run.NET_OFF_LAB_WAITING, "the crawl's Chromium is older than the mended build: it waits in the lab"
+    assert pin in PATCHRIGHT_CHROMIUM, f"patchright {pin} is pinned: name its Chromium build here"
+    page = (ROOT / "docs" / "engineering" / "known-gaps.md").read_text(encoding="utf-8")
+    [row] = [line for line in page.splitlines() if line.startswith("| The disguised crawl drives an old browser |")]
+    assert f"drives Chromium {PATCHRIGHT_CHROMIUM[pin]}, the one build its pinned patchright {pin} drives" in row
+    assert "a page off the lab is a stranger's" in row
 
 
 def test_a_callers_api_fields_are_discarded_and_the_harness_sets_them_from_the_scope(verified, home, docker):
@@ -25763,7 +25722,6 @@ def test_knight_nets_generation_is_the_wrappers_file_for_this_lima_home(tmp_path
     path.write_text(GENERATION)
     assert run.net_generation() == GENERATION
     # Only a missing file is none; one that is there and malformed or unreadable refuses.
-    _road_open(monkeypatch)
     for bad in ("", "xyz", GENERATION + "0", GENERATION.upper()):
         path.write_text(bad)
         with pytest.raises(run.NetStampError):
@@ -25781,7 +25739,6 @@ def test_knight_nets_generation_is_the_wrappers_file_for_this_lima_home(tmp_path
 
 
 def test_an_off_lab_call_is_refused_while_knight_net_has_no_generation(monkeypatch):
-    _road_open(monkeypatch)
     monkeypatch.setattr(run, "on_macos", lambda: True)
     monkeypatch.setattr(run, "net_generation", lambda: None)
     refused = run.net_off_lab_refusal({"tool": "zap", "profile": "baseline"}, {}, binding.read_catalog(), 4, "203.0.113.7", 443)

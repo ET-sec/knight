@@ -2914,7 +2914,7 @@ def test_limitations_says_what_zap_active_runs_and_where() -> None:
     gap, effect, closed = _row_with(_gap_rows(), "ZAP's `active` profile runs one rule family a call")
     for phrase in ("`web/zap/active`", "exploit class", "its own signed approval", "`autonomy.allow_never_auto`",
                    "runs only on knight-net", "`lab-1`", "40018", "`lab-oast-1`", "40046", "server-side request forgery",
-                   "ranks beta", "54 of ZAP's 82 attack rules", "A person can start 53 of the 54 today", "stays a candidate", "nothing takes it out again", "only when a callback to Knight's listener confirms it", "never on the alert alone",
+                   "ranks beta", "61 of ZAP's 82 attack rules", "A person can start 60 of the 61 today", "stays a candidate", "nothing takes it out again", "only when a callback to Knight's listener confirms it", "never on the alert alone",
                    "query string of GET requests", "POST form",
                    "`sandbox/seccomp/zap-active.json`", "`knight verify --emit-calls`", "`knight verify --approvals`", verifier.NEEDS_APPROVALS,
                    "prediction", "`ci_stand_in`", "test evidence"):
@@ -2929,7 +2929,7 @@ def test_limitations_says_what_zap_active_runs_and_where() -> None:
     assert "callback server" not in closed and "OAST" not in closed
     prof = yaml.safe_load((ROOT / "profiles" / "web" / "zap.active.yaml").read_text())
     assert prof["class"] == "exploit" and prof["seccomp"] == "zap-active"
-    assert len(prof["inputs"]["policy"]["values"]) == 11 and prof["inputs"]["policy"]["values"][:2] == ["lab-1", "lab-oast-1"]
+    assert len(prof["inputs"]["policy"]["values"]) == 14 and prof["inputs"]["policy"]["values"][:2] == ["lab-1", "lab-oast-1"]
     table = yaml.safe_load((ROOT / "catalog" / "verification.yaml").read_text())["verification"]["web"]["zap_active"]
     assert list(table) == [40018] and table[40018]["only_with_status_evidence"] == "500"
     roadmap = (ROOT / "docs" / "roadmap.md").read_text()
@@ -8411,34 +8411,33 @@ def test_the_api_scan_row_says_what_it_leaves_out():
     assert closed
 
 
-def test_the_pages_say_which_web_calls_wait_in_the_lab_and_what_each_could_change() -> None:
-    """ZAP's two attacking scans and a Playwright browse are refused off the lab. One row says so, with
-    why and until when; one says what the SQL injection rule can do to a table; and the browser's
-    row says a page may write as it opens. Each is held to the code. Failed before: no page said any of it."""
+def test_the_pages_say_the_road_off_the_lab_is_open_and_not_shown_and_what_each_web_call_could_change() -> None:
+    """The road off the lab is open by the maintainer's decision. One row says that it has not been shown on a Mac and what still stays in
+    the lab; one says that Knight sets no limit on what a scan, a replay or a browse may change; one says what the SQL injection rule can
+    do to a table. Each is held to the code. Failed before: the rows said that nothing leaves the lab."""
     from knight import credential, failure, run
 
     rows = _gap_rows()
-    gap, effect, closed = _row_with(rows, "ZAP's attacking scans, a replay that writes and a Playwright browse do not leave the lab")
-    for phrase in ("`zap.active`, `zap.api`, `replay.send`, `replay.race` and `playwright.browse`", "`run.NET_OFF_LAB_WAITS`", "after the gate allowed it", "before its approval is claimed",
-                   "a page may write as it opens", "run in the bundled lab as before", "when the road of the row above opens"):
-        assert phrase in effect, phrase
-    # The road itself ships shut, and the row says why, what opens it and what it costs a longer run.
-    shut, said, opens = _row_with(rows, "No call on knight-net leaves the lab in this version")
-    assert rows.index((gap, effect, closed)) == rows.index((shut, said, opens)) + 1
-    for phrase in ("`run.NET_OFF_LAB_SHOWN`", "`run.NET_OFF_LAB_UNSHOWN`", "ships shut", "as policy", "after the gate allowed it", "No setting, variable or flag opens it",
-                   "on 2026-12-22, on an earlier commit", "the relay, its route code and the guard have changed since", "has never run on a Mac", "no whole `knight run` has gone out by it",
-                   "with the road opened by hand", "no run credential counts it", "`off_lab_refused`", "the run's other calls go on", "a generation stamp Knight cannot read still counts", "an address of the operator's own machine or network"):
+    shut, said, opens = _row_with(rows, "The road off the lab has not been shown on a Mac in this version")
+    for phrase in ("by the maintainer's decision of 2026-12-31", "on 2026-12-22, on an earlier commit", "the relay, its route code and the guard have changed since", "has never run on a Mac",
+                   "no whole `knight run` has gone out by it", "with a stand-in for the relay", "run `knight lab up --net` first and leave it up", "only with its signed approval", "`run.NET_OFF_LAB_OWN`", "an IPv6 target", "a callback scan",
+                   "no `egress_port`", "has no generation", "No run credential counts", "`off_lab_refused`", "the run's other calls go on", "a generation stamp Knight cannot read still counts",
+                   "an address of the operator's own machine or network", "the test password would go in clear", "`run.WORKFLOW_OFF_LAB`"):
         assert phrase in said, phrase
-    assert "shown on a Mac" in opens and run.NET_OFF_LAB_SHOWN is False
-    assert "In this version that road ships shut" in _row_with(rows, "knight-net runs only on a Mac")[1]
+    assert "shown on a Mac" in opens and not hasattr(run, "NET_OFF_LAB_SHOWN") and "in clear" in run.WORKFLOW_OFF_LAB
+    gap, effect, closed = _row_with(rows, "ZAP's attacking scans, a replay that writes and a Playwright browse have no limit on what they change")
+    assert rows.index((gap, effect, closed)) == rows.index((shut, said, opens)) + 1
+    for phrase in ("`zap.active`, `zap.api`, `replay.send`, `replay.race` and `playwright.browse`", "every row of a weak target's table", "may stop a weak program", "a page may write as it opens",
+                   "a signed approval for each call", "a browse needs none", "a time and a backup before you sign"):
+        assert phrase in effect, phrase
+    assert "On a Mac that road is open, and it has not been shown there" in _row_with(rows, "knight-net runs only on a Mac")[1]
     assert failure.POLICY in failure.COUNTED and "off_lab_refused" in credential.UNCOUNTED
-    assert {f"{tool}.{name}" for tool, name in run.NET_OFF_LAB_WAITING} == {"zap.active", "zap.api", "playwright.browse", "stealth.crawl", "replay.send", "replay.race"}
-    assert "until" not in closed and "the staging mark" in closed
+    assert "the signature decide" in closed
     gap, effect, closed = _row_with(rows, "ZAP's SQL injection rule can change rows its request never named")
     for phrase in ("Rule 40018", "`lab-1`", "`OR 1=1`, which fits every row", "`-- `, which has SQL ignore", "a `WHERE` that names one row",
                    "some of those sums name another row", "can change or delete every row of a table", "a target that hides its database errors",
                    "`write` or `destructive`", "a target that writes on a `GET` or in a GraphQL query", "a `;` alone", "its own signed approval", "only on knight-net",
-                   "both scans are refused off it", "A `write` scan does not need that mark", "on an SQLite table of five rows",
+                   "off it both scans go out under a signed approval of their own", "A `write` scan does not need that mark", "on an SQLite table of five rows",
                    "shown on 2026-12-24 by a trial in the built image", "found none of them"):
         assert phrase in effect, phrase
     assert "the maintainer's open choice" in closed
@@ -8457,21 +8456,20 @@ def test_the_pages_say_which_web_calls_wait_in_the_lab_and_what_each_could_chang
     api = page.split("**What runs on knight-net: the `api` profile.**", 1)[1].split("\n### ", 1)[0]
     change = api.split("\nWhat it can change. ", 1)[1].split("\n\n", 1)[0]
     for phrase in ("`OR 1=1`", "its `WHERE` included", "every row of a table", "hides its database errors", "the staging mark on `destructive` alone",
-                   "refused off the lab"):
+                   "Off the lab both ZAP scans that attack can do this"):
         assert phrase in change, phrase
     [bullet] = [line for line in page.splitlines() if line.startswith("- **Active scans change data.**")]
     assert "every row of its table" in bullet and "known-gaps.md" in bullet
     assert "after a `write` or `destructive` scan, either of which can change a whole table, treat the target as needing `restore_from_backup`" in page
     for start in ("**What runs on knight-net: the `active` profile.**", "**What runs today: the `browse` profile.**", "**The send profile.**", "**The race profile.**"):
         [line] = [x for x in page.splitlines() if x.startswith(start)]
-        assert "Off the lab" in line and "is refused in this version" in line, start
+        assert "Off the lab" in line and "goes to a target the signed scope lists" in line, start
     runtime = (ROOT / "docs" / "runtime.md").read_text(encoding="utf-8")
-    assert "ZAP's `active` and `api` scans, the replays that write what they found (`replay.send` and `replay.race`) and a Playwright `browse`, until the limits on what each may change are built (`run.NET_OFF_LAB_WAITS`);" in runtime
-    assert "**In this version the road off the lab ships shut:** `run.NET_OFF_LAB_SHOWN` is false" in runtime
+    assert "**The road off the lab is open and has not been shown on a Mac in this version**" in runtime
     safety = (ROOT / "docs" / "SAFETY.md").read_text(encoding="utf-8")
-    assert "Off the bundled lab every call on knight-net is refused in this version, whatever its profile" in safety
-    assert "In this version no call on `knight-net` leaves the lab at all" in page
-    assert "Built and shipped shut" in (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8")
+    assert "Off the bundled lab a call on knight-net goes to a target the signed scope lists, by a road that has not been shown on a Mac in this version" in safety
+    assert "The road off the lab has not been shown on a Mac in this version" in page
+    assert "Open by the maintainer's decision of 2026-12-31" in (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8")
 
 
 def test_limitations_says_a_signin_crosses_the_wire_in_clear_and_what_its_sealed_record_holds() -> None:
@@ -9120,13 +9118,10 @@ def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relays_ima
                    # The Mac's hold before the gate is lifted; a daemon of no measured shape holds it.
                    "past the gate a daemon of no listed shape holds it, held on its own word and not known by its name",
                    # The listed shapes, an older guard read and not measured, and the one guest.
-                   # Off a Mac the plain shape on any daemon, on a Mac the measured shape alone, and
-                   # no signed-in workflow map there.
+                   # Off a Mac the plain shape on any daemon, on a Mac the measured shape alone.
                    "Off a Mac, a daemon that says rootful with no user namespace remap runs it.",
                    "On a Mac, only knight-net's rootless daemon with no remap under a guard folder listed in `run.RELAY_LISTED_GUARDS` runs it",
-                   "a signed-in workflow map stays held there until it has been shown (`run.RELAY_WORKFLOW_UNSHOWN`).",
-                   # The disguised crawl stays held on a Mac until it has been shown there.
-                   "So does a disguised crawl (`stealth.crawl`), which runs behind the relay too and has never run on a Mac's knight-net (`run.RELAY_CRAWL_UNSHOWN`).",
+                   "A signed-in workflow map and a disguised crawl (`stealth.crawl`) run behind the relay too, under the same rule, and neither has ever run on a Mac's knight-net.",
                    # The lift rides with the Mac still held; this tree's guard folder is on no list.
                    "An older guard folder, 6e16f22d9fd2a96d, was read as unchanged from the measured one (4e7442a11c78149c), not measured itself",
                    "This tree's guard folder, 4a7fb433bc7efdd4, is on no list, so on a Mac every browser map is still refused until N1 has run there under it",
@@ -9156,7 +9151,7 @@ def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relays_ima
     # The hold's words name what it is measured on, for a Mac's rootless daemon and a remapping one alike.
     assert ("off a Mac, a daemon that says rootful with no user namespace remap; on a Mac, knight-net's rootless daemon with no "
             "remap under a guard folder") in run.RELAY_KNIGHT_NET_UNMEASURED
-    assert "on any host" not in run.RELAY_KNIGHT_NET_UNMEASURED and "not yet shown on a Mac's knight-net" in run.RELAY_WORKFLOW_UNSHOWN
+    assert "on any host" not in run.RELAY_KNIGHT_NET_UNMEASURED
     # The words end at the list and its record file; each folder's state is the record's.
     assert "listed in run.RELAY_LISTED_GUARDS (docs/relay-guards.md); nothing of this call was started" in run.RELAY_KNIGHT_NET_UNMEASURED
     assert "read as unchanged" not in run.RELAY_KNIGHT_NET_UNMEASURED
@@ -9233,7 +9228,6 @@ def test_web_md_says_what_the_browser_half_reads_never_sends_its_class_and_its_l
                    "the list is built before the gate", "`run.RELAY_NAME_REFUSED`",
                    "past the gate a daemon of no listed shape holds the call, on its own word and not known by its name",
                    "On a Mac, only knight-net's rootless daemon with no remap under a guard folder listed in `run.RELAY_LISTED_GUARDS` runs it",
-                   "a signed-in workflow map stays held there until it has been shown (`run.RELAY_WORKFLOW_UNSHOWN`).",
                    "This tree's guard folder is on no list, so on a Mac every browser map is still refused until N1 has run there under it",
                    "its default since W1b, the launch naming no mode",
                    # No call holds a page list until a host has
@@ -9479,7 +9473,7 @@ def test_limitations_says_why_no_scan_sees_the_disguised_crawls_old_chromium() -
     """The first read of the stealth image's run sheet, M3: the image keeps an old Chromium on purpose, copied in
     as files, which Grype does not read, so a clean scan says nothing of it. The row names the build and the Playwright release
     containers/stealth/Dockerfile takes it from. Failed before the row said so; a stage that moves makes it fail again."""
-    gap, effect, closed = _row_with(_gap_rows(), "The disguised crawl does not leave the lab, since its browser is old")
+    gap, effect, closed = _row_with(_gap_rows(), "The disguised crawl drives an old browser")
     built = (ROOT / "containers/stealth" / "Dockerfile").read_text(encoding="utf-8")
     [(release, build)] = re.findall(r"(?m)^FROM mcr\.microsoft\.com/playwright/python:v([0-9.]+)-noble@sha256:[0-9a-f]{64} AS chromium-([0-9]+)$", built)
     for named in (f"copies build {build} in from Playwright {release}'s image as files", f"(revision {build})", "may still hold one there", "Chromium's own sandbox", "read-only relay",

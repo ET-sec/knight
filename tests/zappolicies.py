@@ -8,7 +8,8 @@ of its holes.
 
 Two rules prepare another's work and raise nothing of their own: 40016 stores the marker that 40014 looks for, and 40017
 finds the page it came back on. One rule has nothing to work on here: 10058 sends a posted form again as a GET, and this
-scan posts no form. And one cannot work anywhere: 90039 asks MongoDB to sleep 15 and holds the answer against 15 seconds,
+scan posts no form. Two more have nothing to work on: 40044 replaces a body that is XML or YAML, and no scan sends one, and
+20015 looks for a TLS fault, and the practice site speaks none. And one cannot work anywhere: 90039 asks MongoDB to sleep 15 and holds the answer against 15 seconds,
 while MongoDB counts that number in thousandths of a second, so its weak page, which counts as MongoDB does, stays unseen.
 The day a new release of ZAP mends that, the waits test fails and says so.
 """
@@ -39,15 +40,19 @@ WEAK = {
     "requests": {"20014": "/form", "20019": "/weak/20019", "40003": "/weak/40003", "40008": "/weak/40008", "40038": "/%2e/closed",
                  "90024": "/weak/90024", "90034": "/latest/meta-data/"},
     "sql-time": {rule: f"/weak/{rule}" for rule in ("40019", "40020", "40021", "40022", "40027")},
+    "crash": {rule: f"/weak/{rule}" for rule in ("30001", "30002", "30003")},
+    "remote-file": {"7": "/weak/7"},
+    "methods": {"90028": "/dav"},
 }
-QUIET = {"40016", "40017", "10058", "90039"}  # the rules that raise nothing here, each for the reason above
+QUIET = {"40016", "40017", "10058", "90039", "40044", "20015"}  # the rules that raise nothing here, each for the reason above
 # What each policy may send besides GET. The spider and the site's own links are GETs.
-METHODS = {"look-replies": {"TRACE", "OPTIONS"}, "known-holes": {"POST"}}
+METHODS = {"look-replies": {"TRACE", "OPTIONS"}, "known-holes": {"POST"}, "methods": {"OPTIONS", "PROPFIND"}}
 WAITS = ("code", "sql-time")  # the policies whose rules wait fifteen seconds a request
 # The policies whose sound twin is the same site with no hole in it.
 # Each with the alerts it raises there all the same, which is none but one: a try of 40038 asks for the home page with an
 # X-Original-URL header and takes the home page's own answer for a way round the refused page.
-BARE = {"look-paths": {}, "look-replies": {}, "files": {}, "xss": {}, "known-holes": {}, "requests": {"40038": ["/"]}}
+BARE = {"look-paths": {}, "look-replies": {}, "files": {}, "xss": {}, "known-holes": {}, "requests": {"40038": ["/"]},
+        "crash": {}, "remote-file": {}, "methods": {}}
 
 
 def scan(policy: str, *extra: str) -> dict:
