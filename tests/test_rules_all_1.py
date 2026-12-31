@@ -307,6 +307,25 @@ def test_a_listed_https_tool_server_is_planned_as_an_http_one_is():
         assert got["candidates"] == [] and "names a scheme" in notes(got), bad
 
 
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_an_ai_endpoint_that_names_its_scheme_is_planned_as_one_that_names_none_is(scheme):
+    """A client's chatbot is on https. The older sets' reader knows no scheme on an endpoint and passes it over, so nothing was planned
+    for it: no garak call, no steering, and no removal of a document a plant had left there."""
+    menu = {"endpoint": GARAK_ENDPOINT["id"], "objectives": ["reveal-config"], "strategies": ["red_teaming"], "tries": 1}
+    named = {"ai_endpoints": [dict(GARAK_ENDPOINT, scheme=scheme)], "campaign": {"steer": [menu]}}
+    plain = {**named, "ai_endpoints": [GARAK_ENDPOINT]}
+    assert "holds other keys than the scope schema allows" in notes(plan.compute(under(recorded(**named), "ai-2"), rules="ai-2"))
+    got, want = ranked(**named), ranked(**plain)
+    assert {"garak", "canary-plant"} <= {c["tool"] for c in got["candidates"]} and got["candidates"] == want["candidates"] and got["skipped"] == want["skipped"]
+    assert scheme not in str([c["inputs"] for c in got["candidates"]])
+
+
+@pytest.mark.parametrize("bad", ["ftp", "HTTPS", "", None, ["https"], 1])
+def test_an_ai_endpoint_with_a_scheme_no_scope_can_sign_is_passed_over(bad):
+    got = ranked(ai_endpoints=[dict(GARAK_ENDPOINT, scheme=bad)])
+    assert "garak" not in {c["tool"] for c in got["candidates"]} and "holds other keys" in notes(got)
+
+
 # --- once, and never a third time ----------------------------------------------------------------------------------
 
 
