@@ -407,6 +407,7 @@ def source(tool: str) -> dict[str, Any]:
 # The reasons of a program's lookup that is refused before the gate is asked. Fixed text: the service is the caller's word.
 NO_QUESTION = "a program's question holds a plain domain alone, in lower case letters, digits and hyphens and two labels or more, or a bucket as the scope lists one"
 ANOTHER_STORE = "a storage bucket is asked of the service its entry begins with, and of no other"
+NO_BUCKETS_PATH = "a bucket of that name would stand where Google's host has another interface, so its answer would say nothing of the bucket"
 NO_SERVICE = "the call names no program of the catalog with a sound row for the service it names"
 KEY_WANTED = "the service answers only with a key, and this version hands a program none, so nothing was asked"
 
@@ -435,8 +436,8 @@ def asked_row(call: dict[str, Any]) -> dict[str, Any]:
     try:
         questions = services.questions(call["tool"], call[SERVICE], call["subject"], known=known) if row["listed"] == services.MAY else ()
     except services.ServiceError as exc:
-        if services.bucket_of(call["subject"]) is not None:
-            raise SubjectError(ANOTHER_STORE) from exc
+        if (bucket := services.bucket_of(call["subject"])) is not None:
+            raise SubjectError(ANOTHER_STORE if bucket[0] != call[SERVICE] else NO_BUCKETS_PATH) from exc
         if services.HOST.fullmatch(call["subject"]) is None:
             raise SubjectError(NO_QUESTION) from exc
         raise OsintError(NO_SERVICE) from exc

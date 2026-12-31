@@ -43,6 +43,8 @@ LONGEST = "a" * 253
 # The place of a storage bucket's name, for a program that asks about buckets, and a name as the gate reads it (gate.rego
 # bucket_name): no dot, which no certificate of a store covers, and none of the forms that lead to something else than a bucket.
 BUCKET = "{bucket}"
+# The first parts of a path at Google's host that are its other interfaces, so no bucket is asked for under one of them.
+GOOGLE, GOOGLE_PATHS = "gcs", frozenset({"batch", "download", "resumable", "storage", "upload"})
 BUCKET_NAME = re.compile(r"(?!xn--)(?!.*(?:-s3alias|--ol-s3|--x-s3|--table-s3)\Z)[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
 FORM = re.compile(r"(?:HEAD )?/[!-\"$-z|~]*(?:\{(?:number|seen)\}[!-\"$-z|~]*)?")
 FORMS_MAX = 8
@@ -134,6 +136,9 @@ def problems(known: dict[str, Any]) -> list[str]:
                 out.append(f"{at} fields: a row holds {', '.join(sorted(KEYS))}, {STOPS} where a 403 is an answer, and nothing else")
             else:
                 out += [f"{at} {said}" for said in _row_problems(row)]
+                if STOPS in row and lane.get("subject_kinds") != ["bucket"]:
+                    # Read as an answer (osint.answers_of), a 403 or a 500 would close a lookup of names as done.
+                    out.append(f"{at} {STOPS} is for a program that asks about buckets alone, whose 403 is an answer")
                 for host in row["hosts"] if isinstance(row["hosts"], list) else []:
                     if isinstance(host, str) and hosts.setdefault(host, name) != name:
                         out.append(f"{at} names host {host}, which service {hosts[host]} names too")
@@ -180,6 +185,8 @@ def questions(program: str, service: str, subject: str, root: Path | None = None
     bucket = bucket_of(subject)
     if bucket is not None and bucket[0] != service:
         raise ServiceError("that bucket is another service's")
+    if bucket is not None and bucket[0] == GOOGLE and bucket[1] in GOOGLE_PATHS:
+        raise ServiceError("that name is a path of Google's other interfaces there, so its answer would be no bucket's")
     place, word = (BUCKET, bucket[1]) if bucket is not None else (DOMAIN, subject)
     if bucket is None and (len(subject) > len(LONGEST) or HOST.fullmatch(subject) is None):
         raise ServiceError("that is no domain a question can hold, and no bucket")

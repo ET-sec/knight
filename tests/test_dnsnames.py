@@ -43,6 +43,18 @@ def test_the_four_questions_are_whole_dns_messages_and_name_nobody_to_the_names_
     assert BELOW.endswith("." + NAME) and dnsnames.below(NAME) == BELOW
 
 
+def test_what_fills_the_catalogs_open_words_is_pinned_since_no_signed_hash_covers_it():
+    """The hash a scope signs covers the words in dnsnames.FORMS, and code turns them into these bytes. Whoever changes a byte that a
+    resolver hears changes the words too, so that every scope that lists one is signed again, and then these lines."""
+    assert dnsnames.FORMS == ["/dns-query?dns={a}", "/dns-query?dns={aaaa}", "/dns-query?dns={below_a}", "/dns-query?dns={below_aaaa}"]
+    assert dnsnames.questions(NAME) == (
+        "/dns-query?dns=AAABAAABAAAAAAABA3d3dwdleGFtcGxlA2NvbQAAAQABAAApEAAAAAAAAAgACAAEAAEAAA",
+        "/dns-query?dns=AAABAAABAAAAAAABA3d3dwdleGFtcGxlA2NvbQAAHAABAAApEAAAAAAAAAgACAAEAAEAAA",
+        "/dns-query?dns=AAABAAABAAAAAAABF2tuaWdodC04MGZjMGZiOTI2NmRiN2I4A3d3dwdleGFtcGxlA2NvbQAAAQABAAApEAAAAAAAAAgACAAEAAEAAA",
+        "/dns-query?dns=AAABAAABAAAAAAABF2tuaWdodC04MGZjMGZiOTI2NmRiN2I4A3d3dwdleGFtcGxlA2NvbQAAHAABAAApEAAAAAAAAAgACAAEAAEAAA",
+    )
+
+
 def test_a_name_with_no_room_below_it_gets_no_question():
     long = ".".join(["a" * 63] * 3 + ["b" * 50, "test"])
     with pytest.raises(ValueError, match="no name fits below"):

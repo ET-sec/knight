@@ -183,6 +183,21 @@ def looker():
     return {"looker": made}
 
 
+def test_a_row_whose_403_is_an_answer_is_for_a_program_that_asks_about_buckets_alone():
+    """Failed before its fix: with it, a 403 or a 500 to a program that looks for names would have read as done."""
+    found = services.problems({"finder": program({"ct": {**ROW, "stops": [429]}})})
+    assert found == ["catalog: finder service ct stops is for a program that asks about buckets alone, whose 403 is an answer"]
+    assert services.problems(looker()) == []
+
+
+def test_a_name_that_is_a_path_of_googles_own_is_never_asked_for_as_a_bucket():
+    for name in sorted(services.GOOGLE_PATHS):
+        with pytest.raises(services.ServiceError, match="a path of Google's other interfaces"):
+            services.questions("s3scanner", "gcs", f"gcs/{name}")
+    assert services.questions("s3scanner", "gcs", "gcs/uploads") == ("HEAD /uploads", "/uploads?acl=")
+    assert services.questions("s3scanner", "aws-s3-eu-west-1", "aws-s3-eu-west-1/upload") == ("HEAD /upload", "/upload?acl=")
+
+
 def test_a_buckets_questions_hold_its_bare_name_and_go_to_its_own_service():
     assert services.problems(looker()) == []
     assert services.questions("looker", "aws-s3-eu-west-1", "aws-s3-eu-west-1/example-files", known=looker()) == ("HEAD /example-files", "/example-files?acl=")

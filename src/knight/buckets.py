@@ -22,6 +22,9 @@ OPEN_OR_CLOSED = {200: YES, 403: NO}
 DENIED = b"<Code>AccessDenied</Code>"
 # The start of a bucket at Google, whose list comes in a form of its own that S3Scanner does not read.
 GOOGLE = "gcs/"
+# Google answers with a 400 where a bucket's rights stand in its policy alone, so that it has no list. That it does was read on its
+# pages; these words stand in its answers to like questions and were not seen for this one. Without them nothing is known.
+POLICY_ALONE = b"uniform bucket-level access"
 
 
 def asked(envs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -48,10 +51,10 @@ def judged(envs: list[dict[str, Any]], bucket: str) -> dict[str, str]:
     `listing` is no when a stranger cannot list the files. Whether a stranger can read a file whose name it knows was not
     looked at, and nothing here says so. Two HEADs that speak against each other settle nothing. Nor does a HEAD's 403 by itself: it
     has no word of the store's with it, and something in front of the store can answer so for every name. It counts beside an
-    answer to the question for the list that the store itself gave. At Google a 400 to that question says that the bucket has
-    no list, so a stranger cannot read it."""
+    answer to the question for the list that the store itself gave. At Google a 400 to that question with
+    POLICY_ALONE in it says that the bucket has no list, so a stranger cannot read it."""
     first, rights, last = asked(envs)
-    no_list = 400 if bucket.startswith(GOOGLE) else None
+    no_list = 400 if bucket.startswith(GOOGLE) and rights and POLICY_ALONE in (rights[-1]["body"] or b"") else None
     statuses = [answered(env) for env in (*first, *last)] + [answered(env) for env in rights if no_list is None or answered(env) != no_list]
     nothing = {"exists": NOT_KNOWN, "listing": NOT_KNOWN, "permissions": NOT_KNOWN}
     if any(status in ELSEWHERE for status in statuses):
