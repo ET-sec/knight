@@ -11364,6 +11364,22 @@ def test_section_7_names_a_zap_scan_that_was_not_whole_in_both_tiers(home, signe
     assert SCAN["target"] not in text_of(section(clean, 7).encode())
 
 
+# A report of ZAP's past the parser's cap is read in part, and section 7 says how many alert places are not in it. Before, the call
+# failed and nothing of the scan was read.
+def test_section_7_names_a_zap_report_that_was_read_in_part_in_both_tiers(home, signed):
+    sealed.key(ENGAGEMENT)
+    whole = {"passive_whole": True, "passive_left": 0, "spider_cut": False}
+    for run_id, note in (("z1", {**whole, "alerts_left": 1200}), ("z2", {"alerts_left": 1}), ("z3", whole)):
+        call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "zap", "profile": "baseline", "target": SCAN["target"],
+                "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED}
+        run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, run_id.encode()), alerts=[]), {"zap_scan": note})
+    for tier in both_tiers(signed):
+        seven = text_of(section(tier, 7).encode())
+        for said in ("1200 alert places are not in this report", "1 alert place is not in this report"):
+            assert f", lane web, tool zap, profile baseline, 1 call: {said}, since Knight reads at most 5000 of one ZAP report, the gravest first; the scan's sealed evidence holds them all." in seven, seven
+        assert seven.count("Not scanned whole: ") == 2, seven
+
+
 # A crawl of a site that refused its every page ended done and got no line, so a site behind a filter, or one
 # that wants to look clean, read as tested. From knight.report/11 on section 7 names such a crawl, in both tiers, from the
 # statuses its record keeps. Each case failed before for want of the line.

@@ -1290,11 +1290,12 @@ SUMMARIES: dict[str, tuple[Callable[[bytes], dict[str, Any]], dict[str, Field]]]
     # A crawl's says why it stopped early, and holds nothing when it did not.
     "scrapling_crawl_v1": (scrapling_crawl_summarized_v1, {"stopped": _words(CRAWL_STOPPED, nullable=False, optional=True)}),
     # A ZAP report's knightScan key: empty for a report with none, else whether the passive scan was whole, its
-    # queue's count when ZAP gave one, and whether the spider was cut, so a scan that was not whole keeps its alerts
+    # queue's count when ZAP gave one, whether the spider was cut, and how many alert places past the cap were
+    # left out, so a scan that was not whole keeps its alerts
     # and is read as not whole (run.note_summary's zap_scan, report._zap_cut).
     "zap_json_v1": (zap_summarized_v1,
                     {"passive_whole": Field("bool", optional=True), "passive_left": Field("int", optional=True),
-                     "spider_cut": Field("bool", optional=True)}),
+                     "spider_cut": Field("bool", optional=True), "alerts_left": Field("int", optional=True)}),
     # The disguised crawl's stop, handed on the same way (a Low): its word of parse.STEALTH_STOPPED.
     "stealth_crawl_v1": (stealth_crawl_summarized_v1,
                          {"stopped": BOOL, "reason": _words(STEALTH_STOPPED), "done": INT, "listed": INT}),
@@ -1368,6 +1369,10 @@ def check_summary(name: str, summary: object, records: list[dict[str, Any]]) -> 
             raise FieldError(f"{name} summary field 'stopped' is no word the crawler writes")
         return
     if name == "zap_json_v1":
+        # How many alerts were left out is the parser's own word and stands without the wrapper's, which zap-active's report lacks.
+        if summary.get("alerts_left", 1) < 1:
+            raise ParseError(f"{name} summary counts fewer than one of the alerts left out")
+        summary = {key: value for key, value in summary.items() if key != "alerts_left"}
         if summary and not {"passive_whole", "spider_cut"} <= set(summary):
             raise FieldError(f"{name} summary names part of a scan's word, not all of it")
         if summary.get("passive_left", 0) < 0:

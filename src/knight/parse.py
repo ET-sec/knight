@@ -866,7 +866,7 @@ def naabu_json_v1(data: bytes) -> list[dict[str, Any]]:
     return [seen[k] for k in sorted(seen)]
 
 
-MAX_ALERTS = 5000  # alert instances in one report
+MAX_ALERTS = 5000  # alert instances read from one report; past it the gravest are kept and the rest are counted
 MAX_URL = 1024  # characters of path and query kept per instance
 ZAP_RISK = ("informational", "low", "medium", "high")
 ZAP_CONFIDENCE = ("false_positive", "low", "medium", "high", "confirmed")
@@ -1025,7 +1025,7 @@ def zap_json_v1(data: bytes) -> list[dict[str, Any]]:
     markup to render. A wrong type, a code out of range or a URL that is not
     plain http or https refuses the whole report, so nothing half-read is used.
     """
-    return _zap_records(_zap_doc(data))
+    return _zap_records(_zap_doc(data))[0]
 
 
 def _zap_doc(data: bytes) -> dict[str, Any]:
@@ -1048,9 +1048,15 @@ def _zap_doc(data: bytes) -> dict[str, Any]:
     return doc
 
 
-def _zap_records(doc: dict[str, Any]) -> list[dict[str, Any]]:
-    """zap_json_v1's records from a report _zap_doc read."""
+def _zap_records(doc: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+    """zap_json_v1's records from a report _zap_doc read, and how many alert instances were left out.
+
+    A report of at most MAX_ALERTS instances is read whole, in its own order. Of a longer one MAX_ALERTS are kept: the
+    alerts of the highest risk first and, of two as grave as each other, the one found in fewer places, so a rule that
+    speaks of every page never hides one that speaks of a single page. Every alert's frame is checked either way. The probes of a
+    callback call keep a place each (`_zap_probes`), since a callback is matched to the probe that was sent."""
     records: list[dict[str, Any]] = []
+    alerts: list[tuple[int, str, dict[str, Any]]] = []
     for s, site in enumerate(doc.get("site", [])):
         if not isinstance(site, dict) or not isinstance(site.get("alerts", []), list):
             raise ParseError(f"site {s} is not a mapping with a list of alerts")
@@ -1058,44 +1064,50 @@ def _zap_records(doc: dict[str, Any]) -> list[dict[str, Any]]:
             where = f"site {s} alert {a}"
             if not isinstance(alert, dict) or not isinstance(alert.get("instances"), list):
                 raise ParseError(f"{where} is not a mapping with a list of instances")
-            plugin = _code(alert.get("pluginid"), 0, 2**31 - 1, "pluginid", where)
-            ref = alert.get("alertRef", str(plugin))
-            if not isinstance(ref, str) or not re.fullmatch(r"\d{1,10}(-\d{1,4})?", ref) or ref.split("-")[0] != str(plugin):
-                raise ParseError(f"{where}: alertRef is not the plugin id with an optional variant")
-            name = _zap_text(alert.get("alert", alert.get("name")), "alert", where)
-            if name is None:
-                raise ParseError(f"{where} has no name")
-            cwe = _code(alert.get("cweid", "-1"), -1, 2**31 - 1, "cweid", where)
-            wasc = _code(alert.get("wascid", "-1"), -1, 2**31 - 1, "wascid", where)
-            base = {
-                "plugin_id": plugin,
-                "alert_ref": ref,
-                "alert": name,
-                "risk": ZAP_RISK[_code(alert.get("riskcode"), 0, 3, "riskcode", where)],
-                "confidence": ZAP_CONFIDENCE[_code(alert.get("confidence"), 0, 4, "confidence", where)],
-                "cwe": cwe if cwe > 0 else None,
-                "wasc": wasc if wasc > 0 else None,
-            }
-            for i, inst in enumerate(alert["instances"]):
-                at = f"{where} instance {i}"
-                if not isinstance(inst, dict):
-                    raise ParseError(f"{at} is not a mapping")
-                method = _zap_text(inst.get("method"), "method", at)
-                records.append({
-                    **base,
-                    **_zap_location(inst.get("uri"), at, any_length=True),
-                    "method": method.upper() if method and method.upper() in HTTP_METHODS else "OTHER",
-                    "param": _zap_text(inst.get("param"), "param", at),
-                    "attack": _zap_text(inst.get("attack"), "attack", at),
-                    "evidence": _zap_text(inst.get("evidence"), "evidence", at),
-                    # A scanner's verdict from what it saw; the verifier must reproduce it with a second tool.
-                    "basis": {"alert": "derived", "location": "observed"},
-                })
-                if len(records) > MAX_ALERTS:
-                    raise ParseError(f"ZAP report holds more than {MAX_ALERTS} alert instances")
+            alerts.append((_code(alert.get("riskcode"), 0, 3, "riskcode", where), where, alert))
+    total = sum(len(alert["instances"]) for _, _, alert in alerts)
+    probes = doc.get(ZAP_PROBES)
+    sent = probes.get("sent") if isinstance(probes, dict) else None
+    room = max(0, MAX_ALERTS - (len(sent) if isinstance(sent, list) else 0))
+    if total > room:
+        alerts.sort(key=lambda one: (-one[0], len(one[2]["instances"])))
+    for risk, where, alert in alerts:
+        plugin = _code(alert.get("pluginid"), 0, 2**31 - 1, "pluginid", where)
+        ref = alert.get("alertRef", str(plugin))
+        if not isinstance(ref, str) or not re.fullmatch(r"\d{1,10}(-\d{1,4})?", ref) or ref.split("-")[0] != str(plugin):
+            raise ParseError(f"{where}: alertRef is not the plugin id with an optional variant")
+        name = _zap_text(alert.get("alert", alert.get("name")), "alert", where)
+        if name is None:
+            raise ParseError(f"{where} has no name")
+        cwe = _code(alert.get("cweid", "-1"), -1, 2**31 - 1, "cweid", where)
+        wasc = _code(alert.get("wascid", "-1"), -1, 2**31 - 1, "wascid", where)
+        base = {
+            "plugin_id": plugin,
+            "alert_ref": ref,
+            "alert": name,
+            "risk": ZAP_RISK[risk],
+            "confidence": ZAP_CONFIDENCE[_code(alert.get("confidence"), 0, 4, "confidence", where)],
+            "cwe": cwe if cwe > 0 else None,
+            "wasc": wasc if wasc > 0 else None,
+        }
+        for i, inst in enumerate(alert["instances"][:room - len(records)]):
+            at = f"{where} instance {i}"
+            if not isinstance(inst, dict):
+                raise ParseError(f"{at} is not a mapping")
+            method = _zap_text(inst.get("method"), "method", at)
+            records.append({
+                **base,
+                **_zap_location(inst.get("uri"), at, any_length=True),
+                "method": method.upper() if method and method.upper() in HTTP_METHODS else "OTHER",
+                "param": _zap_text(inst.get("param"), "param", at),
+                "attack": _zap_text(inst.get("attack"), "attack", at),
+                "evidence": _zap_text(inst.get("evidence"), "evidence", at),
+                # A scanner's verdict from what it saw; the verifier must reproduce it with a second tool.
+                "basis": {"alert": "derived", "location": "observed"},
+            })
     if ZAP_PROBES in doc:
         records += _zap_probes(doc[ZAP_PROBES], len(records))
-    return records
+    return records, max(0, total - room)
 
 
 # What the baseline's wrapper adds to ZAP's report (containers/zap/baseline.py SCAN_KEY): whether the passive scan was whole,
@@ -1105,16 +1117,18 @@ ZAP_SCAN = "knightScan"
 
 def zap_summarized_v1(data: bytes) -> dict[str, Any]:
     """zap_json_v1's records and the scan's summary, read once: the report's knightScan key, checked whole, or an empty
-    summary for a report with none (zap-active's, an older baseline's). Every alert stays whatever the key says; the
+    summary for a report with none (zap-active's, an older baseline's). `alerts_left`, how many instances past MAX_ALERTS were left out, is the
+    parser's own word and stands only when there are some. Every alert stays whatever the key says; the
     run loop notes the summary as zap_scan and section 7 names a scan that was not whole (parsers.SUMMARIES)."""
     doc = _zap_doc(data)
-    records = _zap_records(doc)
+    records, left = _zap_records(doc)
+    cut = {"alerts_left": left} if left else {}
     block = doc.get(ZAP_SCAN)
     if block is None:
-        return {"records": records, "summary": {}}
+        return {"records": records, "summary": cut}
     if not isinstance(block, dict) or not {"passive_whole", "spider_cut"} <= set(block) <= {"passive_whole", "passive_left", "spider_cut"}:
         raise ParseError(f"ZAP report {ZAP_SCAN} is not a mapping of passive_whole, spider_cut and an optional passive_left")
-    return {"records": records, "summary": dict(block)}
+    return {"records": records, "summary": {**block, **cut}}
 
 
 REPLAY_SENDS = 3  # payload lines in one replay's output, one per send

@@ -208,9 +208,63 @@ def test_size_encoding_nesting_and_count_limits():
         parse.zap_json_v1(b"\xff\xfe{}")
     with pytest.raises(parse.ParseError, match="not UTF-8 JSON"):
         parse.zap_json_v1(b"[" * 100000)
-    many = report(alert(instances=[inst()] * (parse.MAX_ALERTS + 1)))
+
+
+def a_rule(number, risk, count, **changes):
+    return alert(pluginid=str(number), alertRef=str(number), riskcode=str(risk), instances=[inst(uri=f"http://juice-shop.lab.test:3000/{number}/{n}", **changes) for n in range(count)])
+
+
+def test_a_report_past_the_cap_keeps_the_gravest_alerts_and_counts_the_rest(monkeypatch):
+    """One page more than the cap lost the whole report, so a large site was scanned and nothing of it read. Failed before."""
+    monkeypatch.setattr(parse, "MAX_ALERTS", 10)
+    doc = report(a_rule(1001, 0, 9), a_rule(1002, 1, 8), a_rule(1003, 1, 2), a_rule(1004, 3, 3))
+    records, said = parsers.parse_summarized("zap_json_v1", raw({**doc, "knightScan": {"passive_whole": True, "passive_left": 0, "spider_cut": False}}))
+    # The grave rule first; of two rules as grave as each other, the one found in fewer places, so a broad rule never hides a rare one.
+    assert [r["plugin_id"] for r in records] == [1004] * 3 + [1003] * 2 + [1002] * 5
+    assert said == {"passive_whole": True, "passive_left": 0, "spider_cut": False, "alerts_left": 12}
+    assert records == parsers.parse("zap_json_v1", raw(doc))
+    # A report of an older image, which holds no word of the scan, says it too.
+    assert parsers.parse_summarized("zap_json_v1", raw(doc)) == (records, {"alerts_left": 12})
+    # At the cap itself nothing is left out, nothing is said, and the order is the report's own.
+    exact = raw(report(a_rule(1001, 0, 7), a_rule(1004, 3, 3)))
+    records, said = parsers.parse_summarized("zap_json_v1", exact)
+    assert [r["plugin_id"] for r in records] == [1001] * 7 + [1004] * 3 and said == {}
+
+
+def test_a_callback_calls_probes_keep_their_places_in_a_report_past_the_cap(monkeypatch):
+    """A callback is matched to the probe that was sent, so a scan of many alerts must not lose its probes, nor its report for them."""
+    monkeypatch.setattr(parse, "MAX_ALERTS", 10)
+    sent = [{"method": "GET", "uri": f"http://juice-shop.lab.test:3000/fetch/{n}", "param": "url", "token": f"0000000{n}-0000-4000-8000-000000000000"} for n in range(3)]
+    probes = {"pluginid": "40046", "sent": sent}
+    records, said = parsers.parse_summarized("zap_json_v1", raw({**report(a_rule(1001, 0, 9), a_rule(1004, 3, 3)), "knightCallbackProbes": probes}))
+    assert [r["plugin_id"] for r in records] == [1004] * 3 + [1001] * 4 + [40046] * 3 and said == {"alerts_left": 5}
+    assert [r["attack"] for r in records[-3:]] == [s["token"] for s in sent]
+    # The alerts and the probes at the cap together: nothing left out. More probes than the cap are still refused.
+    records, said = parsers.parse_summarized("zap_json_v1", raw({**report(a_rule(1001, 0, 7)), "knightCallbackProbes": probes}))
+    assert len(records) == 10 and said == {}
+    monkeypatch.setattr(parse, "MAX_ALERTS", 2)
     with pytest.raises(parse.ParseError, match="more than"):
-        parse.zap_json_v1(raw(many))
+        parse.zap_json_v1(raw({**report(), "knightCallbackProbes": probes}))
+
+
+@pytest.mark.parametrize("left", [0, -1])
+def test_a_summary_that_counts_no_alert_left_out_is_refused(left):
+    for whole in ({}, {"passive_whole": True, "passive_left": 0, "spider_cut": False}):
+        with pytest.raises(parse.ParseError, match="alerts left out"):
+            parsers.check_summary("zap_json_v1", {**whole, "alerts_left": left}, [])
+
+
+def test_a_report_past_the_cap_is_still_refused_for_what_is_wrong_in_it(monkeypatch):
+    monkeypatch.setattr(parse, "MAX_ALERTS", 4)
+    many = a_rule(1001, 0, 9)
+    for bad, said in (({**a_rule(1002, 3, 1), "riskcode": "7"}, "riskcode"), ({**a_rule(1002, 0, 1), "riskcode": "7"}, "riskcode"),
+                      ({**a_rule(1002, 0, 1), "instances": "x"}, "list of instances"), (a_rule(1002, 3, 1, evidence=["x"]), "evidence")):
+        with pytest.raises(parse.ParseError, match=said):
+            parse.zap_json_v1(raw(report(many, bad)))
+    # The wrapper alone says how the scan went, so a report cannot say of itself that it was cut.
+    block = {"passive_whole": True, "passive_left": 0, "spider_cut": False, "alerts_left": 3}
+    with pytest.raises(parse.ParseError, match="knightScan is not a mapping"):
+        parse.zap_summarized_v1(raw({**report(alert()), "knightScan": block}))
 
 
 def test_unknown_methods_read_as_other():
