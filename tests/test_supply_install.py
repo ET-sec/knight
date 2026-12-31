@@ -1027,6 +1027,11 @@ def test_an_address_that_never_ends_its_answer_holds_the_install_for_no_longer_t
         held.set()
 
 
+def test_an_error_nobody_foresaw_in_the_look_is_named_and_not_told_as_a_slow_server(repo, monkeypatch):
+    said, artifact, _ = _refused_for_its_sum(repo, monkeypatch, RuntimeError("words of its own"))
+    assert said == f". Asked once more, but the look itself failed with RuntimeError, so what {artifact['url']} sends is unknown"
+
+
 def test_the_query_of_an_address_a_server_sent_on_to_is_not_said(repo, monkeypatch):
     said = _refused_for_its_sum(repo, monkeypatch, supply.FetchError("a redirect to https://cdn.example.test/file?sig=made-up&until=1, and cdn.example.test is not one of the hosts"))[0]
     assert "https://cdn.example.test/file?... and cdn.example.test is not one of the hosts" in said and "made-up" not in said

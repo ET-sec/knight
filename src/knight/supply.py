@@ -2616,6 +2616,9 @@ def _asked_again(reason: str, entry: dict[str, Any], row: TrustRow) -> str:
             # The query of an address a server sent on to can hold a key of its own.
             said.append("to see what it sends: " + re.sub(r"[?]\S*", "?...", str(exc)))
             return
+        except Exception as exc:  # noqa: BLE001 - the build has failed already, and an error nobody foresaw is not a slow server
+            said.append(f"but the look itself failed with {type(exc).__name__}, so what {address} sends is unknown")
+            return
         if now == pinned:
             said.append(f"{address} sent the pinned file, {about}: the first answer was another, so run knight tools install again")
         else:
