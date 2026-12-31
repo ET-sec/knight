@@ -5,6 +5,7 @@
 # the {slots} below, each as a whole argument. {resolved_ip} is the address
 # the harness resolved and the gate approved. The scan is a TCP connect scan
 # (-scan-type c), which works without raw sockets under rootless containers;
+# -port-state names each port that refused too, so a dead host is told from one with every port closed;
 # host discovery is skipped (-Pn) and the update check is off (-duc).
 #
 # naabu itself turns -rate 1000 into 1500 when it runs unprivileged
@@ -34,14 +35,29 @@ inputs:
   # One slice of a sweep, such as the second of four, so a full sweep fits several short test windows. A call that
   # names none sweeps the whole list.
   slice: {type: enum, values: ["1/2", "2/2", "1/4", "2/4", "3/4", "4/4", "1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"]}
+  # Settings a person may give a call. One left out leaves naabu's own default, and the command as it was.
+  # Ports to leave alone, such as a printer's 9100 or a controller's 502.
+  exclude_ports: {type: port_list, max_items: 1000}
+  # How many times naabu goes over the ports it has not found open (3), how many milliseconds it waits for each (1000),
+  # and how many seconds it rests between the parts of a sweep (2).
+  retries: {type: enum, values: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]}
+  wait_ms: {type: enum, values: ["250", "500", "1000", "2000", "5000", "10000", "30000"]}
+  pause_seconds: {type: enum, values: ["1", "2", "5", "10", "30", "60"]}
+  # The most minutes the call may take. 0 leaves it to the harness, which reckons them from the ports and the scope's rate;
+  # name them for a slow setting, since a call that runs out of time ends with its sweep unfinished.
+  minutes: {type: int, min: 0, max: 10080, default: 0}
 argv_by_profile:
-  top100: [naabu, -host, "{resolved_ip}", -top-ports, "100", -rate, "{limits.requests_per_second_per_target}", -scan-type, c, -Pn, -json, -silent, -duc, -no-stdin]
-  top1000: [naabu, -host, "{resolved_ip}", -top-ports, "1000", -rate, "{limits.requests_per_second_per_target}", -scan-type, c, -Pn, -json, -silent, -duc, -no-stdin]
+  top100: [naabu, -host, "{resolved_ip}", -top-ports, "100", -rate, "{limits.requests_per_second_per_target}", -scan-type, c, -Pn, -port-state, -json, -silent, -duc, -no-stdin]
+  top1000: [naabu, -host, "{resolved_ip}", -top-ports, "1000", -rate, "{limits.requests_per_second_per_target}", -scan-type, c, -Pn, -port-state, -json, -silent, -duc, -no-stdin]
   # Every TCP port, 1 to 65535.
-  all: [naabu, -host, "{resolved_ip}", -top-ports, full, -rate, "{limits.requests_per_second_per_target}", -scan-type, c, -Pn, -json, -silent, -duc, -no-stdin]
-  listed: [naabu, -host, "{resolved_ip}", -p, "{inputs.ports}", -rate, "{limits.requests_per_second_per_target}", -scan-type, c, -Pn, -json, -silent, -duc, -no-stdin]
+  all: [naabu, -host, "{resolved_ip}", -top-ports, full, -rate, "{limits.requests_per_second_per_target}", -scan-type, c, -Pn, -port-state, -json, -silent, -duc, -no-stdin]
+  listed: [naabu, -host, "{resolved_ip}", -p, "{inputs.ports}", -rate, "{limits.requests_per_second_per_target}", -scan-type, c, -Pn, -port-state, -json, -silent, -duc, -no-stdin]
 argv_when_set:
   slice: [-shard, "{inputs.slice}"]
+  exclude_ports: [-exclude-ports, "{inputs.exclude_ports}"]
+  retries: [-retries, "{inputs.retries}"]
+  wait_ms: [-timeout, "{inputs.wait_ms}"]
+  pause_seconds: [-warm-up-time, "{inputs.pause_seconds}"]
 # Anything that reads files, writes files, reaches a third party, changes how
 # names resolve, sends probes or payloads beyond a
 # connect, runs nmap itself, or updates naabu is refused, in -flag and --flag
@@ -51,11 +67,13 @@ argv_when_set:
 # call narrows or widens it; an upgrade that changes the default must name
 # its family 6 arguments here.
 family_args: {"6": []}
-forbidden_flags: [-l, -list, -ef, -exclude-file, -pf, -ports-file, -o, -output, -config, -nmap, -nmap-cli, -passive, -proxy, -proxy-auth, -r, -sr, -system-resolver, -resume, -up, -update, -cp, -connect-payload, -sa, -scan-all-ips, -source-ip, -i, -interface, -il, -interface-list, -sn, -host-discovery, -wn, -with-host-discovery, -ps, -probe-tcp-syn, -pa, -probe-tcp-ack, -pe, -probe-icmp-echo, -pp, -probe-icmp-timestamp, -pm, -probe-icmp-address-mask, -arp, -arp-ping, -nd, -nd-ping, -rev-ptr, -sD, -service-discovery, -sV, -service-version, -pd, -dashboard, -pdu, -dashboard-upload, -auth, -ac, -auth-config, -tid, -team-id, -aid, -asset-id, -aname, -asset-name, -mp, -metrics-port, -hc, -health-check, -iv, -ip-version, -dns-order, -ss, -smart-scan, -pt, -verify, -ping, -stream, -port, -tp, -ep, -exclude-ports, -oX, -xml-output, -oG, -grep-output, -oA, -output-all, -sV-probes, -uP, -udp-probes, -port-state, -mrt, -max-runtime, -T, -timing]
+forbidden_flags: [-l, -list, -ef, -exclude-file, -pf, -ports-file, -o, -output, -config, -nmap, -nmap-cli, -passive, -proxy, -proxy-auth, -r, -sr, -system-resolver, -resume, -up, -update, -cp, -connect-payload, -sa, -scan-all-ips, -source-ip, -i, -interface, -il, -interface-list, -sn, -host-discovery, -wn, -with-host-discovery, -ps, -probe-tcp-syn, -pa, -probe-tcp-ack, -pe, -probe-icmp-echo, -pp, -probe-icmp-timestamp, -pm, -probe-icmp-address-mask, -arp, -arp-ping, -nd, -nd-ping, -rev-ptr, -sD, -service-discovery, -sV, -service-version, -pd, -dashboard, -pdu, -dashboard-upload, -auth, -ac, -auth-config, -tid, -team-id, -aid, -asset-id, -aname, -asset-name, -mp, -metrics-port, -hc, -health-check, -iv, -ip-version, -dns-order, -ss, -smart-scan, -pt, -verify, -ping, -stream, -port, -tp, -ep, -oX, -xml-output, -oG, -grep-output, -oA, -output-all, -sV-probes, -uP, -udp-probes, -mrt, -max-runtime, -T, -timing]
 capabilities: []
 timeout_seconds: 900
 # What a mode sends at the most, for its time limit alone: timeout_seconds, and on top the time these attempts take at
-# the scope's rate (profile.py time_limit). naabu goes over the list three times, past the ports it found open.
+# the scope's rate (profile.py time_limit). naabu goes over the list three times, past the ports it found open; a
+# call that asks for more passes or a longer wait names its minutes.
+time_input: minutes
 attempts_at_most: {all: 196605, listed: 60000}
 memory: 512m
 pids: 128

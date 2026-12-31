@@ -4836,7 +4836,7 @@ GOLDEN = ROOT / "tests" / "fixtures" / "report"
 # Both tiers knight.report/1 renders for two chains: the bytes an older Knight rendered. They never move.
 MAIN_RENDERS = frozenset(f"report-1-{chain}-{tier}.md" for chain in ("one-entry", "three-entries") for tier in ("full", "sanitized"))
 NMAP_LAB = ROOT / "tests" / "fixtures" / "nmap" / "juice-shop.xml"
-NAABU_LAB = ROOT / "tests" / "fixtures" / "naabu" / "connect-scan.jsonl"
+NAABU_LAB = ROOT / "tests" / "fixtures" / "naabu" / "port-state.jsonl"
 
 
 def held_clock(monkeypatch, *more: types.ModuleType, start: tuple[int, ...] = (2026, 10, 29, 10, 0, 0)) -> None:
@@ -4990,9 +4990,9 @@ def lab_engagement(signed, docker, monkeypatch) -> None:
 
     path, pub = signed
     verified = scope.verify(path, pub)
-    # naabu's recording comes from a lab run that put Juice Shop at another address; the call here reads it at the
+    # naabu's recording is of Juice Shop's own image, its address changed to a documentation one; the call here reads it at the
     # address the fake Docker resolves, as nmap's recording and ZAP's run do.
-    naabu = NAABU_LAB.read_bytes().replace(b"172.21.0.2", APPROVED.encode())
+    naabu = NAABU_LAB.read_bytes().replace(b"192.0.2.10", APPROVED.encode())
     # The fake Docker answers any naabu run with test_run.NAABU_JSON, and any other tool run with its stdout.
     monkeypatch.setattr("test_run.NAABU_JSON", naabu)
     scout = {k: v for k, v in SCAN.items() if k != "profile"}
@@ -14915,6 +14915,26 @@ def test_an_empty_naabu_sweep_tells_the_tester_to_run_nmap_until_a_sweep_of_nmap
     assert "by hand" not in rendered(signed).decode() and report.BEFORE_YOU_SIGN[0][0] == report.NMAP_OWED and "run nmap's top100 scan" in report.BEFORE_YOU_SIGN[0][1]
     # The line of the nmap scan itself says nothing of the kind.
     assert [r for r in rows_with(rendered(signed), 7, "Not fully tested: ") if "tool nmap" in r[0] and "not known" in r[0]] == []
+
+
+def test_a_naabu_sweep_that_counted_says_how_many_ports_were_silent_and_sends_nobody_to_nmap(home, signed):
+    # Failed before: every sweep of naabu's read as one with no sound count, whatever answered.
+    report = importlib.import_module("knight.report")
+    asked_of("n1", tool="naabu", requests={"asked": 100, "unanswered": 40})
+    (row,) = [r for r in rows_with(rendered(signed), 7, "Not fully tested: ") if "tool naabu" in r[0]]
+    assert "40 of 100 checks got no answer" in row[0] and report.NMAP_OWED not in row[0]
+    # A later whole sweep of the same job, every port closed, was answered in full.
+    asked_of("n2", tool="naabu", requests=FULL_COUNT)
+    assert [r for r in rows_with(rendered(signed), 7, "Not fully tested: ") if "tool naabu" in r[0]] == []
+
+
+def test_a_host_silent_on_every_port_naabu_asked_is_named_as_one_that_never_answered(home, signed):
+    # Failed before: the line said that nobody knew whether its ports were closed or silent, though the sweep had counted.
+    report = importlib.import_module("knight.report")
+    asked_of("n1", tool="naabu", requests={"asked": 100, "unanswered": 100})
+    raw = rendered(signed)
+    (row,) = rows_with(raw, 7, "No answer shown: ")
+    assert "none of them shows that it answered" in row[0] and report.NMAP_OWED not in raw.decode()
     asked_of("n3", requests={"asked": 100, "unanswered": 100})
     (row,) = [r for r in rows_with(rendered(signed), 7, "Not fully tested: ") if "tool naabu" in r[0]]
     assert row[0].endswith(NOT_SHOWN)

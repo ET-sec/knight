@@ -8,7 +8,7 @@ import pytest
 import sealed
 import yaml
 
-from knight import estimate, profile, run
+from knight import coverage, estimate, profile, run
 from test_nmap_scripts import document, script
 from test_run import SCAN, home, verified  # noqa: F401  (home and verified are fixtures)
 
@@ -213,3 +213,14 @@ def test_the_catalog_calls_them_scans_and_holds_the_fragile_ones_to_staging():
     assert entry["profiles"] == {"look": "scan", "chosen": "scan", "fragile": "scan"} and entry["lanes"] == ["scout"] and entry["status"] == "current"
     assert entry["staging_only"]["profiles"] == ["fragile"] and entry["image_of"] == "nmap" and "wrapper" not in entry
     assert "profiles" not in CATALOG["nmap"], "the frozen rule sets propose nmap with no profile"
+
+
+def test_scout_md_names_each_script_that_asks_about_a_known_weakness_and_the_map_counts_none():
+    page = (ROOT / "docs" / "tools" / "scout.md").read_text(encoding="utf-8")
+    told = page.split("**Nine ask about a known weakness.**", 1)[1].split("read what a service shows", 1)[0]
+    named = set(re.findall(r"`([a-z0-9-]+)`", told))
+    chosen = set(profile.load("scout", "nmap-scripts", catalog_profile="chosen").data["inputs"]["scripts"]["values"])
+    assert len(named) == 9 and named <= chosen
+    # No other script a call can choose says by its name that it asks about a weakness.
+    assert {name for name in chosen if "vuln" in name or name in ("ssl-poodle", "ssl-dh-params")} == named
+    assert not any(row[:2] == ("scout", "nmap-scripts") for row in coverage.SEEKS)
