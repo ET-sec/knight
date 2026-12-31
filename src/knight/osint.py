@@ -946,6 +946,11 @@ def envelopes(stdout: bytes) -> list[dict[str, Any]]:
     return out
 
 
+def numbered(question: str, n: int) -> str:
+    """How the chain names a question that was asked before or has a word left open: with its place among all the call asked."""
+    return f"{question} (question {n})"
+
+
 def door_envelopes(report: egress.Report | None, spec: egress.Spec) -> list[dict[str, Any]]:
     """What a program asked through the call's egress proxy, one envelope a question in the shape `envelopes` gives, so
     _record writes a program's questions as it writes the fetcher's. Read from the proxy's own frames and never from what
@@ -980,7 +985,7 @@ def door_envelopes(report: egress.Report | None, spec: egress.Spec) -> list[dict
         read = egress.parse_reply(reply, request.split(b" ", 1)[0]) if reply is not None else None
         whole = read is not None and not read[3]
         again = any(place in form for place in egress.OPEN_WORDS) or any(env["question"] == form for env in out)
-        out.append({"question": f"{form} (question {n})" if again else form, "skipped": None, "status": read[0] if read is not None else None,
+        out.append({"question": numbered(form, n) if again else form, "skipped": None, "status": read[0] if read is not None else None,
                     "error": None if whole else "the reply did not arrive whole", "started": None, "location": None, "location_sent": None,
                     "body": read[2] if read is not None else None, **dict.fromkeys(ENVELOPE_INT_FIELDS, 0),
                     "request_bytes": len(request), "response_bytes": len(read[2]) if read is not None else 0})
