@@ -103,6 +103,9 @@ ADVISOR_RULES = "web-1"
 # (rules/verify_ai_1.py), and the node compute hands its job rule beside the graph's.
 VERIFY_RULES = "verify-ai-1"
 VERIFICATION = "verification"
+# The recorded input a rule set that reads it plans from (RuleSet.unfinished): the jobs a call tried and never finished
+# (graph.unfinished), and the node compute hands that set's ranking. A plan of any other set holds neither.
+UNFINISHED = "unfinished"
 # Audit chain entries for an advisor call change no fact a plan is made from.
 ADVISOR_ENTRIES = ("advisor_call", "advisor_reply")
 
@@ -279,6 +282,11 @@ def compute(recorded: dict[str, Any], rules: str = rulesets.DEFAULT) -> dict[str
                                 f"with rule set {rule_set.id} {'holds' if VERIFICATION in recorded else 'needs'} one")
             if VERIFICATION in recorded:
                 nodes.append(_verification(recorded))
+            if (UNFINISHED in recorded) != bool(rule_set.unfinished):
+                raise PlanError(f"a plan with rule set {rule_set.id} {'holds' if UNFINISHED in recorded else 'needs'} a list of the jobs no call finished"
+                                f"{', which that set does not read' if UNFINISHED in recorded else ''}")
+            if UNFINISHED in recorded:
+                nodes.append({"kind": UNFINISHED, "jobs": copy.deepcopy(recorded[UNFINISHED])})
             # A set that names a ranking of its own ranks with it (web-2's carries accounts); every other set with common's.
             rank = rule_set.rank or common._rank
             ranked = rank(recorded["scope"], recorded["done"], recorded["weights"], nodes, recorded.get("advisor_proposals") or [], failed, hashes if isinstance(hashes, dict) else {}, jobs=rule_set.jobs, score=rule_set.score)
@@ -324,6 +332,8 @@ def _inputs_2(recorded: dict[str, Any], rules: str) -> dict[str, Any]:
         "rules_sha256": whole,
         "knowledge_base": {"kb_tree_sha256": None, "kb_rows_read": None, "intel_snapshot_sha256": None, "intel_rows_read": None},
         "verification": copy.deepcopy(recorded.get(VERIFICATION)),
+        # Only a plan of a set that reads the list names its hash, so every other plan keeps its shape.
+        **({"unfinished_sha256": _hash(recorded[UNFINISHED])} if UNFINISHED in recorded else {}),
     }
 
 
@@ -482,6 +492,7 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         # The administrator's list goes into the chain when it changed, before the plan reads the chain's head, so
         # the preflight's own reading never makes this plan stale (decision 0030).
         prover.admin_ranges(verified)
+    stopped: list[dict[str, Any]] = []
     if not audit.chain_path(engagement).exists():
         # No chain, which plan_key leaves only by a race: plan from the scope alone, as before a first call.
         g: dict[str, Any] = {"nodes": [], "edges": [], "done": [], "failed": [], "chain_head": None}
@@ -489,6 +500,9 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         try:
             # A knight-plan/2 plan records the failed jobs of every lane, so a rule set can cap any of them.
             g = graph.build(engagement, lanes=None)
+            if rule_set.unfinished and g["chain_head"] is not None:
+                # Read up to the head the graph was built from, so both are the same chain's.
+                stopped = graph.unfinished(engagement, upto=g["chain_head"]["seq"])
         except graph.GraphError as exc:
             raise PlanError(str(exc)) from exc
     recorded: dict[str, Any] = {
@@ -504,6 +518,8 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
     }
     if verification is not None:
         recorded[VERIFICATION] = copy.deepcopy(verification)
+    if rule_set.unfinished:
+        recorded[UNFINISHED] = stopped
     doc = _bind(engagement, recorded, rule_set.id)
     if dry_run:
         return doc
@@ -959,13 +975,14 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
     except (audit.AuditError, OSError, UnicodeDecodeError) as exc:
         return {"problems": [f"the audit chain cannot vouch for the plan's inputs: {exc}"], "behind": 0, "newer": []}
     if head is None:
-        if recorded["graph"]["nodes"] or recorded["graph"]["edges"] or recorded["done"] or recorded["failed"]:
+        if recorded["graph"]["nodes"] or recorded["graph"]["edges"] or recorded["done"] or recorded["failed"] or recorded.get(UNFINISHED):
             return {"problems": ["the plan records facts but no audit chain entry they came from"], "behind": len(decision.moved(entries, None)), "newer": []}
         return {"problems": _advisor_chain(entries, recorded), "behind": len(decision.moved(entries, None)), "newer": _newer(entries)}
     if not isinstance(head, dict) or type(head.get("seq")) is not int:
         return {"problems": ["the plan's chain head is not a sequence number and hash"], "behind": 0, "newer": []}
     try:
         g = graph.build(engagement, upto=head["seq"], lanes=lanes)
+        stopped = graph.unfinished(engagement, upto=head["seq"]) if UNFINISHED in recorded else None
     except graph.GraphError as exc:
         return {"problems": [f"the audit chain cannot vouch for the plan's inputs: {exc}"], "behind": 0, "newer": []}
     problems = []
@@ -985,6 +1002,8 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
         problems.append(EARLIER_DONE if _earlier(done, recorded["done"]) else "the recorded jobs done differ from those the audit chain gives at the plan's head")
     if failed != recorded["failed"]:
         problems.append(EARLIER_FAILED if _earlier(failed, recorded["failed"]) else "the recorded failed jobs differ from those the audit chain gives at the plan's head")
+    if UNFINISHED in recorded and stopped != recorded[UNFINISHED]:
+        problems.append("the recorded jobs no call finished differ from those the audit chain gives at the plan's head")
     try:
         # The whole chain and the head: moved checks the head against the chain before it counts.
         behind = len(decision.moved(entries, head))

@@ -4,7 +4,7 @@ The entry lives here, in the module all-1 declares first, so the plan's rules_sh
 schema are web-1's (web_1._score, web_1_set.weights), read from all-1's own table, `[rules."all-1".planner]`, which prices
 every job the set can plan. Its ranking is all_1._rank: web_2._rank, which hands web-2's rule the scope's access_control list and
 carries each job's test accounts onto its candidate, with the signed lists rules/listed.py reads and the slow jobs held back
-until the quick ones are done. The advisor filter holds a proposal to web-1's crawl cap and to the failure cap,
+until the quick ones are done. Its plans record the jobs a call tried and never finished (`unfinished`), which that ranking reads. The advisor filter holds a proposal to web-1's crawl cap and to the failure cap,
 then puts a hypothesis on each candidate of a rule agents.HYPOTHESES names. plan.make refuses an advisor round under this
 set, as under every set but web-1. rules/__init__.py registers the set with the frozen table.
 """
@@ -53,4 +53,5 @@ SET: dict[str, Any] = {
     "failure_cap": FAILURE_CAP,
     "cap_key": all_1.cap_key,
     "rank": all_1._rank,
+    "unfinished": True,
 }

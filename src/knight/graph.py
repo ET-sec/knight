@@ -138,6 +138,10 @@ by default, as `knight graph` shows them; `knight plan` asks for every lane for
 a knight-plan/2 plan, and a failed call entry that names no run record is
 refused, since knight run writes one for every call.
 
+`unfinished` lists the jobs a call tried and never finished, whatever ended it, for the one rule set that asks: a job
+Knight stopped at its time limit is no failure of the target's and stands in no list above. It is no part of `build`, so
+no graph and no plan of another set holds it.
+
 The graph also lists the jobs already done: the lane, tool, canonical target
 and inputs of every finished call the chain vouches for, whether or not it
 found anything. The selector reads this list so a scan that found nothing is
@@ -640,6 +644,41 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
         "skipped": skipped,
         "chain_head": head,
     }
+
+
+# How a call ends that did not finish. A refused or halted one counts only when it names the plan it came from, so its words
+# are a rule's own and never what a person typed.
+UNFINISHED = ("failed", "refused", "halted")
+
+
+def unfinished(engagement: str, upto: int | None = None) -> list[dict[str, Any]]:
+    """Every job a call tried and did not finish, once each, by lane, tool, profile, target and inputs, with no count and no cause:
+    read from the chain's own call entries up to and including `upto` and the records they name. A job another call finished
+    stays in it, and stands in `done` too, where no rule plans it again.
+
+    A rule may read it to stop waiting for a job, never to stop planning one (rules/all_1.py `_in_turn`): what counts against
+    a job is `failed`, the target's doing alone. A record that does not check out is a GraphError, as in build. A call whose
+    words name no job, such as one refused for its target or for an input no profile takes, is passed over. So is a call `knight
+    reconcile` closed as abandoned: its entry holds neither its inputs nor a record, so nothing says which job it was."""
+    found: dict[str, dict[str, Any]] = {}
+    try:
+        _, entries = records.counted(engagement, upto)
+        reader = records.open(engagement)
+        for entry in entries:
+            data = entry.get("data")
+            if entry.get("kind") != "call" or not isinstance(data, dict) or data.get("status") not in UNFINISHED:
+                continue
+            if data["status"] != "failed" and (data.get("plan") is None or "record" not in data):
+                continue
+            body = reader.read_record(data)
+            try:
+                job = _done_job(body["call"], data["record"], _entry_profile(data, body["call"], data["record"]))
+            except GraphError:
+                continue
+            found[_hash(job)] = job
+    except records.RecordError as exc:
+        raise GraphError(str(exc)) from exc
+    return [found[k] for k in sorted(found, key=lambda k: (found[k]["target"], found[k]["lane"], found[k]["tool"], found[k].get("profile", ""), k))]
 
 
 def _technologies(app_pages: list[dict[str, Any]]) -> list[dict[str, str]]:
