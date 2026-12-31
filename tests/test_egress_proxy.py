@@ -958,6 +958,7 @@ def test_read_reply_reads_the_stop_in_the_whole_check_at_the_close(serve):
     class FakeProxy:
         a = type("A", (), {"max_reply": 32 * 1024 * 1024})()
         reply_shape = serve.Proxy.reply_shape
+        stop_reply = re.compile(rb"HTTP/1\.[01] (403|429)(?![0-9])")  # as a proxy with the default stops holds it
 
         def ended(self) -> bool:
             return stop[0]
