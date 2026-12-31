@@ -805,6 +805,10 @@ class Profile:
                     raise ProfileError(f"{name} must list at least one port for this mode")
                 if out[name] and not used:
                     raise ProfileError(f"{name} is only for a mode that scans the ports it lists")
+        # What the mode refuses is said first: a word on another setting to add would send the caller to one the mode refuses too.
+        for name in (self.data.get("refused_by_mode") or {}).get(out.get(self.data.get("mode_input", "port_profile")), []):
+            if _is_set(self.data, name, out):
+                raise ProfileError(f"{name} is not for this mode, whose tool would pass over it without a word")
         for name, needed in (self.data.get("only_with") or {}).items():
             if _is_set(self.data, name, out) and not _is_set(self.data, needed, out):
                 raise ProfileError(f"{name} means something only with {needed}, which this call does not set")
@@ -814,9 +818,6 @@ class Profile:
         stop, minutes = stop_seconds(self.data, out), out.get(self.data.get("time_input", ""), 0)
         if stop is not None and minutes and minutes * 60 < stop + STOP_REST_SECONDS:
             raise ProfileError(f"{self.data['time_input']} must leave the tool {STOP_REST_SECONDS // 60} minutes after {self.data['stop_input']}, or the call ends with nothing recorded")
-        for name in (self.data.get("refused_by_mode") or {}).get(out.get(self.data.get("mode_input", "port_profile")), []):
-            if _is_set(self.data, name, out):
-                raise ProfileError(f"{name} is not for this mode, whose tool would pass over it without a word")
         # A call that opens a model pipe of the second form makes at least one request, so its bound is at least 1.
         pipe = self.model_pipe or {}
         if "when" in pipe and _is_set(self.data, pipe["when"], out) and out[pipe["max_requests"]] < 1:

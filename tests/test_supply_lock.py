@@ -3731,8 +3731,8 @@ def test_naabus_alpine_packages_must_each_be_pinned_by_version(tmp_path, package
 
 def test_an_alpine_install_in_shell_form_or_with_another_flag_is_refused(tmp_path):
     for old, new in ((['"apk", "add", "--no-cache", ', '"apk", "add", "--no-cache", "--allow-untrusted", ']),
-                     (['RUN ["apk", "add", "--no-cache", "build-base=0.5-r4", "libpcap-dev=1.10.7-r0"]',
-                       "RUN apk add --no-cache build-base=0.5-r4 libpcap-dev=1.10.7-r0"])):
+                     (['RUN ["apk", "add", "--no-cache", "build-base=0.5-r4", "libpcap-dev=1.10.7-r0", "nmap=7.99-r0"]',
+                       "RUN apk add --no-cache build-base=0.5-r4 libpcap-dev=1.10.7-r0 nmap=7.99-r0"])):
         folder = gosumdb_copy(tmp_path / str(len(old)), "naabu", lambda t, old=old, new=new: t.replace(old, new, 1))
         problems = gosumdb_problems(folder, "naabu")
         assert any("a RUN with the network" in problem for problem in problems), (new, problems)
