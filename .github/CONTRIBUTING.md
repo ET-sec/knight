@@ -53,7 +53,7 @@ Semgrep checks the Python files in the checkout against Knight's own rules in `s
 
 The repo checks read only the files git tracks, so a build copy or an editor's leftovers are never checked. `git add` a new doc or a picture's source before you run `scripts/check_repo.py`; until then it is not seen. Every tracked YAML file writes each key once in its mapping, since a YAML library keeps the last of two and says nothing.
 
-Pull requests need eleven<!--fact:required_checks--> green CI checks (policy, repo-checks, secrets, workflow-audit, lab, lab-2, lab-3, lab-4, lab-5, lab-6, lab-7) and are merged by rebase so `main` stays linear. The unit tests run in five shard jobs that the policy job needs; the shards are not required checks of their own, because the policy job runs whatever they ended in. It fails unless each one passed, on a pull request as on every other run. Run the full unit test suite before every push all the same: the shards need about 40 minutes to say what your machine can say first.
+Pull requests need twelve<!--fact:required_checks--> green CI checks (policy, repo-checks, secrets, workflow-audit, lab, lab-2, lab-3, lab-4, lab-5, lab-6, lab-7, lab-8) and are merged by rebase so `main` stays linear. The unit tests run in five shard jobs that the policy job needs; the shards are not required checks of their own, because the policy job runs whatever they ended in. It fails unless each one passed, on a pull request as on every other run. Run the full unit test suite before every push all the same: the shards need about 40 minutes to say what your machine can say first.
 
 **If you send a pull request from a fork,** expect this:
 

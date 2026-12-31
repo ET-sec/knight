@@ -602,7 +602,7 @@ def test_a_comment_line_ends_a_continuation_in_a_requirements_file_as_pip_reads_
 def test_every_pip_install_in_the_real_repository_is_hashed():
     installs = pins.pip_installs(REPO)
     assert [(i.file, i.problem) for i in installs if i.problem] == []
-    # ci.yml's policy, lab, lab-2, lab-3, lab-4, lab-5, lab-6 and lab-7 jobs, the Semgrep environment, repo-checks and workflow-audit, and in each of the
+    # ci.yml's policy, lab, lab-2, lab-3, lab-4, lab-5, lab-6, lab-7 and lab-8 jobs, the Semgrep environment, repo-checks and workflow-audit, and in each of the
     # five unit test shards the dev requirements and a Semgrep environment; the freshness workflow's two (its scripts and,
     # for the verified fetch a locked folder is staged through, Knight's own); the image architecture workflow's
     # scripts; the workflow guard's; the browser; the crawler; the dev requirements in each of the milestone Windows workflow's
@@ -624,8 +624,9 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
     # thirty-five with the signed-in browser's one, the browser's own over again, thirty-six with the sixth lab job's one,
     # thirty-eight with the milestone macOS workflow's two, the dev requirements and the Semgrep environment;
     # thirty-nine with re-identify's one, LIEF alone, and forty-one with the freshness workflow's arm64 check, whose two are the
-    # check job's; forty-two with the seventh lab job's one, and forty-three with the one of the practice lab's gRPC server.
-    assert len(installs) == 43
+    # check job's; forty-two with the seventh lab job's one, forty-three with the one of the practice lab's gRPC server, and
+    # forty-four with the eighth lab job's one.
+    assert len(installs) == 44
 
 
 def apk(root, rel, text):

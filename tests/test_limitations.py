@@ -2487,7 +2487,7 @@ def test_known_gaps_names_a_run_of_ci_by_hand_on_a_pull_requests_branch(monkeypa
     stands while the guard still takes such a run."""
     gap, effect, closed = _row_with(_gap_rows(), "by hand on a pull request's branch")
     for phrase in ("`workflow_dispatch`", "that branch's own `ci.yml`", "head commit", "main's rules never judged",
-                   "`policy`, `repo-checks`, `secrets`, `workflow-audit`, `lab`, `lab-2`, `lab-3`, `lab-4`, `lab-5`, `lab-6` and `lab-7`",
+                   "`policy`, `repo-checks`, `secrets`, `workflow-audit`, `lab`, `lab-2`, `lab-3`, `lab-4`, `lab-5`, `lab-6`, `lab-7` and `lab-8`",
                    "`scripts/guard_checks.py` `_legitimate`", "whatever its event", "write access",
                    "for `main` only", "docs/maintenance.md"):
         assert phrase in effect, phrase
@@ -9800,7 +9800,7 @@ def test_limitations_says_a_red_lab_job_beside_lab_stops_no_merge_by_itself() ->
     """Three live modules left `lab`, the one lab job GitHub's rule on main asks for, so the row says
     what a red in the other lab jobs does not stop, and who reads them."""
     _gap, effect, closed = _row_with(_gap_rows(), "GitHub holds a merge back for `lab` and for no other lab job")
-    for phrase in ("`lab-2` to `lab-7`", "crash point", "agent", "API scan", "read by hand before each landing", "until the repository's rule names them too"):
+    for phrase in ("`lab-2` to `lab-8`", "crash point", "agent", "API scan", "read by hand before each landing", "until the repository's rule names them too"):
         assert phrase in effect, phrase
     assert closed.startswith("The maintainer adding")
 

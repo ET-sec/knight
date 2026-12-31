@@ -14,16 +14,14 @@
 # Each module's seconds are measured on run 52952532663 (2026-12-31, all seven jobs), from the time GitHub put on the line
 # pytest prints as a module ends, the first module's less that job's install. Two rows are of other runs, since lab-2
 # reached its stop before the end: tests/test_audit.py of 51794078655, and tests/live/test_nmap_look_live.py of 52938398928,
-# where it finished. Five modules moved after that run, each with the seconds it took in the job that ran it: nmap's look
-# scripts from lab-2 to lab-6, nuclei from lab-6 to lab-7, ZAP's policies from lab-5 to lab-3, the recording relay from
-# lab-5 to lab-2 and garak's scored test from lab-4 to lab-2. setup_seconds is of run 51794078655.
+# where it finished. Modules moved after that run, each with the seconds it took in the job that ran it: the eighth job took
+# its six from lab, lab-2, lab-3, lab-4 and lab-6, garak's scored test and the recording relay went to lab-2, nuclei to lab-7
+# and the disguised crawl to lab-6. setup_seconds is of run 51794078655, lab-8's a projection, lab-7's own.
 #
-# install_seconds is the same in every job, since every job installs every tool: 630.32 s, the average of the ten jobs of
-# commit fef6068d's two runs (51794078655 and 51794077242), which took 536 s to 809 s. It is low today: on run 52952532663
-# the install took 596 s to 900 s, since more tools are installed, and with that every job stands near or over the warning
-# line. An eighth lab job is due; scripts/check_repo.py has to accept its name in a pull request before the one that adds it.
+# install_seconds is the same in every job, since every job installs every tool: 750 s, the average of the seven jobs of run
+# 52952532663, which took 596 s to about 900 s. Until then this file said 630.32 s, of 2026-12-25.
 #
-# The live step has a stop of its own, 2520 s after it starts, before the job's 45 minutes. On this run lab's used 2483 s.
+# The live step has a stop of its own, 2520 s after it starts, before the job's 45 minutes. On run 51794078655 lab's used 2483 s.
 [source]
 run = "52952532663"
 head = "2681039c"
@@ -31,7 +29,7 @@ note = "the run started by hand at 2681039c, live steps: lab 2087 s, lab-2 stopp
 
 [lab]
 setup_seconds = 93
-install_seconds = 630.32
+install_seconds = 750.0
 
 [lab.modules]
 "tests/test_lab.py" = 279.1
@@ -42,19 +40,16 @@ install_seconds = 630.32
 "tests/test_m3_exit.py" = 273.4
 "tests/live/test_witness_live.py" = 181.2
 "tests/live/test_ipv6_live.py" = 65.9
-"tests/live/test_broker_live.py" = 21.1
 "tests/live/test_joust_live.py" = 88.4
-"tests/test_wrapper_live.py" = 47.4
 "tests/live/test_tools_install_live.py" = 25.1
 
 [lab-2]
 setup_seconds = 62
-install_seconds = 630.32
+install_seconds = 750.0
 
 [lab-2.modules]
 "tests/test_audit.py" = 54.419
 "tests/test_dispatch.py" = 62.3
-"tests/test_plan.py" = 220.3
 "tests/test_tools.py" = 274.9
 "tests/live/test_m5_exit.py" = 493.5
 "tests/live/test_memory_record_live.py" = 17.6
@@ -66,7 +61,7 @@ install_seconds = 630.32
 
 [lab-3]
 setup_seconds = 63
-install_seconds = 630.32
+install_seconds = 750.0
 
 [lab-3.modules]
 "tests/test_m3b_exit.py" = 106.6
@@ -82,11 +77,10 @@ install_seconds = 630.32
 "tests/live/test_websocket_live.py" = 48.6
 "tests/test_api_map_browser.py" = 7.4
 "tests/live/test_param_finder_live.py" = 38.5
-"tests/live/test_zap_policies_live.py" = 215.5
 
 [lab-4]
 setup_seconds = 65
-install_seconds = 630.32
+install_seconds = 750.0
 
 [lab-4.modules]
 "tests/test_zap.py" = 420.6
@@ -96,39 +90,49 @@ install_seconds = 630.32
 "tests/live/test_zap_api_live.py" = 57.1
 "tests/live/test_crash_points_live.py" = 120.8
 "tests/live/test_loop_all_1_live.py" = 356.9
-"tests/live/test_zap_policies_sound_live.py" = 185.5
 
 [lab-5]
 setup_seconds = 31
-install_seconds = 630.32
+install_seconds = 750.0
 
 [lab-5.modules]
 "tests/live/test_staging_faults_live.py" = 372.3
 "tests/live/test_browser_egress_live.py" = 333.6
-"tests/live/test_stealth_live.py" = 159.6
 "tests/live/test_workflow_live.py" = 424.5
 "tests/live/test_seed_live.py" = 16.4
 "tests/live/test_oast_live.py" = 133.2
 
 [lab-6]
 setup_seconds = 65
-install_seconds = 630.32
+install_seconds = 750.0
 
 [lab-6.modules]
+"tests/live/test_stealth_live.py" = 159.6
 "tests/live/test_zap_policies_waits_live.py" = 311.2
 "tests/live/test_m5_agents_live.py" = 109.9
 "tests/live/test_guard_counts_live.py" = 106.8
 "tests/live/test_zap_oast_live.py" = 245.9
 "tests/live/test_api_map_live.py" = 15.2
 "tests/live/test_ffuf_live.py" = 117.4
-"tests/live/test_nmap_look_live.py" = 508.695
 
 [lab-7]
 setup_seconds = 65
-install_seconds = 630.32
+install_seconds = 750.0
 
 [lab-7.modules]
 "tests/live/test_smuggle_cache_live.py" = 559.1
 "tests/live/test_smuggle_cache_https_live.py" = 648.4
 "tests/live/test_grpcurl_live.py" = 52.0
 "tests/live/test_nuclei_live.py" = 64.4
+
+[lab-8]
+setup_seconds = 65
+install_seconds = 750.0
+
+[lab-8.modules]
+"tests/test_plan.py" = 220.3
+"tests/test_wrapper_live.py" = 47.4
+"tests/live/test_broker_live.py" = 21.1
+"tests/live/test_nmap_look_live.py" = 508.695
+"tests/live/test_zap_policies_live.py" = 215.5
+"tests/live/test_zap_policies_sound_live.py" = 185.5
