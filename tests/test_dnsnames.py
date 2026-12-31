@@ -11,7 +11,7 @@ import dns.rrset
 import pytest
 
 from dnsanswer import answer
-from knight import dnsnames, osint_parse, parse, parsers
+from knight import dnsnames, osint, osint_parse, parse, parsers
 
 NAME = "www.example.com"
 BELOW = dnsnames.below(NAME)
@@ -152,8 +152,8 @@ def test_a_line_of_the_programs_that_says_something_else_moves_no_fact_and_is_to
 
 def test_the_last_whole_reply_to_a_question_counts():
     question = dnsnames.questions(NAME)[0]
-    envs = [{"question": question, "status": 200, "error": None, "body": b"\1"}, {"question": f"{question} (question 2)", "status": 200, "error": None, "body": b"\2"},
-            {"question": f"{question} (question 3)", "status": 503, "error": None, "body": b"\3"}, {"question": f"{question} (question 4)", "status": 200, "error": "the reply did not arrive whole", "body": b"\4"}]
+    envs = [{"question": question, "status": 200, "error": None, "body": b"\1"}, {"question": osint.numbered(question, 2), "status": 200, "error": None, "body": b"\2"},
+            {"question": osint.numbered(question, 3), "status": 503, "error": None, "body": b"\3"}, {"question": osint.numbered(question, 4), "status": 200, "error": "the reply did not arrive whole", "body": b"\4"}]
     assert dnsnames.handed(NAME, envs, b"")["answers"] == ["02", None, None, None]
 
 
