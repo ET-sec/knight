@@ -144,9 +144,13 @@ def _under(name: str, subject: str) -> bool:
     return name == subject or name.endswith("." + subject)
 
 
-def _email_category(value: str, what: str) -> str:
+def _email_category(value: str, what: str, roots: list[str]) -> str:
+    """The category an email address is counted under. Its domain is named only at or below one of `roots`, the names the lookup is
+    about: a stranger's domain can be a person's name, and the counts stay in the record whatever personal_data says."""
     domain = _host(value.rsplit("@", 1)[-1]) if "@" in value else None
-    return f"{what} at {domain}" if domain else what
+    if domain is None:
+        return what
+    return f"{what} at {domain}" if any(_under(domain, root) for root in roots) else f"{what} at another domain"
 
 
 def _network(
@@ -210,7 +214,7 @@ def _dn_parts(dn: str) -> list[str] | None:
     return parts
 
 
-def _issuer(dn: Any, red: Redactor) -> str | None:
+def _issuer(dn: Any, red: Redactor, roots: list[str]) -> str | None:
     """The organization (O=) in a certificate authority's distinguished name (DN): an organization, never a person.
 
     A DN longer than 2048 characters is refused whole, since a cut could hide a mailbox past it. The DN is split on
@@ -234,7 +238,7 @@ def _issuer(dn: Any, red: Redactor) -> str | None:
         values.append(re.sub(r"\\(.)", r"\1", value))
     mailboxes = [v for v in values if "@" in v]
     for value in mailboxes:
-        red.person(value, _email_category(value, "certificate issuer email"))
+        red.person(value, _email_category(value, "certificate issuer email", roots))
     if mailboxes or not values:
         return None
     return clean(values[-1]) or None
@@ -266,14 +270,14 @@ def crtsh_json_v1(body: bytes, subject: str, red: Redactor, under: list[str] | N
             value = entry.get(field)
             if isinstance(value, str):
                 found.update(value[:MAX_NAME_FIELD].splitlines()[:MAX_NAMES_PER_CERT])
-        first, last, issuer = _date(entry.get("not_before")), _date(entry.get("not_after")), _issuer(entry.get("issuer_name"), red)
+        first, last, issuer = _date(entry.get("not_before")), _date(entry.get("not_after")), _issuer(entry.get("issuer_name"), red, roots)
         counted: set[str] = set()
         for raw in sorted(found):
             text = raw.strip()
             if not text:
                 continue
             if "@" in text:
-                red.person(text, _email_category(text, "certificate email"))
+                red.person(text, _email_category(text, "certificate email", roots))
                 continue
             wildcard = text.startswith("*.")
             name = _host(text[2:] if wildcard else text)
@@ -352,7 +356,7 @@ def subfinder_jsonl_v1(body: bytes, subject: str, red: Redactor, under: list[str
             continue
         text = entry["host"].strip()
         if "@" in text:
-            red.person(text, _email_category(text, "email among found names"))
+            red.person(text, _email_category(text, "email among found names", roots))
             continue
         wildcard = text.startswith("*.")
         name = _host(text[2:] if wildcard else text)
@@ -528,7 +532,7 @@ def _country(values: list[Any]) -> str | None:
     return None
 
 
-def _contact(ent: dict[str, Any], roles: list[str], red: Redactor) -> dict[str, Any]:
+def _contact(ent: dict[str, Any], roles: list[str], red: Redactor, roots: list[str]) -> dict[str, Any]:
     """One non-registrar entity: an organization's name is kept only when the record itself marks it an organization."""
     card = _vcard(ent)
     role = "/".join(roles) or "contact"
@@ -544,7 +548,7 @@ def _contact(ent: dict[str, Any], roles: list[str], red: Redactor) -> dict[str, 
         if (t := red.person(value, f"{role} organization field")) is not None:
             out["people"].append(t)
     for email in card.get("email", []):
-        if isinstance(email, str) and (t := red.person(email, _email_category(email, f"{role} email"))) is not None:
+        if isinstance(email, str) and (t := red.person(email, _email_category(email, f"{role} email", roots))) is not None:
             out["people"].append(t)
     for tel in card.get("tel", []):
         if (t := red.person(tel, f"{role} phone")) is not None:
@@ -675,7 +679,7 @@ def rdap_json_v1(body: bytes, subject: str, kind: str, red: Redactor) -> dict[st
         if roles == ["registrar"]:
             registrar = registrar or _registrar(ent)
         else:
-            contacts.append(_contact(ent, roles, red))
+            contacts.append(_contact(ent, roles, red, [subject]))
     facts: list[dict[str, Any]] = []
     if kind == "domain":
         if cls != "domain":
@@ -783,7 +787,7 @@ def _censys_whois(whois: dict[str, Any], red: Redactor) -> tuple[list[dict[str, 
             for value, category in (
                 (c.get("name"), f"WHOIS {role} contact name"),
                 (c.get("handle"), f"WHOIS {role} contact handle"),
-                (email, _email_category(email, f"WHOIS {role} contact email") if isinstance(email, str) else ""),
+                (email, _email_category(email, f"WHOIS {role} contact email", []) if isinstance(email, str) else ""),
             ):
                 if (t := red.person(value, category)) is not None:
                     people.append(t)
@@ -1030,7 +1034,7 @@ def _spf(records: list[str]) -> tuple[dict[str, Any], list[str]]:
     return out, sorted(set(ranges))[:MAX_ITEMS]
 
 
-def _dmarc(records: list[str], red: Redactor) -> dict[str, Any]:
+def _dmarc(records: list[str], red: Redactor, subject: str) -> dict[str, Any]:
     found = [r for r in records if r.replace(" ", "").lower().startswith("v=dmarc1")]
     if not found:
         return {"present": False}
@@ -1047,7 +1051,7 @@ def _dmarc(records: list[str], red: Redactor) -> dict[str, Any]:
                 address = address[7:].split("!", 1)[0]
                 if (d := _host(address.rsplit("@", 1)[-1])) is not None:
                     domains.add(d)
-                if (t := red.person(address, _email_category(address, "DMARC report address"))) is not None:
+                if (t := red.person(address, _email_category(address, "DMARC report address", [subject]))) is not None:
                     people.append(t)
         out[f"{key}_domains"] = sorted(domains)
         out[f"{key}_people"] = people
@@ -1094,7 +1098,7 @@ def mail_posture_v1(answers: dict[str, bytes | None], subject: str, selectors: l
         facts += [{"kind": "address_range", "value": r, "basis": "derived", "found_in": "SPF record", "question": f"TXT {subject}"} for r in ranges]
     dmarc = ask("TXT", f"_dmarc.{subject}")
     if dmarc is not None:
-        posture["dmarc"] = _dmarc(_txt(dmarc[1]), red)
+        posture["dmarc"] = _dmarc(_txt(dmarc[1]), red, subject)
     sts = ask("TXT", f"_mta-sts.{subject}")
     if sts is not None:
         found = [_tags(r) for r in _txt(sts[1]) if r.replace(" ", "").lower().startswith("v=stsv1")]
