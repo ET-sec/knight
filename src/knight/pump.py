@@ -123,7 +123,8 @@ reads the chain for a pause entry naming the call's run id (`audit.paused`); a c
 too. Until that batch ends, every other batch of the engagement waits as under a hold, and none is taken up; the
 batch that paused goes on, so the dispatcher refuses the rest of its calls for the run's pause as it does for knight
 run --calls, and once it ends the engagement is held. A pause the dispatcher reports only at the end of the batch
-(`dispatch.Results.paused`) holds the engagement then.
+(`dispatch.Results.paused`) holds the engagement then. A continue already at work when any hold of the pump's lands does
+not lift that hold (control.Holds).
 
 A row the batch never took stays queued with its document, for the next knightd or the next turn of the pump. A hook
 that raises stops every worker (the dispatcher fails closed, and tells the pump through `on_died`): a call handed out

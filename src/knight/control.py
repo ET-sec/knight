@@ -56,8 +56,10 @@ first, then the frame, then the token, the verb and presence (`Tokens.check`). T
   pair's `signature` document (no passkey assertion), and `lanes`, the held lanes it reopens joined by commas, the
   empty string when it reopens none, then the flag is cleared, the lanes reopened and the hold released,
   so no call starts because of a continue the chain does not hold. An engagement with a held lane and no pause can
-  be continued too. A pause that lands while the continue is being recorded keeps the engagement paused, and a lane
-  held after the continue read the lanes stays held.
+  be continued too. A continue lifts only the hold that stood when it began: a pause that lands after that, or a hold
+  the pump places, keeps the engagement paused, and the continue is refused `paused_again`. It clears no flag and
+  reopens no lane then, unless the pump's hold lands while it is clearing them. A lane held after the continue read the
+  lanes stays held.
 - `purge`, for the operator, with no presence, since it only takes work away: refused `not_closed` unless the
   engagement's chain holds `engagement_closed`, `chain_broken` when the chain does not verify, and `purge_failed`
   when the commit service could not remove the rows, every row left in place. Otherwise the commit service removes the engagement's queued and finished rows, and the leased and started ones of an older
@@ -495,19 +497,49 @@ class LaneHolds:
 
 
 class Holds:
-    """The engagements knightd holds in memory, each with the reason it is held."""
+    """The engagements knightd holds in memory, each with the reason it is held.
+
+    Each new hold takes the next number, so a continue can tell a hold placed after it began from the one it lifts. A
+    second hold for the same reason is new too. Only the hold `Control.poll` sets from a pause flag on each pass is a
+    repeat, even the first time, since a continue compares the flag itself."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._held: dict[str, str] = {}
+        self._count = 0
+        # The number and the reason of each held engagement's newest new hold.
+        self._newest: dict[str, tuple[int, str]] = {}
 
-    def hold(self, engagement: str, reason: str) -> None:
+    def hold(self, engagement: str, reason: str, repeat: bool = False) -> None:
         with self._lock:
             self._held[engagement] = reason
+            if not repeat:
+                self._count += 1
+                self._newest[engagement] = (self._count, reason)
 
-    def release(self, engagement: str) -> None:
+    def count(self) -> int:
+        """The number of the newest hold of any engagement; a hold placed from now on has a higher one."""
         with self._lock:
-            self._held.pop(engagement, None)
+            return self._count
+
+    def _since(self, engagement: str, count: int) -> str | None:
+        number, reason = self._newest.get(engagement, (0, ""))
+        return reason if number > count else None
+
+    def since(self, engagement: str, count: int) -> str | None:
+        """The reason of `engagement`'s newest hold when it was placed after `count` was read, else None."""
+        with self._lock:
+            return self._since(engagement, count)
+
+    def release(self, engagement: str, count: int | None = None) -> str | None:
+        """Let `engagement` go and return None. With `count`, a hold placed after it was read stays, and its reason is
+        returned; both are done under one lock, since the pump places a hold under no other lock of this module."""
+        with self._lock:
+            newer = None if count is None else self._since(engagement, count)
+            if newer is None:
+                self._held.pop(engagement, None)
+                self._newest.pop(engagement, None)
+            return newer
 
     def held(self, engagement: str) -> bool:
         with self._lock:
@@ -585,7 +617,7 @@ class Control(intake.Intake):
         recordable: list[tuple[str, dict[str, Any]]] = []
         with self._flags:
             for engagement, flag in self.flags():
-                self.holds.hold(engagement, flag["reason"] if flag is not None else UNREADABLE)
+                self.holds.hold(engagement, flag["reason"] if flag is not None else UNREADABLE, repeat=True)
                 if flag is not None:
                     recordable.append((engagement, flag))
         for engagement, flag in recordable:
@@ -720,7 +752,10 @@ class Control(intake.Intake):
         return answer, lambda: self.record_pause(engagement, kept)
 
     def proceed(self, request: dict[str, Any], client: dict[str, Any]) -> dict[str, Any]:
-        """Continue: the checks, then the entry, then the flag and the hold, each only once the one before held."""
+        """Continue: the checks, then the entry, then the flag and the hold, each only once the one before held. Only
+        the hold that stood at the start is lifted; a newer one stays, and the continue is refused `paused_again`."""
+        # Read before anything slow, so a hold placed while the continue works is told from the one it lifts.
+        count = self.holds.count()
         engagement = request.get("engagement")
         try:
             path = pause_path(engagement)
@@ -814,13 +849,20 @@ class Control(intake.Intake):
                 if _flag_bytes(path) != before:
                     return refusal("paused_again", f"a pause of {engagement} landed while the continue was recorded, so "
                                    "it stays paused", "continue")
-                clear_pause(engagement)
-                if lanes or lane_flag:
-                    self.lanes.release(engagement, lanes)
+                newer = self.holds.since(engagement, count)
+                if newer is None:
+                    clear_pause(engagement)
+                    if lanes or lane_flag:
+                        self.lanes.release(engagement, lanes)
             except (ControlError, OSError) as exc:
                 return refusal("flag_uncleared", f"the pause flag or the lane flag of {engagement} could not be "
                                f"cleared, so it stays paused: {exc}", "continue")
-            self.holds.release(engagement)
+            if newer is None:
+                # The pump does not take _flags, so its hold can still land while the flag is cleared.
+                newer = self.holds.release(engagement, count)
+        if newer is not None:
+            return refusal("paused_again", f"a new hold of {engagement} ({newer}) landed while the continue was at work, "
+                           "so it stays paused", "continue")
         answer: dict[str, Any] = {"verb": "continue", "engagement": engagement, "paused": False, "refused": []}
         if lanes:
             answer["lanes"] = sorted(lanes)

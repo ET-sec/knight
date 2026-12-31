@@ -30,7 +30,7 @@ import pytest
 import fakebackend
 import knightd_fixtures as kf
 import pairfix
-from knight import audit, commitsvc, control, intake, knightd, loot, passkey, paths, run, scope
+from knight import audit, commitsvc, control, intake, knightd, loot, passkey, paths, pump, run, scope
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -359,6 +359,88 @@ def test_a_pause_that_lands_while_the_continue_is_recorded_keeps_the_engagement_
         assert len(landed) == 1 and control.read_pause(ENG) == landed[0]
         assert daemon.holds.held(ENG)
         assert [d["op"] for d in scheds()] == ["pause", "continue"]
+
+
+def test_a_hold_that_lands_while_the_continue_is_recorded_stays(monkeypatch):
+    # The pump holds an engagement in memory alone, with no flag, when one of its batches pauses as a likely injection.
+    with kf.running() as daemon:
+        paused_by_operator()
+        real = daemon.commit.record
+
+        def record(engagement: str, data: dict[str, Any]) -> dict[str, Any]:
+            if data.get("op") == "continue":
+                daemon.holds.hold(ENG, pump.INJECTION_SUSPECTED)
+            return real(engagement, data)
+
+        monkeypatch.setattr(daemon.commit, "record", record)
+        found = ask(operator("continue", engagement=ENG, presence="terminal"))
+        assert daemon.holds.reason(ENG) == pump.INJECTION_SUSPECTED
+        assert codes(found) == ["paused_again"] and pump.INJECTION_SUSPECTED in found["refused"][0]["reason"]
+        assert control.paused(ENG)
+
+
+def while_continuing(monkeypatch, daemon: knightd.Daemon, step: Callable[[], object]) -> dict[str, Any]:
+    """The answer to a continue of ENG during which `step` runs, just before the continue's entry is written."""
+    real = daemon.commit.record
+
+    def record(engagement: str, data: dict[str, Any]) -> dict[str, Any]:
+        if data.get("op") == "continue":
+            step()
+        return real(engagement, data)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(daemon.commit, "record", record)
+        return ask(operator("continue", engagement=ENG, presence="terminal"))
+
+
+def test_a_second_hold_for_the_same_reason_during_a_continue_stays_until_the_next_one(monkeypatch):
+    with kf.running() as daemon:
+        daemon.holds.hold(ENG, pump.INJECTION_SUSPECTED)
+        found = while_continuing(monkeypatch, daemon, lambda: daemon.holds.hold(ENG, pump.INJECTION_SUSPECTED))
+        assert codes(found) == ["paused_again"] and daemon.holds.reason(ENG) == pump.INJECTION_SUSPECTED
+        # The next continue began after that hold, so it lifts it.
+        assert codes(ask(operator("continue", engagement=ENG, presence="terminal"))) == []
+        assert not daemon.holds.held(ENG)
+
+
+def test_a_second_pause_by_the_operator_during_a_continue_stays(monkeypatch):
+    # The flag already there is kept, so its bytes do not tell the second pause.
+    with kf.running() as daemon:
+        flag = paused_by_operator()
+        again = {"kind": "operator", "pid": os.getpid()}
+        found = while_continuing(monkeypatch, daemon, lambda: daemon.control.pause({"engagement": ENG}, again))
+        assert codes(found) == ["paused_again"]
+        assert daemon.holds.held(ENG) and control.read_pause(ENG) == flag
+
+
+def test_polls_during_a_continue_do_not_make_it_fail(monkeypatch):
+    with kf.running() as daemon:
+        # A flag alone, so a poll during the continue may be the first to place its hold, and the next one sets it again.
+        control.write_pause(ENG, "operator", "operator", 4242)
+        held: list[bool] = []
+
+        def polls() -> None:
+            for _ in range(2):
+                daemon.control.poll()
+                held.append(daemon.holds.held(ENG))
+
+        assert codes(while_continuing(monkeypatch, daemon, polls)) == []
+        assert held == [True, True]
+        assert not daemon.holds.held(ENG) and not control.paused(ENG)
+
+
+def test_a_hold_that_lands_while_the_continue_clears_the_flag_stays(monkeypatch):
+    with kf.running() as daemon:
+        paused_by_operator()
+        real = control.clear_pause
+
+        def clear(engagement: str) -> bool:
+            daemon.holds.hold(ENG, pump.DISPATCH_FAILED)
+            return real(engagement)
+
+        monkeypatch.setattr(control, "clear_pause", clear)
+        found = ask(operator("continue", engagement=ENG, presence="terminal"))
+        assert codes(found) == ["paused_again"] and daemon.holds.reason(ENG) == pump.DISPATCH_FAILED
 
 
 def test_a_pause_whose_flag_cannot_be_written_still_holds_the_engagement(monkeypatch):
