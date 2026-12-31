@@ -6,7 +6,8 @@ chain entry the plan was built up to, the scope hash, the policy that approved
 it, every candidate with its rank, priority, score factors and the
 exec_sha256 of what its call runs (plan.py records it per job key; decision
 0021), what was skipped and why, and under `silent` each target a finished port
-sweep found nothing open on and nothing else heard from (silent_targets), and under
+sweep found nothing open on and nothing else heard from (silent_targets), under
+`part_swept` each one that answered and was swept in part alone (part_swept), and under
 `passed_over` each port a finished service scan ended on and no rule took (passed_over). The entry is written only if nothing other than a plan
 record landed in the chain after the plan's head, so a decision recorded
 there was made from the chain as it stands.
@@ -335,12 +336,46 @@ def silent_targets(recorded: dict[str, Any]) -> list[str]:
 
     graph, done, sc = recorded.get("graph") or {}, recorded.get("done") or [], recorded.get("scope") or {}
     swept = {j.get("target") for j in done if j.get("lane") == "scout" and j.get("tool") in ("naabu", "nmap")
-             and (j.get("inputs") or {}).get("port_profile", web_1.DEFAULT_PORT_PROFILE) in (*web_1.SWEEPS, "all")
-             # One slice of a sweep left the other slices' ports untried, so it says nothing of the host.
-             and "slice" not in (j.get("inputs") or {})}
+             # One slice of a sweep counts too, and one with ports left out: web-1 reads the width alone and plans no second
+             # look after either, so a host silent there is named here or nowhere.
+             and (j.get("inputs") or {}).get("port_profile", web_1.DEFAULT_PORT_PROFILE) in (*web_1.SWEEPS, "all")}
     unheard = {n.get("id") for n in graph.get("nodes") or [] if _no_answer(n)}
     answered = {e.get("from") for e in graph.get("edges") or [] if e.get("kind") == "exposes" and e.get("to") not in unheard}
     return sorted(t for t in common._targets(sc)[0] if t in swept and f"host:{t}" not in answered)
+
+
+PART_SWEPT_WORDS = "it answered, and no finished sweep tried every port of the wider look, since each was a slice or left ports out; no rule plans another, so sweep the rest by hand"
+
+
+def part_swept(recorded: dict[str, Any]) -> list[str]:
+    """The scope's targets, by name, that answered and whose wider port sweep was finished in part alone, in order.
+
+    web-1 reads how wide a finished sweep was and nothing else, so after one slice of a top1000, or one with ports left
+    out, it plans no other, and without this a loop would report the target as tested with most of its ports never tried.
+    A whole top1000 or `all` ends it, and so does every slice of one set, 1/4 to 4/4, of either width, with no port left
+    out. After a top100 or `all` in part alone web-1 plans the wider sweep itself. A target already under `silent` is not
+    named twice. Outside the rule sets, some of which are frozen, and outside the plan's hash, as silent_targets is."""
+    from knight.rules import common, web_1
+
+    slices: dict[tuple[Any, str, str], set[str]] = {}
+    cut, whole = set(), set()
+    for j in recorded.get("done") or []:
+        inputs = j.get("inputs") or {}
+        width = inputs.get("port_profile", web_1.DEFAULT_PORT_PROFILE)
+        if j.get("lane") != "scout" or j.get("tool") not in ("naabu", "nmap") or width not in ("top1000", "all"):
+            continue
+        target, part, left_out = j.get("target"), inputs.get("slice"), inputs.get("exclude_ports")
+        if not part and not left_out:
+            whole.add(target)
+            continue
+        if width == "top1000":
+            cut.add(target)
+        if part and not left_out:
+            nth, _, of = str(part).partition("/")
+            slices.setdefault((target, width, of), set()).add(nth)
+    whole |= {target for (target, _, of), had in slices.items() if of.isdecimal() and had == {str(n) for n in range(1, int(of) + 1)}}
+    named = (cut - whole) - set(silent_targets(recorded))
+    return sorted(t for t in common._targets(recorded.get("scope") or {})[0] if t in named)
 
 
 PASSED_OVER_WORDS = "a finished service scan found no web service there, so no rule looks at it; a site can answer under another name, or late, so look at it by hand"
@@ -416,6 +451,8 @@ def record_plan(doc: dict[str, Any], file_name: str, notes: dict[str, Any] | Non
     if silent := silent_targets(recorded):
         # Only a plan that has one names them, so every other entry keeps the shape it had.
         data["silent"] = silent
+    if part := part_swept(recorded):
+        data["part_swept"] = part
     if over := passed_over(recorded):
         data["passed_over"] = over
     if isinstance(recorded.get("advisor"), dict):

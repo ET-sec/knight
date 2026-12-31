@@ -17634,7 +17634,8 @@ def test_a_calls_own_document_or_inputs_never_set_its_atlas_ids(verified, home, 
     # A key of its inputs: the input check refuses an input the profile does not declare, before `extra` exists, so it
     # is that check which holds this half, and the refused call carries no ATLAS ids at all.
     refused = run.execute(dict(SCAN, inputs={**SCAN["inputs"], "atlas_ids": planted}), verified[0], verified[2])
-    assert refused.status == "refused" and refused.reasons == ["unknown input 'atlas_ids'; this profile takes port_profile, ports"], refused.reasons
+    takes = ", ".join(sorted(profile.load("scout", "nmap").data["inputs"]))
+    assert refused.status == "refused" and refused.reasons == [f"unknown input 'atlas_ids'; this profile takes {takes}"], refused.reasons
     held_refused = _record_and_entry(refused)
     for (record, entry), expected in ((held_ran, list(names) or None), (held_refused, None)):
         for held in (record, entry):

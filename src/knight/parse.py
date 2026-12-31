@@ -895,19 +895,17 @@ def merge_port(old: dict[str, Any], new: dict[str, Any], fields: Any) -> dict[st
     return out
 
 
-def naabu_json_v1(data: bytes) -> list[dict[str, Any]]:
-    """naabu JSON Lines: one open port per line. Only the address, port, protocol and state are read: from 2.8.0 a line
-    can name its port closed or filtered (-port-state, which the profile forbids), and one that is not open is refused.
+def naabu_ports(data: bytes) -> dict[tuple[str, int, str], str]:
+    """The state of each port naabu's JSON Lines name, `open` or `closed`, by address, port and protocol, for the parser and for the
+    counter (counts.naabu_counts_v1), so the two never read one line in two ways.
 
-    naabu can print one port twice (once more with a MAC address), so a port
-    is recorded once. Its records say only that the port answered: no
-    service, product or version, so the graph keeps whatever nmap later
-    finds on that port (graph.py).
-    """
+    From 2.8.0 a line can name its port's state (-port-state): one that names none is open, `closed` is a tcp port that refused, and
+    any other word is refused. naabu can print one port twice (once more with a media access control (MAC) address), and it goes over the ports more than
+    once: a port that is open in one line is open, whatever another says."""
     if len(data) > MAX_INPUT:
         raise ParseError("naabu output is larger than the input cap")
     text = utf8(data, "naabu output")
-    seen: dict[tuple[str, int, str], dict[str, Any]] = {}
+    seen: dict[tuple[str, int, str], str] = {}
     for n, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
@@ -919,12 +917,25 @@ def naabu_json_v1(data: bytes) -> list[dict[str, Any]]:
             raise ParseError(f"naabu output line {n} has no usable address")
         if type(port) is not int or not 1 <= port <= 65535 or protocol not in ("tcp", "udp"):
             raise ParseError(f"naabu output line {n} has no valid port and protocol")
-        if item.get("state", "open") != "open":
-            raise ParseError(f"naabu output line {n} names a port that is not open")
-        seen.setdefault((address, port, protocol), {"address": address, "port": port, "protocol": protocol, "state": "open", "basis": {"state": "observed"}})
+        state = item.get("state", "open")
+        if state != "open" and (state != "closed" or protocol != "tcp"):
+            raise ParseError(f"naabu output line {n} names a port that is neither open nor closed")
+        if seen.get((address, port, protocol)) != "open":
+            seen[(address, port, protocol)] = state
         if len(seen) > MAX_PORTS:
             raise ParseError("naabu output holds more ports than one host has")
-    return [seen[k] for k in sorted(seen)]
+    return seen
+
+
+def naabu_json_v1(data: bytes) -> list[dict[str, Any]]:
+    """naabu JSON Lines: one record for each open port, once. Only the address, port, protocol and state are read (naabu_ports). A port
+    naabu found closed is no record: the run record counts those and names none.
+
+    Its records say only that the port answered: no service, product or version, so the graph keeps whatever nmap later
+    finds on that port (graph.py).
+    """
+    return [{"address": address, "port": port, "protocol": protocol, "state": "open", "basis": {"state": "observed"}}
+            for (address, port, protocol), state in sorted(naabu_ports(data).items()) if state == "open"]
 
 
 MAX_ALERTS = 5000  # alert instances in one report
