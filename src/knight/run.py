@@ -3963,10 +3963,11 @@ def client_on_lab_refusal(call_target: str, target: str, network: str, scope: di
         return None
     said = (f"{call_target!r} is inside the range Docker gave the practice lab's network {lab.NETWORK} on this machine, so the call would test the "
             "practice lab and its findings would bear the client's address; ")
-    # Taking the lab down opens no client's address on knight-net while the road off the lab is shut (NET_OFF_LAB_SHOWN).
+    # Taking the lab down is no way out on knight-net: its lab's range is pinned, and with the lab gone every address is refused
+    # there (pinned_lab_subnets).
     daemon = getattr(box, "daemon", None)
     if daemon is not None and daemon.on_knight_net:
-        return said + "no call on knight-net leaves the lab in this version, so this address cannot be tested from there"
+        return said + "knight-net reaches an address only while its own practice lab is up, so this one cannot be tested from there"
     box.egress_subnets()
     return said + "take the lab down with knight lab down, then run the call again"
 

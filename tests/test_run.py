@@ -10331,8 +10331,7 @@ def test_only_a_clients_address_in_the_labs_range_is_refused_there():
     # A scope that names no mode Knight knows is no lab scope.
     for scope_doc in ({}, {"authorization": None}, {"authorization": {}}, {"authorization": {"mode": "letter"}}):
         assert "knight lab down, then run the call again" in refused(scope_doc, lanes)
-    # knight-net leaves the lab for no call yet, so taking the lab down there would not open the client's address.
-    assert run.NET_OFF_LAB_SHOWN is False
+    # knight-net refuses every address while its lab is down (pinned_lab_subnets), so its words do not send the operator there.
     said = refused({"authorization": {"mode": "letter"}}, net)
     # Docker gives a new network the first free range, so Knight's own network stands before the lab gives its range back.
     made = []
@@ -10340,7 +10339,7 @@ def test_only_a_clients_address_in_the_labs_range_is_refused_there():
     refused({"authorization": {"mode": "letter"}}, lanes)
     refused({"authorization": {"mode": "self_owned"}}, lanes)
     assert made == [1]
-    assert "no call on knight-net leaves the lab in this version" in said and "knight lab down" not in said
+    assert "knight-net reaches an address only while its own practice lab is up" in said and "knight lab down" not in said
 
 
 @needs_opa
