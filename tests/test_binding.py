@@ -710,7 +710,7 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 WRAPPER_MOVES ={"ai/canary-plant/plant", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/playwright/browse", "web/replay/active", "web/replay/race", "web/replay/request", "web/replay/send",
                  "web/scrapling/fetch", "web/signin/account", "web/signin/seed", "web/signin/swap", "web/signin/swaplist", "web/signin/upgrade", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/zap/active", "web/zap/api", "web/zap/baseline", "web/confirm/bearer",
                  "web/api-map/static", "web/api-map/browser", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant", "infra/nuclei/detect",
-                 "web/param-finder/guess", "re/re-identify/identify", "re/ghidra/export", "re/rea/static"}
+                 "web/param-finder/guess", "re/re-identify/identify", "re/ghidra/export", "re/rea/static", "re/rea/unpack"}
 
 
 def test_a_wrapper_edit_moves_the_exec_sha256_of_every_profile_that_builds_nmap_or_naabu(whole_root):

@@ -48,8 +48,9 @@ ROOT = Path(__file__).resolve().parents[1]
 ENGAGEMENT, TARGET, ADDRESS = "lab-001", "juice-shop.lab.test", "172.18.0.2"
 FIXTURES = ROOT / "tests" / "fixtures"
 REAL_ASK = run.gate.ask
-# The tools of the table the catalog still calls proposed. A tool that goes current leaves this list in the same commit.
-PROPOSED: set[str] = {"re-identify", "ghidra", "rea"}
+# The tools of the table the catalog still calls proposed. A tool that goes current leaves this list in the same commit:
+# re-identify, ghidra and rea left it when they turned current, by the maintainer's decision of 2026-12-31.
+PROPOSED: set[str] = set()
 # The profiles a current tool of the table still holds back as proposed, by tool. One that is let go leaves in that commit.
 HELD_BACK = {"signin": ["seed"], "api-map": ["browser"]}
 

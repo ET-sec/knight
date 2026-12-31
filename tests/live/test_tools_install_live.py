@@ -21,8 +21,9 @@ with KNIGHT_LAB_TESTS=1 and Docker, in CI's `lab` job, and never on a workstatio
    lock is held to its build folder's pins, the builds pull ZAP's and Playwright's bases by digest, install the wheels
    of Playwright, Scrapling, garak, mcp-scan and PyRIT by hash, and fetch the two release tarballs of smugglex each by
    its SHA-256, and each `tool_installed` entry says "exempt". invoke-atomic, rea, ghidra and re-identify are on the screen and
-   are refused in words, with nothing fetched or built: the catalog calls each proposed, and no yes to its install is
-   written down. The command exits 0.
+   are refused in words, with nothing fetched or built: the catalog calls invoke-atomic proposed, and no yes to its
+   install is written down, and the other three run in knight-re alone, on a Mac, which a lab job's machine is not. The
+   command exits 0.
 3. A scout call (nmap) against the bundled lab, under an engagement of the test's own, runs on the installed image, and
    its chain holds a `tool_set` entry naming the lock hash before the call starts.
 

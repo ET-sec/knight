@@ -766,7 +766,7 @@ def test_renderer_4_is_the_default_and_3_still_renders_and_lints(home, signed):
     # renderable too, new reports to /8, then /9, /10, /11 and /12, the counts of what was answered to /14, and a call on a binary to /17. A renderer this version does not hold
     # renders nothing.
     report = importlib.import_module("knight.report")
-    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX, SEVEN, EIGHT, NINE, TEN, ELEVEN, TWELVE, THIRTEEN, FOURTEEN, FIFTEEN, SIXTEEN, NEWEST)
+    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX, SEVEN, EIGHT, NINE, TEN, ELEVEN, TWELVE, THIRTEEN, FOURTEEN, FIFTEEN, SIXTEEN, SEVENTEEN, NEWEST)
     assert report.RENDERER == NEWEST
     verified_csp()
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
@@ -12175,7 +12175,7 @@ def test_renderer_9_follows_the_places_renderer_and_names_no_older_tuple():
     assert report.NO_DISGUISE == (*report.NO_WITHHELD, ELEVEN)
     assert report.BEFORE_13 == (*report.NO_DISGUISE, TWELVE) and report.NO_COUNTS == (*report.BEFORE_13, THIRTEEN)
     assert report.NO_ARTIFACTS == (*report.NO_COUNTS, FOURTEEN, FIFTEEN, SIXTEEN)
-    assert report.RENDERER == NEWEST and report.RENDERERS == (*report.NO_ARTIFACTS, NEWEST)
+    assert report.RENDERER == NEWEST and report.RENDERERS == (*report.NO_PACKAGES, NEWEST) and report.NO_PACKAGES == (*report.NO_ARTIFACTS, SEVENTEEN)
     assert report.NO_M3B_EVIDENCE == (*report.NO_PLACES, EIGHT)
     assert report.by_design(NEWEST) == report.by_design(FOURTEEN) == report.by_design(TWELVE) != report.by_design(ELEVEN) == report.by_design(TEN) == report.by_design(NINE) == report.by_design(SIX)
 

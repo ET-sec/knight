@@ -87,8 +87,16 @@ def test_the_printed_plan_says_the_order_in_place_of_a_score(lab, binary, curren
     assert KEY in out and f"{re_1.ORDER}; re.identify: the signed scope lists this artifact" in out
 
 
-def test_while_the_tool_is_proposed_no_plan_is_made_and_the_gate_says_why(lab, binary, monkeypatch):
-    # The shipped catalog, whose identify tool has a profile and is proposed: the gate refuses it, so no plan is made.
+def test_with_the_identify_tool_set_back_to_proposed_no_plan_is_made_and_the_gate_says_why(lab, binary, monkeypatch):
+    # The shipped catalog with the identify tool set back to proposed, as it stood before the maintainer's decision of
+    # 2026-12-31: the gate refuses it, so no plan is made.
+    shipped = SHIPPED_CATALOG()
+    entry = b"    re-identify:\n      lanes: [re]\n      class: analyze\n      status: current\n"
+    assert shipped.count(entry) == 1
+    held = shipped.replace(entry, entry.replace(b"status: current", b"status: proposed"))
+    monkeypatch.setattr(binding, "read_catalog", lambda root=None: held)
+    monkeypatch.setattr(tools, "catalog", lambda root=None: tools.parse_catalog(held))
+    monkeypatch.setattr(profile, "read", SHIPPED_PROFILE)
     monkeypatch.setattr(confine, "MEMORY_RECORD", "exit_137")
     artifacts.add(binary, lab[2])
     with pytest.raises(plan.PlanError, match=f"^the gate refuses candidate {KEY}"):

@@ -1354,13 +1354,15 @@ def test_re_identifys_profile_has_no_network_one_input_and_no_word_for_the_tool(
     assert "MAX_STDOUT = 256 * 1024\n" in source and parse.IDENTIFY_MAX_INPUT == 256 * 1024
 
 
-def test_re_identify_stays_proposed_while_its_memory_is_not_measured_on_knight_re():
-    # The gate refuses a proposed tool, so numbers nobody measured on this image can start nothing.
+def test_re_identify_is_current_on_limits_its_profile_marks_as_not_measured_and_one_record_of_a_memory_kill():
+    # Current by the maintainer's decision of 2026-12-31, before its memory was measured on knight-re: the profile's mark
+    # stays until a measured line takes its place, and a memory kill is judged by the container's exit 137 alone.
     why = ghidragauge.unmeasured((REPO / "profiles" / "re" / "re-identify.identify.yaml").read_text(encoding="utf-8"), ghidragauge.folder(REPO, "re-identify"))
     tool = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]["re-identify"]
     # Dropping the mark is not enough: the line in its place names what was measured on this very folder, on the largest file Knight
     # hands over, with a fifth of each limit to spare, as Ghidra's and REA's do. Any line with the word and the size was taken before.
-    assert tool["profiles"] == {"identify": "analyze"} and (tool["status"], why) in (("proposed", "the mark stands"), ("current", None))
+    assert tool["profiles"] == {"identify": "analyze"} and tool["status"] == "current" and why in ("the mark stands", None)
+    assert confine.MEMORY_RECORD == "exit_137" and confine.MEMORY_RECORDS == ("exit_137",)
 
 
 # --- Ghidra's export is taken in ---------------------------------------------------------

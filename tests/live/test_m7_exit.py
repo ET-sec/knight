@@ -825,6 +825,11 @@ def made_current(monkeypatch: pytest.MonkeyPatch, *steps: Step) -> None:
     monkeypatch.setattr(tools, "catalog", lambda root=None: tools.parse_catalog(changed))
 
 
+def proposed_again(raw: bytes, *names: str) -> bytes:
+    """The catalog `raw` with these tools of the lane proposed, as they were before the maintainer's decision of 2026-12-31."""
+    return re.sub(rb"(\n    (?:" + "|".join(names).encode() + rb"):\n(?:      .*\n)*?      status: )current", rb"\1proposed", raw)
+
+
 def processor(data: bytes) -> str:
     return "x86_64" if struct.unpack_from("<H", data, 0x12)[0] == 62 else "aarch64"
 
@@ -1241,6 +1246,9 @@ def test_with_the_switch_set_what_cannot_run_is_said_and_never_skipped(tmp_path,
     assert lacking(ready[0], "linux", ready[2]) == ["knight-re runs on a Mac"]
     for folder in (None, "", str(tmp_path / "gone")):
         assert lacking(*ready[:2], folder) == ["KNIGHT_RE_BINARIES names no folder of the lab's programs"]
+    # The catalog as shipped calls REA current, so only REA proposed again is a tool that waits.
+    assert lacking((IDENTIFY, OVERVIEW), *ready[1:]) == []
+    monkeypatch.setattr(tools, "catalog", lambda root=None: tools.parse_catalog(proposed_again(REAL_CATALOG(), "rea")))
     assert lacking((IDENTIFY, OVERVIEW), *ready[1:]) == [f"rea: {WAITS['rea']}"]
 
 
@@ -1267,9 +1275,13 @@ def test_a_step_waits_until_its_tools_are_current_and_a_record_of_a_memory_kill_
     assert waits_for() == ["folder"]
     monkeypatch.setitem(globals(), "the_way_is_shut", lambda: False)
     assert waits_for() == [] and waits_for(OVERVIEW) == ["rea"] and reason() == SWITCH
-    made_current(monkeypatch, IDENTIFY, EXPORT)
-    assert waits_for(IDENTIFY, EXPORT) == [] and waits_for(IDENTIFY, EXPORT, OVERVIEW) == ["rea"]
+    # The catalog as shipped, where the three are current, with REA alone proposed again.
+    monkeypatch.setattr(tools, "catalog", lambda root=None: tools.parse_catalog(proposed_again(raw, "rea")))
+    assert waits_for(IDENTIFY, EXPORT) == [] and waits_for(IDENTIFY, EXPORT, OVERVIEW) == ["rea"] and waits_for(UNPACK) == ["rea"]
     assert "REA measured on knight-re" in reason(OVERVIEW) and reason(EXPORT) == SWITCH
+    # As shipped, no step waits for a tool.
+    monkeypatch.setattr(tools, "catalog", lambda root=None: tools.parse_catalog(raw))
+    assert waits_for(IDENTIFY, EXPORT, OVERVIEW, UNPACK) == [] and reason(OVERVIEW) == SWITCH
 
 
 # --- on knight-re ---------------------------------------------------------------------------------------------------------

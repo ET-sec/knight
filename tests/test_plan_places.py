@@ -1,6 +1,6 @@
 """Rule set re-2 on its whole road (milestone M7): a binary is identified, its functions are exported, and
 the next plan ranks the places worth reading. The profiles, the knowledge base, the graph and the parsers are the shipped
-ones; two words of the catalog are changed, since both tools are proposed, and a stand-in for knight-re answers.
+ones, the catalog too, where both tools are current, and a stand-in for knight-re answers.
 
 Every test failed before: no rule set planned an export and no plan held a place.
 """
@@ -18,13 +18,10 @@ SHIPPED_CATALOG, SHIPPED_PROFILE = binding.read_catalog, profile.read
 
 @pytest.fixture
 def both(monkeypatch):
-    """re-identify and ghidra current in the catalog, by one word each, and a record of a memory kill ruled."""
+    """re-identify and ghidra as Knight ships them, current in the catalog (the maintainer's decision of 2026-12-31), and a
+    record of a memory kill ruled."""
     changed = SHIPPED_CATALOG()
-    for tool in (b"    ghidra:\n", b"    re-identify:\n"):
-        at = changed.index(tool)
-        end = changed.index(b"status: proposed", at)
-        assert changed[at:end].count(b"lanes:") == 1
-        changed = changed[:end] + b"status: current" + changed[end + len(b"status: proposed"):]
+    assert [tools.parse_catalog(changed)[tool]["status"] for tool in ("ghidra", "re-identify")] == ["current", "current"]
     monkeypatch.setattr(binding, "read_catalog", lambda root=None: changed)
     # A plan hashes what a call runs from the catalog parsed, and the run from its bytes: one file, so one change for both.
     monkeypatch.setattr(tools, "catalog", lambda root=None: tools.parse_catalog(changed))

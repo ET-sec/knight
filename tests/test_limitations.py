@@ -227,7 +227,7 @@ def test_limitations_names_what_exec_sha256_leaves_open():
     assert "max_output_mb" not in closed and "slice 3.6" not in closed and "slice 3.4" not in closed
     # Values the docs repeat carry their fact marker, so scripts/facts.py --check catches a change to the constant.
     assert "64<!--fact:harness_output_cap_mb--> MiB" in effect
-    gap, effect, closed = _row_with(rows, "comment")
+    gap, effect, closed = _row_with(rows, "comment-only")
     assert "exact bytes" in effect and "Accepted" in closed
     gap, effect, closed = _row_with(rows, "per machine")
     assert "isolation class" in effect and "standing entry per" in effect and "Accepted" in closed

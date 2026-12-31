@@ -728,7 +728,7 @@ def build_script_problems() -> list[str]:
     except (OSError, UnicodeDecodeError) as exc:
         return [f"{path}, which says which build script made this machine, cannot be read ({type(exc).__name__}); {RE_ANEW}"]
     try:
-        ours = hashlib.sha256((repo_root() / "sandbox" / "vm" / "provision.sh").read_bytes()).hexdigest()
+        ours = hashlib.sha256((layout.folder("vm", repo_root()) / "provision.sh").read_bytes()).hexdigest()
     except OSError as exc:
         return [f"sandbox/vm/provision.sh cannot be read ({type(exc).__name__}), so nothing says whether it made this machine"]
     if held != ours:

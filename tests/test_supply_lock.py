@@ -3102,7 +3102,7 @@ def _check_released(repo: Path, monkeypatch, released: datetime.date, today: dat
 
 
 def test_check_tool_locks_reports_an_exempt_lock_released_inside_its_cooldown(repo, monkeypatch):
-    today = datetime.date(2026, 12, 24)  # the first day on which no other lock of the checkout is inside its own cooldown: REA's ends then
+    today = datetime.date(2026, 12, 25)  # the first day on which nothing else the checkout pins is inside its own cooldown: that of ws, below REA, ends then
     rows = {row.tool: row for row in supply.trust_rows(repo)}
     # Eight: seven with smugglex, and playwright is the eighth. Nine with
     # proxy, the recording relay's build. Ten: stealth, the disguised crawl's image. re-identify, ghidra and rea are held by
@@ -3117,7 +3117,7 @@ def test_check_tool_locks_reports_an_exempt_lock_released_inside_its_cooldown(re
 
 
 def test_check_tool_locks_takes_an_exempt_lock_on_the_day_its_cooldown_ends(repo, monkeypatch):
-    today = datetime.date(2026, 12, 24)  # the day REA's own ends, as above
+    today = datetime.date(2026, 12, 25)  # the day the one of ws ends, as above
     assert {row.cooldown_days for row in supply.trust_rows(repo) if row.tool in supply.NO_IDENTITY_EXEMPT} == {7}
     assert _check_released(repo, monkeypatch, today - datetime.timedelta(days=7), today) == []
 

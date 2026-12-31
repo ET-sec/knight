@@ -1125,8 +1125,11 @@ def test_re_identify_is_measured_on_a_library_of_symbols_its_own_reader_walks_wh
 
 
 def test_each_tool_of_the_lane_is_measured_and_a_run_that_followed_nothing_is_none():
-    lane = {path.name.split(".")[0]: path.name.split(".")[1] for path in (REPO / "profiles" / "re").glob("*.yaml")}
-    assert {tool: held.catalog_profile for tool, held in ghidragauge.GAUGED.items()} == lane
+    # A pair for each profile, since REA has two and a map by tool kept whichever the folder listed last.
+    lane = {tuple(path.name.split(".")[:2]) for path in (REPO / "profiles" / "re").glob("*.yaml")}
+    gauged = {(tool, held.catalog_profile) for tool, held in ghidragauge.GAUGED.items()}
+    # Each tool is measured by one profile. REA's unpack, which takes the files out of a package, has no measuring run here yet.
+    assert {tool for tool, _ in lane} == set(ghidragauge.GAUGED) and gauged <= lane and lane - gauged == {("rea", "unpack")}
     size = 64 * ghidragauge.MIB
     assert [ghidragauge.GAUGED[tool].least(size) for tool in ("ghidra", "rea", "re-identify")] == [bigelf.functions(size) * 9 // 10, bigelf.functions(size) // 2, 1]
     assert f"GHIDRA_HEADLESS_MAXMEM={ghidragauge.GAUGED['rea'].heap // 1024}G" in (REPO / "containers/rea" / "Dockerfile").read_text(encoding="utf-8")
@@ -1227,5 +1230,8 @@ def test_the_measuring_run_needs_the_image_the_owner_agreed_to_and_never_asks_th
     assert "assert image_id == os.environ[gauge.image_key(tool)]" in source and '("re-identify", "ghidra", "rea")])\n' in source
     # The image is held to that id before a program is made or a call starts.
     measured = source[source.index("def test_a_tools_limits_hold"):]
-    assert source.count("images.image_id(tag, daemon=machine)") == 2 and '"--pull", "never", ALPINE' in source
+    # Three times: before and after the measuring runs, and before the run whose decompiler is killed.
+    assert source.count("images.image_id(tag, daemon=machine)") == 3 and '"--pull", "never", ALPINE' in source
     assert measured.index("assert image_id ==") < measured.index("gauge.measure(") and "run.execute" not in source and "gate." not in source
+    hurt = source[source.index("def test_an_export_whose_decompiler_was_killed"):]
+    assert hurt.index("assert images.image_id(tag, daemon=machine) == os.environ[gauge.image_key(\"ghidra\")]") < hurt.index("gauge.measure(")

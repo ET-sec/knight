@@ -68,13 +68,13 @@ def lab(home, tmp_path, monkeypatch):  # noqa: F811
 
 @pytest.fixture
 def three(vm, monkeypatch):  # noqa: F811
-    """The three tools current in the catalog, and what each answers: re-identify with a key in a section's name, Ghidra, REA."""
+    """The three tools current in the catalog, as Knight ships them, and what each answers: re-identify with a key in a
+    section's name, Ghidra, REA."""
     # Each tool by the profile it ships with, REA's static among them: a report names the profile a call ran.
     monkeypatch.setattr(profile, "read", READ)
     catalog = (Path(__file__).resolve().parents[1] / "catalog" / "tools.yaml").read_bytes()
     for tool in ("re-identify", "ghidra", "rea"):
-        catalog, n = re.subn(rb"(\n    " + tool.encode() + rb":\n      lanes: \[re\]\n      class: analyze\n      status: )proposed\n", rb"\1current\n", catalog)
-        assert n == 1, tool
+        assert re.search(rb"\n    " + tool.encode() + rb":\n      lanes: \[re\]\n      class: analyze\n      status: current\n", catalog), tool
     monkeypatch.setattr(binding, "read_catalog", lambda root=None: catalog)
     # The one path a chain entry holds: the daemon's socket, under the test's own folder otherwise, so each run's hashes would differ.
     vm.fake.daemon = daemons.Daemon("knight-re", "unix:///knight-test/knight-re.sock")
