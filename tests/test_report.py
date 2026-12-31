@@ -15252,6 +15252,19 @@ def test_a_sweep_cut_at_its_own_time_is_named_as_cut_and_a_whole_one_is_not(home
     assert "for 1 of them " + report.SWEEP_CUT in row[0]
 
 
+def test_a_sweep_that_asked_for_versions_says_how_many_open_ports_it_could_not_name(home, signed):
+    # Failed before: a port naabu asked 31 times and could not name read as one of a sweep that had asked for no version at all.
+    sealed.key(ENGAGEMENT)
+    ports = [{"address": APPROVED, "port": port, "protocol": "tcp", "state": "open", "basis": {"state": "observed"}} for port in (3000, 9100)]
+    ports.append({"address": APPROVED, "port": 22, "protocol": "tcp", "state": "open", "service": "ssh", "service_method": "probed", "basis": {"state": "observed", "service": "derived"}})
+    for run_id, versions, found in (("n1", 1, ports), ("n2", 0, ports), ("n3", 1, ports[2:])):
+        call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "scout", "tool": "naabu", "target": SCAN["target"],
+                "inputs": {"port_profile": "top100", **({"versions": 1} if versions else {})}, "resolved_address": APPROVED}
+        run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, run_id.encode()), assets=found), {"requests": FULL_COUNT})
+    (row,) = rows_with(rendered(signed), 7, "Not named: ")
+    assert "1 call: naabu was to ask for versions and named no service on 2 of 3 open ports, 1 of them among TCP ports 9100 to 9107, which it asks nothing." in row[0]
+
+
 def test_a_host_that_never_answered_a_cut_sweep_is_told_apart_from_one_that_was_asked_in_full(home, signed):
     report = importlib.import_module("knight.report")
     asked_of("n1", tool="naabu", requests={"asked": 100, "unanswered": 100, "stopped": True})
