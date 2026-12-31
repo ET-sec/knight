@@ -90,6 +90,9 @@ class RuleSet:
     account: AccountRule | None = None
     # The skips a plan holds when the job rule was never asked. None leaves the field out of the entry, as with `account`.
     unasked: UnaskedRule | None = None
+    # True for a set whose rules read the jobs a call tried and never finished (graph.unfinished): its plans record that list
+    # as an input of their own, and no other set's plan holds it.
+    unfinished: bool | None = None
 
 
 RULE_SETS: dict[str, RuleSet] = {}
@@ -392,14 +395,14 @@ register(
             "knight.naming": "b1d63e4129fd0ef7c36c86e857dfcc711c8d598b2a46371bf39b94de656205c9",
             "knight.rules.agents": "468bdad3ceb4a27b0decaa2b4cf5ca288645a4e20d8c6d8d2705d46ca5b6afdc",
             "knight.rules.ai_1": "c61bdec5cd691f72b296af34320bcf7f5b292dd18f26399e960ea7f1a78ae27a",
-            "knight.rules.all_1": "319d439859c3d57f8c3bf891a0701fc86f1303cb62962b296a4e82ed6afc5002",
-            "knight.rules.all_1_set": "3a82484a721ecbf6388a343bc4d58a1b6fa18ecd992eef6d61f1e99359c01dcf",
+            "knight.rules.all_1": "70e03c6b1d1c1bacfaa785d9e7a0d5ae1bd2198674030ee8065cdf65f44d0d4a",
+            "knight.rules.all_1_set": "7a2238221dd8f77eba03f08b1a41f6443864e3eafd103c8b97633eaefff580a6",
             "knight.rules.caps": "bf63114f372b372df1a3773921313f878eb67c3db97d6d0a2ed4c9ffeff49637",
             "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
             "knight.rules.common_v2": "d73b201ece673ae00143ef9ca37280b3817e8f5b5bf63538f08f76d88680bda8",
             "knight.rules.listed": "75fb389a3395138550a950db3da5028e38f3ace3573729adab789001d3614c35",
             "knight.rules.mcp_1": "774e04aa9467e4830d8d75676ab6559a22e6e7cce1b346c7adf1971c5df0eba7",
-            "knight.rules.ports": "bfb7fa4d5f0e57940cfbafc9930c7a7454f309b89b7d295237f4585333d8c9f8",
+            "knight.rules.ports": "922bfb31a8c746ff2e98f8a1bd65f0a5633e74e090cb66b0ccc76f1d0f9ca52b",
             "knight.rules.steer": "a509efe2c630fd4c8917a090947274720d91fc04da3c43dcdf12ac53e3505e3f",
             "knight.rules.web_1": "17f557c208e541a7a9a9b68f3cb474d71f810dede5adc37443e1ac79ad4f26ce",
             "knight.rules.web_1_set": "d38962c061aaafd5b4e9c2057579f1d5d93d8f7f396153672cbd738bad8bf61f",

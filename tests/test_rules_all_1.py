@@ -70,7 +70,12 @@ INSPECTED = job("mcp", "mcp-scan", "inspect", {"port": MCP_PORT})
 
 def recorded(nodes: Any = (), done: Any = (), failed: Any = (), **sc: Any) -> dict:
     return {"scope": {"targets": [TARGET], "excluded": [], "flagged_decoys": [], **sc}, "graph": {"nodes": list(nodes), "edges": []},
-            "done": [*SWEPT, *done], "failed": list(failed), "weights": plan.load_weights(None, "all-1"), "advisor_proposals": []}
+            "done": [*SWEPT, *done], "failed": list(failed), "weights": plan.load_weights(None, "all-1"), "advisor_proposals": [], "unfinished": []}
+
+
+def under(rec: dict, name: str) -> dict:
+    """What an older set's plan records of the same facts: its own weights, and no list of unfinished jobs."""
+    return {**{k: v for k, v in rec.items() if k != "unfinished"}, "weights": plan.load_weights(None, name)}
 
 
 def ranked(*args: Any, **more: Any) -> dict:
@@ -136,7 +141,7 @@ def test_all_1_plans_every_job_each_older_set_plans():
     got = {c["key"]: {k: v for k, v in c.items() if k != "rank"} for c in plan.compute(rec, rules="all-1")["candidates"]}
     seen: set[str] = set()
     for name in OLDER:
-        theirs = plan.compute({**rec, "weights": plan.load_weights(None, name)}, rules=name)["candidates"]
+        theirs = plan.compute(under(rec, name), rules=name)["candidates"]
         assert theirs, name
         for c in theirs:
             mine = {k: v for k, v in got[c["key"]].items() if k != "hypothesis"}
@@ -149,7 +154,7 @@ def test_all_1_plans_every_job_each_older_set_plans():
 
 def test_a_target_with_no_signed_in_map_gets_no_note_about_one():
     """web-3 alone says a target has no map; in a set for every engagement that is no gap, and a loop reads each note as one."""
-    assert "workflow map" in notes(plan.compute({**recorded(), "weights": plan.load_weights(None, "web-3")}, rules="web-3"))
+    assert "workflow map" in notes(plan.compute(under(recorded(), "web-3"), rules="web-3"))
     got = ranked()
     assert got["candidates"] == [] and got["skipped"] == []
 
@@ -294,7 +299,7 @@ def test_a_listed_tool_server_is_inspected_first_and_then_gets_the_four_checks_t
 def test_a_listed_https_tool_server_is_planned_as_an_http_one_is():
     """The scope may list a server over https since both tools take its scheme from the scope; mcp-1 is frozen and passes it over."""
     secure = [dict(SERVER, scheme="https")]
-    assert "names a scheme the inspect profile does not send" in notes(plan.compute({**recorded(mcp_servers=secure), "weights": plan.load_weights(None, "mcp-1")}, rules="mcp-1"))
+    assert "names a scheme the inspect profile does not send" in notes(plan.compute(under(recorded(mcp_servers=secure), "mcp-1"), rules="mcp-1"))
     assert jobs_of(ranked(mcp_servers=secure)) == {("mcp-scan", "inspect", MCP_PORT)}
     assert len(new_of(ranked(done=[INSPECTED], mcp_servers=secure))) == 4
     for bad in ("stdio", "HTTPS", None):
