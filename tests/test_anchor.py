@@ -1570,7 +1570,7 @@ def test_batch_sign_refuses_a_key_file_only_batch_when_the_scope_lists_approvers
     verified = scope.verify(lab, owner[1])
     # The plan's replay, its chain record and the dry run stand in as passed; this test is about the signature.
     target = "juice-shop.lab.test"
-    doc = {"engagement": "lab-001", "sha256": "b" * 64, "candidates": [{"rank": 1, "lane": "infra", "tool": "nmap", "target": target, "inputs": {}}]}
+    doc = {"engagement": "lab-001", "sha256": "b" * 64, "candidates": [{"rank": 1, "lane": "scout", "tool": "nmap", "target": target, "inputs": {}}]}
     monkeypatch.setattr(batch.plan, "check", lambda d, pub: [])
     monkeypatch.setattr(batch.plan, "against_chain", lambda d: {"problems": []})
     monkeypatch.setattr(batch.audit, "halted", lambda engagement: False)

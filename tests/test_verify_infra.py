@@ -368,8 +368,6 @@ ANSWERED = {2: {"three matches": ("reproduced", 3, infra.REPRODUCED), "three els
                 "one of three": ("inconclusive", 1, infra.SOME), "a failed call": ("inconclusive", None, infra.FAILED), "two calls": ("inconclusive", None, infra.COUNT),
                 "no records": ("inconclusive", None, infra.SHAPE), "two summaries": ("inconclusive", None, infra.SUMMARIES),
                 "another severity": ("inconclusive", None, infra.SEVERITY), "no template": ("inconclusive", None, infra.UNJUDGED)}}
-# The second changed what the lane hands the judge (tests/test_findings_infra.py), and none of its own answers.
-ANSWERED[2] = ANSWERED[1]
 
 
 def test_the_judges_answers_are_the_ones_its_number_stands_for():

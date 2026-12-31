@@ -199,7 +199,9 @@ def test_an_unsigned_zone_proof_never_opens_exploit_or_capture(tmp_path, monkeyp
                 assert decision.allow, (cls, decision.reasons)
             else:
                 assert not decision.allow, cls
-                assert decision.reasons == [
+                # A capture records its whole segment, so the segment wants a proof of its own as well, and its refusal comes first.
+                segment = [f'"tshark" would record a whole capture segment holding {target}, and no entry of the scope\'s targets that holds the segment has its own owner proof']
+                assert decision.reasons == (segment if cls == "capture" else []) + [
                     f'letter mode needs proof from the owner of "{target}": the owner\'s proof for "{target}" is unsigned, which opens recon and scan only; this call is {cls} class'
                 ], decision.reasons
 

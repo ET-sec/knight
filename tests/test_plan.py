@@ -4088,6 +4088,7 @@ def test_knight_plan_emulate_dry_run_plans_the_actor_and_check_and_estimate_refu
 def test_two_steps_on_one_host_print_two_lines_that_name_their_tests(home, tmp_path, keys, monkeypatch):
     from types import SimpleNamespace
 
+    import pairfix
     from knight import batch, profile
 
     two = {"actor": {"id": "two-steps", "sha256": "0" * 64, "steps": [
@@ -4146,6 +4147,7 @@ def test_two_steps_on_one_host_print_two_lines_that_name_their_tests(home, tmp_p
     # could never cover it.
     reads = dict(call, tool="caldera-import", inputs={"scheme": "https", "port": 8443})
     bare["items"][0] = {**bare["items"][0], "tool": "caldera-import"}
+    bare["signature"] = pairfix.pair_signed("batch", batch.canonical_bytes(bare), keys[0])
     assert batch.expand(bare, reads, ref, bare["signed_by"], keys[1], scope.verify(path, keys[1]))["args_sha256"] == bound
 
 

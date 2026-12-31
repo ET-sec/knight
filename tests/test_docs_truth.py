@@ -4320,6 +4320,7 @@ INFRA_THREATS = {
          "each runs only on its own signed approval at every level, whatever effects the scope names"),
         ("Built and tested",),
         {"tests/test_nuclei_folder.py": ("test_the_wrapper_refuses_any_other_flag_or_value",
+                                         "test_a_template_that_would_follow_a_redirect_anywhere_is_held_to_the_targets_own_host",
                                          "test_the_screen_is_a_go_program_on_nucleis_yaml_reader_whose_tests_the_go_job_runs")}),
     ("Spoofing", "A detect template names a product that is not there"): (
         ("send only the agent table's rows that name a platform or read its version",
