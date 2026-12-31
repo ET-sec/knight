@@ -16,7 +16,7 @@
 # each module row is its knight-shard seconds, the first module's less that job's install. A module that moved keeps the
 # seconds it took in the job that ran it: the agents, the crash points and ZAP's API scan came from lab, and ZAP's
 # callback scan from lab-2, to lab-4. The agents went on to lab-6. That scan, the guard's live counts from lab-2 and the staging smuggle and cache tests
-# from lab-5 then went to lab-6, and the callback server's live tests from lab-3 to lab-5. The one row
+# from lab-5 then went to lab-6 and from there to lab-7, and the callback server's live tests from lab-3 to lab-5. The one row
 # that is part projection says so above it, in lab-3.
 #
 # install_seconds is the same in every job, since every job installs every tool: 630.32 s, the average of the ten jobs of
@@ -146,6 +146,13 @@ install_seconds = 630.32
 # A projection, three short calls and one lab up; the first run in this job gives the number.
 "tests/live/test_nuclei_live.py" = 60.0
 "tests/live/test_zap_oast_live.py" = 236.706
-"tests/live/test_smuggle_cache_live.py" = 476.722
 # A projection: a crawl of up to 50 pages, the mapper's image build and one map. The first run's measured number replaces it.
 "tests/live/test_api_map_live.py" = 150.0
+
+# The seventh lab job. Its set-up is a projection, lab-6's own, replaced with the measured number after its first run.
+[lab-7]
+setup_seconds = 65
+install_seconds = 630.32
+
+[lab-7.modules]
+"tests/live/test_smuggle_cache_live.py" = 476.722

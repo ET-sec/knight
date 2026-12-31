@@ -46,7 +46,7 @@ Each raw report is written to the test's own temporary folder, reports/, so a ru
 fixtures tests/fixtures/smugglex/lab.json and tests/fixtures/wcvs/lab.json are recorded from.
 
 Opt in with KNIGHT_LAB_TESTS=1; the capture test also needs KNIGHT_WITNESS_PCAP, which each of CI's lab jobs records
-(this module runs in lab-6, and ran in lab-5 until that job came).
+(this module runs in lab-7, and ran in lab-5 and then in lab-6 until those jobs came).
 """
 
 from __future__ import annotations

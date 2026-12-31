@@ -608,7 +608,7 @@ facts:
     format: word
     source: {count: required_ci_jobs}
     untagged:
-      - '\b(two|three|four|five|six|seven|eight|nine|ten) (?:required |CI )*(?:checks|CI jobs)\b'
+      - '\b(two|three|four|five|six|seven|eight|nine|ten|eleven) (?:required |CI )*(?:checks|CI jobs)\b'
       - '\b(two|three|four|five|six|seven|eight|nine|ten) green continuous integration'
       - '\bAll (two|three|four|five|six|seven|eight|nine|ten) are required checks'
 
