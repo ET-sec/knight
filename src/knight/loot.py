@@ -45,6 +45,7 @@ the store.
 from __future__ import annotations
 
 import bisect
+import contextlib
 import copy
 import hashlib
 import hmac
@@ -319,9 +320,20 @@ def _authorization(text: str) -> Found:
     return out
 
 
-# The shapes the scrub learned after records had been written without them, and the ones this thread's scrub leaves out (scrub_again).
+# The shapes the scrub learned after records had been written without them, and the ones this thread's search leaves out (as_before).
 LEARNED_LATER = frozenset({"github_app_token"})
 _NOT_ASKED: ContextVar[frozenset[str]] = ContextVar("loot_shapes_not_asked", default=frozenset())
+
+
+@contextlib.contextmanager
+def as_before() -> Iterator[None]:
+    """The search for secrets less the shapes of LEARNED_LATER, for a reader that holds an older record to what Knight wrote of it
+    then. What is written is never searched so."""
+    before = _NOT_ASKED.set(LEARNED_LATER)
+    try:
+        yield
+    finally:
+        _NOT_ASKED.reset(before)
 
 
 def _finds(kind: str, pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
@@ -1186,11 +1198,8 @@ def scrub_again(engagement: str, run_id: str, tool: str, rows: list[dict[str, An
     judged on hold the path as the record has it, so a shape that now blanked part of an older record's path would part the finding
     from its verdict, and one verdict on a finding nobody lists refuses the whole engagement. A record written since the
     shape is known holds no value of it: the write moved it."""
-    before = _NOT_ASKED.set(LEARNED_LATER)
-    try:
+    with as_before():
         return scrub(engagement, run_id, tool, rows, fields)
-    finally:
-        _NOT_ASKED.reset(before)
 
 
 def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], fields: Mapping[str, int], scope: Callable[[Mapping[str, Any]], object] | None = None, unsealed: set[str] | None = None) -> tuple[list[dict[str, Any]], int]:
