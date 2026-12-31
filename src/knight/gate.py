@@ -258,7 +258,7 @@ def _decoy_words(call: dict[str, Any], verified_scope: dict[str, Any]) -> list[s
     The fields are the ones the gate's stop_lane reads: the target, by address or range when it is an IP address and
     by spelling otherwise; outside the OSINT lane the resolved address, and the IPv4 address an IPv6 target or
     resolved address carries (the ones with_carried hands the gate); in the OSINT lane the subject, by spelling for a
-    domain or hostname, and the destination address. Each of those is matched through authorize._tripwire with the
+    domain or hostname, a hostname below an entry too, and the destination address. Each of those is matched through authorize._tripwire with the
     scope's resolved map, as the screen matches an answer. An ip_range subject is matched outside it, by its overlap
     with each address or range entry of flagged_decoys, as the gate's net.cidr_intersects reads them (_range_of). A bucket is
     matched by its bare name, against osint.decoy_buckets and flagged_decoys.
@@ -314,7 +314,9 @@ def _decoy_words(call: dict[str, Any], verified_scope: dict[str, Any]) -> list[s
             if found:
                 words.append(found)
         return sorted(words)
-    if isinstance(subject, str) and kind in ("domain", "hostname") and named(subject):
+    # A host name below an entry is held as the entry is, by whole labels (gate.rego osint_subject_in).
+    below = kind == "hostname" and isinstance(subject, str) and any(isinstance(e, str) and _spelled(subject).endswith("." + _spelled(e)) for e in entries)
+    if isinstance(subject, str) and kind in ("domain", "hostname") and (below or named(subject)):
         words.append(f"subject {_quoted(subject)} is flagged as a decoy in the scope, so the OSINT lane stops")
     if isinstance(subject, str) and kind == "bucket":
         # Its own list and the common one, by the bare name, as the gate reads them (gate.rego osint_bucket).

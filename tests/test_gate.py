@@ -637,6 +637,11 @@ def decoy_scope(decoys=(DECOY,), excluded=(), resolved=None):
      [f'resolved address "{NAT64}" of "{HOST}" may carry the IPv4 address "10.20.0.40", which is flagged as a decoy, lane stops']),
     ({"lane": "osint", "tool": "crtsh", "subject_kind": "hostname", "subject": "Decoy.Example.Test"}, decoy_scope(["decoy.example.test."]),
      ['subject "Decoy.Example.Test" is flagged as a decoy in the scope, so the OSINT lane stops']),
+    # A host name below a decoy, at any depth and in any spelling the gate folds.
+    ({"lane": "osint", "tool": "crtsh", "subject_kind": "hostname", "subject": "a.b.decoy.example.test"}, decoy_scope(["decoy.example.test"]),
+     ['subject "a.b.decoy.example.test" is flagged as a decoy in the scope, so the OSINT lane stops']),
+    ({"lane": "osint", "tool": "crtsh", "subject_kind": "hostname", "subject": "WWW.Decoy.Example.Test."}, decoy_scope(["DECOY.example.test."]),
+     ['subject "WWW.Decoy.Example.Test." is flagged as a decoy in the scope, so the OSINT lane stops']),
     ({"lane": "osint", "tool": "rdap", "subject_kind": "ip_range", "subject": "203.0.113.64/28"}, decoy_scope(),
      ['subject "203.0.113.64/28" is flagged as a decoy in the scope, so the OSINT lane stops']),
     ({"lane": "osint", "tool": "crtsh", "subject_kind": "domain", "subject": "example.test", "destination": "crt.example.test",
@@ -704,6 +709,10 @@ def test_a_decoy_call_stops_its_lane_with_the_gate_down_for_every_question(monke
     # matched them by a spelling with every trailing dot dropped.
     (dict(CALL, target=DECOY + ".."), decoy_scope()),
     ({"lane": "osint", "tool": "crtsh", "subject_kind": "hostname", "subject": "decoy.example.test.."}, decoy_scope(["decoy.example.test"])),
+    # A name beside a decoy or above it is none, nor is a domain listed by itself below one: whole labels, and host names alone.
+    ({"lane": "osint", "tool": "crtsh", "subject_kind": "hostname", "subject": "notdecoy.example.test"}, decoy_scope(["decoy.example.test"])),
+    ({"lane": "osint", "tool": "crtsh", "subject_kind": "hostname", "subject": "example.test"}, decoy_scope(["decoy.example.test"])),
+    ({"lane": "osint", "tool": "crtsh", "subject_kind": "domain", "subject": "www.decoy.example.test"}, decoy_scope(["decoy.example.test"])),
 ])
 def test_a_call_that_is_no_decoy_keeps_todays_no_answer_refusal(monkeypatch, call, scope, healthy):
     # A control: no decoy, an excluded address that is no decoy, and a scope with no decoy text: refused as today, no
