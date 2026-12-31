@@ -40,10 +40,14 @@ not installed, and one test leaves no scanner at all. Each lookup calls private_
 as the hooks do, where set -e stops nothing, and exits with its status.
 """
 
+import base64
+import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -1341,3 +1345,51 @@ def test_commit_msg_blocks_when_the_message_scanner_prints_an_error_but_exits_ze
     result = subprocess.run(["git", "commit", "-q", "-m", "change"], cwd=repo.linked, env=repo.env, capture_output=True, text=True, check=False)
     assert result.returncode != 0, result.stdout + result.stderr
     assert "the secret scanner failed" in result.stdout + result.stderr
+
+
+# --- both forms of a GitHub App installation token -----------------------------------------------------------------------
+
+
+def made_up_tokens() -> tuple[str, str]:
+    """An installation token in GitHub's short form and one in its longer form, each put together here from parts that open nothing, so
+    no line of this file holds one."""
+    start = "gh" + "s_"
+    head, body = (base64.urlsafe_b64encode(json.dumps(part).encode()).decode().rstrip("=")
+                  for part in ({"alg": "none", "typ": "JWT"}, {"made": "up", "for": "a test of the secret scan", "fill": "x1Y2" * 60}))
+    return start + "aB3dE6gH9" * 4, f"{start}1234567_{head}.{body}." + "Zz09_-" * 14
+
+
+# What the rule must pass: a long word with two dots, a JSON Web Token alone, the short form, which the stock rule finds, the start
+# with one dot after it, and a sentence that names the start.
+def not_the_longer_form() -> list[str]:
+    short, longer = made_up_tokens()
+    word = "aVeryLongWordOfNoMeaning" * 2
+    return [f"{word}.{word}.{word}", longer.split("_", 2)[2], short, longer.rsplit(".", 1)[0], f"a token begins with {short[:4]} and ends."]
+
+
+def test_the_secret_scan_has_a_rule_for_the_longer_form_of_a_github_app_token():
+    """Failed before: no rule of the file named the form, and the installed scanner passed one by. The pattern is read from the file, so
+    this holds it where no gitleaks is installed, as in the CI job that runs this suite."""
+    [rule] = [r for r in tomllib.loads((REPO / ".gitleaks.toml").read_text(encoding="utf-8"))["rules"] if r["id"] == "github-app-token-stateless"]
+    _short, longer = made_up_tokens()
+    found = re.compile(rule["regex"])
+    assert len(longer) > 400 and longer.count(".") == 2
+    for text in (longer, f'token = "{longer}"', f"Authorization: Bearer {longer}\n"):
+        assert found.search(text) and found.search(text)[0] == longer, text[:40]
+    assert not [text[:40] for text in not_the_longer_form() if found.search(text)]
+    assert "allowlist" not in rule and "allowlists" not in rule and rule["keywords"] == [longer[:4]]
+
+
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks not installed")
+def test_the_installed_scanner_finds_both_forms_of_a_github_app_token_and_no_long_word(tmp_path):
+    def rules_that_find(text: str) -> list[str]:
+        report = tmp_path / "found.json"
+        subprocess.run(["gitleaks", "stdin", "--no-banner", "--redact", "--config", str(REPO / ".gitleaks.toml"), "--report-path", str(report), "--exit-code", "0"],
+                       input=f"token = {text}\n", text=True, cwd=tmp_path, check=True, capture_output=True)
+        return sorted({found["RuleID"] for found in json.loads(report.read_text(encoding="utf-8"))})
+
+    short, longer = made_up_tokens()
+    assert "github-app-token" in rules_that_find(short)
+    # Failed before: the scanner passed the longer form by.
+    assert "github-app-token-stateless" in rules_that_find(longer)
+    assert not [text[:40] for text in not_the_longer_form() if "github-app-token-stateless" in rules_that_find(text)]
