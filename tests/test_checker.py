@@ -2496,12 +2496,12 @@ def test_the_goldens_cover_six_renderers_and_the_checker_reads_each_as_knight_do
     # reports moved to /12, and 32 with the /11 demo pair; reports moved to /13, and 34 with the /12 demo pair;
     # reports moved to /15, and 36 with the /13 demo pair; reports moved to /16, and 38 with the /15 demo pair; reports moved to /17, and
     # 40 with M7's lab pair, and 42 with the /16 demo pair; reports moved to /18, and 44 with the /17 demo pair, and 46
-    # with M6's lab pair).
-    assert len(GOLDENS) == 46
+    # with M6's lab pair; reports moved to /19, and 48 with the /18 demo pair).
+    assert len(GOLDENS) == 48
     seen = {}
     for path in GOLDENS:
         seen.setdefault(_agrees_with_knight(path.read_bytes()), []).append(path.name)
-    # The repository holds a golden for these fifteen renderers and none for knight.report/2, /7 or /14; the next test renders
+    # The repository holds a golden for these sixteen renderers and none for knight.report/2, /7 or /14; the next test renders
     # every one.
     assert sorted(seen) == ["knight.report/1", "knight.report/10", "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/15", "knight.report/16", "knight.report/17", "knight.report/18", "knight.report/19", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6", "knight.report/8", "knight.report/9"], seen
 

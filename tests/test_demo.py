@@ -2195,3 +2195,21 @@ def test_the_demo_renders_at_knight_report_17_to_the_words_it_had_before_version
         kept = (GOLDENS / f"golden-demo-17-{tier}.md").read_bytes()
         assert b"Renderer\\: `knight.report/17`" in kept, tier
         assert raw.read_bytes() == kept, f"the {tier} tier knight.report/17 renders differs from the kept pair"
+
+
+# The same again for /18: the pair is the demo's own golden from before the first tree that held version 19's renderer,
+# with each hash changed as the re-record of the newest pair changed it; scripts/make_demo.py never writes it.
+def test_the_demo_renders_at_knight_report_18_to_the_words_it_had_before_version_19(home, tmp_path):  # noqa: F811 - a fixture
+    from test_report import render_sign_lint
+
+    demo_build.install(DEMO, home)
+    private, pub = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, pub)
+    path = tmp_path / "scope.yaml"
+    shutil.copyfile(DEMO / "scope.yaml", path)
+    scope.sign(path, private)
+    made = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=DEMO / "notes.yaml", renderer="knight.report/18")
+    for tier, raw in zip(("full", "sanitized"), made, strict=True):
+        kept = (GOLDENS / f"golden-demo-18-{tier}.md").read_bytes()
+        assert b"Renderer\\: `knight.report/18`" in kept, tier
+        assert raw.read_bytes() == kept, f"the {tier} tier knight.report/18 renders differs from the kept pair"
