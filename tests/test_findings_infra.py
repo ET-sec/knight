@@ -99,6 +99,15 @@ def test_the_schema_holds_a_match_of_a_web_address_and_one_of_a_service_each_to_
         assert wrong(talk, **change), change
 
 
+def test_every_check_of_a_service_makes_a_finding_that_validates() -> None:
+    """The whole set, not one of it: each is a kind of match a person can meet."""
+    nuclei("n1", recorded("detect-grafana"))
+    source, call = only()["sources"][0], {"engagement": ENGAGEMENT, "lane": "infra", "tool": "nuclei", "profile": "services", "target": TARGET}
+    names = parse.NUCLEI_TEMPLATES["services"]
+    wrong = {name: said for name in names if (said := findings.problems(findings.candidate_infra(ENGAGEMENT, call, name, source, {"scheme": "tcp", "port": 21})))}
+    assert wrong == {} and len(names) > 200
+
+
 @pytest.mark.parametrize("name", RECORDED)
 def test_a_recorded_match_becomes_one_candidate_that_validates_and_that_the_judge_can_name(name: str) -> None:
     profile, template = RECORDED[name]

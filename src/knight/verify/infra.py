@@ -43,6 +43,7 @@ too, since the reader compares each: a word mended under an unmoved hash would r
 from __future__ import annotations
 
 import functools
+import hashlib
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -50,7 +51,7 @@ from typing import Any, NamedTuple
 
 import yaml
 
-from knight import nuclei_list, parse
+from knight import nuclei_list, nuclei_rows, parse
 from knight.verify import VerifyError, web
 
 TABLE_PATH = web.TABLE_PATH
@@ -155,10 +156,11 @@ def table() -> Table:
     body = load(web._root())["verification"]
     rows: dict[str, Any] = body["infra"]
     # ANSWERS and DROPS decide a drop as much as a row does, so a verdict's hash covers them too.
-    # So do the templates of those sets, each template's severity, the words and the judge's number.
+    # So do the templates of those sets, each template's severity, the words and the judge's number. The list goes in whole as well: how many
+    # requests a template sends and at which ports decide whether a fresh run was whole, so a verdict by another list is one of another table.
     held = {"version": body.get("version"), "infra": rows, "answers": sorted(ANSWERS), "drops": list(DROPS),
             "droppable": sorted(t for name in DROPS for t in parse.NUCLEI_TEMPLATES[name]), "severities": {t: said[0] for t, said in sorted(parse.NUCLEI_CLAIMS.items())},
-            "reasons": list(REASONS), "judge": JUDGE}
+            "reasons": list(REASONS), "judge": JUDGE, "list": hashlib.sha256(nuclei_rows.ROWS.encode()).hexdigest()}
     return Table(web.table_sha256({"verification": held}), rows)
 
 

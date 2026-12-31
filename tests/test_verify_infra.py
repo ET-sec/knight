@@ -11,6 +11,7 @@ part of the table.
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib
 import inspect
 import pkgutil
@@ -20,7 +21,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from knight import nuclei_list, parse, tools, verify
+from knight import nuclei_list, nuclei_rows, parse, tools, verify
 from knight.verify import VerifyError, infra, web
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -161,7 +162,8 @@ def test_the_verdict_hashes_the_criteria():
     want = web.table_sha256({"verification": {"version": yaml.safe_load((ROOT / web.TABLE_PATH).read_text())["verification"]["version"],
                                               "infra": infra.table().rows, "answers": sorted(infra.ANSWERS), "drops": list(infra.DROPS),
                                               "droppable": sorted(parse.NUCLEI_TEMPLATES["detect"]), "severities": {t: said[0] for t, said in sorted(parse.NUCLEI_CLAIMS.items())},
-                                              "reasons": list(infra.REASONS), "judge": infra.JUDGE}})
+                                              "reasons": list(infra.REASONS), "judge": infra.JUDGE,
+                                              "list": hashlib.sha256(nuclei_rows.ROWS.encode()).hexdigest()}})
     assert infra.judge(finding(), [[match()]] * 3).criteria_sha256 == infra.table().sha256 == want
 
 
@@ -333,6 +335,23 @@ def test_an_older_record_says_its_answers_by_template_and_reads_the_same():
         assert infra.not_plain(count, "detect", records) is None
     # A record that names its statuses is read by them alone.
     assert infra.not_plain({**count, "answers": {"404": 9}}, "detect", [answered(said)]) == infra.NotPlain({}, 0, 9, False)
+
+
+def test_the_table_hash_covers_how_many_requests_a_template_sends_and_its_ports(monkeypatch):
+    """Failed before: a list update that changed one template's count of requests, no id and no severity, left the hash as it was. An honest older drop
+    was then judged again by the new list, read as forged, and stopped every reader of the engagement's findings."""
+    before, rows = infra.table().sha256, nuclei_rows.ROWS.splitlines()
+    web_row = next(n for n, line in enumerate(rows) if line.startswith("detect\t") and line.split("\t")[7].isdigit())
+    service_row = next(n for n, line in enumerate(rows) if line.startswith("services\t") and line.split("\t")[-1].isdigit())
+    for row, cell in ((web_row, 7), (service_row, -1)):
+        cells = rows[row].split("\t")
+        cells[cell] = str(int(cells[cell]) + 1)
+        with monkeypatch.context() as patch:
+            patch.setattr(nuclei_rows, "ROWS", "\n".join([*rows[:row], "\t".join(cells), *rows[row + 1:]]) + "\n")
+            infra.table.cache_clear()
+            assert infra.table().sha256 != before, cells
+        infra.table.cache_clear()
+    assert infra.table().sha256 == before
 
 
 def test_the_table_hash_covers_every_reason_the_judge_gives_and_its_own_number(monkeypatch):
