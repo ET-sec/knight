@@ -513,7 +513,8 @@ def test_a_path_reaches_the_target_byte_for_byte_as_ffuf_sends_it(guess, site, f
     listed(*ODD_WORDS)
     code, document, said = run(guess, capsys, server.port, list="mine", raw=raw)
     assert (code, said) == (0, "") and ("-raw" in ran()["argv"]) is (raw == "on")
-    assert [path for path in paths(server) if path in asked] == asked
+    # The folder is answered like a missing name here, so the last check asks again for the first page there was, spelled as ffuf sent it.
+    assert [path for path in paths(server) if path in asked] == [*asked, asked[0]]
     # The document names the word as the list writes it, and the parser reads that.
     assert [(found["word"], found["url"].rpartition("/")[2]) for found in document["found"]] == [("{id}", "{id}"), ("admin", "admin")]
     assert document["cut"] == 0 and len(parse.ffuf_guess_v1(json.dumps(document).encode())) == 2
@@ -1120,9 +1121,35 @@ def test_every_request_keeps_the_scopes_rate_ffufs_and_the_wrappers_alike(guess,
     listed("admin", "b", "c", "d")
     ffuf()
     server = site(pages(admin=(200, {}, b"yes")))
-    code, _, _ = run(guess, capsys, server.port, list="mine", rate="20")
+    code, document, _ = run(guess, capsys, server.port, list="mine", rate="20")
     times = [at for at, *_ in server.seen]
-    assert code == 0 and len(times) == 12 and times[-1] - times[0] >= 11 / 20 - 0.03
+    # The thirteenth is the found page, asked again by the last check: held to the rate and counted as every other.
+    assert paths(server).count("/admin") == 2 and document["requests_sent"] == 13
+    assert code == 0 and len(times) == 13 and times[-1] - times[0] >= 12 / 20 - 0.03
+
+
+def test_a_check_sends_four_requests_at_most_and_the_most_a_call_may_send_counts_them(guess, site):
+    # The dearest check: the first found page is gone, the second still opens, one missing name gets no answer and the next one does.
+    silent = iter([None])
+
+    def answer(path):
+        return (200, {}, b"yes") if path == "/there" else (404, {}, b"") if path == "/gone" else next(silent, (404, {}, b""))
+    server = site(answer)
+    client = client_for(guess, server)
+    proxy = guess.Proxy(client.call, client, guess.Kind(404, "status", None), {"gone", "there"}, [])
+    proxy.witnesses = [("/gone", "gone", True), ("/there", "there", True)]
+    try:
+        assert proxy.same_as_before() is True
+        assert client.sent == len(server.seen) == 4 and proxy.witnesses == [("/there", "there", True)]
+        # A client that has none left sends nothing more, for a found page either.
+        client.limit = client.sent
+        assert proxy.same_as_before() is False and len(server.seen) == 4
+    finally:
+        proxy._listener.close()
+    # Fifty words more are fifty requests, five asked again and one check of four.
+    call = guess.parse_flags(flags())
+    words = [f"w{n}" for n in range(2 * guess.CHECK_EVERY)]
+    assert guess.requests_at_most(call, words) - guess.requests_at_most(call, words[:guess.CHECK_EVERY]) == guess.CHECK_EVERY + 5 + 4
 
 
 def test_the_client_measures_a_body_as_ffuf_does(guess, site):
