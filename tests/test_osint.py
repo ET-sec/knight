@@ -4420,7 +4420,10 @@ def test_the_docs_say_what_the_code_does():
     lane = (ROOT / "docs" / "tools" / "osint.md").read_text()
     assert "void lookups" not in design.replace("does not count void lookups", "")
     assert "casefolded and whitespace collapsed" in design and "casefolded and whitespace collapsed" in lane
-    assert "Google" not in lane and "the com and net, org, Google" not in design
+    # The registries are told by what they run. The page names Google where a program asks its storage or its resolver.
+    [registries] = [line for line in lane.splitlines() if line.startswith("| `rdap` |")]
+    assert "the registries for com and net, org, two registries that run many" in registries and "Google" not in registries
+    assert "Google and Identity Digital registries" not in lane and "the com and net, org, Google" not in design
 
 
 # --- more of the same
