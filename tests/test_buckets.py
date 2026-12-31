@@ -98,9 +98,13 @@ def test_a_store_that_sends_the_caller_on_never_reads_as_closed_nor_as_open(aske
 
 def test_a_bucket_at_google_with_no_list_of_its_own_is_no_wrong_region():
     """Failed before: Google answers the question for the list of such a bucket with a 400, and the look at the files was thrown away."""
-    verdict = buckets.judged(envs((HEAD, 200), (ACL, 400)), GOOGLE)
+    said = b"<Error><Code>InvalidArgument</Code><Message>Cannot get legacy ACLs for a bucket that has uniform bucket-level access.</Message></Error>"
+    verdict = buckets.judged(envs((HEAD, 200), (ACL, 400), body=said), GOOGLE)
     assert verdict == {"exists": "yes", "listing": "yes", "permissions": "no", "elsewhere": "no"} and buckets.short(verdict, GOOGLE) is None
     assert buckets.judged(envs((HEAD, 400)), GOOGLE)["elsewhere"] == "yes"
+    # Any other 400 says nothing of the bucket. Failed before its fix: it read as a list a stranger cannot read.
+    assert buckets.judged(envs((HEAD, 200), (ACL, 400), body=b"<Error><Code>InvalidArgument</Code></Error>"), GOOGLE)["elsewhere"] == "yes"
+    assert buckets.judged(envs((HEAD, 200), (ACL, 400), body=said), AMAZON)["elsewhere"] == "yes"
 
 
 def parsed(subject, listed, value=0, head=403, line=None, **odd):

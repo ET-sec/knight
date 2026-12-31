@@ -148,7 +148,8 @@ dnsx is ProjectDiscovery's program for looking up host names: is the name there 
 
 - One name a call. A list of names is one call for each.
 - Addresses and aliases alone. dnsx can ask for mail, text and other records; Knight does not let it yet.
-- Whether a catch-all stands above the name or below it is not told apart: that takes a question about a name beside it, which could be somebody else's.
+- Whether a catch-all stands above the name or below it is not told apart: that takes a question about a name beside it, which could be somebody else's. So a name server that makes up an answer for one label and not for two reads as a name that is there.
+- Where the name has an alias for everything below it (a `DNAME` record), the resolver asks for the made up name at the place that alias leads to, so that place's servers hear a made up name.
 - It files no finding, a dead alias included.
 - No run of Knight's has asked a real resolver through it. The live test runs the real program against a stand-in on Knight's own lab network.
 
