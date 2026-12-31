@@ -155,18 +155,18 @@ def test_load_weights_reads_the_table_of_the_named_rule_set(monkeypatch, tmp_pat
         plan.load_weights(only)
     with pytest.raises(plan.PlanError, match=r'^weights have no \[rules\."stand-in-1"\.planner\] table$'):
         plan.load_weights(ROOT / "config" / "knight.toml", STAND_IN)
-    with pytest.raises(plan.PlanError, match=r"^no rule set 'scout-9' is registered; this version holds actor-1, ai-1, ai-2, emulate-1, infra-1, infra-2, mcp-1, re-1, re-2, stand-in-1, verify-ai-1, web-1, web-2, web-3$"):
+    with pytest.raises(plan.PlanError, match=r"^no rule set 'scout-9' is registered; this version holds actor-1, ai-1, ai-2, emulate-1, infra-1, infra-2, all-1, mcp-1, re-1, re-2, stand-in-1, verify-ai-1, web-1, web-2, web-3$"):
         plan.load_weights(path, "scout-9")
 
 
 @pytest.mark.parametrize(
     ("table", "expected"),
     [
-        ('[rules."scout-9".planner]\nunreached_hops = 2\n', "[rules.\"scout-9\"] names a rule set this version does not hold; it holds actor-1, ai-1, ai-2, emulate-1, infra-1, infra-2, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3"),
-        ('[rules."Web-1".planner]\nunreached_hops = 2\n', "[rules.\"Web-1\"] names a rule set this version does not hold; it holds actor-1, ai-1, ai-2, emulate-1, infra-1, infra-2, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3"),
+        ('[rules."scout-9".planner]\nunreached_hops = 2\n', "[rules.\"scout-9\"] names a rule set this version does not hold; it holds actor-1, ai-1, ai-2, emulate-1, infra-1, infra-2, all-1, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3"),
+        ('[rules."Web-1".planner]\nunreached_hops = 2\n', "[rules.\"Web-1\"] names a rule set this version does not hold; it holds actor-1, ai-1, ai-2, emulate-1, infra-1, infra-2, all-1, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3"),
         ('[rules."web-1".planner]\nunreached_hops = 2\n', "web-1 reads its weights from [planner], so a [rules.\"web-1\"] table is refused"),
         ('rules = "web-1"\n', "[rules] must be a table of rule set tables"),
-        ('[rules]\nweb-9 = 1\n', "[rules.\"web-9\"] names a rule set this version does not hold; it holds actor-1, ai-1, ai-2, emulate-1, infra-1, infra-2, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3"),
+        ('[rules]\nweb-9 = 1\n', "[rules.\"web-9\"] names a rule set this version does not hold; it holds actor-1, ai-1, ai-2, emulate-1, infra-1, infra-2, all-1, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3"),
     ],
 )
 def test_a_table_for_an_unknown_rule_set_is_refused(tmp_path, table, expected):
@@ -198,10 +198,10 @@ def test_an_unknown_key_inside_a_sets_table_is_refused(monkeypatch, tmp_path, ol
 def test_the_shipped_weights_file_hashes_as_before():
     assert plan._hash(plan.load_weights()) == SHIPPED_WEIGHTS_SHA256
     assert frozen()["inputs"]["weights_sha256"] == SHIPPED_WEIGHTS_SHA256
-    # The shipped file holds a table for each of ai-1, ai-2, mcp-1, re-1, re-2, web-2 and web-3 and infra-1 and an empty one for
+    # The shipped file holds a table for each of ai-1, ai-2, all-1, mcp-1, re-1, re-2, web-2 and web-3 and infra-1 and an empty one for
     # verify-ai-1, emulate-1
     # and actor-1, and web-1's weights are [planner] as before.
-    assert set(tomllib.loads(SHIPPED)["rules"]) == {"ai-1", "ai-2", "mcp-1", "re-1", "re-2", "infra-1", "infra-2", "verify-ai-1", "emulate-1", "actor-1", "web-2", "web-3"}
+    assert set(tomllib.loads(SHIPPED)["rules"]) == {"ai-1", "ai-2", "all-1", "mcp-1", "re-1", "re-2", "infra-1", "infra-2", "verify-ai-1", "emulate-1", "actor-1", "web-2", "web-3"}
 
 
 def test_web_1_carries_its_weight_keys_and_its_validator():
@@ -209,5 +209,5 @@ def test_web_1_carries_its_weight_keys_and_its_validator():
     assert web.weight_keys == {"exploration_weight", "unreached_hops", "recon_likelihood", "recon_confidence", "tiers", "cost"}
     shipped = plan.load_weights()
     assert web.weights(copy.deepcopy(shipped)) == shipped == plan.validate_weights({"planner": shipped}, "web-1")
-    with pytest.raises(plan.PlanError, match=r"^no rule set 'scout-9' is registered; this version holds actor-1, ai-1, ai-2, emulate-1, infra-1, infra-2, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3$"):
+    with pytest.raises(plan.PlanError, match=r"^no rule set 'scout-9' is registered; this version holds actor-1, ai-1, ai-2, emulate-1, infra-1, infra-2, all-1, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3$"):
         plan.validate_weights({"planner": shipped}, "scout-9")

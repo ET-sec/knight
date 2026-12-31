@@ -137,12 +137,13 @@ install_seconds = 780.0
 # The seventh lab job. Its set-up is a projection, lab-6's own, replaced with the measured number after its first run.
 [lab-7]
 setup_seconds = 65
-install_seconds = 280.0
+install_seconds = 425.0
 
 [lab-7.modules]
 "tests/live/test_smuggle_cache_live.py" = 480.739
 # A projection: two runs of nuclei's whole list and one lab up. On the first run they were stopped after 461 s, before their end.
 "tests/live/test_nuclei_live.py" = 560.0
+"tests/live/test_loop_all_1_live.py" = 341.2
 
 # The tools each live test file starts (tests/labimages.py): a job builds the ones its own files name and no other, and
 # scripts/check_repo.py check_lab_images holds the table to the job lists, to what the tests name in their code and to
@@ -210,6 +211,7 @@ install_seconds = 280.0
 "tests/live/test_smuggle_cache_live.py" = ["nmap", "smugglex", "web-cache-vulnerability-scanner"]
 "tests/live/test_nuclei_live.py" = ["nmap", "nuclei"]
 "tests/live/test_nmap_look_live.py" = ["naabu", "nmap"]
+"tests/live/test_loop_all_1_live.py" = ["naabu", "nmap", "nuclei", "scrapling", "zap"]
 
 # A tool a file's live tests name in their code though no image of it is started, with the reason.
 [not_started."tests/test_m3b_exit.py"]

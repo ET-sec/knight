@@ -482,13 +482,14 @@ def test_the_run_loops_live_tests_have_a_module_of_their_own():
     assert not [n for n in _lab_jobs(doc) if "tests/test_run.py" in _lab_modules(doc, n)]
 
 
-def test_the_three_modules_that_left_lab_run_in_lab_4():
+def test_the_three_modules_that_left_lab_run_in_lab_4_and_lab_6():
     # On run 51794078655 lab's live step used 2483 of its 2520 seconds, and lab-4's 1179. These three
-    # moved; what the pages tie to lab stays there. Failed before: they ran in lab.
+    # moved; what the pages tie to lab stays there. Failed before: they ran in lab. The agents' went on to lab-6, to leave
+    # room in lab-4 for one run of the campaign loop.
     doc = yaml.safe_load((REPO / CI).read_text())
-    for module in ("m5_agents", "crash_points", "zap_api"):
+    for module, job in (("m5_agents", "lab-6"), ("crash_points", "lab-4"), ("zap_api", "lab-4"), ("loop_all_1", "lab-4")):
         holding = [n for n in _lab_jobs(doc) if f"tests/live/test_{module}_live.py" in _lab_modules(doc, n)]
-        assert holding == ["lab-4"], (module, holding)
+        assert holding == [job], (module, holding)
     kept = {"tests/injection/test_m2_exit.py", "tests/live/test_witness_live.py", "tests/live/test_ipv6_live.py", "tests/live/test_joust_live.py"}
     assert kept <= set(_lab_modules(doc, "lab"))
 

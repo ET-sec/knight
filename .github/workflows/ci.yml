@@ -236,6 +236,7 @@ jobs:
           tests/injection/test_m2_exit.py
           tests/live/test_guard_counts_live.py
           tests/live/test_joust_live.py
+          tests/live/test_loop_all_1_live.py
           tests/live/test_m5_canary_exit.py
           tests/live/test_m5_proxy_exit.py
           tests/live/test_memory_record_live.py
@@ -310,6 +311,9 @@ jobs:
           tests/test_report_canary.py
           tests/test_rules_ai_mcp.py
           tests/test_rules_infra.py
+          tests/test_rules_all_1.py
+          tests/test_rules_listed.py
+          tests/test_rules_ports.py
           tests/test_rules_hashing.py
           tests/test_rules_rank_hook.py
           tests/test_rules_common_v2.py
@@ -2385,6 +2389,7 @@ jobs:
         run: >-
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/live/test_smuggle_cache_live.py
           tests/live/test_nuclei_live.py
+          tests/live/test_loop_all_1_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a

@@ -6035,7 +6035,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_cmd.add_argument("--estimate", metavar="PLAN", help="print what a recorded plan would cost before it runs: requests, wall time, bytes out, model use, approvals and budgets; runs nothing")
     plan_cmd.add_argument("--workers", type=int, help=f"with --estimate: the workers knight run --calls would use (default {dispatch.DEFAULT_WORKERS})")
     plan_cmd.add_argument("--per-target", type=int, help=f"with --estimate: the calls at once against one target knight run would allow (default {dispatch.DEFAULT_PER_TARGET})")
-    plan_cmd.add_argument("--rules", metavar="ID", help=f"the rule set to plan with (default {plan.RULES}); ai-1 and mcp-1 add the agent fingerprint probe and the ai or mcp lane's calls on what the signed scope lists, and plan with the advisor off; --check and --estimate read the set from the plan")
+    plan_cmd.add_argument("--rules", metavar="ID", help=f"the rule set to plan with (default {plan.RULES}); all-1 plans for a whole engagement, the jobs of every other set but verify-ai-1, re-1 and re-2, and eight more tools; ai-1 and mcp-1 add the agent fingerprint probe and the ai or mcp lane's calls on what the signed scope lists, and every set but web-1 plans with the advisor off; --check and --estimate read the set from the plan")
     plan_cmd.add_argument("--emulate", metavar="ACTOR", help="plan an adversary profile's steps with rule set emulate-1, or with --rules actor-1 "
                           "each step in its own lane, which a profile in format knight-actor/2 needs: the id of a file under actors/, "
                           "never a path; a step whose test the emulate image does not hold is listed unknown")
