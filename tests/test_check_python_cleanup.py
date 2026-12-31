@@ -226,6 +226,8 @@ def laid(tmp_path, monkeypatch, check_repo, line, before=""):
     # Failed before too: a name as a shell reads it, a name with a number, and the shells the list left out.
     ("RUN cp /bin/b\\ash /x", "/bin/bash"), ('RUN cp /bin/b"as"h /x', "/bin/bash"), ("RUN cp /bin/ba$E /x", "/bin/ba*"), ("RUN cp /bin/ba${E} /x", "/bin/ba*"),
     ("COPY ba[s]h /x", "ba[s]h"), ("ENV T=${X:-dash}", "dash"), ("COPY sh2 /x", "sh2"), ("RUN apt-get install -y ksh93u+m", "ksh93u+m"),
+    # Failed before: a package's architecture, release or version was read as the last part of a path.
+    ("RUN apt-get install -y zsh:amd64", "zsh:amd64"), ("RUN apt install bash/trixie", "bash/trixie"), ("RUN apk add --no-cache curl bash~5", "bash~5"),
     ("RUN apk add xonsh", "xonsh"), ("COPY elvish /x", "elvish"), ("COPY nu /x", "nu"), ("COPY pwsh /x", "pwsh"),
 ])
 def test_a_shell_laid_at_another_path_is_refused(tmp_path, monkeypatch, check_repo, line, word):
@@ -234,7 +236,7 @@ def test_a_shell_laid_at_another_path_is_refused(tmp_path, monkeypatch, check_re
 
 
 @pytest.mark.parametrize("line", [
-    "COPY entry.sh /opt/knight/entry.sh", "RUN rm -rf /var/lib/apt/lists/*", 'RUN --network=none ["/bin/sh", "-c", "echo built"]', "COPY dashboard fish.py bash.txt /x/",
+    "RUN apt-get install -y curl:amd64 dashboard/trixie && cp bash/entry.py /x", "COPY entry.sh /opt/knight/entry.sh", "RUN rm -rf /var/lib/apt/lists/*", 'RUN --network=none ["/bin/sh", "-c", "echo built"]', "COPY dashboard fish.py bash.txt /x/",
     "ENV PATH=/usr/bin:/bin", "ARG TARGETARCH", "ENV PATH=/a:$PATH", "COPY $X /y", "RUN echo x | sha256sum -c && rm -rf \"$std/x\"", "COPY numbers.txt ship-1.0 /x/",
     "# cp /bin/bash /x", "LABEL shell=bash",
 ])
