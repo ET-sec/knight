@@ -228,6 +228,7 @@ jobs:
           tests/live/test_nuclei_live.py
           tests/live/test_param_finder_live.py
           tests/live/test_pyrit_strategies_measure.py
+          tests/live/test_smuggle_cache_https_live.py
           tests/live/test_smuggle_cache_live.py
           tests/live/test_subfinder_live.py
           tests/live/test_tools_install_live.py
@@ -508,6 +509,7 @@ jobs:
           tests/test_smugglex.py
           tests/test_sqlmap.py
           tests/test_wcvs.py
+          tests/test_deception.py
           tests/test_upgrade.py
           tests/test_parse_stealth.py
           tests/test_stealth.py
@@ -2343,7 +2345,8 @@ jobs:
           for _ in $(seq 1 50); do sudo grep -q "listening on" "$dir/tcpdump.log" && break; sleep 0.2; done
           sudo grep "listening on" "$dir/tcpdump.log"
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
-      # The live module this job took: the staging lab's live test of smugglex and the Web Cache Vulnerability Scanner, from lab-6.
+      # The live modules of this job: the staging lab's live test of smugglex and the Web Cache Vulnerability Scanner, from lab-6,
+      # with its twin over https.
       - name: Live tests against the bundled lab, the staging smuggle and cache tests
         env:
           PYTHONPATH: src
@@ -2354,6 +2357,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: >-
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/live/test_smuggle_cache_live.py
+          tests/live/test_smuggle_cache_https_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a

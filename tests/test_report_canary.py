@@ -265,6 +265,11 @@ def test_the_full_tier_never_reads_hidden(made):
 # field names (answered, begin, empty, files, large, over, parent, pieces, question, same, unasked), the kind of the entry, and the call's own
 # words (unpack, re_pieces, rea_pieces_v1 and the run id re4). Measured from the canary's own output: with the 26 taken out the 814 and
 # their hash come back.
+# 726 to 739, what Knight's own cache deception check says beside the cache scanner's two scans: two field names of the record's note
+# (scan_run, signs), the word drawn for the run, six of the eight ways a made-up path ends (parse.DECEPTION_FORMS) and four of the seven
+# signs a kept answer fails by (parse.DECEPTION_SIGNS), the other field names and words being leaves already. And the title of a deception
+# finding is a sentence of its own now, in place of the one the ten other techniques share. With the thirteen taken out and
+# the old title put back the 726 and their hash come back.
 EXCUSED_COUNT = 840
 EXCUSED_SHA256 = "26037e500b4f10992968610207bbeaf849cc48862c2255f7bee84099b28a2570"
 

@@ -463,11 +463,13 @@ def test_staging_profile_removes_the_staging_services_when_the_body_fails_and_wh
     assert livelab.profile_services(lab.STAGING) == services
     removed = ("compose", "-p", lab.PROJECT, "-f", str(lab.compose_file()), "--profile", lab.STAGING,
                "rm", "--stop", "--force", *services)
-    for profiles in ({}, {"injection": True}):
+    # An https start brings tlsbad up beside the edge, and main's down line leaves its profile out too.
+    tlsbad = (*removed[:removed.index(lab.STAGING)], lab.HTTPS, "rm", "--stop", "--force", lab.TLSBAD_SERVICE)
+    for profiles in ({}, {"injection": True}, {"https": True}, {"https": False}):
         asked.clear()
         with pytest.raises(BodyFailed), livelab.staging_profile(**profiles):
             raise BodyFailed("forced in the middle of the test")
-        assert asked == [("up", {**profiles, "staging": True}), removed], profiles
+        assert asked == [("up", {**profiles, "staging": True}), removed, *([tlsbad] if profiles.get("https") else [])], profiles
 
     def failed_up(**profiles: bool) -> None:
         asked.append(("up", profiles))

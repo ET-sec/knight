@@ -97,7 +97,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from typing import Any, Literal
 
@@ -127,6 +127,10 @@ from knight.parse import (
     scrapling_crawl_summarized_v1,
     api_map_summarized_v1,
     zap_summarized_v1,
+    smugglex_run,
+    smugglex_summarized_v1,
+    wcvs_summarized_v1,
+    wcvs_summary,
     CALLBACK_METHODS,
     CALLBACK_PROTOS,
     CALLBACK_TOKEN_CHARS,
@@ -146,12 +150,18 @@ from knight.parse import (
     SWAP_ROUNDS,
     SWAPLIST_ENDED,
     SWAPLIST_STOPPED,
+    SCAN_FAULTS,
     SMUGGLEX_CHECKS,
     SMUGGLEX_CONFIDENCE,
     SMUGGLEX_RUN,
+    SMUGGLEX_TROUBLE,
     STEALTH_STOPPED,
     stealth_crawl_summarized_v1,
     STEALTH_UA_MAX,
+    DECEPTION_ENDINGS,
+    DECEPTION_FORMS,
+    DECEPTION_PAGE,
+    DECEPTION_SIGNS,
     WCVS_INDICATORS,
     WCVS_REFUSALS,
     WCVS_TECHNIQUES,
@@ -948,7 +958,7 @@ FIELDS["api_map_v1"] = {
 }
 
 
-# One record for each of the four checks smugglex ran (parse.smugglex_json_v1): the target's scheme, address and port,
+# One record for each of the four checks smugglex ran to its end (parse.smugglex_json_v1): the target's scheme, address and port,
 # the check's word, how the check ended (ran, failed or abandoned, from smugglex's fixed prefixes alone), smugglex's
 # verdict and its confidence word (None when it gave none), the two statuses as whole numbers (None unless smugglex
 # reported an HTTP/1.0 or HTTP/1.1 status line, and an attack that got no reply has none), the two
@@ -956,7 +966,7 @@ FIELDS["api_map_v1"] = {
 # payload's SHA-256 and byte length, whether the attack met no answer in time, whether most of the ordinary requests after it
 # were answered otherwise, and whether its control request was, each from fixed words of smugglex's. No key holds the payload, a header, a fingerprint or anything else the target sent.
 FIELDS["smugglex_json_v1"] = {
-    "scheme": _text(4),
+    "scheme": _text(5),
     "host": _text(39),
     "port": INT,
     "check": _words(SMUGGLEX_CHECKS, nullable=False),
@@ -984,7 +994,7 @@ FIELDS["smugglex_json_v1"] = {
 # and whether that was every answer it gave. No key holds a
 # request, a response, a reflection or an error message.
 FIELDS["wcvs_json_v1"] = {
-    "scheme": _text(4),
+    "scheme": _text(5),
     "host": _text(253),
     "port": INT,
     "technique": _words(tuple(WCVS_TECHNIQUES.values()), nullable=False),
@@ -1490,6 +1500,7 @@ SENSOR_REFUSAL = "its parser is a sensor parser, which reads a sensor's output, 
 # read as partial. A browser map's adds `passed`, how many requests the mapper let leave, which the run loop holds to
 # what the relay forwarded; a static map's has none. check_summary holds a summary to
 # these keys and to the records it came with.
+_SCAN_REFUSED = {"refused": _words(SCAN_FAULTS, nullable=False, optional=True), "opened": Field("int", optional=True)}
 SUMMARIES: dict[str, tuple[Callable[[bytes], dict[str, Any]], dict[str, Field]]] = {
     "api_map_v1": (api_map_summarized_v1,
                    {"stopped": BOOL, "reason": _words(API_STOPPED), "done": INT, "listed": INT,
@@ -1504,6 +1515,25 @@ SUMMARIES: dict[str, tuple[Callable[[bytes], dict[str, Any]], dict[str, Field]]]
     "zap_json_v1": (zap_summarized_v1,
                     {"passive_whole": Field("bool", optional=True), "passive_left": Field("int", optional=True),
                      "spider_cut": Field("bool", optional=True), "alerts_left": Field("int", optional=True)}),
+    # What the wrappers of the two web scans that run for an hour or more say of a run that did not go its whole way, empty for one
+    # that did: the certificate's word (`refused`, with the connections that had `opened` before it), or, for a run the clock
+    # stopped, smugglex's checks by how far each came, with what its https pipe met (`pipe`), and the cache scanner's techniques
+    # that `began`, what each had `confirmed` and its proxy's counts (run.note_summary's scan_run, report._scan_cut).
+    "smugglex_json_v1": (smugglex_summarized_v1,
+                         {**_SCAN_REFUSED, "dropped": Field("int", optional=True), "ended": _list(_words(SMUGGLEX_CHECKS, nullable=False), len(SMUGGLEX_CHECKS), optional=True),
+                          "stopped": _words(SMUGGLEX_CHECKS, optional=True),
+                          "not_run": _list(_words(SMUGGLEX_CHECKS, nullable=False), len(SMUGGLEX_CHECKS), optional=True),
+                          "pipe": _map({check: _map({word: Field("int", optional=True) for word in SMUGGLEX_TROUBLE}, optional=True)
+                                        for check in SMUGGLEX_CHECKS}, optional=True)}),
+    "wcvs_json_v1": (wcvs_summarized_v1,
+                     {**_SCAN_REFUSED, "no_key": Field("bool", optional=True),
+                      "deception": _map({"word": _text(8), "page": _words(DECEPTION_PAGE, nullable=False),
+                                         "forms": _map({word: _list(INT, DECEPTION_ENDINGS) for word in DECEPTION_FORMS}, optional=True),
+                                         "signs": _map(dict.fromkeys(DECEPTION_SIGNS, INT), optional=True)}, optional=True),
+                      "began": _list(_words(tuple(WCVS_TECHNIQUES.values()), nullable=False), len(WCVS_TECHNIQUES), optional=True),
+                      "confirmed": _map({word: Field("int", optional=True) for word in WCVS_TECHNIQUES.values()}, optional=True),
+                      **{key: replace(FIELDS["wcvs_json_v1"][key], optional=True) for key in (
+                          "proxy_forwarded", "proxy_upstream_failed", "proxy_refused", "proxy_target_refused", "proxy_target_blocked")}}),
     # The disguised crawl's stop, handed on the same way (a Low): its word of parse.STEALTH_STOPPED.
     "stealth_crawl_v1": (stealth_crawl_summarized_v1,
                          {"stopped": BOOL, "reason": _words(STEALTH_STOPPED), "done": INT, "listed": INT}),
@@ -1604,6 +1634,24 @@ def check_summary(name: str, summary: object, records: list[dict[str, Any]]) -> 
     if name in ("workflow_v1", "workflow_variant_v1"):
         if not 0 <= summary.get("pending", 0) <= sum(r["kind"] == "request" for r in records):
             raise ParseError(f"{name} summary counts more requests open than the record holds, or fewer than none")
+        return
+    if name in ("smugglex_json_v1", "wcvs_json_v1"):
+        # Held to the wrapper's own rules again here, since a confined parser's summary comes from the child that read the output.
+        said = summary and (smugglex_run(summary) if name == "smugglex_json_v1" else wcvs_summary(summary))
+        if said != summary:
+            raise ParseError(f"{name} summary holds more than one form of a run's word")
+        if summary and [r["check"] for r in records if name == "smugglex_json_v1"] != summary.get("ended", []):
+            raise ParseError(f"{name} summary names other checks as ended than its records hold")
+        if name == "wcvs_json_v1" and ("began" in summary or "no_key" in summary):
+            # A scan with no report has the one record Knight's own deception check makes, and only when that check asked for its endings.
+            if [r["technique"] for r in records] != (["deception"] if "forms" in summary.get("deception", {}) else []):
+                raise ParseError(f"{name} summary says there is no report beside records of one")
+        if name == "wcvs_json_v1" and summary.get("deception", {}).get("forms"):
+            # What the check found and the record of its technique say the same, whichever of the two a hostile child wrote over.
+            found, alone = len(summary["deception"]["forms"]["found"]), "began" in summary or "no_key" in summary
+            held = [r for r in records if r["technique"] == "deception"]
+            if len(held) != 1 or held[0]["cached"] < found or (found and not held[0]["vulnerable"]) or (alone and (held[0]["cached"], held[0]["vulnerable"]) != (found, found > 0)):
+                raise ParseError(f"{name} summary and the record of its technique deception do not agree")
         return
     if summary["reason"] not in (None, *SUMMARY_WORDS.get(name, ())):
         raise FieldError(f"{name} summary field 'reason' is no word its tool writes")

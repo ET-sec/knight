@@ -3925,12 +3925,30 @@ def test_web_md_says_browse_py_reports_the_traces_hash_and_length_and_keeps_no_t
     assert ";" not in bullet, bullet
 
 
+def test_the_pages_say_what_a_smuggled_request_asks_for_and_what_the_cache_deception_check_asks_and_cannot_see():
+    # smugglex 0.4.0 src/payloads/cl_edge.rs: the 14th and the 27th payload of cl-edge hold a whole GET /admin, and no payload of
+    # the four checks holds another. A call sends 20 of each check unless it says otherwise, so the first is in a usual run.
+    row = next(line for line in (ROOT / "docs" / "SAFETY.md").read_text(encoding="utf-8").split("\n") if line.startswith("| `smugglex.scan` |"))
+    page = (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8")
+    smugglex, scanner = (page.split(f"\n### {name}\n", 1)[1].split("\n### ", 1)[0] for name in ("smugglex", "Web Cache Vulnerability Scanner"))
+    for text in (row, smugglex):
+        assert "`GET /admin`" in text and "14th" in text and "27th" in text
+    assert "that test never runs; Knight's wrapper makes a cache deception check of its own" in scanner
+    # Who signs reads how much is asked for and what may stay behind, and every page says which site the check does not find out.
+    cache = next(line for line in (ROOT / "docs" / "SAFETY.md").read_text(encoding="utf-8").split("\n") if line.startswith("| `web-cache-vulnerability-scanner.scan` |"))
+    assert "WCVS's style sheet test is not tried at all" in scanner and "its style sheet test, which asks for other paths, is not tried" in cache
+    assert "75 requests at most" in cache and "the target's cache may then hold its answers, the front page or an error page, under up to 34 made-up paths" in cache
+    gaps = (ROOT / "docs" / "engineering" / "known-gaps.md").read_text(encoding="utf-8")
+    for text in (scanner, gaps, (ROOT / "containers" / "wcvs" / "README.md").read_text(encoding="utf-8")):
+        assert "A server that cuts a path at a mark such as `;` and answers every other unknown path with 404 is not found out" in text
+
+
 def test_web_md_describes_the_smuggling_and_cache_profiles_and_the_staging_rule():
     """web.md's Status line names smugglex and the Web Cache
     Vulnerability Scanner among the current tools, and each tool's section says it is exploit class with the never-auto
     effect `data_change`, runs only on knight-net against a target the signed scope marks staging, that the mark is the
     operator's claim and not proof, that the change log is Knight's only log of what a call changed, and the knight-net
-    gap: knight-net's lab has no staging front end, so no `knight run` of the tool has run end to end. The cache section
+    gap: a Mac's knight-net has no staging front end, so no `knight run` of the tool has run there. The cache section
     says the wrapper enforces cache-busted keys through its proxy. Both image READMEs carry the gap, and docs/scope.md
     shows an `environments` block that marks one target staging. Failed before the fix: the Status line named neither
     tool, and no section said the mark is the operator's claim or named the gap."""
@@ -3949,7 +3967,7 @@ def test_web_md_describes_the_smuggling_and_cache_profiles_and_the_staging_rule(
                        "The staging mark is the operator's claim, signed with the scope, and not proof the host is staging",
                        "Knight keeps no log of what a call changed except the change log",
                        "knight-net's lab holds Juice Shop alone, with no staging front end",
-                       "has run end to end yet", "`knight lab up --staging`", "the lanes daemon",
+                       "has run on a Mac yet", "in CI's lab-7 job, from the signed approval to the finding", "`knight lab up --staging`", "the lanes daemon",
                        "by hand behind the egress guard", "`policy/gate_staging_test.rego`", "a change of its own"):
             assert phrase in text, f"web.md's {name} section does not say {phrase!r}"
     cache = sections["Web Cache Vulnerability Scanner"]
@@ -3965,8 +3983,9 @@ def test_web_md_describes_the_smuggling_and_cache_profiles_and_the_staging_rule(
         assert phrase in finder, f"web.md's parameter finder section does not say {phrase!r}"
     for readme in ("containers/smugglex/README.md", "containers/wcvs/README.md"):
         text = " ".join((ROOT / readme).read_text(encoding="utf-8").split())
-        for phrase in ("knight-net's lab holds Juice Shop alone, with no staging front end", "has run end to end yet",
-                       "`knight lab up --staging`", "Still to do, after M3b: a live `knight run`"):
+        # What web.md says: a live test takes each tool through `knight run` in CI, and none has run on a Mac.
+        for phrase in ("knight-net's lab holds Juice Shop alone, with no staging front end", "has run on a Mac yet",
+                       "`knight lab up --staging`", "in CI's lab-7 job, from the signed approval to the finding", "Still to do: a staging front end on a Mac's knight-net"):
             assert phrase in text, f"{readme} does not say {phrase!r}"
     # Every current exploit class profile that changes data is on the page's list of signed-only ones.
     tools = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]

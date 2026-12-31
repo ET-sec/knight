@@ -75,6 +75,7 @@ def test_each_technique_that_said_vulnerable_is_one_finding(home):
     for word, f in found.items():
         assert findings.problems(f) == [] and f["basis"] == "derived"
         assert f["standards"] == {"type": "web.cache_poisoning", "cwe": 349, "technique": word}
+        assert any("standards.cwe" in line for line in findings.problems({**f, "standards": {**f["standards"], "cwe": 436}}))
         assert f["title"] == f"The cache scanner's {word} technique found cache poisoning at this port"
         (record,) = [r for r in PARSED["web-cache-vulnerability-scanner"] if r["technique"] == word]
         assert f["severity"] == {"scale": "wcvs", "shown_by": [k for k in findings.POISONED_BY if record[k]]} and f["severity"]["shown_by"]

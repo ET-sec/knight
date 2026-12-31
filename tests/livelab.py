@@ -231,7 +231,7 @@ def agents_profile(**profiles: bool):
 @contextmanager
 def staging_profile(**profiles: bool):
     """The lab up with the staging profile and `profiles` for the block, and the edge, the cache and the origin removed
-    after it.
+    after it, and tlsbad with them when `profiles` asks for https, which starts it.
 
     Main's pinned down line names lab.PROFILES and leaves staging out, as it leaves agents out, so the live test that
     starts the staging profile does it here, and the removal is in a finally, so it runs when the block raises and when
@@ -241,7 +241,11 @@ def staging_profile(**profiles: bool):
         lab.up(staging=True, **profiles)
         yield
     finally:
-        remove_services(lab.STAGING)
+        try:
+            remove_services(lab.STAGING)
+        finally:
+            if profiles.get("https"):
+                remove_services(lab.HTTPS)
 
 
 # The staging scope's targets: Juice Shop as in the lab scope, and the staging profile's edge, the one target of its

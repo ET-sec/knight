@@ -3623,6 +3623,10 @@ SCAN_KINDS = {
                                    "The cache scanner's {word} technique found cache poisoning at this port",
                                    lambda r: {"scale": "wcvs", "shown_by": [key for key in POISONED_BY if r[key] > 0]}),
 }
+# The one technique whose finding is Knight's own check's and says another thing: what is kept is the page itself, unpoisoned.
+DECEPTION = "deception"
+DECEPTION_CWE = 436  # two parts of a site read one request two ways; nothing was poisoned
+DECEPTION_TITLE = "The cache keeps an ordinary page under a path that looks like a file at this port"
 WEB_CHECKS_FIELD = "web_checks"
 # Knight's own parameter finder files the names it found in the same field, and a name found is no hole (asked.FINDER).
 PARAM_FINDER = "param-finder"
@@ -3634,6 +3638,16 @@ def scan_kind(f: Any) -> str | None:
     std = f.get("standards") if isinstance(f, dict) else None
     kind = std.get("type") if isinstance(std, dict) else None
     return kind if isinstance(kind, str) and kind in SCAN_KINDS else None
+
+
+def scan_title(kind: str, word: str) -> str:
+    """The title of a finding of `kind` that names the check or technique `word`."""
+    return DECEPTION_TITLE if (kind, word) == (web_checks.POISONING, DECEPTION) else SCAN_KINDS[kind].title.format(word=word)
+
+
+def scan_cwe(kind: str, word: str) -> int:
+    """The weakness a finding of `kind` that names the check or technique `word` is filed under."""
+    return DECEPTION_CWE if (kind, word) == (web_checks.POISONING, DECEPTION) else SCAN_KINDS[kind].cwe
 
 
 def scan_kind_of(tool: Any, profile: Any) -> str | None:
@@ -3689,10 +3703,10 @@ def candidate_web_check(engagement: str, call: dict[str, Any], record: Any, sour
         "id": scan_finding_id(engagement, target, kind, origin["scheme"], origin["port"], word),
         "engagement": engagement,
         "status": "candidate",
-        "title": row.title.format(word=word),
+        "title": scan_title(kind, word),
         "target": target,
         "location": {"url": _url(place), **place},
-        "standards": {"type": kind, "cwe": row.cwe, field: word},
+        "standards": {"type": kind, "cwe": scan_cwe(kind, word), field: word},
         "severity": row.said(record),
         "evidence_excerpt": None,
         "attack": None,
@@ -3738,8 +3752,10 @@ def _scan_problems(f: dict[str, Any]) -> list[str]:
         out.append(f"finding.found_by: a {kind} finding comes from {' '.join(row.source)} and its parser alone")
     if web_checks.named(f) is None:
         out.append(f"finding.standards: a {kind} finding names one {web_checks.KINDS[kind].field} of the criteria table")
-    elif f.get("title") != row.title.format(word=std[web_checks.KINDS[kind].field]):
+    elif f.get("title") != scan_title(kind, std[web_checks.KINDS[kind].field]):
         out.append("finding.title: it is not the title the finding's own fields give")
+    elif std.get("cwe") != scan_cwe(kind, std[web_checks.KINDS[kind].field]):
+        out.append("finding.standards.cwe: it is not the weakness the finding's own check or technique is filed under")
     loc = loc if isinstance(loc, dict) else {}
     whole = isinstance(loc.get("host"), str) and loc.get("scheme") in ORIGIN_SCHEMES and type(loc.get("port")) is int and isinstance(loc.get("path"), str)
     if whole and loc.get("url") != _url(loc):
