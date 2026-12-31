@@ -35,7 +35,7 @@ form and to the image's own templates (parse.NUCLEI_CLAIMS), and its reason hold
 
 The rows live in catalog/verification.yaml under `infra`, one for each set of the image's list (SETS), each
 the same rule for every template of it. `table()` loads and checks them on first use, never at import, and its hash covers the infra
-part, the table's version, ANSWERS and DROPS, so nothing that decides a verdict can change under its hash, and the rows move no
+part, the table's version, the image's whole list of templates, ANSWERS and DROPS, so nothing that decides a verdict can change under its hash, and the rows move no
 other lane's. It covers the words of every reason, the droppable templates, the severities and the judge's own number (JUDGE)
 too, since the reader compares each: a word mended under an unmoved hash would read as a forged verdict.
 """

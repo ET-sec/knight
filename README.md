@@ -79,7 +79,7 @@ knight evidence migrate lab-001 --scope ~/knight-lab/lab.yaml --pub ~/knight-lab
 knight anchor init --pub ~/knight-lab/operator.pub --scope ~/knight-lab/lab.yaml
 ```
 
-**4. Install the tools and start the lab.** Knight shows each tool's version, source and license and waits for your yes. The first install takes 7 to 40 minutes and names each tool as it starts and ends.
+**4. Install the tools and start the lab.** Knight shows each tool's version, source and license and waits for your yes. The first install took 15 to 21 minutes on GitHub's machines. We estimate about an hour on a slow one, which nobody has timed yet. It names each tool as it starts and ends.
 
 ```sh
 knight tools install
