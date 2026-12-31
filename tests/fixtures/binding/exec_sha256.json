@@ -52,7 +52,7 @@
   "web/confirm/bearer": "sha256:3ca401a33f73aaa9d8114b93097082060ed50da0f5cd9ef9e8f81e8c60985921",
   "web/ffuf/dir": "sha256:d10cf28e19e1ee52082669698fa3f913e6895704b75321e4f4a8a19b4f6c3cec",
   "web/ffuf/params": "sha256:430aeff3ffd5782375ea841ba8beb00b066136cf169d4568e2ba4d19d7a7ab5b",
-  "web/graphql-cop/checks": "sha256:e9d1d2f2b5bd9847ef2f2382efb0af33c5a44e51f450646a1ac0fd4b9361b4a2",
+  "web/graphql-cop/checks": "sha256:11a650548b238289b7163c815ae9684e291ff4da1fb016ca0775ef225895cc7b",
   "web/grpcurl/list": "sha256:f30094571c5327586d82a05fab8fa220b30a9901b95ce9a685f980899e143834",
   "web/param-finder/guess": "sha256:cc1d2f9934c4d7e3e1e8c1e156a2942022ead9d5da7eee264c7941c67ae3a08b",
   "web/playwright/browse": "sha256:6e47cc72755c09fed044e8c58229d23e0c31e78e79cfc0dcbce4ff0329674e7d",

@@ -76,9 +76,13 @@ def upstream(ask, called):
         except Exception:
             return False
         try:
-            return response.json()["data"]["__typename"] == "Query"
+            body = response.json()
         except sys.modules["simplejson"].JSONDecodeError:
             return False
+        # As upstream's: an error counts by its "locations", and "extensions" is looked for among the keys of the whole answer.
+        if body.get("data") is not None:
+            return body["data"]["__typename"] == "Query"
+        return bool(body.get("errors") and (any("locations" in e for e in body["errors"]) or any("extensions" in key for key in body)))
 
     def check(name):
         def one(url, proxies, headers, debug_mode):
@@ -197,6 +201,55 @@ def test_a_target_with_no_graphql_service_is_asked_once_and_the_output_says_so(a
     code, said, _, called = called_with(ask, site, monkeypatch=monkeypatch, capsys=capsys)
     assert code == ended and words in said["said"] and called == [] and len(site.seen) == 1 and said["first_status"] == answer[0]
     assert (said["graphql_before"], said["graphql_after"], said["checks"]) == (False, None, [])
+
+
+SIGN_IN = {"errors": [{"message": "sign in first", "extensions": {"code": "UNAUTHENTICATED"}}]}
+
+
+@pytest.mark.parametrize("status, body", [
+    (200, SIGN_IN), (401, SIGN_IN), (400, SIGN_IN | {"data": None}), (200, {"errors": [{"message": "sign in first", "locations": [{"line": 1, "column": 1}]}]}),
+], ids=["200", "401", "data null", "with locations"])
+def test_a_service_that_wants_a_sign_in_is_a_graphql_service_and_its_refusals_are_no_all_clear(ask, site, monkeypatch, capsys, status, body):
+    # Failed before: graphql-cop knows an error by its "locations" alone, so the output said that no GraphQL service answered. With
+    # them, every check asked was refused too, and read not_found.
+    site.answers.update({n: (status, {}, json.dumps(body).encode()) for n in range(1, 11)})
+    code, said, _, called = called_with(ask, site, monkeypatch=monkeypatch, capsys=capsys)
+    assert code == 0 and called == list(ask.CHECKS) and said["requests"] == 10
+    assert (said["graphql_before"], said["graphql_after"], said["first_refused"], said["first_status"]) == (True, True, True, status)
+    assert {(c["result"], c["status"]) for c in said["checks"]} == {("not_looked_at", status)}
+    assert said["said"] == f"a GraphQL service refused the plain question (status {status}), as one that wants a sign-in does; 0 of 8 checks were looked at"
+
+
+def test_what_a_check_finds_behind_a_refused_question_is_found(ask, site, monkeypatch, capsys):
+    site.answers[1] = (401, {}, json.dumps(SIGN_IN).encode())
+    _, said, _, _ = called_with(ask, site, monkeypatch=monkeypatch, capsys=capsys)
+    assert {c["check"]: c["result"] for c in said["checks"]} == {name: "not_looked_at" if name == "detect_graphiql" else "found" for name in ask.CHECKS}
+    assert said["said"].endswith("7 of 8 checks were looked at")
+
+
+@pytest.mark.parametrize("status, body", [
+    (404, SIGN_IN), (405, SIGN_IN), (200, SIGN_IN | {"message": "Validation Failed"}), (200, {"errors": []}), (200, {"errors": ["no"]}), (200, {"errors": [{"title": "no"}]}),
+    (200, {"errors": {"message": "no"}}), (200, [SIGN_IN]), (200, {"errors": [{"message": 7}]}),
+], ids=["404", "405", "another key", "no error", "a text", "no message", "no list", "a list", "a number"])
+def test_an_error_of_another_kind_of_service_is_not_taken_for_graphql(ask, site, monkeypatch, capsys, status, body):
+    site.answers[1] = (status, {}, json.dumps(body).encode())
+    _, said, _, called = called_with(ask, site, monkeypatch=monkeypatch, capsys=capsys)
+    assert called == [] and said["graphql_before"] is False and "no GraphQL service answered" in said["said"] and said["first_refused"] is False
+
+
+@pytest.mark.parametrize("extensions, result", [({"tracing": {"version": 1}}, "found"), ({"cost": 1}, "not_found"), (["tracing"], "not_found")], ids=["tracing", "other", "a list"])
+def test_tracing_beside_the_data_is_found_in_the_answer_that_is_there(ask, site, monkeypatch, capsys, extensions, result):
+    # Failed before: graphql-cop looks inside an error alone, and its question makes none.
+    place = ask.CHECKS.index("trace_mode")
+    site.answers[place + 2] = (200, {}, json.dumps({"data": {}, "extensions": extensions}).encode())
+    _, said, _, _ = called_with(ask, site, monkeypatch=monkeypatch, capsys=capsys)
+    assert (said["checks"][place]["check"], said["checks"][place]["result"]) == ("trace_mode", result) and said["requests"] == 10
+    # It is a word of that check alone.
+    site.seen.clear()
+    site.answers.clear()
+    site.answers[2] = (200, {}, json.dumps({"data": {}, "extensions": {"tracing": {}}}).encode())
+    _, said, _, _ = called_with(ask, site, monkeypatch=monkeypatch, capsys=capsys)
+    assert said["checks"][0]["result"] == "not_found"
 
 
 def test_the_rate_is_kept_between_two_requests(ask, site, monkeypatch, capsys):

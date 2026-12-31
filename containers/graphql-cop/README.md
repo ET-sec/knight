@@ -25,6 +25,8 @@ graphql-cop sends through the `requests` package, follows a redirect to any host
 | `detect_graphiql`, `get_method_support`, `get_based_mutation` | one GET each; the last carries `mutation cop {__typename}`, which names no field that changes anything |
 | `post_based_csrf` | one POST of a form |
 
-`trace_mode` looks for tracing inside an error alone, and its query makes none, so a service that sends tracing beside its data reads as `not_found`; the check is upstream's and stays as it is.
+Upstream's `trace_mode` looks for tracing inside an error alone, and its query makes none, so `ask.py` looks beside the data of the same answer too, where a service sends it.
+
+**A service that wants a sign-in first.** graphql-cop knows a service that answers with an error by the error's `locations` alone. `ask.py` takes an answer for a GraphQL service's too when it holds errors in the form of the GraphQL specification, each with a message, and no data. The output then says that the service refused the plain question, and `first_refused` is true. A check that finds nothing there reads `not_looked_at`, since it was refused the same way. An answer of 404, 405 or 410, or one with a key the specification does not know, is no GraphQL service's.
 
 With graphql-cop's own question before and after, a call sends at most 10 requests. Its checks that load a server (alias, batch, directive and field overloading, and the circular introspection) are never called. The image holds no trust store, so it speaks http alone.
