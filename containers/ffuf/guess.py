@@ -44,8 +44,12 @@ nothing a real answer could be told from, or a gateway answers them in the targe
 ends with NOT_CALIBRATED, so a finished call always means that the target itself answered. While ffuf runs, and
 once after it, the script asks for one more nonsense name every CHECK_EVERY requests, and for the call's own folder or
 page again; when either is answered in another way than before ffuf ran, the site has changed its answers (it blocks the
-caller, say), and every word asked since the last good check counts as not asked. After ffuf it asks for three nonsense names of the same form (a leading dot,
-an ending such as .php) in every folder ffuf named a page in, and leaves out each result that is answered as they are.
+caller, say), and every word asked since the last good check counts as not asked. When that
+folder or page gets the status nonsense does, it tells nothing, and the first two names that are answered in another way
+than nonsense take its place: when neither still is, the site has changed. A server can refuse a name such as .git, or
+send it elsewhere, by a rule of its own that outlasts a block, so a page that opens takes the place of either, and `unwatched` counts the words that
+were answered before one opened: a site that answered every other name like nonsense then would have looked the same. After
+ffuf it asks for three nonsense names of the same form (a leading dot, an ending such as .php) in every folder ffuf named a page in, and leaves out each result that is answered as they are.
 What could not be judged is left out too, and counted.
 
 A run that ended early never looks finished: for each folder the script compares the words answered with the words
@@ -750,6 +754,11 @@ class Proxy:
         self.entered = {self.base}
         # The status of the call's own folder or page when the run began, None when nonsense gets the same one.
         self.own = own
+        # Where the call's own folder or page tells nothing, the first names answered in another way than nonsense, two at most, each with
+        # its path as ffuf sent it and whether it opened: a site that answers every name like nonsense is seen by them alone. And how many
+        # words were answered before one opened.
+        self.witnesses: list[tuple[str, str, bool]] = []
+        self.unwatched = 0
         self.heard: dict[tuple[str, str], Heard] = {}
         # What was asked since nonsense was last answered as it was at the start.
         self.since: list[tuple[str, str]] = []
@@ -809,18 +818,47 @@ class Proxy:
             self.stopped.set()
 
     def same_as_before(self) -> bool:
-        """Whether nonsense is still answered as it was before ffuf ran, and the call's own folder or page too, since a
-        site can block by answering 404 to everything; if so, what was asked until now stands."""
+        """Whether nonsense is still answered as it was before ffuf ran, and the call's own folder or page too, or a witness in
+        its place, since a site can block by answering 404 to everything; if so, what was asked until now stands."""
         if self.own is not None:
             there = self.client.ask(self.call.path)
             if there is None or there.answer.status != self.own:
                 return False
+        elif self.witnesses and not self._witnessed():
+            return False
         for word in nonsense_words()[:2]:
             reply = self.client.ask(self.base + word + self.after, tries=1)
             if reply is not None and alike(self.first, word, reply.answer):
                 self.since.clear()
                 return True
         return False
+
+    def _tells(self, word: str, reply: Reply | None) -> bool:
+        """Whether the target itself answered `word` in another way than it answers nonsense."""
+        return reply is not None and reply.answer.status not in GATEWAY and not alike(self.first, word, reply.answer)
+
+    def _witnessed(self) -> bool:
+        """Whether a witness is still answered in another way than nonsense. One that is not is dropped, so a page that opened once
+        ends no run while the other still stands."""
+        while self.witnesses:
+            sent, word, _opened = self.witnesses[0]
+            if self._tells(word, self.client.ask(sent, tries=1)):
+                return True
+            self.witnesses.pop(0)
+        return False
+
+    def _watch(self, sent: str, word: str, reply: Reply) -> None:
+        """Take a word's answer as a witness where one is wanted, and count the word while none of them opened. A parameter that nobody
+        reads changes nothing on a page that opens, so there a block shows in nonsense itself and neither is needed."""
+        if self.own is not None or (self.call.find == "params" and self.first.status < 400):
+            return
+        opened = [one for one in self.witnesses if one[2]]
+        opens = 200 <= reply.answer.status < 300
+        if self._tells(word, reply) and (opens or not opened):
+            kept = opened if opens else self.witnesses
+            self.witnesses = [*kept, (sent, word, opens)][:2]
+        if not any(one[2] for one in self.witnesses):
+            self.unwatched += 1
 
     def _head(self, conn: socket.socket) -> list[bytes]:
         data = b""
@@ -892,6 +930,8 @@ class Proxy:
             kept = reply._replace(body=b"") if reply is not None else None
             self.heard[way] = Heard(before, word, path, depth, kept, folder)
             self.since.append(way)
+            if reply is not None:
+                self._watch(sent, word, reply)
             if self.call.recursion != "none" and depth < self.call.depth:
                 self.open.setdefault(path + "/", depth + 1)
         if reply is not None:
@@ -1109,6 +1149,7 @@ def guess(call: Call) -> dict[str, Any]:
         "list": call.words, "list_sha256": LISTS[call.words].sha256, "words": len(set(given)), "unusable": unusable,
         "calibrated": answered == 3, "requests_at_most": most, "requests_sent": client.sent,
         "folders": len(proxy.entered), "cut": cut, "why": why, **counts, "left_out": len(kept) - len(shown),
+        "unwatched": proxy.unwatched,
         "found": [{
             "url": call.said + row.path, "word": row.word, "status": reply.answer.status, "length": reply.answer.length,
             "words": reply.answer.words, "lines": reply.answer.lines, "ms": reply.ms,

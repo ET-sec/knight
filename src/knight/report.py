@@ -7918,7 +7918,8 @@ def _guess_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
     """Section 7's lines for each done path guess whose record says it was not whole (`path_guess`, the wrapper's own
     count through the parser's summary), one per place and saying: words that got no answer that stands, with their
     count and why; finds left out of the record, because no answer to compare them with was asked for or because
-    they were past the most a record holds; and lines of the word list that hold no name the tool may ask for. Every find the run kept stays."""
+    they were past the most a record holds; lines of the word list that hold no name the tool may ask for; and the words a run
+    asked before it could have seen the site answer every name like a missing one. Every find the run kept stays."""
     groups: dict[tuple[str, ...], list[Ran]] = {}
     for c in calls:
         d, note = c[1], c[2].get("path_guess")
@@ -7927,7 +7928,10 @@ def _guess_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
         place = (str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")))
         cut = note.get("cut")
         if cut != 0:
-            said = GUESS_WHY.get(str(note.get("why")), "the record does not say why")
+            # A record that counts the words before a block could be seen comes from a wrapper that asks again for found names too, so what
+            # changed may be one of those. An older record keeps its words, so a signed report of one renders as it did.
+            said = ("the site began to answer in another way than before" if note.get("why") == "changed" and "unwatched" in note
+                    else GUESS_WHY.get(str(note.get("why")), "the record does not say why"))
             many = _plural(cut, "word was", "words were") if type(cut) is int and cut > 0 else "a number of words the record does not give were"
             groups.setdefault((*place, f"{many} not tested, since {said}, so a page only they would show is not in the report."), []).append(c)
         lost = sum(n for n in (note.get("unjudged"), note.get("left_out")) if type(n) is int and n > 0)
@@ -7938,6 +7942,10 @@ def _guess_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
         if type(unusable) is int and unusable > 0:
             groups.setdefault((*place, f"{_plural(unusable, 'line of the word list was', 'lines of the word list were')} not used, since "
                                f"{'it is' if unusable == 1 else 'they are'} not in the form of a name the tool may ask for."), []).append(c)
+        blind = note.get("unwatched")
+        if type(blind) is int and blind > 0:
+            groups.setdefault((*place, f"{_plural(blind, 'word was', 'words were')} asked before any page opened that a block could be told by. Had the site answered "
+                               "every name like a missing one in that time, the run could have looked the same, so what they did not find is not shown absent."), []).append(c)
     return [_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not guessed whole: ", *_where(group[0][1]),
                   f", {_plural(len(group), 'call', 'calls')}: {key[4]}")
             for key, group in groups.items()]

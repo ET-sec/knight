@@ -11815,8 +11815,6 @@ def grpcurl_started(run_id: str, started: int | None) -> None:
 
 def test_section_7_says_that_the_requests_inside_one_start_of_grpcurl_are_counted_nowhere(home, signed):
     # The rate holds how often grpcurl starts. One start can send requests with no pause, and no record says how many.
-    sealed.key(ENGAGEMENT)
-    empty = dict.fromkeys(("reflection", "certificate", "cut", "services", "messages", "name", "state", "methods", "fields"))
     for run_id, started in (("r1", 7), ("r2", 1), ("r3", None)):
         grpcurl_started(run_id, started)
     for tier in both_tiers(signed):
@@ -11834,17 +11832,21 @@ def test_section_7_names_a_path_guess_that_was_not_whole_in_both_tiers(home, sig
              "cut": 0, "why": "", "unjudged": 0, "left_out": 0}
     for run_id, note in (("g1", {**whole, "cut": 73, "why": "changed"}), ("g2", {**whole, "cut": 1, "why": "requests"}),
                          ("g3", {**whole, "unjudged": 2, "left_out": 1}), ("g4", {**whole, "alike": 4}), ("g5", {**whole, "cut": None}),
-                         ("g6", {**whole, "unusable": 5})):
+                         ("g6", {**whole, "unusable": 5}), ("g7", {**whole, "unwatched": 12}), ("g8", {**whole, "unwatched": 0}), ("g9", {**whole, "cut": 73, "why": "changed", "unwatched": 0})):
         call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "ffuf", "profile": "dir", "target": SCAN["target"],
                 "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED}
         ev = run.store_evidence(ENGAGEMENT, run_id.encode())
         run.write_record(run.Result("done", call, evidence_sha256=ev, paths=[]), {"path_guess": note})
     full, clean = both_tiers(signed)
+    # A record from before the count of unwatched words keeps the words it was signed with (g1).
     lines = ("73 words were not tested, since the site began to answer names that do not exist in another way, so a page only they would show is not in the report.",
+             "73 words were not tested, since the site began to answer in another way than before, so a page only they would show is not in the report.",
              "1 word was not tested, since the run reached the most requests it may send, so a page only they would show is not in the report.",
              "3 names that got an answer are not in the record, since the run could not judge or hold them.",
              "5 lines of the word list were not used, since they are not in the form of a name the tool may ask for.",
-             "a number of words the record does not give were not tested, since the record does not say why, so a page only they would show is not in the report.")
+             "a number of words the record does not give were not tested, since the record does not say why, so a page only they would show is not in the report.",
+             "12 words were asked before any page opened that a block could be told by. Had the site answered every name like a missing one in that time, the run "
+             "could have looked the same, so what they did not find is not shown absent.")
     for tier in (full, clean):
         seven = text_of(section(tier, 7).encode())
         for said in lines:

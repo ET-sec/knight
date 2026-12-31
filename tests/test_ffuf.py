@@ -434,8 +434,8 @@ def test_the_document_names_the_most_and_the_sent_and_the_sent_is_what_the_targe
     ffuf()
     server = site(pages(admin=(200, {}, b"yes")))
     code, document, _ = run(guess, capsys, server.port, list="mine")
-    # Three names, the call's own folder, three words, ffuf's three, and the last check.
-    assert code == 0 and document["requests_sent"] == len(server.seen) == 11
+    # Three names, the call's own folder, three words, ffuf's three, and the last check, of the one name that is there and of one more.
+    assert code == 0 and document["requests_sent"] == len(server.seen) == 12
     call = guess.parse_flags(flags(list="mine"))
     assert document["requests_at_most"] == guess.requests_at_most(call, ["admin", "api", "users.php"]) >= 10
 
@@ -583,6 +583,8 @@ def test_a_run_finds_the_pages_that_are_there_and_names_them_on_the_target(guess
     assert found[0] == {"url": origin + "/admin", "word": "admin", "status": 200, "length": 23, "words": 3, "lines": 2,
                         "content_type": "text/html", "redirect": "", "redirect_cut": False}
     assert document.pop("requests_at_most") >= document.pop("requests_sent") == len(server.seen)
+    # The folder itself is answered like a missing name here, so nothing tells of a block before the first page there is.
+    assert document.pop("unwatched") == guess.words_of("common")[0].index("admin") > 0
     assert document == {
         "format": "knight-ffuf/1", "find": "dir", "origin": origin, "path": "/", "method": "GET", "list": "common",
         "list_sha256": guess.LISTS["common"].sha256, "words": len(guess.words_of("common")[0]), "unusable": 0,
@@ -1400,6 +1402,68 @@ def test_a_site_that_answers_everything_with_not_found_from_the_hundredth_reques
     code, document, _ = run(guess, capsys, server.port)
     assert code == 0 and document["why"] == "changed" and document["words"] - 100 <= document["cut"] < document["words"]
     assert [row["word"] for row in document["found"]] == ["admin"] and len(server.seen) < 200
+
+
+def test_a_block_is_seen_by_a_page_the_run_found_when_the_folder_itself_is_answered_as_nonsense_is(guess, site, ffuf, capsys):
+    # The folder gets 404 from the start, so it says nothing of a block. The page a word opened is asked again in its place.
+    turn = iter(range(10 ** 6))
+
+    def answer(path):
+        return (200, {}, b"a page") if next(turn) < 100 and path == "/admin" else (404, {}, b"")
+    ffuf()
+    server = site(answer)
+    code, document, _ = run(guess, capsys, server.port)
+    assert code == 0 and document["why"] == "changed" and document["words"] - 100 <= document["cut"] < document["words"]
+    assert [row["word"] for row in document["found"]] == ["admin"] and 1 <= document["unwatched"] < 100 and len(server.seen) < 200
+
+
+@pytest.mark.parametrize(("known", "nonsense", "unwatched"), [
+    ({}, 404, 4), ({"/b": 200}, 404, 1), ({"/b": 403}, 404, 4), ({"/a": 403, "/c": 200}, 404, 2), ({"/a": 301, "/c": 200}, 404, 2), ({"/a": 301}, 404, 4), ({"/b": 503}, 404, 4), ({"/": 200}, 404, 0), ({}, 200, 4), ({"/b": 301}, 200, 4)],
+    ids=["nothing-there", "a-page", "a-refusal", "a-page-behind-a-refusal", "a-page-behind-a-redirect", "a-redirect", "a-gateway", "the-folder", "every-name-opens", "a-redirect-beside-names-that-open"])
+def test_a_run_counts_the_words_asked_before_a_block_could_be_seen(guess, site, ffuf, capsys, listed, known, nonsense, unwatched):
+    # A site that answers every name like a missing one is seen by an answer that was another before. Until there is one, nothing tells of it, and a
+    # refusal by a rule of the server's own can outlast the block, so the words are counted until a page opens.
+    listed("a", "b", "c", "d")
+    ffuf()
+    server = site(lambda path: (known.get(path, nonsense), {}, b"an answer"))
+    code, document, _ = run(guess, capsys, server.port, list="mine")
+    assert code == 0 and (document["cut"], document["unwatched"]) == (0, unwatched)
+
+
+@pytest.mark.parametrize(("again", "cut"), [(200, False), (404, True)], ids=["another-still-opens", "none-does"])
+def test_a_page_that_opened_once_ends_no_run_while_another_still_opens(guess, site, ffuf, capsys, listed, again, cut):
+    listed("a", "b", "c")
+    ffuf()
+    asked = []
+
+    def answer(path):
+        asked.append(path)
+        first = asked.count(path) == 1
+        return ({"/a": 200 if first else 404, "/b": 200 if first else again}.get(path, 404), {}, b"an answer")
+    server = site(answer)
+    code, document, _ = run(guess, capsys, server.port, list="mine")
+    assert code == 0 and (document["why"], document["cut"] > 0) == (("changed", True) if cut else ("", False))
+
+
+@pytest.mark.parametrize("rule", [403, 301], ids=["refused", "sent-elsewhere"])
+def test_a_page_that_opens_takes_the_place_of_a_rule_that_outlasts_a_block(guess, site, ffuf, capsys, rule):
+    # A server's own rule answers .git alike before and after the block, so that name alone would say that nothing changed.
+    turn = iter(range(10 ** 6))
+
+    def answer(path):
+        there = next(turn) < 100
+        return (rule if path == "/.git" else 200 if there and path == "/admin" else 404, {}, b"an answer")
+    ffuf()
+    server = site(answer)
+    code, document, _ = run(guess, capsys, server.port)
+    assert code == 0 and document["why"] == "changed" and len(server.seen) < 200
+
+
+def test_a_parameter_run_on_a_page_that_opens_counts_no_word_since_a_block_shows_in_nonsense_itself(guess, site, ffuf, capsys):
+    ffuf()
+    server = site(lambda path: (200, {}, b"the page"))
+    code, document, _ = run(guess, capsys, server.port, PARAMS)
+    assert code == 0 and (document["cut"], document["unwatched"], document["found"]) == (0, 0, [])
 
 
 def test_a_folder_answered_as_nonsense_is_from_the_start_says_nothing_and_is_asked_once(guess, site, ffuf, capsys, listed):

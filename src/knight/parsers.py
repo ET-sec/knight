@@ -1844,7 +1844,7 @@ SUMMARIES: dict[str, tuple[Callable[[bytes], dict[str, Any]], dict[str, Field]]]
     "workflow_v1": (workflow_summarized_v1, {"pending": Field("int", optional=True)}),
     "workflow_variant_v1": (workflow_variant_summarized_v1, {"pending": Field("int", optional=True)}),
     # An ffuf run's says how many of its words got no answer that stands and why, what the wrapper left out of its
-    # finds, and the requests it could send and did, so a run that ended early keeps its finds and is read as cut
+    # finds, the requests it could send and did, and how many words came before a block could be seen, so a run that ended early keeps its finds and is read as cut
     # (run.note_summary's path_guess, report._guess_cut).
     "ffuf_guess_v1": (ffuf_guess_summarized_v1, {**{key: INT for key in FFUF_GUESS_COUNTS}, "why": _words(FFUF_GUESS_WHY)}),
 }

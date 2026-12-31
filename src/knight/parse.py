@@ -3392,7 +3392,7 @@ FFUF_GUESS_FOLDERS = 21  # the first folder and the ones a recursion may go down
 # answer, and words ffuf never asked.
 FFUF_GUESS_WHY = ("time", "job_time", "requests", "folders", "changed", "forbidden", "errors", "unanswered", "unasked")
 FFUF_GUESS_COUNTS = ("words", "unusable", "requests_at_most", "requests_sent", "folders", "cut", "alike", "unjudged",
-                     "by_time", "left_out")
+                     "by_time", "left_out", "unwatched")
 FFUF_GUESS_KEYS = {"format", "find", "origin", "path", "method", "list", "list_sha256", "calibrated", "why", "found",
                    *FFUF_GUESS_COUNTS}
 FFUF_GUESS_FOUND_KEYS = {"url", "word", "status", "length", "words", "lines", "ms", "content_type", "redirect", "redirect_cut"}
@@ -3412,8 +3412,8 @@ def _ffuf_guess_count(value: Any, name: str, most: int = 2**53) -> int:
 
 def ffuf_guess_summarized_v1(data: bytes) -> dict[str, Any]:
     """ffuf_guess_v1's records and the run's summary, read once: how many words and folders the call had, the most
-    requests it could send and those it sent, how many words got no answer that stands (`cut`) and why, and how many
-    finds the wrapper left out. The run loop notes the summary as path_guess, and section 7 names a run that was not
+    requests it could send and those it sent, how many words got no answer that stands (`cut`) and why, how many
+    finds the wrapper left out, and how many words were answered before a block by 404 could have been seen (`unwatched`). The run loop notes the summary as path_guess, and section 7 names a run that was not
     whole (parsers.SUMMARIES), so one that ended early never reads as finished."""
     if len(data) > MAX_INPUT:
         raise ParseError(f"{FFUF_GUESS} is larger than {MAX_INPUT} bytes")
@@ -3441,6 +3441,8 @@ def ffuf_guess_summarized_v1(data: bytes) -> dict[str, Any]:
         raise ParseError(f"{FFUF_GUESS}: found is not a list of at most {FFUF_GUESS_FOUND} finds")
     if len(doc["found"]) + sum(count[key] for key in ("alike", "unjudged", "by_time", "left_out")) > count["words"] * count["folders"]:
         raise ParseError(f"{FFUF_GUESS} holds more finds than words were asked")
+    if count["unwatched"] > count["words"] * count["folders"]:
+        raise ParseError(f"{FFUF_GUESS} counts more words before a block could be seen than were asked")
     start = doc["origin"] + doc["path"]
     records = [_ffuf_guess_found(found, start, doc["find"], f"{FFUF_GUESS}, find {n}") for n, found in enumerate(doc["found"])]
     if len({record["url"] for record in records}) != len(records):
