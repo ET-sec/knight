@@ -6318,6 +6318,16 @@ def _engagement_hold_release(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cloud_keys_to_end(engagement: str, verified: dict[str, Any]) -> None:
+    """Print the step by hand for each cloud account Knight was given a key for: close deletes Knight's copy, and the key lives on
+    at the provider. On a terminal each account is asked about, and a yes leaves its step out; the answer decides nothing else and
+    is not recorded. It comes last, so whoever stops at a question has read all the rest."""
+    for account, provider, count in accounts.cloud_keys_given(engagement, verified):
+        keys, are = ("the key", "Is") if count == 1 else (f"all {count} keys", "Are")
+        if not (sys.stdin.isatty() and _confirm(f"{are} {keys} given for account {t(account)} rotated or deleted at {t(provider)}?")):
+            print(f"by hand: rotate or delete {keys} given for account {t(account)} at {t(provider)}: close deleted Knight's copy, and a key lives on there")
+
+
 def _engagement_close(args: argparse.Namespace) -> int:
     from knight import close
 
@@ -6358,6 +6368,7 @@ def _engagement_close(args: argparse.Namespace) -> int:
         print(f"  {row}")
     if signer.get("counter_warning") and not out.again:
         print(f"warning: {t(signer['counter_warning'])}", file=sys.stderr)
+    _cloud_keys_to_end(args.engagement, verified)
     return 1 if out.failed else 0
 
 

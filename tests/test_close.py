@@ -256,6 +256,17 @@ def test_a_close_that_cannot_write_the_mark_says_so_beside_the_step(two, keys, g
     assert f"served engagement {ENGAGEMENT}" in str(vmstamp.refusal(generation, "re-1", OTHER))
 
 
+def test_close_ends_with_the_cloud_keys_a_person_has_to_end_at_the_provider(two, keys, tmp_path, monkeypatch, capsys):
+    # The step is read from the audit chain close keeps, after the store that held the key is gone, and it is the last line, so
+    # whoever stops at the question has read every other step.
+    monkeypatch.setattr(cli.accounts, "cloud_keys_given", lambda engagement, verified: [("gh-reader", "github", 1)] if not records.engagement_dir(engagement).exists() else [])
+    path = tmp_path / f"{ENGAGEMENT}.yaml"
+    assert cli.main(["engagement", "close", ENGAGEMENT, "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1])]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[-1] == "by hand: rotate or delete the key given for account gh-reader at github: close deleted Knight's copy, and a key lives on there"
+    assert "close cannot reach:" in lines
+
+
 def test_the_close_record_names_the_engagement_event_log_among_what_close_cannot_reach(two, keys, home):
     # The event log is plaintext outside the sealed store, keeps the engagement's id and
     # error codes, and close purges none of it, so the signed close record says it is left.
