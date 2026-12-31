@@ -1069,9 +1069,14 @@ def test_the_baseline_as_committed_passes_on_the_tree_as_it_stands_and_lists_the
     started = _growth_clock()
     mod.check_long_functions(errors)
     assert errors == []
-    # The whole tree, measured and compared, well inside the 5 seconds the check may cost: this thread's processor time,
-    # since under load the wall clock read 5.2 and 5.6 s of a check that takes 3 to 4 alone.
-    assert _growth_clock() - started < 5
+    spent = _growth_clock() - started
+    # The whole tree, measured and compared, for little more than parsing the same files once: 1.3 to 1.6 times it on
+    # 2026-12-31. Both are this thread's processor time on this machine, so a slow or loaded runner moves both. A bound in
+    # seconds did not hold there: 5.19 s of the 5 it was given, of a check that takes 3 alone.
+    started = _growth_clock()
+    for path in sorted((REPO / "src" / "knight").rglob("*.py")):
+        ast.parse(path.read_text(encoding="utf-8"))
+    assert spent < 4 * (_growth_clock() - started)
     rows, problems = mod.read_long_functions((REPO / FILE).read_text(encoding="utf-8"))
     assert problems == []
     for row in KNOWN_LONG:
@@ -1425,6 +1430,38 @@ def test_a_shared_reading_says_what_each_check_says_alone_whatever_the_second_pr
         assert {name: said(name) for name in reversed(SHARING)} == alone
         if second == "whole":
             assert len(kept.answers) == len(SHARED)
+    finally:
+        kept.close()
+
+
+def test_every_answer_the_second_process_works_out_comes_back_from_its_json_as_it_was(tmp_path):
+    # The two processes spoke pickle, which runs code its data names, and scripts/semgrep/knight.yml refuses it.
+    mod, _ = shared(tmp_path)
+    whole = mod._answers_ahead()
+    assert len(whole) == len(SHARED) and {ask for answers in whole.values() for ask in answers} == set(mod.ASKS)
+    back = mod._of_json(mod._as_json(whole))
+    assert repr(back) == repr(whole)
+    assert {type(answers[ask]) for answers in back.values() for ask in answers if ask in mod.ASK_CLASSES} == set(mod.ASK_CLASSES.values())
+
+
+def test_an_answer_json_would_change_is_never_handed_over(tmp_path):
+    mod, _ = shared(tmp_path)
+    fine = {"lab": True, "undo": ((3, "a\udc80b"), (4, None))}
+    changed = {"xfails": [1], "undo": ({1: 2},), "lab": {3}, "hooks": b"x", "reach": (1,), "isolation": ((1.0, float("nan")),)}
+    assert mod._of_json(mod._as_json({"k": fine})) == {"k": fine}
+    for ask, answer in changed.items():
+        assert mod._of_json(mod._as_json({"k": {ask: answer}})) == {}, ask
+
+
+@pytest.mark.parametrize("sent", ["", "{", "[]", "null", '{"k": 1}', '{"k": {"hooks": [1]}}', '{"k": {"lab": true}', "\x80\x04."])
+def test_a_text_that_is_no_answer_leaves_the_work_to_this_process(tmp_path, monkeypatch, sent):
+    mod, said = shared(tmp_path)
+    alone = {name: said(name) for name in SHARING}
+    monkeypatch.setattr(mod, "_as_json", lambda found: sent)
+    kept = mod.Kept(ahead=True)
+    monkeypatch.setattr(mod, "_kept", kept)
+    try:
+        assert {name: said(name) for name in SHARING} == alone
     finally:
         kept.close()
 

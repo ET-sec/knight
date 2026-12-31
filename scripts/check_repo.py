@@ -128,7 +128,6 @@ import hashlib  # noqa: E402
 import html  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
-import pickle  # noqa: E402
 import posixpath  # noqa: E402
 import re  # noqa: E402
 import shlex  # noqa: E402
@@ -4414,7 +4413,7 @@ class Kept:
     and hide none."""
 
     def __init__(self, ahead: bool) -> None:
-        self.answers: dict[bytes, dict[str, Any]] = {}
+        self.answers: dict[str, dict[str, Any]] = {}
         self.code: dict[str, Read] = {}
         self._child = self._pipe = -1
         if ahead and hasattr(os, "fork"):
@@ -4435,8 +4434,8 @@ class Kept:
             done = 1
             try:
                 os.close(out)
-                with os.fdopen(into, "wb") as pipe:
-                    pickle.dump(_answers_ahead(), pipe, protocol=pickle.HIGHEST_PROTOCOL)
+                with os.fdopen(into, "w", encoding="ascii") as pipe:
+                    pipe.write(_as_json(_answers_ahead()))
                 done = 0
             finally:
                 os._exit(done)  # never the parent's own end: its buffers, its printing and its exit are not this one's
@@ -4447,10 +4446,10 @@ class Kept:
         """Take in what the second process worked out, once, waiting for it to end."""
         if self._pipe < 0:
             return
-        with os.fdopen(self._pipe, "rb") as pipe:
+        with os.fdopen(self._pipe, encoding="ascii") as pipe:
             self._pipe = -1
             try:
-                self.answers = pickle.load(pipe)
+                self.answers = _of_json(pipe.read())
             except Exception:  # noqa: BLE001 - it ended early, so nothing of it is used and this process does the work
                 self.answers = {}
 
@@ -4505,8 +4504,36 @@ def _asked(ask: str, text: str, filename: str) -> Any:
     return ASKS[ask](Read(ast.parse(text, filename=filename))) if _kept is None else _kept.asked(ask, text, filename)
 
 
-def _text_key(text: str) -> bytes:
-    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+def _text_key(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _answer_of(ask: str, value: Any) -> Any:
+    """The answer of `ask` as ASKS gives it, from what JavaScript Object Notation (JSON) made of it: tuples in place of lists, in
+    the class of the ask when it has one (ASK_CLASSES)."""
+    def tuples(part: Any) -> Any:
+        return tuple(map(tuples, part)) if isinstance(part, list) else part
+
+    return ASK_CLASSES[ask](*tuples(value)) if ask in ASK_CLASSES else tuples(value)
+
+
+def _as_json(found: dict[str, dict[str, Any]]) -> str:
+    """The answers as the text the second process hands over: data alone, which can name no code to run. An answer that would
+    not come back the same is left out, so the process that asks works it out itself."""
+    sent: dict[str, dict[str, Any]] = {}
+    for key, answers in found.items():
+        for ask, answer in answers.items():
+            try:
+                back = _answer_of(ask, json.loads(json.dumps(answer)))
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if repr(back) == repr(answer):  # by repr, which tells True from 1 and a tuple from a list, where == does not
+                sent.setdefault(key, {})[ask] = answer
+    return json.dumps(sent)
+
+
+def _of_json(text: str) -> dict[str, dict[str, Any]]:
+    return {key: {ask: _answer_of(ask, value) for ask, value in answers.items() if ask in ASKS} for key, answers in json.loads(text).items()}
 
 
 def _asks_of(name: str) -> list[str]:
@@ -4518,9 +4545,9 @@ def _asks_of(name: str) -> list[str]:
     return [ask for ask in ASKS if wanted[ask]]
 
 
-def _answers_ahead() -> dict[bytes, dict[str, Any]]:
+def _answers_ahead() -> dict[str, dict[str, Any]]:
     """The answers for every tracked Python file that reads and parses, by the hash of its text."""
-    found: dict[bytes, dict[str, Any]] = {}
+    found: dict[str, dict[str, Any]] = {}
     for name in tracked.files(ROOT):
         if not name.endswith(".py"):
             continue
@@ -5788,6 +5815,8 @@ ASKS: dict[str, Callable[[Read], Any]] = {
     "undo": lambda read: tuple(sorted(_undo_lines(read))),
     "isolation": _isolation_in,
 }
+# The class of each answer that is more than a plain tuple or a yes or no.
+ASK_CLASSES: dict[str, Callable[..., Any]] = {"hooks": HookFacts, "reach": ReachFacts, "isolation": Isolation}
 
 
 def check_test_isolation(errors: list[str], tree: facts.Tree | None = None) -> None:
@@ -6998,7 +7027,7 @@ ANCHOR_SEAM = ("ENFORCE", "FREE_CLASSES")
 
 
 def _seam_bindings(read: Read, own: bool) -> list[tuple[int, str]]:
-    """Every place in the module `read` that binds ENFORCE or FREE_CLASSES: as an attribute or a namespace key anywhere, through
+    """Every place in the module `read` that binds `ENFORCE` or `FREE_CLASSES`: as an attribute or a namespace key anywhere, through
     setattr or delattr, and, in the anchor module itself (`own`), as a name or in a `global` statement."""
     found: list[tuple[int, str]] = []
     for node in read.of(ast.Attribute, ast.Subscript, ast.Call, ast.Name, ast.Global, ast.Nonlocal):
