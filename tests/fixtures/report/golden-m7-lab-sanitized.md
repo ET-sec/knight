@@ -4,7 +4,7 @@ Tier\: sanitized\. Renderer\: `knight.report/19`\.
 
 In this tier hosts and addresses are H\- and A\- handles\, and paths and parameter names are P\- handles\, each made under this engagement\'s key and not reversible without it\. A session value shows only its kind\. Evidence excerpts\, attacks\, reproduce steps\, image digests\, scope entries\, resolved addresses\, OSINT names and the machine\-only appendix are left out\. The engagement\'s id and the run ids are printed as they were typed\, so an id that names a client names it here\. A line that names an artifact\, a binary Knight read\, names it by an R\- handle of its SHA\-256\, made under the same key\.
 
-As of audit chain entry 8\, hash `6f1fd5cd2a79cdb27d9d654276afeaf072393d77b69c0079a0a638e2072f341c`\. That entry was written `2027-12-30T10:00:00.023000Z`\.
+As of audit chain entry 8\, hash `c7680a846d9678f29c23080b26048db031f8e90f84ba6c270c819bd4c350e187`\. That entry was written `2027-12-30T10:00:00.023000Z`\.
 
 The head has no outside anchor and this report is self attested\: Knight built it from its own audit chain and records\, and someone who can rewrite that chain on this machine can change what the report says\.
 
@@ -124,13 +124,13 @@ Each claim\, the audit chain entries it rests on with their hashes\, and the rec
 
 | Claim | Kind | Chain entries | Entry hashes | SHA\-256 |
 |---|---|---|---|---|
-| c1 | `call` | 4\, 6\, 8 | `e737643fe014984bdadd27393cf01b766884bd553336835e140686c1d07a9a77`\, `5f3c95fe512a6841bb6e3f62d3e82b5bd8bfabcebe9c35f406ed7b73fd06e3c2`\, `6f1fd5cd2a79cdb27d9d654276afeaf072393d77b69c0079a0a638e2072f341c` | `6a24ef4f26a4af2dd6fcf509d3d0d1f0c42e1135b0dd19584fc8452f31d15607`\, `3fdd5ea6f4cc3335f0c3adb7207bdf04929536098ae4c45f2b7516e5225633cc`\, `77e44e30c1a2df446c86ba7eb04d243ca9234aed7fcaaddbe64d7fe63d209e8a` |
-| c2 | `finding` | 8 | `6f1fd5cd2a79cdb27d9d654276afeaf072393d77b69c0079a0a638e2072f341c` | none |
-| c3 | `osint_facts` | 8 | `6f1fd5cd2a79cdb27d9d654276afeaf072393d77b69c0079a0a638e2072f341c` | none |
-| c4 | `authorization_check` | 8 | `6f1fd5cd2a79cdb27d9d654276afeaf072393d77b69c0079a0a638e2072f341c` | none |
-| c5 | `call` | 4 | `e737643fe014984bdadd27393cf01b766884bd553336835e140686c1d07a9a77` | `6a24ef4f26a4af2dd6fcf509d3d0d1f0c42e1135b0dd19584fc8452f31d15607` |
+| c1 | `call` | 4\, 6\, 8 | `b7853f9a659039d40b04cd48652a8c8e366d8140141b63c4816721e475badf19`\, `7f3f6b5c1c5f46cac421417abd49a3a88cb2000c6aa8247a15299a02b2f58925`\, `c7680a846d9678f29c23080b26048db031f8e90f84ba6c270c819bd4c350e187` | `6a24ef4f26a4af2dd6fcf509d3d0d1f0c42e1135b0dd19584fc8452f31d15607`\, `3fdd5ea6f4cc3335f0c3adb7207bdf04929536098ae4c45f2b7516e5225633cc`\, `77e44e30c1a2df446c86ba7eb04d243ca9234aed7fcaaddbe64d7fe63d209e8a` |
+| c2 | `finding` | 8 | `c7680a846d9678f29c23080b26048db031f8e90f84ba6c270c819bd4c350e187` | none |
+| c3 | `osint_facts` | 8 | `c7680a846d9678f29c23080b26048db031f8e90f84ba6c270c819bd4c350e187` | none |
+| c4 | `authorization_check` | 8 | `c7680a846d9678f29c23080b26048db031f8e90f84ba6c270c819bd4c350e187` | none |
+| c5 | `call` | 4 | `b7853f9a659039d40b04cd48652a8c8e366d8140141b63c4816721e475badf19` | `6a24ef4f26a4af2dd6fcf509d3d0d1f0c42e1135b0dd19584fc8452f31d15607` |
 | c6 | `scope` | none | none | `65a36bd967865574f3d51c16ba257afb9c16ec6b814a07378d22e608b460fcb1` |
-| c7 | `call` | 6 | `5f3c95fe512a6841bb6e3f62d3e82b5bd8bfabcebe9c35f406ed7b73fd06e3c2` | `3fdd5ea6f4cc3335f0c3adb7207bdf04929536098ae4c45f2b7516e5225633cc` |
-| c8 | `call` | 8 | `6f1fd5cd2a79cdb27d9d654276afeaf072393d77b69c0079a0a638e2072f341c` | `77e44e30c1a2df446c86ba7eb04d243ca9234aed7fcaaddbe64d7fe63d209e8a` |
-| c9 | `plan` | 8 | `6f1fd5cd2a79cdb27d9d654276afeaf072393d77b69c0079a0a638e2072f341c` | none |
-| c10 | `call` | 8 | `6f1fd5cd2a79cdb27d9d654276afeaf072393d77b69c0079a0a638e2072f341c` | none |
+| c7 | `call` | 6 | `7f3f6b5c1c5f46cac421417abd49a3a88cb2000c6aa8247a15299a02b2f58925` | `3fdd5ea6f4cc3335f0c3adb7207bdf04929536098ae4c45f2b7516e5225633cc` |
+| c8 | `call` | 8 | `c7680a846d9678f29c23080b26048db031f8e90f84ba6c270c819bd4c350e187` | `77e44e30c1a2df446c86ba7eb04d243ca9234aed7fcaaddbe64d7fe63d209e8a` |
+| c9 | `plan` | 8 | `c7680a846d9678f29c23080b26048db031f8e90f84ba6c270c819bd4c350e187` | none |
+| c10 | `call` | 8 | `c7680a846d9678f29c23080b26048db031f8e90f84ba6c270c819bd4c350e187` | none |
