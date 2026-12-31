@@ -39,7 +39,7 @@ REPO = Path(__file__).resolve().parents[1]
 # Each third-party build folder and the trust row its lock answers to.
 LOCKED = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "crawler": "scrapling", "garak": "garak",
           "agent-scan": "mcp-scan", "pyrit": "pyrit", "nuclei": "nuclei", "subfinder": "subfinder", "invoke-atomic": "invoke-atomic", "browser": "playwright",
-          "smugglex": "smugglex", "wcvs": "web-cache-vulnerability-scanner",
+          "smugglex": "smugglex", "wcvs": "web-cache-vulnerability-scanner", "graphql-cop": "graphql-cop", "sqlmap": "sqlmap",
           "ffuf": "ffuf", "grpcurl": "grpcurl", "proxy": "proxy", "stealth": "stealth", "re-identify": "re-identify", "ghidra": "ghidra", "rea": "rea"}
 
 
@@ -2496,8 +2496,8 @@ def test_the_consent_screen_lists_garak_so_the_lab_job_installs_it():
     # installs exempt by name, and the Web Cache Vulnerability Scanner too, which builds from source as
     # naabu does.
     assert [t["tool"] for t in supply.screen(REPO).tools] == ["nmap", "naabu", "zap", "playwright", "stealth", "scrapling", "garak", "pyrit",
-                                                                  "mcp-scan", "nuclei", "rea", "ghidra", "re-identify", "subfinder", "grpcurl", "smugglex", "web-cache-vulnerability-scanner",
-                                                                  "ffuf", "invoke-atomic", "proxy"]
+                                                                  "mcp-scan", "nuclei", "rea", "ghidra", "re-identify", "subfinder", "graphql-cop", "grpcurl", "smugglex", "web-cache-vulnerability-scanner",
+                                                                  "sqlmap", "ffuf", "invoke-atomic", "proxy"]
 
 
 def test_the_live_install_test_holds_the_screens_tools_exempt_by_name_and_verifies_the_rest(monkeypatch):
@@ -3105,9 +3105,9 @@ def test_check_tool_locks_reports_an_exempt_lock_released_inside_its_cooldown(re
     today = datetime.date(2026, 12, 25)  # the first day on which nothing else the checkout pins is inside its own cooldown: that of ws, below REA, ends then
     rows = {row.tool: row for row in supply.trust_rows(repo)}
     # Eight: seven with smugglex, and playwright is the eighth. Nine with
-    # proxy, the recording relay's build. Ten: stealth, the disguised crawl's image. re-identify, ghidra and rea are held by
+    # proxy, the recording relay's build. Ten: stealth, the disguised crawl's image. Twelve: graphql-cop and sqlmap. re-identify, ghidra and rea are held by
     # supply.ORDERED.
-    assert len(EXEMPT_FOLDERS) == len(supply.NO_IDENTITY_EXEMPT) == 10
+    assert len(EXEMPT_FOLDERS) == len(supply.NO_IDENTITY_EXEMPT) == 12
     want = []
     for name in EXEMPT_FOLDERS:
         tool, days = LOCKED[name], rows[LOCKED[name]].cooldown_days
