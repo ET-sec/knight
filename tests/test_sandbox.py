@@ -1797,6 +1797,8 @@ def _samples():
     recorded["upgrade_v1"] = _upgrade_lines()
     recorded["rea_pieces_v1"] = reapieces.samples("a" * 64)
     recorded["stealth_crawl_v1"] = [_stealth_with(None, None)]
+    # An output of no form Knight reads: text, bytes that are no text, and nothing at all. This parser refuses none.
+    recorded["kept_output_v1"] = [b"[+] 192.0.2.17 admin:admin\n", b"\x7fELF\x00\xff", b""]
     samples = {name: kept + hostile[name] + [b"\xff\xfe not this"] for name, kept in recorded.items()}
     assert set(samples) == set(parse.PARSERS) and all(len(s) > 1 for s in samples.values())
     return samples

@@ -488,7 +488,8 @@ OUTPUTS = {
     # Built by hand as signin.py --upgrade prints them: three rounds whole, three 101s with their
     # accept checked and a 403 with no accept flag in each, and one refused before any connection, which sets the error
     # alone.
-    "kept_output_v1": [b"", b"[+] 192.0.2.17 admin:admin\n", b"\x7fELF\x00\xff"],
+    # The last is a JSON answer, so that a hostile key can stand in it; this parser reads no key of any.
+    "kept_output_v1": [b"", b"[+] 192.0.2.17 admin:admin\n", b"\x7fELF\x00\xff", b'{"host": "192.0.2.17", "holes": [{"name": "x"}]}\n'],
     "nuclei_jsonl_v1": [*(p.read_bytes() for p in sorted((FIXTURES / "nuclei").glob("*.jsonl"))),
                         # The summary, the one record with no template, which no recorded output holds yet.
                         b'{"knight-summary":{"grafana-detect":{"404":2},"knight-agent-ollama":null}}\n{"knight-requests":{"asked":14,"unanswered":0}}\n'],
