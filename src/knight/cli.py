@@ -1289,7 +1289,7 @@ def _kept_lines(result: run.Result | osint.Result) -> list[str]:
         return []
     kept = records[0]
     return [f"its output is sealed as it came, {kept['bytes']} bytes in {kept['lines']} lines{'' if kept['text'] else ', not text'}; Knight has no "
-            "reader for this tool, so it made no finding of it and says nothing of what it holds"]
+            "reader for this tool, so it made no finding of it and says nothing of what it holds; knight output shows it by the call's id"]
 
 
 def _cleanup_lines(result: run.Result | osint.Result) -> list[str]:
@@ -3704,6 +3704,25 @@ def _read(args: argparse.Namespace) -> int:
     return 0 if done.whole else 1
 
 
+def _output(args: argparse.Namespace) -> int:
+    """knight output: the sealed output of one finished call of a tool Knight has no reader for (kept.py). Exits 0 when it was
+    shown and 2 when refused."""
+    from knight import kept
+
+    verified = _verify_expected(Path(args.scope), Path(args.pub), _expect_scope(args))
+    if verified.get("engagement") != args.engagement:
+        raise audit.AuditError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
+    try:
+        shown = kept.lines(args.engagement, args.call)
+    except kept.OutputError as exc:
+        print(f"refuse: {t(exc)}", file=sys.stderr)
+        return 2
+    print(kept.STRANGERS, file=sys.stderr)
+    for line in shown:
+        print(line)
+    return 0
+
+
 def _graph(args: argparse.Namespace) -> int:
     g = graph.build(args.engagement)
     if args.json:
@@ -5157,6 +5176,19 @@ def _passphrase_option(command: argparse.ArgumentParser) -> None:
     command.add_argument("--passphrase-fd", type=int, metavar="N", help="under passphrase custody, read the evidence key's passphrase from this file descriptor (its first line) instead of asking on the terminal")
 
 
+def _output_parser(sub: Any) -> None:
+    """knight output's subcommand, added to build_parser's `sub`."""
+    output_cmd = sub.add_parser("output", help="show the sealed output of one finished call of a tool Knight has no reader for, every "
+                                "character that could drive a terminal escaped; it writes no file and makes no finding")
+    output_cmd.add_argument("engagement")
+    output_cmd.add_argument("--call", required=True, metavar="ID", help="the call id of the finished call")
+    output_cmd.add_argument("--scope", required=True)
+    output_cmd.add_argument("--pub", required=True, help="the operator's public key")
+    output_cmd.add_argument("--expect-scope", metavar="HASH", help=EXPECT_SCOPE_HELP)
+    _passphrase_option(output_cmd)
+    output_cmd.set_defaults(func=_output)
+
+
 def _read_parser(sub: Any) -> None:
     """knight read's subcommand, added to build_parser's `sub`."""
     read_cmd = sub.add_parser("read", help="ask the local [model_pipe] model of each target reply of one finished PyRIT call whether it is a refusal, "
@@ -5491,6 +5523,7 @@ def build_parser() -> argparse.ArgumentParser:
     _passphrase_option(graph_cmd)
     graph_cmd.set_defaults(func=_graph)
     _read_parser(sub)
+    _output_parser(sub)
 
     findings_cmd = sub.add_parser("findings", help="list the findings from an engagement's chain-verified scanner records; "
                                   "knight findings reject ENGAGEMENT FINDING_ID drops one as the tester of record, and knight findings confirm ENGAGEMENT "
