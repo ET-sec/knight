@@ -857,7 +857,8 @@ def abandon(
 
 
 class SourceLock:
-    """The held lock for one source. Its file also holds when the source was last asked, by any engagement."""
+    """The held lock for one source. Its file also holds when the source was last asked, by any engagement: the moment a lookup's
+    container started and, once it came back, the moment it did, so the wait is never counted from a question older than the last."""
 
     def __init__(self, fd: int) -> None:
         self._fd = fd
@@ -2191,17 +2192,17 @@ def _execute(
                 return refuse([f"the lookup's egress proxy could not be made, so nothing was asked: {exc}"], cls=failure.of_error(exc, failure.INFRA_FATAL))
             holding.callback(door.issued.leaf.zero)
         try:
-            # No fetch runs past its hard deadline, as run.execute caps a tool: box.run cuts the profile's timeout to the
-            # seconds left before it, measured once the guard is up, and starts no fetch once it has passed. The
-            # container ran, so questions may have gone out, whatever came of it: `ran` stamps the send and notes that
-            # the fetcher started. A brokered lookup's broker starts after its guard and before the fetcher, and is
-            # closed before the guard is removed.
+            # No fetch runs past its hard deadline, as run.execute caps a tool: box.run cuts the profile's timeout to the seconds left
+            # before it, once the guard is up, and starts none after it. The container ran, so questions may have gone out, whatever
+            # came of it: `ran` notes the start and stamps the send, which is stamped again before the lock goes, as the last question
+            # may be minutes younger. A brokered lookup's broker starts after its guard, before the fetcher, and closes before the guard goes.
             fetched: list[bool] = []
 
             def ran() -> None:
                 fetched.append(True)
                 lock.sent(now().timestamp())
 
+            holding.callback(lambda: lock.sent(now().timestamp()) if fetched else None)
             outcome = box.run(
                 prof, argv, image, isolation, name=f"knight-{call_id}-{ATTEMPT}", timeout=prof.timeout_seconds, stopped=stopped,
                 ran=ran, deadline=hard, clock=now, broker=launch, **({} if door is None else {"egress": door}),
