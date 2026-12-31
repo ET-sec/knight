@@ -3469,8 +3469,9 @@ LAB_STEPS = [
 # A new lab job widens this to two sets in a pull request of its own that merges before the ci.yml change that adds it,
 # since the workflow guard judges with main's copy, and the pull request that adds the job narrows it back to one
 # (docs/maintenance.md, The workflow guard). lab-4 joined, and lab-5 and lab-6 later, each after this check was widened to
-# accept it.
-LAB_JOB_NAME_SETS = (frozenset({'lab', 'lab-2', 'lab-3', 'lab-4', 'lab-5', 'lab-6'}),)
+# accept it. It accepts lab-7 now beside the six, for the pull request that adds that job.
+LAB_JOB_NAME_SETS = (frozenset({'lab', 'lab-2', 'lab-3', 'lab-4', 'lab-5', 'lab-6'}),
+                     frozenset({'lab', 'lab-2', 'lab-3', 'lab-4', 'lab-5', 'lab-6', 'lab-7'}))
 LAB_RUNS_ON = 'ubuntu-24.04'
 LAB_TIMEOUT = 45
 
