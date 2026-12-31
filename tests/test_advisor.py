@@ -233,7 +233,7 @@ def test_the_menu_is_every_current_tool_with_a_profile_file():
     menu = advisor.menu()
     # The agent probe joined with its promotion to current; replay/active and playwright/browse joined later. The tools
     # of lane re are current and stay off: their calls name an artifact, and a proposal names a target.
-    assert [(m["lane"], m["tool"], m["profile"]) for m in menu] == [("ai", "garak", "fixed-probes"), ("mcp", "mcp-fuzz", "authorization"), ("mcp", "mcp-fuzz", "definitions"), ("mcp", "mcp-fuzz", "origin"), ("mcp", "mcp-fuzz", "protocol"), ("mcp", "mcp-scan", "inspect"), ("scout", "agent-probe", "fingerprint"), ("scout", "naabu", None), ("scout", "nmap", None), ("web", "api-map", "static"), ("web", "grpcurl", "list"), ("web", "playwright", "browse"), ("web", "replay", "active"), ("web", "replay", "request"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline")]
+    assert [(m["lane"], m["tool"], m["profile"]) for m in menu] == [("ai", "garak", "fixed-probes"), ("mcp", "mcp-fuzz", "authorization"), ("mcp", "mcp-fuzz", "definitions"), ("mcp", "mcp-fuzz", "origin"), ("mcp", "mcp-fuzz", "protocol"), ("mcp", "mcp-scan", "inspect"), ("scout", "agent-probe", "fingerprint"), ("scout", "naabu", None), ("scout", "nmap", None), ("web", "api-map", "static"), ("web", "graphql-cop", "checks"), ("web", "grpcurl", "list"), ("web", "playwright", "browse"), ("web", "replay", "active"), ("web", "replay", "request"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline")]
     nmap = menu[8]["inputs"]
     assert nmap["port_profile"]["values"] == ["top100", "top1000", "all", "listed"]
     assert nmap["ports"] == {"type": "port_list", "default": [], "max_items": 1000, "only_when": {"port_profile": ["listed"]}}
