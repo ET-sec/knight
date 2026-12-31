@@ -576,12 +576,12 @@ def test_decision_0041_records_frames_inputs_and_the_bake() -> None:
     index = (decisions / "README.md").read_text()
     row = next(line for line in index.splitlines() if line.startswith(f"| [0041]({name}) |"))
     # The index row names the dated notes, as the rows of 0023 and 0030 do.
-    assert row.endswith("| Proposed, its first two parts built; notes of 2026-11-04, 2026-11-05, 2026-11-06 and 2026-12-27 |")
+    assert row.endswith("| Proposed, its first two parts built; notes of 2026-11-04, 2026-11-05, 2026-11-06 and 2026-12-27 and 2026-12-31 |")
     assert index.index("[0039]") < index.index("[0041]") < index.index("## Format")
     # The dated notes are bullets under one Notes heading, as in every other decision.
     assert "\n## Note," not in adr, "ADR 0041 still gives a dated note a heading of its own"
     bullets = [line for line in adr.split("\n## Notes\n", 1)[-1].splitlines() if line.startswith("- Note, ")]
-    assert [line[:len("- Note, 2026-11-04:")] for line in bullets] == ["- Note, 2026-11-04:", "- Note, 2026-11-05:", "- Note, 2026-11-06:", "- Note, 2026-12-27:"]
+    assert [line[:len("- Note, 2026-11-04:")] for line in bullets] == ["- Note, 2026-11-04:", "- Note, 2026-11-05:", "- Note, 2026-11-06:", "- Note, 2026-12-27:", *["- Note, 2026-12-31:"] * 3]
     # The last one names the tools the install may build from their makers' Go source.
     assert all(name in bullets[3] for name in ("nuclei", "the Web Cache Vulnerability Scanner", "kubescape", "naabu"))
     assert supply.GO_SOURCE_AGREED == {"kubescape", "naabu", "nuclei", "web-cache-vulnerability-scanner"}
