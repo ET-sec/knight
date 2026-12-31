@@ -11708,10 +11708,10 @@ def test_section_7_names_each_check_the_https_pipe_met_trouble_in(home, signed):
 
 @pytest.mark.parametrize(("confirmed", "said"), [
     ({"deception": 0, "cookies": 2, "css": 1}, "after 40 requests, in its css technique; deception and cookies began before that; forwarding, dos, headers, parameters, fatget, cloaking, "
-     "pollution and encoding did not begin. It had confirmed poisonings by then (cookies 2, css 1). They are no findings, since the scanner writes its evidence at its end alone: "
-     "a scan under a scope with a higher rate comes further."),
+     "pollution and encoding did not begin. By then it had printed lines that say a poisoning succeeded (cookies 2, css 1). They are no findings and no proof: a page's own text can "
+     "print such a line, and the scanner writes its evidence at its end alone. A scan under a scope with a higher rate comes further."),
     ({}, "after 40 requests, before its first technique; deception, cookies, css, forwarding, dos, headers, parameters, fatget, cloaking, pollution and encoding did not begin. "
-     "It had confirmed no poisoning by then, which does not say that there is none."),
+     "By then it had printed no line that says a poisoning succeeded, which does not say that there is none."),
 ])
 def test_section_7_says_how_far_a_stopped_cache_scan_came_and_nothing_of_it_is_a_finding(home, signed, confirmed, said):
     counts = {"proxy_forwarded": 40, "proxy_upstream_failed": 0, "proxy_refused": dict.fromkeys(parse.WCVS_REFUSALS, 0)}

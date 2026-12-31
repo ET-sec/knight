@@ -7852,15 +7852,16 @@ def _cache_cut(note: dict[str, Any]) -> Iterable[tuple[str, str]]:
     if left:
         said += f"; {_said_in_order(left)} did not begin"
     held = [f"{word} {note['confirmed'][word]}" for word in began if note["confirmed"][word]]
-    said += (f". It had confirmed poisonings by then ({', '.join(held)}). They are no findings, since the scanner writes its evidence at its end alone: a scan under a scope with a higher rate comes further."
-             if held else ". It had confirmed no poisoning by then, which does not say that there is none.")
+    said += (f". By then it had printed lines that say a poisoning succeeded ({', '.join(held)}). They are no findings and no proof: a page's own text can print such a line, and the "
+             "scanner writes its evidence at its end alone. A scan under a scope with a higher rate comes further."
+             if held else ". By then it had printed no line that says a poisoning succeeded, which does not say that there is none.")
     yield "Not scanned whole: ", said
 
 
 def _scan_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
     """Section 7's lines for each done smugglex or cache scanner call whose record says that it did not go its whole way, or that its
     pipe did not carry every connection (`scan_run`, run.note_summary), one per place and saying: which checks ended and how,
-    which was stopped and which never began; how far the cache scanner came and how many poisonings it had confirmed, which are no
+    which was stopped and which never began; how far the cache scanner came and how many lines it had printed that say a poisoning succeeded, which are no
     findings; what Knight's own cache deception check left open; and each count of the pipe's that may have changed a check's word. Closed words and counts alone, so both tiers print
     it. No call before had the note, so every renderer prints what it printed."""
     groups: dict[tuple[str, ...], list[Ran]] = {}
