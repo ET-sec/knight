@@ -2040,7 +2040,8 @@ def _refused_as_asked(data: dict[str, Any], call: dict[str, Any]) -> bool:
     (dispatch._name_missing), and no call that was let through has one. Without this the one refusal stopped every later
     report of the engagement. The entry names the same value, or the fixed words for one that holds a secret
     or could not be searched, as for a text (read_record). One that holds a secret and stands in the entry as it was typed is
-    still refused, since the report prints what the entry holds."""
+    still refused, since the report prints what the entry holds; a secret of a shape Knight learned later is none for that, or
+    the entry an older Knight wrote would stop every report of its engagement (loot.as_before)."""
     asked, said = call.get("target"), data.get("target")
     if data.get("status") != "refused" or asked is None:
         return False
@@ -2048,8 +2049,13 @@ def _refused_as_asked(data: dict[str, Any], call: dict[str, Any]) -> bool:
         return True
     from knight import loot
 
-    secret = any(json.dumps(text) in json.dumps(asked) for text in loot.typed_secrets(call))
-    return bool(said == TYPED_SECRET) if secret else json.dumps(said) == json.dumps(asked)
+    def holds_a_secret() -> bool:
+        return any(json.dumps(text) in json.dumps(asked) for text in loot.typed_secrets(call))
+
+    if said == TYPED_SECRET:
+        return holds_a_secret()
+    with loot.as_before():
+        return not holds_a_secret() and json.dumps(said) == json.dumps(asked)
 
 
 class Reader:
