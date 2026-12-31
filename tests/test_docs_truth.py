@@ -774,7 +774,7 @@ def _safety_rate(data: dict, entry: dict) -> str:
         rates = {name: "{requests} every {per_seconds}".format(**row["rate"]) for name, row in entry["osint"]["services"].items() if row["listed"] == "may" and row["key"] != "required"}
         if "crtsh" not in rates:
             [each] = set(rates.values())
-            return f"{each} seconds for each service"
+            return f"{each} seconds for each service".replace(" every 1 seconds ", " a second ")
         others = {rate for name, rate in rates.items() if name != "crtsh"}
         assert len(others) == 1, others
         return f"its service's own: {rates['crtsh']} seconds for crtsh, {others.pop()} for each other"

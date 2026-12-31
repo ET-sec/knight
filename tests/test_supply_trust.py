@@ -64,7 +64,7 @@ def table(tmp_path):
 def test_the_trust_table_in_the_checkout_has_no_problem():
     assert supply.problems() == []
     assert [row.tool for row in supply.trust_rows()] == ["nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan",
-                                                               "pyrit", "re-identify", "ghidra", "rea", "invoke-atomic", "kubescape", "nuclei", "metasploit", "jwt_tool", "smugglex", "web-cache-vulnerability-scanner", "subfinder", "s3scanner", "ffuf", "grpcurl",
+                                                               "pyrit", "re-identify", "ghidra", "rea", "invoke-atomic", "kubescape", "nuclei", "metasploit", "jwt_tool", "smugglex", "web-cache-vulnerability-scanner", "subfinder", "s3scanner", "dnsx", "ffuf", "grpcurl",
                                                                "playwright", "stealth", "proxy", "tshark", "zeek", "graphql-cop", "sqlmap"]
 
 
@@ -78,7 +78,7 @@ def test_every_third_party_build_folder_has_a_trust_row():
     # nuclei joins, whose profiles build from its folder.
     # jwt_tool joins; its row is kind none too.
     assert built == {"nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan", "pyrit", "playwright", "smugglex",
-                     "stealth", "web-cache-vulnerability-scanner", "invoke-atomic", "nuclei", "jwt_tool", "tshark", "zeek", "kubescape", "re-identify", "ghidra", "rea", "subfinder", "s3scanner", "ffuf", "grpcurl", "graphql-cop", "sqlmap"}
+                     "stealth", "web-cache-vulnerability-scanner", "invoke-atomic", "nuclei", "jwt_tool", "tshark", "zeek", "kubescape", "re-identify", "ghidra", "rea", "subfinder", "s3scanner", "dnsx", "ffuf", "grpcurl", "graphql-cop", "sqlmap"}
     assert built <= set(rows)
     assert not {r["tool"] for r in catalog if r["origin"] != "third_party"} & set(rows)
     # The defaults spike P3 confirms or replaces (plan, Stop and ask 3).
@@ -86,7 +86,7 @@ def test_every_third_party_build_folder_has_a_trust_row():
         "nmap": "openpgp", "naabu": "gosumdb", "zap": "registry_digest", "scrapling": "pypi_hash", "garak": "pypi_hash",
         "mcp-scan": "pypi_hash", "pyrit": "pypi_hash", "re-identify": "pypi_hash", "ghidra": "none", "rea": "npm_lock", "invoke-atomic": "none", "kubescape": "gosumdb", "graphql-cop": "none", "sqlmap": "none",
         "nuclei": "gosumdb", "metasploit": "registry_digest", "jwt_tool": "none", "smugglex": "none",
-        "web-cache-vulnerability-scanner": "gosumdb", "s3scanner": "gosumdb", "ffuf": "gosumdb",
+        "web-cache-vulnerability-scanner": "gosumdb", "s3scanner": "gosumdb", "dnsx": "gosumdb", "ffuf": "gosumdb",
         "grpcurl": "gosumdb", "subfinder": "gosumdb",
         "playwright": "pypi_hash",
         # The disguised crawl's image.

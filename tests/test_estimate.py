@@ -486,7 +486,7 @@ def test_exploit_class_work_of_nuclei_and_oidcflow_needs_a_signature_at_every_le
         (candidate(6, "scout", "nmap", prof="top100"), {}, "refused", "the catalog gives this candidate no class"),
         (candidate(6, "web", "zap", prof="nosuch"), {}, "refused", "the catalog gives this candidate no class"),
         (candidate(6, "web", "nosuch"), {}, "refused", "the catalog does not let lane web run nosuch"),
-        (candidate(6, "scout", "dnsx"), {}, "refused", "the catalog does not let lane scout run dnsx (status proposed)"),
+        (candidate(6, "scout", "testssl"), {}, "refused", "the catalog does not let lane scout run testssl (status proposed)"),
         (candidate(6, "web", "nmap", {"port_profile": "top100"}), {}, "refused", "the catalog does not let lane web run nmap"),
         (TSHARK, {"capture": ["bücher.example"]}, "refused", "capture needs a segment"),
         (
@@ -652,7 +652,7 @@ def test_the_estimate_reads_a_time_as_the_gate_does():
         (TSHARK, capturing(TARGET)),
         (TSHARK, capturing(TARGET, capture_consent=[], autonomy={"level": "autonomous"})),
         (TSHARK, {"targets": [TARGET, "172.18.0.0/16"], "capture": ["172.18.0.0/16"], "resolved": {TARGET: ["172.18.0.2"]}, "autonomy": {"level": "autonomous"}}),
-        (candidate(6, "scout", "dnsx"), {}),
+        (candidate(6, "scout", "testssl"), {}),
         (candidate(6, "web", "nmap", {"port_profile": "top100"}), {}),
         *EMULATE_CASES,
     ],

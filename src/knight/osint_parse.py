@@ -41,11 +41,14 @@ from collections import Counter
 from typing import Any
 
 import dns.exception
+import dns.flags
 import dns.message
 import dns.name
 import dns.rcode
+import dns.rdataclass
 import dns.rdatatype
 
+from knight import dnsnames
 from knight.parse import MAX_INPUT, MAX_ITEMS, ParseError, clean, loads, utf8
 
 # Certificate entries read from one crt.sh reply, and distinct names kept from it.
@@ -394,6 +397,85 @@ def s3scanner_json_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any
     held = {key: [said for right, said in BUCKET_RIGHTS.items() if told and line[f"{who}_{right}"] == 1] for key, who in groups.items()}
     fact = {"kind": "bucket", "value": subject, "basis": "derived", "name": name, **{k: verdict[k] for k in ("exists", "listing", "permissions")}, **held}
     return {"facts": [fact], "counts": {"rights_told": sum(len(v) for v in held.values()), "unparseable": 0 if sound and (told or verdict["permissions"] != "yes") else 1}}
+
+
+def _looked_up(answer: Any, name: str, kind: str) -> tuple[str, list[str], list[str]] | None:
+    """One DNS answer as (exists, addresses, aliases), or None for one that cannot be read, that answers another question or
+    whose resolver gave up. An answer with no error and no record says `no address` and not that the name is there: some zones
+    answer so for every name they do not hold. The addresses are the ones the name leads to, through at most MAX_ALIASES other names."""
+    if not isinstance(answer, str):
+        return None
+    try:
+        got = dns.message.from_wire(bytes.fromhex(answer))
+        at, rdtype = dns.name.from_text(name), dns.rdatatype.from_text(kind)
+        if not got.flags & dns.flags.QR or got.flags & dns.flags.TC or len(got.question) != 1 or got.question[0].name != at or got.question[0].rdtype != rdtype:
+            return None
+        if got.rcode() not in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN):
+            return None
+        aliases: list[str] = []
+        while (alias := next((r for r in got.answer if r.name == at and r.rdclass == dns.rdataclass.IN and r.rdtype == dns.rdatatype.CNAME), None)) is not None:
+            at = alias[0].target
+            aliases.append(at.to_text(omit_final_dot=True).lower())
+            if len(aliases) > MAX_ALIASES:
+                return None
+        found = [r.address for rrset in got.answer if rrset.name == at and rrset.rdclass == dns.rdataclass.IN and rrset.rdtype == rdtype for r in rrset]
+    except (ValueError, TypeError, AttributeError, dns.exception.DNSException):
+        return None
+    # The code speaks of the last name of the chain, so a name with an alias is there whatever it leads to.
+    return dnsnames.YES if aliases or found else dnsnames.NO if got.rcode() == dns.rcode.NXDOMAIN else dnsnames.NO_ADDRESS, sorted(set(found)), aliases
+
+
+def _there(*both: tuple[str, list[str], list[str]] | None) -> str:
+    """What the two answers about one name say together. One that found something settles it, and so does one that says there is
+    no such name when the other was lost; two that speak against each other, or a lost one beside `no address`, settle nothing."""
+    said = {one[0] for one in both if one is not None}
+    if dnsnames.YES in said:
+        return dnsnames.YES
+    if said == {dnsnames.NO} or (said == {dnsnames.NO_ADDRESS} and None not in both):
+        return said.pop()
+    return dnsnames.NOT_KNOWN
+
+
+MAX_ALIASES = 16
+# More than two whole answers can hold (65,535 bytes each, 16 for an address), and the line that repeats them: nothing is cut in silence.
+MAX_ADDRESSES, MAX_LOOKUP_LINE = 8_192, 1 << 19
+
+
+def dnsx_json_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any]:
+    """One fact about one host name, read from the resolver's four answers as the egress proxy saw them (dnsnames.handed): whether
+    the name is there, where it leads, and whether a name nobody set up below it answers too.
+
+    Two answers about the name that speak against each other count as unanswered, since they settle nothing.
+
+    dnsx prints no line for a name that is not there and none for one whose answer was lost, so its line is only held against
+    the answers: a missing or another one is counted as unparseable. A name an alias leads to is kept when it is a plain
+    host name, and it is no name to test: the owner of the alias's target is somebody else."""
+    doc = loads(utf8(body, "name lookup"), "name lookup", unique_keys=True)
+    answers = doc.get("answers") if isinstance(doc, dict) else None
+    if not isinstance(answers, list) or len(answers) != len(dnsnames.FORMS) or not isinstance(doc.get("printed"), str):
+        raise ParseError("the name lookup holds no four answers")
+    v4, v6, *rest = (_looked_up(answer, name, kind) for answer, (name, kind) in zip(answers, [(n, k) for n in (subject, dnsnames.below(subject)) for k in dnsnames.KINDS], strict=True))
+
+    addresses = [a for one in (v4, v6) if one is not None for a in one[1]]
+    chain = list(dict.fromkeys(a for one in (v4, v6) if one is not None for a in one[2]))
+    aliases = [a for a in chain if HOST.fullmatch(a)]
+    leads = dnsnames.YES if addresses else dnsnames.NOT_KNOWN if v4 is None or v6 is None else dnsnames.NO
+    below = _there(*rest)
+    fact = {"kind": "host_name", "value": subject, "basis": "derived", "exists": _there(v4, v6), "leads": leads, "addresses": addresses, "aliases": aliases,
+            "any_below": dnsnames.NO if below == dnsnames.NO_ADDRESS else below}
+    try:
+        line = loads(doc["printed"], "the wrapper's line", unique_keys=True) if len(doc["printed"]) <= MAX_LOOKUP_LINE else None
+    except ParseError:
+        line = None
+    printed = line if isinstance(line, dict) and line.get("name") == subject else {}
+    held = [x for kind in dnsnames.KINDS for x in (printed.get(kind) if isinstance(printed.get(kind), list) else [])]
+    try:
+        same = sorted(str(ipaddress.ip_address(x)) for x in held) == sorted(str(ipaddress.ip_address(x)) for x in addresses)
+    except ValueError:
+        same = False
+    # Silence is right for a name that leads to no address, and wrong for one that does.
+    agrees = same if printed.get("result") is True else printed.get("result") is False and not addresses
+    return {"facts": [fact], "counts": {"unanswered": sum(one is None for one in (v4, v6, *rest)) or (2 if fact["exists"] == dnsnames.NOT_KNOWN else 0), "aliases_dropped": len(chain) - len(aliases), "unparseable": 0 if agrees else 1}}
 
 
 # --- RDAP ----------------------------------------------------------------------

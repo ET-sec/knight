@@ -83,6 +83,7 @@ def _checker(tmp_path, monkeypatch, dirs):
     (tmp_path / "containers/param-finder").mkdir(parents=True)
     (tmp_path / "containers/subfinder").mkdir(parents=True)
     (tmp_path / "containers/s3scanner").mkdir(parents=True)
+    (tmp_path / "containers/dnsx").mkdir(parents=True)
     (tmp_path / "containers/ffuf").mkdir(parents=True)
     (tmp_path / "containers/grpcurl").mkdir(parents=True)
     (tmp_path / "containers/graphql-cop").mkdir(parents=True)
@@ -227,7 +228,7 @@ def test_a_metasploit_profile_with_no_family_of_its_own_is_refused(check):
 
 def test_a_tool_cannot_join_the_grandfather_list(check):
     def newcomer(t):
-        t["newcomer"] = dict(t["dnsx"], status="current", grandfathered="M6")
+        t["newcomer"] = dict(t["testssl"], status="current", grandfathered="M6")
 
     assert any(e.startswith("catalog: newcomer is grandfathered but is not on the grandfather ceiling") for e in check(newcomer))
     errors = check(lambda t: t["bloodhound"].update(grandfathered="M6"))

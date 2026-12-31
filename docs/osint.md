@@ -1,6 +1,6 @@
 # OSINT lane: organization-level open source intelligence
 
-**What runs is on [tools/osint.md](tools/osint.md) and in [section 12](#12-slice-1-as-built):** five sources, `crtsh`, `rdap`, `mail_posture`, `censys` and `shodan`, the last two with a key of your own. The rest of this page holds the rules for the lane and the sources that were looked at. Two more tools, `subfinder` and `s3scanner`, are programs of other makers that ask one outside service a call, of those the signed scope lists. A source this page names beside those is not built, and the gate refuses it.
+**What runs is on [tools/osint.md](tools/osint.md) and in [section 12](#12-slice-1-as-built):** five sources, `crtsh`, `rdap`, `mail_posture`, `censys` and `shodan`, the last two with a key of your own. The rest of this page holds the rules for the lane and the sources that were looked at. Three more tools, `subfinder`, `s3scanner` and `dnsx`, are programs of other makers that ask one outside service a call, of those the signed scope lists. A source this page names beside those is not built, and the gate refuses it.
 
 ## 1. What this lane is for
 
@@ -111,9 +111,9 @@ A program of another maker, such as a subdomain finder, can ask dozens of outsid
 - **Knight starts the program beside its egress proxy,** the one way out of the program's container. The proxy lets out the questions the catalog lists, letter for letter and about the one subject, at the pace of the service's row, and refuses every other.
 - **The audit chain holds each question that went out,** read from the proxy's report and never from what the program printed: `source` is the service that was asked and `program` the one that asked. A page after the first is told by its number, since the word in it was the service's.
 - **A list Knight can see to be cut short never reads as a whole one.** After a 403, a 429 or any answer but 200, a refused question, a reply that broke off, an error the program counts at the service or no count at all, a line that is no name or more names than Knight keeps, the lookup fails and says why. The names read before that are kept, and `knight osint list` says that the list was not read whole. An answer that holds something and in which no name was read fails too, since some services refuse in a sentence; only an empty one means a domain with no names. What a service leaves out by a limit of its own, with a 200 and no word of it, nobody can see.
-- **The lock, the pace and the stop go by the service's name,** so a program and one of Knight's own lookups never ask one service side by side, and a service that stopped the one is stopped for the other.
+- **The lock, the pace and the stop go by the service's name,** so a program and one of Knight's own lookups never ask one service side by side, and a service that stopped the one is stopped for the other. A public resolver is the exception: a program asks it under a name of its own, with its own lock, pace and stop.
 
-Two programs run in this version, `subfinder` ([tools/osint.md](tools/osint.md#subfinder)) and `s3scanner` ([tools/osint.md](tools/osint.md#s3scanner)). A service that answers only with a key is refused, since a program is handed none yet, and the report does not say yet that a list was cut short.
+Three programs run in this version, `subfinder` ([tools/osint.md](tools/osint.md#subfinder)), `s3scanner` ([tools/osint.md](tools/osint.md#s3scanner)) and `dnsx` ([tools/osint.md](tools/osint.md#dnsx)). A service that answers only with a key is refused, since a program is handed none yet, and the report does not say yet that a list was cut short.
 
 ### Gate
 
