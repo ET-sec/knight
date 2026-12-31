@@ -2142,8 +2142,8 @@ def test_the_demo_renders_at_knight_report_13_to_the_words_it_had_before_version
         assert raw.read_bytes() == kept, f"the {tier} tier knight.report/13 renders differs from the kept pair"
 
 
-# The same again for /15: the pair is the demo's own golden from before the first tree that held version 16's renderer;
-# scripts/make_demo.py never writes it.
+# The same again for /15: the pair is the demo's own golden from before the first tree that held version 16's renderer,
+# with each hash changed as the re-record of the newest pair changed it; scripts/make_demo.py never writes it.
 def test_the_demo_renders_at_knight_report_15_to_the_words_it_had_before_version_16(home, tmp_path):  # noqa: F811 - a fixture
     from test_report import render_sign_lint
 
@@ -2158,3 +2158,21 @@ def test_the_demo_renders_at_knight_report_15_to_the_words_it_had_before_version
         kept = (GOLDENS / f"golden-demo-15-{tier}.md").read_bytes()
         assert b"Renderer\\: `knight.report/15`" in kept, tier
         assert raw.read_bytes() == kept, f"the {tier} tier knight.report/15 renders differs from the kept pair"
+
+
+# The same again for /16: the pair is the demo's own golden from before the first tree that held version 17's renderer,
+# with each hash changed as the re-record of the newest pair changed it; scripts/make_demo.py never writes it.
+def test_the_demo_renders_at_knight_report_16_to_the_words_it_had_before_version_17(home, tmp_path):  # noqa: F811 - a fixture
+    from test_report import render_sign_lint
+
+    demo_build.install(DEMO, home)
+    private, pub = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, pub)
+    path = tmp_path / "scope.yaml"
+    shutil.copyfile(DEMO / "scope.yaml", path)
+    scope.sign(path, private)
+    made = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=DEMO / "notes.yaml", renderer="knight.report/16")
+    for tier, raw in zip(("full", "sanitized"), made, strict=True):
+        kept = (GOLDENS / f"golden-demo-16-{tier}.md").read_bytes()
+        assert b"Renderer\\: `knight.report/16`" in kept, tier
+        assert raw.read_bytes() == kept, f"the {tier} tier knight.report/16 renders differs from the kept pair"
