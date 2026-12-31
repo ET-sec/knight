@@ -9046,11 +9046,13 @@ PYTHON_CLEANUP = _PATHS + "&& " + _REMOVE
 PYTHON_CLEANUP_COMPILED = _PATHS + """&& python -m compileall -q "$std" && """ + _REMOVE
 # The names a shell goes by. The cleanup removes the seven paths the base keeps one at; check_shells_laid reads the build
 # file of each Python image for a shell laid at any other, and the live probe in tests/test_tools.py walks the built image for
-# these names, so a shell a copied folder or a package brings unnamed is found there.
-SHELLS = ("ash", "bash", "busybox", "csh", "dash", "fish", "ksh", "lksh", "mksh", "pdksh", "posh", "rbash", "sh", "tcsh", "toybox", "yash", "zsh")
-# A shell's own name as a file or a package has it: bash, bash-5.2, bash=5.2-1, bash-static, busybox.static, bash.real. A script such as
+# these names, so a shell a copied folder or a package brings unnamed is found there. es, rc and ion are shells too and are left
+# out, since each is an ordinary word of a build file.
+SHELLS = ("ash", "bash", "busybox", "csh", "dash", "elvish", "fish", "hush", "ksh", "lksh", "mksh", "mrsh", "nu", "nushell", "oksh", "osh", "pdksh",
+          "posh", "pwsh", "rbash", "sash", "scsh", "sh", "tcsh", "toybox", "xonsh", "yash", "ysh", "zsh")
+# A shell's own name as a file or a package has it: bash, bash-5.2, bash=5.2-1, bash-static, busybox.static, bash.real, ksh93, sh2. A script such as
 # fish.py bears the name and is none. The live probe reads a built image's programs by the same pattern.
-_SHELL_NAME = re.compile(r"(?:%s)(?:[-=].+|[.](?:[0-9].*|static|real|orig|old|bak|distrib))?" % "|".join(SHELLS))
+_SHELL_NAME = re.compile(r"(?:%s)(?:[-=].+|[0-9].*|[.](?:[0-9].*|static|real|orig|old|bak|distrib))?" % "|".join(SHELLS))
 # The program an exec form RUN starts, a shell for one: that runs what is there and lays nothing.
 _EXEC_FORM = re.compile(r"""(\[\s*)"[^"]*"(\s*,\s*"-c")""")
 # A Python library path written by hand, such as /usr/local/lib/python3.12.
@@ -9142,12 +9144,15 @@ def check_json_keys(errors: list[str], tree: facts.Tree | None = None) -> None:
 
 
 def _shells_named(words: str) -> list[str]:
-    """The words that name a shell by the last part of a path, a wildcard that matches one included, once each. A script such as
-    entry.sh is none, nor is a lone *."""
+    """The words that name a shell by the last part of a path, once each: as they stand, and as a shell reads them, with quotes and backslashes
+    taken away (b\\ash, b"as"h) and a variable read as anything it could hold (ba$E). A wildcard that matches one counts. A script such as
+    entry.sh is none, nor is a lone * or a word that is a variable and no more: what that holds is read where it is set."""
     said = []
-    for word in re.split(r"""[\s"'`;&|()<>,\[\]{}]+""", words):
+    as_read = re.sub(r"\$\{[^}]*\}|\$\w+", "*", re.sub(r"""[\\"']""", "", words))
+    # The word a variable falls back to, as in ${X:-bash}, stands behind these two signs.
+    for word in [*re.split(r"""[\s"'`;&|()<>,\[\]{}]+""", re.sub(r":[-=+]", " ", words)), *re.split(r"[\s`;&|()<>,]+", as_read)]:
         name = re.split(r"[/:]", word.rstrip("/"))[-1].lower()
-        if _SHELL_NAME.fullmatch(name) or (name.strip("*") and any(c in name for c in "*?") and any(fnmatch.fnmatchcase(s, name) for s in SHELLS)):
+        if _SHELL_NAME.fullmatch(name) or (name.strip("*") and any(c in name for c in "*?[") and any(fnmatch.fnmatchcase(s, name) for s in SHELLS)):
             said.append(word)
     return list(dict.fromkeys(said))
 

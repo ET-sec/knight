@@ -650,7 +650,7 @@ def test_the_crawler_image_has_no_shell_and_no_pip():
 # by a shell's name: seven usual paths were asked before, so a shell at an eighth was not seen.
 PROBE = (
     "import glob, importlib.util, json, os, re\n"
-    "shell = re.compile(r'(?:ash|bash|busybox|csh|dash|fish|ksh|lksh|mksh|pdksh|posh|rbash|sh|tcsh|toybox|yash|zsh)(?:[-=].+|[.](?:[0-9].*|static|real|orig|old|bak|distrib))?')\n"
+    "shell = re.compile(r'(?:ash|bash|busybox|csh|dash|elvish|fish|hush|ksh|lksh|mksh|mrsh|nu|nushell|oksh|osh|pdksh|posh|pwsh|rbash|sash|scsh|sh|tcsh|toybox|xonsh|yash|ysh|zsh)(?:[-=].+|[0-9].*|[.](?:[0-9].*|static|real|orig|old|bak|distrib))?')\n"
     "shells, wheels, infos = [], [], []\n"
     "for top, dirs, files in os.walk('/'):\n"
     "    if top == '/':\n"
@@ -679,7 +679,7 @@ COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "caldera-import", 
 
 def test_the_probe_finds_a_shell_at_any_path_and_takes_no_script_or_folder_for_one(tmp_path):
     """Run here on a folder in place of the image's /. Failed before: only the seven paths of a Debian base were asked."""
-    laid = ("opt/knight/bash", "srv/busybox.static", "usr/local/bin/zsh", "x/BASH", "x/bash-5.2")
+    laid = ("opt/knight/bash", "srv/busybox.static", "usr/local/bin/zsh", "x/BASH", "x/bash-5.2", "x/ksh93", "x/xonsh")
     for name in (*laid, "usr/share/bash", "app/entry.sh", "app/dashboard", "app/fish.py"):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text("")
