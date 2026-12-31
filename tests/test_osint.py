@@ -155,10 +155,28 @@ def test_a_crtsh_issuer_holding_a_mailbox_is_a_person_and_never_kept(issuer, mai
     assert names["mail.example.com"]["issuers"] == ["Let's Encrypt"]
     domain = mailbox.rsplit("@", 1)[1]
     assert red.summary()["people_by_category"] == {
-        f"certificate issuer email at {domain}": 1
+        f"certificate issuer email at {domain if domain == 'example.com' else 'another domain'}": 1
     }
     assert mailbox not in dumped(out) + dumped(red.summary())
     parsers.check_facts("crtsh_json_v1", out)
+
+
+@pytest.mark.parametrize("mode", ["redact", "drop"])
+def test_a_strangers_mail_domain_stands_in_no_count_and_no_category(mode):
+    """A domain can be a person's name. Failed before its fix: each parser wrote it into people_by_category, which the sealed record
+    keeps under drop too."""
+    stranger, own = "jane@doe.example", "ops@example.com"
+    card = [{"roles": ["registrant"], "vcardArray": ["vcard", [["email", {}, "text", m]]]} for m in (stranger, own)]
+    replies = [
+        lambda red: osint_parse.crtsh_json_v1(json.dumps([{"common_name": stranger, "name_value": own, "issuer_name": f"O={stranger}"}]).encode(), "example.com", red),
+        lambda red: osint_parse.subfinder_jsonl_v1("".join(json.dumps({"input": "example.com", "host": m, "source": "crtsh"}) + "\n" for m in (stranger, own)).encode(), "example.com", red),
+        lambda red: osint_parse.rdap_json_v1(json.dumps({"objectClassName": "domain", "ldhName": "example.com", "entities": card}).encode(), "example.com", "domain", red)]
+    for read in replies:
+        red = osint_parse.Redactor(KEY, mode)
+        text = dumped(read(red)) + dumped(red.summary())
+        assert "jane" not in text and "doe.example" not in text and any(c.endswith("email at another domain") or c.endswith("found names at another domain") for c in red.counts), red.counts
+        # The names the lookup is about are told as before.
+        assert any(c.endswith(" at example.com") for c in red.counts), red.counts
 
 
 # The O= rule read the first O= by a regex that knew no quoting and
@@ -362,7 +380,7 @@ def test_rdap_network_keeps_the_owner_the_record_marks_as_an_organization():
     assert net["handle"] == "NET-198-51-100-0-1" and net["country"] == "US"
     assert out["facts"][1] == {"kind": "address_range", "value": "198.51.100.0/24", "basis": "derived", "found_in": "registry network record", "contains_subject": True}
     abuse = next(c for c in net["contacts"] if "abuse" in c["roles"])
-    assert abuse["organization"] is None and {p["category"] for p in abuse["people"]} == {"abuse/technical name", "abuse/technical email at example.net", "abuse/technical phone"}
+    assert abuse["organization"] is None and {p["category"] for p in abuse["people"]} == {"abuse/technical name", "abuse/technical email at another domain", "abuse/technical phone"}
     assert_clean(dumped(out) + dumped(red.summary()))
 
 
@@ -412,9 +430,9 @@ def test_censys_host_keeps_services_asn_and_country_and_drops_every_name():
     # WHOIS contacts fall under the person-data rule: tokenized under redact, with a category and no value.
     assert {p["category"] for p in host["contacts"]} == {
         "WHOIS organization name", "WHOIS organization handle", "WHOIS organization postal address", "WHOIS network name",
-        "WHOIS abuse contact name", "WHOIS abuse contact handle", "WHOIS abuse contact email at example.net",
-        "WHOIS admin contact name", "WHOIS admin contact handle", "WHOIS admin contact email at example.com",
-        "WHOIS tech contact name", "WHOIS tech contact handle", "WHOIS tech contact email at example.org",
+        "WHOIS abuse contact name", "WHOIS abuse contact handle", "WHOIS abuse contact email at another domain",
+        "WHOIS admin contact name", "WHOIS admin contact handle", "WHOIS admin contact email at another domain",
+        "WHOIS tech contact name", "WHOIS tech contact handle", "WHOIS tech contact email at another domain",
     }
     assert all(set(p) == {"token", "category"} and p["token"].startswith("person#") for p in host["contacts"])
     text = dumped(out) + dumped(red.summary())
