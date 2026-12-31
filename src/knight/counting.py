@@ -33,7 +33,8 @@ def _checked(name: str, records: object) -> dict[str, Any]:
     """The one record a counter returns, held to its shape whoever returned it, or parsers.FieldError."""
     record = records[0] if type(records) is list and len(records) == 1 else None
     # An AI endpoint's refusals are one number; a web target's are named by status, with `blocked` beside them.
-    if type(record) is not dict or set(record) - {"refused", "blocked", "alike"} != {"asked", "unanswered", "extraports"} or ("blocked" in record and "refused" not in record):
+    if type(record) is not dict or set(record) - {"refused", "blocked", "alike", "stopped"} != {"asked", "unanswered", "extraports"} or ("blocked" in record and "refused" not in record) \
+            or record.get("stopped", True) is not True:
         raise parsers.FieldError(f"{name} did not return one count")
     asked, unanswered, groups = record["asked"], record["unanswered"], record["extraports"]
     if type(asked) is not int or type(unanswered) is not int or not 0 <= unanswered <= asked <= counts.MAX_ASKED:
@@ -132,7 +133,8 @@ def counted(parser: str, data: bytes, prof: profile.Profile, values: dict[str, A
         return {"requests": None}
     if sweep is not None:
         # naabu names the ports that answered, and the rest of those the call asked for did not. More answers than ports are another call's.
-        return {"requests": {"asked": sweep, "unanswered": sweep - record["asked"]} if record["asked"] <= sweep else None}
+        cut = {"stopped": True} if "stopped" in record else {}
+        return {"requests": {"asked": sweep, "unanswered": sweep - record["asked"], **cut} if record["asked"] <= sweep else None}
     sound = parser != "nmap_xml_v1" or record["asked"] == due(prof, values)
     pair = {key: record[key] for key in ("asked", "unanswered", "refused", "blocked", "alike") if key in record} if sound else None
     return {"requests": pair, **({"extraports": record["extraports"]} if record["extraports"] is not None else {})}

@@ -135,7 +135,7 @@ def test_a_parser_that_emits_an_undeclared_field_fails_the_call(monkeypatch):
     with pytest.raises(parsers.FieldError, match="cap"):
         parsers.parse("naabu_json_v1", b"")
     # basis is a map whose keys are declared too.
-    emitting({**good, "basis": {"state": "observed", "service": "inferred"}})
+    emitting({**good, "basis": {"state": "observed", "banner": "inferred"}})
     with pytest.raises(parsers.FieldError, match="field 'basis' has 1 field no declaration names$"):
         parsers.parse("naabu_json_v1", b"")
     # Existing handlers of parser errors still catch it.
@@ -256,7 +256,12 @@ OUTPUTS = {
         b'<service name="https" product="nginx" version="1.25.3" method="probed" conf="10" tunnel="ssl"/></port>'
         b'<port protocol="udp" portid="53"/></ports></host></nmaprun>',
     ],
-    "naabu_json_v1": [(FIXTURES / "naabu" / "connect-scan.jsonl").read_bytes()],
+    "naabu_json_v1": [
+        (FIXTURES / "naabu" / "connect-scan.jsonl").read_bytes(),
+        # Two ports asked for their versions: one that named a product, and one that named its service alone.
+        b'{"ip":"192.0.2.10","port":22,"protocol":"tcp","name":"ssh","product":"OpenSSH","version":"9.6","method":"probes"}\n'
+        b'{"ip":"192.0.2.10","port":80,"protocol":"tcp","name":"http","method":"probes"}\n',
+    ],
     "scrapling_crawl_v1": [
         (FIXTURES / "scrapling" / "juice-shop.jsonl").read_bytes(),
         _crawl({

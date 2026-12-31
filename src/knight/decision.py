@@ -344,7 +344,7 @@ def silent_targets(recorded: dict[str, Any]) -> list[str]:
     return sorted(t for t in common._targets(sc)[0] if t in swept and f"host:{t}" not in answered)
 
 
-PART_SWEPT_WORDS = "it answered, and no finished sweep tried every port of the wider look, since each was a slice or left ports out; no rule plans another, so sweep the rest by hand"
+PART_SWEPT_WORDS = "it answered, and no finished sweep tried every port of the wider look, since each was a slice, left ports out or had a time to stop at; no rule plans another, so sweep the rest by hand"
 
 
 def part_swept(recorded: dict[str, Any]) -> list[str]:
@@ -364,7 +364,8 @@ def part_swept(recorded: dict[str, Any]) -> list[str]:
         width = inputs.get("port_profile", web_1.DEFAULT_PORT_PROFILE)
         if j.get("lane") != "scout" or j.get("tool") not in ("naabu", "nmap") or width not in ("top1000", "all"):
             continue
-        target, part, left_out = j.get("target"), inputs.get("slice"), inputs.get("exclude_ports")
+        # What the plan recorded of a call does not say whether its sweep was cut, so one that had a time to stop at is not read as whole.
+        target, part, left_out = j.get("target"), inputs.get("slice"), inputs.get("exclude_ports") or inputs.get("stop_after")
         if not part and not left_out:
             whole.add(target)
             continue

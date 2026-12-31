@@ -140,6 +140,7 @@ jobs:
           tests/test_limitations.py
           tests/test_m3b_browser.py
           tests/test_mode.py
+          tests/test_naabu_options.py
           tests/test_nmap_look_scripts.py
           tests/test_nmap_scripts.py
           tests/test_nuclei_templates.py

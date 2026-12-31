@@ -401,7 +401,8 @@ MAY_BE_EMPTY_TOOLS = frozenset({"scout/naabu"})
 # such a flag, so it is never its -o with X. Each entry is a whole word one of that tool's profiles passes; any other tool
 # that reads its flags the getopt way gets none, since there the same word is the forbidden flag.
 # nmap has two rows in the catalog, nmap and nmap-scripts, and each table here holds both to nmap's own rules.
-ONE_DASH_LONG_FLAGS = {"naabu": frozenset({"-rate", "-retries", "-port-state"}), "nmap": frozenset({"-oX"}), "nmap-scripts": frozenset({"-oX"})}
+ONE_DASH_LONG_FLAGS = {"naabu": frozenset({"-rate", "-retries", "-port-state", "-max-runtime", "-service-version", "-sV-probes", "-sV-fast", "-sV-timeout",
+                                           "-sV-workers", "-udp-probes"}), "nmap": frozenset({"-oX"}), "nmap-scripts": frozenset({"-oX"})}
 # A flag a tool's profiles pass that writes the file named after it, and the one word that may follow it (_validate_held_flag).
 HELD_FLAGS = {"nmap": ("-oX", "-"), "nmap-scripts": ("-oX", "-")}
 # The flag a tool reads as one letter per scan in what follows it, so nmap's -sVC is its -sV and its -sC (nmap.cc, case 's').
@@ -657,11 +658,14 @@ class Profile:
         """How long the harness lets a call with these inputs run at `rate` requests a second: timeout_seconds, and for a
         mode attempts_at_most names, the time its attempts take at that rate on top, so a scope that slows a full port
         sweep down gives it the time it then needs; or the minutes the call's time_input asks for, when the profile has
-        one and they are not 0. The hard deadline and the signed window still end the call first."""
+        one and they are not 0. A call that names a time for its tool to stop at (stop_input) gets that time and STOP_REST_SECONDS at the
+        least, or it would be killed before it had printed what it found. The hard deadline and the signed window still end the call first."""
         if "time_input" in self.data and (minutes := int(self.values(inputs)[self.data["time_input"]])):
             return minutes * 60
         attempts = self.data.get("attempts_at_most")
-        return self.timeout_seconds + (-(-attempts.get(self.mode(inputs), 0) // rate) if attempts else 0)
+        limit = self.timeout_seconds + (-(-attempts.get(self.mode(inputs), 0) // rate) if attempts else 0)
+        stop = stop_seconds(self.data, self.values(inputs))
+        return limit if stop is None else max(limit, stop + STOP_REST_SECONDS)
 
     @property
     def replay_methods(self) -> str:
@@ -770,6 +774,18 @@ class Profile:
                     raise ProfileError(f"{name} must list at least one port for this mode")
                 if out[name] and not used:
                     raise ProfileError(f"{name} is only for a mode that scans the ports it lists")
+        for name, needed in (self.data.get("only_with") or {}).items():
+            if _is_set(self.data, name, out) and not _is_set(self.data, needed, out):
+                raise ProfileError(f"{name} means something only with {needed}, which this call does not set")
+        for name, other in (self.data.get("never_with") or {}).items():
+            if _is_set(self.data, name, out) and _is_set(self.data, other, out):
+                raise ProfileError(f"{name} does not end what {other} asks for, so a call sets one of them")
+        stop, minutes = stop_seconds(self.data, out), out.get(self.data.get("time_input", ""), 0)
+        if stop is not None and minutes and minutes * 60 < stop + STOP_REST_SECONDS:
+            raise ProfileError(f"{self.data['time_input']} must leave the tool {STOP_REST_SECONDS // 60} minutes after {self.data['stop_input']}, or the call ends with nothing recorded")
+        for name in (self.data.get("refused_by_mode") or {}).get(out.get(self.data.get("mode_input", "port_profile")), []):
+            if _is_set(self.data, name, out):
+                raise ProfileError(f"{name} is not for this mode, whose tool would pass over it without a word")
         # A call that opens a model pipe of the second form makes at least one request, so its bound is at least 1.
         pipe = self.model_pipe or {}
         if "when" in pipe and _is_set(self.data, pipe["when"], out) and out[pipe["max_requests"]] < 1:
@@ -818,7 +834,8 @@ class Profile:
         filled = {}
         for k, v in values.items():
             if self.data["inputs"][k]["type"] == "port_list":
-                v = ",".join(str(p) for p in v)
+                word = "u:" if self.data["inputs"][k].get("protocol") == "udp" else ""
+                v = ",".join(f"{word}{p}" for p in v)
             if self.data["inputs"][k]["type"] == "word_set":
                 v = ",".join(v)
             if self.data["inputs"][k]["type"] == "seed_list":
@@ -1308,6 +1325,8 @@ def validate(data: Any, lane: str, tool: str) -> None:
             raise ProfileError(f"enum input {name} needs values")
         if spec["type"] == "port_list" and not (type(spec.get("max_items")) is int and spec["max_items"] >= 1):
             raise ProfileError(f"port_list input {name} needs a whole-number max_items of at least 1")
+        if "protocol" in spec and (spec["type"] != "port_list" or spec["protocol"] != "udp" or tool != "naabu"):
+            raise ProfileError(f"input {name} names a protocol, which only a port_list of naabu's may, and only udp: naabu alone reads u: before a port as Knight writes it")
         if spec["type"] == "word_set":
             words = spec.get("values")
             if not (isinstance(words, list) and words and all(isinstance(w, str) and WORD.fullmatch(w) for w in words)
@@ -1400,6 +1419,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
                 raise ProfileError(f"slot {arg} must be a whole argument")
     if "family_args" in data:
         _validate_family_args(data["family_args"], forbidden)
+    _validate_setting_tables(data)
     if "argv_when_set" in data:
         _validate_argv_when_set(data, forbidden, slots_ok)
         templates += list(data["argv_when_set"].values())
@@ -1824,6 +1844,62 @@ def _validate_confirm(data: dict[str, Any], lane: str) -> None:
     templates = [*data["argv_by_profile"].values(), data.get("resolve_argv"), *when.values()]
     if not confirm and any(isinstance(argv, list) and "{" + slot + "}" in argv for argv in templates for slot in sorted(CONFIRM_SLOTS)):
         raise ProfileError("slots {confirm.path} and {confirm.host_header} are filled only for the confirm tool's web profile")
+
+
+def _validate_setting_tables(data: dict[str, Any]) -> None:
+    """The tables that say who may ask for a setting and what it may stand beside, each one the profile has."""
+    if "operator_only" in data:
+        _validate_operator_only(data)
+    if "refused_by_mode" in data:
+        _validate_refused_by_mode(data)
+    if any(key in data for key in ("only_with", "never_with", "stop_input")):
+        _validate_beside(data)
+
+
+def _validate_operator_only(data: dict[str, Any]) -> None:
+    """`operator_only`: the modes and the inputs a person alone may ask for, beside the operator inputs, each one the profile has
+    (advisor.operator_named, advisor.operator_modes). The default mode is never one, or a job that names no mode would be refused."""
+    table, mode_input = data["operator_only"], data.get("mode_input", "port_profile")
+    held = {"modes": set(data["argv_by_profile"]) - {(data["inputs"].get(mode_input) or {}).get("default")}, "inputs": set(data["inputs"]) - {mode_input}}
+    if not isinstance(table, dict) or set(table) != set(held) or not all(
+            isinstance(table[key], list) and all(isinstance(name, str) and name in names for name in table[key]) for key, names in held.items()):
+        raise ProfileError("operator_only must list modes and inputs of the profile, never its default mode or its mode input")
+
+
+# How long a tool that stopped by itself has to print what it found before the call is ended.
+STOP_REST_SECONDS = 300
+STOP_TIME = re.compile(r"([1-9][0-9]{0,2})([mh])")
+
+
+def stop_seconds(data: dict[str, Any], values: dict[str, Any]) -> int | None:
+    """The seconds after which a call's tool stops by itself, from the input `stop_input` names, or None for a call that names none."""
+    match = STOP_TIME.fullmatch(str(values.get(data.get("stop_input"))))
+    return None if match is None else int(match[1]) * {"m": 60, "h": 3600}[match[2]]
+
+
+def _validate_beside(data: dict[str, Any]) -> None:
+    """`only_with` and `never_with`: one input to another it needs or cannot stand beside, both named by argv_when_set. `stop_input`: the
+    enum input, each value a number of minutes or hours, that tells the tool when to stop (Profile.time_limit)."""
+    when = data.get("argv_when_set") or {}
+    for key in ("only_with", "never_with"):
+        table = data.get(key, {})
+        if not isinstance(table, dict) or (key in data and not table) or not all(
+                isinstance(other, str) and name in when and other in when and name != other for name, other in table.items()):
+            raise ProfileError(f"{key} must give inputs argv_when_set names one other such input each")
+    if "stop_input" in data:
+        name = data["stop_input"]
+        values = data["inputs"].get(name, {}).get("values") if isinstance(name, str) and name in when else None
+        if not isinstance(values, list) or not all(isinstance(v, str) and STOP_TIME.fullmatch(v) for v in values):
+            raise ProfileError("stop_input must name an enum input of argv_when_set whose values are minutes or hours, such as 5m or 1h")
+
+
+def _validate_refused_by_mode(data: dict[str, Any]) -> None:
+    """`refused_by_mode`: a mode of the profile to the inputs a call of that mode may not set, each one argv_when_set names, since the
+    tool would pass over it and the call would read as if it had been heeded (Profile.values)."""
+    table, modes, when = data["refused_by_mode"], data["argv_by_profile"], data.get("argv_when_set") or {}
+    if not isinstance(table, dict) or not table or not all(
+            mode in modes and isinstance(names, list) and names and all(isinstance(name, str) and name in when for name in names) for mode, names in table.items()):
+        raise ProfileError("refused_by_mode must give modes of the profile the inputs they refuse, each one argv_when_set names")
 
 
 def _validate_argv_when_set(data: dict[str, Any], forbidden: _ForbiddenFlags, slots_ok: set[str]) -> None:
