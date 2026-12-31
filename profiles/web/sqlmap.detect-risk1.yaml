@@ -1,0 +1,63 @@
+# sqlmap profile: one detection run at sqlmap's risk 1 (exploit class,
+# never-auto data_change). Field reference: docs/tools/web.md.
+#
+# Every call needs its own signed approval: each request carries an injection
+# payload, so the
+# gate's rule for exploit class web work that changes data applies
+# (gate.rego, d9_signed_only), and it runs on knight-net alone.
+#
+# Built on the user's machine from containers/sqlmap/: sqlmap 1.10.12's own
+# source, unchanged, fetched by its SHA-256, and Knight's wrapper scan.py, on
+# a base pinned by digest with pip, ensurepip and every shell removed. The
+# wrapper builds one command: detection alone, one request at a time at the
+# scope's rate, no retry, no redirect followed. How many requests a run sends
+# depends on the page and on level; the clock below ends it.
+#
+# Knight has no reader for its output here: it is sealed as it came, and no
+# finding is made of it (parse.kept_output_v1).
+#
+# Runs under sandbox/seccomp/sqlmap.json, Docker's default seccomp profile less the
+# calls one process uses to trace or read another. The file's SHA-256 is
+# bound into exec_sha256.
+id: sqlmap.detect-risk1
+tool: sqlmap
+lane: web
+catalog_profile: detect-risk1
+class: exploit
+build: sqlmap
+binary: /opt/knight/scan.py
+version: "1.10.12"
+upstream: https://github.com/sqlmapproject/sqlmap
+license: GPL-2.0-or-later
+attack: [T1190]
+mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
+seccomp: sqlmap
+inputs:
+  # http only: the image holds no trust store.
+  scheme: {type: enum, values: [http], default: http}
+  port: {type: port, default: 80}
+  # The one page to test, with the query to test, such as /item?id=1.
+  page: {type: object_path}
+  # How many payloads and places sqlmap tries (its --level).
+  level: {type: int, min: 1, max: 3, default: 1}
+  # Seconds sqlmap waits on one request.
+  request_seconds: {type: int, min: 5, max: 30, default: 20}
+argv_by_profile:
+  http: [sqlmap, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, http, --page, "{inputs.page}", --level, "{inputs.level}", --risk, "1", --rate, "{limits.requests_per_second_per_target}", --request-seconds, "{inputs.request_seconds}", --timeout, "{timeout_seconds}"]
+# The flags no sqlmap profile may set (docs/tools/web.md). The wrapper builds sqlmap's command line itself, so none can
+# reach it from here; the list holds any template edit to the same rule.
+forbidden_flags: [-g, -c, --dns-domain, --eval, --preprocess, --postprocess, --auth-refresh]
+capabilities: []
+timeout_seconds: 3600
+memory: 512m
+tmp_mb: 64
+pids: 32
+parser: kept_output_v1
+evidence: [stdout_text, stderr_summary]
+# What `knight plan --estimate` counts (decision 0017).
+estimate:
+  requests_at_least: {http: 1}
+  more_when: "sqlmap sends some hundreds of requests for each parameter at level 1 and many more at level 3, one at a time at the scope's rate, until it is done or the clock ends it"

@@ -1433,22 +1433,23 @@ def _row(name):
 
 
 @pytest.mark.parametrize(("name", "license_id", "path"), WEB_WAVE1, ids=WEB_WAVE1_IDS)
-def test_sqlmap_and_ffuf_are_catalogued_as_proposed_third_party_tools_in_lane_web(check, name, license_id, path):
+def test_sqlmap_and_ffuf_are_catalogued_as_third_party_tools_in_lane_web(check, name, license_id, path):
     assert check() == []
     t = _row(name)
-    assert set(t) - {"license_terms", "profile_never_auto", "planned_profiles"} == WEB_WAVE1_KEYS
+    assert set(t) - {"license_terms", "profile_never_auto", "planned_profiles", "wrapper", "single_port"} == WEB_WAVE1_KEYS
     assert t["lanes"] == ["web"]
     assert t["class"] == "exploit"
-    assert t["status"] == "proposed"
+    assert t["status"] == {"sqlmap": "current", "ffuf": "proposed"}[name]
     assert t["origin"] == "third_party"
     assert t["license"] == license_id
     upstream = urlsplit(t["upstream"])
     assert (upstream.scheme, upstream.netloc, upstream.path) == ("https", "github.com", path)
-    assert "the gate refuses it because its status is proposed" in t["notes"]
+    assert ("the gate refuses it because its status is proposed" in t["notes"]) == (name == "ffuf")
     # No version, tag or digest in the notes, which would read as a pin.
     assert isinstance(t["notes"], str) and not re.search(r"\d\.\d|\bv\d|sha256", t["notes"])
-    # No profile file exists for either tool yet, in any lane.
-    assert not list((REPO / "profiles").glob(f"*/{name}.*yaml"))
+    # sqlmap has a file for its three detection depths and for no planned profile; ffuf has none yet, in any lane.
+    files = sorted(f.name for f in (REPO / "profiles").glob(f"*/{name}.*yaml"))
+    assert files == ([f"sqlmap.{depth}.yaml" for depth in SQLMAP_DETECT] if name == "sqlmap" else [])
 
 
 def test_every_sqlmap_profile_sends_payloads_so_each_is_exploit_with_data_change():
@@ -1461,6 +1462,10 @@ def test_every_sqlmap_profile_sends_payloads_so_each_is_exploit_with_data_change
     # sqlmap's own license reads a program that runs sqlmap and parses its results as a derived work.
     assert t["license_terms"] == "https://github.com/sqlmapproject/sqlmap/blob/master/LICENSE"
     assert "derived work" in t["notes"] and "counsel to confirm" in t["notes"]
+    # So no profile hands its output to a parser that reads it.
+    for depth in SQLMAP_DETECT:
+        data = yaml.safe_load((REPO / "profiles" / "web" / f"sqlmap.{depth}.yaml").read_text())
+        assert data["parser"] == "kept_output_v1" and data["forbidden_flags"] == list(SQLMAP_REFUSED_FLAGS), depth
 
 
 def test_every_sqlmap_mode_flag_is_classed_under_one_planned_profile_in_the_catalog_and_on_the_web_page():
@@ -1496,8 +1501,8 @@ def test_ffuf_has_one_profile_dir_classed_exploit():
     assert "profile_never_auto" not in t and "planned_profiles" not in t
 
 
-@pytest.mark.parametrize("name", WEB_WAVE1_IDS)
-def test_sqlmap_or_ffuf_set_to_current_fails_the_checker_for_want_of_a_profile_file(check, name):
+@pytest.mark.parametrize("name", ["ffuf"])
+def test_ffuf_set_to_current_fails_the_checker_for_want_of_a_profile_file(check, name):
     errors = check(lambda t: t[name].update(status="current"))
     expected = [check.mod._no_profile(name, "web")]
     if name == "ffuf":

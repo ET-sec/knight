@@ -32,6 +32,7 @@ TARBALL = "nmap-7.993.tar.bz2"
 FOLDERS = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "playwright": "browser", "stealth": "stealth", "scrapling": "crawler", "garak": "garak",
            "pyrit": "pyrit", "mcp-scan": "agent-scan", "nuclei": "nuclei", "graphql-cop": "graphql-cop", "rea": "rea", "ghidra": "ghidra", "re-identify": "re-identify",
            "smugglex": "smugglex", "web-cache-vulnerability-scanner": "wcvs",
+           "sqlmap": "sqlmap",
            # Knight's own recording relay, after the catalog's tools (17B's W1a, supply.IN_HOUSE).
            "proxy": "proxy"}
 ROW_KEYS = {"tool", "version", "lock_entry_sha256", "context_sha256", "tag", "image_id", "daemon", "built"}
@@ -281,7 +282,7 @@ def test_a_consented_install_records_each_image_id_in_the_manifest(repo, store):
     for e in entries:
         tool = e["data"]["tool"]
         # Ghidra, REA and re-identify install by the maintainer's order (supply.ORDERED), which says the same word.
-        if tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "smugglex", "playwright", "proxy", "stealth", "graphql-cop", *supply.ORDERED):
+        if tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "smugglex", "playwright", "proxy", "stealth", "graphql-cop", "sqlmap", *supply.ORDERED):
             assert e["data"] == rows[tool].as_dict() | {"exempt": supply.EXEMPT_BY_NAME}, e["data"]
         else:
             assert set(e["data"]) == ROW_KEYS and e["data"] == rows[tool].as_dict()
@@ -294,7 +295,7 @@ def test_only_the_tools_exempt_by_name_install_without_a_signer_identity(repo, s
     # ZAP, still on the list, installs with no identity. A listed tool that has an identity, nmap here, is fetched and
     # verified like any other, and its entry says nothing of an exemption.
     assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic",
-                                                   "playwright", "smugglex", "proxy", "stealth", "graphql-cop"})
+                                                   "playwright", "smugglex", "proxy", "stealth", "graphql-cop", "sqlmap"})
     assert supply.EXEMPT_WORDS["smugglex"] == supply._NO_SIGNATURE
     monkeypatch.setattr(supply, "NO_IDENTITY_EXEMPT", frozenset({"zap", "nmap"}))
     found = install(repo)

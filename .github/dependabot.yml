@@ -145,6 +145,7 @@ updates:
       - /containers/replay
       - /containers/signin
       - /containers/smugglex
+      - /containers/sqlmap
       - /containers/wcvs
       - /containers/zap
       - /containers/zap-active

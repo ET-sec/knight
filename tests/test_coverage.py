@@ -172,8 +172,9 @@ def test_every_tool_with_a_profile_is_judged_as_one_that_looks_for_a_weakness_or
                   ("scout", "agent-probe", "fingerprint"), ("web", "scrapling", "fetch"),
                   ("web", "playwright", "browse"), ("web", "playwright", "workflow"), ("web", "stealth", "crawl"), ("web", "api-map", "static"),
                   ("web", "api-map", "browser"), ("web", "param-finder", "guess"),
-                  # It looks for weaknesses, and Knight has no reader for it, so nothing reads as tested by it.
-                  ("web", "graphql-cop", "checks")}
+                  # These look for weaknesses, and Knight has no reader for them, so nothing reads as tested by them.
+                  ("web", "graphql-cop", "checks"),
+                  ("web", "sqlmap", "detect-risk1"), ("web", "sqlmap", "detect-risk2"), ("web", "sqlmap", "detect-risk3")}
     seen = set()
     for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
         lane, (tool, _dot, profile) = path.parent.name, path.stem.partition(".")

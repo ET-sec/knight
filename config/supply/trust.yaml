@@ -363,3 +363,18 @@ rows:
     second_source:
       - the commit id 2b7e086efae672f28b419c7fcdfe6b48d846c9dc of github.com/dolevf/graphql-cop, which names every file
     cooldown_days: 7
+  # Checked 2026-12-31: sqlmap publishes no signature Knight can check: its repository has tags and no release file.
+  # containers/sqlmap/tool.lock pins the source tarball of the commit tagged 1.10.12 by SHA-256 and size, the Dockerfile fetches it
+  # by an ADD --checksum line the build checks, and nothing else is fetched at build or at run time. The commit was published
+  # 2026-12-03, more than 7 days before it was pinned. The exemption (supply.NO_IDENTITY_EXEMPT) is the maintainer's order of
+  # 2026-12-27 to turn on every tool. A second place to compare: the commit id, which names every file of the source.
+  - tool: sqlmap
+    kind: none
+    identity: ""
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://codeload.github.com
+    second_source:
+      - the commit id 0e3c13741aecc42dce4536d8a11d832c074d0fb5 of github.com/sqlmapproject/sqlmap, which names every file
+    cooldown_days: 7

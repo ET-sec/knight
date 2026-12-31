@@ -343,7 +343,7 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
               "garak": "garak's", "confirm": "confirm's", "smugglex": "smugglex's",
               "web-cache-vulnerability-scanner": "the Web Cache Vulnerability Scanner's", "signin": "the sign-in tool's",
                   "stealth": "the disguised crawl's", "playwright": "Playwright's",
-                  "param-finder": "the parameter finder's"}
+                  "param-finder": "the parameter finder's", "sqlmap": "sqlmap's"}
     for name in exploit:
         lane_tool_profile = name.split("/")
         assert owners[lane_tool_profile[1]] in readme and f"`{lane_tool_profile[2]}`" in readme, name
@@ -660,7 +660,7 @@ PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
 LAB_5_IMAGES = ("browser", "browser-signin", "stealth")
 # The images whose cleanup compiles the standard library first (the lab's ten do not).
 COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "graphql-cop", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder",
-            "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "wcvs"}
+            "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "sqlmap", "wcvs"}
 
 
 def test_the_probe_finds_a_shell_at_any_path_and_takes_no_script_or_folder_for_one(tmp_path):

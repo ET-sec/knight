@@ -168,9 +168,10 @@ NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "npm_lock", "none"})
 # graphql-cop joined on 2026-12-31, by the maintainer's order of 2026-12-27 to turn on every tool: its upstream signs neither
 # its tags nor a release. Its control is containers/graphql-cop/tool.lock, which pins the one source tarball by address, SHA-256
 # and size, fetched by an ADD --checksum line (`_checked_adds`), and no package is installed beside it. It leaves this set in
-# the commit that finds a signature to check.
+# the commit that finds a signature to check. sqlmap joined the same day by the same order, and by the maintainer's yes of
+# 2026-12-31 to build it on the user's machine as nmap is: its control is containers/sqlmap/tool.lock, of the same form.
 NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic", "playwright", "smugglex",
-                                "proxy", "stealth", "graphql-cop"})
+                                "proxy", "stealth", "graphql-cop", "sqlmap"})
 # The statuses the gate lets run (policy/gate.rego `runnable`, held equal by a test); a tool of either installs.
 RUNNABLE = frozenset({"current", "deprecated"})
 # The proposed tools the install takes all the same, each with the day of the maintainer's yes, its words or the order it stands on, and
@@ -226,7 +227,7 @@ _RELAY_NO_ATTESTATION = ("installs h11 0.16.0 by pinned hash only: PyPI publishe
                          "there is no signer to check")
 EXEMPT_WORDS = {"zap": _UNTIL_P3, "scrapling": _UNTIL_P3, "garak": _NO_ATTESTATION, "mcp-scan": _NO_ATTESTATION,
                 "pyrit": _NO_ATTESTATION, "invoke-atomic": _NO_SIGNATURE, "playwright": _NO_VERIFIER,
-                "smugglex": _NO_SIGNATURE, "graphql-cop": _NO_SIGNATURE, "proxy": _RELAY_NO_ATTESTATION, "stealth": _NO_VERIFIER}
+                "smugglex": _NO_SIGNATURE, "graphql-cop": _NO_SIGNATURE, "sqlmap": _NO_SIGNATURE, "proxy": _RELAY_NO_ATTESTATION, "stealth": _NO_VERIFIER}
 # The build folders that take a tool lock and a trust row and are no
 # catalog tool, each with what a catalog entry would carry for the consent screen: its build folder, what it is, its
 # one package, and that package's official source and licence. The screen shows each after the catalog's tools. One

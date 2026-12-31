@@ -263,7 +263,7 @@ def at(check_repo, folder):
 PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "browser", "browser-signin", "canary", "confirm", "crawler", "egress", "garak", "graphql-cop", "lab/accounts", "lab/agents",
                  "lab/apishop", "lab/assistant", "lab/botcheck", "lab/counter", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "lab/staging",
                  "mcp-call",
-                 "mcpfuzz", "nuclei", "oast", "osint", "param-finder", "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "stealth", "wcvs")
+                 "mcpfuzz", "nuclei", "oast", "osint", "param-finder", "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "sqlmap", "stealth", "wcvs")
 
 
 def test_the_python_images_the_tests_cover_are_the_ones_the_check_finds(check_repo, monkeypatch):
@@ -382,10 +382,10 @@ BETWEEN = {
              '&& rm /opt/knight/knight_brief.py && ',
 }
 COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "graphql-cop", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder", "proxy", "pyrit",
-            "re-identify", "replay", "signin", "smugglex", "wcvs"}
-# The flags each image's cleanup RUN carries before its command: every RUN of graphql-cop, nuclei, smugglex and wcvs but the one download
+            "re-identify", "replay", "signin", "smugglex", "sqlmap", "wcvs"}
+# The flags each image's cleanup RUN carries before its command: every RUN of graphql-cop, nuclei, smugglex, sqlmap and wcvs but the one download
 # runs with --network=none, its cleanup's included.
-FLAGS = {"graphql-cop": "--network=none ", "nuclei": "--network=none ", "smugglex": "--network=none ", "wcvs": "--network=none "}
+FLAGS = {"graphql-cop": "--network=none ", "nuclei": "--network=none ", "smugglex": "--network=none ", "sqlmap": "--network=none ", "wcvs": "--network=none "}
 
 
 @pytest.mark.parametrize("folder", PYTHON_IMAGES)

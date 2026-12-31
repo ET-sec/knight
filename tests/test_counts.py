@@ -476,7 +476,8 @@ def test_limitations_says_what_a_count_and_a_gateways_page_cannot_show():
 # profile leaves this set when it gets a counter, and none joins it without a reason in docs/engineering/known-gaps.md.
 UNCOUNTED = {("mcp", "mcp-fuzz", name) for name in ("audience", "authorization", "definitions", "origin", "protocol")} | {
     ("web", "playwright", "browse"), ("web", "playwright", "workflow"), ("web", "playwright", "variant"), ("web", "smugglex", "scan"),
-    ("web", "graphql-cop", "checks")}
+    ("web", "graphql-cop", "checks"),
+    ("web", "sqlmap", "detect-risk1"), ("web", "sqlmap", "detect-risk2"), ("web", "sqlmap", "detect-risk3")}
 # The profiles whose own records hold the count beside the key (asked.held).
 IN_ITS_RECORDS = {("web", "web-cache-vulnerability-scanner", "scan"), ("web", "stealth", "crawl"), ("infra", "nuclei", "detect")}
 
