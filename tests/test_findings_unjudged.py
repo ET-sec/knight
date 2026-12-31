@@ -347,6 +347,8 @@ def test_a_renderer_before_19_learns_the_words_of_the_later_lanes_and_19_does_no
     # `owner` rendered other bytes than its signed file.
     new, old = report._record_words([], [], report.RENDERER), report._record_words([], [], report.NO_LATER_LANES[-1])
     assert old < new and {"grafana-detect", "cwe-200", "knight-agent-ollama", "framework", "setting"} <= new - old
+    # The one name an older parser gained is new from the same version on.
+    assert "matcher" in new - old
     # What came out of a package is said from knight.report/18 on, so its parser's names are new there and unknown to /17.
     assert "pieces" in old and "pieces" not in report._record_words([], [], report.NO_PACKAGES[-1])
     # A parser that joins is in one of the two lists, by the version its field names became Knight's own words in.

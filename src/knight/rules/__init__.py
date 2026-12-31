@@ -1,9 +1,10 @@
 """The rule sets a plan can name, by id. This version holds web-1, ai-1, ai-2, mcp-1, verify-ai-1, web-2, web-3, re-1, re-2, emulate-1,
-actor-1 and infra-1, and plans with web-1 unless told otherwise. verify-ai-1 plans no choice: it holds the calls of one knight verify --ai run
+actor-1, infra-1 and infra-2, and plans with web-1 unless told otherwise. verify-ai-1 plans no choice: it holds the calls of one knight verify --ai run
 (rules/verify_ai_1.py). re-1 and re-2 plan for the scope's artifacts and never for a target (rules/re_1.py,
 rules/re_2.py). emulate-1 plans an adversary profile's steps (rules/emulate_1.py), and actor-1 plans each in its
 own lane and reads a profile's newer format (rules/actor_1.py). infra-1 plans web-1's jobs and
-nuclei's reviewed template sets on each HTTP origin (rules/infra_1.py).
+nuclei's reviewed template sets on each HTTP origin (rules/infra_1.py), and infra-2 the same with file-read in
+kev-verify's place (rules/infra_2.py).
 
 A rule set is the job rule that proposes jobs for one target, the score that ranks them, the planner weights the
 score reads and the schema that holds a weights table to them, the modules its rules read, and the SHA-256 each of
@@ -35,7 +36,7 @@ import sys
 from dataclasses import MISSING, dataclass, fields
 from typing import Any, Callable
 
-from knight.rules import actor_1_set, ai_1_set, ai_2_set, emulate_1_set, infra_1_set, mcp_1_set, re_1_set, re_2_set, verify_ai_1_set, web_1_set, web_2_set, web_3_set
+from knight.rules import actor_1_set, ai_1_set, ai_2_set, emulate_1_set, infra_1_set, infra_2_set, mcp_1_set, re_1_set, re_2_set, verify_ai_1_set, web_1_set, web_2_set, web_3_set
 from knight.rules.caps import CapKey
 from knight.rules.common import JobRule, Score
 
@@ -358,6 +359,23 @@ register(
             "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
             "knight.rules.infra_1": "66b05d2a70638e14e7a12140f8d786beb268496c55857f9705c1743b649cf787",
             "knight.rules.infra_1_set": "302789f5360ce8335815d1c72350066fa28cd455676c1ff0cdac3f63b7363d58",
+            "knight.rules.web_1": "17f557c208e541a7a9a9b68f3cb474d71f810dede5adc37443e1ac79ad4f26ce",
+            "knight.rules.web_1_set": "d38962c061aaafd5b4e9c2057579f1d5d93d8f7f396153672cbd738bad8bf61f",
+        },
+    )
+)
+# infra-2 plans web-1's jobs and then nuclei's detect, default-logins and file-read, whole, on each HTTP origin (rules/infra_2.py). It calls web-1's
+# rules whole, as infra-1 does.
+register(
+    RuleSet(
+        **infra_2_set.SET,
+        frozen={
+            "knight.addresses": "a2f7992fae1dfef6e6d36bbcb00a26588e5d05fe963ee99bb2254f4be0011759",
+            "knight.naming": "b1d63e4129fd0ef7c36c86e857dfcc711c8d598b2a46371bf39b94de656205c9",
+            "knight.rules.caps": "bf63114f372b372df1a3773921313f878eb67c3db97d6d0a2ed4c9ffeff49637",
+            "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
+            "knight.rules.infra_2": "e7a06b79749db05c26b23b15dca0645c9f9a258ffbed263ec5c2183c02688565",
+            "knight.rules.infra_2_set": "7bfabd085d562200a62f28b0ec5a61a01cbf648e111c2f1e4f6ec0b3af532f74",
             "knight.rules.web_1": "17f557c208e541a7a9a9b68f3cb474d71f810dede5adc37443e1ac79ad4f26ce",
             "knight.rules.web_1_set": "d38962c061aaafd5b4e9c2057579f1d5d93d8f7f396153672cbd738bad8bf61f",
         },

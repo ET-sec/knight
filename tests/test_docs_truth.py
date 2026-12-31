@@ -112,17 +112,17 @@ def test_the_rule_set_docs_say_what_the_registry_does():
     assert "The graph lists failed crawls by job" not in decides
     assert "rule set registry" in arch and "`knight-plan/2`" in arch and "Failed jobs" in arch
     assert "Today the only planner rule set" not in arch and "**Failed crawls.**" not in arch
-    # Twelve sets: five plan exploit-class calls, web-2 and web-3 sign in, and five plan calls that need no signature. The three pages said no set plans one, which stopped being
+    # Thirteen sets: six plan exploit-class calls, web-2 and web-3 sign in, and five plan calls that need no signature. The three pages said no set plans one, which stopped being
     # true when the set ai-2 joined. Failed before for all three.
     from knight import rules
 
-    assert set(rules.RULE_SETS) == {"web-1", "web-2", "web-3", "ai-1", "ai-2", "mcp-1", "re-1", "re-2", "verify-ai-1", "emulate-1", "actor-1", "infra-1"}
+    assert set(rules.RULE_SETS) == {"web-1", "web-2", "web-3", "ai-1", "ai-2", "mcp-1", "re-1", "re-2", "verify-ai-1", "emulate-1", "actor-1", "infra-1", "infra-2"}
     for page in (ROOT / "docs" / "what-runs-today.md", ROOT / "docs" / "threat-model.md", ROOT / "docs" / "tools" / "README.md"):
         text = page.read_text()
         assert "Today the only planner rule set" not in text, page
         assert "no planner rule set plans an exploit-class call" not in text, page
         assert "Rule sets `web-1`, `ai-1` and `mcp-1` plan recon, the crawl and scan-class calls. `ai-2`, under a scope with a `steer` menu, and `verify-ai-1` also plan exploit-class work" in text, page
-        assert "`emulate-1`, `actor-1` and `infra-1` also plan exploit-class calls, and each such call needs a signed approval, its own or a plan batch's." in text, page
+        assert "`emulate-1`, `actor-1`, `infra-1` and `infra-2` also plan exploit-class calls, and each such call needs a signed approval, its own or a plan batch's." in text, page
         assert "yet is not signed-only" not in text, page
         assert "`web-2` also plans a read with two test accounts, and `web-3` a signed-in flow with one step left out: both sign in" in text, page
         assert "`re-1` and `re-2` plan analyze-class calls alone, on the artifacts a scope lists, and their tools run on `knight-re` alone" in text, page
@@ -144,7 +144,7 @@ def test_the_page_of_who_decides_counts_and_names_every_rule_set_the_registry_ho
     [said] = re.findall(r"this version holds (\w+) sets, (.+?), and `knight plan` plans with", text)
     named = re.findall(r"`([a-z0-9-]+)`", said[1])
     assert sorted(named) == sorted(rules.RULE_SETS), named
-    words = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve")
+    words = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen")
     assert said[0] == words[len(rules.RULE_SETS)], said[0]
     bullets = [line for line in text.splitlines() if re.match(r"- \*\*(Rules?|Rule set) `", line)]
     assert not [name for name in rules.RULE_SETS if name != "ai-2" and not any(f"`{name}`" in line.split("**")[1] for line in bullets)]
@@ -1549,7 +1549,7 @@ def test_scope_md_names_signed_only_calls_and_shows_a_standing_approval_one_can_
     assert "web/zap/active" not in example and "allow_never_auto" not in example
     autonomy = flat.split("### Autonomy and never-auto effects", 1)[1].split("### Knowledge level", 1)[0]
     for phrase in ("Some calls are signed-only: exploit class web work with the never-auto effect `data_change` or `credential_use`",
-                   "Every exploit class profile of nuclei is signed-only too, whatever the scope says of it: today `default-logins`, which signs in, and `kev-verify`, which reads a file of the target's server",
+                   "Every exploit class profile of nuclei is signed-only too, whatever the scope says of it: today `default-logins`, which signs in, and `file-read` and `kev-verify`, which read a file of the target's server",
                    "every replay of exploit class work", "so is every exploit class call of a plan made from an adversary profile",
                    "No standing approval, autonomy level or `allow_never_auto` entry covers them",
                    "Naming all five makes the run fully autonomous, except for signed-only calls, which still need their own signed approval",
@@ -1696,38 +1696,19 @@ def test_safety_md_says_which_calls_are_signed_only_and_what_a_replay_of_active_
         assert phrase in effect, phrase
 
 
-def test_safety_md_says_what_each_nuclei_set_sends_as_the_template_files_hold_it():
-    """The three nuclei rows count what each set
-    sends, and only their lane, class, never-auto effect and rate were held. The counts are read from the sets' own
-    files, so a set that changes moves its row."""
-    import yaml
+def test_safety_md_says_what_each_nuclei_set_sends_as_the_list_holds_it():
+    """The three nuclei rows count what each set sends, and only their lane, class, never-auto effect and rate were held. The counts are
+    read from the image's own list, so a set that changes moves its row."""
+    from knight import nuclei_list
 
-    rows = _safety_rows()
-    sets = ROOT / "containers/nuclei" / "templates"
-
-    def requests(path: Path) -> list[dict]:
-        return yaml.safe_load(path.read_text())["http"]
-
-    knights = sorted((sets / "detect" / "knight").glob("*.yaml"))
-    knight = [r for path in knights for r in requests(path)]
-    (grafana,) = requests(sets / "detect" / "grafana-detect.yaml")
-    assert len(knights) == 6 and {r["method"] for r in [*knight, grafana]} == {"GET"}
-    assert [p.removeprefix("{{BaseURL}}") for p in grafana["path"]] == ["/login", "/graph/login"] and grafana["stop-at-first-match"]
-    assert (f"Knight's six templates for the agent platforms send {sum(len(r['path']) for r in knight)} GET requests, and "
-            "Grafana's detect template sends `GET /login`, then `GET /graph/login` when the first does not match") in rows["nuclei.detect"][2]
-    (login,) = requests(sets / "default-logins" / "grafana-default-login.yaml")
-    pairs = list(zip(login["payloads"]["username"], login["payloads"]["password"], strict=True))
-    assert login["attack"] == "pitchfork" and pairs == [("admin", "prom-operator"), ("admin", "admin")]
-    # No threads key: nuclei sends a template's payload requests together, so the two were open at once in the run.
-    assert [raw.split("\n", 1)[0] for raw in login["raw"]] == ["POST /login HTTP/1.1"] and "threads" not in login
-    assert ("sends one `POST /login` for each of two user and password pairs, admin with prom-operator and admin with "
-            "admin, together, so neither waits on what the other returns") in rows["nuclei.default-logins"][2]
-    (kev,) = requests(sets / "kev-verify" / "CVE-2021-43798.yaml")
-    words = [w for w in (sets / "kev-verify" / kev["payloads"]["pluginSlug"]).read_text().splitlines() if w.strip()]
-    assert len(kev["raw"]) == 4 and all(raw.startswith("GET /public/plugins/{{pluginSlug}}/") for raw in kev["raw"])
-    assert kev["unsafe"] is True and kev["stop-at-first-match"] is True
-    assert (f"four for each of the {len(words)} Grafana plugin ids in its wordlist, up to {kev['threads']} at once, until "
-            f"the first match: at most {len(kev['raw']) * len(words)} requests") in rows["nuclei.kev-verify"][2]
+    rows, held = _safety_rows(), nuclei_list.sets()
+    count = {name: (len(templates), nuclei_list.requests(templates)) for name, templates in held.items()}
+    assert f"{count['default-logins'][0]} of its makers' templates, at most {count['default-logins'][1]} requests" in rows["nuclei.default-logins"][2]
+    assert f"{count['file-read'][0]} of its makers' templates, at most {count['file-read'][1]:,} GET requests" in rows["nuclei.file-read"][2]
+    # The scan's numbers move with each release, so its row rounds them to a hundred.
+    templates, requests = (int(round(n, -2)) for n in count["detect"])
+    assert f"up to some {requests:,} plain reads (GET, HEAD or OPTIONS), from some {templates:,} templates" in rows["nuclei.detect"][2]
+    assert sum(one.path.startswith("knight/") for one in held["detect"].values()) == 6 and "six of Knight's own" in rows["nuclei.detect"][2]
 
 
 def test_maintenance_md_names_extra_builds_and_the_seccomp_key():
@@ -1821,7 +1802,7 @@ def test_seccomp_readme_says_no_profile_that_names_a_file_here_adds_a_capability
         data = yaml.safe_load(path.read_text())
         if "seccomp" in data:
             named[path.relative_to(ROOT).as_posix()] = data.get("capabilities", "none named")
-    assert {"profiles/web/zap.active.yaml", "profiles/infra/nuclei.detect.yaml", "profiles/infra/nuclei.kev-verify.yaml"} <= set(named)
+    assert {"profiles/web/zap.active.yaml", "profiles/infra/nuclei.detect.yaml", "profiles/infra/nuclei.file-read.yaml"} <= set(named)
     assert {path: caps for path, caps in named.items() if caps != []} == {}
 
 
@@ -2026,7 +2007,7 @@ def test_the_replay_rows_say_a_replay_of_exploit_work_runs_on_its_own_signed_app
 
 
 SIGNED_ONLY = ("exploit class web work with the never-auto effect `data_change` or `credential_use`, such as ZAP's `active` profile, "
-               "every replay of exploit class work, every `emulate` lane call that runs attack code on an emulation host, every exploit class profile of nuclei, today `default-logins` and `kev-verify`, "
+               "every replay of exploit class work, every `emulate` lane call that runs attack code on an emulation host, every exploit class profile of nuclei, today `default-logins`, `file-read` and `kev-verify`, "
                "every exploit class call of the sign-in walk, "
                "every exploit class call of a plan made from an adversary profile, and every capture class call run only "
                "on their own signed approval (per call or from a signed plan batch), "
@@ -4311,20 +4292,16 @@ def test_the_pages_on_the_akira_profile_say_what_its_file_holds():
 
 
 def test_the_infra_page_and_the_roadmap_say_what_m6_pull_request_3_built_and_what_waits():
-    """docs/tools/infra.md's status line and the roadmap's M6 row name nuclei's half as built and
-    the lab's infra profile, and say what waits: no call has run a set against the lab."""
-    status = next(line for line in (ROOT / "docs" / "tools" / "infra.md").read_text(encoding="utf-8").splitlines()
-                  if line.startswith("Status: "))
-    for phrase in ("`nuclei_jsonl_v1` files each call's matches",
-                   "The lab's infra profile holds three deliberately vulnerable targets",
-                   "[lab/infra/README.md](../../lab/infra/README.md)",
-                   "Knight's detect templates report only a reply of their own product",
-                   "no call has run a set of the image that carries them against the lab"):
-        assert phrase in status, phrase
+    """docs/tools/infra.md's first words and the roadmap's M6 row name nuclei's half as built and
+    the lab's services for it, and say what waits: no service of the lab has answered the whole list."""
+    first = next(line for line in (ROOT / "docs" / "tools" / "infra.md").read_text(encoding="utf-8").splitlines() if line.startswith("**Knight runs"))
+    for phrase in ("A check that matched is a finding, which `knight verify` looks at again with three fresh calls and the report prints", "[lab/infra/README.md](../../lab/infra/README.md)",
+                   "no service of the practice lab has answered the whole list yet", "Each call of these three needs a signature of its own"):
+        assert phrase in first, phrase
     row = next(line for line in (ROOT / "docs" / "roadmap.md").read_text(encoding="utf-8").splitlines()
                if line.startswith("| M6 |"))
     for phrase in ("nuclei (**built but for its lab run**, 2026-12-17:",
-                   "three reviewed template sets", "the `detect`, `default-logins` and `kev-verify` profiles",
+                   "four template sets, screened by a program of Knight's in the build", "the `detect`, `default-logins`, `file-read` and `kev-verify` profiles",
                    "`nuclei_jsonl_v1`", "the lab's infra profile with three deliberately vulnerable targets",
                    "no call has run a set against the lab",
                    "a match is a finding of the infra lane",
@@ -4336,10 +4313,10 @@ def test_the_infra_page_and_the_roadmap_say_what_m6_pull_request_3_built_and_wha
 # its control cell and of its status cell, and the tests its tested cell names, each by the file that must define it.
 INFRA_THREATS = {
     ("Tampering", "A nuclei template does more than its profile's class allows"): (
-        ("three reviewed sets, one per profile", "the build's screen (`containers/nuclei/screen/`, on nuclei's own YAML reader)",
-         "runs one fixed command with no other nuclei flag and lets no value a template extracted out but a version number",
+        ("in four sets, one per profile", "the build's screen (`containers/nuclei/screen/`, on nuclei's own YAML reader)",
+         "runs the picked templates of one set, whose hash the approval binds, with no other nuclei flag, and lets no value a template extracted out but a version number",
          # gate.rego nuclei_exploit runs exploit class work of nuclei on its own signature alone.
-         "`default-logins`, which signs in, and `kev-verify`, which reads a file of the target's server, are exploit class, and "
+         "`default-logins`, which signs in, and `file-read` and `kev-verify`, which read a file of the target's server, are exploit class, and "
          "each runs only on its own signed approval at every level, whatever effects the scope names"),
         ("Built and tested",),
         {"tests/test_nuclei_folder.py": ("test_the_wrapper_refuses_any_other_flag_or_value",

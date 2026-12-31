@@ -859,7 +859,7 @@ def test_the_shared_weights_equal_web_1s():
     # verify-ai-1 has a table too, and it holds nothing: its step costs are fixed (rules/verify_ai_1.py).
     # re-1 and re-2 share no value with web-1: a binary has no host to reach, so a table of theirs holds the costs of its own jobs alone.
     binaries = {"re-1": {"re/re-identify/identify"}, "re-2": {"re/re-identify/identify", "re/ghidra/export"}}
-    assert set(shipped["rules"]) == {*NEW, "ai-2", *binaries, "infra-1", "verify-ai-1", "emulate-1", "actor-1", "web-2", "web-3"} and shipped["rules"]["verify-ai-1"] == {"planner": {}}
+    assert set(shipped["rules"]) == {*NEW, "ai-2", *binaries, "infra-1", "infra-2", "verify-ai-1", "emulate-1", "actor-1", "web-2", "web-3"} and shipped["rules"]["verify-ai-1"] == {"planner": {}}
     for id, own in binaries.items():
         assert set(shipped["rules"][id]) == {"planner"} and set(shipped["rules"][id]["planner"]) == {"cost"} == set(rules.get(id).weight_keys)
         assert set(shipped["rules"][id]["planner"]["cost"]) == own and not own & set(web["cost"])
@@ -879,7 +879,7 @@ def test_the_shared_weights_equal_web_1s():
 def test_a_rules_table_for_an_unregistered_id_is_still_refused(tmp_path):
     text = (ROOT / "config" / "knight.toml").read_text(encoding="utf-8")
     for table, expected in (
-        ('[rules."ai-9".planner]\nunreached_hops = 2\n', '[rules."ai-9"] names a rule set this version does not hold; it holds actor-1, ai-1, ai-2, emulate-1, infra-1, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3'),
+        ('[rules."ai-9".planner]\nunreached_hops = 2\n', '[rules."ai-9"] names a rule set this version does not hold; it holds actor-1, ai-1, ai-2, emulate-1, infra-1, infra-2, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3'),
         ('[rules."web-1".planner]\nunreached_hops = 2\n', 'web-1 reads its weights from [planner], so a [rules."web-1"] table is refused'),
         ('[rules."ai-1".other]\nx = 1\n', "[rules.\"ai-1\"] may hold only a planner table, found ['other', 'planner']"),
     ):
@@ -907,7 +907,7 @@ def test_knight_plan_rules_flag_names_a_set_and_the_default_is_web_1(home, tmp_p
     out = capsys.readouterr().out
     assert "rules mcp-1;" in out and f"rank 1: {PROBE}" in out
     assert cli.main([*base, "--rules", "nope-1"]) != 0
-    assert "no rule set 'nope-1' is registered; this version holds actor-1, ai-1, ai-2, emulate-1, infra-1, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3\n" in capsys.readouterr().err
+    assert "no rule set 'nope-1' is registered; this version holds actor-1, ai-1, ai-2, emulate-1, infra-1, infra-2, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3\n" in capsys.readouterr().err
     assert cli.main([*base, "--rules", "ai-1"]) == 0
     out = capsys.readouterr().out
     assert re.search(r"^plan lab-001  sha256 [0-9a-f]{64}  rules ai-1  advisor off$", out, re.M)
@@ -933,7 +933,7 @@ def test_an_empty_rules_id_is_refused_in_the_registrys_words_and_never_planned_a
     for extra in ([], ["--dry-run"]):
         assert cli.main([*base, *extra]) != 0
         captured = capsys.readouterr()
-        assert "no rule set '' is registered; this version holds actor-1, ai-1, ai-2, emulate-1, infra-1, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3\n" in captured.err, extra
+        assert "no rule set '' is registered; this version holds actor-1, ai-1, ai-2, emulate-1, infra-1, infra-2, mcp-1, re-1, re-2, verify-ai-1, web-1, web-2, web-3\n" in captured.err, extra
         assert "rules web-1" not in captured.out, extra
     assert audit.read("lab-001") == before
 

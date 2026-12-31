@@ -319,7 +319,7 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     # ai/pyrit/red_teaming, ai/pyrit/crescendo, ai/pyrit/pair and ai/pyrit/suggest,
     # ai/garak/harmful-content, web/zap/api (with no hash until a call names its definition),
     # web/smugglex/scan and web/web-cache-vulnerability-scanner/scan, emulate/invoke-atomic/run (which signs in as a test account, so only a
-    # signed approval for that call runs it), infra/nuclei/default-logins and infra/nuclei/kev-verify (with no hash until a call names its port),
+    # signed approval for that call runs it), infra/nuclei/default-logins and infra/nuclei/file-read (with no hash until a call names its port),
     # web/param-finder/guess (the same part, with no hash until a call names its page) and web/confirm/bearer (refused
     # by the gate while its tool is proposed) as the exploit class profiles
     # with a file, and docs/scope.md and
@@ -332,7 +332,7 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
         "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active", "web/replay/send", "ai/canary-plant/plant", "ai/canary-plant/remove",
         "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/suggest", "ai/garak/harmful-content", "web/zap/api",
         "web/confirm/bearer", "web/replay/race", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/signin/seed",
-        "emulate/invoke-atomic/run", "infra/nuclei/default-logins", "infra/nuclei/kev-verify", "identity/jwt_tool/live", "capture/tshark",
+        "emulate/invoke-atomic/run", "infra/nuclei/default-logins", "infra/nuclei/file-read", "infra/nuclei/kev-verify", "identity/jwt_tool/live", "capture/tshark",
         "identity/oidcflow/flow",
         "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
         "web/param-finder/guess"}
@@ -349,7 +349,7 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     readme = (ROOT / "docs" / "what-runs-today.md").read_text(encoding="utf-8").split(lead, 1)[1].split(", and `/tmp/exploit.json`", 1)[0]
     # replay's send joined at the fold onto main, where it is an exploit class profile with a file; garak's
     # harmful-content joined later, and so did confirm's bearer, smugglex's and the cache scanner's scans, the sign-in
-    # tool's seed, invoke-atomic's run, nuclei's default-logins and kev-verify, jwt_tool's live and the sign-in walk's
+    # tool's seed, invoke-atomic's run, nuclei's default-logins and file-read, jwt_tool's live and the sign-in walk's
     # flow.
     owners = {"mcp-call": "mcp-call's", "zap": "ZAP's", "replay": "replay's", "canary-plant": "canary-plant's", "pyrit": "PyRIT's",
               "garak": "garak's", "confirm": "confirm's", "smugglex": "smugglex's",
@@ -422,36 +422,24 @@ def test_knight_tools_list_names_a_grandfathered_tools_milestone(capsys, monkeyp
     assert rows["playwright"]["grandfathered"] == "M4" and rows["nmap"]["grandfathered"] is None
 
 
-# Nuclei was kept idle, grandfathered until M6, so knight run refused a call to it before the gate
-# was asked and the advisor's menu left it out. Its three profiles took it off the grandfather list: knight run asks the
-# gate for a call of each (here a gate that refuses each, so no container starts),
-# and the advisor still proposes none of the three, since advisor.NOT_ON_MENU names nuclei until the menu is ruled
-# again after its parser and its lab run. Failed before: nuclei was
-# grandfathered, so knight run refused each call before the gate.
-def test_nuclei_calls_reach_the_gate_and_the_advisor_proposes_none_of_its_three_profiles(verified, home, docker, monkeypatch, capsys):  # noqa: F811 - fixtures
+# nuclei's four profiles have their files, so its grandfathered key is off and a call of each reaches the gate (here a gate that refuses,
+# so no container starts). The advisor proposes none of them, since advisor.NOT_ON_MENU names nuclei.
+def test_nucleis_four_sets_reach_the_gate_and_the_advisor_proposes_none(verified, home, docker, monkeypatch, capsys):  # noqa: F811 - fixtures
     assert "grandfathered" not in tools.catalog()["nuclei"] and "nuclei" not in tools.grandfathered()
     asked = []
     with monkeypatch.context() as patched:
         patched.setattr(run.gate, "ask", lambda call, s, **k: asked.append(call["profile"]) or run.gate.Decision(False, ["refused by the test"]))
-        for name in ("detect", "default-logins", "kev-verify"):
+        for name in ("detect", "default-logins", "file-read", "kev-verify"):
             call = dict(SCAN, run_id=f"n-{name}", lane="infra", tool="nuclei", profile=name, inputs={"scheme": "http", "port": 3000})
             result = run.execute(call, verified[0], verified[2])
             assert (result.status, result.reasons) == ("refused", ["refused by the test"]), result.reasons
-    assert sorted(set(asked)) == ["default-logins", "detect", "kev-verify"]
-    assert not any("--set" in argv for argv in docker.argvs)
+    assert asked == ["detect", "default-logins", "file-read", "kev-verify"] and not any("--set" in argv for argv in docker.argvs)
     assert "nuclei" in advisor.NOT_ON_MENU and not any(m["tool"] == "nuclei" for m in advisor.menu())
     # Its folder is a third-party one: knight tools install builds its image, and knight tools build leaves it to that.
     assert "nuclei" in tools.folders() and "nuclei" in tools.third_party()
     assert cli.main(["tools", "list", "--json"]) == 0
     row = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}["nuclei"]
-    runnable = ["infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/kev-verify"]
-    assert (row["grandfathered"], row["runnable"], row["builds"], row["wrapper"]) == (None, runnable, ["nuclei"], "nuclei/")
-    # Each profile hashes only with the port a call names, so the list gives no hash for any of the three.
-    assert row["exec_sha256"] == dict.fromkeys(runnable)
-    assert cli.main(["tools", "list"]) == 0
-    lines = capsys.readouterr().out.splitlines()
-    at = next(i for i, line in enumerate(lines) if line.startswith("nuclei "))
-    assert lines[at + 1].split() == ["runs", "as:", "infra/nuclei/default-logins,", "infra/nuclei/detect,", "infra/nuclei/kev-verify"]
+    assert (row["grandfathered"], row["runnable"], row["builds"], row["wrapper"]) == (None, ["infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/file-read", "infra/nuclei/kev-verify"], ["nuclei"], "nuclei/")
 
 
 def test_the_holder_image_is_in_the_harness_image_scan_coverage():

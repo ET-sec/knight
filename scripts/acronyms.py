@@ -48,7 +48,7 @@ ALLOWED = frozenset({
     "SIGSTKFLT", "SIGSYS", "SIGPIPE", "EXIT", "HERE",
     "EACCES", "EAGAIN", "EBADF", "EEXIST", "EINTR", "EINVAL", "EISDIR", "ELOOP", "ENAMETOOLONG", "ENOENT", "ENOSPC",
     "ENOTDIR", "ENOTEMPTY", "EPERM", "EPIPE", "EROFS", "ESRCH", "ETIMEDOUT", "EXDEV", "ECONNREFUSED",
-    "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "SELECT", "INSERT", "UPDATE", "FROM",
+    "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "SELECT", "INSERT", "UPDATE", "FROM",
     "ADD", "CMD", "COPY", "ENTRYPOINT", "ENV", "RUN", "WORKDIR",
     "ARMO", "BRICKSTORM", "IDA", "INCOMPLETE", "JEB", "NVIDIA", "SAP", "SCYTHE",  # names, and a word knight halt prints
     "BSD", "CNRI", "GPL", "ISC", "LGPL", "MIT", "MPL", "NPSL", "OFL", "PSF", "SIL",  # licenses, each written out in docs/credits.md

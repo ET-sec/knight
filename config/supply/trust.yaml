@@ -263,9 +263,8 @@ rows:
   # 2026-12-15, so Knight builds it from source, as naabu is
   # built: containers/nuclei/go.mod names nuclei's command as a tool at v3.11.1 and raises the eight modules whose nuclei pins carry
   # a fixable row past those pins (containers/nuclei/README.md), and go mod download checks every module against go.sum, as
-  # naabu's does. The identity below is the Go checksum database's key line, as naabu's is. Its reviewed templates are
-  # vendored in containers/nuclei/templates/, each upstream file named by its commit and git blob id in containers/nuclei/README.md and held
-  # by the folder hash. v3.11.1 was published 2026-08-08, more than 7 days before it was pinned.
+  # naabu's does. The identity below is the Go checksum database's key line, as naabu's is. Its makers' templates come as
+  # one more module of that go.mod, and each file the image takes is held by its own hash in containers/nuclei/templates.lock. v3.11.1 was published 2026-08-08, more than 7 days before it was pinned.
   # The install takes nuclei because supply.GO_SOURCE_AGREED names it, since the maintainer's yes of 2026-12-27.
   - tool: nuclei
     kind: gosumdb

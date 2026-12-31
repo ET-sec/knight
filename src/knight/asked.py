@@ -311,19 +311,32 @@ def map_short(body: dict[str, Any]) -> bool:
     return isinstance(note, dict) and (note.get("cut") is True or bool(note.get("unread")))
 
 
-# How the reason opens that the run loop gives a nuclei call when nuclei names no status for some of its templates (parse.nuclei_answered).
-NUCLEI_UNNAMED = "not whole: what the target answered to "
+# How the reasons open that the run loop gives a nuclei call when nuclei names no status for some or all of the answers, and when it
+# guesses at a firewall (parse.nuclei_answered).
+NUCLEI_UNNAMED = "not whole: what the target answered"
+# A record of the first wrapper counted by template, and a report on it keeps the words it had.
+NUCLEI_UNNAMED_TEMPLATES = re.compile(r"not whole: what the target answered to [0-9]+ of [0-9]+ templates is not known")
+NUCLEI_FIREWALL = "not whole: nuclei guesses that a firewall"
 
 
 def nuclei_left(body: dict[str, Any]) -> tuple[str, ...]:
-    """What the answers of a finished nuclei call leave open though each of its requests got one: `one_page` when every address but the
-    front page got one and the same reply, `unnamed` when nuclei names no status for some of the templates, both, or neither. The
-    second stands in the call's reasons alone (NUCLEI_UNNAMED), beside any other the run loop gives, such as one on its daemon."""
+    """What a finished nuclei call leaves open that its count of unanswered requests does not say. `cut` when it never came to some of its
+    templates or ran one in part, as when the target went silent or the call's time was over: the requests it did send may all have an
+    answer. And, when each has one: `one_page` when every address but the front page got one and the same reply, `firewall` when nuclei
+    guesses at one, and `unnamed` when it names no status for some or all of the answers, or `unnamed_templates` as an older
+    record says it. The last three stand in the call's reasons, beside
+    any other the run loop gives, such as one on its daemon."""
     count, reasons = body.get("nuclei_requests"), body.get("reasons")
-    if not isinstance(count, dict) or count.get("unanswered") != 0:
+    if not isinstance(count, dict):
         return ()
-    unnamed = isinstance(reasons, list) and any(isinstance(why, str) and why.startswith(NUCLEI_UNNAMED) for why in reasons)
-    return (*(["one_page"] if count.get("one_page") is True else []), *(["unnamed"] if unnamed else []))
+    cut = count.get("stopped") is not None or count.get("reached") != count.get("picked") or bool(count.get("short"))
+    if count.get("unanswered") != 0:
+        return ("cut",) if cut else ()
+    said = [why for why in reasons if isinstance(why, str)] if isinstance(reasons, list) else []
+    return tuple(word for word, holds in (("cut", cut), ("one_page", count.get("one_page") is True),
+                                          ("firewall", any(why.startswith(NUCLEI_FIREWALL) for why in said)),
+                                          ("unnamed_templates", any(NUCLEI_UNNAMED_TEMPLATES.match(why) for why in said)),
+                                          ("unnamed", any(why.startswith(NUCLEI_UNNAMED) and not NUCLEI_UNNAMED_TEMPLATES.match(why) for why in said))) if holds)
 
 
 def crawl_short(body: dict[str, Any]) -> bool:

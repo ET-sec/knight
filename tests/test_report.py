@@ -35,7 +35,7 @@ import conftest
 import realknight
 from opabin import needs_opa
 
-from knight import anchor, audit, cli, credential, decision, findings, parse, parsers, passkey, profile, records, run, scope, signer
+from knight import anchor, audit, cli, credential, decision, findings, nuclei_list, parse, parsers, passkey, profile, records, run, scope, signer
 from knight.verify import web as verify_web
 from test_findings import (APPROVED, ENGAGEMENT, REPLIES, SCAN, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, replay_one, request_of, scan, three, three_verdict,
                            verdict)
@@ -1873,30 +1873,47 @@ def nuclei_scan(run_id, requests, target="juice-shop.lab.test", profile="detect"
     return audit.entries(ENGAGEMENT)[-1]
 
 
-def nuclei_plain():
-    """What a detect call files when the target holds none of the set's services and answers every request 404."""
-    from knight.verify import infra
+def nuclei_ended(checks="all", **change):
+    """The last two lines of a detect run that came to every template of its pick and got a 404 for every request, but for `change`."""
+    picks = nuclei_list.picked("detect", checks)
+    asked = nuclei_list.requests(picks)
+    run_ = {"picked": len(picks), "reached": len(picks), "lost": 0, "short": 0, "over": False, "stopped": None, "firewall": False, "codes": {"404": asked}} | change
+    return json.dumps({"knight-summary": run_}, separators=(",", ":")).encode() + f'\n{{"knight-requests":{{"asked":{asked},"unanswered":0}}}}\n'.encode()
 
-    said = {template: {"404": infra.REQUESTS[template]} for template in parse.NUCLEI_TEMPLATES["detect"]}
-    return parse.nuclei_jsonl_v1(json.dumps({"knight-summary": said}).encode() + b'\n{"knight-requests":{"asked":14,"unanswered":0}}\n')
+
+def nuclei_plain():
+    """What a detect call files when the target holds nothing its templates look for and answers every request 404."""
+    return parse.nuclei_jsonl_v1(nuclei_ended())
 
 
 # Section 7 names every done nuclei call whose target left a request unanswered, in both tiers, with
 # its counts, so such a target never reads as clean. Failed before: the counts stood in the run record alone.
 def test_section_7_names_a_target_that_left_some_checks_unanswered_as_not_fully_tested(verified, home):
-    nuclei_scan("n1", {"asked": 14, "unanswered": 0}, matches=nuclei_plain())
+    nuclei_scan("n1", parse.nuclei_requests(nuclei_ended()), matches=nuclei_plain())
     full, clean = mcp_both_tiers(verified)
     assert not any("Not fully tested" in text_of(section(raw, 7).encode()) for raw in (full, clean))
-    nuclei_scan("n2", {"asked": 1300, "unanswered": 1}, profile="kev-verify")
+    nuclei_scan("n2", {"asked": 1300, "unanswered": 1}, profile="file-read")
     nuclei_scan("n3", {"asked": 14, "unanswered": 13})
     # A later call of the detect set that was answered in full takes that set's line away, and leaves the other set's.
-    nuclei_scan("n4", {"asked": 14, "unanswered": 0}, matches=nuclei_plain())
+    nuclei_scan("n4", parse.nuclei_requests(nuclei_ended()), matches=nuclei_plain())
     full, clean = mcp_both_tiers(verified)
     seven = text_of(section(full, 7).encode())
-    assert ("Not fully tested: target juice-shop.lab.test, lane infra, tool nuclei, profile kev-verify, 1 call on port 3000: 1 of 1300 checks got no answer, "
+    assert ("Not fully tested: target juice-shop.lab.test, lane infra, tool nuclei, profile file-read, 1 call on port 3000: 1 of 1300 checks got no answer, "
             "so what did not match is not shown absent.") in seven, seven
     assert "1 of 1300 checks got no answer, so what did not match is not shown absent." in text_of(section(clean, 7).encode())
     assert seven.count("Not fully tested: ") == 1 and "%" not in seven.split("Not fully tested: ", 1)[1].split("Not tested by design", 1)[0]
+
+
+@pytest.mark.parametrize(("codes", "said"), [
+    ({"404": 2}, None), ({"403": 2}, "the target refused or failed 2 of 9 answers by status (403: 2)"), (None, "what the target answered is not on record")],
+    ids=["plain", "refused", "not-known"])
+def test_an_older_nuclei_record_that_counted_by_template_is_read_as_it_was_meant(verified, home, codes, said):
+    # The first wrapper's count names no status, and its one summary holds each template's own.
+    summary = {**nuclei_plain()[0], "answers": {"grafana-detect": codes, "knight-agent-flowise": {"404": 7}}}
+    nuclei_scan("n1", {"asked": 14, "unanswered": 0}, matches=[summary])
+    for raw in mcp_both_tiers(verified):
+        seven = text_of(section(raw, 7).encode())
+        assert ("Not fully tested" not in seven) if said is None else f"1 call on port 3000: {said}, so what did not match is not shown absent." in seven, seven
 
 
 @pytest.mark.parametrize("requests", ["absent", None, {"asked": 14}, {"asked": 14, "unanswered": 15}, {"asked": True, "unanswered": 0}],
@@ -1908,17 +1925,29 @@ def test_section_7_names_a_done_nuclei_call_whose_record_holds_no_sound_count(ve
     assert "profile detect, 1 call on port 3000: no sound count of the checks that got an answer is on record, so what did not match is not shown absent." in seven, seven
 
 
-def test_the_words_of_nucleis_reviewed_templates_are_record_words():
-    # A match's template id, severity and CVE and CWE ids are the reviewed template's own words, held to it
-    # by the parser, never the target's. Failed before: the sanitized tier learned them as the target's, so a sentence
-    # naming CVE-2021-43798 (CWE-22) read as two hidden parameters.
+def test_a_nuclei_templates_words_are_knights_where_a_finding_names_them_and_nowhere_else():
+    # A sentence naming a finding's CVE-2021-43798 (CWE-22) must not read as two hidden parameters. The list holds plain words too, and a
+    # client's host may be called by one, so no other template's word is Knight's own.
     report = importlib.import_module("knight.report")
-    words = report._record_words([], [])
-    for template, (severity, cve, cwe) in parse.NUCLEI_CLAIMS.items():
-        assert {w.lower() for w in (template, severity, *cve, *cwe)} <= words, template
-    # The two hashes a record holds are no words, and neither is a CVE no reviewed template names.
-    assert "cve-2021-43797" not in words
-    assert {w for w in words if w.startswith("cve-")} == {"cve-2021-43798"}
+    ours = {w.lower() for template, (severity, cve, cwe) in parse.NUCLEI_CLAIMS.items() for w in (template, *cve, *cwe)}
+    assert {"intercom", "openapi"} <= ours and not ours & report._record_words([], [])
+    found = {"lane": "infra", "title": "x", "standards": {"type": "infra.nuclei_match", "template": "CVE-2021-43798"}}
+    words = report._record_words([], [found])
+    assert ours & words == {"cve-2021-43798", "cwe-22"} and "high" in words
+    # No list names it, or another lane does: then it is nobody's word but the record's.
+    for other in ({**found, "lane": "web"}, {**found, "standards": {"template": "CVE-2021-43797"}}, {**found, "standards": None}):
+        assert not ours & report._record_words([], [other])
+
+
+def test_a_nuclei_match_is_no_targets_value_at_its_own_keys_alone():
+    report = importlib.import_module("knight.report")
+    (match, _summary) = parse.nuclei_jsonl_v1((ROOT / "tests/fixtures/nuclei/detect-grafana.jsonl").read_bytes() + nuclei_ended())
+    row = {"target": "intercom", **match, "template": "intercom"}
+    (left,) = report._without_lane_words("nuclei_matches", [row], report.RENDERER)
+    assert left["target"] == "intercom" and (left["template"], left["severity"], left["cwe"]) == (None, None, [])
+    # A word the list does not hold is learned, and an older report learns them all, as it did.
+    assert report._without_lane_words("nuclei_matches", [{**row, "matcher": "acme-corp"}], report.RENDERER)[0]["matcher"] == "acme-corp"
+    assert report._without_lane_words("nuclei_matches", [row], "knight.report/18") == [row]
 
 
 AGENT_WORD_SETS = ("AGENT_CONTENT_TYPES", "AGENT_CHALLENGES")
@@ -15009,7 +15038,7 @@ def nuclei_call(run_id, reasons, **count):
     sealed.key(ENGAGEMENT)
     ev = run.store_evidence(ENGAGEMENT, run_id.encode())
     run.write_record(run.Result("done", call, evidence_sha256=ev, reasons=reasons, nuclei_matches=None if reasons else nuclei_plain()),
-                     {"nuclei_requests": {"asked": 14, "unanswered": 0, **count}})
+                     {"nuclei_requests": {"asked": 14, "unanswered": 0, **count} if reasons else parse.nuclei_requests(nuclei_ended())})
 
 
 @pytest.mark.parametrize(("count", "reason", "said"), [

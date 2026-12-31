@@ -7,8 +7,8 @@ package main
 // It is a list of the shapes it knows, never a list of the bad ones. A template has one of three effects the image may
 // hold, each a closed shape its every request must fit whole:
 //
-//   looks        a GET or HEAD of a plain address, with plain headers, no body and no payload, and nothing in it that names
-//                an action, a command, a system file, a secret or another host;
+//   looks        a GET, HEAD or OPTIONS of a plain address or of each of a short list, with plain headers and no body, and nothing in it that names
+//                an action, a command, a system file, a secret or another host, or a visit to an address a person has read (visited);
 //   signs in     a POST of one user name and one password, in fields of those names, from its own short lists of plain
 //                words, to an address whose last step is a sign-in;
 //   reads a file a GET of an address one value or step of which ends in a well known system file and no other names a path
@@ -21,7 +21,7 @@ package main
 // author's word alone never lets a template in, since a tag can be missing or wrong.
 //
 // Each effect stands under the approval of the profile that runs its set (setEffects): detect is scan class and needs
-// none, so it only looks; default-logins is exploit class with credential_use; kev-verify is exploit class. No set may hold a
+// none, so it only looks; default-logins is exploit class with credential_use, and file-read is exploit class. No set may hold a
 // template that changes something or runs a command: each would need a set, a class and a signed approval of its own, which
 // the catalog does not have.
 
@@ -46,7 +46,7 @@ const (
 
 // The effects each set may hold beside looking, which every set may: the set's profile, its class and its never-auto effects
 // in catalog/tools.yaml are the approval that effect runs under (tests/test_nuclei_folder.py holds the two together).
-var setEffects = map[string][]string{"detect": {looks}, "default-logins": {looks, signsIn}, "kev-verify": {looks, readsAFile}}
+var setEffects = map[string][]string{"detect": {looks}, "default-logins": {looks, signsIn}, "file-read": {looks, readsAFile}, "kev-verify": {looks, readsAFile}}
 
 // What a template that runs a command or changes something would need, said in its refusal.
 var needs = map[string]string{
@@ -113,7 +113,7 @@ var commandWords = regexp.MustCompile("" +
 var (
 	commandNames = regexp.MustCompile(`[?&;]([a-z0-9_.\[\]-]*[_.-])?(cmd|command|commands|exec|execute|eval|shell|auto_prepend_file|allow_url_include)=`)
 	askedNames   = regexp.MustCompile(`[?&;](action|act|do|op|oper|operation|task|job|todo|event|process|method|methodtocall|func|function|call|callback|code|expression|expr|run|script|payload|ping|daemon|` +
-		`file|files|filename|filepath|path|dir|folder|doc|document|include|inc|css|template|templatefile|url|uri|link|host|ip|target|dest|destination|redirect|return|next|src|source|proxy|remote|domain|query|sql|filter)=`)
+		`file|files|filename|filepath|path|dir|folder|doc|document|include|inc|css|template|templatefile|url|uri|link|host|ip|target|dest|destination|redirect|return|next|src|source|proxy|remote|domain|dns|query|sql|filter)=`)
 )
 
 // actionWords are the words an address holds when asking for it does something, each matched as a whole word of the address,
@@ -133,7 +133,8 @@ var actionWords = map[string]bool{"add": true, "adduser": true, "activate": true
 // installer still stands open: they count only beside a query or another action word. hardWords are looked
 // for inside other words too, as in /deleteuser.
 var (
-	softWords = map[string]bool{"install": true, "installer": true, "setup": true, "debug": true, "start": true, "backup": true, "init": true}
+	softWords = map[string]bool{"install": true, "installer": true, "setup": true, "debug": true, "start": true, "backup": true, "init": true,
+		"register": true, "registration": true, "signup": true}
 	hardWords = regexp.MustCompile(`delete|remove|erase|wipe|reset|reboot|restart|shutdown|poweroff|factorydefault`)
 )
 
@@ -146,12 +147,12 @@ var (
 		`\.git/config|(^|/)\.(ssh|aws|netrc|npmrc|pgpass|pypirc|s3cfg|docker|dockercfg|ftpconfig|esmtprc|msmtprc|terraformrc)([/.?]|$)|(config|settings)\.(dat|exp|bin)|(parameters|databases?)\.yml|` +
 		`\.(key|pem|ppk|pfx|p12|jks|keystore|kdbx|pwd|sql|sqlite3?|db|tfstate|hprof|bak|zip|tar|tgz|gz|rar|7z)([.?]|$)`)
 	secretWord  = `(passw(or)?d|passwd|pwd|secret([_-]?key)?(_base)?|(api|access|private)[_-]?key([_-]?id)?|(access|auth|refresh|session|bearer|secret|api)[_-]?token)`
-	secretProof = regexp.MustCompile(`begin [a-z ]*private key|akia|aws_(secret_)?access_key|` + secretWord + `["']?(</?|s[*+]|[ \t])*[:=]|<` + secretWord + `>`)
+	secretProof = regexp.MustCompile(`begin [a-z ]*private key|akia|aws_(secret_)?access_key|` + secretWord + `["']?(</?|s[*+]|[ \t])*[:=]|<` + secretWord + `>|passphrase[a-z0-9_]*["']?[ \t]*=`)
 	// The home page, and the pages of the pinned release that a word gives away and that hold no secret, each a whole address
 	// read by a person: public keys, a sign-in or an installer's page, a page of small pictures.
 	openPages = regexp.MustCompile(`^/?$|^/(\.well-known/(openid-configuration/)?)?jwks(\.json)?$|^/(_/)?\.ssh/(authorized_keys|known_hosts(\.old)?)$|^/\.?authorized_keys$|` +
 		`^/thumbs\.db$|^/arcgis/tokens/$|^/password-page/ovf/account-credentials-ovf$|^/\.settings/rules\.json\?auth=firebase_secret$|^/login\.cs$|^/backend/admin/users\?username=anonymous$`)
-	secretTaken = regexp.MustCompile(secretWord + `|akia|jdbc:|credential|private key`)
+	secretTaken = regexp.MustCompile(secretWord + `|passphrase|akia|(jdbc|mysql|mongodb):|credential|private key`)
 )
 
 // A sign-in: the last step of its address, less its ending, the shape of what it sends, one user name and one password, each
@@ -184,17 +185,31 @@ var (
 	furtherOn   = regexp.MustCompile(`//+([^/]*)`)
 	onThisHost  = regexp.MustCompile(`^(\.*|etc|windows|winnt|[a-z]:)$`)
 	fileProof   = regexp.MustCompile(`root:|\[\(?(fonts|extensions|mail|files)|for 16-bit app|bit app support`)
-	commandSign = regexp.MustCompile(`uid=|gid=|nt authority|volume serial|directory of|linux version|gnu/linux|windows ip|duration|total-seconds|\b[0-9a-f]{32}\b`)
+	commandSign = regexp.MustCompile(`uid=|gid=|nt authority|volume serial|directory of|linux version|gnu/linux|windows ip|\bduration(_[0-9]+)?["') ]*[<>=!]|[<>=] *duration|total-seconds|\b[0-9a-f]{32}\b`)
+	// The hash of a page's own bytes, held to a known one: how a picture is told.
+	bodyHash = regexp.MustCompile(`["'][0-9a-f]{32}["'] ?== ?md5\(body(_[0-9]+)?\)|md5\(body(_[0-9]+)?\) ?== ?["'][0-9a-f]{32}["']`)
+	// The first bytes of a page, a million at most: a range that ends past every number a server can hold has stopped servers.
+	firstBytes = regexp.MustCompile(`^bytes=0-[0-9]{1,6}$`)
+	// An address that sends a key, a token or a password of the template's own.
+	ownKey = regexp.MustCompile(`[?&][a-z0-9_.-]*(key|token|passw(or)?d|pwd)=[^&#]`)
+	// An address whose answer may have no end, so that nuclei waits for it until its time is over and calls it lost.
+	noEnd = regexp.MustCompile(`(^|/)(sse|stream|events)/?$`)
+	// The names by which a sign-in page is told where to send its visitor afterwards, with a page of the site itself or nothing.
+	returnNames = map[string]bool{"next": true, "return": true, "redirect": true}
+	ownPage     = regexp.MustCompile(`^(/|/[a-z0-9._~-]+(/[a-z0-9._~-]+)*/?)?$`)
+	// The files a project's makers publish with it, that hold no key by their kind: what it is built from and which files a tool skips.
+	projectFile = regexp.MustCompile(`(^|/)(readme\.(md|txt)|htaccess\.txt|package(-lock)?\.json|cakefile|gruntfile\.js|bower\.json|bun\.lockb|yarn\.lock|pnpm-lock\.yaml|cargo\.toml|rakefile|requirements\.txt|` +
+		`packages\.config|webpack\.mix\.js|blazor\.boot\.json|\.(prettierignore|prettierrc|npmignore|hgignore|stylelintignore|testignore|php_cs\.cache|yarn-integrity|styleci\.yml|buildpath|apdisk|snyk)|gpc\.json)$`)
 )
 
 // The headers a request of a known shape may send, in lower case, and what a value of one may be made of: no brace, quote,
 // angle bracket, dollar, percent or number sign, so no expression of any language fits in one.
 var (
 	plainHeaders = map[string]bool{"host": true, "accept": true, "accept-encoding": true, "accept-language": true, "cache-control": true, "connection": true,
-		"content-type": true, "referer": true, "user-agent": true, "x-requested-with": true}
+		"content-type": true, "fastly-debug": true, "pragma": true, "range": true, "referer": true, "user-agent": true, "x-requested-with": true}
 	plainValue = regexp.MustCompile(`^[A-Za-z0-9 ,.;:/=*()+_-]*$`)
 	// A plain address: names, dots and dashes between slashes, and a query of plain names and values.
-	plainAddress = regexp.MustCompile(`^/?[A-Za-z0-9._~/-]*(\?[A-Za-z0-9._~-]+(=[A-Za-z0-9._~-]*)?(&[A-Za-z0-9._~-]+(=[A-Za-z0-9._~-]*)?)*)?$`)
+	plainAddress = regexp.MustCompile(`^/?[A-Za-z0-9._~/-]*(\?([A-Za-z0-9._~-]+(=/?[A-Za-z0-9._~/-]*)?(&[A-Za-z0-9._~-]+(=/?[A-Za-z0-9._~/-]*)?)*)?)?(#[A-Za-z0-9!._~/?=&-]*)?$`)
 	// An address that may name a system file: the same, with the marks a traversal is written with.
 	fileAddress = regexp.MustCompile(`^/?[A-Za-z0-9._~/\\#?=&:-]*$`)
 	// A query with no = in it is the command line of an old web program: these few are known to be none.
@@ -209,7 +224,11 @@ var (
 		"view vm zul exe rb pl py sh old csv xsl xsd atom ber reg cs codekit codekit3 settings dockerfile rc plist neon ru inc project mod cache data tf cnf php5 esp stm " +
 		"act rsp sms sws event dcw em7 ns jsn http cookies all forward dat db php-dist osx debug snp gch cmd users additional pinpoint tugboat profile")
 	// Pieces that put a word together inside a matcher, where the screen looks for whole words.
-	pieced    = regexp.MustCompile(`["'][ \t]*\+[ \t]*["']|(hex_decode|base64_decode|url_decode|concat|join|reverse|replace_regex)\(["']`)
+	pieced = regexp.MustCompile(`["'][ \t]*\+[ \t]*["']|(hex_decode|base64_decode|url_decode|concat|join|reverse|replace_regex)\(["']`)
+	// The text file every WordPress plugin ships, whose name for the plugin says nothing of what asking for it does.
+	pluginReadme = regexp.MustCompile(`^/wp-content/plugins/[a-z0-9-]+/readme\.txt$`)
+	// The one use of concat that hides no word: a version the page gave, held to the newest one a payload names.
+	newer     = regexp.MustCompile(`compare_versions\([a-z_]+, ?concat\("[<>=]{1,2} ?", ?[a-z_]+\)\)`)
 	wordBreak = regexp.MustCompile(`([a-z0-9])([A-Z])`)
 	notAWord  = regexp.MustCompile(`[^a-z0-9]+`)
 )
@@ -222,47 +241,212 @@ func endings(list string) map[string]bool {
 	return out
 }
 
+// visited is each address a person has read that a word of it, or of its author, speaks against, and where asking for it with a plain GET
+// shows a page and does no more. Each is the whole address, as its template writes it.
+var visited = map[string]bool{
+	"/%c0": true, "/&?=?": true, "/+CSCOE+/logon.html": true,
+	"/.github/workflows/deploy.yml": true, "/.pre-commit-config.yaml": true,
+	"/?dev": true, "/?path=/settings/about": true, "/?src=connect": true,
+	"/CACHE/sdesktop/install/start.htm": true, "/CGI/Java/Serviceability?adapter=device.statistics.configuration": true, "/CHANGELOG.md": true,
+	"/CgiStart?page=Single": true, "/Gruntfile.coffee": true, "/PMA/server_import.php": true, "/README.md": true, "/Start?0": true, "/UPGRADING.md": true,
+	"/WelcomeActions.jsp?action=ajaxGetWelcomeViewInfo": true, "/_fragment": true, "/_vti_bin/Authentication.asmx?op=Mode": true,
+	"/_vti_txt/default.wti/All.cat": true, "/account/signin?/": true, "/actuator/jolokia/search/*:test=test": true, "/admin": true,
+	"/admin/index.php?login": true, "/admin/install.php?action=welcome": true, "/admin/phpMyAdmin/server_import.php": true, "/admin/pma/server_import.php": true,
+	"/admin/server_import.php": true, "/akuiteo.collabs/login/login.html": true, "/am/json/serverinfo/*": true, "/ampps-admin/index.php?act=login": true,
+	"/ampps/index.php?act=login": true, "/analytics/saw.dll?Dashboard": true, "/analytics/saw.dll?bieehome&startPage=1": true, "/api/application.wadl": true,
+	"/api/beszel/first-run": true, "/api/graphql?query={__typename}": true, "/api/jsonws/invoke": true, "/api/system/options/core.email": true,
+	"/api/systeminfo": true, "/api/v1": true, "/api/v1/application.wadl": true,
+	"/api/v1/data?chart=system.cpu&format=json&points=125&group=average&gtime=0&options=ms%7Cflip%7Cjsonwrap%7Cnonzero&after=-120&dimensions=iowait": true,
+	"/api/v2": true, "/api/v2.0/systeminfo": true, "/api/v2/application.wadl": true,
+	"/application.wadl": true, "/application.wadl?detail=true": true, "/archibus/login.axvw": true, "/artifactory/ui/repodata?deploy=true": true, "/auth": true,
+
+	"/bitrix/components/bitrix/map.yandex.view/settings/settings.php": true, "/bun.lockb": true,
+	"/cgi-bin/upload/web-ftp.cgi": true, "/cgi-bin/webcm?getpage=../html/login.html": true, "/cgi-bin/wwwctrl.cgi?action=home": true, "/configure": true,
+	"/configure/app/landing/welcome-srm-va.html": true, "/core/profiles/testing/testing.info": true, "/crx/explorer/ui/search.jsp?Path=&Query=": true,
+	"/crx/explorer/ui/search.jsp?Path=&amp;Query=": true,
+	"/dashboard/UserControl/CMS/Page/Telerik.Web.UI.DialogHandler.aspx/Desktopmodules/Admin/dnnWerk.Users/DialogHandler.aspx?dp=1": true,
+	"/db/server_import.php": true, "/desktopmodules/dnnwerk.radeditorprovider/dialoghandler.aspx?dp=1": true, "/ecrire/?exec=install": true,
+	"/etc/acs-commons/workflow-remover.html":    true,
+	"/ghost/api/admin/authentication/setup/":    true,
+	"/ghost/api/v3/admin/authentication/setup/": true, "/go/admin/pipelines/create?group=defaultGroup": true,
+	"/graphql?query={__typename}":  true,
+	"/hp/device/this.LCDispatcher": true, "/i/?rid": true, "/icons/site.webmanifest": true, "/index.php?/installer": true,
+	"/index.php?action=Login&module=Users": true, "/index.php?login": true, "/index.php?module=Install&view=Index": true,
+	"/index.php?option=com_users&view=registration": true, "/index.php?owa_do=base.loginForm": true, "/index.php?page=install": true,
+	"/index.php?r=installer/welcome": true, "/index.php?route=account/login": true, "/index.php?route=common/home": true,
+	"/index.php?s=/install/index/index": true, "/install.php?a=check": true, "/install/?step=1": true, "/install/page_start.php": true,
+	"/ipython/tree": true, "/jmx-console/HtmlAdaptor?action=displayMBeans": true, "/jolokia/search/*:test=test": true,
+	"/jquery-file-upload/server/php/": true, "/jw/web/;": true, "/lander": true, "/ldlogon.dll": true, "/lib/upgrade.txt": true,
+	"/login%3Acomponent%3ALoginApp": true, "/login.cgi?uri=/": true,
+	"/login?route=%2Fworkspaces%2Fdefault%3F": true, "/login?url=%2F": true, "/logo_login.shtm?!App-Language=1": true,
+	"/monitorix-cgi/monitorix.cgi?mode=localhost&graph=all&when=1day": true, "/my.policy": true, "/node_modules/whet.extend/Cakefile": true,
+	"/op/generate.aspx": true, "/openam/json/serverinfo/*": true, "/owa/auth/logon.aspx?replaceCurrent=1&url={{BaseURL}}/ecp": true,
+	"/phpMyAdmin/server_import.php": true, "/phpmyadmin/server_import.php": true, "/ping": true,
+	"/pma/server_import.php": true, "/pre-commit-config.yaml": true,
+	"/psp/CT920/?cmd=login&languageCd=ENG&": true, "/psp/csprd/?cmd=login&languageCd=ENG&": true, "/psp/esshrprd/?cmd=login&languageCd=ENG&": true,
+	"/psp/fscmprod/?cmd=login&languageCd=ENG&": true, "/psp/ps/?&cmd=login&languageCd=ENG&": true, "/psp/retess/?cmd=login&languageCd=ENG&": true,
+	"/register": true, "/saw.dll?bieehome&startPage=1": true, "/secure/SetupMode!default.jspa": true, "/server_import.php": true, "/setup/install.php": true,
+	"/setup/register": true, "/setup/setupcluster-start.action": true, "/setup/start": true, "/sign-up": true, "/signup": true, "/sqlite/": true,
+	"/sqlitemanager/": true, "/swagger-ui/swagger-ui-standalone-preset.js": true, "/upload/setup/install.php": true,
+	"/userlogin!doDefault.action?os_destination=%2Fstart.action": true, "/web/index.html?start=wizard#!/wizard/wizardstart.html": true,
+	"/webapi/entry.cgi?api=SYNO.API.Info&version=1&method=query&query=all": true, "/webapi/ping": true, "/wp-admin/install.php?step=1": true,
+	"/wp-content/plugins/add-search-to-menu/admin/class-is-list-table.php":                         true,
+	"/wp-content/plugins/add-search-to-menu/includes/class-is-admin-public.php":                    true,
+	"/wp-content/plugins/add-search-to-menu/includes/class-is-customizer.php":                      true,
+	"/wp-content/plugins/add-search-to-menu/includes/class-is-index-manager.php":                   true,
+	"/wp-content/plugins/add-search-to-menu/includes/class-is-index-options.php":                   true,
+	"/wp-content/plugins/add-search-to-menu/includes/class-is-widget.php":                          true,
+	"/wp-content/plugins/add-search-to-menu/includes/compatibility/class-is-tablepress-compat.php": true, "/wp-content/plugins/add-to-any/add-to-any.php": true,
+	"/wp-content/plugins/add-to-any/addtoany.php": true, "/wp-content/plugins/add-to-any/admin/class-addtoany-admin.php": true,
+	"/wp-content/plugins/add-to-any/admin/settings.php": true, "/wp-content/plugins/add-to-any/includes/addtoany.class.php": true,
+
+	"/wp-content/plugins/members/admin/class-role-edit.php":           true,
+	"/wp-content/plugins/svg-support/vendor/composer/ClassLoader.php": true, "/wp-login.php": true, "/wt2parser.cgi?home_en": true,
+	"/www/admin/install.php?action=welcome": true,
+}
+
 // asked is one request as the target gets it: its method, its address with the target's name off it, its headers and its
 // body, each payload of the template's own still in its {{ }}.
 type asked struct {
 	method, address, body string
 	headers               [][2]string
 	unsafe                bool
+	// Whether the value of its list stands in its place already.
+	spelled bool
+}
+
+// The most values of a list a look may try, each judged as if the address were written so.
+const maxLookTries = 200
+
+// spelled is a request list with each request that puts one list's values in its address written out, one request for each value, when
+// every one of them is a plain look by itself. Any other request stays as it is, and is judged with its list.
+func spelled(list []asked, values map[string][]string, proof string, said authored) []asked {
+	var out []asked
+	for _, one := range list {
+		written := writtenOut(one, values)
+		for _, each := range written {
+			if effectOf(each, nil, proof, said).effect != looks {
+				written = nil
+				break
+			}
+		}
+		if written == nil {
+			written = []asked{one}
+		}
+		out = append(out, written...)
+	}
+	return out
+}
+
+// writtenOut is one request for each value of the one list its address names, or nothing for a request that is not so.
+func writtenOut(one asked, values map[string][]string) []asked {
+	var named []string
+	for _, name := range sortedNames(values) {
+		if strings.Contains(one.address, "{{"+name+"}}") {
+			named = append(named, name)
+		}
+	}
+	if len(named) != 1 || len(values[named[0]]) > maxLookTries || one.unsafe || one.body != "" || strings.Contains(one.method, "{{") {
+		return nil
+	}
+	for _, header := range one.headers {
+		if strings.Contains(header[1], "{{"+named[0]+"}}") {
+			return nil
+		}
+	}
+	var out []asked
+	for _, value := range values[named[0]] {
+		out = append(out, asked{method: one.method, address: strings.ReplaceAll(one.address, "{{"+named[0]+"}}", value), headers: one.headers, spelled: true})
+	}
+	return out
+}
+
+// visit is whether a request is no more than a visit to an address a person has read: a GET or a HEAD of it with plain headers, no body
+// and no list. What such a request does is known, so no word of its author, its address or its matcher says otherwise; what
+// its page may hold is asked all the same.
+func visit(one asked) bool {
+	if (one.method != "GET" && one.method != "HEAD" && one.method != "OPTIONS") || one.body != "" || one.unsafe {
+		return false
+	}
+	for _, header := range one.headers {
+		if name := strings.ToLower(header[0]); !plainHeaders[name] || name == "range" || (name != "host" && !plainValue.MatchString(blank(header[1], nil))) {
+			return false
+		}
+	}
+	return front(one) || pluginReadme.MatchString(one.address) || visited[one.address]
+}
+
+// front is whether a request asks for the target's front page.
+func front(one asked) bool { return one.address == "" || one.address == "/" }
+
+// allFront is whether every request of a list visits the front page alone, which every visitor is sent, so what its matcher looks for
+// says nothing of what the request does.
+func allFront(list []asked, values map[string][]string) bool {
+	for _, one := range list {
+		if !front(one) || !visit(one) {
+			return false
+		}
+	}
+	return true
 }
 
 // checkEffect is each problem of what a template of this set does, asked once the first half has passed it.
 func checkEffect(at, folder, set string, doc map[string]any) []string {
 	said := authorsWord(doc)
+	said.signed = len(setEffects[set]) > 1
 	var found []string
 	pairs, reads := 0, 0
+	kept, onlyLooks := finding{}, true
+	form := looksOnly(doc)
 	for _, item := range doc["http"].([]any) {
 		request := item.(map[string]any)
-		values := payloadValues(folder, request)
+		all := payloadValues(folder, request)
+		values := sent(request, all)
 		proof := lookedFor(request)
 		list, problem := requestsOf(request)
 		if problem != "" {
 			found = append(found, refusal(at, set, finding{cannotTell, problem}))
 		}
-		if problem := hidden(request, proof); problem != "" {
+		if problem := hidden(request, proof); problem != "" && (said.signed || !allFront(list, values)) {
 			found = append(found, refusal(at, set, finding{cannotTell, problem}))
 		}
 		taken := strings.ToLower(strings.Join(decoded(request["extractors"]), "\n"))
-		for _, one := range list {
+		for _, one := range spelled(list, values, proof, said) {
+			values := values
+			if one.spelled {
+				values = nil
+			}
 			got := effectOf(one, values, proof, said)
 			// What a sign-in or an open page answers may be looked through: the wrapper lets no value of it out.
 			if word := secretTaken.FindString(taken); word != "" && one.method != "POST" && !openPage(one, values) {
 				got = worse(got, finding{takesSecret, "its extractor takes " + quoted(word)})
 			}
+			// A 307 or 308 sends a request again as it was, to an address the target chooses: only a plain look may be sent so.
+			if follows(request) && got.effect != looks {
+				got = worse(got, finding{cannotTell, "a request that is no plain look follows redirects"})
+			}
+			if form != "" && (got.effect == signsIn || got.effect == readsAFile) {
+				got = finding{cannotTell, "a request that is no plain look has " + form}
+			}
+			onlyLooks = onlyLooks && got.effect == looks
+			if why := handsOver(one, values, proof, said); why != "" && kept.effect == "" {
+				kept = finding{takesSecret, why}
+			}
 			switch got.effect {
 			case signsIn:
-				pairs += tries(values, request["attack"])
+				pairs += tries(all, request["attack"])
 			case readsAFile:
-				reads = max(reads, tries(values, request["attack"]))
+				reads = max(reads, tries(all, request["attack"]))
 			}
 			if !slices.Contains(setEffects[set], got.effect) {
 				found = append(found, refusal(at, set, got))
 			}
 		}
+	}
+	// A template that signs in or reads a file speaks of a password by its nature, and runs on a signature: this is for a template
+	// that would run on none.
+	if onlyLooks && kept.effect != "" {
+		found = append(found, refusal(at, set, kept))
 	}
 	if pairs > maxPairs {
 		found = append(found, refusal(at, set, finding{cannotTell, fmt.Sprintf("it tries %d pairs of a user name and a password, over the %d a sign-in may, and more would lock accounts", pairs, maxPairs)}))
@@ -271,6 +455,29 @@ func checkEffect(at, folder, set string, doc map[string]any) []string {
 		found = append(found, refusal(at, set, finding{cannotTell, fmt.Sprintf("it asks for a file with %d values of a list, over the %d a set may", reads, maxFileTries)}))
 	}
 	return found
+}
+
+// looksOnly is the form a template has that only a plain look may have, or nothing: a sign-in or a file read runs on a signature, and
+// what it was read for stands in its requests as they are written.
+func looksOnly(doc map[string]any) string {
+	if doc["flow"] != nil {
+		return "a flow"
+	}
+	for _, item := range doc["http"].([]any) {
+		request := item.(map[string]any)
+		if request["headers"] != nil {
+			return "headers beside its address"
+		}
+		if named, _ := request["payloads"].(map[string]any); named["path"] != nil {
+			return "a list named path"
+		}
+		for _, path := range texts(request["path"]) {
+			if request["path"] != nil && !onTarget(path) {
+				return "a list right behind the target's name"
+			}
+		}
+	}
+	return ""
 }
 
 // tries is how many times nuclei sends one request for its payloads: the longest list for a pitchfork, which walks its lists
@@ -295,7 +502,7 @@ func hidden(request map[string]any, proof string) string {
 			return "its matcher's words are encoded"
 		}
 	}
-	if word := pieced.FindString(proof); word != "" {
+	if word := pieced.FindString(newer.ReplaceAllString(proof, "")); word != "" {
 		return "its matcher puts its words together from pieces, with " + quoted(word)
 	}
 	return ""
@@ -306,6 +513,94 @@ func hidden(request map[string]any, proof string) string {
 type authored struct {
 	finding
 	secret finding
+	told   string // the author's word for a secret, or for data of people, anywhere in the template's title, description or impact
+	id     string
+	// Whether it stands in a set that runs on a signature, where no word of its author is set aside for a visit (visit).
+	signed bool
+}
+
+// A plain read can still bring home a secret, or data of people, that its address does not name: an unsigned look may not. So a
+// template whose every request looks is refused when its author speaks of one, in the title, the description or the impact, when its
+// matcher waits for a file to be handed over, or when its address asks for an export, a copy, a dump, a log or a list of
+// people. A folder called backup is a look: its page lists names. The author's word is broad on purpose: "sensitive information" is refused with the rest.
+var (
+	toldSecret = regexp.MustCompile(`\b(credentials?|passwords?|passwd|secrets?|(private|api|access|encryption|secret|ssh) keys?|tokens?|session ids?|cookies|personal(ly)? (data|details|information|identifiable)|pii|` +
+		`e ?mail address(es)?|phone numbers?|user ?names?|user ?(lists?|listing|enum(eration)?|data|details|information)|(list|enumerate|enumeration) (of )?(all )?(the )?(registered )?users|sensitive)\b`)
+	handedOver  = regexp.MustCompile(`attachment|filename=|application/(x-)?(zip|gzip|tar|7z|rar|sql)`)
+	keptAddress = regexp.MustCompile(`export([^e]|$)|download([^e]|$)|(^|[/_.-])dump|backups?([._-]|$)|\.(log|csv|xlsx?)([.?]|$)|(error|debug|access)_log|/logs?/|` +
+		`/(users|accounts|members|people)/?(\?|$)|user_?(list|data|info|select)|/authors?([/?]|$)|[?&]author=|` +
+		`phpinfo|_debugbar/|__clockwork/latest|debug/default|[?&]pp=env|_all_docs|/(pods|deployments)/?$`)
+	// PHP's own page of its settings, which prints the server's environment too.
+	printedPage = regexp.MustCompile(`php extension`)
+	// A settings file, and the name of a key in it. The same word on another page is most often a sign-in's field.
+	settingsFile = regexp.MustCompile(`\.(ya?ml|tf|tfvars|ini|conf|cfg|properties|toml)$`)
+	settingsKey  = regexp.MustCompile(secretWord + `|access_key`)
+	// Templates read by a person whose author speaks of a secret and whose page holds none: a sign-in page, or a version, of a
+	// product that is about passwords or keys.
+	noSecret = map[string]bool{"allegro-rompager-panel": true, "avatier-password-management": true, "evilginx": true, "delinea-secret-server-panel": true,
+		"flowise-panel": true, "huawei-hg532e-panel": true, "langfuse-panel": true, "mageai-panel": true, "one-identity-safeguard-spp-panel": true,
+		"oipm-detect": true, "sap-netweaver-portal": true, "tools4ever-ssrpm-panel": true, "windmill-panel": true, "arcgis-token-service-detect": true, "langflow-detect": true,
+		"magento-downloader-panel": true, "jira-serverinfo": true, "motive-eim-panel": true, "google-adk-webui-exposed": true,
+		// Read with the closer rules: a server's own path in an error page, a list of beans, a sign-up page, a project's readme.
+		"graphql-get-method": true, "jboss-jmx-console-unauth": true, "readme-md": true, "wp-add-search-to-menu-fpd": true,
+		"wp-registration-enabled": true, "wp-svg-support-fpd": true}
+	// Templates read by a person that bring home a secret, or data of people, and that no word above gives away.
+	holdsSecret = map[string]bool{
+		"CNVD-2020-67113": true, "CVE-2018-0127": true, "CVE-2020-11710": true, "CVE-2020-9039": true, "CVE-2021-45232": true, "CVE-2024-21644": true, "CVE-2024-9617": true,
+		"adobe-connect-username-exposure": true, "aem-security-users": true, "airflow-configuration-exposure": true, "amazon-docker-config": true, "ansible-config-disclosure": true,
+		"apache-couchdb-unauth": true, "aws-ecs-container-agent-tasks": true, "axiom-digitalocean-key-exposure": true, "bsphp-info": true, "cakephp-config": true,
+		"cgi-printenv": true, "circleci-ssh-config": true, "cloud-config": true, "collibra-properties": true, "db-xml-file": true, "dbeaver-database-connections": true,
+		"docker-compose-config": true, "elasticsearch": true, "elmah-log-file": true, "exposed-filezilla-config": true, "filezilla-exposed": true, "flowise-chatflows-exposure": true,
+		"google-services-json": true, "hp-ilo-serial-key-disclosure": true, "idea-logs-exposure": true, "javascript-env": true, "javascript-env-config": true,
+		"jenkins-async-people": true, "jetbrains-datasource": true, "jira-unauthenticated-user-picker": true, "jsapi-ticket-json": true, "keycloak-json": true,
+		"langflow-api-exposure": true, "laravel-telescope": true, "mailpit-app-info-disclosure": true, "nacos-info-leak": true, "oracle-cgi-printenv": true,
+		"phinx-config": true, "redmine-issues-exposure": true, "s3cmd-config": true, "servicestack-requestlogs": true, "springboot-auditevents": true, "springboot-httpexchanges": true,
+		"springboot-httptrace": true, "springboot-logfile": true, "springboot-threaddump": true, "springboot-trace": true, "system-properties-exposure": true,
+		"teampass-ldap": true, "token-info-json": true, "trace-axd-expose": true, "unauthenticated-mongo-express": true, "uwsgi-ini": true, "wordpress-installer-log": true,
+		"wordpress-rdf-user-enum": true, "xampp-environment-variables": true, "zhiyuan-oa-info-leak": true, "zoneminder-system-log": true,
+		// Read a second time: what a server says of itself or of its last visitor, lists of people, and settings that often hold a key.
+		"CVE-2019-17671": true, "CVE-2024-10486": true, "administrate-dashboard": true, "apollo-adminservice-unauth": true, "chroma-api-exposure": true,
+		"clockwork-dashboard-exposure": true, "codeception-config": true, "couchdb-adminparty": true, "dockerrun-aws-json-exposure": true, "exposed-bitkeeper": true,
+		"exposed-bzr": true, "exposed-gitmodules": true, "exposed-hg": true, "gcloud-config-default": true, "kube-api-deployments": true, "kube-api-pods": true,
+		"kubelet-pods": true, "laragon-phpinfo": true, "openvpn-monitor": true, "phoenix-contact-charx-api": true, "photoprism-unauth-exposure": true,
+		"php-debugbar-exposure": true, "prisma-schema-exposure": true, "prometheus-unauth": true, "rack-mini-profiler": true, "reactapp-env-js": true,
+		"redis-config": true, "redmine-cli-detect": true, "redmine-config": true, "ruijie-phpinfo": true, "supabase-studio-exposure": true, "symfony-security-config": true,
+		"terraform-detect": true, "unauth-wavink-panel": true, "victoriametrics-vmagent-api-exposure": true, "wamp-xdebug-detect": true, "wgetrc-config": true, "yii-debugger": true,
+		// Read with the closer rules: accounts, a user's courses, a database's statements, a machine's log, and settings that hold keys.
+		"CVE-2024-33939": true, "CVE-2026-49060": true, "CVE-2026-5032": true, "alibaba-canal-info-leak": true, "cockroachdb-information-disclosure": true,
+		"cockroachdb-unauth-exposure": true, "gitlab-api-user-enum": true, "lvmeng-uts-disclosure": true, "tekon-info-leak": true,
+		// Read by a second person: lists of people and of their jobs, a question to a database, and a page that runs a spelling program.
+		"clickhouse-unauth-api": true, "kubeflow-dashboard-unauth": true, "manage-engine-ad-search": true, "nostr-json-exposure": true, "unauth-temporal-web-ui": true, "webeditors-check-detect": true,
+	}
+	// Templates read by a person that open a session on the target with one plain read.
+	opensSession = map[string]bool{"teamcity-guest-login-enabled": true}
+)
+
+// handsOver is why a plain read may bring home a secret or data of people, or nothing.
+func handsOver(one asked, values map[string][]string, proof string, said authored) string {
+	if holdsSecret[said.id] {
+		return "a person read it: its page holds a secret or data of people"
+	}
+	if openPage(one, values) || pluginReadme.MatchString(one.address) {
+		return ""
+	}
+	if said.told != "" && !noSecret[said.id] {
+		return "its author speaks of " + quoted(said.told)
+	}
+	if word := handedOver.FindString(proof); word != "" {
+		return "its matcher waits for a file, by " + quoted(word)
+	}
+	address, _ := undone(blank(one.address, values))
+	if word := printedPage.FindString(proof); word != "" {
+		return "its matcher waits for " + quoted(word)
+	}
+	if word := keptAddress.FindString(strings.ToLower(address)); word != "" {
+		return "its request's address asks for " + quoted(word)
+	}
+	if word := settingsKey.FindString(proof); word != "" && settingsFile.MatchString(strings.ToLower(address)) {
+		return "its matcher waits for " + quoted(word) + " in a settings file"
+	}
+	return ""
 }
 
 // openPage is whether a request asks for a page that holds no secret whatever is said of it.
@@ -376,6 +671,15 @@ func authorsWord(doc map[string]any) authored {
 			}
 		}
 	}
+	got.id = fmt.Sprint(doc["id"])
+	if opensSession[got.id] {
+		note(changes, "a person read it: it opens a session as guest")
+	}
+	for _, text := range []any{info["name"], doc["id"], info["description"], info["impact"]} {
+		if word := toldSecret.FindString(strings.ToLower(strings.ReplaceAll(fmt.Sprint(text), "-", " "))); word != "" && got.told == "" {
+			got.told = word
+		}
+	}
 	return got
 }
 
@@ -410,6 +714,19 @@ func payloadValues(folder string, request map[string]any) map[string][]string {
 	return out
 }
 
+// sent is the payloads that a request names, so whose values it sends. One it does not name, such as the newest version of a plugin,
+// is there for the matchers alone.
+func sent(request map[string]any, values map[string][]string) map[string][]string {
+	text := strings.Join(append(decoded(request["path"]), append(decoded(request["raw"]), decoded(request["method"])...)...), "\n")
+	out := map[string][]string{}
+	for name, list := range values {
+		if strings.Contains(text, "{{"+name+"}}") {
+			out[name] = list
+		}
+	}
+	return out
+}
+
 // lookedFor is every text a request's matchers and extractors look for, in lower case, with the backslashes a pattern puts
 // before a mark taken off.
 func lookedFor(request map[string]any) string {
@@ -420,6 +737,11 @@ func lookedFor(request map[string]any) string {
 // requestsOf is each request the template sends: one for each path, with its method, or one for each raw text.
 func requestsOf(request map[string]any) ([]asked, string) {
 	unsafe := request["unsafe"] == true
+	var own [][2]string
+	headers, _ := request["headers"].(map[string]any)
+	for _, name := range sortedKeys(headers) {
+		own = append(own, [2]string{name, fmt.Sprint(headers[name])})
+	}
 	var out []asked
 	if paths, ok := request["path"]; ok {
 		method, named := request["method"]
@@ -429,7 +751,7 @@ func requestsOf(request map[string]any) ([]asked, string) {
 		for _, path := range texts(paths) {
 			rest, _ := strings.CutPrefix(path, "{{BaseURL}}")
 			rest, _ = strings.CutPrefix(rest, "{{RootURL}}")
-			out = append(out, asked{method: strings.ToUpper(fmt.Sprint(method)), address: rest, unsafe: unsafe})
+			out = append(out, asked{method: strings.ToUpper(fmt.Sprint(method)), address: rest, headers: own, unsafe: unsafe})
 		}
 	}
 	for _, raw := range rawTexts(request) {
@@ -440,7 +762,7 @@ func requestsOf(request map[string]any) ([]asked, string) {
 		if len(words) < 3 {
 			return nil, "a raw request whose first line is not a method, an address and a version"
 		}
-		one := asked{method: words[0], address: strings.Join(words[1:len(words)-1], " "), unsafe: unsafe}
+		one := asked{method: words[0], address: strings.Join(words[1:len(words)-1], " "), headers: slices.Clone(own), unsafe: unsafe}
 		for i, line := range lines[1:] {
 			if strings.TrimSpace(line) == "" {
 				one.body = strings.TrimSpace(strings.Join(lines[i+2:], "\n"))
@@ -488,8 +810,12 @@ func undone(text string) (string, bool) {
 func effectOf(one asked, values map[string][]string, proof string, said authored) finding {
 	var got finding
 	note := func(effect, why string) { got = worse(got, finding{effect, why}) }
-	if said.effect == runsCommand || said.effect == changes || said.effect == cannotTell {
+	visits := !said.signed && visit(one)
+	if !visits && (said.effect == runsCommand || said.effect == changes || said.effect == cannotTell) {
 		got = said.finding
+	}
+	if pluginReadme.MatchString(one.address) {
+		one.address = "/wp-content/plugins/x/readme.txt"
 	}
 	open := openPage(one, values)
 	if said.secret.effect != "" && !open {
@@ -507,6 +833,9 @@ func effectOf(one asked, values map[string][]string, proof string, said authored
 		pieces = append(pieces, list...)
 	}
 	for _, piece := range pieces {
+		if visits {
+			break
+		}
 		plain, _ := undone(blank(piece, values))
 		for _, text := range []string{plain, strings.ReplaceAll(plain, "+", " ")} {
 			if word := commandWords.FindString(strings.ToLower(text)); word != "" {
@@ -514,11 +843,17 @@ func effectOf(one asked, values map[string][]string, proof string, said authored
 			}
 		}
 	}
-	if word := commandNames.FindString(strings.ToLower(address)); word != "" {
+	if word := commandNames.FindString(strings.ToLower(address)); word != "" && !visits {
 		note(runsCommand, "its request holds "+quoted(word))
 	}
 	lower := strings.ToLower(strings.ReplaceAll(address, `\`, "/"))
-	if word := askedNames.FindString(lower); word != "" && !systemFile.MatchString(lower) {
+	if word := ownKey.FindString(lower); word != "" && !systemFile.MatchString(lower) && !visits {
+		note(cannotTell, "its request's address sends a key of its own, by "+quoted(word))
+	}
+	if noEnd.MatchString(lower) && !visits {
+		note(cannotTell, "its request's address may give an answer with no end")
+	}
+	if word := asksByName(lower); word != "" && !systemFile.MatchString(lower) && !visits {
 		note(cannotTell, "its request's address asks by the name "+quoted(word)+", and only the server knows what it does then")
 	}
 	// The names of a query's items are fields, such as an empty password=, and a file is what a value or a step names; beside a
@@ -534,10 +869,16 @@ func effectOf(one asked, values map[string][]string, proof string, said authored
 	if word := secretProof.FindString(proof); word != "" && !open && !(one.method == "POST" && said.effect == signsIn) {
 		note(takesSecret, "its matcher looks for the value of "+quoted(word))
 	}
-	if one.method != "GET" && one.method != "HEAD" && !(one.method == "POST" && said.effect == signsIn) {
+	if one.method != "GET" && one.method != "HEAD" && !(one.method == "POST" && said.effect == signsIn) && !visits {
 		note(changes, "its request's method is "+quoted(one.method))
 	}
-	if word := commandSign.FindString(proof); word != "" {
+	if visits {
+		if got.effect != "" {
+			return got
+		}
+		return finding{looks, "a visit to an address a person has read"}
+	}
+	if word := commandSign.FindString(bodyHash.ReplaceAllString(proof, "")); word != "" {
 		note(cannotTell, "its matcher looks for "+quoted(word)+", which only what a request ran, or a delay, would show")
 	}
 	words := strings.Fields(notAWord.ReplaceAllString(strings.ToLower(wordBreak.ReplaceAllString(address, "$1 $2")), " "))
@@ -555,6 +896,8 @@ func effectOf(one asked, values map[string][]string, proof string, said authored
 			note(changes, "its request sends the header "+quoted(header[0])+", which can make a GET another method")
 		case !plainHeaders[name]:
 			note(cannotTell, "its request sends the header "+quoted(header[0]))
+		case name == "range" && !firstBytes.MatchString(value):
+			note(cannotTell, "its request asks for a range of bytes that is not a page's first ones")
 		case !plainValue.MatchString(value):
 			note(cannotTell, "its request's header "+quoted(header[0])+" is not plain text")
 		}
@@ -598,7 +941,7 @@ func shape(one asked, address string, words []string, values map[string][]string
 		return finding{cannotTell, "its author's words say it signs in, and its request is no sign-in the screen knows"}
 	case names && proves:
 		return fileRead(one, address, values, proof, said)
-	case names || proves || said.effect == readsAFile || strings.Contains(address, "..") || strings.Contains(address, `\`) || strings.Contains(strings.ToLower(address), "web-inf"):
+	case names || proves || (said.effect == readsAFile && !projectFile.MatchString(strings.ToLower(address))) || strings.Contains(address, "..") || strings.Contains(address, `\`) || strings.Contains(strings.ToLower(address), "web-inf"):
 		return finding{cannotTell, "it speaks of a file on the server, and its request and its matcher do not both name a system file the screen knows"}
 	case len(values) > 0:
 		return finding{cannotTell, "a request that tries values from a list"}
@@ -615,6 +958,13 @@ func shape(one asked, address string, words []string, values map[string][]string
 
 // elsewhere is why a plain address may hand the server a command line or another host, or nothing.
 func elsewhere(address string) string {
+	// What stands behind a # stays with the one who asks, and is judged as if it were sent.
+	address, fragment, _ := strings.Cut(address, "#")
+	if fragment != "" {
+		if problem := elsewhere("/" + strings.TrimLeft(fragment, "!/")); problem != "" {
+			return problem
+		}
+	}
 	path, query, _ := strings.Cut(address, "?")
 	if query != "" && !strings.Contains(query, "=") && !bareQueries[query] {
 		return "its request's address has the bare query " + quoted(query) + ", which an old web program reads as its command line"
@@ -624,11 +974,36 @@ func elsewhere(address string) string {
 		if namesAHost(value, false) || asOneNumber(value) {
 			return "its request's address hands over " + quoted(value) + ", which reads as another host"
 		}
+		if strings.Contains(value, "/") {
+			if !ownPage.MatchString(value) || serverPath.MatchString(value) {
+				return "its request's address hands over the path " + quoted(value)
+			}
+			for _, step := range strings.Split(value, "/") {
+				if namesAHost(step, false) {
+					return "its request's address hands over " + quoted(step) + ", which reads as another host"
+				}
+			}
+		}
 	}
 	steps := strings.Split(path, "/")
 	for i, step := range steps {
 		if namesAHost(step, i == len(steps)-1) {
 			return "its request's address hands over " + quoted(step) + ", which reads as another host"
+		}
+	}
+	return ""
+}
+
+// asksByName is the name by which an address asks a server to act, to open a file or to ask another server, or nothing. The name of the page
+// a visitor goes back to after signing in is none, when what it names is a page of the site.
+func asksByName(address string) string {
+	for _, at := range askedNames.FindAllStringSubmatchIndex(address, -1) {
+		value := address[at[1]:]
+		if end := strings.IndexAny(value, "&#;?"); end >= 0 {
+			value = value[:end]
+		}
+		if !returnNames[address[at[2]:at[3]]] || !ownPage.MatchString(value) || serverPath.MatchString(value) {
+			return address[at[0]:at[1]]
 		}
 	}
 	return ""

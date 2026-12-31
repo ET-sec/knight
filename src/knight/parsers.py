@@ -300,9 +300,7 @@ from knight.parse import (
     clean,
     garak_probe_known,
     NUCLEI_MAX_IDS,
-    NUCLEI_MAX_STATUSES,
     NUCLEI_SEVERITIES,
-    NUCLEI_TEMPLATE_IDS,
     ghidra_record,
     re_identify_record,
     rea_pieces_record,
@@ -1105,21 +1103,21 @@ FIELDS["stealth_crawl_v1"] = {
 }
 
 # One record for each match in nuclei's JSON lines (parse.nuclei_jsonl_v1): the
-# template id of one of the image's reviewed sets, the severity, the CVE and CWE ids in upper case, and the SHA-256 of
+# template id of the image's list, the name of its matcher when the list knows it, the severity, the CVE and CWE ids in upper case, and the SHA-256 of
 # the URL matched at and of the curl command (None for a raw request's line, which has none). No key holds a URL, a
 # host, an address, an extracted value or a payload.
 FIELDS["nuclei_jsonl_v1"] = {
-    # None on the run's one summary record (parse.nuclei_summary), which holds the status codes nuclei's own requests drew,
-    # counted for each template, under answers; answers is None on a match.
-    "template": _text(max(len(template) for template in NUCLEI_TEMPLATE_IDS), nullable=True),
+    # None on the run's one summary record (parse.nuclei_summary), which holds how many answers bore each status code under
+    # answers, or None when that is not known; answers is None on a match. The two caps are the list's own (screen/lay.go).
+    "template": _text(100, nullable=True),
+    "matcher": _text(64, nullable=True),
     "severity": _text(max(len(word) for word in NUCLEI_SEVERITIES), nullable=True),
     "cve": _list(_text(len("CVE-0000-0000000")), NUCLEI_MAX_IDS),
     "cwe": _list(_text(len("CWE-00000")), NUCLEI_MAX_IDS),
     "matched_sha256": _HASH,
     "command_sha256": _HASH,
     "basis": _basis("record"),
-    "answers": Field("map", len(NUCLEI_TEMPLATE_IDS), nullable=True, key_cap=max(len(template) for template in NUCLEI_TEMPLATE_IDS),
-                     values=Field("map", NUCLEI_MAX_STATUSES, nullable=True, key_cap=3, values=INT)),
+    "answers": Field("map", 500, nullable=True, key_cap=3, values=INT),
 }
 
 # The one record of the object Knight's re-identify tool prints for a file (parse.re_identify_v1): the file's SHA-256 and

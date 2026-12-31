@@ -1,7 +1,7 @@
 """The infra judge (verify/infra.py): whether three fresh nuclei calls reproduce an infra finding, and the infra part of
 the criteria table it is judged by.
 
-A nuclei call's parse.nuclei_jsonl_v1 records name a template of the image's reviewed sets; findings.py makes an
+A nuclei call's parse.nuclei_jsonl_v1 records name a template of the image's sets; findings.py makes an
 infra finding of one, and knight verify makes three more nuclei calls of its target, port and set. The judge reads
 the template and severity of
 each call's records alone, never a reply. Each test below failed before: there was no infra judge and no infra
@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from knight import parse, tools, verify
+from knight import nuclei_list, parse, tools, verify
 from knight.verify import VerifyError, infra, web
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,9 +29,10 @@ TEMPLATE = "CVE-2021-43798"
 
 
 def finding(template: str = TEMPLATE, severity: str | None = None) -> dict:
-    """An infra finding of one template, in the standards shape findings.py writes."""
+    """An infra finding of one template, in the standards shape findings.py writes, found by the first set that holds it."""
     held = parse.NUCLEI_CLAIMS[template][0] if severity is None else severity
-    return {"lane": "infra", "standards": {"type": infra.TYPE, "template": template, "severity": held}}
+    profile = next(name for name, templates in parse.NUCLEI_TEMPLATES.items() if template in templates)
+    return {"lane": "infra", "found_by": {"profile": profile}, "standards": {"type": infra.TYPE, "template": template, "severity": held}}
 
 
 def match(template: str = TEMPLATE, severity: str | None = None) -> dict:
@@ -148,16 +149,18 @@ def test_every_other_judge_still_loads_its_table_beside_the_infra_part():
     assert [name for name, digest in hashes.items() if digest == hashes["infra"]] == ["infra"]
 
 
-def test_the_table_names_only_templates_the_image_vendors():
+def test_the_table_holds_one_row_for_each_set_a_call_can_run():
     rows = infra.table().rows
-    assert list(rows) == sorted(parse.NUCLEI_TEMPLATE_IDS) == list(infra.TEMPLATES)
+    assert set(rows) == set(infra.SETS) and infra.SETS == ("detect", "default-logins", "file-read", "kev-verify") and set(rows) == set(nuclei_list.sets())
     assert all(row == infra.RULE for row in rows.values())
+    # A set of an older list alone would be known and have no row, since nothing judges it. There is none yet.
+    assert set(parse.NUCLEI_TEMPLATES) - set(rows) == set(parse.NUCLEI_GONE) == set()
 
 
 def test_the_verdict_hashes_the_criteria():
     want = web.table_sha256({"verification": {"version": yaml.safe_load((ROOT / web.TABLE_PATH).read_text())["verification"]["version"],
-                                              "infra": infra.table().rows, "requests": infra.REQUESTS, "answers": sorted(infra.ANSWERS), "drops": list(infra.DROPS),
-                                              "droppable": sorted(parse.NUCLEI_TEMPLATES["detect"]), "severities": {t: parse.NUCLEI_CLAIMS[t][0] for t in infra.TEMPLATES},
+                                              "infra": infra.table().rows, "answers": sorted(infra.ANSWERS), "drops": list(infra.DROPS),
+                                              "droppable": sorted(parse.NUCLEI_TEMPLATES["detect"]), "severities": {t: said[0] for t, said in sorted(parse.NUCLEI_CLAIMS.items())},
                                               "reasons": list(infra.REASONS), "judge": infra.JUDGE}})
     assert infra.judge(finding(), [[match()]] * 3).criteria_sha256 == infra.table().sha256 == want
 
@@ -172,9 +175,9 @@ def test_a_table_with_a_row_missing_or_a_rule_changed_is_refused(tmp_path):
         bad = copy.deepcopy(doc)
         part = bad["verification"]["infra"]
         if edit == "missing":
-            part.pop(TEMPLATE)
+            part.pop("file-read")
         elif edit == "changed":
-            part[TEMPLATE] = {"same": ["template"], "calls": 1}
+            part["file-read"] = {"same": ["template"], "calls": 1}
         else:
             part["knight-extra"] = dict(infra.RULE)
         (tmp_path / web.TABLE_PATH).write_text(yaml.safe_dump(bad))
@@ -182,23 +185,55 @@ def test_a_table_with_a_row_missing_or_a_rule_changed_is_refused(tmp_path):
             infra.load(tmp_path)
 
 
-# Commit B: a drop needs nuclei's own requests for the template answered in all three runs, none with a
-# block. Each test below failed before: none of three was always inconclusive.
-def answered(counts, template: str = TEMPLATE) -> dict:
-    """The one summary record of a run, whose template's own requests drew `counts`, status by status."""
-    return {"template": None, "severity": None, "cve": [], "cwe": [], "matched_sha256": None, "command_sha256": None,
-            "basis": {"record": "derived"}, "answers": {template: counts}}
+# A drop needs every request of all three runs answered plainly: the wrapper counts the statuses of a run together, so nobody can say
+# which template a refusal met.
+def answered(counts) -> dict:
+    """The one summary record of a run whose answers bore `counts`, status by status."""
+    return {"template": None, "matcher": None, "severity": None, "cve": [], "cwe": [], "matched_sha256": None, "command_sha256": None,
+            "basis": {"record": "derived"}, "answers": counts}
 
 
-def test_none_of_three_drops_the_finding_when_every_request_was_answered_in_each_run():
-    for template, sent in infra.REQUESTS.items():
-        run = [answered({"404": sent}, template)]
-        v = infra.judge(finding(template), [run, run, run], same_address=True)
-        # Which amends 1976: a match of an exploit class set is the proof itself, and no status undoes it.
-        want = ("not_reproduced", infra.GONE) if template in parse.NUCLEI_TEMPLATES["detect"] else ("inconclusive", infra.PROOF)
-        assert (v.result, v.reason, v.named, v.basis) == (*want, 0, "derived"), template
-    mixed = [answered({"200": 1, "404": 1}, "grafana-detect")]
-    assert infra.judge(finding("grafana-detect"), [mixed] * 3, same_address=True).result == "not_reproduced"
+WHOLE = {"same_address": True, "whole": True}
+GRAFANA = "grafana-detect"
+
+
+def test_none_of_three_drops_a_scan_finding_when_every_request_was_answered_in_each_run():
+    run = [answered({"200": 1, "404": 15})]
+    for name in infra.SETS:
+        for template in list(nuclei_list.sets()[name])[:3]:
+            v = infra.judge(finding(template), [run, run, run], **WHOLE)
+            # A match of an exploit class set is the proof itself, and no status undoes it.
+            want = ("not_reproduced", infra.GONE) if name == "detect" else ("inconclusive", infra.PROOF)
+            assert (v.result, v.reason, v.named, v.basis) == (*want, 0, "derived"), template
+
+
+def test_the_set_that_found_it_says_whether_a_finding_may_be_dropped():
+    """A template can stand in two sets. What matters is whose match it was, so a finding of a signed set stays when the scan holds its template too."""
+    run = [answered({"404": 16})]
+    f = finding(GRAFANA)
+    assert infra.judge(f, [run] * 3, **WHOLE).result == "not_reproduced"
+    for other in ({"profile": "file-read"}, {"profile": None}, {}, None):
+        assert infra.judge({**f, "found_by": other}, [run] * 3, **WHOLE).reason == infra.PROOF, other
+
+
+def test_no_run_is_taken_for_whole_unless_the_caller_says_so():
+    """The records show what was answered and not what was never asked: a run that ended early, or lost a request, holds plain answers too."""
+    run = [answered({"404": 16})]
+    for given in ({"same_address": True}, {"same_address": True, "whole": False}):
+        v = infra.judge(finding(GRAFANA), [run] * 3, **given)
+        assert (v.result, v.named, v.reason) == ("inconclusive", 0, infra.UNANSWERED)
+    # A match is a match, whole run or not.
+    assert infra.judge(finding(GRAFANA), [[match(GRAFANA)]] * 3, same_address=True).result == "reproduced"
+
+
+@pytest.mark.parametrize(("severity", "pick"), [("critical", "critical"), ("high", "high"), ("medium", "medium"), ("low", "low"), ("info", "all"), ("unknown", "all")])
+def test_a_fresh_call_runs_the_template_and_nothing_the_first_call_did_not(severity, pick):
+    """The call that found a template ran a pick that holds it, so one of its own severity and up is a part of that pick."""
+    template = next(id_ for id_, held in nuclei_list.sets()["detect"].items() if held.severity == severity)
+    assert infra.pick(finding(template)) == pick and template in nuclei_list.picked("detect", pick)
+    for checks in nuclei_list.CHECKS:
+        found = nuclei_list.picked("detect", checks)
+        assert template not in found or set(nuclei_list.picked("detect", pick)) <= set(found), checks
 
 
 def test_only_the_sets_that_need_no_signature_may_be_dropped_by_three_plain_answers():
@@ -210,32 +245,31 @@ def test_only_the_sets_that_need_no_signature_may_be_dropped_by_three_plain_answ
 def test_three_plain_answers_from_another_address_never_drop_it():
     """One name leads to two machines, or to one with a filter on one side. Unless the caller says that each fresh call
     reached the address the finding was last seen at, none of three says nothing of it."""
-    run = [answered({"404": 2}, "grafana-detect")]
+    run = [answered({"404": 2})]
     for given in ({}, {"same_address": False}):
-        v = infra.judge(finding("grafana-detect"), [run] * 3, **given)
+        v = infra.judge(finding(GRAFANA), [run] * 3, whole=True, **given)
         assert (v.result, v.named, v.reason) == ("inconclusive", 0, infra.ELSEWHERE)
     # Three matches show the hole wherever the name leads now.
-    assert infra.judge(finding("grafana-detect"), [[match("grafana-detect")]] * 3).result == "reproduced"
+    assert infra.judge(finding(GRAFANA), [[match(GRAFANA)]] * 3).result == "reproduced"
 
 
 @pytest.mark.parametrize("counts", [
-    None, {}, {"404": 1}, {"404": 3},                                                     # not known, or not each request
+    None, {}, {"404": 0}, {"404": "2"}, {"40": 2}, "404",                                    # not known, or off the parser's shape
     *({"404": 1, status: 1} for status in ("401", "403", "407", "429", "500", "502", "503", "599")),   # a block
     *({"404": 1, status: 1} for status in ("301", "302", "307", "400", "406", "418", "451", "101")),   # no answer to the question
     {"403": 2}, {"302": 2},
 ])
-def test_a_block_a_redirect_or_a_missing_request_in_one_run_is_never_a_drop(counts):
-    good, bad = [answered({"404": 2}, "grafana-detect")], [answered(counts, "grafana-detect")]
-    assert infra.judge(finding("grafana-detect"), [good, good, good], same_address=True).result == "not_reproduced"
+def test_one_block_or_one_redirect_among_all_the_answers_of_a_run_is_never_a_drop(counts):
+    good, bad = [answered({"404": 2})], [answered(counts)]
+    assert infra.judge(finding(GRAFANA), [good, good, good], **WHOLE).result == "not_reproduced"
     for calls in ([bad, good, good], [good, bad, good], [good, good, bad], [bad, bad, bad]):
-        v = infra.judge(finding("grafana-detect"), calls, same_address=True)
+        v = infra.judge(finding(GRAFANA), calls, **WHOLE)
         assert (v.result, v.named, v.reason) == ("inconclusive", 0, infra.UNANSWERED), calls
 
 
-def test_another_templates_answers_and_a_run_with_no_summary_never_drop_it():
-    good, other = [answered({"404": 1300})], [answered({"404": 1300}, "grafana-detect")]
-    for calls in ([good, good, other], [good, good, []], [good, good, recorded("detect-none.jsonl")]):
-        assert infra.judge(finding(), calls).reason == infra.UNANSWERED
+def test_a_run_with_no_summary_never_drops_it():
+    good = [answered({"404": 16})]
+    assert infra.judge(finding(GRAFANA), [good, good, []], **WHOLE).reason == infra.UNANSWERED
 
 
 def test_a_summary_is_no_match_and_two_in_one_run_judge_nothing():
@@ -246,22 +280,6 @@ def test_a_summary_is_no_match_and_two_in_one_run_judge_nothing():
     assert (v.result, v.reason) == ("inconclusive", infra.SUMMARIES)
 
 
-def test_the_requests_the_judge_expects_are_the_ones_each_vendored_template_sends():
-    sent = {}
-    for path in sorted((ROOT / "containers/nuclei" / "templates").rglob("*.yaml")):
-        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-        total = 0
-        for block in doc["http"]:
-            each = len(block.get("raw") or block["path"])
-            lists = [len(v) if isinstance(v, list) else len((ROOT / "containers/nuclei" / "templates" / "kev-verify" / v).read_text(encoding="utf-8").split())
-                     for v in (block.get("payloads") or {}).values()]
-            # A pitchfork walks its lists side by side, so each value of the longest is one turn; one list alone is the same.
-            assert len(lists) <= 1 or block["attack"] == "pitchfork" and len(set(lists)) == 1, path
-            total += each * (lists[0] if lists else 1)
-        sent[doc["id"]] = total
-    assert infra.REQUESTS == sent and set(sent) == parse.NUCLEI_TEMPLATE_IDS
-
-
 def test_a_reason_that_leaves_a_finding_to_a_person_says_that_a_rejection_is_for_good():
     # A verdict's drop came back with the next match; what a person rejects does not.
     assert "a person closes it" not in infra.PROOF and "no later call brings back a finding a person rejected" in infra.PROOF
@@ -269,7 +287,6 @@ def test_a_reason_that_leaves_a_finding_to_a_person_says_that_a_rejection_is_for
 
 
 def test_limitations_says_what_the_infra_judge_cannot_close():
-    # Failed before: the judge's docstring said known-gaps.md says so, and no row did.
     lines = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8").splitlines()
     (row,) = [line for line in lines if line.startswith("| An infra finding is dropped only when the target answered nuclei's own requests |")]
     for phrase in ("`knight verify` makes three fresh nuclei calls for an infra finding", "in all three fresh nuclei calls", "a first request after a restart", "stays a candidate",
@@ -283,11 +300,33 @@ def test_limitations_says_what_the_infra_judge_cannot_close():
 # three digits; the reader holds them again, so a record no parser made gives no text to a report. Failed before: "5<b>" was printed.
 @pytest.mark.parametrize("answers", [{"5<b>": 2}, {"503 | [x](http://192.0.2.1)": 2}, {"50": 2}, {"5033": 2}, {"\u0665\u0660\u0663": 2}, {"403": "2"}, {"403": True}, {"403": -1}, "403", ["403"]],
                          ids=["markup", "a-link", "two-digits", "four-digits", "other-digits", "text-count", "bool-count", "negative", "text", "list"])
-def test_a_summary_no_parser_made_gives_the_report_nothing_to_print(answers):
-    said = {template: {"404": infra.REQUESTS[template]} for template in parse.NUCLEI_TEMPLATES["detect"]}
-    record = {"template": None, "answers": said | {"knight-agent-ollama": answers}}
-    assert infra.not_plain([record], "detect") is None
-    assert infra.not_plain([{"template": None, "answers": said | {"knight-agent-ollama": {"503": 2}}}], "detect").refused == {"503": 2}
+def test_a_count_no_parser_made_gives_the_report_nothing_to_print(answers):
+    assert infra.not_plain({"answers": answers}, "detect") is None
+    assert infra.not_plain({"answers": {"404": 4, "503": 2}}, "detect").refused == {"503": 2}
+
+
+@pytest.mark.parametrize(("count", "name", "want"), [
+    ({"answers": {"200": 1, "404": 9}}, "detect", ({}, 0, 10, False)), ({"answers": {"302": 1, "404": 9}}, "detect", ({}, 0, 10, True)),
+    ({"answers": {"404": 9}, "unnamed": 2}, "detect", ({}, 0, 11, True)), ({"answers": {"401": 3, "503": 1}}, "file-read", ({"401": 3, "503": 1}, 0, 4, False)),
+    ({"answers": {"401": 48, "403": 1}}, "default-logins", ({"403": 1}, 48, 49, False)),
+    ({"answers": {"404": 9}}, "dast", None), ({"asked": 14, "unanswered": 0}, "detect", None), (None, "detect", None), ({"answers": {"404": 9}, "unnamed": True}, "detect", None),
+], ids=["plain", "redirect", "no-status", "refused", "a-sign-in-turned-away", "no-such-set", "an-older-count", "no-count", "an-odd-count"])
+def test_what_a_runs_count_says_of_its_answers(count, name, want):
+    got = infra.not_plain(count, name)
+    assert got == (None if want is None else infra.NotPlain(*want))
+
+
+def test_an_older_record_says_its_answers_by_template_and_reads_the_same():
+    """A record of the first wrapper: its count names no status, and its summary holds each template's."""
+    count = {"asked": 14, "unanswered": 0}
+    said = {"grafana-detect": {"200": 1, "404": 1}, "knight-agent-flowise": {"403": 3}, "knight-agent-n8n": {"302": 2}}
+    assert infra.not_plain(count, "detect", [answered(said)]) == infra.NotPlain({"403": 3}, 0, 7, True)
+    assert infra.not_plain(count, "detect", [answered({"grafana-detect": {"404": 2}})]) == infra.NotPlain({}, 0, 2, False)
+    for records in (None, [], [answered({**said, "knight-agent-ollama": None})], [answered({"grafana-detect": {"5<b>": 2}})], [answered(said), answered(said)], [match()]):
+        assert infra.not_plain(count, "detect", records) is None
+    # A record that names its statuses is read by them alone.
+    assert infra.not_plain({**count, "answers": {"404": 9}}, "detect", [answered(said)]) == infra.NotPlain({}, 0, 9, False)
+
 
 def test_the_table_hash_covers_every_reason_the_judge_gives_and_its_own_number(monkeypatch):
     # Piece 4. Failed before: a word of a reason could change under an unmoved hash, and each older verdict read as forged.
@@ -307,16 +346,18 @@ def test_the_table_hash_covers_every_reason_the_judge_gives_and_its_own_number(m
 # Piece 4: the judge's answers over fixed cases, by its number. Whoever changes an answer adds a row under the next number
 # and raises JUDGE; a row that stands is never edited, since verdicts under its hash are in chains already.
 def judged_cases():
-    ollama, plain = "knight-agent-ollama", {"template": None, "answers": {t: {"404": n} for t, n in infra.REQUESTS.items()}}
-    return {"three matches": (finding(), [[match()]] * 3, True), "three elsewhere": (finding(), [[match()]] * 3, False),
-            "gone": (finding(ollama), [[plain]] * 3, True), "gone elsewhere": (finding(ollama), [[plain]] * 3, False), "the proof": (finding(), [[plain]] * 3, True),
-            "no answer": (finding(ollama), [[]] * 3, True), "one of three": (finding(), [[match()], [plain], [plain]], True), "a failed call": (finding(), [[match()], [match()], None], True),
-            "two calls": (finding(), [[match()]] * 2, True), "no records": (finding(), [["x"]] * 3, True), "two summaries": (finding(), [[plain, plain]] * 3, True),
-            "another severity": (finding(), [[match(severity="low")]] * 3, True), "no template": (finding(severity="low"), [[match()]] * 3, True)}
+    plain = answered({"404": 16})
+    return {"three matches": (finding(), [[match()]] * 3, WHOLE), "three elsewhere": (finding(), [[match()]] * 3, {"whole": True}),
+            "gone": (finding(GRAFANA), [[plain]] * 3, WHOLE), "gone elsewhere": (finding(GRAFANA), [[plain]] * 3, {"whole": True}), "the proof": (finding(), [[plain]] * 3, WHOLE),
+            "not whole": (finding(GRAFANA), [[plain]] * 3, {"same_address": True}),
+            "no answer": (finding(GRAFANA), [[]] * 3, WHOLE), "one of three": (finding(), [[match()], [plain], [plain]], WHOLE), "a failed call": (finding(), [[match()], [match()], None], WHOLE),
+            "two calls": (finding(), [[match()]] * 2, WHOLE), "no records": (finding(), [["x"]] * 3, WHOLE), "two summaries": (finding(), [[plain, plain]] * 3, WHOLE),
+            "another severity": (finding(), [[match(severity="low")]] * 3, WHOLE), "no template": (finding(severity="low"), [[match()]] * 3, WHOLE)}
 
 
-ANSWERED = {1: {"three matches": ("reproduced", 3, infra.REPRODUCED), "three elsewhere": ("reproduced", 3, infra.MOVED), "gone": ("not_reproduced", 0, infra.GONE),
-                "gone elsewhere": ("inconclusive", 0, infra.ELSEWHERE), "the proof": ("inconclusive", 0, infra.PROOF), "no answer": ("inconclusive", 0, infra.UNANSWERED),
+# Number 1 judged by a count for each template and never left Knight's own tests; its answers went with that count.
+ANSWERED = {2: {"three matches": ("reproduced", 3, infra.REPRODUCED), "three elsewhere": ("reproduced", 3, infra.MOVED), "gone": ("not_reproduced", 0, infra.GONE),
+                "gone elsewhere": ("inconclusive", 0, infra.ELSEWHERE), "the proof": ("inconclusive", 0, infra.PROOF), "no answer": ("inconclusive", 0, infra.UNANSWERED), "not whole": ("inconclusive", 0, infra.UNANSWERED),
                 "one of three": ("inconclusive", 1, infra.SOME), "a failed call": ("inconclusive", None, infra.FAILED), "two calls": ("inconclusive", None, infra.COUNT),
                 "no records": ("inconclusive", None, infra.SHAPE), "two summaries": ("inconclusive", None, infra.SUMMARIES),
                 "another severity": ("inconclusive", None, infra.SEVERITY), "no template": ("inconclusive", None, infra.UNJUDGED)}}
@@ -325,28 +366,19 @@ ANSWERED[2] = ANSWERED[1]
 
 
 def test_the_judges_answers_are_the_ones_its_number_stands_for():
-    got = {name: infra.judge(f, calls, same_address=same) for name, (f, calls, same) in judged_cases().items()}
+    got = {name: infra.judge(f, calls, **given) for name, (f, calls, given) in judged_cases().items()}
     assert {name: (v.result, v.named, v.reason) for name, v in got.items()} == ANSWERED[infra.JUDGE]
 
 
-# Every template id a version of Knight ever shipped, by its set (piece 3). A line is added here with a new template and none
-# is ever taken out or moved: an older run record may name it, and a reader that does not know it stops the whole engagement.
+# The template ids the versions of Knight shipped that held each template in a file of its own, by its set. None is ever taken out
+# or moved: an older run record may name it, and a reader that does not know it stops the whole engagement.
 SHIPPED = {"detect": ("grafana-detect", "knight-agent-flowise", "knight-agent-langflow", "knight-agent-mcp-endpoint", "knight-agent-mcp-inspector", "knight-agent-n8n",
                       "knight-agent-ollama"),
            "default-logins": ("grafana-default-login",), "kev-verify": ("CVE-2021-43798",)}
 
 
 def test_every_template_ever_shipped_is_still_known_in_its_set():
-    assert {name: set(held) for name, held in parse.NUCLEI_TEMPLATES.items()} == {name: set(held) for name, held in SHIPPED.items()}
-    assert set(infra.REQUESTS) == set(infra.TEMPLATES) == {t for held in SHIPPED.values() for t in held} >= parse.NUCLEI_RETIRED
-
-
-def test_an_older_call_is_counted_by_the_templates_it_ran_and_not_by_todays_set():
-    # Failed before: a template added to the set later read as one the target of every older call had not answered plainly.
-    ran = {t: {"404": infra.REQUESTS[t]} for t in SHIPPED["detect"] if t != "knight-agent-n8n"}
-    held = infra.not_plain([{"template": None, "answers": ran}], "detect")
-    assert held is not None and (held.templates, held.silent, held.requests) == (0, 6, sum(infra.REQUESTS[t] for t in ran))
-    refused = infra.not_plain([{"template": None, "answers": {**ran, "grafana-detect": {"403": 2}}}], "detect")
-    assert refused is not None and (refused.templates, refused.refused) == (1, {"403": 2})
-    # A summary that names a template of no such set is no record of this call.
-    assert infra.not_plain([{"template": None, "answers": {**ran, "CVE-2021-43798": {"404": 1300}}}], "detect") is None
+    assert all(set(held) <= set(parse.NUCLEI_TEMPLATES[name]) for name, held in SHIPPED.items())
+    # kev-verify's one template stands in file-read too, and says the same of itself in both. Nothing is retired yet.
+    assert parse.NUCLEI_RETIRED == frozenset() and nuclei_list.sets()["kev-verify"]["CVE-2021-43798"] == nuclei_list.sets()["file-read"]["CVE-2021-43798"]
+    assert parse.NUCLEI_TEMPLATES["kev-verify"]["CVE-2021-43798"] == parse.NUCLEI_TEMPLATES["file-read"]["CVE-2021-43798"] == parse.NUCLEI_CLAIMS["CVE-2021-43798"]

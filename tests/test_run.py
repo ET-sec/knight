@@ -50,7 +50,7 @@ from test_binding import read_from, reclassed, set_entry
 from test_images import as_subprocess_gives
 from flushes import Flushes
 from sandbox_fixtures import probes, reports
-from knight import approval, audit, authorize, binding, cli, container, credential, daemons, dispatch, doctor, failure, findings, graph, guard, observe, osint, output, parse, parsers, profile, records, run, scope, keystore, frames, loot, modelpipe, sandbox, toolkey, wire, egress, lab, layout, paths
+from knight import approval, audit, authorize, binding, cli, container, credential, daemons, dispatch, doctor, failure, findings, graph, guard, observe, osint, output, parse, parsers, profile, records, run, scope, keystore, frames, loot, modelpipe, nuclei_list, sandbox, toolkey, wire, egress, lab, layout, paths
 from knight.verify import identity
 from test_observe import inflight_writes
 from test_records import MARKER_NOTES, PLAIN_NOTES
@@ -4667,8 +4667,10 @@ ATOMIC_NO_TEST = "parser refused the output: invoke-atomic execution log: the ca
 # The words the check ahead of the nuclei_matches arm refuses a match of a template outside the call's set in
 # (parse.nuclei_check).
 NUCLEI_NOT_THE_SET = "parser refused the output: nuclei output: a match names a template outside the set this call ran"
-# And the words it refuses a call of no reviewed set in, whatever its output holds.
-NUCLEI_NO_SET = "parser refused the output: nuclei output: the call ran none of the image's reviewed template sets"
+
+# The words the check ahead of the nuclei_matches arm refuses a call of no set in, whatever its output holds
+# (parse.nuclei_check).
+NUCLEI_NO_SET = "parser refused the output: nuclei output: the call ran none of the image's template sets"
 # An nmap record routed as cloud_settings, in a call that names no cloud account (parse.cloud_check).
 CLOUD_NO_SUBJECT = "parser refused the output: github-org output: the call names no cloud subject"
 # And one routed as cluster_controls, in a call of another lane (parse.kube_check).
@@ -4768,7 +4770,7 @@ def test_every_routed_field_has_a_branch_of_its_own(verified, home, monkeypatch,
         assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.disguised_pages is None, result.reasons
         assert result.detail == [STEALTH_NOT_TYPED], result.detail
     elif field == "nuclei_matches":
-        # The scan's call runs none of nuclei's reviewed template sets, so the check ahead of the nuclei_matches arm
+        # The scan's call runs none of nuclei's template sets, so the check ahead of the nuclei_matches arm
         # refuses its records as the parser's; no other field says so. Its keeping side runs through the
         # loop on nuclei's own lines in test_a_nuclei_record_is_never_stored_as_assets.
         assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.nuclei_matches is None, result.reasons
@@ -4779,7 +4781,7 @@ def test_every_routed_field_has_a_branch_of_its_own(verified, home, monkeypatch,
         assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and getattr(result, field) is None, result.reasons
         assert "the call names no artifact" in result.detail[0], result.detail
     elif field == "nuclei_matches":
-        # The scan's call runs none of nuclei's reviewed template sets, so the check ahead of the nuclei_matches arm
+        # The scan's call runs none of nuclei's template sets, so the check ahead of the nuclei_matches arm
         # refuses its records as the parser's; no other field says so. Its keeping side runs through the
         # loop on nuclei's own lines in test_a_nuclei_record_is_never_stored_as_assets.
         assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.nuclei_matches is None, result.reasons
@@ -5909,9 +5911,9 @@ def _signin_error_arm(verified, monkeypatch, home, request):
 
 
 def _nuclei_inconclusive_arm(verified, monkeypatch, home, request):
-    # As test_a_nuclei_call_no_request_of_was_answered_or_that_sent_too_few_is_inconclusive_by_name: a
+    # As test_a_nuclei_call_no_request_of_was_answered_or_that_ran_another_list_is_inconclusive_by_name: a
     # target that answered none of the set's requests. The reason is worked out from the count, before the exit.
-    request.getfixturevalue("docker").stdout = nuclei_prints(asked=14, unanswered=14)
+    request.getfixturevalue("docker").stdout = nuclei_prints(asked=14, unanswered=14, codes=None)
     return run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
 
 
@@ -5968,7 +5970,7 @@ REFUSAL_ARMS = {
     "replayed-otherwise": (None, "the replay tool wrote a request other than the one built for this call (send ", False, _replayed_otherwise_arm),
     "replay-miscount": (None, "the replay tool printed ", False, _replay_miscount_arm),
     "uses-unread": (run.USES_UNREAD, run.USES_UNREAD_REASON, False, _uses_unread_arm),
-    "nuclei-inconclusive": (None, "inconclusive: nuclei sent 14 of the detect set's 14 requests and 14 of them got no answer", False, _nuclei_inconclusive_arm),
+    "nuclei-inconclusive": (None, "inconclusive: nuclei sent 14 requests and 14 of them got no answer", False, _nuclei_inconclusive_arm),
     "unasked-probes": (None, UNASKED_PROBES, False, _unasked_probes_arm),
     "unasked-suffix": (None, UNASKED_SUFFIX, False, _unasked_suffix_arm),
     "unasked-brief": (None, UNASKED_BRIEF, False, _unasked_brief_arm),
@@ -6248,7 +6250,7 @@ def _branch_answered(field: str, result) -> bool:
         # An nmap call types no pages (parse.stealth_check).
         return result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.detail == [STEALTH_NOT_TYPED]
     if field == "nuclei_matches":
-        # An nmap call runs none of nuclei's reviewed template sets, so its record is refused before the arm (which
+        # An nmap call runs none of nuclei's template sets, so its record is refused before the arm (which
         # made nuclei's three profiles name nuclei_jsonl_v1, so the shipped walk reaches
         # this arm).
         return result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.detail == [NUCLEI_NO_SET]
@@ -14503,11 +14505,16 @@ NUCLEI_DETECT = {"engagement": "lab-001", "run_id": "n1", "lane": "infra", "tool
                  "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000}}
 
 
-def nuclei_prints(matches: bytes = b"", asked: int = 14, unanswered: int = 0, said: dict | None = None, one_page: bool = False, name: str = "detect") -> bytes:
-    """What containers/nuclei/scan.py prints: nuclei's match lines, its summary of what each template of set `name` was answered (`said`, or
-    a service that knows none of the paths), then its count of the requests sent and left unanswered."""
-    said = {template: {"404": 2} for template in parse.NUCLEI_TEMPLATES[name]} if said is None else said
-    summary = json.dumps({"knight-summary": said}, separators=(",", ":")).encode() + b"\n"
+NUCLEI_ALL_404 = {"404": 4500}
+
+
+def nuclei_prints(matches: bytes = b"", asked: int = 4500, unanswered: int = 0, codes: dict | None = NUCLEI_ALL_404, one_page: bool = False,
+                  name: str = "detect", **said: object) -> bytes:
+    """What containers/nuclei/scan.py prints: nuclei's match lines, what the run did (every template of set `name` reached and answered with a 404, but
+    for `said`), then its count of the requests sent and left unanswered."""
+    picked = len(nuclei_list.picked(name, "all"))
+    run_ = {"picked": picked, "reached": picked, "lost": 0, "short": 0, "over": False, "stopped": None, "firewall": False} | said
+    summary = json.dumps({"knight-summary": run_ | {"codes": codes}}, separators=(",", ":")).encode() + b"\n"
     page = ',"one-page":true' if one_page else ""
     return matches + summary + f'{{"knight-requests":{{"asked":{asked},"unanswered":{unanswered}{page}}}}}\n'.encode()
 
@@ -14516,49 +14523,43 @@ def nuclei_prints(matches: bytes = b"", asked: int = 14, unanswered: int = 0, sa
 # and never alone for a call that was not whole, which would say the set ran and matched nothing.
 @needs_opa
 @pytest.mark.parametrize(("matched", "unanswered", "status", "filed"), [(False, 0, "done", 1), (True, 0, "done", 5), (False, 3, "done", None), (True, 3, "done", 5),
-                                                                        (False, 14, "failed", None), (True, 14, "failed", 5)],
+                                                                        (False, 4500, "failed", None), (True, 4500, "failed", 5)],
                          ids=["whole", "whole-match", "partial", "partial-match", "silent", "silent-match"])
 def test_a_nuclei_calls_summary_is_filed_with_a_match_or_a_whole_run_and_never_alone_otherwise(verified, home, docker, matched, unanswered, status, filed):
-    said = {template: {"404": 2} for template in parse.NUCLEI_TEMPLATES["detect"]}
-    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "detect-flowise.jsonl").read_bytes() if matched else b"", unanswered=unanswered, said=said)
+    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "detect-flowise.jsonl").read_bytes() if matched else b"", unanswered=unanswered)
     result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
     assert result.status == status, result.reasons
     held = sealed.body(result.record).get("nuclei_matches")
     assert held == result.nuclei_matches and (None if held is None else len(held)) == filed
     if held is not None:
-        assert held[-1]["answers"] == said and all(r["answers"] is None for r in held[:-1])
+        assert held[-1]["answers"] == NUCLEI_ALL_404 and all(r["answers"] is None for r in held[:-1])
 
 
-def nuclei_answers() -> dict:
-    """The detect set's summary for a target that holds none of its services, each request answered 404."""
-    from knight.verify import infra
+# A block is an answer to nuclei's count, so a target that answered 403 to some of it ended done and whole and the report said nothing
+# of it. Section 7 names it, in both tiers. The wrapper counts the statuses of the whole run together, so no line says which check a
+# refusal met.
+BLOCKED = "the target refused or failed {} of 4500 answers by status ({})"
+ODD = "a redirect, another status or no known answer came back for some"
 
-    return {t: {"404": infra.REQUESTS[t]} for t in parse.NUCLEI_TEMPLATES["detect"]}
 
-
-# A block is an answer to nuclei's count, so a target that answered 403 to everything ended
-# done and whole and the report said nothing of it. Section 7 now names it, in both tiers. Failed before: no such line.
 @needs_opa
-@pytest.mark.parametrize(("said", "prints", "asked", "why"), [
-    ({t: {"403": n} for t, n in (("grafana-detect", 2), ("knight-agent-flowise", 3))}, None, 14,
-     "2 of 7 templates that found nothing were not answered plainly; the target refused or failed 5 of their 14 requests by status (403: 5)"),
-    ({"grafana-detect": {"401": 1, "404": 1}, "knight-agent-n8n": {"429": 1, "503": 1}, "knight-agent-ollama": {"302": 2}}, None, 14,
-     "3 of 7 templates that found nothing were not answered plainly; the target refused or failed 3 of their 14 requests by status (401: 1, 429: 1, 503: 1); "
-     "a redirect, another status or no known answer came back for some"),
-    ({"knight-agent-ollama": {"302": 2}}, None, 14,
-     "1 of 7 templates that found nothing were not answered plainly; a redirect, another status or no known answer came back for some"),
-    ({"knight-agent-ollama": None}, None, 14, "what the target answered to some of the templates is not known"),
-    # A call that is not whole and matched nothing files no summary (run.nuclei_filed), so the three refusals are not told beside it.
-    ({"knight-agent-ollama": None, "knight-agent-flowise": {"403": 3}}, None, 14, "what the target answered to some of the templates is not known"),
-    # The gap known-gaps.md named: Grafana matched on its second page, and one of flowise's requests was never sent.
-    ({"grafana-detect": {"200": 2}, "knight-agent-flowise": {"404": 2}}, "detect-grafana.jsonl", 13,
-     "1 of 6 templates that found nothing were not answered plainly; a redirect, another status or no known answer came back for some"),
-    ({}, None, 14, None),
-], ids=["some-403", "each-counted", "redirect", "unknown", "unknown-and-403", "short-beside-a-match", "answered"])
-def test_a_target_that_blocks_a_nuclei_call_is_named_in_both_report_tiers_and_never_reads_as_clean(verified, home, docker, said, prints, asked, why):
+@pytest.mark.parametrize(("said", "prints", "why"), [
+    ({"codes": {"403": 5, "404": 4495}}, None, BLOCKED.format(5, "403: 5")),
+    ({"codes": {"302": 2, "401": 1, "404": 4495, "429": 1, "503": 1}}, None, f"{BLOCKED.format(3, '401: 1, 429: 1, 503: 1')}; {ODD}"),
+    ({"codes": {"302": 2, "404": 4498}}, None, ODD),
+    ({"codes": {"302": 2, "404": 4498}}, "detect-grafana.jsonl", ODD),
+    ({"codes": None}, None, "what the target answered to some or all of the requests is not known"),
+    ({"firewall": True}, None, "nuclei guesses that a firewall gave some of the replies"),
+    # Every request it sent was answered, and most checks never ran: its count alone would read as a whole run.
+    ({"asked": 900, "reached": 800, "stopped": "time", "codes": {"404": 900}}, None, "some of its checks never ran or ran in part"),
+    ({"asked": 900, "reached": 800, "stopped": "time", "codes": {"404": 900}}, "detect-grafana.jsonl", "some of its checks never ran or ran in part"),
+    ({"short": 1}, None, "some of its checks never ran or ran in part"),
+    ({}, None, None),
+], ids=["some-403", "each-counted", "redirect", "redirect-beside-a-match", "unknown", "firewall", "cut", "cut-beside-a-match", "in-part", "answered"])
+def test_a_target_that_blocks_a_nuclei_call_or_a_run_cut_short_is_named_in_both_report_tiers_and_never_reads_as_clean(verified, home, docker, said, prints, why):
     from test_report import mcp_both_tiers, section, text_of
 
-    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / prints).read_bytes() if prints else b"", asked=asked, said=nuclei_answers() | said)
+    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / prints).read_bytes() if prints else b"", **said)
     result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
     assert result.status == "done", result.reasons
     for raw, target in zip(mcp_both_tiers(verified), ("target juice-shop.lab.test, ", ""), strict=True):
@@ -14571,51 +14572,40 @@ def test_a_target_that_blocks_a_nuclei_call_is_named_in_both_report_tiers_and_ne
 
 
 # A server that turns the default password away has answered what
-# the login check asked, and one 403 in 1300 is not a block of everything. Failed before: each of these but the all-403 login said
-# "not tested behind the block".
+# the login check asked, and one 403 in 1586 is not a block of everything, so neither is called "not tested behind the block".
 @needs_opa
-@pytest.mark.parametrize(("name", "said", "prints", "asked", "why"), [
-    ("default-logins", {"grafana-default-login": {"401": 2}}, None, 2,
-     "the sign-in was refused (401: 2), as by a server that does not hold the default password, and the status alone does not tell that from a block"),
-    ("default-logins", {"grafana-default-login": {"401": 1, "403": 1}}, None, 2,
-     "1 of 1 templates that found nothing were not answered plainly; the target refused or failed 1 of their 2 requests by status (403: 1); the sign-in was refused "
-     "(401: 1), as by a server that does not hold the default password, and the status alone does not tell that from a block"),
-    ("kev-verify", {"CVE-2021-43798": {"403": 1, "404": 1299}}, None, 1300,
-     "1 of 1 templates that found nothing were not answered plainly; the target refused or failed 1 of their 1300 requests by status (403: 1)"),
-    # The lab's own Grafana 8.2.6, by its recorded replies (tests/fixtures/nuclei/grafana-replies.json).
-    ("detect", {"grafana-detect": {"200": 1}, "knight-agent-flowise": {"302": 1, "401": 2}, "knight-agent-langflow": {"302": 2, "401": 1},
-                "knight-agent-mcp-endpoint": {"302": 1}, "knight-agent-mcp-inspector": {"302": 1}, "knight-agent-n8n": {"200": 1, "302": 1},
-                "knight-agent-ollama": {"302": 1, "401": 1}}, "detect-grafana.jsonl", 13,
-     "6 of 6 templates that found nothing were not answered plainly; the target refused or failed 4 of their 12 requests by status (401: 4); "
-     "a redirect, another status or no known answer came back for some"),
-], ids=["the-default-password-turned-away", "the-login-both", "one-403-in-1300", "the-labs-grafana"])
-def test_a_refusal_that_answers_the_check_or_stands_alone_is_not_called_a_block(verified, home, docker, rootless_daemon, name, said, prints, asked, why):
+@pytest.mark.parametrize(("name", "codes", "why"), [
+    ("default-logins", {"401": 49},
+     "the sign-in was refused (401: 49), as by a server that does not hold the default password, and the status alone does not tell that from a block"),
+    ("default-logins", {"401": 48, "403": 1},
+     "the target refused or failed 1 of 49 answers by status (403: 1); the sign-in was refused "
+     "(401: 48), as by a server that does not hold the default password, and the status alone does not tell that from a block"),
+    ("file-read", {"403": 1, "404": 1585}, "the target refused or failed 1 of 1586 answers by status (403: 1)"),
+], ids=["the-default-password-turned-away", "the-login-both", "one-403-in-1586"])
+def test_a_refusal_that_answers_the_check_or_stands_alone_is_not_called_a_block(verified, home, docker, rootless_daemon, name, codes, why):
     from test_report import mcp_both_tiers, section, text_of
 
     call = dict(NUCLEI_DETECT, run_id="n4", profile=name)
-    signed = {}
-    if name != "detect":
-        dry = run.execute(dict(call), verified[0], verified[2], dry_run=True)
-        assert dry.status == "dry_run", dry.reasons
-        signed = {"approval_doc": approval.sign(dry.call, "operator-1", verified[1])}
-    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / prints).read_bytes() if prints else b"", asked=asked, said=said)
-    result = run.execute(dict(call), verified[0], verified[2], **signed)
+    dry = run.execute(dict(call), verified[0], verified[2], dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    docker.stdout = nuclei_prints(asked=sum(codes.values()), codes=codes, name=name)
+    result = run.execute(dict(call), verified[0], verified[2], approval_doc=approval.sign(dry.call, "operator-1", verified[1]))
     assert result.status == "done", result.reasons
     for raw in mcp_both_tiers(verified):
         seven = text_of(section(raw, 7).encode())
         assert f"profile {name}, 1 call on port 3000: {why}, so what did not match is not shown absent." in seven, seven
 
 
-# Failed before: the line gave the unanswered count alone, though the record held the refusals beside a match.
+# Failed before: the line gave the unanswered count alone, though the record held the refusals.
 @needs_opa
-def test_the_refusals_are_named_beside_the_checks_that_got_no_answer(verified, home, docker):
+@pytest.mark.parametrize("prints", [None, "detect-grafana.jsonl"], ids=["no-match", "match"])
+def test_the_refusals_are_named_beside_the_checks_that_got_no_answer(verified, home, docker, prints):
     from test_report import mcp_both_tiers, section, text_of
 
-    said = nuclei_answers() | {"grafana-detect": {"200": 1}, "knight-agent-flowise": {"403": 3}, "knight-agent-n8n": None}
-    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "detect-grafana.jsonl").read_bytes(), asked=13, unanswered=2, said=said)
+    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / prints).read_bytes() if prints else b"", unanswered=2, lost=2, codes={"403": 3, "404": 4495})
     assert run.execute(dict(NUCLEI_DETECT), verified[0], verified[2]).status == "done"
     for raw in mcp_both_tiers(verified):
-        assert ("1 call on port 3000: 2 of 13 checks got no answer and the target refused or failed 3 of their 12 requests by status (403: 3), so what did not match"
+        assert ("1 call on port 3000: 2 of 4500 checks got no answer and the target refused or failed 3 of 4498 answers by status (403: 3), so what did not match"
                 in text_of(section(raw, 7).encode()))
 
 
@@ -14624,10 +14614,10 @@ def test_the_refusals_are_named_beside_the_checks_that_got_no_answer(verified, h
 def test_a_target_that_gives_one_page_for_every_address_is_named_in_both_report_tiers_and_never_called_blocked(verified, home, docker):
     from test_report import mcp_both_tiers, section, text_of
 
-    said = {template: {"200": sum(counts.values())} for template, counts in nuclei_answers().items()}
-    docker.stdout = nuclei_prints(said=said).replace(b'"unanswered":0', b'"unanswered":0,"one-page":true')
+    docker.stdout = nuclei_prints(codes={"200": 4500}, one_page=True)
     result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
-    assert result.status == "done" and sealed.body(result.record)["nuclei_requests"] == {"asked": 14, "unanswered": 0, "one_page": True}, result.reasons
+    count = sealed.body(result.record)["nuclei_requests"]
+    assert result.status == "done" and (count["asked"], count["unanswered"], count["one_page"]) == (4500, 0, True), result.reasons
     for raw in mcp_both_tiers(verified):
         [line] = [part for part in text_of(section(raw, 7).encode()).split("\n") if "Not fully tested: " in part]
         assert ("profile detect, 1 call on port 3000: every address but the front page got one and the same reply, as a filter or a sign-in page gives, so what did not match is "
@@ -14645,8 +14635,9 @@ def test_nuclei_detect_runs_with_no_approval_on_the_wrappers_one_fixed_command(v
     assert result.status == "done" and [r["template"] for r in result.nuclei_matches] == [None], result.reasons
     # The sealed record says the set ran and matched nothing, by its summary alone, apart from a call whose output no parser read.
     assert sealed.body(result.record)["nuclei_matches"] == result.nuclei_matches and parse.nuclei_summary(result.nuclei_matches[0])
-    assert result.argv == ["nuclei", "--set", "detect", "--address", "172.18.0.2", "--target", "juice-shop.lab.test",
-                           "--port", "3000", "--scheme", "http", "--rate", "50", "--timeout", "10"]
+    assert result.argv == ["nuclei", "--set", "detect", "--checks", "all", "--sum", nuclei_list.list_sum(nuclei_list.picked("detect", "all")),
+                           "--address", "172.18.0.2", "--target", "juice-shop.lab.test",
+                           "--port", "3000", "--scheme", "http", "--rate", "50", "--timeout", "10", "--wall", "25200"]
     assert result.call["egress_port"] == 3000 and "approval" not in result.call
     assert result.evidence_sha256 and docker.guard_ports[-1] == 3000
 
@@ -14680,40 +14671,62 @@ def test_a_nuclei_record_is_never_stored_as_assets(verified, home, docker):
         assert "2.2.5" not in text and "flowise.lab.test" not in text and "Mozilla" not in text and "/api/v1" not in text
 
 
-# Three states. (a) every request answered: done, whole
-# (test_nuclei_detect_runs_with_no_approval_on_the_wrappers_one_fixed_command). (b) some unanswered: done, not whole, the
-# next test. (c) none answered, or fewer sent than the set holds: failed, inconclusive, this one. Failed before: a target
-# that stopped answering ended a call done with no match, exactly as one that answered every request and matched nothing.
+# Three states: every request answered, done and whole (above); some unanswered or the run stopped early, done and not whole, the next
+# test; none answered, or a run of another list, failed and inconclusive, this one.
 @needs_opa
-@pytest.mark.parametrize(("asked", "unanswered"), [(14, 14), (13, 0), (13, 1), (0, 0)], ids=["silent", "stopped-asking", "stopped-and-quiet", "none-sent"])
-def test_a_nuclei_call_no_request_of_was_answered_or_that_sent_too_few_is_inconclusive_by_name(verified, home, docker, asked, unanswered):
-    docker.stdout = nuclei_prints(asked=asked, unanswered=unanswered)
+@pytest.mark.parametrize(("said", "words"), [
+    ({"asked": 20, "unanswered": 20, "stopped": "silent", "reached": 20, "codes": None}, "inconclusive: nuclei sent 20 requests and 20 of them got no answer, "),
+    ({"asked": 0, "reached": 0, "codes": None}, "inconclusive: nuclei sent 0 requests and 0 of them got no answer, "),
+    ({"over": True}, "inconclusive: nuclei ran "), ({"picked": 7, "reached": 7}, "inconclusive: nuclei ran 7 checks and sent 4500 requests, "),
+], ids=["silent", "none-sent", "more-than-listed", "another-list"])
+def test_a_nuclei_call_no_request_of_was_answered_or_that_ran_another_list_is_inconclusive_by_name(verified, home, docker, said, words):
+    docker.stdout = nuclei_prints(**said)
     result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
     assert result.status == "failed" and result.failure_class == failure.TOOL and _failure(result) == "tool_exit"
-    assert result.reasons == [f"inconclusive: nuclei sent {asked} of the detect set's 14 requests and {unanswered} of them got no answer, "
-                              "so what it did not match is not shown absent; run the call again"]
+    assert len(result.reasons) == 1 and result.reasons[0].startswith(words), result.reasons
     # No empty list of matches, which would say the set ran and matched nothing.
     body = sealed.body(result.record)
     assert result.nuclei_matches is None and body.get("nuclei_matches") is None and body["status"] == "failed"
-    assert body["nuclei_requests"] == {"asked": asked, "unanswered": unanswered}
+    assert body["nuclei_requests"]["asked"] == said.get("asked", 4500)
 
 
-# Failed before: one lost reply in 1300 failed the whole call.
 @needs_opa
-@pytest.mark.parametrize("unanswered", [1, 13], ids=["all-but-one-answered", "one-answered"])
+@pytest.mark.parametrize(("said", "words"), [
+    ({"unanswered": 1, "lost": 1}, "not whole: 1 of 4500 requests got no answer, "),
+    ({"asked": 400, "unanswered": 20, "lost": 20, "reached": 300, "stopped": "silent"}, "not whole: the target stopped answering after 300 of "),
+    ({"asked": 900, "reached": 800, "stopped": "time"}, "not whole: the call's time was over after 800 of "),
+], ids=["one-lost", "went-silent", "out-of-time"])
 @pytest.mark.parametrize("matched", [False, True], ids=["no-match", "match"])
-def test_a_nuclei_call_some_requests_of_got_no_answer_is_done_and_not_whole(verified, home, docker, unanswered, matched):
-    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "detect-flowise.jsonl").read_bytes() if matched else b"", unanswered=unanswered)
+def test_a_nuclei_call_that_did_not_test_everything_is_done_and_not_whole(verified, home, docker, said, words, matched):
+    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "detect-flowise.jsonl").read_bytes() if matched else b"", **said)
     result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
     assert result.status == "done" and result.failure_class is None and _failure(result) is None, result.reasons
-    assert result.reasons == [f"not whole: {unanswered} of 14 checks got no answer, so the target is not fully tested, and what did not match is not shown absent"]
+    assert len(result.reasons) == 1 and result.reasons[0].startswith(words) and result.reasons[0].endswith("what did not match is not shown absent")
     body = sealed.body(result.record)
-    assert body["status"] == "done" and body["nuclei_requests"] == {"asked": 14, "unanswered": unanswered}
+    assert body["status"] == "done" and body["nuclei_requests"].get("stopped") == said.get("stopped")
+    # What the target answered to the rest stays in the count of the requests, match or none.
+    assert body["nuclei_requests"]["answers"] == NUCLEI_ALL_404
     # A match is kept. With none, no empty list says the set ran and matched nothing.
     if matched:
         assert len(result.nuclei_matches) == 5 and body["nuclei_matches"] == result.nuclei_matches
     else:
         assert result.nuclei_matches is None and "nuclei_matches" not in body
+
+
+@needs_opa
+def test_a_nuclei_call_of_the_severe_checks_alone_runs_and_is_judged_by_that_list(verified, home, docker):
+    picks = nuclei_list.picked("detect", "critical")
+    call = NUCLEI_DETECT | {"inputs": NUCLEI_DETECT["inputs"] | {"checks": "critical"}}
+    docker.stdout = nuclei_prints(asked=16, picked=len(picks), reached=len(picks), codes={"404": 16})
+    result = run.execute(dict(call), verified[0], verified[2])
+    assert result.status == "done" and result.reasons == [], result.reasons
+    assert result.argv[result.argv.index("--checks") + 1] == "critical" and result.argv[result.argv.index("--sum") + 1] == nuclei_list.list_sum(picks)
+    # A match of a template the call did not pick is refused, though the image holds it.
+    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "detect-flowise.jsonl").read_bytes(), asked=16, picked=len(picks), reached=len(picks), codes={"404": 16})
+    result = run.execute(dict(call, run_id="n2"), verified[0], verified[2])
+    assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.nuclei_matches is None
+
+
 
 
 @needs_opa
@@ -14739,20 +14752,21 @@ def test_a_nuclei_output_with_no_sound_count_is_refused_and_never_clean(verified
 
 @needs_opa
 def test_a_nuclei_match_of_a_template_outside_the_calls_set_fails_the_call_as_the_parsers(verified, home, docker):
-    # A detect call whose output names kev-verify's template speaks for a set the call never ran (parse.nuclei_check):
-    # the call fails as the parser's, in fixed words, and files no match, not even the detect set's own.
-    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "detect-grafana.jsonl").read_bytes() + (NUCLEI_FIXTURES / "kev-verify-grafana.jsonl").read_bytes())
+    # A detect call whose output names a template the image does not hold, such as one of the CVE templates of nuclei's own library, speaks
+    # for checks the call never ran: it fails as the parser's, in fixed words, and files no match, not even the detect set's own.
+    line = (NUCLEI_FIXTURES / "detect-grafana.jsonl").read_bytes()
+    docker.stdout = nuclei_prints(line + line.replace(b'"template-id":"grafana-detect"', b'"template-id":"no-such-template"'))
     result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
     assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED, result.reasons
-    assert result.detail == [NUCLEI_NOT_THE_SET], result.detail
+    assert result.detail == ["parser refused the output: nuclei output line 2: template-id is not a template of the image's list"], result.detail
     assert result.failure_class == failure.TARGET_CAUSED and _failure(result) == "parser"
     assert result.nuclei_matches is None and sealed.body(result.record).get("nuclei_matches") is None
 
 
 @needs_opa
-@pytest.mark.parametrize("name", ["default-logins", "kev-verify"])
+@pytest.mark.parametrize("name", ["default-logins", "file-read", "kev-verify"])
 def test_nuclei_exploit_profiles_are_refused_without_a_signed_approval(verified, home, docker, name):
-    # default-logins and kev-verify are exploit class in the catalog, so the gate refuses either unsigned, before any
+    # default-logins, file-read and kev-verify are exploit class in the catalog, so the gate refuses either unsigned, before any
     # container starts; default-logins also carries the never-auto credential_use, which no autonomy level covers unless
     # the signed scope lists it (policy/gate_infra_test.rego). The dry run shows the call the profile names, hashed and
     # carrying its one port, with the profile's own template set.
@@ -14771,17 +14785,17 @@ def test_nuclei_exploit_profiles_are_refused_without_a_signed_approval(verified,
 def test_nuclei_default_logins_runs_on_a_signed_approval_for_its_own_call_and_no_other(verified, home, docker, rootless_daemon):
     # default-logins is exploit class and carries credential_use, so in 3.2 it runs on a signed approval for its exact
     # call: no planner rule proposes nuclei, so no plan holds it, and the autonomy a scope's allow_never_auto lifts reaches
-    # planned calls alone (policy/gate_infra_test.rego). The approval runs its own set and never the kev-verify call at
+    # planned calls alone (policy/gate_infra_test.rego). The approval runs its own set and never the file-read call at
     # the same target and port. Failed before: nuclei was grandfathered.
     call = dict(NUCLEI_DETECT, run_id="n2", profile="default-logins")
     dry = run.execute(dict(call), verified[0], verified[2], dry_run=True)
     assert dry.status == "dry_run", dry.reasons
     doc, spare = (approval.sign(dry.call, "operator-1", verified[1]) for _ in range(2))
     # The same run id, target and port: only the profile, so the set, differs from the approved call.
-    other = run.execute(dict(call, profile="kev-verify"), verified[0], verified[2], approval_doc=spare)
-    assert other.reasons == ["approval profile 'default-logins' does not match the call's 'kev-verify'"] and docker.argvs == []
+    other = run.execute(dict(call, profile="file-read"), verified[0], verified[2], approval_doc=spare)
+    assert other.reasons == ["approval profile 'default-logins' does not match the call's 'file-read'"] and docker.argvs == []
     # The approved call keeps its own set's match.
-    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "default-logins-grafana.jsonl").read_bytes(), asked=2, said={"grafana-default-login": {"200": 1, "401": 1}}, name="default-logins")
+    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "default-logins-grafana.jsonl").read_bytes(), asked=49, codes={"200": 1, "401": 48}, name="default-logins")
     result = run.execute(dict(call), verified[0], verified[2], approval_doc=doc)
     assert result.status == "done", result.reasons
     assert result.argv[result.argv.index("--set") + 1] == "default-logins" and result.call["egress_port"] == 3000
@@ -14791,17 +14805,18 @@ def test_nuclei_default_logins_runs_on_a_signed_approval_for_its_own_call_and_no
 
 
 @needs_opa
-def test_a_signed_kev_verify_call_keeps_its_own_sets_match(verified, home, docker, rootless_daemon):
-    # kev-verify runs on a signed approval for its exact call, and
-    # keeps the one match of its own set's template, CVE-2021-43798, as the template says it.
-    call = dict(NUCLEI_DETECT, run_id="n3", profile="kev-verify")
+@pytest.mark.parametrize(("name", "asked"), [("file-read", 1586), ("kev-verify", 1300)])
+def test_a_signed_file_read_call_keeps_its_own_sets_match(verified, home, docker, rootless_daemon, name, asked):
+    # Each set that reads a file runs on a signed approval for its exact call, and
+    # keeps the match of the template both hold, CVE-2021-43798, as the template says it.
+    call = dict(NUCLEI_DETECT, run_id="n3", profile=name)
     dry = run.execute(dict(call), verified[0], verified[2], dry_run=True)
     assert dry.status == "dry_run", dry.reasons
     doc = approval.sign(dry.call, "operator-1", verified[1])
-    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "kev-verify-grafana.jsonl").read_bytes(), asked=4, said={"CVE-2021-43798": {"200": 1, "404": 3}}, name="kev-verify")
+    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "kev-verify-grafana.jsonl").read_bytes(), asked=asked, codes={"200": 1, "404": asked - 1}, name=name)
     result = run.execute(dict(call), verified[0], verified[2], approval_doc=doc)
     assert result.status == "done", result.reasons
-    assert result.argv[result.argv.index("--set") + 1] == "kev-verify"
+    assert result.argv[result.argv.index("--set") + 1] == name
     assert [(m["template"], m["severity"], m["cve"], m["cwe"], m["command_sha256"]) for m in result.nuclei_matches if m["template"]] == [
         ("CVE-2021-43798", "high", ["CVE-2021-43798"], ["CWE-22"], None)]
     assert sealed.body(result.record)["nuclei_matches"] == result.nuclei_matches
@@ -30229,43 +30244,45 @@ def test_the_gate_never_refuses_a_cloud_call_for_a_subject_kind_the_harness_sets
     assert "a cloud-audit call names a subject of kind cloud_subject that the scope lists once in cloud_subjects" not in reasons
 
 
-# --- nuclei's detect set through the run loop -----------------------------------------------------------------------
-
-
 # A filter, a rate limit or a sign-in page in front answers every check with a refusal, and each refusal counts as
 # answered, so the status codes decide.
 @needs_opa
 @pytest.mark.parametrize("matched", [False, True], ids=["no-match", "match"])
 @pytest.mark.parametrize(("codes", "unanswered", "words"), [
-    ({"403": 2}, 0, "403"), ({"429": 2}, 0, "429"), ({"403": 1, "429": 1}, 0, "403 or 429"), ({"503": 2}, 0, "503"), ({"401": 2}, 0, "401"), ({"403": 2}, 1, "403"),
+    ({"403": 5000}, 0, "403"), ({"429": 5000}, 0, "429"), ({"403": 1, "429": 4999}, 0, "403 or 429"), ({"503": 5000}, 0, "503"), ({"401": 5000}, 0, "401"), ({"403": 4999}, 1, "403"),
 ], ids=["403", "429", "both", "down", "sign-in", "one-lost"])
 def test_a_nuclei_call_the_target_turned_away_is_never_done(verified, home, docker, codes, unanswered, words, matched):
-    said = dict.fromkeys(parse.NUCLEI_TEMPLATES["detect"], codes)
-    if unanswered:
-        said = {**said, "knight-agent-n8n": None}
-    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "detect-flowise.jsonl").read_bytes() if matched else b"", unanswered=unanswered, said=said)
+    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "detect-flowise.jsonl").read_bytes() if matched else b"", unanswered=unanswered, codes=codes)
     result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
     assert result.status == "failed" and result.failure_class == failure.TARGET_CAUSED and _failure(result) == "tool_exit", result.reasons
-    assert result.reasons[-1] == (f"turned away: every answer that is known was {words}, so no check got a page to look at, and what did not match "
+    assert result.reasons[-1] == (f"turned away: every answer was {words}, so no check got a page to look at, and what did not match "
                                   "is not shown absent")
     assert len(result.reasons) == 1 + unanswered and sealed.body(result.record)["status"] == "failed"
     assert (result.nuclei_matches is not None) is matched
 
 
-# A firewall nuclei knows by name leaves no status code at all (scan.py answers), so silence on every template is a failure of its own.
 @needs_opa
-@pytest.mark.parametrize(("change", "one_page", "status", "words"), [
-    ({name: None for name in parse.NUCLEI_TEMPLATES["detect"]}, False, "failed", "inconclusive: every check got an answer and nuclei names the status of none"),
-    ({"knight-agent-n8n": None}, False, "done", "not whole: what the target answered to 1 of 7 templates is not known"),
-    ({}, True, "done", "not whole: every address but the front page got one and the same reply"),
-    ({"knight-agent-n8n": {"200": 1, "403": 1}}, False, "done", None),
-], ids=["no-code-known", "one-not-known", "one-page", "one-refusal-among-answers"])
-def test_a_nuclei_call_says_what_its_answers_leave_open(verified, home, docker, change, one_page, status, words):
-    docker.stdout = nuclei_prints(said={**dict.fromkeys(parse.NUCLEI_TEMPLATES["detect"], {"404": 2}), **change}, one_page=one_page)
+@pytest.mark.parametrize(("said", "words"), [
+    ({"codes": None}, "not whole: what the target answered is not known"), ({"firewall": True}, "not whole: nuclei guesses that a firewall gave some of the replies"),
+    ({"one_page": True}, "not whole: every address but the front page got one and the same reply"), ({"codes": {"200": 1, "403": 4999}}, None),
+], ids=["no-code-known", "firewall", "one-page", "one-answer-among-refusals"])
+def test_a_nuclei_call_says_what_its_answers_leave_open(verified, home, docker, said, words):
+    docker.stdout = nuclei_prints(**said)
     result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
-    assert result.status == status and result.failure_class == (failure.TOOL if status == "failed" else None), result.reasons
+    assert result.status == "done" and result.failure_class is None, result.reasons
     assert [r.startswith(words) for r in result.reasons] == [True] if words else result.reasons == []
     assert (result.nuclei_matches is None) is (words is not None)
+
+
+@needs_opa
+def test_a_nuclei_call_with_one_reply_nobody_can_read_still_says_how_many_the_target_refused(verified, home, docker):
+    docker.stdout = nuclei_prints(codes={"403": 4000, "404": 499}).replace(b'"404":499}', b'"404":499},"unnamed":1')
+    result = run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
+    assert result.status == "done" and result.reasons == [
+        "not whole: what the target answered to at least 1 of the requests is not known, and what did not match is not shown absent"]
+    said = sealed.body(result.record)
+    assert result.nuclei_matches is None and said.get("nuclei_matches") is None
+    assert said["nuclei_requests"]["answers"] == {"403": 4000, "404": 499} and said["nuclei_requests"]["unnamed"] == 1
 
 
 # The run record keeps how much of what nmap asked got an answer. Each test failed before.

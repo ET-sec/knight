@@ -43,7 +43,7 @@ import test_run_workflow as flows
 import test_stealth_route as crawling
 from opabin import needs_opa
 from test_run import home  # noqa: F401 (a fixture)
-from knight import (accounts, approval, artifacts, audit, confine, daemons, findings, modelpipe, parsers, paths, relaycall, run, scope, tools,
+from knight import (accounts, approval, artifacts, audit, confine, daemons, findings, modelpipe, nuclei_list, parsers, paths, relaycall, run, scope, tools,
                     toolkey, vmstamp)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -264,6 +264,18 @@ def definition(w: World) -> None:
     run_lab._api_member(w.home)
 
 
+def nuclei_attacks(prof: str, codes: dict[str, int]) -> Job:
+    """A call of one of nuclei's attack sets, answered with one match of the set's first template, as nuclei prints it: the pair it
+    tried stands under `meta`, which no record keeps."""
+    held = nuclei_list.sets()[prof]
+    ident, said = next(iter(held.items()))
+    line = json.loads((run_lab.NUCLEI_FIXTURES / "detect-grafana.jsonl").read_bytes().splitlines()[0])
+    line |= {"template-id": ident, "meta": {"username": "admin", "password": "admin"},
+             "info": {"name": ident, "severity": said.severity, "classification": {"cve-id": list(said.cve) or None, "cwe-id": list(said.cwe) or None}}}
+    printed = run_lab.nuclei_prints(json.dumps(line).encode() + b"\n", asked=sum(codes.values()), codes=codes, picked=len(held), reached=len(held))
+    return Job(run_lab.NUCLEI_DETECT | {"profile": prof}, lambda w, r: printed, signed=True)
+
+
 # The recorded directory data the reader is handed, kept in the inputs folder under its hash.
 DIRECTORY_DATA = directories.directory()
 DIRECTORY_PIN = hashlib.sha256(DIRECTORY_DATA).hexdigest()
@@ -289,6 +301,9 @@ ROWS = {
                                       "inputs": {"goal": "computer_admin", "data": DIRECTORY_PIN}},
                                      lambda w, r: directories.out(directories.GOOD_PATH, directories.GOOD_END), before=directory_first),
     "infra/nuclei.detect": Job(run_lab.NUCLEI_DETECT, lambda w, r: run_lab.nuclei_prints((run_lab.NUCLEI_FIXTURES / "detect-grafana.jsonl").read_bytes())),
+    "infra/nuclei.default-logins": nuclei_attacks("default-logins", {"200": 1, "401": 48}),
+    "infra/nuclei.file-read": nuclei_attacks("file-read", {"200": 1, "404": 1585}),
+    "infra/nuclei.kev-verify": nuclei_attacks("kev-verify", {"200": 1, "404": 1299}),
     "mcp/mcp-call.call": Job(run_lab.CALL, lambda w, r: (run_lab.MCP_CALL_FIXTURES / "call-ok.json").read_bytes(), MCP_SCOPE, signed=True),
     "mcp/mcp-call.call_token": Job(run_lab._token_call(), lambda w, r: (run_lab.MCP_CALL_FIXTURES / "call-token-ok.json").read_bytes(), MCP_SCOPE,
                                    token_for("mcp-call"), signed=True),
@@ -360,8 +375,6 @@ PROVEN = {
     "identity/jwt_tool.live": ("test_run.py", "test_live_needs_a_signature_unless_scope_names_credential_use"),
     "identity/jwt_tool.offline": ("test_run.py", "test_an_offline_call_runs_with_no_network_and_its_record_says_the_algorithm_and_found_alone"),
     "identity/oidcflow.flow": ("test_run.py", "test_a_sign_in_walk_through_the_real_gate_wants_its_own_signature_and_a_staging_target"),
-    "infra/nuclei.default-logins": ("test_run.py", "test_nuclei_default_logins_runs_on_a_signed_approval_for_its_own_call_and_no_other"),
-    "infra/nuclei.kev-verify": ("test_run.py", "test_a_signed_kev_verify_call_keeps_its_own_sets_match"),
 }
 # The two readers of a GitHub organization: no call of theirs goes out before a signer for its token stands (run.CLOUD_SIGNER_STANDS),
 # which this test shows, so none has run to done through the real gate.

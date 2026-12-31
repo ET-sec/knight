@@ -337,10 +337,11 @@ catalog:
       profiles:
         detect: scan
         default-logins: exploit
+        file-read: exploit
         kev-verify: exploit
       profile_never_auto:
         default-logins: [credential_use]
-      single_port: [detect, default-logins, kev-verify]
+      single_port: [detect, default-logins, file-read, kev-verify]
       last_reviewed: 2026-10-13
     metasploit:
       lanes: [infra]

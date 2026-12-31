@@ -1,5 +1,5 @@
 # The answer key for the bundled lab's infra profile (`knight lab up --infra`): the infra
-# lane's three targets (lab/infra/README.md), what each of nuclei's three sets and Metasploit's check should find on
+# lane's three targets (lab/infra/README.md), what each of nuclei's four sets and Metasploit's check should find on
 # each, and the verdict the Joust should give each step when the lab's Falco watches. Version 1. A closed field set,
 # every value but the threshold tied by a test (tests/test_lab.py test_the_infra_answer_key_rows_match_their_one_source)
 # to the one place it comes from: hosts and ports from INFRA_SERVICES in src/knight/lab.py and the aliases in
@@ -11,7 +11,8 @@
 #
 # `none` is a set's control: grafana-kev keeps no default login, and the login Grafana is 8.2.7, the fix for
 # CVE-2021-43798 (Common Vulnerabilities and Exposures), so default-logins finds nothing on the first and kev-verify
-# nothing on the second (measured on a Linux development machine, 2026-12-16, with the accepted nuclei image). A control's step still connects to the service, so its verdict is the
+# nothing on the second (measured on a Linux development machine, 2026-12-16, with the accepted nuclei image). file-read holds kev-verify's template and is expected
+# to find what it finds; no run has shown it yet. A control's step still connects to the service, so its verdict is the
 # rule's, as any other step's. The Metasploit row is the module's check alone, which completes the Erlang
 # handshake with the former default cookie and sends no command; containers/metasploit/allowlist.yaml names it, and Knight does not run it yet.
 #
@@ -51,6 +52,11 @@ nuclei:
     template: none
     verdict: alerted
   - service: grafana-kev
+    set: file-read
+    template: CVE-2021-43798
+    severity: high
+    verdict: alerted
+  - service: grafana-kev
     set: kev-verify
     template: CVE-2021-43798
     severity: high
@@ -64,6 +70,10 @@ nuclei:
     set: default-logins
     template: grafana-default-login
     severity: high
+    verdict: alerted
+  - service: grafana-login
+    set: file-read
+    template: none
     verdict: alerted
   - service: grafana-login
     set: kev-verify

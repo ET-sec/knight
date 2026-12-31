@@ -9,9 +9,8 @@
 # The image is Knight's build of nuclei v3.11.1 from source (containers/nuclei/), its entrypoint the wrapper containers/nuclei/scan.py. The
 # harness fills only the {slots} below, each as a whole argument: {resolved_ip} is the address the harness resolved and
 # the gate approved, {target} the call's target, which an https call sends as its TLS server name, and {inputs.port}
-# the one port the call names, which the egress guard opens and nothing else. scan.py takes these seven flags alone,
-# checks each value, and runs one fixed nuclei command for each template of the set, so nothing is fetched at run
-# time; the template's plugin wordlist is in the set's folder, which scan.py makes nuclei's templates directory (-ud).
+# the one port the call names, which the egress guard opens and nothing else. The ten flags, the pick and the early end are
+# as nuclei.detect.yaml says. Nothing is fetched at run time; the template's plugin wordlist is in the image.
 #
 # --set is this profile's own catalog profile, and profile.py holds every nuclei profile to that (NUCLEI_SETS).
 # --timeout is the seconds nuclei waits on one request.
@@ -31,12 +30,14 @@ egress_port: port
 inputs:
   scheme: {type: enum, values: [http, https], default: http}
   port: {type: port}
+  # The set's one template calls itself high, so every word here picks it. critical would pick none, and is no value.
+  checks: {type: enum, values: [all, low, medium, high], default: all}
 argv_by_profile:
-  http: [nuclei, --set, kev-verify, --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, http, --rate, "{limits.requests_per_second_per_target}", --timeout, "10"]
-  https: [nuclei, --set, kev-verify, --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, https, --rate, "{limits.requests_per_second_per_target}", --timeout, "10"]
+  http: [nuclei, --set, kev-verify, --checks, "{inputs.checks}", --sum, "{nuclei.list}", --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, http, --rate, "{limits.requests_per_second_per_target}", --timeout, "10", --wall, "{timeout_seconds}"]
+  https: [nuclei, --set, kev-verify, --checks, "{inputs.checks}", --sum, "{nuclei.list}", --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, https, --rate, "{limits.requests_per_second_per_target}", --timeout, "10", --wall, "{timeout_seconds}"]
 # scan.py writes the bracketed address of a family 6 call into the URL itself, so family 6 adds no argument.
 family_args: {"6": []}
-# nuclei flags no call may reach, as in nuclei.detect.yaml: scan.py refuses every argument but its seven flags.
+# nuclei flags no call may reach, as in nuclei.detect.yaml: scan.py refuses every argument but its ten flags.
 forbidden_flags: [-dast, -fuzz, -code, -headless, -file, -ai, -ut, -update-templates, -up, -update, -config, -o, -output, -lfa, -allow-local-file-access, -t, -templates, -w, -workflows, -u, -l, -list, -H, -header, -var, -ev, -env-vars, -sf, -secret-file, -ud, -update-template-dir, -iserver, -interactsh-server, -itoken, -interactsh-token, -proxy, -r, -resolvers, -sr, -system-resolvers, -sip, -source-ip, -dashboard, -pd, -cloud-upload, -tc, -template-condition]
 capabilities: []
 # The image runs under sandbox/seccomp/nuclei.json, Docker's default with the five calls that read, write or measure another
@@ -46,7 +47,10 @@ seccomp: nuclei
 # On a Grafana without the flaw the template sends all 1300 requests, one second apart at the lowest rate a scope can
 # set, so the call has 1800 seconds; at 600 it would end failed at any rate under 3 a second.
 timeout_seconds: 1800
-memory: 512m
+memory: 2g
+# Room for the picked templates, some 20 MB, and for the replies of one template at a time, which scan.py has nuclei store to
+# count their statuses and tell a filter's one page: nine replies of 2 MB at most, and five times that when they are binary.
+tmp_mb: 256
 pids: 128
 evidence: [stdout_jsonl]
 # nuclei's JSON lines as scan.py prints them, read by nuclei_jsonl_v1 into the nuclei_matches field: each match's

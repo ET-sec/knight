@@ -1,19 +1,23 @@
 # infra lane
 
-Status: nuclei's three profiles built (roadmap milestone M6): `knight run` runs a `detect`, `default-logins` or `kev-verify` call the gate allows, with the reviewed template sets the image carries; `nuclei_jsonl_v1` files each call's matches in its run record apart from assets, and each template that matched at an origin is a finding of the infra lane, which `knight verify` judges on three fresh calls of the same set; the advisor proposes none of them. The lab's infra profile holds three deliberately vulnerable targets for the sets and for Metasploit's check ([lab/infra/README.md](../../lab/infra/README.md)), and Knight's detect templates report only a reply of their own product, but for `knight-agent-mcp-endpoint`, which reports an OAuth protected resource, and an MCP server is one kind of those; no call has run a set of the image that carries them against the lab, and no lab service has answered one yet. What each sends to a target is in [SAFETY.md](../SAFETY.md). nuclei and Metasploit have `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads, each with catalog profiles that set its class. Metasploit's profiles and its parser below are design and do not run yet, and so is each typed action below; nuclei's parsed fields are the record its parser writes.
+**Knight runs four jobs in this lane, all nuclei's.** `detect` is some 4,300 checks that only look. They find open panels, wrong settings, files left open, products and versions, and those known holes that a plain read can show. The job signs in nowhere, changes nothing and runs no command. `default-logins` tries makers' default passwords, and `file-read` reads a harmless system file as proof of a hole; `kev-verify` is one check of `file-read` alone. Each call of these three needs a signature of its own. A check that matched is a finding, which `knight verify` looks at again with three fresh calls and the report prints. They are tested with a stand-in for nuclei; no service of the practice lab has answered the whole list yet ([lab/infra/README.md](../../lab/infra/README.md) says which services wait for them). What each sends to a target is in [SAFETY.md](../SAFETY.md). The rest of the lane does not run, and this page says what to mind when you use those tools yourself.
 
 The lane is meant for known weaknesses in network services: old versions with a published hole, default passwords, admin pages left open.
 
 | Tool | What it is for | Risk class | Does it run? |
 |------|----------------|------------|--------------|
-| [nuclei](https://github.com/projectdiscovery/nuclei) | Tests a service against a library of known problems, thousands of them; Knight runs seven of its checks | `detect` is scan; `default-logins` and `kev-verify` are exploit | `detect` runs, and recognizes seven services. All three have a profile and a reviewed template set, so `knight run` runs a call the gate allows. No call has run against the lab yet |
+| [nuclei](https://github.com/projectdiscovery/nuclei) | Tests a service against a library of known problems, some 14,000 of them; Knight runs some 4,300 that only look | `detect` is scan; `default-logins`, `file-read` and `kev-verify` are exploit | `detect` runs, and the three others on a signed approval |
 | [Metasploit Framework](https://github.com/rapid7/metasploit-framework) | Checks whether a known exploit would work | `check` is exploit | No: Knight has no profile for it |
 
 Both are in the catalog, so the policy gate knows their risk class. A profile is the file that fixes a tool's image and its exact command. Without one there is nothing to run. [The roadmap](../roadmap.md) has the rest in milestone M6.
 
 ## nuclei `detect`
 
-**What it asks.** Up to 14 GET requests to one address and one port: Grafana's two login pages, and one or two pages of each of Flowise, Langflow, n8n, Ollama, the MCP Inspector and a Model Context Protocol (MCP) endpoint. Each request comes from a template that a person has read and that stands in [containers/nuclei/templates/](../../containers/nuclei/README.md). nuclei's own library of templates is not in the image, and nuclei fetches nothing: no update, no new template, no call to a public server. Every request carries the name `knight-nuclei (authorized security test)`, so whoever watches the service can tell the test from an attack.
+**What it asks.** Up to some 5,600 requests, one after another, to one address and one port. Each check is a template, a small text file that says what to ask and what to look for. The image's build takes them from the makers' release, and Knight's screen, a program that reads each template before the image is built, lets in only those whose every request is a plain read. [The list](../../containers/nuclei/templates.lock) names each one by the SHA-256 of its bytes. No person has read them all. nuclei fetches nothing at run time: no update, no new template, no call to a public server. Every request carries the name `knight-nuclei (authorized security test)`, so whoever watches the service can tell the test from an attack.
+
+**Which checks run.** The input `checks` says how severe a check must call itself: `all`, the default, or `low`, `medium`, `high` or `critical`, that word and up. Knight works the list out before the policy gate is asked and puts its hash on the command line. The image works it out again and refuses a call whose hash is another, so what was approved is what runs.
+
+**How fast it asks.** One request at a time, evenly spread, two a second fewer than the signed scope's rate, or half of a rate under four: after a slow answer nuclei sends two at once, and so the signed rate still holds. Below three a second one second can hold one request too many. Some checks follow a redirect, on the same host and port alone, whatever their makers wrote. Those run apart and slower, so that the redirects count too. A request and its redirects still go out one right behind the other, so below some ten requests a second one second can hold more than the rate, and the average holds. All of it takes a few minutes at 50 a second, about an hour at five, some three hours at two, and more than five hours at one.
 
 **How Knight runs it.** `knight tools install` builds nuclei 3.11.1 from its makers' Go source, each module held by its hash. The profile is [profiles/infra/nuclei.detect.yaml](../../profiles/infra/nuclei.detect.yaml): class `scan`, one port, the scope's rate, and no approval of its own inside a signed scope.
 
@@ -21,16 +25,33 @@ Both are in the catalog, so the policy gate knows their risk class. A profile is
 echo '{"engagement": "lab-001", "run_id": "n1", "lane": "infra", "tool": "nuclei", "profile": "detect", "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000}}' > nuclei.json
 ```
 
-**What it records.** The run record's `nuclei_matches`, by the parser `nuclei_jsonl_v1`: for each match the template's id, its severity and its CVE and CWE ids as the template says them, and two hashes. No address, no page and no text of the target is kept there. `nuclei_requests` counts the requests sent and those with no answer, with `one_page` when every address but the front page got the same reply. One record with no template holds, under `answers`, how many replies of each status code each template drew.
+**What it records.** The run record's `nuclei_matches`, by the parser `nuclei_jsonl_v1`: for each match the template's id, the name of its matcher when the list knows it, its severity and its CVE and CWE ids as the template says them, and two hashes. No address, no page and no text of the target is kept there. `nuclei_requests` says how many requests nuclei asked and lost, how many went out with the redirects among them (`sent`), how many checks were picked and reached, and why the run stopped when it stopped early. Its `answers` says how many answers bore each status code, so a run that was cut short still tells how many requests the target refused, and `unnamed` how many bore none. When every answer bore one and the run was whole or matched something, one record with no template holds the same counts, under `answers`.
 
 **When it says less than it seems.**
 - Some requests got no answer: the call is done and not whole, and says how many.
-- None got an answer, or fewer were sent than the set holds: the call fails as inconclusive. It never reads as "nothing found".
+- The target stops answering: after 20 requests in a row with no answer Knight ends the run. It keeps every match, the call is done and not whole, and it says after how many checks it stopped. The stored output names each check that never ran. A call out of time does the same.
+- None got an answer: the call fails as inconclusive. It never reads as "nothing found".
 - Every answer was a refusal (401, 403, 407 or 429) or a server's error: the call fails as turned away, with the numbers it got. A filter, a rate limit or a sign-in page in front does that, and so does a service that is down.
-- Every check got an answer and nuclei names the status of none: the call fails as inconclusive. nuclei does that when it takes the replies for a firewall's.
-- The answers to some templates are not known, or every address but the front page got one and the same reply: the call is done and not whole, and says which.
-- A filter that gives its own page with a 200 and the front page alike still looks like a service that has none of the seven.
+- nuclei guesses that a firewall gave a reply, which can be wrong, or every address but the front page got one and the same reply: the call is done and not whole, and says which.
+- A filter that gives its own page with a 200 and the front page alike still looks like a service that has none of what the checks look for.
+- A match says that nuclei's check matched. It proves nothing, and the product named is what the target says of itself.
 - Over https nuclei checks no certificate. A match then says what answered at the approved address and port, and does not prove whose server it is.
+- A service on port 80 that sends every visitor on to https gets few checks: the redirect leaves the approved port, and the guard drops it. Run the job on 443.
+
+## nuclei `default-logins`, `file-read` and `kev-verify`
+
+All three are attacks, class `exploit`. No autonomy level, no standing approval and no `allow_never_auto` entry covers them: a call runs only on a signed approval, its own or its plan's. The approval binds the sum of the picked templates, so it covers one written list. The command, the pace, the early end and what is recorded are as for `detect`, and so is the input `checks`.
+
+**`default-logins`** holds 25 checks, 49 requests in all. Each sends the user names and passwords a product ships with to that product's sign-in page, 16 pairs at most.
+- **What it can do to a target.** A pair that works opens a session, and the service may log it or tell its owner. A wrong one counts as a failed sign-in: a service that locks an account after a few can lock it, `admin` above all. Ask the owner first, and do not run it twice in a row: nothing in Knight holds it to one run, and a second signed call sends the same pairs again.
+- A 401 says that a pair does not work, so here it is an answer and no refusal.
+- The matched pair is in the stored output, inside the curl command nuclei prints. The record keeps its hash alone, and with so few public pairs the hash tells a reader which one it was.
+
+**`file-read`** holds 255 checks, 1,586 requests in all, 1,300 of them from one check that tries a list of plugin names. Each asks for `/etc/passwd` or `win.ini` through a known hole and looks for that file's own words.
+- **What it can do to a target.** It reads, and changes nothing. A weak server hands out the file: account names, no passwords. A shield in front may see the address and block the tester.
+- No line of the file leaves the container.
+
+**`kev-verify`** is one check of `file-read` alone, the one for CVE-2021-43798 in Grafana, up to 1,300 requests. Pick it when that hole is the question, and `file-read` for all of them. Both find the same finding.
 
 **What is not there yet.** No call has run a set against the lab. A match is a finding of the infra lane, which `knight verify` judges on three fresh calls and the report prints from `knight.report/19` on. The advisor never proposes the job.
 
@@ -38,7 +59,7 @@ echo '{"engagement": "lab-001", "run_id": "n1", "lane": "infra", "tool": "nuclei
 
 The [scout lane](scout.md) finds open ports and asks each service for its name and version. A version in a banner is what the service says about itself. Linux distributions mend holes without changing that number, so an old version is a reason to look and no proof.
 
-Your report has a section for what was not tested. A run with Knight alone did not test for known holes in network services, nuclei's `detect` included, since it names a product and proves no hole. Write that there, or test them yourself.
+Your report has a section for what was not tested. A run with Knight alone tested for few known holes in network services: nuclei's `detect` holds only those that a plain read can show and that hand out no secret as far as its author's words, its matcher, its address or a person's look tell, and `file-read` those that hand out a system file. Write that there, or test them yourself.
 
 **Why this one.** It has the largest free, community-maintained check library, its templates are readable YAML, and each result includes a reproduction command, a curl command, which a match's record keeps by hash alone (none for a raw request's match, which nuclei writes none for). Greenbone OpenVAS (GNU General Public License v2 for the scanner) is the main free alternative [6]; it is heavier to run and better suited to authenticated host checks than to Hypertext Transfer Protocol (HTTP) services.
 
@@ -50,20 +71,21 @@ Your report has a section for what was not tested. A run with Knight alone did n
 
 | Profile | Class | What it runs |
 |---------|-------|--------------|
-| `detect` | scan | Detection templates only: the reviewed set holds Knight's six templates for the agent platforms and Grafana's detect template, each sending GET requests alone; no Common Vulnerabilities and Exposures (CVE), default-login or fuzzing templates |
+| `detect` | scan | Some 4,300 templates that only look, Knight's six for the agent platforms among them, each sending plain reads alone; those for a Common Vulnerabilities and Exposures (CVE) entry only where a plain read shows the hole, and no default-login or fuzzing template |
 | `default-logins` | exploit | Logs in with default credentials, which is T1078 Valid Accounts and can lock accounts |
-| `kev-verify` | exploit | Templates for Known Exploited Vulnerabilities (KEV) entries that confirm a flaw by using it, which is exploitation (T1190): the reviewed set holds one, CVE-2021-43798's, which reads a fixed file through Grafana's plugin path, changes nothing and needs no out-of-band callback |
+| `file-read` | exploit | Reads a harmless system file through a known hole, which is exploitation (T1190): 255 templates, CVE-2021-43798's for Grafana among them, that change nothing and need no out-of-band callback |
+| `kev-verify` | exploit | The one template of `file-read` for CVE-2021-43798, which Known Exploited Vulnerabilities (KEV) lists |
 
-The two exploit-class profiles need a signed approval for the exact call or a batch approval over a plan. Nothing else runs them: no standing approval, autonomy level or `allow_never_auto` entry, since `default-logins` signs in and `kev-verify` reads a file of the target's server (`nuclei_exploit` in `policy/gate.rego`). The catalog tags `default-logins` with the never-auto effect `credential_use` too.
+The three exploit-class profiles need a signed approval for the exact call or a batch approval over a plan. Nothing else runs them: no standing approval, autonomy level or `allow_never_auto` entry, since `default-logins` signs in and `file-read` and `kev-verify` read a file of the target's server (`nuclei_exploit` in `policy/gate.rego`). The catalog tags `default-logins` with the never-auto effect `credential_use` too.
 
 **Typed action and parsed fields.**
 
 ```yaml
 action: nuclei.scan
 in:
-  profile: kev-verify             # catalog profile: detect (scan), default-logins or kev-verify (exploit)
+  profile: file-read              # catalog profile: detect (scan), default-logins, file-read or kev-verify (exploit)
   target_ref: asset#12            # an in-scope service from the inventory
-  template_set: cves_high_kev     # enum mapped to a pinned template release and a tag filter; must fit the profile
+  checks: high                    # how severe a template of the set must call itself, that word and up; all by default
 out:                              # one record per match, as nuclei_jsonl_v1 writes it in nuclei_matches, then one summary
   template: CVE-2021-43798        # a template id of the call's own set; a match of any other fails the call
   severity: high                  # the severity and ids its template says; a line saying others is refused
@@ -72,7 +94,7 @@ out:                              # one record per match, as nuclei_jsonl_v1 wri
   matched_sha256: 5a7f...         # the URL matched at, by hash: no URL reaches the record
   command_sha256: null            # the curl command, by hash; null for a raw request's match, which has none
   basis: {record: derived}        # a matcher hit; the verifier must still reproduce it
-  answers: null                   # on the summary, which names no template: the status codes nuclei's own requests drew, by template
+  answers: null                   # on the summary, which names no template: how many answers bore each status code
 ```
 
 ### Metasploit Framework
@@ -178,7 +200,7 @@ test_core_impact_class_is_exploit if data.catalog.tools["core-impact"].class == 
 - **Template supply chain.** CVE-2024-43405 let a crafted template bypass nuclei's signature check and run code through code-protocol templates; it was fixed in 3.3.2 [17][18]. Knight pins nuclei and the template release by hash, denies code, headless and file protocol templates, and never updates templates during a run.
 - **Out-of-band callbacks.** Some templates confirm blind bugs through a callback server. The wrapper runs nuclei with `-ni`, which starts no callback client, and the image's build refuses a template that names a callback address, so target data never reaches a callback service.
 - **Rate limits.** nuclei defaults to 150 requests per second [5]. The profile replaces that with the scope's per-target limit.
-- **A target that goes quiet.** nuclei on its own drops a host after 30 errors in a row, or after one refused connection, and says nothing, so a silent target would read as a clean one. The wrapper turns that off (`-nmhe`) and counts nuclei's own logs of requests (`-tlog`), one for each template, since nuclei runs once per template of the set, a second apart. When every request was answered, the call counts as whole on that score. When some got no answer, it ends done and not whole: its record holds the counts, section 7 of the report names the target as not fully tested with how many of its checks got no answer, and nothing reads it as clean. A block is an answer to that count, so section 7 also names a target that answered every request of a call but met one of a template that found nothing with a block, a redirect, an error or any status but a 2xx, 404, 405 or 410, counts the refusals and failures by status, and says "not tested behind the block" only when every request of those templates drew one. A 401 to `default-logins` is told apart: it is what a server that does not hold the default password answers, and the line says so, and that the status alone does not tell it from a block. One refused request is enough for the line, since it may be the one that would have matched. Such a call stays done and whole, unless every answer that is known is a refusal or a server's error: then it fails as turned away. A 401 to `default-logins` does not count as a refusal there. And a filter need not refuse: when every address `detect` asks for but the front page gets one and the same reply, a 2xx or a redirect that is not the front page's, the call is done and not whole, and section 7 says so, and that an application that draws its pages in the browser, or a site that sends every address to a sign-in, may do the same; it never calls that a block. The cost: a real Grafana answers 401 on some of the detect set's paths, so an ordinary target that asks for a sign-in gets that line too. The call fails, with a reason that opens with "inconclusive", when no request was answered, when fewer were sent than the set holds, or when the log could not be read. No percentage decides between these outcomes, and each keeps a match it made. The cost: a silent target is sent the whole set, at most 1300 requests for `kev-verify`, 14 for `detect` and 2 for `default-logins`, the same as one that answers, at the scope's rate.
+- **A target that goes quiet.** nuclei on its own drops a host after 30 errors in a row, or after one refused connection, and says nothing, so a silent target would read as a clean one. The wrapper turns that off (`-nmhe`) and counts nuclei's own log of requests (`-tlog`) and the replies nuclei stores. After 20 requests in a row with no answer it ends the run and keeps every match. When some requests got no answer, or some checks never ran, the call ends done and not whole: its record holds the counts, section 7 of the report names the target as not fully tested, and nothing reads it as clean. A block is an answer to that count, so section 7 also names a target that gave any status but a 2xx, 404, 405 or 410 and counts the refusals and failures by status. The statuses of a run are counted together, so the line cannot say which check met a refusal, and one refused request is enough for it, since it may be the one that would have matched. A 401 to `default-logins` is told apart: it is what a server that does not hold the default password answers, and the status alone does not tell that from a block. When every answer is a refusal or a server's error, the call fails as turned away. And a filter need not refuse: when every address but the front page gets one and the same reply, a 2xx or a redirect that is not the front page's, the call is done and not whole, and section 7 says so. An application that draws its pages in the browser, or a site that sends every address to a sign-in, may do the same, so the line never calls that a block. The cost: an ordinary site that redirects one address or asks for a sign-in on another gets the line too. The call fails, with a reason that opens with "inconclusive", when no request was answered, when more ran than its list holds, or when the log could not be read. No percentage decides between these outcomes, and each keeps a match it made.
 - **RPC exposure.** `msfrpcd` listens on a network port with credentials [8]. It binds to loopback inside the lane container, its password is a per-run vault handle, and no other lane can reach it.
 - **Hostile output.** Matched responses and extracted values are target data. nuclei writes no response into a line (`-or`), the wrapper takes out every extracted value but a version number and counts it (`knight-withheld`), so no key or token a template read reaches the stored output, the parser drops extracted values unread, and a match's record keeps the URL matched at and the curl command by hash alone, beside its template's id, severity and CVE and CWE ids, which it holds to what the template says. Each match becomes a finding, which `knight verify` judges.
 

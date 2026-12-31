@@ -117,7 +117,7 @@ def test_an_analyze_profile_may_name_no_attack_ids_and_one_that_names_some_is_he
 def test_the_shipped_profiles_pass():
     mod = load()
     assert errors_of(mod) == []
-    # Sixty-four profiles, each held to the rule: none is skipped for a shape the checker does not read. The ai and
+    # Sixty-five profiles, each held to the rule: none is skipped for a shape the checker does not read. The ai and
     # mcp lanes' sixteen (garak's fixed-probes and harmful-content, Snyk Agent Scan, mcp-fuzz's authorization,
     # definitions, protocol, audience and origin, mcp-call's call and call_token, canary-plant's plant and remove, and
     # PyRIT's red_teaming, crescendo, pair and suggest) name ATLAS ids under atlas, which the checker reads as well.
@@ -131,8 +131,8 @@ def test_the_shipped_profiles_pass():
     # invoke-atomic's run is the emulate lane's, and names T1082, the technique of the
     # one test its image held then. caldera-import's import is the emulate lane's analyze
     # profile, which reads what was already run, tries no technique and names no id, as the rule lets an analyze profile.
-    # nuclei's three are the infra lane's: detect names T1595.002, default-logins
-    # T1078.001 and kev-verify T1190. jwt_tool's live is the identity lane's, and its offline
+    # nuclei's four are the infra lane's: detect names T1595.002, default-logins
+    # T1078.001, file-read and kev-verify T1190. jwt_tool's live is the identity lane's, and its offline
     # profile names T1110.002. The capture lane's two profiles, tshark's capture
     # and Zeek's parse of the recording, name T1040, network sniffing, and
     # the browser API map profile, the disguised crawl, the signed-in workflow map and its variant name the crawl's technique, the last two

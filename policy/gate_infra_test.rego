@@ -7,7 +7,7 @@ import data.knight.gate_test as g
 
 # nuclei's three profiles have their files and its grandfathered key is off (decision 1
 # of the pull request's plan). Its catalog entry is the gate's whole input about it: detect is scan class and runs with
-# no approval; default-logins and kev-verify are exploit class and run only on a signed approval of their own or a signed
+# no approval; default-logins, file-read and kev-verify are exploit class and run only on a signed approval of their own or a signed
 # plan batch, whatever the scope's autonomy level, standing entries and allow_never_auto say (signed_only), and
 # default-logins carries the never-auto effect credential_use too. Each profile reaches the one port its call names. Each
 # refusal test also holds that the same call is allowed before the one change it makes.
@@ -28,9 +28,9 @@ test_the_catalog_classes_nuclei_by_profile_and_names_credential_use_for_default_
 	entry := data.catalog.tools.nuclei
 	entry.lanes == ["infra"]
 	entry.status == "current"
-	entry.profiles == {"detect": "scan", "default-logins": "exploit", "kev-verify": "exploit"}
+	entry.profiles == {"detect": "scan", "default-logins": "exploit", "file-read": "exploit", "kev-verify": "exploit"}
 	entry.profile_never_auto == {"default-logins": ["credential_use"]}
-	entry.single_port == ["detect", "default-logins", "kev-verify"]
+	entry.single_port == ["detect", "default-logins", "file-read", "kev-verify"]
 	not "grandfathered" in object.keys(entry)
 }
 
@@ -50,7 +50,7 @@ test_only_the_infra_lane_may_run_nuclei if {
 	}
 }
 
-test_nuclei_refuses_a_profile_other_than_its_three if {
+test_nuclei_refuses_a_profile_other_than_its_own if {
 	g.allowed(detect)
 	every name in ["dast", "fuzz", "headless", "code", "DETECT", "kev"] {
 		other := object.union(detect, {"profile": name})
@@ -60,7 +60,7 @@ test_nuclei_refuses_a_profile_other_than_its_three if {
 }
 
 test_each_nuclei_profile_reaches_one_port if {
-	every name in ["detect", "default-logins", "kev-verify"] {
+	every name in ["detect", "default-logins", "file-read", "kev-verify"] {
 		call := object.union(signed(name), {"profile": name})
 		g.allowed(call)
 		bare := object.remove(call, ["egress_port"])
@@ -69,10 +69,10 @@ test_each_nuclei_profile_reaches_one_port if {
 	}
 }
 
-test_kev_verify_needs_a_signed_approval_at_level_ask if {
-	g.allowed(signed("kev-verify"))
-	not g.allowed(exploit("kev-verify"))
-	needs_approval in g.reasons(exploit("kev-verify"))
+test_file_read_needs_a_signed_approval_at_level_ask if {
+	g.allowed(signed("file-read"))
+	not g.allowed(exploit("file-read"))
+	needs_approval in g.reasons(exploit("file-read"))
 }
 
 # Failed before: a planned call at level autonomous, and one a standing entry named, read a file
@@ -86,7 +86,7 @@ signed_alone(profile) := sprintf("nuclei/%s is exploit class work of nuclei, whi
 
 test_each_exploit_profile_of_nuclei_runs_only_on_its_own_signature_at_every_level if {
 	exploits := {p | some p, "exploit" in data.catalog.tools.nuclei.profiles}
-	exploits == {"default-logins", "kev-verify"}
+	exploits == {"default-logins", "file-read", "kev-verify"}
 	every profile in exploits {
 		every level in ["standing", "autonomous"] {
 			s := widest(level, profile)
@@ -217,7 +217,7 @@ test_no_level_and_no_standing_entry_lets_a_check_off_the_list_through if {
 }
 
 test_a_family_on_any_other_call_is_refused if {
-	every call in [g.recon, detect, signed("kev-verify")] {
+	every call in [g.recon, detect, signed("file-read")] {
 		g.allowed(call)
 		carried := object.union(call, {"module_family": "default_credential"})
 		not g.allowed(carried)

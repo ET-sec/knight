@@ -530,23 +530,18 @@ verification:
       refused: ["409"]
       uses: {path: /api/gift-cards/uses, member: uses}
   # The infra rows: what three fresh nuclei calls must show to reproduce an
-  # infra finding, judged by verify/infra.py. One row per template of the image's reviewed sets
-  # (parse.NUCLEI_TEMPLATE_IDS, in sorted order), each the same rule: each call names the template, with the
+  # infra finding, judged by verify/infra.py. One row per set of the image's list
+  # (verify/infra.py SETS), each the same rule for every template of the set: each call names the template, with the
   # finding's severity, which the parser already holds to the template's own word; a run is counted once
   # however many of its requests matched. Three of three is reproduced; none of three is a drop only for the
-  # detect set, and only when every request nuclei sent for the template got a plain answer in each run, from the address the
+  # detect set, and only when each run was whole and every request nuclei sent in it got a plain answer, from the address the
   # finding was last seen at; anything else is inconclusive. A verdict rests on nuclei's word (derived), never on a reply Knight read. The part is hashed on its own with the version, so it
   # moves no other lane's verdict hash; verify/web.py's list of parts names it.
   infra:
-    CVE-2021-43798: {same: [template, severity], calls: 3}
-    grafana-default-login: {same: [template, severity], calls: 3}
-    grafana-detect: {same: [template, severity], calls: 3}
-    knight-agent-flowise: {same: [template, severity], calls: 3}
-    knight-agent-langflow: {same: [template, severity], calls: 3}
-    knight-agent-mcp-endpoint: {same: [template, severity], calls: 3}
-    knight-agent-mcp-inspector: {same: [template, severity], calls: 3}
-    knight-agent-n8n: {same: [template, severity], calls: 3}
-    knight-agent-ollama: {same: [template, severity], calls: 3}
+    detect: {same: [template, severity], calls: 3}
+    default-logins: {same: [template, severity], calls: 3}
+    file-read: {same: [template, severity], calls: 3}
+    kev-verify: {same: [template, severity], calls: 3}
   # The cloud rows: what three fresh reads of an account must show to reproduce a cloud-audit
   # finding, judged by verify/cloud.py. One row for each setting of parse.CLOUD_SETTINGS, in its order, each the same rule and the
   # page and key it is read from: three reads that say the setting is bad, with the finding's severity, reproduce it; three

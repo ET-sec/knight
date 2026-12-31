@@ -875,6 +875,8 @@ github.com/projectdiscovery/n3iwf v0.0.0-20230523120440-b8cd232ff1f5 h1:L/e8z8yw
 github.com/projectdiscovery/n3iwf v0.0.0-20230523120440-b8cd232ff1f5/go.mod h1:pGW2ncnTxTxHtP9wzcIJAB+3/NMp6IiuQWd2NK7K+oc=
 github.com/projectdiscovery/networkpolicy v0.1.44 h1:+fnpYNQVH9mYZY7VrsTqdL4YJGVZSA8XLAlRHBMl5QE=
 github.com/projectdiscovery/networkpolicy v0.1.44/go.mod h1:q1KeQiHchXdElScEMWc5mShWNRNoJXI5koRnVaX6Qh8=
+github.com/projectdiscovery/nuclei-templates v10.5.0+incompatible h1:nDQBPCBgpbaOcsQJg/xxCmdyxleFieS1n8ER5zTLl5c=
+github.com/projectdiscovery/nuclei-templates v10.5.0+incompatible/go.mod h1:AEOZWVSv5bSxu+UIMnJaoLgPOvJ0A8FyQR0Xhn661Mo=
 github.com/projectdiscovery/nuclei/v3 v3.11.1 h1:cop8r6w/25ENRntcImyRSY5wFoVFI4xCIe8CHG33mm8=
 github.com/projectdiscovery/nuclei/v3 v3.11.1/go.mod h1:+P15VrU4M1xQLSelEU6Ugy+tb3JqHO2Q/FWoh+6MH/4=
 github.com/projectdiscovery/ratelimit v0.0.88 h1:AcurW9aLRzlEyPe9kSjnOpr3XzLMWTpiWAlW/w73ALU=

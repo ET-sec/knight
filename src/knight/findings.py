@@ -208,7 +208,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple, TYPE_CHECKING
 
-from knight import accountsource, loot, parse, profile, records, relaycall, schema
+from knight import accountsource, loot, nuclei_list, parse, profile, records, relaycall, schema
 from knight.output import terminal
 from knight.gate import repo_root
 from knight.profile import OBJECT_PATH as _OBJECT_PATH
@@ -4803,7 +4803,7 @@ def retired(f: Mapping[str, Any]) -> str | None:
     if f.get("lane") == CLOUD_LANE:
         return CLOUD_RETIRED if _cloud_gone(f) else None
     std = f.get("standards") or {}
-    gone = {"infra": lambda: std.get("template") in parse.NUCLEI_RETIRED, "identity": lambda: std.get("attack") in identity.RETIRED,
+    gone = {"infra": lambda: ((f.get("found_by") or {}).get("profile"), std.get("template")) in parse.NUCLEI_RETIRED, "identity": lambda: std.get("attack") in identity.RETIRED,
             "capture": lambda: capture.retired(std.get("tls_version"), std.get("cipher"))}
     lane = str(f.get("lane"))
     return f"{RETIRED[lane]}, {RETIRED_CLOSES}" if lane in gone and gone[lane]() else None
@@ -7966,17 +7966,17 @@ def _scout_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
     return report.mcp_replay_seqs(f, renderer)
 
 
-# --- the infra lane: what nuclei's reviewed templates matched --------------------------
+# --- the infra lane: what nuclei's templates matched --------------------------
 # The first of M6's four finding lanes, and the shape the others take: one tool, one record field, and fresh calls of the
 # same tool as the second look.
 INFRA_TOOL = "nuclei"
 INFRA_PARSER = "nuclei_jsonl_v1"
-# Every call whose matches are findings: each profile is a reviewed set of its own.
+# Every call whose matches are findings: each profile is a set of its own.
 INFRA_CALLS = tuple(("infra", INFRA_TOOL, profile) for profile in parse.NUCLEI_TEMPLATES)
 INFRA_REPRODUCE_FIELDS = ("lane", "tool", "profile", "run_id", "chain_seq", "evidence_sha256", "replays", "named", "criteria_sha256")
 # The title Knight writes for an infra finding, from the template id alone. It says what nuclei said and no more: the record
 # keeps no path and no reply, so the title names the origin and neither of them.
-INFRA_TITLE = "nuclei's reviewed template {template} matched at this origin"
+INFRA_TITLE = "nuclei's template {template} matched at this origin"
 INFRA_PATH = "/"
 
 
@@ -7995,11 +7995,11 @@ def candidate_infra(engagement: str, call: dict[str, Any], template: Any, source
     """One candidate infra finding from one template the nuclei call `call` matched.
 
     `source` is the chain entry that vouches for the call's record, and `origin` the scheme and port the record says the call
-    used. The finding holds the template's id and what the reviewed template itself says of a match, its severity and its CVE
+    used. The finding holds the template's id and what the template itself says of a match, its severity and its CVE
     and CWE ids (parse.NUCLEI_CLAIMS), and nothing the target wrote. The record's two hashes stay in the record: a hash over a
     few public passwords or paths tells a reader which of them matched."""
     if (call.get("lane"), call.get("tool"), call.get("profile")) not in INFRA_CALLS:
-        raise FindingError(f"an infra finding comes from nuclei's reviewed sets in the infra lane, not {call.get('lane')}/{call.get('tool')}/{call.get('profile')}")
+        raise FindingError(f"an infra finding comes from nuclei's sets in the infra lane, not {call.get('lane')}/{call.get('tool')}/{call.get('profile')}")
     if not isinstance(template, str) or template not in parse.NUCLEI_TEMPLATES[call["profile"]]:
         raise FindingError("a nuclei record names a template outside the set its call ran, so it makes no finding")
     severity, cve, cwe = parse.NUCLEI_CLAIMS[template]
@@ -8216,9 +8216,9 @@ def _infra_family(f: dict[str, Any]) -> int | None:
 
 def _infra_judge(f: dict[str, Any], bodies: list[dict[str, Any]]) -> infra.Verdict:
     """The infra judge on the match records of a group's finished calls, with whether each reached the address the newest source
-    of `f` did. A finished call that matched nothing and did not get every answer files no list (run.nuclei_filed): it is a run
-    that named nothing and shows no answer, not one that failed. A call that met one and the same reply at every address but the front page
-    (nuclei_requests.one_page) was answered by a filter, so what it did not name is not shown gone: its word that it was answered is left out."""
+    of `f` did, and whether each ran whole. A finished call that matched nothing and did not get every answer files no list
+    (run.nuclei_filed): it is a run that named nothing and shows no answer, not one that failed. A call that met one and the same reply at every address
+    but the front page (nuclei_requests.one_page) was answered by a filter, so what it did not name is not shown gone: its word that it was answered is left out."""
     seen = _seen_at(f)
     same = seen is not None and all(_address((body.get("call") or {}).get("resolved_address")) == seen for body in bodies)
     lists = []
@@ -8226,7 +8226,23 @@ def _infra_judge(f: dict[str, Any], bodies: list[dict[str, Any]]) -> infra.Verdi
         rows, count = body.get("nuclei_matches") or [], body.get("nuclei_requests")
         filtered = isinstance(count, dict) and count.get("one_page") is True and isinstance(rows, list)
         lists.append([row for row in rows if not (isinstance(row, Mapping) and parse.nuclei_summary(row))] if filtered else rows)
-    return infra.judge(f, lists, same_address=same)
+    return infra.judge(f, lists, same_address=same, whole=all(_infra_whole(f, body) for body in bodies))
+
+
+def _infra_whole(f: dict[str, Any], body: dict[str, Any]) -> bool:
+    """Whether a finished nuclei call's record shows that it asked for the template of `f` and got every request of its pick answered, by the
+    parser's own two words on its count (parse.nuclei_state and nuclei_answered). One of a pick that leaves the template out says
+    nothing of the finding, however whole it ran, and one whose count or pick cannot be read was not whole."""
+    call, matches, count = body.get("call") or {}, body.get("nuclei_matches"), body.get("nuclei_requests")
+    checks = (call.get("inputs") or {}).get("checks", nuclei_list.CHECKS[0])
+    if not isinstance(matches, list) or not isinstance(count, dict) or "picked" not in count or checks not in nuclei_list.CHECKS or call.get("profile") not in nuclei_list.sets():
+        return False
+    if (f.get("standards") or {}).get("template") not in nuclei_list.picked(call["profile"], checks):
+        return False
+    try:
+        return parse.nuclei_state(matches, call["profile"], checks, count)[0] == parse.nuclei_answered(matches, call["profile"], count)[0] == "whole"
+    except (KeyError, TypeError):
+        return False
 
 
 def _infra_which(ordinal: int, of: int) -> str:
@@ -8234,15 +8250,22 @@ def _infra_which(ordinal: int, of: int) -> str:
 
 
 def _infra_inputs(key: tuple[Any, ...], f: dict[str, Any], n: int) -> dict[str, Any]:
-    """Each fresh call asks the finding's origin what its source call asked it: the same set, at the same scheme and port."""
-    return {"scheme": key[0], "port": key[1]}
+    """Each fresh call asks the finding's origin the same set, at the same scheme and port, with no more of its templates than the finding
+    needs (infra.pick), all of which its source call ran."""
+    return {"scheme": key[0], "port": key[1], "checks": infra.pick(f)}
 
 
 def _infra_group(f: dict[str, Any]) -> tuple[str, int, str, str, str]:
     """The request key knight verify groups an infra finding by: its origin. The set is in the group already, as the profile
-    that found it (verifier.plan), so three calls of one set judge every finding of that set at the origin."""
+    that found it (verifier.plan), and so is the pick (`_infra_apart`), so three calls judge every finding of that set and severity at
+    the origin."""
     loc = f["location"]
     return (loc["scheme"], loc["port"], "GET", INFRA_PATH, loc["host"])
+
+
+def _infra_apart(f: dict[str, Any]) -> str:
+    """Findings asked by other picks are asked apart, or a severe one would be asked with every light template of its set."""
+    return infra.pick(f)
 
 
 def _infra_table_sha256() -> str:
@@ -8285,7 +8308,7 @@ def _infra_replayable(f: dict[str, Any]) -> str | None:
     (verifier.Group.signed_only)."""
     by = f.get("found_by") or {}
     if _infra_replay_by(by.get("tool"), by.get("profile")) is None:
-        return f"finding {f['id']} was not found by one of nuclei's reviewed sets, so no fresh call can judge it"
+        return f"finding {f['id']} was not found by one of nuclei's sets, so no fresh call can judge it"
     return _retired_replay(f)
 
 
@@ -11066,7 +11089,7 @@ LANES: dict[str, Lane] = {
         reported_after=_infra_reported_after,
         replayable=_infra_replayable,
         listing=_infra_listing,
-        section4_intro="Only findings that three fresh nuclei calls of the same reviewed set, at the same origin, each named again appear here.",
+        section4_intro="Only findings that three fresh nuclei calls of the same set, at the same origin, each named again appear here.",
         section4=_infra_section4,
         section6=_infra_section6,
         section10=_infra_section10,
@@ -11075,7 +11098,7 @@ LANES: dict[str, Lane] = {
         verify=Verifying(lane="infra", calls=infra.CALLS, which=_infra_which, gave="match records", inputs=_infra_inputs, judge=_infra_judge,
                          inconclusive=_infra_inconclusive, table_sha256=_infra_table_sha256, entry=_infra_entry, cited=_infra_cited,
                          fresh=_infra_fresh, blocks=_infra_verify_blocks, target=_mcp_target, group=_infra_group,
-                         family=_infra_family),
+                         family=_infra_family, apart=_infra_apart),
         replay_by=_infra_replay_by,
     ),
     "identity": Lane(

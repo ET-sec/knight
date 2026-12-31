@@ -5823,129 +5823,37 @@ def test_decisions_0016_notes_the_platforms_family() -> None:
         assert phrase in note, f"the ADR 0016 note of 2026-11-20 does not say {phrase!r}"
 
 
-# --- The idle nuclei image folder and Knight's template set ----------------------------------
-# Each test below failed before for want of its text. The docs say plainly that the
-# what of the image and the template set has run and what has not. The folder builds nuclei from source under its lock
-# and a trust
-# row of kind gosumdb. nuclei has its three profile files and the
-# catalog no longer grandfathers it, so knight run runs a call the gate allows. Each set ran once in the image, with
-# no network, against a listener in its own container, and the docs say what ran.
-# The profiles name nuclei_jsonl_v1, whose matches a call files in their own field, and findings are made of them. The
-# lab has its infra profile, whose two Grafanas the accepted image ran each set
-# against once, outside knight run; the rebuilt image has not run against them, and no call has
-# run a set against the lab, and Knight's templates send only the table's rows that name a platform or read its
-# version.
-NUCLEI_NO_LAB = (
-    "kind `gosumdb`",
-    "tool freshness job, which is switched off in this repository for now, builds",
-    "`knight run` runs a nuclei call the gate allows",
-    "`nuclei_jsonl_v1`, so a call files nuclei's matches in its run record, in a field of their own, `nuclei_matches`, never as assets",
-    "A template that matched at an origin is a finding of the infra lane",
-    "the accepted image ran each set once against its two Grafanas, each on a private network as the profile runs it, "
-    "directly in the image with a call's flags, outside `knight run`",
-    "the rebuilt image, with the templates as they stand here, has not run against them, "
-    "and no call has run a set against the lab",
-    "Before that, each set ran once in the image, with no network,",
-    "a listener on the container's own loopback",
-    "no update-check, telemetry or template-key behavior of the pinned release has been observed",
-    "one GET-only template per platform",
-    "`AGENT_PLATFORMS`",
-    "that names its platform or reads its version",
-    "redirects off",
-)
+# --- nuclei's detect: what it does not do yet -----------------------------------------------------
 
 
-def test_limitations_says_the_nuclei_profiles_run_on_a_call_and_each_set_ran_once_in_its_image_with_no_network() -> None:
-    """One Known gaps row for the nuclei folder, its templates and its profiles: what they are, that knight run runs a
-    call the gate allows and makes findings of its matches, and what the one run of each set in the image sent, with no
-    lab service to answer it. The facts it states are checked here too, so the row moves when they do."""
-    from knight import parse, profile, tools
+def test_known_gaps_says_how_far_nucleis_four_jobs_go() -> None:
+    """One Known gaps row: no real service has answered them, no person has read the checks, and what a match becomes. The facts it states
+    are checked here too, so the row moves when they do."""
+    from knight import advisor, nuclei_list, tools
 
-    gap, effect, closed = _row_with(_gap_rows(), "no lab service has answered one yet")
-    # What the screen's second half cannot see, and who looks instead. Failed before: the
-    # row said a person reads a template before a call of its set is signed, and no call of detect is ever signed.
-    assert ("refuses one that changes something, takes a secret, runs a command or cannot be told, but it goes by the template's words: "
-            "a plain request that changes something on the target under an innocent address reads to it as a look, so a person "
-            "reads each template before it joins a set, and no call of the `detect` set is ever signed") in effect
-    assert "before a call of its set is signed" not in effect
-    assert gap == "The nuclei profiles run on a call, and no lab service has answered one yet"
-    for phrase in (*NUCLEI_NO_LAB, "its trust row in `config/supply/trust.yaml`",
-                   "`knight tools install` builds its image with the other third-party tools",
-                   "`tests/test_nuclei_folder.py`", "`tests/test_nuclei_templates.py`", "`containers/nuclei/README.md`",
-                   "`profile.NUCLEI_SETS`", "the seccomp profile `nuclei`", "`autonomy.allow_never_auto`",
-                   "nuclei loaded 7 templates from the detect set, Grafana's detect template and Knight's six, and 1 "
-                   "each from default-logins and kev-verify", "the 20 GET requests the detect set held at that time (it holds 14 today) one at a time",
-                   "default-logins' 2 `POST /login` at once", "kev-verify's 1300 GET requests, 4 for each of the "
-                   "wordlist's 325 plugin ids and none outside it, at most 50 open at once", "each run ending with no finding",
-                   "`parse.nuclei_check` fails the call as the parser's on any other",
-                   "Later the image ran again with no network, six times against a listener on its own loopback "
-                   "that answered as Grafana, Ollama, Flowise or nothing", "`tests/fixtures/nuclei/`",
-                   "no lab service or real product answered it", "12 of its 18",
-                   "a reply that held it elsewhere and nothing at the path it reads would report an empty version"):
+    _, effect, closed = _row_with(_gap_rows(), "nuclei's four jobs have met no real service yet, and no person has read their checks")
+    for phrase in ("some 4,300 of some 14,000 templates by nuclei's makers against one port", "`nuclei_matches`", "No service of the bundled lab has answered the whole list",
+                   "each template that matched at an origin is a finding of the infra lane", "`nuclei.kev-verify` one of those alone", "signed approval of their own alone", "no call of `detect` is ever signed", "a plain read that a server answers by changing something reads as a look",
+                   "The other templates of the makers' release are left out"):
         assert phrase in effect, phrase
-    # The counts the run gave, as the sets held them at that run: a request for each path of the detect set, one for
-    # each pitchfork pair of default-logins, and one for each raw request and wordlist line of kev-verify, 50 threads at
-    # most. The detect set sent 20 then; now it holds 14, Knight's templates sending 12 of the table's 18
-    # rows.
-    sets = ROOT / "containers/nuclei" / "templates"
-    found = {name: sorted((sets / name).rglob("*.yaml")) for name in profile.NUCLEI_SETS}
-    assert {name: len(paths) for name, paths in found.items()} == {"detect": 7, "default-logins": 1, "kev-verify": 1}
-    detect = [r for path in found["detect"] for r in yaml.safe_load(path.read_text(encoding="utf-8"))["http"]]
-    assert sum(len(r["path"]) for r in detect) == 14 and {r["method"] for r in detect} == {"GET"}
-    knight_rows = [r for path in found["detect"] if path.parent.name == "knight" for r in yaml.safe_load(path.read_text(encoding="utf-8"))["http"]]
-    assert len(knight_rows) == 12 and sum(len(p.paths) for p in parse.AGENT_PLATFORMS) == 18
-    (login,) = yaml.safe_load(found["default-logins"][0].read_text(encoding="utf-8"))["http"]
-    assert (len(login["raw"]), login["attack"], [len(v) for v in login["payloads"].values()]) == (1, "pitchfork", [2, 2])
-    (kev,) = yaml.safe_load(found["kev-verify"][0].read_text(encoding="utf-8"))["http"]
-    words = [w for w in (sets / "kev-verify" / kev["payloads"]["pluginSlug"]).read_text(encoding="utf-8").splitlines() if w.strip()]
-    assert (len(kev["raw"]), len(words), kev["threads"]) == (4, 325, 50)
-    # What gave the run its order: the wrapper runs one template at a time on one host (-c 1 -bs 1),
-    # no detect request asks threads, and default-logins' asks none either, so nuclei sends its pair together; and each
-    # request is of the method the row says.
-    assert '"-c", "1", "-bs", "1"' in (ROOT / "containers/nuclei" / "scan.py").read_text(encoding="utf-8")
-    assert all("threads" not in r for r in detect) and "threads" not in login
-    assert login["raw"][0].startswith("POST /login HTTP/1.1\n") and all(raw.startswith("GET /") for raw in kev["raw"])
-    assert closed == ("A run of the rebuilt image's sets against the lab's infra profile, and the exit test of milestone M6, "
-                      "which runs them through `knight run` behind the egress guard")
-    # A later run of the image: the six outputs it printed are the parser's fixtures, each named for its set and
-    # the service the listener played.
-    recorded = sorted(p.name for p in (ROOT / "tests" / "fixtures" / "nuclei").glob("*.jsonl"))
-    assert recorded == ["default-logins-grafana.jsonl", "detect-flowise.jsonl", "detect-grafana.jsonl", "detect-none.jsonl",
-                        "detect-ollama.jsonl", "kev-verify-grafana.jsonl"]
-    folder = ROOT / "containers/nuclei"
-    assert (folder / supply.LOCK).is_file() and {row.tool: row.kind for row in supply.trust_rows()}["nuclei"] == "gosumdb"
-    # The consent screen lists nuclei, the install takes it, and knight run takes a call.
-    assert "nuclei" in [t["tool"] for t in supply.screen(ROOT).tools]
-    assert "grandfathered" not in tools.catalog()["nuclei"]
-    knight_set = folder / "templates" / "detect" / "knight"
-    assert sorted(p.stem for p in knight_set.glob("*.yaml")) == sorted(p.id for p in parse.AGENT_PLATFORMS)
-    assert supply._digest_bases(folder) == []
-    files = sorted((ROOT / "profiles").rglob("*nuclei*"))
-    assert [p.name for p in files] == ["nuclei.default-logins.yaml", "nuclei.detect.yaml", "nuclei.kev-verify.yaml"]
-    for path in files:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        assert data["parser"] == "nuclei_jsonl_v1" and data["seccomp"] == "nuclei", path
+    assert closed.startswith("A run of the sets against the lab's infra profile") and "nuclei" in advisor.NOT_ON_MENU
+    assert "CVE-2021-43798" in nuclei_list.sets()["file-read"]
+    held = nuclei_list.sets()
+    assert set(held) == {"detect", "default-logins", "file-read", "kev-verify"} and len(held["kev-verify"]) == 1 and (len(held["default-logins"]), len(held["file-read"])) == (25, 255) and 4250 < len(held["detect"]) < 4400 and 5550 <= nuclei_list.requests(held["detect"]) < 5650
+    entry = tools.catalog()["nuclei"]
+    assert "planned_profiles" not in entry and "grandfathered" not in entry
+    assert sorted(p.name for p in (ROOT / "profiles").rglob("*nuclei*")) == ["nuclei.default-logins.yaml", "nuclei.detect.yaml", "nuclei.file-read.yaml", "nuclei.kev-verify.yaml"]
 
 
-def test_scout_md_says_the_nuclei_set_is_the_detect_profiles_ran_in_its_image_with_no_network_and_never_yet_against_the_lab() -> None:
-    """scout.md has a section of its own for the set, after the agent probe's, which still names no nuclei. Its heading
-    said the set was run by a detect call, which reads as if a call had run, and then that it
-    ran once in its image, which the four runs for the parser's fixtures made false."""
-    text = (ROOT / "docs" / "tools" / "scout.md").read_text()
-    heading = "\n### nuclei templates for agent platforms (the detect profile's set, run in its image with no network, never yet against the lab)\n"
-    assert heading in text and text.index("\n### agent-probe\n") < text.index(heading)
-    section = re.split(r"\n#{2,3} ", text.split(heading, 1)[1], maxsplit=1)[0]
-    for phrase in (*NUCLEI_NO_LAB, "`containers/nuclei/templates/detect/knight/`", "`tests/test_nuclei_templates.py`",
-                   "`knight tools install` builds its image with the other third-party tools",
-                   "nuclei loaded Knight's six templates with Grafana's detect template, and their 20 GET requests went "
-                   "out one at a time", "The sets run against the lab once the rebuilt image exists, "
-                   "and through `knight run` in the exit test of milestone M6",
-                   "In a later run the image ran the set four times more, with no network, against a listener on its own "
-                   "loopback that answered as Grafana, Ollama, Flowise or nothing", "`tests/fixtures/nuclei/`"):
-        assert phrase in section, phrase
-    # The four runs are the detect set's own fixtures.
-    assert sorted(p.name for p in (ROOT / "tests" / "fixtures" / "nuclei").glob("detect-*.jsonl")) == [
-        "detect-flowise.jsonl", "detect-grafana.jsonl", "detect-none.jsonl", "detect-ollama.jsonl"]
+def test_the_infra_page_says_what_detect_asks_and_when_it_says_less_than_it_seems() -> None:
+    text = (ROOT / "docs" / "tools" / "infra.md").read_text(encoding="utf-8")
+    for phrase in ("**Knight runs four jobs in this lane, all nuclei's.** `detect` is some 4,300 checks that only look.", "can lock it, `admin` above all", "No line of the file leaves the container", "The job signs in nowhere, changes nothing and runs no command",
+                   "the call fails as turned away", "nuclei checks no certificate", "`knight-nuclei (authorized security test)`", "no service of the practice lab has answered the whole list yet", "Up to some 5,600 requests", "after 20 requests in a row with no answer Knight ends the run",
+                   "No person has read them all",
+                   "nuclei fetches nothing", "It never reads as \"nothing found\"", "A check that matched is a finding"):
+        assert phrase in text, phrase
+    scout = (ROOT / "docs" / "tools" / "scout.md").read_text(encoding="utf-8")
+    assert "\n### nuclei templates for agent platforms\n" in scout and "infra.md#nuclei-detect" in scout
     assert "nuclei" not in _agent_probe_section().lower()
 
 
@@ -10732,16 +10640,14 @@ def test_the_pages_say_what_the_fold_of_pull_request_1_changed() -> None:
 def test_the_row_on_a_filter_that_answers_404_to_everything_says_what_the_code_does() -> None:
     """Section 7 names a target that refuses, and one page for every address, so the row says only what is left.
     Failed before: no row said so."""
-    from knight import parse
     from knight.verify import infra
 
     _gap, effect, closed = _row_with(_gap_rows(), "A filter that answers 404 to everything, or a page that changes at each request, reads as tested")
     assert f"({', '.join(sorted(infra.BLOCKS))} or any 5xx)" in effect and "`knight.verify.infra.not_plain`" in effect and "is not built" in closed
-    assert "never ask for the front page" in effect and "`containers/nuclei/scan.py` `one_page`" in effect
+    assert "a pick that never asks for the front page" in effect and "`containers/nuclei/scan.py` `Pages.one`" in effect and "counted for the run and not by check" in effect
     for code, plain in (("200", True), ("404", True), ("403", False), ("302", False)):
-        said = {template: {code: infra.REQUESTS[template]} for template in parse.NUCLEI_TEMPLATES["detect"]}
-        held = infra.not_plain([{"template": None, "answers": said}], "detect")
-        assert held is not None and (held.templates == 0) is plain, code
+        held = infra.not_plain({"asked": 4632, "unanswered": 0, "answers": {code: 4632}}, "detect")
+        assert held is not None and (not held.refused and not held.other) is plain, code
 
 
 def test_the_jwt_tool_rows_say_what_its_slot_its_record_and_its_placements_leave_out():

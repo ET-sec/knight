@@ -142,6 +142,7 @@ jobs:
           tests/test_limitations.py
           tests/test_m3b_browser.py
           tests/test_mode.py
+          tests/test_nuclei_list.py
           tests/test_nuclei_templates.py
           tests/test_oidcflow.py
           tests/test_output.py
@@ -1703,6 +1704,8 @@ jobs:
       # back to lab-2, where it had run before. Later the browser egress tests moved on to lab-5, and the retest test back here.
       # ZAP's API scan, the agents' and the crash point tests came here from
       # lab, once lab's live step had used 2483 of its 2520 seconds.
+      # nuclei's whole list, tests/live/test_nuclei_live.py, is the longest of them and stands here since this job had the most room. It
+      # takes the job past that line, and under the 2400 s stop line.
       - name: Live tests against the bundled lab, the ZAP, run, brief exit, garak probe, retest, agents and crash point tests
         env:
           PYTHONPATH: src
@@ -1720,6 +1723,7 @@ jobs:
           tests/live/test_zap_api_live.py
           tests/live/test_m5_agents_live.py
           tests/live/test_crash_points_live.py
+          tests/live/test_nuclei_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -2157,7 +2161,6 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: >-
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v --tb=short tests/live/test_guard_counts_live.py
-          tests/live/test_nuclei_live.py
           tests/live/test_zap_oast_live.py
           tests/live/test_smuggle_cache_live.py
           tests/live/test_api_map_live.py

@@ -72,7 +72,7 @@ OF_NO_CALL = ("osint_unfinished", PLANNERS)
 # one. A tool in no row only finds out what is there, or does the one thing it was asked, so a new one never makes a place read
 # as tested before somebody has judged it.
 SEEKS: asked.Table = frozenset({
-    ("identity", "jwt_tool", "live"), ("identity", "oidcflow", "flow"), ("infra", "nuclei", "default-logins"), ("infra", "nuclei", "kev-verify"),
+    ("identity", "jwt_tool", "live"), ("identity", "oidcflow", "flow"), ("infra", "nuclei", "default-logins"), ("infra", "nuclei", "file-read"), ("infra", "nuclei", "kev-verify"),
     ("ai", "garak"), ("ai", "pyrit"), ("mcp", "mcp-fuzz"), ("mcp", "mcp-scan", "inspect"), ("web", "smugglex", "scan"),
     ("web", "playwright", "variant"),
     ("web", "web-cache-vulnerability-scanner", "scan"), ("web", "zap", "active"), ("web", "zap", "api"), ("web", "zap", "baseline"),

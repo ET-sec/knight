@@ -1,7 +1,7 @@
 """The infrastructure lane's findings: what a nuclei call's record becomes, and what knight verify does with it.
 
 In the shape all four of M6's finding lanes share. A template of the
-image's reviewed sets that matched at one origin is one finding. It holds the words the template says of itself and nothing the
+image's sets that matched at one origin is one finding. It holds the words the template says of itself and nothing the
 target wrote. Every record here is the parser's own reading of a recorded nuclei output (tests/fixtures/nuclei), so a finding
 is never built from a shape this file made up.
 
@@ -20,7 +20,7 @@ import pytest
 
 import fakebackend
 import sealed
-from knight import audit, cli, findings, parse, records, run, verifier
+from knight import audit, cli, findings, nuclei_list, parse, records, run, verifier
 from knight.verify import infra
 from opabin import needs_opa
 from test_run import verified  # noqa: F401 - a fixture
@@ -42,23 +42,31 @@ def recorded(name: str) -> list[dict[str, Any]]:
     return parse.nuclei_jsonl_v1((FIXTURES / f"{name}.jsonl").read_bytes())
 
 
-def summary(profile: str, status: str | None = "404", **change: Any) -> dict[str, Any]:
-    """The run's one summary record: every template's requests answered with `status`, or unknown for None, but for `change`."""
-    answers = {t: None if status is None else {status: infra.REQUESTS[t]} for t in parse.NUCLEI_TEMPLATES[profile]}
-    return {"template": None, "severity": None, "cve": [], "cwe": [], "matched_sha256": None, "command_sha256": None, "basis": {"record": "derived"},
-            "answers": {**answers, **change}}
+def summary(status: str | None = "404", **more: int) -> dict[str, Any]:
+    """The run's one summary record: 16 answers with `status`, or none known for None, and `more` by their status, such as s403=1."""
+    answers = None if status is None else {status: 16} | {code.removeprefix("s"): n for code, n in more.items()}
+    return {"template": None, "matcher": None, "severity": None, "cve": [], "cwe": [], "matched_sha256": None, "command_sha256": None, "basis": {"record": "derived"},
+            "answers": answers}
+
+
+def count(profile: str, checks: str = "all", **change: Any) -> dict[str, Any]:
+    """The count of a run that came to every template of its pick and lost no request, but for `change`."""
+    picks = nuclei_list.picked(profile, checks)
+    return {"asked": nuclei_list.requests(picks), "unanswered": 0, "picked": len(picks), "reached": len(picks), "lost": 0, "short": 0, "over": False,
+            "stopped": None, "firewall": False} | change
 
 
 def nuclei(run_id: str, matches: list[dict[str, Any]] | None, profile: str = "detect", port: int = 3000, status: str = "done", target: str = TARGET,
-           address: str | None = ADDRESS) -> dict[str, Any]:
-    """One nuclei call's record and call entry, as the run loop writes them; the entry."""
+           address: str | None = ADDRESS, checks: str | None = None, **change: Any) -> dict[str, Any]:
+    """One nuclei call's record and call entry, as the run loop writes them; the entry. `change` is of its count of requests."""
     sealed.key(ENGAGEMENT)
     call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "infra", "tool": "nuclei", "profile": profile, "target": target,
-            "inputs": {"scheme": "http", "port": port}, "resolved_address": address}
+            "inputs": {"scheme": "http", "port": port, **({"checks": checks} if checks else {})}, "resolved_address": address}
     if address is not None and ":" in address and ":" not in target:
         call["address_family"] = 6
     evidence = run.store_evidence(ENGAGEMENT, f"nuclei {run_id}".encode())
-    run.write_record(run.Result(status, call, evidence_sha256=evidence, nuclei_matches=matches), {"origin": {"scheme": "http", "port": port}})
+    run.write_record(run.Result(status, call, evidence_sha256=evidence, nuclei_matches=matches),
+                     {"origin": {"scheme": "http", "port": port}, "nuclei_requests": count(profile, checks or "all", **change)})
     return [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call"][-1]
 
 
@@ -79,7 +87,7 @@ def test_a_recorded_match_becomes_one_candidate_that_validates_and_that_the_judg
     assert (f["lane"], f["status"], f["basis"]) == ("infra", "candidate", "derived")
     assert f["standards"] == {"type": "infra.nuclei_match", "template": template, "severity": severity, "cve": list(cve), "cwe": list(cwe)}
     assert f["severity"] == {"scale": "nuclei", "level": severity}
-    assert f["title"] == f"nuclei's reviewed template {template} matched at this origin"
+    assert f["title"] == f"nuclei's template {template} matched at this origin"
     assert f["location"] == {"url": f"http://{TARGET}:3000/", "scheme": "http", "host": TARGET, "port": 3000, "path": "/", "path_truncated": False, "method": "GET", "param": None}
     assert f["found_by"] == {"lane": "infra", "tool": "nuclei", "profile": profile, "parser": "nuclei_jsonl_v1"}
     assert [s["chain_seq"] for s in f["sources"]] == [entry["seq"]] and (f["reproduce"], f["verification"]) == ({}, None)
@@ -106,7 +114,7 @@ def test_an_infra_id_hashes_its_lane_and_every_part_of_its_place() -> None:
 
 
 def test_a_call_that_failed_or_matched_nothing_makes_no_candidate() -> None:
-    nuclei("n1", [summary("detect")])
+    nuclei("n1", [summary()])
     nuclei("n2", [])
     nuclei("n3", None)
     # nuclei_filed keeps a match of a call it files as failed; the call's own reason says to run it again.
@@ -147,6 +155,8 @@ def verified_by_hand(f: dict[str, Any], named: int = 3, result: str = "reproduce
 BROKEN = {
     "another template's severity": lambda f: (f["standards"].update(severity="critical"), f["severity"].update(level="critical")),
     "a CVE id the template does not name": lambda f: f["standards"].update(cve=["CVE-2020-0001"]),
+    "a template of no list": lambda f: f["standards"].update(template="CVE-1999-0001"),
+    "a template that is no id": lambda f: f["standards"].update(template="CVE-2021-43798 <b>"),
     "a template of another set": lambda f: f["standards"].update(template="grafana-default-login", severity="high", cwe=["CWE-522"]),
     "a tool that finds no infra finding": lambda f: f["found_by"].update(tool="nmap"),
     "another parser": lambda f: f["found_by"].update(parser="nmap_xml_v1"),
@@ -159,7 +169,7 @@ BROKEN = {
     "two fresh calls": lambda f: f["reproduce"].update(replays=f["reproduce"]["replays"][1:]),
     "fresh calls out of order": lambda f: f["reproduce"].update(replays=[f["reproduce"]["replays"][n] for n in (1, 0, 2)]),
     "a last call that is not the block's": lambda f: f["reproduce"].update(chain_seq=101),
-    "another set's fresh calls": lambda f: f["reproduce"].update(profile="kev-verify"),
+    "another set's fresh calls": lambda f: f["reproduce"].update(profile="file-read"),
     "a verdict before its last call": lambda f: f["verification"].update(chain_seq=102),
     "another call's evidence": lambda f: f["verification"].update(evidence_sha256="1" * 64),
     "a source after the first fresh call": lambda f: f["sources"].append({**f["sources"][0], "chain_seq": 105}),
@@ -181,7 +191,7 @@ def test_the_listing_names_the_template_and_its_own_severity_and_no_verdict_yet(
     nuclei("n1", recorded("kev-verify-grafana"), "kev-verify")
     f = only()
     first, second = findings.LANES["infra"].listing(f)
-    assert first == f"{f['id']}  candidate {'infra':<28} nuclei's reviewed template CVE-2021-43798 matched at this origin"
+    assert first == f"{f['id']}  candidate {'infra':<28} nuclei's template CVE-2021-43798 matched at this origin"
     assert second.strip() == f"http://{TARGET}:3000/  severity high, the template's own word  CVE-2021-43798, CWE-22  seen in 1 record"
     third = findings.LANES["infra"].listing(verified_by_hand(f))[2]
     assert third.strip() == "reproduced by knight verify in entry 110, 3 of 3 fresh calls named it, entries 100, 101, 102, answered by 172.18.0.2"
@@ -197,10 +207,10 @@ def test_version_18_is_the_first_to_read_an_infra_finding_and_the_listing_does()
 
 
 def test_the_criteria_hash_covers_every_number_the_judge_decides_by(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Before, the count of requests and the list of answers were in no hash, so a verdict could name a table that had not
+    """Before, the list of answers was in no hash, so a verdict could name a table that had not
     changed while what decided it had."""
     before = infra.table().sha256
-    for name, value in (("REQUESTS", {**infra.REQUESTS, "grafana-detect": 3}), ("ANSWERS", infra.ANSWERS | {"401"})):
+    for name, value in (("DROPS", ("detect", "file-read")), ("ANSWERS", infra.ANSWERS | {"401"})):
         with monkeypatch.context() as patch:
             patch.setattr(infra, name, value)
             infra.table.cache_clear()
@@ -251,7 +261,7 @@ def by_id(fid: str) -> dict[str, Any]:
     return next(f for f in findings.collect(ENGAGEMENT) if f["id"] == fid)
 
 
-GONE = [summary("detect")]
+GONE = [summary()]
 
 
 def test_three_fresh_calls_that_name_the_template_verify_it_and_the_calls_are_its_sources_too() -> None:
@@ -276,14 +286,51 @@ def test_three_fresh_calls_the_target_answered_whole_drop_it_and_a_later_match_b
     assert by_id(f["id"])["status"] == "candidate"
 
 
-@pytest.mark.parametrize("third", [[summary("detect", "403")], [summary("detect", None)], [summary("detect", **{"knight-agent-ollama": {"404": 1}})], [], None],
-                         ids=["a block", "silence", "half an answer", "no summary", "no list"])
+@pytest.mark.parametrize("third", [[summary("403")], [summary(None)], [summary(s302=1)], [summary(s429=1)], [], None],
+                         ids=["a block", "silence", "one redirect", "one refusal", "no summary", "no list"])
 def test_absence_is_never_read_from_a_block_or_from_silence(third: Any) -> None:
     nuclei("n1", recorded("detect-ollama"))
     f = only()
     entry = verdict(f, [nuclei("v1", GONE), nuclei("v1", GONE), nuclei("v1", third)])
     assert (entry["kind"], entry["data"]["reason"]) == ("finding_replay_inconclusive", infra.UNANSWERED)
     assert (by_id(f["id"])["status"], by_id(f["id"])["reproduce"]) == ("candidate", {})
+
+
+@pytest.mark.parametrize("change", [{"stopped": "time", "reached": 40}, {"stopped": "silent", "reached": 40}, {"short": 1}, {"unanswered": 1, "lost": 1}, {"firewall": True},
+                                    {"one_page": True}, {"picked": 3, "reached": 3}, {"over": True}],
+                         ids=["out of time", "went silent", "one in part", "one lost", "a firewall", "one page", "another list", "more than the list"])
+def test_a_run_that_is_not_whole_drops_nothing_though_each_answer_it_got_was_plain(change: dict[str, Any]) -> None:
+    """Its summary alone reads as a target that answered all: the count of its requests says what was never asked."""
+    nuclei("n1", recorded("detect-ollama"))
+    f = only()
+    entry = verdict(f, [nuclei("v1", GONE), nuclei("v1", GONE), nuclei("v1", GONE, **change)])
+    assert (entry["kind"], entry["data"]["reason"]) == ("finding_replay_inconclusive", infra.UNANSWERED) and by_id(f["id"])["status"] == "candidate"
+
+
+@pytest.mark.parametrize("checks", ["low", "medium", "high", "critical"])
+def test_whole_runs_of_a_pick_that_leaves_the_template_out_drop_nothing(checks: str) -> None:
+    """Failed before: three whole runs of the critical templates dropped an info finding none of them had asked about, and the reader of
+    the chain took the verdict for sound."""
+    nuclei("n1", recorded("detect-ollama"))
+    f = only()
+    fresh = [nuclei("v1", GONE, checks=checks) for _ in range(3)]
+    entry = verdict(f, fresh)
+    assert (entry["kind"], entry["data"]["reason"]) == ("finding_replay_inconclusive", infra.UNANSWERED) and by_id(f["id"])["status"] == "candidate"
+    # One such run among three is enough, and a verdict that says otherwise does not hold.
+    assert verdict(f, [nuclei("v2", GONE), nuclei("v2", GONE), nuclei("v2", GONE, checks=checks)])["kind"] == "finding_replay_inconclusive"
+    verdict(f, [nuclei("v3", GONE, checks=checks) for _ in range(3)], "finding_dropped", result="not_reproduced", reason=infra.GONE, named=0)
+    with pytest.raises(findings.FindingError, match="does not hold when its fresh calls are judged again"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_record_with_no_such_count_was_not_whole() -> None:
+    nuclei("n1", recorded("detect-ollama"))
+    f = only()
+    body = {"call": {"profile": "detect", "inputs": {"port": 3000}}, "nuclei_matches": GONE, "nuclei_requests": count("detect")}
+    assert findings._infra_whole(f, body)
+    for broken in ({"nuclei_requests": None}, {"nuclei_requests": {"asked": 14, "unanswered": 0}}, {"nuclei_matches": None}, {"call": {"profile": "dast", "inputs": {}}},
+                   {"call": {"profile": "detect", "inputs": {"checks": "severe"}}}, {"nuclei_requests": {**count("detect"), "asked": None}}, {"call": None}):
+        assert not findings._infra_whole(f, {**body, **broken}), broken
 
 
 def test_one_of_three_is_inconclusive_and_moves_nothing() -> None:
@@ -338,11 +385,11 @@ def test_a_verdict_that_does_not_hold_when_judged_again_stops_the_listing(forged
     assert str(raised.value).startswith(f"audit entry {entry['seq']}, a {entry['kind']} verdict for finding {f['id']},"), raised.value
 
 
-@pytest.mark.parametrize("where", [{"port": 8080}, {"profile": "kev-verify"}, {"target": "other.lab.test"}], ids=["port", "set", "target"])
+@pytest.mark.parametrize("where", [{"port": 8080}, {"profile": "file-read"}, {"target": "other.lab.test"}], ids=["port", "set", "target"])
 def test_a_verdict_may_not_rest_on_a_call_that_asked_somewhere_or_something_else(where: dict[str, Any]) -> None:
     nuclei("n1", recorded("detect-ollama"))
     f = only()
-    fresh = [nuclei("v1", GONE), nuclei("v1", GONE), nuclei("v1", [summary(where.get("profile", "detect"))], **where)]
+    fresh = [nuclei("v1", GONE), nuclei("v1", GONE), nuclei("v1", [summary()], **where)]
     verdict(f, fresh, "finding_dropped", result="not_reproduced", reason=infra.GONE, named=0)
     with pytest.raises(findings.FindingError, match="another origin than the finding's|not a call of the set that found the finding, on its target"):
         findings.collect(ENGAGEMENT)
@@ -419,7 +466,7 @@ def test_a_match_that_is_its_own_proof_is_never_dropped_by_statuses(name: str, s
     profile, _ = RECORDED[name]
     nuclei("n1", recorded(name), profile)
     f = only()
-    entry = verdict(f, [nuclei("v1", [summary(profile, status)], profile) for _ in range(3)])
+    entry = verdict(f, [nuclei("v1", [summary(status)], profile) for _ in range(3)])
     assert (entry["kind"], entry["data"]["reason"], by_id(f["id"])["status"]) == ("finding_replay_inconclusive", infra.PROOF, "candidate")
     # Nor does a document that says so pass, whoever wrote it.
     said = verified_by_hand(f, 0, "not_reproduced", "dropped")
@@ -536,11 +583,12 @@ def test_the_infra_printers_name_the_three_calls_the_drop_and_why_a_candidate_is
 # --- knight verify itself, through the gate and the run loop ------------------------------------------------------------------
 
 
-def printed(name: str | None, profile: str = "detect", status: str = "404") -> bytes:
+def printed(name: str | None, profile: str = "detect", status: str = "404", checks: str = "all") -> bytes:
     """What the nuclei image prints: a recorded output's matches, or none, then the wrapper's summary and its count of requests."""
     lines = [] if name is None else [line for line in (FIXTURES / f"{name}.jsonl").read_text().splitlines() if line.strip()]
-    asked = parse.NUCLEI_REQUESTS[profile]
-    lines += [json.dumps({"knight-summary": summary(profile, status)["answers"]}), f'{{"knight-requests":{{"asked":{asked},"unanswered":0}}}}']
+    held = count(profile, checks)
+    run_ = {key: held[key] for key in ("picked", "reached", "lost", "short", "over", "stopped", "firewall")} | {"codes": {status: held["asked"]}}
+    lines += [json.dumps({"knight-summary": run_}, separators=(",", ":")), f'{{"knight-requests":{{"asked":{held["asked"]},"unanswered":0}}}}']
     return ("\n".join(lines) + "\n").encode()
 
 
@@ -597,11 +645,11 @@ def test_a_finding_of_an_exploit_class_set_is_verified_only_on_a_signature_for_e
     assert [p.name for p in files] == [f"{f['id']}-{n}.json" for n in (1, 2, 3)]
     for path in files:
         held = json.loads(path.read_text())
-        assert (held["lane"], held["tool"], held["profile"], held["target"], held["inputs"]) == ("infra", "nuclei", "default-logins", TARGET, {"scheme": "http", "port": 3000})
+        assert (held["lane"], held["tool"], held["profile"], held["target"], held["inputs"]) == ("infra", "nuclei", "default-logins", TARGET, {"scheme": "http", "port": 3000, "checks": "high"})
         assert len(held["args_sha256"]) == 64 and "approval" not in held
     # Each of the three equal calls carries a signature of its own, and is run once on it.
     ran: list[Any] = []
-    fake.answers["nuclei.default-logins"] = lambda r: ran.append(r) or printed("default-logins-grafana", "default-logins")
+    fake.answers["nuclei.default-logins"] = lambda r: ran.append(r) or printed("default-logins-grafana", "default-logins", checks="high")
     signed = tmp_path / "approvals"
     signed.mkdir()
     for path in files:
@@ -640,7 +688,7 @@ def test_limitations_says_what_an_infra_finding_does_not_say_and_which_report_is
     rows = {line.split(" | ")[0].removeprefix("| "): line for line in lines if line.startswith("| ")}
     for gap, phrases in {
             "A report an older Knight wrote leaves five lanes out": ("`knight ci`", "`report.unprinted`", "rather than leave it out in silence", "reads as it was written"),
-            "An infra finding says that a template matched, and little more": ("nuclei's word", "the origin and not the path", "six more sign-ins", "lock an account",
+            "An infra finding says that a template matched, and little more": ("nuclei's word", "the origin and not the path", "up to 49 sign-ins a call", "lock an account",
                                                                                "ended as failed makes no finding", "is never retested", "a decoy", "a store in front")}.items():
         assert rows[gap].count(" | ") == 2 and not [p for p in phrases if p not in rows[gap]], gap
 
@@ -664,10 +712,10 @@ def test_todays_report_prints_an_infra_finding_and_one_that_left_it_out_is_refus
 
 @pytest.fixture
 def new_table(monkeypatch: pytest.MonkeyPatch) -> Any:
-    """Called, it changes one number of the table, one these findings do not rest on, as an update of Knight would."""
+    """Called, it changes the judge's own number, as an update of Knight would."""
     with monkeypatch.context() as patch:
         def change() -> None:
-            patch.setattr(infra, "REQUESTS", {**infra.REQUESTS, "grafana-detect": 3})
+            patch.setattr(infra, "JUDGE", infra.JUDGE + 1)
             infra.table.cache_clear()
         yield change
     infra.table.cache_clear()
@@ -800,7 +848,7 @@ def test_a_retired_templates_older_record_is_read_and_a_new_output_that_names_it
     from knight import report
 
     nuclei("n1", recorded("detect-ollama"))
-    monkeypatch.setattr(parse, "NUCLEI_RETIRED", frozenset({"knight-agent-ollama"}))
+    monkeypatch.setattr(parse, "NUCLEI_RETIRED", frozenset({("detect", "knight-agent-ollama")}))
     f = only()
     assert (f["status"], f["standards"]["template"], findings.problems(f)) == ("candidate", "knight-agent-ollama", [])
     groups, skipped = verifier.plan(ENGAGEMENT)
@@ -808,17 +856,38 @@ def test_a_retired_templates_older_record_is_read_and_a_new_output_that_names_it
     # Section 6 and the listing say it too, though nobody ever judged the finding.
     six = said(report.infra_section6(report._Chain(audit.entries(ENGAGEMENT)), [f], {}, "any")[0])
     assert findings.RETIRED["infra"] in six and "has made no fresh nuclei call" not in six and findings.outdated(f, []) == findings.retired(f)
-    with pytest.raises(parse.ParseError, match="not a template of the image's reviewed sets"):
-        recorded("detect-ollama")
-    line = json.dumps({"knight-summary": summary("detect")["answers"]}).encode() + b"\n"
-    with pytest.raises(parse.ParseError, match="not the summary line's one shape"):
-        parse.nuclei_jsonl_v1(line)
-    # A whole new summary names every other template of the set.
-    held = summary("detect")
-    del held["answers"]["knight-agent-ollama"]
-    parse.nuclei_check([held], "detect")
-    with pytest.raises(parse.ParseError, match="does not name the templates of the set"):
-        parse.nuclei_check([summary("detect")], "detect")
+
+
+def test_a_retired_template_is_retired_in_its_own_set_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One template stands in kev-verify and in file-read. Taken out of one, it is still judged for the other."""
+    nuclei("n1", recorded("kev-verify-grafana"), "file-read")
+    f = only()
+    monkeypatch.setattr(parse, "NUCLEI_RETIRED", frozenset({("kev-verify", "CVE-2021-43798")}))
+    old = {**f, "found_by": {**f["found_by"], "profile": "kev-verify"}}
+    assert findings.retired(f) is None and findings.problems(f) == [] == findings.problems(old)
+    assert findings.RETIRED["infra"] in str(findings.retired(old)) and findings.RETIRED["infra"] in str(findings.LANES["infra"].replayable(old))
+
+
+def test_the_same_hole_found_by_two_sets_is_one_finding_and_the_first_set_judges_it() -> None:
+    nuclei("n1", recorded("kev-verify-grafana"), "kev-verify")
+    nuclei("n2", recorded("kev-verify-grafana"), "file-read")
+    f = only()
+    assert (f["found_by"]["profile"], len(f["sources"])) == ("kev-verify", 2) and findings.problems(f) == []
+    ((group,), skipped) = verifier.plan(ENGAGEMENT)
+    assert skipped == [] and {c["profile"] for c in group.calls(ENGAGEMENT, "v1")} == {"kev-verify"}
+
+
+def test_findings_of_two_severities_are_asked_by_two_picks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One group for both would ask a target every light template of the set three times more for one severe finding."""
+    held = nuclei_list.sets()["detect"]
+    severe = next(id_ for id_, one in held.items() if one.severity == "critical")
+    said = held[severe]
+    match = {**recorded("detect-ollama")[0], "template": severe, "severity": said.severity, "cve": list(said.cve), "cwe": list(said.cwe)}
+    nuclei("n1", [*recorded("detect-ollama"), match])
+    groups, skipped = verifier.plan(ENGAGEMENT)
+    calls = {g.findings[0]["standards"]["template"]: g.calls(ENGAGEMENT, "v1") for g in groups}
+    assert skipped == [] and {name: [c["inputs"] for c in three] for name, three in calls.items()} == {
+        "knight-agent-ollama": [{"scheme": "http", "port": 3000, "checks": "all"}] * 3, severe: [{"scheme": "http", "port": 3000, "checks": "critical"}] * 3}
 
 
 def test_a_run_a_filter_answered_with_one_page_never_drops_a_finding(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -830,11 +899,12 @@ def test_a_run_a_filter_answered_with_one_page_never_drops_a_finding(monkeypatch
     bodies = [dict(records.open(ENGAGEMENT).read_record(e["data"])) for e in fresh]
     assert findings._infra_judge(f, bodies).result == "not_reproduced"
     for body in bodies:
-        body["nuclei_requests"] = {"asked": 14, "unanswered": 0, "one_page": True}
+        body["nuclei_requests"] = body["nuclei_requests"] | {"one_page": True}
     got = findings._infra_judge(f, bodies)
     assert (got.result, got.reason) == ("inconclusive", infra.UNANSWERED)
     # One such run of the three is enough, and a match it did find still counts.
-    bodies[0]["nuclei_requests"] = bodies[1]["nuclei_requests"] = {"asked": 14, "unanswered": 0}
+    for body in bodies[:2]:
+        body["nuclei_requests"] = {word: said for word, said in body["nuclei_requests"].items() if word != "one_page"}
     assert findings._infra_judge(f, bodies).result == "inconclusive"
     again = [dict(records.open(ENGAGEMENT).read_record(nuclei("v2", recorded("detect-ollama"))["data"])) | {"nuclei_requests": {"asked": 14, "unanswered": 0, "one_page": True}}
              for _ in range(3)]

@@ -7402,6 +7402,7 @@ def test_the_infra_answer_key_rows_match_their_one_source():
     grafanas = ("grafana-kev", "grafana-login")
     assert [(row["service"], row["set"]) for row in key["nuclei"]] == [(g, s) for g in grafanas for s in parse.NUCLEI_TEMPLATES]
     expected = {("grafana-kev", "detect"): "grafana-detect", ("grafana-kev", "kev-verify"): "CVE-2021-43798",
+                ("grafana-kev", "file-read"): "CVE-2021-43798", ("grafana-login", "file-read"): "none",
                 ("grafana-kev", "default-logins"): "none", ("grafana-login", "detect"): "grafana-detect",
                 ("grafana-login", "kev-verify"): "none", ("grafana-login", "default-logins"): "grafana-default-login"}
     for row in key["nuclei"]:

@@ -1,20 +1,11 @@
-# nuclei default login checks for the infra lane: the reviewed default-logins set and nothing else. Field reference:
+# nuclei's checks for a maker's default sign-in, for the infra lane: the image's default-logins set and nothing else. Field reference:
 # docs/tools/infra.md.
 #
-# Exploit class: the gate runs a call only on a signed approval for it, or a signed plan batch. A template signs in with a
-# vendor's default user and password, so no standing approval, autonomy level or autonomy.allow_never_auto entry covers it
-# (policy/gate.rego nuclei_exploit), and the catalog names the never-auto effect credential_use for it. The pairs
-# are the template's own, vendored and screened in the build; Knight hands the tool no credential.
-#
-# The image is Knight's build of nuclei v3.11.1 from source (containers/nuclei/), its entrypoint the wrapper containers/nuclei/scan.py. The
-# harness fills only the {slots} below, each as a whole argument: {resolved_ip} is the address the harness resolved and
-# the gate approved, {target} the call's target, which an https call sends as its TLS server name, and {inputs.port}
-# the one port the call names, which the egress guard opens and nothing else. scan.py takes these seven flags alone,
-# checks each value, and runs one fixed nuclei command for each template of the set, so nothing is fetched at run
-# time; with no interactsh client, no update check and no other flag.
-#
-# --set is this profile's own catalog profile, and profile.py holds every nuclei profile to that (NUCLEI_SETS).
-# --timeout is the seconds nuclei waits on one request.
+# Exploit class: the gate runs a call only on a signed approval for it, or a signed plan batch. No standing approval, autonomy level or
+# allow_never_auto entry covers it (policy/gate.rego nuclei_exploit). One signature covers one written list: the sum of the picked
+# templates stands on the command line it binds. The image, the ten flags, the pick and the early end are as nuclei.detect.yaml says.
+# Each template sends one user name and one password of its maker's own, in fields of those names, at most 16 pairs, to a sign-in page. A
+# pair that works signs in, so the catalog names the effect credential_use, and a wrong one counts against the account on a service that locks.
 id: nuclei.default-logins
 tool: nuclei
 lane: infra
@@ -31,29 +22,37 @@ egress_port: port
 inputs:
   scheme: {type: enum, values: [http, https], default: http}
   port: {type: port}
+  # Which of the set's templates run: all, or those that call themselves this severe and more.
+  checks: {type: enum, values: [all, low, medium, high, critical], default: all}
 argv_by_profile:
-  http: [nuclei, --set, default-logins, --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, http, --rate, "{limits.requests_per_second_per_target}", --timeout, "10"]
-  https: [nuclei, --set, default-logins, --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, https, --rate, "{limits.requests_per_second_per_target}", --timeout, "10"]
+  http: [nuclei, --set, default-logins, --checks, "{inputs.checks}", --sum, "{nuclei.list}", --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, http, --rate, "{limits.requests_per_second_per_target}", --timeout, "10", --wall, "{timeout_seconds}"]
+  https: [nuclei, --set, default-logins, --checks, "{inputs.checks}", --sum, "{nuclei.list}", --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, https, --rate, "{limits.requests_per_second_per_target}", --timeout, "10", --wall, "{timeout_seconds}"]
 # scan.py writes the bracketed address of a family 6 call into the URL itself, so family 6 adds no argument.
 family_args: {"6": []}
-# nuclei flags no call may reach, as in nuclei.detect.yaml: scan.py refuses every argument but its seven flags.
+# nuclei flags no call may reach. scan.py takes its ten flags alone and refuses every other argument, so this list
+# holds the profile file to the same line: no fuzzing, no code, headless or file protocol, no template or target of the
+# call's choosing, no output file, no update, no out-of-band server, proxy, resolver or cloud upload. nuclei's -target,
+# an alias of -u, is left off, since the wrapper's own --target flag is a different word with the same name.
 forbidden_flags: [-dast, -fuzz, -code, -headless, -file, -ai, -ut, -update-templates, -up, -update, -config, -o, -output, -lfa, -allow-local-file-access, -t, -templates, -w, -workflows, -u, -l, -list, -H, -header, -var, -ev, -env-vars, -sf, -secret-file, -ud, -update-template-dir, -iserver, -interactsh-server, -itoken, -interactsh-token, -proxy, -r, -resolvers, -sr, -system-resolvers, -sip, -source-ip, -dashboard, -pd, -cloud-upload, -tc, -template-condition]
 capabilities: []
 # The image runs under sandbox/seccomp/nuclei.json, Docker's default with the five calls that read, write or measure another
-# process's memory taken out (sandbox/seccomp/README.md): every exploit class profile must name one, and detect runs the same
+# process's memory taken out (sandbox/seccomp/README.md): C3 asks it of the two exploit class profiles, and detect runs the same
 # image under the same one.
 seccomp: nuclei
+# At one request a second, the least a scope can sign, the 49 requests take a minute; a slow target has ten.
 timeout_seconds: 600
-memory: 512m
+memory: 2g
+# Room for the picked templates, some 20 MB, and for the replies of one template at a time, which scan.py has nuclei store to
+# count their statuses and tell a filter's one page: nine replies of 2 MB at most, and five times that when they are binary.
+tmp_mb: 256
 pids: 128
 evidence: [stdout_jsonl]
 # nuclei's JSON lines as scan.py prints them, read by nuclei_jsonl_v1 into the nuclei_matches field: each match's
 # template id, held to this set's own, its severity and CVE and CWE ids as its template says them, and the SHA-256 of
-# the URL matched at and of the curl command, never a URL or the pair the login sent as text. The pair is in a line's
-# meta and its curl command, and a hash over two public pairs tells a reader who knows the template which one logged
-# in, as the stored output does in full.
+# the URL matched at and of the curl command, never a URL, an extracted value or a payload.
 parser: nuclei_jsonl_v1
-# What `knight plan --estimate` counts (decision 0017): grafana-default-login sends one login request for each of its
-# two user and password pairs.
+# `knight plan --estimate` counts the requests of the templates a call picks, from the list itself (estimate.py). The floor here
+# is that of the smallest pick, the critical ones.
 estimate:
-  requests_at_least: {http: 2, https: 2}
+  requests_at_least: {http: 1, https: 1}
+  more_when: more than the critical templates are picked

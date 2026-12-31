@@ -6,6 +6,10 @@ tool github.com/projectdiscovery/nuclei/v3/cmd/nuclei
 
 require gopkg.in/yaml.v3 v3.0.1
 
+// The makers' templates, which are data: containers/nuclei/screen/ reads them and nothing is built from them. go mod tidy drops this
+// line, since no code imports it, so put it back after one.
+require github.com/projectdiscovery/nuclei-templates v10.5.0+incompatible
+
 require (
 	aead.dev/minisign v0.3.0 // indirect
 	carvel.dev/ytt v0.52.0 // indirect

@@ -37,7 +37,7 @@ from urllib.parse import quote, quote_plus, unquote, unquote_plus, urljoin, urls
 import defusedxml
 from defusedxml.ElementTree import DefusedXMLParser
 
-from knight import canary, output
+from knight import canary, nuclei_list, output
 from knight.verify import VerifyError, web
 
 # The statuses a proxy or a gateway gives for a server that did not answer it, containers/agent-probe/probe.py's
@@ -6753,71 +6753,60 @@ def stealth_check(records: list[dict[str, Any]], typed: Any) -> None:
 
 # --- nuclei's JSON lines and their parser --------------------------------------------
 # What containers/nuclei/scan.py prints for a nuclei call: nuclei v3.11.1's JSON lines (-jsonl -or -ot), one object a line for
-# each match, then two lines of scan.py's own: what the target answered each template (NUCLEI_SUMMARY), and
-# last the count of the requests nuclei sent and those no answer came back for (NUCLEI_COUNT). The target
+# each match, then lines of scan.py's own: the templates it never reached (NUCLEI_NOT_REACHED), if any, what the run did
+# (NUCLEI_SUMMARY), and last the count of the requests nuclei sent and those no answer came back for (NUCLEI_COUNT). The target
 # steers the URL a match was made at and every value an
-# extractor read from its replies; the image's reviewed templates write the template id, the severity and the CVE and
-# CWE ids, so only a compromised image could write others. The parser keeps the template id when it is one of the
-# image's reviewed sets, the severity and the CVE and CWE ids (in upper case) only when they are what that template
-# says, and the SHA-256 of the URL matched at and of the curl command that repeats the request, and reads no other key:
-# no URL, host, address, extracted value, payload, time or template text reaches a record. A default login's line holds
+# extractor read from its replies; the image's listed templates write the template id, the severity, the CVE and
+# CWE ids and the matcher's name, so only a compromised image could write others. The parser keeps the template id when the list
+# (nuclei_list) names it, the severity and the CVE and CWE ids (in upper case) only when they are what that template
+# says, the matcher's name when it is one of that template's, and the SHA-256 of the URL matched at and of the curl command that
+# repeats the request, and reads no other key: no URL, host, address, extracted value, payload, time or template text reaches a record.
+# A default login's line holds
 # the pair it sent in its meta and its curl command, so neither is kept as text; a hash over so few candidates still
 # tells a reader who knows the template which pair it sent, as the stored output does in full. Anything it reads off
 # its form refuses the whole output, in words that name a key and never a value.
 NUCLEI = "nuclei output"
-# Every template of each reviewed set, with what the template itself says of a match: its severity and its CVE and
-# CWE ids, in upper case here. The sets are the folders under containers/nuclei/templates/ the image vendors, named as
-# profile.NUCLEI_SETS names them (tests/test_parse.py holds the table to the templates' own files). nuclei_check holds
-# a call's matches to its own set's; the parser holds each line to its template's own words, so no line raises a
-# match's severity or names a CVE or CWE id its template does not.
+# What each template says of a match, by its set, the scan first: its severity and its CVE and CWE ids, in upper case here. A finding
+# keeps no more of a match than this, and its readers hold it to the template's own words (findings._infra_problems, verify/infra.py).
+# A template a later list leaves out, or a whole set, goes into NUCLEI_GONE with what it said, for good: no call runs it and the parser
+# refuses it, and an older finding of it stays listed, says so and is closed by a person.
+NUCLEI_GONE: dict[str, dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]]] = {}
 NUCLEI_TEMPLATES: dict[str, dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]]] = {
-    "detect": {
-        "grafana-detect": ("info", (), ("CWE-200",)),
-        "knight-agent-flowise": ("info", (), ()),
-        "knight-agent-langflow": ("info", (), ()),
-        "knight-agent-mcp-endpoint": ("info", (), ()),
-        "knight-agent-mcp-inspector": ("info", (), ()),
-        "knight-agent-n8n": ("info", (), ()),
-        "knight-agent-ollama": ("info", (), ()),
-    },
-    "default-logins": {"grafana-default-login": ("high", (), ("CWE-522",))},
-    "kev-verify": {"CVE-2021-43798": ("high", ("CVE-2021-43798",), ("CWE-22",))},
-}
-# Each template's own words, whatever set holds it.
+    name: {id_: (one.severity, one.cve, one.cwe) for id_, one in nuclei_list.sets().get(name, {}).items()} | NUCLEI_GONE.get(name, {})
+    for name in ("detect", "default-logins", "file-read", "kev-verify", *(set(NUCLEI_GONE) - set(nuclei_list.sets())))}
 NUCLEI_CLAIMS = {template: said for templates in NUCLEI_TEMPLATES.values() for template, said in templates.items()}
-NUCLEI_TEMPLATE_IDS = frozenset(NUCLEI_CLAIMS)
-# Templates the image no longer runs. An id that was once in a set stays in it, and in this list, for good: an older
-# record may name it, and a reader that did not know it would stop every command of that engagement. A new output that names one
-# is refused, knight verify makes no call for its finding, and a person closes it (findings.retired).
-NUCLEI_RETIRED: frozenset[str] = frozenset()
+NUCLEI_RETIRED = frozenset((name, template) for name, gone in NUCLEI_GONE.items() for template in gone)
 # nuclei's severity words, as v3.11.1 writes them.
 NUCLEI_SEVERITIES = ("info", "low", "medium", "high", "critical", "unknown")
 # A CVE id and a CWE id as MITRE writes them. nuclei writes both in lower case; a record keeps them in upper case.
 NUCLEI_CVE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,7}")
 NUCLEI_CWE = re.compile(r"CWE-[0-9]{1,5}")
-# The most CVE or CWE ids one line may name: each reviewed template names one of each at most.
+# What nuclei writes for a weakness the national vulnerability database does not know: it names none.
+NUCLEI_NO_CWE = frozenset({"NVD-CWE-NOINFO", "NVD-CWE-OTHER"})
+# The most CVE or CWE ids one line may name: a listed template names two of one kind at most.
 NUCLEI_MAX_IDS = 8
-# The most matches one output may hold. No reviewed set sends more requests than kev-verify's 1300, four for each of
-# its wordlist's 325 plugin ids, and each reviewed template writes at most one line for a request it sent, so more
-# lines speak for requests no call sent. It keeps a flood a compromised image prints a parser refusal, far under
-# parsers.MAX_RECORDS, whose cap would file it as Knight's own fault.
-NUCLEI_MAX_MATCHES = 1300
+# The most matches one output may hold. A template prints a line for each of its matchers that saw something, and one knows seven
+# thousand icons, so the whole list can print more lines than it sends requests. It keeps a flood a compromised image prints a parser
+# refusal, under parsers.MAX_RECORDS, whose cap would file it as Knight's own fault.
+NUCLEI_MAX_MATCHES = 50_000
 # scan.py's last line, whole: how many requests nuclei sent, and how many of them got no answer, or null for a log of them
 # the wrapper could not read.
 NUCLEI_COUNT = re.compile(r'\{"knight-requests":(?:null|\{"asked":(0|[1-9][0-9]{0,6}),"unanswered":(0|[1-9][0-9]{0,6})(,"one-page":true)?\})\}', re.ASCII)
-# How many requests each set sends a target that answers every one and matches nothing (tests/test_parse.py holds the table
-# to the templates' own files).
-NUCLEI_REQUESTS = {"detect": 14, "default-logins": 2, "kev-verify": 1300}
-# Every key a nuclei record holds, in the registry's order.
-NUCLEI_KEYS = ("template", "severity", "cve", "cwe", "matched_sha256", "command_sha256", "basis", "answers")
-# The line containers/nuclei/scan.py ends its output with: for each template of the set it ran, how many of nuclei's own
-# requests drew each status code, or null when not every one is known to have been answered. It becomes one record with no
-# template, whose `answers` holds it; on a match `answers` is None.
+# The line before it: how many templates the call picked, how many nuclei came to, how many of them lost a request, how many matched nothing
+# and sent fewer requests than the list says, whether one sent more or was not picked, why the wrapper stopped the run, whether nuclei took
+# a reply for a firewall's, and how many answers bore each status code, or null when no answer's is known. How many bore none follows
+# only when some did.
 NUCLEI_SUMMARY = "knight-summary"
-NUCLEI_STATUS = re.compile(r"[1-5][0-9]{2}")
+NUCLEI_RUN = re.compile(r'\{"knight-summary":\{"picked":([1-9][0-9]{0,5}),"reached":(null|0|[1-9][0-9]{0,5}),"lost":(0|[1-9][0-9]{0,5}),"short":(0|[1-9][0-9]{0,5}),'
+                        r'"over":(true|false),"stopped":(null|"silent"|"time"),"firewall":(true|false),'
+                        r'"codes":(?:null|(\{"[1-5][0-9]{2}":[1-9][0-9]{0,6}(?:,"[1-5][0-9]{2}":[1-9][0-9]{0,6}){0,499}\})(?:,"unnamed":([1-9][0-9]{0,6}))?)\}\}', re.ASCII)
+# The line before that, when there is one to name: the ids of the picked templates nuclei never came to.
+NUCLEI_NOT_REACHED = "knight-not-reached"
+# Every key a nuclei record holds, in the registry's order.
+NUCLEI_KEYS = ("template", "matcher", "severity", "cve", "cwe", "matched_sha256", "command_sha256", "basis", "answers")
 # The answers that turn a request away: no sign-in, not allowed, a proxy's sign-in and too many requests. A 5xx counts beside them.
 NUCLEI_TURNED_AWAY = frozenset({"401", "403", "407", "429"})
-NUCLEI_MAX_STATUSES = 6  # nuclei v3.11.1 prints its six commonest status codes
+NUCLEI_SIGNS_IN = "default-logins"
 # The keys every line must hold: the parser reads each of them. A raw request's line has no curl command.
 NUCLEI_LINE_KEYS = ("template-id", "type", "matcher-status", "info", "matched-at")
 
@@ -6829,46 +6818,37 @@ def _nuclei_ids(classification: dict[str, Any], key: str, pattern: re.Pattern[st
     if ids is None:
         return []
     if type(ids) is list and len(ids) <= NUCLEI_MAX_IDS and all(
-            type(i) is str and i.isascii() and pattern.fullmatch(i.upper()) for i in ids):
-        return [i.upper() for i in ids]
+            type(i) is str and i.isascii() and (pattern.fullmatch(i.upper()) or (what == "CWE" and i.upper() in NUCLEI_NO_CWE)) for i in ids):
+        return [i.upper() for i in ids if i.upper() not in NUCLEI_NO_CWE]
     raise ParseError(f"{where}: {key} is not a list of at most {NUCLEI_MAX_IDS} {what} ids, or null")
 
 
-def _nuclei_answers(line: dict[str, Any], where: str) -> dict[str, dict[str, int] | None]:
-    """The summary line's answers, each template's status counts or None, or ParseError when it is off its one shape. No template drew more
-    answers than its own set sends requests."""
-    said = line[NUCLEI_SUMMARY]
-
-    def counted(template: str, counts: Any) -> bool:
-        return counts is None or (
-            type(counts) is dict and 1 <= len(counts) <= NUCLEI_MAX_STATUSES
-            and all(NUCLEI_STATUS.fullmatch(status) and type(n) is int and n >= 1 for status, n in counts.items())
-            and sum(counts.values()) <= next(NUCLEI_REQUESTS[name] for name, held in NUCLEI_TEMPLATES.items() if template in held))
-
-    if len(line) != 1 or type(said) is not dict or not said or not set(said) <= NUCLEI_TEMPLATE_IDS - NUCLEI_RETIRED or not all(counted(*one) for one in said.items()):
-        raise ParseError(f"{where} is not the summary line's one shape")
-    answers: dict[str, dict[str, int] | None] = said
-    return answers
+def _nuclei_missing(line: dict[str, Any], where: str) -> None:
+    """Refuse a line of never reached templates that is not a list of ids of the image's, each once."""
+    ids = line[NUCLEI_NOT_REACHED]
+    if len(line) != 1 or type(ids) is not list or not ids or not all(type(i) is str and i in nuclei_list.every() for i in ids) or len(set(ids)) != len(ids):
+        raise ParseError(f"{where} is not a list of templates of the image, each once")
 
 
 def nuclei_jsonl_v1(data: bytes) -> list[dict[str, Any]]:
     """The records of nuclei's JSON lines, one per match in the output's order, or none when no line holds a match: the
-    template id, the severity, the CVE and CWE ids in upper case, the SHA-256 of the URL matched at and of the curl
+    template id, its matcher's name when the list knows it, the severity, the CVE and CWE ids in upper case, the SHA-256 of the URL matched at and of the curl
     command (None for a raw request's line, which has none), and the basis word derived: nuclei matched it, Knight
     observed none of it.
 
-    A blank line holds no match. Two lines may end the output, both scan.py's own: its summary, which becomes one record with
-    no template and its counts under `answers` (_nuclei_answers), and its count of requests (NUCLEI_COUNT), which gives no
-    record and nuclei_requests reads. After the summary only the count may stand, and after the count nothing; a summary off
-    its shape refuses the whole output, and an output with none gives no such record.
+    A blank line holds no match. Three lines may end the output, all scan.py's own: the templates never reached, which gives no
+    record and stays in the stored output, its summary (NUCLEI_RUN), which becomes one record with no template and the status codes
+    under `answers`, None unless every answer bore one, and its count of requests (NUCLEI_COUNT), which gives no record; nuclei_requests reads the last two. After the
+    first only the summary may stand, after the summary only the count, and after the count nothing; one off its shape refuses the
+    whole output, and an output with no summary gives no such record.
     The whole output is refused, in words
     that name a key and never a value, when it is larger than MAX_INPUT, starts with a byte order mark or is not UTF-8,
     or holds more than NUCLEI_MAX_MATCHES matches, or when a line is not a JSON object, repeats a key, lacks a key of
-    NUCLEI_LINE_KEYS or info's severity, or holds one off its form: a template id outside NUCLEI_TEMPLATES, a type
+    NUCLEI_LINE_KEYS or info's severity, or holds one off its form: a template id the list does not name, a type
     other than http, a matcher-status that is not true (a line of no match), a severity that is not one of nuclei's,
     a classification that is not an object or null, CVE or CWE ids that are not a list of at most NUCLEI_MAX_IDS ids of
     their shape or null, a URL matched at that is not http or https, or a curl command that is not text; or when its
-    severity and its CVE and CWE ids are not what its template says (NUCLEI_CLAIMS). Every other key is left unread.
+    severity and its CVE and CWE ids are not what its template says (nuclei_list). Every other key is left unread.
     """
     if len(data) > MAX_INPUT:
         raise ParseError(f"{NUCLEI} is larger than {MAX_INPUT} bytes")
@@ -6876,7 +6856,7 @@ def nuclei_jsonl_v1(data: bytes) -> list[dict[str, Any]]:
         raise ParseError(f"{NUCLEI} starts with a byte order mark")
     text = utf8(data, NUCLEI)
     records: list[dict[str, Any]] = []
-    counted = False
+    counted = missing = False
     # Split at line feeds alone: a JSON string may hold any other line break unescaped.
     for n, raw in enumerate(text.split("\n"), 1):
         if not raw.strip():
@@ -6893,8 +6873,17 @@ def nuclei_jsonl_v1(data: bytes) -> list[dict[str, Any]]:
         if type(line) is not dict:
             raise ParseError(f"{where} is not an object")
         if NUCLEI_SUMMARY in line:
-            records.append({"template": None, "severity": None, "cve": [], "cwe": [], "matched_sha256": None, "command_sha256": None,
-                            "basis": {"record": "derived"}, "answers": _nuclei_answers(line, where)})
+            run = NUCLEI_RUN.fullmatch(raw)
+            if run is None:
+                raise ParseError(f"{where} is not the summary line's one shape")
+            records.append({"template": None, "matcher": None, "severity": None, "cve": [], "cwe": [], "matched_sha256": None, "command_sha256": None,
+                            "basis": {"record": "derived"}, "answers": line[NUCLEI_SUMMARY]["codes"] if run[9] is None else None})
+            continue
+        if missing:
+            raise ParseError(f"{where} stands between the templates never reached and the summary line")
+        if NUCLEI_NOT_REACHED in line:
+            _nuclei_missing(line, where)
+            missing = True
             continue
         # The cap counts matches alone, so an output at the cap may still end with its summary.
         if len(records) == NUCLEI_MAX_MATCHES:
@@ -6903,8 +6892,9 @@ def nuclei_jsonl_v1(data: bytes) -> list[dict[str, Any]]:
             if key not in line:
                 raise ParseError(f"{where} has no {key}")
         template = line["template-id"]
-        if type(template) is not str or template not in NUCLEI_TEMPLATE_IDS or template in NUCLEI_RETIRED:
-            raise ParseError(f"{where}: template-id is not a template of the image's reviewed sets")
+        said = nuclei_list.every().get(template) if type(template) is str else None
+        if said is None:
+            raise ParseError(f"{where}: template-id is not a template of the image's list")
         if type(line["type"]) is not str or line["type"] != "http":
             raise ParseError(f"{where}: type is not http")
         if line["matcher-status"] is not True:
@@ -6925,9 +6915,10 @@ def nuclei_jsonl_v1(data: bytes) -> list[dict[str, Any]]:
             raise ParseError(f"{where}: classification is not an object")
         cve = _nuclei_ids(classification, "cve-id", NUCLEI_CVE, "CVE", where)
         cwe = _nuclei_ids(classification, "cwe-id", NUCLEI_CWE, "CWE", where)
+        name = line.get("matcher-name")
         # The template wrote these three, and no target steers them: a line whose words are not its template's own
         # speaks for a template the image does not hold.
-        if (severity, tuple(cve), tuple(cwe)) != NUCLEI_CLAIMS[template]:
+        if (severity, tuple(cve), tuple(cwe)) != (said.severity, said.cve, said.cwe):
             raise ParseError(f"{where}: severity, cve-id or cwe-id is not what its template says")
         matched = line["matched-at"]
         if type(matched) is not str or not matched.startswith(("http://", "https://")):
@@ -6937,6 +6928,7 @@ def nuclei_jsonl_v1(data: bytes) -> list[dict[str, Any]]:
             raise ParseError(f"{where}: curl-command is not text")
         records.append({
             "template": template,
+            "matcher": name if type(name) is str and name in said.names else None,
             "severity": severity,
             "cve": cve,
             "cwe": cwe,
@@ -6949,72 +6941,88 @@ def nuclei_jsonl_v1(data: bytes) -> list[dict[str, Any]]:
 
 
 def nuclei_summary(record: Mapping[str, Any]) -> bool:
-    """Whether a nuclei_jsonl_v1 record is the run's summary and not a match: no template, and the answers it holds."""
-    return record.get("template") is None and type(record.get("answers")) is dict
+    """Whether a nuclei_jsonl_v1 record is the run's summary and not a match: it names no template."""
+    return record.get("template") is None
 
 
-def nuclei_requests(data: bytes) -> dict[str, int] | None:
-    """How many requests nuclei sent and how many got no answer, from the last line of what scan.py printed, or None when
-    that line says the wrapper could not read nuclei's log of them. `one_page` stands beside them, True, only when the
-    wrapper says that every address of the set but the front page got one and the same reply. An output
-    that does not end with that line, whole, is refused."""
-    # The last line alone is read, so nothing a target steered into a match line reaches here.
-    last = data[-128:].removesuffix(b"\n").rpartition(b"\n")[2]
-    found = NUCLEI_COUNT.fullmatch(last.decode("ascii", "replace")) if data.endswith(b"\n") else None
+def nuclei_requests(data: bytes) -> dict[str, Any] | None:
+    """What a nuclei run did, from the last two lines of what scan.py printed: how many requests nuclei sent and how many got no answer,
+    how many templates were picked, how many nuclei came to, how many lost a request, how many matched nothing and sent fewer than the
+    list says, whether one sent more or was not picked, why the wrapper stopped the run or None, whether nuclei named a firewall, and, when an answer's status is known, how many
+    answers bore each, `answers`, how many bore none when some did, `unnamed`, and how many requests went out with the redirects among them, `sent`.
+    The answers stand here for a call that is not whole too, whose summary is not filed when nothing matched. None when
+    the last line says the wrapper could not read nuclei's log of its requests. `one_page` stands beside them, True, only when the
+    wrapper says that every address but the front page got one and the same reply. A run nuclei itself failed ends with its count alone,
+    and gives that. An output that does not end with that line, whole, is refused."""
+    # The last two lines alone are read, each held whole to its one form, so nothing a target steered into a match line reaches here.
+    lines = data[-16384:].removesuffix(b"\n").split(b"\n")
+    found = NUCLEI_COUNT.fullmatch(lines[-1].decode("ascii", "replace")) if data.endswith(b"\n") else None
     if found is None or (found[1] is not None and int(found[2]) > int(found[1])):
         raise ParseError(f"{NUCLEI} ends with no sound count of requests")
     if found[1] is None:
         return None
-    return {"asked": int(found[1]), "unanswered": int(found[2])} | ({"one_page": True} if found[3] else {})
+    counts: dict[str, Any] = {"asked": int(found[1]), "unanswered": int(found[2])}
+    run = NUCLEI_RUN.fullmatch(lines[-2].decode("ascii", "replace")) if len(lines) > 1 else None
+    if run is not None:
+        reached = None if run[2] == "null" else int(run[2])
+        if reached is None or reached > int(run[1]):
+            raise ParseError(f"{NUCLEI} counts its requests and not its templates")
+        counts |= {"picked": int(run[1]), "reached": reached, "lost": int(run[3]), "short": int(run[4]), "over": run[5] == "true",
+                   "stopped": None if run[6] == "null" else run[6].strip('"'), "firewall": run[7] == "true"}
+        # Each redirect nuclei followed is a request too, which its log leaves out and the answers show.
+        if run[8] is not None:
+            answers, unnamed = json.loads(run[8]), int(run[9] or 0)
+            counts |= {"sent": max(counts["asked"], sum(answers.values()) + unnamed + counts["unanswered"]), "answers": answers} | ({"unnamed": unnamed} if unnamed else {})
+    return counts | ({"one_page": True} if found[3] else {})
 
 
-def nuclei_state(records: list[dict[str, Any]], profile: str, requests: dict[str, int] | None) -> tuple[str, str | None]:
-    """What a nuclei call's count of requests says of it, and why in words: `whole` when every request
-    was answered; `partial` when some were and some were not, so what did not match is not shown absent; `inconclusive`
-    when none was, when fewer or more were sent than the set holds (NUCLEI_REQUESTS), or when the count could not be read.
-    No share of answers moves a call from one to another. A template that stops at its first match sends fewer:
-    kev-verify's one, and in the detect set Grafana's, whose first login page saves one request. What the answers were is nuclei_answered's to say."""
+def nuclei_state(records: list[dict[str, Any]], profile: str, checks: str, requests: dict[str, Any] | None) -> tuple[str, str | None]:
+    """What a nuclei call's counts say of it, and why in words: `whole` when nuclei came to every template the call picked and each request
+    was answered; `partial` when some were not, or the wrapper stopped the run, so what did not match is not shown absent; `inconclusive`
+    when no request was answered, when what ran is not the pick, or when nobody could count. No share of answers moves a call from
+    one to another. What the answers were is nuclei_answered's to say."""
     if requests is None:
         return "inconclusive", ("inconclusive: nuclei's log of the requests it sent could not be read, so nobody can say the target answered them; "
                                 "run the call again")
     asked, unanswered = requests["asked"], requests["unanswered"]
-    whole, matched = NUCLEI_REQUESTS[profile], {record.get("template") for record in records if not nuclei_summary(record)}
-    least = 1 if profile == "kev-verify" and matched else whole - ("grafana-detect" in matched)
-    if asked > whole:
-        return "inconclusive", (f"inconclusive: nuclei sent {asked} requests and the {profile} set holds {whole}, so what ran is not the reviewed set alone; "
-                                "run nothing more on this image until a person has looked at it")
-    if asked < least or unanswered >= asked:
-        return "inconclusive", (f"inconclusive: nuclei sent {asked} of the {profile} set's {whole} requests and {unanswered} of them got no answer, "
+    if "picked" not in requests:
+        return "inconclusive", "inconclusive: the run did not say which of its checks it came to, so what it did not match is not shown absent; run the call again"
+    picks = nuclei_list.picked(profile, checks)
+    picked, reached, most = requests["picked"], requests["reached"], nuclei_list.requests(picks)
+    if picked != len(picks) or requests["over"] or asked > most:
+        return "inconclusive", (f"inconclusive: nuclei ran {picked} checks and sent {asked} requests, and the call's list holds {len(picks)} and at most {most}, so what "
+                                "ran is not the approved list alone; run nothing more on this image until a person has looked at it")
+    if unanswered >= asked:
+        return "inconclusive", (f"inconclusive: nuclei sent {asked} requests and {unanswered} of them got no answer, "
                                 "so what it did not match is not shown absent; run the call again")
+    absent = "so the target is not fully tested, and what did not match is not shown absent"
+    if requests["stopped"]:
+        cause = "the target stopped answering" if requests["stopped"] == "silent" else "the call's time was over"
+        return "partial", f"not whole: {cause} after {reached} of {picked} checks, and {picked - reached} never ran, {absent}"
+    if reached < picked or requests["short"]:
+        return "partial", f"not whole: {picked - reached} of {picked} checks never ran and {requests['short']} ran in part, {absent}"
     if unanswered:
-        return "partial", (f"not whole: {unanswered} of {asked} checks got no answer, so the target is not fully tested, and what did not match "
-                           "is not shown absent")
+        return "partial", f"not whole: {unanswered} of {asked} requests got no answer, which leaves {requests['lost']} of {picked} checks open, {absent}"
     return "whole", None
 
 
-def nuclei_answered(records: list[dict[str, Any]], requests: dict[str, int], profile: str = "detect") -> tuple[str, str | None]:
+def nuclei_answered(records: list[dict[str, Any]], profile: str, requests: dict[str, Any]) -> tuple[str, str | None]:
     """What the status codes of a nuclei call say of it, and why in words, from its summary (nuclei_summary) and the wrapper's
-    word on one page. `turned_away`: every code known is a refusal (NUCLEI_TURNED_AWAY) or a server's error, so the target
-    refused each check and none looked at the service; in default-logins a 401 is the service's own answer to a wrong password, so
-    it turns nothing away there. `inconclusive`: every request was answered and no code is known, as
-    when nuclei took the replies for a firewall's. `partial`: the codes of some templates are not known, or every address
-    but the front page got one and the same reply. Else `whole`. It says what came back and never who sent it: a filter, a
+    word on a firewall and on one page. `turned_away`: every answer is a refusal (NUCLEI_TURNED_AWAY) or a server's error, so the target
+    refused each check and none looked at the service; a 401 is no refusal for the set that tries a sign-in, since it says the pair
+    does not work (NUCLEI_SIGNS_IN). `partial`: the codes are not known, nuclei took a reply for a firewall's, or every
+    address but the front page got one and the same reply. Else `whole`. It says what came back and never who sent it: a filter, a
     sign-in page and a service that is down can answer alike."""
-    said = next((record["answers"] for record in records if nuclei_summary(record)), {})
-    known = [counts for counts in said.values() if counts]
-    codes = sorted({code for counts in known for code in counts})
-    refusals = NUCLEI_TURNED_AWAY - {"401"} if profile == "default-logins" else NUCLEI_TURNED_AWAY
+    codes = next((record["answers"] for record in records if nuclei_summary(record)), None)
+    refusals = NUCLEI_TURNED_AWAY - ({"401"} if profile == NUCLEI_SIGNS_IN else set())
     if codes and all(code in refusals or code.startswith("5") for code in codes):
-        return "turned_away", (f"turned away: every answer that is known was {' or '.join(codes)}, so no check got a page to look at, and what did not "
+        return "turned_away", (f"turned away: every answer was {' or '.join(sorted(codes))}, so no check got a page to look at, and what did not "
                                "match is not shown absent")
-    if requests["unanswered"]:
-        return "whole", None  # nuclei_state has said it: the answers of a template with a lost request are never known
-    if not known:
-        return "inconclusive", ("inconclusive: every check got an answer and nuclei names the status of none, as it does for what it takes for a firewall, "
-                                "so nobody can say the service itself answered")
-    if len(known) < len(said):
-        return "partial", (f"not whole: what the target answered to {len(said) - len(known)} of {len(said)} templates is not known, and what did not match "
-                           "is not shown absent")
+    if not codes:
+        some = f" to at least {requests['unnamed']} of the requests" if "unnamed" in requests else ""
+        return "partial", f"not whole: what the target answered{some} is not known, and what did not match is not shown absent"
+    if requests.get("firewall"):
+        return "partial", "not whole: nuclei guesses that a firewall gave some of the replies, and what did not match is not shown absent"
     if requests.get("one_page"):
         return "partial", ("not whole: every address but the front page got one and the same reply, as a filter or a sign-in page gives, and what did not "
                            "match is not shown absent")
@@ -7029,22 +7037,15 @@ def nuclei_unanswered(requests: Any) -> tuple[int, int] | None:
     return (unanswered, asked) if 0 <= unanswered <= asked else None
 
 
-def nuclei_check(records: list[dict[str, Any]], profile: Any) -> None:
-    """Refuse a nuclei call's matches unless the call ran one of the image's reviewed sets, its catalog profile's
-    (NUCLEI_TEMPLATES), and each match names a template of that set, as the parser's in fixed words. A call of no set is
-    refused even with no match, since its empty field would say a reviewed set ran and matched nothing; a match of
-    a template of another set speaks for one the call never ran, and more matches than the set sends requests speak for some no call sent."""
-    if type(profile) is not str or profile not in NUCLEI_TEMPLATES:
-        raise ParseError(f"{NUCLEI}: the call ran none of the image's reviewed template sets")
-    allowed = tuple(template for template in NUCLEI_TEMPLATES[profile] if template not in NUCLEI_RETIRED)
+def nuclei_check(records: list[dict[str, Any]], profile: Any, checks: Any) -> None:
+    """Refuse a nuclei call's matches unless the call ran one of the image's sets, its catalog profile's (nuclei_list.sets), and each match
+    names a template the call picked, as the parser's in fixed words. A call of no set is refused even with no match, since its empty
+    field would say a listed set ran and matched nothing; a match of a template outside the pick speaks for one the call never ran."""
+    if type(profile) is not str or profile not in nuclei_list.sets() or checks not in nuclei_list.CHECKS:
+        raise ParseError(f"{NUCLEI}: the call ran none of the image's template sets")
+    allowed = nuclei_list.picked(profile, checks)
     if any(record.get("template") not in allowed for record in records if not nuclei_summary(record)):
-        raise ParseError(f"{NUCLEI}: a match names a template outside the set this call ran")
-    # Each reviewed template writes at most one line for a request it sent.
-    if sum(not nuclei_summary(record) for record in records) > NUCLEI_REQUESTS[profile]:
-        raise ParseError(f"{NUCLEI}: more matches than the set this call ran sends requests")
-    # scan.py runs every template of the set, so its summary names each of them and no other.
-    if any(set(record["answers"]) != set(allowed) for record in records if nuclei_summary(record)):
-        raise ParseError(f"{NUCLEI}: the summary does not name the templates of the set this call ran")
+        raise ParseError(f"{NUCLEI}: a match names a template outside the list this call ran")
 
 
 # --- Knight's own parameter finder (containers/param-finder/find.py) and its parser ----------------------------------------------
@@ -10280,7 +10281,7 @@ PARSERS = {
 # read from a stored capture and the logins they show as a fact alone, never a user name, a password or a hash of either.
 # caldera_steps hold the links of a Caldera operation's event logs: technique and ability ids, the agent's host, the
 # status as a whole number, two times and the body's hash, never a command, its output, a user or a name. nuclei_matches hold what nuclei matched:
-# a template id of the image's reviewed sets, the severity, CVE and CWE ids, and the hashes of the URL matched at and
+# a template id of the image's list, the severity, CVE and CWE ids, and the hashes of the URL matched at and
 # of the curl command, never a URL, an extracted value or a payload.
 # jwt_checks hold what Knight's jwt_tool wrapper reported for each request: the attack, the reply's status code and
 # length, whether the reply was a 2xx one that held the signed canary, and the SHA-256 of the reply and of the forged

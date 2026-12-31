@@ -913,7 +913,7 @@ def test_an_advisor_proposal_for_nuclei_is_refused_and_none_of_its_three_profile
     assert not [m for m in v["shown"]["menu"] if m["tool"] == "nuclei"]
     assert "nuclei" not in json.dumps(advisor.messages(v))
     # A proposal naming any of its profiles is a menu problem, whatever its inputs.
-    for name in ("detect", "default-logins", "kev-verify"):
+    for name in ("detect", "default-logins", "file-read", "kev-verify"):
         assert kinds(advisor.check(answer(dict(NUCLEI_JOB, profile=name)), v)) == ["menu"], name
     # The set alone keeps detect off: without it the menu offers detect, of class scan, while MENU_NEVER still keeps
     # the two exploit class profiles off; without both, the menu offers all three.
@@ -922,7 +922,8 @@ def test_an_advisor_proposal_for_nuclei_is_refused_and_none_of_its_three_profile
     assert offered == [("infra", "nuclei", "detect", "scan")]
     monkeypatch.setattr(advisor, "MENU_NEVER", frozenset())
     offered = [(m["lane"], m["tool"], m["profile"], m["class"]) for m in advisor.menu() if m["tool"] == "nuclei"]
-    assert offered == [("infra", "nuclei", "default-logins", "exploit"), ("infra", "nuclei", "detect", "scan"), ("infra", "nuclei", "kev-verify", "exploit")]
+    assert offered == [("infra", "nuclei", "default-logins", "exploit"), ("infra", "nuclei", "detect", "scan"), ("infra", "nuclei", "file-read", "exploit"),
+                       ("infra", "nuclei", "kev-verify", "exploit")]
 
 
 # --- Zeek is off the advisor menu, and no recording's hash reaches the model -------------------

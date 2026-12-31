@@ -104,6 +104,9 @@ install_seconds = 630.32
 "tests/live/test_zap_api_live.py" = 96.993
 "tests/live/test_m5_agents_live.py" = 185.167
 "tests/live/test_crash_points_live.py" = 129.733
+# A projection: two runs of nuclei's whole list, some 217 s each for its 5,585 requests and their redirects at the signed 50 a second,
+# and one lab up. The module stands here since this job had the most room. The first run gives the number.
+"tests/live/test_nuclei_live.py" = 465.0
 
 [lab-5]
 setup_seconds = 31
@@ -139,8 +142,6 @@ install_seconds = 630.32
 
 [lab-6.modules]
 "tests/live/test_guard_counts_live.py" = 103.809
-# A projection, three short calls and one lab up; the first run in this job gives the number.
-"tests/live/test_nuclei_live.py" = 60.0
 "tests/live/test_zap_oast_live.py" = 236.706
 "tests/live/test_smuggle_cache_live.py" = 476.722
 # A projection: a crawl of up to 50 pages, the mapper's image build and one map. The first run's measured number replaces it.

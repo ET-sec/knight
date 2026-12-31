@@ -125,6 +125,7 @@ TOOLS = [
     ("infra", "nuclei", "detect", "scan"),
     ("infra", "nuclei", "kev-verify", "exploit"),
     ("infra", "nuclei", "default-logins", "exploit"),
+    ("infra", "nuclei", "file-read", "exploit"),
     ("infra", "metasploit", "check", "exploit"),
     ("identity", "jwt_tool", "live", "exploit"),
     ("capture", "tshark", None, "capture"),
@@ -184,8 +185,8 @@ SINGLE_PORT = {
     ("invoke-atomic", "run"),
     # caldera-import's import, reaching the one port of its Caldera server.
     ("caldera-import", "import"),
-    # nuclei's three profiles, each reaching the one port its call names.
-    ("nuclei", "detect"), ("nuclei", "default-logins"), ("nuclei", "kev-verify"),
+    # nuclei's four profiles, each reaching the one port its call names.
+    ("nuclei", "detect"), ("nuclei", "default-logins"), ("nuclei", "file-read"), ("nuclei", "kev-verify"),
     # jwt_tool's live attack, reaching the one port of its target.
     ("jwt_tool", "live"),
     # The three cloud-audit profiles, each reaching port 443 of the provider's one host.

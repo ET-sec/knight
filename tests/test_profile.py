@@ -62,8 +62,8 @@ def test_the_naabu_profile_is_a_connect_scan_that_never_runs_nmap():
 
 # The gate classes a nuclei call by its catalog profile and never reads the argv, so each
 # nuclei profile runs its own template set alone. Failed before: profiles/infra/ held no file, and profile.py no nuclei
-# rule, so detect's file, a scan class profile that runs with no approval, could have named the kev-verify set.
-@pytest.mark.parametrize("name", ["detect", "default-logins", "kev-verify"])
+# rule, so detect's file, a scan class profile that runs with no approval, could have named the file-read set.
+@pytest.mark.parametrize("name", ["detect", "default-logins", "file-read", "kev-verify"])
 def test_each_nuclei_profile_runs_its_own_template_set_alone(name):
     prof = profile.load("infra", "nuclei", catalog_profile=name)
     for argv in prof.data["argv_by_profile"].values():
@@ -92,6 +92,11 @@ def test_each_nuclei_profile_runs_its_own_template_set_alone(name):
             profile.validate(dict(data, **extra), "infra", "nuclei")
     with pytest.raises(profile.ProfileError, match="is the catalog profile of one of its template sets"):
         profile.validate(dict(data, catalog_profile="dast"), "infra", "nuclei")
+    # The picks it offers are those that hold a template of its set, so no call asks nothing and none is kept from an operator.
+    offered = data["inputs"]["checks"]["values"]
+    for values in ([*offered, "info"], offered[:-1], ["all", "low", "medium", "high", "critical"][: 5 if name == "kev-verify" else 4]):
+        with pytest.raises(profile.ProfileError, match="the picks that hold a template of its set"):
+            profile.validate(dict(data, inputs={**data["inputs"], "checks": {"type": "enum", "values": values, "default": "all"}}), "infra", "nuclei")
     # The wrapper is the one reader of --set, so a file that runs nuclei itself, or anything else, is refused, or it
     # could name another set with nuclei's own -t while it keeps --set detect once.
     for binary in ("/opt/knight/bin/nuclei", "/usr/local/bin/python", "nuclei"):
@@ -3521,13 +3526,6 @@ MODE_INPUT_EXCEPTIONS: dict[str, tuple[str, ...]] = {
     # github-org's two profiles have the scheme for their mode input as well, with https its one value.
     # No rule set reads a cloud-audit job, and each done job carries its own profile (graph._entry_profile).
     "github-org": ("github-org/repositories has a default 'https'", "github-org/repositories shares the value 'https' with settings"),
-    # nuclei's three profiles have the scheme for their mode input, as zap's and
-    # replay's do, and no profile owns a value of it, so a call's inputs never tell detect from default-logins or
-    # kev-verify. Those two are exploit class, so off the menu (advisor.MENU_NEVER), and run only on their own
-    # approval; each done job carries its own profile (graph._entry_profile), so no job of one is read as another's.
-    "nuclei": ("nuclei/default-logins has a default 'http'", "nuclei/default-logins shares the value 'http' with detect",
-               "nuclei/default-logins shares the value 'https' with detect", "nuclei/kev-verify has a default 'http'",
-               "nuclei/kev-verify shares the value 'http' with detect", "nuclei/kev-verify shares the value 'https' with detect"),
     # zap and replay came with the active profiles. Their mode input is the
     # scheme, which no profile owns, so a call's inputs never tell baseline from active, or request from active. No
     # rule set reads a zap or replay job. A finding's replay profile is fixed by its source (findings.web_replay_call),
@@ -3574,7 +3572,30 @@ MODE_INPUT_EXCEPTIONS: dict[str, tuple[str, ...]] = {
     # and runs only on its own signed approval, and its done job carries its own profile (graph._entry_profile).
     "playwright": ("playwright/workflow has a default 'http'", "playwright/workflow shares the value 'http' with browse",
                    "playwright/variant has a default 'http'", "playwright/variant shares the value 'http' with browse"),
+    # nuclei's four profiles take the same inputs, and the catalog profile alone says which set of templates ran. A done job
+    # carries it (the next test), so a scan is never read as a sign-in or a file read, or the other way round. The three later
+    # profiles are exploit class and run only on their own signed approval, and nuclei is off the menu (advisor.NOT_ON_MENU).
+    "nuclei": ("nuclei/default-logins has a default 'http'", "nuclei/default-logins shares the value 'http' with detect",
+               "nuclei/default-logins shares the value 'https' with detect", "nuclei/file-read has a default 'http'",
+               "nuclei/file-read shares the value 'http' with detect", "nuclei/file-read shares the value 'https' with detect",
+               "nuclei/kev-verify has a default 'http'", "nuclei/kev-verify shares the value 'http' with detect",
+               "nuclei/kev-verify shares the value 'https' with detect"),
 }
+
+
+def test_nucleis_done_jobs_are_told_apart_by_the_profile_their_chain_entry_names():
+    from knight import graph
+
+    call = {"lane": "infra", "tool": "nuclei", "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000}}
+    jobs = []
+    for name in ("detect", "default-logins", "file-read"):
+        prof = graph._entry_profile({"profile": name}, call | {"profile": name}, "r1")
+        jobs.append(graph._done_job(call | {"profile": name}, "r1", prof))
+    assert [job["profile"] for job in jobs] == ["detect", "default-logins", "file-read"]
+    assert all({k: v for k, v in job.items() if k != "profile"} == {k: v for k, v in jobs[0].items() if k != "profile"} for job in jobs)
+    # A record that names another profile than its chain entry is no done job of either.
+    with pytest.raises(graph.GraphError, match="names a catalog profile its audit chain entry does not"):
+        graph._entry_profile({"profile": "detect"}, call | {"profile": "file-read"}, "r1")
 
 
 def read_profile_file(lane: str, tool: str, catalog_profile: str) -> dict | None:

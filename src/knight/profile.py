@@ -52,12 +52,15 @@ from typing import Any
 
 import yaml
 
-from knight import accountsource, confine, emulate_screen, frames, layout, onekey, parsers, wire
+from knight import accountsource, confine, emulate_screen, frames, layout, nuclei_list, onekey, parsers, wire
 from knight.gate import repo_root
 
 SLOT = re.compile(r"^\{([a-z_.]+)\}$")
 # timeout_seconds is the profile's own timeout, for a tool that keeps its own deadline inside it.
 KNOWN_SLOTS = {"resolved_ip", "target", "limits.requests_per_second_per_target", "timeout_seconds"}
+# The sum of the templates a nuclei call picked (nuclei_list.list_sum), worked out from its set and its checks input, never given by the
+# call: args_sha256 binds it, so what was approved is what the image runs.
+KNOWN_SLOTS |= {"nuclei.list"}
 # The osint lane's slots (osint.py): the listed subject, the source's URL the harness chose from the catalog
 # endpoints, the wait between questions from the catalog rate, and the DKIM selectors the scope lists.
 KNOWN_SLOTS |= {"subject", "subject_kind", "osint.url", "osint.interval_seconds", "osint.dkim_selectors"}
@@ -499,16 +502,6 @@ LETTER_FLAGS = {"nmap": "-s"}
 # before one names the target (_validate_one_target).
 TARGET_SLOTS = ("{resolved_ip}", "{target}", "{replay.host_header}", "{account.host_header}", "{confirm.host_header}", "{ai.host_header}",
                 "{mcp.server_name}", "{osint.url}", "{broker.url}", "{proxy.url}", "{oast_listener}", "{subject}")
-# The reviewed template sets of nuclei's image, one folder each under containers/nuclei/templates/,
-# the same three containers/nuclei/scan.py runs and the build's Go screen, containers/nuclei/screen/, reads (tests/test_nuclei_folder.py holds
-# the three equal).
-# The gate classes a nuclei call by its catalog profile and never reads the argv, so a nuclei profile is the catalog
-# profile of its own name and runs that set alone (_validate_nuclei): a scan class profile never runs an exploit set.
-NUCLEI_TOOL = ("infra", "nuclei")
-NUCLEI_SET_FLAG = "--set"
-# The image's wrapper (containers/nuclei/scan.py), the one reader of NUCLEI_SET_FLAG: a profile that ran nuclei itself could name
-# another set with nuclei's own -t, whatever --set it kept.
-NUCLEI_WRAPPER = "/opt/knight/scan.py"
 # What `knight plan --estimate` may read from a profile (docs/decisions/0017-model-providers-and-advisor.md).
 ESTIMATE_KEYS = {"requests_at_least", "requests_at_most", "more_when", "bytes_out_per_request_max"}
 # The broker map an osint profile may name (GA-297), and the slot only such a profile may use: the address its tool
@@ -599,7 +592,20 @@ MAX_ATLAS_IDS = 16
 ATLAS_LANES = frozenset({"ai", "mcp"})
 
 
-NUCLEI_SETS = ("detect", "default-logins", "kev-verify")
+# The template sets of nuclei's image, as containers/nuclei/templates.lock lists them,
+# the same containers/nuclei/scan.py runs and the build's Go screen, containers/nuclei/screen/, reads (tests/test_nuclei_folder.py holds
+# the three lists equal).
+# The gate classes a nuclei call by its catalog profile and never reads the argv, so a nuclei profile is the catalog
+# profile of its own name and runs that set alone (_validate_nuclei): a scan class profile never runs an exploit set.
+NUCLEI_TOOL = ("infra", "nuclei")
+NUCLEI_SETS = ("detect", "default-logins", "file-read", "kev-verify")
+NUCLEI_SET_FLAG = "--set"
+# The pick and its sum, which every nuclei command line carries, each once and each filled by Knight.
+NUCLEI_LIST = "{nuclei.list}"
+NUCLEI_PICK = (("--checks", "{inputs.checks}"), ("--sum", NUCLEI_LIST))
+# The image's wrapper (containers/nuclei/scan.py), the one reader of NUCLEI_SET_FLAG: a profile that ran nuclei itself could name
+# another set with nuclei's own -t, whatever --set it kept.
+NUCLEI_WRAPPER = "/opt/knight/scan.py"
 
 
 class ProfileError(Exception):
@@ -934,6 +940,8 @@ class Profile:
                 # No seed holds a comma, so the one argument splits back into the seeds the call named.
                 v = ",".join(v)
             filled[f"inputs.{k}"] = str(v)
+        if NUCLEI_LIST in template:
+            slots = {**slots, "nuclei.list": nuclei_list.list_sum(nuclei_list.picked(self.data["catalog_profile"], values["checks"]))}
         return fill(template, {**filled, "timeout_seconds": str(self.timeout_seconds), **slots})
 
     def resolve_argv(self, target: str, family: int = 4) -> list[str]:
@@ -1904,6 +1912,12 @@ def _validate_nuclei(data: dict[str, Any], lane: str, tool: str) -> None:
         found = at(argv)
         if len(found) != 1 or argv[found[0]] != NUCLEI_SET_FLAG or found[0] + 1 >= len(argv) or argv[found[0] + 1] != name:
             raise ProfileError(f"every argument template of a nuclei profile names {NUCLEI_SET_FLAG} once, followed by its catalog profile {name}")
+        for word, value in NUCLEI_PICK:
+            if argv.count(word) != 1 or argv[argv.index(word) + 1:][:1] != [value]:
+                raise ProfileError(f"every argument template of a nuclei profile names {word} once, followed by {value}")
+    offered = list(nuclei_list.offered(name))
+    if (data.get("inputs") or {}).get("checks") != {"type": "enum", "values": offered, "default": "all"}:
+        raise ProfileError(f"the checks input of nuclei's {name} profile is an enum of {offered}, the picks that hold a template of its set, all by default")
     added = [*(data.get("family_args") or {}).values(), *(data.get("argv_when_set") or {}).values()] if all(
         isinstance(data.get(k) or {}, dict) for k in ("family_args", "argv_when_set")) else []
     if any(at(extra) for extra in added):

@@ -1051,19 +1051,19 @@ def test_nuclei_is_no_longer_grandfathered_and_has_profiles(check):
     entry = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["nuclei"]
     assert "grandfathered" not in entry and "planned_profiles" not in entry and entry["wrapper"] == "nuclei/"
     assert "nuclei" not in check.mod.GRANDFATHER_CEILING and check.mod.GRANDFATHER_CEILING == GRANDFATHERED
-    assert entry["profiles"] == {"detect": "scan", "default-logins": "exploit", "kev-verify": "exploit"}
-    assert entry["single_port"] == ["detect", "default-logins", "kev-verify"]
+    assert entry["profiles"] == {"detect": "scan", "default-logins": "exploit", "file-read": "exploit", "kev-verify": "exploit"}
+    assert entry["single_port"] == ["detect", "default-logins", "file-read", "kev-verify"]
     for name, cls in entry["profiles"].items():
         data = yaml.safe_load((REPO / "profiles" / "infra" / f"nuclei.{name}.yaml").read_text())
         assert (data["tool"], data["lane"], data["catalog_profile"], data["class"]) == ("nuclei", "infra", name, cls)
         assert data["build"] == entry["wrapper"].rstrip("/") and data["egress_port"] == "port"
     assert check() == [] and _profiles(check) == []
-    at = "profiles/infra/nuclei.kev-verify.yaml"
+    at = "profiles/infra/nuclei.file-read.yaml"
     # The file's class must be the catalog's, so an exploit set never runs as a scan.
-    assert f"catalog: {at} has class exploit, the catalog says scan" in check(lambda t: t["nuclei"]["profiles"].update({"kev-verify": "scan"}))
+    assert f"catalog: {at} has class exploit, the catalog says scan" in check(lambda t: t["nuclei"]["profiles"].update({"file-read": "scan"}))
     # Off the single_port list, the file's egress_port disagrees with the catalog.
     disagree = f"catalog: {at} egress_port and nuclei's single_port list disagree; a one-port profile needs both, any other profile neither"
-    assert disagree in check(lambda t: t["nuclei"]["single_port"].remove("kev-verify"))
+    assert disagree in check(lambda t: t["nuclei"]["single_port"].remove("file-read"))
     # The grandfathered key back on is refused, since the ceiling no longer names nuclei.
     back = "catalog: nuclei is grandfathered but is not on the grandfather ceiling in scripts/check_repo.py; the list only shrinks, so give the tool a profile file instead"
     assert back in check(lambda t: t["nuclei"].update(grandfathered="M6"))

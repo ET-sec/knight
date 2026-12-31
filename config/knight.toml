@@ -333,3 +333,26 @@ low = "1"
 "web/scrapling/https" = 4
 "infra/nuclei/http" = 5
 "infra/nuclei/https" = 5
+
+# infra-2 plans as infra-1 does, with nuclei's file-read in kev-verify's place (rules/infra_2.py), at infra-1's values.
+[rules."infra-2".planner]
+exploration_weight = "0.5"
+unreached_hops = 2
+recon_likelihood = "1.0"
+recon_confidence = "1.0"
+
+[rules."infra-2".planner.tiers]
+crown_jewel = "3"
+standard = "2"
+low = "1"
+
+[rules."infra-2".planner.cost]
+"scout/nmap/top100" = 1
+"scout/nmap/top1000" = 5
+"scout/naabu/top100" = 1
+"scout/naabu/top1000" = 3
+"scout/nmap/listed" = 2
+"web/scrapling/http" = 4
+"web/scrapling/https" = 4
+"infra/nuclei/http" = 5
+"infra/nuclei/https" = 5

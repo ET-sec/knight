@@ -1034,7 +1034,7 @@ UNASKED_FUZZ_REASON = ("the fuzz report holds a record or a check the profile th
 # them to the call's own origin as it holds an alert, in the same words. A WCVS technique result (parse.wcvs_json_v1) names
 # the scheme, host and port WCVS echoed of its one URL, and is held the same way. nuclei_matches hold what nuclei matched
 # (parse.nuclei_jsonl_v1): a match names no address, so its arm holds it to the foreign check as the probes arm does, and
-# parse.nuclei_check holds it first to a template of the one set the call ran.
+# parse.nuclei_check holds it first to a template of the list the call ran.
 # re_identities hold the one record Knight's re-identify tool printed of an artifact (parse.re_identify_v1),
 # re_functions the one of Ghidra's export (parse.ghidra_json_v1), re_overviews the one of REA's overview
 # (parse.rea_evidence_v1) and re_pieces the one of the files REA took out of a package (parse.rea_pieces_v1); ARTIFACT_FIELDS
@@ -5007,15 +5007,15 @@ def _file_cluster(result: Result, extra: dict[str, Any], named: list[dict[str, A
         result.reasons = [parse.KUBE_PARTLY.format(n=skipped, of=len(named))]
 
 
-def nuclei_filed(records: list[dict[str, Any]], named: list[dict[str, Any]], profile_name: str,
-                 requests: dict[str, int] | None) -> tuple[list[dict[str, Any]] | None, list[str], str | None]:
+def nuclei_filed(records: list[dict[str, Any]], named: list[dict[str, Any]], profile_name: str, checks: str,
+                 requests: dict[str, Any] | None) -> tuple[list[dict[str, Any]] | None, list[str], str | None]:
     """What a nuclei call files, the reasons it gives and the class it fails with, or None for one that is done: from the
     count of its requests (parse.nuclei_state) and the answers they drew (parse.nuclei_answered). One the target turned away
     fails as the target's doing, one nobody can judge as the tool's. A match is kept whatever they say. A call that is not
     whole and matched nothing files no list, neither an empty one nor its summary alone (parse.nuclei_summary), either of
     which would say the set ran and matched nothing."""
-    state, why = parse.nuclei_state(records, profile_name, requests)
-    told, said = ("whole", None) if requests is None or state == "inconclusive" else parse.nuclei_answered(records, requests, profile_name)
+    state, why = parse.nuclei_state(records, profile_name, checks, requests)
+    told, said = ("whole", None) if requests is None or state == "inconclusive" else parse.nuclei_answered(records, profile_name, requests)
     matched = any(not parse.nuclei_summary(record) for record in named)
     failed = failure.TARGET_CAUSED if told == "turned_away" else failure.TOOL if "inconclusive" in (state, told) else None
     return named if matched or state == told == "whole" else None, [w for w in (why, said) if w is not None], failed
@@ -5028,7 +5028,7 @@ def _file_nuclei(result: Result, extra: dict[str, Any], records: list[dict[str, 
     (parse.nuclei_check). Nor does it name a port, so the record says which origin the call asked: an infra finding is placed by
     it (findings.candidate_infra)."""
     extra["origin"] = {"scheme": values.get("scheme"), "port": values.get("port")}
-    result.nuclei_matches, result.reasons, failed = nuclei_filed(records, named, str(call.get("profile")), extra["nuclei_requests"])
+    result.nuclei_matches, result.reasons, failed = nuclei_filed(records, named, str(call.get("profile")), str(values.get("checks")), extra["nuclei_requests"])
     if failed is not None:
         result.status, extra["failure"], result.failure_class = "failed", "tool_exit", failed
 
@@ -5050,7 +5050,7 @@ def _hold_to_call(field: str, records: list[dict[str, Any]], call: dict[str, Any
         parse.canary_plant_check(records, call.get("profile"), {**slots, **late}.get(profile.CANARY_DOC_SLOT))
     elif field == "nuclei_matches":
         # Each match of a template of the set the call's own catalog profile runs; any other is the image's word alone.
-        parse.nuclei_check(records, call.get("profile"))
+        parse.nuclei_check(records, call.get("profile"), values.get("checks"))
     elif field == "confirm_results":
         # The one record of the one request, of the call's profile's op. The tool prints no label: the label is held by
         # the command line args_sha256 binds and by the start entry that spent its slot (confirm_once).

@@ -566,8 +566,14 @@ OUTPUTS = {
     # accept checked and a 403 with no accept flag in each, and one refused before any connection, which sets the error
     # alone.
     "nuclei_jsonl_v1": [*(p.read_bytes() for p in sorted((FIXTURES / "nuclei").glob("*.jsonl"))),
-                        # The summary, the one record with no template, which no recorded output holds yet.
-                        b'{"knight-summary":{"grafana-detect":{"404":2},"knight-agent-ollama":null}}\n{"knight-requests":{"asked":14,"unanswered":0}}\n'],
+                        # A match of a template whose matchers have names, as nuclei wrote one, less the keys no parser reads.
+                        b'{"template-id":"http-missing-security-headers","info":{"severity":"info","classification":{"cve-id":null,"cwe-id":["cwe-693"]}},'
+                        b'"matcher-name":"strict-transport-security","type":"http","matched-at":"http://192.0.2.10:8088","matcher-status":true}\n',
+                        # The summary, the one record with no template, which no recorded output holds yet: whole, and with a reply that bore no status.
+                        b'{"knight-summary":{"picked":7,"reached":7,"lost":0,"short":0,"over":false,"stopped":null,"firewall":false,"codes":{"200":1,"404":13}}}\n'
+                        b'{"knight-requests":{"asked":14,"unanswered":0}}\n',
+                        b'{"knight-summary":{"picked":7,"reached":7,"lost":0,"short":0,"over":false,"stopped":null,"firewall":false,"codes":{"404":13},"unnamed":1}}\n'
+                        b'{"knight-requests":{"asked":14,"unanswered":0}}\n'],
     "upgrade_v1": [
         json.dumps({"signin_status": 200, "samesite": "lax", "secure": True, "partitioned": False, "path": "covers",
                     "kept": True, "rounds": [{"own": UPGRADED, "foreign_plain": UPGRADED, "foreign_fetch": UPGRADED,

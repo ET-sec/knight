@@ -182,8 +182,13 @@ def test_a_map_whose_reader_left_part_of_a_script_is_answered_in_part():
     ({"asked": 14, "unanswered": 0}, [], "whole", ()),
     ({"asked": 14, "unanswered": 3}, ["not whole: 3 of 14 checks got no answer"], "partial", ()),
     ({"asked": 14, "unanswered": 0, "one_page": True}, ["not whole: every address but the front page"], "partial", ("one_page",)),
-    ({"asked": 14, "unanswered": 0}, ["not whole: what the target answered to 1 of 7 templates is not known"], "partial", ("unnamed",)),
-    ({"asked": 14, "unanswered": 0, "one_page": True}, ["not whole: what the target answered to 1 of 7 templates is not known"], "partial", ("one_page", "unnamed")),
+    ({"asked": 14, "unanswered": 0}, ["not whole: what the target answered to 1 of 7 templates is not known"], "partial", ("unnamed_templates",)),
+    ({"asked": 14, "unanswered": 0, "one_page": True}, ["not whole: what the target answered to 1 of 7 templates is not known"], "partial", ("one_page", "unnamed_templates")),
+    # A run that ended early: each request it sent has an answer, and most checks never ran.
+    ({"asked": 14, "unanswered": 0, "picked": 9, "reached": 5, "short": 0, "stopped": "time"}, ["not whole: the call's time was over"], "partial", ("cut",)),
+    ({"asked": 14, "unanswered": 3, "picked": 9, "reached": 5, "short": 0, "stopped": "silent"}, ["not whole: the target stopped answering"], "partial", ("cut",)),
+    ({"asked": 14, "unanswered": 0, "picked": 9, "reached": 9, "short": 1, "stopped": None}, ["not whole: 0 of 9 checks never ran and 1 ran in part"], "partial", ("cut",)),
+    ({"asked": 14, "unanswered": 0, "picked": 9, "reached": 9, "short": 0, "stopped": None}, [], "whole", ()),
     # A reason the run loop adds for something else, such as a daemon it could not mark, says nothing of the answers.
     ({"asked": 14, "unanswered": 0}, ["the daemon could not be marked spent"], "whole", ()),
     (None, ["inconclusive: nuclei's log of the requests it sent could not be read"], "inconclusive", ()),
@@ -195,14 +200,14 @@ def test_nucleis_own_count_is_read_and_a_call_it_calls_not_whole_never_is(count,
     assert asked().state(detect, held) == word and asked().nuclei_left(held) == left
 
 
-@pytest.mark.parametrize(("answers", "one_page", "left"), [
-    ({"a": {"200": 1}, "b": None}, {}, ("unnamed",)), ({"a": {"200": 1}, "b": None}, {"one_page": True}, ("one_page", "unnamed")),
-    ({"a": {"200": 1}, "b": {"200": 1}}, {"one_page": True}, ("one_page",)), ({"a": {"200": 1}, "b": {"404": 1}}, {}, ())])
-def test_what_nucleis_answers_leave_open_is_read_from_the_parsers_own_words(answers, one_page, left):
+@pytest.mark.parametrize(("answers", "more", "left"), [
+    (None, {}, ("unnamed",)), (None, {"unnamed": 3}, ("unnamed",)), ({"200": 2}, {"one_page": True}, ("one_page",)), ({"200": 2}, {"firewall": True}, ("firewall",)),
+    ({"200": 1, "404": 1}, {}, ())], ids=["no-status-known", "some-without-one", "one-page", "a-firewall", "plain"])
+def test_what_nucleis_answers_leave_open_is_read_from_the_parsers_own_words(answers, more, left):
     from knight import parse
 
-    count = {"asked": 14, "unanswered": 0, **one_page}
-    told, why = parse.nuclei_answered([{"template": None, "answers": answers}], count)
+    count = {"asked": 14, "unanswered": 0, **more}
+    told, why = parse.nuclei_answered([{"template": None, "answers": answers}], "detect", count)
     assert (told == "partial") is bool(left)
     assert asked().nuclei_left(body(nuclei_requests=count, reasons=[why] if why else [])) == left
 

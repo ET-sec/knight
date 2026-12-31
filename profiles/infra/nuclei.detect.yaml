@@ -1,11 +1,12 @@
-# nuclei detection for the infra lane: the reviewed detect set and nothing else. Field reference: docs/tools/infra.md.
+# nuclei's checks that only look, for the infra lane: the image's detect set and nothing else. Field reference: docs/tools/infra.md.
 #
 # The image is Knight's build of nuclei v3.11.1 from source (containers/nuclei/), its entrypoint the wrapper containers/nuclei/scan.py. The
 # harness fills only the {slots} below, each as a whole argument: {resolved_ip} is the address the harness resolved and
 # the gate approved, {target} the call's target, which an https call sends as its TLS server name, and {inputs.port}
-# the one port the call names, which the egress guard opens and nothing else. scan.py takes these seven flags alone,
-# checks each value, and runs one fixed nuclei command for each template of the set, vendored and screened in
-# the build, so nothing is fetched at run time; with no interactsh client, no update check and no other flag.
+# the one port the call names, which the egress guard opens and nothing else. {inputs.checks} says how severe a
+# template must call itself to run, and {nuclei.list} is the sum Knight worked out over the templates that leaves, which the wrapper works
+# out again. scan.py takes these ten flags alone, checks each value, and runs one fixed nuclei command over the picked templates, listed
+# and screened in the build, so nothing is fetched at run time; with no interactsh client, no update check and no other flag.
 #
 # --set is this profile's own catalog profile, and profile.py holds every nuclei profile to that (NUCLEI_SETS): the gate
 # classes a call by its catalog profile and never sees the argv, so a scan class profile never runs an exploit set.
@@ -26,12 +27,14 @@ egress_port: port
 inputs:
   scheme: {type: enum, values: [http, https], default: http}
   port: {type: port}
+  # Which of the set's templates run: all, or those that call themselves this severe and more.
+  checks: {type: enum, values: [all, low, medium, high, critical], default: all}
 argv_by_profile:
-  http: [nuclei, --set, detect, --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, http, --rate, "{limits.requests_per_second_per_target}", --timeout, "10"]
-  https: [nuclei, --set, detect, --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, https, --rate, "{limits.requests_per_second_per_target}", --timeout, "10"]
+  http: [nuclei, --set, detect, --checks, "{inputs.checks}", --sum, "{nuclei.list}", --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, http, --rate, "{limits.requests_per_second_per_target}", --timeout, "10", --wall, "{timeout_seconds}"]
+  https: [nuclei, --set, detect, --checks, "{inputs.checks}", --sum, "{nuclei.list}", --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, https, --rate, "{limits.requests_per_second_per_target}", --timeout, "10", --wall, "{timeout_seconds}"]
 # scan.py writes the bracketed address of a family 6 call into the URL itself, so family 6 adds no argument.
 family_args: {"6": []}
-# nuclei flags no call may reach. scan.py takes its seven flags alone and refuses every other argument, so this list
+# nuclei flags no call may reach. scan.py takes its ten flags alone and refuses every other argument, so this list
 # holds the profile file to the same line: no fuzzing, no code, headless or file protocol, no template or target of the
 # call's choosing, no output file, no update, no out-of-band server, proxy, resolver or cloud upload. nuclei's -target,
 # an alias of -u, is left off, since the wrapper's own --target flag is a different word with the same name.
@@ -41,19 +44,23 @@ capabilities: []
 # process's memory taken out (sandbox/seccomp/README.md): C3 asks it of the two exploit class profiles, and detect runs the same
 # image under the same one.
 seccomp: nuclei
-timeout_seconds: 600
-memory: 512m
-# Room for the replies of one template at a time, which scan.py has nuclei store to tell a filter's one page:
-# three replies of 2 MB, and five times that when they are binary, take half of it.
-tmp_mb: 64
+# All 5,600 requests go out one at a time, two a second fewer than the scope's rate (scan.py, interval). At one a second, the least a
+# scope can sign, they and their redirects take more than five hours, and at 50 four minutes. scan.py stops 30 seconds before this time is
+# over and says what it did not reach.
+timeout_seconds: 25200
+memory: 2g
+# Room for the picked templates, some 20 MB, and for the replies of one template at a time, which scan.py has nuclei store to
+# count their statuses and tell a filter's one page: 64 replies of 2 MB at most. A target that sends more than fits, as so many
+# binary ones would at five times their size, gets a call that is not whole.
+tmp_mb: 256
 pids: 128
 evidence: [stdout_jsonl]
 # nuclei's JSON lines as scan.py prints them, read by nuclei_jsonl_v1 into the nuclei_matches field: each match's
 # template id, held to this set's own, its severity and CVE and CWE ids as its template says them, and the SHA-256 of
 # the URL matched at and of the curl command, never a URL, an extracted value or a payload.
 parser: nuclei_jsonl_v1
-# What `knight plan --estimate` counts (decision 0017): Knight's six agent platform templates send 12 GET requests,
-# and grafana-detect one more, a second only when the first login page does not match.
+# `knight plan --estimate` counts the requests of the templates a call picks, from the list itself (estimate.py). The floor here
+# is that of the smallest pick, the critical ones.
 estimate:
-  requests_at_least: {http: 13, https: 13}
-  more_when: grafana-detect asks its second login path when the first does not match
+  requests_at_least: {http: 34, https: 34}
+  more_when: more than the critical templates are picked

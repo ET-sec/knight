@@ -189,7 +189,7 @@ def test_an_unsigned_zone_proof_never_opens_exploit_or_capture(tmp_path, monkeyp
         assert strength == ("unsigned" if target == "unsigned.test" else "validated")
         assert gate.ask(nmap(target), checked).allow, target
         risky = {
-            "exploit": signed_for({**nmap(target), "lane": "infra", "tool": "nuclei", "profile": "kev-verify", "egress_port": 8080, "inputs": {"port": 8080}, "args_sha256": "a" * 64, "exec_sha256": "e" * 64}),
+            "exploit": signed_for({**nmap(target), "lane": "infra", "tool": "nuclei", "profile": "file-read", "egress_port": 8080, "inputs": {"port": 8080}, "args_sha256": "a" * 64, "exec_sha256": "e" * 64}),
             "capture": signed_for({**nmap(target), "lane": "capture", "tool": "tshark", "inputs": {}, "args_sha256": "b" * 64, "exec_sha256": "f" * 64,
                                    "sensor_ref": "sensor-a", "keep": "first_128_bytes", "daemon": "sensor-a"}),
         }

@@ -939,9 +939,10 @@ def lab_minutes(tmp_path, tests_template):
     return check
 
 
-# Every lab job is under the warning line, the fullest lab-6 at 2143 s with the M6 exit test projected at 420 s. The measured numbers of the
+# Every lab job but lab-4 is under the warning line, the fullest of them lab-6 at 2143 s with the M6 exit test projected at 420 s. The measured numbers of the
 # first run replace M6's projections. The real record gives no warning and no error: any fails here.
-REAL_LAB_WARNINGS: list[str] = []
+# lab-4 holds nuclei's whole list, a projection that its first run replaces.
+REAL_LAB_WARNINGS: list[str] = ["scripts/lab-minutes.toml: the lab-4 job's recorded minutes total 2357 s, over the 2160 s warning line"]
 
 
 def test_the_real_lab_minutes_pass(lab_minutes):

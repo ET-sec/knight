@@ -88,9 +88,8 @@ from test_joust_match import line, shifted
 from test_report import render_sign_lint, section, text_of
 from test_run import NMAP_XML, home  # noqa: F401 - a recorded scan and a fixture
 from test_run_signin import _keep_a_lab_authority as lab_authority
-from knight import accounts, actors, anchor, audit, campaign, cli, decision, findings, joust, lab, parse, records, run, supply
+from knight import accounts, actors, anchor, audit, campaign, cli, decision, findings, joust, lab, nuclei_list, parse, records, run, supply
 from knight import plan as planner
-from knight.verify import infra
 
 ROOT = Path(__file__).resolve().parents[2]
 ACTOR = "lab-discovery"
@@ -1109,9 +1108,10 @@ NUCLEI_FIXTURES = ROOT / "tests" / "fixtures" / "nuclei"
 def _printed(name: str, matched: str | None) -> bytes:
     """What the nuclei image prints for the set `name`: a recorded match, or none, then its summary and its count of requests."""
     lines = [] if matched is None else (NUCLEI_FIXTURES / f"{matched}.jsonl").read_text(encoding="utf-8").splitlines()
-    said = {template: {"404": infra.REQUESTS[template]} for template in parse.NUCLEI_TEMPLATES[name]}
-    asked = parse.NUCLEI_REQUESTS[name]
-    return "".join(f"{one}\n" for one in (*lines, json.dumps({"knight-summary": said}),
+    picks = nuclei_list.picked(name, "all")
+    asked = nuclei_list.requests(picks)
+    said = {"picked": len(picks), "reached": len(picks), "lost": 0, "short": 0, "over": False, "stopped": None, "firewall": False, "codes": {"404": asked}}
+    return "".join(f"{one}\n" for one in (*lines, json.dumps({"knight-summary": said}, separators=(",", ":")),
                                           f'{{"knight-requests":{{"asked":{asked},"unanswered":0}}}}') if one.strip()).encode()
 
 

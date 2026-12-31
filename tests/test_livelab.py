@@ -338,9 +338,10 @@ AGENTS_LIVE_TESTS = {
     )
 } | {
     f"live/test_nuclei_live.py::{name}" for name in (
-        "test_the_ollama_template_finds_the_labs_ollama_and_no_other_template_does",
-        "test_the_server_heard_the_reviewed_requests_and_nothing_else",
-        "test_the_shop_gives_a_whole_run_with_no_match",
+        "test_the_ollama_template_finds_the_labs_ollama",
+        "test_the_server_heard_what_the_record_counts_and_nothing_else",
+        "test_the_shops_own_template_finds_the_shop",
+        "test_a_port_nobody_answers_ends_the_run_early_and_is_never_clean",
         "test_a_host_outside_the_scope_is_refused_and_hears_nothing",
     )
 }

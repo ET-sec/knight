@@ -37,10 +37,12 @@ Knight's repository does include these files by others:
   Miessler and contributors, unchanged. MIT License, in names.LICENSE beside it.
   https://github.com/danielmiessler/SecLists. SecLists took it from param-miner,
   by PortSwigger, Apache License, Version 2.0.
-- containers/nuclei/templates/ holds templates and a word list of the nuclei-templates
-  project, unchanged; containers/nuclei/README.md names each. The files in its
-  detect/knight/ folder are Knight's own. Copyright (c) 2025 ProjectDiscovery, Inc.
-  MIT License, its text below. https://github.com/projectdiscovery/nuclei-templates
+- containers/nuclei/templates.lock and src/knight/nuclei_rows.py list templates of the
+  nuclei-templates project: the path, id, severity and matcher names of each, and the
+  hash of its file. The files themselves are fetched when the image is built, and
+  the files in containers/nuclei/templates/ are Knight's own. Copyright (c) 2025
+  ProjectDiscovery, Inc. MIT License, its text below.
+  https://github.com/projectdiscovery/nuclei-templates
 - tests/fixtures/invoke-atomic/T1082.yaml and T1087.001.yaml are technique files of
   Atomic Red Team, unchanged, and containers/invoke-atomic/yaml/ holds what a parser
   makes of tests in them. Copyright (c) 2018 Red Canary, Inc. MIT License, its text

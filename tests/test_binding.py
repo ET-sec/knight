@@ -740,7 +740,7 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 # same reason.
 WRAPPER_MOVES ={"cloud-audit/github-org/settings", "cloud-audit/github-org/repositories", "ai/canary-plant/plant", "emulate/caldera-import/import", "emulate/invoke-atomic/run", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "identity/directory-paths", "identity/jwt_tool/live", "identity/jwt_tool/offline", "identity/oidcflow/flow", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/playwright/browse", "web/replay/active", "web/replay/race", "web/replay/request", "web/replay/send",
                  "web/scrapling/fetch", "web/signin/account", "web/signin/seed", "web/signin/swap", "web/signin/swaplist", "web/signin/upgrade", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/zap/active", "web/zap/api", "web/zap/baseline", "web/confirm/bearer",
-                 "web/api-map/static", "web/api-map/browser", "infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/kev-verify", "capture/tshark", "capture/zeek",
+                 "web/api-map/static", "web/api-map/browser", "infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/file-read", "infra/nuclei/kev-verify", "capture/tshark", "capture/zeek",
                  "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
                  "web/param-finder/guess", "re/re-identify/identify", "re/ghidra/export", "re/rea/static", "re/rea/unpack",
                  "cluster-audit/kubescape"}
@@ -897,7 +897,7 @@ def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root)
                      "ai/pyrit/suggest", "ai/garak/harmful-content", "web/confirm/bearer",
                      "web/playwright/browse", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/signin/seed",
                      "web/api-map/browser",
-                     "infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/kev-verify",
+                     "infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/file-read", "infra/nuclei/kev-verify",
                      "identity/jwt_tool/live", "identity/jwt_tool/offline", "identity/oidcflow/flow",
                      "capture/tshark", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
                      "web/param-finder/guess"}
@@ -909,7 +909,7 @@ def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root)
     # not invoke-atomic's.
     append(root / "sandbox/seccomp" / "nuclei.json", "\n")
     again = every_hash(root)
-    assert {key for key in edited if edited[key] != again[key]} == {"infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/kev-verify"}
+    assert {key for key in edited if edited[key] != again[key]} == {"infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/file-read", "infra/nuclei/kev-verify"}
     plain = binding.members("web", "zap", "baseline", {}, root=root)
     assert "seccomp_sha256" not in plain
     profile_key(root, "seccomp", "zap-active")

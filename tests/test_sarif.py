@@ -1234,14 +1234,14 @@ def test_an_mcp_not_judged_fingerprint_holds_fixed_identifiers_and_no_error_cate
 def test_a_target_not_fully_tested_is_a_coverage_result_that_names_it_and_no_count(verified, home):
     from test_report import nuclei_scan
 
-    entry = nuclei_scan("n1", {"asked": 1300, "unanswered": 1}, profile="kev-verify")
+    entry = nuclei_scan("n1", {"asked": 1300, "unanswered": 1}, profile="file-read")
     doc = mcp_document(verified)
     (r,) = mcp_results(doc, entry)
     assert r["ruleId"] == "knight/coverage/not_whole" and (r["kind"], r["level"]) == ("open", "none")
     assert r["locations"] == [{"logicalLocations": [{"fullyQualifiedName": "juice-shop.lab.test", "kind": "resource"}]}]
     assert r["message"]["text"] == sarif().COVERAGE_TEXT["not_whole"]
     # The same gap whatever the count, so a second run with another is the same alert.
-    gap = {"rule": "knight/coverage/not_whole", "target": "juice-shop.lab.test", "names": ["infra", "nuclei", "kev-verify"],
+    gap = {"rule": "knight/coverage/not_whole", "target": "juice-shop.lab.test", "names": ["infra", "nuclei", "file-read"],
            "status": "Not fully tested: ", "reason_codes": []}
     assert r["partialFingerprints"]["knight/primary/v1"] == sarif()._sha256(gap)
     assert [f"{list(e.absolute_path)}: {e.message}" for e in validator().iter_errors(doc)] == []

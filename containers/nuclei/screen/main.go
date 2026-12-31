@@ -6,26 +6,28 @@
 // nuclei see the same keys: a quoted key, a space before the colon, an explicit key or a merge key reads here as nuclei
 // reads it. A reader of lines would read each of those as no key at all.
 //
-// The rules. The templates root holds exactly the three set folders, detect, default-logins and kev-verify, one for each
+// The rules. The templates root holds exactly the set folders detect, default-logins, file-read and kev-verify, one for each
 // nuclei profile, and each holds at least one template. A set holds .yaml templates and the wordlists they name under
-// helpers/wordlists/ alone, and no link: nuclei loads a .json template too, so any other file fails. Each template is
-// one YAML document, a mapping whose keys are id, info and http alone, so it has no javascript, code, headless, file,
-// flow, workflows, self-contained, dns, tcp, network, ssl, websocket or whois block, and no requests block, nuclei's
+// helpers/wordlists/ or helpers/wordpress/plugins/ alone, and no link: nuclei loads a .json template too, so any other file fails. Each template is
+// one YAML document, a mapping whose keys are id, info, http and a plain flow (flowOrder) alone, so it has no javascript, code, headless, file,
+// workflows, self-contained, dns, tcp, network, ssl, websocket or whois block, and no requests block, nuclei's
 // older name for http. Its http block is a list of requests, each a mapping of the keys Knight's sets use
 // (requestKeys), so it has no fuzzing section, nuclei's dynamic application security testing (DAST) mode. No request
-// follows redirects; each path starts at {{BaseURL}} or {{RootURL}}; a raw request asks a path on the target, no line
+// follows a redirect but on its own host and port, ten times at most (host-redirects, max-redirects), or is one the list marks, which
+// the wrapper starts with the flag that holds it there (held); each path starts at
+// {{BaseURL}} or {{RootURL}}; a raw request asks a path on the target, no line
 // of it starts with @, {{ or §, no header's name holds {{ (nuclei pastes its values in before it reads a line, so a
 // value must never open one or name a header), no carriage return in it ends no line, and it names no Host but
 // {{Hostname}}; a path or a raw
 // request renders only the variables nuclei makes from the target and its own payloads, so no helper function and no
 // value an extractor took; a payload is a list of values, each one line of text with no {{ or § marker, or a wordlist of
-// the template's own set under helpers/wordlists/, named for none of the variables nuclei makes from the target
+// the template's own set under one of these two folders, named for none of the variables nuclei makes from the target
 // (inputVariables); and every wordlist a template names is there, with no @Host, @tls-sni, carriage return or marker in
 // it. nuclei renders a raw request before it reads its annotations, so no template holds @Host or @tls-sni anywhere,
 // in its text or in what its YAML decodes to, in any case; and none holds an !include directive, which nuclei's
 // preprocessor splices in before it reads the YAML, or a YAML anchor or alias, which the screen's maps and nuclei's
-// structs read apart when an alias is a key twice. No template names interactsh, in any case: an out-of-band callback
-// this image does not make.
+// structs read apart when an alias is a key twice. No template names interactsh, in any case, but to look for the header its server
+// sends: an out-of-band callback this image does not make.
 //
 // A template that passes all of this goes where it may. What it does there is the screen's second half, effect.go: it
 // looks, signs in or reads a file, each in the set whose profile is approved for it, and one that changes something, runs a
@@ -46,27 +48,28 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
 
-// The three reviewed sets, one for each nuclei profile, as containers/nuclei/scan.py runs them and src/knight/profile.py
+// The reviewed sets, one for each nuclei profile, as containers/nuclei/scan.py runs them and src/knight/profile.py
 // (NUCLEI_SETS) holds the profiles to them.
-var sets = []string{"detect", "default-logins", "kev-verify"}
+var sets = []string{"detect", "default-logins", "file-read", "kev-verify"}
 
 // The top-level keys a template may have.
-var topKeys = map[string]bool{"id": true, "info": true, "http": true}
+var topKeys = map[string]bool{"id": true, "info": true, "http": true, "flow": true}
 
 // The top-level blocks of a nuclei template that run something other than an HTTP request Knight reviewed, each refused
 // in its own words.
-var refusedBlocks = map[string]bool{"javascript": true, "code": true, "headless": true, "file": true, "flow": true,
+var refusedBlocks = map[string]bool{"javascript": true, "code": true, "headless": true, "file": true,
 	"workflows": true, "self-contained": true, "dns": true, "tcp": true, "network": true, "ssl": true, "websocket": true,
 	"whois": true}
 
 // The keys an http request may have: those Knight's sets use, and no other.
-var requestKeys = map[string]bool{"attack": true, "disable-path-automerge": true, "extractors": true, "matchers": true,
-	"matchers-condition": true, "method": true, "path": true, "payloads": true, "raw": true, "redirects": true,
+var requestKeys = map[string]bool{"attack": true, "disable-path-automerge": true, "extractors": true, "headers": true, "host-redirects": true, "matchers": true,
+	"matchers-condition": true, "max-redirects": true, "max-size": true, "method": true, "path": true, "payloads": true, "raw": true, "redirects": true,
 	"stop-at-first-match": true, "threads": true, "unsafe": true}
 
 // The variables nuclei makes from the target it is given: KnownVariables in its pkg/protocols/utils/variables.go, and
@@ -79,8 +82,8 @@ var inputVariables = []string{"BaseURL", "RootURL", "Hostname", "Host", "Port", 
 
 var (
 	// A wordlist's path in its set, named anywhere in a template; wordlistPath is the same path alone.
-	wordlist     = regexp.MustCompile(`helpers/wordlists/[A-Za-z0-9._-]+\.txt`)
-	wordlistPath = regexp.MustCompile(`^helpers/wordlists/[A-Za-z0-9._-]+\.txt$`)
+	wordlist     = regexp.MustCompile(`helpers/(?:wordlists|wordpress/plugins)/[A-Za-z0-9._-]+\.txt`)
+	wordlistPath = regexp.MustCompile(`^helpers/(?:wordlists|wordpress/plugins)/[A-Za-z0-9._-]+\.txt$`)
 	// A raw request's first line: a method, a path on the target, and the HTTP version.
 	requestLine = regexp.MustCompile(`^[A-Z]+ /[^ ]* HTTP/[0-9](\.[0-9])?$`)
 	// An expression nuclei renders in a request, {{ }} around text with no brace in it.
@@ -121,7 +124,7 @@ func problems(root string) []string {
 		if held == "" {
 			held = "nothing"
 		}
-		found = append(found, fmt.Sprintf("the templates root holds %s, not the three sets %s", held, strings.Join(sets, ", ")))
+		found = append(found, fmt.Sprintf("the templates root holds %s, not the sets %s", held, strings.Join(sets, ", ")))
 	}
 	for _, name := range sets {
 		found = append(found, set(filepath.Join(root, name), name)...)
@@ -150,7 +153,7 @@ func set(folder, name string) []string {
 		case wordlistPath.MatchString(shown):
 			files = append(files, shown)
 		default:
-			found = append(found, fmt.Sprintf("%s/%s: neither a .yaml template the screen reads nor a wordlist under helpers/wordlists/", name, shown))
+			found = append(found, fmt.Sprintf("%s/%s: neither a .yaml template the screen reads nor a wordlist under helpers/", name, shown))
 		}
 		return nil
 	})
@@ -230,11 +233,123 @@ func template(folder, set, shown string) []string {
 		}
 		found = append(found, checkRequest(at, request)...)
 	}
+	if flow, ok := doc["flow"]; ok && flowOrder(flow, len(list)) == nil {
+		found = append(found, at+": a flow that is more than its own requests, each once, joined by && and ||")
+	}
+	if held(list) && !alike(list) {
+		found = append(found, at+": a request that follows redirects beside one that follows others or none")
+	}
 	// What the template does is asked of one whose requests go where they may, so each problem above is named by itself.
 	if len(found) == 0 {
 		found = checkEffect(at, folder, set, doc)
 	}
 	return unique(found)
+}
+
+// A flow that says no more than in which order the template's own requests go, and which one ends it: http(1) && http(2).
+var (
+	flowForm = regexp.MustCompile(`^\(*http\([1-9][0-9]?\)\)*( (&&|\|\|) \(*http\([1-9][0-9]?\)\)*)*;?$`)
+	flowStep = regexp.MustCompile(`http\(([0-9]+)\)`)
+)
+
+// flowOrder is the numbers of the requests a flow names, in its order, or nothing for a flow that does more than name each of the
+// template's own requests once. nuclei runs a flow as JavaScript (pkg/tmplexec/flow), so anything else in one is a program.
+func flowOrder(flow any, requests int) []int {
+	text, _ := flow.(string)
+	text = strings.TrimSpace(text)
+	if !flowForm.MatchString(text) || strings.Count(text, "(") != strings.Count(text, ")") {
+		return nil
+	}
+	var order []int
+	for _, step := range flowStep.FindAllStringSubmatch(text, -1) {
+		n, _ := strconv.Atoi(step[1])
+		if n > requests || slices.Contains(order, n) {
+			return nil
+		}
+		order = append(order, n)
+	}
+	if len(order) != requests {
+		return nil
+	}
+	return order
+}
+
+// anyHost is whether a request asks to follow redirects to any host. The wrapper starts nuclei for such templates with -fhr, which holds
+// every one to the target's own host (scan.py, command), so the list marks them (lay.go).
+func anyHost(request map[string]any) bool {
+	return request["redirects"] == true && request["host-redirects"] != true
+}
+
+// held is whether a template has a request the wrapper must hold to the target's own host.
+func held(requests []any) bool {
+	for _, item := range requests {
+		if request, ok := item.(map[string]any); ok && anyHost(request) {
+			return true
+		}
+	}
+	return false
+}
+
+// alike is whether every request of a template follows as many redirects: -fhr makes every one follow, and -mr sets one limit for all.
+func alike(requests []any) bool {
+	hops := -1
+	for _, item := range requests {
+		request, _ := item.(map[string]any)
+		if !follows(request) || (hops >= 0 && hopsOf(request) != hops) {
+			return false
+		}
+		hops = hopsOf(request)
+	}
+	return true
+}
+
+// The most redirects a request may follow on its own host: nuclei's own number, which one that names no limit, or 0, follows too
+// (defaultMaxRedirects in pkg/protocols/http/httpclientpool/clientpool.go).
+const maxRedirects = 10
+
+// follows is whether a request goes where the target's redirects send it, on the target's own host.
+func follows(request map[string]any) bool {
+	value, ok := request["host-redirects"]
+	return (ok && value != false) || request["redirects"] == true
+}
+
+// hopsOf is how many redirects a request may follow, none when it follows none, and -1 for a limit that is not a number nuclei may have.
+func hopsOf(request map[string]any) int {
+	if !follows(request) {
+		return 0
+	}
+	value, named := request["max-redirects"]
+	limit, ok := value.(int)
+	switch {
+	case !named:
+		return maxRedirects
+	case !ok || limit < 0 || limit > maxRedirects:
+		return -1
+	case limit == 0:
+		return maxRedirects
+	}
+	return limit
+}
+
+// checkHostRedirects is each problem of a request that follows redirects on its own host. nuclei v3.11.1 compares the host and the
+// port of each step with the first request's and ends the chain at any other (pkg/protocols/http/httpclientpool/clientpool.go,
+// makeCheckRedirectFunc), but for http's port 80 and https's 443 of one name, which it takes for one; Knight's egress guard opens the
+// call's one port and stops that step. A raw request sent as it stands goes out by another client, whose redirects are not read here.
+func checkHostRedirects(at string, request map[string]any) []string {
+	if !follows(request) {
+		return nil
+	}
+	if value, ok := request["host-redirects"]; ok && value != true && value != false {
+		return []string{at + ": a host-redirects that is not true or false"}
+	}
+	var found []string
+	if hopsOf(request) < 0 {
+		found = append(found, fmt.Sprintf("%s: a request that follows redirects on its own host to a limit that is not a number from 0 to %d", at, maxRedirects))
+	}
+	if unsafe, ok := request["unsafe"]; ok && unsafe != false {
+		found = append(found, at+": a raw request sent as it stands that follows redirects")
+	}
+	return found
 }
 
 // checkRequest is each problem of one http request: a key the screen does not allow, or a request that could reach past
@@ -249,9 +364,21 @@ func checkRequest(at string, request map[string]any) []string {
 			found = append(found, fmt.Sprintf("%s: a request key %s, which the screen does not allow", at, key))
 		}
 	}
-	if redirects, ok := request["redirects"]; ok && redirects != false {
-		found = append(found, at+": a request that follows redirects")
+	// nuclei reads yes and on as true where it waits for one of the two; the screen reads them as words, and would take them for no.
+	for _, key := range []string{"disable-path-automerge", "stop-at-first-match", "unsafe"} {
+		if value, ok := request[key]; ok && value != true && value != false {
+			found = append(found, at+": a "+key+" that is not true or false")
+		}
 	}
+	if redirects, ok := request["redirects"]; ok && redirects != false && redirects != true {
+		found = append(found, at+": a redirects that is not true or false")
+	}
+	if size, ok := request["max-size"]; ok {
+		if bytes, whole := size.(int); !whole || bytes < 1 {
+			found = append(found, at+": a max-size that is not a number of bytes")
+		}
+	}
+	found = append(found, checkHostRedirects(at, request)...)
 	// The names a path or a raw request may render: the variables nuclei makes from the target, and its own payloads.
 	names := map[string]bool{}
 	for _, name := range inputVariables {
@@ -262,9 +389,11 @@ func checkRequest(at string, request map[string]any) []string {
 	for name := range named {
 		names[name] = true
 	}
+	found = append(found, checkHeaders(at, request, names)...)
+	found = append(found, checkHelpers(at, request)...)
 	if paths, ok := request["path"]; ok {
 		for _, path := range texts(paths) {
-			if !onTarget(path) {
+			if !onTarget(path) && !onTargetByList(path, named) {
 				found = append(found, at+": a path that does not start at {{BaseURL}} or {{RootURL}}")
 			}
 			found = append(found, checkRenders(at, path, names)...)
@@ -278,7 +407,7 @@ func checkRequest(at string, request map[string]any) []string {
 	}
 	if hasPayloads {
 		if !isMap {
-			found = append(found, at+": a payload that is neither a list nor a wordlist of its set under helpers/wordlists/")
+			found = append(found, at+": a payload that is neither a list nor a wordlist of its set under helpers/")
 		}
 		for _, name := range sortedKeys(named) {
 			if isInputVariable(name) {
@@ -291,12 +420,93 @@ func checkRequest(at string, request map[string]any) []string {
 				}
 			case string:
 				if !wordlistPath.MatchString(value) {
-					found = append(found, at+": a payload that is neither a list nor a wordlist of its set under helpers/wordlists/")
+					found = append(found, at+": a payload that is neither a list nor a wordlist of its set under helpers/")
 				}
 			default:
-				found = append(found, at+": a payload that is neither a list nor a wordlist of its set under helpers/wordlists/")
+				found = append(found, at+": a payload that is neither a list nor a wordlist of its set under helpers/")
 			}
 		}
+	}
+	return found
+}
+
+// onTargetByList is whether a path is the target's own because every value of the list that stands right behind {{BaseURL}} or {{RootURL}}
+// starts with a slash, and none is read as another name's.
+func onTargetByList(path string, named map[string]any) bool {
+	for _, base := range []string{"{{BaseURL}}{{", "{{RootURL}}{{"} {
+		if rest, ok := strings.CutPrefix(path, base); ok {
+			name, _, ok := strings.Cut(rest, "}}")
+			values, isList := named[name].([]any)
+			if !ok || !isList || len(values) == 0 {
+				return false
+			}
+			for _, value := range values {
+				if text, ok := value.(string); !ok || !strings.HasPrefix(text, "/") {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// The words of a matcher's own language (projectdiscovery/dsl, and nuclei's pkg/operators/common/dsl) that open connections, ask a name
+// server or a public one, or wait: none of it is in nuclei's count of requests or goes at its rate. nuclei works out an expression in a
+// word a matcher looks for too, so every text of a matcher or an extractor is read, not its dsl alone.
+var asksItself = regexp.MustCompile(`(?i)\b(jarm|resolve|public_ip|wait_for|llm_prompt)\s*\(`)
+
+// checkHelpers is each problem of the expressions a request's matchers and extractors evaluate, and of the names its extractors give what
+// they take: nuclei puts such a value where a request names it, unless a variable of its own has that name and a value.
+func checkHelpers(at string, request map[string]any) []string {
+	var found []string
+	extractors, _ := request["extractors"].([]any)
+	for _, item := range extractors {
+		one, _ := item.(map[string]any)
+		if name, _ := one["name"].(string); slices.Contains(inputVariables, name) {
+			found = append(found, fmt.Sprintf("%s: an extractor named %s, a variable nuclei makes from the target, whose place its value could take", at, name))
+		}
+	}
+	for _, key := range []string{"matchers", "extractors"} {
+		list, _ := request[key].([]any)
+		for _, item := range list {
+			one, _ := item.(map[string]any)
+			for _, text := range decoded(one) {
+				if one["type"] != "dsl" && !strings.Contains(text, "{{") {
+					continue
+				}
+				if word := asksItself.FindString(text); word != "" {
+					found = append(found, at+": a matcher or an extractor that asks or waits for itself, with "+quoted(word))
+				}
+			}
+		}
+	}
+	return found
+}
+
+var headerName = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+
+// checkHeaders is each problem of a request's own headers: a plain name that is not Host, which nuclei takes for the host to ask, and a
+// value of one line that renders nothing but what a path may.
+func checkHeaders(at string, request map[string]any, names map[string]bool) []string {
+	given, ok := request["headers"]
+	if !ok {
+		return nil
+	}
+	headers, ok := given.(map[string]any)
+	if !ok {
+		return []string{at + ": headers that are not names and values"}
+	}
+	var found []string
+	for _, name := range sortedKeys(headers) {
+		if !headerName.MatchString(name) || strings.EqualFold(name, "host") {
+			found = append(found, at+": a header whose name is not plain, or is Host")
+		}
+		value := fmt.Sprint(headers[name])
+		if strings.ContainsAny(value, "\r\n") {
+			found = append(found, at+": a header with a line break in it")
+		}
+		found = append(found, checkRenders(at, value, names)...)
 	}
 	return found
 }
@@ -413,12 +623,15 @@ func checkPayloadValue(at string, item any) []string {
 	return found
 }
 
+var callbackName = regexp.MustCompile(`(?m)^[ \t]*(name: )?interactsh$`)
+
 // checkText is each problem of a template's text, or of one key or value its YAML decodes to, in any case: an
 // interactsh address, and an annotation that moves a raw request.
 func checkText(at, text string) []string {
 	var found []string
 	lower := strings.ToLower(text)
-	if strings.Contains(lower, "interactsh") {
+	// A look for the header an interactsh server sends, and the name of that look, ask for no callback.
+	if strings.Contains(callbackName.ReplaceAllString(strings.ReplaceAll(lower, "x-interactsh-version", ""), ""), "interactsh") {
 		found = append(found, at+": an interactsh address, an out-of-band callback this image does not make")
 	}
 	for _, annotation := range annotations {
@@ -514,7 +727,7 @@ func hasAnchor(node *yaml.Node) bool {
 // looks a variable up by its exact name, and the screen refuses the other cases too, as it does interactsh.
 func isInputVariable(name string) bool {
 	for _, known := range inputVariables {
-		if strings.EqualFold(known, name) {
+		if strings.EqualFold(known, name) && name != "path" {
 			return true
 		}
 	}
@@ -542,13 +755,23 @@ func unique(items []string) []string {
 	return out
 }
 
-// run screens the one folder args names, writes a line for each problem to out, and gives the exit status.
+// run screens the one folder args names, or does what lay.go's two commands say, writes a line for each problem to out, and gives
+// the exit status.
 func run(args []string, out io.Writer) int {
-	if len(args) != 1 {
-		fmt.Fprintln(out, "screen: give one templates folder")
+	var found []string
+	switch {
+	case len(args) == 3 && args[0] == "list":
+		if err := list(args[1], args[2], out, os.Stderr); err != nil {
+			found = []string{"screen: the release cannot be listed: " + err.Error()}
+		}
+	case len(args) == 5 && args[0] == "lay":
+		found = lay(args[1], args[2], args[3], args[4])
+	case len(args) == 1 && args[0] != "list" && args[0] != "lay":
+		found = problems(args[0])
+	default:
+		fmt.Fprintln(out, "screen: give one templates folder, or list RELEASE OWN, or lay LIST RELEASE OWN OUT")
 		return 2
 	}
-	found := problems(args[0])
 	for _, line := range found {
 		fmt.Fprintln(out, line)
 	}

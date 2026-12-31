@@ -276,14 +276,14 @@ def test_the_notice_names_the_borrowed_rules_templates_and_technique_files_with_
     """The MIT License asks that its notice goes with each copy. Failed before: the file named none of the three."""
     notice = (ROOT / "NOTICE").read_text(encoding="utf-8")
     entries = {name: " ".join(notice.split(f"- {name}", 1)[1].split("\n- ", 1)[0].split())
-               for name in ("containers/kubescape/rules/", "containers/nuclei/templates/", "tests/fixtures/invoke-atomic/T1082.yaml")}
+               for name in ("containers/kubescape/rules/", "containers/nuclei/templates.lock", "tests/fixtures/invoke-atomic/T1082.yaml")}
     rules, templates, techniques = entries.values()
     [release] = set(re.findall(r"regolibrary (v[0-9.]+[0-9])", (FOLDER / "README.md").read_text(encoding="utf-8")))
     assert f"regolibrary {release}, unchanged. Apache License, Version 2.0." in rules
-    assert "Copyright (c) 2025 ProjectDiscovery, Inc. MIT License, its text below." in templates and "detect/knight/ folder are Knight's own" in templates
+    assert "Copyright (c) 2025 ProjectDiscovery, Inc. MIT License, its text below." in templates and "containers/nuclei/templates/ are Knight's own" in templates and "src/knight/nuclei_rows.py" in templates
     assert "Copyright (c) 2018 Red Canary, Inc. MIT License, its text below." in techniques and "T1087.001.yaml" in techniques and "containers/invoke-atomic/yaml/" in techniques
     text = " ".join(notice.split("The MIT License of the nuclei-templates and Atomic Red Team files above:", 1)[1].split())
     assert text.startswith("Permission is hereby granted, free of charge,") and "THE SOFTWARE IS PROVIDED \"AS IS\"" in text
-    for path in ("containers/kubescape/rules", "containers/nuclei/templates/detect/knight", "containers/invoke-atomic/yaml",
+    for path in ("containers/kubescape/rules", "containers/nuclei/templates/detect/knight", "containers/nuclei/templates.lock", "containers/invoke-atomic/yaml",
                  "tests/fixtures/invoke-atomic/T1082.yaml", "tests/fixtures/invoke-atomic/T1087.001.yaml"):
         assert (ROOT / path).exists(), path

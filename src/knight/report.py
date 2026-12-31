@@ -570,7 +570,7 @@ from typing import Any
 
 import yaml
 
-from knight import actors, artifacts, asked, audit, brief, changelog, credential, decision, defender, egress, failure, findings, joust, loot, modelpipe, onekey, osint, parse, parsers, passkey, paths, profile, records, relaycall, run, schema, toolkey, tools
+from knight import actors, artifacts, asked, audit, brief, changelog, credential, decision, defender, egress, failure, findings, joust, loot, modelpipe, nuclei_list, onekey, osint, parse, parsers, passkey, paths, profile, records, relaycall, run, schema, toolkey, tools
 from knight.gate import repo_root
 from knight.scope import public_pair
 from knight.scope import verify as verify_scope
@@ -1560,6 +1560,10 @@ LANE_PARSERS = frozenset({"caldera_import_v1", "directory_paths_v1", "github_org
                           "oidcflow_v1", "tshark_v1", "zeek_v1"})
 
 
+# The field names an older parser gained with knight.report/19, so a report an older renderer wrote keeps the words it learned.
+LATER_NAMES = frozenset({"matcher"})
+
+
 def _record_words(osint_records: list[dict[str, Any]], found: list[dict[str, Any]], renderer: str = RENDERER) -> set[str]:
     """The words a record holds that are Knight's or a scanner's own, in lower case, which the sanitized tier never
     replaces: the verifier's criteria table, the parsers' field names (a basis lists them), ZAP's risk and confidence
@@ -1573,7 +1577,7 @@ def _record_words(osint_records: list[dict[str, Any]], found: list[dict[str, Any
     later = renderer not in NO_LATER_LANES
     words = {w for w in _strings(verify_web.table().doc)}
     unknown = frozenset() if later else LANE_PARSERS | ({"rea_pieces_v1"} if renderer in NO_PACKAGES else frozenset())
-    words |= {name for parser, table in parsers.FIELDS.items() if parser not in unknown for name in table}
+    words |= {name for parser, table in parsers.FIELDS.items() if parser not in unknown for name in table if later or name not in LATER_NAMES}
     words |= {name for kinds in parsers.OSINT_FACTS.values() for kind, table in kinds.items() for name in (kind, *table)}
     words |= {*parse.ZAP_RISK, *parse.ZAP_CONFIDENCE, *osint.KINDS, *run.FAILURES, *NMAP_WORDS, "http", "https", "ws", "wss"}
     # mcp-fuzz's closed words, which Knight's own client writes, as nmap's state words are nmap's: its checks, host
@@ -1586,10 +1590,12 @@ def _record_words(osint_records: list[dict[str, Any]], found: list[dict[str, Any
     # left out: it is the name a server gave its tool, which an mcp-scan inventory holds as written. Its auth words are
     # left out too: the record does not keep auth (parse.MCP_CALL_UNKEPT), so no record is their source.
     words |= {*parse.MCP_CALL_MODES, *parse.MCP_CALL_OUTCOMES}
-    # The words nuclei's reviewed templates say of a match, which the parser holds each match to (parse.NUCLEI_CLAIMS): the
-    # template's id, its severity and its CVE and CWE ids. No target writes any of them.
+    # The words nuclei's templates say of a match, the template's id, its severity and its CVE and CWE ids, are Knight's own only where an
+    # infra finding names them, as a platform id below: the list holds some 4,100 ids, plain words among them, and a host called
+    # `intercom` would stay as written in the shareable copy. A record's own fields are left alone key by key (LANE_CLOSED).
     if later:
-        words |= {w for template, (severity, cve, cwe) in parse.NUCLEI_CLAIMS.items() for w in (template, severity, *cve, *cwe)}
+        words |= {w for f in found if f.get("lane") == "infra" and isinstance(f.get("standards"), dict) and f["standards"].get("template") in parse.NUCLEI_CLAIMS
+                  for severity, cve, cwe in [parse.NUCLEI_CLAIMS[f["standards"]["template"]]] for w in (f["standards"]["template"], severity, *cve, *cwe)}
     # agent-probe's closed words, which the scout parser (parse.agent_platform_v1) writes from its frozen table as
     # mcp-fuzz's are its client's: the content types and challenge schemes it reads as closed words, and the basis
     # words. Its version slot is left out, since it holds the version a platform reported about itself (as mcp-fuzz's
@@ -1625,6 +1631,9 @@ def _stop_words(renderer: str) -> set[str]:
 # hold (parsers.FIELDS). Such a word is no target's value, and learned as one it would be taken out of Knight's own sentences: `login`,
 # the kind of a Zeek row, out of "the operator's login".
 LANE_CLOSED: dict[str, dict[str, frozenset[str]]] = {
+    "nuclei_matches": {"template": frozenset(parse.NUCLEI_CLAIMS), "matcher": frozenset().union(*(one.names for one in nuclei_list.every().values())),
+                       "severity": frozenset(parse.NUCLEI_SEVERITIES), "cve": frozenset(w for _severity, cve, _cwe in parse.NUCLEI_CLAIMS.values() for w in cve),
+                       "cwe": frozenset(w for _severity, _cve, cwe in parse.NUCLEI_CLAIMS.values() for w in cwe)},
     "jwt_checks": {"attack": frozenset(parse.JWT_ATTACKS)},
     "jwt_keys": {"alg": frozenset(parse.JWT_OFFLINE_ALGS)},
     "sign_in_walks": {"check": frozenset(parse.OIDCFLOW_CHECKS), "variant": frozenset(parse.OIDCFLOW_VARIANTS), "outcome": frozenset(parse.OIDCFLOW_WORDS),
@@ -6179,7 +6188,7 @@ def scout_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Lin
 # Written with the row. knight.report/19 is the first renderer that reaches them (LATER_LANES).
 
 def _infra_said(f: dict[str, Any]) -> list[Part]:
-    """The template, its own severity word and its CVE and CWE ids: the reviewed template's words, none of them the target's."""
+    """The template, its own severity word and its CVE and CWE ids: the template's words, none of them the target's."""
     std = f["standards"]
     said: list[Part] = ["nuclei template ", _v(std["template"], "name"), ", severity ", _v(std["severity"], "name"), " by the template's own word"]
     for word in (*std["cve"], *std["cwe"]):
@@ -6225,7 +6234,7 @@ def infra_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, li
         rejected, ver = findings.standing_no(f, chain.entries, chain.aside), f.get("verification")
         if f["status"] == "dropped" and ver and ver.get("result") != "rejected":
             said: list[Part] = ["Dropped:", *head, "result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}: ",
-                                "no fresh call named the template, and in each every request nuclei sent for it got a plain answer."]
+                                "no fresh call named the template, and in each every request nuclei sent got a plain answer."]
         elif rejected is not None:
             said = ["Dropped:", *head, f"rejected by the tester at audit chain entry {rejected['seq']}."]
             seqs.append(rejected["seq"])
@@ -7297,13 +7306,12 @@ def _platform_untold(chain: _Chain, calls: list[Ran]) -> list[Line]:
 
 
 def _refusals(plain: verify_infra.NotPlain) -> list[str]:
-    """The refusals of one done nuclei call in words, for the templates that found nothing: each status of a block or a
-    failure with its count, and apart from them the 401s to a login template, which are what a server that does not hold
-    the default password answers."""
+    """The refusals of one done nuclei call in words: each status of a block or a failure with its count, and apart from them the 401s to the
+    set that tries a sign-in, which are what a server that does not hold the default password answers."""
     said = []
     if plain.refused:
         codes = ", ".join(f"{code}: {n}" for code, n in plain.refused.items())
-        said.append(f"the target refused or failed {sum(plain.refused.values())} of their {plain.requests} requests by status ({codes})")
+        said.append(f"the target refused or failed {sum(plain.refused.values())} of {plain.answers} answers by status ({codes})")
     if plain.sign_in:
         said.append(f"the sign-in was refused (401: {plain.sign_in}), as by a server that does not hold the default password, and the status alone "
                     "does not tell that from a block")
@@ -7311,33 +7319,28 @@ def _refusals(plain: verify_infra.NotPlain) -> list[str]:
 
 
 def _not_plain(body: Mapping[str, Any], d: Mapping[str, Any]) -> str:
-    """How the target of one done nuclei call, every request of which got an answer, did not answer plainly for the
-    templates that found nothing, or no words when it did. No share of refusals is needed: the
-    one request a target refused may be the one that would have matched, so one is enough, and the counts say how many.
-    "Not tested behind the block" is said only when every request of theirs drew a block or a failure."""
-    plain = verify_infra.not_plain(body.get("nuclei_matches"), d.get("profile"))
+    """How the target of one done nuclei call, every request of which got an answer, did not answer plainly, or no words when it did. No
+    share of refusals is needed: the one request a target refused may be the one that would have matched, so one is enough, and the
+    counts say how many. "Not tested behind the block" is said only when every answer was a block or a failure."""
+    plain = verify_infra.not_plain(body.get("nuclei_requests"), d.get("profile"), body.get("nuclei_matches"))
     if plain is None:
         return "what the target answered is not on record"
-    if not plain.templates:
-        return ""
     said = _refusals(plain)
-    if plain.refused or plain.other:
-        said.insert(0, f"{plain.templates} of {plain.silent} templates that found nothing were not answered plainly")
     if plain.other:
         said.append("a redirect, another status or no known answer came back for some")
-    if sum(plain.refused.values()) == plain.requests:
+    if sum(plain.refused.values()) == plain.answers:
         said.append("not tested behind the block")
     return "; ".join(said)
 
 
 def _nuclei_plain_said(calls: list[Ran]) -> list[str]:
-    """What the done nuclei calls of `calls` say of a target that did not answer plainly for the templates that found nothing, each wording once.
+    """What the done nuclei calls of `calls` say of a target that did not answer plainly, each wording once.
     A call whose requests were not all answered, or whose own reasons say what is open (asked.nuclei_left), adds its refusals alone."""
     said = []
     for _entry, d, body in calls:
         if (d.get("lane"), d.get("tool")) != profile.NUCLEI_TOOL:
             continue
-        counts, plain = parse.nuclei_unanswered(body.get("nuclei_requests")), verify_infra.not_plain(body.get("nuclei_matches"), d.get("profile"))
+        counts, plain = parse.nuclei_unanswered(body.get("nuclei_requests")), verify_infra.not_plain(body.get("nuclei_requests"), d.get("profile"), body.get("nuclei_matches"))
         if counts is not None and not counts[0] and not asked.nuclei_left(body):
             said.append(_not_plain(body, d))
         elif plain is not None:
@@ -7826,9 +7829,12 @@ def _answered_lines(chain: _Chain, calls: list[Ran], renderer: str) -> list[Line
     return _crawl_cut(chain, crawls, renderer) + _not_whole(chain, calls, [c for c in still if c[0]["seq"] not in named], renderer not in NO_RANGE_PART, plain)
 
 
-# What section 7 says of a nuclei call each request of which got an answer and that is not whole all the same, by asked.nuclei_left's words.
+# What section 7 says of a nuclei call that is not whole, beside its count of requests with no answer, by asked.nuclei_left's words.
 NUCLEI_SAID = {"one_page": "every address but the front page got one and the same reply, as a filter or a sign-in page gives",
-               "unnamed": "what the target answered to some of the templates is not known"}
+               "firewall": "nuclei guesses that a firewall gave some of the replies",
+               "unnamed_templates": "what the target answered to some of the templates is not known",
+               "unnamed": "what the target answered to some or all of the requests is not known",
+               "cut": "some of its checks never ran or ran in part"}
 
 
 def _crawl_said(d: dict[str, Any], body: dict[str, Any], renderer: str) -> str | None:

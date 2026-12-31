@@ -346,7 +346,10 @@ def test_the_full_tier_never_reads_hidden(made):
 # the three findings' types, titles and weaknesses, and what tests/canary.py chose: three run ids, the checks the walk was asked for, the uid of a
 # made-up cluster and the four ids of a made-up directory, each of which the judge asks for on its own that no tier prints it. The kinds of
 # network policy are among them, as the cluster file held none (not_held). None of the 1015 is dropped.
-EXCUSED_COUNT = 1124
+# 1124 -> 1126, nuclei's list: seven out and nine in. Out: Knight's own six template ids, which a summary by template named, and the
+# finding's title as it was. In: the count's field names (firewall, lost, over, picked, reached, sent, short), a match's (matcher), and the
+# title as it is.
+EXCUSED_COUNT = 1126
 EXCUSED_SHA256 = "6c9d2b08324c732419fd75559830df922c82a3d19c37de895b3d20673021bdb1"
 
 
@@ -696,7 +699,7 @@ def test_the_canary_nuclei_call_is_named_in_section_7_of_both_tiers(made):
     # The section counts the refusals of the call's record, and the judge above holds both tiers to no text
     # the target gave beside them.
     for raw in (made.full, made.sanitized):
-        assert "refused or failed 5 of their 12 requests by status" in raw.decode("utf-8").replace("\\", "")
+        assert "refused or failed 5 of 5585 answers by status" in raw.decode("utf-8").replace("\\", "")
     issued = [i for i in made.ledger.issued.values() if i.source == "nuclei"]
     # The address, the host, the command and the value read from the page: each marked, each dropped or hashed by the parser.
     assert len(issued) >= 5 and canary.judge(made, issued) == [] and all(core.encode() not in raw for i in issued for core in canary.cores(i.value)

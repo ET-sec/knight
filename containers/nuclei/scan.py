@@ -1,42 +1,50 @@
 #!/usr/local/bin/python
 """Knight's nuclei wrapper, the entrypoint of the nuclei image.
 
-Knight's nuclei profiles hand this script seven flags, each exactly once and each as two arguments, in any order:
+Knight's nuclei profiles hand this script ten flags, each exactly once and each as two arguments, in any order:
 
-    --set       detect, default-logins or kev-verify: the one reviewed template set the call runs
+    --set       a template set the image holds, and any other name is refused
+    --checks    which of the set's templates run: all, or those that call themselves low, medium, high or critical, that and up
+    --sum       the SHA-256 that names those templates and their bytes, as Knight worked it out before the gate was asked
     --address   the IP address the gate approved, IPv4 or IPv6
     --target    the call's target, a host name or an IP address
     --port      the one port the call names, 1 to 65535
     --scheme    http or https
     --rate      the scope's requests a second per target, 1 to MAX_RATE
     --timeout   seconds nuclei waits on one request, 1 to MAX_TIMEOUT
+    --wall      seconds the whole call has, the profile's own timeout_seconds
 
 Each value is checked before anything runs. Any other argument, a flag given twice, a flag missing or a value off its
 form ends the run with one fixed line on standard error that quotes no value, and exit status 2. So no nuclei flag but
 the fixed ones below reaches nuclei from a call: not -dast or -fuzz, not -code, -headless or -file, not -ai, -ut,
 -config, -o or the cloud dashboard.
 
-Then the script runs one fixed command for each template of the set, one after another in the order of their paths, with
-no shell, nothing on standard input and an environment of PATH, HOME and, for a target given by name, HOSTS_PATH alone:
+The image holds one list of its templates, templates.lock, which the build held to each file. The script picks from it, works
+the pick's own sum out again, and refuses a call whose --sum is another: what was approved is what runs. It copies the picked
+templates, each held to its SHA-256, into a folder of its own and runs one fixed command over the folder, with no shell, nothing
+on standard input and an environment of PATH, HOME and, for a target given by name, HOSTS_PATH alone:
 
-    /opt/knight/bin/nuclei -duc -ni -nc -silent -jsonl -or -ot -hps -tlog <its own log>
-        -t /opt/knight/templates/<set>/<template> -ud /opt/knight/templates/<set> -u <scheme>://<target>:<port>
-        -rl <rate> -c 1 -bs 1 -timeout <timeout> -retries 0 -nmhe -H "User-Agent: knight-nuclei (authorized security test)"
+    /opt/knight/bin/nuclei -duc -ni -nc -silent -jsonl -or -ot -hps -tlog <its own log> -sresp -srd <its own folder>
+        -rsr <REPLY_BYTES> -t <the picked templates> -ud /opt/knight/templates/<set> -u <scheme>://<target>:<port> -dc
+        -rl 1 -rld <a turn> -c 1 -bs 1 -timeout <timeout> -retries 0 -nmhe -H "User-Agent: knight-nuclei (authorized security test)"
 
-and, for detect alone, -sresp -srd <a folder of its own> -rsr <REPLY_BYTES>, below.
+The rate is kept request by request. nuclei's own -rl opens each second with that second's whole number of requests, so two loads could
+fall into one second. Here -rl 1 gives one request a turn, and the turns (-rld) are two a second fewer than the signed rate, since nuclei keeps
+one turn in hand while an answer is slow (interval). nuclei counts a
+request and not the redirects it follows, so the templates that follow any run in a command of their own for each number of
+redirects, whose turn is as long as the request and all of its redirects take at the signed rate. A template that would follow a redirect
+to any host has a mark in the list and runs in a command with -fhr and -mr, which hold every request of it to the target's own host and
+port and to the list's number of redirects (v3.11.1, pkg/protocols/http/http.go and httpclientpool/clientpool.go). nuclei takes http's
+port 80 and https's 443 of one name for one place; the egress guard opens the call's one port and stops that step. A single request and its redirects
+still go out one behind the other: at a signed rate below their number, a second can hold more than the rate, and the average holds.
 
 nuclei gives each request the name of another browser unless it is told one name. -H gives every request the one name of
-Knight's other clients, so the people who watch the target can tell a test they agreed to from an attack.
-
-One template a command, so that the status codes nuclei counts are that template's own (below). PAUSE_SECONDS
-pass between two commands: nuclei's rate limiter opens with a whole second's requests, so two runs with no gap between
-them could pass the signed rate. -duc keeps nuclei from asking for a newer nuclei or a template update, and -ni from
-starting an interactsh client. -t names a file of the image's own read-only copy of the reviewed templates vendored in
-containers/nuclei/templates/ and screened in the build (screen/, with nuclei's own YAML reader), so nothing is fetched at run time.
--ud makes the set's folder nuclei's templates directory, and sets nothing else: without -lfa, which no call can pass, nuclei opens a
-template's helper file, such as kev-verify's wordlist, only from under that directory or the user's home (v3.11.1,
-pkg/types/types.go GetValidAbsPath), and -duc keeps it from installing or updating anything there. -or and -ot keep
-request and response pairs and the template's own bytes out of the JSON lines.
+Knight's other clients, so the people who watch the target can tell a test they agreed to from an attack. -duc keeps nuclei from
+asking for a newer nuclei or a template update, and -ni from starting an interactsh client. -dc keeps it from sending one
+request for several templates, so each request in its log is one template's. -ud makes the set's folder nuclei's templates
+directory, and sets nothing else: without -lfa, which no call can pass, nuclei opens a template's helper file, such as a wordlist,
+only from under that directory or the user's home (v3.11.1, pkg/types/types.go GetValidAbsPath), and -duc keeps it from
+installing or updating anything there. -or and -ot keep request and response pairs and the template's own bytes out of the JSON lines.
 
 nuclei asks the target by its name, pinned to the address the gate approved:
 the script writes the one line `<address> <target>` to a hosts file of its own, in a folder of its own under
@@ -46,35 +54,30 @@ header, a raw request's {{Hostname}} and the name the TLS handshake sends are th
 target connects to the approved address alone; the egress guard holds every other. A target given as an IP address is
 asked by the approved address itself, with no hosts file. The URL keeps the port even at 80 or 443 (Call.url says
 why), so one Host header differs from Knight's other HTTP tools, which send the bare name at the scheme's own port: a
-raw request marked unsafe, kev-verify's, sends {{Hostname}} as nuclei renders it, the name and its port, while
+raw request marked unsafe, which no template of the set is, sends {{Hostname}} as nuclei renders it, the name and its port, while
 nuclei's other requests drop :80 and :443.
 
-A target that stops answering is counted, never taken for one with no match. By default nuclei drops
-a host after 30 errors in a row, or after a single one it holds permanent, such as a refused connection, sends it
-nothing more and says nothing (v3.11.1, -max-host-error; pkg/protocols/common/hosterrorscache/hosterrorscache.go).
--nmhe turns that off, so one refused connection never ends a template early and a match behind it is still found; the
-set then sends no more than it sends a target that answers. That alone would still end a silent target's run with no
-match, so -tlog has nuclei log each request it sent, with the error word none for one that got a reply
-(pkg/output/output.go, JSONLogRequest), and the script counts the logs of all its runs: the requests sent, and those with
-any other word. Nothing of a log itself is passed on. A reply whose body stops part way is logged as answered, since
-nuclei writes its line once the headers are in.
+A target that stops answering is counted, never taken for one with no match. By default nuclei drops a host after 30 errors in a
+row, or after a single one it holds permanent, such as a refused connection, sends it nothing more and says nothing (v3.11.1,
+-max-host-error; pkg/protocols/common/hosterrorscache/hosterrorscache.go). -nmhe turns that off, and the script keeps the watch
+itself: -tlog has nuclei log each request it sent, as it is sent, with the error word none for one that got a reply
+(pkg/output/output.go, JSONLogRequest). The script reads the log while nuclei writes it. After SILENT requests in a row with
+no answer it stops nuclei, and so it does SPARE_SECONDS before the call's time is over. Every match made until then is kept,
+the output says why the run was stopped, and each template it never reached is named. A reply whose body stops part way is logged as
+answered, since nuclei writes its line once the headers are in. Nothing of the log itself is passed on.
 
-What the target answered each template is kept too, so that a run with no match can be told from one the
-target blocked. -hps has nuclei print, once it ends, how many replies it read of each status code (its six commonest), of
-each error and of each firewall it recognised (pkg/output/stats/stats.go). A template's counts are given only when nuclei
-printed status codes and nothing else, no error and no firewall, every request in that run's log has the error word none,
-and the counts add up to the requests logged; anything else is null, which says only that the answers are not known. A
-count is never a body, a header or an address, and nuclei's own words for an error, which a target can steer, are dropped.
+What the target answered is told for the run as a whole, so that a target that looked at nothing can be told from one that matched
+nothing. -sresp has nuclei store each request and reply in a folder of the script's own (v3.11.1, pkg/protocols/http/request.go dumpResponse), a file for each template,
+and the script counts each reply's status and keeps a hash of its redirect's place and body, with the address it was asked for taken out.
+A reply that has no status there is counted under "unnamed". The counts are null when no reply has one, and when there are more replies
+than the requests can have drawn, as when a page prints the words nuclei puts before each. -hps has nuclei print, once it ends, which firewalls it took the
+replies for (pkg/output/stats/stats.go): the script says that it named one, and never which, since its words there can be the target's. A file is read and removed once nuclei is at the next template, and -rsr bounds what nuclei reads of a reply, so the store
+does not grow with the list; a store that cannot be read says nothing.
 
-A filter need not refuse: it can give one page for every address with a 200, or send each to one sign-in.
-So for detect, whose templates ask for the front page and seven other addresses, -sresp has nuclei store each request and
-reply in a folder of the script's own (v3.11.1, pkg/protocols/http/request.go dumpResponse), and the script keeps of each
-reply its status and a hash of its redirect's place and body, with the set's addresses taken out. The folder is read and
-removed after each template, and -rsr bounds what nuclei reads of a reply, so an honest site's big pages leave the disk its
-room; a store that cannot be read says nothing. When every address but
-the front page got one and the same reply, with a 2xx or a 3xx, and it is not the front page's, the last line says
-"one-page":true. No request is added, and no reply or hash leaves the container. An application that draws its pages in the
-browser gives its front page for every address, so it is not named, and nor is a filter that does; the words Knight gives a person never say blocked.
+A filter need not refuse: it can give one page for every address with a 200, or send each to one sign-in. When every address but the front page got one and the
+same reply, with a 2xx or a 3xx, and it is not the front page's, the last line says "one-page":true. No request is added, and no reply
+or hash leaves the container. An application that draws its pages in the browser gives its front page for every address, so it is not
+named, and nor is a filter that does; the words Knight gives a person never say blocked.
 
 No value a template took out of an answer leaves the container but a version number. With -or no
 answer's body is in a line, so an extractor's values, extracted-results, are the one way out for a key, a token or a
@@ -86,18 +89,23 @@ knight-withheld-keys. A line with nothing to take out is passed on byte for byte
 cannot be read is replaced by a fixed one that Knight's parser refuses, and with it the whole output, as it refused the
 line itself.
 
-Its standard output is nuclei's JSON lines and then two lines of the script's own, which Knight's harness judges:
+Its standard output is nuclei's JSON lines and then the script's own, which Knight's harness judges:
 
-    {"knight-summary":{"<template id>":{"<status>":<count>, ...}, "<template id>":null, ...}}
-    {"knight-requests":{"asked":14,"unanswered":0}}
+    {"knight-not-reached":["<template id>", ...]}
+    {"knight-summary":{"picked":4081,"reached":4081,"lost":0,"short":0,"over":false,"stopped":null,"firewall":false,
+        "codes":{"<status>":<count>, ...}}}
+    {"knight-requests":{"asked":5128,"unanswered":0}}
 
-The first (parse.nuclei_summary) names each template of the set and what the target answered it. The second, the last of
-all (parse.nuclei_state), counts the whole call; for a log that is missing, over MAX_OUTPUT bytes or holds a line off its
-form, it is {"knight-requests":null}. "one-page":true follows the two counts only when it is so. A line that is neither a match nor nuclei's counts is one the script cannot read.
+The first stands only when there is one to name. The second says how many templates were picked and how many nuclei came to, how
+many of them lost a request, how many matched nothing and sent fewer requests than the list says, whether one sent more or was not
+picked, why the script stopped the run ("silent" or "time") or null, whether nuclei named a firewall, and what the target answered;
+"unnamed":<count> follows the counts only when some replies bore no status. The third, the last of all
+(parse.nuclei_requests), counts the whole call; for a log that is missing or holds a line off its form, it is
+{"knight-requests":null}. "one-page":true follows the two counts only when it is so. A line that is neither a match nor nuclei's counts is
+one the script cannot read.
 
-Its exit status is nuclei's: the first template whose nuclei exits other than 0 ends the run, with no summary, since the
-set did not run whole. An output over MAX_OUTPUT bytes is not printed: the run ends with one fixed line and status 2. So
-does a run past WALL_SECONDS in all, once subprocess.run has killed nuclei, with nothing nuclei printed passed on.
+Its exit status is nuclei's: a nuclei that exits other than 0 ends the run, with no summary, since the set did not run whole. An
+output over MAX_OUTPUT bytes is not printed: the run ends with one fixed line and status 2.
 """
 
 from __future__ import annotations
@@ -105,81 +113,101 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import math
+import mmap
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.parse
-from collections.abc import Iterable
 from pathlib import Path
 from typing import NamedTuple
 
 BINARY = "/opt/knight/bin/nuclei"
 TEMPLATES = "/opt/knight/templates"
+LIST = "/opt/knight/templates.lock"
 PATH = "/usr/local/bin:/usr/bin:/bin"
-SETS = ("detect", "default-logins", "kev-verify")
+SETS = ("detect", "default-logins", "file-read", "kev-verify")
+# How severe a template must call itself to run, that word and up; all runs those of no known severity too.
+CHECKS = ("all", "low", "medium", "high", "critical")
 SCHEMES = ("http", "https")
 USER_AGENT = "knight-nuclei (authorized security test)"
-FLAGS = ("set", "address", "target", "port", "scheme", "rate", "timeout")
+FLAGS = ("set", "checks", "sum", "address", "target", "port", "scheme", "rate", "timeout", "wall")
 MAX_RATE = 100000
 MAX_TIMEOUT = 60
-# The whole run, past which the run ends; the profile's own timeout_seconds ends the container first.
-WALL_SECONDS = 3600
+# The most seconds a call may have, and what the wrapper keeps of them for itself: it stops nuclei that long before the harness would
+# end the container, so a run cut by time still gives its matches and says what it did not reach.
+MAX_WALL = 86400
+SPARE_SECONDS = 30
+# So many requests in a row with no answer end the run: a target that fell silent would cost the wait of every request left.
+SILENT = 20
+# Between two looks at what nuclei has written while it runs.
+LOOK_SECONDS = 0.2
 MAX_OUTPUT = 16 * 1024 * 1024
 # The one kind of value an extractor may take out of the container, and the most digits it may hold.
 VERSION = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,4}){1,3}")
 VERSION_DIGITS = 11
-# Every key of the lines nuclei v3.11.1 printed for Knight's three sets (tests/fixtures/nuclei/).
+# Every key of the lines nuclei v3.11.1 printed for Knight's templates (tests/fixtures/nuclei/).
 LINE_KEYS = frozenset((
-    "curl-command", "extracted-results", "extractor-name", "host", "info", "ip", "matched-at", "matcher-status", "meta", "port",
+    "curl-command", "extracted-results", "extractor-name", "host", "info", "ip", "matched-at", "matcher-name", "matcher-status", "port",
     "scheme", "template", "template-id", "template-path", "template-url", "timestamp", "type", "url"))
 UNREAD = '{"knight-unread-line":true}'
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 REFUSED = "nuclei-run: refused: "
-# Between two templates' commands, the window nuclei's rate limiter counts in: it opens each run with a full one.
-PAUSE_SECONDS = 1
-# The most bytes read of one run's request log: kev-verify's 1300 requests write well under a quarter of it.
-MAX_LOG = 4 * 1024 * 1024
 SUMMARY = "knight-summary"
-TEMPLATE_ID = re.compile(r"id: ([A-Za-z0-9-]{1,64})")
-# The one set whose templates ask for several addresses, the front page among them, so its replies can be compared.
-PAGES_SET = "detect"
+LISTED = re.compile(r"[a-z0-9-]+")
+HASH = re.compile(r"[0-9a-f]{64}")
+NOT_REACHED = "knight-not-reached"
+# What stands before the redirects of a template in the list that would follow one to any host.
+HELD = "held-"
 # The most bytes nuclei reads of one reply of that set, unpacked (-rsr; 10 MB is its own bound): past it the reply is cut and
 # the run goes on. It bounds what -sresp stores, the whole reply and a binary one as a hex dump of five times its size, so
-# an honest site's replies to a template's three requests leave room in /tmp, which the profile gives (tmp_mb). A hostile one
+# an honest site's replies to one template leave room in /tmp, which the profile gives (tmp_mb). A hostile one
 # can still fill it, by headers or by a packed reply that breaks off, and the call then ends inconclusive or failed.
 REPLY_BYTES = 2 * 1024 * 1024
-# The most bytes read of one file of stored requests and replies.
-MAX_REPLIES = 8 * 1024 * 1024
-# A template's addresses, as the reviewed set writes them.
-ADDRESS = re.compile(r'^ +- "\{\{(?:Base|Root)URL\}\}(/[A-Za-z0-9._/-]+)"$', re.MULTILINE)
 # How a page may write an address's slashes: as sent, percent-encoded, in a script's text or in HTML.
 SLASHES = ("/", "%2F", "%2f", "\\/", "&#x2F;", "&#x2f;", "&#47;")
 # A heading of a stored request or reply, and the parts of a reply a page is known by.
-STORED = re.compile(rb"^\[[A-Za-z0-9-]{1,64}\] Dumped HTTP (request for|response(?: \(Truncated\))?) (\S+)\n\n", re.MULTILINE)
+STORED = re.compile(rb"^\[[A-Za-z0-9._-]{1,100}\] Dumped HTTP (request for|response(?: \(Truncated\))?) (\S+)\n\n", re.MULTILINE)
 STATUS = re.compile(rb"HTTP/[0-9.]{1,3} ([1-5][0-9]{2})\b")
 LOCATION = re.compile(rb"^location:[ \t]*([^\r\n]*)", re.MULTILINE | re.IGNORECASE)
 # What -hps prints: a heading nuclei paints whatever -nc says, and a row for each status code.
 _PAINT = rb"(?:\x1b\[[0-9;]*m)*"
 COUNTS = re.compile(rb"\n" + _PAINT + rb"(?:Top Status Codes|Top Errors|WAF Detections):")
-STATUSES = re.compile(rb"\n" + _PAINT + rb"Top Status Codes:" + _PAINT + rb"\n((?:  [1-5][0-9]{2}: [0-9]{1,9}\n){1,6})")
+WALLED = re.compile(rb"\n" + _PAINT + rb"WAF Detections:")
 
 
 class Refused(Exception):
     """A flag, a value or an output Knight does not allow, in fixed words that quote no value."""
 
 
+class Template(NamedTuple):
+    """One line of the image's list (templates.lock)."""
+    path: str
+    sum: str
+    id: str
+    severity: str
+    requests: int
+    hops: int
+    # The fewest requests a run of it that matches nothing may send: fewer than `requests` for one that may end early.
+    least: int
+    # Whether it would follow a redirect to any host, so that nuclei is started with the flags that hold it to the target's own.
+    held: bool
+
+
 class Call(NamedTuple):
     set: str
+    checks: str
+    sum: str
     address: str
     target: str
     port: int
     scheme: str
     rate: int
     timeout: int
+    wall: int
 
     @property
     def by_name(self) -> bool:
@@ -248,7 +276,7 @@ def _target(value: str) -> str:
 
 
 def _given(argv: list[str]) -> dict[str, str]:
-    words = "the flags are not the seven the profile passes, each once"
+    words = "the flags are not the ten the profile passes, each once"
     if len(argv) != 2 * len(FLAGS):
         raise Refused(words)
     given: dict[str, str] = {}
@@ -264,66 +292,130 @@ def parse_flags(argv: list[str]) -> Call:
     """The call these flags name, or Refused."""
     given = _given(argv)
     if given["set"] not in SETS:
-        raise Refused("the set is not one of the three the image holds")
+        raise Refused("the set is not one the image holds")
+    if given["checks"] not in CHECKS:
+        raise Refused("the checks are not all, low, medium, high or critical")
+    if not HASH.fullmatch(given["sum"]):
+        raise Refused("the list's sum is not a SHA-256")
     if given["scheme"] not in SCHEMES:
         raise Refused("the scheme is not http or https")
     return Call(
         set=given["set"],
+        checks=given["checks"],
+        sum=given["sum"],
         address=_address(given["address"]),
         target=_target(given["target"]),
         port=_whole(given["port"], 1, 65535, "the port is not a whole number from 1 to 65535"),
         scheme=given["scheme"],
         rate=_whole(given["rate"], 1, MAX_RATE, f"the rate is not a whole number from 1 to {MAX_RATE}"),
         timeout=_whole(given["timeout"], 1, MAX_TIMEOUT, f"the timeout is not a whole number from 1 to {MAX_TIMEOUT}"),
+        wall=_whole(given["wall"], 2 * SPARE_SECONDS, MAX_WALL, f"the wall is not a whole number from {2 * SPARE_SECONDS} to {MAX_WALL}"),
     )
 
 
-def templates(call: Call) -> dict[str, str]:
-    """The set's templates, id to file, in the order of their paths, or Refused."""
-    found: dict[str, str] = {}
-    files = sorted(str(path) for path in Path(TEMPLATES, call.set).rglob("*.yaml"))
-    for file in files:
-        with open(file, encoding="utf-8") as text:
-            ids = [m[1] for m in map(TEMPLATE_ID.fullmatch, text.read().split("\n")) if m]
-        if len(ids) == 1:
-            found[ids[0]] = file
-    if not files or len(found) != len(files):
-        raise Refused("the set holds no template that names its one id")
+def listed(name: str) -> list[Template]:
+    """The templates of one set, in the order of the image's list, or Refused. The build held each to its file (screen/lay.go)."""
+    found = []
+    try:
+        with open(LIST, encoding="ascii") as text:
+            for line in text:
+                cells = line.rstrip("\n").split("\t")
+                if cells[0] == name:
+                    least, _, most = cells[7].rpartition("-")
+                    hops = cells[8].removeprefix(HELD)
+                    found.append(Template(cells[1], cells[2], cells[3], cells[4], int(most), int(hops), int(least or most), hops != cells[8]))
+    except (OSError, ValueError, IndexError):
+        raise Refused("the image's list of templates cannot be read") from None
+    if not found:
+        raise Refused("the list names no template of the set")
     return found
 
 
-def replies_folder(call: Call, log: str) -> str | None:
-    """Where nuclei stores one run's requests and replies, beside its log; None for a set whose replies are not kept."""
-    return f"{log}.replies" if call.set == PAGES_SET else None
+def picked(templates: list[Template], checks: str) -> list[Template]:
+    """The templates a call runs: every one, or those that call themselves at least as severe as `checks`."""
+    if checks == "all":
+        return templates
+    return [one for one in templates if one.severity in CHECKS and CHECKS.index(one.severity) >= CHECKS.index(checks)]
 
 
-def command(call: Call, template: str, log: str) -> list[str]:
-    """The one nuclei command line Knight runs for this call and one template of its set."""
-    folder = replies_folder(call, log)
+def list_sum(templates: list[Template]) -> str:
+    """What names one pick: the SHA-256 over each template's id and its file's own SHA-256, in the list's order. Knight works the
+    same sum out before the gate is asked (nuclei_list.list_sum), so what was approved is what runs."""
+    return hashlib.sha256("".join(f"{one.id} {one.sum}\n" for one in templates).encode("ascii")).hexdigest()
+
+
+def laid(templates: list[Template], call: Call, folder: str) -> None:
+    """Copy the picked templates into a folder of the wrapper's own, which nuclei runs whole, each held to its hash."""
+    for one in templates:
+        with open(os.path.join(TEMPLATES, call.set, one.path), "rb") as file:
+            data = file.read()
+        if hashlib.sha256(data).hexdigest() != one.sum:
+            raise Refused("a template is not the one the list names")
+        to = os.path.join(folder, one.path)
+        os.makedirs(os.path.dirname(to), exist_ok=True)
+        with open(to, "xb") as copy:
+            copy.write(data)
+
+
+def interval(rate: int, hops: int) -> str:
+    """How long nuclei waits between two requests, in its own words: one request a turn, never a second's worth at once. A turn is as long
+    as the request and every redirect it may follow take, since nuclei counts the first alone. nuclei keeps one turn in hand while an
+    answer is slow and then sends two at once, so turns at the full rate put one or two requests too many into a second: they are cut to
+    two a second fewer than the rate, and to half of a rate under four."""
+    return f"{math.ceil((1 + hops) * 1_000_000 / max(rate - 2, rate / 2))}us"
+
+
+def command(call: Call, folder: str, log: str, replies: str, hops: int, held: bool = False) -> list[str]:
+    """The one nuclei command line Knight runs for this call and one folder of its templates. With -fhr every request follows, and -mr is
+    then the limit of each (options.MaxRedirects), so the folder of a held start has templates of one number of redirects alone."""
     return [BINARY, "-duc", "-ni", "-nc", "-silent", "-jsonl", "-or", "-ot", "-hps", "-tlog", log,
-            *(["-sresp", "-srd", folder, "-rsr", str(REPLY_BYTES)] if folder else []), "-t", template,
-            "-ud", f"{TEMPLATES}/{call.set}", "-u", call.url,
-            "-rl", str(call.rate), "-c", "1", "-bs", "1", "-timeout", str(call.timeout), "-retries", "0", "-nmhe",
-            "-H", f"User-Agent: {USER_AGENT}"]
+            "-sresp", "-srd", replies, "-rsr", str(REPLY_BYTES), "-t", folder,
+            "-ud", f"{TEMPLATES}/{call.set}", "-u", call.url, "-dc",
+            "-rl", "1", "-rld", interval(call.rate, hops), "-c", "1", "-bs", "1", "-timeout", str(call.timeout), "-retries", "0", "-nmhe",
+            "-H", f"User-Agent: {USER_AGENT}", *(("-fhr", "-mr", str(hops)) if held else ())]
 
 
-def counted(log: str) -> dict[str, int] | None:
-    """How many requests nuclei's request log says it sent, and how many of them got no answer, those whose error word is
-    not none; None for a log that cannot be read whole, since nobody can say what it left out."""
-    asked = unanswered = 0
-    try:
-        if os.path.getsize(log) > MAX_OUTPUT:
-            return None
-        with open(log, "rb") as lines:
-            for line in lines:
+class Log:
+    """nuclei's request log, read while it is written: how many requests each template sent, how many got no answer, and how many
+    in a row at its end got none. A line that cannot be read makes the whole unreadable, since nobody can say what it left out."""
+
+    def __init__(self, path: str, folder: str) -> None:
+        self.path, self.folder = path, folder.rstrip("/") + "/"
+        self.sent: dict[str, int] = {}
+        self.lost: dict[str, int] = {}
+        self.silent, self.last, self.sound = 0, "", True
+        self._at, self._rest = 0, b""
+
+    def read(self) -> None:
+        try:
+            with open(self.path, "rb") as log:
+                log.seek(self._at)
+                data = log.read()
+        except FileNotFoundError:
+            return
+        self._at += len(data)
+        *lines, self._rest = (self._rest + data).split(b"\n")
+        for line in lines:
+            try:
                 said = json.loads(line)
-                if not isinstance(said, dict) or not isinstance(said.get("error"), str):
-                    return None
-                asked += 1
-                unanswered += said["error"] != "none"
-    except (OSError, ValueError, RecursionError):
-        return None
-    return {"asked": asked, "unanswered": unanswered}
+                path, error = said["template"], said["error"]
+                if not (isinstance(path, str) and isinstance(error, str) and path.startswith(self.folder)):
+                    raise ValueError
+            except (ValueError, KeyError, TypeError, RecursionError):
+                self.sound = False
+                continue
+            self.last = path.removeprefix(self.folder)
+            self.sent[self.last] = self.sent.get(self.last, 0) + 1
+            if error == "none":
+                self.silent = 0
+            else:
+                self.silent += 1
+                self.lost[self.last] = self.lost.get(self.last, 0) + 1
+
+    def ended(self) -> None:
+        """Read what is left, once nuclei has ended; half a line at the end is one that cannot be read."""
+        self.read()
+        self.sound = self.sound and not self._rest
 
 
 def split(out: bytes) -> tuple[bytes, bytes]:
@@ -340,83 +432,91 @@ def split(out: bytes) -> tuple[bytes, bytes]:
     return (out[:at], out[at:]) if COUNTS.match(out, at) and b"\n{" not in out[at:] else (out, b"")
 
 
-def answers(counts: bytes, log: bytes) -> dict[str, int] | None:
-    """How many of the run's requests drew each status code, or None unless every request it logged was answered, with no
-    error and no firewall's mark (the docstring's rule)."""
-    said = STATUSES.fullmatch(counts)
-    if said is None or len(log) > MAX_LOG:
-        return None
-    codes = {row[2:5].decode("ascii"): int(row[7:]) for row in said[1].splitlines()}
-    try:
-        sent = [json.loads(line) for line in log.splitlines()]
-    except (ValueError, RecursionError):
-        return None
-    if any(type(request) is not dict or request.get("error") != "none" for request in sent):
-        return None
-    # Fewer codes than replies (nuclei prints six) or a reply that broke off leave the sum short, a code told twice too.
-    return codes if sum(codes.values()) == len(sent) else None
+class Pages:
+    """What the target answered, one reply at a time, so that a filter's one page for every address can be told. nuclei stores each
+    template's requests and replies in a file of its own; a file is read and removed once nuclei is at another, so the store never
+    grows with the list. None of a reply's text is kept, but its status and a hash."""
+
+    def __init__(self, folder: str) -> None:
+        self.folder = folder
+        self.front: set[tuple[bytes, str]] = set()
+        self.others: set[str] = set()
+        # What every page but the front one has been known by so far; None before the first.
+        self.alike: set[tuple[bytes, str]] | None = None
+        self.missed = False
+        self.codes: dict[str, int] = {}
+        # The replies with no status, one at least for a file that could not be read.
+        self.nameless = 0
+
+    def read(self, ended: bool = False) -> None:
+        try:
+            files = sorted((path for path in Path(self.folder).rglob("*") if path.is_file()), key=lambda path: path.stat().st_mtime_ns)
+            for file in files if ended else files[:-1]:
+                with open(file, "rb") as stored:
+                    file.unlink()
+                    if not stored.seek(0, os.SEEK_END):
+                        continue
+                    # Read where it lies, one reply in memory at a time: a template of 1,300 requests has as many replies here.
+                    with mmap.mmap(stored.fileno(), 0, access=mmap.ACCESS_READ) as text:
+                        found = pages(text)
+                for path, code, page in found:
+                    if code:
+                        self.codes[code] = self.codes.get(code, 0) + 1
+                    else:
+                        self.nameless += 1
+                    self._add(path, page)
+        except OSError:
+            self.missed, self.nameless = True, self.nameless + 1
+
+    def _add(self, path: str, page: set[tuple[bytes, str]]) -> None:
+        if not page:
+            self.missed = True
+        elif path == "/":
+            self.front |= page
+        else:
+            self.others.add(path)
+            self.alike = page if self.alike is None else self.alike & page
+
+    def one(self) -> bool:
+        """Whether every address but the front page got one and the same reply, another than the front page's. Only for a
+        reply that says something is there, a 2xx, or leads elsewhere, a 3xx: one 404 for every address a server does not hold is
+        what an honest one gives. Nothing is said unless every reply was read, two addresses at least were asked for, and the front
+        page was."""
+        alike = self.alike or set()
+        return (not self.missed and bool(self.front) and len(self.others) >= 2 and bool(alike)
+                and not alike & self.front and min(alike)[0][:1] in (b"2", b"3"))
 
 
-def addresses(files: Iterable[str]) -> list[str]:
-    """Every address but the front page that the templates `files` ask for, the longest first."""
-    found = {address for file in files for address in ADDRESS.findall(Path(file).read_text(encoding="utf-8"))}
-    return sorted(found, key=lambda address: (-len(address), address))
-
-
-def pages(folder: str, asked: list[str]) -> list[tuple[str, tuple[bytes, str]]]:
-    """Each reply nuclei stored in `folder`: the path it was asked for, and what the page is known by, its status and a
-    hash of its redirect's place and its body, each with every address of `asked` taken out, since a page may print the one
-    it was asked for or link to another. None of a reply's text is kept. A store that cannot be read, a file past MAX_REPLIES
-    bytes, a reply cut at REPLY_BYTES or one with no empty line after its head gives no reply, so one_page says nothing."""
-    found: list[tuple[str, tuple[bytes, str]]] = []
-    texts = []
-    try:
-        for file in sorted(path for path in Path(folder).rglob("*") if path.is_file()):
-            with open(file, "rb") as stored:
-                texts.append(stored.read(MAX_REPLIES + 1))
-    except OSError:
-        return found
-    for text in texts:
-        heads = list(STORED.finditer(text)) if len(text) <= MAX_REPLIES else []
-        for n, head in enumerate(heads):
-            end = heads[n + 1].start() if n + 1 < len(heads) else len(text)
-            path = urllib.parse.urlsplit(head[2].decode("utf-8", "replace")).path or "/"
-            reply = text[head.end():end].removesuffix(b"\n")
-            status = STATUS.match(reply)
-            top, empty, body = reply.partition(b"\r\n\r\n")
-            if not head[1].startswith(b"response") or status is None or not empty or len(body) >= REPLY_BYTES:
-                continue
-            place = LOCATION.search(top)
-            said = (place[1] if place else b"") + b"\n" + body
-            # Every address reads as the front page's, however its slashes are written, and one with no slash before it as
-            # nothing.
-            for address in asked:
-                for slash in SLASHES:
-                    said = said.replace(address.replace("/", slash).encode(), slash.encode())
-                said = said.replace(address[1:].encode(), b"")
-            found.append((path, (status[1], hashlib.sha256(said).hexdigest())))
+def pages(text: bytes | mmap.mmap) -> list[tuple[str, str, set[tuple[bytes, str]]]]:
+    """Each reply in one stored file: the path it was asked for, its status, and what the page is known by: its status and a hash of its
+    redirect's place and its body, once as they stand and once with the address it was asked for taken out. A page may print that
+    address, and a gate may send every visitor to one that a template asks for too, so two pages are alike when they share either.
+    Nothing to know the page by for a reply that was cut or has no empty line after its head, and no status for one that names none."""
+    found: list[tuple[str, str, set[tuple[bytes, str]]]] = []
+    heads = list(STORED.finditer(text))
+    for n, head in enumerate(heads):
+        if not head[1].startswith(b"response"):
+            continue
+        end = heads[n + 1].start() if n + 1 < len(heads) else len(text)
+        path = urllib.parse.urlsplit(head[2].decode("utf-8", "replace")).path or "/"
+        reply = text[head.end():end].removesuffix(b"\n")
+        status = STATUS.match(reply)
+        top, empty, body = reply.partition(b"\r\n\r\n")
+        code = status[1].decode("ascii") if status else ""
+        if status is None or not empty or len(body) >= REPLY_BYTES:
+            found.append((path, code, set()))
+            continue
+        place = LOCATION.search(top)
+        said = (place[1] if place else b"") + b"\n" + body
+        known = {(status[1], hashlib.sha256(said).hexdigest())}
+        if len(path) > 1:
+            # The address reads as the front page's, however its slashes are written, and one with no slash before it as nothing.
+            for slash in SLASHES:
+                said = said.replace(path.replace("/", slash).encode(), slash.encode())
+            said = said.replace(path[1:].encode(), b"")
+            known.add((status[1], hashlib.sha256(said).hexdigest()))
+        found.append((path, code, known))
     return found
-
-
-def one_page(asked: int, found: list[tuple[str, tuple[bytes, str]]]) -> bool:
-    """Whether every address but the front page got one and the same reply, another than the front page's.
-    Only for a reply that says something is there, a 2xx, or leads elsewhere, a 3xx: one 404 for every address a
-    server does not hold is what an honest one gives, and a block is counted by its status. Nothing is said unless each
-    request the logs hold has its reply here, two addresses at least were asked for, and the front page was."""
-    front = {page for path, page in found if path == "/"}
-    others = {path: page for path, page in found if path != "/"}
-    alike = {page for path, page in found if path != "/"}
-    return (len(found) == asked and bool(front) and len(others) >= 2 and len(alike) == 1 and not alike & front
-            and min(alike)[0][:1] in (b"2", b"3"))
-
-
-def read_log(path: str) -> bytes:
-    """The run's request log, at most one byte past MAX_LOG; none when nuclei wrote no file."""
-    try:
-        with open(path, "rb") as log:
-            return log.read(MAX_LOG + 1)
-    except FileNotFoundError:
-        return b""
 
 
 def _once(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -458,69 +558,158 @@ def withheld(line: str) -> str:
     return json.dumps(said, separators=(",", ":"))
 
 
+class Run(NamedTuple):
+    """What one start of nuclei gave: its lines, its counts, its exit status and why the wrapper stopped it, or None."""
+    lines: bytes
+    counts: bytes
+    status: int
+    stopped: str | None
+
+
+def watched(argv: list[str], env: dict[str, str], own: str, log: Log, pages_: Pages, ends: float) -> Run:
+    """Run nuclei and read what it writes while it runs, so that a target gone silent, or the call's time, ends it early with every
+    match it had made. What it had half written when it was stopped is left out."""
+    out, err = os.path.join(own, "out"), os.path.join(own, "err")
+    stopped = None
+    with open(out, "xb") as to, open(err, "xb") as told:
+        nuclei = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=to, stderr=told, env=env)
+        try:
+            while nuclei.poll() is None:
+                time.sleep(LOOK_SECONDS)
+                log.read()
+                pages_.read()
+                if log.silent >= SILENT:
+                    stopped = "silent"
+                elif time.monotonic() >= ends:
+                    stopped = "time"
+                elif os.path.getsize(out) > MAX_OUTPUT:
+                    raise Refused("the output is over the bound")
+                if stopped:
+                    break
+        finally:
+            if nuclei.poll() is None:
+                nuclei.kill()
+            status = nuclei.wait()
+    log.ended()
+    pages_.read(ended=True)
+    if os.path.getsize(out) > MAX_OUTPUT:
+        raise Refused("the output is over the bound")
+    printed = Path(out).read_bytes()
+    with open(err, "rb") as told_:
+        told_.seek(max(0, os.path.getsize(err) - 4096))
+        sys.stderr.write(told_.read().decode("utf-8", "replace"))
+    if stopped:
+        return Run(printed[:printed.rfind(b"\n") + 1], b"", 0, stopped)
+    lines, counts = split(printed)
+    return Run(lines + b"\n" if lines and not lines.endswith(b"\n") else lines, counts, status, None)
+
+
+def matched(lines: bytes) -> set[str]:
+    """The template ids of nuclei's own lines, read for the count alone; Knight's parser judges each line."""
+    found = set()
+    for line in lines.split(b"\n"):
+        try:
+            said = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(said, dict) and isinstance(said.get("template-id"), str):
+            found.add(said["template-id"])
+    return found
+
+
+def told(picks: list[Template], logs: list[Log], lines: bytes, store: Pages, walled: bool, stopped: str | None) -> str:
+    """The wrapper's own last lines: the templates it never reached, if any, what the run did, and the count of requests."""
+    sound = all(log.sound for log in logs)
+    sent = {path: n for log in logs for path, n in log.sent.items()}
+    lost = {path for log in logs for path in log.lost}
+    # The template the wrapper cut off may have had requests left, so it counts as never reached unless it had sent them all.
+    cut = logs[-1].last if stopped and logs else ""
+    hits = matched(lines)
+    missing = [one_.id for one_ in picks if one_.path not in sent or (one_.path == cut and sent[cut] < one_.requests and one_.id not in hits)]
+    # A template that stops at its first match sends fewer; one that matched nothing and sent fewer than the least it may did not run whole.
+    short = [one_ for one_ in picks if one_.id not in missing and one_.id not in hits and sent[one_.path] < one_.least]
+    asked, unanswered = sum(sent.values()), sum(n for log in logs for n in log.lost.values())
+    over = any(sent.get(one_.path, 0) > one_.requests for one_ in picks) or bool(set(sent) - {one_.path for one_ in picks})
+    requests = {"asked": asked, "unanswered": unanswered, **({"one-page": True} if store.one() and not unanswered and not stopped else {})}
+    # A request draws one reply that leads nowhere, after as many redirects as its template follows. A page that prints the words nuclei
+    # puts before a reply makes more of them, and then nobody can say which the target gave. One that prints a redirect alone can still
+    # stay under the bound of a template that follows one, as a target that sends a real one does. A run that was stopped is
+    # allowed one reply more, and is never whole.
+    most, seen = asked + bool(stopped), sum(store.codes.values()) + store.nameless
+    ends = seen - sum(n for code, n in store.codes.items() if code.startswith("3"))
+    sane = ends <= most and seen <= most * (1 + max((one_.hops for one_ in picks), default=0))
+    codes = dict(sorted(store.codes.items())) if sound and sane and asked > unanswered and store.codes else None
+    # The answers with no status are told apart, so that nobody takes the counts for all of them. A followed redirect is counted too
+    # and is no request of the log, so the sum alone could hide one.
+    unnamed = max(store.nameless, asked - unanswered - sum(codes.values())) if codes else 0
+    said: list[dict[str, object]] = [{NOT_REACHED: missing}] if missing and sound else []
+    said.append({SUMMARY: {"picked": len(picks), "reached": len(picks) - len(missing) if sound else None, "lost": len(lost), "short": len(short),
+                           "over": over, "stopped": stopped, "firewall": walled, "codes": codes, **({"unnamed": unnamed} if unnamed > 0 else {})}})
+    said.append({"knight-requests": requests if sound else None})
+    return "".join(json.dumps(line, separators=(",", ":")) + "\n" for line in said)
+
+
 def main(argv: list[str]) -> int:
     try:
         call = parse_flags(argv)
+        picks = picked(listed(call.set), call.checks)
+        if not picks:
+            raise Refused("the set holds no template that severe")
+        if list_sum(picks) != call.sum:
+            raise Refused("the list is not the one the call was approved for")
+        return ran(call, picks)
     except Refused as exc:
         sys.stderr.write(f"{REFUSED}{exc}\n")
-        return 2
-    env = {"PATH": PATH, "HOME": "/tmp"}
-    out, err, said, status = b"", b"", {}, 0
-    replies: list[tuple[str, tuple[bytes, str]]] = []
-    requests: dict[str, int] | None = {"asked": 0, "unanswered": 0}
-    ends = time.monotonic() + WALL_SECONDS
-    try:
-        with tempfile.TemporaryDirectory(prefix="knight-nuclei-") as own:
-            if call.by_name:
-                hosts = os.path.join(own, "hosts")
-                with open(hosts, "x", encoding="ascii") as names:
-                    names.write(call.hosts)
-                env["HOSTS_PATH"] = hosts
-            files = templates(call)
-            asked = addresses(files.values()) if call.set == PAGES_SET else []
-            for n, (template, file) in enumerate(files.items()):
-                if n:
-                    time.sleep(PAUSE_SECONDS)
-                log = os.path.join(own, f"{n}.log")
-                done = subprocess.run(command(call, file, log), stdin=subprocess.DEVNULL, capture_output=True, env=env,
-                                      timeout=max(1.0, ends - time.monotonic()), check=False)
-                lines, counts = split(done.stdout)
-                if lines and not lines.endswith(b"\n"):
-                    lines += b"\n"
-                sent = counted(log)
-                requests = None if requests is None or sent is None else {word: requests[word] + sent[word] for word in requests}
-                out, err, status = out + lines, (err + done.stderr)[-4096:], done.returncode
-                if status or len(out) > MAX_OUTPUT:
-                    break
-                said[template] = answers(counts, read_log(log))
-                if folder := replies_folder(call, log):
-                    # Read and removed at once: the replies of all 14 requests together would fill /tmp, and nuclei's log and
-                    # the call with it.
-                    replies += pages(folder, asked)
-                    shutil.rmtree(folder, ignore_errors=True)
-    except Refused as exc:
-        sys.stderr.write(f"{REFUSED}{exc}\n")
-        return 2
-    except subprocess.TimeoutExpired:
-        # Uncaught, the traceback would print the command line, the call's values with it; the fixed line quotes none.
-        sys.stderr.write(f"{REFUSED}the run passed its time bound\n")
-        return 2
     except OSError:
         # A temporary folder that cannot be written, or a nuclei that cannot start: one fixed line, quoting no value.
         sys.stderr.write(f"{REFUSED}the run could not start\n")
-        return 2
-    if len(out) > MAX_OUTPUT:
-        sys.stderr.write(f"{REFUSED}the output is over the bound\n")
-        return 2
-    # Split at line feeds alone, as the parser does: a JSON string may hold any other line break unescaped.
-    printed = "\n".join(withheld(line) for line in out.decode("utf-8", "replace").split("\n"))
-    if not status and requests is not None and requests["unanswered"] == 0 and one_page(requests["asked"], replies):
-        requests = {**requests, "one-page": True}
-    own_lines = [{"knight-requests": requests}] if status else [{SUMMARY: said}, {"knight-requests": requests}]
-    sys.stdout.write(printed + "".join(json.dumps(line, separators=(",", ":")) + "\n" for line in own_lines))
+    return 2
+
+
+def ran(call: Call, picks: list[Template]) -> int:
+    env = {"PATH": PATH, "HOME": "/tmp"}
+    ends = time.monotonic() + call.wall - SPARE_SECONDS
+    lines, logs, stopped, walled = b"", [], None, False
+    with tempfile.TemporaryDirectory(prefix="knight-nuclei-") as own:
+        if call.by_name:
+            hosts = os.path.join(own, "hosts")
+            with open(hosts, "x", encoding="ascii") as names:
+                names.write(call.hosts)
+            env["HOSTS_PATH"] = hosts
+        store = Pages(os.path.join(own, "replies"))
+        # Those that follow a redirect run apart, at a slower turn, so the others lose nothing by them.
+        for n, (hops, held) in enumerate(sorted({(one.hops, one.held) for one in picks})):
+            part = os.path.join(own, str(n))
+            folder = os.path.join(part, "templates")
+            os.makedirs(folder)
+            laid([one for one in picks if (one.hops, one.held) == (hops, held)], call, folder)
+            log = Log(os.path.join(part, "log"), folder)
+            # Silence goes on from one start to the next.
+            log.silent = logs[-1].silent if logs else 0
+            if n:
+                time.sleep((1 + hops) / max(call.rate - 2, call.rate / 2))
+            got = watched(command(call, folder, log.path, store.folder, hops, held), env, part, log, store, ends)
+            logs.append(log)
+            lines += got.lines
+            if len(lines) > MAX_OUTPUT:
+                raise Refused("the output is over the bound")
+            if got.status:
+                # No summary, since the set did not run whole.
+                sys.stdout.write(printed(lines) + told(picks, logs, lines, store, False, None).splitlines(keepends=True)[-1])
+                sys.stdout.flush()
+                return got.status
+            stopped = got.stopped
+            if stopped:
+                break
+            walled = walled or WALLED.search(got.counts) is not None
+    sys.stdout.write(printed(lines) + told(picks, logs, lines, store, walled, stopped))
     sys.stdout.flush()
-    sys.stderr.write(err.decode("utf-8", "replace"))
-    return status
+    return 0
+
+
+def printed(lines: bytes) -> str:
+    # Split at line feeds alone, as the parser does: a JSON string may hold any other line break unescaped.
+    return "\n".join(withheld(line) for line in lines.decode("utf-8", "replace").split("\n"))
 
 
 if __name__ == "__main__":

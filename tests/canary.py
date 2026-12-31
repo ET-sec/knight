@@ -60,7 +60,7 @@ import kubescapeout
 import sealed
 import yaml
 
-from knight import artifacts, audit, commit, findings, parse, parsers, records, run, scope
+from knight import artifacts, audit, commit, findings, nuclei_list, parse, parsers, records, run, scope
 from knight import canary as knight_canary
 from knight.verify import ai, cluster, identity, web_checks
 
@@ -268,6 +268,8 @@ def own() -> frozenset[str]:
                       *(f"{n} of {n} fresh scans show it" for n in map(web_checks.scans, web_checks.KINDS)),
                       findings.scout_title(SCOUT_PLATFORM), f"http://{TARGET}:3000/", MCP_SERVER, MCP_PATH,
                       # The titles Knight writes for M6's lanes, and an identity finding's origin, which has no path.
+                      # The one template the canary matches, by its id and its CWE id: the list that holds them is one text to vocabulary().
+                      "grafana-detect", *(w for ids in parse.NUCLEI_CLAIMS["grafana-detect"][1:] for w in ids),
                       findings.infra_title("grafana-detect"), findings.identity_title("alg_none", "whoami"), findings.IDENTITY_KEY_TITLE.format(alg="HS256"),
                       *(findings.capture_title(kind, "http") for kind in findings.CAPTURE_TITLES), f"http://{TARGET}:3000",
                       f"http://{TARGET}:{MCP_PORT}{MCP_PATH}", AI_ENDPOINT["id"], MCP_FOREIGN, CONFIRM_CALL_ID,
@@ -580,11 +582,12 @@ def nuclei_scans(ledger: Ledger) -> None:
         if key in line:
             line[key] = ledger.issue("S", "nuclei", "text")
     line["extracted-results"] = [ledger.issue("S", "nuclei", "text")]
-    said = {template: {"404": 1} for template in parse.NUCLEI_TEMPLATES["detect"]}
-    said["knight-agent-flowise"], said["knight-agent-n8n"] = {"403": 3}, {"401": 1, "503": 1}
-    raw = "\n".join(json.dumps(each) for each in (line, {"knight-summary": said}, {"knight-requests": {"asked": 13, "unanswered": 0}}))
-    # The count is read letter for letter, so it is written as the wrapper writes it.
-    raw = raw.rsplit("\n", 1)[0] + '\n{"knight-requests":{"asked":13,"unanswered":0}}\n'
+    picks = nuclei_list.picked("detect", "all")
+    asked = nuclei_list.requests(picks)
+    said = {"picked": len(picks), "reached": len(picks), "lost": 0, "short": 0, "over": False, "stopped": None, "firewall": False,
+            "codes": {"401": 1, "403": 3, "404": asked - 5, "503": 1}}
+    # The wrapper's own two lines are read letter for letter, so they are written as it writes them.
+    raw = "\n".join((json.dumps(line), json.dumps({"knight-summary": said}, separators=(",", ":")), f'{{"knight-requests":{{"asked":{asked},"unanswered":0}}}}')) + "\n"
     keep_record(ledger, "nuclei_jsonl_v1", raw.encode(), {"engagement": ENGAGEMENT, "run_id": "nu1", "lane": "infra", "tool": "nuclei", "profile": "detect",
                 "target": TARGET, "resolved_address": APPROVED, "inputs": {"scheme": "http", "port": 3000}},
                 {"nuclei_requests": parse.nuclei_requests(raw.encode()), "origin": {"scheme": "http", "port": 3000}}, {"target": TARGET})

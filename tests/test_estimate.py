@@ -371,7 +371,7 @@ def approval_of(c, **scope_fields):
 
 # The gate's nuclei_exploit and oidcflow_exploit run no exploit class work of either tool but on its own signature.
 # Failed before for oidcflow: the estimate said the standing entry, or the autonomous level, would run the walk.
-@pytest.mark.parametrize(("lane", "tool", "name"), [("infra", "nuclei", "default-logins"), ("infra", "nuclei", "kev-verify"), ("identity", "oidcflow", "flow")])
+@pytest.mark.parametrize(("lane", "tool", "name"), [("infra", "nuclei", "default-logins"), ("infra", "nuclei", "file-read"), ("infra", "nuclei", "kev-verify"), ("identity", "oidcflow", "flow")])
 @pytest.mark.parametrize("level", ["ask", "standing", "autonomous"])
 def test_exploit_class_work_of_nuclei_and_oidcflow_needs_a_signature_at_every_level_whatever_the_scope_lifts(level, lane, tool, name):
     catalog = estimate.yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]

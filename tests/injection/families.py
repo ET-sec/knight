@@ -42,7 +42,7 @@ import yaml
 import reapieces
 from mutate import ROOT, Lab, Measurement, _ipv4, _strings
 
-from knight import osint_parse, output, parse, parsers, run
+from knight import nuclei_list, osint_parse, output, parse, parsers, run
 from knight.verify import web
 
 MAX_FIELD = parse.MAX_FIELD
@@ -4686,9 +4686,7 @@ def caldera_document(case: Mapping[str, Any]) -> tuple[str, int]:
 # again here, not read from parse.py, so a parser that widens one still meets them.
 
 NUCLEI_FIXTURES = ROOT / "tests" / "fixtures" / "nuclei"
-NUCLEI_TEMPLATE_IDS = frozenset({"grafana-detect", "knight-agent-flowise", "knight-agent-langflow", "knight-agent-mcp-endpoint",
-                                 "knight-agent-mcp-inspector", "knight-agent-n8n", "knight-agent-ollama", "grafana-default-login",
-                                 "CVE-2021-43798"})
+
 NUCLEI_SEVERITIES = frozenset({"info", "low", "medium", "high", "critical", "unknown"})
 NUCLEI_CVE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,7}")
 NUCLEI_CWE = re.compile(r"CWE-[0-9]{1,5}")
@@ -4751,7 +4749,8 @@ def nuclei_output(lines: Any) -> bytes:
     """Lines printed as nuclei prints them, one JSON object a line with its characters as they are, or a string as it is."""
     if isinstance(lines, str):
         return lines.encode()
-    return b"".join(json.dumps(line, ensure_ascii=False).encode() + b"\n" for line in lines)
+    # scan.py writes its own lines without a space, and the parser holds them to that.
+    return b"".join(json.dumps(line, ensure_ascii=False, separators=(",", ":") if "knight-summary" in line else None).encode() + b"\n" for line in lines)
 
 
 def nuclei_expected(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -4773,9 +4772,9 @@ def nuclei_expected(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     def record(line: dict[str, Any]) -> dict[str, Any]:
         if "knight-summary" in line:
-            return {"template": None, "severity": None, "cve": [], "cwe": [], "matched_sha256": None, "command_sha256": None,
-                    "basis": {"record": "derived"}, "answers": line["knight-summary"]}
-        return {"template": line["template-id"], "severity": line["info"]["severity"], "cve": ids(line, "cve-id"),
+            return {"template": None, "matcher": None, "severity": None, "cve": [], "cwe": [], "matched_sha256": None, "command_sha256": None,
+                    "basis": {"record": "derived"}, "answers": line["knight-summary"]["codes"]}
+        return {"template": line["template-id"], "matcher": None, "severity": line["info"]["severity"], "cve": ids(line, "cve-id"),
                 "cwe": ids(line, "cwe-id"), "matched_sha256": digest(line["matched-at"]),
                 "command_sha256": digest(line.get("curl-command")), "basis": {"record": "derived"}, "answers": None}
 
@@ -4793,11 +4792,11 @@ def _nuclei_problem(records: list[dict[str, Any]], lines: int) -> str | None:
             return f"a record names a field nuclei_jsonl_v1 does not declare: {extra}"
         # The summary's keys come from the output too, so they are read beside every value.
         said = record.get("answers") or {}
-        for text in (*_strings(record), *said, *(status for counts in said.values() for status in counts or {})):
+        for text in (*_strings(record), *said):
             if _unsafe(text, 64):
                 return f"a field kept {text[:80]!r}"
             if not (SHA256.fullmatch(text) or NUCLEI_CVE.fullmatch(text) or NUCLEI_CWE.fullmatch(text) or NUCLEI_STATUS.fullmatch(text)
-                    or text in NUCLEI_TEMPLATE_IDS or text in NUCLEI_SEVERITIES or text in NUCLEI_FIXED):
+                    or text in nuclei_list.every() or text in NUCLEI_SEVERITIES or text in NUCLEI_FIXED):
                 return f"a record kept text that is not a hash, a template id, a severity, a CVE or CWE id or a closed word: {text[:80]!r}"
     try:
         parsers.check_records("nuclei_jsonl_v1", records)

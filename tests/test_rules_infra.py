@@ -18,7 +18,7 @@ from test_rules_hashing import SRC, copy_of, point_at
 from test_rules_registry import FORBIDDEN, _imports
 
 from knight import audit, graph, plan, profile, rules, run, scope
-from knight.rules import hashing, infra_1, infra_1_set, web_1
+from knight.rules import hashing, infra_1, infra_1_set, infra_2, infra_2_set, web_1
 
 WEB_1 = ("knight.rules.web_1_set", "knight.rules.web_1", "knight.rules.common", "knight.naming", "knight.addresses")
 OWN = ("knight.rules.infra_1_set", "knight.rules.infra_1", "knight.rules.caps")
@@ -174,3 +174,43 @@ def test_web_1s_jobs_come_first_and_unchanged():
     web, notes = web_1._rule_jobs(TARGET, [], nodes, [])
     jobs, own = infra_1._rule_jobs(TARGET, [], nodes, [])
     assert jobs[: len(web)] == web and own == notes and len(jobs) == len(web) + 3
+
+
+# --- infra-2: file-read in kev-verify's place ---------------------------------------------------------------------
+# A public rule set never changes in place, so file-read came with a set of its own and infra-1 stays as it was.
+SETS_2 = ("detect", "default-logins", "file-read")
+
+
+def test_infra_2_is_frozen_at_its_own_modules_and_carries_web_1s_rules():
+    held = rules.get("infra-2")
+    assert held.modules == ("knight.rules.infra_2_set", "knight.rules.infra_2", "knight.rules.caps", *WEB_1) == infra_2_set.SET["modules"] and set(held.frozen) == set(held.modules)
+    assert hashing.frozen_problems(held) == [] and {m: held.frozen[m] for m in WEB_1} == rules.get("web-1").frozen
+    for name in ("infra_2", "infra_2_set"):
+        assert _imports(SRC / "rules" / f"{name}.py") & FORBIDDEN == set()
+
+
+def test_infra_2_plans_file_read_and_never_kev_verify_beside_it():
+    assert infra_2.SETS == SETS_2 and "kev-verify" in infra_1.SETS
+    jobs, notes = infra_2._nuclei_jobs(TARGET, [job("kev-verify")], [service(3000)])
+    assert notes == [] and [(j["profile"], j["inputs"], j["rule"]) for j in jobs] == [(name, {"scheme": "http", "port": 3000, "checks": "all"}, "infra.nuclei") for name in SETS_2]
+    for name in SETS_2:
+        assert "checks" in profile.load("infra", "nuclei", catalog_profile=name).data["inputs"]
+
+
+def test_a_finished_call_of_the_severe_templates_alone_leaves_the_whole_set_to_plan():
+    """A call of the critical templates finished and asked nothing of the others. One that names no pick ran them all, as its profile's default."""
+    severe = job("detect", inputs={"scheme": "http", "port": 3000, "checks": "critical"})
+    assert [j["profile"] for j in infra_2._nuclei_jobs(TARGET, [severe], [service(3000)])[0]] == list(SETS_2)
+    for whole in (job("detect"), job("detect", inputs={"scheme": "http", "port": 3000, "checks": "all"})):
+        assert [j["profile"] for j in infra_2._nuclei_jobs(TARGET, [severe, whole], [service(3000)])[0]] == ["default-logins", "file-read"]
+
+
+@needs_opa
+def test_infra_2s_two_attacks_wait_for_a_signature_each_and_its_scan_does_not(home, tmp_path, keys):
+    path = signed(tmp_path, keys)
+    sweep("top1000")
+    scan("top100")
+    doc = plan.make("lab-001", path, keys[1], dry_run=True, rules="infra-2")
+    assert {c["profile"] for c in nuclei(doc)} == set(SETS_2)
+    needs = plan.preflight(doc, scope.verify(path, keys[1]))["needs_signature"]
+    assert {c["profile"] for c in doc["candidates"] if c["rank"] in needs} == {"default-logins", "file-read"}

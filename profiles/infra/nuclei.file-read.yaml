@@ -1,0 +1,58 @@
+# nuclei's checks that read a file of the server, for the infra lane: the image's file-read set and nothing else. Field reference:
+# docs/tools/infra.md.
+#
+# Exploit class: the gate runs a call only on a signed approval for it, or a signed plan batch. No standing approval, autonomy level or
+# allow_never_auto entry covers it (policy/gate.rego nuclei_exploit). One signature covers one written list: the sum of the picked
+# templates stands on the command line it binds. The image, the ten flags, the pick and the early end are as nuclei.detect.yaml says.
+# Each template asks for /etc/passwd or win.ini, files that show the hole and give nothing away, and looks for that file's own words. No
+# line of the file leaves the container.
+id: nuclei.file-read
+tool: nuclei
+lane: infra
+catalog_profile: file-read
+class: exploit
+build: nuclei
+binary: /opt/knight/scan.py
+version: "3.11.1"
+license: MIT
+upstream: https://github.com/projectdiscovery/nuclei
+attack: [T1190]
+mode_input: scheme
+egress_port: port
+inputs:
+  scheme: {type: enum, values: [http, https], default: http}
+  port: {type: port}
+  # Which of the set's templates run: all, or those that call themselves this severe and more.
+  checks: {type: enum, values: [all, low, medium, high, critical], default: all}
+argv_by_profile:
+  http: [nuclei, --set, file-read, --checks, "{inputs.checks}", --sum, "{nuclei.list}", --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, http, --rate, "{limits.requests_per_second_per_target}", --timeout, "10", --wall, "{timeout_seconds}"]
+  https: [nuclei, --set, file-read, --checks, "{inputs.checks}", --sum, "{nuclei.list}", --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, https, --rate, "{limits.requests_per_second_per_target}", --timeout, "10", --wall, "{timeout_seconds}"]
+# scan.py writes the bracketed address of a family 6 call into the URL itself, so family 6 adds no argument.
+family_args: {"6": []}
+# nuclei flags no call may reach. scan.py takes its ten flags alone and refuses every other argument, so this list
+# holds the profile file to the same line: no fuzzing, no code, headless or file protocol, no template or target of the
+# call's choosing, no output file, no update, no out-of-band server, proxy, resolver or cloud upload. nuclei's -target,
+# an alias of -u, is left off, since the wrapper's own --target flag is a different word with the same name.
+forbidden_flags: [-dast, -fuzz, -code, -headless, -file, -ai, -ut, -update-templates, -up, -update, -config, -o, -output, -lfa, -allow-local-file-access, -t, -templates, -w, -workflows, -u, -l, -list, -H, -header, -var, -ev, -env-vars, -sf, -secret-file, -ud, -update-template-dir, -iserver, -interactsh-server, -itoken, -interactsh-token, -proxy, -r, -resolvers, -sr, -system-resolvers, -sip, -source-ip, -dashboard, -pd, -cloud-upload, -tc, -template-condition]
+capabilities: []
+# The image runs under sandbox/seccomp/nuclei.json, Docker's default with the five calls that read, write or measure another
+# process's memory taken out (sandbox/seccomp/README.md): C3 asks it of the two exploit class profiles, and detect runs the same
+# image under the same one.
+seccomp: nuclei
+# The 1,586 requests take an hour at one a second, the least a scope can sign.
+timeout_seconds: 7200
+memory: 2g
+# Room for the picked templates, some 20 MB, and for the replies of one template at a time, which scan.py has nuclei store to
+# count their statuses and tell a filter's one page: nine replies of 2 MB at most, and five times that when they are binary.
+tmp_mb: 256
+pids: 128
+evidence: [stdout_jsonl]
+# nuclei's JSON lines as scan.py prints them, read by nuclei_jsonl_v1 into the nuclei_matches field: each match's
+# template id, held to this set's own, its severity and CVE and CWE ids as its template says them, and the SHA-256 of
+# the URL matched at and of the curl command, never a URL, an extracted value or a payload.
+parser: nuclei_jsonl_v1
+# `knight plan --estimate` counts the requests of the templates a call picks, from the list itself (estimate.py). The floor here
+# is that of the smallest pick, the critical ones.
+estimate:
+  requests_at_least: {http: 19, https: 19}
+  more_when: more than the critical templates are picked

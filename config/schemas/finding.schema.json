@@ -3748,17 +3748,8 @@
           "const": "infra.nuclei_match"
         },
         "template": {
-          "enum": [
-            "CVE-2021-43798",
-            "grafana-default-login",
-            "grafana-detect",
-            "knight-agent-flowise",
-            "knight-agent-langflow",
-            "knight-agent-mcp-endpoint",
-            "knight-agent-mcp-inspector",
-            "knight-agent-n8n",
-            "knight-agent-ollama"
-          ]
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,100}$"
         },
         "severity": {
           "enum": [

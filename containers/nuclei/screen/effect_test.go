@@ -1,8 +1,7 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -183,8 +182,8 @@ func TestWhatATemplateDoesIsReadFromItsRequestItsMatcherAndItsAuthor(t *testing.
 		{"wordpress-wp-cron's GET", one("", get+"/wp-cron.php'\n"), change + "its request's address says \"cron\""},
 		{"a method in a header", one("", raw+"GET /api/users HTTP/1.1"+host+"        X-HTTP-Method-Override: DELETE\n"),
 			change + "its request sends the header \"X-HTTP-Method-Override\", which can make a GET another method"},
-		{"a tag that says it stops a service", one("  tags: cisco,dos\n", get+"/'\n"), change + "its author's tag \"dos\""},
-		{"a list of tags", one("  tags: [x, FileUpload]\n", get+"/'\n"), change + "its author's tag \"FileUpload\""},
+		{"a tag that says it stops a service", one("  tags: cisco,dos\n", get+"/x'\n"), change + "its author's tag \"dos\""},
+		{"a list of tags", one("  tags: [x, FileUpload]\n", get+"/x'\n"), change + "its author's tag \"FileUpload\""},
 		// Its request runs a command: in its address, a header, its body or a payload.
 		{"a command behind percent signs", one("", get+"/x?q=%2577hoami'\n"), command + "its request holds \"whoami\""},
 		{"a command parameter", one("", get+"/x?cmd=1'\n"), command + "its request holds \"cmd\""},
@@ -194,10 +193,10 @@ func TestWhatATemplateDoesIsReadFromItsRequestItsMatcherAndItsAuthor(t *testing.
 		{"two payloads that join", one("", get+"/{{a}}{{b}}'\n    payloads:\n      a: [who]\n      b: [ami]\n"), command + "its request holds \"{{\""},
 		{"a payload joined to a word before it", one("", get+"/who{{p}}'\n    payloads:\n      p: [ami]\n"), command + "its request holds \"{{\""},
 		{"a payload joined to a word after it", one("", get+"/{{p}}ami'\n    payloads:\n      p: [who]\n"), command + "its request holds \"{{\""},
-		{"a weakness that runs code", one("  classification:\n    cwe-id: CWE-22,CWE-94\n", get+"/'\n"), command + "its author files it under CWE-94"},
-		{"a title", strings.Replace(one("", get+"/'\n"), "name: x", "name: X - Remote Code Execution", 1), command + "its author's title says \"remote code\""},
+		{"a weakness that runs code", one("  classification:\n    cwe-id: CWE-22,CWE-94\n", get+"/x'\n"), command + "its author files it under CWE-94"},
+		{"a title", strings.Replace(one("", get+"/x'\n"), "name: x", "name: X - Remote Code Execution", 1), command + "its author's title says \"remote code\""},
 		// What the screen cannot tell is refused, in words.
-		{"a tag of a class with no set", one("  tags: x,sqli\n", get+"/'\n"), unsure + "its author's tag \"sqli\""},
+		{"a tag of a class with no set", one("  tags: x,sqli\n", get+"/x'\n"), unsure + "its author's tag \"sqli\""},
 		{"an address with a quote", one("", get+"/x?id=1%27'\n"), unsure + "its request's address is not plain names and values"},
 		{"an address with a line break", one("", get+"/x?k=a%0ab'\n"), unsure + "its request's address is not plain names and values"},
 		{"an address nobody can undo", one("", get+"/x?k=%zz'\n"), unsure + "its request's address has percent signs that do not undone read as text"},
@@ -205,11 +204,11 @@ func TestWhatATemplateDoesIsReadFromItsRequestItsMatcherAndItsAuthor(t *testing.
 		{"a header that is not plain", one("", raw+"GET / HTTP/1.1"+host+"        User-Agent: a'b\n"), unsure + "its request's header \"User-Agent\" is not plain text"},
 		{"a header line folded", one("", raw+"GET / HTTP/1.1"+host+"        User-Agent: a\n         b\n"), unsure + "a raw request with a header line that is not a name and a value"},
 		{"a GET with a body", one("", raw+"GET / HTTP/1.1"+host+"\n        a=b\n"), unsure + "a GET that sends a body"},
-		{"a list to guess from", one("", get+"/{{p}}'\n    payloads:\n      p: [a, b]\n"), unsure + "a request that tries values from a list"},
+		{"a list to guess from", one("", get+"/{{p}}'\n    payloads:\n      p: ["+strings.TrimSuffix(strings.Repeat("a, ", 201), ", ")+"]\n"), unsure + "a request that tries values from a list"},
 		{"an unsafe request", one("", raw+"GET / HTTP/1.1"+host+"    unsafe: true\n"), unsure + "an unsafe request, which nuclei sends as written"},
-		{"a matcher that times the answer", one("", get+"/'\n    matchers:\n      - type: dsl\n        dsl: ['duration>=6']\n"),
-			unsure + "its matcher looks for \"duration\", which only what a request ran, or a delay, would show"},
-		{"a matcher for a command's words", one("", get+"/'\n    matchers:\n      - type: regex\n        regex: ['uid=[0-9]+']\n"),
+		{"a matcher that times the answer", one("", get+"/x'\n    matchers:\n      - type: dsl\n        dsl: ['duration>=6']\n"),
+			unsure + "its matcher looks for \"duration>\", which only what a request ran, or a delay, would show"},
+		{"a matcher for a command's words", one("", get+"/x'\n    matchers:\n      - type: regex\n        regex: ['uid=[0-9]+']\n"),
 			unsure + "its matcher looks for \"uid\", which only what a request ran, or a delay, would show"},
 		{"an address that asks for an action", one("", get+"/admin-ajax.php?a=b&action=test'\n"), unsure + "its request's address asks by the name \"action\", and only the server knows what it does then"},
 		{"an address that asks another server", one("", get+"/fetch?url=x'\n"), unsure + "its request's address asks by the name \"url\", and only the server knows what it does then"},
@@ -265,7 +264,7 @@ func TestWhatATemplateDoesIsReadFromItsRequestItsMatcherAndItsAuthor(t *testing.
 		{"a bare query with a dash", one("", get+"/index.php?-s'\n"), unsure + "its request's address has the bare query \"-s\", which an old web program reads as its command line"},
 		{"an installer asked with a query", one("", get+"/install?step=2'\n"), change + "its request's address says \"install\""},
 		{"an installer with a second action word", one("", get+"/setup/run'\n"), change + "its request's address says \"run\""},
-		{"two soft words", one("", get+"/setup/install.php'\n"), change + "its request's address says \"install\""},
+		{"two soft words", one("", get+"/setup/init.php'\n"), change + "its request's address says \"init\""},
 		// a secret, by its address, its matcher, its extractor, its tag and its title.
 		{"an environment file", one("", get+"/.env'\n"), secret + "its request's address says \".env\""},
 		{"a password file", one("", get+"/.htpasswd'\n"), secret + "its request's address says \"passw\""},
@@ -278,8 +277,7 @@ func TestWhatATemplateDoesIsReadFromItsRequestItsMatcherAndItsAuthor(t *testing.
 		{"an extractor that takes a token", one("", get+"/x'\n    extractors:\n      - type: regex\n        regex: ['access_token.([a-z]+)']\n"), secret + "its extractor takes \"access_token\""},
 		{"a tag that says a token", one("  tags: exposure,token\n", get+"/x'\n"), secret + "its author's tag \"token\""},
 		{"a title that says a password", strings.Replace(one("", get+"/x'\n"), "name: x", "name: X - Password Disclosure", 1), secret + "its author's title says \"password disclosure\""},
-		// The home page holds no secret, and is still held to everything else; a page of its own beside it is not the home page.
-		{"a home page with a tag of a class with no set", one("  tags: token,sqli\n", get+"/'\n"), unsure + "its author's tag \"sqli\""},
+		// The home page holds no secret; a page of its own beside it is not the home page.
 		{"a home page and a page of its own", one("  tags: token\n", get+"/'\n      - '{{BaseURL}}/x'\n"), secret + "its author's tag \"token\""},
 		{"a home page asked with a query", one("  tags: token\n", get+"/?a=b'\n"), secret + "its author's tag \"token\""},
 		{"a page beside an open one", one("", get+"/.ssh/id_rsa'\n"), secret + "its request's address says \".ssh\""},
@@ -315,47 +313,51 @@ func TestWhatATemplateDoesIsReadFromItsRequestItsMatcherAndItsAuthor(t *testing.
 
 // Honest looks, sign-ins and reads, each of a shape the pinned release holds: the rules above cost none of them, and
 // a page whose own name is install, setup, debug, start, backup or init comes back. Failed before: the six pages.
-func TestWhatTheSecondHalfLetsThrough(t *testing.T) {
+func TestALookPassesAndASignInOrAFileReadIsNamedAndRefused(t *testing.T) {
 	const get = "  - method: GET\n    path:\n      - '{{BaseURL}}"
 	const passwd = "    matchers:\n      - type: regex\n        regex: ['root:.*:0:0:']\n"
 	login := func(address, body, users, passwords string) string {
 		return one("  tags: default-login\n", "  - raw:\n      - |\n        POST "+address+" HTTP/1.1\n        Host: {{Hostname}}\n\n        "+body+
 			"\n    attack: clusterbomb\n    payloads:\n      u: ["+users+"]\n      p: ["+passwords+"]\n")
 	}
-	cases := []struct{ name, set, text string }{
-		{"an installer", "detect", one("", get+"/install/'\n")}, {"a setup page", "detect", one("", get+"/setup.php'\n")},
-		{"an installer's page", "detect", one("", get+"/installer/install.php'\n")},
-		{"a debug page", "detect", one("", get+"/debug/vars'\n")}, {"a start page", "detect", one("", get+"/start.html'\n")},
-		{"a backup page", "detect", one("", get+"/backup/'\n")}, {"an init page", "detect", one("", get+"/init.js'\n")},
-		{"a known bare query", "detect", one("", get+"/service?wsdl'\n")}, {"a step with a dot", "detect", one("", get+"/index.php/login'\n")},
-		{"a page with a password field", "detect", one("", get+"/login'\n    matchers:\n      - type: word\n        words: ['type=\"password\"', 'Forgot password']\n")},
-		{"a key in the home page", "detect", strings.Replace(one("  tags: exposure,token\n", get+"'\n    extractors:\n      - type: regex\n        regex: ['access_token=([a-z]+)']\n"), "name: x", "name: X API Key - Exposure", 1)},
-		{"a key in the home page by its matcher", "detect", one("  tags: tokens\n", get+"/'\n    matchers:\n      - type: regex\n        regex: ['api_key=[a-z]+']\n")},
-		{"public keys", "detect", one("  tags: exposure,token\n", get+"/.well-known/jwks.json'\n      - '{{BaseURL}}/.well-known/openid-configuration/jwks'\n      - '{{BaseURL}}/jwks'\n")},
-		{"public keys of a server", "detect", one("", get+"/.ssh/known_hosts.old'\n      - '{{BaseURL}}/_/.ssh/authorized_keys'\n      - '{{BaseURL}}/.authorized_keys'\n")},
-		{"the other open pages", "detect", one("", get+"/Thumbs.db'\n      - '{{BaseURL}}/arcgis/tokens/'\n      - '{{BaseURL}}/password-page/ovf/account-credentials-ovf'\n      - '{{BaseURL}}/.settings/rules.json?auth=FIREBASE_SECRET'\n")},
-		{"a sign-in page and a list of users", "detect", one("", get+"/login.cs'\n      - '{{BaseURL}}/backend/admin/users?username=anonymous'\n    matchers:\n      - type: word\n        words: ['Password:', '\"newPassword\":\"\"']\n")},
-		{"a number that is no host", "detect", one("", get+"/x?id=1234567&n=2147483647'\n")},
-		{"a sign-in whose answer is looked through", "default-logins", strings.Replace(login("/api/login", "user={{u}}&password={{p}}", "admin", "admin"), "    attack", "    extractors:\n      - type: json\n        json: ['.accessToken']\n    attack", 1)},
-		{"a tab before the request line", "detect", one("", "  - raw: [\"\\t\\nGET /version HTTP/1.1\\nHost: {{Hostname}}\\n\"]\n")},
-		{"a file by file:", "kev-verify", one("", get+"/x?f=file:///etc/passwd'\n"+passwd)}, {"a file on a drive", "kev-verify", one("", get+"/x?f=c:/windows/win.ini'\n"+strings.Replace(passwd, "root:.*:0:0:", "bit app support", 1))},
-		{"a file by its climb", "kev-verify", one("", get+"/a/..%2f..%2f..%2fetc%2fpasswd'\n"+passwd)}, {"a file with doubled marks", "kev-verify", one("", get+"/x?f=....//....//etc/passwd'\n"+passwd)},
-		{"a file asked with a task", "kev-verify", one("", get+"/x.php?task=get&passw=&f=../../etc/passwd&as=passwd'\n"+passwd)},
-		{"a file with more behind a number sign", "kev-verify", one("", get+"/a/..%2f..%2fetc%2fpasswd%23foo/development'\n"+passwd)},
-		{"a file with a page's path behind it", "kev-verify", one("", get+"/a/../b/../../etc/passwd?/a/b/'\n"+passwd)},
-		{"a file under plain names", "kev-verify", one("", get+"/{{p}}/../../etc/passwd'\n    payloads:\n      p: [graph, table-old]\n"+passwd)},
-		{"a sign-in checked", "default-logins", login("/login/verify", "username={{u}}&password={{p}}", "admin", "123")},
-		{"a sign-in by JSON", "default-logins", login("/api/v1/user/login", "{\"userName\":\"{{u}}\",\"password\":\"{{p}}\"}", "dev@lab.example", "db/wp.no1")},
-		{"a sign-in that answers with a token", "default-logins", strings.Replace(login("/api/authenticate", "email={{u}}&password={{p}}", "admin", "admin"), "    attack", "    matchers:\n      - type: word\n        words: ['\"auth_token\":']\n    attack", 1)},
-		{"sixteen pairs", "default-logins", login("/_session", "name={{u}}&password={{p}}", "a, b, c, d", "1, 2, 3, 4")},
+	cases := []struct{ name, does, text string }{
+		{"an installer", "looks", one("", get+"/install/'\n")}, {"a setup page", "looks", one("", get+"/setup.php'\n")},
+		{"an installer's page", "looks", one("", get+"/installer/install.php'\n")},
+		{"a debug page", "looks", one("", get+"/debug/vars'\n")}, {"a start page", "looks", one("", get+"/start.html'\n")},
+		{"a backup page", "looks", one("", get+"/backup/'\n")}, {"an init page", "looks", one("", get+"/init.js'\n")},
+		{"a known bare query", "looks", one("", get+"/service?wsdl'\n")}, {"a step with a dot", "looks", one("", get+"/index.php/login'\n")},
+		{"a page with a password field", "looks", one("", get+"/login'\n    matchers:\n      - type: word\n        words: ['type=\"password\"', 'Forgot password']\n")},
+		{"a key in the home page", "looks", strings.Replace(one("  tags: exposure,token\n", get+"'\n    extractors:\n      - type: regex\n        regex: ['access_token=([a-z]+)']\n"), "name: x", "name: X API Key - Exposure", 1)},
+		{"a key in the home page by its matcher", "looks", one("  tags: tokens\n", get+"/'\n    matchers:\n      - type: regex\n        regex: ['api_key=[a-z]+']\n")},
+		{"public keys", "looks", one("  tags: exposure,token\n", get+"/.well-known/jwks.json'\n      - '{{BaseURL}}/.well-known/openid-configuration/jwks'\n      - '{{BaseURL}}/jwks'\n")},
+		{"public keys of a server", "looks", one("", get+"/.ssh/known_hosts.old'\n      - '{{BaseURL}}/_/.ssh/authorized_keys'\n      - '{{BaseURL}}/.authorized_keys'\n")},
+		{"the other open pages", "looks", one("", get+"/Thumbs.db'\n      - '{{BaseURL}}/arcgis/tokens/'\n      - '{{BaseURL}}/password-page/ovf/account-credentials-ovf'\n      - '{{BaseURL}}/.settings/rules.json?auth=FIREBASE_SECRET'\n")},
+		{"a sign-in page and a list of users", "looks", one("", get+"/login.cs'\n      - '{{BaseURL}}/backend/admin/users?username=anonymous'\n    matchers:\n      - type: word\n        words: ['Password:', '\"newPassword\":\"\"']\n")},
+		{"a number that is no host", "looks", one("", get+"/x?id=1234567&n=2147483647'\n")},
+		{"a sign-in whose answer is looked through", "signs in", strings.Replace(login("/api/login", "user={{u}}&password={{p}}", "admin", "admin"), "    attack", "    extractors:\n      - type: json\n        json: ['.accessToken']\n    attack", 1)},
+		{"a tab before the request line", "looks", one("", "  - raw: [\"\\t\\nGET /version HTTP/1.1\\nHost: {{Hostname}}\\n\"]\n")},
+		{"a file by file:", "reads a file", one("", get+"/x?f=file:///etc/passwd'\n"+passwd)}, {"a file on a drive", "reads a file", one("", get+"/x?f=c:/windows/win.ini'\n"+strings.Replace(passwd, "root:.*:0:0:", "bit app support", 1))},
+		{"a file by its climb", "reads a file", one("", get+"/a/..%2f..%2f..%2fetc%2fpasswd'\n"+passwd)}, {"a file with doubled marks", "reads a file", one("", get+"/x?f=....//....//etc/passwd'\n"+passwd)},
+		{"a file asked with a task", "reads a file", one("", get+"/x.php?task=get&passw=&f=../../etc/passwd&as=passwd'\n"+passwd)},
+		{"a file with more behind a number sign", "reads a file", one("", get+"/a/..%2f..%2fetc%2fpasswd%23foo/development'\n"+passwd)},
+		{"a file with a page's path behind it", "reads a file", one("", get+"/a/../b/../../etc/passwd?/a/b/'\n"+passwd)},
+		{"a file under plain names", "reads a file", one("", get+"/{{p}}/../../etc/passwd'\n    payloads:\n      p: [graph, table-old]\n"+passwd)},
+		{"a sign-in checked", "signs in", login("/login/verify", "username={{u}}&password={{p}}", "admin", "123")},
+		{"a sign-in by JSON", "signs in", login("/api/v1/user/login", "{\"userName\":\"{{u}}\",\"password\":\"{{p}}\"}", "dev@lab.example", "db/wp.no1")},
+		{"a sign-in that answers with a token", "signs in", strings.Replace(login("/api/authenticate", "email={{u}}&password={{p}}", "admin", "admin"), "    attack", "    matchers:\n      - type: word\n        words: ['\"auth_token\":']\n    attack", 1)},
+		{"sixteen pairs", "signs in", login("/_session", "name={{u}}&password={{p}}", "a, b, c, d", "1, 2, 3, 4")},
 	}
 	for _, c := range cases {
-		if got := refusals(t, c.set, c.text); len(got) != 0 {
-			for _, line := range got {
-				if strings.HasPrefix(line, c.set+"/bad.yaml") {
-					t.Errorf("%s in %s: got %q", c.name, c.set, line)
-				}
+		got := refusals(t, "detect", c.text)
+		if c.does == "looks" {
+			if len(got) != 0 {
+				t.Errorf("%s: got %q", c.name, got)
 			}
+			continue
+		}
+		// One that signs in or reads a file is known for what it does, and refused by that name alone: no set here is approved for it.
+		if len(got) != 1 || !strings.HasPrefix(got[0], "detect/bad.yaml: it "+c.does+": ") || !strings.HasSuffix(got[0], "; the detect set holds templates that look alone") {
+			t.Errorf("%s: want it named as one that %s, got %q", c.name, c.does, got)
 		}
 	}
 }
@@ -382,36 +384,30 @@ func TestAnOpenPageIsAWholeAddress(t *testing.T) {
 	}
 }
 
-// The three effects the image holds, each in the set whose profile is approved for it and in no other. The nine templates the
-// image bakes pass where they stand (TestTheImagesOwnSetsPass); moved, the two that do more than look are refused.
+// Each effect is held by the set whose profile is approved for it and by no other, and none changes something or runs a command.
 func TestEachEffectIsHeldByItsOwnSetAlone(t *testing.T) {
-	read := func(path string) string {
-		data, err := os.ReadFile(filepath.Join("..", "templates", filepath.FromSlash(path)))
-		if err != nil {
-			t.Fatal(err)
+	const signs = "id: x\ninfo:\n  name: x\n  severity: high\n  tags: default-login\nhttp:\n  - raw:\n      - |\n        POST /login HTTP/1.1\n        Host: {{Hostname}}\n\n" +
+		"        user={{u}}&password={{p}}\n    attack: pitchfork\n    payloads:\n      u: [admin]\n      p: [admin]\n"
+	const reads = "id: x\ninfo:\n  name: x\n  severity: high\n  tags: lfi\nhttp:\n  - method: GET\n    path:\n      - '{{BaseURL}}/x?f=../../etc/passwd'\n" +
+		"    matchers:\n      - type: regex\n        regex: ['root:.*:0:0:']\n"
+	const runs = "id: x\ninfo:\n  name: x\n  severity: high\n  tags: rce\nhttp:\n  - method: GET\n    path:\n      - '{{BaseURL}}/x'\n"
+	sign, read := "it signs in: it sends a user name and a password; ", "it reads a file: its request names a system file and its matcher looks for that file's words; "
+	for _, c := range []struct{ name, text, set, want string }{
+		{"a look", httpTemplate, "detect", ""}, {"a look", httpTemplate, "default-logins", ""}, {"a look", httpTemplate, "file-read", ""}, {"a look", httpTemplate, "kev-verify", ""},
+		{"a sign-in", signs, "default-logins", ""}, {"a sign-in", signs, "detect", sign + "the detect set holds templates that look alone"},
+		{"a sign-in", signs, "file-read", sign + "the file-read set holds templates that look or read a file alone"},
+		{"a file", reads, "file-read", ""}, {"a file", reads, "detect", read + "the detect set holds templates that look alone"},
+		{"a file", reads, "default-logins", read + "the default-logins set holds templates that look or sign in alone"},
+		{"a file", reads, "kev-verify", ""}, {"a sign-in", signs, "kev-verify", sign + "the kev-verify set holds templates that look or read a file alone"},
+	} {
+		got := problems(root(t, map[string]string{c.set + "/bad.yaml": c.text}))
+		if (c.want == "" && len(got) != 0) || (c.want != "" && !slices.Equal(got, []string{c.set + "/bad.yaml: " + c.want})) {
+			t.Errorf("%s in %s: want %q, got %q", c.name, c.set, c.want, got)
 		}
-		return string(data)
 	}
-	words := "root\nplugin\n"
-	file := "it reads a file: its request names a system file and its matcher looks for that file's words; "
-	sign := "it signs in: it sends a user name and a password; "
-	cases := []struct{ from, set, want string }{
-		{"kev-verify/CVE-2021-43798.yaml", "kev-verify", ""},
-		{"kev-verify/CVE-2021-43798.yaml", "detect", file + "the detect set holds templates that look alone"},
-		{"kev-verify/CVE-2021-43798.yaml", "default-logins", file + "the default-logins set holds templates that look or sign in alone"},
-		{"default-logins/grafana-default-login.yaml", "default-logins", ""},
-		{"default-logins/grafana-default-login.yaml", "detect", sign + "the detect set holds templates that look alone"},
-		{"default-logins/grafana-default-login.yaml", "kev-verify", sign + "the kev-verify set holds templates that look or read a file alone"},
-		{"detect/grafana-detect.yaml", "kev-verify", ""},
-	}
-	for _, c := range cases {
-		got := problems(root(t, map[string]string{c.set + "/moved.yaml": read(c.from), c.set + "/helpers/wordlists/grafana-plugins.txt": words}))
-		want := []string(nil)
-		if c.want != "" {
-			want = []string{c.set + "/moved.yaml: " + c.want}
-		}
-		if !slices.Equal(got, want) {
-			t.Errorf("%s in %s: want %q, got %q", c.from, c.set, want, got)
+	for _, set := range sets {
+		if got := problems(root(t, map[string]string{set + "/bad.yaml": runs})); len(got) != 1 || !strings.Contains(got[0], "it runs a command on the target") {
+			t.Errorf("a command in %s: got %q", set, got)
 		}
 	}
 }
@@ -426,5 +422,338 @@ func TestNoSetHoldsAnEffectWithNoApproval(t *testing.T) {
 	}
 	if len(setEffects) != len(sets) {
 		t.Errorf("%d sets have effects, not %d", len(setEffects), len(sets))
+	}
+}
+
+// Two hundred and more templates of the release name the newest version of a WordPress plugin in a payload that no request sends and a
+// matcher compares: a plain look. One that sends a value of a list is still none.
+func TestAListNoRequestSendsIsForTheMatchersAlone(t *testing.T) {
+	const plugin = "id: x\ninfo:\n  name: x\n  severity: info\nhttp:\n  - method: GET\n    path:\n      - '{{BaseURL}}/wp-content/plugins/x/readme.txt'\n" +
+		"    payloads:\n      last_version: helpers/wordpress/plugins/x.txt\n    matchers:\n      - type: dsl\n        dsl:\n          - compare_versions(seen, concat(\"< \", last_version))\n"
+	files := map[string]string{"detect/bad.yaml": plugin, "detect/helpers/wordpress/plugins/x.txt": "2.8.4"}
+	if got := problems(root(t, files)); len(got) != 0 {
+		t.Errorf("a version for the matcher: %q", got)
+	}
+	// In the address each line of the list is sent, so each is judged as if it were written there.
+	files["detect/bad.yaml"] = strings.Replace(plugin, "/readme.txt", "/{{last_version}}", 1)
+	if got := problems(root(t, files)); len(got) != 0 {
+		t.Errorf("a version in the address: %q", got)
+	}
+	files["detect/helpers/wordpress/plugins/x.txt"] = "2.8.4\ndelete-all"
+	want := "detect/bad.yaml: the screen cannot tell what it does to the target, so it is refused: a request that tries values from a list"
+	if got := problems(root(t, files)); !slices.Contains(got, want) {
+		t.Errorf("a word that acts in the list: want %q, got %q", want, got)
+	}
+	files["detect/helpers/wordpress/plugins/x.txt"] = "2.8.4"
+	// concat puts no other word together unseen.
+	files["detect/bad.yaml"] = strings.Replace(plugin, "concat(\"< \", last_version)", "concat(\"ui\", \"d=\")", 1)
+	want = "detect/bad.yaml: the screen cannot tell what it does to the target, so it is refused: its matcher puts its words together from pieces, with \"concat\""
+	if got := problems(root(t, files)); !slices.Contains(got, want) {
+		t.Errorf("a word in pieces: want %q, got %q", want, got)
+	}
+	for _, name := range []string{"BaseURL", "Hostname"} {
+		files["detect/bad.yaml"] = strings.Replace(plugin, "last_version:", name+":", 1)
+		if got := problems(root(t, files)); len(got) == 0 {
+			t.Errorf("a list named %s passes", name)
+		}
+	}
+}
+
+// A plugin's readme is a file of plain text whatever the plugin is called, so asking for wp-reset's resets nothing. The words of
+// any other address of the same plugin count as they do elsewhere.
+func TestAPluginsReadmeIsAPlainLookWhateverThePluginIsCalled(t *testing.T) {
+	ask := func(address string) []string {
+		return problems(root(t, map[string]string{"detect/bad.yaml": strings.Replace(httpTemplate, "/login", address, 1)}))
+	}
+	for _, name := range []string{"add-to-any", "copy-delete-posts", "password-protected", "wp-reset"} {
+		if got := ask("/wp-content/plugins/" + name + "/readme.txt"); len(got) != 0 {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+	for _, address := range []string{"/wp-content/plugins/wp-reset/readme.txt?reset=1", "/wp-content/plugins/wp-reset/reset.php", "/wp-content/plugins/x/reset/readme.txt",
+		"/wp-content/plugins/wp-reset/readme.txt/", "/x/wp-content/plugins/wp-reset/readme.txt", "/wp-content/plugins/reset%2Fall/readme.txt"} {
+		if got := ask(address); len(got) == 0 {
+			t.Errorf("%s passes", address)
+		}
+	}
+}
+
+// A plain read that brings home a secret or data of people ran unsigned: a camera's administrator by its author's own words, a
+// zipped configuration by the file its matcher waits for, a list of users by its address.
+func TestALookThatBringsHomeASecretOrDataOfPeopleIsRefused(t *testing.T) {
+	const page = "  - method: GET\n    path: ['{{BaseURL}}%s']\n    matchers:\n      - type: word\n        words: ['%s']\n"
+	const info = "id: x\ninfo:\n  name: x\n  severity: info\n%shttp:\n" + page
+	for _, row := range []struct{ said, path, word, want string }{
+		{"  description: Shows the administrator credentials of a camera.\n", "/current_config/account", "sonia", `its author speaks of "credentials"`},
+		{"  impact: An attacker reads e-mail addresses.\n", "/wp-json/x/v1/list", "ok", `its author speaks of "e mail addresses"`},
+		{"  description: It may expose sensitive information.\n", "/info", "ok", `its author speaks of "sensitive"`},
+		{"", "/v1/cs/configs", "attachment;filename=", `its matcher waits for a file, by "attachment"`},
+		{"", "/apisix/admin/migrate/export", "ok", `its request's address asks for "export"`},
+		{"", "/api/v1/users", "ok", `its request's address asks for "users"`},
+		{"", "/uploads/app-debug.log", "ok", `its request's address asks for ".log"`},
+		{"", "/user/login", "ok", ""}, {"", "/users/sign_in", "ok", ""}, {"", "/downloader/", "ok", ""},
+		{"", "/api/backup", "ok", `its request's address asks for "backup"`}, {"", "/backup/", "ok", ""},
+		{"  description: The sign-in page of a password safe.\n", "/", "ok", ""},
+		{"  description: Keeps passwords.\n", "/wp-content/plugins/export-users/readme.txt", "ok", ""},
+		// What a server prints of itself, and of the last visitor: PHP's settings page, a debugger's page, the containers it runs.
+		{"", "/?q=info", "PHP Extension", `its matcher waits for "php extension"`}, {"", "/?pp=env", "ok", `its request's address asks for "pp=env"`},
+		{"", "/tool/view/phpinfo.view.php", "ok", `its request's address asks for "phpinfo"`}, {"", "/_debugbar/open", "ok", `its request's address asks for "_debugbar"`},
+		{"", "/__clockwork/latest", "ok", `its request's address asks for "__clockwork/latest"`}, {"", "/__clockwork/app", "ok", ""},
+		{"", "/frontend/web/debug/default/view", "ok", `its request's address asks for "debug/default"`},
+		{"", "/_users/_all_docs", "ok", `its request's address asks for "_all_docs"`},
+		{"", "/api/v1/namespaces/default/pods", "ok", `its request's address asks for "pods"`}, {"", "/podcasts", "ok", ""},
+		// A settings file that is known by the name of a key it holds; the same word on a sign-in page is a field's.
+		{"", "/provider.tf", "access_key", `its matcher waits for "access_key" in a settings file`},
+		{"", "/config/configuration.yml", "password", `its matcher waits for "password" in a settings file`},
+		{"", "/admin/login", "password", ""}, {"", "/config/app.yml", "ok", ""},
+	} {
+		got := refusals(t, "detect", fmt.Sprintf(info, row.said, row.path, row.word))
+		if row.want == "" && len(got) != 0 || row.want != "" && (len(got) != 1 || !strings.Contains(got[0], "takes a secret") || !strings.Contains(got[0], row.want)) {
+			t.Errorf("%s %s: want %q, got %q", row.said, row.path, row.want, got)
+		}
+	}
+	for id, passes := range map[string]bool{"windmill-panel": true, "unauthenticated-mongo-express": false, "openvpn-monitor": false,
+		"graphql-get-method": true, "jboss-jmx-console-unauth": true, "readme-md": true, "wp-add-search-to-menu-fpd": true, "wp-registration-enabled": true, "wp-svg-support-fpd": true,
+		"CVE-2024-33939": false, "CVE-2026-49060": false, "CVE-2026-5032": false, "alibaba-canal-info-leak": false, "cockroachdb-information-disclosure": false,
+		"cockroachdb-unauth-exposure": false, "gitlab-api-user-enum": false, "lvmeng-uts-disclosure": false, "tekon-info-leak": false,
+		// Read by a second person: lists of people and of their jobs, a question to a database, and a page that runs a spelling program.
+		"clickhouse-unauth-api": false, "kubeflow-dashboard-unauth": false, "manage-engine-ad-search": false, "nostr-json-exposure": false, "unauth-temporal-web-ui": false, "webeditors-check-detect": false} {
+		text := strings.Replace(fmt.Sprintf(info, "", "/api/version", "ok"), "id: x", "id: "+id, 1)
+		if passes {
+			text = strings.Replace(text, "severity: info", "severity: info\n  description: Runs scripts with your secrets.", 1)
+		}
+		if got := refusals(t, "detect", text); (len(got) == 0) != passes {
+			t.Errorf("%s: %q", id, got)
+		}
+	}
+}
+
+// A router's page gave its Wi-Fi passphrase to a template that ran unsigned, and a database's schema file its address, password and all.
+func TestAnExtractorOrAMatcherThatWantsAPassphraseOrADatabasesAddressTakesASecret(t *testing.T) {
+	const text = "id: x\ninfo:\n  name: x\n  severity: info\nhttp:\n  - method: GET\n    path: ['{{BaseURL}}/page']\n"
+	const passes = "    matchers:\n      - type: word\n        words: ['ok']\n"
+	for rest, want := range map[string]string{
+		"    matchers:\n      - type: regex\n        regex: ['var passphraseKey12=\"(.*)\";']\n":       "its matcher looks for the value of",
+		passes + "    extractors:\n      - type: regex\n        regex: ['passphraseKey12=\"(.*)\"']\n": "takes a secret",
+		passes + "    extractors:\n      - type: regex\n        regex: ['(?i)mysql:\\/\\/[^\"]+']\n":   "its extractor takes",
+		"    matchers:\n      - type: word\n        words: ['Passphrase:']\n":                          "",
+	} {
+		got := refusals(t, "detect", text+rest)
+		if want == "" && len(got) != 0 || want != "" && (len(got) == 0 || !strings.Contains(strings.Join(got, "\n"), want)) {
+			t.Errorf("%s: want %q, got %q", rest, want, got)
+		}
+	}
+}
+
+// A sign-in as guest needs no password, and it opens a session on the target all the same.
+func TestATemplateThatOpensASessionAsGuestIsNoLook(t *testing.T) {
+	const text = "id: %s\ninfo:\n  name: x\n  severity: info\nhttp:\n  - method: GET\n    path: ['{{BaseURL}}/page']\n    matchers:\n      - type: word\n        words: ['ok']\n"
+	if got := refusals(t, "detect", fmt.Sprintf(text, "teamcity-guest-login-enabled")); len(got) == 0 || !strings.Contains(got[0], "opens a session as guest") {
+		t.Errorf("got %q", got)
+	}
+	if got := refusals(t, "detect", fmt.Sprintf(text, "teamcity-detect")); len(got) != 0 {
+		t.Errorf("got %q", got)
+	}
+}
+
+// A visit is a plain GET of the front page, of a plugin's readme or of an address a person has read. What it does is known, so nothing its
+// author, its address or its matcher says speaks against it. One thing more in the request and it is no visit.
+func TestAVisitIsALookWhateverIsSaidOfIt(t *testing.T) {
+	const about = "  tags: rce,dos,sqli,fileupload\n  classification:\n    cwe-id: CWE-94\n"
+	const waits = "    matchers:\n      - type: dsl\n        dsl: ['duration>=6', 'contains(body, \"ui\" + \"d=\")']\n"
+	get := func(address string) string {
+		return "  - method: GET\n    path:\n      - '{{BaseURL}}" + address + "'\n"
+	}
+	raw := func(line, rest string) string {
+		return "  - raw:\n      - |\n        " + line + " HTTP/1.1\n        Host: {{Hostname}}\n" + rest
+	}
+	title := func(text string) string {
+		return strings.Replace(one(about, text), "name: x", "name: X <= 1.2 - Remote Code Execution", 1)
+	}
+	for _, text := range []string{get("") + waits, get("/") + waits, get("/wp-content/plugins/reset/readme.txt"), raw("GET /", "        Accept: */*\n        User-Agent: Mozilla/5.0 (X11; Linux)\n"),
+		get("/") + "    headers:\n      Accept-Language: en\n", strings.Replace(get(""), "GET", "HEAD", 1), strings.Replace(get(""), "GET", "OPTIONS", 1),
+		get("") + "    redirects: true\n    max-redirects: 2\n"} {
+		if got := refusals(t, "detect", title(text)); len(got) != 0 {
+			t.Errorf("%q: got %q", text, got)
+		}
+	}
+	for _, text := range []string{get("/?a=b"), get("/#a"), get("/x"), get("/index.php"), strings.Replace(get(""), "GET", "POST", 1), strings.Replace(get(""), "GET", "TRACE", 1),
+		raw("GET /", "        Cookie: a=b\n"), raw("GET /", "        Range: bytes=0-18446744073709551615\n"), raw("GET /", "        Range: bytes=0-10\n"),
+		raw("GET /", "        Content-Type: ${7*7}\n"), raw("GET /", "\n        a=b\n"), raw("GET /", "    unsafe: true\n"),
+		get("/{{p}}") + "    payloads:\n      p: [a]\n"} {
+		if got := refusals(t, "detect", title(text)); len(got) == 0 {
+			t.Errorf("%q passes", text)
+		}
+	}
+	// In a set that runs on a signature its author's word stands, since what was signed is the template as it was read.
+	for _, set := range []string{"default-logins", "file-read"} {
+		if got := refusals(t, set, title(get("/"))); len(got) == 0 {
+			t.Errorf("%s holds it", set)
+		}
+	}
+	// A page of its own keeps what is said of a secret: only the front page and the open pages hold none.
+	if got := refusals(t, "detect", one("  tags: token\n", get("/setup/start"))); len(got) != 1 || !strings.Contains(got[0], "it takes a secret") {
+		t.Errorf("got %q", got)
+	}
+}
+
+// Each address of the list is a visit by itself, and the same address with anything behind or before it is not.
+func TestAnAddressAPersonHasReadIsThatAddressAlone(t *testing.T) {
+	if len(visited) < 100 {
+		t.Fatalf("%d addresses", len(visited))
+	}
+	for address := range visited {
+		get := asked{method: "GET", address: address}
+		said := authored{finding: finding{runsCommand, "x"}}
+		if got := effectOf(get, nil, "", said); got.effect != looks {
+			t.Errorf("%s: %q", address, got)
+		}
+		for _, other := range []string{address + "x", address + "&a=b", "/a" + address} {
+			if !visited[other] && effectOf(asked{method: "GET", address: other}, nil, "", said).effect == looks {
+				t.Errorf("%s is a visit", other)
+			}
+		}
+		if got := effectOf(asked{method: "POST", address: address}, nil, "", authored{}); got.effect != changes && got.effect != runsCommand {
+			t.Errorf("a POST to %s: %q", address, got)
+		}
+	}
+}
+
+// A list in an address is judged one value at a time, each as if it were written there, so one value that is no look refuses the whole.
+func TestAListInAnAddressIsJudgedValueByValue(t *testing.T) {
+	const get = "  - method: GET\n    path:\n      - '{{BaseURL}}"
+	list := func(values string) string { return "    payloads:\n      p: [" + values + "]\n" }
+	two := strings.TrimSuffix(strings.Repeat("a, ", 200), ", ")
+	for _, text := range []string{get + "/{{p}}'\n" + list("admin, manager/html, a.php"), get + "/{{p}}/login'\n" + list("a, b"), get + "{{p}}'\n" + list("/a, /b/c, /"),
+		get + "/{{p}}'\n" + list(two), "  - method: GET\n    path:\n      - '{{RootURL}}{{p}}'\n" + list("/a")} {
+		if got := refusals(t, "detect", one("", text)); len(got) != 0 {
+			t.Errorf("%q: got %q", text[:60], got)
+		}
+	}
+	for _, c := range []struct{ text, want string }{
+		{get + "/{{p}}'\n" + list("admin, a/delete"), "tries values from a list"}, {get + "/{{p}}'\n" + list("admin, 'a?cmd=id'"), "tries values from a list"},
+		{get + "/{{p}}'\n" + list("a, third.example/x"), "tries values from a list"}, {get + "/{{p}}'\n" + list(two+", a"), "tries values from a list"},
+		{get + "/{{p}}/{{q}}'\n" + list("a") + "      q: [b]\n", "tries values from a list"}, {get + "/x?api_key={{p}}'\n" + list("dev, test"), "sends a key of its own"},
+		{get + "/{{p}}'\n" + list("a, .env"), "tries values from a list"},
+		{get + "{{p}}'\n" + list("/a, '@third.example'"), "does not start at"}, {get + "{{p}}'\n" + list("/a, .third.example"), "does not start at"},
+		{get + "{{p}}'\n" + list("/a, 1"), "does not start at"}, {get + "{{q}}'\n" + list("/a"), "does not start at"}, {get + "{{p}}'\n    payloads:\n      p: []\n", "does not start at"},
+		{get + "{{p}}'\n    payloads:\n      p: helpers/wordlists/x.txt\n", "does not start at"},
+	} {
+		if got := refusals(t, "detect", one("", c.text)); len(got) == 0 || !slices.ContainsFunc(got, func(line string) bool { return strings.Contains(line, c.want) }) {
+			t.Errorf("%q: want %q, got %q", c.text[:60], c.want, got)
+		}
+	}
+}
+
+// How a plain address may be written: a part behind a number sign, a page of the site to go back to, and an empty query. None of them
+// may name another host, a path of the server or an action.
+func TestAnAddressMayNameAPageOfItsOwnSite(t *testing.T) {
+	get := func(address string) string {
+		return one("", "  - method: GET\n    path:\n      - '{{BaseURL}}"+address+"'\n")
+	}
+	for _, address := range []string{"/#/login", "/ui/#!/a/b", "/index.html#en", "/login?next=/admin/", "/login?return=", "/#/login?redirect=%2F", "/a/LogOn?ReturnUrl=%2fa%2fb.aspx", "/login.do?",
+		"/x?s=/admin/Index/index"} {
+		if got := refusals(t, "detect", get(address)); len(got) != 0 {
+			t.Errorf("%s: got %q", address, got)
+		}
+	}
+	for _, address := range []string{"/#/proxy/third.example/x", "/#/x?u=192.0.2.7", "/a/third.example#x", "/login?next=//third.example", "/login?next=/a/third.example/", "/login?next=http:x", "/login?next=/etc/x",
+		"/login?next=/a/../b", "/login?url=/a", "/login?file=/a", "/x?s=/etc/hosts", "/x?s=/a/third.example", "/x?s=a/b", "/#/delete/all", "/#/x?cmd=id", "/x?u=//a", "/x?dns=q80BAAAB", "/a/sse", "/api/events/", "/a/stream", "/x?token=a", "/x?user_password=a", "/x?pwd=a", "/accounts/register?a=b", "/account/delete/register"} {
+		if got := refusals(t, "detect", get(address)); len(got) == 0 {
+			t.Errorf("%s passes", address)
+		}
+	}
+}
+
+// A template's own headers are judged as a raw request's are, and a range asks for a page's first bytes alone: one that ends past every
+// number a server holds has stopped a server.
+func TestHeadersBesideAPathAreJudgedAsARawRequestsAre(t *testing.T) {
+	ask := func(headers string) []string {
+		return refusals(t, "detect", one("", "  - method: GET\n    path:\n      - '{{BaseURL}}/a'\n    headers:\n"+headers))
+	}
+	for _, headers := range []string{"      Accept: text/html\n      Referer: '{{BaseURL}}/b'\n", "      Range: bytes=0-3000\n", "      Pragma: akamai-x-cache-on\n", "      Fastly-Debug: 1\n"} {
+		if got := ask(headers); len(got) != 0 {
+			t.Errorf("%q: got %q", headers, got)
+		}
+	}
+	for _, c := range [][2]string{{"      Cookie: a=b\n", "sends the header"}, {"      X-Forwarded-For: 127.0.0.1\n", "sends the header"}, {"      X-HTTP-Method: PUT\n", "another method"},
+		{"      User-Agent: ${7*7}\n", "runs a command"}, {"      Range: bytes=0-18446744073709551615\n", "first ones"}, {"      Range: bytes=18-20\n", "first ones"}, {"      Host: third.example\n", "or is Host"},
+		{"      hOST: '{{Hostname}}'\n", "or is Host"}, {"      'A b': c\n", "not plain"}, {"      '{{BaseURL}}': c\n", "not plain"}, {"      Accept: \"a\\r\\nHost: b\"\n", "line break"},
+		{"      Accept: '{{randstr}}'\n", "a request that renders"}, {"      - Accept\n", "not names and values"}} {
+		if got := ask(c[0]); len(got) == 0 || !slices.ContainsFunc(got, func(line string) bool { return strings.Contains(line, c[1]) }) {
+			t.Errorf("%q: want %q, got %q", c[0], c[1], got)
+		}
+	}
+	// The same on a raw request, whose headers nuclei sends beside those of the block.
+	got := refusals(t, "detect", one("", "  - raw:\n      - |\n        GET /a HTTP/1.1\n        Host: {{Hostname}}\n    headers:\n      Cookie: a=b\n"))
+	if len(got) != 1 || !strings.Contains(got[0], "sends the header \"Cookie\"") {
+		t.Errorf("a raw request: %q", got)
+	}
+}
+
+// The word for a file read says nothing of a page's own files that a project ships: what it is built from. Any other file counts as before.
+func TestAProjectsOwnFilesAreALook(t *testing.T) {
+	ask := func(address string) []string {
+		return refusals(t, "detect", one("  tags: lfi,files\n", "  - method: GET\n    path:\n      - '{{BaseURL}}"+address+"'\n"))
+	}
+	for _, address := range []string{"/package.json", "/a/package-lock.json", "/yarn.lock", "/requirements.txt", "/.npmignore", "/Rakefile"} {
+		if got := ask(address); len(got) != 0 {
+			t.Errorf("%s: got %q", address, got)
+		}
+	}
+	for _, address := range []string{"/php.ini", "/appsettings.json", "/Dockerfile", "/phpunit.xml", "/package.json.old", "/xpackage.json", "/package.json?a=b", "/../package.json", "/.mailmap", "/haproxy.cfg"} {
+		if got := ask(address); len(got) == 0 {
+			t.Errorf("%s passes", address)
+		}
+	}
+	// A picture told by the hash of its own bytes is a look; a hash the page prints is not.
+	const get = "  - method: GET\n    path:\n      - '{{BaseURL}}/a.gif'\n    matchers:\n      - type: dsl\n        dsl: ["
+	if got := refusals(t, "detect", one("", get+"'\"44c856843ce2631b1d6968ac11fa9ec4\" == md5(body)']\n")); len(got) != 0 {
+		t.Errorf("a picture: %q", got)
+	}
+	for _, look := range []string{`md5(body) == "44c856843ce2631b1d6968ac11fa9ec4"`, `"44c856843ce2631b1d6968ac11fa9ec4" == md5(body_1)`, `contains(body, "http_request_duration_seconds")`} {
+		if got := refusals(t, "detect", one("", get+"'"+look+"']\n")); len(got) != 0 {
+			t.Errorf("%s: %q", look, got)
+		}
+	}
+	for _, delay := range []string{"duration>=6", "6<=duration", "duration_2 >= 6"} {
+		if got := refusals(t, "detect", one("", get+"'"+delay+"']\n")); len(got) == 0 {
+			t.Errorf("%s passes", delay)
+		}
+	}
+	if got := refusals(t, "detect", one("", get+"'contains(body, \"44c856843ce2631b1d6968ac11fa9ec4\")']\n")); len(got) == 0 {
+		t.Error("a hash the page prints passes")
+	}
+}
+
+// A flow, headers beside an address and a list behind the target's name were read for looks. A sign-in or a file read runs on a signature,
+// and none was made for one written so.
+func TestTheFormsReadForLooksAreForLooksAlone(t *testing.T) {
+	const passwd = "    matchers:\n      - type: regex\n        regex: ['root:.*:0:0:']\n"
+	read := "  - method: GET\n    path:\n      - '{{BaseURL}}/x?f=../../etc/passwd'\n" + passwd
+	for _, c := range []struct{ text, want string }{
+		{strings.Replace(one("", read), "http:\n", "flow: http(1)\nhttp:\n", 1), "a flow"}, {one("", read+"    headers:\n      Accept: a\n"), "headers beside its address"},
+		{one("", strings.Replace(read, "/x?f", "{{p}}?f", 1)+"    payloads:\n      p: [/a]\n"), "a list right behind the target's name"},
+		{one("", strings.Replace(read, "/x?f", "/{{path}}?f", 1)+"    payloads:\n      path: [a]\n"), "a list named path"},
+	} {
+		if got := refusals(t, "file-read", c.text); len(got) != 1 || !strings.HasSuffix(got[0], "a request that is no plain look has "+c.want) {
+			t.Errorf("want %q, got %q", c.want, got)
+		}
+	}
+	if got := refusals(t, "file-read", one("", read)); len(got) != 0 {
+		t.Errorf("the read as it was: %q", got)
+	}
+}
+
+// A visit sets the author's word and the matcher aside, so it may send nothing a list of the template brings: such a value in a header made
+// a server run a command, and no word spoke against it.
+func TestAVisitSendsNoValueOfAListInAHeader(t *testing.T) {
+	for _, header := range []string{"User-Agent", "Content-Type", "Referer"} {
+		for _, value := range []string{"() { :; }; /bin/bash -c id", "plain"} {
+			text := one("  tags: rce\n", "  - raw:\n      - |\n        GET / HTTP/1.1\n        Host: {{Hostname}}\n        "+header+": {{p}}\n    payloads:\n      p: [\""+value+"\"]\n    matchers:\n      - type: word\n        words: ['uid=']\n")
+			if got := refusals(t, "detect", text); len(got) == 0 {
+				t.Errorf("%s: %s passes", header, value)
+			}
+		}
 	}
 }
