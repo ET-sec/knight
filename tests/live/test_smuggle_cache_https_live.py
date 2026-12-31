@@ -36,7 +36,7 @@ import pytest
 
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
-from knight import lab, parse, paths
+from knight import lab, parse, paths, run
 from opabin import needs_opa
 from test_m3b_exit import knight_net  # noqa: F401 - https_net asks for it by name
 from test_smuggle_cache_live import (  # noqa: F401 - staged_stand_in is a fixture the unit tests ask for by name
@@ -123,6 +123,30 @@ def test_a_certificate_the_answer_key_names_ends_each_tools_call_with_nothing_se
 
 # --- the same path with no Docker -----------------------------------------------------------------------------------------
 
+# Exploit class work on a rootful daemon runs only with the override, as test_m3b_exit.py's knight_net hands it to the live tests.
+ROOTFUL = ["--allow-rootful"]
+
+
+@pytest.fixture
+def https_stand_in(staged_stand_in, tmp_path, monkeypatch) -> dict[str, bytes]:
+    """staged_stand_in as CI's stand-in for knight-net, on a host that is no Mac and holds the runner's marker: the lab's own
+    authority is a file on this host, which a Mac's knight-net cannot see (run.LAB_BUNDLE_KNIGHT_NET)."""
+    from test_run import _ci_marker
+
+    monkeypatch.setattr(run, "on_macos", lambda: False)
+    _ci_marker(monkeypatch, tmp_path, "root")
+    return staged_stand_in
+
+
+@needs_opa
+@pytest.mark.parametrize("tool", [SMUGGLER, SCANNER])
+def test_on_a_mac_an_https_call_to_the_lab_is_refused_before_the_tool_starts(staged_stand_in, tmp_path, tool):
+    """staged_stand_in plays a Mac. The refusal names the lab's http port, and no start is recorded."""
+    keep(lab.make_https_pairs()[0])
+    with pytest.raises(AssertionError) as caught:
+        run_over_https(tmp_path, [], tool)
+    assert run.LAB_BUNDLE_KNIGHT_NET in str(caught.value) and "(False, 'refused', 0)" in str(caught.value)
+
 
 def smugglex_over_https(checks: int = 4) -> dict[str, Any]:
     """smugglex's recorded report of the weak port as the wrapper prints one over https, with its first `checks` checks alone."""
@@ -155,10 +179,10 @@ def test_what_each_tool_really_printed_over_https_holds_the_answer_key():
 
 @needs_opa
 @pytest.mark.parametrize("tool", [SMUGGLER, SCANNER])
-def test_a_recorded_report_over_https_goes_from_the_signature_to_an_https_finding(staged_stand_in, tmp_path, tool):
+def test_a_recorded_report_over_https_goes_from_the_signature_to_an_https_finding(https_stand_in, tmp_path, tool):
     keep(lab.make_https_pairs()[0])
-    staged_stand_in[tool] = json.dumps(smugglex_over_https() if tool == SMUGGLER else scanned_over_https()).encode()
-    ran = run_over_https(tmp_path, [], tool)
+    https_stand_in[tool] = json.dumps(smugglex_over_https() if tool == SMUGGLER else scanned_over_https()).encode()
+    ran = run_over_https(tmp_path, ROOTFUL, tool)
     if tool == SMUGGLER:
         smuggling_run_holds(ran, PORT, HTTPS["smuggling"])
     else:
@@ -168,33 +192,33 @@ def test_a_recorded_report_over_https_goes_from_the_signature_to_an_https_findin
 
 @needs_opa
 @pytest.mark.parametrize("tool", [SMUGGLER, SCANNER])
-def test_a_report_of_http_does_not_pass_for_a_call_over_https(staged_stand_in, tmp_path, tool):
+def test_a_report_of_http_does_not_pass_for_a_call_over_https(https_stand_in, tmp_path, tool):
     keep(lab.make_https_pairs()[0])
     doc = smugglex_over_https() if tool == SMUGGLER else scanned_over_https()
     if tool == SMUGGLER:
         doc["results"][0]["target"] = f"http://{RECORDED_ADDRESS}:{PORT}/"
     else:
         del doc["knight_proxy"]["url"]
-    staged_stand_in[tool] = json.dumps(doc).encode()
-    ran = run_over_https(tmp_path, [], tool, ends="failed")
+    https_stand_in[tool] = json.dumps(doc).encode()
+    ran = run_over_https(tmp_path, ROOTFUL, tool, ends="failed")
     assert "names 1 origin the gate did not approve" in ran.body["reasons"][0] and ran.findings == []
 
 
 @needs_opa
 @pytest.mark.parametrize("port", sorted(HTTPS["refused"]))
 @pytest.mark.parametrize("tool", [SMUGGLER, SCANNER])
-def test_a_refused_certificate_goes_from_the_wrappers_word_to_the_calls_reason(staged_stand_in, tmp_path, tool, port):
+def test_a_refused_certificate_goes_from_the_wrappers_word_to_the_calls_reason(https_stand_in, tmp_path, tool, port):
     keep(lab.make_https_pairs()[0])
     word = HTTPS["refused"][port]
-    staged_stand_in[tool] = json.dumps({parse.SCAN_RUN_KEY: {"refused": word, "opened": 0}}).encode()
-    refused_holds(run_over_https(tmp_path, [], tool, port, ends="failed"), word)
+    https_stand_in[tool] = json.dumps({parse.SCAN_RUN_KEY: {"refused": word, "opened": 0}}).encode()
+    refused_holds(run_over_https(tmp_path, ROOTFUL, tool, port, ends="failed"), word)
 
 
 @needs_opa
-def test_a_call_the_clock_stopped_files_the_finding_of_a_check_that_ended_and_none_of_the_others(staged_stand_in, tmp_path):
+def test_a_call_the_clock_stopped_files_the_finding_of_a_check_that_ended_and_none_of_the_others(https_stand_in, tmp_path):
     keep(lab.make_https_pairs()[0])
     said = {"ended": ["cl-te", "te-cl"], "stopped": "te-te", "not_run": ["cl-edge"], "pipe": {}}
-    staged_stand_in[SMUGGLER] = json.dumps({**smugglex_over_https(2), parse.SCAN_RUN_KEY: said}).encode()
-    ran = run_over_https(tmp_path, [], SMUGGLER)
+    https_stand_in[SMUGGLER] = json.dumps({**smugglex_over_https(2), parse.SCAN_RUN_KEY: said}).encode()
+    ran = run_over_https(tmp_path, ROOTFUL, SMUGGLER)
     # The recorded report's cl-edge says vulnerable too; it never ran in this call.
     assert [f["standards"]["check"] for f in ran.findings] == ["te-cl"] and ran.body["scan_run"] == said
