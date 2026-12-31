@@ -210,12 +210,11 @@ def test_every_registered_set_runs_only_code_it_hashes():
         assert hashing.closure(rule_set.modules) == set(rule_set.modules), rule_set.id
         assert rule_set.failure_cap is None or "knight.rules.caps" in rule_set.modules, rule_set.id
     # web-1's entry, every field but its frozen table, is the first module it declares, so the entry is hashed too.
-    # The one field added after it was frozen, rank, it leaves out, and register holds web-1 to that field's default.
     web = rules.get("web-1")
     assert web.modules[0] == ENTRY and web.weights.__module__ == ENTRY
     entry = importlib.import_module(ENTRY).SET
     # The fields added after it was frozen it leaves out, and register holds web-1 to each one's default.
-    assert {field: getattr(web, field) for field in entry} == entry and set(entry) == {f.name for f in dataclasses.fields(web)} - {"frozen", "rank", "account", "unasked"}
+    assert {field: getattr(web, field) for field in entry} == entry and set(entry) == {f.name for f in dataclasses.fields(web)} - {"frozen", "rank", "account", "unasked", "unfinished"}
     assert web.rank is web.account is web.unasked is None
 
 
