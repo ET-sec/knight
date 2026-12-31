@@ -65,7 +65,7 @@ def test_an_engagement_records_a_tool_set_before_its_first_call(verified, home, 
     installed = supply.manifest()
     assert data["tools"] == {tool: {"version": e["version"], "lock_entry_sha256": supply.lock_sha256(e), "image_id": installed[tool].image_id}
                              for tool, e in locks.items()}
-    assert set(data["tools"]) == {"nmap", "naabu", "zap", "scrapling", "jwt_tool", "garak", "mcp-scan", "pyrit", "nuclei", "subfinder", "s3scanner", "invoke-atomic",
+    assert set(data["tools"]) == {"nmap", "naabu", "zap", "scrapling", "jwt_tool", "garak", "mcp-scan", "pyrit", "nuclei", "subfinder", "s3scanner", "dnsx", "invoke-atomic",
                                   "playwright", "smugglex", "web-cache-vulnerability-scanner", "ffuf", "grpcurl", "proxy", "tshark", "zeek", "stealth", "re-identify", "ghidra", "rea", "kubescape", "graphql-cop", "sqlmap"}
     # No tools chain yet: nothing to point at.
     assert data["tools_chain"] is None

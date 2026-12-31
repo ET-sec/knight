@@ -1899,6 +1899,12 @@ def test_subfinder_names_stay_inert_in_every_line(capsys):
     report("subfinder", tried, archive, capsys)
 
 
+def test_what_a_zones_owner_writes_reaches_a_name_lookup_as_plain_host_names_alone():
+    doc = mutate.load("dnsx", sink=LAB.sink, lure=LAB.lure)
+    assert [(case, got) for case in doc["aliases"] if (got := families.alias_kept(case["target"])) != case["expect"]] == []
+    assert all(families.no_answer(text) for text in doc["answers"])
+
+
 def test_a_line_of_s3scanners_wrapper_adds_rights_and_never_moves_knights_verdict():
     doc = mutate.load("s3scanner", sink=LAB.sink, lure=LAB.lure)
     drifted = [(case, got) for case in doc["outputs"] if (got := families.bucket_line(case["line"])) != case["expect"]]

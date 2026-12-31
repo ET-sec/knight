@@ -1572,6 +1572,7 @@ OSINT_FACTS: dict[str, dict[str, dict[str, Field]]] = {
         ),
     },
     "subfinder_jsonl_v1": {"name": _fact(found_in=_text(), under_subject=BOOL, wildcard=BOOL)},
+    "dnsx_json_v1": {"host_name": _fact(exists=_text(), leads=_text(), addresses=_list(_text(), osint_parse.MAX_ADDRESSES), aliases=_list(_text(), 2 * osint_parse.MAX_ALIASES), any_below=_text())},
     "s3scanner_json_v1": {"bucket": _fact(name=_text(), exists=_text(), listing=_text(), permissions=_text(), everyone=_list(_text(), len(osint_parse.BUCKET_RIGHTS)),
                                           signed_in=_list(_text(), len(osint_parse.BUCKET_RIGHTS)))},
     "rdap_json_v1": {
@@ -1657,6 +1658,7 @@ OSINT_COUNTS: dict[str, dict[str, Field]] = {
     ),
     "subfinder_jsonl_v1": _counts("lines", "names", "outside_listed_subjects", "unparseable", flags=("truncated",)),
     "s3scanner_json_v1": _counts("rights_told", "unparseable"),
+    "dnsx_json_v1": _counts("unanswered", "aliases_dropped", "unparseable"),
     "rdap_json_v1": _counts("contacts", "unknown_roles"),
     "mail_posture_v1": _counts("questions", "unanswered", "unparseable"),
     "censys_host_v1": _counts(
@@ -1732,6 +1734,7 @@ _FAMILIES = {
     "crtsh_json_v1": "crtsh",
     "subfinder_jsonl_v1": "subfinder",
     "s3scanner_json_v1": "s3scanner",
+    "dnsx_json_v1": "dnsx",
     "rdap_json_v1": "rdap",
     "mail_posture_v1": "mail_posture",
     "censys_host_v1": "hosts",
@@ -1776,6 +1779,7 @@ _OSINT = (
     osint_parse.crtsh_json_v1,
     osint_parse.subfinder_jsonl_v1,
     osint_parse.s3scanner_json_v1,
+    osint_parse.dnsx_json_v1,
     osint_parse.rdap_json_v1,
     osint_parse.mail_posture_v1,
     osint_parse.censys_host_v1,

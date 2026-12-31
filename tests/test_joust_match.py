@@ -304,8 +304,8 @@ def test_a_verdict_whose_unattributed_count_and_priority_disagree_is_refused(ste
 @needs_opa
 def test_a_call_refused_before_its_commit_and_a_start_with_no_outcome_are_not_judged(verified, home, docker, clock):  # noqa: F811
     committed(verified)
-    # dnsx has no profile file, so the call is refused before any commit and its `call` entry names no start.
-    refused = run.execute(dict(SCAN, tool="dnsx"), verified[0], verified[2])
+    # testssl has no profile file, so the call is refused before any commit and its `call` entry names no start.
+    refused = run.execute(dict(SCAN, tool="testssl"), verified[0], verified[2])
     assert refused.status == "refused"
     # A start no outcome names, as a process that died after its commit leaves it.
     lost = audit.append("lab-001", audit.CALL_STARTED, {"call_id": "c-lost", "run_id": "r9", "target": "juice-shop.lab.test", "address": DEST})
@@ -1586,7 +1586,7 @@ def test_an_alert_with_no_source_address_is_never_a_known_source_beside_a_call_r
     # source addresses held a missing one, and only its removal kept an alert with no source address (a process or a
     # file rule) from counting as known. Every other test had calls that all carried one.
     committed(verified)
-    refused = run.execute(dict(SCAN, tool="dnsx"), verified[0], verified[2])
+    refused = run.execute(dict(SCAN, tool="testssl"), verified[0], verified[2])
     assert refused.status == "refused"
     entries = audit.entries("lab-001")
     assert next(e for e in reversed(entries) if e["kind"] == "call")["data"].get("source_address") is None

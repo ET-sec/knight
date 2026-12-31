@@ -744,7 +744,7 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 # The other folders keep their hashes. Playwright's browse profile is here too: nmap looks its target's name up too.
 # api-map's browser profile is here for the
 # same reason.
-WRAPPER_MOVES ={"cloud-audit/github-org/settings", "cloud-audit/github-org/repositories", "ai/canary-plant/plant", "emulate/caldera-import/import", "emulate/invoke-atomic/run", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "identity/directory-paths", "identity/jwt_tool/live", "identity/jwt_tool/offline", "identity/oidcflow/flow", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/s3scanner", "osint/shodan", "osint/subfinder", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/playwright/browse", "web/replay/active", "web/replay/race", "web/replay/request", "web/replay/send",
+WRAPPER_MOVES ={"cloud-audit/github-org/settings", "cloud-audit/github-org/repositories", "ai/canary-plant/plant", "emulate/caldera-import/import", "emulate/invoke-atomic/run", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "identity/directory-paths", "identity/jwt_tool/live", "identity/jwt_tool/offline", "identity/oidcflow/flow", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/dnsx", "osint/s3scanner", "osint/shodan", "osint/subfinder", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/playwright/browse", "web/replay/active", "web/replay/race", "web/replay/request", "web/replay/send",
                  "web/scrapling/fetch", "web/signin/account", "web/signin/seed", "web/signin/swap", "web/signin/swaplist", "web/signin/upgrade", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/zap/active", "web/zap/api", "web/zap/baseline", "web/confirm/bearer",
                  "web/api-map/static", "web/api-map/browser", "infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/file-read", "infra/nuclei/kev-verify", "infra/nuclei/services", "capture/tshark", "capture/zeek",
                  "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
@@ -1043,7 +1043,7 @@ def test_the_proxys_caps_are_in_exec_sha256(whole_root):
 
 
 def test_the_proxys_folder_is_in_the_exec_sha256_of_the_profiles_that_opt_in_and_no_other(whole_root):
-    # The replay's request and the lookups of subfinder and S3Scanner are the shipped profiles that opt in to the proxy, so they alone hash a proxy
+    # The replay's request and the lookups of subfinder, S3Scanner and dnsx are the shipped profiles that opt in to the proxy, so they alone hash a proxy
     # member, and an edit to the proxy's build folder moves their rows alone.
     proxied = set()
     for call in runnable():
@@ -1052,7 +1052,7 @@ def test_the_proxys_folder_is_in_the_exec_sha256_of_the_profiles_that_opt_in_and
             assert "egress_proxy" in binding.members(*call, inputs_for(*call))
             continue
         assert "egress_proxy" not in binding.members(*call, inputs_for(*call))
-    assert proxied == {"web/replay/request", "osint/s3scanner", "osint/subfinder"}
+    assert proxied == {"web/replay/request", "osint/dnsx", "osint/s3scanner", "osint/subfinder"}
     assert profile.load(*REPLAY[:2], catalog_profile=REPLAY[2]).proxy == REPLAY_PROXY
     before = every_hash(whole_root)
     assert before == golden_rows()

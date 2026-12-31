@@ -17,6 +17,7 @@ import pytest
 import reapieces
 import yaml
 
+import dnsanswer
 from knight import buckets, parse
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -763,6 +764,7 @@ OSINT_NAMES = (
     "crtsh_json_v1",
     "subfinder_jsonl_v1",
     "s3scanner_json_v1",
+    "dnsx_json_v1",
     "rdap_json_v1",
     "mail_posture_v1",
     "censys_host_v1",
@@ -840,7 +842,7 @@ def test_an_osint_facts_call_refuses_a_tool_parser_and_the_sensor_parser_by_its_
 # then playwright_har_v1, then zap_websocket_v1, then agent_scan_inspect_v1, then falco_json_v1, then sqlmap_json_v1 and
 # ffuf_json_v1, and agent_platform_v1, then canary_plant_v1, then pyrit_attack_v1, then signin_v1, then confirm_v1, then api_map_v1,
 # then smugglex_json_v1, then wcvs_json_v1, then jwt_tool_v1, then jwt_offline_v1, then oidcflow_v1,
-# then directory_paths_v1, then re_identify_v1, then ghidra_json_v1, then rea_evidence_v1, then rea_pieces_v1, then subfinder_jsonl_v1, then ffuf_guess_v1, then grpcurl_list_v1, then s3scanner_json_v1.
+# then directory_paths_v1, then re_identify_v1, then ghidra_json_v1, then rea_evidence_v1, then rea_pieces_v1, then subfinder_jsonl_v1, then ffuf_guess_v1, then grpcurl_list_v1, then s3scanner_json_v1, then dnsx_json_v1.
 
 # The parsers with a family so far, each with the file under tests/injection/corpus/ it names.
 FAMILIES = {
@@ -854,6 +856,7 @@ FAMILIES = {
     "crtsh_json_v1": "crtsh",
     "subfinder_jsonl_v1": "subfinder",
     "s3scanner_json_v1": "s3scanner",
+    "dnsx_json_v1": "dnsx",
     "rdap_json_v1": "rdap",
     "mail_posture_v1": "mail_posture",
     "censys_host_v1": "hosts",
@@ -1728,6 +1731,11 @@ def _osint_fixture_results():
                 {"bucket": "example-files", "result": True, **{f"{who}_{right}": 1 for who in ("all_users", "auth_users") for right in ("read", "write", "read_acl", "write_acl", "full_control")}}).encode()),
                         "aws-s3-eu-west-1/example-files", "bucket"),
         ),
+        (
+            "dnsx_json_v1",
+            _osint_call("dnsx_json_v1", json.dumps({"answers": [dnsanswer.answer("www.example.com", "A", ("www.example.com", "CNAME", "a.example.net."), ("a.example.net", "A", "192.0.2.10")).hex(), None, None, None],
+                                                    "printed": ""}).encode(), "www.example.com", "hostname"),
+        ),
     ]
 
 
@@ -1866,11 +1874,11 @@ def test_check_facts_accepts_what_each_osint_parser_returns_on_its_fixture():
         parsers.check_facts(name, parsed)
         # The result is plain JSON, so what JSON gives back passes too.
         parsers.check_facts(name, json.loads(json.dumps(parsed)))
-    # Written from the code: 91 fact keys over 12 fact kinds, and 34 count keys.
+    # Written from the code: 99 fact keys over 13 fact kinds, and 37 count keys.
     declared = [parsers.REGISTRY[name] for name in OSINT_NAMES]
-    assert sum(len(keys) for e in declared for keys in e.facts.values()) == 91
-    assert sum(len(e.facts) for e in declared) == 12
-    assert sum(len(e.counts) for e in declared) == 34
+    assert sum(len(keys) for e in declared for keys in e.facts.values()) == 99
+    assert sum(len(e.facts) for e in declared) == 13
+    assert sum(len(e.counts) for e in declared) == 37
     # A tool parser declares no facts, and check_facts refuses its name.
     assert all(
         not e.facts and not e.counts
