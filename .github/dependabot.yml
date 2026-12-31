@@ -79,6 +79,12 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+  # subfinder is built from source against this module file (containers/subfinder/Dockerfile).
+  - package-ecosystem: gomod
+    directory: /containers/subfinder
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
   # The in-image wrapper's module (sandbox/wrapper/README.md). It lists no requirement today, so this entry proposes
   # nothing until one is added, and check_repo.py fails a requirement there.
   - package-ecosystem: gomod
@@ -146,6 +152,7 @@ updates:
       - /containers/signin
       - /containers/smugglex
       - /containers/sqlmap
+      - /containers/subfinder
       - /containers/wcvs
       - /containers/zap
       - /containers/zap-active

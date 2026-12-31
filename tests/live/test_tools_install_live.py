@@ -72,13 +72,14 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("rea", "rea", "MIT", "https://github.com/morluto/rea"),
          ("ghidra", "ghidra", "Apache-2.0", "https://github.com/NationalSecurityAgency/ghidra"),
          ("re-identify", "re-identify", "Apache-2.0", "https://github.com/lief-project/LIEF"),
+         ("subfinder", "subfinder", "MIT", "https://github.com/projectdiscovery/subfinder"),
          ("smugglex", "smugglex", "MIT", "https://github.com/hahwul/smugglex"),
          ("web-cache-vulnerability-scanner", "wcvs", "Apache-2.0", "https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner"),
          ("invoke-atomic", "invoke-atomic", "MIT", "https://github.com/redcanaryco/invoke-atomicredteam"),
          # Knight's own recording relay, after the catalog's tools (17B's W1a): its source and licence are h11's.
          ("proxy", "proxy", "MIT", "https://github.com/python-hyper/h11"))
 # The tools this install verifies against a pinned signer, and the ones it takes exempt by name with no identity.
-VERIFIED, EXEMPT = ("nmap", "naabu", "nuclei", "web-cache-vulnerability-scanner"), ("zap", "playwright", "scrapling", "garak", "mcp-scan",
+VERIFIED, EXEMPT = ("nmap", "naabu", "nuclei", "subfinder", "web-cache-vulnerability-scanner"), ("zap", "playwright", "scrapling", "garak", "mcp-scan",
                                                                          "pyrit", "smugglex", "stealth", "proxy")
 # The screen's tools this install refuses in words, fetching and building nothing: nobody agreed to invoke-atomic, and the calls of
 # rea, ghidra and re-identify run on a Mac alone, so on this Linux runner each waits until it is asked for by name.

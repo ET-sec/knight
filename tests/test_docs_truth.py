@@ -759,6 +759,12 @@ def _safety_rate(data: dict, entry: dict) -> str:
         most = re.search(r"\nMAX_REQUESTS = ([0-9]+)", (ROOT / "containers/browser" / "browse.py").read_text(encoding="utf-8"))
         assert most, "containers/browser/browse.py no longer sets MAX_REQUESTS where this test reads it"
         return f"the call's share of {profile.DEFAULT_RATE} a second per target, at most {most.group(1)} requests in one job"
+    if "{osint.service}" in argv:
+        # A program of another maker goes at the pace of the service it asks (osint._door gives the proxy the row's interval).
+        rates = {name: "{requests} every {per_seconds}".format(**row["rate"]) for name, row in entry["osint"]["services"].items() if row["listed"] == "may" and row["key"] != "required"}
+        others = {rate for name, rate in rates.items() if name != "crtsh"}
+        assert len(others) == 1, others
+        return f"its service's own: {rates['crtsh']} seconds for crtsh, {others.pop()} for each other"
     if "{osint.interval_seconds}" in argv:
         rate = entry["osint"]["rate"]
         text = f"{rate['requests']} a second" if rate["per_seconds"] == 1 else f"{rate['requests']} every {rate['per_seconds']} seconds"

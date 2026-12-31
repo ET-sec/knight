@@ -6987,10 +6987,10 @@ def _names_evidence_folder(node: ast.AST) -> bool:
 # The folders that may hold Go: the in-image wrapper's module, the module file naabu's image builds from with Knight's three
 # additions to naabu's package beside it (knight.go), and the module
 # nuclei's image builds from, whose screen/ is Knight's template screen in Go. A folder
-# of GO_MODULE_ONLY holds a module file and no Go source: the one the Web Cache Vulnerability Scanner's image builds
-# from.
+# of GO_MODULE_ONLY holds a module file and no Go source: the ones the Web Cache Vulnerability Scanner's and
+# subfinder's images build from.
 GO_FOLDERS = (layout.place("wrapper"), layout.place("naabu"), layout.place("nuclei"))
-GO_MODULE_ONLY = (layout.place("wcvs"),)
+GO_MODULE_ONLY = (layout.place("wcvs"), layout.place("subfinder"))
 WRAPPER_GO_MOD = f"{GO_FOLDERS[0]}/go.mod"
 GO_MOD_DIRECTIVE = re.compile(r"^\s*(require|toolchain)\b")
 # Go's lexical tokens as far as the import check needs them: comments, the three string forms, rune literals,

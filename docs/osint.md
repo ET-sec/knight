@@ -1,6 +1,6 @@
 # OSINT lane: organization-level open source intelligence
 
-**What runs is on [tools/osint.md](tools/osint.md) and in [section 12](#12-slice-1-as-built):** five sources, `crtsh`, `rdap`, `mail_posture`, `censys` and `shodan`, the last two with a key of your own. The rest of this page holds the rules for the lane and the sources that were looked at. A source it names beside those five is not built, and the gate refuses it.
+**What runs is on [tools/osint.md](tools/osint.md) and in [section 12](#12-slice-1-as-built):** five sources, `crtsh`, `rdap`, `mail_posture`, `censys` and `shodan`, the last two with a key of your own. The rest of this page holds the rules for the lane and the sources that were looked at. A sixth tool, `subfinder`, is a program of another maker that asks one outside service a call, of those the signed scope lists. A source this page names beside those is not built, and the gate refuses it.
 
 ## 1. What this lane is for
 
@@ -110,10 +110,10 @@ A program of another maker, such as a subdomain finder, can ask dozens of outsid
 
 - **Knight starts the program beside its egress proxy,** the one way out of the program's container. The proxy lets out the questions the catalog lists, letter for letter and about the one subject, at the pace of the service's row, and refuses every other.
 - **The audit chain holds each question that went out,** read from the proxy's report and never from what the program printed: `source` is the service that was asked and `program` the one that asked. A page after the first is told by its number, since the word in it was the service's.
-- **A list that was cut short never reads as a whole one.** After a 403, a 429 or any answer but 200, a refused question, a reply that broke off, a warning of the program's own, a line that is no name or more names than Knight keeps, the lookup fails and says why. The names read before that are kept, and `knight osint list` says that the list was not read whole. An answer that holds something and in which no name was read fails too, since some services refuse in a sentence; only an empty one means a domain with no names.
+- **A list Knight can see to be cut short never reads as a whole one.** After a 403, a 429 or any answer but 200, a refused question, a reply that broke off, an error the program counts at the service or no count at all, a line that is no name or more names than Knight keeps, the lookup fails and says why. The names read before that are kept, and `knight osint list` says that the list was not read whole. An answer that holds something and in which no name was read fails too, since some services refuse in a sentence; only an empty one means a domain with no names. What a service leaves out by a limit of its own, with a 200 and no word of it, nobody can see.
 - **The lock, the pace and the stop go by the service's name,** so a program and one of Knight's own lookups never ask one service side by side, and a service that stopped the one is stopped for the other.
 
-No program runs in this version. The road above is built and tried on recorded answers alone: the program's image, its profile and a run against a stand-in service come next. A service that answers only with a key is refused, since a program is handed none yet, and the report does not say yet that a list was cut short.
+One program runs in this version, `subfinder` ([tools/osint.md](tools/osint.md#subfinder)). A service that answers only with a key is refused, since a program is handed none yet, and the report does not say yet that a list was cut short.
 
 ### Gate
 
@@ -152,7 +152,7 @@ Each request is an audit entry with the fields in hard line 6. After redaction (
 | `gitleaks` | third_party | `profiles/osint/gitleaks.public.yaml` | Clones public repositories of a `code_org`; reports secret type, path, commit and value hash |
 | `cloud_ranges` | in_house | `profiles/osint/cloud_ranges.yaml` | Offline lookup against bundled files |
 | `mail_posture` | in_house | `profiles/osint/mail_posture.yaml` | SPF, DMARC, DKIM (only the selectors the scope lists) and the MTA-STS TXT record through the first owner's-proof resolver the catalog lists |
-| `subfinder` | third_party | `profiles/osint/subfinder.keyless.yaml`, `subfinder.with_keys.yaml` | In the `osint` lane, `proposed`: its services and the list of who may hear the name stand, and no profile runs it yet |
+| `subfinder` | third_party | `profiles/osint/subfinder.yaml` | One listed service a call, asked with no key, behind the egress proxy ([who may learn the client's name](#who-may-learn-the-clients-name)) |
 | `amass` | third_party | `profiles/osint/amass.passive.yaml` | Passive mode only |
 | `shodan` | in_house | `profiles/osint/shodan.yaml` | One IPv4 address's host record, with the operator's own key, which the call's broker adds as the query parameter `key` (built, [decision 0043](decisions/0043-credential-broker.md)) |
 | `censys` | in_house | `profiles/osint/censys.yaml` | One address's host record, with the operator's own key, which the call's broker adds (built, [decision 0043](decisions/0043-credential-broker.md)) |
