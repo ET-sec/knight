@@ -11,7 +11,7 @@ license = "Apache-2.0 AND MPL-2.0"
 requires-python = ">=3.11"
 dependencies = [
     # Below the next major version, the one the lock is tested with: 51 deprecates DSA, which dnspython loads, and warns at every command.
-    "cryptography>=44,<51",
+    "cryptography>=44,<52",
     "defusedxml>=0.7.1",
     "dnspython>=2.9",
     "pyyaml>=6.0.2",
@@ -23,7 +23,7 @@ passkey = ["fido2>=2.2.0"]
 # The linters are pinned: CI runs the versions the lock holds, and a new release can add findings.
 # jsonschema checks the SARIF export against the vendored official schema in tests/fixtures/sarif/.
 # h11 is the Hypertext Transfer Protocol (HTTP) 1.1 reader of proxy/relay.py, which tests/test_proxy.py loads.
-dev = ["pytest>=8", "fido2>=2.2.0", "h11==0.16.0", "ruff==0.17.8", "mypy==2.5.0", "types-PyYAML==6.0.12.20261220", "hypothesis==6.177.1", "pytest-xdist==3.9.0", "markdown-it-py>=3", "jsonschema==4.26.0"]
+dev = ["pytest>=8", "fido2>=2.2.0", "h11==0.16.0", "ruff==0.17.8", "mypy==2.5.0", "types-PyYAML==6.0.12.20261223", "hypothesis==6.178.0", "pytest-xdist==3.9.0", "markdown-it-py>=3", "jsonschema==4.26.0"]
 
 [project.scripts]
 knight = "knight.cli:main"
