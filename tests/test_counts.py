@@ -140,7 +140,55 @@ def test_a_counter_that_fails_in_its_sandbox_leaves_no_count_and_one_that_breaks
 
 
 def test_a_tool_with_no_counter_leaves_no_key():
-    assert counting().counted("naabu_json_v1", b"", profile.load("scout", "naabu"), {"port_profile": "top100"}) == {}
+    assert counting().counted("replay_v1", b"", profile.load("scout", "naabu"), {"port_profile": "top100"}) == {}
+
+
+def swept(*lines, mode="top100", **inputs):
+    """What the record keeps of naabu's count, for `lines` of (port, state) as naabu prints them."""
+    prof = profile.load("scout", "naabu")
+    data = "".join(json.dumps({"ip": "192.0.2.10", "port": number, "protocol": "tcp", "tls": False, **({"state": state} if state else {})}) + "\n" for number, state in lines)
+    return counting().counted("naabu_json_v1", data.encode(), prof, prof.values({"port_profile": mode, **inputs}))
+
+
+def test_a_dead_host_and_one_with_every_port_closed_are_told_apart():
+    # Failed before: naabu had no counter, and both left the same empty record.
+    assert swept() == {"requests": {"asked": 100, "unanswered": 100}}
+    assert swept(*((n, "closed") for n in range(1, 101))) == {"requests": {"asked": 100, "unanswered": 0}}
+    # An open port is an answer as a closed one is, and a port that was both counts once.
+    assert swept((80, None), (22, "closed"), (80, "closed")) == {"requests": {"asked": 100, "unanswered": 98}}
+
+
+def test_the_real_sweep_of_the_shop_was_answered_in_full():
+    prof = profile.load("scout", "naabu")
+    data = (ROOT / "tests" / "fixtures" / "naabu" / "port-state.jsonl").read_bytes()
+    assert counting().counted("naabu_json_v1", data, prof, prof.values({"port_profile": "top100"})) == {"requests": {"asked": 100, "unanswered": 0}}
+
+
+@pytest.mark.parametrize("mode, inputs, asked", [
+    ("top100", {}, 100), ("top1000", {}, 1000), ("all", {}, 65535), ("listed", {"ports": [22, 80, 443]}, 3),
+    ("all", {"exclude_ports": [9100, 502]}, 65533), ("listed", {"ports": [22, 80, 443], "exclude_ports": [22, 9100]}, 2),
+    # naabu numbers the ports from 0 and gives part k of N each one whose number leaves k - 1 (shard.go inShard).
+    ("all", {"slice": "1/4"}, 16384), ("all", {"slice": "3/4"}, 16384), ("all", {"slice": "4/4"}, 16383), ("top100", {"slice": "8/8"}, 12),
+    ("top100", {"slice": "4/8"}, 13), ("listed", {"ports": [22, 80, 443], "slice": "4/4"}, 0), ("all", {"slice": "2/2", "exclude_ports": [9100, 502]}, 32766),
+])
+def test_a_sweep_counts_the_ports_its_call_named(mode, inputs, asked):
+    assert swept(mode=mode, **inputs) == {"requests": {"asked": asked, "unanswered": asked}}
+
+
+@pytest.mark.parametrize("total", [2, 4, 8])
+def test_the_parts_of_a_sweep_add_up_to_the_whole(total):
+    parts = [swept(mode="top1000", slice=f"{k}/{total}")["requests"]["asked"] for k in range(1, total + 1)]
+    assert sum(parts) == 1000
+
+
+def test_a_sweep_whose_count_nobody_can_say_leaves_none():
+    # naabu takes the ports left out of its own short lists away, and Knight holds no copy of those lists: no key, as before it counted.
+    assert swept(mode="top100", exclude_ports=[22]) == {} and swept(mode="top1000", exclude_ports=[22], slice="1/2") == {}
+    # More answers than ports asked for, and a second address, are no count of this call's.
+    assert swept((22, "closed"), (80, "closed"), mode="listed", ports=[22]) == {"requests": None}
+    prof = profile.load("scout", "naabu")
+    two = b'{"ip":"192.0.2.10","port":22,"state":"closed"}\n{"ip":"192.0.2.11","port":80,"state":"closed"}\n'
+    assert counting().counted("naabu_json_v1", two, prof, prof.values({"port_profile": "top100"})) == {"requests": None}
 
 
 def test_scout_md_says_what_nmaps_count_can_and_cannot_tell():
@@ -150,7 +198,9 @@ def test_scout_md_says_what_nmaps_count_can_and_cannot_tell():
                  "a firewall that drops packets and a target that stopped answering look the same", "`extraports`",
                  "a firewall that rejects looks the same as a closed port"):
         assert said in nmap_part, said
-    assert "naabu cannot tell a quiet port from a closed one" in flat.split("### naabu", 1)[1].split("### Built images", 1)[0]
+    naabu_part = flat.split("### naabu", 1)[1].split("### Built images", 1)[0]
+    for said in ("naabu prints each port that refused as well (`-port-state`)", "the record counts them and names none", "ports left out of `top100` or `top1000`"):
+        assert said in naabu_part, said
 
 
 def test_no_profile_can_name_a_counter_and_the_sandbox_can():
@@ -425,7 +475,7 @@ def test_limitations_says_what_a_count_and_a_gateways_page_cannot_show():
 # section 7 names it so (docs/engineering/known-gaps.md). By profile, so a new profile of a tool listed here is refused as a new tool is. A
 # profile leaves this set when it gets a counter, and none joins it without a reason in docs/engineering/known-gaps.md.
 UNCOUNTED = {("mcp", "mcp-fuzz", name) for name in ("audience", "authorization", "definitions", "origin", "protocol")} | {
-    ("scout", "naabu", None), ("web", "playwright", "browse"), ("web", "playwright", "workflow"), ("web", "playwright", "variant"), ("web", "smugglex", "scan")}
+    ("web", "playwright", "browse"), ("web", "playwright", "workflow"), ("web", "playwright", "variant"), ("web", "smugglex", "scan")}
 # The profiles whose own records hold the count beside the key (asked.held).
 IN_ITS_RECORDS = {("web", "web-cache-vulnerability-scanner", "scan"), ("web", "stealth", "crawl"), ("infra", "nuclei", "detect"), ("infra", "nuclei", "default-logins"),
                  ("infra", "nuclei", "file-read"), ("infra", "nuclei", "kev-verify"), ("infra", "nuclei", "services")}

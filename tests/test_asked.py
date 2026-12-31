@@ -221,6 +221,18 @@ def test_nmap_is_owed_until_it_swept_the_address_naabu_swept():
     assert asked().nmap_owed(both, [*both, (NMAP, four)]) is True
 
 
+def test_nmap_is_not_owed_for_a_sweep_whose_own_count_tells_closed_from_silent():
+    # Failed before: a sweep that said how many ports refused still sent the tester to nmap to learn it.
+    naabu = {**NMAP, "tool": "naabu"}
+    for left in (0, 40, 100):
+        told = body(address="192.0.2.5", assets=[], requests={"asked": 100, "unanswered": left})
+        assert asked().nmap_owed([(naabu, told)], [(naabu, told)]) is False
+    # One with no count, or with one nobody can read, still is, and so is the pair of them.
+    old, broken = body(address="192.0.2.5", assets=[]), body(address="192.0.2.5", assets=[], requests=None)
+    assert asked().nmap_owed([(naabu, old)], [(naabu, old)]) is True and asked().nmap_owed([(naabu, broken)], [(naabu, broken)]) is True
+    assert asked().nmap_owed([(naabu, told), (naabu, old)], [(naabu, told), (naabu, old)]) is True
+
+
 def test_every_table_names_only_what_the_catalog_and_the_profiles_hold():
     # A tool or a profile that is renamed falls out of its table and reads as not known, so the table must follow it.
     from knight import profile, tools

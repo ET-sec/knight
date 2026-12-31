@@ -107,6 +107,26 @@ def test_a_plan_entry_whose_silent_targets_cannot_be_read_proves_nothing(value):
     assert campaign.rules_exhausted(chain) is None
 
 
+def test_a_target_swept_in_part_gives_exhausted_with_gaps_and_counts_once():
+    # Failed before: the pass read as plain exhausted, with most of the target's ports never tried.
+    chain = loop_of()
+    one, two = planned_turn(chain, 1, "web-1"), planned_turn(chain, 2, "web-2")
+    one["data"]["part_swept"] = ["a.lab.test"]
+    assert campaign.rules_exhausted(chain) == campaign.Goal("exhausted_with_gaps", (one["seq"], two["seq"]), 1)
+    # One target named by both plans, or silent to one of them, is one gap.
+    two["data"]["part_swept"], two["data"]["silent"] = ["a.lab.test", "b.lab.test"], ["b.lab.test"]
+    assert campaign.rules_exhausted(chain).gaps == 2
+    one["data"]["part_swept"], two["data"]["part_swept"], two["data"]["silent"] = [], [], []
+    assert campaign.rules_exhausted(chain) == campaign.Goal("rules_exhausted", (one["seq"], two["seq"]), 0)
+
+
+@pytest.mark.parametrize("value", [None, "a.lab.test", 0, {}, [7], [None], ["a.lab.test", {}]])
+def test_a_plan_entry_whose_targets_swept_in_part_cannot_be_read_proves_nothing(value):
+    chain = loop_of(["web-1"])
+    planned_turn(chain, 1, "web-1")["data"]["part_swept"] = value
+    assert campaign.rules_exhausted(chain) is None
+
+
 def test_a_port_no_rule_took_gives_exhausted_with_gaps_and_counts_once():
     # Failed before: no rule plans more for the port, and the pass read as plain exhausted.
     chain = loop_of()
@@ -888,6 +908,40 @@ def test_an_open_port_no_rule_took_is_never_closed_as_all_rules_done(home, tmp_p
     crawled(run_id="byhand")
     entry, shown = planned()
     assert "passed_over" not in entry["data"] and line not in shown
+    assert _loop_over(entry) == campaign.Goal(campaign.EXHAUSTED, (2,), 0)
+
+
+@needs_opa
+@pytest.mark.parametrize("part", [{"slice": "1/4"}, {"exclude_ports": [443, 8080]}], ids=["one slice", "ports left out"])
+def test_a_host_that_answered_and_was_swept_in_part_is_never_closed_as_all_rules_done(home, tmp_path, capsys, part):  # noqa: F811
+    # Failed before. Port 80 answers and is crawled, and the rest of the thousand ports were never all tried.
+    from test_plan import TARGET, crawled, listed, signed, sweep
+    from test_plan_web import nmap, service
+
+    from knight import decision, scope
+
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    path = signed(tmp_path, (private, public))
+    sweep("top1000", ports=(80,), **part)
+    listed([80], output=nmap(service(80)))
+    crawled(port=80)
+
+    def planned() -> tuple[dict, list[str]]:
+        assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(public)]) == campaign.PLAN_EMPTY
+        return [e for e in audit.read("lab-001") if e["kind"] == campaign.PLAN][-1], capsys.readouterr().out.splitlines()
+
+    entry, shown = planned()
+    assert (entry["data"]["candidates"], entry["data"]["skipped"]) == ([], [])
+    assert _loop_over(entry) == campaign.Goal(campaign.GAPS, (2,), 1)
+    assert entry["data"]["part_swept"] == [TARGET] and "silent" not in entry["data"]
+    line = f"  swept in part: {TARGET}: {decision.PART_SWEPT_WORDS}"
+    assert line in shown
+    assert cli.main(["audit", "decisions", "lab-001"]) == 0 and line in capsys.readouterr().out.splitlines()
+    # A person sweeps the whole width by hand, and the gap is gone.
+    sweep("top1000", ports=(80,), run_id="byhand")
+    entry, shown = planned()
+    assert "part_swept" not in entry["data"] and line not in shown
     assert _loop_over(entry) == campaign.Goal(campaign.EXHAUSTED, (2,), 0)
 
 

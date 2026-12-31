@@ -93,9 +93,9 @@ def scan(port_profile: str | None = "top100", target: str = TARGET, output: byte
     run.write_record(result, {})
 
 
-def sweep(port_profile: str = "top100", ports=(3000,), target: str = TARGET, run_id: str = "r1", address: str = "172.18.0.2") -> None:
+def sweep(port_profile: str = "top100", ports=(3000,), target: str = TARGET, run_id: str = "r1", address: str = "172.18.0.2", **inputs) -> None:
     """Record a finished naabu sweep that found these open ports."""
-    call = {"engagement": "lab-001", "run_id": run_id, "lane": "scout", "tool": "naabu", "target": target, "inputs": {"port_profile": port_profile}, "resolved_address": address}
+    call = {"engagement": "lab-001", "run_id": run_id, "lane": "scout", "tool": "naabu", "target": target, "inputs": {"port_profile": port_profile, **inputs}, "resolved_address": address}
     data = "".join(json.dumps({"ip": address, "port": p, "protocol": "tcp"}) + "\n" for p in ports).encode()
     sealed.key("lab-001")
     result = run.Result(status="done", call=call)

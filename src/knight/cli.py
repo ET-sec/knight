@@ -3229,6 +3229,8 @@ def _audit_decisions(args: argparse.Namespace) -> int:
             print(f"  skipped {t(s.get('entry'))}: {t(s.get('why'))}")
         for target in d.get("silent") or []:
             print(f"  nothing open on {t(target)}: {decision.SILENT_WORDS}")
+        for target in d.get("part_swept") or []:
+            print(f"  swept in part: {t(target)}: {decision.PART_SWEPT_WORDS}")
         for row in d.get("passed_over") or []:
             print(_passed_over_line(row))
         if d.get("needs_signature"):
@@ -5001,6 +5003,8 @@ def _plan(args: argparse.Namespace) -> int:
             print(f"  skipped {t(s['entry'])}: {t(s['why'])}")
         for target in decision.silent_targets(doc["recorded"]):
             print(f"  nothing open on {t(target)}: {decision.SILENT_WORDS}")
+        for target in decision.part_swept(doc["recorded"]):
+            print(f"  swept in part: {t(target)}: {decision.PART_SWEPT_WORDS}")
         for row in decision.passed_over(doc["recorded"]):
             print(_passed_over_line(row))
         for line in advisor.lines(doc["recorded"].get("advisor")):

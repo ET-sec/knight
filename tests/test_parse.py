@@ -522,15 +522,26 @@ def test_naabu_lines_become_open_tcp_ports_once_each():
         (naabu('{"ip":"a","port":true}'), "no valid port"),
         (naabu('{"ip":"a","port":"80"}'), "no valid port"),
         (naabu('{"ip":"a","port":80,"protocol":"icmp"}'), "no valid port"),
-        # naabu 2.8.0 with -port-state prints the ports it found shut too; each was once recorded as open.
-        (naabu('{"ip":"a","port":80,"protocol":"tcp","state":"closed"}'), "names a port that is not open"),
-        (naabu('{"ip":"a","port":80,"protocol":"tcp","state":"filtered"}'), "names a port that is not open"),
-        (naabu('{"ip":"a","port":80,"protocol":"tcp","state":null}'), "names a port that is not open"),
+        # The one other state it prints is closed, of a tcp port.
+        (naabu('{"ip":"a","port":80,"protocol":"tcp","state":"filtered"}'), "names a port that is neither open nor closed"),
+        (naabu('{"ip":"a","port":80,"protocol":"tcp","state":null}'), "names a port that is neither open nor closed"),
+        (naabu('{"ip":"a","port":80,"protocol":"udp","state":"closed"}'), "names a port that is neither open nor closed"),
+        (naabu('{"ip":"a","port":0,"protocol":"tcp","state":"closed"}'), "no valid port"),
     ],
 )
 def test_naabu_output_it_cannot_trust_is_refused(data, message):
     with pytest.raises(parse.ParseError, match=message):
         parse.parse("naabu_json_v1", data)
+
+
+def test_a_port_naabu_found_closed_is_never_an_asset():
+    # naabu 2.8.0 prints each port that refused as a line of its own (-port-state). Failed before: the whole output was refused.
+    shut = '{"ip":"172.18.0.2","timestamp":"2026-12-30T17:40:00.1Z","port":%d,"protocol":"tcp","tls":false,"state":"closed"}'
+    assert parse.parse("naabu_json_v1", naabu(shut % 22, shut % 80)) == []
+    said = parse.parse("naabu_json_v1", naabu('{"ip":"172.18.0.2","port":3000,"protocol":"tcp"}', shut % 22, shut % 3000))
+    # One pass got through to 3000 and another was refused: it is open, whichever line came first.
+    assert [(r["port"], r["state"]) for r in said] == [(3000, "open")]
+    assert parse.parse("naabu_json_v1", naabu(shut % 3000, '{"ip":"172.18.0.2","port":3000,"protocol":"tcp"}')) == said
 
 
 def test_naabu_output_over_the_caps_is_refused(monkeypatch):
@@ -541,6 +552,17 @@ def test_naabu_output_over_the_caps_is_refused(monkeypatch):
     monkeypatch.setattr(parse, "MAX_PORTS", 2)
     with pytest.raises(parse.ParseError, match="more ports than one host has"):
         parse.parse("naabu_json_v1", naabu(*('{"ip":"a","port":%d}' % n for n in (1, 2, 3))))
+    # Closed ones count toward it too.
+    with pytest.raises(parse.ParseError, match="more ports than one host has"):
+        parse.parse("naabu_json_v1", naabu(*('{"ip":"a","port":%d,"state":"closed"}' % n for n in (1, 2, 3))))
+
+
+def test_real_naabu_output_that_names_its_closed_ports_parses_to_the_one_open_port():
+    # naabu 2.8.0's own output of a top100 sweep of Juice Shop's image with -port-state, its address changed. An open port's line names
+    # no state, and each of the other 99 ports refused.
+    data = (Path(__file__).parent / "fixtures" / "naabu" / "port-state.jsonl").read_bytes()
+    assert data.count(b"\n") == 100 and data.count(b'"state":"closed"') == 99
+    assert parse.parse("naabu_json_v1", data) == [{"address": "192.0.2.10", "port": 3000, "protocol": "tcp", "state": "open", "basis": {"state": "observed"}}]
 
 
 def test_real_naabu_output_parses_to_one_open_port():

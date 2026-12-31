@@ -447,11 +447,12 @@ def job(data: dict[str, Any], body: dict[str, Any]) -> tuple[str, ...]:
 
 def nmap_owed(group: list[tuple[dict[str, Any], dict[str, Any]]], calls: list[tuple[dict[str, Any], dict[str, Any]]]) -> bool:
     """Whether naabu's finished calls on one place, `group`, found no port and one of the addresses they swept had no sweep
-    of nmap's own finish on it, among all finished `calls`. naabu cannot tell a quiet port from a closed
-    one, nmap can, and the planner sends nmap only to ports a sweep found, so on a silent target nobody asks unless the
-    tester does. A scan of listed ports is no sweep, and one of a target's IPv4 address says nothing of its IPv6 one."""
-    if not group or any((data.get("lane"), data.get("tool")) != ("scout", "naabu") or body.get("assets") for data, body in group):
+    of nmap's own finish on it, among all finished `calls`. A sweep with a count of its own says how many ports refused and how many stayed
+    silent, so nmap is owed only for one without: an older record, or one whose count nobody can say. The planner sends nmap only to ports a
+    sweep found, so on a silent target nobody asks unless the tester does. A scan of listed ports is no sweep, and one of a target's IPv4 address says nothing of its IPv6 one."""
+    if any((data.get("lane"), data.get("tool")) != ("scout", "naabu") or body.get("assets") for data, body in group):
         return False
+    group = [(data, body) for data, body in group if held(body)[1] is None]
     swept = {(data.get("target"), (body.get("call") or {}).get("resolved_address")) for data, body in calls
              if (data.get("lane"), data.get("tool")) == ("scout", "nmap")
              and ((body.get("call") or {}).get("inputs") or {}).get("port_profile") != "listed"}

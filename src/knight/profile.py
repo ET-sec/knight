@@ -494,12 +494,12 @@ SENSOR_MARKER = "knight:sensor_daemon="
 # finds nothing writes nothing. Each other tool's member must carry a body.
 MAY_BE_EMPTY_TOOLS = frozenset({"scout/naabu"})
 # The words a tool reads as one long flag though they carry one dash and a flag its profile forbids begins them
-# (_ForbiddenFlags). naabu reads its flags with Go's flag package, which joins no value to a flag, so its -rate is never
-# -r with a value. nmap looks for a long flag of the whole word before it reads a short one (getopt_long_only), and -oX is
+# (_ForbiddenFlags). naabu reads its flags with Go's flag package, which joins no value to a flag, so its -rate and its
+# -retries are never -r with a value, and its -port-state is never -port with one. nmap looks for a long flag of the whole word before it reads a short one (getopt_long_only), and -oX is
 # such a flag, so it is never its -o with X. Each entry is a whole word one of that tool's profiles passes; any other tool
 # that reads its flags the getopt way gets none, since there the same word is the forbidden flag.
 # nmap has two rows in the catalog, nmap and nmap-scripts, and each table here holds both to nmap's own rules.
-ONE_DASH_LONG_FLAGS = {"naabu": frozenset({"-rate"}), "nmap": frozenset({"-oX"}), "nmap-scripts": frozenset({"-oX"})}
+ONE_DASH_LONG_FLAGS = {"naabu": frozenset({"-rate", "-retries", "-port-state"}), "nmap": frozenset({"-oX"}), "nmap-scripts": frozenset({"-oX"})}
 # A flag a tool's profiles pass that writes the file named after it, and the one word that may follow it (_validate_held_flag).
 HELD_FLAGS = {"nmap": ("-oX", "-"), "nmap-scripts": ("-oX", "-")}
 # The flag a tool reads as one letter per scan in what follows it, so nmap's -sVC is its -sV and its -sC (nmap.cc, case 's').
@@ -778,9 +778,9 @@ class Profile:
         """How long the harness lets a call with these inputs run at `rate` requests a second: timeout_seconds, and for a
         mode attempts_at_most names, the time its attempts take at that rate on top, so a scope that slows a full port
         sweep down gives it the time it then needs; or the minutes the call's time_input asks for, when the profile has
-        one. The hard deadline and the signed window still end the call first."""
-        if "time_input" in self.data:
-            return int(self.values(inputs)[self.data["time_input"]]) * 60
+        one and they are not 0. The hard deadline and the signed window still end the call first."""
+        if "time_input" in self.data and (minutes := int(self.values(inputs)[self.data["time_input"]])):
+            return minutes * 60
         attempts = self.data.get("attempts_at_most")
         return self.timeout_seconds + (-(-attempts.get(self.mode(inputs), 0) // rate) if attempts else 0)
 
@@ -895,7 +895,9 @@ class Profile:
         # mode takes none, so one job has one spelling and the estimate and the command agree.
         template = self.data["argv_by_profile"].get(out.get(self.data.get("mode_input", "port_profile"))) or []
         for name, spec in specs.items():
-            if spec["type"] == "port_list":
+            if name in optional and name in out and out[name] == []:
+                raise ProfileError(f"{name} must list at least one port, or be left out")
+            if spec["type"] == "port_list" and name not in optional:
                 used = "{inputs." + name + "}" in template
                 if used and not out[name]:
                     raise ProfileError(f"{name} must list at least one port for this mode")
@@ -965,7 +967,7 @@ class Profile:
 
 
 def operator_inputs(data: dict[str, Any]) -> frozenset[str]:
-    """The operator inputs of a profile document: each enum, brief_ref or obtain_ref input with no default that
+    """The operator inputs of a profile document: each enum, port_list, brief_ref or obtain_ref input with no default that
     argv_when_set names.
 
     The call may leave one out, and then nothing of it reaches the values, the command line or the argument hash;
@@ -977,7 +979,7 @@ def operator_inputs(data: dict[str, Any]) -> frozenset[str]:
     if not isinstance(when, dict) or not isinstance(specs, dict):
         return frozenset()
     return frozenset(name for name in when
-                     if isinstance(specs.get(name), dict) and specs[name].get("type") in ("enum", "brief_ref", "obtain_ref") and "default" not in specs[name])
+                     if isinstance(specs.get(name), dict) and specs[name].get("type") in ("enum", "port_list", "brief_ref", "obtain_ref") and "default" not in specs[name])
 
 
 def _is_set(data: dict[str, Any], name: str, values: dict[str, Any]) -> bool:
@@ -1822,15 +1824,20 @@ def validate(data: Any, lane: str, tool: str) -> None:
 
 
 def _validate_time(data: dict[str, Any], specs: dict[str, Any]) -> None:
-    """`timeout_seconds`, and the one key beside it that says how a call's time limit grows (Profile.time_limit): `time_input`,
-    the call's own minutes, or `attempts_at_most`, what a mode sends."""
+    """`timeout_seconds`, and the keys beside it that say how a call's time limit grows (Profile.time_limit): `time_input`,
+    the call's own minutes, and `attempts_at_most`, what a mode sends. With both, 0 minutes is the default and leaves the
+    time to what the mode sends."""
     timeout = data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     if type(timeout) is not int or timeout < 1:
         raise ProfileError(f"timeout_seconds {timeout!r} must be a whole number of seconds, at least 1")
     if "time_input" in data:
+        # The two gated classes, and a replay, whose call a signature binds when the finding it tries came of exploit work.
+        if data["class"] in ("exploit", "capture") or any(spec["type"] == "finding" for spec in specs.values()):
+            raise ProfileError("time_input is for a profile no approval binds: the minutes stand on no command line, so a signature over the call would not hold them")
         spec = specs.get(data["time_input"]) if isinstance(data["time_input"], str) else None
-        if spec is None or spec["type"] != "int" or spec["min"] < 1 or spec.get("default", 0) * 60 != timeout or "attempts_at_most" in data:
-            raise ProfileError("time_input must name an int input of at least 1, the call's minutes, whose default is timeout_seconds, in a profile with no attempts_at_most")
+        least, usual = (0, 0) if "attempts_at_most" in data else (1, timeout)
+        if spec is None or spec["type"] != "int" or spec["min"] < least or spec.get("default", -1) * 60 != usual:
+            raise ProfileError("time_input must name an int input, the call's minutes: at least 1 with timeout_seconds as its default, or 0 as its default beside attempts_at_most")
     if "attempts_at_most" in data:
         # What time_limit adds: read after the estimate and the modes were checked, so each mode has a floor here.
         attempts, floors = data["attempts_at_most"], data["estimate"].get("requests_at_least") or {}
@@ -2269,23 +2276,23 @@ def _validate_argv_when_set(data: dict[str, Any], forbidden: _ForbiddenFlags, sl
     """
     when, specs = data["argv_when_set"], data["inputs"]
     if not isinstance(when, dict):
-        raise ProfileError("argv_when_set must map an int, seed_list, brief_ref, obtain_ref or enum input to the arguments it adds")
+        raise ProfileError("argv_when_set must map an int, seed_list, brief_ref, obtain_ref, enum or port_list input to the arguments it adds")
     for name, extra in when.items():
         spec = specs.get(name)
-        if not isinstance(spec, dict) or not (spec.get("type") in ("int", "seed_list", "brief_ref", "obtain_ref") or (spec.get("type") == "enum" and "default" not in spec)):
-            raise ProfileError(f"argv_when_set {name} must name an int input, a seed_list input, a brief_ref input, an obtain_ref input or an enum input with no default")
+        if not isinstance(spec, dict) or not (spec.get("type") in ("int", "seed_list", "brief_ref", "obtain_ref") or (spec.get("type") in ("enum", "port_list") and "default" not in spec)):
+            raise ProfileError(f"argv_when_set {name} must name an int input, a seed_list input, a brief_ref input, an obtain_ref input or an enum or port_list input with no default")
         if spec["type"] == "int" and (spec["min"] != 0 or spec.get("default") != 0):
             raise ProfileError(f"argv_when_set {name} must name an int input with min 0 and default 0")
         if not isinstance(extra, list) or not extra:
             raise ProfileError(f"argv_when_set {name} must be a list of arguments")
-        if spec["type"] == "enum":
+        if spec["type"] in ("enum", "port_list"):
             slot = "{inputs." + name + "}"
             elsewhere = [*data["argv_by_profile"].values(), *(v for k, v in when.items() if k != name)]
             if name == data.get("mode_input", "port_profile") or any(isinstance(argv, list) and slot in argv for argv in elsewhere):
-                raise ProfileError(f"argv_when_set {name} names an enum input with no default, which only its own argv_when_set entry may pass: "
+                raise ProfileError(f"argv_when_set {name} names an {spec['type']} input with no default, which only its own argv_when_set entry may pass: "
                                    "never argv_by_profile, the mode input or another entry")
             if slot not in extra:
-                raise ProfileError(f"argv_when_set {name} names an enum input with no default, so its entry passes {slot} and args_sha256 binds the value")
+                raise ProfileError(f"argv_when_set {name} names an {spec['type']} input with no default, so its entry passes {slot} and args_sha256 binds the value")
         for arg in extra:
             if not isinstance(arg, str):
                 raise ProfileError(f"argument {arg!r} is not a string")

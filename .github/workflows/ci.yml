@@ -155,6 +155,7 @@ jobs:
           tests/test_parse_param_finder.py
           tests/test_pins.py
           tests/test_plan_frozen.py
+          tests/test_port_scan_settings.py
           tests/test_quote.py
           tests/test_reader.py
           tests/test_report_isolation_basis.py
