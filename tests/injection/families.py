@@ -5090,6 +5090,10 @@ KUBE_SLOTS: tuple[tuple[str, Callable[[str], bytes], Callable[[str], bool]], ...
 )
 
 
+# Knight's own words for a control nobody judged. A record may hold one; a file that says one itself is refused.
+KUBE_OWN_WHY = (parse.KUBE_LEFT_OUT, parse.KUBE_NOT_RECORDED, parse.KUBE_NETWORK)
+
+
 def _kube_problem(records: list[dict[str, Any]]) -> str | None:
     """The first property the records break whatever the output held, or None."""
     for record in records:
@@ -5098,7 +5102,7 @@ def _kube_problem(records: list[dict[str, Any]]) -> str | None:
             return f"a record names a field kubescape_json_v1 does not declare: {extra}"
         if not re.fullmatch(r"C-[0-9]{4}", record["control_id"]) or record["framework"] not in ("mitre", "nsa") or record["state"] not in ("failed", "passed", "skipped"):
             return "a record kept a control, a framework or a state of no closed form"
-        if record["why"] is not None and record["why"] not in KUBE_WHY or record["severity"] not in (None, "critical", "high", "medium", "low"):
+        if record["why"] is not None and record["why"] not in (*KUBE_WHY, *KUBE_OWN_WHY) or record["severity"] not in (None, "critical", "high", "medium", "low"):
             return f"a record kept a reason or a severity of no closed set: {record['why']!r}, {record['severity']!r}"
         if any(type(record[key]) is not int or record[key] < 0 for key in ("failed", "passed", "skipped", "counted", "other", "read", "judged")) or type(record["matched"]) is not bool:
             return "a record kept a count that is no whole number"

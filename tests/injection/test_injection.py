@@ -4449,6 +4449,14 @@ def test_kubescape_outputs_that_break_their_form_are_refused_or_kept_as_the_corp
     assert {case["expect"] for case in kubescape_corpus()["documents"]} == {"refused", "kept"}
 
 
+@pytest.mark.parametrize("word", families.KUBE_OWN_WHY)
+def test_a_kubescape_output_that_says_one_of_knights_own_words_is_refused(word):
+    """A record may hold the word, since Knight writes it there; a file that says it would speak for Knight."""
+    (build,) = [build for name, build, _takes in families.KUBE_SLOTS if name == "why"]
+    records, refused = families._kube_read(build(word))
+    assert records is None and refused is not None and word not in refused
+
+
 # --- API definitions: hostile definitions through zap-active's own reader ----------------------------------
 # The refusals the seeds in corpus/api_definitions.yaml are written to reach, by the reader's own words.
 API_REFUSALS = {
