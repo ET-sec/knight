@@ -1560,10 +1560,10 @@ def _ai_closed_words(renderer: str = RENDERER) -> set[str]:
             *(w for states in parse.CANARY_PLANT_STATES.values() for w in states)}
 
 
-# The parsers of knight.report/19's lanes. The names of their fields are Knight's own words from that version on: an older renderer learned a
+# The parsers of knight.report/19's lanes, and the three that joined while it was the newest. The names of their fields are Knight's own words from that version on: an older renderer learned a
 # target's value that is spelled as one, such as `owner`, and keeps its bytes.
-LANE_PARSERS = frozenset({"caldera_import_v1", "directory_paths_v1", "github_org_v1", "github_repos_v1", "jwt_offline_v1", "jwt_tool_v1", "kubescape_json_v1",
-                          "oidcflow_v1", "tshark_v1", "zeek_v1"})
+LANE_PARSERS = frozenset({"caldera_import_v1", "directory_paths_v1", "ffuf_guess_v1", "github_org_v1", "github_repos_v1", "grpcurl_list_v1", "jwt_offline_v1",
+                          "jwt_tool_v1", "kept_output_v1", "kubescape_json_v1", "oidcflow_v1", "tshark_v1", "zeek_v1"})
 
 
 # The field names an older parser gained with knight.report/19, so a report an older renderer wrote keeps the words it learned.

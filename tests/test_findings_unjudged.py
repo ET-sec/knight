@@ -347,6 +347,8 @@ def test_a_renderer_before_19_learns_the_words_of_the_later_lanes_and_19_does_no
     # `owner` rendered other bytes than its signed file.
     new, old = report._record_words([], [], report.RENDERER), report._record_words([], [], report.NO_LATER_LANES[-1])
     assert old < new and {"framework", "setting"} <= new - old
+    # So are the names ffuf's, grpcurl's and the kept output's parsers brought: a value spelled `certificate` is learned as before.
+    assert {"certificate", "messages", "methods", "reflection"} <= new - old
     # What a template says is Knight's own only where a finding names that template: the list holds plain words, and a host may bear one.
     named = [{"lane": "infra", "title": "x", "standards": {"template": "grafana-detect"}}]
     said = {"grafana-detect", "cwe-200"}
