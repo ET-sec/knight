@@ -7393,7 +7393,9 @@ def _execute(
             if ident.get("desktop") is not False:
                 extra["failure"] = "harness"
                 return refuse([NET_DESKTOP], failure.INFRA_FATAL, run_wide=True)
-            if network != lab.NETWORK and (refused_off_lab := marked_off_lab_refusal(extra, call, values, catalog_raw, family, target, egress_port, lambda: authorize.own_networks(daemons.Daemon(ident["name"], ident["host"])), verified_scope)):
+            # Only whether the refusal counts is asked here. knight-net's road goes out from the Mac, so the network its rootless
+            # daemon stands on (authorize.ROOTLESS_NETWORK) makes no address the operator's own: False leaves it out.
+            if network != lab.NETWORK and (refused_off_lab := marked_off_lab_refusal(extra, call, values, catalog_raw, family, target, egress_port, lambda: authorize.own_networks(daemons.Daemon(ident["name"], ident["host"]), False), verified_scope)):
                 return refuse([refused_off_lab], failure.POLICY)
             # One daemon serves one engagement, and a spent one none: asked before the rows, so a daemon this
             # engagement may not use is never read. A stamp that cannot be read refuses.
@@ -7472,8 +7474,9 @@ def _execute(
                 if carried:
                     return refuse([carried], failure.DECOY if decoy else failure.TARGET_CAUSED, stop_lane=decoy)
             try:
-                # Knight's own networks are read on the daemon this call runs on, as the screen of a name reads them.
-                refused_literal = literal_refusal(call["target"], target, lambda: authorize.own_networks(daemons.Daemon(ident["name"], ident["host"])), verified_scope)
+                # Knight's own networks are read on the daemon this call runs on, as the screen of a name reads them. A call through
+                # the net relay goes out from the Mac, so the network its rootless daemon stands on is not on its way.
+                refused_literal = literal_refusal(call["target"], target, lambda: authorize.own_networks(daemons.Daemon(ident["name"], ident["host"]), False if routes_off_lab(ident, network) else ident.get("rootless")), verified_scope)
             except Exception as exc:  # noqa: BLE001 - fail closed: without them an address inside the operator's network reads as public
                 # Docker and this machine failed to answer, which no target steers, so the run credential never counts it.
                 return refuse([f"cannot check {call['target']!r} against Knight's own networks: {exc}"], failure.INFRA_TRANSIENT)
@@ -7490,7 +7493,7 @@ def _execute(
                 # Every answer of a lookup every resolver answered meets the decoys and exclusions, picked or not.
                 # Knight's own networks are read on the daemon this call runs on, the one its identity named, and only
                 # when the screen asks for them.
-                refused_answer, decoy = authorize.screen(found, verified_scope, lambda: authorize.own_networks(daemons.Daemon(ident["name"], ident["host"])))
+                refused_answer, decoy = authorize.screen(found, verified_scope, lambda: authorize.own_networks(daemons.Daemon(ident["name"], ident["host"]), False if routes_off_lab(ident, network) else ident.get("rootless")))
             except Exception as exc:  # noqa: BLE001 - fail closed: the answers are the target's zone's, so anything they cause refuses
                 refused_answer, decoy = f"cannot screen the answers for {call['target']!r}: the screen raised {authorize.failed(exc)}", False
                 found.family_untested = False

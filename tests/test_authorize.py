@@ -8039,3 +8039,28 @@ def test_the_proof_check_walk_refuses_the_failed_redirect_reason_as_it_was() -> 
     assert {(where, text, why) for _, _, where, text, why in walk.refused} == {
         ("osint._execute", "parse.clean(first['location'] or 'nowhere')", "a value the walk cannot show is Knight's own, and not on the allow list"),
     }
+
+
+@pytest.mark.parametrize("address", ["10.0.2.2", "10.0.2.3", "10.0.2.100"])
+def test_the_inner_network_of_a_rootless_docker_is_no_target(monkeypatch, address):
+    # slirp4netns, the driver dockerd-rootless.sh takes when it is installed, puts the daemon on 10.0.2.0/24: its gateway, its
+    # name server and the daemon's own address stand there, and no client's host does, whatever the scope says.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(subnets=["172.18.0.0/16"], egress=["172.19.0.0/16"], rootless=True))
+    monkeypatch.setattr(authorize, "host_networks", lambda: [])
+    said = run.literal_refusal(address, address, own=lambda: authorize.own_networks(fake.daemon), scope={"targets": ["10.0.0.0/8"]})
+    assert said is not None
+    # The network stands there on a rootless daemon alone: on any other a client's host can hold the same address.
+    fake.rootless = False
+    assert run.literal_refusal(address, address, own=lambda: authorize.own_networks(fake.daemon), scope={"targets": ["10.0.0.0/8"]}) is None
+
+
+def test_a_name_that_resolves_into_a_rootless_daemons_inner_network_is_refused(monkeypatch):
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(subnets=["172.18.0.0/16"], egress=["172.19.0.0/16"], rootless=True))
+    monkeypatch.setattr(authorize, "host_networks", lambda: [])
+    why, stop = screened(lookup(named("10.0.2.2")), own=lambda: authorize.own_networks(fake.daemon), targets=(NAME, "10.0.0.0/8"))
+    assert why == (f"{NAME!r} resolves to 10.0.2.2, inside 10.0.2.0/24, a network of the Docker daemon the call runs on, whose gateway is the "
+                   "Docker host itself; Knight does not connect to it") and stop is False
+    # The caller's word on the daemon, which the run loop has from the identity it asked, costs no second docker info.
+    monkeypatch.setattr(fake, "identity", lambda: pytest.fail("the daemon was asked who it is again"))
+    assert authorize.ROOTLESS_NETWORK in [n.network for n in authorize.own_networks(fake.daemon, True)]
+    assert screened(lookup(named("10.0.2.2")), own=lambda: authorize.own_networks(fake.daemon, False), targets=(NAME, "10.0.0.0/8")) == (None, False)

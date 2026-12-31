@@ -9760,6 +9760,16 @@ def test_a_literal_on_another_network_of_the_calls_daemon_is_refused(home, docke
         authorize.own_networks(box.daemon)
 
 
+def test_a_literal_in_a_rootless_daemons_inner_network_is_refused_before_the_claim(home, docker, quiet_host, rootless_daemon, monkeypatch):
+    # The run loop hands its daemon's own word, rootless, to the read of Knight's own networks.
+    allow_every_call(monkeypatch)
+    result = run.execute(dict(SCAN, target="10.0.2.2"), off_lab_scope("10.0.0.0/8"), Path("unused.pub"), prover=World().prover())
+    assert result.status == "refused" and result.failure_class == "target_caused", result.reasons
+    assert result.reasons == ["'10.0.2.2' is inside 10.0.2.0/24, a network of the Docker daemon the call runs on, whose gateway is the Docker host itself; Knight does not connect to it"]
+    assert docker.calls == [] and docker.guard_events == []
+    assert "call_started" not in [e["kind"] for e in audit.read("lab-001")]
+
+
 @pytest.mark.parametrize("driver", ["macvlan", "ipvlan"])
 def test_a_macvlan_or_ipvlan_network_stays_the_clients_network(home, docker, quiet_host, monkeypatch, driver):
     # A macvlan or ipvlan network's subnet is the real network the machine is plugged into,
@@ -14790,6 +14800,23 @@ def test_an_off_lab_knight_net_call_runs_through_the_relay_and_the_turn(home, tm
     assert "relay" not in record
     assert record["isolation_basis"] == "confined_vm_runc" and "unstopped" not in record
     assert _calls()[-1].get("unstopped") is not True
+
+
+@needs_opa
+@pytest.mark.parametrize("target", ["10.0.2.15", NAME])
+def test_an_off_lab_knight_net_call_reaches_a_clients_host_in_the_range_of_its_rootless_daemon(
+        home, tmp_path, monkeypatch, quiet_host, listed_documentation_range, target):
+    # knight-net's daemon is rootless, on 10.0.2.0/24 inside its VM, but the call goes out from the Mac, so a client's host at
+    # such an address, given itself or as a name's answer, is no address of the daemon's network.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    net.rootless = True
+    _net_rows(monkeypatch)
+    seen = _route(monkeypatch, net)
+    net.answers["zap.baseline"] = lambda r: ZAP_JUICE_SHOP.read_bytes().replace(b"juice-shop.lab.test", target.encode())
+    sc = {**off_lab_scope("10.0.2.0/24"), "web_daemon": "knight-net"}
+    result = run.execute(dict(OFF_LAB_ZAP, target=target), sc, Path("unused.pub"), prover=world_of("10.0.2.15").prover())
+    assert result.status == "done", result.reasons
+    assert seen[0][:3] == ("open", "10.0.2.15", 3000)
 
 
 @needs_opa

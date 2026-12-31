@@ -296,6 +296,12 @@ TRIPWIRES = (("flagged_decoys", True, "which the scope flags as a decoy, lane st
 # Where this machine's read-only interface commands are looked for, and how long one may take.
 HOST_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 HOST_SECONDS = 10
+# Where RootlessKit, which dockerd-rootless.sh starts a rootless Docker daemon under, puts that daemon's network namespace
+# when no range is set by hand: the default of its slirp4netns, pasta and gvisor-tap-vsock drivers alike (RootlessKit
+# 3.3.0). slirp4netns's own defaults are the same: network 10.0.2.0/24, gateway 10.0.2.2, name server 10.0.2.3, the
+# daemon's own address 10.0.2.100. A packet a container there sends to it stays inside, and no docker command names it, so
+# a range or a driver set by hand is not seen here (docs/engineering/known-gaps.md).
+ROOTLESS_NETWORK = ipaddress.ip_network("10.0.2.0/24")
 
 
 class AuthorizationError(Exception):
@@ -2657,7 +2663,7 @@ def _inside_own(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, nets: list[Ow
     return None
 
 
-def own_networks(daemon: daemons.Daemon) -> list[OwnNetwork]:
+def own_networks(daemon: daemons.Daemon, rootless: bool | None = None) -> list[OwnNetwork]:
     """Knight's own networks for a call on `daemon`: the subnets of knight-egress and knight-lab there, then every other
     subnet of every network that daemon names (`daemon`), then this machine's own addresses and the prefixes it is on
     (host_networks). Nothing for knight-re, which carries no egress. knight-egress is made to exist before it is read,
@@ -2668,16 +2674,24 @@ def own_networks(daemon: daemons.Daemon) -> list[OwnNetwork]:
     bridge's gateway reaches the VM's own services and every port a container there publishes. A macvlan or ipvlan
     network is left out (container.SHARED_DRIVERS): its subnet is the client's real network, which the scope judges.
 
-    Raises daemons.DaemonError when the daemon cannot name its networks, names more than container.MAX_NETWORKS, or did
-    not create knight-egress, and AuthorizationError when this machine's addresses cannot be read; the screen refuses
-    the call on either.
+    A daemon that says it is rootless stands on a network of its own as well, ROOTLESS_NETWORK. `rootless` is that word
+    where the caller has asked the daemon's identity already; with None it is asked here.
+
+    Raises daemons.DaemonError when the daemon does not say who it is, cannot name its networks, names more than
+    container.MAX_NETWORKS, or did not create knight-egress, and AuthorizationError when this machine's addresses cannot
+    be read; the screen refuses the call on either.
     """
     if daemon.on_knight_re:
         return []
     box = container.backend(daemon)
     found = [OwnNetwork(n, "docker", guard.EGRESS_NETWORK) for n in box.egress_subnets()]
     found += [OwnNetwork(n, "docker", lab.NETWORK) for n in box.lab_subnets()]
-    for net in box.daemon_networks():
+    held = box.daemon_networks()
+    if rootless is None:
+        rootless = box.identity()["rootless"]
+    if rootless:
+        held = [*held, ROOTLESS_NETWORK]
+    for net in held:
         if not any(n.network == net for n in found):
             found.append(OwnNetwork(net, "daemon"))
     return found + host_networks()
