@@ -2660,9 +2660,9 @@ def self_check_stub(policies, says, code=0, leaves=None, runs=None):
 @pytest.mark.skipif(sys.platform != "linux", reason=CONTAINER_ONLY)
 def test_the_active_load_check_step_passes_on_its_positive_line_exit_0_and_no_folder_left(tmp_path):
     w = load_active()
-    # The positive line names every rule of every policy, sorted as text.
+    # The positive line names every rule of every policy, sorted as text: the 60 a person can start and the callback rule, 40046.
     line = LOADED + ", ".join(sorted({r for rules in w.POLICIES.values() for r in rules}))
-    assert line.count(",") == 53 and line.startswith(LOADED + "0, 10045, 10048, ") and " 40018, " in line and " 40046, " in line
+    assert line.count(",") == 60 and line.startswith(LOADED + "0, 10045, 10048, ") and " 40018, " in line and " 40046, " in line
     stubs = stub(tmp_path / "knight", "active.py", self_check_stub(w.POLICIES, line))
     ran = run_step(build_step("zap-active", "active.py", "--self-check"), tmp_path, stubs)
     assert ran.returncode == 0, ran.stderr
