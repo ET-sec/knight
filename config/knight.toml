@@ -356,3 +356,4 @@ low = "1"
 "web/scrapling/https" = 4
 "infra/nuclei/http" = 5
 "infra/nuclei/https" = 5
+"infra/nuclei/tcp" = 5

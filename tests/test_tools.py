@@ -422,24 +422,24 @@ def test_knight_tools_list_names_a_grandfathered_tools_milestone(capsys, monkeyp
     assert rows["playwright"]["grandfathered"] == "M4" and rows["nmap"]["grandfathered"] is None
 
 
-# nuclei's four profiles have their files, so its grandfathered key is off and a call of each reaches the gate (here a gate that refuses,
+# nuclei's five profiles have their files, so its grandfathered key is off and a call of each reaches the gate (here a gate that refuses,
 # so no container starts). The advisor proposes none of them, since advisor.NOT_ON_MENU names nuclei.
-def test_nucleis_four_sets_reach_the_gate_and_the_advisor_proposes_none(verified, home, docker, monkeypatch, capsys):  # noqa: F811 - fixtures
+def test_nucleis_five_sets_reach_the_gate_and_the_advisor_proposes_none(verified, home, docker, monkeypatch, capsys):  # noqa: F811 - fixtures
     assert "grandfathered" not in tools.catalog()["nuclei"] and "nuclei" not in tools.grandfathered()
     asked = []
     with monkeypatch.context() as patched:
         patched.setattr(run.gate, "ask", lambda call, s, **k: asked.append(call["profile"]) or run.gate.Decision(False, ["refused by the test"]))
-        for name in ("detect", "default-logins", "file-read", "kev-verify"):
-            call = dict(SCAN, run_id=f"n-{name}", lane="infra", tool="nuclei", profile=name, inputs={"scheme": "http", "port": 3000})
+        for name in ("detect", "default-logins", "file-read", "kev-verify", "services"):
+            call = dict(SCAN, run_id=f"n-{name}", lane="infra", tool="nuclei", profile=name, inputs={"scheme": "tcp" if name == "services" else "http", "port": 3000})
             result = run.execute(call, verified[0], verified[2])
             assert (result.status, result.reasons) == ("refused", ["refused by the test"]), result.reasons
-    assert asked == ["detect", "default-logins", "file-read", "kev-verify"] and not any("--set" in argv for argv in docker.argvs)
+    assert asked == ["detect", "default-logins", "file-read", "kev-verify", "services"] and not any("--set" in argv for argv in docker.argvs)
     assert "nuclei" in advisor.NOT_ON_MENU and not any(m["tool"] == "nuclei" for m in advisor.menu())
     # Its folder is a third-party one: knight tools install builds its image, and knight tools build leaves it to that.
     assert "nuclei" in tools.folders() and "nuclei" in tools.third_party()
     assert cli.main(["tools", "list", "--json"]) == 0
     row = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}["nuclei"]
-    assert (row["grandfathered"], row["runnable"], row["builds"], row["wrapper"]) == (None, ["infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/file-read", "infra/nuclei/kev-verify"], ["nuclei"], "nuclei/")
+    assert (row["grandfathered"], row["runnable"], row["builds"], row["wrapper"]) == (None, ["infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/file-read", "infra/nuclei/kev-verify", "infra/nuclei/services"], ["nuclei"], "nuclei/")
 
 
 def test_the_holder_image_is_in_the_harness_image_scan_coverage():

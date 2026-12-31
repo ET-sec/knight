@@ -1,0 +1,51 @@
+# nuclei's checks of a service that speaks no web request, such as a mail server, a file server or a database, for the infra lane: the
+# image's services set and nothing else. Field reference: docs/tools/infra.md.
+#
+# Scan class: each check opens a connection to the call's one port, sends nothing or one of the greetings a person has read
+# (containers/nuclei/screen/service.go), and looks at what comes back. None completes a sign-in, writes or changes anything. A call runs the
+# checks whose template names its port, or none, and the sum on its command line covers that pick, so another port is another list. The image,
+# the ten flags and the early end are as nuclei.detect.yaml says.
+id: nuclei.services
+tool: nuclei
+lane: infra
+catalog_profile: services
+class: scan
+build: nuclei
+binary: /opt/knight/scan.py
+version: "3.11.1"
+license: MIT
+upstream: https://github.com/projectdiscovery/nuclei
+attack: [T1046]
+mode_input: scheme
+egress_port: port
+inputs:
+  # Such a service has no scheme; the word says that the call opens a connection and names no page.
+  scheme: {type: enum, values: [tcp], default: tcp}
+  port: {type: port}
+  # Every check of the set for the call's port. How many a severer pick held would depend on the port, so there is none.
+  checks: {type: enum, values: [all], default: all}
+argv_by_profile:
+  tcp: [nuclei, --set, services, --checks, "{inputs.checks}", --sum, "{nuclei.list}", --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, tcp, --rate, "{limits.requests_per_second_per_target}", --timeout, "10", --wall, "{timeout_seconds}"]
+# scan.py brackets the address of a family 6 call itself, so family 6 adds no argument.
+family_args: {"6": []}
+# The list nuclei.detect.yaml explains.
+forbidden_flags: [-dast, -fuzz, -code, -headless, -file, -ai, -ut, -update-templates, -up, -update, -config, -o, -output, -lfa, -allow-local-file-access, -t, -templates, -w, -workflows, -u, -l, -list, -H, -header, -var, -ev, -env-vars, -sf, -secret-file, -ud, -update-template-dir, -iserver, -interactsh-server, -itoken, -interactsh-token, -proxy, -r, -resolvers, -sr, -system-resolvers, -sip, -source-ip, -dashboard, -pd, -cloud-upload, -tc, -template-condition]
+capabilities: []
+# As nuclei.detect.yaml: the same image under the same list of system calls.
+seccomp: nuclei
+# nuclei starts once for each check, a second or two each, and waits up to five seconds for a service that says nothing. The most checks one
+# port has is 110, for port 21.
+timeout_seconds: 3600
+memory: 2g
+# Room for one template at a time and nuclei's log of it.
+tmp_mb: 64
+pids: 128
+evidence: [stdout_jsonl]
+# nuclei's JSON lines as scan.py prints them, read by nuclei_jsonl_v1 into the nuclei_matches field, with the place matched at by hash
+# alone. No word a service said is kept but a version number.
+parser: nuclei_jsonl_v1
+# `knight plan --estimate` counts the connections of the checks a call picks, from the list itself (estimate.py). The floor is the two
+# checks that ask any port.
+estimate:
+  requests_at_least: {tcp: 2}
+  more_when: the port is one the set has checks of its own for

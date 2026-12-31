@@ -20,6 +20,8 @@ from knight.nuclei_rows import ROWS
 
 # How severe a template must call itself to run, that word and up; all runs those of no known severity too.
 CHECKS = ("all", "low", "medium", "high", "critical")
+# The set whose checks speak no web request: each is for the ports its template names, and a call runs those for its own port.
+SERVICES = "services"
 
 
 class Template(NamedTuple):
@@ -36,6 +38,8 @@ class Template(NamedTuple):
     product: str | None
     # The names its matchers go by: which product, of the many one template knows.
     names: frozenset[str]
+    # The ports a check of a service is for, or none for one that asks any; None for a web check.
+    ports: tuple[int, ...] | None = None
 
 
 def _many(cell: str, mark: str) -> tuple[str, ...]:
@@ -50,12 +54,13 @@ def sets() -> dict[str, dict[str, Template]]:
         cells = line.split("\t")
         if cells[0] == "helper":
             continue
-        name, path, sum_, id_, severity, cve, cwe, requests, hops, product, names = cells
+        name, path, sum_, id_, severity, cve, cwe, requests, hops, product, names, *ports = cells
         # A run of a template with a flow may send fewer, 1-3, and the wrapper holds one that would follow a redirect to any host to the
         # target's own, held-2: both are the wrapper's to know (scan.py).
         found.setdefault(name, {})[id_] = Template(path, sum_, id_, severity, _many(cve, ","), _many(cwe, ","),
                                                    int(requests.rpartition("-")[2]), int(hops.removeprefix("held-")),
-                                                   None if product == "-" else product, frozenset(_many(names, "|")))
+                                                   None if product == "-" else product, frozenset(_many(names, "|")),
+                                                   tuple(int(port) for port in _many(ports[0], ",")) if ports else None)
     return found
 
 
@@ -65,11 +70,14 @@ def every() -> dict[str, Template]:
     return {id_: one for held in sets().values() for id_, one in held.items()}
 
 
-def picked(name: str, checks: str) -> dict[str, Template]:
-    """The templates a call of this set runs: every one, or those that call themselves at least as severe as `checks`."""
+def picked(name: str, checks: str, port: int | None = None) -> dict[str, Template]:
+    """The templates a call of this set runs: every one, or those that call themselves at least as severe as `checks`; of the services set
+    those alone that are for the call's port, or for any. A call of that set with no port picks none, since nobody can say which it ran."""
     held = sets()[name]
     if checks not in CHECKS:
         raise ValueError(f"checks is not one of {list(CHECKS)}")
+    if name == SERVICES:
+        held = {id_: one for id_, one in held.items() if type(port) is int and (not one.ports or port in one.ports)}
     if checks == "all":
         return held
     least = CHECKS.index(checks)
@@ -77,7 +85,10 @@ def picked(name: str, checks: str) -> dict[str, Template]:
 
 
 def offered(name: str) -> tuple[str, ...]:
-    """The picks of a set that hold a template: a call of an empty one would ask nothing."""
+    """The picks of a set that hold a template: a call of an empty one would ask nothing. The services set has one, since what a severer
+    pick held would depend on the port."""
+    if name == SERVICES:
+        return CHECKS[:1]
     return tuple(checks for checks in CHECKS if picked(name, checks))
 
 

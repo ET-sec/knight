@@ -7404,7 +7404,8 @@ def test_the_infra_answer_key_rows_match_their_one_source():
     expected = {("grafana-kev", "detect"): "grafana-detect", ("grafana-kev", "kev-verify"): "CVE-2021-43798",
                 ("grafana-kev", "file-read"): "CVE-2021-43798", ("grafana-login", "file-read"): "none",
                 ("grafana-kev", "default-logins"): "none", ("grafana-login", "detect"): "grafana-detect",
-                ("grafana-login", "kev-verify"): "none", ("grafana-login", "default-logins"): "grafana-default-login"}
+                ("grafana-login", "kev-verify"): "none", ("grafana-login", "default-logins"): "grafana-default-login",
+                ("grafana-kev", "services"): "none", ("grafana-login", "services"): "none"}
     for row in key["nuclei"]:
         template = expected[(row["service"], row["set"])]
         assert row["template"] == template

@@ -6773,8 +6773,11 @@ NUCLEI = "nuclei output"
 NUCLEI_GONE: dict[str, dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]]] = {}
 NUCLEI_TEMPLATES: dict[str, dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]]] = {
     name: {id_: (one.severity, one.cve, one.cwe) for id_, one in nuclei_list.sets().get(name, {}).items()} | NUCLEI_GONE.get(name, {})
-    for name in ("detect", "default-logins", "file-read", "kev-verify", *(set(NUCLEI_GONE) - set(nuclei_list.sets())))}
+    for name in ("detect", "default-logins", "file-read", "kev-verify", nuclei_list.SERVICES, *(set(NUCLEI_GONE) - set(nuclei_list.sets())))}
 NUCLEI_CLAIMS = {template: said for templates in NUCLEI_TEMPLATES.values() for template, said in templates.items()}
+# Where a check of a service matched: the host and the port, with no scheme before them, as nuclei writes a talk's address. nuclei stars
+# out what follows a host called like a key it hides, such as authorization (v3.11.1, pkg/output/output.go).
+NUCLEI_TALK = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+):(?:[0-9]{1,5}|\*{3})")
 NUCLEI_RETIRED = frozenset((name, template) for name, gone in NUCLEI_GONE.items() for template in gone)
 # nuclei's severity words, as v3.11.1 writes them.
 NUCLEI_SEVERITIES = ("info", "low", "medium", "high", "critical", "unknown")
@@ -6845,9 +6848,9 @@ def nuclei_jsonl_v1(data: bytes) -> list[dict[str, Any]]:
     that name a key and never a value, when it is larger than MAX_INPUT, starts with a byte order mark or is not UTF-8,
     or holds more than NUCLEI_MAX_MATCHES matches, or when a line is not a JSON object, repeats a key, lacks a key of
     NUCLEI_LINE_KEYS or info's severity, or holds one off its form: a template id the list does not name, a type
-    other than http, a matcher-status that is not true (a line of no match), a severity that is not one of nuclei's,
+    other than http (tcp for a check of a service), a matcher-status that is not true (a line of no match), a severity that is not one of nuclei's,
     a classification that is not an object or null, CVE or CWE ids that are not a list of at most NUCLEI_MAX_IDS ids of
-    their shape or null, a URL matched at that is not http or https, or a curl command that is not text; or when its
+    their shape or null, a URL matched at that is not http or https (for a check of a service, an address that is not a host and a port), or a curl command that is not text; or when its
     severity and its CVE and CWE ids are not what its template says (nuclei_list). Every other key is left unread.
     """
     if len(data) > MAX_INPUT:
@@ -6895,8 +6898,9 @@ def nuclei_jsonl_v1(data: bytes) -> list[dict[str, Any]]:
         said = nuclei_list.every().get(template) if type(template) is str else None
         if said is None:
             raise ParseError(f"{where}: template-id is not a template of the image's list")
-        if type(line["type"]) is not str or line["type"] != "http":
-            raise ParseError(f"{where}: type is not http")
+        kind = "http" if said.ports is None else "tcp"
+        if type(line["type"]) is not str or line["type"] != kind:
+            raise ParseError(f"{where}: type is not {kind}")
         if line["matcher-status"] is not True:
             raise ParseError(f"{where}: matcher-status is not true")
         info = line["info"]
@@ -6921,7 +6925,9 @@ def nuclei_jsonl_v1(data: bytes) -> list[dict[str, Any]]:
         if (severity, tuple(cve), tuple(cwe)) != (said.severity, said.cve, said.cwe):
             raise ParseError(f"{where}: severity, cve-id or cwe-id is not what its template says")
         matched = line["matched-at"]
-        if type(matched) is not str or not matched.startswith(("http://", "https://")):
+        if kind == "tcp" and (type(matched) is not str or not NUCLEI_TALK.fullmatch(matched)):
+            raise ParseError(f"{where}: matched-at is not a host and a port")
+        if kind == "http" and (type(matched) is not str or not matched.startswith(("http://", "https://"))):
             raise ParseError(f"{where}: matched-at is not an http or https URL")
         command = line.get("curl-command")
         if "curl-command" in line and type(command) is not str:
@@ -6976,18 +6982,19 @@ def nuclei_requests(data: bytes) -> dict[str, Any] | None:
     return counts | ({"one_page": True} if found[3] else {})
 
 
-def nuclei_state(records: list[dict[str, Any]], profile: str, checks: str, requests: dict[str, Any] | None) -> tuple[str, str | None]:
+def nuclei_state(records: list[dict[str, Any]], profile: str, checks: str, requests: dict[str, Any] | None, port: int | None = None) -> tuple[str, str | None]:
     """What a nuclei call's counts say of it, and why in words: `whole` when nuclei came to every template the call picked and each request
     was answered; `partial` when some were not, or the wrapper stopped the run, so what did not match is not shown absent; `inconclusive`
     when no request was answered, when what ran is not the pick, or when nobody could count. No share of answers moves a call from
-    one to another. What the answers were is nuclei_answered's to say."""
+    one to another. What the answers were is nuclei_answered's to say. `port` is the call's, which picks the checks of the services set; its
+    count is of connections, and one that opened counts as answered."""
     if requests is None:
         return "inconclusive", ("inconclusive: nuclei's log of the requests it sent could not be read, so nobody can say the target answered them; "
                                 "run the call again")
     asked, unanswered = requests["asked"], requests["unanswered"]
     if "picked" not in requests:
         return "inconclusive", "inconclusive: the run did not say which of its checks it came to, so what it did not match is not shown absent; run the call again"
-    picks = nuclei_list.picked(profile, checks)
+    picks = nuclei_list.picked(profile, checks, port)
     picked, reached, most = requests["picked"], requests["reached"], nuclei_list.requests(picks)
     if picked != len(picks) or requests["over"] or asked > most:
         return "inconclusive", (f"inconclusive: nuclei ran {picked} checks and sent {asked} requests, and the call's list holds {len(picks)} and at most {most}, so what "
@@ -7011,8 +7018,11 @@ def nuclei_answered(records: list[dict[str, Any]], profile: str, requests: dict[
     word on a firewall and on one page. `turned_away`: every answer is a refusal (NUCLEI_TURNED_AWAY) or a server's error, so the target
     refused each check and none looked at the service; a 401 is no refusal for the set that tries a sign-in, since it says the pair
     does not work (NUCLEI_SIGNS_IN). `partial`: the codes are not known, nuclei took a reply for a firewall's, or every
-    address but the front page got one and the same reply. Else `whole`. It says what came back and never who sent it: a filter, a
+    address but the front page got one and the same reply. Else `whole`, as every call of the services set is, whose answers have no status. It says what came back and never who sent it: a filter, a
     sign-in page and a service that is down can answer alike."""
+    if profile == nuclei_list.SERVICES:
+        # A service speaks no status, so its count says all there is: which connections opened.
+        return "whole", None
     codes = next((record["answers"] for record in records if nuclei_summary(record)), None)
     refusals = NUCLEI_TURNED_AWAY - ({"401"} if profile == NUCLEI_SIGNS_IN else set())
     if codes and all(code in refusals or code.startswith("5") for code in codes):
@@ -7037,13 +7047,13 @@ def nuclei_unanswered(requests: Any) -> tuple[int, int] | None:
     return (unanswered, asked) if 0 <= unanswered <= asked else None
 
 
-def nuclei_check(records: list[dict[str, Any]], profile: Any, checks: Any) -> None:
+def nuclei_check(records: list[dict[str, Any]], profile: Any, checks: Any, port: Any = None) -> None:
     """Refuse a nuclei call's matches unless the call ran one of the image's sets, its catalog profile's (nuclei_list.sets), and each match
     names a template the call picked, as the parser's in fixed words. A call of no set is refused even with no match, since its empty
     field would say a listed set ran and matched nothing; a match of a template outside the pick speaks for one the call never ran."""
     if type(profile) is not str or profile not in nuclei_list.sets() or checks not in nuclei_list.CHECKS:
         raise ParseError(f"{NUCLEI}: the call ran none of the image's template sets")
-    allowed = nuclei_list.picked(profile, checks)
+    allowed = nuclei_list.picked(profile, checks, port)
     if any(record.get("template") not in allowed for record in records if not nuclei_summary(record)):
         raise ParseError(f"{NUCLEI}: a match names a template outside the list this call ran")
 

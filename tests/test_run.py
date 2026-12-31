@@ -14519,6 +14519,65 @@ def nuclei_prints(matches: bytes = b"", asked: int = 4500, unanswered: int = 0, 
     return matches + summary + f'{{"knight-requests":{{"asked":{asked},"unanswered":{unanswered}{page}}}}}\n'.encode()
 
 
+# A check of a service: nuclei's line for one names a host and a port and no page (v3.11.1, pkg/protocols/network/operators.go MakeResultEventItem),
+# and its answers have no status.
+def service_line(template: str = "ftp-detect", **change: object) -> bytes:
+    said = nuclei_list.sets()["services"][template]
+    line = {"template": f"network/{template}.yaml", "template-id": template, "info": {"name": "x", "severity": said.severity, "classification": {"cve-id": list(said.cve) or None, "cwe-id": list(said.cwe) or None}},
+            "type": "tcp", "host": "juice-shop.lab.test", "port": "21", "matched-at": "juice-shop.lab.test:21", "ip": "172.18.0.2", "timestamp": "2026-12-31T00:00:00Z", "matcher-status": True}
+    return json.dumps(line | change).encode() + b"\n"
+
+
+def services_print(matches: bytes = b"", unanswered: int = 0, port: int = 21) -> bytes:
+    picks = len(nuclei_list.picked("services", "all", port))
+    run_ = {"picked": picks, "reached": picks, "lost": unanswered, "short": 0, "over": False, "stopped": None, "firewall": False, "codes": None}
+    return matches + json.dumps({"knight-summary": run_}, separators=(",", ":")).encode() + f'\n{{"knight-requests":{{"asked":{picks},"unanswered":{unanswered}}}}}\n'.encode()
+
+
+NUCLEI_SERVICES = {**NUCLEI_DETECT, "profile": "services", "inputs": {"port": 21}}
+
+
+@needs_opa
+def test_a_check_of_a_service_runs_unsigned_at_its_port_and_a_match_becomes_a_finding_there(verified, home, docker):
+    """The whole road: the gate lets a scan run, the port picks the checks and the sum names them, and a match is a finding at tcp and that port."""
+    docker.stdout = services_print(service_line())
+    result = run.execute(dict(NUCLEI_SERVICES), verified[0], verified[2])
+    assert (result.status, result.reasons) == ("done", []), result.reasons
+    picks = nuclei_list.picked("services", "all", 21)
+    assert result.argv[1:7] == ["--set", "services", "--checks", "all", "--sum", nuclei_list.list_sum(picks)] and result.argv[result.argv.index("--scheme") + 1] == "tcp"
+    body = sealed.body(result.record)
+    assert body["origin"] == {"scheme": "tcp", "port": 21} and [m["template"] for m in body["nuclei_matches"]] == ["ftp-detect", None]
+    (f,) = findings.collect("lab-001")
+    assert f["location"] == {"url": "tcp://juice-shop.lab.test:21", "scheme": "tcp", "host": "juice-shop.lab.test", "port": 21, "path": "/", "path_truncated": False, "method": "OTHER", "param": None}
+    assert f["found_by"]["profile"] == "services" and findings.problems(f) == []
+    for change in ({"location": f["location"] | {"method": "GET"}}, {"location": f["location"] | {"scheme": "http", "url": "http://juice-shop.lab.test:21/"}}, {"found_by": f["found_by"] | {"profile": "detect"}}):
+        assert findings.problems(f | change), change
+
+
+@needs_opa
+def test_a_whole_call_of_services_is_not_named_as_unfinished_in_either_report_tier(verified, home, docker):
+    """No answer of a service has a status, and section 7 said of every whole call that what the target answered is not on record."""
+    from test_report import mcp_both_tiers, section, text_of
+
+    docker.stdout = services_print()
+    assert run.execute(dict(NUCLEI_SERVICES), verified[0], verified[2]).status == "done"
+    for raw in mcp_both_tiers(verified):
+        assert "not on record" not in text_of(section(raw, 7).encode())
+
+
+@needs_opa
+@pytest.mark.parametrize(("prints", "status", "words"), [
+    (lambda: services_print(), "done", None), (lambda: services_print(unanswered=3), "done", "3 of 110 requests got no answer"), (lambda: services_print(unanswered=110), "failed", "110 of them got no answer"),
+    # What another port's call would have run, and lines that are not a service's.
+    (lambda: services_print(port=22), "failed", "nuclei ran 14 checks"), (lambda: services_print(service_line("mysql-detect")), "failed", "outside the list this call ran"),
+    (lambda: services_print(service_line(type="http")), "failed", "type is not tcp"), (lambda: services_print(service_line(**{"matched-at": "http://juice-shop.lab.test:21/"})), "failed", "not a host and a port"),
+], ids=["whole", "some-lost", "nobody-there", "another-port", "a-check-of-another-port", "a-web-line", "a-page"])
+def test_a_services_call_is_judged_by_its_connections_and_held_to_the_checks_of_its_port(verified, home, docker, prints, status, words):
+    docker.stdout = prints()
+    result = run.execute(dict(NUCLEI_SERVICES), verified[0], verified[2])
+    assert result.status == status and (words is None) == (result.reasons == []) and (words is None or words in " ".join(result.reasons)), result.reasons
+
+
 # The join with 2094: a call's summary is filed beside its matches, or alone when every request was answered,
 # and never alone for a call that was not whole, which would say the set ran and matched nothing.
 @needs_opa

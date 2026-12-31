@@ -1,10 +1,11 @@
 # nuclei, built by Knight
 
-The infra lane's scanner: `nuclei` in `catalog/tools.yaml`. This folder builds its image, which holds four sets of
+The infra lane's scanner: `nuclei` in `catalog/tools.yaml`. This folder builds its image, which holds five sets of
 templates from its makers' release, each run by the profile of its name in `profiles/infra/`: `detect` (scan class), some 4,300
 that Knight's screen takes for a plain look, and six of Knight's own; `default-logins` (exploit class), 25 that try a product's
 default password; `file-read` (exploit class), 255 that read a system file as proof of a hole; and `kev-verify` (exploit class), one
-template of `file-read` alone, CVE-2021-43798's, for whoever asks for that one hole.
+template of `file-read` alone, CVE-2021-43798's, for whoever asks for that one hole; and `services` (scan class), 215 that greet a service
+which speaks no web request, such as a mail server, a file server or a database, and look at what it says.
 
 ## How it is built
 
@@ -77,6 +78,8 @@ To bump nuclei, run these inside the builder image:
 - It has nuclei store each reply (`-sresp`, cut at 2 MB by `-rsr`), counts its status, keeps a hash of the page, and removes the
   file once nuclei is at the next template. So it can tell a target that refused everything, and one page given for every address but
   the front page. Every reply stays in the container.
+- It runs `services` apart: nuclei keeps no rate for a connection, so the script starts it once for each check and waits before each start as
+  long as the connections that check may open take. A call runs the checks whose line names its port, or none, and the sum covers that pick.
 - It asks the target by its name, pinned to the address the gate approved, by a hosts file of its own (`HOSTS_PATH`). The URL
   keeps the port even at 80 or 443, since nuclei reads a name with no dot and no port as
   a relative path; so a raw request marked unsafe, which no template here is, would send its Host header as the name and its port, where
@@ -90,10 +93,10 @@ To bump nuclei, run these inside the builder image:
 The screen, `screen/`, is a Go program the build runs in its builder stage with no network. It reads each template with
 `gopkg.in/yaml.v3`, the YAML reader nuclei parses templates with, so the screen and nuclei read the same keys,
 and the sets reach the image only once it passes. It fails the build on any of these:
-- a set folder other than `detect`, `default-logins`, `file-read` and `kev-verify`, or an empty set;
+- a set folder other than `detect`, `default-logins`, `file-read`, `kev-verify` and `services`, or an empty set;
 - a link, or any file in a set but its `.yaml` templates and their wordlists under `helpers/wordlists/` and `helpers/wordpress/plugins/`: nuclei loads a
   `.json` template too;
-- a template that is not one YAML document of `id`, `info`, `flow` and `http` alone, which leaves out every `javascript`,
+- a template that is not one YAML document of `id`, `info`, `flow` and `http` (`tcp` in `services`, below) alone, which leaves out every `javascript`,
   `code`, `headless`, `file`, `workflows`, `self-contained`, `dns`, `tcp`, `network`, `ssl`, `websocket` and
   `whois` block, and `requests`, nuclei's older name for `http`;
 - a `flow` that does more than name each of the template's own requests once, joined by `&&` and `||`: nuclei runs a flow as
@@ -119,6 +122,18 @@ and the sets reach the image only once it passes. It fails the build on any of t
   those annotations from a raw request after it has rendered it;
 - an `!include` directive, which nuclei's preprocessor splices in before it reads the YAML, or a YAML anchor or alias;
 - an interactsh address, in any case; a look for the header an interactsh server sends is none.
+
+**The `services` set** has rules of its own (`screen/service.go`), since no list of words tells bytes that ask for a name from bytes that set
+a dial. A template there is one `tcp` block. It asks the target at the call's own port, in the open or inside TLS (`redis-detect` and `exposed-redis` name both, and nuclei
+asks only the first, in the open), and everything it sends in one
+connection is nothing at all or one of 63 sequences of bytes a person has read against the protocol they speak (`greetings`). A sign-in, a
+session, a query, a file, a setting and a request to a third host are in none of them. PostgreSQL's
+greeting begins a sign-in as a made-up user, sends no password and stops there. `rtl-tcp-server-detect`, which calls itself a
+detection, is out because it retunes a radio, and
+`lantronix-xport-unauth` because it opens the setup menu of a serial gateway. Nor may a matcher open connections of its own (`jarm`). Its author's word for a secret counts as in
+`detect`, but for a check that sends nothing: what a service says to every caller is no secret. The makers' 38 certificate checks are in no
+set: for each certificate nuclei reads, its client asks the address the certificate itself names whether it was withdrawn, and no option
+stops that, so a target could choose a host for the container to call.
 
 That half says where a request goes. The second half, `screen/effect.go`, says what the template makes the target do
 there, and is asked of a template the first half passes. A GET is no promise: CVE-2017-5638 is a plain GET
@@ -188,7 +203,7 @@ repo-checks job of CI runs.
 
 `templates.lock` names every template of the image, one a line: its set, its path, the SHA-256 of its bytes, its id, severity, CVE
 and CWE ids, the most requests it sends and redirects one of them follows, the product it names and the names of its matchers. A
-template with a flow may end early, so its line gives the fewest requests too, as in `1-3`, and `held-` before the redirects marks one
+template with a flow may end early, so its line gives the fewest requests too, as in `1-3`; a line of `services` counts connections and ends with the ports its template names. `held-` before the redirects marks one
 the wrapper holds to the target's own host. This
 folder holds none of the makers' templates but that list.
 - The build takes https://github.com/projectdiscovery/nuclei-templates v10.5.0 (2026-10-05), commit

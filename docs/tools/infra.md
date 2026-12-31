@@ -1,12 +1,12 @@
 # infra lane
 
-**Knight runs four jobs in this lane, all nuclei's.** `detect` is some 4,300 checks that only look. They find open panels, wrong settings, files left open, products and versions, and those known holes that a plain read can show. The job signs in nowhere, changes nothing and runs no command. `default-logins` tries makers' default passwords, and `file-read` reads a harmless system file as proof of a hole; `kev-verify` is one check of `file-read` alone. Each call of these three needs a signature of its own. A check that matched is a finding, which `knight verify` looks at again with three fresh calls and the report prints. They are tested with a stand-in for nuclei; no service of the practice lab has answered the whole list yet ([lab/infra/README.md](../../lab/infra/README.md) says which services wait for them). What each sends to a target is in [SAFETY.md](../SAFETY.md). The rest of the lane does not run, and this page says what to mind when you use those tools yourself.
+**Knight runs five jobs in this lane, all nuclei's.** `detect` is some 4,300 checks that only look. They find open panels, wrong settings, files left open, products and versions, and those known holes that a plain read can show. The job signs in nowhere, changes nothing and runs no command. `services` does the same for what speaks no web page, such as a mail server, a file server or a database: 215 checks that greet a service and look at what it says. `default-logins` tries makers' default passwords, and `file-read` reads a harmless system file as proof of a hole; `kev-verify` is one check of `file-read` alone. Each call of these last three needs a signature of its own. A check that matched is a finding, which `knight verify` looks at again with three fresh calls and the report prints. They are tested with a stand-in for nuclei; no service of the practice lab has answered the whole list yet ([lab/infra/README.md](../../lab/infra/README.md) says which services wait for them). What each sends to a target is in [SAFETY.md](../SAFETY.md). The rest of the lane does not run, and this page says what to mind when you use those tools yourself.
 
 The lane is meant for known weaknesses in network services: old versions with a published hole, default passwords, admin pages left open.
 
 | Tool | What it is for | Risk class | Does it run? |
 |------|----------------|------------|--------------|
-| [nuclei](https://github.com/projectdiscovery/nuclei) | Tests a service against a library of known problems, some 14,000 of them; Knight runs some 4,300 that only look | `detect` is scan; `default-logins`, `file-read` and `kev-verify` are exploit | `detect` runs, and the three others on a signed approval |
+| [nuclei](https://github.com/projectdiscovery/nuclei) | Tests a service against a library of known problems, some 14,000 of them; Knight runs some 4,500 that only look | `detect` and `services` are scan; `default-logins`, `file-read` and `kev-verify` are exploit | `detect` and `services` run, and the three others on a signed approval |
 | [Metasploit Framework](https://github.com/rapid7/metasploit-framework) | Checks whether a known exploit would work | `check` is exploit | No: Knight has no profile for it |
 
 Both are in the catalog, so the policy gate knows their risk class. A profile is the file that fixes a tool's image and its exact command. Without one there is nothing to run. [The roadmap](../roadmap.md) has the rest in milestone M6.
@@ -37,6 +37,20 @@ echo '{"engagement": "lab-001", "run_id": "n1", "lane": "infra", "tool": "nuclei
 - A match says that nuclei's check matched. It proves nothing, and the product named is what the target says of itself.
 - Over https nuclei checks no certificate. A match then says what answered at the approved address and port, and does not prove whose server it is.
 - A service on port 80 that sends every visitor on to https gets few checks: the redirect leaves the approved port, and the guard drops it. Run the job on 443.
+
+## nuclei `services`
+
+**What it asks.** One port that speaks no web request. A call runs the checks whose makers wrote them for that port, and two that ask any: 110 for a file server on port 21, 14 for Secure Shell (SSH) on 22, 9 for a mail server on 25, a handful for most others. Each opens a connection, sends nothing or one short greeting, and looks at what comes back. A person has read every greeting. None completes a sign-in, writes or changes anything. Most ask for a name or a version. Two read a little more: the names of Kafka's topics, and one value of a Modbus controller.
+
+**What to know.**
+- Most checks tell a product or a version. Some tell a known hole by the version alone, so a fixed copy that keeps its old number still matches.
+- On a port the makers did not expect, such as a file server on 2100, only the two written for any port run.
+- The count is of the times nuclei tried to talk. A service that opens and says nothing counts as asked. A check that names several ports first looks at each, up to eight short connections more that are not in the count. When nuclei writes nothing of such a check, it counts as not answered. A finding of this set is never dropped by itself, since such an answer has no status; look again before you reject it.
+- Controllers of machines and buildings are among the ports it knows (102, 502, 1911, 44818). The greetings only ask who the device is, but an old one can stumble over any stranger. Ask its owner first. `knight plan` proposes no call to one of their ports; you start it yourself.
+- Redis inside TLS, on port 6380, is not looked at: `redis-detect` and `exposed-redis` name both ways, and nuclei takes only the open one. A clean result there says nothing.
+- The check of PostgreSQL knocks as a user called `nuclei` with no password. It gets no further, and the server's log shows a failed sign-in.
+- Any port is asked by `java-rmi-detect` and `weblogic-iiop-detect`. A printer on port 9100 prints what those two send.
+- Certificates are not checked: for each one nuclei calls an address the certificate names, and Knight does not let a target choose a host to call.
 
 ## nuclei `default-logins`, `file-read` and `kev-verify`
 
@@ -72,6 +86,7 @@ Your report has a section for what was not tested. A run with Knight alone teste
 | Profile | Class | What it runs |
 |---------|-------|--------------|
 | `detect` | scan | Some 4,300 templates that only look, Knight's six for the agent platforms among them, each sending plain reads alone; those for a Common Vulnerabilities and Exposures (CVE) entry only where a plain read shows the hole, and no default-login or fuzzing template |
+| `services` | scan | 215 checks that greet a service which speaks no web request, at one port, and look at what it says; none completes a sign-in or sends more than a greeting |
 | `default-logins` | exploit | Logs in with default credentials, which is T1078 Valid Accounts and can lock accounts |
 | `file-read` | exploit | Reads a harmless system file through a known hole, which is exploitation (T1190): 255 templates, CVE-2021-43798's for Grafana among them, that change nothing and need no out-of-band callback |
 | `kev-verify` | exploit | The one template of `file-read` for CVE-2021-43798, which Known Exploited Vulnerabilities (KEV) lists |
@@ -83,7 +98,7 @@ The three exploit-class profiles need a signed approval for the exact call or a 
 ```yaml
 action: nuclei.scan
 in:
-  profile: file-read              # catalog profile: detect (scan), default-logins, file-read or kev-verify (exploit)
+  profile: file-read              # catalog profile: detect or services (scan), default-logins, file-read or kev-verify (exploit)
   target_ref: asset#12            # an in-scope service from the inventory
   checks: high                    # how severe a template of the set must call itself, that word and up; all by default
 out:                              # one record per match, as nuclei_jsonl_v1 writes it in nuclei_matches, then one summary

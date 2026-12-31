@@ -8005,6 +8005,7 @@ def candidate_infra(engagement: str, call: dict[str, Any], template: Any, source
     severity, cve, cwe = parse.NUCLEI_CLAIMS[template]
     target = records.canonical_target(call["target"])
     place = {"scheme": origin["scheme"], "host": target, "port": origin["port"], "path": INFRA_PATH}
+    spoken = origin["scheme"] == CAPTURE_SCHEME
     return {
         "schema": SCHEMA_ID,
         "lane": "infra",
@@ -8013,7 +8014,7 @@ def candidate_infra(engagement: str, call: dict[str, Any], template: Any, source
         "status": "candidate",
         "title": infra_title(template),
         "target": target,
-        "location": {"url": _url(place), **place, "path_truncated": False, "method": "GET", "param": None},
+        "location": {"url": _infra_url(place), **place, "path_truncated": False, "method": "OTHER" if spoken else "GET", "param": None},
         "standards": {"type": infra.TYPE, "template": template, "severity": severity, "cve": list(cve), "cwe": list(cwe)},
         "severity": {"scale": INFRA_TOOL, "level": severity},
         "evidence_excerpt": None,
@@ -8026,10 +8027,20 @@ def candidate_infra(engagement: str, call: dict[str, Any], template: Any, source
     }
 
 
+def _infra_url(place: dict[str, Any]) -> str:
+    """The place of an infra finding as a url: a web origin's, or tcp with the host and the port for a check of a service."""
+    return capture_url(place["host"], place["port"]) if place["scheme"] == CAPTURE_SCHEME else _url(place)
+
+
 def _infra_origin(body: dict[str, Any], name: str) -> tuple[str, int]:
     """The scheme and port a nuclei call asked: what its record says (_origin), or, for an older record, which
     says neither, the call's own inputs, with the profiles' default scheme. One such record would otherwise stop every reader of
-    the engagement."""
+    the engagement. A call of the services set says tcp, and no other call may."""
+    if body["call"].get("profile") == nuclei_list.SERVICES:
+        origin, asked = body.get("origin"), (body["call"].get("inputs") or {}).get("port")
+        if not isinstance(origin, dict) or origin.get("scheme") != CAPTURE_SCHEME or type(origin.get("port")) is not int or origin["port"] != asked or not 1 <= asked <= 65535:
+            raise FindingError(f"record {name} does not say which port its call asked, or names another than the call")
+        return CAPTURE_SCHEME, origin["port"]
     if "origin" in body:
         return _origin(body, name)
     inputs = body["call"].get("inputs") or {}
@@ -8090,8 +8101,12 @@ def _infra_problems(f: dict[str, Any]) -> list[str]:
         said, cve, cwe = parse.NUCLEI_CLAIMS[template]
         if [standards.get("severity"), severity.get("level"), standards.get("cve"), standards.get("cwe")] != [said, said, list(cve), list(cwe)]:
             out.append(f"finding.standards: the severity and ids are not what the template {template} says of itself")
-    if isinstance(loc.get("host"), str) and loc.get("scheme") in ("http", "https") and type(loc.get("port")) is int and isinstance(loc.get("path"), str) and loc.get("url") != _url(loc):
-        out.append(f"finding.location.url: {loc.get('url')!r} is not the url its own fields give, {_url(loc)!r}")
+    if isinstance(loc.get("host"), str) and loc.get("scheme") in ("http", "https", CAPTURE_SCHEME) and type(loc.get("port")) is int and isinstance(loc.get("path"), str) and (
+            loc.get("url") != _infra_url(loc)):
+        out.append(f"finding.location.url: {loc.get('url')!r} is not the url its own fields give, {_infra_url(loc)!r}")
+    spoken = profile == nuclei_list.SERVICES
+    if (loc.get("scheme") == CAPTURE_SCHEME) is not spoken or loc.get("method") != ("OTHER" if spoken else "GET"):
+        out.append(f"finding.location: {loc.get('scheme')} and {loc.get('method')} are not how a call of the {profile} set asks")
     if not isinstance(rep, dict):
         return out
     result = ver.get("result")
@@ -8237,10 +8252,11 @@ def _infra_whole(f: dict[str, Any], body: dict[str, Any]) -> bool:
     checks = (call.get("inputs") or {}).get("checks", nuclei_list.CHECKS[0])
     if not isinstance(matches, list) or not isinstance(count, dict) or "picked" not in count or checks not in nuclei_list.CHECKS or call.get("profile") not in nuclei_list.sets():
         return False
-    if (f.get("standards") or {}).get("template") not in nuclei_list.picked(call["profile"], checks):
+    port = (call.get("inputs") or {}).get("port")
+    if (f.get("standards") or {}).get("template") not in nuclei_list.picked(call["profile"], checks, port):
         return False
     try:
-        return parse.nuclei_state(matches, call["profile"], checks, count)[0] == parse.nuclei_answered(matches, call["profile"], count)[0] == "whole"
+        return parse.nuclei_state(matches, call["profile"], checks, count, port)[0] == parse.nuclei_answered(matches, call["profile"], count)[0] == "whole"
     except (KeyError, TypeError):
         return False
 
@@ -8260,7 +8276,7 @@ def _infra_group(f: dict[str, Any]) -> tuple[str, int, str, str, str]:
     that found it (verifier.plan), and so is the pick (`_infra_apart`), so three calls judge every finding of that set and severity at
     the origin."""
     loc = f["location"]
-    return (loc["scheme"], loc["port"], "GET", INFRA_PATH, loc["host"])
+    return (loc["scheme"], loc["port"], loc["method"], INFRA_PATH, loc["host"])
 
 
 def _infra_apart(f: dict[str, Any]) -> str:

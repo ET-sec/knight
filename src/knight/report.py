@@ -7338,7 +7338,8 @@ def _nuclei_plain_said(calls: list[Ran]) -> list[str]:
     A call whose requests were not all answered, or whose own reasons say what is open (asked.nuclei_left), adds its refusals alone."""
     said = []
     for _entry, d, body in calls:
-        if (d.get("lane"), d.get("tool")) != profile.NUCLEI_TOOL:
+        # A service answers with no status, so a call of that set has none to tell; what it left open stands in its count of connections.
+        if (d.get("lane"), d.get("tool")) != profile.NUCLEI_TOOL or d.get("profile") == nuclei_list.SERVICES:
             continue
         counts, plain = parse.nuclei_unanswered(body.get("nuclei_requests")), verify_infra.not_plain(body.get("nuclei_requests"), d.get("profile"), body.get("nuclei_matches"))
         if counts is not None and not counts[0] and not asked.nuclei_left(body):

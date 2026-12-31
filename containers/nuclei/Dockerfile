@@ -34,7 +34,7 @@ RUN --network=none up="$(go list -m -f '{{.Dir}}' github.com/projectdiscovery/nu
 # come as one module of go.mod, which go.sum pins by hash; no code of theirs is built. First the screen lays
 # the listed files of it beside Knight's own, each held to its line of the list (screen/lay.go), then it judges the whole: a set folder
 # other than those it knows, an empty set, a link, a file that is neither a .yaml template nor a wordlist, or a
-# template that is not one YAML document of id, info, http and a plain flow alone, whose requests use other keys, follow a redirect off
+# template that is not one YAML document of id, info, http (tcp in services, screen/service.go) and a plain flow alone, whose requests use other keys, follow a redirect off
 # their own host unless the list marks it for scan.py to hold, ask another host, name interactsh or a wordlist its set does not hold, fails the build (screen/main.go). The image copies
 # the sets from /screened alone.
 COPY screen/ ./screen/

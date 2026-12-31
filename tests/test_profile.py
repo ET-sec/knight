@@ -63,20 +63,20 @@ def test_the_naabu_profile_is_a_connect_scan_that_never_runs_nmap():
 # The gate classes a nuclei call by its catalog profile and never reads the argv, so each
 # nuclei profile runs its own template set alone. Failed before: profiles/infra/ held no file, and profile.py no nuclei
 # rule, so detect's file, a scan class profile that runs with no approval, could have named the file-read set.
-@pytest.mark.parametrize("name", ["detect", "default-logins", "file-read", "kev-verify"])
+@pytest.mark.parametrize("name", ["detect", "default-logins", "file-read", "kev-verify", "services"])
 def test_each_nuclei_profile_runs_its_own_template_set_alone(name):
     prof = profile.load("infra", "nuclei", catalog_profile=name)
     for argv in prof.data["argv_by_profile"].values():
         assert argv.count("--set") == 1 and argv[argv.index("--set") + 1] == name
     # Each names nuclei_jsonl_v1; the fixed flags the wrapper refuses are refused in the file too.
-    assert prof.data["parser"] == "nuclei_jsonl_v1" and prof.tool_class == ("scan" if name == "detect" else "exploit")
+    assert prof.data["parser"] == "nuclei_jsonl_v1" and prof.tool_class == ("scan" if name in ("detect", "services") else "exploit")
     assert {"-dast", "-fuzz", "-code", "-headless", "-file", "-u", "-t", "-ud", "-lfa", "-iserver"} <= set(prof.data["forbidden_flags"])
     data = yaml.safe_load((ROOT / "profiles" / "infra" / f"nuclei.{name}.yaml").read_text())
     profile.validate(data, "infra", "nuclei")
     other = next(s for s in profile.NUCLEI_SETS if s != name)
     # In either template: another set, none, two, the flag spelled another way in its place, or a second flag in another
     # spelling beside it, which the wrapper's reader would refuse but a reader of the exact spelling alone would miss.
-    for scheme in ("http", "https"):
+    for scheme in ("tcp",) if name == "services" else ("http", "https"):
         argv = data["argv_by_profile"][scheme]
         at = argv.index("--set")
         for bad in ([other if a == name else a for a in argv], argv[:at] + argv[at + 2:], argv + ["--set", name],
@@ -94,8 +94,8 @@ def test_each_nuclei_profile_runs_its_own_template_set_alone(name):
         profile.validate(dict(data, catalog_profile="dast"), "infra", "nuclei")
     # The picks it offers are those that hold a template of its set, so no call asks nothing and none is kept from an operator.
     offered = data["inputs"]["checks"]["values"]
-    for values in ([*offered, "info"], offered[:-1], ["all", "low", "medium", "high", "critical"][: 5 if name == "kev-verify" else 4]):
-        with pytest.raises(profile.ProfileError, match="the picks that hold a template of its set"):
+    for values in ([*offered, "info"], offered[:-1], ["all", "low", "medium", "high", "critical"][: 5 if name in ("kev-verify", "services") else 4]):
+        with pytest.raises(profile.ProfileError, match="the picks that hold a template of its set" if values else "enum input checks needs values"):
             profile.validate(dict(data, inputs={**data["inputs"], "checks": {"type": "enum", "values": values, "default": "all"}}), "infra", "nuclei")
     # The wrapper is the one reader of --set, so a file that runs nuclei itself, or anything else, is refused, or it
     # could name another set with nuclei's own -t while it keeps --set detect once.
@@ -3572,14 +3572,14 @@ MODE_INPUT_EXCEPTIONS: dict[str, tuple[str, ...]] = {
     # and runs only on its own signed approval, and its done job carries its own profile (graph._entry_profile).
     "playwright": ("playwright/workflow has a default 'http'", "playwright/workflow shares the value 'http' with browse",
                    "playwright/variant has a default 'http'", "playwright/variant shares the value 'http' with browse"),
-    # nuclei's four profiles take the same inputs, and the catalog profile alone says which set of templates ran. A done job
-    # carries it (the next test), so a scan is never read as a sign-in or a file read, or the other way round. The three later
+    # nuclei's five profiles take the same inputs, but for the scheme of services, and the catalog profile alone says which set of templates ran. A done job
+    # carries it (the next test), so a scan is never read as a sign-in or a file read, or the other way round. The next three
     # profiles are exploit class and run only on their own signed approval, and nuclei is off the menu (advisor.NOT_ON_MENU).
     "nuclei": ("nuclei/default-logins has a default 'http'", "nuclei/default-logins shares the value 'http' with detect",
                "nuclei/default-logins shares the value 'https' with detect", "nuclei/file-read has a default 'http'",
                "nuclei/file-read shares the value 'http' with detect", "nuclei/file-read shares the value 'https' with detect",
                "nuclei/kev-verify has a default 'http'", "nuclei/kev-verify shares the value 'http' with detect",
-               "nuclei/kev-verify shares the value 'https' with detect"),
+               "nuclei/kev-verify shares the value 'https' with detect", "nuclei/services has a default 'tcp'"),
 }
 
 

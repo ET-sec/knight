@@ -67,7 +67,7 @@ func TestTheListedFilesAreLaidBesideKnightsOwn(t *testing.T) {
 	release := files(t, map[string]string{"http/panels/some.yaml": panel, "http/some-reboot.yaml": action})
 	mine, want := map[string]string{}, []string{"detect/http/panels/some.yaml"}
 	for _, name := range sets {
-		mine[name+"/knight/"+name+".yaml"] = strings.Replace(httpTemplate, "id: x", "id: own-"+strconv.Itoa(len(mine)), 1)
+		mine[name+"/knight/"+name+".yaml"] = strings.Replace(passing(name), "id: x", "id: own-"+strconv.Itoa(len(mine)), 1)
 		want = append(want, name+"/knight/"+name+".yaml")
 	}
 	slices.Sort(want)

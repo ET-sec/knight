@@ -16,6 +16,21 @@ const httpTemplate = "id: x\ninfo:\n  name: x\n  severity: info\nhttp:\n  - meth
 // The body of httpTemplate with no id line, for a case that writes its own first key.
 var httpBody = strings.TrimPrefix(httpTemplate, "id: x\n")
 
+// The sets of web checks, which hold http templates and no other.
+var webSets = []string{"detect", "default-logins", "file-read", "kev-verify"}
+
+// A template the services set takes.
+const serviceTemplateText = "id: x\ninfo:\n  name: x\n  severity: info\ntcp:\n  - host: ['{{Hostname}}']\n    port: 21\n    inputs:\n      - data: 00000000\n        type: hex\n    read-size: 1024\n" +
+	"    matchers:\n      - type: word\n        words: [FTP]\n"
+
+// passing is a template that passes in a set.
+func passing(set string) string {
+	if set == services {
+		return serviceTemplateText
+	}
+	return httpTemplate
+}
+
 func write(t *testing.T, path, text string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -31,7 +46,7 @@ func root(t *testing.T, extra map[string]string) string {
 	t.Helper()
 	dir := t.TempDir()
 	for _, name := range sets {
-		write(t, filepath.Join(dir, name, "ok.yaml"), httpTemplate)
+		write(t, filepath.Join(dir, name, "ok.yaml"), passing(name))
 	}
 	for name, text := range extra {
 		write(t, filepath.Join(dir, filepath.FromSlash(name)), text)
@@ -157,7 +172,7 @@ func TestEachRefusedBlockBesideAnHTTPBlockIsRefused(t *testing.T) {
 
 func TestTheRootHoldsItsThreeSetsAndEachHoldsATemplate(t *testing.T) {
 	dir := root(t, map[string]string{"dast/ok.yaml": httpTemplate})
-	want := "the templates root holds dast, default-logins, detect, file-read, kev-verify, not the sets detect, default-logins, file-read, kev-verify"
+	want := "the templates root holds dast, default-logins, detect, file-read, kev-verify, services, not the sets detect, default-logins, file-read, kev-verify, services"
 	if got := problems(dir); !slices.Equal(got, []string{want}) {
 		t.Fatalf("got %q", got)
 	}
@@ -523,6 +538,8 @@ func TestAMatchersOwnWordsAskNothingEither(t *testing.T) {
 	for text, want := range map[string]bool{
 		"      - type: word\n        words: ['{{wait_for(30)}}']\n": true, "      - type: word\n        words: ['{{resolve(body)}}']\n": true,
 		"      - type: dsl\n        dsl: [\"jarm\\t(Hostname) == 'a'\"]\n": true, "      - type: word\n        words: [\"loader.resolve('a')\"]\n": false,
+		"      - type: dsl\n        dsl: ['waitfor(30)']\n": true, "      - type: dsl\n        dsl: ['publicip() == body']\n": true, "      - type: dsl\n        dsl: ['llmprompt(body) == body']\n": true,
+		"      - type: DSL\n        dsl: [\"jarm(Hostname) == 'a'\"]\n": true, "      - type: ' dsl'\n        dsl: [\"resolve(body) == 'a'\"]\n": true,
 	} {
 		plain := "id: x\ninfo:\n  name: x\n  severity: info\nhttp:\n  - method: GET\n    path: ['{{BaseURL}}/']\n    matchers:\n" + text
 		got := slices.ContainsFunc(problems(root(t, map[string]string{"detect/bad.yaml": plain})), func(p string) bool { return strings.HasPrefix(p, said) })

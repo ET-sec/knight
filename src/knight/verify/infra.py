@@ -178,6 +178,9 @@ def pick(finding: Mapping[str, Any]) -> str:
     """Which templates of its set a fresh call of `finding` runs, a word of nuclei_list.CHECKS: those at least as severe as the finding's
     own. The call that found it ran that template, so it ran every one of these too, and a fresh call sends nothing that one did not."""
     key = _key(finding)
+    # The services set has one pick, the checks of the call's port.
+    if (finding.get("found_by") or {}).get("profile") == nuclei_list.SERVICES:
+        return nuclei_list.CHECKS[0]
     return key[1] if key is not None and key[1] in nuclei_list.CHECKS else "all"
 
 

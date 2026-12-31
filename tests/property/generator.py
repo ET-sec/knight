@@ -185,8 +185,8 @@ SINGLE_PORT = {
     ("invoke-atomic", "run"),
     # caldera-import's import, reaching the one port of its Caldera server.
     ("caldera-import", "import"),
-    # nuclei's four profiles, each reaching the one port its call names.
-    ("nuclei", "detect"), ("nuclei", "default-logins"), ("nuclei", "file-read"), ("nuclei", "kev-verify"),
+    # nuclei's five profiles, each reaching the one port its call names.
+    ("nuclei", "detect"), ("nuclei", "default-logins"), ("nuclei", "file-read"), ("nuclei", "kev-verify"), ("nuclei", "services"),
     # jwt_tool's live attack, reaching the one port of its target.
     ("jwt_tool", "live"),
     # The three cloud-audit profiles, each reaching port 443 of the provider's one host.
@@ -861,7 +861,7 @@ def _authority_check(callback: random.Random) -> Any:
 # The profiles that became single_port once the authority seeds were fixed. The port of a call of one is drawn from a generator
 # of its own: a draw more from the shared one gave 377 of the 400 authority cases another call, scope or signature, so a
 # verdict could not be held to the verdict the gate before gave the same case.
-LATER_PORTS = {("nuclei", "detect"), ("nuclei", "default-logins"), ("nuclei", "kev-verify")}
+LATER_PORTS = {("nuclei", "detect"), ("nuclei", "default-logins"), ("nuclei", "kev-verify"), ("nuclei", "services")}
 
 
 def authority_case(rng: random.Random, roe: random.Random | None = None, callback: random.Random | None = None, letter: bool = False,

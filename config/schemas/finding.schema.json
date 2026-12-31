@@ -1889,7 +1889,10 @@
                 "const": false
               },
               "method": {
-                "const": "GET"
+                "enum": [
+                  "GET",
+                  "OTHER"
+                ]
               },
               "param": {
                 "type": "null"

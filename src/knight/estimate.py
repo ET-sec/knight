@@ -330,7 +330,7 @@ def _job(c: dict[str, Any], prof: profile.Profile, values: dict[str, Any], rate:
         requests, bound = values[est["requests_at_most"]], "at_most"
     if profile.NUCLEI_LIST in prof.template(c["inputs"]):
         # A nuclei call runs a list Knight holds, whose lines say how many requests each template sends at most.
-        requests, bound = nuclei_list.requests(nuclei_list.picked(prof.data["catalog_profile"], values["checks"])), "at_most"
+        requests, bound = nuclei_list.requests(nuclei_list.picked(prof.data["catalog_profile"], values["checks"], values.get("port"))), "at_most"
     timeout = prof.timeout_seconds
     # N requests at R a second span (N - 1) / R seconds from the first to the last, so a floor rounds that down.
     # A cap only sets the pace of a crawl that runs to its limit, so it rounds up.

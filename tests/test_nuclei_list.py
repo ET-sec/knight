@@ -49,7 +49,7 @@ def test_the_list_holds_what_the_pages_say():
     assert len(own) == 6 and all(one.path.startswith(("http/", "knight/")) for one in held["detect"].values())
     # One template stands in two sets, by the same line.
     assert sum(map(len, held.values())) == len(nuclei_list.every()) + 1 and held["kev-verify"] == {"CVE-2021-43798": held["file-read"]["CVE-2021-43798"]}
-    assert {name: len(templates) for name, templates in held.items()} == {"detect": 4343, "default-logins": 25, "file-read": 255, "kev-verify": 1}
+    assert {name: len(templates) for name, templates in held.items()} == {"detect": 4343, "default-logins": 25, "file-read": 255, "kev-verify": 1, "services": 215}
     assert all(re.fullmatch(r"[0-9a-f]{64}", one.sum) and one.requests >= 1 and 0 <= one.hops <= 10 for one in nuclei_list.every().values())
 
 
@@ -70,15 +70,21 @@ PICKS = [(name, checks) for name in profile.NUCLEI_SETS for checks in profile.lo
 
 def test_a_profile_offers_each_pick_that_holds_a_template_and_no_empty_one():
     """A call of an empty pick would ask nothing and could only end as a failure of the tool's."""
-    assert PICKS == [(name, checks) for name in profile.NUCLEI_SETS for checks in nuclei_list.offered(name)] and all(nuclei_list.picked(*pick) for pick in PICKS)
-    assert ("kev-verify", "critical") not in PICKS and len(PICKS) == 19
+    assert PICKS == [(name, checks) for name in profile.NUCLEI_SETS for checks in nuclei_list.offered(name)] and all(nuclei_list.picked(*pick, 21) for pick in PICKS)
+    assert ("kev-verify", "critical") not in PICKS and len(PICKS) == 20
 
 
 @pytest.mark.parametrize(("name", "checks"), PICKS)
 def test_knight_and_the_image_pick_the_same_templates_and_name_them_by_the_same_sum(scan, name, checks):
-    mine = nuclei_list.picked(name, checks)
-    theirs = scan.picked(scan.listed(name), checks)
+    for port in (21, 25, 3000):
+        same_pick(scan, name, checks, port)
+
+
+def same_pick(scan, name: str, checks: str, port: int) -> None:
+    mine = nuclei_list.picked(name, checks, port)
+    theirs = scan.picked(scan.listed(name), checks, port)
     assert [(one.path, one.sum, one.id, one.severity, one.requests, one.hops) for one in mine.values()] == [tuple(one)[:6] for one in theirs]
+    assert [one.ports for one in mine.values()] == [one.ports for one in theirs]
     assert nuclei_list.list_sum(mine) == scan.list_sum(theirs) and mine and scan.CHECKS == nuclei_list.CHECKS
 
 

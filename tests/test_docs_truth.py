@@ -4296,12 +4296,12 @@ def test_the_infra_page_and_the_roadmap_say_what_m6_pull_request_3_built_and_wha
     the lab's services for it, and say what waits: no service of the lab has answered the whole list."""
     first = next(line for line in (ROOT / "docs" / "tools" / "infra.md").read_text(encoding="utf-8").splitlines() if line.startswith("**Knight runs"))
     for phrase in ("A check that matched is a finding, which `knight verify` looks at again with three fresh calls and the report prints", "[lab/infra/README.md](../../lab/infra/README.md)",
-                   "no service of the practice lab has answered the whole list yet", "Each call of these three needs a signature of its own"):
+                   "no service of the practice lab has answered the whole list yet", "Each call of these last three needs a signature of its own"):
         assert phrase in first, phrase
     row = next(line for line in (ROOT / "docs" / "roadmap.md").read_text(encoding="utf-8").splitlines()
                if line.startswith("| M6 |"))
     for phrase in ("nuclei (**built but for its lab run**, 2026-12-17:",
-                   "four template sets, screened by a program of Knight's in the build", "the `detect`, `default-logins`, `file-read` and `kev-verify` profiles",
+                   "five template sets, screened by a program of Knight's in the build", "the `detect`, `services`, `default-logins`, `file-read` and `kev-verify` profiles",
                    "`nuclei_jsonl_v1`", "the lab's infra profile with three deliberately vulnerable targets",
                    "no call has run a set against the lab",
                    "a match is a finding of the infra lane",
@@ -4313,7 +4313,7 @@ def test_the_infra_page_and_the_roadmap_say_what_m6_pull_request_3_built_and_wha
 # its control cell and of its status cell, and the tests its tested cell names, each by the file that must define it.
 INFRA_THREATS = {
     ("Tampering", "A nuclei template does more than its profile's class allows"): (
-        ("in four sets, one per profile", "the build's screen (`containers/nuclei/screen/`, on nuclei's own YAML reader)",
+        ("in five sets, one per profile", "the build's screen (`containers/nuclei/screen/`, on nuclei's own YAML reader)",
          "runs the picked templates of one set, whose hash the approval binds, with no other nuclei flag, and lets no value a template extracted out but a version number",
          # gate.rego nuclei_exploit runs exploit class work of nuclei on its own signature alone.
          "`default-logins`, which signs in, and `file-read` and `kev-verify`, which read a file of the target's server, are exploit class, and "

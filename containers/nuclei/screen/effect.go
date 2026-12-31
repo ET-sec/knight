@@ -46,7 +46,7 @@ const (
 
 // The effects each set may hold beside looking, which every set may: the set's profile, its class and its never-auto effects
 // in catalog/tools.yaml are the approval that effect runs under (tests/test_nuclei_folder.py holds the two together).
-var setEffects = map[string][]string{"detect": {looks}, "default-logins": {looks, signsIn}, "file-read": {looks, readsAFile}, "kev-verify": {looks, readsAFile}}
+var setEffects = map[string][]string{"detect": {looks}, "default-logins": {looks, signsIn}, "file-read": {looks, readsAFile}, "kev-verify": {looks, readsAFile}, services: {looks}}
 
 // What a template that runs a command or changes something would need, said in its refusal.
 var needs = map[string]string{
@@ -542,7 +542,7 @@ var (
 		"oipm-detect": true, "sap-netweaver-portal": true, "tools4ever-ssrpm-panel": true, "windmill-panel": true, "arcgis-token-service-detect": true, "langflow-detect": true,
 		"magento-downloader-panel": true, "jira-serverinfo": true, "motive-eim-panel": true, "google-adk-webui-exposed": true,
 		// Read with the closer rules: a server's own path in an error page, a list of beans, a sign-up page, a project's readme.
-		"graphql-get-method": true, "jboss-jmx-console-unauth": true, "readme-md": true, "wp-add-search-to-menu-fpd": true,
+		"CVE-2025-14847": true, "graphql-get-method": true, "jboss-jmx-console-unauth": true, "readme-md": true, "wp-add-search-to-menu-fpd": true,
 		"wp-registration-enabled": true, "wp-svg-support-fpd": true}
 	// Templates read by a person that bring home a secret, or data of people, and that no word above gives away.
 	holdsSecret = map[string]bool{

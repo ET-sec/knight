@@ -34,7 +34,8 @@ from knight import profile, supply, tools
 
 ROOT = Path(__file__).resolve().parents[1]
 FOLDER = ROOT / "containers/nuclei"
-SETS = ("detect", "default-logins", "file-read", "kev-verify")
+WEB_SETS = ("detect", "default-logins", "file-read", "kev-verify")
+SETS = (*WEB_SETS, "services")
 # The words a call must never get to nuclei, each a nuclei flag that loads or runs something Knight does not run.
 NEVER = ("-dast", "-fuzz", "-code", "-headless", "-file", "-esc", "-enable-self-contained", "-lfa",
          "-allow-local-file-access", "-ev", "-env-vars", "-ai", "-prompt", "-ut", "-update-templates", "-config",
@@ -81,7 +82,7 @@ def _given(**changed: str) -> list[str]:
 
 
 def test_the_wrapper_runs_one_fixed_nuclei_command_for_a_folder_of_templates(tool):
-    for name in SETS:
+    for name in WEB_SETS:
         argv = tool.command(tool.parse_flags(_given(set=name)), "/tmp/own/templates", "/tmp/own/log", "/tmp/own/replies", 0)
         assert argv == [tool.BINARY, "-duc", "-ni", "-nc", "-silent", "-jsonl", "-or", "-ot", "-hps", "-tlog", "/tmp/own/log",
                         "-sresp", "-srd", "/tmp/own/replies", "-rsr", str(tool.REPLY_BYTES),
@@ -131,6 +132,9 @@ def test_the_url_keeps_the_port_at_the_schemes_own_since_nuclei_reads_a_name_wit
     _given(set="../detect"),
     _given(set="Detect"),
     _given(scheme="ftp"),
+    _given(scheme="tcp"),
+    _given(set="services"),
+    _given(set="services", scheme="https"),
     _given(port="0"),
     _given(port="65536"),
     _given(port="080"),
@@ -341,6 +345,118 @@ def test_the_list_says_what_a_flow_sends_at_least_and_what_the_wrapper_holds(ima
     image.add("plain", ["/a", "/b"], hops=1)
     image.add("both", ["/a", "/b", "/c"], hops=3, least=1, held=True)
     assert [(one.id, one.requests, one.least, one.hops, one.held) for one in image.tool.listed("detect")] == [("both", 3, 1, 3, True), ("plain", 2, 2, 1, False)]
+
+
+# What nuclei does for one check of a service: a line of its log for each connection, with no error when it opened, one more with an error
+# when the service then said nothing, and none for a talk that broke off (v3.11.1, pkg/protocols/network/request.go).
+TALKER = """#!{python} -IB
+import json, os, sys
+from pathlib import Path
+at = lambda flag: sys.argv[sys.argv.index(flag) + 1]
+folder = Path(at("-t"))
+[file] = [path.relative_to(folder).as_posix() for path in folder.rglob("*.yaml")]
+hosts = os.environ.get("HOSTS_PATH")
+with open({seen!r}, "a") as seen:
+    seen.write(json.dumps(dict(argv=sys.argv, file=file, hosts=Path(hosts).read_text() if hosts else None)) + "\\n")
+what = json.loads(Path({plan!r}).read_text()).get(file, dict())
+with open(at("-tlog"), "w") as log:
+    for error in what.get("log", ["none"]):
+        log.write(json.dumps(dict(template=str(folder / file), type="tcp", input="a:21", address="a:21", error=error)) + "\\n")
+if "line" in what:
+    print(what["line"])
+sys.exit(what.get("status", 0))
+"""
+
+
+class Services:
+    """A small services set, with the stand-in for nuclei above."""
+
+    def __init__(self, tool: types.ModuleType, folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        self.tool, self.folder, self.capsys, self.rows = tool, folder, capsys, []
+        self.plan, self.seen = folder / "plan.json", folder / "seen.jsonl"
+        program = folder / "nuclei"
+        program.write_text(TALKER.format(python=sys.executable, plan=str(self.plan), seen=str(self.seen)), encoding="utf-8")
+        program.chmod(0o755)
+        tool.TEMPLATES, tool.LIST, tool.BINARY = str(folder / "templates"), str(folder / "templates.lock"), str(program)
+
+    def add(self, name: str, ports: str, requests: str = "1") -> None:
+        path = f"network/{name}.yaml"
+        file = self.folder / "templates" / "services" / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(f"id: {name}\n", encoding="utf-8")
+        self.rows.append("\t".join(["services", path, hashlib.sha256(file.read_bytes()).hexdigest(), name, "info", "-", "-", requests, "0", "-", "-", ports]))
+        (self.folder / "templates.lock").write_text("".join(row + "\n" for row in sorted(self.rows)), encoding="ascii")
+
+    def run(self, plan: dict | None = None, status: int = 0, port: str = "21", **changed: str) -> tuple[list[str], list[dict]]:
+        self.plan.write_text(json.dumps({f"network/{name}.yaml": what for name, what in (plan or {}).items()}), encoding="utf-8")
+        self.seen.write_text("", encoding="utf-8")
+        sum_ = self.tool.list_sum(self.tool.picked(self.tool.listed("services"), "all", int(port)))
+        assert self.tool.main(_given(**({"set": "services", "scheme": "tcp", "port": port, "sum": sum_} | changed))) == status
+        return self.capsys.readouterr().out.splitlines(), [json.loads(line) for line in self.seen.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.fixture
+def talks(tool, tmp_path, capsys, monkeypatch) -> Services:
+    monkeypatch.setattr(tool, "LOOK_SECONDS", 0.01)
+    held = Services(tool, tmp_path, capsys)
+    for name, ports, requests in (("any", "-", "1"), ("ftp-a", "21", "1"), ("ftp-b", "21,2121", "1-3"), ("mail", "25", "1")):
+        held.add(name, ports, requests)
+    return held
+
+
+def test_a_call_of_services_runs_the_checks_of_its_port_one_start_each_at_the_signed_rate(talks):
+    """nuclei takes no turn of its limiter for a connection, so each check waits as long as the connections it may open take."""
+    lines, starts = talks.run(rate="2")
+    assert [start["file"] for start in starts] == ["network/any.yaml", "network/ftp-a.yaml", "network/ftp-b.yaml"]
+    assert [pause for pause in talks.tool.slept if pause > 0.01] == [0.5, 1.5]
+    [argv] = {tuple("-" if at in (start["argv"].index("-t") + 1, start["argv"].index("-tlog") + 1) else word for at, word in enumerate(start["argv"])) for start in starts}
+    assert list(argv) == [talks.tool.BINARY, "-duc", "-ni", "-nc", "-silent", "-jsonl", "-or", "-ot", "-tlog", "-", "-t", "-", "-ud", f"{talks.tool.TEMPLATES}/services",
+                          "-u", "grafana.knight-lab.test:21", "-c", "1", "-bs", "1", "-timeout", "10", "-retries", "0", "-nmhe"]
+    assert {start["hosts"] for start in starts} == {"10.77.0.21 grafana.knight-lab.test\n"}
+    assert [json.loads(line) for line in lines] == [
+        {"knight-summary": {"picked": 3, "reached": 3} | WHOLE | {"codes": None}}, {"knight-requests": {"asked": 3, "unanswered": 0}}]
+    # Another port is another pick, so its sum is another too.
+    assert [start["file"] for start in talks.run(port="25")[1]] == ["network/any.yaml", "network/mail.yaml"]
+    assert talks.run(port="25", status=2, sum=talks.tool.list_sum(talks.tool.picked(talks.tool.listed("services"), "all", 21))) == ([], [])
+
+
+def test_the_address_of_a_service_has_no_scheme_so_nuclei_keeps_the_calls_port(talks):
+    for target, address, asked in (("Mail.Knight-Lab.TEST", "10.77.0.21", "mail.knight-lab.test:21"), ("10.77.0.21", "10.77.0.21", "10.77.0.21:21"),
+                                   ("2001:db8::21", "2001:db8::21", "[2001:db8::21]:21")):
+        _, starts = talks.run(target=target, address=address)
+        assert {start["argv"][start["argv"].index("-u") + 1] for start in starts} == {asked}
+
+
+@pytest.mark.parametrize(("log", "asked", "lost"), [
+    (["none"], 1, 0), (["none", "i/o timeout"], 1, 0), ([], 1, 1), (["connection refused"], 1, 1), (["none", "connection refused"], 2, 1), (["none", "none"], 2, 0), (["none", "EOF", "connection refused"], 2, 1)],
+    ids=["said", "opened-and-silent", "no-line-for-several-ports", "refused", "then-refused", "two-talks", "one-of-two"])
+def test_a_service_that_opened_and_said_nothing_was_asked_and_one_that_refused_was_not(talks, log, asked, lost):
+    lines, _ = talks.run({"ftp-b": {"log": log}})
+    assert _requests(lines) == {"asked": 2 + asked, "unanswered": lost} and _summary(lines)["lost"] == bool(lost)
+    assert _summary(lines)["reached"] == 3 and _summary(lines)["short"] == 0 and _summary(lines)["over"] is False
+
+
+def test_a_check_nuclei_wrote_no_line_for_is_asked_when_it_names_one_port_and_lost_when_it_names_more(talks):
+    """nuclei looks first whether one of several ports is open and, when nobody takes a look, ends without a word. Such a check read as answered."""
+    assert _requests(talks.run({"ftp-a": {"log": []}})[0]) == {"asked": 3, "unanswered": 0}
+    nobody = {name: {"log": ["connection refused"]} for name in ("any", "ftp-a")} | {"ftp-b": {"log": []}}
+    lines, _ = talks.run(nobody)
+    assert _requests(lines) == {"asked": 3, "unanswered": 3} and _summary(lines)["lost"] == 3
+
+
+def test_a_port_nobody_opens_ends_the_run_and_a_nuclei_that_fails_gives_no_summary(talks, monkeypatch):
+    monkeypatch.setattr(talks.tool, "SILENT", 2)
+    lines, starts = talks.run({name: {"log": ["connection refused"]} for name in ("any", "ftp-a", "ftp-b")})
+    assert len(starts) == 2 and _requests(lines) == {"asked": 2, "unanswered": 2}
+    assert json.loads(lines[0]) == {"knight-not-reached": ["ftp-b"]} and _summary(lines)["reached"] == 2
+    lines, starts = talks.run({"ftp-a": {"status": 1}}, status=1)
+    assert len(starts) == 2 and [json.loads(line) for line in lines] == [{"knight-requests": {"asked": 2, "unanswered": 0}}]
+
+
+def test_a_service_checks_match_leaves_with_no_word_of_the_service(talks):
+    said = {"template-id": "ftp-a", "type": "tcp", "matched-at": "a:21", "extracted-results": ["canary-word", "3.0.5"], "meta": {"canary": "x"}}
+    lines, _ = talks.run({"ftp-a": {"line": json.dumps(said)}})
+    assert "canary" not in "".join(lines) and json.loads(lines[0])["extracted-results"] == ["3.0.5"]
 
 
 def test_the_turn_leaves_room_for_the_one_nuclei_keeps_in_hand(tool):
@@ -594,8 +710,16 @@ def test_replies_that_are_not_all_there_say_nothing_of_one_page(image, monkeypat
         assert _requests(lines) == plain and _summary(lines)["codes"] != {"200": 5}
 
 
+def test_a_page_of_more_headings_than_requests_can_have_is_not_read(image, monkeypatch):
+    """A page may hold the words nuclei puts before a reply it stores, a line each. Millions of them would fill the call's memory."""
+    image.add("a", ["/a"])
+    monkeypatch.setattr(image.tool, "MAX_HEADINGS", 10)
+    said = _summary(image.run({"reply": {"/a": [200, "[a] Dumped HTTP request for x\n\n" * 11, None, None]}})[0])
+    assert said["codes"] is None
+
+
 def test_every_status_of_a_template_that_asks_much_is_counted_however_long_the_pages(image):
-    """nuclei keeps all replies of one template in one file. A bound of 8 MB on it lost the statuses of 64 pages of 140 KB."""
+    """nuclei keeps all replies of one template in one file. A bound of eight million bytes on it lost the statuses of 64 such pages."""
     image.add("a", [f"/{n}" for n in range(64)])
     lines, _ = image.run({"reply": {"*": [404, "x" * 140_000, None, None]}}, rate="1000")
     assert _summary(lines)["codes"] == {"404": 64} and _requests(lines) == {"asked": 64, "unanswered": 0}
@@ -750,7 +874,7 @@ SCREEN = FOLDER / "screen"
 
 
 def test_the_screen_is_a_go_program_on_nucleis_yaml_reader_whose_tests_the_go_job_runs():
-    assert sorted(p.name for p in SCREEN.iterdir()) == ["effect.go", "effect_test.go", "lay.go", "lay_test.go", "main.go", "main_test.go"]
+    assert sorted(p.name for p in SCREEN.iterdir()) == ["effect.go", "effect_test.go", "lay.go", "lay_test.go", "main.go", "main_test.go", "service.go", "service_test.go"]
     assert not (FOLDER / "screen.py").exists()
     assert '"gopkg.in/yaml.v3"' in (SCREEN / "main.go").read_text(encoding="utf-8")
     # A requirement of go.mod's own, since the screen imports it: go mod tidy moved it out
@@ -805,7 +929,7 @@ def test_the_three_sets_that_attack_are_exploit_class_and_signed():
         assert (prof.data["class"], prof.seccomp) == (catalog["nuclei"]["profiles"][name], "nuclei")
         call = {"lane": "infra", "tool": "nuclei", "profile": name, "target": "lab.test"}
         basis = estimate._approval(call, {"autonomy": {"level": "supervised"}}, catalog)["basis"]
-        assert (basis == "none") is (name == "detect"), (name, basis)
+        assert (basis == "none") is (name in ("detect", "services")), (name, basis)
 
 
 NUCLEI_MODULE = "github.com/projectdiscovery/nuclei/v3"
@@ -925,9 +1049,9 @@ ENTRY = {
     "license": "MIT",
     "upstream": "https://github.com/projectdiscovery/nuclei",
     "wrapper": "nuclei/",
-    "profiles": {"detect": "scan", "default-logins": "exploit", "file-read": "exploit", "kev-verify": "exploit"},
+    "profiles": {"detect": "scan", "default-logins": "exploit", "file-read": "exploit", "kev-verify": "exploit", "services": "scan"},
     "profile_never_auto": {"default-logins": ["credential_use"]},
-    "single_port": ["detect", "default-logins", "file-read", "kev-verify"],
+    "single_port": ["detect", "default-logins", "file-read", "kev-verify", "services"],
     "last_reviewed": datetime.date(2026, 10, 13),
 }
 
@@ -970,7 +1094,7 @@ def test_the_profile_sets_are_the_ones_the_wrapper_runs_and_the_screen_reads(too
 @pytest.mark.parametrize("name", SETS)
 def test_each_profiles_filled_command_is_one_the_wrapper_takes_for_its_own_set(tool, name):
     prof = profile.load("infra", "nuclei", catalog_profile=name)
-    for scheme in ("http", "https"):
+    for scheme in ("http", "https") if name in WEB_SETS else ("tcp",):
         for family, address in ((4, "172.18.0.2"), (6, "fd00:db8::2")):
             slots = {"resolved_ip": address, "target": "grafana.knight-lab.test", "limits.requests_per_second_per_target": "50"}
             argv = prof.argv({"scheme": scheme, "port": 3000}, slots, family=family)

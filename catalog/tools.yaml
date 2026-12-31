@@ -339,9 +339,10 @@ catalog:
         default-logins: exploit
         file-read: exploit
         kev-verify: exploit
+        services: scan
       profile_never_auto:
         default-logins: [credential_use]
-      single_port: [detect, default-logins, file-read, kev-verify]
+      single_port: [detect, default-logins, file-read, kev-verify, services]
       last_reviewed: 2026-10-13
     metasploit:
       lanes: [infra]

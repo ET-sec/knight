@@ -542,6 +542,7 @@ verification:
     default-logins: {same: [template, severity], calls: 3}
     file-read: {same: [template, severity], calls: 3}
     kev-verify: {same: [template, severity], calls: 3}
+    services: {same: [template, severity], calls: 3}
   # The cloud rows: what three fresh reads of an account must show to reproduce a cloud-audit
   # finding, judged by verify/cloud.py. One row for each setting of parse.CLOUD_SETTINGS, in its order, each the same rule and the
   # page and key it is read from: three reads that say the setting is bad, with the finding's severity, reproduce it; three

@@ -428,7 +428,7 @@ UNCOUNTED = {("mcp", "mcp-fuzz", name) for name in ("audience", "authorization",
     ("scout", "naabu", None), ("web", "playwright", "browse"), ("web", "playwright", "workflow"), ("web", "playwright", "variant"), ("web", "smugglex", "scan")}
 # The profiles whose own records hold the count beside the key (asked.held).
 IN_ITS_RECORDS = {("web", "web-cache-vulnerability-scanner", "scan"), ("web", "stealth", "crawl"), ("infra", "nuclei", "detect"), ("infra", "nuclei", "default-logins"),
-                 ("infra", "nuclei", "file-read"), ("infra", "nuclei", "kev-verify")}
+                 ("infra", "nuclei", "file-read"), ("infra", "nuclei", "kev-verify"), ("infra", "nuclei", "services")}
 
 
 def test_each_profile_of_a_current_tool_stands_in_a_table_of_version_12_or_writes_a_count():

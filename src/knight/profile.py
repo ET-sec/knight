@@ -598,7 +598,7 @@ ATLAS_LANES = frozenset({"ai", "mcp"})
 # The gate classes a nuclei call by its catalog profile and never reads the argv, so a nuclei profile is the catalog
 # profile of its own name and runs that set alone (_validate_nuclei): a scan class profile never runs an exploit set.
 NUCLEI_TOOL = ("infra", "nuclei")
-NUCLEI_SETS = ("detect", "default-logins", "file-read", "kev-verify")
+NUCLEI_SETS = ("detect", "default-logins", "file-read", "kev-verify", "services")
 NUCLEI_SET_FLAG = "--set"
 # The pick and its sum, which every nuclei command line carries, each once and each filled by Knight.
 NUCLEI_LIST = "{nuclei.list}"
@@ -941,7 +941,7 @@ class Profile:
                 v = ",".join(v)
             filled[f"inputs.{k}"] = str(v)
         if NUCLEI_LIST in template:
-            slots = {**slots, "nuclei.list": nuclei_list.list_sum(nuclei_list.picked(self.data["catalog_profile"], values["checks"]))}
+            slots = {**slots, "nuclei.list": nuclei_list.list_sum(nuclei_list.picked(self.data["catalog_profile"], values["checks"], values.get("port")))}
         return fill(template, {**filled, "timeout_seconds": str(self.timeout_seconds), **slots})
 
     def resolve_argv(self, target: str, family: int = 4) -> list[str]:

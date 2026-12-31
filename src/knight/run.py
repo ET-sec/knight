@@ -5008,13 +5008,13 @@ def _file_cluster(result: Result, extra: dict[str, Any], named: list[dict[str, A
 
 
 def nuclei_filed(records: list[dict[str, Any]], named: list[dict[str, Any]], profile_name: str, checks: str,
-                 requests: dict[str, Any] | None) -> tuple[list[dict[str, Any]] | None, list[str], str | None]:
+                 requests: dict[str, Any] | None, port: int | None = None) -> tuple[list[dict[str, Any]] | None, list[str], str | None]:
     """What a nuclei call files, the reasons it gives and the class it fails with, or None for one that is done: from the
     count of its requests (parse.nuclei_state) and the answers they drew (parse.nuclei_answered). One the target turned away
     fails as the target's doing, one nobody can judge as the tool's. A match is kept whatever they say. A call that is not
     whole and matched nothing files no list, neither an empty one nor its summary alone (parse.nuclei_summary), either of
     which would say the set ran and matched nothing."""
-    state, why = parse.nuclei_state(records, profile_name, checks, requests)
+    state, why = parse.nuclei_state(records, profile_name, checks, requests, port)
     told, said = ("whole", None) if requests is None or state == "inconclusive" else parse.nuclei_answered(records, profile_name, requests)
     matched = any(not parse.nuclei_summary(record) for record in named)
     failed = failure.TARGET_CAUSED if told == "turned_away" else failure.TOOL if "inconclusive" in (state, told) else None
@@ -5028,7 +5028,7 @@ def _file_nuclei(result: Result, extra: dict[str, Any], records: list[dict[str, 
     (parse.nuclei_check). Nor does it name a port, so the record says which origin the call asked: an infra finding is placed by
     it (findings.candidate_infra)."""
     extra["origin"] = {"scheme": values.get("scheme"), "port": values.get("port")}
-    result.nuclei_matches, result.reasons, failed = nuclei_filed(records, named, str(call.get("profile")), str(values.get("checks")), extra["nuclei_requests"])
+    result.nuclei_matches, result.reasons, failed = nuclei_filed(records, named, str(call.get("profile")), str(values.get("checks")), extra["nuclei_requests"], values.get("port"))
     if failed is not None:
         result.status, extra["failure"], result.failure_class = "failed", "tool_exit", failed
 
@@ -5050,7 +5050,7 @@ def _hold_to_call(field: str, records: list[dict[str, Any]], call: dict[str, Any
         parse.canary_plant_check(records, call.get("profile"), {**slots, **late}.get(profile.CANARY_DOC_SLOT))
     elif field == "nuclei_matches":
         # Each match of a template of the set the call's own catalog profile runs; any other is the image's word alone.
-        parse.nuclei_check(records, call.get("profile"), values.get("checks"))
+        parse.nuclei_check(records, call.get("profile"), values.get("checks"), values.get("port"))
     elif field == "confirm_results":
         # The one record of the one request, of the call's profile's op. The tool prints no label: the label is held by
         # the command line args_sha256 binds and by the start entry that spent its slot (confirm_once).

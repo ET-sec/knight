@@ -1051,8 +1051,8 @@ def test_nuclei_is_no_longer_grandfathered_and_has_profiles(check):
     entry = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["nuclei"]
     assert "grandfathered" not in entry and "planned_profiles" not in entry and entry["wrapper"] == "nuclei/"
     assert "nuclei" not in check.mod.GRANDFATHER_CEILING and check.mod.GRANDFATHER_CEILING == GRANDFATHERED
-    assert entry["profiles"] == {"detect": "scan", "default-logins": "exploit", "file-read": "exploit", "kev-verify": "exploit"}
-    assert entry["single_port"] == ["detect", "default-logins", "file-read", "kev-verify"]
+    assert entry["profiles"] == {"detect": "scan", "default-logins": "exploit", "file-read": "exploit", "kev-verify": "exploit", "services": "scan"}
+    assert entry["single_port"] == ["detect", "default-logins", "file-read", "kev-verify", "services"]
     for name, cls in entry["profiles"].items():
         data = yaml.safe_load((REPO / "profiles" / "infra" / f"nuclei.{name}.yaml").read_text())
         assert (data["tool"], data["lane"], data["catalog_profile"], data["class"]) == ("nuclei", "infra", name, cls)

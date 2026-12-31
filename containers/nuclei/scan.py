@@ -9,7 +9,7 @@ Knight's nuclei profiles hand this script ten flags, each exactly once and each 
     --address   the IP address the gate approved, IPv4 or IPv6
     --target    the call's target, a host name or an IP address
     --port      the one port the call names, 1 to 65535
-    --scheme    http or https
+    --scheme    http or https, or tcp for the services set and no other
     --rate      the scope's requests a second per target, 1 to MAX_RATE
     --timeout   seconds nuclei waits on one request, 1 to MAX_TIMEOUT
     --wall      seconds the whole call has, the profile's own timeout_seconds
@@ -27,6 +27,15 @@ on standard input and an environment of PATH, HOME and, for a target given by na
     /opt/knight/bin/nuclei -duc -ni -nc -silent -jsonl -or -ot -hps -tlog <its own log> -sresp -srd <its own folder>
         -rsr <REPLY_BYTES> -t <the picked templates> -ud /opt/knight/templates/<set> -u <scheme>://<target>:<port> -dc
         -rl 1 -rld <a turn> -c 1 -bs 1 -timeout <timeout> -retries 0 -nmhe -H "User-Agent: knight-nuclei (authorized security test)"
+
+The services set runs apart (spoken). Its checks open a connection to the call's one port, send a greeting or nothing and look at what
+comes back, and a call runs those whose template names that port, or none. nuclei keeps no rate for such a check: no word of its network
+code takes a turn of the limiter (v3.11.1, pkg/protocols/network/request.go). So the script starts nuclei once for each check, and waits
+before each start as long as the connections it may open take at the signed rate. The target stands on that command line as host:port with
+no scheme, which nuclei asks at that port whatever a template names (pkg/protocols/common/contextargs/contextargs.go UseNetworkPort). Such an
+answer has no status, so "codes" is null for the set, and what is counted is connections: one that was refused, or that nobody took,
+is unanswered; one that opened is answered, though the service may say nothing. nuclei looks whether each port of a longer list is open before
+it asks, and logs none of those looks.
 
 The rate is kept request by request. nuclei's own -rl opens each second with that second's whole number of requests, so two loads could
 fall into one second. Here -rl 1 gives one request a turn, and the turns (-rld) are two a second fewer than the signed rate, since nuclei keeps
@@ -112,6 +121,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import itertools
 import json
 import math
 import mmap
@@ -129,10 +139,13 @@ BINARY = "/opt/knight/bin/nuclei"
 TEMPLATES = "/opt/knight/templates"
 LIST = "/opt/knight/templates.lock"
 PATH = "/usr/local/bin:/usr/bin:/bin"
-SETS = ("detect", "default-logins", "file-read", "kev-verify")
+SETS = ("detect", "default-logins", "file-read", "kev-verify", "services")
+# The set whose checks speak no web request, and the word that stands for a scheme in its calls.
+SERVICES = "services"
+TCP = "tcp"
 # How severe a template must call itself to run, that word and up; all runs those of no known severity too.
 CHECKS = ("all", "low", "medium", "high", "critical")
-SCHEMES = ("http", "https")
+SCHEMES = ("http", "https", TCP)
 USER_AGENT = "knight-nuclei (authorized security test)"
 FLAGS = ("set", "checks", "sum", "address", "target", "port", "scheme", "rate", "timeout", "wall")
 MAX_RATE = 100000
@@ -154,6 +167,8 @@ LINE_KEYS = frozenset((
     "curl-command", "extracted-results", "extractor-name", "host", "info", "ip", "matched-at", "matcher-name", "matcher-status", "port",
     "scheme", "template", "template-id", "template-path", "template-url", "timestamp", "type", "url"))
 UNREAD = '{"knight-unread-line":true}'
+# The errors by which a connection was never opened, whatever was open before it.
+NOT_TAKEN = re.compile(r"refused|unreachable|no route to host", re.IGNORECASE)
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 REFUSED = "nuclei-run: refused: "
 SUMMARY = "knight-summary"
@@ -167,6 +182,9 @@ HELD = "held-"
 # an honest site's replies to one template leave room in /tmp, which the profile gives (tmp_mb). A hostile one
 # can still fill it, by headers or by a packed reply that breaks off, and the call then ends inconclusive or failed.
 REPLY_BYTES = 2 * 1024 * 1024
+# The most headings read in one file of stored requests and replies: far more than a template's requests and redirects can have, and a
+# page that prints headings of its own by the million fills no memory.
+MAX_HEADINGS = 100_000
 # How a page may write an address's slashes: as sent, percent-encoded, in a script's text or in HTML.
 SLASHES = ("/", "%2F", "%2f", "\\/", "&#x2F;", "&#x2f;", "&#47;")
 # A heading of a stored request or reply, and the parts of a reply a page is known by.
@@ -195,6 +213,8 @@ class Template(NamedTuple):
     least: int
     # Whether it would follow a redirect to any host, so that nuclei is started with the flags that hold it to the target's own.
     held: bool
+    # The ports a check of a service is for, or none for one that asks any; None for a web check.
+    ports: tuple[int, ...] | None = None
 
 
 class Call(NamedTuple):
@@ -217,6 +237,8 @@ class Call(NamedTuple):
 
     @property
     def url(self) -> str:
+        if self.scheme == TCP:
+            return f"{self.target if self.by_name else f'[{self.address}]' if ':' in self.address else self.address}:{self.port}"
         if self.by_name:
             # The port stays even when it is the scheme's own: nuclei's URL reader (projectdiscovery utils v0.11.1,
             # url/parsers.go) takes a host with no dot and no port, such as a lab service's name, for a relative path.
@@ -298,7 +320,9 @@ def parse_flags(argv: list[str]) -> Call:
     if not HASH.fullmatch(given["sum"]):
         raise Refused("the list's sum is not a SHA-256")
     if given["scheme"] not in SCHEMES:
-        raise Refused("the scheme is not http or https")
+        raise Refused("the scheme is not http, https or tcp")
+    if (given["scheme"] == TCP) != (given["set"] == SERVICES):
+        raise Refused("tcp is the scheme of the services set alone")
     return Call(
         set=given["set"],
         checks=given["checks"],
@@ -323,7 +347,8 @@ def listed(name: str) -> list[Template]:
                 if cells[0] == name:
                     least, _, most = cells[7].rpartition("-")
                     hops = cells[8].removeprefix(HELD)
-                    found.append(Template(cells[1], cells[2], cells[3], cells[4], int(most), int(hops), int(least or most), hops != cells[8]))
+                    found.append(Template(cells[1], cells[2], cells[3], cells[4], int(most), int(hops), int(least or most), hops != cells[8],
+                                          None if name != SERVICES else () if cells[11] == "-" else tuple(int(port) for port in cells[11].split(","))))
     except (OSError, ValueError, IndexError):
         raise Refused("the image's list of templates cannot be read") from None
     if not found:
@@ -331,8 +356,10 @@ def listed(name: str) -> list[Template]:
     return found
 
 
-def picked(templates: list[Template], checks: str) -> list[Template]:
-    """The templates a call runs: every one, or those that call themselves at least as severe as `checks`."""
+def picked(templates: list[Template], checks: str, port: int = 0) -> list[Template]:
+    """The templates a call runs: every one, or those that call themselves at least as severe as `checks`; of the services set those alone
+    that are for the call's port, or for any."""
+    templates = [one for one in templates if not one.ports or port in one.ports]
     if checks == "all":
         return templates
     return [one for one in templates if one.severity in CHECKS and CHECKS.index(one.severity) >= CHECKS.index(checks)]
@@ -375,6 +402,13 @@ def command(call: Call, folder: str, log: str, replies: str, hops: int, held: bo
             "-H", f"User-Agent: {USER_AGENT}", *(("-fhr", "-mr", str(hops)) if held else ())]
 
 
+def greeting(call: Call, folder: str, log: str) -> list[str]:
+    """The one nuclei command line for one check of a service. It passes no -dc, without which nuclei asks the one address once, however many
+    ports the template names."""
+    return [BINARY, "-duc", "-ni", "-nc", "-silent", "-jsonl", "-or", "-ot", "-tlog", log, "-t", folder, "-ud", f"{TEMPLATES}/{call.set}", "-u", call.url,
+            "-c", "1", "-bs", "1", "-timeout", str(call.timeout), "-retries", "0", "-nmhe"]
+
+
 class Log:
     """nuclei's request log, read while it is written: how many requests each template sent, how many got no answer, and how many
     in a row at its end got none. A line that cannot be read makes the whole unreadable, since nobody can say what it left out."""
@@ -383,7 +417,7 @@ class Log:
         self.path, self.folder = path, folder.rstrip("/") + "/"
         self.sent: dict[str, int] = {}
         self.lost: dict[str, int] = {}
-        self.silent, self.last, self.sound = 0, "", True
+        self.silent, self.last, self.error, self.sound = 0, "", "", True
         self._at, self._rest = 0, b""
 
     def read(self) -> None:
@@ -404,18 +438,33 @@ class Log:
             except (ValueError, KeyError, TypeError, RecursionError):
                 self.sound = False
                 continue
-            self.last = path.removeprefix(self.folder)
-            self.sent[self.last] = self.sent.get(self.last, 0) + 1
-            if error == "none":
-                self.silent = 0
-            else:
-                self.silent += 1
-                self.lost[self.last] = self.lost.get(self.last, 0) + 1
+            self.last, self.error = path.removeprefix(self.folder), error
+            self._heard(error == "none")
+
+    def _heard(self, answered: bool) -> None:
+        self.sent[self.last] = self.sent.get(self.last, 0) + 1
+        if answered:
+            self.silent = 0
+        else:
+            self.silent += 1
+            self.lost[self.last] = self.lost.get(self.last, 0) + 1
 
     def ended(self) -> None:
         """Read what is left, once nuclei has ended; half a line at the end is one that cannot be read."""
         self.read()
         self.sound = self.sound and not self._rest
+
+
+class Talk(Log):
+    """nuclei's log of one check of a service. A connection that opened has a line with no error, and a second line, with one, when the
+    service then said nothing: that is one talk and no lost one. An error that says nobody took the connection is a talk of its own."""
+
+    _open = False
+
+    def _heard(self, answered: bool) -> None:
+        if answered or not self._open or NOT_TAKEN.search(self.error):
+            super()._heard(answered)
+        self._open = answered
 
 
 def split(out: bytes) -> tuple[bytes, bytes]:
@@ -493,7 +542,9 @@ def pages(text: bytes | mmap.mmap) -> list[tuple[str, str, set[tuple[bytes, str]
     address, and a gate may send every visitor to one that a template asks for too, so two pages are alike when they share either.
     Nothing to know the page by for a reply that was cut or has no empty line after its head, and no status for one that names none."""
     found: list[tuple[str, str, set[tuple[bytes, str]]]] = []
-    heads = list(STORED.finditer(text))
+    heads = list(itertools.islice(STORED.finditer(text), MAX_HEADINGS + 1))
+    if len(heads) > MAX_HEADINGS:
+        return [("", "", set())]
     for n, head in enumerate(heads):
         if not head[1].startswith(b"response"):
             continue
@@ -652,9 +703,9 @@ def told(picks: list[Template], logs: list[Log], lines: bytes, store: Pages, wal
 def main(argv: list[str]) -> int:
     try:
         call = parse_flags(argv)
-        picks = picked(listed(call.set), call.checks)
+        picks = picked(listed(call.set), call.checks, call.port)
         if not picks:
-            raise Refused("the set holds no template that severe")
+            raise Refused("the set holds no template that severe for that port" if call.set == SERVICES else "the set holds no template that severe")
         if list_sum(picks) != call.sum:
             raise Refused("the list is not the one the call was approved for")
         return ran(call, picks)
@@ -676,6 +727,8 @@ def ran(call: Call, picks: list[Template]) -> int:
             with open(hosts, "x", encoding="ascii") as names:
                 names.write(call.hosts)
             env["HOSTS_PATH"] = hosts
+        if call.set == SERVICES:
+            return spoken(call, picks, own, env, ends)
         store = Pages(os.path.join(own, "replies"))
         # Those that follow a redirect run apart, at a slower turn, so the others lose nothing by them.
         for n, (hops, held) in enumerate(sorted({(one.hops, one.held) for one in picks})):
@@ -703,6 +756,44 @@ def ran(call: Call, picks: list[Template]) -> int:
                 break
             walled = walled or WALLED.search(got.counts) is not None
     sys.stdout.write(printed(lines) + told(picks, logs, lines, store, walled, stopped))
+    sys.stdout.flush()
+    return 0
+
+
+def spoken(call: Call, picks: list[Template], own: str, env: dict[str, str], ends: float) -> int:
+    """Run the checks of a service, one start of nuclei for each. Each start waits as long as the most connections of its check take at the
+    signed rate, so the average holds; those of one check, ten at most, go out one behind the other."""
+    lines, logs, stopped, store = b"", [], None, Pages(os.path.join(own, "none"))
+    for n, one in enumerate(picks):
+        part = os.path.join(own, str(n))
+        folder = os.path.join(part, "templates")
+        os.makedirs(folder)
+        laid([one], call, folder)
+        log = Talk(os.path.join(part, "log"), folder)
+        log.silent = logs[-1].silent if logs else 0
+        if n:
+            time.sleep(one.requests / call.rate)
+        got = watched(greeting(call, folder, log.path), env, part, log, store, ends)
+        # nuclei writes no line for a talk that opened and broke off before its last answer. For a check of several ports it first looks whether
+        # one is open (getOpenPorts), and writes none either when nobody took any of those looks. The two cannot be told apart there, so such a
+        # check counts as lost.
+        if not got.status and not got.stopped and log.sound and one.path not in log.sent:
+            log.sent[one.path] = 1
+            if one.requests > 1:
+                log.lost[one.path] = 1
+                log.silent += 1
+        logs.append(log)
+        lines += got.lines
+        if len(lines) > MAX_OUTPUT:
+            raise Refused("the output is over the bound")
+        if got.status:
+            sys.stdout.write(printed(lines) + told(picks, logs, lines, store, False, None).splitlines(keepends=True)[-1])
+            sys.stdout.flush()
+            return got.status
+        stopped = got.stopped
+        if stopped:
+            break
+    sys.stdout.write(printed(lines) + told(picks, logs, lines, store, False, stopped))
     sys.stdout.flush()
     return 0
 

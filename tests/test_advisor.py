@@ -903,7 +903,7 @@ def test_every_not_on_menu_name_is_a_catalog_entry():
 NUCLEI_JOB = {"lane": "infra", "tool": "nuclei", "profile": "detect", "target": "target#1", "inputs": {"scheme": "http", "port": 3000}, "why": "detect what runs"}
 
 
-def test_an_advisor_proposal_for_nuclei_is_refused_and_none_of_its_three_profiles_is_on_the_menu(monkeypatch):
+def test_an_advisor_proposal_for_nuclei_is_refused_and_none_of_its_profiles_is_on_the_menu(monkeypatch):
     from knight import tools
 
     assert tools.catalog()["nuclei"]["status"] == "current" and "nuclei" not in tools.grandfathered()
@@ -913,17 +913,17 @@ def test_an_advisor_proposal_for_nuclei_is_refused_and_none_of_its_three_profile
     assert not [m for m in v["shown"]["menu"] if m["tool"] == "nuclei"]
     assert "nuclei" not in json.dumps(advisor.messages(v))
     # A proposal naming any of its profiles is a menu problem, whatever its inputs.
-    for name in ("detect", "default-logins", "file-read", "kev-verify"):
+    for name in ("detect", "default-logins", "file-read", "kev-verify", "services"):
         assert kinds(advisor.check(answer(dict(NUCLEI_JOB, profile=name)), v)) == ["menu"], name
-    # The set alone keeps detect off: without it the menu offers detect, of class scan, while MENU_NEVER still keeps
-    # the two exploit class profiles off; without both, the menu offers all three.
+    # The set alone keeps detect off: without it the menu offers detect and services, of class scan, while MENU_NEVER still keeps
+    # the two exploit class profiles off; without both, the menu offers them all.
     monkeypatch.setattr(advisor, "NOT_ON_MENU", advisor.NOT_ON_MENU - {"nuclei"})
     offered = [(m["lane"], m["tool"], m["profile"], m["class"]) for m in advisor.menu() if m["tool"] == "nuclei"]
-    assert offered == [("infra", "nuclei", "detect", "scan")]
+    assert offered == [("infra", "nuclei", "detect", "scan"), ("infra", "nuclei", "services", "scan")]
     monkeypatch.setattr(advisor, "MENU_NEVER", frozenset())
     offered = [(m["lane"], m["tool"], m["profile"], m["class"]) for m in advisor.menu() if m["tool"] == "nuclei"]
     assert offered == [("infra", "nuclei", "default-logins", "exploit"), ("infra", "nuclei", "detect", "scan"), ("infra", "nuclei", "file-read", "exploit"),
-                       ("infra", "nuclei", "kev-verify", "exploit")]
+                       ("infra", "nuclei", "kev-verify", "exploit"), ("infra", "nuclei", "services", "scan")]
 
 
 # --- Zeek is off the advisor menu, and no recording's hash reaches the model -------------------

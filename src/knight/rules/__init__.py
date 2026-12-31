@@ -364,8 +364,8 @@ register(
         },
     )
 )
-# infra-2 plans web-1's jobs and then nuclei's detect, default-logins and file-read, whole, on each HTTP origin (rules/infra_2.py). It calls web-1's
-# rules whole, as infra-1 does.
+# infra-2 plans web-1's jobs and then nuclei's detect, default-logins and file-read, whole, on each HTTP origin, and its services set at each
+# other open port it has checks for (rules/infra_2.py). It calls web-1's rules whole, as infra-1 does.
 register(
     RuleSet(
         **infra_2_set.SET,
@@ -374,7 +374,7 @@ register(
             "knight.naming": "b1d63e4129fd0ef7c36c86e857dfcc711c8d598b2a46371bf39b94de656205c9",
             "knight.rules.caps": "bf63114f372b372df1a3773921313f878eb67c3db97d6d0a2ed4c9ffeff49637",
             "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
-            "knight.rules.infra_2": "e7a06b79749db05c26b23b15dca0645c9f9a258ffbed263ec5c2183c02688565",
+            "knight.rules.infra_2": "7ce896136d34a2c460218d65a5fd81a7631a529fe2f48cf67c97930ec50ed3cd",
             "knight.rules.infra_2_set": "7bfabd085d562200a62f28b0ec5a61a01cbf648e111c2f1e4f6ec0b3af532f74",
             "knight.rules.web_1": "17f557c208e541a7a9a9b68f3cb474d71f810dede5adc37443e1ac79ad4f26ce",
             "knight.rules.web_1_set": "d38962c061aaafd5b4e9c2057579f1d5d93d8f7f396153672cbd738bad8bf61f",

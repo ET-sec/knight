@@ -5831,23 +5831,23 @@ def test_known_gaps_says_how_far_nucleis_four_jobs_go() -> None:
     are checked here too, so the row moves when they do."""
     from knight import advisor, nuclei_list, tools
 
-    _, effect, closed = _row_with(_gap_rows(), "nuclei's four jobs have met no real service yet, and no person has read their checks")
+    _, effect, closed = _row_with(_gap_rows(), "nuclei's five jobs have met no real service yet, and no person has read their web checks")
     for phrase in ("some 4,300 of some 14,000 templates by nuclei's makers against one port", "`nuclei_matches`", "No service of the bundled lab has answered the whole list",
-                   "each template that matched at an origin is a finding of the infra lane", "`nuclei.kev-verify` one of those alone", "signed approval of their own alone", "no call of `detect` is ever signed", "a plain read that a server answers by changing something reads as a look",
+                   "each template that matched at an origin is a finding of the infra lane", "`nuclei.kev-verify` one of those alone", "signed approval of their own alone", "no call of `detect` or `services` is ever signed", "a plain read that a server answers by changing something reads as a look",
                    "The other templates of the makers' release are left out"):
         assert phrase in effect, phrase
     assert closed.startswith("A run of the sets against the lab's infra profile") and "nuclei" in advisor.NOT_ON_MENU
     assert "CVE-2021-43798" in nuclei_list.sets()["file-read"]
     held = nuclei_list.sets()
-    assert set(held) == {"detect", "default-logins", "file-read", "kev-verify"} and len(held["kev-verify"]) == 1 and (len(held["default-logins"]), len(held["file-read"])) == (25, 255) and 4250 < len(held["detect"]) < 4400 and 5550 <= nuclei_list.requests(held["detect"]) < 5650
+    assert set(held) == {"detect", "default-logins", "file-read", "kev-verify", "services"} and len(held["kev-verify"]) == 1 and (len(held["default-logins"]), len(held["file-read"]), len(held["services"])) == (25, 255, 215) and 4250 < len(held["detect"]) < 4400 and 5550 <= nuclei_list.requests(held["detect"]) < 5650
     entry = tools.catalog()["nuclei"]
     assert "planned_profiles" not in entry and "grandfathered" not in entry
-    assert sorted(p.name for p in (ROOT / "profiles").rglob("*nuclei*")) == ["nuclei.default-logins.yaml", "nuclei.detect.yaml", "nuclei.file-read.yaml", "nuclei.kev-verify.yaml"]
+    assert sorted(p.name for p in (ROOT / "profiles").rglob("*nuclei*")) == ["nuclei.default-logins.yaml", "nuclei.detect.yaml", "nuclei.file-read.yaml", "nuclei.kev-verify.yaml", "nuclei.services.yaml"]
 
 
 def test_the_infra_page_says_what_detect_asks_and_when_it_says_less_than_it_seems() -> None:
     text = (ROOT / "docs" / "tools" / "infra.md").read_text(encoding="utf-8")
-    for phrase in ("**Knight runs four jobs in this lane, all nuclei's.** `detect` is some 4,300 checks that only look.", "can lock it, `admin` above all", "No line of the file leaves the container", "The job signs in nowhere, changes nothing and runs no command",
+    for phrase in ("**Knight runs five jobs in this lane, all nuclei's.** `detect` is some 4,300 checks that only look.", "can lock it, `admin` above all", "No line of the file leaves the container", "The job signs in nowhere, changes nothing and runs no command",
                    "the call fails as turned away", "nuclei checks no certificate", "`knight-nuclei (authorized security test)`", "no service of the practice lab has answered the whole list yet", "Up to some 5,600 requests", "after 20 requests in a row with no answer Knight ends the run",
                    "No person has read them all",
                    "nuclei fetches nothing", "It never reads as \"nothing found\"", "A check that matched is a finding"):

@@ -304,6 +304,7 @@ ROWS = {
     "infra/nuclei.default-logins": nuclei_attacks("default-logins", {"200": 1, "401": 48}),
     "infra/nuclei.file-read": nuclei_attacks("file-read", {"200": 1, "404": 1585}),
     "infra/nuclei.kev-verify": nuclei_attacks("kev-verify", {"200": 1, "404": 1299}),
+    "infra/nuclei.services": Job(run_lab.NUCLEI_SERVICES, lambda w, r: run_lab.services_print(run_lab.service_line())),
     "mcp/mcp-call.call": Job(run_lab.CALL, lambda w, r: (run_lab.MCP_CALL_FIXTURES / "call-ok.json").read_bytes(), MCP_SCOPE, signed=True),
     "mcp/mcp-call.call_token": Job(run_lab._token_call(), lambda w, r: (run_lab.MCP_CALL_FIXTURES / "call-token-ok.json").read_bytes(), MCP_SCOPE,
                                    token_for("mcp-call"), signed=True),

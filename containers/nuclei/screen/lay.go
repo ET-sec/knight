@@ -32,10 +32,12 @@ import (
 
 // The words that open the two kinds of line, beside a set's own name, and how many columns each has.
 const (
-	helperRow  = "helper"
-	columns    = 11
-	helperCols = 3
-	noValue    = "-"
+	helperRow = "helper"
+	columns   = 11
+	// A line of the services set ends with the ports its template names, or a dash for one that asks any.
+	serviceColumns = 12
+	helperCols     = 3
+	noValue        = "-"
 	// What the national vulnerability database writes where it knows no weakness: NVD-CWE-noinfo and NVD-CWE-Other.
 	noWeakness = "NVD-CWE-"
 	// What stands before the redirects of a template the wrapper holds to the target's own host.
@@ -48,7 +50,7 @@ const (
 )
 
 var (
-	templatePath = regexp.MustCompile(`^(http|knight)/[A-Za-z0-9._/-]+\.yaml$`)
+	templatePath = regexp.MustCompile(`^(http|knight|network)/[A-Za-z0-9._/-]+\.yaml$`)
 	templateID   = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
 	cveID        = regexp.MustCompile(`^CVE-[0-9]{4}-[0-9]{4,7}$`)
 	cweID        = regexp.MustCompile(`^CWE-[0-9]{1,5}$`)
@@ -72,10 +74,16 @@ type row struct {
 	product string
 	// The names its matchers go by, which say what a template that knows many products saw, with bars between.
 	names string
+	// The ports a template of the services set names, with commas between; empty for any other set's.
+	ports string
 }
 
 func (r row) String() string {
-	return strings.Join([]string{r.set, r.path, r.sum, r.id, r.severity, r.cve, r.cwe, r.sends(), r.follows(), r.product, r.names}, "\t")
+	cells := []string{r.set, r.path, r.sum, r.id, r.severity, r.cve, r.cwe, r.sends(), r.follows(), r.product, r.names}
+	if r.set == services {
+		cells = append(cells, r.ports)
+	}
+	return strings.Join(cells, "\t")
 }
 
 // sends is the requests column: the most, with the fewest before it when they are not the same, as in 1-3.
@@ -150,7 +158,11 @@ func described(folder, set, shown string, data []byte) (row, error) {
 		got.product = product
 	}
 	var names []string
-	requests, _ := doc["http"].([]any)
+	block := "http"
+	if set == services {
+		block = "tcp"
+	}
+	requests, _ := doc[block].([]any)
 	for _, item := range requests {
 		request, _ := item.(map[string]any)
 		matchers, _ := request["matchers"].([]any)
@@ -160,10 +172,20 @@ func described(folder, set, shown string, data []byte) (row, error) {
 				names = append(names, name)
 			}
 		}
-		got.requests += sends(folder, request)
-		got.hops = max(got.hops, hopsOf(request))
+		if set != services {
+			got.requests += sends(folder, request)
+			got.hops = max(got.hops, hopsOf(request))
+		}
 	}
 	got.least, got.held = got.requests, held(requests)
+	if set == services {
+		var read service
+		if err := yaml.Unmarshal(data, &read); err != nil {
+			return row{}, errors.New("does not read as nuclei reads it")
+		}
+		// nuclei's log leaves out a talk that ended before its last answer, so one line is the least it writes.
+		got.requests, got.least, got.ports = connections(read), 1, portsColumn(read)
+	}
 	// A flow ends at the first of its requests that settles it, so one that matches nothing may send no more than its first.
 	if order := flowOrder(doc["flow"], len(requests)); order != nil {
 		if flow, _ := doc["flow"].(string); !strings.Contains(flow, "||") {
@@ -241,7 +263,11 @@ func rows(text string) ([]row, map[string]string, error) {
 			helpers[cells[1]] = cells[2]
 			continue
 		}
-		if len(cells) != columns || !slices.Contains(sets, cells[0]) || !cleanTemplate(cells[1]) || !hash.MatchString(cells[2]) {
+		wide := columns
+		if cells[0] == services {
+			wide = serviceColumns
+		}
+		if len(cells) != wide || !inFolder(cells[0], cells[1]) || !slices.Contains(sets, cells[0]) || !cleanTemplate(cells[1]) || !hash.MatchString(cells[2]) {
 			return nil, nil, wrong("not a set, a template and its hash")
 		}
 		sent, followed := sendsForm.FindStringSubmatch(cells[7]), followsForm.FindStringSubmatch(cells[8])
@@ -254,6 +280,12 @@ func rows(text string) ([]row, map[string]string, error) {
 		one.least = one.requests
 		if sent[1] != "" {
 			one.least, _ = strconv.Atoi(sent[1])
+		}
+		if cells[0] == services {
+			one.ports = cells[11]
+			if _, ok := portsOf(one.ports); (!ok && one.ports != noValue) || one.ports == "" {
+				return nil, nil, wrong("not a list of ports")
+			}
 		}
 		if one.sends() != cells[7] || one.least > one.requests || (one.held && one.hops < 1) {
 			return nil, nil, wrong("not a count of requests and of redirects")
@@ -274,6 +306,12 @@ func rows(text string) ([]row, map[string]string, error) {
 		return nil, nil, errors.New("the list names no template")
 	}
 	return templates, helpers, nil
+}
+
+// inFolder is whether a template's path is one its set may hold: a check of a service from the release's folder of them, any other set's
+// from the web checks', or either from Knight's own.
+func inFolder(set, shown string) bool {
+	return strings.HasPrefix(shown, ownFolder) || (set == services) == strings.HasPrefix(shown, servicesFolder+"/")
 }
 
 func cleanTemplate(shown string) bool {
@@ -409,7 +447,10 @@ func list(release, own string, out, aside io.Writer) error {
 	}); err != nil {
 		return err
 	}
-	err := filepath.WalkDir(filepath.Join(release, "http"), func(at string, entry fs.DirEntry, err error) error {
+	walk := func(at string, entry fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -422,7 +463,7 @@ func list(release, own string, out, aside io.Writer) error {
 		}
 		shown := filepath.ToSlash(relative)
 		for _, name := range sets {
-			if len(template(release, name, shown)) > 0 {
+			if (name == services) != strings.HasPrefix(shown, servicesFolder+"/") || len(template(release, name, shown)) > 0 {
 				continue
 			}
 			data, err := os.ReadFile(at)
@@ -451,9 +492,11 @@ func list(release, own string, out, aside io.Writer) error {
 			break
 		}
 		return nil
-	})
-	if err != nil {
-		return err
+	}
+	for _, folder := range []string{"http", servicesFolder} {
+		if err := filepath.WalkDir(filepath.Join(release, folder), walk); err != nil {
+			return err
+		}
 	}
 	for named := range helpers {
 		data, err := plainFile(release, named)
@@ -467,7 +510,7 @@ func list(release, own string, out, aside io.Writer) error {
 	for _, line := range lines {
 		text.WriteString(line + "\n")
 	}
-	_, err = out.Write(text.Bytes())
+	_, err := out.Write(text.Bytes())
 	return err
 }
 

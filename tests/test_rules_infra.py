@@ -17,7 +17,7 @@ from test_plan import TARGET, home, keys, scan, signed, sweep  # noqa: F401 - ho
 from test_rules_hashing import SRC, copy_of, point_at
 from test_rules_registry import FORBIDDEN, _imports
 
-from knight import audit, graph, plan, profile, rules, run, scope
+from knight import audit, graph, nuclei_list, plan, profile, rules, run, scope
 from knight.rules import hashing, infra_1, infra_1_set, infra_2, infra_2_set, web_1
 
 WEB_1 = ("knight.rules.web_1_set", "knight.rules.web_1", "knight.rules.common", "knight.naming", "knight.addresses")
@@ -214,3 +214,20 @@ def test_infra_2s_two_attacks_wait_for_a_signature_each_and_its_scan_does_not(ho
     assert {c["profile"] for c in nuclei(doc)} == set(SETS_2)
     needs = plan.preflight(doc, scope.verify(path, keys[1]))["needs_signature"]
     assert {c["profile"] for c in doc["candidates"] if c["rank"] in needs} == {"default-logins", "file-read"}
+
+
+def test_infra_2_plans_the_services_checks_at_each_open_port_they_are_for():
+    """One call a port, a scan, and none where nmap found a web server, where the set has no check of that port, or where one has finished."""
+    held = {port for one in nuclei_list.sets()["services"].values() for port in one.ports or ()}
+    # The controllers of machines and buildings are left to a person, who asks their owner first.
+    minded = {102, 502, 1911, 4911, 44818}
+    assert minded < held and infra_2.PORTS == held - minded and infra_2.TALKS not in infra_2.SETS and infra_2.TALKS not in infra_1.SETS
+    nodes = [service(21, name="ftp"), service(25, name="smtp", basis="table"), service(9090), service(12345, name="unknown"), service(22, name="ssh", state="closed"), service(110, name="pop3", protocol="udp"), service(502, name="modbus"),
+             service(6379, name="redis", host="host:outside.lab.test")]
+    jobs, notes = infra_2._nuclei_jobs(TARGET, [], nodes)
+    talks = [j for j in jobs if j["profile"] == "services"]
+    assert notes == [] and [(j["rule"], j["mode"], j["inputs"]) for j in talks] == [("infra.services", "tcp", {"scheme": "tcp", "port": port, "checks": "all"}) for port in (21, 25)]
+    assert [j["profile"] for j in jobs if j["inputs"]["port"] == 9090] == list(SETS_2)
+    again = infra_2._nuclei_jobs(TARGET, [job("services", inputs={"scheme": "tcp", "port": 21, "checks": "all"})], nodes)[0]
+    assert [j["inputs"]["port"] for j in again if j["profile"] == "services"] == [25]
+    assert infra_1._nuclei_jobs(TARGET, [], [service(21, name="ftp")]) == ([], [])

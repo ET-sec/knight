@@ -140,7 +140,7 @@ func refusals(t *testing.T, set, text string) []string {
 // Failed before the second half: each passed in every set, the scan class detect set among them.
 func TestATemplateThatRunsACommandIsRefusedInEverySet(t *testing.T) {
 	for _, c := range runACommand {
-		for _, set := range sets {
+		for _, set := range webSets {
 			got := refusals(t, set, c.head+c.http)
 			if len(got) == 0 || !strings.HasPrefix(got[0], set+"/bad.yaml: it runs a command on the target: ") ||
 				!strings.HasSuffix(got[0], "; no set of this image holds one, and "+needs[runsCommand]) {
@@ -301,7 +301,7 @@ func TestWhatATemplateDoesIsReadFromItsRequestItsMatcherAndItsAuthor(t *testing.
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			for _, set := range sets {
+			for _, set := range webSets {
 				got := refusals(t, set, c.text)
 				if len(got) == 0 || !slices.ContainsFunc(got[:min(len(got), 2)], func(line string) bool { return strings.HasPrefix(line, set+"/bad.yaml: "+c.want) }) {
 					t.Errorf("%s: want %q, got %q", set, c.want, got)
@@ -405,7 +405,7 @@ func TestEachEffectIsHeldByItsOwnSetAlone(t *testing.T) {
 			t.Errorf("%s in %s: want %q, got %q", c.name, c.set, c.want, got)
 		}
 	}
-	for _, set := range sets {
+	for _, set := range webSets {
 		if got := problems(root(t, map[string]string{set + "/bad.yaml": runs})); len(got) != 1 || !strings.Contains(got[0], "it runs a command on the target") {
 			t.Errorf("a command in %s: got %q", set, got)
 		}

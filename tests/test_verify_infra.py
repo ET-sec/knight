@@ -151,7 +151,7 @@ def test_every_other_judge_still_loads_its_table_beside_the_infra_part():
 
 def test_the_table_holds_one_row_for_each_set_a_call_can_run():
     rows = infra.table().rows
-    assert set(rows) == set(infra.SETS) and infra.SETS == ("detect", "default-logins", "file-read", "kev-verify") and set(rows) == set(nuclei_list.sets())
+    assert set(rows) == set(infra.SETS) and infra.SETS == ("detect", "default-logins", "file-read", "kev-verify", "services") and set(rows) == set(nuclei_list.sets())
     assert all(row == infra.RULE for row in rows.values())
     # A set of an older list alone would be known and have no row, since nothing judges it. There is none yet.
     assert set(parse.NUCLEI_TEMPLATES) - set(rows) == set(parse.NUCLEI_GONE) == set()
@@ -236,10 +236,17 @@ def test_a_fresh_call_runs_the_template_and_nothing_the_first_call_did_not(sever
         assert template not in found or set(nuclei_list.picked("detect", pick)) <= set(found), checks
 
 
+def test_a_fresh_call_for_a_service_asks_the_one_pick_its_profile_takes():
+    """The checks of a port have no severer pick, and the profile refuses any other word."""
+    for template, held in list(nuclei_list.sets()["services"].items())[:40]:
+        assert infra.pick({**finding(template), "found_by": {"profile": "services"}}) == "all", held.severity
+
+
 def test_only_the_sets_that_need_no_signature_may_be_dropped_by_three_plain_answers():
     """A password file read once lies in evidence, and three later 404s would have dropped the finding beside it."""
     row = tools.catalog()["nuclei"]["profiles"]
-    assert set(infra.DROPS) == {name for name, said in row.items() if said != "exploit"} == {"detect"}
+    # A service answers with no status, so nobody can say that it answered plainly, and nothing of that set is dropped either.
+    assert {name for name, said in row.items() if said != "exploit"} == {"detect", "services"} and set(infra.DROPS) == {"detect"}
 
 
 def test_three_plain_answers_from_another_address_never_drop_it():

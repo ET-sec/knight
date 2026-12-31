@@ -5,8 +5,8 @@ import rego.v1
 import data.knight.gate
 import data.knight.gate_test as g
 
-# nuclei's three profiles have their files and its grandfathered key is off (decision 1
-# of the pull request's plan). Its catalog entry is the gate's whole input about it: detect is scan class and runs with
+# nuclei's profiles have their files and its grandfathered key is off (decision 1
+# of the pull request's plan). Its catalog entry is the gate's whole input about it: detect is scan class, as services is, and runs with
 # no approval; default-logins, file-read and kev-verify are exploit class and run only on a signed approval of their own or a signed
 # plan batch, whatever the scope's autonomy level, standing entries and allow_never_auto say (signed_only), and
 # default-logins carries the never-auto effect credential_use too. Each profile reaches the one port its call names. Each
@@ -28,9 +28,9 @@ test_the_catalog_classes_nuclei_by_profile_and_names_credential_use_for_default_
 	entry := data.catalog.tools.nuclei
 	entry.lanes == ["infra"]
 	entry.status == "current"
-	entry.profiles == {"detect": "scan", "default-logins": "exploit", "file-read": "exploit", "kev-verify": "exploit"}
+	entry.profiles == {"detect": "scan", "default-logins": "exploit", "file-read": "exploit", "kev-verify": "exploit", "services": "scan"}
 	entry.profile_never_auto == {"default-logins": ["credential_use"]}
-	entry.single_port == ["detect", "default-logins", "file-read", "kev-verify"]
+	entry.single_port == ["detect", "default-logins", "file-read", "kev-verify", "services"]
 	not "grandfathered" in object.keys(entry)
 }
 
@@ -103,14 +103,15 @@ test_each_exploit_profile_of_nuclei_runs_only_on_its_own_signature_at_every_leve
 	}
 }
 
-# The other side of it: detect alone is not exploit class. A set the catalog gains as another class would run
+# The other side of it: detect and services alone are not exploit class. Each holds checks that only look, by the image's screen
+# (containers/nuclei/screen/), detect of a web page and services of what a service says to a greeting. A set the catalog gains as another class would run
 # with no signature from its first day, so it comes in with this line or not at all.
 free_sets(profiles) := {name | some name, class in profiles; class != "exploit"}
 
-test_the_only_nuclei_set_that_needs_no_signature_is_detect if {
-	free_sets(data.catalog.tools.nuclei.profiles) == {"detect"}
+test_the_only_nuclei_sets_that_need_no_signature_are_detect_and_services if {
+	free_sets(data.catalog.tools.nuclei.profiles) == {"detect", "services"}
 	every class in ["recon", "scan", "analyze", "verify", "capture"] {
-		free_sets(object.union(data.catalog.tools.nuclei.profiles, {"new-look": class})) != {"detect"}
+		free_sets(object.union(data.catalog.tools.nuclei.profiles, {"new-look": class})) != {"detect", "services"}
 	}
 }
 
@@ -126,6 +127,14 @@ test_an_exploit_profile_nuclei_gains_is_signed_only_on_its_first_day if {
 		g.reasons_with(exploit("new-set"), s) == {needs_approval, signed_alone("new-set")} with data.catalog.tools.nuclei as row
 		g.allowed_with(signed("new-set"), s) with data.catalog.tools.nuclei as row
 	}
+}
+
+# services runs with no approval as detect does, at its one port alone, and a call with no port is refused as any other's.
+test_nuclei_services_runs_with_no_approval_at_one_port if {
+	services := object.union(detect, {"profile": "services"})
+	g.allowed(services)
+	not g.allowed(object.remove(services, ["egress_port"]))
+	not g.allowed(object.union(services, {"lane": "web"}))
 }
 
 # detect is scan class: it runs unsigned at every level, and no reason of the rule names it.

@@ -6,10 +6,10 @@
 // nuclei see the same keys: a quoted key, a space before the colon, an explicit key or a merge key reads here as nuclei
 // reads it. A reader of lines would read each of those as no key at all.
 //
-// The rules. The templates root holds exactly the set folders detect, default-logins, file-read and kev-verify, one for each
-// nuclei profile, and each holds at least one template. A set holds .yaml templates and the wordlists they name under
-// helpers/wordlists/ or helpers/wordpress/plugins/ alone, and no link: nuclei loads a .json template too, so any other file fails. Each template is
-// one YAML document, a mapping whose keys are id, info, http and a plain flow (flowOrder) alone, so it has no javascript, code, headless, file,
+// The rules. The templates root holds exactly the set folders detect, default-logins, file-read, kev-verify and services, one for
+// each nuclei profile, and each holds at least one template. A set holds .yaml templates and the wordlists they name under
+// helpers/wordlists/ or helpers/wordpress/plugins/ alone, and no link: nuclei loads a .json template too, so any other file fails. Each template,
+// but for those of services, whose rules stand in service.go, is one YAML document, a mapping whose keys are id, info, http and a plain flow (flowOrder) alone, so it has no javascript, code, headless, file,
 // workflows, self-contained, dns, tcp, network, ssl, websocket or whois block, and no requests block, nuclei's
 // older name for http. Its http block is a list of requests, each a mapping of the keys Knight's sets use
 // (requestKeys), so it has no fuzzing section, nuclei's dynamic application security testing (DAST) mode. No request
@@ -56,7 +56,7 @@ import (
 
 // The reviewed sets, one for each nuclei profile, as containers/nuclei/scan.py runs them and src/knight/profile.py
 // (NUCLEI_SETS) holds the profiles to them.
-var sets = []string{"detect", "default-logins", "file-read", "kev-verify"}
+var sets = []string{"detect", "default-logins", "file-read", "kev-verify", "services"}
 
 // The top-level keys a template may have.
 var topKeys = map[string]bool{"id": true, "info": true, "http": true, "flow": true}
@@ -208,6 +208,9 @@ func template(folder, set, shown string) []string {
 	found = append(found, checkText(at, said)...)
 	for _, named := range unique(wordlist.FindAllString(said, -1)) {
 		found = append(found, checkWordlist(at, folder, named)...)
+	}
+	if set == services && len(found) == 0 {
+		return unique(serviceTemplate(at, data, doc))
 	}
 	for _, key := range sortedKeys(doc) {
 		switch {
@@ -453,8 +456,9 @@ func onTargetByList(path string, named map[string]any) bool {
 
 // The words of a matcher's own language (projectdiscovery/dsl, and nuclei's pkg/operators/common/dsl) that open connections, ask a name
 // server or a public one, or wait: none of it is in nuclei's count of requests or goes at its rate. nuclei works out an expression in a
-// word a matcher looks for too, so every text of a matcher or an extractor is read, not its dsl alone.
-var asksItself = regexp.MustCompile(`(?i)\b(jarm|resolve|public_ip|wait_for|llm_prompt)\s*\(`)
+// word a matcher looks for too, so every text of a matcher or an extractor is read, not its dsl alone. It knows each helper with its
+// underscores and without them (dsl v0.8.20, HelperFunctions).
+var asksItself = regexp.MustCompile(`(?i)\b(jarm|resolve|public_?ip|wait_?for|llm_?prompt)\s*\(`)
 
 // checkHelpers is each problem of the expressions a request's matchers and extractors evaluate, and of the names its extractors give what
 // they take: nuclei puts such a value where a request names it, unless a variable of its own has that name and a value.
@@ -472,7 +476,7 @@ func checkHelpers(at string, request map[string]any) []string {
 		for _, item := range list {
 			one, _ := item.(map[string]any)
 			for _, text := range decoded(one) {
-				if one["type"] != "dsl" && !strings.Contains(text, "{{") {
+				if (one["type"] == "word" || one["type"] == "regex") && !strings.Contains(text, "{{") {
 					continue
 				}
 				if word := asksItself.FindString(text); word != "" {
