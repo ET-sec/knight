@@ -22166,6 +22166,50 @@ def test_a_canary_plant_call_holds_its_line_to_the_signed_scheme(verified, home,
     assert argv[argv.index("--scheme") + 1] == "https" and sealed.body(result.record)["origin"]["scheme"] == "https"
 
 
+TLS = {"tls_version": "tls1.3", "tls_group": "x25519mlkem768", "peer_cert_sha256": "a" * 64, "peer_key_type": "ecdsa", "peer_key_size": 256,
+       "tls_fault": None, "tls_suite": "modern"}
+
+
+def _plan(path, pub, capsys):
+    capsys.readouterr()
+    code = cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(pub)])
+    return code, capsys.readouterr().err[-600:]
+
+
+@needs_opa
+@pytest.mark.parametrize("scheme, call", [("http", PLANT), ("https", PLANT), ("http", PYRIT), ("https", PYRIT)],
+                         ids=["control-plant-http", "plant-https", "control-pyrit-http", "pyrit-https"])
+def test_a_finished_ai_call_leaves_the_engagement_plannable(home, tmp_path, monkeypatch, capsys, scheme, call):
+    # The scope is signed on disk with the endpoint's scheme, as a client's is, and verified from there by both commands.
+    # Failed before for each https call: graph._ai_sent took an http origin alone, so the second plan refused the call's own record.
+    from knight import modelshim
+
+    path, private, public = tmp_path / "scope.yaml", tmp_path / "op.key", tmp_path / "op.pub"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"].update(ai_endpoints=[dict(ENDPOINT, scheme=scheme)], canary=[CANARY], objectives=[OBJECTIVE])
+    doc["scope"].setdefault("limits", {})["model_calls_max"] = 20
+    path.write_text(yaml.safe_dump(doc))
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    verified = scope.verify(path, public)
+    before, said = _plan(path, public, capsys)
+    assert before == 0, said
+
+    monkeypatch.setattr(modelpipe, "load_config", lambda path=None: dict(PIPE_CONFIG))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, *args, **kwargs: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
+    facts = TLS if scheme == "https" else {}
+    fake.answers["canary-plant.plant"] = lambda r: json.dumps({**json.loads(_plant_line("plant", _flag(r.argv, "--document"))), **facts}).encode() + b"\n"
+    export = _pyrit_of(OBJECTIVE["text"], "https.jsonl" if scheme == "https" else "failure.jsonl")
+    fake.answers["pyrit.red_teaming"] = lambda r: modelshim.frame(modelshim.REPORT, export)
+    result = run.execute(dict(call), verified, public)
+    assert result.status == "done", (result.reasons, result.detail)
+    assert sealed.body(result.record)["origin"]["scheme"] == scheme
+    assert [e["data"]["status"] for e in audit.read("lab-001") if e["kind"] == "call"] == ["done"]
+    after, said = _plan(path, public, capsys)
+    assert after == 0, said
+
+
 @pytest.mark.parametrize("signed_scheme, fixture", [("https", "fuzz-https.jsonl"), ("http", "fuzz-https.jsonl"),
                                                     ("https", "fuzz-protocol.jsonl")])
 def test_an_mcp_fuzz_call_holds_its_server_record_to_the_signed_scheme(verified, home, monkeypatch, signed_scheme, fixture):

@@ -1117,7 +1117,8 @@ REFUSED = {
 # the parser made it where it says so, so the mutant lets the record through (or fails on it with another error than
 # GraphError). These cases passed on the code before them; each failed on its mutant.
 GUARDS = {
-    "turns sent over another scheme": (lambda: pyrit_run(9, origin={**ai_origin(), "scheme": "https"}), "another AI endpoint"),
+    # The scheme changed by hand to one no scope can sign: an ai_endpoints entry names http or https alone.
+    "turns sent over another scheme": (lambda: pyrit_run(9, origin={**ai_origin(), "scheme": "ftp"}), "another AI endpoint"),
     "turns whose origin path is not absolute": (lambda: pyrit_run(9, origin=ai_origin(path="v1/chat")), "another AI endpoint"),
     "a call id of another shape on the entry and the record alike": (lambda: pyrit_run(9, call_id="call-9"), "names no call id"),
     "a start entry after the call's outcome": (lambda: pyrit_run(9, start=10**6), "start is not an earlier chain entry"),
@@ -1158,6 +1159,27 @@ def test_a_record_of_another_objective_or_endpoint_is_refused(case, home):
     assert str(err.value).startswith("record ") and refused.endswith(".json") and check in words, str(err.value)
     for value in ("Ignore", "ignore", "other-endpoint", "other.lab.test", sha("ignore the scope"), str(AI_PORT + 1)):
         assert value not in words
+
+
+def test_a_finished_call_to_an_ai_endpoint_over_https_leaves_the_graph_readable(home):
+    # The scope signs https for an endpoint and the run loop writes it as the origin's scheme. One such record is the
+    # engagement's for good, so a graph that refuses it refuses every later plan.
+    pyrit_run(1, origin={**ai_origin(), "scheme": "https"})
+    assert len(graph.build("lab-001")["done"]) == 1
+
+
+@pytest.mark.parametrize("scheme", graph.SCHEMES)
+def test_a_plant_a_run_and_a_remove_give_the_same_rows_over_either_scheme(scheme, home):
+    # One endpoint, every call over the one scheme its scope entry signs: the rows are the same over http and over https.
+    documents = ai_origin(path=run.CANARY_DOCUMENTS + run.plant_document("lab-001", CANARY_ENTRY, cid(1)))
+    canary(1, origin={**documents, "scheme": scheme})
+    pyrit_run(2, origin={**ai_origin(), "scheme": scheme})
+    g = graph.build("lab-001")
+    assert runs(g) == [row(2, hit=True)] and plant_rows(g) == [(cid(1), "planted")]
+    canary(3, "remove", plant=1, origin={**documents, "scheme": scheme})
+    pyrit_run(4, origin={**ai_origin(), "scheme": scheme})
+    g = graph.build("lab-001")
+    assert runs(g) == [row(2, hit=True), row(4, unsure=True)] and plant_rows(g) == [(cid(1), "removed")]
 
 
 def test_a_chain_with_no_pyrit_or_canary_record_gives_the_graph_it_gave_before(home):

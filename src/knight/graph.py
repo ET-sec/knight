@@ -773,12 +773,13 @@ def _channel(reader: records.Reader, body: dict[str, Any], job: dict[str, Any], 
 
 def _ai_sent(body: dict[str, Any], name: str, field: str, asked: int) -> str:
     """The ai_endpoints id a PyRIT or canary-plant call's records were sent to, as findings._ai_origin reads it from the
-    run record: an http origin on the port the call's input asked for (`asked`) and its guard opened, a path, and the
-    endpoint id the harness set on the call. The path is not kept, so only its type is checked here."""
+    run record: an origin of a scheme a signed scope can name (SCHEMES) on the port the call's input asked for (`asked`)
+    and its guard opened, a path, and the endpoint id the harness set on the call. Neither the scheme nor the path is
+    kept, so the scheme is only held to SCHEMES and the path to its type here."""
     sent = body.get("origin")
     call = body["call"]
     port = sent.get("port") if isinstance(sent, dict) else None
-    if (not isinstance(sent, dict) or set(sent) != {"scheme", "port", "path", "endpoint"} or sent["scheme"] != "http"
+    if (not isinstance(sent, dict) or set(sent) != {"scheme", "port", "path", "endpoint"} or sent["scheme"] not in SCHEMES
             or type(port) is not int or port != asked or type(call.get("egress_port")) is not int or port != call["egress_port"]
             or not isinstance(sent["path"], str) or not sent["path"].startswith("/")
             or not isinstance(sent["endpoint"], str) or not sent["endpoint"] or sent["endpoint"] != call.get("ai_endpoint")):
