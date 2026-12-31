@@ -16,7 +16,8 @@ plans the attacks that wait for a signature, ZAP's active and API scans, and at 
 and the parameter finder; it reads the scope's staging marks and API definitions, which _rank hands it. The same lists let
 the set leave out a job of a kind of work the client's letter does not list, since one job the gate refuses stops the whole plan.
 
-The slow jobs come last (SLOW): the look scripts and the sweep of every port wait until no quicker job of the same target that
+The attacks of rules/listed.py rank after every quicker job, since outside the practice lab the first of them uses knight-net up and
+what stands behind it on that network waits for the next run. The slow jobs come last (SLOW): the look scripts and the sweep of every port wait until no quicker job of the same target that
 starts by itself is left, and then rank after every other job of the plan, the sweeps last of all. A loop takes a plan's jobs from
 the top until its signed budget is full, so an hour's sweep of one target would otherwise stand in front of every crawl of the
 next. A note names each target whose slow job waits. A job that waits for a signature holds nothing back, nor does a job of another
@@ -81,7 +82,7 @@ def _fuzz(check: str) -> Row:
 
 ROWS = (
     Row("infra.nuclei-detect", WEB_PORT, "infra", "nuclei", "detect", (), None, web_1.MAX_CRAWLS, "nmap found a web port and no nuclei detect run on it has finished"),
-    Row("web.zap-baseline", CRAWLED, "web", "zap", "baseline", (), None, web_1.MAX_CRAWLS, "a crawl of the origin has finished and no ZAP baseline of it has"),
+    Row("web.zap-baseline", CRAWLED, "web", "zap", "baseline", (("threshold", "DEFAULT"),), None, web_1.MAX_CRAWLS, "a crawl of the origin has finished and no ZAP baseline of it has"),
     Row("web.api-map-static", SCRIPTED, "web", "api-map", "static", (), None, web_1.MAX_CRAWLS, "a crawl of the origin listed its scripts and no static API map of it has finished"),
     _fuzz("definitions"),
     _fuzz("protocol"),
@@ -95,8 +96,12 @@ SWEEP_RULES = frozenset({"scout.first-look", "scout.wider-ports"})
 SLOW = {ports.LOOK_RULE: "nmap's look scripts wait", ports.EVERY_RULE: "the sweep of every port waits"}
 # The node that holds the jobs a call tried and never finished (plan.UNFINISHED).
 UNFINISHED = "unfinished"
-# At most this many jobs of ports.py, of the attacks or of the API scans for one target in one plan.
-MAX_ASKED = 16
+# What whoever signs an attack on a target outside the practice lab has to know of the network it runs on (run.SPENT_OFF_LAB).
+SPENT = ("outside the practice lab each attack uses knight-net up, and the next call there stops the run: "
+         "sign one, run it, make knight-net new, then sign the next")
+# At most this many jobs of ports.py, of the attacks or of the API scans for one target in one plan. A question is asked again until
+# someone signs it, so the number leaves room for every question of several origins: none may wait behind one nobody signs.
+MAX_ASKED = 256
 
 # A script path the run loop hands the static API mapper (run.API_MAP_SCRIPT) and the longest one (parse.MAX_FIELD).
 _CHARS = r"(?:[A-Za-z0-9._~!$&'()*+;=:@-]|%[0-9A-Fa-f]{2})"
@@ -261,15 +266,17 @@ def _rule_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, An
             more = [*more, {"entry": target, "why": f"{len(kept) - MAX_ASKED} more jobs of {', '.join(sorted({j['rule'] for j in kept[MAX_ASKED:]}))} wait for the next plan"}]
         parts.append((kept[:MAX_ASKED], more + capped))
     kept, left = listed.allowed(target, [job for jobs, _ in parts for job in jobs], nodes)
+    if not target.endswith(web_3.LAB_SUFFIX) and any(j["rule"] in listed.RULES for j in kept):
+        left = [*left, {"entry": target, "why": SPENT}]
     return kept, [note for _, more in parts for note in more] + left
 
 
 def _in_turn(ranked: dict[str, Any], tried_jobs: list[dict[str, Any]]) -> dict[str, Any]:
     """The ranking with each target's slow jobs left out while a quicker job of it that starts by itself and no call has tried is
-    left, with a note, and the slow jobs that stay ranked after every other job, in the order of SLOW. A quick job a call tried and
+    left, with a note, then the attacks of listed.py ranked after every quicker job, and the slow jobs that stay after those, in the order of SLOW. A quick job a call tried and
     did not finish, for whatever cause, stays in the plan and holds nothing back."""
     tried = {cap_key(j) for j in tried_jobs if isinstance(j, dict)}
-    order = {rule: n for n, rule in enumerate(SLOW, start=1)}
+    order = {rule: 1 for rule in listed.RULES} | {rule: n for n, rule in enumerate(SLOW, start=2)}
     busy = {row["target"] for row in ranked["candidates"] if listed.starts(row) and row["rule"] not in SLOW and cap_key(row) not in tried}
     kept = [row for row in ranked["candidates"] if row["rule"] not in SLOW or row["target"] not in busy]
     rows = [{**row, "rank": n} for n, row in enumerate(sorted(kept, key=lambda r: order.get(r["rule"], 0)), start=1)]
