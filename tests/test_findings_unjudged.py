@@ -346,7 +346,12 @@ def test_a_renderer_before_19_learns_the_words_of_the_later_lanes_and_19_does_no
     # Failed before: Knight's own words were one list for every version, so a shareable copy of version 18 that hid `grafana-detect` or a value spelled
     # `owner` rendered other bytes than its signed file.
     new, old = report._record_words([], [], report.RENDERER), report._record_words([], [], report.NO_LATER_LANES[-1])
-    assert old < new and {"grafana-detect", "cwe-200", "knight-agent-ollama", "framework", "setting"} <= new - old
+    assert old < new and {"framework", "setting"} <= new - old
+    # What a template says is Knight's own only where a finding names that template: the list holds plain words, and a host may bear one.
+    named = [{"lane": "infra", "title": "x", "standards": {"template": "grafana-detect"}}]
+    said = {"grafana-detect", "cwe-200"}
+    assert not said & new and said <= report._record_words([], named, report.RENDERER) and not said & report._record_words([], named, report.NO_LATER_LANES[-1])
+    assert "knight-agent-ollama" not in report._record_words([], named, report.RENDERER)
     # The one name an older parser gained is new from the same version on.
     assert "matcher" in new - old
     # What came out of a package is said from knight.report/18 on, so its parser's names are new there and unknown to /17.
@@ -390,13 +395,14 @@ def busy_check(*statuses: int) -> None:
 def test_a_token_check_a_gateway_answered_has_words_of_its_own_from_19_on_and_older_reports_stay() -> None:
     # The state alone was tested first, and the line had no words for it, so one busy reply stopped the whole report.
     busy_check(401, 503)
-    _head, calls = records.open(ENGAGEMENT).vouched_records()
+    _head, vouched = records.open(ENGAGEMENT).vouched_records()
+    calls = list(vouched)
     chain = report._Chain(audit.entries(ENGAGEMENT))
-    (line,) = report._answered_lines(chain, list(calls), report.RENDERER)
+    (line,) = report._answered_lines(chain, calls, report.RENDERER)
     assert "a forged token was answered with 408, 429 or a server error, so that token was not judged" in text([line])
-    assert report._answered_lines(chain, list(calls), "knight.report/18") == []
-    assert "in part" in text([report._fact(chain.claim("call", [], []), *report._answers_said(list(calls)))])
-    assert "in part" not in text([report._fact(chain.claim("call", [], []), *report._answers_said(list(calls), True, False))])
+    assert report._answered_lines(chain, calls, "knight.report/18") == []
+    assert "0 were answered in full, 1 in part" in text([report._fact(chain.claim("call", [], []), *report._answers_said(calls))])
+    assert "1 was answered in full, 0 in part" in text([report._fact(chain.claim("call", [], []), *report._answers_said(calls, True, False))])
 
 
 def test_a_target_only_an_offline_look_named_is_listed_as_not_tested_from_19_on() -> None:
@@ -404,11 +410,12 @@ def test_a_target_only_an_offline_look_named_is_listed_as_not_tested_from_19_on(
     call = {"engagement": ENGAGEMENT, "run_id": "o1", "lane": "identity", "tool": "jwt_tool", "profile": "offline", "target": TARGET, "inputs": {"list": "common"}}
     sealed.key(ENGAGEMENT)
     run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, b"x"), jwt_keys=[{"target": TARGET, "alg": "HS256", "found": False}]), {"parser": "jwt_offline_v1"})
-    _head, calls = records.open(ENGAGEMENT).vouched_records()
+    _head, vouched = records.open(ENGAGEMENT).vouched_records()
+    calls = list(vouched)
     chain = report._Chain(audit.entries(ENGAGEMENT))
 
     def seven(renderer: str) -> str:
-        return text(list(report._not_tested(chain, {"targets": [TARGET]}, list(calls), [], report.Notes({}, "0" * 64), renderer).lines))
+        return text(list(report._not_tested(chain, {"targets": [TARGET]}, calls, [], report.Notes({}, "0" * 64), renderer).lines))
 
     said = f"Target {TARGET}: no call that tests it ran to completion"
     assert said + ", only ones that ask it nothing or read what others recorded." in seven(report.RENDERER)

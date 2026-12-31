@@ -1913,7 +1913,7 @@ ASCII_ONLY = ("garak_report_v1", "agent_scan_inspect_v1", "mcp_fuzz_v1", "mcp_ca
               "confirm_v1", "api_map_v1", "swap_v1", "swaplist_v1", "seed_v1", "upgrade_v1", "smugglex_json_v1",
               "stealth_crawl_v1", "workflow_v1", "workflow_variant_v1", "param_finder_v1",
               "wcvs_json_v1", "caldera_import_v1", "nuclei_jsonl_v1", "jwt_tool_v1", "jwt_offline_v1", "tshark_v1", "zeek_v1",
-              "github_org_v1", "github_repos_v1", "kubescape_json_v1", "re_identify_v1", "ghidra_json_v1", "rea_evidence_v1")
+              "github_org_v1", "github_repos_v1", "kubescape_json_v1", "re_identify_v1", "ghidra_json_v1", "rea_evidence_v1", "rea_pieces_v1")
 
 
 def test_the_samples_cover_every_parser_and_parse_or_refuse_in_process():

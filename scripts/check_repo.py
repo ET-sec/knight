@@ -295,7 +295,7 @@ NEVER_AUTO_EFFECTS = {"privilege_escalation", "credential_use", "persistence", "
 RUNNABLE = {"current", "deprecated"}
 
 # The milestones in docs/roadmap.md a grandfathered tool may wait for.
-MILESTONES = frozenset({"M0", "M1", "M2", "M3", "M3b", "M4", "M5", "M6", "M7"})
+MILESTONES = frozenset({"M0", "M1", "M2", "M3", "M3b", "M4", "M5", "M6", "M6b", "M7"})
 
 # The tools the gate allows that had no profile file when the grandfather list was made. knight run refuses each of
 # them until the milestone that builds its lane takes its grandfathered key off. Names leave this set; none joins it.

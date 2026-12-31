@@ -245,7 +245,7 @@ def test_the_records_go_to_a_field_of_their_own_that_the_run_loop_routes() -> No
     assert (entry.kind, entry.record_field, entry.family) == ("tool", "cluster_controls", "kubescape")
     assert "cluster_controls" in run.ROUTED_FIELDS and "cluster_controls" in run._BRANCHED and "cluster_controls" not in run.REFUSED_FIELDS
     catalog = tools.catalog()["kubescape"]
-    assert catalog["lanes"] == [parse.KUBE_LANE] and catalog["status"] == "proposed", "the field is open and the tool is not: the gate refuses every call"
+    assert catalog["lanes"] == [parse.KUBE_LANE] and catalog["status"] == "current", "the field is open, and so is the tool"
 
 
 SHA = "4" * 64

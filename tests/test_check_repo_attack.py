@@ -117,7 +117,7 @@ def test_an_analyze_profile_may_name_no_attack_ids_and_one_that_names_some_is_he
 def test_the_shipped_profiles_pass():
     mod = load()
     assert errors_of(mod) == []
-    # Sixty-six profiles, each held to the rule: none is skipped for a shape the checker does not read. The ai and
+    # Sixty-seven profiles, each held to the rule: none is skipped for a shape the checker does not read. The ai and
     # mcp lanes' sixteen (garak's fixed-probes and harmful-content, Snyk Agent Scan, mcp-fuzz's authorization,
     # definitions, protocol, audience and origin, mcp-call's call and call_token, canary-plant's plant and remove, and
     # PyRIT's red_teaming, crescendo, pair and suggest) name ATLAS ids under atlas, which the checker reads as well.
@@ -142,7 +142,7 @@ def test_the_shipped_profiles_pass():
     # reader of a collected Windows directory and its sign-in walk (4.6), which names T1528, are
     # the identity lane's. kubescape is the cluster-audit lane's one, and reads a recorded file. re-identify's identify, Ghidra's export and REA's static
     # and unpack are the profiles of lane re, which read a file and name no technique.
-    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 66
+    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 67
 
 
 def test_the_checker_and_the_loader_hold_one_pattern_and_one_cap():

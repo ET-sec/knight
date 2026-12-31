@@ -992,7 +992,9 @@ def test_each_set_holds_the_effects_its_profile_is_approved_for_and_none_that_ch
     words = dict(re.findall(r'(?m)^\t(\w+) += "([a-z ]+)"$', source))
     found = re.search(r"(?m)^var setEffects = map\[string\]\[\]string\{(.*)\}$", source)
     assert found is not None
-    held = {name: [words[w] for w in effects.split(", ")] for name, effects in re.findall(r'"([a-z-]+)": \{([^}]*)\}', found.group(1))}
+    # The one set of services is named by its constant, the four others in quotes.
+    named = dict(re.findall(r'(?m)^\t(\w+) += "([a-z-]+)"$', (SCREEN / "service.go").read_text(encoding="utf-8")))
+    held = {quoted or named[constant]: [words[w] for w in effects.split(", ")] for quoted, constant, effects in re.findall(r'(?:"([a-z-]+)"|(\w+)): \{([^}]*)\}', found.group(1))}
     assert tuple(held) == SETS
     entry = tools.catalog()["nuclei"]
     for name, effects in held.items():

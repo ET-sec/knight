@@ -8590,7 +8590,7 @@ def test_decisions_0016_and_limitations_note_the_caldera_family_and_the_tool_tha
 
     assert parsers.REGISTRY["caldera_import_v1"].family == "caldera" and "caldera_steps" in run.ROUTED_FIELDS
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 53 and "caldera" in corpus, corpus
+    assert len(corpus) == 54 and "caldera" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-13:")]
     for phrase in ("`caldera_import_v1`", "`caldera`", "tests/injection/corpus/caldera.yaml", "thirty seven",
@@ -8620,7 +8620,7 @@ def test_decisions_0016_and_limitations_note_the_nuclei_family_and_the_profiles_
     assert all(profile.load("infra", "nuclei", catalog_profile=name).data["parser"] == "nuclei_jsonl_v1" for name in profile.NUCLEI_SETS)
     assert callable(parse.nuclei_check)
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 53 and "nuclei" in corpus, corpus
+    assert len(corpus) == 54 and "nuclei" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-16:")]
     for phrase in ("`nuclei_jsonl_v1`", "`nuclei`", "tests/injection/corpus/nuclei.yaml", "thirty eight",
@@ -8645,7 +8645,7 @@ def test_decisions_0016_and_limitations_note_the_jwt_tool_family() -> None:
 
     assert parsers.REGISTRY["jwt_tool_v1"].family == "jwt_tool"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 53 and "jwt_tool" in corpus, corpus
+    assert len(corpus) == 54 and "jwt_tool" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, ") and "`jwt_tool_v1`" in line]
     for phrase in ("`jwt_tool_v1`", "`knight-jwt/1`", "`jwt_tool`", "tests/injection/corpus/jwt_tool.yaml",

@@ -852,16 +852,19 @@ def test_a_tool_exempt_by_name_released_inside_its_cooldown_refuses_in_fetchs_wo
     # REA's packages carry days of their own (containers/rea/package-dates.json), some within its cooldown of COOLDOWN_DAY or
     # after it, so on that day REA waits for them at the fetch, whatever its lock says, and is set aside here by name.
     assert (found["rea"]["status"], found["rea"]["stage"]) == ("failed", "fetch"), found["rea"]
-    assert {t for t, r in found.items() if r["status"] == "installed"} == set(FOLDERS) - UNSIGNED - {"rea"}
+    # kubescape is signed, and the release its lock names came out after COOLDOWN_DAY, so on that day it waits too.
+    assert (found["kubescape"]["status"], found["kubescape"]["stage"]) == ("failed", "fetch"), found["kubescape"]
+    assert {t for t, r in found.items() if r["status"] == "installed"} == set(FOLDERS) - UNSIGNED - {"rea", "kubescape"}
 
 
 def test_a_tool_exempt_by_name_installs_on_the_day_its_cooldown_ends(repo, store):
     days = {row.tool: row.cooldown_days for row in supply.trust_rows(repo) if row.tool in UNSIGNED}
     assert set(days.values()) == {7}
     found = _released(repo, COOLDOWN_DAY - datetime.timedelta(days=7))
-    # REA waits for its own packages' days on COOLDOWN_DAY (the test above), and is set aside here by name.
-    assert (found["rea"]["status"], found["rea"]["stage"]) == ("failed", "fetch"), found["rea"]
-    assert {t: r["status"] for t, r in found.items() if t != "rea"} == dict.fromkeys(set(FOLDERS) - {"rea"}, "installed"), found
+    # REA waits for its own packages' days on COOLDOWN_DAY, and kubescape for its release's (the test above); both are set aside here by name.
+    apart = {"rea", "kubescape"}
+    assert {(found[t]["status"], found[t]["stage"]) for t in apart} == {("failed", "fetch")}, found
+    assert {t: r["status"] for t, r in found.items() if t not in apart} == dict.fromkeys(set(FOLDERS) - apart, "installed"), found
 
 
 def test_an_archive_that_cannot_be_read_at_the_package_dates_fails_the_fetch_and_never_raises(repo, store, monkeypatch):

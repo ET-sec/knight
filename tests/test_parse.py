@@ -9040,7 +9040,9 @@ def test_a_line_of_each_listed_template_in_its_own_words_is_kept_through_the_dec
     lines, said = [], []
     for one in nuclei_list.every().values():
         info = base["info"] | {"severity": one.severity, "classification": {"cve-id": [i.lower() for i in one.cve] or None, "cwe-id": [i.lower() for i in one.cwe] or None}}
-        lines.append(json.dumps(base | {"template-id": one.id, "info": info}))
+        # A check of a service speaks tcp, and matches at a host and a port.
+        way = {} if one.ports is None else {"type": "tcp", "matched-at": "juice-shop.lab.test:9999"}
+        lines.append(json.dumps(base | {"template-id": one.id, "info": info} | way))
         said.append((one.id, one.severity, list(one.cve), list(one.cwe)))
     records = parsers.parse("nuclei_jsonl_v1", "\n".join(lines).encode() + b"\n")
     assert [(r["template"], r["severity"], r["cve"], r["cwe"]) for r in records] == said and len(said) > 4000
