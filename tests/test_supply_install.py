@@ -426,7 +426,7 @@ def test_a_tool_whose_name_is_off_its_kinds_list_is_refused_and_builds_nothing_t
 def test_a_list_that_is_lost_shuts_every_tool_of_its_kind(repo, monkeypatch):
     """Shut unless named: a new tool of either kind is born shut."""
     rows = [row for row in supply.trust_rows(repo) if row.kind in ("gosumdb", supply.SIGNED_LIST)]
-    assert {row.tool for row in rows} == supply.GO_SOURCE_AGREED | supply.SIGNED_LIST_AGREED == {"kubescape", "naabu", "nuclei", "web-cache-vulnerability-scanner", "tshark"}
+    assert {row.tool for row in rows} == supply.GO_SOURCE_AGREED | supply.SIGNED_LIST_AGREED == {"ffuf", "grpcurl", "kubescape", "naabu", "nuclei", "subfinder", "web-cache-vulnerability-scanner", "tshark"}
     assert not any(supply.unasked(row) for row in rows)
     for named in ("GO_SOURCE_AGREED", "SIGNED_LIST_AGREED"):
         monkeypatch.setattr(supply, named, frozenset())

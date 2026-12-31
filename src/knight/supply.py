@@ -190,8 +190,9 @@ NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit"
 # not named waits for the maintainer: the consent screen says so, the install and the daily freshness scan fetch and
 # build nothing for it, and knight doctor names it, though its modules verify against its go.sum. So nothing but a name
 # written here opens one: a new tool, a lost line and a no all leave it shut. naabu and the Web Cache Vulnerability
-# Scanner stood here first; nuclei and kubescape came with the maintainer's yes of 2026-12-27.
-GO_SOURCE_AGREED = frozenset({"kubescape", "naabu", "nuclei", "web-cache-vulnerability-scanner"})
+# Scanner stood here first; nuclei and kubescape came with the maintainer's yes of 2026-12-27,
+# and subfinder, ffuf and grpcurl with that of 2026-12-31.
+GO_SOURCE_AGREED = frozenset({"ffuf", "grpcurl", "kubescape", "naabu", "nuclei", "subfinder", "web-cache-vulnerability-scanner"})
 # The tools Knight may take by a list of hashes their makers sign and no signature on the file itself (trust kind
 # openpgp_list), by name, under the same rule. tshark stands here since the maintainer's yes of 2026-12-27 to packet capture in the
 # practice lab, which decision 0007's note says (tests/test_livelab.py holds the two together); src/knight/daemons.py refuses a

@@ -581,10 +581,11 @@ def test_decision_0041_records_frames_inputs_and_the_bake() -> None:
     # The dated notes are bullets under one Notes heading, as in every other decision.
     assert "\n## Note," not in adr, "ADR 0041 still gives a dated note a heading of its own"
     bullets = [line for line in adr.split("\n## Notes\n", 1)[-1].splitlines() if line.startswith("- Note, ")]
-    assert [line[:len("- Note, 2026-11-04:")] for line in bullets] == ["- Note, 2026-11-04:", "- Note, 2026-11-05:", "- Note, 2026-11-06:", "- Note, 2026-12-27:", *["- Note, 2026-12-31:"] * 3]
-    # The last one names the tools the install may build from their makers' Go source.
+    assert [line[:len("- Note, 2026-11-04:")] for line in bullets] == ["- Note, 2026-11-04:", "- Note, 2026-11-05:", "- Note, 2026-11-06:", "- Note, 2026-12-27:", *["- Note, 2026-12-31:"] * 3, "- Note, 2026-12-31,"]
+    # Two of them name the tools the install may build from their makers' Go source, each with the day of the maintainer's yes.
     assert all(name in bullets[3] for name in ("nuclei", "the Web Cache Vulnerability Scanner", "kubescape", "naabu"))
-    assert supply.GO_SOURCE_AGREED == {"kubescape", "naabu", "nuclei", "web-cache-vulnerability-scanner"}
+    assert "the maintainer's decision of this day" in bullets[7] and all(name in bullets[7] for name in ("subfinder", "ffuf", "grpcurl"))
+    assert supply.GO_SOURCE_AGREED == {"ffuf", "grpcurl", "kubescape", "naabu", "nuclei", "subfinder", "web-cache-vulnerability-scanner"}
     assert bullets[0].startswith("- Note, 2026-11-04: format version 2 and the measured empty member.")
     # The frames version note for the kill frame, and the bad magic that stays refused.
     assert bullets[2].startswith("- Note, 2026-11-06: format version 4 and the kill frame.")
