@@ -71,7 +71,9 @@ def test_the_trust_table_in_the_checkout_has_no_problem():
 def test_every_third_party_build_folder_has_a_trust_row():
     rows = {row.tool: row for row in supply.trust_rows()}
     catalog = tools.rows()
-    built = {r["tool"] for r in catalog if r["origin"] == "third_party" and r["status"] == "current" and r["builds"]}
+    # nmap-scripts builds nothing of its own: it runs in nmap's image, which nmap's row holds.
+    assert [r["builds"] for r in catalog if r["tool"] == "nmap-scripts"] == [r["builds"] for r in catalog if r["tool"] == "nmap"]
+    built = {r["tool"] for r in catalog if r["origin"] == "third_party" and r["status"] == "current" and r["builds"]} - {"nmap-scripts"}
     assert built == {"nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan", "pyrit", "playwright", "smugglex",
                      "stealth", "web-cache-vulnerability-scanner", "nuclei"}
     assert built <= set(rows)
