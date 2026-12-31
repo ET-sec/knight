@@ -854,3 +854,12 @@ def test_one_signed_text_and_no_other_refusing_status_passes_as_a_cleartext_mess
     for status in (GOOD, text + text + GOOD, text + GOOD.replace("GOODSIG", "EXPKEYSIG"), text + GOOD + "[GNUPG:] NODATA 1\n"):
         assert supply._signature_problem(status, 0, PINNED, cleartext=True), status
     assert supply._signature_problem(text + GOOD, 1, PINNED, cleartext=True)
+
+
+def test_a_file_whose_sum_is_wrong_is_refused_with_its_size_and_first_bytes_in_hexadecimal(tmp_path):
+    path = tmp_path / "file"
+    path.write_bytes(b"<html>\x1b[2J" + b"x" * 40)
+    with pytest.raises(supply.VerifyError) as refused:
+        supply.verify_sha256(path, "0" * 64, "nmap artifact file")
+    assert str(refused.value).endswith(f"and the lock names {'0' * 64}; it is 50 bytes that begin with 3c 68 74 6d 6c 3e 1b 5b 32 4a 78 78 78 78 78 78 in hexadecimal")
+    supply.verify_sha256(path, hashlib.sha256(path.read_bytes()).hexdigest(), "nmap artifact file")

@@ -52,10 +52,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -2155,6 +2156,12 @@ MAX_SIGNATURE = 64 << 10
 FETCH_SECONDS = 60
 MAX_REDIRECTS = 5
 CHUNK = 1 << 20
+# How many bytes of a refused file its refusal shows: enough to tell an error page from an archive.
+BEGINS = 16
+# Seconds the whole second look at a refused file may take, however slowly the address answers (`_asked_again`).
+LOOK_SECONDS = 60
+# What Docker's builder says of a file whose SHA-256 is not the one its ADD --checksum line pins.
+SUM_REFUSED = re.compile(r"digest mismatch sha256:(?P<got>[0-9a-f]{64}): sha256:(?P<pinned>[0-9a-f]{64})")
 # gpgv status keywords that refuse a signature whatever else the run printed. PLAINTEXT means the signature file
 # carried signed data of its own, so what verified may be that data and not the artifact named beside it.
 REFUSING_STATUS = frozenset({"BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "NO_PUBKEY", "KEYEXPIRED",
@@ -2557,15 +2564,67 @@ def _owner_only_folder(folder: Path) -> None:
                          "replace a verified artifact; make the folder owner-only")
 
 
+def _look(chunks: Iterable[bytes]) -> tuple[str, str]:
+    """The SHA-256 of what `chunks` hold together, and words for its size and its first BEGINS bytes. The bytes stand in hexadecimal, so
+    nothing a stranger sent reaches a terminal or a record as text, and an error page can be told from a program all the same."""
+    digest, size, head = hashlib.sha256(), 0, b""
+    for chunk in chunks:
+        digest.update(chunk)
+        size += len(chunk)
+        head += chunk[:BEGINS - len(head)]
+    return digest.hexdigest(), f"{size} bytes" + (f" that begin with {head.hex(' ')} in hexadecimal" if head else "")
+
+
 def verify_sha256(path: Path, sha256: str, what: str) -> None:
-    """Refuse the file at `path` unless its SHA-256 is `sha256`."""
-    digest = hashlib.sha256()
+    """Refuse the file at `path` unless its SHA-256 is `sha256`, and say of the refused one how long it is and how it begins."""
     with path.open("rb") as handle:
-        while chunk := handle.read(CHUNK):
-            digest.update(chunk)
-    got = digest.hexdigest()
+        got, about = _look(iter(lambda: handle.read(CHUNK), b""))
     if got != sha256:
-        raise VerifyError(f"{what}: SHA-256 is {got}, and the lock names {sha256}")
+        raise VerifyError(f"{what}: SHA-256 is {got}, and the lock names {sha256}; it is {about}")
+
+
+def _asked_again(reason: str, entry: dict[str, Any], row: TrustRow) -> str:
+    """What to add to the `reason` of a build of the tool that Docker ended over the SHA-256 of a file it fetched (ADD --checksum); "" for any other reason.
+
+    Docker throws the refused file away and names its two hashes alone. So Knight asks the file's address once more, over the trust row's
+    hosts as any fetch of its own, and says what came: the refused bytes again, the pinned file, or others. It is looked at as data and
+    kept nowhere, and no build is tried again with it. An address that sends on to a host the row does not name, as GitHub's releases do,
+    is not followed there, and the words say so.
+
+    Nothing here raises: the build has failed, and this only says more of it. A server that drips holds one read after the other within
+    FETCH_SECONDS, so the look runs on a thread of its own, which nobody waits for longer than LOOK_SECONDS."""
+    refused = SUM_REFUSED.search(reason)
+    if refused is None:
+        return ""
+    got, pinned = refused["got"], refused["pinned"]
+    artifact = next((a for a in entry["artifacts"] if a.get("sha256") == pinned and isinstance(a.get("url"), str)), None)
+    if artifact is None:
+        return ""
+    address, what = artifact["url"], f"{row.tool} artifact {artifact['name']}"
+    cap = max(MAX_ARTIFACT, artifact.get("size") or 0)
+    said: list[str] = []
+
+    def look() -> None:
+        # Imported here: the repository checker loads this module without the package's dependencies.
+        from knight import trust
+
+        try:
+            _allowed(row, address, f"{what} comes from")
+            with _open(_opener(row, trust.chosen_context()), address, what, cap) as response:
+                now, about = _look(_chunks(response, address, what, cap))
+        except (FetchError, trust.TrustError, OSError, ValueError) as exc:
+            # The query of an address a server sent on to can hold a key of its own.
+            said.append("to see what it sends: " + re.sub(r"[?]\S*", "?...", str(exc)))
+            return
+        if now == pinned:
+            said.append(f"{address} sent the pinned file, {about}: the first answer was another, so run knight tools install again")
+        else:
+            said.append(f"{address} sent {'the refused bytes again' if now == got else f'others, with SHA-256 {now}'}: {about}")
+
+    looking = threading.Thread(target=look, name="knight-look", daemon=True)
+    looking.start()
+    looking.join(LOOK_SECONDS)
+    return f". Asked once more, {said[0] if said else f'{address} sent no whole answer in {LOOK_SECONDS} seconds'}"
 
 
 def verify_openpgp(signature: bytes, path: Path, row: TrustRow) -> None:
@@ -3756,7 +3815,9 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
         tag = images.ready(name, repo, daemon=docker, bound=images.build_ref(name, context), lock=lock,
                            artifacts=tuple(fetched), installing=True)
     except (images.ImageError, daemons.DaemonError, OSError) as exc:
-        return failed("build", str(exc))
+        # The tools chain takes the build's own reason before the address is asked again, so nothing that look meets can lose it.
+        done = failed("build", str(exc))
+        return {**done, "reason": done["reason"] + _asked_again(str(exc), lock_entry, row)}
     try:
         image = images.image_id(tag, daemon=docker)
     except (images.ImageError, daemons.DaemonError, OSError) as exc:
