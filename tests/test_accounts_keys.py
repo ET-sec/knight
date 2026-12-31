@@ -14,6 +14,7 @@ import getpass
 import hashlib
 import json
 import os
+import resource
 import secrets
 import shutil
 import sys
@@ -1122,7 +1123,7 @@ def provider_token(prefix: str = PREFIXES[0]) -> bytes:
 
 def long_token() -> bytes:
     """A made up App installation token in GitHub's longer form of 2026: about 520 characters with two dots."""
-    return PREFIXES[3].encode() + b"1234567_" + b".".join(secrets.token_hex(n).encode("ascii") for n in (20, 180, 43))
+    return PREFIXES[3].encode() + b"1234567_" + b".".join(secrets.token_urlsafe(n).encode("ascii") for n in (27, 270, 64))
 
 
 def stand_in() -> bytes:
@@ -1157,7 +1158,7 @@ def test_a_cloud_token_account_keeps_a_real_providers_token_and_resolve_opens_it
     """Failed before for each form but the last: the key store kept a stand-in alone, and refused a real token by its name."""
     verified, secret = signed_cloud[2], make()
     key_id = accounts.add(ENGAGEMENT, "gh-reader", bytearray(secret), verified, kind="cloud_token")
-    credential = accounts.resolve(ENGAGEMENT, "gh-reader", verified, kind="cloud_token")
+    credential = accounts._resolve(ENGAGEMENT, "gh-reader", verified, kind="cloud_token")
     try:
         assert credential.key_id == key_id and bytes(credential.key) == secret
     finally:
@@ -1165,6 +1166,7 @@ def test_a_cloud_token_account_keeps_a_real_providers_token_and_resolve_opens_it
     # Bound to the account's id, its provider and its kind: another provider or another kind gives another hash.
     (added,) = [e for e in key_entries() if e["op"] == "added"]
     assert added["account_sha256"] == accounts.account_sha256("gh-reader", "github", "cloud_token")
+    assert (added["kind"], added["provider"]) == ("cloud_token", "github")
     for kind in ("password", "ssh_key", "caldera_key"):
         with pytest.raises(accounts.AccountError, match=f"names its credential as cloud_token, and this call takes a {kind}"):
             accounts.resolve(ENGAGEMENT, "gh-reader", verified, kind=kind)
@@ -1258,35 +1260,117 @@ def test_account_key_add_on_a_terminal_asks_for_a_cloud_providers_token(signed_c
     assert leaked(secret, out, err) == []
 
 
-def test_a_cloud_key_knight_was_ever_given_is_named_until_its_provider_ends_it(signed_cloud, monkeypatch, capsys):
-    """Failed before: close said nothing of a cloud key, whose life goes on at the provider after Knight's copy is gone."""
-    def said() -> str:
+def test_a_cloud_token_is_opened_by_open_cloud_alone_and_never_by_resolve(signed_cloud):
+    """Failed before: resolve opened one for any caller that passed the kind, with no look at the signed row of the call's subject."""
+    verified, secret = with_subjects(signed_cloud[2], CLOUD_SUBJECT), provider_token()
+    accounts.add(ENGAGEMENT, "gh-reader", bytearray(secret), verified, kind="cloud_token")
+    with pytest.raises(accounts.AccountError, match="a cloud_token is opened for a cloud-audit call's subject alone"):
+        accounts.resolve(ENGAGEMENT, "gh-reader", verified, kind="cloud_token")
+    opened = accounts.open_cloud(CLOUD_READ, verified)
+    assert bytes(opened.key) == secret and resource.getrlimit(resource.RLIMIT_CORE) == (0, 0)
+    opened.zero()
+
+
+def test_a_cloud_token_that_cannot_be_opened_is_refused_in_words_that_hold_none_of_it(signed_cloud, monkeypatch):
+    verified, secret = with_subjects(signed_cloud[2], CLOUD_SUBJECT), long_token()
+    accounts.add(ENGAGEMENT, "gh-reader", bytearray(secret), verified, kind="cloud_token")
+
+    def fails(*_a, **_k):
+        raise audit.LockTimeout("the audit chain's lock stayed held")
+
+    with monkeypatch.context() as held:
+        held.setattr(accounts.audit, "entries", fails)
+        with pytest.raises(audit.LockTimeout) as waited:
+            accounts.open_cloud(CLOUD_READ, verified)
+    file = key_file("acct-gh-reader-key")
+    file.write_bytes(file.read_bytes()[:-1] + b"0")
+    with pytest.raises(accounts.AccountError) as torn:
+        accounts.open_cloud(CLOUD_READ, verified)
+    assert leaked(secret, str(waited.value), str(torn.value)) == []
+
+
+def test_key_add_refuses_a_kind_the_scope_does_not_name_before_it_asks_for_the_secret(signed_cloud, monkeypatch, capsys):
+    """Failed before: a real token was typed at a password's prompt, and refused after that."""
+    monkeypatch.setattr(sys, "stdin", _Stdin(tty=True))
+    monkeypatch.setattr(getpass, "getpass", lambda *a, **k: pytest.fail("the secret was asked for"))
+    assert cli.main(add_argv(signed_cloud, "gh-reader")) == 2
+    assert "the signed scope names its credential as cloud_token, and password was given, so nothing was stored" in capsys.readouterr().err
+
+
+def test_removing_a_cloud_key_says_that_the_key_lives_on_at_its_provider(signed_cloud, capsys):
+    """Failed before: the command said "removed key" and no more, and the person heard of the provider at close, weeks later."""
+    path, public, verified = signed_cloud[0], signed_cloud[1], signed_cloud[2]
+    accounts.add(ENGAGEMENT, "customer", bytearray(canary()), verified)
+    accounts.add(ENGAGEMENT, "gh-reader", bytearray(provider_token()), verified, kind="cloud_token")
+    said = {}
+    for account in ("customer", "gh-reader"):
         capsys.readouterr()
-        cli._cloud_keys_to_end(ENGAGEMENT, verified)
-        return capsys.readouterr().out
+        assert cli.main(["account", "key", "remove", "--scope", str(path), "--pub", str(public), "--account", account]) == 0
+        said[account] = capsys.readouterr().out.splitlines()[1:]
+    assert said == {"customer": [], "gh-reader": ["by hand: the key itself lives on at github: rotate or delete it there"]}
+
+
+def test_a_cloud_token_is_typed_only_once_no_core_file_can_hold_it(signed_cloud, monkeypatch):
+    """Failed before: the core size limit was 0 where a call opens the token, and not where a person gives it."""
+    order, secret = [], provider_token()
+    monkeypatch.setattr(accounts.keystore, "no_core", lambda: order.append("no core"))
+    monkeypatch.setattr(sys, "stdin", _Stdin(tty=True))
+    monkeypatch.setattr(getpass, "getpass", lambda *a, **k: order.append("typed") or secret.decode())
+    assert cli.main(add_argv(signed_cloud, "gh-reader", "--kind", "cloud_token")) == 0
+    assert order == ["no core", "typed"]
+
+
+def test_a_cloud_key_knight_was_ever_given_is_named_from_the_chain_and_asked_about_last(signed_cloud, monkeypatch, capsys):
+    """Failed before: close said nothing of a cloud key, whose life goes on at the provider after Knight's copy is gone."""
+    def said(purged: bool = True) -> list[str]:
+        capsys.readouterr()
+        cli._cloud_keys_to_end(ENGAGEMENT, purged)
+        return capsys.readouterr().out.splitlines()
 
     verified = signed_cloud[2]
     monkeypatch.setattr(sys, "stdin", _Stdin(tty=False))
     accounts.add(ENGAGEMENT, "customer", bytearray(canary()), verified)
-    assert accounts.cloud_keys_given(ENGAGEMENT, verified) == [] and said() == ""
+    assert accounts.cloud_keys_given(ENGAGEMENT) == [] and said() == []
     first, second = provider_token(), provider_token()
     accounts.add(ENGAGEMENT, "gh-reader", bytearray(first), verified, kind="cloud_token")
-    assert accounts.cloud_keys_given(ENGAGEMENT, verified) == [("gh-reader", "github", 1)]
+    assert accounts.cloud_keys_given(ENGAGEMENT) == [("gh-reader-key", "github", 1)]
     # With no terminal nothing is asked, and the step is printed.
     monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("asked with no terminal"))
-    assert said() == "by hand: rotate or delete the key given for account gh-reader at github: close deleted Knight's copy, and a key lives on there\n"
-    # A key replaced and one removed each live on at the provider, so both are counted. On a terminal a yes alone leaves the step out.
+    lives = "and a key lives on at its provider until it is ended there"
+    assert said() == [f"by hand: rotate or delete the key kept under the handle gh-reader-key at github; close deleted Knight's copy, {lives}"]
+    # A key replaced and one removed each live on at the provider, so both are counted.
     accounts.add(ENGAGEMENT, "gh-reader", bytearray(second), verified, kind="cloud_token")
     accounts.remove(ENGAGEMENT, "gh-reader", verified)
-    assert accounts.cloud_keys_given(ENGAGEMENT, verified) == [("gh-reader", "github", 2)]
+    assert accounts.cloud_keys_given(ENGAGEMENT) == [("gh-reader-key", "github", 2)]
+    step = "rotate or delete all 2 keys kept under the handle gh-reader-key at github"
+    printed = f"by hand: {step}; close deleted Knight's copy, {lives}"
+    # A purge that failed never reads as a copy deleted.
+    assert said(purged=False) == [f"by hand: {step}; Knight's copy may still be on this machine, see NOT purged above, {lives}"]
+    # On a terminal the step stands before the question, whatever is answered, at the end of the input and at Ctrl-C too.
     monkeypatch.setattr(sys, "stdin", _Stdin(tty=True))
-    step = "by hand: rotate or delete all 2 keys given for account gh-reader at github: close deleted Knight's copy, and a key lives on there\n"
     asked = []
-    for answer, left in (("yes", ""), ("", step), ("no", step)):
-        monkeypatch.setattr("builtins.input", lambda prompt, answer=answer: asked.append(prompt) or answer)
-        assert said() == left, answer
-    assert asked == ["Are all 2 keys given for account gh-reader rotated or deleted at github? [y/N] "] * 3
-    assert leaked(first, step, *asked) == leaked(second, step, *asked) == []
+
+    def answers(given):
+        def answer(prompt):
+            asked.append(prompt)
+            if isinstance(given, str):
+                return given
+            raise given
+        return answer
+
+    for given, left in (("yes", []), ("", [f"still to do: {step}"]), ("no", [f"still to do: {step}"]), (EOFError(), [f"still to do: {step}"]), (KeyboardInterrupt(), [])):
+        monkeypatch.setattr("builtins.input", answers(given))
+        assert said() == [printed, *left], given
+    assert asked == [f"Is this done: {step}? [y/N] "] * 5
+    assert leaked(first, printed, *asked) == leaked(second, printed, *asked) == []
+
+    # The engagement is closed by then, so a chain that cannot be read again, for any reason, ends in words and not in a refusal.
+    for fault in (audit.AuditError("the chain does not verify"), OSError("the disk went away"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "no text")):
+        def torn(_engagement, fault=fault):
+            raise fault
+
+        monkeypatch.setattr(accounts.audit, "entries", torn)
+        assert said() == ["by hand: the audit chain could not be read again, so Knight cannot name the cloud keys it was given: rotate or delete each one at its provider"]
 
 
 # Real passwords hold the characters an API key may not, and many are short. Failed before: the store

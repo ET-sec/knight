@@ -28,7 +28,7 @@ from fakedns import World, Zone
 from opabin import needs_opa
 
 import fakebackend
-from knight import accounts, accountsource, approval, audit, cli, dispatch, failure, findings, gate, loot, profile, ranges, records, report, run, scope, toolkey
+from knight import accounts, accountsource, approval, audit, cli, dispatch, failure, findings, gate, loot, plan, profile, ranges, records, report, run, scope, toolkey
 from test_accounts_keys import CLOUD_SUBJECT, GH_READER, leaked, long_token, stand_in, with_subjects
 from test_run import _token_places, _tools, _zeroed, home, quiet_host  # noqa: F401 (home and quiet_host are fixtures)
 from test_run_signin import _escaped, _key_buffers_zero, _never, forms, frame
@@ -69,7 +69,7 @@ def github() -> World:
     return world
 
 
-def cloud_world(tmp_path, monkeypatch) -> SimpleNamespace:
+def cloud_world(tmp_path, monkeypatch, make=stand_in) -> SimpleNamespace:
     """The scope with the cloud_token account and its subject, the stand-in token sealed, the gate allowing, and spies on
     what the harness opens, zeroes and stores. The rows are put
     in the verified scope as tests/test_accounts_keys.py puts them, since signing one needs the administrator's file."""
@@ -79,7 +79,7 @@ def cloud_world(tmp_path, monkeypatch) -> SimpleNamespace:
     scope.generate_key(private, public)
     scope.sign(path, private)
     signed = with_subjects(scope.verify(path, public), CLOUD_SUBJECT)
-    secret = stand_in()
+    secret = make()
     key_id = accounts.add(ENGAGEMENT, GH_READER["id"], bytearray(secret), signed, kind=accounts.CLOUD_TOKEN)
     w = SimpleNamespace(signed=signed, public=public, secret=secret, key_id=key_id, kinds=[], asked=[], opened=[], zeroed=[], stored=[],
                         decision=run.gate.Decision(True, []))
@@ -87,7 +87,7 @@ def cloud_world(tmp_path, monkeypatch) -> SimpleNamespace:
     w.fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(rootless=True))
     w.fake.answers[ANSWERS] = lambda r: githuborg.output(login=SUBJECT)
     w.fake.answers["github-org.repositories"] = lambda r: githubrepos.output(githubrepos.repo(1), githubrepos.bare(2), login=SUBJECT)
-    real_resolve, real_zero, real_store = accounts.resolve, run.zero_token, run.store_evidence
+    real_resolve, real_zero, real_store = accounts._resolve, run.zero_token, run.store_evidence
 
     def resolve(*a, **k):
         w.kinds.append(k.get("kind"))
@@ -103,7 +103,7 @@ def cloud_world(tmp_path, monkeypatch) -> SimpleNamespace:
         w.stored.append(bytes(data))
         return real_store(engagement, data)
 
-    monkeypatch.setattr(accounts, "resolve", resolve)
+    monkeypatch.setattr(accounts, "_resolve", resolve)
     monkeypatch.setattr(run, "zero_token", zero)
     monkeypatch.setattr(run, "store_evidence", stored)
     w.run = lambda call=None, **kw: run.execute(copy.deepcopy(call or CALL), signed, public, prover=github().prover(), **kw)
@@ -113,6 +113,12 @@ def cloud_world(tmp_path, monkeypatch) -> SimpleNamespace:
 @pytest.fixture
 def cloud(tmp_path, home, quiet_host, monkeypatch):  # noqa: F811 (the fixtures test_run defines)
     return cloud_world(tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def cloud_with_a_long_token(tmp_path, home, quiet_host, monkeypatch):  # noqa: F811
+    """The same world with a token of the form GitHub gives since 2026: mixed case, underscores and two dots."""
+    return cloud_world(tmp_path, monkeypatch, long_token)
 
 
 def _kinds() -> list[str]:
@@ -315,11 +321,17 @@ def test_a_signed_read_of_a_listed_organization_runs_through_the_real_gate_and_a
         assert unsigned.status == "refused" and unsigned.gate_refused and _tools(fake) == [], unsigned.reasons
         dry = asked(dry_run=True)
         assert dry.status == "dry_run", dry.reasons
+        # Nor does a signed one, once the subject has left the administrator's list.
+        listed = cloud_admin.read_text()
+        cloud_admin.write_text('[internal]\ncloud_subjects = ["github:another-org"]\n')
+        left = asked(approval_doc=approval.sign(dry.call, signed["operator"], private))
+        assert left.status == "refused" and _tools(fake) == [], left.reasons
+        cloud_admin.write_text(listed)
     result = asked(approval_doc=approval.sign(dry.call, signed["operator"], private))
     assert result.status == "done", (result.status, result.reasons, result.detail)
     (tool,) = _tools(fake)
     assert tool.key_stdin == frame(secret)
-    assert [e["data"]["status"] for e in audit.read(ENGAGEMENT) if e["kind"] == "call"] == ["refused", "done"]
+    assert [e["data"]["status"] for e in audit.read(ENGAGEMENT) if e["kind"] == "call"] == ["refused", "refused", "done"]
     # The token is in no file of the Knight home, sealed store, chain, record and evidence among them, and in nothing the result holds.
     assert leaked(secret, repr(result)) == []
 
@@ -335,6 +347,15 @@ def test_a_refused_token_a_limit_or_a_cut_answer_fails_the_whole_call_and_files_
     assert result.cloud_settings is None and result.cloud_repositories is None
     # Nothing tries again by itself: one token opened, one tool started, and every copy of the token zero.
     assert len(cloud.opened) == len(_tools(cloud.fake)) == 1 and _key_buffers_zero(cloud)
+
+
+def test_no_plan_holds_a_cloud_call_so_no_batch_signs_one():
+    """One signature on a plan's batch covers every call in it, and each read of a cloud account is to have a signature of its own.
+    A planned call names a target or an artifact and never a cloud subject, and no rule set names the lane."""
+    named = {"target": "api.github.com", "subject": SUBJECT, "subject_kind": "cloud_subject", "cloud_account": "gh-reader"}
+    assert plan._subject(named) == {"target": "api.github.com"}
+    modules = sorted((gate.repo_root() / "src" / "knight" / "rules").glob("*.py"))
+    assert len(modules) > 5 and [p.name for p in modules if "cloud-audit" in p.read_text(encoding="utf-8")] == []
 
 
 def test_calls_for_an_unlisted_subject_pause_the_run(cloud):
@@ -389,6 +410,20 @@ def test_output_that_holds_the_token_keeps_neither_stream_in_the_cloud_tokens_ow
     assert sealed.body(result.record)["failure"] == "key_in_output"
     assert cloud.stored == [] and result.evidence_sha256 is None and result.cloud_settings is None
     assert _key_buffers_zero(cloud)
+
+
+@pytest.mark.parametrize("spell", [
+    pytest.param(lambda key: key, id="raw"),
+    pytest.param(lambda key: key.lower(), id="lower-case"),
+    pytest.param(lambda key: _escaped(key), id="escaped"),
+    pytest.param(lambda key: key.split(b".")[1], id="its-middle-part-alone"),
+])
+def test_output_that_holds_a_token_of_githubs_longer_form_keeps_neither_stream(cloud_with_a_long_token, spell):
+    cloud = cloud_with_a_long_token
+    cloud.fake.answers[ANSWERS] = lambda r: (0, githuborg.output(login=SUBJECT), b"github-org: " + spell(cloud.secret) + b"\n")
+    result = cloud.run()
+    assert result.status == "failed" and result.reasons[0] == run.CLOUD_TOKEN_IN_OUTPUT, (result.status, result.reasons)
+    assert cloud.stored == [] and result.evidence_sha256 is None and result.cloud_settings is None and _key_buffers_zero(cloud)
 
 
 def test_output_cut_in_the_token_is_a_tail_in_the_cloud_tokens_own_words(cloud):

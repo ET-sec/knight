@@ -11,7 +11,8 @@ call's account is listed for the call's target, by the planner's copy of the gat
 `add` and `remove` keep and drop one account's password and append one `tool_key` entry each, in the two shapes
 osint.add_key and osint.remove_key write, so the chain names the source and the key id and never the account's role,
 target or password. The added entry also holds `account_sha256` (account_sha256), the hash of the account id and its
-target that the password is bound to. `resolve` opens it for one call, and `gone_at_commit` checks the opened key id
+target that the password is bound to, and for a cloud_token its kind and provider, so that close can name every cloud key
+Knight was given whatever a later scope lists (cloud_keys_given). `resolve` opens it for one call, and `gone_at_commit` checks the opened key id
 again inside the call's commit. Every refusal is one AccountError in fixed words that name the
 engagement and, once the scope lists it, the account id; an account id the scope does not list is not repeated, since
 it is whatever was typed. No function here logs, prints, formats or repeats a password, and every bytearray holding
@@ -306,6 +307,13 @@ def _kind_refusal(engagement: str, account_id: str, verified_scope: dict[str, An
     return None if named == kind else f"engagement {engagement} account {account_id}: the signed scope names its credential as {named}"
 
 
+def refuse_other_kind(engagement: str, account_id: str, verified_scope: dict[str, Any], kind: str) -> None:
+    """Refuse a `kind` the account's entry does not name. The command asks this before it asks for the secret, so a credential
+    is not typed or read only to be refused; add asks it again."""
+    if why := _kind_refusal(engagement, account_id, verified_scope, kind):
+        raise AccountError(f"{why}, and {kind} was given, so nothing was stored")
+
+
 def add(engagement: str, account_id: str, secret: bytes | bytearray, verified_scope: dict[str, Any],
         kind: str = PASSWORD) -> str:
     """Keep `secret` sealed as the password of the account the verified scope lists by `account_id`, replacing an
@@ -322,13 +330,12 @@ def add(engagement: str, account_id: str, secret: bytes | bytearray, verified_sc
     would read as a new password. The same password under another binding, which a later scope that moved the handle
     gives, is written, so the new binding is recorded and resolve opens it. records.write_tool_key then writes
     the sealed file under `acct-<credential_ref>`, and the chain gains one `tool_key` entry naming that source, the new
-    key id, the id it replaced and the account_sha256 the password is bound to, and nothing of the account's role,
-    target or password in the clear. A chain that refuses the
+    key id, the id it replaced and the account_sha256 the password is bound to, with the kind and the provider of a
+    cloud_token, and nothing of the account's role, target or password in the clear. A chain that refuses the
     entry leaves no key file behind, as osint.add_key does. The caller zeroes `secret`.
     """
     source = sealed_source(engagement, account_id, verified_scope)
-    if why := _kind_refusal(engagement, account_id, verified_scope, kind):
-        raise AccountError(f"{why}, and {kind} was given, so nothing was stored")
+    refuse_other_kind(engagement, account_id, verified_scope, kind)
     if audit.marker_there(engagement):
         raise _closed(engagement, account_id)
     try:
@@ -347,7 +354,9 @@ def add(engagement: str, account_id: str, secret: bytes | bytearray, verified_sc
     except records.RecordError as exc:
         raise AccountError(f"engagement {engagement} account {account_id}: the {kind} is refused and nothing was "
                            f"stored: {exc}") from None
-    bound = _bound(engagement, account_id, _entry(verified_scope, account_id) or {})
+    entry = _entry(verified_scope, account_id) or {}
+    bound = _bound(engagement, account_id, entry)
+    cloud = {"kind": kind, "provider": entry.get("provider")} if kind == CLOUD_TOKEN else {}
     try:
         keystore.ensure(engagement, scope=verified_scope)
         entries = audit.entries(engagement)
@@ -365,7 +374,7 @@ def add(engagement: str, account_id: str, secret: bytes | bytearray, verified_sc
         raise AccountError(f"engagement {engagement} account {account_id}: nothing was stored: {exc}") from exc
     try:
         audit.append(engagement, TOOL_KEY_ENTRY, {"op": "added", "source": source, "key_id": key_id, "replaced": replaced,
-                                                       "account_sha256": bound}, check=audit.not_closed(engagement))
+                                                       "account_sha256": bound, **cloud}, check=audit.not_closed(engagement))
     except BaseException as exc:
         # A password the chain does not name would never be used; it is not left lying in the store.
         with contextlib.suppress(records.RecordError):
@@ -377,6 +386,14 @@ def add(engagement: str, account_id: str, secret: bytes | bytearray, verified_sc
     return key_id
 
 
+def source_of(engagement: str, account_id: str, verified_scope: dict[str, Any]) -> str:
+    """The sealed source name remove takes a key from: that of the account the scope lists by `account_id`, or, for an account a
+    later scope dropped, the source name given in its place, which the audit chain must name live."""
+    if _entry(verified_scope, account_id) is None and not keystore.scope_refusal(engagement, verified_scope):
+        return _dropped(engagement, account_id)
+    return sealed_source(engagement, account_id, verified_scope)
+
+
 def remove(engagement: str, account_id: str, verified_scope: dict[str, Any]) -> str:
     """Remove the account's sealed password and record its key id in one `removed` entry; returns that id.
 
@@ -385,10 +402,7 @@ def remove(engagement: str, account_id: str, verified_scope: dict[str, Any]) -> 
     engagement the verified scope does not name, any other text, which is not repeated, a closed engagement and an
     account that keeps no password, as osint.remove_key refuses.
     """
-    if _entry(verified_scope, account_id) is None and not keystore.scope_refusal(engagement, verified_scope):
-        source = _dropped(engagement, account_id)
-    else:
-        source = sealed_source(engagement, account_id, verified_scope)
+    source = source_of(engagement, account_id, verified_scope)
     if audit.marker_there(engagement):
         raise _closed(engagement, account_id)
     try:
@@ -635,8 +649,16 @@ def resolve(engagement: str, account_id: str, verified_scope: dict[str, Any], ki
     (_locked, with `more` the sign-ins the call makes), before its file is opened, and a file that does not open, which is one
     moved from another account or engagement or changed. The password is returned in a broker.Credential, which names
     the key id alone and which the caller zeroes, and zeroed here on every other path. A chain lock that stays held past
-    its wait passes as audit.LockTimeout, as toolkey.open_for_call passes it.
+    its wait passes as audit.LockTimeout, as toolkey.open_for_call passes it. A cloud_token is refused here whoever asks:
+    open_cloud alone opens one, since it holds the call to the signed row of its subject first.
     """
+    if kind == CLOUD_TOKEN:
+        raise AccountError("a cloud_token is opened for a cloud-audit call's subject alone (open_cloud), so nothing is opened")
+    return _resolve(engagement, account_id, verified_scope, kind, more)
+
+
+def _resolve(engagement: str, account_id: str, verified_scope: dict[str, Any], kind: str, more: int = 1) -> broker.Credential:
+    """What resolve does, of any kind: resolve calls it for every kind but a cloud_token, and open_cloud for that one."""
     source = sealed_source(engagement, account_id, verified_scope)
     if why := _kind_refusal(engagement, account_id, verified_scope, kind):
         raise AccountError(f"{why}, and this call takes a {kind}, so it is not opened")
@@ -692,20 +714,17 @@ def resolve(engagement: str, account_id: str, verified_scope: dict[str, Any], ki
             secret[:] = bytes(len(secret))
 
 
-def cloud_keys_given(engagement: str, verified_scope: dict[str, Any]) -> list[tuple[str, str, int]]:
-    """The id and the provider of each cloud_token account of the verified scope the audit chain says Knight was ever given a key
-    for, and how many keys: one removed or replaced since counts too, as removing Knight's copy ends no key at the provider. An
-    account a later scope dropped is not among them, since the chain names its sealed file and no provider."""
-    added = [e["data"] for e in audit.entries(engagement) if e.get("kind") == TOOL_KEY_ENTRY and isinstance(e.get("data"), dict)
-             and e["data"].get("op") == "added"]
-    listed = verified_scope.get("accounts")
-    found = []
-    for entry in listed if isinstance(listed, list) else []:
-        if isinstance(entry, dict) and kind_of(entry) == CLOUD_TOKEN:
-            keys = {d.get("key_id") for d in added if d.get("source") == f"{PREFIX}{entry.get('credential_ref')}"}
-            if keys:
-                found.append((str(entry.get("id")), str(entry.get("provider")), len(keys)))
-    return found
+def cloud_keys_given(engagement: str) -> list[tuple[str, str, int]]:
+    """The handle, the provider and the number of keys of each sealed source the audit chain says a cloud_token was added to.
+
+    It is read from the chain alone, never from a scope: an account a later scope dropped, or gave another handle, is still
+    named, and a key removed or replaced since still counts, as removing Knight's copy ends no key at the provider."""
+    found: dict[tuple[str, str], set[str]] = {}
+    for e in audit.entries(engagement):
+        d = e.get("data")
+        if e.get("kind") == TOOL_KEY_ENTRY and isinstance(d, dict) and d.get("op") == "added" and d.get("kind") == CLOUD_TOKEN:
+            found.setdefault((str(d.get("source")).removeprefix(PREFIX), str(d.get("provider"))), set()).add(str(d.get("key_id")))
+    return [(handle, provider, len(keys)) for (handle, provider), keys in sorted(found.items())]
 
 
 def cloud_row(verified_scope: dict[str, Any], subject: Any) -> dict[str, Any] | None:
@@ -718,12 +737,13 @@ def cloud_row(verified_scope: dict[str, Any], subject: Any) -> dict[str, Any] | 
 
 
 def open_cloud(call: dict[str, Any], verified_scope: dict[str, Any]) -> broker.Credential:
-    """The token of a cloud-audit call's account, opened by resolve for that call: the one reader of a cloud_token.
+    """The token of a cloud-audit call's account, opened as resolve opens a password: the one reader of a cloud_token.
 
     Refused for a lane, tool and profile accountsource.CLOUD_READERS does not list, and unless the verified scope's
     cloud_subjects hold exactly one row of the call's subject (cloud_row), whose provider is that profile's and whose
     account is the call's cloud_account. The run loop calls it for those profiles alone (run.open_password), once the gate has
-    allowed the call."""
+    allowed the call. The process's core size limit is 0 before the token is opened, since one plaintext copy, the bytes
+    the decryption returned, cannot be zeroed."""
     asked = (call.get("lane"), call.get("tool"), call.get("profile"))
     provider = next((row[3] for row in CLOUD_READERS if row[:3] == asked), None)
     if provider is None:
@@ -732,4 +752,8 @@ def open_cloud(call: dict[str, Any], verified_scope: dict[str, Any]) -> broker.C
     if row is None or row.get("provider") != provider or not isinstance(account, str) or row.get("account") != account:
         raise AccountError("the signed scope's cloud_subjects give this call's subject no one row of its provider and "
                            "account, so no cloud credential is opened")
-    return resolve(str(call.get("engagement")), account, verified_scope, kind=CLOUD_TOKEN)
+    try:
+        keystore.no_core()
+    except keystore.KeystoreError as exc:
+        raise AccountError(f"no cloud credential is opened: {exc}") from None
+    return _resolve(str(call.get("engagement")), account, verified_scope, kind=CLOUD_TOKEN)

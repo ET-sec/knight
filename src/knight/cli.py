@@ -5275,6 +5275,11 @@ def _account_key_add(args: argparse.Namespace) -> int:
         _emulate_key_fits(verified, args.account)
         kind, secret = accounts.SSH_KEY, lab.emulate_secret()
     else:
+        # So is a kind the scope's entry does not name: a real token typed at a password's prompt is a token shown for nothing.
+        accounts.refuse_other_kind(engagement, args.account, verified, kind)
+        if kind == accounts.CLOUD_TOKEN:
+            # Before the token is typed, and before add opens the stored one to see whether the same is given again.
+            keystore.no_core()
         secret = _tool_key_input(f"account {args.account}", args.key_fd, what=ACCOUNT_KEY_FORMS[kind])
     try:
         key_id = accounts.add(engagement, args.account, secret, verified, kind=kind)
@@ -5294,8 +5299,12 @@ def _account_key_list(args: argparse.Namespace) -> int:
 def _account_key_remove(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     engagement = str(verified.get("engagement"))
+    source = accounts.source_of(engagement, args.account, verified)
     key_id = accounts.remove(engagement, args.account, verified)
     print(f"removed key {key_id} for account {t(args.account)} from {t(engagement)}")
+    for handle, provider, _count in _cloud_keys_given(engagement) or []:
+        if source == f"{accounts.PREFIX}{handle}":
+            print(f"by hand: the key itself lives on at {t(provider)}: rotate or delete it there")
     return 0
 
 
@@ -6318,14 +6327,33 @@ def _engagement_hold_release(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cloud_keys_to_end(engagement: str, verified: dict[str, Any]) -> None:
-    """Print the step by hand for each cloud account Knight was given a key for: close deletes Knight's copy, and the key lives on
-    at the provider. On a terminal each account is asked about, and a yes leaves its step out; the answer decides nothing else and
-    is not recorded. It comes last, so whoever stops at a question has read all the rest."""
-    for account, provider, count in accounts.cloud_keys_given(engagement, verified):
-        keys, are = ("the key", "Is") if count == 1 else (f"all {count} keys", "Are")
-        if not (sys.stdin.isatty() and _confirm(f"{are} {keys} given for account {t(account)} rotated or deleted at {t(provider)}?")):
-            print(f"by hand: rotate or delete {keys} given for account {t(account)} at {t(provider)}: close deleted Knight's copy, and a key lives on there")
+def _cloud_keys_given(engagement: str) -> list[tuple[str, str, int]] | None:
+    """accounts.cloud_keys_given, or None when the audit chain cannot be read, whatever the reason."""
+    try:
+        return accounts.cloud_keys_given(engagement)
+    except (audit.AuditError, OSError, UnicodeDecodeError):
+        return None
+
+
+def _cloud_keys_to_end(engagement: str, purged: bool) -> None:
+    """Close's last lines: a step by hand for the cloud keys Knight was given, whose life goes on at the provider. Every step is
+    printed before the first question, so nothing is lost by whoever stops at one. On a terminal each step is then asked about,
+    and one without a yes is said to be still to do. The answers decide nothing and are not recorded, and the engagement is
+    closed by then: a chain that cannot be read here is said in fixed words and fails nothing."""
+    given = _cloud_keys_given(engagement)
+    if given is None:
+        print("by hand: the audit chain could not be read again, so Knight cannot name the cloud keys it was given: rotate or delete each one at its provider")
+        return
+    copy = "close deleted Knight's copy" if purged else "Knight's copy may still be on this machine, see NOT purged above"
+    steps = [f"rotate or delete {'the key' if count == 1 else f'all {count} keys'} kept under the handle {t(handle)} at {t(provider)}" for handle, provider, count in given]
+    for step in steps:
+        print(f"by hand: {step}; {copy}, and a key lives on at its provider until it is ended there")
+    if not sys.stdin.isatty():
+        return
+    with contextlib.suppress(KeyboardInterrupt):
+        for step in steps:
+            if not _confirm(f"Is this done: {step}?"):
+                print(f"still to do: {step}")
 
 
 def _engagement_close(args: argparse.Namespace) -> int:
@@ -6368,7 +6396,7 @@ def _engagement_close(args: argparse.Namespace) -> int:
         print(f"  {row}")
     if signer.get("counter_warning") and not out.again:
         print(f"warning: {t(signer['counter_warning'])}", file=sys.stderr)
-    _cloud_keys_to_end(args.engagement, verified)
+    _cloud_keys_to_end(args.engagement, purged=not out.failed)
     return 1 if out.failed else 0
 
 

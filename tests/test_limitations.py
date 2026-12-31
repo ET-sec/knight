@@ -2207,7 +2207,7 @@ def test_the_pages_say_where_a_real_cloud_key_lies_and_what_to_do_with_it_and_aw
     assert [(page.name, found[0]) for page in pages if (found := waits.search(page.read_text(encoding="utf-8")))] == []
     # The advice stands in one place, under the credential, and the other pages point to it.
     (said,) = [line for line in (ROOT / "docs" / "scope.md").read_text(encoding="utf-8").splitlines() if line.startswith("**The credential.** A `cloud_token`")]
-    for words in ("a key that can only read", "the shortest life", "rotate or delete it", "`knight engagement close` ends by asking, for each cloud account", "lies beside it on the disk", "point 18",
+    for words in ("a key that can only read", "the shortest life", "rotate or delete it", "`knight engagement close` ends with a step by hand for every cloud key the audit chain says Knight was given", "lies beside it on the disk", "point 18",
                   "No check of Knight's tells whether a key can write", "leave admin mode off"):
         assert words in said, words
     # The threat model's point on a copy of the store names the key among what such a copy opens.
