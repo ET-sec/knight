@@ -3914,11 +3914,12 @@ def _web_candidates(engagement: str, reader: records.Reader, entry: dict[str, An
         raise FindingError(f"record {name} holds alerts from a tool that reports none")
     if not alerts:
         return []
-    # A record written before loot.py carries the values; the same scrub moves them to the store at read time (LOOT-01).
+    # A record written before loot.py carries the values; the same scrub moves them to the store at read time (LOOT-01), by the
+    # shapes that stood when it was written, so an older finding keeps its id and its verdict (loot.scrub_again).
     # The scrub is a fixed point and refuses a secret flood at the write, so a record written before it became so can
     # trip the cap only here; report that one record not judged (None) rather than failing the whole engagement's read.
     try:
-        alerts, _ = loot.scrub(engagement, data["run_id"], call["tool"], alerts, loot.FIELDS[ALERT_PARSERS[call["tool"]]])
+        alerts, _ = loot.scrub_again(engagement, data["run_id"], call["tool"], alerts, loot.FIELDS[ALERT_PARSERS[call["tool"]]])
     except loot.TooManySecrets:
         return None
     evidence = reader.evidence_digest(body, name)

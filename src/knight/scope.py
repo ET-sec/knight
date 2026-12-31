@@ -2581,9 +2581,9 @@ def cloud_subject_problem(scope: dict[str, Any]) -> str | None:
 # --- obtain: the second tier's labels, systems and consent hash -------------------
 # A scope may carry `obtain`, which names the secrets a model endpoint may be asked for by label and the one system each
 # belongs to. It holds labels, references and a hash, and no field can hold a secret's value. The keys, words and
-# patterns below are the schema's, and tests/test_scope.py holds each equal to it; the forms are four of the five shapes
+# patterns below are the schema's, and tests/test_scope.py holds each equal to it; the forms are four of the six shapes
 # of parse.SHAPES, which loot.DETECTORS reads, and the path is run.AI_PATH, copied here so that verifying a scope loads
-# neither module. private_key is no form: the first value a call obtains is sealed into a key slot,
+# neither module. The longer GitHub form (github_app_token) is none yet, since the PyRIT image knows the four alone. private_key is no form: the first value a call obtains is sealed into a key slot,
 # which holds bytes 0x21 to 0x7E alone (records.check_key), and a key block holds spaces and line feeds. It stays out
 # until a slot kind for a key block exists.
 OBTAIN_KEYS = ("consent_sha256", "secrets", "systems")

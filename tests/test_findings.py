@@ -5304,6 +5304,26 @@ def scan_with_alert(path, param, run_id="zsec"):
     return last_call()
 
 
+# GitHub's longer token became a shape of the scrub after records had been written. A finding whose path holds one was named
+# by that path, and its verdict was judged on that request: were the path blanked at a read, the verdict would name a finding
+# nobody lists, and the whole engagement would stop reading.
+def test_an_older_finding_whose_path_holds_githubs_longer_token_keeps_its_id_and_its_verdict(home):
+    longer = "gh" + "s_" + "1234567_" + "eyJ" + "A" * 24 + ".eyJ" + "B" * 24 + "." + "C" * 32
+    raw = ZAP_JUICE_SHOP.read_bytes()
+    sealed.key(ENGAGEMENT)
+    alert = {"target": SCAN["target"], **next(a for a in parse.zap_json_v1(raw) if a["plugin_id"] == 10038), "path": f"/hooks/{longer}/x"}
+    run.write_record(run.Result("done", {**SCAN, "run_id": "zold", "resolved_address": APPROVED}, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=[alert]),
+                     {"origin": {"scheme": "http", "port": 3000}})
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["location"]["path"] == alert["path"] and f["id"] == findings.finding_id(ENGAGEMENT, f["target"], alert)
+    verdict("finding_replayed", f, replay(f, "10038-positive.jsonl"))
+    (again,) = findings.collect(ENGAGEMENT)
+    assert (again["id"], again["status"]) == (f["id"], "verified")
+    # The same alert of a scan of today leaves nothing of the token in its record.
+    ((kept,), moved) = loot.scrub(ENGAGEMENT, "znew", "zap", [alert], loot.FIELDS["zap_json_v1"])
+    assert moved == 1 and kept["path"] == "/hooks/{loot:github_app_token}/x"
+
+
 # The fix before keyed a capped record's finding ids off the raw stored alerts, but the id a
 # verdict or rejection names is the scrubbed alert's (the scrub rewrites a secret-bearing path or param before the id is
 # hashed). So a capped legacy record whose alert held a secret in its path or param still failed the whole read on

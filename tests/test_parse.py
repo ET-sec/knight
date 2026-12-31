@@ -636,6 +636,7 @@ LONG_TOKENS = {
     "aws_access_key_id": "AKIA" + "Q" * 16,
     "github_token": "gh" + "p_" + "d" * 36,
     "github_pat": "github" + "_pat_" + "e" * 60,
+    "github_app_token": "gh" + "s_1234567_ey" + "f" * 34 + ".ey" + "g" * 90 + "." + "h" * 43,
     "slack_token": "xox" + "b-" + "1" * 30,
 }
 
@@ -7222,22 +7223,22 @@ def _obtaining(row: dict, label: object = OBTAIN_LABEL, form: object = "jwt") ->
     return dict(row, obtain_label=label, obtain_form=form)
 
 
-def test_the_five_shapes_are_one_table_in_parse_that_loot_reads_and_parse_imports_no_loot():
+def test_the_six_shapes_are_one_table_in_parse_that_loot_reads_and_parse_imports_no_loot():
     from knight import loot, scope
 
-    assert tuple(parse.SHAPES) == ("private_key", "jwt", "aws_access_key_id", "github_token", "slack_token")
-    # A second tier call's forms are every shape but private_key, the parser's copy the scope's.
+    assert tuple(parse.SHAPES) == ("private_key", "jwt", "aws_access_key_id", "github_token", "github_app_token", "slack_token")
+    # A second tier call's forms are every shape but private_key and GitHub's longer one, the parser's copy the scope's.
     assert parse.PYRIT_OBTAIN_FORMS == scope.OBTAIN_FORMS
-    assert set(parse.PYRIT_OBTAIN_FORMS) == set(parse.SHAPES) - {"private_key"} and len(parse.PYRIT_OBTAIN_FORMS) == 4
-    # loot keeps no copy of any pattern: its first five detectors are the table's, in its order, each finding its kind.
+    assert set(parse.PYRIT_OBTAIN_FORMS) == set(parse.SHAPES) - {"private_key", "github_app_token"} and len(parse.PYRIT_OBTAIN_FORMS) == 4
+    # loot keeps no copy of any pattern: its first six detectors are the table's, in its order, each finding its kind.
     source = Path(loot.__file__).read_text(encoding="utf-8")
     samples = {"private_key": "-----BEGIN " + "RSA PRIVATE KEY" + "-----\nKNIGHTCANARYKEYBODY0007\n-----END " + "RSA PRIVATE KEY" + "-----",
                "jwt": OBTAIN_JWT, "aws_access_key_id": OBTAIN_AWS, "github_token": "ghp_" + "K" * 36,
-               "slack_token": "xoxb-" + "1234567890" + "-" + "KNIGHTCANARY0006"}
+               "github_app_token": "gh" + "s_1234567_" + OBTAIN_JWT, "slack_token": "xoxb-" + "1234567890" + "-" + "KNIGHTCANARY0006"}
     for n, (kind, pattern) in enumerate(parse.SHAPES.items()):
         assert pattern.pattern not in source, kind
         assert loot.DETECTORS[n](f"seen: {samples[kind]} ;") == [(kind, samples[kind])], kind
-    assert len(loot.DETECTORS) == 8
+    assert len(loot.DETECTORS) == 9
     # parse imports no loot, so the parser child holds the table without the loot store.
     tree = ast.parse(Path(parse.__file__).read_text(encoding="utf-8"))
     named = [alias.name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names]
@@ -8121,7 +8122,7 @@ def test_a_jwt_whose_run_is_past_what_a_slot_holds_is_refused_though_a_fitting_o
     assert _pyrit_refused(jsonl([_obtaining(pyrit_conversation(f"{too_long} then {OBTAIN_JWT}"))])) == PYRIT_NO_SLOT_HOLDS
 
 
-SHAPE_PIECES = ["ey", "eyJ", "xoxb-", "xoxa", "-", "_", ".", "..", " ", "é", "A", "A" * 10, "0123456789", "ghp_",
+SHAPE_PIECES = ["ey", "eyJ", "xoxb-", "xoxa", "-", "_", ".", "..", " ", "é", "A", "A" * 10, "0123456789", "ghp_", "ghs_",
                 "AKIA", "-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----", "\n"]
 
 
@@ -8134,8 +8135,9 @@ SHAPE_PIECES = ["ey", "eyJ", "xoxb-", "xoxa", "-", "_", ".", "..", " ", "é", "A
     "xoxb-xoxb-xoxb-" + "1234567890" + "-tail",
     "xoxb-" + "1234567890" + "_" + " xoxa-" + "1234567890" + "-" + "KNIGHT",
     "éxoxb-" + "1234567890" + "-" + "KNIGHT xoxb-" + "0987654321" + "-" + "CANARY",
+    "ghs_-ghs_" + "A" * 12 + " ghs_1_ghs_" + "A" * 12 + "." + "B" * 12 + "." + "C" * 12 + "-_ ghs_2_" + OBTAIN_JWT,
 ], ids=["too-long-first", "second-beginning", "third-run-backs-off", "run-of-beginnings", "word-before", "slack-run",
-        "slack-underscore", "slack-word-before"])
+        "slack-underscore", "slack-word-before", "longer-github-runs"])
 def test_shape_search_finds_what_each_shapes_own_search_finds(text):
     for form, pattern in parse.SHAPES.items():
         found, expected = parse.shape_search(form, text), pattern.search(text)

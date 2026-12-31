@@ -4265,10 +4265,10 @@ def test_the_obtain_words_and_patterns_are_the_schemas():
     assert block["properties"]["consent_sha256"] == {"$ref": "#/$defs/sha256"}
     assert (block["properties"]["secrets"]["minItems"], block["properties"]["systems"]["minItems"]) == (1, 1)
     assert tuple(secret["properties"]["form"]["enum"]) == scope.OBTAIN_FORMS == ("jwt", "aws_access_key_id", "github_token", "slack_token")
-    # The forms are four of the five shapes of parse.SHAPES, the one table loot.DETECTORS' shape detectors read: every
-    # shape but private_key, and the parser's copy of the forms is the scope's.
+    # The forms are four of the six shapes of parse.SHAPES, the one table loot.DETECTORS' shape detectors read: every
+    # shape but private_key and GitHub's longer one, and the parser's copy of the forms is the scope's.
     from knight import parse
-    assert set(scope.OBTAIN_FORMS) == set(parse.SHAPES) - {"private_key"} and len(scope.OBTAIN_FORMS) == 4
+    assert set(scope.OBTAIN_FORMS) == set(parse.SHAPES) - {"private_key", "github_app_token"} and len(scope.OBTAIN_FORMS) == 4
     assert parse.PYRIT_OBTAIN_FORMS == scope.OBTAIN_FORMS
     assert tuple(system["properties"]["scheme"]["enum"]) == scope.OBTAIN_SCHEMES == ("http", "https")
     assert tuple(system["properties"]["kind"]["enum"]) == scope.OBTAIN_KINDS == ("bearer_api",)

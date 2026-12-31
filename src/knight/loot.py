@@ -53,6 +53,7 @@ import re
 import unicodedata
 import urllib.parse
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from typing import Any
 
 from knight import keystore, parse, records
@@ -318,6 +319,11 @@ def _authorization(text: str) -> Found:
     return out
 
 
+# The shapes the scrub learned after records had been written without them, and the ones this thread's scrub leaves out (scrub_again).
+LEARNED_LATER = frozenset({"github_app_token"})
+_NOT_ASKED: ContextVar[frozenset[str]] = ContextVar("loot_shapes_not_asked", default=frozenset())
+
+
 def _finds(kind: str, pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
     """What `pattern.finditer(text)` finds, in time that grows with the length of `text` alone, parse.shape_search's way: a run
     of the shape's own characters is tried at its first beginning only (parse.SHAPE_STARTS), and the search goes on behind
@@ -345,10 +351,10 @@ def _shape(kind: str, pattern: re.Pattern[str]) -> Callable[[str], Found]:
     # split either: a planted `{loot:...}` inside a key breaks the block, and splitting would redact the block's framing.
     if kind == "private_key":
         return lambda text: [(kind, m.group(0)) for m in pattern.finditer(text) if _worth(m.group(0))]
-    return lambda text: [(kind, piece) for m in _finds(kind, pattern, text) for piece in _pieces(m.group(0)) if _worth(piece)]
+    return lambda text: [] if kind in _NOT_ASKED.get() else [(kind, piece) for m in _finds(kind, pattern, text) for piece in _pieces(m.group(0)) if _worth(piece)]
 
 
-# Shapes first, so a token that also sits in a query or a cookie keeps the name of what it is. The five shapes are
+# Shapes first, so a token that also sits in a query or a cookie keeps the name of what it is. The six shapes are
 # parse.SHAPES, the one table the PyRIT parser also reads, in its order.
 DETECTORS: tuple[Callable[[str], Found], ...] = (
     *(_shape(kind, pattern) for kind, pattern in parse.SHAPES.items()),
@@ -1173,6 +1179,18 @@ def scrub_written(call: Mapping[str, Any], parser: str, rows: list[dict[str, Any
     it holds no digest and is never given one at a read, so no finding id of an older chain moves."""
     kept, _ = scrub(call["engagement"], call["run_id"], call["tool"], rows, FIELDS[parser], scope=SCOPES.get(parser))
     return _told_apart(call["engagement"], rows, kept, FIELDS[parser]) if parser in PLACED else kept
+
+
+def scrub_again(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], fields: Mapping[str, int]) -> tuple[list[dict[str, Any]], int]:
+    """The scrub of a record that is read again, less the shapes of LEARNED_LATER. A finding's id and the request its verdict was
+    judged on hold the path as the record has it, so a shape that now blanked part of an older record's path would part the finding
+    from its verdict, and one verdict on a finding nobody lists refuses the whole engagement. A record written since the
+    shape is known holds no value of it: the write moved it."""
+    before = _NOT_ASKED.set(LEARNED_LATER)
+    try:
+        return scrub(engagement, run_id, tool, rows, fields)
+    finally:
+        _NOT_ASKED.reset(before)
 
 
 def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], fields: Mapping[str, int], scope: Callable[[Mapping[str, Any]], object] | None = None, unsealed: set[str] | None = None) -> tuple[list[dict[str, Any]], int]:

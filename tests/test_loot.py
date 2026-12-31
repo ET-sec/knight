@@ -31,6 +31,8 @@ PLACEHOLDER = re.compile(r"\{loot:([a-z_]+)\}")
 JWT = "eyJ" + "A" * 24 + "." + "eyJ" + "B" * 24 + "." + "C" * 32
 AWS_KEY = "AKIA" + "KNIGHTCANARY0005"
 GITHUB_TOKEN = "ghp_" + "K" * 36
+# A GitHub App's installation token in its longer form: the App's id and a JSON Web Token behind the prefix.
+GITHUB_APP_TOKEN = "gh" + "s_" + "1234567_" + JWT
 SLACK_TOKEN = "xoxb-" + "1234567890" + "-" + "KNIGHTCANARY0006"
 PRIVATE_KEY = "-----BEGIN " + "RSA PRIVATE KEY" + "-----\nKNIGHTCANARYKEYBODY0007\n-----END " + "RSA PRIVATE KEY" + "-----"
 
@@ -65,6 +67,9 @@ DETECTED = [
     (f"token {JWT} in the body", "jwt", JWT),
     (f"key id {AWS_KEY} seen", "aws_access_key_id", AWS_KEY),
     (f"remote {GITHUB_TOKEN}", "github_token", GITHUB_TOKEN),
+    # Failed before: no shape knew the longer form, so a token a page gave away on a plain line stood in the record.
+    (f"remote {GITHUB_APP_TOKEN} seen", "github_app_token", GITHUB_APP_TOKEN),
+    (f'{{"token":"{GITHUB_APP_TOKEN}"}}', "github_app_token", GITHUB_APP_TOKEN),
     (f"hook {SLACK_TOKEN}", "slack_token", SLACK_TOKEN),
     (PRIVATE_KEY, "private_key", PRIVATE_KEY),
 ]
@@ -2351,9 +2356,21 @@ def test_a_value_under_a_secrets_name_with_a_line_break_in_it_is_withheld():
     assert said == [f"no such {loot.TYPED} here"]
 
 
+def test_a_record_read_again_is_scrubbed_by_the_shapes_it_was_written_under_and_the_next_write_by_all():
+    row = {"evidence": f"{GITHUB_APP_TOKEN} and {SLACK_TOKEN}", "path": "/"}
+    fields = {"evidence": 1024, "path": parse.MAX_URL}
+    ((again,), moved) = loot.scrub_again(ENGAGEMENT, "r1", "zap", [row], fields)
+    assert moved == 1 and GITHUB_APP_TOKEN in again["evidence"] and SLACK_TOKEN not in again["evidence"]
+    ((written,), moved) = loot.scrub(ENGAGEMENT, "r1", "zap", [row], fields)
+    assert moved == 2 and "gh" + "s_" not in written["evidence"] and SLACK_TOKEN not in written["evidence"]
+    # A record of today reads as it was written: nothing is left for the second scrub to find.
+    assert loot.scrub_again(ENGAGEMENT, "r1", "zap", [written], fields) == ([written], 0)
+    assert loot.LEARNED_LATER <= set(parse.SHAPES)
+
+
 # What the search finds is what each shape's own search finds, find by find: held before and after.
 def test_each_shape_finds_every_value_its_own_search_finds_in_any_text_of_their_pieces():
-    pieces = ["ey", "ey", JWT, SLACK_TOKEN, "xoxb-", "xoxa-", "-", "_", ".", ".", "..", " ", chr(0xE9), "A", "A" * 10, "0123456789", AWS_KEY, GITHUB_TOKEN, PRIVATE_KEY, "\n"]
+    pieces = ["ey", "ey", JWT, SLACK_TOKEN, "xoxb-", "xoxa-", "-", "_", ".", ".", "..", " ", chr(0xE9), "A", "A" * 10, "0123456789", AWS_KEY, GITHUB_TOKEN, GITHUB_APP_TOKEN, "ghs_", PRIVATE_KEY, "\n"]
     pick, seen = random.Random(2690), dict.fromkeys(parse.SHAPES, 0)
     for _ in range(4000):
         text = "".join(pick.choices(pieces, k=pick.randrange(1, 40)))
