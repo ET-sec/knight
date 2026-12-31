@@ -16,6 +16,15 @@ regexes = ['''@([a-z0-9.-]+\.(example|test|invalid|localhost)|example\.(com|org|
 paths = ['''^config/authorization/public_suffix_list\.dat$''']
 
 [[rules]]
+id = "github-app-token-stateless"
+# Since 2026-04-27 GitHub moves its App installation tokens to a longer form: ghs_, the App's id and a JSON Web Token, about 520
+# characters with two dots. The stock rules find the short form alone: one wants 36 characters and an end, and the one for a
+# JSON Web Token wants a word to begin where it does.
+description = "GitHub App installation token in its longer form: ghs_, the App's id and a JSON Web Token"
+regex = '''ghs_[0-9A-Za-z_-]{20,}\.[0-9A-Za-z_-]{20,}\.[0-9A-Za-z_-]{20,}'''
+keywords = ["ghs_"]
+
+[[rules]]
 id = "us-ssn"
 description = "US Social Security number pattern"
 regex = '''\b\d{3}-\d{2}-\d{4}\b'''
