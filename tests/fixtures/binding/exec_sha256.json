@@ -64,7 +64,7 @@
   "web/smugglex/scan": "sha256:262c68368b6e1b2202c958af62038b8cb0a39d5b6c7075982be8f91018f32e4d",
   "web/stealth/crawl": "sha256:14c20ca24c04695005237b096052f11d9b475e71f0207bca2af86a237309a746",
   "web/web-cache-vulnerability-scanner/scan": "sha256:7c5ec8418b44a580c1a4df5ea5dd52bc39d4ce5d21343f6ba78cdefddf59e285",
-  "web/zap/active": "sha256:84fb2ba158b4a1aece2fbf132b7851a8fd2293edcd0ed8f77d995532821681c7",
-  "web/zap/api": "sha256:f357860671c8255a5451a7ec77a39f29a32fc6fd346dbd5d02b082d88407a13e",
-  "web/zap/baseline": "sha256:5441242884cc76d2e540fd3c359ab33f42df8793ce06291c15b45b49ebf8f67a"
+  "web/zap/active": "sha256:b8ac3e25503abef068a4224022e3f13b16a52591a203b0fa7e3595c64c6ca630",
+  "web/zap/api": "sha256:86f0910cc53b82e4de0183559dfd7ad35d601c03eee2563fc515b5dfa5e98ce4",
+  "web/zap/baseline": "sha256:c64ff0eeb76b0ae5fac079356a5d6d9fe1557d98a03a6c7314b77caa57712c61"
 }
