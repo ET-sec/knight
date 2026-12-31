@@ -162,6 +162,7 @@ updates:
       - /containers/signin
       - /containers/smugglex
       - /containers/tshark
+      - /containers/sqlmap
       - /containers/wcvs
       - /containers/zap
       - /containers/zap-active

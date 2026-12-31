@@ -89,6 +89,10 @@ KINDS = {
     # The parameter finder's run is one too: its requests are the word list's, and the evidence
     # holds what it printed.
     ("param-finder", "guess"): "scan",
+    # sqlmap's detection runs are scans: their payloads are sqlmap's, and the evidence holds what it printed.
+    ("sqlmap", "detect-risk1"): "scan",
+    ("sqlmap", "detect-risk2"): "scan",
+    ("sqlmap", "detect-risk3"): "scan",
     ("mcp-call", "call"): "call",
     ("mcp-call", "call_token"): "call",
     # canary-plant's plant writes one synthetic document on the target and its remove deletes it: the

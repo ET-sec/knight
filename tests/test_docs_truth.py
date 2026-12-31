@@ -2606,7 +2606,7 @@ def test_the_tools_index_names_every_proposed_tool_and_every_classed_profile():
     assert rows == {(name, profile, klass) for name, t in tools.items() for profile, klass in (t.get("profiles") or {}).items()}
 
 
-def test_the_web_page_says_sqlmap_and_ffuf_are_proposed_and_what_their_parsers_keep():
+def test_the_web_page_says_what_sqlmap_runs_that_ffuf_is_proposed_and_what_their_parsers_keep():
     """Wave 1 of the eight tool parsers: docs/tools/web.md gives sqlmap and ffuf a section each that says the gate
     refuses the tool while it is proposed, names every catalog profile with its class and never-auto effects, and names
     the parser, its run record field and its injection corpus family as the registry holds them."""
@@ -2616,7 +2616,11 @@ def test_the_web_page_says_sqlmap_and_ffuf_are_proposed_and_what_their_parsers_k
     tools = _catalog_tools()
     for tool, parser in (("sqlmap", "sqlmap_json_v1"), ("ffuf", "ffuf_json_v1")):
         section = " ".join(web.split(f"\n### {tool}\n", 1)[1].split("\n## ", 1)[0].split("\n### ", 1)[0].split())
-        assert "`proposed`" in section and "so the gate refuses it" in section, tool
+        # ffuf is refused while proposed; sqlmap's detection runs, signed, and its page says who builds it and who reads it.
+        assert ("`proposed`" in section and "so the gate refuses it" in section) == (tools[tool]["status"] == "proposed") == (tool == "ffuf"), tool
+        if tool == "sqlmap":
+            for said in ("It ships neither sqlmap nor an image of it", "a question for counsel, and it is open", "no finding is made of it", "Every call needs its own signed approval"):
+                assert said in section, said
         for profile, klass in tools[tool]["profiles"].items():
             assert f"`{profile}`" in section, (tool, profile)
             assert klass == "exploit", (tool, profile)

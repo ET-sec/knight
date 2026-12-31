@@ -535,6 +535,7 @@ jobs:
           tests/test_smugglex.py
           tests/test_tshark.py
           tests/test_zeek.py
+          tests/test_sqlmap.py
           tests/test_wcvs.py
           tests/test_upgrade.py
           tests/test_parse_stealth.py

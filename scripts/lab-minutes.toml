@@ -238,5 +238,6 @@ playwright = "tests/live/test_browser_egress_live.py probes this image; here the
 proxy = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
 pyrit = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
 smugglex = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
+sqlmap = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
 stealth = "tests/live/test_browser_egress_live.py probes this image; here the name stands in the lists that split the images"
 web-cache-vulnerability-scanner = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
