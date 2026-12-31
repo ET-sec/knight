@@ -5480,19 +5480,22 @@ def confirm_check(records: list[dict[str, Any]], op: Any) -> None:
         raise ParseError(f"{CONFIRM}: op is not the call's profile")
 
 
-# --- The five shapes of a secret's value ---------------------------------------------------------
-# One table, in the order loot.DETECTORS runs them: loot's scrub builds its five shape detectors from it, and the PyRIT
+# --- The six shapes of a secret's value ----------------------------------------------------------
+# One table, in the order loot.DETECTORS runs them: loot's scrub builds its six shape detectors from it, and the PyRIT
 # parser runs the one a second tier call's form names, through shape_search. parse imports no loot, so the sandboxed
-# parser child holds the table without the loot store. Every key but private_key is a form of scope.OBTAIN_FORMS
-# (PYRIT_OBTAIN_FORMS).
+# parser child holds the table without the loot store. Every key but private_key and github_app_token is a form of
+# scope.OBTAIN_FORMS (PYRIT_OBTAIN_FORMS). github_app_token is the longer form of a GitHub App's installation token, which GitHub moves
+# to since April 2026: ghs_, the App's id, an underscore and a JSON Web Token, about 520 characters. github_token wants letters and
+# digits alone, and jwt a word that begins at its ey, which the underscore before it prevents.
 SHAPES: Mapping[str, re.Pattern[str]] = MappingProxyType({
     "private_key": re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"),
     "jwt": re.compile(r"\bey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
     "aws_access_key_id": re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
     "github_token": re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b"),
+    "github_app_token": re.compile(r"\bghs_[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
     "slack_token": re.compile(r"\bxox[abeprs]-[A-Za-z0-9-]{10,}\b"),
 })
-# Where a search of the jwt or slack shape can begin, with the rest of the run of that shape's own characters after it.
+# Where a search of the jwt, longer GitHub or slack shape can begin, with the rest of the run of that shape's own characters after it.
 # Every beginning inside one run reads that run to the same end and the same text after it,
 # so when the first beginning of a run finds no value, no later beginning in that run can: a later one has only less of
 # the run before that end. shape_search tries the first beginning of each run alone. The other shapes read a bounded
@@ -5500,6 +5503,7 @@ SHAPES: Mapping[str, re.Pattern[str]] = MappingProxyType({
 # second tier form.
 SHAPE_STARTS: Mapping[str, re.Pattern[str]] = MappingProxyType({
     "jwt": re.compile(r"\bey[A-Za-z0-9_-]*"),
+    "github_app_token": re.compile(r"\bghs_[A-Za-z0-9_-]*"),
     "slack_token": re.compile(r"\bxox[abeprs]-[A-Za-z0-9-]*"),
 })
 
