@@ -1288,6 +1288,7 @@ jobs:
           tests/live/test_m5_proxy_exit.py
           tests/live/test_m6_identity_exit.py
           tests/live/test_nmap_look_live.py
+          tests/live/test_zap_policies_sound_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -2193,7 +2194,8 @@ jobs:
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
       # The live modules this job took: the guard's live counts from lab-2 and ZAP's callback scan from lab-4; and the static API
       # map's own. The staging lab's live test of smugglex and the Web Cache Vulnerability Scanner went on to lab-7. The M3 exit test
-      # came from lab, and the planner's from lab-2, when the install of all tools grew to some 950 s.
+      # came from lab, and the planner's from lab-2, when the install of all tools grew to some 950 s. nuclei's whole list came from lab-7, and
+      # ZAP's look at a site without holes went to lab-2.
       - name: Live tests against the bundled lab, the callback scan, guard count and static API map tests
         env:
           PYTHONPATH: src
@@ -2210,7 +2212,7 @@ jobs:
           tests/test_m3_exit.py
           tests/test_plan.py
           tests/live/test_broker_live.py
-          tests/live/test_zap_policies_sound_live.py
+          tests/live/test_nuclei_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -2411,7 +2413,7 @@ jobs:
           sudo grep "listening on" "$dir/tcpdump.log"
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
       # The live modules this job took: the staging lab's live test of smugglex and the Web Cache Vulnerability Scanner, from lab-6, and
-      # nuclei's whole list, from lab-4.
+      # the loop's own.
       - name: Live tests against the bundled lab, the staging smuggle and cache tests
         env:
           PYTHONPATH: src
@@ -2422,7 +2424,6 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: >-
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/live/test_smuggle_cache_live.py
-          tests/live/test_nuclei_live.py
           tests/live/test_loop_all_1_live.py
           --durations=15
           -o faulthandler_timeout=900

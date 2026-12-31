@@ -30,7 +30,9 @@
 # seconds built alone on one machine, scaled to that average, with some 100 s for the base images. The first run gives the numbers.
 #
 # The installs of lab-2, lab-3, lab-4, lab-5 and lab-7 are of the first runs in which each job built its own images (52988178429, and 52985322569
-# for lab-7), with some 30 s for a tool that came to the job since; so are lab-4's modules, and nuclei's, the audit's and the two scanners'.
+# for lab-7), with some 30 s for a tool that came to the job since; so are lab-4's modules, the audit's and the two scanners'.
+# Four installs are measured since: lab-2's, lab-3's and lab-7's in run 53012949201, S3Scanner's and dnsx's builds in the first two, and
+# lab-6's in run 53019647002. In lab 60 s are those two builds, a projection by the measure above.
 #
 # The live step has a stop of its own, 2520 s after it starts, before the job's 45 minutes. On this run lab's used 2483 s.
 [source]
@@ -40,7 +42,7 @@ note = "the pull request run at fef6068d: lab 2576 s (live step 2483 s), lab-2 1
 
 [lab]
 setup_seconds = 93
-install_seconds = 1070.0
+install_seconds = 1130.0
 
 [lab.modules]
 "tests/test_lab.py" = 145.115
@@ -57,7 +59,7 @@ install_seconds = 1070.0
 
 [lab-2]
 setup_seconds = 62
-install_seconds = 325
+install_seconds = 307.5
 
 [lab-2.modules]
 "tests/test_audit.py" = 157.1
@@ -72,10 +74,12 @@ install_seconds = 325
 # 89.471 s measured, and a projection of 45 s for the walk over https, which starts the provider anew.
 "tests/live/test_m6_identity_exit.py" = 134.471
 "tests/live/test_nmap_look_live.py" = 517.0
+# 176 s measured in lab-6 (run 53024579329), and a projection of 90 s for the image zap-active, which no other file of this job starts.
+"tests/live/test_zap_policies_sound_live.py" = 266.0
 
 [lab-3]
 setup_seconds = 63
-install_seconds = 455.0
+install_seconds = 583.1
 
 [lab-3.modules]
 # A projection: six short calls behind the egress proxy against one stand-in, and one lab up.
@@ -137,7 +141,7 @@ install_seconds = 190
 # gVisor tests and the quickstart steps).
 [lab-6]
 setup_seconds = 65
-install_seconds = 780.0
+install_seconds = 653.8
 
 [lab-6.modules]
 "tests/live/test_guard_counts_live.py" = 106.449
@@ -148,20 +152,19 @@ install_seconds = 780.0
 "tests/test_m3_exit.py" = 318.0
 "tests/test_plan.py" = 186.712
 "tests/live/test_broker_live.py" = 26.355
-"tests/live/test_zap_policies_sound_live.py" = 181.6
+# Two runs of nuclei's whole list and one lab up, measured in lab-7 (run 53012949201).
+"tests/live/test_nuclei_live.py" = 501.0
 
 # The seventh lab job. Its set-up is a projection, lab-6's own, replaced with the measured number after its first run.
 [lab-7]
 setup_seconds = 65
-install_seconds = 425.0
+install_seconds = 487.7
 
 [lab-7.modules]
 "tests/live/test_smuggle_cache_live.py" = 456.7
-# A projection: two runs of nuclei's whole list and one lab up. On the first run they were stopped after 461 s, before their end.
-"tests/live/test_nuclei_live.py" = 477.6
 # The loop meets nuclei's whole list ten times, once in the scan and again in the fresh calls that judge its matches: 848 s at 200
-# requests a second in run 52999681370, and projected here at 300.
-"tests/live/test_loop_all_1_live.py" = 670.0
+# requests a second in run 52999681370, and 981.3 s at 300 on a slower machine in run 53012949201.
+"tests/live/test_loop_all_1_live.py" = 981.3
 
 # The tools each live test file starts (tests/labimages.py): a job builds the ones its own files name and no other, and
 # scripts/check_repo.py check_lab_images holds the table to the job lists, to what the tests name in their code and to

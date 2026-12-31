@@ -964,8 +964,11 @@ def lab_minutes(tmp_path, tests_template):
     return check
 
 
-# Every lab job is under the warning line, the fullest of them lab-4 at 2150 s. The real record gives no warning and no error: any fails here.
-REAL_LAB_WARNINGS: list[str] = []
+# By this table four lab jobs stand over the warning line and every one under the stop line, the fullest of them lab-2 at 2383 s: two
+# files left lab-7 and lab-6 for fuller jobs, and four installs are measured. The jobs are full. When a lab job is added, this list goes
+# back to none. Any other warning, or another total, fails here.
+REAL_LAB_WARNINGS = [f"scripts/lab-minutes.toml: the {job} job's recorded minutes total {total} s, over the 2160 s warning line"
+                     for job, total in (("lab", 2189), ("lab-2", 2383), ("lab-3", 2273), ("lab-6", 2292))]
 
 
 def test_the_real_lab_minutes_pass(lab_minutes):
