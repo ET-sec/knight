@@ -6,6 +6,7 @@ example scopes."""
 import copy
 import hashlib
 import importlib.util
+import itertools
 import json
 import re
 import shlex
@@ -744,16 +745,19 @@ def test_a_self_hosted_runner_in_both_lab_jobs_is_refused(lab_list):
     assert sum("not the pinned 'ubuntu-24.04'" in e for e in errors) >= 2, errors
 
 
-# The one set of lab jobs the rule accepts: lab, lab-2, lab-3 (ZAP's job), lab-4, lab-5, lab-6 and
-# lab-7. A new lab job widens the rule to two sets first, as the guard
+# The three sets of lab jobs the rule accepts: lab, lab-2, lab-3 (ZAP's job), lab-4, lab-5, lab-6 and
+# lab-7, the same with lab-8, and that with lab-9. A new lab job widens the rule by a set first, as the guard
 # judges with main's copy (docs/maintenance.md, The workflow guard), and the pull
-# request that adds the job narrows it back to one, as this one does.
-LAB_JOB_NAME_SETS = (frozenset({"lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7"}),)
+# request that adds the job narrows it back to one.
+LAB_JOB_NAME_SETS = (frozenset({"lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7"}),
+                     frozenset({"lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7", "lab-8"}),
+                     frozenset({"lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7", "lab-8", "lab-9"}))
 
 
 def _names_refused(*names):
     return [f"{CI}: the lab jobs are {tuple(sorted(names))!r}, not one of the pinned sets ('lab', 'lab-2', 'lab-3',"
-            " 'lab-4', 'lab-5', 'lab-6', 'lab-7') (LAB_JOB_NAME_SETS in"
+            " 'lab-4', 'lab-5', 'lab-6', 'lab-7') or ('lab', 'lab-2', 'lab-3', 'lab-4', 'lab-5', 'lab-6', 'lab-7',"
+            " 'lab-8') or ('lab', 'lab-2', 'lab-3', 'lab-4', 'lab-5', 'lab-6', 'lab-7', 'lab-8', 'lab-9') (LAB_JOB_NAME_SETS in"
             " scripts/check_repo.py); a lab-<n> is named there in a pull"
             " request that merges before the ci.yml change that adds it, since the workflow guard judges with main's"
             " copy"]
@@ -776,8 +780,15 @@ def _fold_into(doc, name, into):
     del doc["jobs"][name]
 
 
-def test_the_lab_job_name_set_is_lab_to_lab_7():
+def test_the_lab_job_name_sets_are_lab_to_lab_7_to_lab_8_and_to_lab_9():
     assert _module(REPO).LAB_JOB_NAME_SETS == LAB_JOB_NAME_SETS
+
+
+def test_each_set_of_lab_jobs_holds_every_name_of_the_one_before_it_and_one_more():
+    # A set that left a name out would let a pull request drop that job by naming the other set.
+    sets = _module(REPO).LAB_JOB_NAME_SETS
+    assert sets[0] == {"lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7"}
+    assert [(before <= after, sorted(after - before)) for before, after in itertools.pairwise(sets)] == [(True, ["lab-8"]), (True, ["lab-9"])]
 
 
 def test_the_real_lab_jobs_are_one_of_the_sets():
@@ -840,9 +851,17 @@ def test_lab_and_lab_2_alone_are_refused(lab_list):
     assert errors == _names_refused("lab", "lab-2"), errors
 
 
-@pytest.mark.parametrize("name", ["lab-8", "lab-30", "lab-07"])
+def test_lab_8_and_lab_9_beside_the_seven_are_accepted_and_without_lab_7_they_are_not(lab_list):
+    # Failed before: no set named either, so the pull request that adds the jobs would be refused by main's copy.
+    assert lab_list.edit(_move_to("lab-8")) == [] and lab_list.edit(_move_to("lab-9")) == []
+    # Each edit keeps the one before it, so both are there already.
+    errors = lab_list.edit(lambda doc: _fold_into(doc, "lab-7", "lab-6"))
+    assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-8", "lab-9"), errors
+
+
+@pytest.mark.parametrize("name", ["lab-9", "lab-10", "lab-30", "lab-07"])
 def test_a_lab_n_off_the_pinned_sets_is_refused(lab_list, name):
-    # M5: a lab-<n> no set names (lab-8 beside lab-7 among them) is refused, so it cannot take a module off lab's
+    # M5: a lab-<n> no set names (lab-9 beside lab-7 with no lab-8 among them) is refused, so it cannot take a module off lab's
     # list without being named.
     errors = lab_list.edit(_move_to(name))
     assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7", name), errors
