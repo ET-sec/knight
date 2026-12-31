@@ -4863,6 +4863,12 @@ def _nuclei_inconclusive_arm(verified, monkeypatch, home, request):
     return run.execute(dict(NUCLEI_DETECT), verified[0], verified[2])
 
 
+def _guard_gone_arm(verified, monkeypatch, home, request):
+    # As test_a_call_whose_guard_had_given_up_keeps_its_output_unparsed_and_names_the_guard.
+    _tool_ends_at(monkeypatch, lambda spec: spec.until, zap_report(("GET", "/ftp")))
+    return run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+
+
 # Each exit of execute that fails a call: the code it gives (None for an exit that sets none), the fixed words its
 # first reason starts with, whether it writes a detail, and how the fixtures above reach it. Two arms give
 # OUTPUT_MANIFEST, so the code alone cannot say which one a case reached; the first reason and the detail can.
@@ -4917,10 +4923,11 @@ REFUSAL_ARMS = {
     "proxy-reply-field-error": (None, "the proxy reply parser returned a record its declared fields do not allow: ", False, _proxy_reply_field_error_arm),
     "model-pipe": (None, run.MODEL_PIPE_REASON, False, _model_pipe_arm),
     "output-held": (None, "the tool exited with 0, but its stdout and stderr stayed open", False, _output_held_arm),
+    "guard-gone": (None, run.GUARD_GONE, False, _guard_gone_arm),
 }
 # The cases whose fixtures ask the real gate, as the tests they copy do.
 OPA_ARMS = ("class-refused", "run-failed", "output-cap", "memory-unreadable", "tool-exit", "loot-refused", "scrub-fault", "secrets-capped", "replayed-otherwise", "replay-miscount", "unasked-probes",
-            "unasked-suffix", "unasked-brief", "model-pipe", "foreign-exchanges", "uses-unread", "nuclei-inconclusive")
+            "unasked-suffix", "unasked-brief", "model-pipe", "foreign-exchanges", "uses-unread", "nuclei-inconclusive", "guard-gone")
 
 
 def _assigned(block: list[ast.stmt]) -> list[tuple[ast.expr, ast.expr]]:
@@ -27729,3 +27736,81 @@ def test_an_agent_probes_record_keeps_how_many_paths_answered(verified, home, mo
     assert result.status == "done", result.reasons
     assert answered and sealed.body(result.record)["requests"] == {"asked": asked, "unanswered": asked - answered}
     assert "extraports" not in sealed.body(result.record)
+
+
+@needs_opa
+def test_a_tool_that_ran_on_after_its_guard_had_given_up_is_not_filed_as_done(verified, home, monkeypatch):
+    # The machine sleeps three hours while ZAP runs. Its guard reads the wall clock, drops everything 120 seconds past the hard
+    # deadline and is gone; ZAP's own time stood still, so it goes on with no network and ends 0.
+    from datetime import UTC, datetime
+
+    slept = [timedelta(0)]
+    monkeypatch.setattr(credential, "_now", lambda: datetime.now(UTC) + slept[0])
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["zap.baseline"] = lambda r: zap_report(("GET", "/ftp"))
+    fake.on_tool = lambda r: None if r.resolving else slept.__setitem__(0, timedelta(hours=3))
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert len(fake.tools) == 1
+    assert result.status == "failed", (result.status, result.reasons)
+    assert result.reasons == [run.GUARD_GONE] and result.failure_class == failure.INFRA_TRANSIENT
+
+
+def _tool_ends_at(monkeypatch, when, answer, also=lambda: None, begins=None):
+    """ZAP's baseline scan answers `answer`, and the wall clock then stands at `when(isolation)`, the spec its guard was
+    started from. `also` runs while the tool does, and the clock stands at `begins` before it, or tells the real time."""
+    from datetime import UTC, datetime
+
+    stands = []
+    monkeypatch.setattr(credential, "_now", lambda: stands[0] if stands else begins or datetime.now(UTC))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["zap.baseline"] = lambda r: answer
+    fake.on_tool = lambda r: None if r.resolving else (also(), stands.append(when(r.isolation)))
+    return fake
+
+
+@needs_opa
+def test_a_call_whose_guard_had_given_up_keeps_its_output_unparsed_and_names_the_guard(verified, home, monkeypatch):
+    written = zap_report(("GET", "/ftp"))
+    parsed, real = [], sandbox.parse
+    monkeypatch.setattr(sandbox, "parse", lambda entry, output, **kwargs: parsed.append(output) or real(entry, output, **kwargs))
+    _tool_ends_at(monkeypatch, lambda spec: spec.until, written)
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    _failed_with_its_evidence(result, written, "harness", failure.INFRA_TRANSIENT)
+    assert result.reasons == [run.GUARD_GONE] and written not in parsed
+
+
+@needs_opa
+def test_a_tool_that_ends_just_before_its_guard_gives_up_is_done(verified, home, monkeypatch):
+    fake = _tool_ends_at(monkeypatch, lambda spec: spec.until - timedelta(seconds=1), zap_report(("GET", "/ftp")))
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    # The line is the guard's own end: 120 seconds past the hard deadline, when the window ends later.
+    (tool,) = fake.tools
+    assert tool.isolation.until == tool.isolation.deadline + timedelta(seconds=120)
+
+
+@needs_opa
+def test_a_halt_and_a_tools_own_failure_past_the_guards_end_keep_their_own_words(verified, home, monkeypatch):
+    def late(spec):
+        return spec.until + timedelta(hours=3)
+
+    _tool_ends_at(monkeypatch, late, (1, b"", b"no such option\n"))
+    failed = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert failed.status == "failed" and failed.failure_class == failure.TOOL and _failure(failed) == "tool_exit", failed.reasons
+    # The halt's sweep is left out, so the tool still ends 0 and only the order of the checks decides.
+    monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [])
+    _tool_ends_at(monkeypatch, late, zap_report(("GET", "/ftp")), also=lambda: audit.halt("lab-001", "drill", "tester"))
+    halted = run.execute(dict(ZAP_SCAN, run_id="z2"), verified[0], verified[2])
+    assert halted.status == "halted" and halted.reasons == ["the engagement was halted while the tool ran; its container was killed"], halted.reasons
+
+
+@needs_opa
+def test_a_tool_that_outlasted_a_guard_ending_with_the_window_is_halted_window_closed(verified, home, monkeypatch):
+    from datetime import datetime
+
+    end = datetime.fromisoformat(str(verified[0]["window"]["end"]).replace("Z", "+00:00"))
+    _tool_ends_at(monkeypatch, lambda spec: end + timedelta(hours=3), zap_report(("GET", "/ftp")), begins=end - timedelta(seconds=90))
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "halted" and result.reasons[0].endswith(run.GUARD_GONE_WINDOW), (result.status, result.reasons)
+    entry = _calls()[-1]
+    assert entry["cause"] == "window_closed" and entry["failure_class"] == "policy"

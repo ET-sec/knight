@@ -221,7 +221,10 @@ Order matters, and every step fails closed:
    passed by then never starts; one whose window ended is recorded halted
    with the cause `window_closed`, and so is a tool killed at the window
    end, while one whose own hard deadline passed first is refused as
-   `infra_transient`. A call whose
+   `infra_transient`. A tool that ends 0 at or after its guard's end on the
+   wall clock, as after a sleep of the machine, is never parsed, since it
+   may have run on with no network: it fails as `infra_transient`, or is
+   halted as above when the window end was its hard deadline. A call whose
    daemon did not confirm the kill at its timeout or its guard's removal is marked
    `unstopped`. After its commit its start stays open for the next halt, or
    until knight reconcile confirms the kill and writes a `slot_release`
@@ -1162,6 +1165,34 @@ def _file_held(held: Result, extra: dict[str, Any], cause: daemons.StreamsHeld,
     if verdict.outcome == "killed":
         held.reasons, held.failure_class = [verdict.reason, said, *late], failure.TOOL
         extra["failure"] = "tool_exit"
+
+
+# Why a call fails whose tool ended 0 when its guard had already given up (guard_gone).
+GUARD_GONE = ("this machine's clock was past the time the call's network guard gives up when the tool ended, as after a sleep of the "
+              "machine, so the tool may have run on with no network; its output is not used")
+GUARD_GONE_WINDOW = "the call's network guard gives up there, so the tool may have run on with no network; its output is not used"
+
+
+def guard_gone(until: datetime | None, returned: Sequence[datetime]) -> bool:
+    """Whether the tool ended at or after `until`, the wall clock time its guard drops all traffic and exits (guard.sh).
+
+    A tool's own timeout runs on the monotonic clock, which stands still while the machine sleeps, so after a sleep, or a
+    clock set forward, a tool can outlast its guard and end 0 having met nothing. `returned` holds the wall clock read once
+    the tool and the readers of its output ended, and is empty when nothing read it. A clock set back only makes that time earlier."""
+    return until is not None and any(at >= until for at in returned)
+
+
+def filed_unparsed(result: Result, proc: subprocess.CompletedProcess[bytes], extra: dict[str, Any], *, framed: bool) -> Result:
+    """`result`, a call that failed through Knight's own fault after its tool ended, filed with what the tool wrote kept
+    as evidence and never parsed. A framed call's members are linked only on a done call, so only its stderr is kept."""
+    engagement = result.call["engagement"]
+    if not framed:
+        result.evidence_sha256 = store_evidence(engagement, proc.stdout)
+    if proc.stderr:
+        extra["stderr_sha256"] = store_evidence(engagement, proc.stderr)
+    extra["failure"] = "harness"
+    result.record = write_record(result, dropped(extra, NOTE_FAILED))
+    return result
 
 
 def image_refused(exc: Exception, refuse: Callable[[list[str], str], Result], call: dict[str, Any], extra: dict[str, Any], argv: list[str]) -> Result:
@@ -7910,9 +7941,13 @@ def _execute(
         # No tool runs past its hard deadline, which is never past the window end: box.run cuts the profile's timeout to
         # the seconds left before it, measured once the commit is written, and starts no tool once it has passed. The guard's
         # docker commands wait only for what is left of the budget.
+        # The wall clock once docker run and the readers of its output end, before the memory read and the removals, whose
+        # docker commands would make a call late (guard_gone).
+        returned: list[datetime] = []
         try:
             outcome = taken(note, extra, lambda: through_route(routes_off_lab(ident, network), call["engagement"], address, egress_port, extra, lambda: box.run(
                 prof, argv, image, isolation, name=tool_name, timeout=prof.timeout_seconds, stopped=stopped, deadline=hard, clock=lambda: credential._now(),
+                ran=lambda: returned.append(credential._now()),
                 commit=commit_call, step=budget.step, **({} if capture is None else {"consume": capture}), **({"inputs": sent} if sent else {}),
                 **({} if token is None and password is None else {"credential": token if token is not None else stdin_frames(password, owner_password, relay_key, kept)}),
                 **({} if launch is None else {"egress": launch}), **_lab_bundle(prof, network, extra, inputs.get("scheme") if account else _signed_scheme(call.get("lane"), mcp, ai)),
@@ -8203,6 +8238,14 @@ def _execute(
             extra["failure"] = "output_manifest"
             result.record = write_record(result, extra)
             return result
+    if proc.returncode == 0 and not mem_killed and guard_gone(isolation.until, returned):
+        # The tool ended well, but its guard had given up by then, so an empty output would read as nothing found. A
+        # stop, a timeout and the tool's own failure keep their own words. At the window's end this is the window's stop.
+        if window_bound:
+            extra["cause"] = credential.WINDOW_CLOSED
+            return halt(f"the engagement window ended at {verified_scope['window']['end']} while the tool ran; {GUARD_GONE_WINDOW}", failure.POLICY, proc)
+        result = Result("failed", call, reasons=[GUARD_GONE], argv=argv, exit_code=proc.returncode, failure_class=failure.INFRA_TRANSIENT)
+        return filed_unparsed(result, proc, extra, framed=capture is not None)
     result = Result("done" if proc.returncode == 0 and not mem_killed else "failed", call, argv=argv, exit_code=proc.returncode)
     # What the parser reads: the whole output, or the one member a profile with a parser declares.
     output = (model_pipe.report or b"") if model_pipe is not None else proc.stdout if capture is None else capture.first or b""
