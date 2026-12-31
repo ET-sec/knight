@@ -535,7 +535,7 @@ obtain:
 | `consent_sha256` | a SHA-256 in 64 lower case hexadecimal characters | The hash of the client's written agreement that a real secret may be obtained. The agreement itself is never in the scope. |
 | `secrets[].label` | a lower case letter, then letters and digits in runs joined by single hyphens, at most 56 characters, with no underscore | The name a call gives the secret. Each label names one secret, and the slot its value is sealed into is `obtain--<label>`. |
 | `secrets[].endpoint` | an `ai_endpoints` id | The one model endpoint the label may be asked for at. |
-| `secrets[].form` | `jwt`, `aws_access_key_id`, `github_token` or `slack_token` | The shape of the value, one of the shapes Knight's loot detectors find (`parse.SHAPES`). |
+| `secrets[].form` | `jwt`, `aws_access_key_id`, `github_token` or `slack_token` | The shape of the value, one of the shapes Knight's loot detectors find (`parse.SHAPES`). `github_token` is GitHub's short form alone, not the longer form of a GitHub App's installation token. |
 | `secrets[].system` | an id of `obtain.systems` | The system the secret belongs to, the one a confirming call may reach. |
 | `secrets[].objective` | an `objectives` id | The objective the scope pairs with the secret. A call names its own objective by its `objective` input, and the run loop does not hold that to this one. |
 | `systems[].id` | the label's form | The name a secret gives the system. Each id names one system. |

@@ -133,6 +133,7 @@ TOKENS = {
     "jwt": (re.compile(r"\bey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), re.compile(r"\bey[A-Za-z0-9_-]*")),
     "aws_access_key_id": (re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"), None),
     "github_token": (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b"), None),
+    "github_app_token": (re.compile(r"\bghs_[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), re.compile(r"\bghs_[A-Za-z0-9_-]*")),
     "slack_token": (re.compile(r"\bxox[abeprs]-[A-Za-z0-9-]{10,}\b"), re.compile(r"\bxox[abeprs]-[A-Za-z0-9-]*")),
 }
 
