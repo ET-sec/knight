@@ -11803,6 +11803,22 @@ def test_a_cache_deception_check_that_settled_every_path_gets_no_line_in_section
     assert "for 34 made-up paths, each beginning with" in text_of(section(raw, 9).encode())
 
 
+def test_section_7_says_that_the_requests_inside_one_start_of_grpcurl_are_counted_nowhere(home, signed):
+    # The rate holds how often grpcurl starts. One start can send requests with no pause, and no record says how many.
+    sealed.key(ENGAGEMENT)
+    empty = dict.fromkeys(("reflection", "certificate", "cut", "services", "messages", "name", "state", "methods", "fields"))
+    for run_id, started in (("r1", 7), ("r2", 1), ("r3", None)):
+        call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "grpcurl", "profile": "list", "target": SCAN["target"],
+                "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED}
+        rows = [{"target": SCAN["target"], "record": "reflection", **empty, "calls": started}] if started else []
+        run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, run_id.encode()), grpc_api=rows), {})
+    for tier in both_tiers(signed):
+        said = [row[0].partition("tool grpcurl, profile list, ")[2] for row in rows_with(tier, 7, "Requests not counted: ")]
+        rest = ("each start held to the signed scope's rate. What it sends inside one start is held to no rate and counted nowhere, so the target may have been "
+                "asked faster than the scope says.")
+        assert said == [f"1 call: grpcurl was started 7 times, {rest}", f"1 call: grpcurl was started 1 time, {rest}"]
+
+
 def test_section_7_names_a_path_guess_that_was_not_whole_in_both_tiers(home, signed):
     # The wrapper's own count, kept on the run record as path_guess (run.note_summary). A guess whose words all got an
     # answer that stands gets no line; one cut short, or with finds it could not judge, says what is missing and why.

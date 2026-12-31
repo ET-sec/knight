@@ -672,6 +672,20 @@ def unjudged_scans(ledger: Ledger) -> None:
     assert len(kinds) == len(set(kinds)) == 3, kinds
 
 
+def grpc_scan(ledger: Ledger) -> None:
+    """What a gRPC server says of itself (run gr1), its service, method, messages and field each a marker: section 7 reads from it how
+    often grpcurl was started, and no name."""
+    service, method, order, receipt, field = (ledger.issue("S", "grpc_name", "name") for _ in range(5))
+    shape = {"client_streaming": False, "server_streaming": False}
+    doc = {"knight_grpc": 1, "reflection": "offered", "certificate": "checked", "calls": 4, "cut": [],
+           "services": [{"name": service, "state": "read", "methods": [{"name": method, "input": order, "output": receipt, **shape}]}],
+           "messages": [{"name": order, "state": "read", "fields": [{"name": field, "type": "string", "repeated": False}]},
+                        {"name": receipt, "state": "read", "fields": []}]}
+    keep_record(ledger, "grpcurl_list_v1", json.dumps(doc).encode(),
+                {"engagement": ENGAGEMENT, "run_id": "gr1", "lane": "web", "tool": "grpcurl", "profile": "list", "target": TARGET, "resolved_address": APPROVED,
+                 "inputs": {"scheme": "https", "port": 3000}}, {}, {"target": TARGET})
+
+
 def cloud_scans(ledger: Ledger) -> dict[str, Any]:
     """The cloud lane from its first day: a read of one organization's seven
     settings (run gh1), made up in the reader's own form (tests/githuborg.py), then knight verify's three fresh reads (gh2) and its
@@ -1461,6 +1475,7 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     cloud_scans(ledger)
     cloud_repo_scans(ledger)
     unjudged_scans(ledger)
+    grpc_scan(ledger)
     web_check_scans(ledger)
     cache_scan(ledger)
     finder_run(ledger)

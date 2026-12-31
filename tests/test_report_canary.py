@@ -43,7 +43,7 @@ SOURCES = ("zap_path", "zap_query_name", "zap_query_value", "zap_param", "zap_ot
            "awkward_other_path", "awkward_other_query_name", "crawl", "browse", "nmap", "naabu", "replay", "detail", "osint", "chain_host", "rdap_owner",
            "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak", "pyrit", "obtain", "sqlmap", "ffuf", "scout_version",
            "swap_account", "swap_owner", "swap_object", "stealth", "web_check", "cache_scan", "param_finder", "artifact", "artifact_import", "package_file", "nuclei", "jwt_offline_word", "capture_sensor", "capture_server", "cloud_subject", "cloud_account",
-           "cloud_repository", "oidc_client", "kubescape")
+           "cloud_repository", "oidc_client", "kubescape", "grpc_name")
 
 
 @pytest.mark.parametrize("source", SOURCES)
@@ -354,8 +354,10 @@ def test_the_full_tier_never_reads_hidden(made):
 # signs a kept answer fails by (parse.DECEPTION_SIGNS), the other field names and words being leaves already. And the title of a deception
 # finding is a sentence of its own now, in place of the one the ten other techniques share. With the thirteen taken out and
 # the old title put back the 726 and their hash come back.
-EXCUSED_COUNT = 1135
-EXCUSED_SHA256 = "ebc02e7b0417730d6752e811d0e31b490b8a576be7e4662fddda1d18f8234ad7"
+# 1135 -> 1153, one run of grpcurl (canary.grpc_scan): the field, the tool and the parser, the field names of its three kinds of record and four of
+# the closed words they hold. None of the 1135 is dropped.
+EXCUSED_COUNT = 1153
+EXCUSED_SHA256 = "ddfa552618e568ae538513e3a9ae37f8ac0f15af6d0ce724a1e103b61b98ca99"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
@@ -586,7 +588,9 @@ CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1"
                   # Step two of the cloud lane: section 7 tells of each read of the repositories too (canary.cloud_repo_scans).
                   "github_repos_v1": "gh3",
                   # The three whose findings a person closes, and a line of section 7 of each (canary.unjudged_scans).
-                  "oidcflow_v1": "oi1", "directory_paths_v1": "dp1", "kubescape_json_v1": "ks1"}
+                  "oidcflow_v1": "oi1", "directory_paths_v1": "dp1", "kubescape_json_v1": "ks1",
+                  # Section 7 reads how often grpcurl was started, and no name the server gave (canary.grpc_scan).
+                  "grpcurl_list_v1": "gr1"}
 # A parser the canary has no record of, with why the report reads nothing it wrote.
 LISTED = {
     "zap_websocket_v1": "its records go to the field frames, which run.REFUSED_FIELDS keeps out of every run record",
@@ -640,9 +644,6 @@ LISTED = {
     # WebSocket Origin finding, never the field.
     "upgrade_v1": "the upgrade mode's parser: its records go to the field upgrades, which the report never reads, and "
                   "hold statuses, digests, byte counts, true or false, words from closed sets and a random nonce",
-    # What a gRPC server says of itself goes to a field no report section reads yet, held by the same check.
-    "grpcurl_list_v1": ("its records go to the field grpc_api, which no module under src/knight but parse, parsers and run "
-                        "names, so no section reads it"),
 }
 
 
@@ -681,7 +682,7 @@ def test_every_lane_source_and_parser_has_a_canary_record(made):
             # graph reads it for the plant rows the steer rule reads (a marker hash and closed words), which no report
             # section reads either.
             # The modules each such field may be named in, and no other: atomic_runs is read by none, and
-            # declared in parsers.py's corpus families as well, and so are grpc_api, which nothing else names, and web_checks, of which asked.py reads
+            # declared in parsers.py's corpus families as well, and so is web_checks, of which asked.py reads
             # since knight.report/14 the two proxy counts, and cli.py names the field to print the parameter finder's result under its call, and whether a status is there, and hands the report numbers alone. jwt_checks by
             # none either.
             # kept.py reads the size in kept_output, to unseal no more than that for knight output, and hands the report nothing.
@@ -690,8 +691,7 @@ def test_every_lane_source_and_parser_has_a_canary_record(made):
                        "kept_output_v1": ("asked.py", "cli.py", "kept.py", "parse.py", "parsers.py", "profile.py", "report.py", "run.py"),
                        "rea_evidence_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py"), "rea_pieces_v1": ("artifacts.py", "parse.py", "parsers.py", "run.py"),
                        "invoke_atomic_v1": ("parse.py", "parsers.py", "run.py"), "caldera_import_v1": ("parse.py", "parsers.py", "run.py"), "smugglex_json_v1": ("parse.py", "parsers.py", "run.py"),
-                       "wcvs_json_v1": ("parse.py", "parsers.py", "run.py"),
-                       "grpcurl_list_v1": ("parse.py", "parsers.py", "run.py")}.get(parser, ("parse.py", "run.py", "verifier.py", "findings.py", "graph.py"))
+                       "wcvs_json_v1": ("parse.py", "parsers.py", "run.py")}.get(parser, ("parse.py", "run.py", "verifier.py", "findings.py", "graph.py"))
             # A field of the report's table of closed words is named there and nowhere else in it.
             closed = entry.record_field in importlib.import_module("knight.report").LANE_CLOSED
             if closed:

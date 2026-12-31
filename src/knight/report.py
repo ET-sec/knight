@@ -215,6 +215,8 @@ and for each smugglex or cache scanner call the clock stopped, whose pipe met tr
 cache deception check left something open (`_scan_cut`),
 a "Not guessed whole" line for each done path guess whose record says words
 got no answer or finds were left out (`_guess_cut`),
+a "Requests not counted" line for each done grpcurl call, whose requests
+inside one start no record counts (`_uncounted`),
 from `knight.report/11` on a "The site refused the crawl" line for each done
 crawl whose target refused its home page, or refused pages and opened none
 but the site's files for crawlers (`_refused_crawls`),
@@ -6898,6 +6900,7 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
     lines += _versions_unnamed(chain, calls)
     lines += _scan_cut(chain, calls)
     lines += _guess_cut(chain, calls)
+    lines += _uncounted(chain, calls)
     if renderer not in NO_REFUSED:
         lines += _refused_crawls(chain, calls)
     lines += _cloud_reads(chain, calls)
@@ -7888,6 +7891,24 @@ GUESS_WHY = {
     "unanswered": "the site gave no answer to them",
     "unasked": "the tool never asked for them",
 }
+
+
+def _uncounted(chain: _Chain, calls: list[Ran]) -> list[Line]:
+    """Section 7's lines for each done grpcurl call, one per place and saying: how often grpcurl was started, which the signed rate holds,
+    and that the requests inside one start are counted nowhere, so a reader does not take the rate for held."""
+    groups: dict[tuple[str, ...], list[Ran]] = {}
+    for c in calls:
+        d, rows = c[1], c[2].get("grpc_api")
+        first = rows[0] if isinstance(rows, list) and rows else None
+        started = first.get("calls") if isinstance(first, dict) else None
+        if type(started) is not int or started < 1:
+            continue
+        said = (f"grpcurl was started {_plural(started, 'time', 'times')}, each start held to the signed scope's rate. What it sends inside one start is held to no rate "
+                "and counted nowhere, so the target may have been asked faster than the scope says.")
+        groups.setdefault((str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")), said), []).append(c)
+    return [_fact(chain.claim("call", _done(group), _call_hashes(group)), "Requests not counted: ", *_where(group[0][1]),
+                  f", {_plural(len(group), 'call', 'calls')}: {key[4]}")
+            for key, group in groups.items()]
 
 
 def _guess_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
