@@ -279,7 +279,7 @@ def own() -> frozenset[str]:
                       *(findings.capture_title(kind, "http") for kind in findings.CAPTURE_TITLES), f"http://{TARGET}:3000",
                       f"http://{TARGET}:{MCP_PORT}{MCP_PATH}", AI_ENDPOINT["id"], MCP_FOREIGN, CONFIRM_CALL_ID,
                       SENSOR_DAEMON, SENSOR_INTERFACE, CONSENT, CAPTURE_FILTER, CAPTURE_STOP,
-                      CAPTURE_CIPHER, *CAPTURE_UNPRINTED, *DIRECTORY_IDS, kubescapeout.UID, "oi1", "dp1", "ks1", "redirect,state,pkce",
+                      CAPTURE_CIPHER, *CAPTURE_UNPRINTED, *DIRECTORY_IDS, kubescapeout.UID, "oi1", "dp1", "ks1", "gr1", "redirect,state,pkce",
                       identity.WALK_FAULTS[("redirect", "lookalike_host", "accepted")].title, findings.DIRECTORY_TITLE.format(group="Domain Users"),
                       cluster.title("C-0057")})
 

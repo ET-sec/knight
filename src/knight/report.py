@@ -1648,6 +1648,9 @@ LANE_CLOSED: dict[str, dict[str, frozenset[str]]] = {
                       "error": frozenset(parse.OIDCFLOW_ERRORS)},
     "directory_paths": {"line": frozenset({"path", "read"}), "edges": frozenset(parse.DIRECTORY_EDGES), "cut": frozenset(parse.DIRECTORY_CUTS),
                         "not_read": frozenset(parse.DIRECTORY_NOT_READ)},
+    # A gRPC server's services, methods, messages, fields and the message types they name are the target's; a scalar's type is the protocol's word.
+    "grpc_api": {"record": frozenset(parse.GRPC_KINDS), "reflection": frozenset(parse.GRPC_REFLECTION), "certificate": frozenset(parse.GRPC_CERTIFICATES),
+                 "cut": frozenset(parse.GRPC_CUTS), "state": frozenset(parse.GRPC_STATES), "fields.type": parse.GRPC_SCALARS | {"group"}},
     "traffic": {"kind": frozenset(parse.ZEEK_KINDS), "proto": frozenset(parse.ZEEK_PROTOS), "side": frozenset({"orig"}),
                 "conn_state": frozenset(parse.ZEEK_CONN_STATES)},
     "cloud_settings": {"setting": frozenset(parse.CLOUD_SETTINGS), "state": frozenset(parse.CLOUD_STATES)},

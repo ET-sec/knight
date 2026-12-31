@@ -354,10 +354,10 @@ def test_the_full_tier_never_reads_hidden(made):
 # signs a kept answer fails by (parse.DECEPTION_SIGNS), the other field names and words being leaves already. And the title of a deception
 # finding is a sentence of its own now, in place of the one the ten other techniques share. With the thirteen taken out and
 # the old title put back the 726 and their hash come back.
-# 1135 -> 1153, one run of grpcurl (canary.grpc_scan): the field, the tool and the parser, the field names of its three kinds of record and four of
-# the closed words they hold. None of the 1135 is dropped.
-EXCUSED_COUNT = 1153
-EXCUSED_SHA256 = "ddfa552618e568ae538513e3a9ae37f8ac0f15af6d0ce724a1e103b61b98ca99"
+# 1135 -> 1154, one run of grpcurl (canary.grpc_scan): its run id, the field, the tool and the parser, the field names of its three kinds of record
+# and four of the closed words they hold. None of the 1135 is dropped.
+EXCUSED_COUNT = 1154
+EXCUSED_SHA256 = "0f56e2ecd01b4fe6dc06aee671b68cdbd455a89903ae499c3e6f7af0247a02a6"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
@@ -374,7 +374,7 @@ EXCUSED_SHA256 = "ddfa552618e568ae538513e3a9ae37f8ac0f15af6d0ce724a1e103b61b98ca
 # With the import's value taken out, the 7 and their hash come back, measured from the canary's own output.
 # Milestone M6 adds no excuse. The import's name takes a later marker, since the records of M6's lanes are marked before it.
 EXCUSES_COUNT = 8
-EXCUSES_SHA256 = "7e77300df34afe185c1eab800aaab0615664b0d3702f6f143e954f350738771d"
+EXCUSES_SHA256 = "bb2cc414cbf991c0d45bf063d668518a995d266081209dea33f82e0a75915277"
 # The leaves taken for Knight's or the clock's own by their shape alone, by shape (`canary.own_shape`): the
 # fixture leaves Marker left unmarked, and every leaf build read. A target value shaped like one of them is never
 # judged, so a new one changes these counts, and its commit says why.
@@ -433,7 +433,8 @@ OWN_MARKED = {"number": 24, "time": 8, "hash": 1}
 # asked for, and the zeros of a chain's first entry and of an unsigned document. Measured from the canary's own output.
 # The three readers whose findings a person closes add 219 hashes and 51 times, and 40 numbers: the two made-up file hashes of tests/canary.py are digits alone.
 # A leaf counts once for each reader that meets it, so the lanes of M6 and M7 together hold more than the two sums: 24 hashes and 4 times.
-OWN_READ = {"hash": 9820, "number": 107, "time": 2283, "signature": 258, "signer pair": 18}
+# The one run of grpcurl adds 64 hashes and 17 times: those of its run record and its chain entry, as each reader meets them.
+OWN_READ = {"hash": 9884, "number": 107, "time": 2300, "signature": 258, "signer pair": 18}
 
 
 def test_every_excuse_is_named_and_pinned(made):
@@ -976,6 +977,8 @@ def test_the_hidden_list_is_never_serialised(home, tmp_path, keys, monkeypatch):
     # Zeek's own words for a login row and for the side that sent it stand in a parse record and are no target's: learned as one, `login`
     # came out of Knight's own "the operator's login".
     assert not {"orig", "login", "tcp"} & set(c.hidden)
+    # So do grpcurl's word for a certificate that was checked and the protocol's for a type of field.
+    assert not {"checked", "string"} & set(c.hidden)
     held = [v.lower() for v in c.hidden if len(v) >= 4]
     # Every planted value the report learns is in the list: the finding fields, the records' results, the owners.
     assert len(held) > 200

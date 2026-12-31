@@ -16221,3 +16221,14 @@ def test_a_lanes_closed_word_is_learned_only_where_a_target_wrote_it():
                "objects": [{"namespace": "their-shop", "kind": "StatefulSet", "name": "Deployment", "failed": 1}], "not_held": ["RoleBinding"]}
     held = {v.text for v in report._record_values([({"seq": 1}, {}, {"cluster_controls": [control]})], [], [], set(), renderer=NEWEST)}
     assert held == {"their-shop", "Deployment"}
+    # What a gRPC server says of itself: `checked` and `string` stand in Knight's own sentences, and a name the server gave is the target's, one
+    # that is such a word too.
+    shape = {"client_streaming": False, "server_streaming": False}
+    grpc = [{"record": "reflection", "reflection": "offered", "certificate": "checked", "calls": 3, "cut": ["methods"]},
+            {"record": "service", "name": "checked", "state": "read", "methods": [{"name": "Purchase", "input": "shop.Order", "output": "string", **shape}]},
+            {"record": "message", "name": "shop.Order", "state": "read", "fields": [{"name": "note", "type": "string", "repeated": False},
+                                                                                  {"name": "extra", "type": "group", "repeated": False},
+                                                                                  {"name": "basket", "type": ".shop.Line", "repeated": True}]}]
+    held = {v.text for v in report._record_values([({"seq": 1}, {}, {"grpc_api": grpc})], [], [], set(), renderer=NEWEST)}
+    assert held == {"checked", "Purchase", "shop.Order", "string", "note", "extra", "basket", ".shop.Line"}
+    assert {"offered", "methods", "group", "reflection"} <= {v.text for v in report._record_values([({"seq": 1}, {}, {"grpc_api": grpc})], [], [], set(), renderer=SEVENTEEN)}
