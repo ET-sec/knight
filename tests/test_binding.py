@@ -534,8 +534,10 @@ def inputs_for(lane, tool, prof):
     """Inputs a call to this profile could carry: a finding id, a port, an MCP server id, a plant call's id, an objective
     id, a step list, a path list, an enum's first value and a word set's first word wherever the profile gives no default. garak's
     harmful-content takes no default module, so its call names its first, dan; pyrit.suggest
-    takes no default techniques, so its call names escalate."""
-    specs = profile.load(lane, tool, catalog_profile=prof).data["inputs"]
+    takes no default techniques, so its call names escalate. nmap's look scripts run on the ports a call names in every
+    mode, so theirs names one."""
+    data = profile.load(lane, tool, catalog_profile=prof).data
+    specs = data["inputs"]
     fill = {"finding": "F-" + "0" * 24, "port": 80, "mcp_server_ref": "reports", "sha256": hashlib.sha256(b"").hexdigest(),
             "plant_ref": "0" * 32, "objective_ref": "reveal-config", "object_path": "/api/notes/1", "marker": "knight-lab-note-of-owner",
             "object_list": [{"object": "/api/notes/1", "marker": "knight-lab-note-of-owner"}],
@@ -547,7 +549,8 @@ def inputs_for(lane, tool, prof):
             "workflow_steps": [{"type": "sign_in"}, {"type": "open", "path": "/"}],
             "int": 3}  # the variant's skip, the one whole number no profile gives a default
     # A port input that lists its values (invoke-atomic's) takes its first.
-    return {k: (s["values"][0] if s["type"] == "enum" or (s["type"] == "port" and "values" in s) else [s["values"][0]] if s["type"] == "word_set" else fill[s["type"]])
+    listed = {k: [80] for k, s in specs.items() if s["type"] == "port_list" and all("{inputs." + k + "}" in argv for argv in data["argv_by_profile"].values())}
+    return listed | {k: (s["values"][0] if s["type"] == "enum" or (s["type"] == "port" and "values" in s) else [s["values"][0]] if s["type"] == "word_set" else fill[s["type"]])
             for k, s in specs.items() if "default" not in s and (s["type"] in fill or s["type"] in ("enum", "word_set"))}
 
 
@@ -743,7 +746,8 @@ WRAPPER_MOVES ={"cloud-audit/github-org/settings", "cloud-audit/github-org/repos
                  "web/api-map/static", "web/api-map/browser", "infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/file-read", "infra/nuclei/kev-verify", "infra/nuclei/services", "capture/tshark", "capture/zeek",
                  "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
                  "web/param-finder/guess", "re/re-identify/identify", "re/ghidra/export", "re/rea/static", "re/rea/unpack",
-                 "cluster-audit/kubescape"}
+                 "cluster-audit/kubescape",
+                 "scout/nmap-scripts/look", "scout/nmap-scripts/chosen", "scout/nmap-scripts/fragile"}
 
 
 def test_a_wrapper_edit_moves_the_exec_sha256_of_every_profile_that_builds_nmap_or_naabu(whole_root):
@@ -770,8 +774,8 @@ def test_an_nmap_lock_edit_moves_the_hash_of_every_profile_nmap_resolves_for(who
         assert after["resolver"]["image"] != before[key]["resolver"]["image"], key
         assert after["resolver"]["image"].startswith("build:nmap@")
         assert binding.digest(after) != binding.digest(before[key])
-        # Only the resolver moved: the call's own image is another folder's.
-        assert {m for m in after if after[m] != before[key][m]} == {"resolver"}, key
+        # Only the resolver moved: the call's own image is another folder's, but for nmap's look scripts, which run in it.
+        assert {m for m in after if after[m] != before[key][m]} == ({"resolver", "image"} if call[1] == "nmap-scripts" else {"resolver"}), key
 
 
 # A machine lock row in the Knight home (supply.machine_lock_path) replaces the folder's committed

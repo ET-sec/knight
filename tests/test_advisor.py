@@ -235,7 +235,7 @@ def test_the_menu_is_every_current_tool_with_a_profile_file():
     # of lane re are current and stay off: their calls name an artifact, and a proposal names a target.
     assert [(m["lane"], m["tool"], m["profile"]) for m in menu] == [("ai", "garak", "fixed-probes"), ("mcp", "mcp-fuzz", "authorization"), ("mcp", "mcp-fuzz", "definitions"), ("mcp", "mcp-fuzz", "origin"), ("mcp", "mcp-fuzz", "protocol"), ("mcp", "mcp-scan", "inspect"), ("scout", "agent-probe", "fingerprint"), ("scout", "naabu", None), ("scout", "nmap", None), ("web", "api-map", "static"), ("web", "playwright", "browse"), ("web", "replay", "active"), ("web", "replay", "request"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline")]
     nmap = menu[8]["inputs"]
-    assert nmap["port_profile"]["values"] == ["top100", "top1000", "listed"]
+    assert nmap["port_profile"]["values"] == ["top100", "top1000", "all", "listed"]
     assert nmap["ports"] == {"type": "port_list", "default": [], "max_items": 1000, "only_when": {"port_profile": ["listed"]}}
 
 
@@ -833,6 +833,9 @@ def test_no_finished_job_of_one_profile_reads_as_another_profiles_job_for_any_sp
     pairs = 0
     for mine in split:
         inputs = _required(mine["_p"])
+        # A port list has the default of none, and a profile that scans one in every mode, as nmap's look scripts do, asks for a port.
+        inputs |= {k: [80] for k, spec in mine["_p"].data["inputs"].items()
+                   if spec["type"] == "port_list" and all("{inputs." + k + "}" in argv for argv in mine["_p"].data["argv_by_profile"].values())}
         mine["_p"].values(inputs)
         proposal = job(lane=mine["lane"], tool=mine["tool"], profile=mine["profile"], inputs=inputs)
         for other in split:

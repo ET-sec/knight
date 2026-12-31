@@ -123,8 +123,12 @@ def test_the_floors_are_the_ports_each_command_scans(tool, option):
     prof = profile.load("scout", tool)
     for mode, argv in prof.data["argv_by_profile"].items():
         if mode == "listed":
-            # nmap's listed mode scans the ports it is given, one attempt each at the least.
+            # A listed mode scans the ports it is given, one attempt each at the least.
             assert prof.data["estimate"]["requests_at_least"][mode] == "ports" and argv[argv.index("-p") + 1] == "{inputs.ports}"
+        elif mode == "all":
+            # Every TCP port: nmap writes that as -p-, naabu as the word full after its own option.
+            assert "-p-" in argv or argv[argv.index(option) + 1] == "full"
+            assert prof.data["estimate"]["requests_at_least"][mode] == 65535
         else:
             assert prof.data["estimate"]["requests_at_least"][mode] == int(argv[argv.index(option) + 1])
 
@@ -1022,19 +1026,19 @@ def nmap_with(**changes):
     [
         ({"estimate": None}, "profile needs an estimate mapping"),
         ({"estimate": ["requests"]}, "profile needs an estimate mapping"),
-        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 1000, "listed": "ports"}, "guess": 1}}, "profile needs an estimate mapping"),
+        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 1000, "all": 65535, "listed": "ports"}, "guess": 1}}, "profile needs an estimate mapping"),
         ({"estimate": {}}, "exactly one of requests_at_least"),
-        ({"estimate": {"requests_at_least": {"top100": 1, "top1000": 1, "listed": "ports"}, "requests_at_most": "port_profile"}}, "exactly one of requests_at_least"),
-        ({"estimate": {"requests_at_least": {"top100": 100}}}, "for each mode in ['listed', 'top100', 'top1000']"),
-        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 0, "listed": "ports"}}}, "a whole number of at least 1"),
-        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": True, "listed": "ports"}}}, "a whole number of at least 1"),
+        ({"estimate": {"requests_at_least": {"top100": 1, "top1000": 1, "all": 65535, "listed": "ports"}, "requests_at_most": "port_profile"}}, "exactly one of requests_at_least"),
+        ({"estimate": {"requests_at_least": {"top100": 100}}}, "for each mode in ['all', 'listed', 'top100', 'top1000']"),
+        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 0, "all": 65535, "listed": "ports"}}}, "a whole number of at least 1"),
+        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": True, "all": 65535, "listed": "ports"}}}, "a whole number of at least 1"),
         ({"estimate": {"requests_at_least": [100, 1000]}}, "a whole number of at least 1"),
-        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 1000, "listed": "ports"}, "bytes_out_per_request_max": 10}}, "needs requests_at_most"),
+        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 1000, "all": 65535, "listed": "ports"}, "bytes_out_per_request_max": 10}}, "needs requests_at_most"),
         ({"estimate": {"requests_at_most": "port_profile"}}, "must name an int input"),
         ({"estimate": {"requests_at_most": "nosuch"}}, "must name an int input"),
         ({"estimate": {"requests_at_most": ["port_profile"]}}, "must name an int input"),
-        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 1000, "listed": "ports"}, "more_when": " "}}, "more_when must be text"),
-        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 1000, "listed": "ports"}, "more_when": 3}}, "more_when must be text"),
+        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 1000, "all": 65535, "listed": "ports"}, "more_when": " "}}, "more_when must be text"),
+        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 1000, "all": 65535, "listed": "ports"}, "more_when": 3}}, "more_when must be text"),
         ({"timeout_seconds": 0}, "timeout_seconds 0 must be a whole number"),
         ({"timeout_seconds": "1800"}, "timeout_seconds '1800' must be a whole number"),
         ({"timeout_seconds": True}, "timeout_seconds True must be a whole number"),

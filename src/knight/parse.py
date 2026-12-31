@@ -283,12 +283,54 @@ def _xml(text: str) -> ET.Element:
     return parser.close()
 
 
+# One result of one of nmap's scripts: the most characters of one line and the most lines the record keeps. nmap indents
+# its tables, so one result is many short lines; the stored output keeps every byte.
+SCRIPT_LINE = 512
+SCRIPT_LINES = 500
+# A script's file name without its ending, as nmap writes it: http-robots.txt, smb-vuln-cve-2017-7494.
+SCRIPT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# Where nmap writes a script's result, by the elements around it, and the word the record keeps for each.
+SCRIPT_PLACES = {"prescript": "before", "port": "port", "hostscript": "host", "postscript": "after"}
+# What stands in a result's lines for a private key a script printed. The scrub knows a key by its first line, so the
+# key's other lines would pass it one by one; the whole key stays in the stored output alone.
+SCRIPT_KEY_LEFT_OUT = "[a private key, left out here; the stored output holds it]"
+
+
+def nmap_script(record: Mapping[str, Any]) -> bool:
+    """Whether a record of nmap_xml_v1 is a script's result; every other one is a port."""
+    return "script" in record
+
+
+def _script_row(element: ET.Element, address: str | None = None, port: Mapping[str, Any] | None = None, *, place: str) -> dict[str, Any]:
+    """What one script said, as a record of its own. Most of its text is the target's, so the basis is `inferred`: a
+    script that calls a service weak is a lead for a person or a verifier, and no finding."""
+    name, said = element.get("id"), element.get("output")
+    if name is None or said is None or not SCRIPT_NAME.fullmatch(name):
+        raise ParseError("nmap output holds a script result without a script's name or without its output")
+    bare = SHAPES["private_key"].sub(f"\n{SCRIPT_KEY_LEFT_OUT}\n", said)
+    whole = [line for line in (CONTROL.sub("", part).strip() for part in bare.split("\n")) if line]
+    lines = [line for line in (cut(line, SCRIPT_LINE) for line in whole[:SCRIPT_LINES]) if line]
+    return {
+        "script": name,
+        "place": place,
+        "address": address,
+        "port": port["port"] if port is not None else None,
+        "protocol": port["protocol"] if port is not None else None,
+        "lines": lines,
+        # Whether the record holds less than the script printed: a line or a result past its cap, or a private key.
+        "cut": bare != said or lines != whole,
+        "basis": {"lines": "inferred"},
+    }
+
+
 def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
-    """One record per scanned port from nmap's XML output (`-oX -`).
+    """One record per scanned port from nmap's XML output (`-oX -`), and one per result of a script nmap ran (nmap_script).
 
     A host is read under the root and a port under its host's `ports`, where nmap writes them. One anywhere else
     refuses the output: a host inside a host would have its ports read once for each host around it, under the wrong
-    address, and one left out without a word would read as a port that is not open. The ports are counted as they are
+    address, and one left out without a word would read as a port that is not open. A script's result is read under its
+    port, or in the element nmap writes for the scripts of a host, of the scan's start and of its end, and one anywhere
+    else refuses the output too. The records are counted as they are
     read: past parsers.MAX_RECORDS the output is refused before the next record is made, wherever the parser runs.
     """
     if len(data) > MAX_INPUT:
@@ -314,10 +356,21 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
     placed = sum(1 for _ in root.iterfind("host")) + sum(1 for _ in root.iterfind("host/ports/port"))
     if sum(1 for element in root.iter() if element.tag in ("host", "port")) != placed:
         raise ParseError("nmap output holds a host or a port out of its place")
+    placed = sum(1 for path in ("prescript/script", "host/ports/port/script", "host/hostscript/script", "postscript/script") for _ in root.iterfind(path))
+    if sum(1 for _ in root.iter("script")) != placed:
+        raise ParseError("nmap output holds a script result out of its place")
     # Imported here because knight.parsers imports this module to build its table.
     from knight import parsers
 
     records: list[dict[str, Any]] = []
+
+    def room() -> None:
+        if len(records) == parsers.MAX_RECORDS:
+            raise ParseError(f"nmap output holds more than {parsers.MAX_RECORDS} ports and script results")
+
+    for element in root.iterfind("prescript/script"):
+        room()
+        records.append(_script_row(element, place="before"))
     for n, host in enumerate(root.iterfind("host"), 1):
         address = next(
             (clean(a.get("addr")) for a in host.findall("address") if a.get("addrtype") in ("ipv4", "ipv6")),
@@ -328,8 +381,7 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
         status = host.find("status")
         host_state = clean(status.get("state")) if status is not None else None
         for port in host.iterfind("ports/port"):
-            if len(records) == parsers.MAX_RECORDS:
-                raise ParseError(f"nmap output holds more than {parsers.MAX_RECORDS} ports")
+            room()
             state_el = port.find("state")
             service = port.find("service")
             name, method = _service_name(service)
@@ -357,6 +409,15 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
                 # The address is any text the tool wrote there, and the reason is kept as Knight's words, so the host is named by its place.
                 raise ParseError(f"nmap output holds a port record without a valid port or protocol, on host {n}")
             records.append(record)
+            for element in port.iterfind("script"):
+                room()
+                records.append(_script_row(element, address, record, place="port"))
+        for element in host.iterfind("hostscript/script"):
+            room()
+            records.append(_script_row(element, address, place="host"))
+    for element in root.iterfind("postscript/script"):
+        room()
+        records.append(_script_row(element, place="after"))
     return records
 
 

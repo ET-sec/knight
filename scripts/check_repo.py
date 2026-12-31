@@ -615,7 +615,8 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
     known = tracked.files(ROOT)
     browsers = {layout.short(folder) or folder for folder in browser_folders(ROOT)}  # by the name a profile's build gives
     lanes: set[str] = set()
-    for name, t in data["tools"].items():
+    data_tools = data["tools"]
+    for name, t in data_tools.items():
         missing = required - t.keys()
         if missing:
             errors.append(f"catalog: {name} missing {sorted(missing)}")
@@ -642,6 +643,11 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
         if extras is not None and (t["origin"] != "third_party" or not wrapper or not isinstance(extras, list) or not extras
                                    or not all(isinstance(e, str) and supply.FOLDER.fullmatch(e) and layout.folder(e, ROOT).is_dir() for e in extras)):
             errors.append(f"catalog: {name} extra_builds {extras} must list existing folders, each a second image Knight builds around a third_party tool's wrapper")
+        # A tool that runs in the image another tool's wrapper folder builds has no folder, lock or trust row of its own.
+        if "image_of" in t:
+            owner = data_tools.get(t["image_of"]) if isinstance(t["image_of"], str) else None
+            if wrapper is not None or t["origin"] != "third_party" or not isinstance(owner, dict) or not owner.get("wrapper"):
+                errors.append(f"catalog: {name} image_of {t['image_of']!r} must name another third_party tool that has a wrapper folder, on a tool that has none")
         code = t.get("code")
         if code is not None and (t["origin"] != "in_house" or not _short_folder(code)):
             errors.append(f"catalog: {name} code {code} must be an existing folder holding an in_house tool's code")
@@ -722,7 +728,8 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
                 # A third-party tool's image is built from its wrapper folder or one of its extra_builds, an in-house
                 # tool's from its code folder or the one extra folder IN_HOUSE_EXTRA_BUILDS lists for it.
                 key = "code" if t["origin"] == "in_house" else "wrapper"
-                built = {str(t.get(key, "")).rstrip("/")} | ({str(e) for e in extras} if key == "wrapper" and isinstance(extras, list) else set())
+                shared = data_tools.get(t["image_of"]) if isinstance(t.get("image_of"), str) else None  # the tool whose image this one runs in
+                built = {str((shared or t).get(key, "")).rstrip("/")} | ({str(e) for e in extras} if key == "wrapper" and isinstance(extras, list) else set())
                 if key == "code":
                     built |= {folder for tool, folder in IN_HOUSE_EXTRA_BUILDS if tool == name}
                 if "build" in data and data["build"] not in built:

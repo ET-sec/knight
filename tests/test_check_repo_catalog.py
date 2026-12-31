@@ -156,6 +156,15 @@ def test_a_wrapper_is_an_existing_folder_around_a_third_party_tool(check):
     assert any("wrapper" in e for e in check(lambda t: t["mcp-fuzz"].update(wrapper="w/")))
 
 
+def test_image_of_names_a_tool_that_has_a_folder_of_its_own(check):
+    # nmap-scripts runs in the image containers/nmap/ builds. Failed before the key: check_repo.py read none.
+    for bad in ("nowhere", "nmap-scripts", "agent-probe", None, ["nmap"], ""):
+        assert any("nmap-scripts image_of" in e for e in check(lambda t, bad=bad: t["nmap-scripts"].update(image_of=bad))), bad
+    assert any("nmap-scripts image_of" in e for e in check(lambda t: t["nmap-scripts"].update(wrapper="nmap/")))
+    # Its profiles build that tool's folder and no other.
+    assert any("nmap/, which is not nmap-scripts's" in e for e in check(lambda t: t["nmap-scripts"].update(image_of="naabu")))
+
+
 def test_each_runnable_profile_needs_its_file(check):
     def two(t):
         t["scrapling"]["profiles"] = {"fetch": "recon", "stealth": "recon"}

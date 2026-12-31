@@ -176,10 +176,11 @@ def _input_menu(p: profile.Profile) -> dict[str, Any]:
 # that hash (_done_inputs). Which recording is read is the operator's word, so zeek stays off and its finished jobs are
 # not shown. directory-paths reads a collected directory, named by its SHA-256 too, and nothing ties that file to a target, so a model that
 # chose the target would file one client's finding on another's: it stays off for the same reason. kubescape reads a recorded cluster file, named by its
-# SHA-256 as well, and has no target a model could choose.
+# SHA-256 as well, and has no target a model could choose. So do
+# nmap's look scripts: what they print is the target's own text, and nothing checks what a script claims.
 # Each name is a current catalog entry (tests/test_advisor.py test_every_name_off_the_menu_is_a_catalog_entry
 # and test_every_not_on_menu_name_is_a_catalog_entry).
-NOT_ON_MENU = frozenset({"mcp-call", "canary-plant", "pyrit", "nuclei", "zeek", "directory-paths", "kubescape"})
+NOT_ON_MENU = frozenset({"mcp-call", "canary-plant", "pyrit", "nuclei", "zeek", "directory-paths", "kubescape", "nmap-scripts"})
 # Catalog profiles the advisor never proposes, as (tool, catalog profile) pairs, for a tool whose other profiles stay on
 # the menu. garak's harmful-content asks the model for what it should refuse, and its adaptive profile, once it has a
 # file, writes its own prompts; both are exploit class, which the gate lets run unsigned at autonomy level autonomous,

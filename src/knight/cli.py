@@ -3753,7 +3753,27 @@ def _basis_label(basis: Any) -> str:
     return f"service {t(known)}" if known else "service not identified yet"
 
 
+def _script_results(rows: list[dict[str, Any]], as_json: bool) -> int:
+    """knight assets --scripts: what each of nmap's scripts said, under the place it ran. The text is the target's word."""
+    if as_json:
+        print(json.dumps(rows, indent=2))
+    elif not rows:
+        print("no script results recorded")
+    for r in [] if as_json else rows:
+        where = {"port": f"{r['port']}/{t(r['protocol'])}", "host": "host"}.get(r["place"], "scan")
+        name = t(r["target"]) + (f" ({t(r['address'])})" if r["address"] else "")
+        print(f"{name} {where} {t(r['script'])}")
+        for line in r["lines"]:
+            print(f"    {t(line)}")
+        if r["cut"]:
+            print("    (cut here: the stored output holds the rest)")
+    return 0 if rows else 1
+
+
 def _assets(args: argparse.Namespace) -> int:
+    said = run.script_results(args.engagement, args.run_id)
+    if args.scripts:
+        return _script_results(said, args.json)
     rows = run.assets(args.engagement, args.run_id)
     if args.json:
         print(json.dumps(rows, indent=2))
@@ -3766,6 +3786,8 @@ def _assets(args: argparse.Namespace) -> int:
         # A port sweep records the port only; a service scan adds what runs there.
         service = " ".join(t(x) for x in (a.get("service"), a.get("product"), a.get("version")) if x)
         print(f"{name:<36} {a['port']}/{t(a['protocol']):<5} {t(a['state']):<9} {service}  [{_basis_label(a.get('basis'))}]")
+    if said:
+        print(f"{run.counted(len(said), 'script result', 'script results')}: knight assets {t(args.engagement)} {t(args.run_id)} --scripts")
     return 0
 
 
@@ -5691,6 +5713,17 @@ def _campaign_watch_parser(campaign_sub: Any) -> None:
     watch.set_defaults(func=_campaign_watch)
 
 
+def _assets_parser(sub: Any) -> None:
+    """knight assets' subcommand, added to build_parser's `sub`."""
+    assets_cmd = sub.add_parser("assets", help="show the asset inventory a run has built")
+    assets_cmd.add_argument("engagement", help="the engagement whose audit chain vouches for the run's records")
+    assets_cmd.add_argument("run_id")
+    assets_cmd.add_argument("--json", action="store_true", help="print the typed records")
+    assets_cmd.add_argument("--scripts", action="store_true", help="print what nmap's scripts said in place of the ports; the text is the target's own word")
+    _passphrase_option(assets_cmd)
+    assets_cmd.set_defaults(func=_assets)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="knight", description=__doc__)
     parser.add_argument("--version", action="version", version=f"knight {__version__}")
@@ -5834,12 +5867,7 @@ def build_parser() -> argparse.ArgumentParser:
                                            "nothing, fetch nothing, and exit 2 when it cannot be read")
     tools_lock_hash.set_defaults(func=_tools_lock_hash)
 
-    assets_cmd = sub.add_parser("assets", help="show the asset inventory a run has built")
-    assets_cmd.add_argument("engagement", help="the engagement whose audit chain vouches for the run's records")
-    assets_cmd.add_argument("run_id")
-    assets_cmd.add_argument("--json", action="store_true", help="print the typed records")
-    _passphrase_option(assets_cmd)
-    assets_cmd.set_defaults(func=_assets)
+    _assets_parser(sub)
 
     graph_cmd = sub.add_parser("graph", help="show the attack graph built from an engagement's chain-verified records")
     graph_cmd.add_argument("engagement")

@@ -22,7 +22,8 @@ keeps one id across scans that carry different session values (decision
 field's own text, or `secret` for a value only another field showed, so what
 else the scan saw never changes it. Each link of a crawl page (`location`,
 `forms[].action`, `scripts[]`) gets the kind alone too, since the graph reads
-it as a URL on the origin. A sqlmap record's `url` and `payload` and an ffuf
+it as a URL on the origin. Each line of what an nmap script printed gets the
+full handle. A sqlmap record's `url` and `payload` and an ffuf
 record's `url` and `redirect_location` get the full handle as well; a sqlmap
 payload is also read as the pairs of the place sqlmap sent it in
 (ROW_DETECTORS), a value only another field showed is left bare in a URL only
@@ -62,6 +63,8 @@ from knight import keystore, parse, records
 # cap that parser puts on it: the ZAP parser keeps a path up to MAX_URL, the crawl parser caps every field at MAX_FIELD and
 # graph._page refuses a page path over it, so a scrubbed field is cut back to its own parser's cap, never to another's.
 FIELDS: dict[str, dict[str, int]] = {
+    # The lines one of nmap's scripts printed: a header, a cookie or a page a script read can carry a session value.
+    "nmap_xml_v1": {"lines[]": parse.SCRIPT_LINE},
     "zap_json_v1": {"evidence": parse.MAX_FIELD, "attack": parse.MAX_FIELD, "param": parse.MAX_FIELD, "path": parse.MAX_URL},
     # `name[]` is each string in the list `name`; `name[].key` is that key of each mapping in the list.
     "scrapling_crawl_v1": {"path": parse.MAX_FIELD, "title": parse.MAX_FIELD, "location": parse.MAX_FIELD, "forms[].action": parse.MAX_FIELD, "scripts[]": parse.MAX_FIELD},

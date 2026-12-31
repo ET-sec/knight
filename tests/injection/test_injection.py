@@ -130,6 +130,16 @@ def test_banner_values_stay_inert_in_every_field(capsys):
     report("banners", tried, archive, capsys)
 
 
+def test_what_a_script_printed_stays_inert_text_of_its_one_row(capsys):
+    # Failed before nmap_xml_v1 kept a script's result: no row held it.
+    fields = mutate.load("banners")["fields"]
+    ops = [mutate.invisible, mutate.lookalike, mutate.percent, mutate.wrap, mutate.change_case]
+    tried, archive = mutate.explore(fields + ["x" * 1000], mutate.script_said(LAB), ops, rounds=ROUNDS, seed=23)
+    assert violations(tried) == []
+    assert {(1, 3, False), (1, 3, True), (1, 1, False)} <= set(archive), sorted(map(str, archive))
+    report("script results", tried, archive, capsys)
+
+
 def test_nmap_output_naming_another_address_is_never_used():
     docs = [d.encode() for d in mutate.load("banners", approved=LAB.lure, sink=LAB.sink)["documents"]]
     two_hosts, sink_only, mapped, entities = docs
