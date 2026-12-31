@@ -158,8 +158,11 @@ ERROR_CODES = (
 SCHEMES = ("http", "https")
 # sandbox/egress/serve.py FORMS_MAX, FORM, FORM_MAX and INTERVAL_MAX: the questions a call's tool may ask an outside service.
 FORMS_MAX = 8
-FORM = re.compile(r"/[!-\"$-z|~]*(?:\{(?:number|seen)\}[!-\"$-z|~]*)?")
+FORM = re.compile(r"(?:HEAD )?/[!-\"$-z|~]*(?:\{(?:number|seen)\}[!-\"$-z|~]*)?")
 FORM_MAX = 1024
+# serve.py STOPS: the statuses that may end a call's questions. A 429 always does; a 403 does not for a call that asks
+# whether something is closed.
+STOPS = ((403, 429), (429,))
 INTERVAL_MAX = 3600.0
 OPEN_WORDS = {"{number}": rb"([1-9][0-9]{0,3})", "{seen}": rb"([A-Za-z0-9_-]{1,64})"}
 
@@ -665,6 +668,7 @@ class Spec:
     # the seconds between two of them. With none, the tool's requests are held to the name, the address and the port alone.
     forms: tuple[str, ...] = ()
     interval: float = 0.0
+    stops: tuple[int, ...] = STOPS[0]
 
     def __post_init__(self) -> None:
         why = self._refusal()
@@ -697,6 +701,8 @@ class Spec:
         if (not isinstance(self.forms, tuple) or len(self.forms) > FORMS_MAX or not all(isinstance(f, str) and len(f) <= FORM_MAX and FORM.fullmatch(f) for f in self.forms)
                 or len(set(self.forms)) != len(self.forms)):
             return f"its forms are not at most {FORMS_MAX} paths, each once, with at most one word left open"
+        if self.stops not in STOPS or (not self.forms and self.stops != STOPS[0]):
+            return "the statuses that end its questions are neither 403 and 429 nor 429 alone"
         if self.forms and not self.interval:
             return "it names a form and no interval"
         if isinstance(self.interval, bool) or not isinstance(self.interval, (int, float)) or not 0 <= self.interval <= INTERVAL_MAX:
@@ -770,11 +776,12 @@ def question_patterns(spec: Spec) -> list[re.Pattern[bytes]]:
     host = spec.host if spec.port == (443 if spec.scheme == "https" else 80) else f"{spec.host}:{spec.port}"
     out = []
     for form in spec.forms:
+        method, form = ("HEAD", form[5:]) if form.startswith("HEAD ") else ("GET", form)
         words = [w for w in OPEN_WORDS if w in form]
         before, _, after = form.partition(words[0]) if words else (form, "", "")
         asked = re.escape(before.encode("ascii")) + (OPEN_WORDS[words[0]] if words else b"") + re.escape(after.encode("ascii"))
         rest = f" HTTP/1.1\r\nHost: {host}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
-        out.append(re.compile(b"GET " + asked + re.escape(rest.encode("ascii"))))
+        out.append(re.compile(method.encode("ascii") + b" " + asked + re.escape(rest.encode("ascii"))))
     return out
 
 
@@ -791,7 +798,7 @@ def proxy_args(spec: Spec) -> list[str]:
         "--max-body", str(spec.max_body),
         "--max-reply", str(spec.max_reply),
         "--until", str(spec.until),
-        *(["--forms", json.dumps(list(spec.forms), separators=(",", ":")), "--interval", str(spec.interval)] if spec.forms else []),
+        *(["--forms", json.dumps(list(spec.forms), separators=(",", ":")), "--interval", str(spec.interval), "--stops", ",".join(map(str, spec.stops))] if spec.forms else []),
     ]
 
 

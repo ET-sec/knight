@@ -157,7 +157,7 @@ test_person_kinds_refused_with_reason if {
 	every kind in ["email", "person", "username", "phone", "social_handle", "employee"] {
 		i := object.union(ct, {"subject_kind": kind, "subject": "jane@example.com"})
 		not A(i)
-		msg := sprintf("subject kind %q is not one the OSINT lane takes: domain, hostname, organization, asn, ip_range, code_org or cloud_account; no kind names a person", [kind])
+		msg := sprintf("subject kind %q is not one the OSINT lane takes: domain, hostname, organization, asn, ip_range, code_org, cloud_account or bucket; no kind names a person", [kind])
 		msg in D(i)
 	}
 }

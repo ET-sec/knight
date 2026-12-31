@@ -1196,6 +1196,7 @@ ACCOUNT_SIDE = ("accounts.id", "accounts.credential_ref")
 # The scope's own names of the client and of its people, learned as parameters from knight.report/11 on: a lookup's entry holds an
 # organization only once a lookup asked for it, and no entry holds the others, so the tester's notes showed them as written.
 SCOPE_NAMES = ("osint.subjects.organizations", "osint.subjects.code_orgs", "osint.subjects.cloud_accounts", "osint.subjects.asns",
+               "osint.subjects.buckets", "osint.excluded_buckets", "osint.decoy_buckets",
                "briefs.organization", "white_cell.name", "white_cell.contact", "authorization.approver", "approvers.name", "authorization.ticket",
                "capture_consent.owner_consent_ref", "cluster_files.cluster", "cluster_files.owner_consent_ref")
 # The ids the operator gives the scope's own entries, which a refusal quotes, each with the kind whose handle a line that names the

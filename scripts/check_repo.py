@@ -1318,7 +1318,7 @@ def check_ai_verification(errors: list[str], doc: dict) -> None:
 
 
 # The subject kinds the osint lane takes (decision 0018); none names a person.
-OSINT_KINDS = {"domain", "hostname", "organization", "asn", "ip_range", "code_org", "cloud_account"}
+OSINT_KINDS = {"domain", "hostname", "organization", "asn", "ip_range", "code_org", "cloud_account", "bucket"}
 OSINT_KEYS = {"subject_kinds", "endpoints", "offline", "rate", "sees", "parser"}
 # A parser name as the registry writes one: lower case, ending in its version. check_parsers holds the name to the
 # registry where Knight's runtime is installed.

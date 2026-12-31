@@ -21,6 +21,9 @@ from typing import Any
 # The repository checker imports this module for `problems`, so nothing beyond the standard library is imported here.
 
 KEYS = frozenset({"run_by", "hosts", "port", "clear_text", "hears", "key", "rate", "terms", "terms_seen", "listed", "why"})
+# The one field a row may leave out: the statuses that stop the service for the run, [429] for one whose 403 is an answer. A
+# row without it is stopped by a 403 too.
+STOPS = "stops"
 MAY, NEVER = "may", "never"
 TERMS = ("allowed", "forbidden", "not_read")
 KEY_WORDS = ("none", "optional", "required")
@@ -35,7 +38,11 @@ DAY = re.compile(r"20[0-9]{2}-[01][0-9]-[0-3][0-9]")
 # FORMS_MAX and FORM_MAX, written out here, since the repository check imports this module with the standard library alone.
 DOMAIN = "{domain}"
 LONGEST = "a" * 253
-FORM = re.compile(r"/[!-\"$-z|~]*(?:\{(?:number|seen)\}[!-\"$-z|~]*)?")
+# The place of a storage bucket's name, for a program that asks about buckets, and a name as the gate reads it (gate.rego
+# bucket_name): no dot, which no certificate of a store covers, and none of the forms that lead to something else than a bucket.
+BUCKET = "{bucket}"
+BUCKET_NAME = re.compile(r"(?!xn--)(?!.*(?:-s3alias|--ol-s3|--x-s3|--table-s3)\Z)[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
+FORM = re.compile(r"(?:HEAD )?/[!-\"$-z|~]*(?:\{(?:number|seen)\}[!-\"$-z|~]*)?")
 FORMS_MAX = 8
 FORM_MAX = 1024
 # What a row's run_by says when nobody knows.
@@ -91,8 +98,9 @@ def problems(known: dict[str, Any]) -> list[str]:
             continue
         if not isinstance(asks, dict) or set(asks) != set(held) or not all(isinstance(word, str) and NAME.fullmatch(word) for word in asks.values()) or len(set(asks.values())) != len(asks):
             out.append(f"catalog: {program} osint asks must give the program's own word for each service of its services, each word once, and for no other")
-        if not _forms_ok(lane.get("forms"), {name for name, row in held.items() if row.get("listed") == MAY}):
-            out.append(f"catalog: {program} osint forms must give each service a scope may list, and no other, 1 to {FORMS_MAX} questions: a path with {DOMAIN} once and at most one word left open")
+        place, longest = (BUCKET, "a" * 63) if lane.get("subject_kinds") == ["bucket"] else (DOMAIN, LONGEST)
+        if not _forms_ok(lane.get("forms"), {name for name, row in held.items() if row.get("listed") == MAY}, place, longest):
+            out.append(f"catalog: {program} osint forms must give each service a scope may list, and no other, 1 to {FORMS_MAX} questions: a path with {place} once and at most one word left open")
         for name, row in sorted(held.items()):
             at = f"catalog: {program} service {name}"
             written = _written(row)
@@ -101,8 +109,8 @@ def problems(known: dict[str, Any]) -> list[str]:
                 out.append(f"{at} is another row than {earlier} holds for it: a service two programs can ask is one row, the same letter for letter in both")
             if not NAME.fullmatch(name):
                 out.append(f"{at} must be named in lower case letters, digits and hyphens")
-            elif set(row) != KEYS:
-                out.append(f"{at} fields: a row holds {', '.join(sorted(KEYS))} and nothing else")
+            elif set(row) - {STOPS} != KEYS:
+                out.append(f"{at} fields: a row holds {', '.join(sorted(KEYS))}, {STOPS} where a 403 is an answer, and nothing else")
             else:
                 out += [f"{at} {said}" for said in _row_problems(row)]
                 for host in row["hosts"] if isinstance(row["hosts"], list) else []:
@@ -123,23 +131,33 @@ def _own_hosts(known: dict[str, Any]) -> dict[str, str]:
     return out
 
 
-def _forms_ok(forms: Any, listed: set[str]) -> bool:
+def _forms_ok(forms: Any, listed: set[str], place: str, longest: str) -> bool:
     return isinstance(forms, dict) and set(forms) == listed and all(
-        isinstance(held, list) and 1 <= len(held) <= FORMS_MAX and all(isinstance(f, str) and f.count(DOMAIN) == 1 and FORM.fullmatch(f.replace(DOMAIN, LONGEST)) is not None and len(f.replace(DOMAIN, LONGEST)) <= FORM_MAX
+        isinstance(held, list) and 1 <= len(held) <= FORMS_MAX and all(isinstance(f, str) and f.count(place) == 1 and FORM.fullmatch(f.replace(place, longest)) is not None and len(f.replace(place, longest)) <= FORM_MAX
                                                                        for f in held) and len(set(held)) == len(held) for held in forms.values())
 
 
-def questions(program: str, service: str, domain: str, root: Path | None = None, known: dict[str, Any] | None = None) -> tuple[str, ...]:
-    """Every question `program` may ask `service` about `domain`, as the proxy takes them (egress.Spec forms). `known` is the
-    catalog's tools when the caller has read them, so a lookup goes by one read of the catalog."""
+def bucket_of(subject: str) -> tuple[str, str] | None:
+    """The service and the bucket's name of a bucket as a scope lists it, `aws-s3-eu-west-1/example-files`, or None."""
+    service, _, name = subject.partition("/")
+    return (service, name) if NAME.fullmatch(service) and BUCKET_NAME.fullmatch(name) else None
+
+
+def questions(program: str, service: str, subject: str, root: Path | None = None, known: dict[str, Any] | None = None) -> tuple[str, ...]:
+    """Every question `program` may ask `service` about `subject`, a domain or a bucket of that service, as the proxy
+    takes them (egress.Spec forms). `known` is the catalog's tools when the caller has read them, so a lookup goes by one read of the catalog."""
     from knight import tools
 
-    if len(domain) > len(LONGEST) or HOST.fullmatch(domain) is None:
-        raise ServiceError("that is no domain a question can hold")
+    bucket = bucket_of(subject)
+    if bucket is not None and bucket[0] != service:
+        raise ServiceError("that bucket is another service's")
+    place, word = (BUCKET, bucket[1]) if bucket is not None else (DOMAIN, subject)
+    if bucket is None and (len(subject) > len(LONGEST) or HOST.fullmatch(subject) is None):
+        raise ServiceError("that is no domain a question can hold, and no bucket")
     held = programs(tools.catalog(root) if known is None else known).get(program, {}).get("forms", {}).get(service)
-    if not isinstance(held, list) or not all(isinstance(f, str) for f in held) or not held:
+    if not isinstance(held, list) or not all(isinstance(f, str) and place in f for f in held) or not held:
         raise ServiceError(f"the catalog holds no question of {program} to service {service}")
-    return tuple(f.replace(DOMAIN, domain) for f in held)
+    return tuple(f.replace(place, word) for f in held)
 
 
 def _row_problems(row: dict[str, Any]) -> list[str]:
@@ -169,6 +187,8 @@ def _row_problems(row: dict[str, Any]) -> list[str]:
         out.append("terms_seen must be empty while nobody has read the terms")
     elif row["terms"] != "not_read" and not (isinstance(row["terms_seen"], str) and DAY.fullmatch(row["terms_seen"])):
         out.append("terms_seen must be the day the terms were read")
+    if _written(row.get(STOPS, [429])) != "[429]":
+        out.append(f"{STOPS} must be [429], or left out for a service a 403 stops too")
     if row["listed"] not in (MAY, NEVER):
         out.append(f"listed must be {MAY} or {NEVER}")
     elif row["listed"] == NEVER and not text("why"):
@@ -270,7 +290,7 @@ def summary_parts(scope: dict[str, Any], root: Path | None = None) -> list[str]:
 
 def services_unsound(row: dict[str, Any]) -> bool:
     """Whether the row could not be put into words: it lacks a field, or a text of it could pass for a part of the summary."""
-    return set(row) != KEYS or bool(_row_problems(row))
+    return set(row) - {STOPS} != KEYS or bool(_row_problems(row))
 
 
 def lines(name: str | None = None, root: Path | None = None) -> list[str]:
@@ -284,7 +304,7 @@ def lines(name: str | None = None, root: Path | None = None) -> list[str]:
         if name is not None and service != name:
             continue
         if services_unsound(row):
-            raise ServiceError(f"the row of service {service} in the catalog is out of form: {'; '.join(_row_problems(row)) if set(row) == KEYS else 'its fields are not those of a row'}")
+            raise ServiceError(f"the row of service {service} in the catalog is out of form: {'; '.join(_row_problems(row)) if set(row) - {STOPS} == KEYS else 'its fields are not those of a row'}")
         if row["listed"] != MAY:
             out.append(f"{service}: never: {row['why']}")
             continue

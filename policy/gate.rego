@@ -4498,6 +4498,7 @@ osint_checks if {
 	scope_targets_ascii
 	osint_sound
 	osint_subject_ok
+	osint_bucket_ok
 	not "owner_account" in object.keys(input)
 	not osint_subject_excluded
 	not osint_subject_is_decoy
@@ -4576,6 +4577,7 @@ osint_kinds := {
 	"ip_range": "ip_ranges",
 	"code_org": "code_orgs",
 	"cloud_account": "cloud_accounts",
+	"bucket": "buckets",
 }
 
 osint_subject_keys := {k | some _, k in osint_kinds}
@@ -4594,7 +4596,47 @@ osint_sound if {
 	osint.personal_data in {"redact", "drop"}
 	is_boolean(object.get(osint, "keep_raw", false))
 	may_hear_sound
+	buckets_left_sound
 }
+
+# The buckets nobody may ask about, by their bare names, whatever cloud holds one of that name.
+buckets_left_sound if {
+	every key in ["excluded_buckets", "decoy_buckets"] {
+		names := object.get(osint, key, [])
+		is_array(names)
+		every n in names {
+			bucket_name(n)
+		}
+	}
+}
+
+# A name every cloud takes, without the dot that no certificate of a store covers, and none of the forms that lead to
+# something else than a bucket. It is lower case by the clouds' own rule, so nothing is folded.
+bucket_name(n) if {
+	is_string(n)
+	regex.match(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`, n)
+	not startswith(n, "xn--")
+	not regex.match(`(-s3alias|--ol-s3|--x-s3|--table-s3)$`, n)
+}
+
+# A bucket is written as the service that is asked, a slash and the bucket's name, so a region or a cloud that is not its own
+# cannot be asked by a slip.
+osint_bucket := parts if {
+	input.subject_kind == "bucket"
+	is_string(input.subject)
+	parts := split(input.subject, "/")
+	count(parts) == 2
+	bucket_name(parts[1])
+}
+
+osint_bucket_ok if input.subject_kind != "bucket"
+
+osint_bucket_ok if {
+	osint_bucket_service_ok
+	auth.mode == "self_owned"
+}
+
+osint_bucket_service_ok if osint_bucket[0] == input.service
 
 # The outside services a program of another maker may ask, each a row of that program's catalog entry by its name, with the
 # SHA-256 of the row as the signer read it. Missing or empty lets no program ask anybody. Knight's own lookups are listed
@@ -4663,6 +4705,11 @@ osint_subject_ok if {
 	lower(trim_space(n)) == lower(trim_space(input.subject))
 }
 
+osint_subject_ok if {
+	osint_bucket
+	input.subject in osint_listed("buckets")
+}
+
 osint_host_listed(s) if {
 	some h in osint_listed("hostnames")
 	is_string(h)
@@ -4681,7 +4728,11 @@ osint_host_listed(s) if {
 # (decision 0016, point 4).
 osint_subject_excluded if osint_subject_in(data.scope.excluded)
 
+osint_subject_excluded if osint_bucket[1] in object.get(osint, "excluded_buckets", [])
+
 osint_subject_is_decoy if osint_subject_in(data.scope.flagged_decoys)
+
+osint_subject_is_decoy if osint_bucket[1] in object.get(osint, "decoy_buckets", [])
 
 osint_subject_in(entries) if {
 	input.subject_kind in {"domain", "hostname"}
@@ -4703,6 +4754,13 @@ osint_subject_in(entries) if {
 	some e in entries
 	is_string(e)
 	osint_name(e) == osint_name(input.subject)
+}
+
+# A bucket is excluded by its bare name in the scope's common lists too.
+osint_subject_in(entries) if {
+	some e in entries
+	is_string(e)
+	canonical(e) == osint_bucket[1]
 }
 
 osint_name(t) := canonical(trim_space(t)) if input.subject_kind != "asn"
@@ -5063,7 +5121,7 @@ deny contains msg if {
 	osint_call
 	present("subject_kind")
 	not input.subject_kind in object.keys(osint_kinds)
-	msg := sprintf("subject kind %q is not one the OSINT lane takes: domain, hostname, organization, asn, ip_range, code_org or cloud_account; no kind names a person", [input.subject_kind])
+	msg := sprintf("subject kind %q is not one the OSINT lane takes: domain, hostname, organization, asn, ip_range, code_org, cloud_account or bucket; no kind names a person", [input.subject_kind])
 }
 
 deny contains msg if {
@@ -5072,6 +5130,19 @@ deny contains msg if {
 	present("subject")
 	not osint_subject_ok
 	msg := sprintf("subject %q is not listed under osint.subjects.%s in the signed scope", [input.subject, osint_kinds[input.subject_kind]])
+}
+
+deny contains msg if {
+	osint_call
+	osint_bucket
+	not osint_bucket_service_ok
+	msg := sprintf("bucket %q is asked of the service its entry begins with, and of no other", [input.subject])
+}
+
+deny contains "a storage bucket is asked about only under authorization mode self_owned: Knight has no way yet to prove who holds a cloud account" if {
+	osint_call
+	osint_bucket
+	object.get(auth, "mode", "") != "self_owned"
 }
 
 deny contains msg if {

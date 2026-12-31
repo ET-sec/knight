@@ -6294,7 +6294,7 @@ def build_parser() -> argparse.ArgumentParser:
     orun.add_argument("--run-id", required=True, help="the run this lookup belongs to; a source that answers 403 or 429 stops for the rest of it")
     orun.add_argument("--source", required=True, help="catalog id of the source, such as crtsh, rdap or mail_posture")
     orun.add_argument("--service", help="the one outside service a program of another maker asks, such as subfinder's; knight osint services lists them, and Knight's own sources take none")
-    orun.add_argument("--kind", required=True, help="subject kind: domain, hostname, organization, asn, ip_range, code_org or cloud_account")
+    orun.add_argument("--kind", required=True, help="subject kind: domain, hostname, organization, asn, ip_range, code_org, cloud_account or bucket")
     orun.add_argument("--subject", required=True, help="the subject, as listed under osint.subjects in the scope")
     orun.set_defaults(func=_osint_run)
     oservices = osint_sub.add_parser("services", help="list the outside services a program may ask, who runs each, what it hears and what its terms say, with the hash the signed scope's osint.may_hear holds for it")
