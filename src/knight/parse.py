@@ -7163,6 +7163,23 @@ def param_finder_v1(data: bytes) -> list[dict[str, Any]]:
     return [{"record": "name" if one["name"] else "page", **origin, **one, **run} for one in (page, *found)]
 
 
+# --- kept_output_v1: a tool Knight has no reader for ---------------------------------------------------------------
+# The tool runs as any other does, and its output is sealed as it came. Knight takes nothing out of it: the record says how
+# large it is and whether it is text, so no word a target or the tool wrote is in it, and nothing downstream can mistake it
+# for a finding, an asset or a clean result. Its SHA-256 stands in the run record already (evidence_sha256).
+
+
+def kept_output_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record for a whole output, whatever it holds, an empty one too: its size in bytes, its count of lines, and whether it
+    is UTF-8 text with no NUL byte. Nothing is refused, since nothing is read."""
+    try:
+        text = b"\0" not in data and data.decode("utf-8") is not None
+    except UnicodeDecodeError:
+        text = False
+    return [{"bytes": len(data), "lines": data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0), "text": text}]
+
+
+
 def param_finder_check(records: list[dict[str, Any]], names: Collection[str]) -> None:
     """Refuse (ParseError) the finder's records when a name is not one of `names`, the word list its image is built from
     (tools.param_names). The run loop calls this after param_finder_v1, whose confined child sees the printed line alone.
@@ -8465,6 +8482,7 @@ PARSERS = {
     "ghidra_json_v1": ghidra_json_v1,
     "rea_evidence_v1": rea_evidence_v1,
     "rea_pieces_v1": rea_pieces_v1,
+    "kept_output_v1": kept_output_v1,
 }
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
 # `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, probes hold
@@ -8504,6 +8522,7 @@ PARSERS = {
 # binary's SHA-256 and the SHA-256 and length of REA's own answers, never text of either; run.ARTIFACT_FIELDS files it likewise.
 # re_pieces hold the line of the same driver on the files REA took out of a package: counts, closed words, and the SHA-256 and size of
 # each file handed back, never a name out of the package; run.ARTIFACT_FIELDS files it likewise, and artifacts.take reads it.
+# kept_output holds the size of an output Knight has no reader for, and whether it is text, and nothing out of it.
 RECORD_FIELD = {
     "nmap_xml_v1": "assets",
     "scrapling_crawl_v1": "pages",
@@ -8543,6 +8562,7 @@ RECORD_FIELD = {
     "ghidra_json_v1": "re_functions",
     "rea_evidence_v1": "re_overviews",
     "rea_pieces_v1": "re_pieces",
+    "kept_output_v1": "kept_output",
 }
 
 

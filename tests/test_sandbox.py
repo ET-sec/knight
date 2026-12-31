@@ -1716,6 +1716,7 @@ def _hostile():
         # A name a package gives a file, as REA's answer and as a file's own bytes, and as a reason the line cannot hold.
         "rea_pieces_v1": [doc for value in fields for doc in (reapieces.output("a" * 64, [b"held: " + value.encode()], json.dumps({"name": value}).encode() + b"\n"),
                                                               reapieces.refused("a" * 64, value))],
+        "kept_output_v1": [value.encode() for value in fields],
     }
 
 
@@ -1834,12 +1835,13 @@ def test_the_tool_parsers_confined_return_what_they_return_in_process(name, chil
     # and a parameter finder record a host, a name of a fixed ASCII set, closed words, statuses, lengths and counts; a re-identify
     # record closed words, true or false, counts, hex, capa rule ids of [a-z0-9_/-] and a hash, a Ghidra export's record
     # whole numbers, true or false, closed words, two hashes and import names of [A-Za-z0-9_], and a REA record closed words,
-    # whole numbers and hashes, the one on a package's files as well.
+    # whole numbers and hashes, the one on a package's files as well, and the
+    # record of an output with no reader two counts and true or false.
     assert beyond_ascii or name in ("garak_report_v1", "agent_scan_inspect_v1", "mcp_fuzz_v1", "mcp_call_v1", "agent_platform_v1",
                                     "callback_v1", "canary_plant_v1", "pyrit_attack_v1", "invoke_atomic_v1", "signin_v1",
                                     "confirm_v1", "api_map_v1", "swap_v1", "swaplist_v1", "seed_v1", "upgrade_v1", "smugglex_json_v1",
                                     "wcvs_json_v1", "stealth_crawl_v1", "workflow_v1", "workflow_variant_v1", "nuclei_jsonl_v1", "param_finder_v1",
-                                    "re_identify_v1", "ghidra_json_v1", "rea_evidence_v1", "rea_pieces_v1"), name
+                                    "re_identify_v1", "ghidra_json_v1", "rea_evidence_v1", "rea_pieces_v1", "kept_output_v1"), name
     # Every parse, the refused ones too, ran in a child of its own.
     assert len(children) == parses and [pid for pid in children if pid in (None, os.getpid())] == []
 

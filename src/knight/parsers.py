@@ -59,7 +59,7 @@ statuses, lengths and counts, and a parameter name of 1 to 40 characters of a fi
 list of its own: the parser holds the form, and the run loop holds each name to the list (parse.param_finder_check).
 stealth_crawl_v1's records hold no text a target wrote but a path of the origin in printable ASCII: a status, a title's
 digest and counts, beside the driver's own user agent held to a user agent's shape in printable ASCII, a digest, true
-and a closed word.
+and a closed word. kept_output_v1's record, of a tool Knight has no reader for, holds two counts and true or false.
 re_identify_v1's record holds no text of the binary it describes while Knight's own image prints it: closed words for
 the container, the format, the arch, the RELocation Read-Only (RELRO) word and capa's run, true or false, whole numbers, each section's
 name as the hex of its bytes alone, capa rule ids of the rules folder's shape and the digests of the file and its programs. A compromised image
@@ -1024,6 +1024,10 @@ FIELDS["param_finder_v1"] = {
     "unresolved": INT,
 }
 
+# The one record of an output Knight has no reader for (parse.kept_output_v1): its size, its count of lines and whether it is
+# text. No key holds a word of it.
+FIELDS["kept_output_v1"] = {"bytes": INT, "lines": INT, "text": BOOL}
+
 # One record for each page line of the disguised crawl (parse.stealth_crawl_v1): the path of the origin,
 # its status or null, whether it loaded in time, whether the driver gave up its tab, the title's
 # SHA-256 or null, the requests it made and how many of those
@@ -1449,6 +1453,8 @@ _FAMILIES = {
     "ghidra_json_v1": "ghidra",
     "rea_evidence_v1": "rea",
     "rea_pieces_v1": "rea_pieces",
+    # It keeps no text, so the hostile texts of the port scan's family, each a whole output, show that.
+    "kept_output_v1": "banners",
 }
 
 # The OSINT parsers, after the tool ones. Each returns facts of several kinds where a tool parser returns records of

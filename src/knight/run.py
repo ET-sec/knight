@@ -840,7 +840,7 @@ UNASKED_FUZZ_REASON = ("the fuzz report holds a record or a check the profile th
 ROUTED_FIELDS = ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms",
                  "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints",
                  "exchanges", "web_checks", "disguised_pages", "workflows", "workflow_variants", "nuclei_matches",
-                 "re_identities", "re_functions", "re_overviews", "re_pieces")
+                 "re_identities", "re_functions", "re_overviews", "re_pieces", "kept_output")
 # disguised_pages hold the disguised crawl's pages (parse.stealth_crawl_v1), routed since its run arm came,
 # which runs the call behind its recording relay; its records name no address, and stealth_check holds them to the
 # pages the operator typed, in order.
@@ -850,7 +850,7 @@ REFUSED_FIELDS = ("frames",)
 # tests/test_run.py test_every_routed_field_has_a_branch_of_its_own runs every field here as well as ROUTED_FIELDS.
 _BRANCHED = ("pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms", "canary_documents",
              "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints", "exchanges", "web_checks",
-             "disguised_pages", "workflows", "workflow_variants", "nuclei_matches", "assets")
+             "disguised_pages", "workflows", "workflow_variants", "nuclei_matches", "kept_output", "assets")
 # A frame violation: the reader's message can quote a member name or bytes the tool wrote, so the chain keeps only the
 # reader's reason code (frames.REASONS, or the harness's own `status`).
 OUTPUT_MANIFEST = "output_manifest"
@@ -1140,6 +1140,8 @@ class Result:
     # What nmap's scripts said (parse.nmap_script), one row a result, filed beside `assets` by the same call: None when no
     # script said anything. The rows hold the target's text, so no planner and no finding reads them.
     script_results: list[dict[str, Any]] | None = None
+    # The size of the output of a tool Knight has no reader for (parse.kept_output_v1), and nothing out of it.
+    kept_output: list[dict[str, Any]] | None = None
     # A failure whose full text quotes the tool's output: that text, kept only in the sealed run record, and its code
     # (FOREIGN_ADDRESSES and the rest), which the chain entry carries beside the fixed reason in `reasons`.
     detail: list[str] | None = None
@@ -1809,6 +1811,7 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         **({"re_pieces": result.re_pieces} if result.re_pieces is not None else {}),
         # Only an nmap scan whose scripts said something adds what they said, likewise.
         **({"script_results": result.script_results} if result.script_results is not None else {}),
+        **({"kept_output": result.kept_output} if result.kept_output is not None else {}),
         # Only a failure whose full text quotes the tool's output keeps that text, here and never in the chain.
         **({"detail": result.detail} if result.detail else {}),
         # The daemon the call asked before its claim, or None for a call refused before that.
@@ -9013,8 +9016,8 @@ def _execute(
                 result.re_functions = named
             elif entry.record_field == "re_overviews" and not foreign:
                 result.re_overviews = named
-            elif entry.record_field == "re_pieces" and not foreign:
-                result.re_pieces = named
+            elif entry.record_field in ("re_pieces", "kept_output") and not foreign:  # neither names an address: a kept output is two counts and a yes or no
+                result.re_pieces, result.kept_output = (named, None) if entry.record_field == "re_pieces" else (None, named)
             elif entry.record_field == "exchanges":
                 _file_exchanges(result, extra, records, named, values, call, address)
             elif foreign:

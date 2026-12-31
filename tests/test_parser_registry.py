@@ -59,6 +59,7 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
         "ghidra_json_v1": "re_functions",
         "rea_evidence_v1": "re_overviews",
         "rea_pieces_v1": "re_pieces",
+        "kept_output_v1": "kept_output",
     }
     entries = parsers.REGISTRY.items()
     assert all(e.kind in ("tool", "osint", "sensor") and e.name == n for n, e in entries)
@@ -479,6 +480,7 @@ OUTPUTS = {
     # Built by hand as signin.py --upgrade prints them: three rounds whole, three 101s with their
     # accept checked and a 403 with no accept flag in each, and one refused before any connection, which sets the error
     # alone.
+    "kept_output_v1": [b"", b"[+] 192.0.2.17 admin:admin\n", b"\x7fELF\x00\xff"],
     "nuclei_jsonl_v1": [*(p.read_bytes() for p in sorted((FIXTURES / "nuclei").glob("*.jsonl"))),
                         # The summary, the one record with no template, which no recorded output holds yet.
                         b'{"knight-summary":{"grafana-detect":{"404":2},"knight-agent-ollama":null}}\n{"knight-requests":{"asked":14,"unanswered":0}}\n'],
@@ -613,6 +615,7 @@ def test_parse_record_field_still_reads_the_same_table():
         "ghidra_json_v1": "re_functions",
         "rea_evidence_v1": "re_overviews",
         "rea_pieces_v1": "re_pieces",
+        "kept_output_v1": "kept_output",
     }
 
 
@@ -745,6 +748,7 @@ FAMILIES = {
     "ghidra_json_v1": "ghidra",
     "rea_evidence_v1": "rea",
     "rea_pieces_v1": "rea_pieces",
+    "kept_output_v1": "banners",
 }
 
 
