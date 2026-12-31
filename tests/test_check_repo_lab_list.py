@@ -490,8 +490,10 @@ def test_the_three_modules_that_left_lab_run_in_lab_4_and_the_loop_in_lab_7():
     for module, job in (("m5_agents", "lab-4"), ("crash_points", "lab-4"), ("zap_api", "lab-4"), ("loop_all_1", "lab-7")):
         holding = [n for n in _lab_jobs(doc) if f"tests/live/test_{module}_live.py" in _lab_modules(doc, n)]
         assert holding == [job], (module, holding)
-    kept = {"tests/injection/test_m2_exit.py", "tests/live/test_witness_live.py", "tests/live/test_ipv6_live.py", "tests/live/test_joust_live.py"}
+    kept = {"tests/injection/test_m2_exit.py", "tests/live/test_ipv6_live.py", "tests/live/test_joust_live.py"}
     assert kept <= set(_lab_modules(doc, "lab"))
+    # The witness's live tests left lab when its clock stopped it twice in run 53044221926. Failed before: they ran in lab.
+    assert [n for n in _lab_jobs(doc) if "tests/live/test_witness_live.py" in _lab_modules(doc, n)] == ["lab-5"]
 
 
 def test_the_three_modules_of_the_sixth_job_run_there_alone():
@@ -503,6 +505,8 @@ def test_the_three_modules_of_the_sixth_job_run_there_alone():
     assert not [(n, m) for n in _lab_jobs(doc) if n != "lab-6" for m in three & set(_lab_modules(doc, n))]
     for module, job in (("smuggle_cache", "lab-7"), ("smuggle_cache_https", "lab-5")):
         assert [n for n in _lab_jobs(doc) if f"tests/live/test_{module}_live.py" in _lab_modules(doc, n)] == [job], module
+    # The M3 exit test left lab-6 when its clock stopped it twice in run 53044221926. Failed before: it ran in lab-6.
+    assert [n for n in _lab_jobs(doc) if "tests/test_m3_exit.py" in _lab_modules(doc, n)] == ["lab-7"]
 
 
 # The one live module that runs knight tools install for itself (tests/test_livelab.py INSTALLS_ITSELF).
@@ -964,11 +968,11 @@ def lab_minutes(tmp_path, tests_template):
     return check
 
 
-# By this table four lab jobs stand over the warning line and every one under the stop line, the fullest of them lab-2 at 2383 s: two
-# files left lab-7 and lab-6 for fuller jobs, and four installs are measured. The jobs are full. When a lab job is added, this list goes
+# By this table four lab jobs stand over the warning line and every one under the stop line, the fullest of them lab-2 at 2383 s: the
+# clock stopped lab and lab-6 twice in run 53044221926, so one file left each of them, for lab-5 and lab-7. The jobs are full. When a lab job is added, this list goes
 # back to none. Any other warning, or another total, fails here.
 REAL_LAB_WARNINGS = [f"scripts/lab-minutes.toml: the {job} job's recorded minutes total {total} s, over the 2160 s warning line"
-                     for job, total in (("lab", 2189), ("lab-2", 2383), ("lab-3", 2273), ("lab-6", 2292))]
+                     for job, total in (("lab-2", 2383), ("lab-3", 2273), ("lab-5", 2330), ("lab-7", 2286))]
 
 
 def test_the_real_lab_minutes_pass(lab_minutes):

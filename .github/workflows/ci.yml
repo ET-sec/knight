@@ -1010,7 +1010,6 @@ jobs:
           tests/test_graph.py
           tests/test_m1_exit.py
           tests/injection/test_m2_exit.py
-          tests/live/test_witness_live.py
           tests/live/test_ipv6_live.py
           tests/live/test_joust_live.py
           tests/live/test_image_look_live.py
@@ -1971,7 +1970,7 @@ jobs:
       # Two modules moved here unchanged, so each lab job records under the
       # 2160 s warning line in scripts/lab-minutes.toml: the browser egress live tests from lab-4,
       # and the staging lab's live test of smugglex and the Web Cache Vulnerability Scanner from lab-3,
-      # which went on to lab-6. The callback server's live tests came from lab-3 when lab-6 did.
+      # which went on to lab-6. The callback server's live tests came from lab-3 when lab-6 did, and the witness's from lab.
       # The recording relay's live tests join them, beside the browser's own, and so
       # do the signed-in workflow browser's, whose frames hold a seeded account, so the step prints short
       # tracebacks (scripts/check_repo.py SHORT_TRACEBACK_MODULES).
@@ -1992,6 +1991,7 @@ jobs:
           tests/live/test_seed_live.py
           tests/live/test_smuggle_cache_https_live.py
           tests/live/test_ffuf_live.py
+          tests/live/test_witness_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -2193,8 +2193,8 @@ jobs:
           sudo grep "listening on" "$dir/tcpdump.log"
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
       # The live modules this job took: the guard's live counts from lab-2 and ZAP's callback scan from lab-4; and the static API
-      # map's own. The staging lab's live test of smugglex and the Web Cache Vulnerability Scanner went on to lab-7. The M3 exit test
-      # came from lab, and the planner's from lab-2, when the install of all tools grew to some 950 s. nuclei's whole list came from lab-7, and
+      # map's own. The staging lab's live test of smugglex and the Web Cache Vulnerability Scanner went on to lab-7, and so did the M3
+      # exit test, which came from lab. The planner's came from lab-2, when the install of all tools grew to some 950 s. nuclei's whole list came from lab-7, and
       # ZAP's look at a site without holes went to lab-2.
       - name: Live tests against the bundled lab, the callback scan, guard count and static API map tests
         env:
@@ -2209,7 +2209,6 @@ jobs:
           tests/live/test_zap_oast_live.py
           tests/live/test_api_map_live.py
           tests/live/test_m6_exit.py
-          tests/test_m3_exit.py
           tests/test_plan.py
           tests/live/test_broker_live.py
           tests/live/test_nuclei_live.py
@@ -2261,7 +2260,7 @@ jobs:
 
   # The seventh lab job, a copy of lab-6 but for its live step's name and module list and its capture artifact's name, as
   # check_lab_list holds it. The staging lab's live tests of smugglex and the Web Cache Vulnerability Scanner came from
-  # lab-6, so that job and this one have room for the live tests that land next.
+  # lab-6. No lab job has room for the live tests that land next.
   lab-7:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -2412,9 +2411,9 @@ jobs:
           for _ in $(seq 1 50); do sudo grep -q "listening on" "$dir/tcpdump.log" && break; sleep 0.2; done
           sudo grep "listening on" "$dir/tcpdump.log"
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
-      # The live modules this job took: the staging lab's live test of smugglex and the Web Cache Vulnerability Scanner, from lab-6, and
-      # the loop's own.
-      - name: Live tests against the bundled lab, the staging smuggle and cache tests
+      # The live modules this job took: the staging lab's live test of smugglex and the Web Cache Vulnerability Scanner and the M3
+      # exit test, from lab-6, and the loop's own.
+      - name: Live tests against the bundled lab, the staging smuggle and cache tests and the M3 exit test
         env:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
@@ -2424,6 +2423,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: >-
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/live/test_smuggle_cache_live.py
+          tests/test_m3_exit.py
           tests/live/test_loop_all_1_live.py
           --durations=15
           -o faulthandler_timeout=900

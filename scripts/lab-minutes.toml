@@ -19,7 +19,7 @@
 # from lab-5 then went to lab-6, the last of them on to lab-7, and the callback server's live tests from lab-3 to lab-5. The one row
 # that is part projection says so above it, in lab-3.
 #
-# install_seconds in lab is the whole install, which that job alone makes: 950.5 s, the average of the four jobs of run
+# install_seconds in lab is the whole install, which that job alone makes. It was 950.5 s, the average of the four jobs of run
 # 52957848874 whose first live set-up pytest printed: 909.54, 980.95, 877.81 and 1033.04 s. The two other jobs of that run, lab and lab-4, were stopped by
 # their live step's clock with every test before it green; their installs took some 1230 and 1040 s, worked out from the log's times. It was 630.32 s
 # before the tools of the identity, infrastructure, emulation, capture and cluster lanes joined.
@@ -32,7 +32,11 @@
 # The installs of lab-2, lab-3, lab-4, lab-5 and lab-7 are of the first runs in which each job built its own images (52988178429, and 52985322569
 # for lab-7), with some 30 s for a tool that came to the job since; so are lab-4's modules, the audit's and the two scanners'.
 # Four installs are measured since: lab-2's, lab-3's and lab-7's in run 53012949201, S3Scanner's and dnsx's builds in the first two, and
-# lab-6's in run 53019647002. In lab 60 s are those two builds, a projection by the measure above.
+# lab-6's in run 53019647002.
+#
+# lab's install and lab-6's are averages of four on 2026-12-31. lab's: 820 s in run 52985322569, 1320 in 53011171344, and some 1413 and 1406 in
+# the two tries of 53044221926, whose clock stopped the job, so these two are worked out from the log's times; they alone hold S3Scanner's and
+# dnsx's builds. lab-6's: 554 s in 53011171344, 654 in 53019647002, and some 860 and 812 in those two tries, worked out the same way.
 #
 # The live step has a stop of its own, 2520 s after it starts, before the job's 45 minutes. On this run lab's used 2483 s.
 [source]
@@ -42,15 +46,13 @@ note = "the pull request run at fef6068d: lab 2576 s (live step 2483 s), lab-2 1
 
 [lab]
 setup_seconds = 93
-install_seconds = 1130.0
+install_seconds = 1240.0
 
 [lab.modules]
 "tests/test_lab.py" = 145.115
 "tests/test_graph.py" = 20.873
 "tests/test_m1_exit.py" = 43.212
 "tests/injection/test_m2_exit.py" = 299.263
-# Read from the log of the later run, which printed no table for this job.
-"tests/live/test_witness_live.py" = 214.0
 "tests/live/test_ipv6_live.py" = 72.128
 "tests/live/test_joust_live.py" = 106.0
 "tests/live/test_tools_install_live.py" = 25.613
@@ -136,20 +138,20 @@ install_seconds = 190
 "tests/live/test_seed_live.py" = 16.698
 "tests/live/test_smuggle_cache_https_live.py" = 653.9
 "tests/live/test_ffuf_live.py" = 105.4
+# The average of four runs in lab on 2026-12-31: 180 s in 52985322569, 219 in 53011171344, 291 and 228 in the two tries of 53044221926.
+"tests/live/test_witness_live.py" = 229.5
 
 # The sixth lab job. Its set-up is a projection, the largest of lab-2 to lab-5 (lab alone runs the
 # gVisor tests and the quickstart steps).
 [lab-6]
 setup_seconds = 65
-install_seconds = 653.8
+install_seconds = 720.0
 
 [lab-6.modules]
 "tests/live/test_guard_counts_live.py" = 106.449
 "tests/live/test_zap_oast_live.py" = 249.182
 "tests/live/test_api_map_live.py" = 18.836
 "tests/live/test_m6_exit.py" = 166.407
-# Read from the log of the later run, in lab.
-"tests/test_m3_exit.py" = 318.0
 "tests/test_plan.py" = 186.712
 "tests/live/test_broker_live.py" = 26.355
 # Two runs of nuclei's whole list and one lab up, measured in lab-7 (run 53012949201).
@@ -165,6 +167,8 @@ install_seconds = 487.7
 # The loop meets nuclei's whole list ten times, once in the scan and again in the fresh calls that judge its matches: 848 s at 200
 # requests a second in run 52999681370, and 981.3 s at 300 on a slower machine in run 53012949201.
 "tests/live/test_loop_all_1_live.py" = 981.3
+# The average of four runs in lab-6 on 2026-12-31: 251 s in 53011171344, 266 in 53019647002, 344 and 319 in the two tries of 53044221926.
+"tests/test_m3_exit.py" = 295.0
 
 # The tools each live test file starts (tests/labimages.py): a job builds the ones its own files name and no other, and
 # scripts/check_repo.py check_lab_images holds the table to the job lists, to what the tests name in their code and to

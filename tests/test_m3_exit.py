@@ -164,9 +164,11 @@ def flushed(pcap: Path, address: str) -> list[witness.Packet]:
     _docker("run", "--rm", "--network", lab.NETWORK, "--cap-drop", "ALL", "--user", "65534:65534", "--read-only", "--entrypoint", "nmap",
             images.ensure("nmap", daemon=daemons.lanes()), "-n", "-Pn", "-sT", "-p", str(port), "--max-retries", "0", "--host-timeout", "8s",
             address, timeout=90)
-    deadline = time.monotonic() + FLUSH_SECONDS
+    # The wait runs from the end of the first read: a capture of a million packets takes as long to read once as the whole wait.
+    deadline = None
     while True:
         capture = witness.read_capture(pcap.read_bytes(), live=True)
+        deadline = deadline or time.monotonic() + FLUSH_SECONDS
         assert capture.malformed == [], f"the capture holds records the reader cannot read: {capture.malformed[:5]}"
         sentinel = [p.ns for p in capture.packets if p.dst == address and p.dport == port and p.ns >= sent_ns]
         if sentinel:

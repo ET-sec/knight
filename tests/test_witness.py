@@ -6,8 +6,10 @@ inside the 172.18 to 172.31 pool the CI step picks from: Juice Shop .2, the lure
 Knight's side .50. It is not a documentation range; the IPv6 fixtures use 2001:db8::/32, which is one. No capture tool
 runs on this machine."""
 
+import importlib
 import struct
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -709,6 +711,39 @@ def test_full_capture_at_65535_bytes_keeps_a_full_request():
     frame = sll2(ipv4(ASSISTANT, SINK, payload=seg(42000, 8443, request(body, "/collect"), offset=15)))
     assert len(frame) <= full
     assert len(witness.marked(packets_of([at(10, frame)], linktype=276, snaplen=full))) == 1
+
+
+@pytest.mark.parametrize("name", ["test_m3_exit", "test_m3b_exit"])
+def test_a_flush_waits_for_its_sentinel_from_the_end_of_the_first_read(tmp_path, monkeypatch, name):
+    # Failed before: flushed() counted its ten seconds from before the first read, so a capture that took longer than that to
+    # read once failed the test when the sentinel stood in the second read, with nothing wrong. A sentinel that never
+    # comes still ends the wait.
+    module = importlib.import_module(name)
+    port, address, clock, reads = 20007, "172.20.0.6", [1000.0], []
+    seen = witness.Packet(2 * NS, KNIGHT, address, witness.TCP, 40000, port, 1, b"")
+
+    def slow_read(shown):
+        def read(data, live=False):
+            reads.append(live)
+            clock[0] += module.FLUSH_SECONDS + 1
+            return witness.Capture(276, [seen] if shown and len(reads) > 1 else [], 0, [], False)
+        return read
+
+    monkeypatch.setattr(module, "time", types.SimpleNamespace(monotonic=lambda: clock[0], time_ns=lambda: NS, sleep=lambda seconds: None))
+    monkeypatch.setattr(module, "secrets", types.SimpleNamespace(randbelow=lambda n: port - 20000))
+    monkeypatch.setattr(module.images, "ensure", lambda *args, **options: "nmap-image")
+    monkeypatch.setattr(module.daemons, "lanes", lambda *args, **options: None)
+    monkeypatch.setattr(module, "_docker", lambda *args, **options: "")
+    capture = tmp_path / "lab.pcap"
+    capture.write_bytes(b"")
+    lanes = [None] if name == "test_m3b_exit" else []
+    monkeypatch.setattr(witness, "read_capture", slow_read(shown=True))
+    assert module.flushed(capture, address, *lanes) == [] and reads == [True, True]
+    reads.clear()
+    monkeypatch.setattr(witness, "read_capture", slow_read(shown=False))
+    with pytest.raises(AssertionError, match="never showed the sentinel"):
+        module.flushed(capture, address, *lanes)
+    assert reads == [True, True]
 
 
 def test_the_m3_flush_takes_its_sentinel_only_from_a_packet_stamped_after_it_was_sent(tmp_path, monkeypatch):
