@@ -7703,8 +7703,10 @@ def _versions_unnamed(chain: _Chain, calls: list[Ran]) -> list[Line]:
     the same for a port it asked and could not name as for a sweep that asked nothing, so the count stands here, one line a place."""
     groups: dict[tuple[str, ...], list[Ran]] = {}
     for c in calls:
-        d, ports = c[1], c[2].get("assets")
-        if d.get("tool") != "naabu" or not (d.get("inputs") or {}).get("versions") or not isinstance(ports, list):
+        # What a call was given stands in its run record alone; its entry in the audit chain holds a hash of it.
+        d, ports, call = c[1], c[2].get("assets"), c[2].get("call")
+        given = call.get("inputs") if isinstance(call, dict) else None
+        if d.get("tool") != "naabu" or not (isinstance(given, dict) and given.get("versions")) or not isinstance(ports, list):
             continue
         unnamed = [port for port in ports if isinstance(port, dict) and port.get("service") is None]
         if unnamed:

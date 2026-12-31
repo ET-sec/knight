@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = "juice-shop.lab.test"
 # A change to the estimate's shape or figures, or to the lab plan, changes this value; update it on purpose.
 # The file hashes are left out, so editing the catalog for another tool does not move it.
-PINNED_LAB_FIGURES = "21c276fb65359d8ec6a68f14c0e4f235b96653334dc2b588c27df65a5d80f3ac"
+PINNED_LAB_FIGURES = "62e34a809fe2077be044de3cadf3c827b7c972d49ba72ac14f63fdebadf6c6af"
 
 
 def plan_file(tmp_path, keys, capsys, **changes):
