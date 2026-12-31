@@ -212,14 +212,13 @@ def test_a_stealth_call_runs_behind_its_relay_with_a_marker_of_its_own_and_files
     assert again.relay_spec.markers != spec.markers
 
 
-def test_with_the_road_open_the_disguised_crawl_still_runs_in_the_lab(home, verified, monkeypatch):
-    """The crawl's wall is for a target off the lab alone. With the road opened by hand it still runs
-    in the bundled lab, behind its relay, and no word of the wall is among its reasons."""
-    monkeypatch.setattr(run, "NET_OFF_LAB_SHOWN", True, raising=False)
+def test_the_disguised_crawl_runs_in_the_lab_with_no_word_of_the_road_off_it(home, verified, monkeypatch):
+    """The road off the lab is no business of a call in it: the crawl runs behind its relay, and no reason of Knight's own for keeping a
+    call in the lab is among its reasons."""
     behind(monkeypatch)
     result = run.execute(dict(CRAWL), verified[0], verified[2], allow_rootful=True)
     assert result.status == "done", result.reasons
-    assert run.NET_OFF_LAB_OLD_BROWSER not in result.reasons
+    assert not run.NET_OFF_LAB_OWN & set(result.reasons)
 
 
 def test_records_of_pages_the_operator_did_not_type_are_refused(home, verified, monkeypatch):

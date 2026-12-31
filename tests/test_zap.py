@@ -337,9 +337,12 @@ FAMILIES = {
     "xss": ("40012", "40014", "40016", "40017"),
     "code": ("40009", "90017", "90019", "90020", "90025", "90035", "90037"),
     "query": ("40033", "90021"),
-    "known-holes": ("10048", "20018", "40045", "40048"),
+    "known-holes": ("10048", "20015", "20018", "40045", "40048"),
     "requests": ("10058", "20014", "20019", "40003", "40008", "40038", "90024", "90034"),
     "sql-time": ("40019", "40020", "40021", "40022", "40027", "90039"),
+    "crash": ("30001", "30002", "30003", "40044"),
+    "remote-file": ("7",),
+    "methods": ("90028",),
 }
 AS_ZAP = ["--threshold", "DEFAULT", "--strength", "DEFAULT"]
 ACTIVE_INPUTS = {"scheme": "https", "port": 3000, "spider_minutes": 1, "max_depth": 3, "scan_minutes": 4, "policy": "lab-1"}
@@ -1202,14 +1205,12 @@ def test_the_active_wrapper_scopes_zap_to_one_origin_and_enables_only_the_named_
 # --- the families of attack rules -----------------------------------------------------------------
 
 # The rules of the image's beta add-on that a policy names, written here apart from active.py's list.
-BETA_RULES = {"41", "42", "43", "10051", "10095", "20012", "20014", "20016", "40025", "40033", "40038", "40040", "40046", "90025", "90027", "90039"}
-# The rules of the image's two add-ons that no policy may name, each with what it would do.
+BETA_RULES = {"41", "42", "43", "10051", "10095", "20012", "20014", "20016", "30003", "40025", "40033", "40038", "40040", "40046", "90025", "90027", "90028", "90039"}
+# The rules of the image's two add-ons that no policy names, each with the piece it lacks.
 NO_POLICY = {
-    "30001": "a hit is a crash", "30002": "a hit is a crash", "30003": "a hit is a crash", "40044": "a hit is a server out of memory",
-    "7": "the target would fetch a third party's page", "90028": "it opens a way through the target to a third party",
     "40043": "its callback is a name lookup, which the listener does not take", "40047": "its callback is a name lookup, which the listener does not take",
     "40031": "it needs a callback policy of its own", "90023": "it needs a callback policy of its own", "90036": "it needs a callback policy of its own",
-    "10107": "it opens a listener", "20015": "it opens a socket outside ZAP's rate rule", "10047": "it needs a second port", "10106": "it needs a second port",
+    "10107": "it opens a listener", "10047": "it needs a second port", "10106": "it needs a second port",
     "40013": "it needs a sign-in", "40023": "it needs a sign-in",
 }
 
@@ -1218,12 +1219,13 @@ def test_each_family_holds_its_rules_and_no_rule_is_in_two():
     w = load_active()
     assert {name: rules for name, rules in w.POLICIES.items() if not name.startswith("lab-")} == FAMILIES
     every = [rule for rules in w.POLICIES.values() for rule in rules]
-    assert len(every) == len(set(every)) == 54
+    assert len(every) == len(set(every)) == 61
     # The pages say how many of them a person can start: all but the callback call's one, whose listener knight lab up --net does not start.
     startable = [rule for name, rules in w.POLICIES.items() if name != "lab-oast-1" for rule in rules]
     said = f"A person can start {len(startable)} of the {len(every)} today: 40046 needs"
     assert all(said in (ROOT / "docs" / page).read_text(encoding="utf-8") for page in ("tools/web.md", "engineering/known-gaps.md"))
-    assert not set(every) & set(NO_POLICY)
+    # Every rule the image loads is in a policy, or lacks a piece the table above names.
+    assert set(every) | set(NO_POLICY) == {*SEVENTY, "40018"} and not set(every) & set(NO_POLICY)
 
 
 class KeepingZap(FakeZap):
@@ -1259,7 +1261,7 @@ class KeepingZap(FakeZap):
         return super().answer(component, name, params)
 
 
-@pytest.mark.parametrize(("policy", "asked"), [("look-paths", 3 * (12 + 2)), ("known-holes", 3 * (4 + 1)), ("xss", 3 * 4), ("lab-1", 3)])
+@pytest.mark.parametrize(("policy", "asked"), [("look-paths", 3 * (12 + 2)), ("known-holes", 3 * (5 + 1)), ("xss", 3 * 4), ("lab-1", 3)])
 def test_a_policy_whose_root_page_is_scanned_first_has_its_requests_counted_over_both_scans(policy, asked):
     """Each scan is asked for its own policy's rules: the root page's scan holds fewer, and a count that wanted them all there would
     say of every such call that nobody knows how much of it was answered."""
@@ -1493,7 +1495,7 @@ def test_the_threshold_and_the_strength_a_call_names_reach_every_rule_and_are_re
 def test_an_api_scan_runs_only_the_families_that_test_a_value():
     w = load_active()
     prof = profile.load("web", "zap", catalog_profile="api")
-    assert tuple(prof.data["inputs"]["policy"]["values"]) == w.API_POLICIES == ("lab-1", "files", "xss", "code", "query", "requests", "sql-time")
+    assert tuple(prof.data["inputs"]["policy"]["values"]) == w.API_POLICIES == ("lab-1", "files", "xss", "code", "query", "requests", "sql-time", "crash", "remote-file")
     assert prof.data["inputs"]["policy"]["default"] == "lab-1"
     for policy in w.POLICIES:
         a = api_args(w, b"{}", policy=policy)
@@ -2434,7 +2436,7 @@ SEVENTY = tuple("""
     40009 40012 40013 40014 40016 40017 40019 40020 40021 40022 40023 40025 40027 40028 40029 40031 40032 40033 40034 40035 40038 40040 40042
     40043 40044 40045 40046 40047 40048 90017 90019 90020 90021 90023 90024 90025 90027 90028 90034 90035 90036 90037 90039
 """.split())
-BETA_LOADED = {"10107", "30003", "40013", "40023", "40031", "40047", "90028"}  # the add-on's rules no policy names, beside BETA_RULES
+BETA_LOADED = {"10107", "40013", "40023", "40031", "40047"}  # the add-on's rules no policy names, beside BETA_RULES
 
 
 def loaded(ids, enabled="false"):
@@ -2486,10 +2488,10 @@ def test_the_beta_rules_a_policy_names_are_the_ones_named_on_purpose(monkeypatch
     assert w.ACTIVE_BETA_RULES == BETA_RULES and w.ACTIVE_BETA_RULES <= named
     every = [(rule, "beta" if rule in BETA_RULES else "release") for rule in sorted(named)]
     w.beta_rules_held_to_one(scanners(every))
-    # The insecure method rule of the same add-on contacts a third party through the target, so no policy may name it.
-    monkeypatch.setattr(w, "POLICIES", {**w.POLICIES, "more": ("90028",)})
-    with pytest.raises(w.ScanError, match=re.escape("a policy names beta rule(s) 90028, which ACTIVE_BETA_RULES does not admit")):
-        w.beta_rules_held_to_one(scanners([*every, ("90028", "beta")]))
+    # The user name rule of the same add-on needs a sign-in, so no policy names it, and one that did would fail the build.
+    monkeypatch.setattr(w, "POLICIES", {**w.POLICIES, "more": ("40023",)})
+    with pytest.raises(w.ScanError, match=re.escape("a policy names beta rule(s) 40023, which ACTIVE_BETA_RULES does not admit")):
+        w.beta_rules_held_to_one(scanners([*every, ("40023", "beta")]))
 
 
 def test_the_beta_rule_add_on_is_held_to_the_named_rules_by_the_load_check(monkeypatch):
@@ -5249,6 +5251,30 @@ def test_values_examples_hold_each_example_to_the_form_of_its_schemas_type(kind,
     assert [r.url for r in requests] == [f"{API_ORIGIN}/api/items?q={sent}"]
 
 
+@pytest.mark.parametrize("kind", ["uint32", "Integer", "int64", "id", "String", "null"])
+@pytest.mark.parametrize("example", [2130706433, "2130706433", "0", "017700000001", 16777216])
+def test_digits_under_a_type_the_reader_does_not_know_are_held_to_the_rule_for_numbers(kind, example):
+    # A definition may name any type. Digits alone were held to the number rule for `string` and the known number types only, so
+    # 2130706433, which a resolver reads as 127.0.0.1, was sent for any other type. Failed before: each went out as it was written, in
+    # the path, in the query and in a body.
+    w = load_active()
+    schema = {"type": kind, "example": example}
+    params = [{"name": "q", "in": "query", "schema": schema}, {"name": "id", "in": "path", "schema": schema}]
+    body = {"content": {"application/json": {"schema": {"type": "object", "properties": {"at": schema}}}}}
+    requests, counts = api_read(w, openapi_doc({"/items/{id}": {"post": {"parameters": params, "requestBody": body}}}), methods="write", values="examples")
+    assert [(r.url, r.body) for r in requests] == [(f"{API_ORIGIN}/api/items/knight?q=knight", '{"at":"knight"}')]
+    assert counts["examples_used"] == 0 and counts["examples_refused"] == 3
+
+
+@pytest.mark.parametrize("kind", ["uint32", "id"])
+def test_a_plain_number_or_word_under_a_type_the_reader_does_not_know_is_still_sent(kind):
+    # Guards the other side, green before too: an id no resolver reads as an address, and a short word.
+    w = load_active()
+    params = [{"name": "a", "in": "query", "schema": {"type": kind, "example": 12345}}, {"name": "b", "in": "query", "schema": {"type": kind, "example": "pear"}}]
+    requests, _ = api_read(w, openapi_doc({"/items": {"get": {"parameters": params}}}), values="examples")
+    assert [r.url for r in requests] == [f"{API_ORIGIN}/api/items?a=12345&b=pear"]
+
+
 def test_values_examples_counts_each_example_used_and_passes_over_one_that_is_not_text():
     # Two examples used in one read count two, and a candidate that is not text is passed over
     # without being counted refused. Failed on the mutants: = 1 for += 1, break for continue.
@@ -6671,7 +6697,7 @@ def bare_scan(w, policy, statuses, ran=3):
     return w.scan(aargs(w, policy=policy), zap)["requests"]
 
 
-@pytest.mark.parametrize("policy", ["look-paths", "look-replies", "known-holes", "requests"])
+@pytest.mark.parametrize("policy", ["look-paths", "look-replies", "known-holes", "requests", "methods"])
 def test_a_filter_that_refuses_every_attack_that_carries_no_value_is_named(policy):
     # A rule that looks for a file a site forgot asks for its address alone. Its refusals were left out as ZAP's own analyser's
     # are, so a site whose filter stopped every one read as answered in full.
@@ -6684,7 +6710,7 @@ def test_a_filter_that_refuses_every_attack_that_carries_no_value_is_named(polic
     assert bare_scan(w, policy, ["HTTP/1.1 404 Not Found"] * asked) == {"asked": asked, "unanswered": 0}
 
 
-@pytest.mark.parametrize("policy", ["look-paths", "look-replies", "known-holes", "requests"])
+@pytest.mark.parametrize("policy", ["look-paths", "look-replies", "known-holes", "requests", "methods"])
 def test_a_site_that_answered_one_attack_is_never_called_blocked(policy):
     # ZAP lists a few test requests of its own as the scan's. Refused as well, they stood in the place of the one attack the site
     # answered, such as a hidden file it gave away, and the scan read as refused throughout.
@@ -6696,7 +6722,7 @@ def test_a_site_that_answered_one_attack_is_never_called_blocked(policy):
     assert bare_scan(w, policy, [REFUSED] * (asked + 3)) == {"asked": asked, "unanswered": 0, "refused": {"403": asked}, "blocked": True}
 
 
-@pytest.mark.parametrize("policy", ["lab-1", "xss", "look-paths", "look-replies", "known-holes", "requests"])
+@pytest.mark.parametrize("policy", ["lab-1", "xss", "look-paths", "look-replies", "known-holes", "requests", "methods"])
 def test_a_gateway_that_let_one_attack_through_is_never_said_to_have_stopped_them_all(policy):
     # The same with a gateway's replies: the ones to ZAP's own test requests stood in the place of the attack the site answered, so
     # every attack read as unanswered.
@@ -6717,7 +6743,7 @@ def test_a_gateway_that_let_one_attack_through_is_never_said_to_have_stopped_the
     assert said(*[stopped] * asked, DOWN, DOWN) == {"asked": asked, "unanswered": asked, "refused": {"503": asked}, "blocked": True}
 
 
-@pytest.mark.parametrize("policy", ["lab-1", "xss", "code", "query", "files", "sql-time"])
+@pytest.mark.parametrize("policy", ["lab-1", "xss", "code", "query", "files", "sql-time", "crash", "remote-file"])
 def test_a_refusal_of_zaps_own_analyser_is_still_none_of_the_rules(policy):
     # Every rule of these sends its attack in a value, so a request with none is the analyser's.
     assert bare_scan(load_active(), policy, [REFUSED] * 2 + [OK] * 9) == {"asked": 3 * len(FAMILIES.get(policy, ("40018",))), "unanswered": 0}

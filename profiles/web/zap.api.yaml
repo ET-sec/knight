@@ -52,7 +52,7 @@ inputs:
   values: {type: enum, values: [fixed, examples], default: fixed}
   # The family of ZAP's rules the call runs (containers/zap-active/active.py POLICIES): those that test a value, so each request keeps the
   # method the methods word allows.
-  policy: {type: enum, values: [lab-1, files, xss, code, query, requests, sql-time], default: lab-1}
+  policy: {type: enum, values: [lab-1, files, xss, code, query, requests, sql-time, crash, remote-file], default: lab-1}
   # How sure a rule must be to raise an alert, and how many requests it may send for each value, in ZAP's own words.
   threshold: {type: enum, values: [DEFAULT, LOW, MEDIUM, HIGH], default: DEFAULT}
   strength: {type: enum, values: [DEFAULT, LOW, MEDIUM, HIGH, INSANE], default: DEFAULT}

@@ -38,7 +38,8 @@ CIPHER = "q7Zt1Vw9XkLr3Bn8Yc5Hs2Jd6Fg0MpAeTuOiRvWxQzK4s8NbUyGhCjDfElPoSa1m"  # l
 # The pages of the rules that test a value, each by the rule's number, with the value the site's own link gives it.
 VALUES = {"6": "a.txt", "40012": "apple", "40009": "apple", "90017": "apple", "90019": "apple", "90020": "apple", "90025": "apple",
           "90035": "apple", "90037": "apple", "40033": "apple", "90021": "apple", "10048": "apple", "20019": "home", "40003": "apple",
-          "40008": "apple", "90024": CIPHER, "40018": "apple", "40019": "1", "40020": "1", "40021": "1", "40022": "1", "40027": "1", "90039": "1"}
+          "40008": "apple", "90024": CIPHER, "40018": "apple", "40019": "1", "40020": "1", "40021": "1", "40022": "1", "40027": "1", "90039": "1",
+          "30001": "apple", "30002": "apple", "30003": "1", "7": "apple"}
 
 
 def git_files(name: str, source: bytes) -> dict[str, bytes]:
@@ -123,6 +124,14 @@ def weak(rule: str, value: str, names: dict[str, str]) -> Reply:
         wait(r"pg_sleep\((\d+(?:\.\d+)?)\)", value)
     if rule == "40027":
         wait(r"WAITFOR DELAY '0:0:(\d+)", value)
+    if rule == "30001" and len(value) >= 2000:
+        return Reply(page("stopped"), 500, Connection="close")
+    if rule == "30002" and "%n%s" in value:
+        return Reply(page("stopped"), 500)
+    if rule == "30003" and len(value) > 10 and value.isdigit():
+        return Reply(page("the number does not fit"), 500)
+    if rule == "7" and "www.google.com" in value:
+        return Reply("<html><head><title>Google</title></head><body>as a server that fetched the page would show it</body></html>")
     if rule == "90039":
         wait(r"sleep\((\d+(?:\.\d+)?)\)", value, 0.001)  # MongoDB counts its sleep in thousandths of a second
     return Reply(page("apple"))
@@ -152,6 +161,7 @@ LINKS = {
     "xss": ("/store?name=apple", "/shown"),
     "known-holes": ("/spring", "/run.php"),
     "requests": ("/form", "/closed"),
+    "methods": ("/dav",),
 }
 
 
@@ -190,6 +200,10 @@ def answer(method: str, target: str, headers: dict[str, str], body: str, policy:
         if policy == "look-replies" and method in ("TRACE", "OPTIONS"):
             # Two servers in a row: the first answers itself when the request may go no further.
             return Reply(page("ok"), Server="practice-proxy" if headers.get("max-forwards") == "0" else "practice-app")
+        if path == "/dav" and method == "OPTIONS":
+            return Reply(page("ok"), Allow="GET, OPTIONS, PROPFIND")
+        if path == "/dav" and method == "PROPFIND":
+            return Reply(page("every file of the folder"))
         if path.startswith("/list.html/"):
             # A server that takes a longer address for the same page, whose style is named by a relative address.
             return Reply('<html><head><title>practice</title><link rel="stylesheet" href="style.css"></head><body>a list</body></html>')
@@ -216,7 +230,7 @@ def answer(method: str, target: str, headers: dict[str, str], body: str, policy:
             return Reply("ami-id\ninstance-id\n", kind="text/plain")
         if policy == "look-paths" and path in OPEN:
             return Reply(*OPEN[path][:1], kind=OPEN[path][1])
-    if path in ("/replies", "/show.php", "/run.php", "/spring", "/files/", "/form"):
+    if path in ("/replies", "/show.php", "/run.php", "/spring", "/files/", "/form", "/dav"):
         return Reply(page("practice"))
     return Reply(page("not here"), 404)
 
@@ -245,7 +259,7 @@ class Site(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = do_TRACE = every
+    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = do_TRACE = do_PROPFIND = every
 
     def log_message(self, format: str, *args: object) -> None:
         pass

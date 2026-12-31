@@ -454,14 +454,11 @@ def world(home, tmp_path, monkeypatch):  # noqa: F811 (the fixture test_run defi
         # Exploit class work outside the web lane runs on a rootless lanes daemon; knight-net's rows stand in for that there.
         lanes.rootless = True
         if row.relay:
-            # The relay stands on a daemon of the shape measured for it, whatever the guard folder's hash is by now, and the
-            # hold on what no one has run on a Mac's knight-net yet is lifted, unless the test asks for it as shipped.
+            # The relay stands on a daemon of the shape measured for it, whatever the guard folder's hash is by now.
             net.rootless = True
             monkeypatch.setattr(run, "relay_installed", lambda: True)
             monkeypatch.setattr(run, "relay_image", lambda box, engagement, bound: mapping.RELAY_IMAGE)
             monkeypatch.setattr(run, "_guard_measured", lambda: True)
-            if not as_shipped:
-                monkeypatch.setattr(run, "MAC_UNSHOWN", {})
         # A call on a binary waits for the record of a memory kill that a Mac's knight-re is still to show, so one is named here,
         # unless the test asks for the call as shipped.
         on_re = knight_re(monkeypatch, tmp_path, lanes, net) if row.call["lane"] == "re" else None
@@ -559,14 +556,17 @@ def test_a_held_profile_is_refused_in_its_own_words_before_the_gate(key, world):
 
 
 @needs_opa
-@pytest.mark.parametrize("prof", run.MAC_UNSHOWN)
-def test_a_profile_no_one_has_run_on_knight_net_is_held_there_in_its_own_words_though_the_gate_allows_it(prof, world):
-    """The rows above run these with their hold lifted. As shipped, the same signed call that the gate allows starts no tool."""
+@pytest.mark.parametrize("prof", ["playwright.workflow", "playwright.variant", "stealth.crawl"])
+def test_a_profile_behind_the_relay_is_held_on_a_knight_net_whose_guard_is_not_listed_though_the_gate_allows_it(prof, world, monkeypatch):
+    """The rows above run these three on the measured shape, and nothing holds one for its name. Under a guard folder with no record the
+    same signed call that the gate allows starts no tool."""
     row = ROWS[f"web/{prof}"]
-    w = world(row, as_shipped=True)
+    w = world(row)
+    monkeypatch.setattr(run, "on_macos", lambda: True)
+    monkeypatch.setattr(run, "_guard_measured", lambda: False)
     w.asked.clear()
     result = approved(w, w.call, reader=run.replay_reader([w.call], ENGAGEMENT))
-    assert result.status == "refused" and result.reasons == [run.MAC_UNSHOWN[prof]] and not result.gate_refused, (result.status, result.reasons)
+    assert result.status == "refused" and result.reasons == [run.RELAY_KNIGHT_NET_UNMEASURED] and not result.gate_refused, (result.status, result.reasons)
     # The gate is asked once, by the target's name, and allows the call. The hold answers next, before the name is looked up,
     # so there is no address to ask the gate about a second time.
     assert [said.allow for _, said in w.asked] == [True] and "resolved_address" not in w.asked[0][0], w.asked

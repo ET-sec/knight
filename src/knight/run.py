@@ -3194,25 +3194,8 @@ NET_OFF_LAB_OAST = ("an off-lab call on knight-net has no out-of-band callback (
 NET_OFF_LAB_NO_PORT = ("an off-lab call on knight-net reaches its target through the net relay as one address and one port, and this "
                        "profile names no egress_port, so it is refused off the lab")
 NET_OFF_LAB_STAND_IN = "the net relay runs only beside knight-net on macOS, so off macOS a call on knight-net is refused off the lab"
-# Whether the road off the lab was shown on a Mac, on the code that ships: no. While it is False every call
-# on knight-net to a target off the lab is refused, whatever its profile. It is code and no setting: the commit that follows a
-# clean showing turns it, and the tests set it by hand.
-NET_OFF_LAB_SHOWN = False
-NET_OFF_LAB_UNSHOWN = ("no call on knight-net leaves the lab in this version: the road off the lab, the net relay and the turn, ships shut until "
-                       "it was shown on a Mac; in the bundled lab the call runs")
-# The web calls that wait in the lab, by tool and catalog profile, until the limits on what each may change
-# are built, once the road is open too: one request of ZAP's SQL injection rule can change every row of a weak target's
-# table, and a page may write as it opens. With the road open nothing else would hold them there: a browse needs no signature,
-# and the hold on a Mac (relay_refusal, relay_held) is for the browser map alone. The refusal falls with those limits on main
-# and never before. A replay that writes resends what those two scans found, so it waits with them and opens on the same
-# day.
-NET_OFF_LAB_WAITING = frozenset({("zap", "active"), ("zap", "api"), ("playwright", "browse"), ("stealth", "crawl"), ("replay", "send"), ("replay", "race")})
-NET_OFF_LAB_WAITS = ("ZAP's active and API scans, a replay that writes what they found (send, race) and a Playwright browse are refused off "
-                     "the lab in this version: one request of ZAP's SQL "
-                     "injection test can change every row of a weak target's table, and a page may write as it opens; they run in the bundled "
-                     "lab, and off it not until a limit on what each may change is built")
-# The live token check waits in the lab too, for a reason of its own. It sends the operator's own token to the
-# application, by the relay once the road is open, and nobody has said that a client's token may take that road. Taking it off
+# The live token check waits in the lab, for a reason of its own. It sends the operator's own token to the
+# application, by the relay, and nobody has said that a client's token may take that road. Taking it off
 # this list is one line, and somebody's word.
 NET_OFF_LAB_TOKEN_WAITING = frozenset({("jwt_tool", "live")})
 NET_OFF_LAB_TOKEN_WAITS = ("jwt_tool's live token check is refused off the lab in this version: it sends the operator's own token to the application, "
@@ -3226,17 +3209,6 @@ NET_OFF_LAB_SIGNIN_WAITING = frozenset({("oidcflow", "flow")})
 NET_OFF_LAB_SIGNIN_WAITS = ("oidcflow's sign-in walk is refused off the lab in this version: it signs in at the issuer and holds its tokens, and "
                             "nobody has yet said that a client's issuer may be signed in at through the net relay; it runs in the bundled lab, and "
                             "off it not until that is said")
-# The disguised crawl waits in the lab by a wall of its own, so that opening the road does not open it.
-# Its browser is STEALTH_CHROMIUM, the one build the pinned patchright drives, and a page off the lab is a stranger's.
-# STEALTH_CHROMIUM_MENDED is Chrome's stable build on the day; tests/test_run.py holds the crawl in
-# NET_OFF_LAB_WAITING while its browser is older. A build at least that new lets the crawl out only when the daily look
-# finds no known Critical flaw, and none used in real attacks, open in it. It leaves the list by the maintainer's
-# word, or by a disguise tool that drives a mended Chromium, and by nothing else.
-STEALTH_CHROMIUM = "156.0.8078.4"
-STEALTH_CHROMIUM_MENDED = "159.0.8154.112"
-NET_OFF_LAB_OLD_BROWSER = ("the disguised crawl is refused off the lab in this version: its browser is Chromium 156, the one build its pinned "
-                           "patchright drives, and many flaws Chrome has mended since are open in it, one of them used in real attacks, while "
-                           "a page off the lab is a stranger's; it runs in the bundled lab")
 NET_OFF_LAB_NO_GENERATION = ("knight-net has no generation, so an off-lab call's spend could not be kept where the guest cannot reach it; "
                              "sandbox/vm/knight-net.sh delete, then create, build and start, before any call off the lab")
 
@@ -3244,8 +3216,9 @@ NET_OFF_LAB_NO_GENERATION = ("knight-net has no generation, so an off-lab call's
 # Knight's own reasons for keeping a knight-net call in the lab, each a limit of this version, the host or the call as the operator
 # wrote it. No target causes one, so no run credential counts a refusal for one (the mark off_lab_refused, failure.MARKS) and
 # the run's other calls go on. A generation stamp nobody can read is none of them: somebody may have changed it, so it counts.
-NET_OFF_LAB_OWN = frozenset({NET_OFF_LAB_STAND_IN, NET_OFF_LAB_UNSHOWN, NET_OFF_LAB_WAITS, NET_OFF_LAB_NO_GENERATION, NET_OFF_LAB_IPV6,
-                             NET_OFF_LAB_OAST, NET_OFF_LAB_NO_PORT, NET_OFF_LAB_OLD_BROWSER, NET_OFF_LAB_TOKEN_WAITS, NET_OFF_LAB_SIGNIN_WAITS})
+NET_OFF_LAB_OWN = frozenset({NET_OFF_LAB_STAND_IN, NET_OFF_LAB_NO_GENERATION, NET_OFF_LAB_IPV6, NET_OFF_LAB_OAST, NET_OFF_LAB_NO_PORT,
+                             NET_OFF_LAB_TOKEN_WAITS, NET_OFF_LAB_SIGNIN_WAITS})
+
 
 
 def net_off_lab_refusal(call: dict[str, Any], values: dict[str, Any], catalog_raw: bytes, family: int, target: str, egress_port: object) -> str | None:
@@ -3253,18 +3226,15 @@ def net_off_lab_refusal(call: dict[str, Any], values: dict[str, Any], catalog_ra
 
     Off macOS there is no relay; an IPv6 call, by its family or its literal, cannot be turned to Lima's IPv4 alias; an
     OAST scan (is_oast_call) would need a callback off the lab, which there is none of; and a profile with no
-    `egress_port` is not one address and one port. On a Mac the road ships shut (NET_OFF_LAB_SHOWN), and behind it eight
-    profiles wait in the lab: web ones (NET_OFF_LAB_WAITING), the disguised crawl in words of its own (NET_OFF_LAB_OLD_BROWSER),
-    the live token check (NET_OFF_LAB_TOKEN_WAITING) and the sign-in walk (NET_OFF_LAB_SIGNIN_WAITING). All are said before the rest, so nobody makes knight-net new for a call that would still be refused. Each refuses
+    `egress_port` is not one address and one port. The live token check (NET_OFF_LAB_TOKEN_WAITING) and the sign-in walk
+    (NET_OFF_LAB_SIGNIN_WAITING) wait in the lab, each until somebody has said its word; nothing else holds a call the gate
+    allowed, whatever its profile. Both are said before the rest, so nobody makes knight-net new for a call that would still be
+    refused. Each refuses
     the one call, as policy, and the run goes on (NET_OFF_LAB_OWN); a generation stamp nobody can read refuses it too, and
     counts.
     """
     if not on_macos():
         return NET_OFF_LAB_STAND_IN
-    if not NET_OFF_LAB_SHOWN:
-        return NET_OFF_LAB_UNSHOWN
-    if (call.get("tool"), call.get("profile")) in NET_OFF_LAB_WAITING:
-        return NET_OFF_LAB_OLD_BROWSER if (call.get("tool"), call.get("profile")) == ("stealth", "crawl") else NET_OFF_LAB_WAITS
     if (call.get("tool"), call.get("profile")) in NET_OFF_LAB_TOKEN_WAITING:
         return NET_OFF_LAB_TOKEN_WAITS
     if (call.get("tool"), call.get("profile")) in NET_OFF_LAB_SIGNIN_WAITING:
@@ -6515,8 +6485,7 @@ NO_API_MAP_PAGES = ("this profile reads the page paths of the call's origin from
 # gives the first three, before any sealed record is read and before any docker command, and the page list's (NO_API_MAP_PAGES)
 # comes after them. Past the gate, relay_held holds a daemon of no listed shape (off
 # a Mac, one that says rootful with no remap; on a Mac, knight-net's
-# rootless daemon with no remap under a guard folder listed in RELAY_LISTED_GUARDS, a signed-in workflow map and a
-# disguised crawl aside), and the call then runs behind its relay (the launch _execute hands the backend).
+# rootless daemon with no remap under a guard folder listed in RELAY_LISTED_GUARDS), and the call then runs behind its relay (the launch _execute hands the backend).
 # The words name any call behind the relay, a browser map, a disguised crawl or a signed-in flow.
 RELAY_HTTPS = ("a call behind the recording relay runs over http alone: the relay ends no TLS, so an https call behind "
                "it is refused; nothing of this call was started")
@@ -6528,15 +6497,6 @@ RELAY_KNIGHT_NET_UNMEASURED = ("the call runs behind the recording relay, and it
                                "Mac, a daemon that says rootful with no user namespace remap; on a Mac, knight-net's rootless "
                                "daemon with no remap under a guard folder listed in run.RELAY_LISTED_GUARDS "
                                "(docs/relay-guards.md); nothing of this call was started")
-# The profiles the lift does not let onto a Mac's knight-net, the signed-in workflow map and its
-# variant (profile.WORKFLOW_PROFILES), held there until a run has shown them. The
-# disguised crawl, stealth.crawl, too, since no one has run one on a Mac's knight-net.
-RELAY_WORKFLOW_UNSHOWN = ("a signed-in workflow map is not yet shown on a Mac's knight-net, so it stays held there behind "
-                          "the recording relay; nothing of this call was started")
-RELAY_CRAWL_UNSHOWN = ("a disguised crawl is not yet shown on a Mac's knight-net, so it stays held there behind the recording "
-                       "relay; nothing of this call was started")
-MAC_UNSHOWN = {**dict.fromkeys(profile.WORKFLOW_PROFILES, RELAY_WORKFLOW_UNSHOWN), "stealth.crawl": RELAY_CRAWL_UNSHOWN}
-MAC_UNSHOWN_PROFILES = tuple(MAC_UNSHOWN)
 # The guard folder hashes (images.tag's sixteen hex) a rootless knight-net daemon runs a call behind the relay under, each with
 # the date and the words of its record in RELAY_GUARD_RECORDS, a file that names the hash too.
 # 4e7442a11c78149c is the guard measured on knight-net's rootless daemon on 2026-12-22.
@@ -6825,8 +6785,7 @@ def relay_held(prof: profile.Profile, ident: dict[str, Any]) -> str | None:
     Off a Mac, a daemon that says rootful with no user namespace remap runs it, whatever its name (the
     half off macOS). On a Mac, exactly the measured shape runs it and nothing
     beside it: knight-net's rootless daemon with no remap, under a guard folder listed in RELAY_LISTED_GUARDS.
-    Every other shape, and a reply that says nothing, is held (RELAY_KNIGHT_NET_UNMEASURED). A signed-in workflow map stays held on a Mac's knight-net until it has been shown
-    (RELAY_WORKFLOW_UNSHOWN), and so does a disguised crawl (RELAY_CRAWL_UNSHOWN). _execute refuses either as a policy refusal, as the relay's refusals
+    Every other shape, and a reply that says nothing, is held (RELAY_KNIGHT_NET_UNMEASURED). _execute refuses such a call as a policy refusal, as the relay's refusals
     before the gate are (the safe side). None for a call that runs behind no relay."""
     if not profile.behind_relay(prof):
         return None
@@ -6839,9 +6798,7 @@ def relay_held(prof: profile.Profile, ident: dict[str, Any]) -> str | None:
     # On a Mac, the measured shape alone: a rootful daemon there, a rootless word of None, another daemon or an
     # unlisted guard folder is held.
     measured = ident.get("rootless") is True and daemons.Daemon(ident["name"], ident["host"]).on_knight_net and _guard_measured()
-    if not measured:
-        return RELAY_KNIGHT_NET_UNMEASURED
-    return MAC_UNSHOWN.get(prof.data.get("id"))
+    return None if measured else RELAY_KNIGHT_NET_UNMEASURED
 
 
 def _guard_measured() -> bool:

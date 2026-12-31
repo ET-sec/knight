@@ -189,7 +189,7 @@ What the folder [config/kb/](../config/kb/README.md) holds is small: five weakne
 | Lane | What it looks at | Runs today | Does not run yet |
 |------|------------------|------------|------------------|
 | scout | Hosts, open ports, services, agent platforms | nmap, nmap-scripts, naabu, agent-probe | dnsx, testssl |
-| web | Web sites and their programming interfaces | Scrapling, ZAP `baseline`, replay `request`, api-map `static`, graphql-cop, grpcurl `list`; on the practice lab only: ZAP `active` and `api`, replay `active`, replay `send` and `race` (whose answers no code judges), smugglex, Web Cache Vulnerability Scanner, sqlmap, ffuf, Playwright | signin, api-map `browser`, confirm, schemathesis; Burp Suite Professional is for use by hand only |
+| web | Web sites and their programming interfaces | Scrapling, ZAP `baseline`, replay `request`, api-map `static`, graphql-cop, grpcurl `list`; in `knight-net`: ZAP `active` and `api`, replay `active`, replay `send` and `race` (whose answers no code judges), smugglex, Web Cache Vulnerability Scanner, sqlmap, ffuf, Playwright | signin, api-map `browser`, confirm, schemathesis; Burp Suite Professional is for use by hand only |
 | ai | Chatbots and agents | garak, PyRIT, canary-plant | |
 | mcp | Model Context Protocol (MCP) servers | mcp-scan, mcp-fuzz, mcp-call | |
 | osint | What public sources show of an organization | crtsh, rdap, mail_posture, censys, shodan, subfinder | |
@@ -242,7 +242,7 @@ The traces that decision 0009 chose, in the OpenTelemetry format, are not built.
 
 Knight's CLI is a Python package, built as the wheel `knightsec` and run as the `knight` command. Tools always run in containers. The [README](../README.md) has the steps.
 
-The attacking web scans and the browser run in `knight-net`, a virtual machine on a Mac with Apple silicon, and in this version against the practice lab only.
+The attacking web scans and the browser run in `knight-net`, a virtual machine on a Mac with Apple silicon. The road from there to a target of yours has not been shown on a Mac in this version.
 
 | Platform | Container runtime | Notes |
 |----------|-------------------|-------|
@@ -343,8 +343,8 @@ Knight sends no chat message and takes none. An approval is a signature made at 
 
 | Style | Common flaws | What Knight does today |
 |-------|--------------|------------------------|
-| Representational State Transfer (REST) and OpenAPI | Reading another user's data, setting fields one should not | ZAP's `api` scan tries each path of a definition you hand it, under a signed approval, on the practice lab only. It does not test access between accounts |
-| GraphQL | The schema left readable, deep queries, batches that pass a rate limit | ZAP's `api` scan takes a GraphQL schema too, on the practice lab only. No tool checks depth or batches |
+| Representational State Transfer (REST) and OpenAPI | Reading another user's data, setting fields one should not | ZAP's `api` scan tries each path of a definition you hand it, under a signed approval. It does not test access between accounts |
+| GraphQL | The schema left readable, deep queries, batches that pass a rate limit | ZAP's `api` scan takes a GraphQL schema too. No tool checks depth or batches |
 | WebSockets | Opened from a foreign site, no check after the upgrade | Not tested |
 | Server-Sent Events | No sign-in on the stream | Not tested |
 | Webhooks (target receives) | No signature check, replay accepted | Not tested |
