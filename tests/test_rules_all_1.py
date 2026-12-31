@@ -208,7 +208,8 @@ def test_the_weights_price_every_job_of_every_older_table_at_its_own_cost():
 
 def test_the_weights_price_every_menu_job_of_a_tool_the_set_plans():
     """The advisor's own menu, read against the table: each profile of it that a rule of the set plans has a cost in every mode, but
-    for the two a person alone asks for: naabu on a list of ports, and nmap's own sweep of every port, which naabu does for it."""
+    for the ones a person alone asks for: those its profile marks so (operator_only), such as naabu's sweeps of UDP ports, naabu on a
+    list of ports, and nmap's own sweep of every port, which naabu does for it."""
     costs = plan.load_weights(None, "all-1")["cost"]
     planned = {(r.lane, r.tool, r.profile) for r in all_1.ROWS} | {
         ("scout", "naabu", None), ("scout", "nmap", None), ("web", "scrapling", "fetch"), ("web", "signin", "swap"),
@@ -218,7 +219,8 @@ def test_the_weights_price_every_menu_job_of_a_tool_the_set_plans():
     # nuclei and the sign-in tool's swap are off the menu; every other one is on it.
     assert {(m["lane"], m["tool"], m["profile"]) for m in offered} == planned - {("infra", "nuclei", "detect"), ("web", "signin", "swap")}
     for m in offered:
-        modes = profile.load(m["lane"], m["tool"], catalog_profile=m["profile"]).data["argv_by_profile"]
+        data = profile.load(m["lane"], m["tool"], catalog_profile=m["profile"]).data
+        modes = set(data["argv_by_profile"]) - set((data.get("operator_only") or {}).get("modes", []))
         assert {f"{m['lane']}/{m['tool']}/{mode}" for mode in modes} - {"scout/naabu/listed", "scout/nmap/all"} <= set(costs), m["tool"]
 
 
