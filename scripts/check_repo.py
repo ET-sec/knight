@@ -136,7 +136,7 @@ import subprocess  # noqa: E402
 import tomllib  # noqa: E402
 import unicodedata  # noqa: E402
 from functools import lru_cache  # noqa: E402
-from collections.abc import Callable, Iterable, Iterator  # noqa: E402
+from collections.abc import Callable, Collection, Iterable, Iterator  # noqa: E402
 from pathlib import Path, PurePosixPath  # noqa: E402
 from typing import Any, NamedTuple, TypeVar  # noqa: E402
 
@@ -4413,6 +4413,84 @@ def check_lab_minutes(errors: list[str], warnings: list[str], tree: facts.Tree |
             errors.append(f"{LAB_MINUTES}: the {name} job's recorded minutes total {total:.0f} s, over the {LAB_STOP_SECONDS} s stop line")
         elif total > LAB_WARN_SECONDS:
             warnings.append(f"{LAB_MINUTES}: the {name} job's recorded minutes total {total:.0f} s, over the {LAB_WARN_SECONDS} s warning line")
+
+
+# Knight's build folders of outside tools, each with the lock that names its tool.
+TOOL_LOCK = re.compile(r"(?:containers|sandbox)/([a-z0-9_-]+)/tool\.lock")
+LAB_EVERY = "every"
+
+
+def _lab_tools(source: facts.Tree, names: Collection[str]) -> tuple[dict[str, str], set[str]]:
+    """Each build folder with a tool lock and its tool; and the tools a lab job's machine never installs: the ones
+    whose catalog entry names lane re alone, since their calls run on a Mac, or a status no call runs under."""
+    folders = {}
+    for name in names:
+        if found := TOOL_LOCK.fullmatch(name):
+            lock = facts.load_yaml(source.read(name), name)
+            folders[found.group(1)] = str(lock.get("tool") if isinstance(lock, dict) else "")
+    catalog = facts.load_yaml(source.read("catalog/tools.yaml"), "catalog/tools.yaml")
+    catalog = catalog.get("catalog") if isinstance(catalog, dict) else None
+    listed = catalog.get("tools") if isinstance(catalog, dict) else None
+    entries = {t: e for t, e in (listed.items() if isinstance(listed, dict) else ()) if isinstance(e, dict)}
+    apart = {t for t in folders.values() if t in entries
+             and (entries[t].get("lanes") == ["re"] or entries[t].get("status") not in ("current", "deprecated"))}
+    return folders, apart
+
+
+def check_lab_images(errors: list[str], tree: facts.Tree | None = None) -> None:
+    """The `[images]` table of scripts/lab-minutes.toml names, for each live test file a lab job runs, the tools its live
+    tests start, and the job builds those alone (tests/labimages.py). Held here, by reading and with no clock:
+
+    - every live file of a lab job has a row, and a row has its file, so a file that moves takes its images along;
+    - a row names tools a lab job's machine installs, each once, or the one word `every`;
+    - a tool the file's live tests name in their own code (livemods.named_by_live_tests) stands in the row, or in
+      `[not_started."<file>"]` with the reason why no image of it is started, and nowhere else;
+    - every tool such a machine installs stands in at least one row, so every image is built in every run of the jobs.
+
+    What a test reaches without naming it is seen when it runs, and fails it there."""
+    source = tree or facts.Tree(ROOT)
+    names = set(source.names())
+    if LAB_MINUTES not in names or CI not in names:
+        return  # check_lab_minutes and check_lab_list report either
+    try:
+        jobs = (facts.load_yaml(source.read(CI), CI) or {}).get("jobs") or {}
+        table = tomllib.loads(source.read(LAB_MINUTES))
+        folders, apart = _lab_tools(source, names)
+    except (facts.FactError, tomllib.TOMLDecodeError, OSError) as exc:
+        errors.append(f"{LAB_MINUTES}: the images of the lab jobs cannot be read: {exc}")
+        return
+    rows, excused = table.get("images"), table.get("not_started", {})
+    if not isinstance(rows, dict) or not isinstance(excused, dict):
+        errors.append(f"{LAB_MINUTES}: [images] must be a table of live test file to the tools its tests start, and [not_started] one of file to reasons")
+        return
+    live = {w for n, j in jobs.items() if isinstance(n, str) and LAB_JOB.fullmatch(n) and isinstance(j, dict)
+            for step in _lab_live_steps(j) for w in shlex.split(str(step.get("run", ""))) if w.endswith(".py")}
+    errors += [f"{LAB_MINUTES}: [images] has no row for {f}, which a lab job runs; name the tools its live tests start, or none" for f in sorted(live - set(rows))]
+    errors += [f"{LAB_MINUTES}: [images] has a row for {f}, which no lab job runs" for f in sorted(set(rows) - live)]
+    errors += [f"{LAB_MINUTES}: [not_started] names {f}, which has no row in [images]" for f in sorted(set(excused) - set(rows))]
+    installs = set(folders.values()) - apart
+    words = {**{f: t for f, t in folders.items() if t in installs}, **{t: t for t in installs}}
+    modules = {PurePosixPath(n).stem: n for n in sorted(names, reverse=True) if n.startswith("tests/") and n.endswith(".py")}
+    built: set[str] = set()
+    for file in sorted(set(rows) & live):
+        row, why = rows[file], excused.get(file, {})
+        if not isinstance(row, list) or not all(isinstance(t, str) for t in row) or len(set(row)) != len(row) or (LAB_EVERY in row and len(row) > 1):
+            errors.append(f"{LAB_MINUTES}: [images] {file} must be a list of tools, each once, or [\"{LAB_EVERY}\"] alone; found {row!r}")
+            continue
+        errors += [f"{LAB_MINUTES}: [images] {file} names {t}, which is no tool a lab job's machine installs" for t in sorted(set(row) - installs - {LAB_EVERY})]
+        if LAB_EVERY in row:
+            built |= installs
+            continue
+        built |= set(row)
+        said = livemods.named_by_live_tests(file, words, lambda m: source.read(modules[m]) if m in modules else None)
+        if not isinstance(why, dict) or not all(isinstance(r, str) and r.strip() for r in why.values()):
+            errors.append(f"{LAB_MINUTES}: [not_started.\"{file}\"] must give a reason in words for each tool")
+            why = {}
+        errors += [f"{LAB_MINUTES}: [images] {file} does not name {t}, which its live tests name ({at}); add it, or say in "
+                   f"[not_started.\"{file}\"] why no image of it is started" for t, at in sorted(said.items()) if t not in row and t not in why]
+        errors += [f"{LAB_MINUTES}: [not_started.\"{file}\"] names {t}, which "
+                   + ("its row in [images] names too" if t in row else "none of its live tests name") for t in sorted(why) if t in row or t not in said]
+    errors += [f"{LAB_MINUTES}: no row of [images] names {t}, so no lab job builds its image" for t in sorted(installs - built)]
 
 
 # Work stealing evens the workers out when a module runs long, and --durations=30 prints the slowest tests from the
@@ -9523,6 +9601,7 @@ def run(args: argparse.Namespace) -> int:
     check_workflows(errors)
     check_lab_list(errors)
     check_lab_minutes(errors, warnings)
+    check_lab_images(errors)
     check_shards(errors)
     check_test_hooks(errors)
     check_xfail_marks(errors)

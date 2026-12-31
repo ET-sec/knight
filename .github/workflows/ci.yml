@@ -610,6 +610,8 @@ jobs:
           tests/test_lab.py
           tests/test_ledgerapi.py
           tests/test_livelab.py
+          tests/test_labimages.py
+          tests/live/test_image_look_live.py
           tests/test_locked_policy.py
           tests/test_m3_exit.py
           tests/test_metrics.py
@@ -980,6 +982,7 @@ jobs:
           tests/live/test_broker_live.py
           tests/live/test_joust_live.py
           tests/test_wrapper_live.py
+          tests/live/test_image_look_live.py
           tests/live/test_tools_install_live.py
           --durations=15
           -o faulthandler_timeout=900
@@ -1991,8 +1994,8 @@ jobs:
         if: always()
         run: docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify --profile joust down --remove-orphans
 
-  # The sixth lab job. Every lab job installs every tool first, some 950 s on average on
-  # GitHub, and the live tests bring five jobs near their live step's stop on a slow machine. check_lab_list holds
+  # The sixth lab job. Each lab job installs first, lab every tool, some 950 s on average on GitHub, and any other the
+  # ones its own files name in scripts/lab-minutes.toml. check_lab_list holds
   # this job to the same pinned shape as lab-2 to lab-5 (LAB_JOB_NAME_SETS in scripts/check_repo.py names it), step for
   # step, so the only differences from lab-5 are this live step's name and module list and the capture artifact's name.
   lab-6:

@@ -1,0 +1,266 @@
+"""tests/labimages.py: a lab job builds the tools its own live files name, and a live test that asks for another fails by
+name, whatever it made of the answer. The rows are held by scripts/check_repo.py check_lab_images, at the end."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import tomllib
+import types
+from pathlib import Path
+
+import gitrepo
+import labimages
+import livelab
+import pytest
+from test_check_repo_lab_list import _module
+
+ROOT = Path(__file__).resolve().parents[1]
+NODE = "tests/live/test_one.py::test_it"
+MINUTES = "scripts/lab-minutes.toml"
+
+
+def row(tool, folder, context="a" * 64):
+    from knight import supply
+
+    return supply.ManifestRow(tool=tool, version="1.0", lock_entry_sha256="b" * 64, context_sha256=context, tag=f"knight-{folder}:{context[:16]}",
+                              image_id="sha256:" + "c" * 64, docker={"name": "default", "host": "unix:///x"}, built="2026-12-31T00:00:00+00:00")
+
+
+@pytest.fixture
+def watched(monkeypatch, tmp_path):
+    """The watch over a manifest that holds nmap and zap, for a live test whose file names nmap alone."""
+    from knight import supply
+
+    held = {"nmap": row("nmap", "nmap"), "zap": row("zap", "zap")}
+    monkeypatch.setattr(labimages, "LIVE", {NODE: "tests/live/test_one.py"})
+    monkeypatch.setattr(labimages, "_WATCH", {})
+    monkeypatch.setattr(labimages, "_INSTALLING", [0])
+    monkeypatch.setattr(labimages, "rows", lambda path=None: {"tests/live/test_one.py": ("nmap",)})
+    monkeypatch.setattr(supply, "manifest", lambda: dict(held))
+    monkeypatch.setattr(supply, "install", lambda: supply.manifest())
+    labimages.watch({"nmap": "nmap", "zap": "zap", "proxy": "proxy", "playwright": "browser"}, tmp_path / "asked")
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", f"{NODE} (call)")
+    yield held
+    assert labimages.judge() == [], "a question was asked and not judged by the test"
+
+
+def asked_for(tool):
+    said = labimages.judge()
+    assert len(said) == 1 and said[0].startswith(f"{NODE} asks for {tool}, ") and "Add " + tool in said[0], said
+
+
+# (1) A live test never runs over an image its own file does not name, and never passes or skips in silence over it.
+
+
+def test_the_refusal_of_a_call_is_told_and_the_test_fails_by_name(watched, monkeypatch):
+    from knight import supply
+
+    monkeypatch.setattr(supply, "locked_build", lambda *_: True)
+    monkeypatch.setattr(supply, "unheld", lambda: set())
+    ask = {f: supply.installed_refusal(f"build:{f}@{'a' * 64}", "sha256:" + "c" * 64) for f in ("nmap", "zap")}
+    assert ask["nmap"] is None
+    # zap was built in this job, by another file: held back all the same, so a file that moves takes its images along.
+    assert ask["zap"] is not None and ask["zap"].startswith("tool_not_installed: ")
+    asked_for("zap")
+
+
+def test_the_relays_own_refusal_which_reads_like_any_policy_refusal_is_told_too(watched, monkeypatch):
+    from knight import images, run, supply
+
+    monkeypatch.setattr(images, "source_sha256", lambda *_, **__: "a" * 64)
+    monkeypatch.setattr(supply, "effective_lock", lambda *_, **__: None)
+    assert run.relay_installed() is False
+    asked_for("proxy")
+
+
+@pytest.mark.parametrize("look", [lambda m: m.get("playwright"), lambda m: "playwright" in m], ids=["get", "in"])
+def test_a_look_by_the_tools_name_as_a_second_images_is_told_too(watched, look):
+    from knight import supply
+
+    assert not look(supply.manifest())
+    asked_for("playwright")
+
+
+def test_a_question_of_a_forked_child_is_told_too(watched):
+    from knight import supply
+
+    pid = os.fork()
+    if pid == 0:
+        supply.manifest().get("zap")
+        os._exit(0)
+    assert os.waitpid(pid, 0)[1] == 0
+    asked_for("zap")
+
+
+def test_a_fixture_of_the_whole_module_asks_in_the_name_of_the_test_it_is_set_up_for(watched, monkeypatch):
+    from knight import supply
+
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", f"{NODE} (setup)")
+    supply.manifest().get("zap")
+    asked_for("zap")
+
+
+def test_a_tool_the_file_names_is_found_as_before_and_any_other_test_reads_the_manifest_as_it_is(watched, monkeypatch):
+    from knight import supply
+
+    mine = supply.manifest()
+    assert mine == {"nmap": watched["nmap"]} and mine["nmap"].tag == "knight-nmap:" + "a" * 16 and json.dumps(mine["nmap"].as_dict()) == json.dumps(watched["nmap"].as_dict())
+    # A look at another tag of a tool it names, as after its folder moved, is Knight's to answer and no question for a row.
+    assert not any(r.tag == "knight-nmap:" + "d" * 16 for r in mine.values())
+    assert supply.install() == watched, "knight tools install reads and writes the manifest as it is"
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/test_unit.py::test_other (call)")
+    assert supply.manifest() == watched and type(supply.manifest()) is dict
+
+
+def test_the_home_of_a_live_test_holds_its_own_files_rows_alone(watched):
+    from knight import supply
+
+    whole = json.dumps({tool: r.as_dict() for tool, r in watched.items()}).encode()
+    assert supply._manifest_rows("x", json.loads(labimages.own_manifest(whole))) == {"nmap": watched["nmap"]}
+
+
+def test_the_session_ends_with_what_each_file_asked_for(watched):
+    from knight import supply
+
+    assert labimages.summary() == ["knight-images tests/live/test_one.py asked for none; named and not asked for: nmap"]
+    assert any(r.tag == "knight-nmap:" + "a" * 16 for r in supply.manifest().values())
+    assert labimages.summary() == ["knight-images tests/live/test_one.py asked for nmap"]
+
+
+def test_a_file_with_no_row_and_a_tool_nobody_installs_stop_the_live_tests(monkeypatch, tmp_path_factory):
+    from knight import cli
+
+    named = {"a.py": ("nmap",), "b.py": ("zap", "nmap"), "c.py": (), "d.py": ("hammer",), "e.py": ("every",)}
+    takes = {"nmap", "zap", "garak"}
+    assert labimages.wanted(["a.py"], takes, named) == ({"nmap"}, []) and labimages.wanted(["a.py", "b.py"], takes, named) == ({"nmap", "zap"}, [])
+    assert labimages.wanted(["c.py"], takes, named) == (set(), []) and labimages.wanted(["c.py", "e.py"], takes, named) == (takes, []) == labimages.wanted([], takes, named)
+    assert "x.py has no row in [images]" in labimages.wanted(["x.py"], takes, named)[1][0] and "names hammer, which" in labimages.wanted(["d.py"], takes, named)[1][0]
+    monkeypatch.setattr(labimages, "LIVE", {"tests/live/test_new.py::test_it": "tests/live/test_new.py"})
+    monkeypatch.setattr(livelab, "_INSTALLED", {})
+    monkeypatch.setattr(livelab, "_INSTALL_FAILED", [])
+    monkeypatch.setattr(cli, "main", lambda argv: pytest.fail("the install ran"))
+    for _ in range(2):
+        with pytest.raises(pytest.fail.Exception, match=r"tests/live/test_new\.py has no row in \[images\]"):
+            livelab.installed_tools(tmp_path_factory)
+
+
+# (4) The install's own road: the real command with its consent, and each tool that is built by its own step.
+
+
+def test_the_install_takes_its_own_road_for_a_named_tool_and_a_result_in_words_for_any_other(monkeypatch, tmp_path_factory):
+    from knight import cli, supply
+
+    monkeypatch.setattr(supply, "on_a_mac", lambda: False)
+    monkeypatch.setattr(labimages, "LIVE", {NODE: "tests/live/test_one.py"})
+    monkeypatch.setattr(labimages, "rows", lambda path=None: {"tests/live/test_one.py": ("nmap",)})
+    monkeypatch.setattr(livelab, "_INSTALLED", {})
+    monkeypatch.setattr(livelab, "_INSTALL_FAILED", [])
+    monkeypatch.setattr(livelab, "make_room", lambda tool: None)
+    real, done = [], {}
+    monkeypatch.setattr(supply, "_install_one", lambda listed, *rest: real.append(listed["tool"]) or {"tool": listed["tool"], "status": "installed"})
+
+    def main(argv):
+        assert argv == ["tools", "install", "--accept-lock", supply.screen().lock_sha256]
+        for listed in supply.screen().tools:
+            done[listed["tool"]] = supply._install_one(listed, "folders", "rows")
+        return 0
+
+    monkeypatch.setattr(cli, "main", main)
+    with pytest.raises(pytest.fail.Exception, match=r"left \['nmap'\] out of the manifest"):  # the stand-in writes no manifest
+        livelab.installed_tools(tmp_path_factory)
+    # nmap, and the tools the install itself refuses here in its own words, go its own road.
+    assert set(real) == {"nmap", *supply.screen().refused}
+    other = done["zap"]
+    assert other["status"] == "failed" and other["not_installable"] is True and "the test helper left it out" in other["reason"]
+
+
+# (2) and (3), by reading: the rows against the job lists, the tests' own code and the tools the install takes.
+
+
+@pytest.fixture
+def held(tmp_path):
+    """check_lab_images over a small tree: two jobs, one file each, and three tools, one of lane re alone."""
+    check = _module(ROOT)
+    put = {
+        ".github/workflows/ci.yml": "jobs:\n" + "".join(
+            f"  {job}:\n    steps:\n      - env:\n          KNIGHT_LAB_TESTS: \"1\"\n        run: python -m pytest tests/live/{file}\n" for job, file in (("lab", "test_a.py"), ("lab-2", "test_b.py"))),
+        "catalog/tools.yaml": "catalog:\n  tools:\n    nmap: {lanes: [scout], status: current}\n    playwright: {lanes: [web], status: current}\n    rea: {lanes: [re], status: current}\n",
+        "containers/nmap/tool.lock": '{"tool": "nmap"}', "containers/browser/tool.lock": '{"tool": "playwright"}', "containers/rea/tool.lock": '{"tool": "rea"}',
+        "tests/helper.py": "FOLDER = 'browser'\n\n\ndef page():\n    return FOLDER\n",
+        "tests/live/test_a.py": "import os\nimport pytest\nlive = pytest.mark.skipif(os.environ.get('KNIGHT_LAB_TESTS') != '1', reason='x')\n\n\ndef scan():\n    return {'tool': 'nmap'}\n\n\n"
+                                "@live\ndef test_scan():\n    scan()\n\n\ndef test_unit():\n    assert 'browser'\n",
+        "tests/live/test_b.py": "import os\nimport helper\nimport pytest\npytestmark = pytest.mark.skipif(os.environ.get('KNIGHT_LAB_TESTS') != '1', reason='x')\n\n\ndef test_page():\n    helper.page()\n",
+        MINUTES: '[images]\n"tests/live/test_a.py" = ["nmap"]\n"tests/live/test_b.py" = ["playwright"]\n',
+    }
+    for name, text in put.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    gitrepo.init(tmp_path)
+    gitrepo.stage(tmp_path, *put)
+
+    def run(old="", new=""):
+        if old:
+            path = tmp_path / MINUTES
+            assert old in path.read_text()
+            path.write_text(path.read_text().replace(old, new))
+        errors = []
+        check.check_lab_images(errors, check.facts.Tree(tmp_path))
+        return errors
+
+    return run
+
+
+def test_rows_that_fit_pass_and_a_unit_tests_words_ask_for_no_row(held):
+    assert held() == []
+
+
+@pytest.mark.parametrize(("old", "new", "said"), [
+    ('"tests/live/test_a.py" = ["nmap"]\n', "", "has no row for tests/live/test_a.py, which a lab job runs"),
+    ("test_a.py", "test_gone.py", "has a row for tests/live/test_gone.py, which no lab job runs"),
+    ('["nmap"]', "[]", "test_a.py does not name nmap, which its live tests name (test_a:7)"),
+    ('["playwright"]', '["nmap"]', "test_b.py does not name playwright, which its live tests name (helper:1)"),
+    ('["nmap"]', '["nmap", "rea"]', "names rea, which is no tool a lab job's machine installs"),
+    ('["nmap"]', '["nmap", "nmap"]', "must be a list of tools, each once"),
+    ('["nmap"]', '["every", "nmap"]', 'or ["every"] alone'),
+    ("[images]", "[pictures]", "[images] must be a table"),
+], ids=["no-row", "row-for-no-file", "own-word", "a-helpers-word", "mac-alone", "twice", "every-and-one", "no-table"])
+def test_a_row_that_does_not_fit_is_an_error(held, old, new, said):
+    assert any(said in e for e in held(old, new)), held()
+
+
+def test_a_tool_in_no_row_is_built_by_no_job_and_is_an_error(held):
+    reason = '\n[not_started."tests/live/test_b.py"]\nplaywright = "a word alone"\n'
+    assert held('["playwright"]\n', "[]\n" + reason) == [f"{MINUTES}: no row of [images] names playwright, so no lab job builds its image"]
+    assert held('["nmap"]', '["every"]') == []
+
+
+@pytest.mark.parametrize(("table", "said"), [
+    ('[not_started."tests/live/test_a.py"]\nnmap = "why"\n', "names nmap, which its row in [images] names too"),
+    ('[not_started."tests/live/test_a.py"]\nplaywright = "why"\n', "names playwright, which none of its live tests name"),
+    ('[not_started."tests/live/test_a.py"]\nnmap = " "\n', "must give a reason in words"),
+    ('[not_started."tests/live/test_x.py"]\nnmap = "why"\n', "[not_started] names tests/live/test_x.py, which has no row"),
+], ids=["both", "not-named", "no-reason", "no-file"])
+def test_an_excuse_that_says_nothing_is_an_error(held, table, said):
+    assert any(said in e for e in held('["playwright"]\n', '["playwright"]\n\n' + table))
+
+
+def test_the_real_rows_hold_and_every_job_but_lab_builds_a_part():
+    check = _module(ROOT)
+    errors = []
+    check.check_lab_images(errors)
+    assert errors == []
+    table = tomllib.loads((ROOT / MINUTES).read_text(encoding="utf-8"))
+    whole = {job for job, row in table.items() if re.fullmatch(r"lab(-\d+)?", job) and any(table["images"][f] == ["every"] for f in row["modules"])}
+    assert whole == {"lab"} and labimages.rows() == {f: tuple(t) for f, t in table["images"].items()}
+
+
+def test_the_run_calls_the_check():
+    assert "check_lab_images" in _module(ROOT).run.__code__.co_names
+
+
+def test_the_live_tests_of_a_session_are_noted_with_their_files(monkeypatch):
+    monkeypatch.setattr(labimages, "LIVE", {})
+    labimages.collected([types.SimpleNamespace(nodeid="tests/a.py::test_x[1]", live=True), types.SimpleNamespace(nodeid="tests/a.py::test_y", live=False)], lambda i: i.live)
+    assert labimages.LIVE == {"tests/a.py::test_x[1]": "tests/a.py"}

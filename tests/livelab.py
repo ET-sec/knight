@@ -11,10 +11,11 @@ to its end (tests/conftest.py). Another session that uses the lab waits for
 it, so no teardown overlaps someone else's tests. The test that takes the lab down
 runs last, and skips when another run's tools are still attached.
 
-Every live lab test of a file that imports `lab_tools` from here finds the debut tools installed in its home. Since
-a third-party image is built only by `knight tools install` and a call refuses a tool the manifest does not name, the
-first such test in a process runs one real install on the lanes daemon (`installed_tools`), and each test's home then
-receives the manifest, the machine lock and the tools chain that install wrote.
+Every live lab test of a file that imports `lab_tools` from here finds the debut tools its file names installed in its
+home. Since a third-party image is built only by `knight tools install` and a call refuses a tool the manifest does not
+name, the first such test in a process runs one real install on the lanes daemon (`installed_tools`), which builds what
+the session's live files name (tests/labimages.py), and each test's home then receives the manifest, with its own
+file's rows, the machine lock and the tools chain that install wrote.
 
 Every docker command a live test's helper or probe sends goes through `docker`
 here, built by daemons.Daemon.argv from the lanes daemon Knight itself
@@ -40,6 +41,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import labimages
 import pytest
 import yaml
 
@@ -93,7 +95,8 @@ def disk_line(when: str) -> str:
 
 def report_disk(config: pytest.Config) -> None:
     """With KNIGHT_LAB_TESTS=1, write the disk line once as the session starts, and once more when pytest is done with
-    the session, after its summary, with a line before it for each time make_room dropped the build cache. Called from tests/conftest.py pytest_sessionstart. Under pytest-xdist only the
+    the session, after its summary, with a line before it for each time make_room dropped the build cache and one for each live file with the tools its
+    tests asked for (labimages.summary). Called from tests/conftest.py pytest_sessionstart. Under pytest-xdist only the
     process that writes the terminal reports it, and a session with no terminal reporter gets no line."""
     if os.environ.get("KNIGHT_LAB_TESTS") != "1" or hasattr(config, "workerinput"):
         return
@@ -103,7 +106,7 @@ def report_disk(config: pytest.Config) -> None:
     writer.line(disk_line("start"))
 
     def end() -> None:
-        for said in _ROOM:
+        for said in (*_ROOM, *labimages.summary()):
             writer.line(said)
         writer.line(disk_line("end"))
 
@@ -422,7 +425,9 @@ def installed_tools(tmp_path_factory: pytest.TempPathFactory) -> dict[str, bytes
     The install consents as tests/live/test_tools_install_live.py does, in a home of its own: a push event with an
     empty payload, the stand-in anchor of tests/anchorfix.py pinning that home with admin mode off, the stand-in CI
     runner marker beside it holding the lock hash the screen shows, and no run credential made here. All of it is
-    undone when the install returns. An install that fails, or leaves any debut tool out of the manifest, fails this
+    undone when the install returns. It builds the tools the session's live files name in [images] of
+    scripts/lab-minutes.toml: for each other tool `supply._install_one` is answered by labimages.left_out, and nothing
+    else of the command changes. An install that fails, or leaves any tool so named out of the manifest, fails this
     test and every later one that asks, with what the command printed, so no live test runs on a half install. After
     each tool, make_room keeps a hosted runner's disk from filling with build cache.
     """
@@ -446,12 +451,19 @@ def installed_tools(tmp_path_factory: pytest.TempPathFactory) -> dict[str, bytes
         mp.setenv("GITHUB_EVENT_PATH", str(event))
         anchorfix.install(tmp, mp, anchorfix.text(paths.home(), admin="false"))
         shown = supply.screen()
+        # A tool the screen says the install refuses is left out by design, in words (supply.refusal).
+        wanted, wrong = labimages.wanted(labimages.LIVE.values(), {row["tool"] for row in shown.tools} - set(shown.refused))
+        if wrong:
+            _INSTALL_FAILED.append("; ".join(wrong))
+            pytest.fail(_INSTALL_FAILED[0], pytrace=False)
         anchorfix.ci_runner(tmp, shown.lock_sha256)
         mp.setattr(credential, "_ISSUED", [])
         mp.setattr(cli, "_at_a_terminal", lambda: False)
         real = supply._install_one
 
         def install_one(listed: dict[str, str], *rest: Any) -> dict[str, Any]:
+            if listed["tool"] not in wanted | set(shown.refused):
+                return labimages.left_out(listed)
             row = real(listed, *rest)
             said = make_room(listed["tool"])
             if said is not None:
@@ -461,8 +473,6 @@ def installed_tools(tmp_path_factory: pytest.TempPathFactory) -> dict[str, bytes
         mp.setattr(supply, "_install_one", install_one)
         with redirect_stdout(out), redirect_stderr(err):
             code = cli.main(["tools", "install", "--accept-lock", shown.lock_sha256])
-        # A tool the screen says the install refuses is left out by design, in words (supply.refusal).
-        wanted = {row["tool"] for row in shown.tools} - set(shown.refused)
         missing = wanted - set(supply.manifest()) if code == 0 else wanted
         folder = supply.machine_lock_path().parent
         if not missing:
@@ -472,6 +482,7 @@ def installed_tools(tmp_path_factory: pytest.TempPathFactory) -> dict[str, bytes
         _INSTALL_FAILED.append(f"knight tools install for the live tests exited {code} and left {sorted(missing)} out "
                                f"of the manifest:\n{out.getvalue()}{err.getvalue()}")
         pytest.fail(_INSTALL_FAILED[0], pytrace=False)
+    labimages.watch({tool: folder for folder, tool in supply.locked_folders().items()}, tmp / "asked")
     return _INSTALLED
 
 
@@ -489,7 +500,8 @@ def seed(monkeypatch: pytest.MonkeyPatch, files: dict[str, bytes]) -> None:
     Every tools file Knight reads or writes sits beside the machine lock (supply.machine_lock_path), so that function
     is wrapped: the first time it names a tools folder holding no manifest and no tools chain, each file is written
     there, owner-only, as the install wrote it. A home a fixture or the test body sets later is reached the same way,
-    and so is a forked child. A folder is written once, so a test that removes a file afterwards keeps it removed.
+    and so is a forked child. The manifest is written with the rows of the test's own file alone (labimages.own_manifest).
+    A folder is written once, so a test that removes a file afterwards keeps it removed.
     """
     from knight import paths, supply
 
@@ -504,7 +516,7 @@ def seed(monkeypatch: pytest.MonkeyPatch, files: dict[str, bytes]) -> None:
             if not (folder / supply.MANIFEST).exists() and not (folder / supply.TOOLS_CHAIN).exists():
                 paths.private_dir(folder)
                 for name, data in files.items():
-                    paths.replace_private(folder / name, data)
+                    paths.replace_private(folder / name, labimages.own_manifest(data) if name == supply.MANIFEST else data)
         return path
 
     monkeypatch.setattr(supply, "machine_lock_path", machine_lock_path)

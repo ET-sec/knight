@@ -1,14 +1,12 @@
 """Attaching tools: generic profiles, images built from this repository, the catalog's origin fields, the crawl parser and Scrapling end to end."""
 
 import hashlib
-import io
 import json
 import os
 import secrets
 import shutil
 import subprocess
 import sys
-import tarfile
 import time
 import types
 from pathlib import Path
@@ -22,7 +20,7 @@ import dockerargv
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
-from knight import advisor, binding, cli, container, daemons, gate, images, layout, parse, profile, run, supply, tools
+from knight import advisor, binding, cli, container, daemons, gate, images, layout, parse, profile, run, tools
 import test_check_python_cleanup
 from test_crawler import load_crawler
 from test_supply_lock import load_garak_run
@@ -671,6 +669,9 @@ PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
 # their builds are not three more of lab-2's. The disguised crawl's image
 # is built on the same Playwright base and cleaned word for word as containers/browser/, so it is probed there too.
 LAB_5_IMAGES = ("browser", "browser-signin", "stealth")
+# The ones knight tools install builds, probed by tests/live/test_image_look_live.py in the one job that installs every
+# tool, so that lab-2 builds the images its own tests start and not these for a look inside.
+INSTALLED_IMAGES = ("agent-scan", "crawler", "garak", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "wcvs")
 # The images whose cleanup compiles the standard library first (the lab's eleven do not).
 COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "caldera-import", "canary", "confirm", "crawler", "directory-paths", "egress", "garak", "github-org", "jwt_tool", "kubescape", "mcp-call", "mcpfuzz", "nuclei", "oast", "oidcflow", "osint", "param-finder",
             "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "wcvs"}
@@ -706,7 +707,7 @@ def python_image(name: str) -> str:
     ones (images.ensure), Knight's own by images.ready, and the lab's by the lab's compose file, as the lab job builds
     them (Q-B), under compose's own tags. The recording relay's image (proxy) is the install's too, as
     run.relay_image readies it (17B; kept-in-step.md's new image row)."""
-    if name in ("agent-scan", "crawler", "garak", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "wcvs"):
+    if name in INSTALLED_IMAGES:
         return images.ensure(name, daemon=daemons.lanes())
     if name in ("agent-probe", "api-map", "broker", "caldera-import", "canary", "confirm", "directory-paths", "egress", "github-org", "mcp-call", "mcpfuzz", "oast", "oidcflow", "osint", "param-finder", "replay", "signin"):
         return images.ready(name, daemon=daemons.lanes())
@@ -784,19 +785,19 @@ def test_every_python_image_has_one_way_to_be_built_for_its_probe(monkeypatch):
     assert "garak, jwt_tool, PyRIT and Snyk Agent Scan as the debut install's images" in doc, doc
 
 
-@live
-@pytest.mark.parametrize("name", [n for n in PYTHON_IMAGES if n not in LAB_5_IMAGES])
-def test_each_built_python_image_has_no_shell_no_pip_no_ensurepip_and_no_pip_wheel(name):
-    # Failed before its change: ensurepip and its bundled pip-25.0.1 wheel were left in every image.
-    if supply.not_for_here(tools.catalog().get(name)):
-        # The install leaves a tool of lane re alone out by name on a machine that is no Mac, so no image of it is here to
-        # probe; on a Mac it is installed and probed. Said in the skip's reason, never passed over in silence.
-        pytest.skip(f"{name}: a call to {name} runs on a Mac alone, in knight-re, and this machine is none, so the install "
-                    "left it out and no image of it is here to probe")
+def look(name: str) -> None:
+    """Probe one built Python image: no shell, no pip, no ensurepip and no pip wheel in it."""
     found = probed(python_image(name))
     assert {k: found[k] for k in CLEAN} == CLEAN, (name, found)
     # Both ways, so the lab's two (no compileall, PYTHONDONTWRITEBYTECODE=1) show the probe can say False.
     assert found["compiled"] is (name in COMPILED), (name, found["compiled"])
+
+
+@live
+@pytest.mark.parametrize("name", [n for n in PYTHON_IMAGES if n not in LAB_5_IMAGES + INSTALLED_IMAGES])
+def test_each_built_python_image_has_no_shell_no_pip_no_ensurepip_and_no_pip_wheel(name):
+    # Failed before its change: ensurepip and its bundled pip-25.0.1 wheel were left in every image.
+    look(name)
 
 
 # Read in the built Snyk Agent Scan image by its own Python, as root and with -I and -B: the SHA-256 of each file the
@@ -1258,25 +1259,6 @@ def test_the_scout_images_remove_the_shell_and_the_package_manager(folder):
         assert f'"{package}"' in removal[0]
     # The removal is the last step that runs anything, so nothing installs a shell again after it.
     assert max(text.rindex("RUN ["), text.rfind("RUN --network=none [")) == text.index(removal[0])
-
-
-@live
-@pytest.mark.parametrize("folder", ["naabu", "nmap"])
-def test_the_built_scout_images_have_no_shell_and_no_package_manager(folder):
-    tag = images.ensure(folder, daemon=daemons.lanes())
-    create = livelab.docker("create", tag)
-    assert create.returncode == 0, create.stderr
-    created = create.stdout.strip()
-    try:
-        export = livelab.docker("export", created, text=False)
-        assert export.returncode == 0, export.stderr
-        listing = export.stdout
-    finally:
-        livelab.docker("rm", created)
-    names = set(tarfile.open(fileobj=io.BytesIO(listing)).getnames())
-    assert not names & {"bin/sh", "bin/busybox", "sbin/apk", "usr/bin/ssl_client"}
-    # apk's record of what is installed stays, so a scanner still sees the packages left.
-    assert "lib/apk/db/installed" in names
 
 
 def test_an_image_whose_label_does_not_carry_the_full_hash_is_rebuilt(tmp_path, monkeypatch):

@@ -200,6 +200,7 @@ from knight import anchor, audit, confine, container, daemons, doh, guard, image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import inprocess_sandbox  # noqa: E402
+import labimages  # noqa: E402
 import livelab  # noqa: E402
 import realknight  # noqa: E402
 import shardcount  # noqa: E402
@@ -740,7 +741,25 @@ def _lab_lock():
         yield
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _lab_images_asked_last():
+    """What a file's own fixtures asked for as they were torn down, once its last test had been judged (tests/labimages.py)."""
+    yield
+    if said := labimages.judge():
+        pytest.fail("; ".join(said), pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def _lab_images(request):
+    """Fail a live lab test that asked for a tool its file does not name, whatever it made of the answer (tests/labimages.py)."""
+    yield
+    if livelab.lab_test(request.node) and (said := labimages.judge()):
+        pytest.fail("; ".join(said), pytrace=False)
+
+
 def pytest_collection_modifyitems(config, items):
-    """The test that takes the lab down runs after every other test of the session."""
+    """The test that takes the lab down runs after every other test of the session, and the live lab tests are noted with
+    their files, so that the one install builds what those files name (tests/labimages.py)."""
+    labimages.collected(items, livelab.lab_test)
     last = [i for i in items if i.name == livelab.LAB_DOWN_TEST]
     items[:] = [i for i in items if i.name != livelab.LAB_DOWN_TEST] + last
