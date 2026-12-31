@@ -382,6 +382,8 @@ def wait_stopped(engagement_id: str, started: float, seconds: float) -> float:
 # What installed_tools read from the one real install of this process: file name to bytes, or why it failed.
 _INSTALLED: dict[str, bytes] = {}
 _INSTALL_FAILED: list[str] = []
+# Not empty once that install is done: one that was asked for no tool leaves a tools chain and no manifest.
+_INSTALL_DONE: list[bool] = []
 # What make_room said during that install, printed at the session's end (report_disk), since the install's own output is
 # captured.
 _ROOM: list[str] = []
@@ -433,7 +435,7 @@ def installed_tools(tmp_path_factory: pytest.TempPathFactory) -> dict[str, bytes
     """
     if _INSTALL_FAILED:
         pytest.fail(_INSTALL_FAILED[0], pytrace=False)
-    if _INSTALLED:
+    if _INSTALL_DONE:
         return _INSTALLED
     # Imported here: conftest imports this module before any test, and these are the tests' own helpers.
     import anchorfix
@@ -476,8 +478,10 @@ def installed_tools(tmp_path_factory: pytest.TempPathFactory) -> dict[str, bytes
         missing = wanted - set(supply.manifest()) if code == 0 else wanted
         folder = supply.machine_lock_path().parent
         if not missing:
-            _INSTALLED.update({name: (folder / name).read_bytes()
-                               for name in (supply.MANIFEST, supply.MACHINE_LOCK, supply.TOOLS_CHAIN)})
+            # With no tool asked for, the install writes neither the manifest nor the machine lock; with one, all three.
+            _INSTALLED.update({name: (folder / name).read_bytes() for name in (supply.MANIFEST, supply.MACHINE_LOCK, supply.TOOLS_CHAIN)
+                               if wanted or (folder / name).exists()})
+            _INSTALL_DONE.append(True)
     if missing:
         _INSTALL_FAILED.append(f"knight tools install for the live tests exited {code} and left {sorted(missing)} out "
                                f"of the manifest:\n{out.getvalue()}{err.getvalue()}")

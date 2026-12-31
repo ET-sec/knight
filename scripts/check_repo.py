@@ -4445,7 +4445,8 @@ def check_lab_images(errors: list[str], tree: facts.Tree | None = None) -> None:
     - a row names tools a lab job's machine installs, each once, or the one word `every`;
     - a tool the file's live tests name in their own code (livemods.named_by_live_tests) stands in the row, or in
       `[not_started."<file>"]` with the reason why no image of it is started, and nowhere else;
-    - every tool such a machine installs stands in at least one row, so every image is built in every run of the jobs.
+    - every tool such a machine installs stands in at least one row, so every image is built in every run of the jobs. While a
+      row says `every`, that row alone carries the rule: the lab job then builds a tool that no live test starts, as Zeek is.
 
     What a test reaches without naming it is seen when it runs, and fails it there."""
     source = tree or facts.Tree(ROOT)

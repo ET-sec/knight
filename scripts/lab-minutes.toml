@@ -143,8 +143,9 @@ install_seconds = 280.0
 # The tools each live test file starts (tests/labimages.py): a job builds the ones its own files name and no other, and
 # scripts/check_repo.py check_lab_images holds the table to the job lists, to what the tests name in their code and to
 # the tools the install takes. A test that asks for a tool its file does not name here fails by name when it runs, and
-# the end of each live run prints, for each file, what its tests asked for. `every` is the whole install: the lab job
-# builds all of it, since its quickstart step installs everything as a person does.
+# the end of each live run prints, for each file, what its tests asked for. `every` is the whole install, for the two files
+# that look at each installed tool, on a Mac the ones a lab job's machine leaves out as well: the lab job builds all of it, since
+# its quickstart step installs everything as a person does.
 [images]
 "tests/test_lab.py" = ["nmap", "zap"]
 "tests/test_guard.py" = ["nmap"]
@@ -157,7 +158,7 @@ install_seconds = 280.0
 "tests/live/test_joust_live.py" = ["nmap", "zap"]
 "tests/test_wrapper_live.py" = ["nmap"]
 "tests/live/test_tools_install_live.py" = ["every"]
-"tests/live/test_image_look_live.py" = ["garak", "jwt_tool", "kubescape", "mcp-scan", "naabu", "nmap", "nuclei", "proxy", "pyrit", "scrapling", "smugglex", "web-cache-vulnerability-scanner"]
+"tests/live/test_image_look_live.py" = ["every"]
 "tests/test_audit.py" = ["nmap"]
 "tests/test_dispatch.py" = ["nmap"]
 "tests/test_tools.py" = ["garak", "mcp-scan", "scrapling"]
@@ -208,7 +209,7 @@ install_seconds = 280.0
 zap = "the active profile runs zap-active, which Knight builds itself from its own folder"
 
 [not_started."tests/test_m3b_state_change.py"]
-zap = "the active profile runs zap-active, which Knight builds itself from its own folder"
+zap = "the api profile runs zap-active, which Knight builds itself from its own folder"
 
 [not_started."tests/live/test_m3b_retest.py"]
 zap = "the active profile runs zap-active, which Knight builds itself from its own folder"

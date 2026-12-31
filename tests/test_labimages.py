@@ -3,9 +3,11 @@ name, whatever it made of the answer. The rows are held by scripts/check_repo.py
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
+import sys
 import tomllib
 import types
 from pathlib import Path
@@ -36,10 +38,10 @@ def watched(monkeypatch, tmp_path):
     held = {"nmap": row("nmap", "nmap"), "zap": row("zap", "zap")}
     monkeypatch.setattr(labimages, "LIVE", {NODE: "tests/live/test_one.py"})
     monkeypatch.setattr(labimages, "_WATCH", {})
-    monkeypatch.setattr(labimages, "_INSTALLING", [0])
     monkeypatch.setattr(labimages, "rows", lambda path=None: {"tests/live/test_one.py": ("nmap",)})
     monkeypatch.setattr(supply, "manifest", lambda: dict(held))
     monkeypatch.setattr(supply, "install", lambda: supply.manifest())
+    monkeypatch.setattr(supply, "tool_set", supply.tool_set)  # put back when the test ends, as the two above
     labimages.watch({"nmap": "nmap", "zap": "zap", "proxy": "proxy", "playwright": "browser"}, tmp_path / "asked")
     monkeypatch.setenv("PYTEST_CURRENT_TEST", f"{NODE} (call)")
     yield held
@@ -114,6 +116,50 @@ def test_a_tool_the_file_names_is_found_as_before_and_any_other_test_reads_the_m
     assert supply.manifest() == watched and type(supply.manifest()) is dict
 
 
+def test_the_list_of_the_tools_in_force_before_each_call_asks_for_none(watched):
+    # Failed before the fix: supply.tool_set looks up every locked tool by name before each call, so a live test that ran any call failed by
+    # the name of every tool its file does not name.
+    from knight import supply
+
+    said = supply.tool_set()
+    assert {"nmap", "zap", "proxy"} <= set(said["tools"]) and labimages.judge() == [] and list(labimages.questions()) == []
+    # It speaks for the images this test may use: the row of a tool another file had built is not in it.
+    assert set(supply.manifest()) == {"nmap"}
+
+
+def test_a_reading_that_asks_nothing_holds_for_its_own_thread_alone(watched, monkeypatch):
+    import threading
+
+    from knight import supply
+
+    inside, go_on, seen = threading.Event(), threading.Event(), {}
+
+    def slow():
+        seen["install"] = dict(supply.manifest())
+        inside.set()
+        go_on.wait(10)
+
+    worker = threading.Thread(target=lambda: labimages_reads(supply, slow))
+    worker.start()
+    assert inside.wait(10)
+    try:
+        supply.manifest().get("zap")
+    finally:
+        go_on.set()
+        worker.join(10)
+    assert seen["install"] == watched
+    asked_for("zap")
+
+
+def labimages_reads(supply, body):
+    """Run `body` as knight tools install runs: marked as a reader of the whole manifest in this thread."""
+    before, labimages._READING.as_ = getattr(labimages._READING, "as_", None), "whole"
+    try:
+        body()
+    finally:
+        labimages._READING.as_ = before
+
+
 def test_the_home_of_a_live_test_holds_its_own_files_rows_alone(watched):
     from knight import supply
 
@@ -144,6 +190,32 @@ def test_a_file_with_no_row_and_a_tool_nobody_installs_stop_the_live_tests(monke
     for _ in range(2):
         with pytest.raises(pytest.fail.Exception, match=r"tests/live/test_new\.py has no row in \[images\]"):
             livelab.installed_tools(tmp_path_factory)
+
+
+def test_a_session_whose_files_name_no_tool_starts_and_installs_once(monkeypatch, tmp_path_factory):
+    # Failed before the fix: such an install writes a tools chain and no manifest, whose reading raised FileNotFoundError in every test, so a
+    # file that starts no outside tool could not be run by itself.
+    from knight import cli, supply
+
+    monkeypatch.setattr(supply, "on_a_mac", lambda: False)
+    monkeypatch.setattr(labimages, "LIVE", {NODE: "tests/live/test_one.py"})
+    monkeypatch.setattr(labimages, "rows", lambda path=None: {"tests/live/test_one.py": ()})
+    monkeypatch.setattr(labimages, "_WATCH", {})
+    for name in ("_INSTALLED", "_INSTALL_FAILED", "_INSTALL_DONE"):
+        monkeypatch.setattr(livelab, name, type(getattr(livelab, name))())
+    for name in ("manifest", "install", "tool_set"):
+        monkeypatch.setattr(supply, name, getattr(supply, name))  # what the watch replaces is put back when the test ends
+    runs = []
+
+    def main(argv):
+        runs.append(argv)
+        chain = supply.tools_chain()
+        chain.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        chain.write_bytes(b"chain\n")
+        return 0
+
+    monkeypatch.setattr(cli, "main", main)
+    assert [livelab.installed_tools(tmp_path_factory) for _ in range(2)] == [{supply.TOOLS_CHAIN: b"chain\n"}] * 2 and len(runs) == 1
 
 
 # (4) The install's own road: the real command with its consent, and each tool that is built by its own step.
@@ -258,6 +330,34 @@ def test_the_real_rows_hold_and_every_job_but_lab_builds_a_part():
 
 def test_the_run_calls_the_check():
     assert "check_lab_images" in _module(ROOT).run.__code__.co_names
+
+
+def test_no_unit_test_of_a_live_file_takes_a_fixture_of_the_whole_module():
+    # Such a fixture asks for its tools once, in the name of the test it is first set up for, and a unit test asks for nobody: a
+    # tool the file does not name would then be missed in silence by every live test after it.
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import livemods
+
+    taken = []
+    for file in labimages.rows():
+        tree = ast.parse((ROOT / file).read_text(encoding="utf-8"))
+        made = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        fixture = {name: ast.unparse(d) for name, n in made.items() for d in n.decorator_list if "fixture" in ast.unparse(d)}
+        wide = {name for name, how in fixture.items() if "scope" in how}
+        live = {n.name for n in livemods.live_functions(tree)}
+        for name, node in made.items():
+            if not name.startswith("test_") or name in live:
+                continue
+            asks = [name for name in wide if "autouse=True" in fixture[name]]
+            todo, seen = [node], set()
+            while todo:
+                at = todo.pop()
+                words = {a.arg for a in at.args.args} | {c.value for d in at.decorator_list if "usefixtures" in ast.unparse(d) for c in ast.walk(d) if isinstance(c, ast.Constant)}
+                for word in words & set(fixture) - seen:
+                    seen.add(word)
+                    todo.append(made[word])
+            taken += [f"{file}::{name} takes {word}" for word in sorted({*asks, *(seen & wide)})]
+    assert taken == []
 
 
 def test_the_live_tests_of_a_session_are_noted_with_their_files(monkeypatch):

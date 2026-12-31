@@ -10,11 +10,12 @@ the way a person's install takes.
 A row that lacks a tool must never let a test pass, or skip, over an image that is not there. A call finds its image
 through the manifest, and in no other way: the refusal `tool_not_installed`, the recording relay's own refusal, which
 reads like any other policy refusal, a second image's, and the doctor all read supply.manifest. So that function is the
-one place watched (`watch`). For a live test it hands out the rows of the tools the test's own file names, and behind
-them one stand-in for each other tool (`Rows`). Whoever looks for such a tool's image is told it is not installed, as
-Knight tells it, and the question is written down with the test's name; the test then fails when it ends (`judge`),
-whatever it made of the answer. A tool another file of the job had built is held back the same way, so a file that moves
-to another job takes its images along.
+one place watched (`watch`); a test that opens the manifest's file itself finds its own file's rows there
+(`own_manifest`). For a live test it hands out the rows of the tools the test's own file names, and behind them one
+stand-in for each other tool (`Rows`). Whoever looks for such a tool's image is told it is not installed, as Knight
+tells it, and the question is written down with the test's name; the test then fails when it ends (`judge`), whatever it
+made of the answer. A tool another file of the job had built is held back the same way, so a file that moves to another
+job takes its images along.
 
 The questions are written to a file, so one a forked child asks is kept too. No live test starts Knight as a program of
 its own.
@@ -25,6 +26,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import threading
 import tomllib
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import replace
@@ -39,8 +41,10 @@ EVERY = "every"
 LIVE: dict[str, str] = {}
 # What the watch works with once the install is done: the rows, each tool's build folder, and the file of questions.
 _WATCH: dict[str, Any] = {}
-# Above 0 while knight tools install itself runs, which reads and writes the manifest as it is.
-_INSTALLING = [0]
+# Set in a thread while it runs a function that reads the manifest for another reason than to find an image: "whole" for
+# knight tools install, which reads and writes it as it is, and "own" for supply.tool_set, which writes down before each
+# call what is installed of every tool there is and is handed the rows of the test's own file.
+_READING = threading.local()
 
 
 def rows(path: Path | None = None) -> dict[str, tuple[str, ...]]:
@@ -74,7 +78,11 @@ def left_out(tool: Mapping[str, str]) -> dict[str, Any]:
 
 
 def asking() -> str | None:
-    """The live lab test that runs now, a fixture of its set up or torn down included; None for any other."""
+    """The live lab test that runs now, a fixture of its set up or torn down included; None for any other.
+
+    A fixture of a whole module asks in the name of the test it is first set up for. In a file with unit tests beside its live
+    ones that could be a unit test, which asks for nobody, so none of them may take such a fixture (tests/test_labimages.py
+    test_no_unit_test_of_a_live_file_takes_a_fixture_of_the_whole_module)."""
     node = os.environ.get("PYTEST_CURRENT_TEST", "").rpartition(" (")[0]
     return node if node in LIVE else None
 
@@ -185,27 +193,37 @@ def shown(held: Mapping[str, Any], node: str) -> Mapping[str, Any]:
 
 def watch(folders: Mapping[str, str], notes: Path) -> None:
     """From here to the session's end, hand each live lab test the manifest as `shown` has it and note what it asks
-    for. `folders` is each tool's build folder. Any other test reads the manifest as it is, and so does the install."""
+    for. `folders` is each tool's build folder. Any other test reads the manifest as it is, and so does the install; the
+    list of the tools in force that Knight writes before each call looks for no image and asks nothing (_READING)."""
     from knight import supply
 
     notes.touch(mode=0o600)
     _WATCH.update(rows=rows(), folders=dict(folders), notes=notes, read=0)
-    real_manifest, real_install = supply.manifest, supply.install
+    real_manifest = supply.manifest
 
     @functools.wraps(real_manifest)
     def manifest() -> Any:
-        held, node = real_manifest(), asking()
-        return held if node is None or _INSTALLING[0] else shown(held, node)
+        held, node, reading = real_manifest(), asking(), getattr(_READING, "as_", None)
+        if node is None or reading == "whole":
+            return held
+        if reading == "own":
+            names = _WATCH["rows"][LIVE[node]]
+            return {tool: row for tool, row in held.items() if tool in names or EVERY in names}
+        return shown(held, node)
 
-    @functools.wraps(real_install)
-    def install(*args: Any, **kwargs: Any) -> Any:
-        _INSTALLING[0] += 1
-        try:
-            return real_install(*args, **kwargs)
-        finally:
-            _INSTALLING[0] -= 1
+    def reads(real: Callable[..., Any], as_: str) -> Callable[..., Any]:
+        @functools.wraps(real)
+        def run(*args: Any, **kwargs: Any) -> Any:
+            before, _READING.as_ = getattr(_READING, "as_", None), as_
+            try:
+                return real(*args, **kwargs)
+            finally:
+                _READING.as_ = before
 
-    supply.manifest, supply.install = manifest, install  # type: ignore[assignment]
+        return run
+
+    supply.manifest = manifest  # type: ignore[assignment]
+    supply.install, supply.tool_set = reads(supply.install, "whole"), reads(supply.tool_set, "own")  # type: ignore[assignment]
 
 
 def own_manifest(data: bytes) -> bytes:
