@@ -8599,7 +8599,7 @@ def test_a_stopped_smugglex_call_gives_the_ended_checks_alone_and_says_which_did
     assert records == both["records"] and summary == said
     # A clock that ran out between two checks stopped none.
     assert parse.smugglex_summarized_v1(_smugglex_run(_run(3, stopped=False), 3))["summary"]["stopped"] is None
-    # A whole call whose https pipe met trouble keeps its four checks and says what it met.
+    # A whole call whose pipe met trouble keeps its four checks and says what it met.
     met = _run(4, stopped=False, pipe={"cl-edge": {"refused": 2, "left": 1}})
     assert parsers.parse_summarized("smugglex_json_v1", _smugglex_run(met))[1] == met
 
@@ -8633,11 +8633,23 @@ def test_a_certificate_that_ended_a_scan_is_a_closed_word_and_no_record(name):
         assert "lab-canary" not in str(caught.value)
 
 
+def test_the_checks_that_reported_a_hole_before_their_call_ended_are_named_and_held_to_the_ones_that_ended():
+    said = {"refused": "not_looked", "opened": 9, "dropped": 2}
+    for reported in (["cl-te"], ["te-cl"], ["cl-te", "te-cl"]):
+        assert parsers.parse_summarized("smugglex_json_v1", json.dumps({"knight_run": {**said, "reported": reported}}).encode()) == ([], {**said, "reported": reported})
+    for name, bad in (("smugglex_json_v1", {**said, "reported": ["te-te"]}), ("smugglex_json_v1", {**said, "reported": ["te-cl", "cl-te"]}), ("smugglex_json_v1", {**said, "reported": []}),
+                      ("smugglex_json_v1", {**said, "reported": ["cl-te", "cl-te"]}), ("smugglex_json_v1", {**said, "reported": "lab-canary"}), ("smugglex_json_v1", {**said, "reported": [["cl-te"]]}),
+                      ("smugglex_json_v1", {"refused": "not_looked", "opened": 9, "reported": ["cl-te"]}), ("wcvs_json_v1", {**said, "reported": ["cl-te"]})):
+        with pytest.raises(parse.ParseError) as caught:
+            parsers.parse_summarized(name, json.dumps({"knight_run": bad}).encode())
+        assert "lab-canary" not in str(caught.value)
+
+
 def test_only_smugglex_counts_the_finished_checks_a_certificate_dropped():
     said = {"refused": "cert_name", "opened": 9}
-    for n in (1, 2, 3):
+    for n in (1, 2, 3, 4):
         assert parsers.parse_summarized("smugglex_json_v1", json.dumps({"knight_run": {**said, "dropped": n}}).encode()) == ([], {**said, "dropped": n})
-    for name, n in (("smugglex_json_v1", 0), ("smugglex_json_v1", 4), ("smugglex_json_v1", True), ("smugglex_json_v1", "lab-canary"), ("wcvs_json_v1", 1)):
+    for name, n in (("smugglex_json_v1", 0), ("smugglex_json_v1", 5), ("smugglex_json_v1", True), ("smugglex_json_v1", "lab-canary"), ("wcvs_json_v1", 1)):
         with pytest.raises(parse.ParseError) as caught:
             parsers.parse_summarized(name, json.dumps({"knight_run": {**said, "dropped": n}}).encode())
         assert "lab-canary" not in str(caught.value)

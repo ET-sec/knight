@@ -129,7 +129,7 @@ def deception_open(note: Any) -> bool:
 
 def scan_cut(body: dict[str, Any]) -> bool:
     """Whether a smugglex or cache scanner run says that something was left out of it: checks or techniques the clock stopped or never
-    let begin, connections its https pipe did not carry whole, a scanner that never ran, or a deception check that left something open."""
+    let begin, connections its pipe did not carry whole, a scanner that never ran, or a deception check that left something open."""
     note = body.get(SCAN_NOTE)
     return isinstance(note, dict) and (bool(set(note) - {"deception"}) or deception_open(note))
 

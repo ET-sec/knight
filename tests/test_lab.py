@@ -6195,7 +6195,7 @@ def test_the_cache_scanners_key_check_passes_on_the_staging_edge(monkeypatch):
     # in-process edge, cache and origin. Before the fix the second probe was a miss, so every call ended with
     # NO_KEY and the scanner never started.
     server = _staging_server()
-    wrapper = imagescript.load(ROOT / "containers/wcvs" / "cache.py", "deception", "tlspipe")
+    wrapper = imagescript.load(ROOT / "containers/wcvs" / "cache.py", "deception", "tlspipe", "visitor")
     monkeypatch.setattr(wrapper, "KEY_GAP", 0)
     with _staging_up(server) as (weak, *_):
         call = wrapper.Call("127.0.0.1", server.HOSTS["edge"], weak, 1000, 5)
@@ -6205,7 +6205,7 @@ def test_the_cache_scanners_key_check_passes_on_the_staging_edge(monkeypatch):
 
 def test_knights_deception_check_finds_the_page_the_staging_cache_keeps_under_a_files_name_and_only_there(monkeypatch):
     server = _staging_server()
-    wrapper = imagescript.load(ROOT / "containers/wcvs" / "cache.py", "deception", "tlspipe")
+    wrapper = imagescript.load(ROOT / "containers/wcvs" / "cache.py", "deception", "tlspipe", "visitor")
     monkeypatch.setattr(wrapper, "KEY_GAP", 0)
     with _staging_up(server) as ports:
         for port, at in zip(server.PORTS["edge"], ports, strict=False):
@@ -6242,7 +6242,7 @@ def staging_https(tmp_path, monkeypatch):
 
 def test_the_staging_edge_over_tls_disagrees_with_its_cache_as_its_weak_port_does(staging_https):
     ports, bundle = staging_https
-    smuggle = imagescript.load(ROOT / "containers/smugglex" / "smuggle.py", "tlspipe")
+    smuggle = imagescript.load(ROOT / "containers/smugglex" / "smuggle.py", "tlspipe", "visitor")
     smuggle.tlspipe.BUNDLE = str(bundle)
     pipe = smuggle.tlspipe.Pipe("127.0.0.1", ports["edge"], lab.EDGE_HOST)
     at = pipe.start()
@@ -6284,7 +6284,7 @@ def test_the_staging_edge_over_tls_gives_its_whole_reply_to_a_client_that_wrote_
 
 def test_the_cache_scanners_key_check_passes_over_tls_and_stops_at_the_two_bad_certificates(staging_https, monkeypatch):
     ports, bundle = staging_https
-    wrapper = imagescript.load(ROOT / "containers/wcvs" / "cache.py", "deception", "tlspipe")
+    wrapper = imagescript.load(ROOT / "containers/wcvs" / "cache.py", "deception", "tlspipe", "visitor")
     wrapper.tlspipe.BUNDLE = str(bundle)
     monkeypatch.setattr(wrapper, "KEY_GAP", 0)
     refused = _staging_key()["https"]["refused"]

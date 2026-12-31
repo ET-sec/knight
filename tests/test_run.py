@@ -44,6 +44,7 @@ import dockercli
 import dockerinfo
 import fakebackend
 import jwtline
+import imagescript
 import sealed
 from fakedns import R1, R2, World
 from test_binding import read_from, reclassed, set_entry
@@ -5196,7 +5197,13 @@ def test_the_word_list_is_asked_of_the_param_finders_records_alone(verified, hom
                           "nothing from it is used"),
     ("cert_expired", 1, "the target's certificate is not valid at this time (cert_expired), so the call ended after 1 connection had been made to it; nothing from it is used"),
     ("cert_other", 7, "the target's certificate failed its check (cert_other), so the call ended after 7 connections had been made to it; nothing from it is used"),
-    ("pipe_failed", 0, "Knight's own https pipe failed (pipe_failed), so the call ended before any request was sent; nothing from it is used"),
+    ("pipe_failed", 0, "Knight's own pipe failed (pipe_failed), so the call ended before any request was sent; nothing from it is used"),
+    ("page_left", 260, "a page this scan left in a cache was what every visitor of the target got, so have the front page cleared from that cache now (page_left), "
+                       "so the call ended after 260 connections had been made to it; nothing from it is used"),
+    ("not_looked", 30, "the target gave no page as it did before the scan, so nothing says whether a page this scan left is what a visitor of it gets; look at its front page yourself "
+                       "(not_looked), so the call ended after 30 connections had been made to it; nothing from it is used"),
+    ("cache_shared", 5, "the cache in front of the target did not show that it keeps one address's page from another's, so a broken answer could have reached every visitor "
+                        "(cache_shared), so the call ended after 5 connections had been made to it; nothing from it is used"),
 ])
 def test_a_scan_its_own_certificate_check_ended_fails_with_the_word_and_files_nothing(verified, home, monkeypatch, parser, word, opened, said):
     _parsed_by(monkeypatch, parser, json.dumps({"knight_run": {"refused": word, "opened": opened}}).encode())
@@ -5215,6 +5222,14 @@ def test_a_smugglex_call_a_later_certificate_ended_says_how_many_finished_checks
     assert result.status == "failed" and result.web_checks is None and result.reasons == [
         "the target's certificate is for another name than the call's target (cert_name), so the call ended after 40 connections had been made to it; "
         f"{said}, and nothing from it is used"]
+
+
+def test_a_smugglex_call_that_ended_after_a_check_reported_a_hole_names_the_check(verified, home, monkeypatch):
+    said = {"refused": "not_looked", "opened": 40, "dropped": 2, "reported": ["cl-te", "te-cl"]}
+    _parsed_by(monkeypatch, "smugglex_json_v1", json.dumps({"knight_run": said}).encode())
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.web_checks is None and sealed.body(result.record)["scan_run"] == said
+    assert result.reasons[0].endswith("2 finished checks are dropped with it, though cl-te and te-cl had reported request smuggling, so look at it by hand, and nothing from it is used")
 
 
 def test_a_smugglex_call_the_clock_stopped_is_done_with_the_checks_that_ended_and_says_which_did_not(verified, home, monkeypatch):
@@ -5247,18 +5262,31 @@ def test_a_smugglex_report_that_names_the_pipe_or_another_scheme_fails_the_call(
     _refused_as_foreign(result, "web_checks", target.removesuffix("/"))
 
 
-# smugglex paces only the delay between one check's
-# payloads, so the baseline, the probes after a suspicious payload and the probes between two checks go out one after
-# another with no pause. The test below failed before the fix: run sent such a call under any scope rate.
+# smugglex sends up to 28 requests in a row with no pause of its own. Until its image spoke through Knight's pipe the run refused a call
+# whose share of the signed rate was below that, so on a site that signs five or ten a second it never ran. The pipe spaces every
+# request now, and the run hands it the wait: the call's share, never the whole rate where a run lets several calls go at one target.
 SMUGGLEX_CALL = {"engagement": "lab-001", "run_id": "s1", "lane": "web", "tool": "smugglex", "profile": "scan",
                  "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000, "max_payloads": 20, "timeout": 5}}
-SMUGGLEX_UNPACED_WORDS = ("this smugglex call can send {group} requests one after another with no pause between them, more than "
-                          "the {rate} requests a second the signed scope allows to one target "
-                          "(limits.requests_per_second_per_target); ")
+
+
+@pytest.mark.parametrize(("rate", "per_target", "every"), [
+    (1, 1, "1000"), (5, 1, "200"), (5, 2, "400"), (5, 3, "600"), (30, 1, "34"), (30, 2, "67"), (10000, 1, "1"),
+    # A share under one request a second: one in two seconds, and never none and never one a second.
+    (1, 2, "2000"), (3, 4, "1334")])
+def test_a_smugglex_call_is_handed_its_share_of_the_signed_rate_as_the_wait_before_each_request(rate, per_target, every):
+    """Failed before: at a rate of 5 the call was refused, and the image was handed the scope's whole rate whatever per_target was."""
+    prof = profile.load("web", "smugglex", None, "scan")
+    slots = run.smugglex_slots(prof, rate, per_target)
+    assert slots == {profile.SMUGGLEX_EVERY_SLOT: every}
+    # The calls a run lets go at the target together stay within the rate.
+    assert per_target * 1000 / int(every) <= rate
+    argv = prof.argv(SMUGGLEX_CALL["inputs"], {"target": "juice-shop.lab.test", "resolved_ip": "172.18.0.2", **slots}, family=4)
+    assert argv[argv.index("--every-ms") + 1] == every and "--rate" not in argv
+    assert run.smugglex_slots(profile.load("web", "zap", None, "baseline"), rate, per_target) == {}
 
 
 @needs_opa
-def test_a_smugglex_call_under_a_scope_rate_below_its_unpaced_group_is_refused_before_anything_starts(net_scope, home, tmp_path, monkeypatch):
+def test_a_smugglex_call_runs_at_a_low_rate_and_is_refused_only_when_its_time_cannot_hold_it(net_scope, home, tmp_path, monkeypatch):
     lanes, net, _ = _two_daemons(monkeypatch, tmp_path)
     _net_rows(monkeypatch, macos=False)
     _ci_marker(monkeypatch, tmp_path, "root")
@@ -5267,64 +5295,38 @@ def test_a_smugglex_call_under_a_scope_rate_below_its_unpaced_group_is_refused_b
     def at(rate):
         return {**scope_doc, "limits": {**(scope_doc.get("limits") or {}), "requests_per_second_per_target": rate}}
 
-    one = dict(SMUGGLEX_CALL, inputs={**SMUGGLEX_CALL["inputs"], "max_payloads": 1})
-    many = SMUGGLEX_UNPACED_WORDS.format(group=28, rate=27) + "it runs only under a scope rate of 28 or more"
-    single = (SMUGGLEX_UNPACED_WORDS.format(group=76, rate=75) + "at max_payloads 1 smugglex paces none of them, so ask "
-              "for 2 payloads or more, or a scope rate of 76 or more")
-    for call, rate, words in ((SMUGGLEX_CALL, 27, many), (one, 75, single)):
+    def asks(payloads):
+        return dict(SMUGGLEX_CALL, inputs={**SMUGGLEX_CALL["inputs"], "max_payloads": payloads})
+
+    # Its argument hash is one and the same at any rate and per_target, as a paced tool's is, so an approval holds for each.
+    hashes = set()
+    for payloads, rate, per_target in ((20, 5, 1), (20, 1, 1), (20, 5, 3), (20, 50, 1), (20, 1, 4)):
+        held = run.execute(asks(payloads), at(rate), public, dry_run=True, per_target=per_target)
+        assert "args_sha256" in held.call and not any("this smugglex call" in r for r in held.reasons), held.reasons
+        hashes.add(held.call["args_sha256"])
+    assert len(hashes) == 1
+    words = "this smugglex call can send {n} requests, one every {every} ms at its share of the signed scope's rate (limits.requests_per_second_per_target), and its time ends after 3600 seconds; {way}"
+    for payloads, rate, per_target, n, every, way in (
+            (20, 1, 5, 826, 5000, "ask for 17 payloads or fewer, or run with per_target 1"),
+            (78, 1, 2, 2914, 2000, "ask for 47 payloads or fewer, or run with per_target 1"),
+            (1, 1, 60, 142, 60000, "run with per_target 1")):
         for dry_run in (True, False):
-            below = run.execute(dict(call), at(rate), public, dry_run=dry_run)
-            assert (below.status, below.reasons, below.failure_class) == ("refused", [words], failure.POLICY)
-            assert "args_sha256" not in below.call
+            refused = run.execute(asks(payloads), at(rate), public, dry_run=dry_run, per_target=per_target)
+            assert (refused.status, refused.reasons, refused.failure_class) == ("refused", [words.format(n=n, every=every, way=way)], failure.POLICY)
+    # The number it names is the most that fits.
+    for every, fits in ((5000, 17), (2000, 47)):
+        assert run.smugglex_requests(fits) * every <= 3_600_000 < run.smugglex_requests(fits + 1) * every
     assert lanes.runs == lanes.events == lanes.tools == net.runs == net.events == net.tools == []
-    # At the group or above, this rule lets the call on: it gets its argument hash, and whatever the gate then says
-    # about a target the scope does not mark staging, it never says these words.
-    for call, rate in ((SMUGGLEX_CALL, 28), (SMUGGLEX_CALL, 50), (one, 76)):
-        at_group = run.execute(dict(call), at(rate), public, dry_run=True)
-        assert "args_sha256" in at_group.call and not any("no pause between them" in r for r in at_group.reasons), at_group.reasons
 
 
-# Failed before: a smugglex call's unpaced run was held to the scope's whole rate
-# while a race call's burst was held to its share (run.burst_refusal), so at a rate of 30 and per_target 2 a
-# smugglex call of 28 and a burst of 15 ran at one target together. The run is held to the rate divided by per_target,
-# and each way out is named only where it lets the call through, as a burst's are. This test failed before the fix.
-SMUGGLEX_SHARE_WORDS = ("this smugglex call can send {group} requests one after another with no pause between them, more than {share}, "
-                        "its share of the {rate} requests a second the signed scope allows to one target "
-                        "(limits.requests_per_second_per_target): per_target {per_target} lets {per_target} calls run at one target "
-                        "together, so a call's unpaced run may take the rate divided by per_target; {way}")
+def test_a_call_of_another_tool_is_handed_on_as_it_came():
+    prof, values = profile.load("web", "zap", None, "baseline").as_called(ZAP_SCAN["inputs"])
+    assert run.smugglex_held((prof, values), 1, 60) == (prof, values)
 
 
-@needs_opa
-def test_a_smugglex_call_at_a_per_target_above_1_is_held_to_the_scopes_rate_divided_by_it(net_scope, home, tmp_path, monkeypatch):
-    lanes, net, _ = _two_daemons(monkeypatch, tmp_path)
-    _net_rows(monkeypatch, macos=False)
-    _ci_marker(monkeypatch, tmp_path, "root")
-    scope_doc, public = net_scope
-
-    def at(rate):
-        return {**scope_doc, "limits": {**(scope_doc.get("limits") or {}), "requests_per_second_per_target": rate}}
-
-    one = dict(SMUGGLEX_CALL, inputs={**SMUGGLEX_CALL["inputs"], "max_payloads": 1})
-    for call, group, rate, per_target, way in (
-            (SMUGGLEX_CALL, 28, 30, 2, "run with per_target 1, or ask for a scope rate of 56 or more"),
-            (SMUGGLEX_CALL, 28, 55, 2, "run with per_target 1, or ask for a scope rate of 56 or more"),
-            (SMUGGLEX_CALL, 28, 27, 2, "ask for a scope rate of 56 or more"),
-            (SMUGGLEX_CALL, 28, 83, 3, "run with per_target 1, or ask for a scope rate of 84 or more"),
-            (one, 76, 100, 2, "ask for 2 payloads or more, or run with per_target 1, or ask for a scope rate of 152 or more"),
-            (one, 76, 60, 2, "ask for 2 payloads or more, or ask for a scope rate of 152 or more"),
-            (one, 76, 40, 2, "run with per_target 1 and ask for 2 payloads or more, or ask for a scope rate of 152 or more"),
-            # Past the scope's highest rate, 10000, no rate lets the call run at that per_target.
-            (SMUGGLEX_CALL, 28, 27, 400, "run with per_target 1 and ask for a scope rate of 28 or more")):
-        words = SMUGGLEX_SHARE_WORDS.format(group=group, share=rate // per_target, rate=rate, per_target=per_target, way=way)
-        for dry_run in (True, False):
-            held = run.execute(dict(call), at(rate), public, dry_run=dry_run, per_target=per_target)
-            assert (held.status, held.reasons, held.failure_class) == ("refused", [words], failure.POLICY), (rate, per_target)
-            assert "args_sha256" not in held.call
-    assert lanes.runs == lanes.events == lanes.tools == net.runs == net.events == net.tools == []
-    # At the share or above, this rule lets the call on, and at per_target 1 the whole rate is the share, as before.
-    for call, rate, per_target in ((SMUGGLEX_CALL, 56, 2), (SMUGGLEX_CALL, 84, 3), (one, 152, 2), (SMUGGLEX_CALL, 30, 1), (one, 100, 1)):
-        at_share = run.execute(dict(call), at(rate), public, dry_run=True, per_target=per_target)
-        assert "args_sha256" in at_share.call and not any("no pause between them" in r for r in at_share.reasons), at_share.reasons
+def test_the_runs_word_on_smugglexs_requests_and_time_is_the_images():
+    smuggle = imagescript.load(ROOT / "containers/smugglex" / "smuggle.py", "tlspipe", "visitor")
+    assert (run.SMUGGLEX_LOOKS, run.SMUGGLEX_WALL_SECONDS) == (smuggle.LOOKS, smuggle.WALL_SECONDS)
 
 
 def test_ffuf_paths_on_the_calls_origin_land_in_the_run_record(verified, home, monkeypatch):

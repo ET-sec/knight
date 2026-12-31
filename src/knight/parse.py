@@ -6183,9 +6183,9 @@ def atomic_ran(records: list[dict[str, Any]], technique: Any, guid: Any) -> bool
 # --- what a wrapper of a web scan says of its own run, beside or in place of the scanner's report --------
 # containers/smugglex/smuggle.py and containers/wcvs/cache.py put it in the printed document under one key of Knight's own.
 SCAN_RUN_KEY = "knight_run"
-# Why Knight's side ended a call over https before or between requests: the certificate's closed words, or a fault of the https
-# pipe's own (containers/smugglex/tlspipe.py FAULTS, held equal by a test).
-SCAN_FAULTS = ("cert_untrusted", "cert_name", "cert_expired", "cert_other", "pipe_failed")
+# Why Knight's side ended a call before or between requests: the certificate's closed words, a fault of the pipe's own
+# (containers/smugglex/tlspipe.py FAULTS), or what a look at the target's cache showed (visitor.py FAULTS), held equal by a test.
+SCAN_FAULTS = ("cert_untrusted", "cert_name", "cert_expired", "cert_other", "pipe_failed", "page_left", "cache_shared", "not_looked")
 SCAN_MAX_COUNT = 2**63 - 1
 
 
@@ -6195,12 +6195,17 @@ def _scan_count(value: Any, least: int, what: str) -> int:
     return value
 
 
-def _scan_refused(value: dict[str, Any], what: str, most: int = 0) -> dict[str, Any]:
-    """A run Knight's side ended over a certificate or its own fault: the word, how many connections had passed before it and, for a
-    tool that runs in parts, how many of them had ended by then, from 1 to `most`, when any had."""
-    dropped = {"dropped": value["dropped"]} if most and "dropped" in value else {}
-    if dropped and not (type(value["dropped"]) is int and 1 <= value["dropped"] <= most):
-        raise ParseError(f"{what}: {SCAN_RUN_KEY} does not count parts of the call that can have ended")
+def _scan_refused(value: dict[str, Any], what: str, parts: tuple[str, ...] = ()) -> dict[str, Any]:
+    """A run Knight's side ended over a certificate, its own fault or what a look at the target's cache showed: the word, how many connections had passed before it and, for a
+    tool that runs in `parts`, how many of them had ended by then, when any had, and which of those had reported a hole. They run in
+    their order, so the ones that ended are the first."""
+    dropped = {key: value[key] for key in ("dropped", "reported") if parts and key in value}
+    if dropped:
+        n, reported = value.get("dropped"), value.get("reported", [])
+        if type(n) is not int or not 1 <= n <= len(parts):
+            raise ParseError(f"{what}: {SCAN_RUN_KEY} does not count parts of the call that can have ended")
+        if type(reported) is not list or ("reported" in value and not reported) or reported != [part for part in parts[:n] if part in reported]:
+            raise ParseError(f"{what}: {SCAN_RUN_KEY} does not name parts of the call that ended, once each and in their order")
     if set(value) - set(dropped) != {"refused", "opened"} or type(value["refused"]) is not str or value["refused"] not in SCAN_FAULTS:
         raise ParseError(f"{what}: {SCAN_RUN_KEY} names no reason Knight ends a call for")
     return {"refused": value["refused"], "opened": _scan_count(value["opened"], 0, what), **dropped}
@@ -6259,7 +6264,7 @@ SMUGGLEX_FOLLOWUP, SMUGGLEX_SECOND_REQUEST = "followup_divergence:", "second_req
 SMUGGLEX_SHARE = re.compile(r"followup_divergence:([0-9]{1,3})/([0-9]{1,3})", re.ASCII)
 SMUGGLEX_CONTROL = ("body_divergence_vs_control", "header_divergence_vs_control:")
 SMUGGLEX_SILENCE = "Connection Timeout"  # what it writes for an attack that got no answer in time
-# What of the https pipe's counts may have changed what a check judged by (containers/smugglex/smuggle.py TROUBLE, held equal by
+# What of the pipe's counts may have changed what a check judged by (containers/smugglex/smuggle.py TROUBLE, held equal by
 # a test): connections it could not make, whose handshake failed or that came while another was open, which smugglex skips, ones
 # whose handshake smugglex did not wait for, and ones the target closed with no TLS close message.
 SMUGGLEX_TROUBLE = ("refused", "tls_failed", "second", "left", "cut")
@@ -6304,13 +6309,13 @@ def _smugglex_run(normal_status: str, diagnostics: list[str]) -> str:
 
 
 def smugglex_run(value: Any) -> dict[str, Any]:
-    """What the wrapper says of a call that did not go its whole way or whose https pipe met trouble, checked: either the word its
+    """What the wrapper says of a call that did not go its whole way or whose pipe met trouble, checked: either the word its
     certificate was refused with (_scan_refused), or the checks that ended, the one the clock stopped or None, the ones never
     started, which together are the four in their order, and for each ended check the pipe's counts above 0."""
     if type(value) is not dict:
         raise ParseError(f"{SMUGGLEX}: {SCAN_RUN_KEY} is not an object")
     if "refused" in value:
-        return _scan_refused(value, SMUGGLEX, len(SMUGGLEX_CHECKS) - 1)
+        return _scan_refused(value, SMUGGLEX, SMUGGLEX_CHECKS)
     if set(value) != {"ended", "stopped", "not_run", "pipe"} or type(value["ended"]) is not list or type(value["not_run"]) is not list or type(value["pipe"]) is not dict:
         raise ParseError(f"{SMUGGLEX}: {SCAN_RUN_KEY} is not the four keys the wrapper writes")
     ended, stopped, pipe = value["ended"], value["stopped"], value["pipe"]
@@ -6319,7 +6324,7 @@ def smugglex_run(value: Any) -> dict[str, Any]:
     if len(ended) == len(SMUGGLEX_CHECKS) and not pipe:
         raise ParseError(f"{SMUGGLEX}: {SCAN_RUN_KEY} says nothing a whole call needs said")
     if not set(pipe) <= set(ended) or any(type(met) is not dict or not met or not set(met) <= set(SMUGGLEX_TROUBLE) for met in pipe.values()):
-        raise ParseError(f"{SMUGGLEX}: the https pipe's counts name no check that ended, or no word the wrapper writes")
+        raise ParseError(f"{SMUGGLEX}: the pipe's counts name no check that ended, or no word the wrapper writes")
     counts = {check: {word: _scan_count(n, 1, SMUGGLEX) for word, n in met.items()} for check, met in pipe.items()}
     return {"ended": list(ended), "stopped": stopped, "not_run": list(value["not_run"]), "pipe": counts}
 
@@ -6398,7 +6403,7 @@ def smugglex_json_v1(data: bytes) -> list[dict[str, Any]]:
 
 def smugglex_summarized_v1(data: bytes) -> dict[str, Any]:
     """One record for each check of the one result the joined report holds, in the report's order, and the wrapper's word on
-    the run (smugglex_run), empty for a call all of whose four checks ended with nothing to say of its https pipe.
+    the run (smugglex_run), empty for a call all of whose four checks ended with nothing to say of its pipe.
 
     Refused whole: an empty report, one over SMUGGLEX_MAX_INPUT bytes, one with a byte order mark or that is not UTF-8
     or not one JSON object, a key repeated, added or missing at any level, anything but exactly one result, a result

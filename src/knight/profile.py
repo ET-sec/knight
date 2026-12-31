@@ -145,6 +145,10 @@ KNOWN_SLOTS |= {API_MAP_PAGES_SLOT}
 STEALTH_SEED_SLOT = "stealth.seed"
 STEALTH_RATE_SLOT = "stealth.rate"
 KNOWN_SLOTS |= {STEALTH_SEED_SLOT, STEALTH_RATE_SLOT}
+# smugglex's one rate slot (run.smugglex_slots): the least milliseconds between two of a call's requests, 1000 times per_target over
+# the signed scope's rate, rounded up, so a share under one request a second has a value too. Filled after the hash, as stealth.rate is.
+SMUGGLEX_EVERY_SLOT = "smugglex.every_ms"
+KNOWN_SLOTS |= {SMUGGLEX_EVERY_SLOT}
 # The parsers whose records say the traffic was disguised (parsers.DISGUISED_PARSERS, which tests/test_stealth_route.py
 # holds this equal to; profile imports no parser module): a profile that names one runs behind the call's recording
 # relay, as a browser map does (behind_relay).

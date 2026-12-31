@@ -1758,10 +1758,10 @@ SUMMARIES: dict[str, tuple[Callable[[bytes], dict[str, Any]], dict[str, Field]]]
                      "spider_cut": Field("bool", optional=True), "alerts_left": Field("int", optional=True)}),
     # What the wrappers of the two web scans that run for an hour or more say of a run that did not go its whole way, empty for one
     # that did: the certificate's word (`refused`, with the connections that had `opened` before it), or, for a run the clock
-    # stopped, smugglex's checks by how far each came, with what its https pipe met (`pipe`), and the cache scanner's techniques
+    # stopped, smugglex's checks by how far each came, with what its pipe met (`pipe`), and the cache scanner's techniques
     # that `began`, what each had `confirmed` and its proxy's counts (run.note_summary's scan_run, report._scan_cut).
     "smugglex_json_v1": (smugglex_summarized_v1,
-                         {**_SCAN_REFUSED, "dropped": Field("int", optional=True), "ended": _list(_words(SMUGGLEX_CHECKS, nullable=False), len(SMUGGLEX_CHECKS), optional=True),
+                         {**_SCAN_REFUSED, "dropped": Field("int", optional=True), "reported": _list(_words(SMUGGLEX_CHECKS, nullable=False), len(SMUGGLEX_CHECKS), optional=True), "ended": _list(_words(SMUGGLEX_CHECKS, nullable=False), len(SMUGGLEX_CHECKS), optional=True),
                           "stopped": _words(SMUGGLEX_CHECKS, optional=True),
                           "not_run": _list(_words(SMUGGLEX_CHECKS, nullable=False), len(SMUGGLEX_CHECKS), optional=True),
                           "pipe": _map({check: _map({word: Field("int", optional=True) for word in SMUGGLEX_TROUBLE}, optional=True)

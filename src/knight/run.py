@@ -2766,74 +2766,44 @@ def burst_held(called: tuple[profile.Profile, dict[str, Any]], rate: int, per_ta
     return prof, values
 
 
-# The most requests smugglex 0.4.0 sends one after another with no pause, at the wrapper's --baseline-count 1.
-# Its delay, -d, is slept only between two payloads of one check (scanner.rs
-# 1277 to 1279, `i > 0`), so payload 0 of a check is never paced. Unpaced, per check: the baseline GET (measure_baseline,
-# 267 to 292) and one method-matched probe (method_matched_baseline_durations, 239 to 263, called at 1161 to 1173); per
-# suspicious payload, the payload, three confirmations (CONFIRMATION_RETRIES, 19; 908 to 916), two controls
-# (CONTROL_SAMPLES, 33; 569 to 575) and three follow-ups (FOLLOWUP_PROBE_COUNT, 46; 646 to 660), calls at 1307 to 1335;
-# and after the last payload the second-request probe (attempt_second_request_desync at 1413 to 1415,
-# PLANT_PROBE_SEQUENCES 2 of one plant and three follow-ups, 785 to 805). main.rs runs the checks one after another with
-# no sleep between them (819 to 900). So the longest run is a check's last payload with its eight probes, the eight of
-# the second-request probe, the next check's two, and its payload 0 with its eight: 9 + 8 + 2 + 9 = 28. At max_payloads
-# 1 nothing is paced, and the call is one run of 4 x (2 + 9 + 8) = 76.
-SMUGGLEX_UNPACED, SMUGGLEX_UNPACED_ONE_PAYLOAD = 28, 76
-# The highest limits.requests_per_second_per_target a signed scope may set (config/schemas/scope.schema.json, and _execute's
-# check of the rate it reads).
-SCOPE_RATE_MAX = 10000
+# smugglex pauses between two payloads of one check alone and sends up to 28 requests in a row (scanner.rs of 0.4.0), so its image
+# speaks through Knight's pipe, which waits the same time before each request (containers/smugglex/tlspipe.py). The most requests a
+# call sends, for each payload count: four checks of a baseline, a probe, eight at the end and up to nine for each payload, and the
+# image's own looks at the page (smuggle.py LOOKS); and the seconds after which the image stops itself (WALL_SECONDS).
+SMUGGLEX_LOOKS, SMUGGLEX_WALL_SECONDS = 66, 3600
 
 
-def smugglex_way(one: bool, share: int, rate: int, per_target: int) -> str:
-    """The ways out smugglex_rate_refusal names for a call whose unpaced run is above its share at a per_target above 1:
-    2 payloads or more, per_target 1, both, or a scope rate that gives the run its share, each named only where it lets
-    the call through, as burst_way names a burst's."""
-    group = SMUGGLEX_UNPACED_ONE_PAYLOAD if one else SMUGGLEX_UNPACED
-    ways = ["ask for 2 payloads or more"] if one and share >= SMUGGLEX_UNPACED else []
-    if rate >= group:
-        ways.append("run with per_target 1")
-    elif one and rate >= SMUGGLEX_UNPACED and share < SMUGGLEX_UNPACED:
-        ways.append("run with per_target 1 and ask for 2 payloads or more")
-    if group * per_target <= SCOPE_RATE_MAX:
-        ways.append(f"ask for a scope rate of {group * per_target} or more")
-    return ", or ".join(ways) or f"run with per_target 1 and ask for a scope rate of {group} or more"
+def smugglex_requests(payloads: int) -> int:
+    return 4 * (10 + 9 * payloads) + SMUGGLEX_LOOKS
 
 
-def smugglex_rate_refusal(prof: profile.Profile, values: dict[str, Any], rate: int, *, per_target: int) -> str | None:
-    """Why a smugglex call may not run under the signed scope's per-target rate, or None. smugglex paces only the delay
-    between one check's payloads, so the scope's rate must hold its longest run of unpaced requests. The run lets
-    `per_target` calls run at one target together, so, as a race call's burst (burst_refusal, D1 A), the run may take
-    the rate divided by `per_target`: at a rate of 30 and per_target 2, a run of 28 beside a burst of 15 at one target
-    was 43 requests in a second. At per_target 1 the share is the
-    whole rate, and the words are the older ones."""
-    if prof.data.get("tool") != "smugglex":
-        return None
-    one = values.get("max_payloads") == 1
-    group = SMUGGLEX_UNPACED_ONE_PAYLOAD if one else SMUGGLEX_UNPACED
-    share = rate // per_target
-    if share >= group:
-        return None
-    if per_target > 1:
-        return (f"this smugglex call can send {group} requests one after another with no pause between them, more than {share}, "
-                f"its share of the {counted(rate, 'request', 'requests')} a second the signed scope allows to one target "
-                f"(limits.requests_per_second_per_target): per_target {per_target} lets {per_target} calls run at one target "
-                f"together, so a call's unpaced run may take the rate divided by per_target; {smugglex_way(one, share, rate, per_target)}")
-    ask = (f"at max_payloads 1 smugglex paces none of them, so ask for 2 payloads or more, or a scope rate of {group} or more"
-           if one else f"it runs only under a scope rate of {group} or more")
-    return (f"this smugglex call can send {group} requests one after another with no pause between them, more than the "
-            f"{counted(rate, 'request', 'requests')} a second the signed scope allows to one target "
-            f"(limits.requests_per_second_per_target); {ask}")
+def smugglex_every(rate: int, per_target: int) -> int:
+    """The least milliseconds between two requests of one call: the signed scope's rate divided by the run's `per_target`, the calls a
+    run lets go at one target together, as a race call's burst takes it (burst_refusal, D1 A). A share under one a second is a wait
+    of more than a second."""
+    return -(-1000 * per_target // rate)
+
+
+def smugglex_slots(prof: profile.Profile, rate: int, per_target: int) -> dict[str, str]:
+    """The one slot of a smugglex call, filled after the hash as a disguised crawl's rate is, or none for another profile."""
+    return {profile.SMUGGLEX_EVERY_SLOT: str(smugglex_every(rate, per_target))} if prof.data.get("tool") == "smugglex" else {}
 
 
 def smugglex_held(called: tuple[profile.Profile, dict[str, Any]], rate: int, per_target: int) -> tuple[profile.Profile, dict[str, Any]]:
-    """The profile as a call runs it and the call's checked values, handed back as given; raises ProfileError in
-    smugglex_rate_refusal's words for a smugglex call whose longest unpaced run the signed scope's rate, shared by
-    `per_target`, refuses. _execute reads the profile as called through it, after
-    burst_held, so the check takes no line of that long function of its own (scripts/long-functions.txt), as
-    burst_held's does not."""
+    """What the profile as called and its checked inputs say, handed on, or a refusal for a smugglex call that at its share of the signed
+    rate could send for longer than its image runs. It reckons the waits alone: a call close to that limit against a slow target is still
+    cut by the image's own clock, and its record says so."""
     prof, values = called
-    if (unpaced := smugglex_rate_refusal(prof, values, rate, per_target=per_target)) is not None:
-        raise profile.ProfileError(unpaced)
-    return prof, values
+    if prof.data.get("tool") != "smugglex":
+        return called
+    every, payloads = smugglex_every(rate, per_target), values["max_payloads"]
+    if smugglex_requests(payloads) * every <= SMUGGLEX_WALL_SECONDS * 1000:
+        return called
+    fits = ((SMUGGLEX_WALL_SECONDS * 1000 // every - SMUGGLEX_LOOKS) // 4 - 10) // 9
+    ways = [*([f"ask for {fits} payloads or fewer"] if fits >= 1 else []), *(["run with per_target 1"] if per_target > 1 else [])]
+    raise profile.ProfileError(
+        f"this smugglex call can send {smugglex_requests(payloads)} requests, one every {every} ms at its share of the signed scope's rate "
+        f"(limits.requests_per_second_per_target), and its time ends after {SMUGGLEX_WALL_SECONDS} seconds; " + (", or ".join(ways) or "it needs a higher signed rate"))
 
 
 def planned_as(engagement: str, ref: dict[str, Any]) -> dict[str, bool]:
@@ -6954,20 +6924,24 @@ SCAN_REFUSED = {
     "cert_name": "the target's certificate is for another name than the call's target",
     "cert_expired": "the target's certificate is not valid at this time",
     "cert_other": "the target's certificate failed its check",
-    "pipe_failed": "Knight's own https pipe failed",
+    "pipe_failed": "Knight's own pipe failed",
+    "page_left": "a page this scan left in a cache was what every visitor of the target got, so have the front page cleared from that cache now",
+    "cache_shared": "the cache in front of the target did not show that it keeps one address's page from another's, so a broken answer could have reached every visitor",
+    "not_looked": "the target gave no page as it did before the scan, so nothing says whether a page this scan left is what a visitor of it gets; look at its front page yourself",
 }
 
 
 def scan_refused(result: Result, extra: dict[str, Any]) -> bool:
-    """Fail a smugglex or cache scanner call whose wrapper ended it over the target's certificate, or over a fault of its https pipe
+    """Fail a smugglex or cache scanner call whose wrapper ended it over the target's certificate, over what stood in the target's cache, or over a fault of its pipe
     (the `refused` of the record's scan_run note), and whether it did. The reason holds the closed word and says whether a request
-    had gone out before, and how many of smugglex's checks had ended, whose results are dropped with the call. A certificate is the tool's own failed result, filed as a sign-in's failed handshake is; a fault of the
+    had gone out before, and how many of smugglex's checks had ended, whose results are dropped with the call, and which of them had reported a hole. A certificate is the tool's own failed result, filed as a sign-in's failed handshake is; a fault of the
     pipe is Knight's."""
     note = extra.get(asked.SCAN_NOTE) or {}
     if "refused" not in note:
         return False
     before = "before any request was sent" if not note["opened"] else f"after {counted(note['opened'], 'connection', 'connections')} had been made to it"
-    dropped = f"{counted(note['dropped'], 'finished check is', 'finished checks are')} dropped with it, and " if "dropped" in note else ""
+    hole = f", though {' and '.join(note['reported'])} had reported request smuggling, so look at it by hand" if "reported" in note else ""
+    dropped = f"{counted(note['dropped'], 'finished check is', 'finished checks are')} dropped with it{hole}, and " if "dropped" in note else ""
     result.status, result.reasons = "failed", [f"{SCAN_REFUSED[note['refused']]} ({note['refused']}), so the call ended {before}; {dropped}nothing from it is used"]
     if note["refused"] == "pipe_failed":
         extra["failure"], result.failure_class = "harness", failure.INFRA_FATAL
@@ -7003,7 +6977,7 @@ def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: 
     A browser capture's summary, how far its steps got, waits in `browse` for browse_note, which holds it to the call.
     A signed-in flow's becomes `flow`: how many requests were still open when it ended. Its steps say how far it got.
 
-    A smugglex or cache scanner summary, which holds something only for a run that did not go its whole way or whose https
+    A smugglex or cache scanner summary, which holds something only for a run that did not go its whole way or whose
     pipe met trouble, and for a cache scan what Knight's own deception check saw, becomes the record's `scan_run`: the
     certificate's word, on which the call fails (scan_refused), how far a run the clock stopped came, or which made-up paths the
     cache kept, which section 7 says (report._scan_cut)."""
@@ -8884,7 +8858,7 @@ def _execute(
         # The file for the catalog profile the gate classes, so the command that runs is the one the gate judged.
         # Read once: the command line, the container's limits and exec_sha256 all come from these bytes.
         prof, _, raw = profile.read(call["lane"], call["tool"], catalog_profile=call.get("profile"))
-        prof, values = smugglex_held(burst_held(prof.as_called(inputs), rate, per_target), rate, per_target)  # a race call's burst and a smugglex call's unpaced run, each held to its share of the rate
+        prof, values = smugglex_held(burst_held(prof.as_called(inputs), rate, per_target), rate, per_target)  # a race call's burst and a smugglex call, each held to its share of the rate
         # A one-port profile reaches the port its typed input names, and only that port: the gate checks it and the guard opens it.
         egress_port = prof.egress_port(inputs)
         # The MCP server a lane mcp call reaches, and the Caldera server caldera-import reads, are the signed scope's
@@ -9836,7 +9810,7 @@ def _execute(
         # The listener's address and port fill the --oast-listener slots for an OAST call, as the resolved address fills
         # resolved_ip: both stay literal in args_sha256, so a different listener across lab starts keeps the same hash.
         oast_slots = {"oast_listener": oast_endpoint.address, "oast_port": str(oast_endpoint.port)} if oast_endpoint is not None else {}
-        argv = prof.argv(inputs, {**slots, **late, "resolved_ip": address, **oast_slots, **stealth_slots(prof, call, rate, per_target, False, {})[1]}, family=family)
+        argv = prof.argv(inputs, {**slots, **late, "resolved_ip": address, **oast_slots, **stealth_slots(prof, call, rate, per_target, False, {})[1], **smugglex_slots(prof, rate, per_target)}, family=family)
         guarded_to, road = _road(prof, network, address, egress_port, guard_image, commit.guard_until(hard, window_end))
         # The scan's guard opens its one approved address and no second one, for an OAST call too. The
         # scan plants the listener's address and never dials it: the callback comes from the target, which is outside
