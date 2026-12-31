@@ -14,6 +14,8 @@ import json
 from typing import Any
 
 YES, NO, NOT_KNOWN = "yes", "no", "not known"
+# Said of the permissions alone: the bucket keeps no list, whoever asks, so nothing was learned of a stranger.
+NO_LIST = "no list"
 # A redirect names another place, and a 400 is what a store can say of a bucket whose region is another one. Neither proves it.
 ELSEWHERE = (301, 302, 307, 308, 400)
 OPEN_OR_CLOSED = {200: YES, 403: NO}
@@ -49,18 +51,20 @@ def answered(env: dict[str, Any]) -> int | None:
 
 
 def _own_word(rights: list[dict[str, Any]], google: bool) -> str | None:
-    """What the store itself said to the last question for the permission list: yes with a list, no with its own word for a closed one or,
-    at Google, for a bucket that has none, and None for anything else, which something in front of the store can say too."""
+    """What the store itself said to the last question for the permission list: yes with a list, no with its own word for a closed one,
+    at Google NO_LIST for a bucket that has none, and None for anything else, which something in front of the store can say too."""
     if not rights:
         return None
     status, body = answered(rights[-1]), rights[-1]["body"] or b""
     if status == 200 and LISTS[google] in body:
         return YES
-    return NO if status == 403 and DENIED in body or google and status == 400 and POLICY_ALONE in body else None
+    if google and status == 400 and POLICY_ALONE in body:
+        return NO_LIST
+    return NO if status == 403 and DENIED in body else None
 
 
 def judged(envs: list[dict[str, Any]], bucket: str) -> dict[str, str]:
-    """`exists`, `listing` and `permissions`, each yes, no or not known, and `elsewhere` when the store sent the caller on.
+    """`exists`, `listing` and `permissions`, each yes, no or not known, the last also NO_LIST, and `elsewhere` when the store sent the caller on.
 
     `listing` is no when a stranger cannot list the files. Whether a stranger can read a file whose name it knows was not
     looked at, and nothing here says so. Two HEADs that speak against each other settle nothing. Nor does a HEAD by itself that says
@@ -71,7 +75,7 @@ def judged(envs: list[dict[str, Any]], bucket: str) -> dict[str, str]:
     google = bucket.startswith(GOOGLE)
     said = _own_word(rights, google)
     nothing = {"exists": NOT_KNOWN, "listing": NOT_KNOWN, "permissions": NOT_KNOWN}
-    statuses = [answered(env) for env in (*first, *last)] + [answered(env) for env in rights if not (google and said == NO and answered(env) == 400)]
+    statuses = [answered(env) for env in (*first, *last)] + [answered(env) for env in rights if not (said == NO_LIST and answered(env) == 400)]
     if any(status in ELSEWHERE for status in statuses):
         return {**nothing, "elsewhere": YES}
     found = answered(first[-1]) if first else None
@@ -133,8 +137,11 @@ def words(fact: dict[str, Any]) -> str:
     else:
         listing = {YES: "a stranger can list its files", NO: "a stranger cannot list its files; whether one can read a file by its name was not looked at"}.get(fact["listing"])
     listing = listing or "whether a stranger can list its files is not known"
-    rights = {YES: "a stranger can read who holds which right", NO: "a stranger cannot read who holds which right"}.get(fact["permissions"], "whether a stranger can read who holds which right is not known")
+    rights = {YES: "a stranger can read who holds which right", NO: "a stranger cannot read who holds which right",
+              NO_LIST: "it keeps no permission list; who holds which right stands in its policy, which was not looked at"}.get(fact["permissions"], "whether a stranger can read who holds which right is not known")
     held = [f"{who}: {', '.join(fact[key])}" for who, key in (("rights given to everyone", "everyone"), ("rights given to anyone signed in", "signed_in")) if fact[key]]
     if fact["permissions"] == YES and not held:
         held = ["which rights a stranger holds is not known" if fact["everyone"] is None else "that list gives no right to everyone nor to anyone signed in"]
+    if fact["listing"] == NO and {"list its files", "everything"} & set(fact["everyone"] or ()):
+        held.append("that list lets everyone list the files, and the store refused a stranger who asked to")
     return "; ".join([listing, rights, *held])
