@@ -5042,6 +5042,11 @@ def test_knight_output_shows_a_kept_output_escaped_and_no_other_tools(verified, 
     # No call of that id, and a call whose tool has a reader: refused in fixed words, with nothing of either on the screen.
     with pytest.raises(kept.OutputError, match="holds no one call of that id"):
         kept.lines("lab-001", "no-such-call")
+    # A call that failed keeps what its tool printed, and the refusal does not say that nothing was kept.
+    monkeypatch.setattr(kept.records, "chain", lambda engagement, real=kept.records.chain: [
+        {**e, "data": {**e["data"], "status": "failed"}} if e.get("kind") == "call" else e for e in real(engagement)])
+    with pytest.raises(kept.OutputError, match="did not finish, so its output is not shown here"):
+        kept.lines("lab-001", call_id)
 
 
 def test_knight_output_never_opens_the_output_of_a_tool_that_has_a_reader(verified, home, monkeypatch, capsys):
