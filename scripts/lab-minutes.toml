@@ -63,8 +63,8 @@ install_seconds = 630.32
 # sign-ins and three objects each. Replaced by the measured number after lab-2's first run with them.
 "tests/live/test_swap_live.py" = 63.399
 "tests/live/test_m5_proxy_exit.py" = 85.954
-# Projected, not measured at GitHub yet: two sweeps of every port and two script runs against Juice Shop.
-"tests/live/test_nmap_look_live.py" = 420.0
+# measured on its first lab run, 52938398928, 2026-12-31
+"tests/live/test_nmap_look_live.py" = 508.695
 
 [lab-3]
 setup_seconds = 63
@@ -104,11 +104,8 @@ install_seconds = 630.32
 "tests/live/test_m3b_retest.py" = 138.717
 "tests/live/test_zap_api_live.py" = 96.993
 "tests/live/test_crash_points_live.py" = 129.733
-# A projection, never run: one campaign loop on Juice Shop. ZAP's baseline at 166 s (test_joust_live.py's whole 106 s, which
-# holds one with a one minute spider, and a minute more for its two), seven short calls at 12 s, and one round of replays at
-# 150 s, under what test_m3_exit.py's 344 s leave for its three beside its baselines; 10 percent more. Replaced with the
-# measured number after lab-4's first run with this module.
-"tests/live/test_loop_all_1_live.py" = 440.0
+# measured on its first lab run, 52938398928, 2026-12-31
+"tests/live/test_loop_all_1_live.py" = 297.196
 # measured on its first lab run, 52912642626, 2026-12-31
 "tests/live/test_zap_policies_sound_live.py" = 136.684
 
@@ -151,7 +148,8 @@ install_seconds = 630.32
 [lab-6.modules]
 # measured on its first lab run, 52912642626, 2026-12-31
 "tests/live/test_zap_policies_waits_live.py" = 300.072
-"tests/live/test_m5_agents_live.py" = 185.167
+# measured on its first lab run, 52938398928, 2026-12-31
+"tests/live/test_m5_agents_live.py" = 97.893
 "tests/live/test_guard_counts_live.py" = 103.809
 # A projection, three short calls and one lab up; the first run in this job gives the number.
 "tests/live/test_nuclei_live.py" = 60.0
