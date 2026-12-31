@@ -317,7 +317,7 @@ register(
             "knight.naming": "b1d63e4129fd0ef7c36c86e857dfcc711c8d598b2a46371bf39b94de656205c9",
             "knight.rules.agents": "468bdad3ceb4a27b0decaa2b4cf5ca288645a4e20d8c6d8d2705d46ca5b6afdc",
             "knight.rules.ai_1": "c61bdec5cd691f72b296af34320bcf7f5b292dd18f26399e960ea7f1a78ae27a",
-            "knight.rules.all_1": "174a41fb0d8e11cbbe698d8ce954c5c095492f46deb8e4b1d147b1d9dc7e07c0",
+            "knight.rules.all_1": "f2db649a1802191f30f7382388f0de835c23e57ff8d55da7c63ea95a49b6a51b",
             "knight.rules.all_1_set": "7a2238221dd8f77eba03f08b1a41f6443864e3eafd103c8b97633eaefff580a6",
             "knight.rules.caps": "bf63114f372b372df1a3773921313f878eb67c3db97d6d0a2ed4c9ffeff49637",
             "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
