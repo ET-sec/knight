@@ -3,7 +3,8 @@
 #
 # Built by Knight from containers/oidcflow/ (oidcflow.py, standard library only, base image by digest, pip, ensurepip and every shell
 # removed), on containers/signin/'s model. The tool dials the address the gate approved ({resolved_ip}) on the one port the call
-# names, over plain http, with no proxy, takes the call's target as the Host, and follows no redirect. It reads the
+# names, over http or https as the call says, with no proxy, takes the call's target as the Host, and follows no redirect. Over https
+# it checks the issuer's certificate against the pinned bundle its image ships before it writes anything. It reads the
 # issuer's discovery document, asks the authorization endpoint with the registered redirect, three variants of it and
 # once with no code challenge, and only when the nonce or the audience is asked sends one POST of the code to the token
 # endpoint: the sign-in. It prints one JSON line of closed words, an error word or null, and the run's nonce, and never
@@ -16,8 +17,7 @@
 #
 # It signs in and holds the issuer's tokens, so it is exploit class with never-auto credential_use, signed only at
 # every autonomy level (gate signed_only, oidcflow_exploit), on knight-net alone as identity exploit work, against a
-# target the scope marks staging (catalog staging_only), and kept in the bundled lab by run.py
-# (NET_OFF_LAB_SIGNIN_WAITING).
+# target the scope marks staging (catalog staging_only), and off the bundled lab over https alone (run.py NET_OFF_LAB_WALK_HTTP).
 id: oidcflow.flow
 tool: oidcflow
 lane: identity
@@ -33,13 +33,14 @@ mode_input: scheme
 # (catalog single_port).
 egress_port: port
 inputs:
-  scheme: {type: enum, values: [http], default: http}
+  scheme: {type: enum, values: [http, https]}
   port: {type: port}
   client_id: {type: flow_client}
   redirect: {type: flow_redirect}
   checks: {type: flow_checks}
 argv_by_profile:
   http: [oidcflow, --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, http, --client-id, "{inputs.client_id}", --redirect, "{inputs.redirect}", --checks, "{inputs.checks}"]
+  https: [oidcflow, --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, https, --client-id, "{inputs.client_id}", --redirect, "{inputs.redirect}", --checks, "{inputs.checks}"]
 forbidden_flags: []
 capabilities: []
 timeout_seconds: 60
@@ -56,5 +57,5 @@ cleanup: "nothing to undo on the target by Knight, though what the walk leaves s
 # What `knight plan --estimate` counts (decision 0017). The discovery document always; then the authorize requests and
 # the one exchange its checks ask.
 estimate:
-  requests_at_least: {http: 1}
+  requests_at_least: {http: 1, https: 1}
   more_when: "the discovery document comes first, and a walk whose endpoints are off the issuer's origin stops there; the base case is one authorize request, redirect adds three, pkce one, and nonce or audience the one POST to the token endpoint, seven requests at most"

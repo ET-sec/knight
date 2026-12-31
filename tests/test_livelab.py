@@ -620,6 +620,7 @@ def test_capture_profile_removes_the_capture_services_when_the_body_fails_and_wh
 # The calls that may name the identity profile in lab.up: livelab's own, and a unit test that runs it against a stand-in.
 IDENTITY_STARTERS = {
     "livelab.py::identity_profile",
+    "livelab.py::identity_https",
     "test_lab.py::test_the_identity_profile_is_one_of_the_known_profiles",
 }
 

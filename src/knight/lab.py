@@ -67,13 +67,13 @@ The profile `https` holds tlsbad.lab.test and the
 profile `https-pair` the one-shot service that fills its volume.
 `up(https=True)` makes a lab authority whose name constraint permits
 lab.test alone (make_https_pairs), signs a leaf for ledgerline, reports,
-the assistant, the staging edge, the gRPC server and tlsbad's cases, drops the authority's key, pipes every
+the assistant, idp, the staging edge, the gRPC server and tlsbad's cases, drops the authority's key, pipes every
 pair to the filler, keeps the authority's certificate alone on the host,
 and starts tlsbad and recreates the https services of the profiles it
 starts, which serve their pair on HTTPS_PORT beside their http port.
 Each of those services mounts its own slot of the volume by subpath,
 which the daemon refuses while the folder is missing, so every start of
-an ai, mcp, staging or grpc profile, https or not, first runs the filler, on no
+an ai, mcp, identity, staging or grpc profile, https or not, first runs the filler, on no
 network, with its https-slots command, which makes each slot's empty
 folder and writes no pair.
 
@@ -246,7 +246,7 @@ RETEST_VOLUME = "retest"
 RETEST_VOLUME_NAME = "knight-lab-retest"
 RETEST_MOUNT = "/run/retest"
 # The lab's https: an authority made at `knight lab up --https` and kept only by its certificate, whose
-# leaves the https listeners serve on HTTPS_PORT (ledgerline, reports, the assistant and the gRPC server, each beside its
+# leaves the https listeners serve on HTTPS_PORT (ledgerline, reports, the assistant, idp and the gRPC server, each beside its
 # http port) and tlsbad serves on TLSBAD_PORTS, one fail-closed case each. Out of PROFILES, as ai and mcp are: no CI step starts them.
 HTTPS = "https"
 HTTPS_PAIR = "https-pair"
@@ -263,16 +263,16 @@ LAB_DOMAIN = "lab.test"
 # a good Rivest Shamir Adleman (RSA) leaf behind TLS 1.2 with static RSA key exchange alone, which a client reaches and records legacy.
 TLSBAD_PORTS = {"tlsbad-name": 8444, "tlsbad-expired": 8445, "tlsbad-untrusted": 8446, "tlsbad-redirect": 8447, "tlsbad-legacy": 8448}
 # Each pair the filler writes, by its folder in the volume, and the name its leaf is for.
-HTTPS_SLOTS = {"ledgerline": "ledgerline.lab.test", "reports": "reports.lab.test", "assistant": "assistant.lab.test",
+HTTPS_SLOTS = {"ledgerline": "ledgerline.lab.test", "reports": "reports.lab.test", "assistant": "assistant.lab.test", "idp": "idp.lab.test",
                "grpc": "grpc.lab.test", "tlsbad-name": "other.lab.test", "tlsbad-expired": TLSBAD_HOST, "tlsbad-untrusted": TLSBAD_HOST,
                "tlsbad-redirect": TLSBAD_HOST, "tlsbad-legacy": TLSBAD_HOST,
                "edge": EDGE_HOST, "edge-name": "other.lab.test", "edge-untrusted": EDGE_HOST}
 # The services that serve a pair beside their http port, by the profile that starts them; up(https=True) recreates
 # those of the profiles it starts, so each reads its pair (it reads it only when it starts).
-HTTPS_SERVICES = {MCP: ("ledgerline", "reports-server"), AI: ("assistant",), STAGING: ("edge",), GRPC: ("grpc",)}
+HTTPS_SERVICES = {MCP: ("ledgerline", "reports-server"), AI: ("assistant",), IDENTITY: ("idp",), STAGING: ("edge",), GRPC: ("grpc",)}
 # Each https service's own slots of the pairs: compose mounts each one read only, alone, at
 # its folder under HTTPS_MOUNT, so no service reads another slot's key; the filler alone mounts the whole volume.
-HTTPS_SLOTS_OF = {"ledgerline": ("ledgerline",), "reports-server": ("reports",), "assistant": ("assistant",), "edge": tuple(EDGE_PORTS),
+HTTPS_SLOTS_OF = {"ledgerline": ("ledgerline",), "reports-server": ("reports",), "assistant": ("assistant",), "idp": ("idp",), "edge": tuple(EDGE_PORTS),
                   "grpc": ("grpc",),
                   TLSBAD_SERVICE: ("tlsbad-name", "tlsbad-expired", "tlsbad-untrusted", "tlsbad-redirect", "tlsbad-legacy")}
 # The daemon refuses a subpath mount whose folder the volume does not hold, so up() runs the filler with this command
@@ -288,7 +288,7 @@ AUTHORITY_CERT = "authority.pem"
 HTTPS_PAIRS_MAX = 65536
 # The images that ship the pinned bundle at /opt/knight/cacert.pem (scripts/check_repo.py TOOL_TRUST_FOLDERS, held equal
 # by tests/test_lab.py). On the lab network alone a call of one reads bundle() in that file's place.
-BUNDLE_BUILDS = ("agent-scan", "caldera-import", "browser-signin", "canary", "ffuf", "garak", "github-org", "jwt_tool", "grpcurl", "mcp-call", "mcpfuzz", "pyrit", "signin", "smugglex", "wcvs")
+BUNDLE_BUILDS = ("agent-scan", "caldera-import", "browser-signin", "canary", "ffuf", "garak", "github-org", "jwt_tool", "grpcurl", "mcp-call", "mcpfuzz", "oidcflow", "pyrit", "signin", "smugglex", "wcvs")
 # The lab's two test accounts: the seeder's profile and its one service. Out of PROFILES, as tls-pair is:
 # no CI step starts it, the seeder runs as a one-off container removed when it ends, and down and status name it beside.
 ACCOUNTS = "accounts"
@@ -521,7 +521,7 @@ def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: 
     edge, the cache and the origin of the staging front end, with `identity`, the stand-in identity provider idp, with
     `capture`, the plain text login, its client and the weak TLS service, with `grpc`, the gRPC server that lists its interface over
     reflection, with `tls`, the egress proxy's TLS responder under a fresh lab pair, with `https`, tlsbad and an https
-    listener beside the http port of each mcp, ai, grpc or staging edge service started, under leaves of a lab authority made at this
+    listener beside the http port of each mcp, ai, identity, grpc or staging edge service started, under leaves of a lab authority made at this
     start (_start_https), with `emulate`, the emulate lane's SSH test host under
     keys made at this start (_start_emulate), and with `joust`, Falco, after the lanes daemon says it runs rootful.
 
@@ -550,7 +550,7 @@ def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: 
     if tls:
         _start_tls(ipv6=why is None)
     if https:
-        _start_https(tuple(name for name, on in ((MCP, mcp), (AI, ai), (STAGING, staging), (GRPC, grpc)) if on), ipv6=why is None)
+        _start_https(tuple(name for name, on in ((MCP, mcp), (AI, ai), (IDENTITY, identity), (STAGING, staging), (GRPC, grpc)) if on), ipv6=why is None)
     if emulate:
         _start_emulate(ipv6=why is None)
     if joust:

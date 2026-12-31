@@ -66,7 +66,8 @@ install_seconds = 335.0
 "tests/live/test_accounts_live.py" = 17.17
 "tests/live/test_swap_live.py" = 63.23
 "tests/live/test_m5_proxy_exit.py" = 107.749
-"tests/live/test_m6_identity_exit.py" = 89.471
+# 89.471 s measured, and a projection of 45 s for the walk over https, which starts the provider anew.
+"tests/live/test_m6_identity_exit.py" = 134.471
 "tests/live/test_nmap_look_live.py" = 517.0
 
 [lab-3]

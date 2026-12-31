@@ -344,7 +344,9 @@ FLOW_CHECKS_WORD = re.compile(r"[a-z]+(,[a-z]+)*")  # oidcflow.CHECKS_WORD
 FLOW_CLIENT = re.compile(r"[A-Za-z0-9._-]{1,128}")  # oidcflow.CLIENT
 FLOW_REDIRECT_MAX = 2048  # oidcflow.REDIRECT_MAX
 _FLOW_LABEL = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
-FLOW_REDIRECT = re.compile(rf"(https?)://({_FLOW_LABEL}(\.{_FLOW_LABEL})*\.test)(:(?P<port>[1-9][0-9]{{0,4}}))?"
+# A DNS name of two labels or more whose last starts with a letter, so no IP address. It may be a client's own: Knight looks it up and
+# connects to it nowhere, the signer reads it whole, the advisor sees its hash alone and no report prints it.
+FLOW_REDIRECT = re.compile(rf"(https?)://((?=[^:/]{{1,243}}[:/])({_FLOW_LABEL}\.)+[a-z]([a-z0-9-]{{0,61}}[a-z0-9])?)(:(?P<port>[1-9][0-9]{{0,4}}))?"
                            r"(/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)")  # oidcflow.REDIRECT
 # A workflow's step list: a workflow_steps input takes the workflow
 # grammar browse.py read_steps checks with workflow=True: sign_in first and once, an open next, and fill steps that type
@@ -1244,7 +1246,7 @@ def flow_input_refusal(kind: str, value: Any) -> str | None:
             return f"redirect is ASCII of at most {FLOW_REDIRECT_MAX} characters"
         match = FLOW_REDIRECT.fullmatch(value)
         if match is None or (match.group("port") is not None and int(match.group("port")) > 65535):
-            return "redirect is an http or https URL of a .test name, with a path and no user info, query or fragment"
+            return "redirect is an http or https URL of a DNS name, with a path and no user info, query or fragment"
         return None
     words = value.split(",") if isinstance(value, str) and FLOW_CHECKS_WORD.fullmatch(value) else []
     if not (1 <= len(words) <= len(FLOW_CHECKS) and len(set(words)) == len(words) and all(w in FLOW_CHECKS for w in words)):

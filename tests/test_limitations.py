@@ -8428,7 +8428,7 @@ def test_limitations_says_what_https_leaves_open() -> None:
     assert "agent-scan prints none" in rows["Knight's https clients check no revocation"]
     # The revocation row names the sign-in tool and its one fault word,
     # and the sign-in's facts row says what its record lacks. Failed before: signin was left out and no row existed.
-    assert "canary-plant, garak, pyrit, signin, caldera-import, github-org, jwt_tool and" in rows["Knight's https clients check no revocation"]
+    assert "canary-plant, garak, pyrit, signin, caldera-import, github-org, jwt_tool, oidcflow and" in rows["Knight's https clients check no revocation"]
     assert "`tls_failed` in signin" in rows["Knight's https clients check no revocation"]
     for phrase in ("`signin_v1`", "TLS version", "leaf hash", "the one word `tls_failed`", "ends `timeout`"):
         assert phrase in rows["A sign-in's https handshake facts are not recorded"], phrase
@@ -8804,17 +8804,17 @@ def test_the_pages_say_the_road_off_the_lab_is_open_and_not_shown_and_what_each_
     assert "Open by the maintainer's decision of 2026-12-31" in (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8")
 
 
-def test_the_pages_say_the_sign_in_walk_waits_in_the_lab_walks_no_saml_and_that_no_verdict_judges_its_finding() -> None:
-    """The walk is refused off the lab by a list of its own, it walks no SAML sign-in, and a person closes what it finds, as with a
+def test_the_pages_say_the_sign_in_walk_leaves_the_lab_over_https_alone_walks_no_saml_and_that_no_verdict_judges_its_finding() -> None:
+    """The walk is refused off the lab over http, it walks no SAML sign-in, and a person closes what it finds, as with a
     collected directory and a recorded cluster file. Each row is held to the code. Failed before: no page said any of it."""
     from knight import findings, parse, run
 
     rows = _gap_rows()
-    gap, effect, closed = _row_with(rows, "A sign-in walk does not leave the lab")
-    for phrase in ("`oidcflow.flow`", "`run.NET_OFF_LAB_SIGNIN_WAITS`", "after the gate allowed it", "before any route opens", "speaks plain http alone",
-                   "would go in clear", "runs in the bundled lab", "marks staging"):
+    gap, effect, closed = _row_with(rows, "A sign-in walk off the lab goes over https alone, and none has been made there")
+    for phrase in ("`oidcflow.flow`", "`run.NET_OFF_LAB_WALK_HTTP`", "after the gate allowed it", "before any route opens", "over http to a target off the bundled lab",
+                   "would go in clear", "the pinned Mozilla bundle", "a company's own authority", "`tls_failed`", "no setting adds an authority", "never looks it up or connects to it", "marks staging"):
         assert phrase in effect, phrase
-    assert "speaks https" in closed and run.NET_OFF_LAB_SIGNIN_WAITING == {("oidcflow", "flow")}
+    assert "off the lab, by hand on a Mac" in closed and run.NET_OFF_LAB_WALK == ("oidcflow", "flow") and "tls_failed" in parse.OIDCFLOW_ERRORS
     assert rows.index((gap, effect, closed)) == rows.index(_row_with(rows, "A live token check sends the operator's token off the lab")) + 1
     gap, effect, closed = _row_with(rows, "The sign-in walk walks no SAML sign-in")
     for phrase in ("Security Assertion Markup Language (SAML)", "submits by its own script", "wants a browser", "decision 0044", "no lab target speaks"):
@@ -8830,7 +8830,7 @@ def test_the_pages_say_the_sign_in_walk_waits_in_the_lab_walks_no_saml_and_that_
     gap, effect, closed = _row_with(rows, "A recorded cluster file is one moment")
     assert '"left out"' in effect and parse.KUBE_LEFT_OUT == "left out"
     runtime = (ROOT / "docs" / "runtime.md").read_text(encoding="utf-8")
-    assert "oidcflow's `flow`, until it speaks https (`run.NET_OFF_LAB_SIGNIN_WAITS`);" in runtime
+    assert "oidcflow's `flow` over http (`run.NET_OFF_LAB_WALK_HTTP`), since a sign-in would go in clear;" in runtime
     # Its parser joins the injection suite with a family of its own, and decision 0016 says so in a dated note.
     _, effect, _ = _row_with(rows, "The injection suite covers the channels its families reach")
     assert "`oidcflow_v1` for the one line the sign-in walk prints (`oidcflow`)" in effect

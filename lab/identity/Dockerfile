@@ -7,6 +7,8 @@
 FROM python:3.15-slim-trixie@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
+# The https pairs' volume takes this folder's owner and mode, whichever service mounts it first (lab/compose.yaml).
+RUN mkdir -m 0700 /run/https && chown 65534:65534 /run/https
 
 RUN std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
     && pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \

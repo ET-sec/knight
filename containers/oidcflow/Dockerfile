@@ -2,12 +2,19 @@
 # authorization code flow on the one address and port the gate approved, follows no redirect, and prints closed words
 # alone. It drives no browser. containers/signin/ is its model. Standard library only, so nothing is installed. Base pinned by
 # digest: python:3.15-slim-trixie as the registry served it on 2026-12-10 (Python 3.15.3), the digest the sign-in tool,
-# the replay tool, the crawler and the MCP call client pin too. It takes plain http alone, so it keeps no trust bundle;
-# an https issuer waits for one. Knight builds this locally and tags it by the hash of this folder. pip, ensurepip and
+# the replay tool, the crawler and the MCP call client pin too. Knight builds this locally and tags it by the hash of this folder. pip, ensurepip and
 # every shell are removed, and the build fails if pip or ensurepip is left.
 FROM python:3.15-slim-trixie@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
-RUN std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
+# The trust list an https request checks a certificate against: Mozilla's
+# bundle, config/authorization/cacert.pem byte for byte, made read only and
+# checked against the SHA-256 trust.PINNED names before anything else, so the
+# build fails on any other file (scripts/check_repo.py check_tool_trust). It is
+# copied with no mode: BuildKit gives the folder a COPY makes the COPY's mode,
+# and /opt/knight must stay enterable by the image's user.
+COPY cacert.pem /opt/knight/cacert.pem
+RUN chmod 0444 /opt/knight/cacert.pem && echo "796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe  /opt/knight/cacert.pem" | /usr/bin/sha256sum -c - \
+    && std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
     && pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
     && python -m compileall -q "$std" \
     && rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" \

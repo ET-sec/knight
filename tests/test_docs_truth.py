@@ -1224,18 +1224,21 @@ def test_decision_0023_notes_how_a_knight_net_call_leaves_the_lab_and_how_it_was
     assert "knight-net has no route off the lab before M3b pull request 13." in adr
     # It is built since, and a note of 2026-12-21 says how, a note and never a rewrite of the one above it;
     # the note of 2026-12-22, the last, follows it.
-    # The note of 2026-12-24 shipped the road shut, and the first note of 2026-12-31 opens it. The second, the last, says which of the
-    # two calls that waited beside the road takes it, and what the live token check then sends.
-    assert notes[-1].startswith("- Note, 2026-12-31, the two that waited beside the road:")
-    for phrase in ("the live token check goes off the lab", "in clear over `http`", "at level `ask` each call is signed", "`allow_never_auto`", "The sign-in walk stays in the lab"):
+    # The note of 2026-12-24 shipped the road shut, and the first note of 2026-12-31 opens it. The second says which of the
+    # two calls that waited beside the road takes it, and what the live token check then sends; the third, the last, lets the other go.
+    assert notes[-1].startswith("- Note, 2026-12-31, the sign-in walk speaks https:")
+    for phrase in ("before it sends anything", "goes off the lab over https", "Over http it is still refused there"):
         assert phrase in notes[-1], f"the last note of 2026-12-31 does not say {phrase!r}"
-    assert notes[-2].startswith("- Note, 2026-12-31: the maintainer opens the road off the lab.")
+    assert notes[-2].startswith("- Note, 2026-12-31, the two that waited beside the road:")
+    for phrase in ("the live token check goes off the lab", "in clear over `http`", "at level `ask` each call is signed", "`allow_never_auto`", "The sign-in walk stays in the lab"):
+        assert phrase in notes[-2], f"the second note of 2026-12-31 does not say {phrase!r}"
+    assert notes[-3].startswith("- Note, 2026-12-31: the maintainer opens the road off the lab.")
     for phrase in ("are gone", "an exploit class call under its signed approval", "has not been shown on a Mac", "no limit on what", "stays in the lab"):
-        assert phrase in notes[-2], f"the note of 2026-12-31 does not say {phrase!r}"
-    assert notes[-3].startswith("- Note, 2026-12-24:") and notes[-4].startswith("- Note, 2026-12-22:")
+        assert phrase in notes[-3], f"the first note of 2026-12-31 does not say {phrase!r}"
+    assert notes[-4].startswith("- Note, 2026-12-24:") and notes[-5].startswith("- Note, 2026-12-22:")
     for phrase in ("`replay.send` and `replay.race`", "`zap.active`, `zap.api` and `playwright.browse`", "`run.NET_OFF_LAB_WAITS`", "as `policy`", "until the road was shown on a Mac", "`run.NET_OFF_LAB_SHOWN` is false", "`run.NET_OFF_LAB_UNSHOWN`", "the road as built"):
-        assert phrase in notes[-3], f"the note of 2026-12-24 does not say {phrase!r}"
-    built = notes[-5]
+        assert phrase in notes[-4], f"the note of 2026-12-24 does not say {phrase!r}"
+    built = notes[-6]
     assert built.startswith("- Note, 2026-12-21: M3b pull request 13 commit 5 builds the note of 2026-12-20 in the run loop, and this note holds where they differ.")
     for phrase in ("`run.NET_OFF_LAB` and the refusal that stopped the run are gone", "one IPv4 address and port",
                    "Still refused for the one call, as `policy`", "`run.NET_OFF_LAB_STAND_IN`", "an IPv6 target", "an OAST scan",

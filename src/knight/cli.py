@@ -5426,7 +5426,7 @@ def _lab_up(args: argparse.Namespace) -> int:
         print(f"tls service up: {lab.TLS_HOST}:{lab.TLS_PORT}, the egress proxy's lab responder, under a lab certificate made "
               "at this start that no lane trusts")
     if args.https:
-        print(f"https up: port {lab.HTTPS_PORT} beside each mcp, ai or grpc service started, and beside the staging edge's, and {lab.TLSBAD_HOST} on "
+        print(f"https up: port {lab.HTTPS_PORT} beside each mcp, ai, identity or grpc service started, and beside the staging edge's, and {lab.TLSBAD_HOST} on "
               f"{', '.join(str(p) for p in lab.TLSBAD_PORTS.values())}, under leaves of a lab authority made at this start, "
               "whose key is gone and which no production image trusts")
     if args.agents:
@@ -5743,7 +5743,7 @@ def _lab_up_parser(lab_sub: argparse._SubParsersAction[argparse.ArgumentParser])
     lab_up.add_argument("--verify", action="store_true", help="also start the verifier's flip service, flip.lab.test (lab/lure/README.md)")
     lab_up.add_argument("--ai", action="store_true", help="also start the ai lane's scripted assistant, assistant.lab.test, and its canary listener, canary.lab.test (lab/assistant/server.py)")
     lab_up.add_argument("--mcp", action="store_true", help="also start the mcp lane's hostile server, ledgerline.lab.test, with its poisoned description and rug pull (lab/ledgerline/server.py)")
-    lab_up.add_argument("--https", action="store_true", help=f"also serve https on port {lab.HTTPS_PORT} beside each mcp, ai or grpc service and the staging edge, when started, and tlsbad.lab.test's four fail-closed cases, under leaves of a lab authority made at this start (lab/lure/README.md)")
+    lab_up.add_argument("--https", action="store_true", help=f"also serve https on port {lab.HTTPS_PORT} beside each mcp, ai, identity or grpc service and the staging edge, when started, and tlsbad.lab.test's four fail-closed cases, under leaves of a lab authority made at this start (lab/lure/README.md)")
     lab_up.add_argument("--tls", action="store_true", help="also start the egress proxy's TLS responder, tls.lab.test:443, under a lab certificate made at this start (lab/lure/README.md)")
     lab_up.add_argument("--agents", action="store_true", help="also start the scout lane's static agent platform responders, n8n.lab.test and five more (lab/agents/server.py)")
     lab_up.add_argument("--infra", action="store_true", help="also start the infra lane's three deliberately vulnerable targets, grafana-kev.lab.test and two more, on the internal lab network alone (lab/infra/README.md)")

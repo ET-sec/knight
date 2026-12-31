@@ -433,10 +433,13 @@ def test_a_target_only_an_offline_look_named_is_listed_as_not_tested_from_19_on(
 def test_a_walk_answered_in_part_has_words_beside_what_was_not_tested_in_full(checks: list[tuple[str, str | None, int | None]], words: str) -> None:
     # The report's line for a call not answered in full had no words for a walk, though the walk's state could put one there.
     call = {"lane": "identity", "tool": "oidcflow", "profile": "flow", "target": TARGET, "resolved_address": ADDRESS,
-            "inputs": {"scheme": "http", "port": 8080, "client_id": CLIENT, "redirect": "http://app.lab.test/cb", "checks": "state"}}
+            "inputs": {"scheme": "http", "port": 8080, "client_id": CLIENT, "redirect": "https://app.example.com/cb", "checks": "state"}}
     line = {"checks": [{"check": check, "variant": variant, "outcome": "unread", "status": status} for check, variant, status in checks],
             "error": None, "nonce": NONCE}
     kept("w1", call, json.dumps(line).encode() + b"\n", "oidcflow_v1", "sign_in_walks")
     _head, calls = records.open(ENGAGEMENT).vouched_records()
     (said,) = report._answered_lines(report._Chain(audit.entries(ENGAGEMENT)), list(calls), report.RENDERER)
     assert words in text([said]) and "no sound count" not in text([said])
+    # The redirect may be a client's own name, and neither line of the report on a walk names it, though section 7's names the client.
+    reads = text(report._walk_reads(report._Chain(audit.entries(ENGAGEMENT)), list(calls)))
+    assert CLIENT in reads and "app.example.com" not in reads + text([said])

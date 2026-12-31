@@ -212,8 +212,7 @@ def test_the_tools_index_says_which_tools_and_lanes_run_today_as_the_catalog_has
     which. Its two tables say yes only for a tool the gate may allow and Knight holds a profile to run, and for a lane
     with one such tool. A tool the gate allows and knight run refuses, such as tshark, is a no. A tool whose every profile
     is a browser behind the recording relay runs on knight-net alone, and a Mac's is held while this tree's guard folder is not
-    listed (run.RELAY_LISTED_GUARDS), so its row says that, and the sign-in walk's says it whatever that word is
-    (run.NET_OFF_LAB_SIGNIN_WAITING). A capture runs in the bundled lab alone (daemons.LAB_ALONE), and its row says so."""
+    listed (run.RELAY_LISTED_GUARDS), so its row says that. A capture runs in the bundled lab alone (daemons.LAB_ALONE), and its row says so."""
     page = (ROOT / "docs" / "tools" / "README.md").read_text(encoding="utf-8")
     rows = tools.rows(ROOT)
     held = "yes" if run._guard_measured() else "yes, on the practice lab only"
@@ -227,8 +226,6 @@ def test_the_tools_index_says_which_tools_and_lanes_run_today_as_the_catalog_has
             return "yes, in the bundled practice lab alone ([capture.md](capture.md))"
         if all(d["lane"] == "cloud-audit" for d in loaded) and not run.CLOUD_SIGNER_STANDS:
             return "no, until Knight's vault signer stands"
-        if all((d["tool"], d.get("catalog_profile")) in run.NET_OFF_LAB_SIGNIN_WAITING for d in loaded):
-            return "yes, on the practice lab only"
         return held if all(profile.behind_relay(p) for p in profiles) else "yes"
 
     runs = {r["tool"]: says(r) for r in rows}

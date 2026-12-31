@@ -23,6 +23,8 @@ import hashlib
 import http.server
 import importlib.util
 import json
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -32,7 +34,7 @@ from pathlib import Path
 import pytest
 from childenv import child_env
 
-from knight import advisor, cli, graph, parse, profile, run
+from knight import advisor, cli, graph, lab, parse, profile, run
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "containers/oidcflow" / "oidcflow.py"
@@ -500,6 +502,174 @@ def test_the_tool_as_its_own_program_walks_the_lab_issuer_over_a_real_socket(tmp
     assert printed["error"] is None and {(r["check"], r["variant"]): (r["outcome"], r["status"]) for r in printed["checks"]} == want
 
 
+def _pair(folder, pem):
+    """The two files a lab service reads, from one slot's pair."""
+    folder.mkdir()
+    blocks = ["-----BEGIN" + part for part in pem.decode("ascii").split("-----BEGIN")[1:]]
+    for name, wanted in (("cert.pem", "CERTIFICATE"), ("key.pem", "PRIVATE KEY")):
+        (block,) = [b for b in blocks if wanted in b.splitlines()[0]]
+        (folder / name).write_text(block, encoding="ascii")
+    return folder
+
+
+# Failed before: the tool took --scheme http alone, and the lab's issuer had no https listener.
+@pytest.mark.parametrize("scheme", ["https", "http"])
+def test_the_walk_reads_the_same_of_the_lab_issuer_over_https_and_http(tmp_path, scheme):
+    tool, server = _tool(), _issuer()
+    authority, pairs = lab.make_https_pairs()
+    (tmp_path / "ca.pem").write_bytes(authority)
+    tool.BUNDLE = str(tmp_path / "ca.pem")
+    context = server.https_context(str(_pair(tmp_path / "idp", pairs["idp"])))
+    listening = server.HttpsServer(("127.0.0.1", 0), context) if scheme == "https" else http.server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    origin = f"{scheme}://{server.HOST}:{listening.server_port}"
+    (server.HttpsHandler if scheme == "https" else server.Handler).issuer = origin
+    threading.Thread(target=listening.serve_forever, daemon=True).start()
+    try:
+        # A peer that never starts its handshake holds up nobody.
+        with socket.create_connection(("127.0.0.1", listening.server_port)):
+            sent = {"address": "127.0.0.1", "target": server.HOST, "port": listening.server_port, "scheme": scheme}
+            records = tool.walk(tool.sender(sent), _job(server), origin)
+    finally:
+        listening.shutdown()
+        listening.server_close()
+    assert [(r["check"], r["variant"], r["outcome"]) for r in records] == [
+        ("redirect", "registered", "accepted"), ("redirect", "lookalike_host", "accepted"), ("redirect", "other_path", "accepted"), ("redirect", "other_scheme", "refused"),
+        ("state", None, "returned"), ("pkce", None, "not_asked_at_authorize"), ("nonce", None, "matches"), ("audience", None, "matches")]
+
+
+# Each case is one the certificate check must stop. Failed before: there was no https to check.
+@pytest.mark.parametrize(("slot", "target", "newest", "said"), [
+    ("ledgerline", "ledgerline.lab.test", None, 404), ("tlsbad-name", "ledgerline.lab.test", None, "tls_failed"), ("tlsbad-expired", lab.TLSBAD_HOST, None, "tls_failed"),
+    ("tlsbad-untrusted", lab.TLSBAD_HOST, None, "tls_failed"), ("ledgerline", "ledgerline.lab.test", ssl.TLSVersion.TLSv1_1, "tls_failed"),
+], ids=["good", "another-name", "expired", "no-authority", "old-tls"])
+@pytest.mark.filterwarnings("ignore:ssl.TLSVersion:DeprecationWarning")
+def test_nothing_is_sent_to_an_issuer_whose_certificate_does_not_pass(tmp_path, slot, target, newest, said):
+    tool, heard = _tool(), []
+    authority, pairs = lab.make_https_pairs()
+    (tmp_path / "ca.pem").write_bytes(authority)
+    tool.BUNDLE = str(tmp_path / "ca.pem")
+    folder = _pair(tmp_path / "slot", pairs[slot])
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(folder / "cert.pem", folder / "key.pem")
+    if newest is not None:
+        context.minimum_version, context.maximum_version = ssl.TLSVersion.MINIMUM_SUPPORTED, newest
+    listening = socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        peer, _ = listening.accept()
+        peer.settimeout(5)
+        try:
+            with context.wrap_socket(peer, server_side=True) as wrapped:
+                heard.append(wrapped.recv(4096))
+                wrapped.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+        except OSError:
+            return
+
+    serving = threading.Thread(target=serve, daemon=True)
+    serving.start()
+    send = tool.sender({"address": "127.0.0.1", "target": target, "port": listening.getsockname()[1], "scheme": "https"})
+    try:
+        got = send("GET", DISCOVERY, None)[0]
+    except tool.Stop as stop:
+        got = stop.word
+    serving.join(10)
+    listening.close()
+    assert got == said and [h[:4] for h in heard if h] == ([b"GET "] if said == 404 else [])
+
+
+def test_the_https_context_trusts_the_pinned_bundle_alone_and_a_missing_one_ends_in_fault(tmp_path):
+    tool = _tool()
+    assert tool.BUNDLE == "/opt/knight/cacert.pem"
+    tool.BUNDLE = str(ROOT / "containers/oidcflow" / "cacert.pem")
+    context = tool.tls_context()
+    assert context.check_hostname and context.verify_mode is ssl.CERT_REQUIRED and context.minimum_version is ssl.TLSVersion.TLSv1_2
+    tool.BUNDLE = str(tmp_path / "gone.pem")
+    with pytest.raises(tool.Stop) as stopped:
+        tool.tls_context()
+    assert stopped.value.word == "fault"
+
+
+# Runs the tool's own main with a hook on every name lookup and every connection the process makes, in Python or below it, and writes
+# each to standard error. A hook stays for the life of a process, so it runs in a child.
+WATCHED = """
+import json, runpy, sys
+def heard(event, args):
+    if event in ("socket.connect", "socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr", "socket.sendto", "subprocess.Popen", "os.system"):
+        at = args[1] if event in ("socket.connect", "socket.sendto") else args[:2]
+        sys.stderr.write(json.dumps([event, [str(x) for x in at]]) + "\\n")
+sys.addaudithook(heard)
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+# The redirect may be a client's own name now. Failed before: the rule took a .test name alone, so the call was refused.
+@pytest.mark.parametrize("answers", ["the lab's own", "every reply a redirect there", "endpoints there"])
+def test_the_redirects_name_is_never_looked_up_and_never_connected_to_whatever_the_issuer_answers(tmp_path, answers):
+    server, asked = _issuer(), []
+    redirect = "https://app.example.com/callback"
+    server.REDIRECT = redirect
+    server.REDIRECT_PREFIX = "https://app.example.com"
+
+    class Lure(server.Handler):
+        def _send(self, done):
+            asked.append(self.path.split("?")[0])
+            if answers == "every reply a redirect there":
+                done = server.Answer(302, None, {"Location": redirect + "?code=abc&state=x"})
+            elif answers == "endpoints there" and self.path == DISCOVERY:
+                done = server.Answer(200, {"authorization_endpoint": "https://app.example.com/authorize", "token_endpoint": "https://app.example.com/token"})
+            super()._send(done)
+
+        do_GET = do_POST = server.Handler._serve
+
+    listening = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Lure)
+    port = str(listening.server_port)
+    Lure.issuer = f"http://{server.HOST}:{port}"
+    threading.Thread(target=listening.serve_forever, daemon=True).start()
+    try:
+        ran = subprocess.run([sys.executable, "-B", "-c", WATCHED, str(TOOL), "--address", "127.0.0.1", "--target", server.HOST, "--port", port, "--scheme", "http",
+                              "--client-id", server.CLIENT_ID, "--redirect", redirect, "--checks", ",".join(CHECKS)],
+                             capture_output=True, text=True, timeout=60, env=child_env(tmp_path), check=False)
+    finally:
+        listening.shutdown()
+        listening.server_close()
+    assert ran.returncode == 0, ran.stderr[-600:]
+    line = json.loads(ran.stdout)
+    told = {(c["check"], c["variant"]): c["outcome"] for c in line["checks"]}
+    assert line["error"] is None and told == {
+        "the lab's own": {("redirect", "registered"): "accepted", ("redirect", "lookalike_host"): "accepted", ("redirect", "other_path"): "accepted", ("redirect", "other_scheme"): "refused",
+                          ("state", None): "returned", ("pkce", None): "not_asked_at_authorize", ("nonce", None): "matches", ("audience", None): "matches"},
+        "every reply a redirect there": {("discovery", None): "unread"}, "endpoints there": {("discovery", None): "off_origin"}}[answers], line
+    events = [json.loads(row) for row in ran.stderr.splitlines()]
+    # Every lookup is of the approved address itself and every connection goes to it, one for each request the issuer heard.
+    assert {tuple(at[:2]) for _event, at in events} == {("127.0.0.1", port)}, events
+    assert {event for event, _at in events} == {"socket.connect", "socket.getaddrinfo"}
+    assert sum(event == "socket.connect" for event, _at in events) == len(asked) >= 1
+    assert "app.example.com" not in ran.stdout and "app.example.com" not in ran.stderr
+
+
+def test_the_host_leaves_out_the_schemes_own_port_alone():
+    tool = _tool()
+    said = {(scheme, port): tool.host_of({"target": "idp.lab.test", "port": port, "scheme": scheme}) for scheme in ("http", "https") for port in (80, 443, 8443)}
+    assert said == {("http", 80): "idp.lab.test", ("http", 443): "idp.lab.test:443", ("http", 8443): "idp.lab.test:8443",
+                    ("https", 80): "idp.lab.test:80", ("https", 443): "idp.lab.test", ("https", 8443): "idp.lab.test:8443"}
+
+
+def test_a_token_of_one_listener_of_the_lab_issuer_is_refused_at_the_other():
+    server = _issuer()
+    claims = {"iss": server.HTTPS_ISSUER, "aud": server.CLIENT_ID, "sub": "x", "exp": 2**40}
+    bearer = "Bearer " + server.signed(claims, server.ACCESS_TYPE)
+    assert server.answer("GET", "/userinfo", authorization=bearer).status == 401
+    assert server.answer("GET", "/userinfo", authorization=bearer, issuer=server.HTTPS_ISSUER).status == 200
+
+
+def test_the_profile_offers_both_schemes_and_a_call_names_one():
+    walk = profile.load("identity", "oidcflow", catalog_profile="flow")
+    assert walk.data["inputs"]["scheme"] == {"type": "enum", "values": ["http", "https"]}
+    rows = walk.data["argv_by_profile"]
+    assert sorted(rows) == ["http", "https"] and [word for word in rows["https"] if word not in rows["http"]] == ["https"]
+
+
 def test_an_error_is_a_word_of_a_fixed_list_and_never_the_text_that_raised_it(monkeypatch, capsys):
     tool = _tool()
     server = _issuer()
@@ -586,13 +756,15 @@ def test_the_walk_error_words_are_one_closed_set_in_the_tool_the_parser_and_the_
     (value,) = [n.value for n in tree.body if isinstance(n, ast.Assign) and [getattr(t, "id", None) for t in n.targets] == ["ERRORS"]]
     assert ast.literal_eval(value) == parse.OIDCFLOW_ERRORS == tuple(run.WALK_FAILURES)
     assert {w for w, (_, kind, _) in run.WALK_FAILURES.items() if kind == "harness"} == {"bad_argument", "fault"}
-    assert {w for w, (_, kind, _) in run.WALK_FAILURES.items() if kind == "tool_exit"} == {"timeout", "network", "bad_reply"}
+    assert {w for w, (_, kind, _) in run.WALK_FAILURES.items() if kind == "tool_exit"} == {"timeout", "network", "tls_failed", "bad_reply"}
     assert all("sign-in walk" in sentence for sentence, _, _ in run.WALK_FAILURES.values())
     # A break can come after the one POST, so the three words of a walk that reached the issuer
     # say it may have signed in; the two that sent nothing, or failed in the tool's own code, do not.
     for word in ("timeout", "network", "bad_reply"):
         assert run.WALK_FAILURES[word][0].endswith(run.WALK_MAY_HAVE_SIGNED_IN) and "may have signed in" in run.WALK_MAY_HAVE_SIGNED_IN, word
     assert all("signed in" not in run.WALK_FAILURES[word][0] for word in ("bad_argument", "fault"))
+    # The POST is the last request, so a certificate that failed on its connection means it was never sent.
+    assert "nobody was signed in" in run.WALK_FAILURES["tls_failed"][0] and run.WALK_MAY_HAVE_SIGNED_IN not in run.WALK_FAILURES["tls_failed"][0]
     # Only a walk asked for the nonce or the audience sends the POST, so the words say so, and no more.
     assert "a walk asked for the nonce or the audience may have signed in first" in run.WALK_MAY_HAVE_SIGNED_IN
     assert "; it may have signed in" not in run.WALK_MAY_HAVE_SIGNED_IN

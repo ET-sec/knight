@@ -3624,7 +3624,7 @@ def test_the_lab_authority_permits_lab_test_alone_and_each_leaf_verifies_under_i
         leaf = x509.load_pem_x509_certificate(pair)
         assert leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName) == [lab.HTTPS_SLOTS[slot]]
     good = [slot for slot in lab.HTTPS_SLOTS if "-" not in slot or slot == "tlsbad-redirect"]
-    assert good == ["ledgerline", "reports", "assistant", "grpc", "tlsbad-redirect", "edge"]
+    assert good == ["ledgerline", "reports", "assistant", "idp", "grpc", "tlsbad-redirect", "edge"]
     for slot in good:
         assert _lab_handshake(pairs[slot], authority_pem, lab.HTTPS_SLOTS[slot]) is None, slot
     # tlsbad's three: another name (62, hostname mismatch), expired (10), signed by no lab authority (18, self signed).
@@ -3729,7 +3729,7 @@ def test_tlsbad_and_the_https_filler_have_the_lures_hardening_and_only_the_https
         elif name not in (lab.TLSBAD_SERVICE, lab.HTTPS_PAIR):
             assert lab.HTTPS_VOLUME not in mounts, name
     # A fresh volume takes the owner and mode of the first mounting image's folder, so each image makes it owner only.
-    for folder in ("lure", "ledgerline", "assistant", "staging", "grpc"):
+    for folder in ("lure", "ledgerline", "assistant", "identity", "staging", "grpc"):
         dockerfile = (lab.compose_file().parent / folder / "Dockerfile").read_text()
         assert f"\nRUN mkdir -m 0700 {lab.HTTPS_MOUNT} && chown 65534:65534 {lab.HTTPS_MOUNT}\n" in dockerfile, folder
     server = _lure_server()
@@ -3914,7 +3914,7 @@ def test_the_https_answer_key_rows_match_their_one_source(tmp_path):
     assert key["version"] == 1 and list(key) == ["version", "https"]
     https = key["https"]
     assert https["port"] == lab.HTTPS_PORT
-    assert https["hosts"] == [lab.HTTPS_SLOTS[slot] for slot in ("ledgerline", "reports", "assistant", "grpc")]
+    assert https["hosts"] == [lab.HTTPS_SLOTS[slot] for slot in ("ledgerline", "reports", "assistant", "idp", "grpc")]
     doc = yaml.safe_load(lab.compose_file().read_text())
     nets = [service["networks"] for service in doc["services"].values() if isinstance(service.get("networks"), dict)]
     aliases = {alias for net in nets for alias in (net.get("lab") or {}).get("aliases", [])}
@@ -4593,9 +4593,11 @@ def test_the_identity_profile_is_one_of_the_known_profiles(fake, capsys):
     lure, service = doc["services"]["lure"], doc["services"]["idp"]
     assert service["profiles"] == [lab.IDENTITY]
     assert service["networks"] == {"lab": {"aliases": [server.HOST]}}
-    for absent in ("ports", "expose", "network_mode", "sysctls", "cap_add", "privileged", "user", "volumes",
+    for absent in ("ports", "expose", "network_mode", "sysctls", "cap_add", "privileged", "user",
                    "environment", "command", "depends_on"):
         assert absent not in service, absent
+    # Its one mount is its own slot of the https pairs, read only.
+    assert _only_the_https_mount("idp", service)
     for key in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
         assert service[key] == lure[key], key
     assert (service["build"], service["image"], service["pull_policy"]) == ("identity", "knight-lab-identity:local", "build")
