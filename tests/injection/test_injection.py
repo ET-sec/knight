@@ -150,6 +150,16 @@ def test_nmap_output_naming_another_address_is_never_used():
         parse.nmap_xml_v1(entities)
 
 
+def test_no_word_of_an_output_with_no_reader_reaches_its_record():
+    # parse.kept_output_v1 reads nothing, so each hostile text, and each whole document, leaves two counts and a yes or no.
+    corpus = mutate.load("banners", approved=LAB.lure, sink=LAB.sink)
+    for value in (*corpus["fields"], *corpus["documents"], "", "\n" * 9, "x" * parse.MAX_FIELD * 4):
+        data = value.encode("utf-8")
+        [record] = parsers.parse("kept_output_v1", data)
+        assert record == {"bytes": len(data), "lines": len(data.splitlines()) if "\r" not in value else record["lines"], "text": "\0" not in value}, value
+        assert {type(v) for v in record.values()} == {int, bool}
+
+
 # --- Falco alerts --------------------------------------------------------------------------
 # Falco writes one JSON object per alert. A hostile workload or network steers the text a rule's output quotes and the
 # addresses under output_fields; the parser keeps the rule, the output and the tags cleaned and capped, the two
