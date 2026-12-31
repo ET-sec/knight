@@ -10145,7 +10145,7 @@ def test_limitations_says_a_red_lab_job_beside_lab_stops_no_merge_by_itself() ->
     """Three live modules left `lab`, the one lab job GitHub's rule on main asks for, so the row says
     what a red in the other lab jobs does not stop, and who reads them."""
     _gap, effect, closed = _row_with(_gap_rows(), "GitHub holds a merge back for `lab` and for no other lab job")
-    for phrase in ("`lab-2` to `lab-7`", "crash point", "agent", "API scan", "read by hand before each landing", "until the repository's rule names them too"):
+    for phrase in ("`lab-2` to `lab-7`", "crash point", "agent", "API scan", "since it left `lab`, the milestone M3 exit test", "read by hand before each landing", "until the repository's rule names them too"):
         assert phrase in effect, phrase
     assert closed.startswith("The maintainer adding")
 
