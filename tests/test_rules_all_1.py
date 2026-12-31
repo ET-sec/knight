@@ -231,11 +231,11 @@ def test_the_gaps_page_counts_the_tools_no_rule_plans_and_names_each():
     ready = {name for name, entry in tools.catalog().items() if entry["status"] == "current" and tools.runnable(name, entry, None)}
     planned = {"naabu", "nmap", "scrapling", "signin", "playwright", agents.FINGERPRINT_TOOL, agents.GARAK_TOOL, agents.INSPECT_TOOL, steer.PYRIT_TOOL, steer.CANARY_TOOL,
                *(r.tool for r in all_1.ROWS), *(r.tool for r in listed.ATTACKS), "nmap-scripts"}
-    (row,) = [line for line in (ROOT / "docs" / "engineering" / "known-gaps.md").read_text(encoding="utf-8").splitlines() if line.startswith("| Eight of the tools that run ")]
-    assert planned <= ready and len(ready - planned) == 8
+    (row,) = [line for line in (ROOT / "docs" / "engineering" / "known-gaps.md").read_text(encoding="utf-8").splitlines() if line.startswith("| Sixteen of the tools that run ")]
+    assert planned <= ready and len(ready - planned) == 16
     assert f"plans {len(planned)} of the {len(ready)} current tools that have a profile file" in row
     public = {name for name in ready - planned if tools.catalog()[name]["lanes"] == ["osint"]}
-    assert len(public) == 5 and "The five public record sources" in row
+    assert len(public) == 6 and "subfinder" in public and "The five public record sources" in row and "subfinder asks one outside service" in row
     assert all(name in row for name in ready - planned - public)
 
 
