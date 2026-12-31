@@ -806,11 +806,16 @@ catalog:
     grpcurl:
       lanes: [web]
       class: recon
-      status: proposed
+      status: current
       origin: third_party
+      wrapper: grpcurl/
       license: MIT
       upstream: https://github.com/fullstorydev/grpcurl
-      last_reviewed: 2026-10-13
+      profiles:
+        list: recon
+      single_port: [list]
+      last_reviewed: 2026-12-27
+      notes: Knight runs grpcurl 1.9.4 inside its own image, built from source with six Go modules raised past the release's own pins (containers/grpcurl/README.md), through its program (containers/grpcurl/describe.py). The list profile asks one gRPC server, at one address and one port, what it says of itself over reflection, its services, their methods and the message types those name. The program builds every grpcurl command line itself from the words list and describe, so no input and no name the server gives can become a flag or a method to call, and no method of the server's own is called. Over https the server's certificate is held to the target's name with the bundle in the image. The scope's rate holds the starts of grpcurl, one connection each, and not the requests inside one start, which can follow each other with no pause for up to 30 seconds, as many as the server makes one describe fetch. No header, token, body or file is ever passed
     smugglex:
       lanes: [web]
       class: exploit

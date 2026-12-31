@@ -29,6 +29,7 @@ Licenses go by their short names here: Apache-2.0 is the Apache License 2.0, BSD
 | [smugglex](https://github.com/hahwul/smugglex) | Checking for request smuggling | hahwul | MIT |
 | [Web Cache Vulnerability Scanner](https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner) | Checking for cache poisoning | Hackmanit | Apache-2.0 |
 | [ffuf](https://github.com/ffuf/ffuf) | Guessing the names of pages and parameters | Joona Hoikkala | MIT |
+| [gRPCurl](https://github.com/fullstorydev/grpcurl) | Listing what a gRPC server offers | Fullstory | MIT |
 
 The [public services](#public-services-knight-can-ask) below are asked by Knight's own client.
 
@@ -45,7 +46,6 @@ The [public services](#public-services-knight-can-ask) below are asked by Knight
 | [Gato-X](https://github.com/AdnaneKhan/gato-x) | Adnan Khan | Apache-2.0 |
 | [Ghidra](https://github.com/NationalSecurityAgency/ghidra) | National Security Agency | Apache-2.0 |
 | [GraphQL Cop](https://github.com/dolevf/graphql-cop) | Dolev Farhi | MIT |
-| [gRPCurl](https://github.com/fullstorydev/grpcurl) | Fullstory | MIT |
 | [identity and access management (IAM) Vulnerable](https://github.com/BishopFox/iam-vulnerable) | Bishop Fox | MIT |
 | [jwt_tool](https://github.com/ticarpi/jwt_tool) | ticarpi | GPL-3.0 |
 | [Kubescape](https://github.com/kubescape/kubescape) | The Kubescape authors | Apache-2.0 |

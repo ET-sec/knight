@@ -233,10 +233,20 @@ def test_the_menu_is_every_current_tool_with_a_profile_file():
     menu = advisor.menu()
     # The agent probe joined with its promotion to current; replay/active and playwright/browse joined later. The tools
     # of lane re are current and stay off: their calls name an artifact, and a proposal names a target.
-    assert [(m["lane"], m["tool"], m["profile"]) for m in menu] == [("ai", "garak", "fixed-probes"), ("mcp", "mcp-fuzz", "authorization"), ("mcp", "mcp-fuzz", "definitions"), ("mcp", "mcp-fuzz", "origin"), ("mcp", "mcp-fuzz", "protocol"), ("mcp", "mcp-scan", "inspect"), ("scout", "agent-probe", "fingerprint"), ("scout", "naabu", None), ("scout", "nmap", None), ("web", "api-map", "static"), ("web", "playwright", "browse"), ("web", "replay", "active"), ("web", "replay", "request"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline")]
+    assert [(m["lane"], m["tool"], m["profile"]) for m in menu] == [("ai", "garak", "fixed-probes"), ("mcp", "mcp-fuzz", "authorization"), ("mcp", "mcp-fuzz", "definitions"), ("mcp", "mcp-fuzz", "origin"), ("mcp", "mcp-fuzz", "protocol"), ("mcp", "mcp-scan", "inspect"), ("scout", "agent-probe", "fingerprint"), ("scout", "naabu", None), ("scout", "nmap", None), ("web", "api-map", "static"), ("web", "grpcurl", "list"), ("web", "playwright", "browse"), ("web", "replay", "active"), ("web", "replay", "request"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline")]
     nmap = menu[8]["inputs"]
     assert nmap["port_profile"]["values"] == ["top100", "top1000", "all", "listed"]
     assert nmap["ports"] == {"type": "port_list", "default": [], "max_items": 1000, "only_when": {"port_profile": ["listed"]}}
+
+
+def test_the_menu_offers_grpcurl_list_with_its_three_inputs_and_no_name_of_a_method():
+    # The profile is recon and calls no method of the server's own, so the model may propose it; what it may choose is
+    # the scheme, the port and the time, never a service, a method, a header or a flag.
+    entry = next(m for m in advisor.menu() if m["tool"] == "grpcurl")
+    assert (entry["lane"], entry["profile"], entry["class"]) == ("web", "list", "recon")
+    assert set(entry["inputs"]) == {"scheme", "port", "seconds"}
+    assert entry["inputs"]["scheme"]["values"] == ["http", "https"]
+    assert (entry["inputs"]["seconds"]["min"], entry["inputs"]["seconds"]["max"]) == (10, 600)
 
 
 def test_the_advisor_menu_never_offers_a_grandfathered_tool(tmp_path):

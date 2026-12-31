@@ -314,6 +314,7 @@ ROWS = {
     "web/param-finder.guess": Job(web("param-finder", "guess", page="/search"), lambda w, r: run_lab._guessed_on(TARGET, 3000), STAGING, signed=True),
     "web/ffuf.dir": Job(web("ffuf", "dir"), guessed("dir.json"), signed=True),
     "web/ffuf.params": Job(web("ffuf", "params", page="/item?id=1"), guessed("params.json"), signed=True),
+    "web/grpcurl.list": Job(web("grpcurl", "list"), lambda w, r: (FIXTURES / "grpcurl" / "made-up.json").read_bytes()),
     "web/playwright.browse": Job(run_lab.BROWSE, lambda w, r: run_lab._har((f"http://{TARGET}:3000/", 200))),
     "web/playwright.variant": Job(flows.VARIANT, lambda w, r: flows.TWICE, accounts_scope(flows.SHOPPER), relayed(FLOW_REPORT, shown_first("customer")),
                                   signed=True, relay=True),

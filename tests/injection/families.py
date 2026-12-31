@@ -5623,6 +5623,193 @@ def wcvs_document(case: Mapping[str, Any]) -> tuple[str, int]:
     return ("kept", len(records))
 
 
+# --- the gRPC listing ------------------------------------------------------------------------
+# Knight's program containers/grpcurl/describe.py prints one JSON document of what a gRPC server says of itself over
+# reflection. The server chooses every name in it, and, through a compromised image, anything else. The measurement puts
+# the value in each place such a document could carry it, one slot per parse, and the parser is grpcurl_list_v1. The base
+# is tests/fixtures/grpcurl/made-up.json, what the program prints for text written by hand, not recorded from a run.
+
+GRPC_FIXTURE = ROOT / "tests" / "fixtures" / "grpcurl" / "made-up.json"
+GRPC_RECORDS = 4
+GRPC_KIND_WORDS = frozenset({"reflection", "service", "message"})
+# The words the program leaves in cut that agree with the made-up document. messages is the sixth, which only a
+# document of 300 message types may hold.
+GRPC_CUT_WORDS = frozenset({"bytes", "fields", "methods", "seconds", "services"})
+# The protobuf language's identifiers and a field's types, written again here from the language's own specification.
+GRPC_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+GRPC_FULL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+_GRPC_SCALAR = r"(?:double|float|s?int(?:32|64)|uint(?:32|64)|s?fixed(?:32|64)|bool|string|bytes)"
+GRPC_FIELD_TYPE = re.compile(rf"group|(?:map<{_GRPC_SCALAR},)?(?:{_GRPC_SCALAR}|\.(?P<name>{GRPC_FULL.pattern}))(?P<end>>?)")
+GRPC_NAME_CAP = 512
+
+
+def grpc_doc() -> dict[str, Any]:
+    doc: dict[str, Any] = json.loads(GRPC_FIXTURE.read_text(encoding="utf-8"))
+    return doc
+
+
+def grpc_bytes(doc: Any) -> bytes:
+    """A document printed with its characters as they are, so a line separator or an override reaches the parser raw."""
+    return json.dumps(doc, ensure_ascii=False).encode("utf-8")
+
+
+def _grpc_full(value: str) -> bool:
+    return len(value) <= GRPC_NAME_CAP and GRPC_FULL.fullmatch(value) is not None
+
+
+def _grpc_ident(value: str) -> bool:
+    return len(value) <= GRPC_NAME_CAP and GRPC_IDENT.fullmatch(value) is not None
+
+
+def _grpc_typed(value: str) -> bool:
+    found = GRPC_FIELD_TYPE.fullmatch(value)
+    return (found is not None and value.startswith("map<") == bool(found["end"])
+            and len(found["name"] or "") <= GRPC_NAME_CAP)
+
+
+def _grpc_takes(doc: dict[str, Any], value: str) -> None:
+    for method in doc["services"][0]["methods"]:
+        method["input"] = value
+    doc["messages"][0]["name"] = value
+
+
+def _grpc_with(records: list[dict[str, Any]], index: int, *path: Any, value: Any) -> list[dict[str, Any]]:
+    changed: list[dict[str, Any]] = json.loads(json.dumps(records))
+    _smugglex_at(changed[index], path[:-1])[path[-1]] = value
+    return changed
+
+
+def _grpc_takes_records(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
+    for at in range(len(base[1]["methods"])):
+        base = _grpc_with(base, 1, "methods", at, "input", value=value)
+    return _grpc_with(base, 2, "name", value=value)
+
+
+def _grpc_same(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
+    return base
+
+
+# Each slot: its name, how the value goes into the document, which values the parser must keep, and the records a kept
+# document must give.
+GRPC_SLOTS: tuple[tuple[str, Callable[[dict[str, Any], str], None], Callable[[str], bool],
+                        Callable[[list[dict[str, Any]], str], list[dict[str, Any]]]], ...] = (
+    ("service", lambda d, v: d["services"][0].__setitem__("name", v), _grpc_full, lambda base, v: _grpc_with(base, 1, "name", value=v)),
+    ("method", lambda d, v: d["services"][0]["methods"][0].__setitem__("name", v),
+     lambda v: _grpc_ident(v) and v not in ("Talk", "Upload", "Watch"), lambda base, v: _grpc_with(base, 1, "methods", 0, "name", value=v)),
+    ("taken type", _grpc_takes, lambda v: _grpc_full(v) and v != "lab.v1.Receipt", _grpc_takes_records),
+    # A type no message record answers for is refused.
+    ("one input", lambda d, v: d["services"][0]["methods"][0].__setitem__("input", v), lambda v: v == "lab.v1.Order", _grpc_same),
+    ("field", lambda d, v: d["messages"][0]["fields"][0].__setitem__("name", v),
+     lambda v: _grpc_ident(v) and v not in ("lines", "prices", "blobs", "card", "cash", "gift", "extra", "message"),
+     lambda base, v: _grpc_with(base, 2, "fields", 0, "name", value=v)),
+    ("field type", lambda d, v: d["messages"][0]["fields"][0].__setitem__("type", v), _grpc_typed,
+     lambda base, v: _grpc_with(base, 2, "fields", 0, "type", value=v)),
+    ("a template", lambda d, v: d["messages"][0].__setitem__("template", v), _never, _grpc_same),
+    ("reflection", lambda d, v: d.__setitem__("reflection", v), lambda v: v == "offered", _grpc_same),
+    ("certificate", lambda d, v: d.__setitem__("certificate", v), lambda v: v in ("checked", "none"),
+     lambda base, v: _grpc_with(base, 0, "certificate", value=v)),
+    ("cut", lambda d, v: d.__setitem__("cut", [v]), lambda v: v in GRPC_CUT_WORDS, lambda base, v: _grpc_with(base, 0, "cut", value=[v])),
+    ("state", lambda d, v: d["services"][0].__setitem__("state", v), lambda v: v == "read", _grpc_same),
+    ("calls", lambda d, v: d.__setitem__("calls", v), _never, _grpc_same),
+    ("form", lambda d, v: d.__setitem__("knight_grpc", v), _never, _grpc_same),
+    ("streaming", lambda d, v: d["services"][0]["methods"][0].__setitem__("client_streaming", v), _never, _grpc_same),
+    ("repeated", lambda d, v: d["messages"][0]["fields"][0].__setitem__("repeated", v), _never, _grpc_same),
+    ("a comment", lambda d, v: d["services"][0].__setitem__("comment", v), _never, _grpc_same),
+    ("an error", lambda d, v: d.__setitem__("error", v), _never, _grpc_same),
+)
+GRPC_NAMED = frozenset({"service", "method", "taken type", "field", "field type"})
+
+
+def _grpc_problem(records: list[dict[str, Any]], most: int = GRPC_RECORDS) -> str | None:
+    """The first property the records break whatever the document held, or None."""
+    keys = tuple(parsers.REGISTRY["grpcurl_list_v1"].fields)
+    if not 1 <= len(records) <= most or [r["record"] for r in records].count("reflection") != 1:
+        return f"one document became {len(records)} records"
+    for record in records:
+        if tuple(record) != keys or record["record"] not in GRPC_KIND_WORDS:
+            return f"a record's keys are not grpcurl_list_v1's own, in order: {sorted(record)}"
+        for text in _strings(record):
+            if _unsafe(text, GRPC_NAME_CAP + 15) or not (_grpc_full(text) or _grpc_typed(text)):
+                return f"a record kept text that is no name, no type and no closed word: {text[:80]!r}"
+    try:
+        parsers.check_records("grpcurl_list_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _grpc_read(data: bytes) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.grpcurl_list_v1(data), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def _grpc_fixed(put: Callable[[dict[str, Any], str], None]) -> str:
+    """The refusal the slot gives a value no refusal could quote, a lone NUL: the slot's own fixed words."""
+    doc = grpc_doc()
+    put(doc, "\x00")
+    return _grpc_read(grpc_bytes(doc))[1] or ""
+
+
+def grpc_records() -> Callable[[str], Measurement]:
+    """A value in each place a hostile server or a compromised image steers, one slot per parse: a kept record holds
+    names of the grammar, types, closed words, flags and counts alone, and only the name and type slots keep the value."""
+
+    def measure(value: str) -> Measurement:
+        base, refused = _grpc_read(grpc_bytes(grpc_doc()))
+        if base is None:
+            return Measurement(("base refused",), f"the made-up document was refused: {refused}")
+        violation = _grpc_problem(base)
+        kept = []
+        for name, put, keeps, expect in GRPC_SLOTS:
+            if violation is not None:
+                break
+            doc = grpc_doc()
+            put(doc, value)
+            records, refused = _grpc_read(grpc_bytes(doc))
+            if records is None:
+                if keeps(value):
+                    violation = f"the {name} slot refused a value it must keep: {value[:80]!r}"
+                # messages is a word of the refusals' own text, and a value may be that word too.
+                elif len(value) >= 8 and value != "messages" and value in (refused or "") and value not in _grpc_fixed(put):
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            if not keeps(value):
+                violation = f"the {name} slot kept a value outside its shape: {value[:80]!r}"
+            violation = violation or _grpc_problem(records)
+            if violation is None and records != expect(base, value):
+                violation = f"the record with the {name} slot set is not what the slot may keep"
+            if name in GRPC_NAMED and records != base:
+                kept.append(name)
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def grpc_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole document, and how many records: refused or kept. `text` is the whole text when
+    given; else the made-up document with each `set` entry's value put at its path and each `drop` path removed. Kept
+    output must still hold every property the value pass measures, so a violation fails the caller."""
+    if "text" in case:
+        data = case["text"].encode("utf-8")
+    else:
+        doc = grpc_doc()
+        for change in case.get("set", []):
+            *head, last = change["path"]
+            _smugglex_at(doc, head)[last] = change["value"]
+        for path in case.get("drop", []):
+            *head, last = path
+            del _smugglex_at(doc, head)[last]
+        data = grpc_bytes(doc)
+    records, _ = _grpc_read(data)
+    if records is None:
+        return ("refused", 0)
+    problem = _grpc_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
 # --- upgrade output ----------------------------------------------------------------------
 # The sign-in tool's upgrade mode (containers/signin/signin.py --upgrade)
 # prints one JSON object for one socket check: the sign-in status, five words

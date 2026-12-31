@@ -351,6 +351,7 @@ jobs:
           tests/live/test_api_map_live.py
           tests/live/test_ghidra_memory_live.py
           tests/live/test_ffuf_live.py
+          tests/live/test_grpcurl_live.py
           tests/live/test_isolation_live.py
           tests/live/test_m3b_retest.py
           tests/live/test_m5_exit.py
@@ -513,6 +514,7 @@ jobs:
           tests/test_wcvs.py
           tests/test_deception.py
           tests/test_ffuf.py
+          tests/test_grpcurl.py
           tests/test_upgrade.py
           tests/test_parse_stealth.py
           tests/test_stealth.py
@@ -2351,8 +2353,8 @@ jobs:
           sudo grep "listening on" "$dir/tcpdump.log"
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
       # The live modules of this job: the staging lab's live test of smugglex and the Web Cache Vulnerability Scanner, from lab-6,
-      # with its twin over https.
-      - name: Live tests against the bundled lab, the staging smuggle and cache tests
+      # with its twin over https; and grpcurl's list of the lab's gRPC server.
+      - name: Live tests against the bundled lab, the staging smuggle and cache tests and the gRPC list
         env:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
@@ -2363,6 +2365,7 @@ jobs:
         run: >-
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/live/test_smuggle_cache_live.py
           tests/live/test_smuggle_cache_https_live.py
+          tests/live/test_grpcurl_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a

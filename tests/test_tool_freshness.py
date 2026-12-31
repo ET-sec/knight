@@ -1059,8 +1059,8 @@ def _unscanned(rows: list[dict], folders: set[str]) -> set[str]:
 
 
 def test_every_tool_in_use_has_its_row_and_is_scanned(tmp_path, monkeypatch, routes, fakes):
-    """Every image people may use is built and scanned on the real tree, and the one quiet row is invoke-atomic's, proposed with
-    no yes. nmap's fetch is stood in for, since it is the one that reaches a network."""
+    """Every image people may use is built and scanned on the real tree, and the one quiet row is invoke-atomic's, which is
+    proposed with no yes. nmap's fetch is stood in for, since it is the one that reaches a network."""
     real = supply.stage
 
     def stage(folder, lock, work, *, root):
