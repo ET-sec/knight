@@ -1455,6 +1455,13 @@ def _hostile():
         result["input"]["FUZZ"] = result["content-type"] = value
         result["url"] = result["redirectlocation"] = f"http://{approved}/" + value
         ffuf_docs.append(json.dumps(doc).encode())
+    # The ffuf wrapper's document: the target's text lands in a find's content type and redirect.
+    guessed = json.loads((FIXTURES / "ffuf_guess" / "dir.json").read_text(encoding="utf-8"))
+    ffuf_guess_docs = []
+    for value in fields:
+        doc = json.loads(json.dumps(guessed))
+        doc["found"][0]["content_type"] = doc["found"][0]["redirect"] = value
+        ffuf_guess_docs.append(json.dumps(doc).encode())
 
     garak = [json.loads(line) for line in (FIXTURES / "garak" / "hostile.jsonl").read_text(encoding="utf-8").split("\n") if line]
     garak_docs = []
@@ -1612,6 +1619,19 @@ def _hostile():
                 place = place[step]
             place[key] = value
             cache_docs.append(json.dumps(word).encode())
+    # The gRPC listing: the server's own text lands in a service's, a method's and a field's name and in a type, each held
+    # to the protobuf name grammar.
+    listing = json.loads((FIXTURES / "grpcurl" / "made-up.json").read_text(encoding="utf-8"))
+    grpc_docs = []
+    for value in fields:
+        for at, key in ((("services", 0), "name"), (("services", 0, "methods", 0), "name"), (("services", 0, "methods", 0), "input"),
+                        (("messages", 0, "fields", 0), "name"), (("messages", 0, "fields", 0), "type")):
+            word = json.loads(json.dumps(listing))
+            place = word
+            for step in at:
+                place = place[step]
+            place[key] = value
+            grpc_docs.append(json.dumps(word).encode())
     # The seed parser too, and the canary's hash beside them.
     seed = json.loads(_seed_lines()[0])
     seed_docs = [json.dumps({**seed, key: value}).encode() + b"\n" for value in fields for key in ("error", "nonce", "canary_sha256")]
@@ -1769,6 +1789,7 @@ def _hostile():
         ],
         "sqlmap_json_v1": sqlmap_docs,
         "ffuf_json_v1": ffuf_docs,
+        "ffuf_guess_v1": ffuf_guess_docs,
         "agent_platform_v1": agent_docs,
         "callback_v1": callback_docs,
         "canary_plant_v1": plant_docs,
@@ -1802,6 +1823,8 @@ def _hostile():
         "jwt_offline_v1": jwt_offline_docs,
         "tshark_v1": capture_docs,
         "zeek_v1": zeek_docs,
+        "kept_output_v1": [value.encode() for value in fields],
+        "grpcurl_list_v1": grpc_docs,
     }
 
 
@@ -1858,14 +1881,14 @@ def _samples():
              "zap_json_v1": "zap/*.json", "replay_v1": "replay/*.jsonl", "replay_burst_v1": "replay_burst/*.jsonl", "garak_report_v1": "garak/*.jsonl",
              "playwright_har_v1": "har/*.har", "zap_websocket_v1": "websocket/*.json",
              "agent_scan_inspect_v1": "agent_scan/*.json", "mcp_fuzz_v1": "mcp_fuzz/*.jsonl", "falco_json_v1": "falco/*.jsonl",
-             "sqlmap_json_v1": "sqlmap/*.json", "ffuf_json_v1": "ffuf/*.json", "mcp_call_v1": "mcp_call/*.json",
+             "sqlmap_json_v1": "sqlmap/*.json", "ffuf_json_v1": "ffuf/*.json", "ffuf_guess_v1": "ffuf_guess/*.json", "mcp_call_v1": "mcp_call/*.json",
              "agent_platform_v1": "agent_probe/*.jsonl", "callback_v1": "verify/*.jsonl", "canary_plant_v1": "canary_plant/*.json",
              "pyrit_attack_v1": "pyrit/*.jsonl", "invoke_atomic_v1": "invoke-atomic/*.jsonl", "confirm_v1": "confirm/*.json",
              "smugglex_json_v1": "smugglex/*.json", "wcvs_json_v1": "wcvs/*.json", "workflow_v1": "workflow/*.json",
              "workflow_variant_v1": "workflow_variant/*.json", "nuclei_jsonl_v1": "nuclei/*.jsonl",
              "param_finder_v1": "param_finder/*.json", "re_identify_v1": "re-identify/*.json", "ghidra_json_v1": "ghidra/*.jsonl",
              "rea_evidence_v1": "rea/*.txt", "caldera_import_v1": "caldera-import/*.json", "jwt_tool_v1": "jwt_tool/*.jsonl", "tshark_v1": "capture/*.pcapng",
-             "zeek_v1": "zeek/*.jsonl"}
+             "zeek_v1": "zeek/*.jsonl", "grpcurl_list_v1": "grpcurl/*.json"}
     hostile = _hostile()
     recorded = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] for name, pattern in globs.items()}
     recorded["signin_v1"] = _signin_lines()
@@ -1883,6 +1906,8 @@ def _samples():
     recorded["kubescape_json_v1"] = [kubescapeout.output()]
     recorded["jwt_offline_v1"] = [jwtline.line("HS256", "secret"), jwtline.line("HS256"), jwtline.line("other")]
     recorded["stealth_crawl_v1"] = [_stealth_with(None, None)]
+    # An output of no form Knight reads: text, bytes that are no text, and nothing at all. This parser refuses none.
+    recorded["kept_output_v1"] = [b"[+] 192.0.2.17 admin:admin\n", b"\x7fELF\x00\xff", b""]
     samples = {name: kept + hostile[name] + [b"\xff\xfe not this"] for name, kept in recorded.items()}
     assert set(samples) == set(parse.PARSERS) and all(len(s) > 1 for s in samples.values())
     return samples
@@ -1974,7 +1999,9 @@ def test_the_tool_parsers_confined_return_what_they_return_in_process(name, chil
     # and a parameter finder record a host, a name of a fixed ASCII set, closed words, statuses, lengths and counts; a re-identify
     # record closed words, true or false, counts, hex, capa rule ids of [a-z0-9_/-] and a hash, a Ghidra export's record
     # whole numbers, true or false, closed words, two hashes and import names of [A-Za-z0-9_], and a REA record closed words,
-    # whole numbers and hashes, the one on a package's files as well.
+    # whole numbers and hashes, the one on a package's files as well, and the
+    # record of an output with no reader two counts and true or false.
+    # a gRPC listing's record names in the protobuf grammar, which is ASCII, closed words, true or false and counts.
     assert beyond_ascii or name in ASCII_ONLY, name
     # Every parse, the refused ones too, ran in a child of its own.
     assert len(children) == parses and [pid for pid in children if pid in (None, os.getpid())] == []

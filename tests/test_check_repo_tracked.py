@@ -2721,10 +2721,10 @@ def test_every_import_in_scripts_comes_from_the_standard_library_a_script_beside
 
 
 # What the knight modules check_repo.py runs import from outside the standard library and knight, and the module that
-# imports each first in the walk below. check_repo.py imports knight.schema and knight.supply at its top, and inside its
+# imports each first in the walk below. check_repo.py imports knight.schema, services and supply at its top, and inside its
 # checks knight.findings, loot, parsers, parse and verify, and it loads evals/advisor/advisor_eval.py by its path.
 KNIGHT_REACHES = {
-    "cryptography": "src/knight/ci.py",
+    "cryptography": "src/knight/passkey.py",
     "defusedxml": "src/knight/parse.py",
     "dns": "src/knight/osint_parse.py",
     "yaml": "scripts/check_repo.py",

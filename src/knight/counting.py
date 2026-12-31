@@ -17,6 +17,7 @@ from knight import counts, parse, parsers, profile, sandbox
 # The counter for each parser, by the parser's name.
 COUNTERS: dict[str, parsers.Parser] = {
     "nmap_xml_v1": parsers.Parser("nmap_counts_v1", "tool", counts.nmap_counts_v1, "requests", None, {}),
+    "naabu_json_v1": parsers.Parser("naabu_counts_v1", "tool", counts.naabu_counts_v1, "requests", None, {}),
     "agent_platform_v1": parsers.Parser("agent_counts_v1", "tool", counts.agent_counts_v1, "requests", None, {}),
     "api_map_v1": parsers.Parser("api_map_counts_v1", "tool", counts.api_map_counts_v1, "requests", None, {}),
     "garak_report_v1": parsers.Parser("garak_counts_v1", "tool", counts.garak_counts_v1, "requests", None, {}),
@@ -32,7 +33,8 @@ def _checked(name: str, records: object) -> dict[str, Any]:
     """The one record a counter returns, held to its shape whoever returned it, or parsers.FieldError."""
     record = records[0] if type(records) is list and len(records) == 1 else None
     # An AI endpoint's refusals are one number; a web target's are named by status, with `blocked` beside them.
-    if type(record) is not dict or set(record) - {"refused", "blocked", "alike"} != {"asked", "unanswered", "extraports"} or ("blocked" in record and "refused" not in record):
+    if type(record) is not dict or set(record) - {"refused", "blocked", "alike", "stopped"} != {"asked", "unanswered", "extraports"} or ("blocked" in record and "refused" not in record) \
+            or record.get("stopped", True) is not True:
         raise parsers.FieldError(f"{name} did not return one count")
     asked, unanswered, groups = record["asked"], record["unanswered"], record["extraports"]
     if type(asked) is not int or type(unanswered) is not int or not 0 <= unanswered <= asked <= counts.MAX_ASKED:
@@ -85,21 +87,41 @@ def _read(entry: parsers.Parser, data: bytes) -> dict[str, Any]:
 
 def due(prof: profile.Profile, values: dict[str, Any]) -> int | None:
     """How many ports an nmap call's profile asks for, from the floor its estimate gives the call's mode: a number, or the
-    name of the input that lists them. None for a profile whose estimate says nothing of the mode."""
+    name of the input that lists them. None for a profile whose estimate says nothing of the mode. The ports a call leaves out
+    come off a list and off a sweep of every port; off nmap's own short lists they do not, since nmap takes the next port of its table
+    for each (services.cc gettoppts)."""
     floors = (prof.data.get("estimate") or {}).get("requests_at_least") or {}
     floor = floors.get(values.get(prof.data.get("mode_input", "port_profile")))
-    return len(values[floor]) if isinstance(floor, str) else floor
+    left_out = set(values.get("exclude_ports") or [])
+    if isinstance(floor, str):
+        return len(set(values[floor]) - left_out)
+    return floor - len(left_out) if floor == counts.MAX_ASKED else floor
+
+
+def swept(prof: profile.Profile, values: dict[str, Any]) -> int | None:
+    """How many ports a naabu call asks for, or None where Knight cannot say. naabu takes the ports left out off its own short lists too, unlike
+    nmap, and Knight holds no copy of those lists, so it does not know how many of them were on one. It numbers the ports from 0
+    and gives part k of N each one whose number leaves k - 1 (shard.go inShard)."""
+    if values.get("exclude_ports") and values.get("port_profile") not in ("all", "listed"):
+        return None
+    ports, part = due(prof, values), values.get("slice")
+    if ports is None or part is None:
+        return ports
+    k, total = map(int, part.split("/"))
+    return (ports - k + total) // total
 
 
 def counted(parser: str, data: bytes, prof: profile.Profile, values: dict[str, Any]) -> dict[str, Any]:
     """What the run record of a call whose output `parser` read keeps of its count; {} for a tool with no counter.
 
+    A naabu sweep adds no key where Knight cannot say how many ports it asked for (swept).
     An output with no sound count, and an nmap scan that says of fewer or more ports than its call asked for, give None:
     nobody can say what the rest did. So does a counter that fails or runs out of time in its sandbox:
     what the parser read stands, the call reads as inconclusive, and `count_failed` says that Knight's counter failed and
     not the output. A counter that tries what its sandbox denies, or breaks its shape, raises, as a parser that does, so the run loop files the call as it files that parser's."""
     entry = COUNTERS.get(parser)
-    if entry is None:
+    sweep = swept(prof, values) if parser == "naabu_json_v1" else None
+    if entry is None or (parser == "naabu_json_v1" and sweep is None):
         return {}
     try:
         record = _read(entry, data)
@@ -109,6 +131,10 @@ def counted(parser: str, data: bytes, prof: profile.Profile, values: dict[str, A
         return {"requests": None, "count_failed": True}
     except parse.ParseError:
         return {"requests": None}
+    if sweep is not None:
+        # naabu names the ports that answered, and the rest of those the call asked for did not. More answers than ports are another call's.
+        cut = {"stopped": True} if "stopped" in record else {}
+        return {"requests": {"asked": sweep, "unanswered": sweep - record["asked"], **cut} if record["asked"] <= sweep else None}
     sound = parser != "nmap_xml_v1" or record["asked"] == due(prof, values)
     pair = {key: record[key] for key in ("asked", "unanswered", "refused", "blocked", "alike") if key in record} if sound else None
     return {"requests": pair, **({"extraports": record["extraports"]} if record["extraports"] is not None else {})}

@@ -11,10 +11,11 @@ The scan is ZAP's spider, its passive scanner, and then its active scanner
 with one named policy from POLICIES and nothing else: every active rule is
 turned off, the policy's rules are turned on in a scan policy of Knight's
 own, and the rules ZAP reports as on are read back and compared before the
-active scan starts. The active scanner only changes the query string of GET
-requests the spider found or a seed named; it never sends POST data, never adds a query
-parameter, never changes headers, cookies or the URL path, and never sends a
-form the spider would have had to POST. Requests are held to the scope's
+active scan starts. A rule that tests a value changes the query string of the GET
+requests the spider found or a seed named and nothing else, and no scan submits a
+form with POST. The rules that test no value send requests of their own, which the
+comment on POLICIES lists by policy: known addresses, a header or a cookie
+changed, TRACE and OPTIONS, and for three published flaws a POST. Requests are held to the scope's
 rate by a ZAP rate limit rule; if ZAP will not take the rule, nothing is
 scanned. This script writes no attack text of its own: what is sent is what
 the pinned rule sends.
@@ -98,6 +99,7 @@ import itertools
 import http.client
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -119,25 +121,86 @@ USER_AGENT = "knight-zap (authorized security test)"
 MAX_SPIDER_MINUTES = 5
 MAX_SCAN_MINUTES = 10
 MAX_DEPTH = 10
-MAX_RATE = 10  # requests a second, whatever the scope allows
+MAX_RATE = 10000  # requests a second, the most a signed scope may name; the scan runs at the scope's own rate
 START_SECONDS = 240  # ZAP's start on one CPU
 PASSIVE_SECONDS = 300  # the passive scanner's backlog after the scans stop
 MAX_REPORT = 16 * 1024 * 1024
 SKIP_RULES = (10116,)  # passive rules that describe ZAP itself
 HOSTNAME = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
-# Each policy names the active rule ids it turns on, from the pinned ascanrules release; no others run. scan() enables
-# exactly POLICIES[a.policy], so a call runs one family and no other; no call runs both.
+# Each policy names the active rule ids it turns on, from the pinned ascanrules and ascanrulesBeta releases; no others run.
+# A call turns on exactly what policy_rules gives for its policy, so a call runs one family and no other, and its signature names the family.
 # lab-1: SQL injection (rule 40018), the one rule family the first lab target is scanned with.
 # lab-oast-1: server-side request forgery (rule 40046), the callback call's rule, which plants Knight's listener
 # address in the target's requests so an out-of-band callback confirms the finding. Its own policy; only an OAST call
 # (one that names Knight's listener) runs it, and it runs 40046 alone.
-POLICIES = {"lab-1": ("40018",), "lab-oast-1": ("40046",)}
+# look-paths: GETs for known addresses that should not answer: folder listings (0), Git (41) and Subversion (42) files, Java's
+#   /WEB-INF/ (10045), backup names of each page (10095), cross domain files (20016), elmah.axd (40028), trace.axd (40029), .htaccess
+#   (40032), .env (40034), a list of hidden files (40035) and Spring's health page (40042). They carry no attack text.
+# look-replies: a page asked for again another way and compared: a relative path (10051), browser names (10104), its form
+#   tokens (20012), TRACE and OPTIONS with Max-Forwards (40025), made up origins (40040), one cookie fewer (90027).
+# files: a value that names a file: path traversal (6), the server's own source by inclusion (43) and by PHP's -s (20017).
+# xss: script text in a value, reflected (40012) and stored (40016 writes a marker, 40017 finds it, 40014 tries script there).
+#   What the stored check writes stays in the application.
+# code: text a server might run: server side includes (40009), XSLT (90017), PHP and ASP (90019), shell commands (90020) and
+#   the same by a fifteen second wait (90037), expression language (90025), templates (90035).
+# query: text that changes a query: MongoDB operators (40033), XPath (90021).
+# known-holes: five published flaws, each by its own request: Shellshock (10048), PHP-CGI (20018, by POST), Spring4Shell
+#   (40045, by GET and POST), React2Shell (40048, by POST) and Heartbleed (20015), which opens at most three TLS connections of its
+#   own to the target's port, outside ZAP's rate rule and its count.
+# requests: the request itself misused: a form's POST sent as GET (10058), a doubled parameter (20014), a redirect elsewhere
+#   (20019), a split header (40003), odd values (40008), a refused page by another path or header (40038), a changed cipher
+#   text (90024), a cloud metadata address as the Host (90034).
+# sql-time: SQL and MongoDB injection seen by a wait of fifteen seconds, held against one of a second: MySQL (40019),
+#   Hypersonic (40020), Oracle (40021), PostgreSQL (40022), SQL Server (40027), MongoDB (90039, which asks MongoDB
+#   for 15 thousandths of a second and waits for 15 seconds, so it finds no real one). Each wait holds a connection of the target's database.
+# crash: a value meant to break a program that does not check it: 2,100 letters (30001), printf's %n and %s (30002), numbers too
+#   large to hold (30003). A hit is an error page, and a weak program may stop. 40044 sends entities that unfold to a billion words,
+#   only in place of a body that is XML or YAML, which no scan of Knight's sends today.
+# remote-file: the address of a third party's page, www.google.com, as a value (7). A weak target fetches that page.
+# methods: OPTIONS, then each method the server says it takes and ZAP calls insecure (90028): PUT and PATCH of a small new
+#   file, WebDAV's COPY, LOCK, MKCOL, MOVE, PROPFIND, PROPPATCH and UNLOCK on the page itself, TRACE, and a CONNECT through the target to www.google.com.
+#   At HIGH and INSANE it tries them all, asked or not. It never sends DELETE.
+POLICIES = {
+    "lab-1": ("40018",),
+    "lab-oast-1": ("40046",),
+    "look-paths": ("0", "41", "42", "10045", "10095", "20016", "40028", "40029", "40032", "40034", "40035", "40042"),
+    "look-replies": ("10051", "10104", "20012", "40025", "40040", "90027"),
+    "files": ("6", "43", "20017"),
+    "xss": ("40012", "40014", "40016", "40017"),
+    "code": ("40009", "90017", "90019", "90020", "90025", "90035", "90037"),
+    "query": ("40033", "90021"),
+    "known-holes": ("10048", "20015", "20018", "40045", "40048"),
+    "requests": ("10058", "20014", "20019", "40003", "40008", "40038", "90024", "90034"),
+    "sql-time": ("40019", "40020", "40021", "40022", "40027", "90039"),
+    "crash": ("30001", "30002", "30003", "40044"),
+    "remote-file": ("7",),
+    "methods": ("90028",),
+}
+# The policies an api scan may run: those whose rules test a value and keep the request's own method or send a GET, so what the
+# methods word allows is what goes. history_check withholds the report of a scan that sent anything else.
+API_POLICIES = ("lab-1", "files", "xss", "code", "query", "requests", "sql-time", "crash", "remote-file")
+# The two rules of those policies that ask for addresses of their own choosing, outside the definition and the base path the scope
+# signs: a refused page by another path (40038) and the cloud metadata addresses (90034). The plain scan runs them, an api scan never.
+API_LEFT_OUT = ("40038", "90034")
 OAST_POLICY = "lab-oast-1"  # the one policy an OAST call runs, and the one no plain active scan may use
-# The active image carries ascanrulesBeta for one released rule: server-side request forgery, 40046. A
-# policy may turn on a beta-quality rule only if it is in this set; the load check refuses the build when a policy names
-# any other beta rule the add-on loads (beta_rule_problems), so the add-on that entered for one rule turns on no other.
-ACTIVE_BETA_RULES = frozenset({"40046"})
+# The rules ZAP's maker ranks beta that a policy may turn on, each named here on purpose. The load check refuses the build
+# when a policy names another beta rule the add-on loads, so a rule an update brings or ranks anew is never on by itself.
+ACTIVE_BETA_RULES = frozenset({"41", "42", "43", "10051", "10095", "20012", "20014", "20016", "30003", "40025", "40033", "40038", "40040", "40046",
+                               "90025", "90027", "90028", "90039"})
+# Anti forgery tokens (20012) compares two GETs of a page at `LOW` and repeats the page's own POST above it, so it stands at `LOW`.
+LOW_ONLY = ("20012",)
+# How sure a rule must be, and how many requests it may send for each value, in ZAP's words. `DEFAULT` is ZAP's own choice, `MEDIUM`.
+THRESHOLDS = ("DEFAULT", "LOW", "MEDIUM", "HIGH")
+STRENGTHS = ("DEFAULT", "LOW", "MEDIUM", "HIGH", "INSANE")
 POLICY_NAME = "knight"  # the scan policy Knight makes in ZAP for this run
+# ZAP runs a rule for a whole site once, on the last folder page its walk of the site met, and these ask for their addresses
+# beside that page: hidden files (40035), Spring's health page (40042) and React2Shell (40048). So on a site with folders none
+# would ask at the root. scan() runs them on the root page by itself first, under a policy of their own.
+ROOT_RULES = ("40035", "40042", "40048")
+# The policies with a rule that asks for an address of its own or changes a header: its attack carries no value, so a refusal of
+# any request of theirs counts, ZAP's analyser's few among them (gateway_replies).
+BARE_POLICIES = ("look-paths", "look-replies", "known-holes", "requests", "methods")
+ROOT_POLICY = "knight-root"
 # A seed: a path on the scanned origin with its query, one the call names (the seeds input of
 # profiles/web/zap.active.yaml, checked first by src/knight/profile.py SEED, the same rule). It spells no scheme, host
 # or port and holds no // and no . or .. segment, so appended to the origin it names a page of that origin alone. A query is the
@@ -174,6 +237,9 @@ OAST_PUBLIC_SERVERS = ("oast.pro", "oast.fun", "oast.site", "interact.sh", "boas
 # ZAP's own keys and never among ZAP's alerts, and the token's one shape, a lowercase UUID of 8-4-4-4-12 hexadecimal
 # characters joined by hyphens, the shape ZAP's callback service plants.
 PROBES_KEY = "knightCallbackProbes"
+# Knight's own word in the report on how whole the scan was, the key the baseline's wrapper writes too: whether the passive
+# scanner emptied its queue, what it had left when ZAP gave a count, and whether the spider or the attack scan was cut.
+SCAN_KEY = "knightScan"
 PROBE_TOKEN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # Every run of text in a token's shape, the ones that overlap an earlier one too, so the set of them is exactly the
 # tokens a search of the text would find (callback_probes, the baseline).
@@ -341,8 +407,9 @@ API_NAME = re.compile(r"[A-Za-z0-9._~-]{1,64}")
 GRAPHQL_NAME = re.compile(r"[_A-Za-z][_0-9A-Za-z]{0,63}")
 # An example value is sent under values: examples only in the form of its schema's type, and
 # never as an address in any spelling a resolver reads, whatever type the definition gives it: a
-# string is a short word of letters, digits, _ and - that is not localhost and not a hexadecimal number; an integer, a
-# number or a string of digits alone is plain decimal and not an address number (address_number: 2130706433 is
+# string, or a value of a type this reader does not know, is a short word of letters, digits, _ and - that is not localhost and
+# not a hexadecimal number; an integer, a
+# number or digits alone under any type is plain decimal and not an address number (address_number: 2130706433 is
 # 127.0.0.1 to inet_aton, 169.16689662 is 169.254.169.254, 0 is 0.0.0.0); a boolean is true or false. A word of one
 # label, such as metadata, cannot be told from a host name and is sent as a word.
 SAFE_EXAMPLE = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -613,7 +680,8 @@ def address_number(text: str) -> bool:
 
 def safe_example(kind: str, text: str) -> bool:
     """Whether example `text` may be sent for a value of JSON schema type `kind` (SAFE_EXAMPLE's comment)."""
-    if kind == "string" and text.isascii() and text.isdigit():
+    # Digits alone are a number whatever the definition calls the type: it may name one this reader does not know.
+    if kind not in SAFE_NUMBER and text.isascii() and text.isdigit():
         kind = "integer"
     if kind in SAFE_NUMBER:
         return bool(SAFE_NUMBER[kind].fullmatch(text)) and (kind == "boolean" or not address_number(text))
@@ -1055,6 +1123,8 @@ def args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--rate", type=int, required=True, help="requests per second, at most")
     p.add_argument("--scan-minutes", type=int, required=True, help="the active scan's limit")
     p.add_argument("--policy", choices=sorted(POLICIES), required=True)
+    p.add_argument("--threshold", choices=THRESHOLDS, default="DEFAULT", help="how sure a rule of the policy must be to raise an alert")
+    p.add_argument("--strength", choices=STRENGTHS, default="DEFAULT", help="how many requests a rule of the policy may send for a value")
     p.add_argument("--seeds", default="", help="paths with their query on this origin, comma separated, opened before the spider")
     # An OAST call: --oast-listener carries Knight's callback listener address (the gate passes the
     # recorded listener address), and --oast-port its port when ZAP needs it. The real harness wiring is a later
@@ -1113,8 +1183,8 @@ def check(a: argparse.Namespace) -> None:
     elif api_given:
         raise ScanError("a full scan takes no api argument; --plan api names them")
     if (not 1 <= a.port <= 65535 or (a.plan == "full" and (not 1 <= a.spider_minutes <= MAX_SPIDER_MINUTES or not 1 <= a.max_depth <= MAX_DEPTH))
-            or not 1 <= a.rate <= 10000 or not 1 <= a.scan_minutes <= MAX_SCAN_MINUTES):
-        raise ScanError(f"out of range: port 1 to 65535, spider minutes 1 to {MAX_SPIDER_MINUTES}, depth 1 to {MAX_DEPTH}, rate 1 to 10000, scan minutes 1 to {MAX_SCAN_MINUTES}")
+            or not 1 <= a.rate <= MAX_RATE or not 1 <= a.scan_minutes <= MAX_SCAN_MINUTES):
+        raise ScanError(f"out of range: port 1 to 65535, spider minutes 1 to {MAX_SPIDER_MINUTES}, depth 1 to {MAX_DEPTH}, rate 1 to {MAX_RATE}, scan minutes 1 to {MAX_SCAN_MINUTES}")
     if a.policy not in POLICIES:
         raise ScanError(f"--policy must be one of {', '.join(sorted(POLICIES))}")
     seed_urls(a, seeds(a))
@@ -1146,6 +1216,8 @@ def check_api(a: argparse.Namespace) -> None:
         raise ScanError("an api scan is not an OAST call")
     if a.policy == OAST_POLICY:
         raise ScanError(f"an api scan runs a plain policy, never the callback policy {OAST_POLICY}")
+    if a.policy not in API_POLICIES:
+        raise ScanError(f"an api scan runs one of {', '.join(API_POLICIES)}; policy {a.policy} asks for addresses or methods the definition does not name")
 
 
 def bare_host(a: argparse.Namespace) -> str:
@@ -1271,10 +1343,18 @@ def wait_for(zap: Zap, component: str, scan_id: str, seconds: int) -> tuple[int,
     return progress, stopped
 
 
-def enabled_rules(zap: Zap) -> set[str]:
-    """The active rule ids ZAP reports as on in Knight's scan policy."""
-    listed = zap.view("ascan", "scanners", scanPolicyName=POLICY_NAME).get("scanners")
-    return {str(s.get("id")) for s in listed or [] if str(s.get("enabled")).lower() == "true"}
+def scan_said(summary: dict[str, object]) -> dict[str, object]:
+    """What SCAN_KEY holds for a scan with this summary. An api scan runs no spider, so none was cut."""
+    left = summary["passive_backlog"]
+    return {"passive_whole": left == 0, **({"passive_left": left} if isinstance(left, int) and left >= 0 else {}),
+            "spider_cut": summary.get("spider_stopped_at_limit") is True, "attack_cut": summary["scan_stopped_at_limit"] is True}
+
+
+def enabled_rules(zap: Zap, name: str = POLICY_NAME) -> dict[str, tuple[str, str]]:
+    """The active rules ZAP reports as on in Knight's scan policy `name`, each with its threshold and its strength."""
+    listed = zap.view("ascan", "scanners", scanPolicyName=name).get("scanners")
+    return {str(s.get("id")): (str(s.get("alertThreshold", "DEFAULT")).upper(), str(s.get("attackStrength", "DEFAULT")).upper())
+            for s in listed or [] if str(s.get("enabled")).lower() == "true"}
 
 
 def rules_loaded(zap: Zap) -> list[str]:
@@ -1295,7 +1375,7 @@ def rules_loaded(zap: Zap) -> list[str]:
 
 
 def beta_rules_held_to_one(zap: Zap) -> None:
-    """The beta rule add-on entered the active image for one rule, and this holds it there at build time.
+    """The beta rule add-on may run the rules ACTIVE_BETA_RULES names and no other, and this holds it there at build time.
 
     ZAP tags each loaded active scan rule with its quality (release, beta, alpha). Of the beta-quality rules ZAP loaded,
     only those in ACTIVE_BETA_RULES may be named by a policy, so a policy that names any other rule the beta add-on
@@ -1313,7 +1393,7 @@ def beta_rules_held_to_one(zap: Zap) -> None:
     used = {rule for rules in POLICIES.values() for rule in rules}
     stray = sorted((used & beta_loaded) - ACTIVE_BETA_RULES)
     if stray:
-        raise ScanError(f"a policy names beta rule(s) {', '.join(stray)}, which ACTIVE_BETA_RULES does not admit; the beta add-on entered for {', '.join(sorted(ACTIVE_BETA_RULES))} alone")
+        raise ScanError(f"a policy names beta rule(s) {', '.join(stray)}, which ACTIVE_BETA_RULES does not admit; it admits {', '.join(sorted(ACTIVE_BETA_RULES, key=int))} alone")
 
 
 def proc_address(field: str) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, int]:
@@ -1436,7 +1516,7 @@ def scope_zap(a: argparse.Namespace, zap: Zap) -> tuple[str, int]:
     if not isinstance(context_id, str) or not context_id.isdigit():
         raise ScanError(f"ZAP did not make the scan's context: {str(made)[:200]}")
     zap.action("context", "includeInContext", contextName="knight", regex=scope_regex(a))
-    rate = min(a.rate, MAX_RATE)
+    rate = a.rate
     # The rule names the bare host, the one the origin and the scope pattern are built from, with no brackets.
     zap.action("network", "addRateLimitRule", description="knight scope rate", enabled="true", matchRegex="false", matchString=bare_host(a), requestsPerSecond=rate, groupBy="rule")
     kept = zap.view("network", "getRateLimitRules").get("getRateLimitRules")
@@ -1445,15 +1525,30 @@ def scope_zap(a: argparse.Namespace, zap: Zap) -> tuple[str, int]:
     return context_id, rate
 
 
-def scan_policy(a: argparse.Namespace, zap: Zap) -> tuple[str, ...]:
-    """Knight's own scan policy: every rule off, then the named policy's rules on, then read back."""
-    rules = POLICIES[a.policy]
-    zap.action("ascan", "addScanPolicy", scanPolicyName=POLICY_NAME)
-    zap.action("ascan", "disableAllScanners", scanPolicyName=POLICY_NAME)
-    zap.action("ascan", "enableScanners", ids=",".join(rules), scanPolicyName=POLICY_NAME)
-    on = enabled_rules(zap)
-    if on != set(rules):
+def policy_rules(a: argparse.Namespace) -> tuple[str, ...]:
+    """The rules this call may turn on: its policy's, less the two an api scan leaves out."""
+    return tuple(rule for rule in POLICIES[a.policy] if a.api_kind is None or rule not in API_LEFT_OUT)
+
+
+def scan_policy(a: argparse.Namespace, zap: Zap, name: str = POLICY_NAME, alone: tuple[str, ...] | None = None) -> tuple[str, ...]:
+    """A scan policy of Knight's own, `name`: every rule off, then the named policy's rules on, or those of them in `alone`,
+    then read back."""
+    rules = tuple(rule for rule in policy_rules(a) if alone is None or rule in alone)
+    zap.action("ascan", "addScanPolicy", scanPolicyName=name)
+    zap.action("ascan", "disableAllScanners", scanPolicyName=name)
+    zap.action("ascan", "enableScanners", ids=",".join(rules), scanPolicyName=name)
+    want = {rule: ("LOW" if rule in LOW_ONLY else a.threshold, a.strength) for rule in rules}
+    for rule, (threshold, strength) in want.items():
+        if threshold != "DEFAULT":
+            zap.action("ascan", "setScannerAlertThreshold", id=rule, alertThreshold=threshold, scanPolicyName=name)
+        if strength != "DEFAULT":
+            zap.action("ascan", "setScannerAttackStrength", id=rule, attackStrength=strength, scanPolicyName=name)
+    on = enabled_rules(zap, name)
+    if set(on) != set(rules):
         raise ScanError(f"ZAP did not keep policy {a.policy} as asked: rules {sorted(on)} are on, and the policy names {sorted(rules)}; nothing was attacked")
+    if on != want:
+        wrong = sorted(rule for rule in want if on[rule] != want[rule])
+        raise ScanError(f"ZAP did not keep the threshold or the strength of {', '.join(wrong)} as asked; nothing was attacked")
     return rules
 
 
@@ -1661,7 +1756,7 @@ def gateway_replies(a: argparse.Namespace, zap: Zap, scan_ids: list[str], answer
         total = counted.get("numberOfMessages") if isinstance(counted, dict) else None
         if not isinstance(total, str) or not COUNT.fullmatch(total) or int(total) > HISTORY_MAX_MESSAGES:
             return None
-        before = during = own = read = 0
+        before = during = own = plain = read = 0  # plain: answers to an attack that were no refusal
         answers = 0  # to the requests before the scans, a gateway's left out
         refused: dict[bool, dict[int, int]] = {True: {}, False: {}}  # by whether the request was the scans'
         replies: dict[bool, list[tuple[str, list[str], set[str]]]] = {True: [], False: []}
@@ -1670,6 +1765,7 @@ def gateway_replies(a: argparse.Namespace, zap: Zap, scan_ids: list[str], answer
             for message in history_page(a, zap, start, min(HISTORY_PAGE, int(total) + 1 - start), deadline):
                 if message is OVERSIZED:
                     own += 1
+                    plain += 1
                     answers += 1  # no block page is that large
                     continue
                 read += sum(len(v) for v in message.values() if isinstance(v, str)) if isinstance(message, dict) else 0
@@ -1687,7 +1783,8 @@ def gateway_replies(a: argparse.Namespace, zap: Zap, scan_ids: list[str], answer
                     answers += not scans
                 # An application that fails on an attack answered it: a rule looks for that very error.
                 failed_on_it = scans and status >= 500 and status not in GATEWAY
-                if status in BLOCKS and not failed_on_it and (not scans or carries_a_value(message)):
+                plain += scans and (status not in BLOCKS or failed_on_it) and (a.policy in BARE_POLICIES or carries_a_value(message))
+                if status in BLOCKS and not failed_on_it and (not scans or a.policy in BARE_POLICIES or carries_a_value(message)):
                     refused[scans][status] = refused[scans].get(status, 0) + 1
                 late = late or time.monotonic() > deadline - COUNT_SECONDS / 2
                 sent_so = values_sent(message) if not late else None
@@ -1699,8 +1796,11 @@ def gateway_replies(a: argparse.Namespace, zap: Zap, scan_ids: list[str], answer
             return None
         # ZAP lists its analyser's few requests as the scan's too and counts them for no rule, so a gateway can have answered
         # more of the scan's requests than the rules sent. The rules' own are never counted twice.
-        during = answered if own == 0 and during else min(during, answered)
-        said = refused_said(refused[False], refused[True], during, answered)
+        # Refused as well, those few would fill the place of an attack the target answered. So one plain answer to an attack takes one
+        # off the refusals, a gateway's and the target's own alike, and such a scan is never called blocked.
+        held = int(plain > 0)
+        during = answered if own == 0 and during else min(during, max(0, answered - held))
+        said = refused_said(refused[False], refused[True], during, answered - held)
         turned = sum(n for status, n in refused[False].items() if status not in GATEWAY)
         # The attacks speak when one was answered, and the pages before them when none was sent.
         blocked = sum(n for code, n in said.items() if code != "401" and int(code) not in GATEWAY) == (answered - during + turned if answered else answers)
@@ -1714,7 +1814,7 @@ def clocks() -> tuple[float, float]:
     return time.monotonic(), time.time()
 
 
-def in_time(minutes: int, began: tuple[float, float], stopped: bool) -> bool:
+def in_time(minutes: float, began: tuple[float, float], stopped: bool) -> bool:
     """Whether a spider or an active scan that began at `began` (`clocks`, read before ZAP was asked) ended by itself: the wrapper
     did not stop it, and by neither clock did it last the `minutes` after which ZAP stops it.
 
@@ -1742,10 +1842,11 @@ def reached(a: argparse.Namespace, start: tuple[int, int] | None, middle: tuple[
         raise Unreached(f"{origin(a)} answered none of the {middle[1] - start[1]} requests sent before the active scan; nothing was attacked, no report")
 
 
-def requests_pair(a: argparse.Namespace, zap: Zap, readings: tuple[tuple[int, int] | None, tuple[int, int] | None], rules: tuple[str, ...],
-                  scan_ids: list[str], in_full: bool) -> dict[str, object] | None:
+def requests_pair(a: argparse.Namespace, zap: Zap, readings: tuple[tuple[int, int] | None, tuple[int, int] | None],
+                  scans: list[tuple[str, tuple[str, ...]]], in_full: bool) -> dict[str, object] | None:
     """The scan's checks and how many of them got no answer, or None when ZAP's own numbers do not say. `readings` are
-    the send counters at the start and before the active scan; the third is read here, once all is sent. A spider or a scan its
+    the send counters at the start and before the active scan; the third is read here, once all is sent. `scans` are the active
+    scans, each with the rules its own policy held, since the root page's scan holds fewer than the policy the call names. A spider or a scan its
     time limit stopped, and a node the deadline left out (`in_full` false), left checks nobody can count, so they give None. So
     does a read ZAP does not answer: the scan has its report by then, and loses it to no count.
 
@@ -1754,7 +1855,7 @@ def requests_pair(a: argparse.Namespace, zap: Zap, readings: tuple[tuple[int, in
     start, middle = readings
     try:
         end = sends(zap)
-        ran = [rule_requests(zap, scan_id, rules) for scan_id in scan_ids]
+        ran = [rule_requests(zap, scan_id, rules) for scan_id, rules in scans]
     except (ScanError, OSError, ValueError, http.client.HTTPException):
         return None
     if start is None or middle is None or end is None or None in ran:
@@ -1765,7 +1866,7 @@ def requests_pair(a: argparse.Namespace, zap: Zap, readings: tuple[tuple[int, in
     failed = end[1] - start[1]
     if not in_full or failed < 0 or not all(one[1] for one in ran if one is not None):
         return None
-    behind = gateway_replies(a, zap, scan_ids, answered)
+    behind = gateway_replies(a, zap, [scan_id for scan_id, _rules in scans], answered)
     if behind is None:
         return None
     # A page the target refused before the attack held parameters nobody saw, so it is one check, as a page that was lost is.
@@ -1822,7 +1923,8 @@ def history_check(a: argparse.Namespace, zap: Zap) -> int:
     """Read every message in ZAP's history after the scan, from its loopback API with no new request to the target,
     and fail the call with no report when one leaves this origin or uses a method, or a path for GraphQL's POST, the
     call did not allow. ZAP's method filter does not confine a scan (probe P3), so this is the check that what went is
-    what the methods word allows. Capped by count and size as callback_probes reads; a cap passed fails closed too.
+    what the methods word allows. It holds a request to the origin and not to the base path: ZAP itself asks for a page that is not
+    there beside each address, one step above it, so a scan of the base path itself asks outside it. Capped by count and size as callback_probes reads; a cap passed fails closed too.
     Returns how many messages were read."""
     allowed = allowed_sent(a)
     counted = zap.view("core", "numberOfMessages")
@@ -1916,13 +2018,15 @@ def scan_api(a: argparse.Namespace, zap: Zap, requests: list[ApiRequest], counts
         scanned += 1
         stopped += int(at_limit)
         in_full = in_full and in_time(a.scan_minutes, began, at_limit)
+    cut = scanned < len(nodes) or not in_full
     left_over = passive_backlog(zap)
     messages = history_check(a, zap)
     if messages == 0:
         raise ScanError(f"{origin(a)} never answered; nothing to report")
-    pair = requests_pair(a, zap, (start, middle), rules, scan_ids, in_full and scanned == len(nodes))
-    return {"kind": "zap_api_summary", "requests": pair, "policy": a.policy, "rules": list(rules), "api_kind": a.api_kind, "methods": a.api_methods,
+    pair = requests_pair(a, zap, (start, middle), [(scan_id, rules) for scan_id in scan_ids], not cut)
+    return {"kind": "zap_api_summary", "requests": pair, "policy": a.policy, "threshold": a.threshold, "strength": a.strength, "rules": list(rules), "api_kind": a.api_kind, "methods": a.api_methods,
             "values": a.api_values, **counts, "nodes": len(nodes), "nodes_scanned": scanned, "nodes_stopped_at_limit": stopped,
+            "scan_stopped_at_limit": cut,
             "messages": messages, "passive_backlog": left_over, "rate": rate}
 
 
@@ -1947,7 +2051,8 @@ def scan(a: argparse.Namespace, zap: Zap) -> dict[str, object]:
     began = clocks()
     spider_id = started_id(zap.action("spider", "scan", url=url, contextName="knight", recurse="true", subtreeOnly="false"), "spider")
     spider_progress, spider_stopped = wait_for(zap, "spider", spider_id, a.spider_minutes * 60 + 30)
-    spider_whole = in_time(a.spider_minutes + 1, began, spider_stopped)
+    # ZAP says 100 of a spider or a scan its own time limit ended, so the clocks decide too, for the count and the report alike.
+    spider_stopped = not in_time(a.spider_minutes + 1, began, spider_stopped)
     middle = sends(zap)
     reached(a, start, middle)
     # The active scanner changes only the query string of what the spider found or a seed named, adds no parameter, sends no header
@@ -1960,21 +2065,38 @@ def scan(a: argparse.Namespace, zap: Zap) -> dict[str, object]:
     zap.action("ascan", "setOptionInjectPluginIdInHeader", Boolean="false")
     zap.action("ascan", "setOptionThreadPerHost", Integer=1)
     zap.action("ascan", "setOptionMaxScanDurationInMins", Integer=a.scan_minutes)
+    # A rule's limit is as long as the scan's, so the scan is cut first and says so; a shorter one would skip a rule in silence.
     zap.action("ascan", "setOptionMaxRuleDurationInMins", Integer=a.scan_minutes)
     rules = scan_policy(a, zap)
-    began = clocks()
-    started = zap.action("ascan", "scan", url=url, recurse="true", contextId=context_id, scanPolicyName=POLICY_NAME, method="GET")
-    scan_id = started_id(started, "active scan")
-    scan_progress, scan_stopped = wait_for(zap, "ascan", scan_id, a.scan_minutes * 60 + 30)
-    in_full = spider_whole and in_time(a.scan_minutes, began, scan_stopped)
-    left = passive_backlog(zap)
+    at_root = [rule for rule in rules if rule in ROOT_RULES]
+    left, scan_progress, scan_stopped, root_cut = float(a.scan_minutes * 60), 0, True, False
+    scans: list[tuple[str, tuple[str, ...]]] = []
+    if at_root:
+        held = scan_policy(a, zap, ROOT_POLICY, ROOT_RULES)
+        began = clocks()
+        started = zap.action("ascan", "scan", url=url, recurse="false", contextId=context_id, scanPolicyName=ROOT_POLICY, method="GET")
+        scans.append((started_id(started, "active scan of the root page"), held))
+        _, root_cut = wait_for(zap, "ascan", scans[-1][0], a.scan_minutes * 60 + 30)
+        root_cut = not in_time(a.scan_minutes, began, root_cut)
+        # What the root page took comes out of the call's scan minutes. ZAP counts a scan's length in whole minutes, so it is given
+        # the rest rounded up, and wait_for holds the seconds. With none left the scan stands as stopped at its limit.
+        left -= time.monotonic() - began[0]
+        if left > 0:
+            zap.action("ascan", "setOptionMaxScanDurationInMins", Integer=math.ceil(left / 60))
+    if left > 0:
+        began = clocks()
+        started = zap.action("ascan", "scan", url=url, recurse="true", contextId=context_id, scanPolicyName=POLICY_NAME, method="GET")
+        scans.append((started_id(started, "active scan"), rules))
+        scan_progress, scan_stopped = wait_for(zap, "ascan", scans[-1][0], int(left) + 30)
+        scan_stopped = root_cut or not in_time(left / 60, began, scan_stopped)
+    backlog = passive_backlog(zap)
     seen = zap.view("core", "numberOfMessages", baseurl=origin(a)).get("numberOfMessages", "0")
     if not str(seen).isdigit() or int(seen) == 0:
         raise ScanError(f"{origin(a)} never answered; nothing to report")
-    pair = requests_pair(a, zap, (start, middle), rules, [scan_id], in_full)
-    return {"kind": "zap_active_summary", "requests": pair, "policy": a.policy, "rules": list(rules), "spider_progress": spider_progress,
+    pair = requests_pair(a, zap, (start, middle), scans, not spider_stopped and not scan_stopped)
+    return {"kind": "zap_active_summary", "requests": pair, "policy": a.policy, "threshold": a.threshold, "strength": a.strength, "rules": list(rules), "root_rules": at_root, "spider_progress": spider_progress,
             "spider_stopped_at_limit": spider_stopped, "scan_progress": scan_progress, "scan_stopped_at_limit": scan_stopped,
-            "messages": int(seen), "passive_backlog": left, "rate": rate, "seeds": len(seeds(a))}
+            "messages": int(seen), "passive_backlog": backlog, "rate": rate, "seeds": len(seeds(a))}
 
 
 def policy_alerts(doc: object, rules: tuple[str, ...]) -> int:
@@ -2238,7 +2360,10 @@ def main(argv: list[str] | None = None) -> int:
             no_payload(zap, oast)
             report = zap.call("other", "core", "jsonreport", timeout=120)
             doc = json.loads(report)
-            summary["other_rule_alerts_left_out"] = policy_alerts(doc, POLICIES[a.policy])
+            summary["other_rule_alerts_left_out"] = policy_alerts(doc, policy_rules(a))
+            if SCAN_KEY in doc:
+                raise ScanError(f"ZAP's report already holds {SCAN_KEY}")
+            doc[SCAN_KEY] = scan_said(summary)
             if oast is not None:
                 # What the scan sent, read from ZAP's own history: the callback rule raises no alert ZAP could report.
                 (rule,) = POLICIES[a.policy]

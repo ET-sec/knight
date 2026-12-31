@@ -211,29 +211,27 @@ def test_the_tools_index_says_which_tools_and_lanes_run_today_as_the_catalog_has
     """docs/tools/README.md set nmap, which runs, beside Metasploit and tshark, which do not, with no word on which is
     which. Its two tables say yes only for a tool the gate may allow and Knight holds a profile to run, and for a lane
     with one such tool. A tool the gate allows and knight run refuses, such as tshark, is a no. A tool whose every profile
-    is exploit class web work or a browser runs on knight-net alone, which reaches only the practice lab while
-    run.NET_OFF_LAB_SHOWN is False, so its row says that, and the sign-in walk's says it whatever that word is
+    is a browser behind the recording relay runs on knight-net alone, and a Mac's is held while this tree's guard folder is not
+    listed (run.RELAY_LISTED_GUARDS), so its row says that, and the sign-in walk's says it whatever that word is
     (run.NET_OFF_LAB_SIGNIN_WAITING). A capture runs in the bundled lab alone (daemons.LAB_ALONE), and its row says so."""
     page = (ROOT / "docs" / "tools" / "README.md").read_text(encoding="utf-8")
     rows = tools.rows(ROOT)
-    held = "yes" if run.NET_OFF_LAB_SHOWN else "yes, on the practice lab only"
+    held = "yes" if run._guard_measured() else "yes, on the practice lab only"
 
     def says(r):
         if r["status"] != "current" or not r["runnable"]:
             return "no"
-        marks = tools.catalog()[r["tool"]].get("browser_profiles") or []
-        loaded = [profile.load(*name.split("/")[:2], catalog_profile=(name.split("/")[2:] or [None])[0]).data for name in r["runnable"]]
-        on_net = all(d["lane"] == "web" and (d["class"] == "exploit" or d.get("catalog_profile") in marks) for d in loaded)
+        loaded = [profile.load(*name.split("/")[:2], catalog_profile=(name.split("/")[2:] or [None])[0]) for name in r["runnable"]]
         if all(d["class"] == "capture" for d in loaded):
             return "yes, in the bundled practice lab alone ([capture.md](capture.md))"
         if all(d["lane"] == "cloud-audit" for d in loaded) and not run.CLOUD_SIGNER_STANDS:
             return "no, until Knight's vault signer stands"
         if all((d["tool"], d.get("catalog_profile")) in run.NET_OFF_LAB_SIGNIN_WAITING for d in loaded):
             return "yes, on the practice lab only"
-        return held if on_net else "yes"
+        return held if all(profile.behind_relay(p) for p in loaded) else "yes"
 
     runs = {r["tool"]: says(r) for r in rows}
-    assert runs["nmap"] == runs["zap"] == runs["signin"] == runs["nuclei"] == "yes" and runs["smugglex"] == runs["playwright"] == held and runs["tshark"].startswith("yes, in the bundled practice lab alone") and runs["kubescape"] == "yes" and runs["github-org"].startswith("no, until") and runs["stealth"] == "yes, on the practice lab only"
+    assert runs["nmap"] == runs["zap"] == runs["signin"] == runs["nuclei"] == runs["smugglex"] == runs["playwright"] == "yes" and runs["tshark"].startswith("yes, in the bundled practice lab alone") and runs["kubescape"] == "yes" and runs["github-org"].startswith("no, until") and runs["stealth"] == held
 
     def cells(head):
         assert page.count(head) == 1, head
@@ -318,8 +316,9 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     # ai/garak/harmful-content, web/zap/api (with no hash until a call names its definition),
     # web/smugglex/scan and web/web-cache-vulnerability-scanner/scan, emulate/invoke-atomic/run (which signs in as a test account, so only a
     # signed approval for that call runs it), infra/nuclei/default-logins and infra/nuclei/file-read (with no hash until a call names its port),
-    # web/param-finder/guess (the same part, with no hash until a call names its page) and web/confirm/bearer (refused
-    # by the gate while its tool is proposed) as the exploit class profiles
+    # web/param-finder/guess (the same part, with no hash until a call names its page), web/ffuf/dir, web/ffuf/params,
+    # web/sqlmap/detect-risk1, detect-risk2 and detect-risk3 and
+    # web/confirm/bearer (refused by the gate while its tool is proposed) as the exploit class profiles
     # with a file, and docs/scope.md and
     # docs/architecture.md name capture/tshark as the one of the capture class. web/zap/active and nuclei's two are signed-only, so docs/scope.md's standing-entry example names
     # garak's harmful-content, with a placeholder for the hash knight run --dry-run prints, and no standing entry there names either; docs/architecture.md's names
@@ -333,7 +332,8 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
         "emulate/invoke-atomic/run", "infra/nuclei/default-logins", "infra/nuclei/file-read", "infra/nuclei/kev-verify", "identity/jwt_tool/live", "capture/tshark",
         "identity/oidcflow/flow",
         "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
-        "web/param-finder/guess"}
+        "web/param-finder/guess",
+        "web/ffuf/dir", "web/ffuf/params", "web/sqlmap/detect-risk1", "web/sqlmap/detect-risk2", "web/sqlmap/detect-risk3"}
     scope_md = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")
     assert "<the hash knight run --dry-run prints for a garak harmful-content call that names its module and port>" in scope_md
     example = scope_md.split("\nstanding_approvals:\n", 1)[1].split("```", 1)[0]
@@ -354,7 +354,7 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
               "web-cache-vulnerability-scanner": "the Web Cache Vulnerability Scanner's", "signin": "the sign-in tool's",
               "invoke-atomic": "invoke-atomic's", "nuclei": "nuclei's", "jwt_tool": "jwt_tool's", "oidcflow": "the sign-in walk's",
                   "stealth": "the disguised crawl's", "playwright": "Playwright's",
-                  "param-finder": "the parameter finder's"}
+                  "param-finder": "the parameter finder's", "sqlmap": "sqlmap's", "ffuf": "ffuf's"}
     for name in exploit:
         lane_tool_profile = name.split("/")
         assert owners[lane_tool_profile[1]] in readme and f"`{lane_tool_profile[2]}`" in readme, name
@@ -671,10 +671,10 @@ PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
 LAB_5_IMAGES = ("browser", "browser-signin", "stealth")
 # The ones knight tools install builds, probed by tests/live/test_image_look_live.py in the one job that installs every
 # tool, so that lab-2 builds the images its own tests start and not these for a look inside.
-INSTALLED_IMAGES = ("agent-scan", "crawler", "garak", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "wcvs")
+INSTALLED_IMAGES = ("agent-scan", "crawler", "ffuf", "garak", "graphql-cop", "grpcurl", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "sqlmap", "wcvs")
 # The images whose cleanup compiles the standard library first (the lab's eleven do not).
-COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "caldera-import", "canary", "confirm", "crawler", "directory-paths", "egress", "garak", "github-org", "jwt_tool", "kubescape", "mcp-call", "mcpfuzz", "nuclei", "oast", "oidcflow", "osint", "param-finder",
-            "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "wcvs"}
+COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "caldera-import", "canary", "confirm", "crawler", "directory-paths", "egress", "ffuf", "garak", "github-org", "jwt_tool", "kubescape", "graphql-cop", "grpcurl", "mcp-call", "mcpfuzz", "nuclei", "oast", "oidcflow", "osint", "param-finder",
+            "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "sqlmap", "wcvs"}
 
 
 def test_the_probe_finds_a_shell_at_any_path_and_takes_no_script_or_folder_for_one(tmp_path):
@@ -703,7 +703,8 @@ def probed(tag: str) -> dict:
 
 def python_image(name: str) -> str:
     """The tag of one of the Python images other than the browsers' (LAB_5_IMAGES), built as it is built for real: the
-    crawler, garak, jwt_tool, PyRIT and Snyk Agent Scan as the debut install's images and kubescape, nuclei, re-identify, smugglex and wcvs as installed third-party
+    crawler, garak, jwt_tool, PyRIT and Snyk Agent Scan as the debut install's images and kubescape, nuclei, re-identify, smugglex, wcvs and ffuf as installed
+    third-party
     ones (images.ensure), Knight's own by images.ready, and the lab's by the lab's compose file, as the lab job builds
     them (Q-B), under compose's own tags. The recording relay's image (proxy) is the install's too, as
     run.relay_image readies it (17B; kept-in-step.md's new image row)."""
@@ -726,8 +727,9 @@ def python_image(name: str) -> str:
                     "lab/identity": ("idp", "knight-lab-identity:local"),
                     "lab/oast": ("oast-listener", "knight-lab-oast:local"),
                     "lab/capture": ("login", "knight-lab-capture:local"),
-                    "lab/staging": ("origin", "knight-lab-staging:local")}[name]
-    built = lab._compose("build", service, profiles=("injection", "crash", "ai", "mcp", "agents", "oast", "api", "identity", "accounts", "staging", "capture"))
+                    "lab/staging": ("origin", "knight-lab-staging:local"),
+                    "lab/grpc": ("grpc", "knight-lab-grpc:local")}[name]
+    built = lab._compose("build", service, profiles=("injection", "crash", "ai", "mcp", "agents", "oast", "api", "identity", "accounts", "staging", "capture", "grpc"))
     assert built.returncode == 0, built.stderr[-1500:]
     return tag
 
@@ -776,7 +778,7 @@ def test_every_python_image_has_one_way_to_be_built_for_its_probe(monkeypatch):
     for name in probed_here:
         tag = python_image(name)
         assert tag and (name.startswith("lab/") or ways[name] in ("ensure", "ready")), name
-    assert {name for name, way in ways.items() if way == "ensure"} == {"agent-scan", "crawler", "garak", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "wcvs"}
+    assert {name for name, way in ways.items() if way == "ensure"} == {"agent-scan", "crawler", "ffuf", "garak", "graphql-cop", "grpcurl", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "sqlmap", "wcvs"}
     assert {name for name, way in ways.items() if way == "ready"} == {"agent-probe", "api-map", "broker", "caldera-import", "canary", "confirm", "directory-paths", "egress", "github-org", "mcp-call",
                                                                        "mcpfuzz", "oast", "oidcflow", "osint", "param-finder", "replay", "signin"}
     assert plain == ["botcheck"] and len(ways) + len(built) + len(plain) == len(probed_here) and set(built) == services and len(built) == len(services)

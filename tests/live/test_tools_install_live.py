@@ -8,13 +8,13 @@ with KNIGHT_LAB_TESTS=1 and Docker, in CI's `lab` job, and never on a workstatio
 
 1. `knight tools install` with no terminal and no `--accept-lock` is the dry run: it prints the consent screen, records
    nothing, installs nothing and exits 2. The screen lists nmap, naabu, the Zed Attack Proxy (ZAP), Playwright, Scrapling,
-   jwt_tool, garak, PyRIT, mcp-scan (Snyk Agent Scan), rea, ghidra, re-identify, smugglex, the Web Cache Vulnerability Scanner, invoke-atomic
-   (Invoke-AtomicRedTeam) and kubescape, each with its version, official source, license, what its upstream signs, its build folder
+   jwt_tool, garak, PyRIT, mcp-scan (Snyk Agent Scan), rea, ghidra, re-identify, grpcurl, smugglex, the Web Cache Vulnerability Scanner, and
+   invoke-atomic (Invoke-AtomicRedTeam) and kubescape, each with its version, official source, license, what its upstream signs, its build folder
    and the lock hash, which the test reads from the screen.
 2. `knight tools install --accept-lock <that hash>` consents in continuous integration (CI) mode, records one
    `tool_consent` entry with "how": "ci_marker", then one entry per tool in the tools chain. nmap (OpenPGP signature
-   checked with gpgv against the pinned key), naabu (Go checksum database) and the Web Cache Vulnerability Scanner
-   (built from source as naabu is, its modules checked against go.sum by the Go checksum database)
+   checked with gpgv against the pinned key), naabu (Go checksum database), grpcurl, the Web Cache Vulnerability
+   Scanner and ffuf (each built from source as naabu is, their modules checked against go.sum by the Go checksum database)
    are fetched, verified, built and written to the manifest with the id the Docker daemon gives each image. ZAP,
    Playwright, Scrapling, jwt_tool, garak, mcp-scan, PyRIT, smugglex and invoke-atomic have no pinned signer identity
    yet and install exempt by name (supply.NO_IDENTITY_EXEMPT; invoke-atomic, smugglex,
@@ -76,15 +76,20 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("re-identify", "re-identify", "Apache-2.0", "https://github.com/lief-project/LIEF"),
          ("tshark", "tshark", "GPL-2.0-or-later", "https://www.wireshark.org"),
          ("zeek", "zeek", "BSD-3-Clause", "https://zeek.org"),
+         ("subfinder", "subfinder", "MIT", "https://github.com/projectdiscovery/subfinder"),
+         ("graphql-cop", "graphql-cop", "MIT", "https://github.com/dolevf/graphql-cop"),
+         ("grpcurl", "grpcurl", "MIT", "https://github.com/fullstorydev/grpcurl"),
          ("smugglex", "smugglex", "MIT", "https://github.com/hahwul/smugglex"),
          ("web-cache-vulnerability-scanner", "wcvs", "Apache-2.0", "https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner"),
+         ("sqlmap", "sqlmap", "GPL-2.0-or-later", "https://github.com/sqlmapproject/sqlmap"),
+         ("ffuf", "ffuf", "MIT", "https://github.com/ffuf/ffuf"),
          ("invoke-atomic", "invoke-atomic", "MIT", "https://github.com/redcanaryco/invoke-atomicredteam"),
          ("kubescape", "kubescape", "Apache-2.0", "https://github.com/kubescape/kubescape"),
          # Knight's own recording relay, after the catalog's tools (17B's W1a): its source and licence are h11's.
          ("proxy", "proxy", "MIT", "https://github.com/python-hyper/h11"))
 # The tools this install verifies against a pinned signer, and the ones it takes exempt by name with no identity.
-VERIFIED, EXEMPT = ("nmap", "naabu", "nuclei", "web-cache-vulnerability-scanner", "tshark", "kubescape"), ("zap", "playwright", "scrapling", "jwt_tool", "garak", "mcp-scan",
-                                                                         "pyrit", "smugglex", "invoke-atomic", "zeek", "stealth", "proxy")
+VERIFIED, EXEMPT = ("nmap", "naabu", "grpcurl", "nuclei", "subfinder", "web-cache-vulnerability-scanner", "tshark", "kubescape", "ffuf"), ("zap", "playwright", "scrapling", "jwt_tool", "garak", "mcp-scan",
+                                                                                    "pyrit", "smugglex", "invoke-atomic", "zeek", "stealth", "proxy", "graphql-cop", "sqlmap")
 # The screen's tools this install refuses in words, fetching and building nothing: the calls of rea, ghidra and
 # re-identify run on a Mac alone, so on this Linux runner each waits until it is asked for by name.
 REFUSED = ("rea", "ghidra", "re-identify")

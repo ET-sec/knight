@@ -56,7 +56,10 @@ def test_the_naabu_profile_is_a_connect_scan_that_never_runs_nmap():
     prof = profile.load("scout", "naabu")
     for argv in prof.data["argv_by_profile"].values():
         assert argv[argv.index("-scan-type") + 1] == "c" and "-Pn" in argv and "-duc" in argv
-    assert {"-nmap", "-nmap-cli", "-passive", "-proxy", "-up", "-o", "-port-state", "-T", "-timing"} <= set(prof.data["forbidden_flags"])
+    assert {"-nmap", "-nmap-cli", "-passive", "-proxy", "-up", "-o", "-cp", "-connect-payload", "-T", "-timing"} <= set(prof.data["forbidden_flags"])
+    # Each mode of TCP ports says which ports refused, so a dead host is told from one with every port closed. naabu says that of no UDP port.
+    assert {mode: argv.count("-port-state") for mode, argv in prof.data["argv_by_profile"].items()} == {
+        "top100": 1, "top1000": 1, "all": 1, "listed": 1, "udp_common": 0, "udp_listed": 0}
     assert prof.data["parser"] == "naabu_json_v1" and prof.tool_class == "recon"
 
 
@@ -203,7 +206,18 @@ def test_a_forbidden_flag_of_only_dashes_is_refused(entry):
         profile.validate(data, "scout", "nmap")
 
 
-@pytest.mark.parametrize("arg", ["-p", "--port", "-tp", "-ep", "-exclude-ports"])
+def test_naabu_takes_a_port_list_only_from_the_calls_typed_ports():
+    # -p left the forbidden list when the `listed` mode came, so this holds what the ban held: no template names ports of
+    # its own, joined on (-p80) or beside it (-p, "-"), and only that mode names any. -port-state names none: it says what refused.
+    argv = profile.load("scout", "naabu").data["argv_by_profile"]
+    named = {(mode, word, words[i + 1]) for mode, words in argv.items() for i, word in enumerate(words) if word.startswith("-p") and word != "-port-state"}
+    # The one list a template writes itself is the common UDP ports, each named as one.
+    [common] = [word for mode, _flag, word in named if mode == "udp_common"]
+    assert all(port.startswith("u:") and port[2:].isdigit() for port in common.split(","))
+    assert named == {("listed", "-p", "{inputs.ports}"), ("udp_listed", "-p", "{inputs.udp_ports}"), ("udp_common", "-p", common)}
+
+
+@pytest.mark.parametrize("arg", ["--port", "-tp", "-ep", "-pf", "-ports-file"])
 def test_naabu_never_takes_another_port_list(arg):
     data = yaml.safe_load((ROOT / "profiles" / "scout" / "naabu.yaml").read_text())
     data["argv_by_profile"]["top100"] = data["argv_by_profile"]["top100"] + [arg, "-"]
@@ -312,6 +326,15 @@ def test_naabu_keeps_its_rate_flag_beside_the_forbidden_r():
     for arg, forbid in (("-rates", ()), ("-rate5", ()), ("-rate", ("-rate",))):
         with pytest.raises(profile.ProfileError, match="is a forbidden flag$"):
             profile.validate(_with_words("scout", "naabu", [arg], forbid), "scout", "naabu")
+    # So is -retries, and -r itself, the option that names other resolvers, stays refused, alone or with a value.
+    for arg in ("-r", "-r=192.0.2.53", "-retrie", "-retries3"):
+        with pytest.raises(profile.ProfileError, match="is a forbidden flag$"):
+            profile.validate(_with_words("scout", "naabu", [arg]), "scout", "naabu")
+    # And so is -port-state, which says what refused, while -port, which names what to scan, stays refused in every spelling.
+    profile.validate(_with_words("scout", "naabu", ["-port-state"]), "scout", "naabu")
+    for arg in ("-port", "--port", "-port=1-9", "-port1-9", "-port-stat", "-port-states", "-ports-file", "-ports-file=/etc/hosts"):
+        with pytest.raises(profile.ProfileError, match="is a forbidden flag$"):
+            profile.validate(_with_words("scout", "naabu", [arg]), "scout", "naabu")
     # No other tool has it.
     with pytest.raises(profile.ProfileError, match="^argument -rate is a forbidden flag$"):
         profile.validate(_with_words("scout", "nmap", ["-rate"], ["-r"]), "scout", "nmap")
@@ -319,7 +342,9 @@ def test_naabu_keeps_its_rate_flag_beside_the_forbidden_r():
 
 def test_each_long_word_with_one_dash_is_one_a_profile_needs(monkeypatch):
     # An entry nothing needs is a hole with no reason, so each is a word its tool's profiles pass, refused without it.
-    assert {tool: set(words) for tool, words in profile.ONE_DASH_LONG_FLAGS.items()} == {"naabu": {"-rate"}, "nmap": {"-oX"}}
+    assert {tool: set(words) for tool, words in profile.ONE_DASH_LONG_FLAGS.items()} == {
+        "naabu": {"-rate", "-retries", "-port-state", "-max-runtime", "-service-version", "-sV-probes", "-sV-fast", "-sV-timeout", "-sV-workers", "-udp-probes"},
+        "nmap": {"-oX"}, "nmap-scripts": {"-oX"}}
     monkeypatch.setattr(profile, "ONE_DASH_LONG_FLAGS", {})
     refused = set()
     for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
@@ -328,7 +353,8 @@ def test_each_long_word_with_one_dash_is_one_a_profile_needs(monkeypatch):
             profile.validate(data, data["lane"], data["tool"])
         except profile.ProfileError as exc:
             refused.add((path.name, str(exc)))
-    assert refused == {("naabu.yaml", "argument -rate is a forbidden flag"), ("nmap.yaml", "argument -oX is a forbidden flag")}
+    assert refused == {("naabu.yaml", "argument -rate is a forbidden flag"), ("nmap.yaml", "argument -oX is a forbidden flag"),
+                       *((f"nmap-scripts.{name}.yaml", "argument -oX is a forbidden flag") for name in ("look", "chosen", "fragile"))}
 
 
 # --- flags that write a file, read one by name, or bring in another host ---------------------
@@ -763,7 +789,8 @@ def test_the_shipped_scout_profiles_declare_a_member_the_call_cap_allows():
     # re-identify's record of a binary, Ghidra's export and REA's two, its overview and the files it takes out of a package, are four more.
     # And the capture profile, whose recording is the one member its image's wrapper fills, and Zeek's
     # parse profile, whose rows are.
-    assert declared == {"capture/tshark.yaml", "capture/zeek.yaml", "cluster-audit/kubescape.yaml", "identity/directory-paths.yaml", "re/ghidra.export.yaml", "re/re-identify.identify.yaml", "re/rea.static.yaml", "re/rea.unpack.yaml", "scout/nmap.yaml", "scout/naabu.yaml", "web/zap.api.yaml"}
+    assert declared == {"capture/tshark.yaml", "capture/zeek.yaml", "cluster-audit/kubescape.yaml", "identity/directory-paths.yaml", "re/ghidra.export.yaml", "re/re-identify.identify.yaml", "re/rea.static.yaml", "re/rea.unpack.yaml", "scout/nmap.yaml", "scout/naabu.yaml", "web/zap.api.yaml",
+                        *(f"scout/nmap-scripts.{name}.yaml" for name in ("look", "chosen", "fragile"))}
     api = profile.load("web", "zap", catalog_profile="api")
     assert api.data["build"] == "zap-active" and list(api.output_manifest or {}) == ["report.json"] and api.may_be_empty == frozenset()
 
@@ -881,9 +908,10 @@ def _plain_sha256(argv: list[str]) -> str:
 
 def test_a_family_4_call_keeps_its_argv_and_args_sha256():
     # A family 4 call hashes the bytes an older Knight hashed, so no signed approval or batch item of an IPv4 call
-    # moves (a standing entry holds no args_sha256); the digests below were taken from the code before the change.
+    # moves (a standing entry holds no args_sha256); the digests below were taken from the code before the change. naabu's was
+    # taken again when its command came to name -port-state, which is another command and wants another signature.
     nmap, naabu = profile.load("scout", "nmap"), profile.load("scout", "naabu")
-    for prof, digest in ((nmap, "5bc8262866e399acffdb4f5db99e26ac39ad2fa1f4e6f13308000f9735ea2d31"), (naabu, "4e5a0dac8348707442bbe9f4d03a09cddda030c3be730bed467a3ddfbc45e0c1")):
+    for prof, digest in ((nmap, "5bc8262866e399acffdb4f5db99e26ac39ad2fa1f4e6f13308000f9735ea2d31"), (naabu, "d4539e51be555f9998076c1e3d96ba88389dabcf50d6f2e8b15e77d4ac834a15")):
         plain = profile.fill(list(prof.data["argv_by_profile"]["top100"]), {**SLOTS, "timeout_seconds": str(prof.timeout_seconds)})
         argv = prof.argv({"port_profile": "top100"}, SLOTS, family=4)
         assert argv == prof.argv({"port_profile": "top100"}, SLOTS) == plain
@@ -1369,7 +1397,14 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     # type as the swap's object. What it rests on is held at the end of this test.
     guess = "profiles/web/param-finder.guess.yaml"
     guess_inputs = {f"{guess}:page": "object_path"}
-    named = {**send_body, **race_body, **seeds, **definition, **swap_inputs, **steps, **seed_inputs, **upgrade_inputs, **walk_inputs, **collected, **recorded, **pages, **listed, **guess_inputs}
+    # The eleventh: the folder ffuf guesses names below and the page whose parameters it guesses, each a path on the
+    # call's own origin, of the same type as the swap's object. What they rest on is held at the end of this test.
+    guessed = {"profiles/web/ffuf.dir.yaml:base": "object_path", "profiles/web/ffuf.params.yaml:page": "object_path"}
+    # The twelfth: the path of the endpoint graphql-cop asks, and the page sqlmap tests with the query it puts its payloads in,
+    # each a path on the call's own origin of the type of the swap's object. What they rest on is held at the end of this test.
+    endpoint = {"profiles/web/graphql-cop.checks.yaml:path": "object_path"}
+    tested = {f"profiles/web/sqlmap.detect-risk{n}.yaml:page": "object_path" for n in (1, 2, 3)}
+    named = {**send_body, **race_body, **seeds, **definition, **swap_inputs, **steps, **seed_inputs, **upgrade_inputs, **walk_inputs, **collected, **recorded, **pages, **listed, **guess_inputs, **guessed, **endpoint, **tested}
     free_text, replay_finding = {}, {}
     for f in sorted((ROOT / "profiles").glob("*/*.yaml")):
         data = yaml.safe_load(f.read_text(encoding="utf-8"))
@@ -1570,6 +1605,33 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     assert asked["inputs"]["page"] == {"type": "object_path"} and set(asked["inputs"]) == {"scheme", "port", "page"}
     for argv in asked["argv_by_profile"].values():
         assert [argv[i - 1] for i, a in enumerate(argv) if a == "{inputs.page}"] == ["--page"], argv
+    # The guessed paths' exception stands on five things, each held here. One: both profiles are exploit class with the
+    # never-auto effect data_change in the catalog's row, so the gate signs every call by itself, the path inside the
+    # argument hash that signature binds.
+    ffuf_row = tools.parse_catalog((ROOT / "catalog" / "tools.yaml").read_bytes())["ffuf"]
+    for name, word in (("dir", "base"), ("params", "page")):
+        guess = yaml.safe_load((ROOT / f"profiles/web/ffuf.{name}.yaml").read_text(encoding="utf-8"))
+        assert guess["class"] == "exploit" and ffuf_row["profiles"][name] == "exploit"
+        assert "data_change" in [*(ffuf_row.get("never_auto") or []), *((ffuf_row.get("profile_never_auto") or {}).get(name) or [])], ffuf_row
+        # Two: the path is an object_path, the closed pattern above, so it names no scheme, host or port, and
+        # containers/ffuf/guess.py holds it to the same pattern again (tests/test_ffuf.py).
+        assert guess["inputs"][word] in ({"type": "object_path"}, {"type": "object_path", "default": "/"}), guess["inputs"][word]
+        # Three: the call names the method, GET or HEAD, and no header, cookie or body.
+        assert guess["inputs"]["method"] == {"type": "enum", "values": ["GET", "HEAD"], "default": "GET"}
+        # Four: it reaches the command line once, as the value of its own flag, which the wrapper sends to the address
+        # the gate approved alone.
+        for argv in guess["argv_by_profile"].values():
+            assert [argv[i - 1] for i, a in enumerate(argv) if word in str(a) and a.startswith("{")] == [f"--{word}"], argv
+    # Five: each call runs on knight-net alone. The gate's own test asks it of both profiles; it must stay there.
+    held_alone = "test_a_guessing_call_is_refused_off_knight_net_and_without_its_one_port if {\n\tevery p in profiles {"
+    assert held_alone in (ROOT / "policy/gate_ffuf_test.rego").read_text(encoding="utf-8")
+    # graphql-cop's path and sqlmap's page rest on the same: the pattern above, one origin the gate approved, and a request that
+    # goes nowhere else. graphql-cop asks eight fixed questions with it; sqlmap is exploit class and signed as such.
+    cop = profile.load("web", "graphql-cop", catalog_profile="checks").data
+    assert cop["inputs"]["path"]["type"] == "object_path" and cop["class"] == "scan" and "{resolved_ip}" in cop["argv_by_profile"]["http"]
+    for n in (1, 2, 3):
+        depth = profile.load("web", "sqlmap", catalog_profile=f"detect-risk{n}").data
+        assert depth["inputs"]["page"]["type"] == "object_path" and depth["class"] == "exploit" and "{resolved_ip}" in depth["argv_by_profile"]["http"], n
 
 
 # A canonical UUID, built from its groups so the secret scan does not read the made-up value as a key.
@@ -2884,14 +2946,14 @@ def _proxied(proxy=PROXY_MAP, *, lane: str = "web", slots: bool = False, **extra
     return {k: v for k, v in data.items() if v is not None}
 
 
-@pytest.mark.parametrize("lane", ["scout", "osint"])
-def test_the_opt_in_key_is_refused_on_a_scout_or_osint_profile(lane):
-    with pytest.raises(profile.ProfileError, match=rf"^proxy is a map for the web, identity, ai and mcp lanes only, and this profile is in the {lane} lane$"):
-        profile.validate(_proxied(lane=lane), lane, "replay")
-    # The same map loads in each of the four lanes, so the refusal is the lane's alone.
+def test_the_opt_in_key_is_refused_on_a_scout_profile():
+    with pytest.raises(profile.ProfileError, match=r"^proxy is a map for the web, identity, ai, mcp and osint lanes only, and this profile is in the scout lane$"):
+        profile.validate(_proxied(lane="scout"), "scout", "replay")
+    # The same map loads in each of the four lanes, so the refusal is the lane's alone. An osint profile's own rules for it
+    # are tried in tests/test_osint.py.
     for allowed in ("web", "identity", "ai", "mcp"):
         profile.validate(_proxied(lane=allowed, slots=True), allowed, "replay")
-    assert profile.PROXY_LANES == frozenset({"web", "identity", "ai", "mcp"})
+    assert profile.PROXY_LANES == frozenset({"web", "identity", "ai", "mcp", "osint"})
 
 
 def test_a_profile_with_the_opt_in_key_and_an_added_capability_is_refused_at_load():
@@ -3023,7 +3085,7 @@ def test_argv_when_set_takes_an_int_a_seed_list_or_an_enum_with_no_default_and_n
     doc["argv_when_set"]["policy"] = ["--x"]
     (tmp_path / "profiles" / "web").mkdir(parents=True)
     (tmp_path / "profiles" / "web" / "zap.active.yaml").write_text(yaml.safe_dump(doc))
-    with pytest.raises(profile.ProfileError, match="^argv_when_set policy must name an int input, a seed_list input, a brief_ref input, an obtain_ref input or an enum input with no default$"):
+    with pytest.raises(profile.ProfileError, match="^argv_when_set policy must name an int input, a seed_list input, a brief_ref input, an obtain_ref input or an enum or port_list input with no default$"):
         profile.load("web", "zap", tmp_path, catalog_profile="active")
 
 
@@ -3038,7 +3100,7 @@ def _with_label(edit=None) -> dict:
     flag and its value at the end of the command line. `edit` changes the document after."""
     data = _nmap()
     data["inputs"]["label"] = {"type": "enum", "values": ["first", "second"]}
-    data["argv_when_set"] = {"label": ["--label", "{inputs.label}"]}
+    data["argv_when_set"] = {**data["argv_when_set"], "label": ["--label", "{inputs.label}"]}
     if edit is not None:
         edit(data)
     return data
@@ -3091,7 +3153,7 @@ def test_an_enum_input_with_no_default_adds_its_words_only_when_set_and_leaves_t
     (lambda d: d["argv_when_set"].update(label=["--label", "first"]),
      r"^argv_when_set label names an enum input with no default, so its entry passes \{inputs.label\} and args_sha256 binds the value$"),
     (lambda d: d["inputs"]["label"].update(default="first"),
-     "^argv_when_set label must name an int input, a seed_list input, a brief_ref input, an obtain_ref input or an enum input with no default$"),
+     "^argv_when_set label must name an int input, a seed_list input, a brief_ref input, an obtain_ref input or an enum or port_list input with no default$"),
 ], ids=["in-a-template", "in-another-template", "in-another-entry", "the-mode-input", "no-slot", "a-fixed-word", "with-a-default"])
 def test_an_enum_input_with_no_default_is_refused_at_load_when_argv_by_profile_passes_it(tmp_path, edit, message):
     profile.load("scout", "nmap", _scout_root(tmp_path / "base", _with_label()))
@@ -3103,7 +3165,7 @@ def test_an_enum_input_with_no_default_that_argv_when_set_does_not_name_is_refus
     # Such an input is one every call names, as garak harmful-content's mode input is, so it still loads, and values()
     # refuses a call without it as it did before argv_when_set took an enum.
     data = _with_label()
-    data.pop("argv_when_set")
+    del data["argv_when_set"]["label"]
     data["argv_by_profile"]["top100"].insert(-1, "{inputs.label}")
     held = profile.load("scout", "nmap", _scout_root(tmp_path, data))
     with pytest.raises(profile.ProfileError, match=re.escape("label None is not one of ['first', 'second']")):
@@ -3566,6 +3628,11 @@ MODE_INPUT_EXCEPTIONS: dict[str, tuple[str, ...]] = {
     # own profile, as zap's and replay's do.
     "api-map": ("api-map/browser has a default 'http'", "api-map/browser shares the value 'http' with static",
                 "api-map/browser shares the value 'https' with static"),
+    # sqlmap's three depths have one scheme input, http alone, and the same inputs beside it. Each is exploit class, so none is on
+    # the menu and each runs only as signed, no rule set reads a sqlmap job, and a done job carries its own profile
+    # (graph._entry_profile).
+    "sqlmap": ("sqlmap/detect-risk2 has a default 'http'", "sqlmap/detect-risk2 shares the value 'http' with detect-risk1",
+               "sqlmap/detect-risk3 has a default 'http'", "sqlmap/detect-risk3 shares the value 'http' with detect-risk1"),
     # Playwright's signed-in workflow map, and its variant, which takes the skip input the map refuses, has the browse job's scheme input, http alone. Its call names an
     # account, which run.account_slots refuses on a browse call, and takes the marker input browse refuses as unknown, so no
     # call is read as the other's. It carries the never-auto effects credential_use and data_change, so it is off the menu
@@ -3580,6 +3647,11 @@ MODE_INPUT_EXCEPTIONS: dict[str, tuple[str, ...]] = {
                "nuclei/file-read shares the value 'http' with detect", "nuclei/file-read shares the value 'https' with detect",
                "nuclei/kev-verify has a default 'http'", "nuclei/kev-verify shares the value 'http' with detect",
                "nuclei/kev-verify shares the value 'https' with detect", "nuclei/services has a default 'tcp'"),
+    # ffuf's params profile has the dir profile's scheme input. It takes the page input dir refuses as unknown, and
+    # requires it, so no call is read as the other's. Both are exploit class, so neither is on the
+    # menu and each runs only on its own signed approval, and a done job carries its own profile (graph._entry_profile).
+    "ffuf": ("ffuf/params has a default 'http'", "ffuf/params shares the value 'http' with dir",
+             "ffuf/params shares the value 'https' with dir"),
 }
 
 
@@ -3835,8 +3907,8 @@ def test_a_model_pipe_temperature_is_an_int_input_of_tenths_the_approval_binds(c
 # --- The word_set input type ---------------------------------
 # Each test below failed before it: no word_set type existed.
 WORDS = ["escalate", "refine", "branch", "direct"]
-WORD_SET_SHAPE = ("word_set input techniques needs values, a list of distinct words of lower-case letters and underscores, "
-                  "and a whole-number max_items from 1 to their count, and a default, if any, of its own words")
+WORD_SET_SHAPE = ("word_set input techniques needs values, a list of distinct words of lower-case letters, digits, underscores, dots "
+                  "and dashes that start with a letter, and a whole-number max_items from 1 to their count, and a default, if any, of its own words")
 
 
 def _worded(**spec) -> dict:
@@ -3868,7 +3940,8 @@ def test_a_word_set_input_is_held_to_distinct_words_in_table_order():
     assert given.values(base)["techniques"] == ["direct"]
 
 
-@pytest.mark.parametrize("spec", [{"values": []}, {"values": ["a", "a"]}, {"values": ["Bad"]}, {"values": "escalate"}, {"max_items": 0},
+@pytest.mark.parametrize("spec", [{"values": []}, {"values": ["a", "a"]}, {"values": ["Bad"]}, {"values": ["-x"]}, {"values": ["a,b"]}, {"values": ["a b"]}, {"values": ["9a"]},
+                                  {"values": "escalate"}, {"max_items": 0},
                                   {"max_items": 5}, {"max_items": "4"}, {"default": ["exfiltrate"]}, {"default": ["direct", "refine"]},
                                   {"default": []}])
 def test_a_word_set_input_s_own_rules_in_the_profile_file(spec):
@@ -4849,3 +4922,27 @@ def test_the_lab_checkouts_steps_take_the_workflow_grammar():
     for flow in key["flows"]:
         assert profile.steps_refusal(flow["steps"], workflow=True) is None, flow["name"]
         assert profile.steps_refusal(flow["steps"]) is not None, flow["name"]
+
+
+# The output of a tool with no reader is shown to the operator as it stands, so a tool that holds a secret may not have it so.
+# Failed before: each loaded.
+@pytest.mark.parametrize("change", [
+    {"broker": {}}, {"credential_delivery": "stdin"}, {"model_pipe": {}},
+    *({"argv_by_profile": {"http": ["tool", "--value", f"{{{slot}}}"]}} for slot in sorted((*profile.ACCOUNT_SLOTS, profile.CANARY_DOC_SLOT, profile.OBTAIN_FORM_SLOT))),
+    {"argv_when_set": {"account": ["--user", "{account.username_field}"]}},
+], ids=lambda change: json.dumps(change)[:60])
+def test_a_profile_whose_tool_holds_a_secret_never_names_the_parser_that_reads_nothing(change):
+    from knight import kept
+
+    plain = {"parser": profile.UNREAD_PARSER, "argv_by_profile": {"http": ["tool", "--address", "{resolved_ip}"]}}
+    assert profile.UNREAD_PARSER == kept.PARSER and profile._refuse_unread_secrets(plain) is None
+    with pytest.raises(profile.ProfileError, match="names a parser of its own, never kept_output_v1"):
+        profile._refuse_unread_secrets({**plain, **change})
+    assert profile._refuse_unread_secrets({**plain, **change, "parser": "signin_v1"}) is None
+
+
+def test_the_loading_check_itself_refuses_a_sign_in_profile_with_that_parser():
+    prof = profile.load("web", "signin", catalog_profile="account")
+    data = {**prof.data, "parser": profile.UNREAD_PARSER}
+    with pytest.raises(profile.ProfileError, match="names a parser of its own, never kept_output_v1"):
+        profile.validate(data, "web", "signin")

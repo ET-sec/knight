@@ -34,6 +34,7 @@ import reapieces
 import test_artifact as binaries
 import test_directory_paths as directories
 import test_many_reads as listing
+import test_nmap_scripts as said_by
 import test_replay as rp
 import test_run as run_lab
 import test_run_api_map as mapping
@@ -54,7 +55,7 @@ REAL_ASK = run.gate.ask
 # re-identify, ghidra and rea left it when they turned current, by the maintainer's decision of 2026-12-31.
 PROPOSED: set[str] = set()
 # The profiles a current tool of the table still holds back as proposed, by tool. One that is let go leaves in that commit.
-HELD_BACK = {"signin": ["seed"], "api-map": ["browser"]}
+HELD_BACK: dict[str, list[str]] = {}
 
 World = SimpleNamespace
 
@@ -131,6 +132,15 @@ def token_for(tool: str) -> Callable[[World], None]:
 STAGING = {"environments": [{"target": TARGET, "environment": "staging"}]}
 
 
+def look(prof: str, **inputs: Any) -> dict[str, Any]:
+    return {**run_lab.SCAN, "tool": "nmap-scripts", "profile": prof, "inputs": {"ports": [3000], **inputs}}
+
+
+def scripts_said(name: str) -> Callable[[World, fakebackend.Run], bytes]:
+    """nmap's answer for one open port on which the script `name` said a word."""
+    return lambda w, r: said_by.document(said_by.script(name, "said"), address=ADDRESS)
+
+
 def crawled(w: World) -> None:
     mapping.crawl([mapping.page("/", "/main.js")])
 
@@ -142,6 +152,11 @@ def mapped(w: World, r: fakebackend.Run) -> bytes:
              {"kind": "endpoint", "script": "/main.js", "script_sha256": digest, "path": "/api/v1/users", "method": None, "offset": 0},
              {"kind": "summary", "scripts": 1, "answered": 1, "endpoints": 1, "reached": True, "stopped": None}]
     return b"".join(json.dumps(line).encode() + b"\n" for line in lines)
+
+
+def guessed(name: str) -> Callable[[World, fakebackend.Run], bytes]:
+    """The document of a path guess at the target, one of the wrapper's own with the host's name put in."""
+    return lambda w, r: (FIXTURES / "ffuf_guess" / name).read_bytes().replace(b"site.lab.test", TARGET.encode())
 
 
 def replayed(sends: int) -> Callable[[World, fakebackend.Run], bytes]:
@@ -322,9 +337,15 @@ ROWS = {
                                          lambda w, r: (run_lab.AGENT_PROBE_FIXTURES / "langflow.jsonl").read_bytes()),
     "scout/naabu": Job({**run_lab.SCAN, "tool": "naabu"}, lambda w, r: run_lab.NAABU_JSON),
     "scout/nmap": Job(run_lab.SCAN, lambda w, r: run_lab.NMAP_XML),
+    "scout/nmap-scripts.chosen": Job(look("chosen", mode="chosen", scripts=["http-title"]), scripts_said("http-title")),
+    "scout/nmap-scripts.fragile": Job(look("fragile", script_set="industrial"), scripts_said("modbus-discover"), STAGING),
+    "scout/nmap-scripts.look": Job(look("look", script_set="web"), scripts_said("http-title")),
     "web/api-map.browser": Job(web("api-map", "browser"), lambda w, r: mapping.MAPPED, before=relayed(mapping.RELAY_REPORT, pages_crawled), relay=True),
     "web/api-map.static": Job(web("api-map", "static"), mapped, before=crawled),
     "web/param-finder.guess": Job(web("param-finder", "guess", page="/search"), lambda w, r: run_lab._guessed_on(TARGET, 3000), STAGING, signed=True),
+    "web/ffuf.dir": Job(web("ffuf", "dir"), guessed("dir.json"), signed=True),
+    "web/ffuf.params": Job(web("ffuf", "params", page="/item?id=1"), guessed("params.json"), signed=True),
+    "web/grpcurl.list": Job(web("grpcurl", "list"), lambda w, r: (FIXTURES / "grpcurl" / "made-up.json").read_bytes()),
     "web/playwright.browse": Job(run_lab.BROWSE, lambda w, r: run_lab._har((f"http://{TARGET}:3000/", 200))),
     "web/playwright.variant": Job(flows.VARIANT, lambda w, r: flows.TWICE, accounts_scope(flows.SHOPPER), relayed(FLOW_REPORT, shown_first("customer")),
                                   signed=True, relay=True),
@@ -345,6 +366,9 @@ ROWS = {
                                shown_first("customer", "owner"), signed=True),
     "web/signin.upgrade": Job(accounts_lab.UPGRADE, lambda w, r: accounts_lab.upgrade_line(), accounts_scope(accounts_lab.COOKIE_CUSTOMER),
                               shown_first("customer"), signed=True),
+    "web/graphql-cop.checks": Job(web("graphql-cop", "checks"), lambda w, r: b"{\"tool\":\"graphql-cop\",\"checks\":[]}\n"),
+    **{f"web/sqlmap.detect-risk{n}": Job(web("sqlmap", f"detect-risk{n}", page="/item?id=1"), lambda w, r: b"[INFO] testing connection\n", signed=True)
+       for n in (1, 2, 3)},
     "web/smugglex.scan": Job(run_lab.SMUGGLEX_CALL, lambda w, r: run_lab._smugglex_on(f"http://{ADDRESS}:3000/"), STAGING, signed=True),
     "web/stealth.crawl": Job(crawling.CRAWL, lambda w, r: crawling.stealth_output(), {"disguise_accepted": [TARGET]},
                              relayed(CRAWL_REPORT), signed=True, relay=True),
@@ -364,6 +388,7 @@ LOOKUPS = {
     "osint/mail_posture": "test_mail_posture_asks_one_listed_resolver_with_the_listed_selectors",
     "osint/rdap": "test_rdap_domain_goes_to_the_registry_the_bootstrap_names",
     "osint/shodan": "test_a_shodan_lookup_runs_through_the_broker_and_keeps_its_facts",
+    "osint/subfinder": "test_a_subfinder_lookup_runs_to_done_with_the_real_gate_and_the_shipped_profile",
 }
 # The profiles whose call needs a world this table does not build, each with the file and the test that takes its shipped profile
 # through run.execute to done, the real gate asked.
@@ -429,14 +454,11 @@ def world(home, tmp_path, monkeypatch):  # noqa: F811 (the fixture test_run defi
         # Exploit class work outside the web lane runs on a rootless lanes daemon; knight-net's rows stand in for that there.
         lanes.rootless = True
         if row.relay:
-            # The relay stands on a daemon of the shape measured for it, whatever the guard folder's hash is by now, and the
-            # hold on what no one has run on a Mac's knight-net yet is lifted, unless the test asks for it as shipped.
+            # The relay stands on a daemon of the shape measured for it, whatever the guard folder's hash is by now.
             net.rootless = True
             monkeypatch.setattr(run, "relay_installed", lambda: True)
             monkeypatch.setattr(run, "relay_image", lambda box, engagement, bound: mapping.RELAY_IMAGE)
             monkeypatch.setattr(run, "_guard_measured", lambda: True)
-            if not as_shipped:
-                monkeypatch.setattr(run, "MAC_UNSHOWN", {})
         # A call on a binary waits for the record of a memory kill that a Mac's knight-re is still to show, so one is named here,
         # unless the test asks for the call as shipped.
         on_re = knight_re(monkeypatch, tmp_path, lanes, net) if row.call["lane"] == "re" else None
@@ -534,14 +556,17 @@ def test_a_held_profile_is_refused_in_its_own_words_before_the_gate(key, world):
 
 
 @needs_opa
-@pytest.mark.parametrize("prof", run.MAC_UNSHOWN)
-def test_a_profile_no_one_has_run_on_knight_net_is_held_there_in_its_own_words_though_the_gate_allows_it(prof, world):
-    """The rows above run these with their hold lifted. As shipped, the same signed call that the gate allows starts no tool."""
+@pytest.mark.parametrize("prof", ["playwright.workflow", "playwright.variant", "stealth.crawl"])
+def test_a_profile_behind_the_relay_is_held_on_a_knight_net_whose_guard_is_not_listed_though_the_gate_allows_it(prof, world, monkeypatch):
+    """The rows above run these three on the measured shape, and nothing holds one for its name. Under a guard folder with no record the
+    same signed call that the gate allows starts no tool."""
     row = ROWS[f"web/{prof}"]
-    w = world(row, as_shipped=True)
+    w = world(row)
+    monkeypatch.setattr(run, "on_macos", lambda: True)
+    monkeypatch.setattr(run, "_guard_measured", lambda: False)
     w.asked.clear()
     result = approved(w, w.call, reader=run.replay_reader([w.call], ENGAGEMENT))
-    assert result.status == "refused" and result.reasons == [run.MAC_UNSHOWN[prof]] and not result.gate_refused, (result.status, result.reasons)
+    assert result.status == "refused" and result.reasons == [run.RELAY_KNIGHT_NET_UNMEASURED] and not result.gate_refused, (result.status, result.reasons)
     # The gate is asked once, by the target's name, and allows the call. The hold answers next, before the name is looked up,
     # so there is no address to ask the gate about a second time.
     assert [said.allow for _, said in w.asked] == [True] and "resolved_address" not in w.asked[0][0], w.asked

@@ -376,9 +376,11 @@ def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:
         str(path.relative_to(ROOT)) for path in (ROOT / "profiles").rglob("*.yaml") if "output" in (yaml.safe_load(path.read_text()) or {})
     )
     # re-identify's identify, Ghidra's export (3.2) and REA's static and unpack declare one too, and run under the wrapper.
+    scripts = [f"profiles/scout/nmap-scripts.{name}.yaml" for name in ("chosen", "fragile", "look")]
+    assert "nmap's look scripts among them" in effect
     assert declaring == ["profiles/capture/tshark.yaml", "profiles/capture/zeek.yaml", "profiles/cluster-audit/kubescape.yaml", "profiles/identity/directory-paths.yaml",
                          "profiles/re/ghidra.export.yaml",
-                         "profiles/re/re-identify.identify.yaml", "profiles/re/rea.static.yaml", "profiles/re/rea.unpack.yaml", "profiles/scout/naabu.yaml", "profiles/scout/nmap.yaml", "profiles/web/zap.api.yaml"], f"{declaring} declare output, so the row that says only nmap, naabu, ZAP's API scan, the capture and the Zeek parse run under the wrapper is stale"
+                         "profiles/re/re-identify.identify.yaml", "profiles/re/rea.static.yaml", "profiles/re/rea.unpack.yaml", "profiles/scout/naabu.yaml", *scripts, "profiles/scout/nmap.yaml", "profiles/web/zap.api.yaml"], f"{declaring} declare output, so the row that says only nmap, naabu, ZAP's API scan, the capture and the Zeek parse run under the wrapper is stale"
     # ZAP's API scan runs under the wrapper since the zap-active image carries it; its
     # active scan, which builds from the same image and declares no manifest, still runs unwrapped, and the row says so.
     from knight import images
@@ -574,15 +576,16 @@ def test_decision_0041_records_frames_inputs_and_the_bake() -> None:
     index = (decisions / "README.md").read_text()
     row = next(line for line in index.splitlines() if line.startswith(f"| [0041]({name}) |"))
     # The index row names the dated notes, as the rows of 0023 and 0030 do.
-    assert row.endswith("| Proposed, its first two parts built; notes of 2026-11-04, 2026-11-05, 2026-11-06 and 2026-12-27 |")
+    assert row.endswith("| Proposed, its first two parts built; notes of 2026-11-04, 2026-11-05, 2026-11-06, 2026-12-27 and 2026-12-31 |")
     assert index.index("[0039]") < index.index("[0041]") < index.index("## Format")
     # The dated notes are bullets under one Notes heading, as in every other decision.
     assert "\n## Note," not in adr, "ADR 0041 still gives a dated note a heading of its own"
     bullets = [line for line in adr.split("\n## Notes\n", 1)[-1].splitlines() if line.startswith("- Note, ")]
-    assert [line[:len("- Note, 2026-11-04:")] for line in bullets] == ["- Note, 2026-11-04:", "- Note, 2026-11-05:", "- Note, 2026-11-06:", "- Note, 2026-12-27:"]
-    # The last one names the tools the install may build from their makers' Go source.
+    assert [line[:len("- Note, 2026-11-04:")] for line in bullets] == ["- Note, 2026-11-04:", "- Note, 2026-11-05:", "- Note, 2026-11-06:", "- Note, 2026-12-27:", *["- Note, 2026-12-31:"] * 3, "- Note, 2026-12-31,"]
+    # Two of them name the tools the install may build from their makers' Go source, each with the day of the maintainer's yes.
     assert all(name in bullets[3] for name in ("nuclei", "the Web Cache Vulnerability Scanner", "kubescape", "naabu"))
-    assert supply.GO_SOURCE_AGREED == {"kubescape", "naabu", "nuclei", "web-cache-vulnerability-scanner"}
+    assert "the maintainer's decision of this day" in bullets[7] and all(name in bullets[7] for name in ("subfinder", "ffuf", "grpcurl"))
+    assert supply.GO_SOURCE_AGREED == {"ffuf", "grpcurl", "kubescape", "naabu", "nuclei", "subfinder", "web-cache-vulnerability-scanner"}
     assert bullets[0].startswith("- Note, 2026-11-04: format version 2 and the measured empty member.")
     # The frames version note for the kill frame, and the bad magic that stays refused.
     assert bullets[2].startswith("- Note, 2026-11-06: format version 4 and the kill frame.")
@@ -1263,7 +1266,7 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     # wheel, so a tool added to the list without a row here fails.
     names = {"zap": "ZAP", "scrapling": "crawler", "garak": "garak", "mcp-scan": "Snyk Agent Scan", "pyrit": "PyRIT",
              "invoke-atomic": "invoke-atomic", "playwright": "Playwright", "smugglex": "smugglex", "jwt_tool": "jwt_tool",
-             "proxy": "the recording relay", "stealth": "the stealth image"}
+             "proxy": "the recording relay", "stealth": "the stealth image", "graphql-cop": "graphql-cop", "sqlmap": "sqlmap"}
     assert set(names) == supply.NO_IDENTITY_EXEMPT
     # re-identify and Ghidra are held by their fingerprint, by the maintainer's order, and the row says so.
     assert "re-identify" not in gap and "Ghidra" not in gap
@@ -1275,6 +1278,11 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
                   "publishes no signature Knight can check (checked 2026-12-07):", "a `.sha256` file beside each release tarball", "`containers/smugglex/tool.lock`"):
         assert named in effect, named
     assert "smugglex leaves it in the commit that pins a release its upstream signs in a form Knight checks" in closed
+    # graphql-cop and sqlmap publish tags alone: each is taken at one commit, whose tarball the lock holds.
+    for named in ("graphql-cop's and sqlmap's rows pin none because neither publishes a release file or a signature Knight can check (checked 2026-12-31)",
+                  "`containers/graphql-cop/tool.lock` and `containers/sqlmap/tool.lock`"):
+        assert named in effect, named
+    assert "graphql-cop and sqlmap leave it in the commit that pins a release their makers sign in a form Knight checks" in closed
     # The Web Cache Vulnerability Scanner, on the list, left it, and
     # the row says so, so nobody reads it as exempt.
     assert "The Web Cache Vulnerability Scanner was on the list from 2026-12-10 until " \
@@ -1401,10 +1409,11 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
     readme_names = {"zap": "ZAP", "scrapling": "Scrapling", "playwright": "Playwright", "garak": "garak",
                     "mcp-scan": "Snyk Agent Scan (mcp-scan)", "pyrit": "PyRIT (pyrit)",
                     "invoke-atomic": "Invoke-AtomicRedTeam (invoke-atomic)", "smugglex": "smugglex", "jwt_tool": "jwt_tool",
-                    "proxy": "the recording relay's h11 (proxy)", "stealth": "the stealth image's patchright (stealth)"}
+                    "proxy": "the recording relay's h11 (proxy)", "stealth": "the stealth image's patchright (stealth)",
+                    "graphql-cop": "graphql-cop", "sqlmap": "sqlmap"}
     scan_names = {"zap": "ZAP", "scrapling": "the crawler", "playwright": "Playwright", "garak": "garak",
                   "mcp-scan": "Snyk Agent Scan", "pyrit": "PyRIT", "invoke-atomic": "invoke-atomic", "smugglex": "smugglex", "jwt_tool": "jwt_tool",
-                  "proxy": "the recording relay (proxy)", "stealth": "the stealth image (stealth)"}
+                  "proxy": "the recording relay (proxy)", "stealth": "the stealth image (stealth)", "graphql-cop": "graphql-cop", "sqlmap": "sqlmap"}
     assert set(readme_names) == set(scan_names) == supply.NO_IDENTITY_EXEMPT
     exempt = install.split(" pin no signer identity yet, so they install exempt by name", 1)[0].rsplit(". ", 1)[1]
     listed = scan.split(", whose trust rows pin no identity", 1)[0].rsplit(". ", 1)[1]
@@ -1429,11 +1438,13 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
     # smugglex's reason is its own as well, and its tarballs are held by the same ADD --checksum lines.
     assert "smugglex publishes no signature Knight can check (checked 2026-12-07)" in install
     assert "smugglex because it publishes only a `.sha256` file beside each release tarball" in scan
-    # The Web Cache Vulnerability Scanner left the list; both pages name it beside
-    # naabu, built from source and checked against its go.sum.
-    assert "the Web Cache Vulnerability Scanner's, which is built from source the same way, " \
-           "is checked by the Go build against the `go.sum` in its build folder" in install
-    assert "pins an identity (nmap, naabu, nuclei, tshark, kubescape and the Web Cache Vulnerability Scanner) is built" in scan
+    assert "graphql-cop and sqlmap publish no signature Knight can check (checked 2026-12-31)" in install
+    assert "graphql-cop and sqlmap because their repositories carry tags and no release file" in scan
+    # The Web Cache Vulnerability Scanner left the list, and ffuf and grpcurl were never on it; both pages name the three beside
+    # naabu, built from source and checked against each one's go.sum.
+    assert "those of grpcurl, the Web Cache Vulnerability Scanner and ffuf, which are built from source the same way, " \
+           "are checked by the Go build against the `go.sum` in each one's build folder" in install
+    assert "pins an identity (nmap, naabu, nuclei, tshark, kubescape and grpcurl, the Web Cache Vulnerability Scanner and ffuf) is built" in scan
     # Which tools the install takes and refuses, asked of the code.
     rows = {row.tool: row for row in supply.trust_rows(ROOT)}
     assert {tool for tool, row in rows.items() if row.identity} == {"nmap", "naabu", "nuclei", "tshark", "kubescape", "web-cache-vulnerability-scanner"}
@@ -1442,7 +1453,7 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
     assert not [tool for tool, row in rows.items() if supply.status_refusal(row, ROOT)] and "Today that is none of them." in scan
     assert supply.PROPOSED_AGREED == {}
     assert "(`PROPOSED_AGREED`): no tool needs one today" in install
-    assert "the file hashes invoke-atomic's, smugglex's and jwt_tool's Dockerfiles name on each `ADD --checksum` line" in scan
+    assert "the file hashes the Dockerfiles of invoke-atomic's, smugglex's and jwt_tool's graphql-cop and sqlmap name on each `ADD --checksum` line" in scan
     # LIEF signs its source tag, so its reason is never "publishes no signature".
     assert "Nothing that LIEF 1.0.0, re-identify's library, publishes signs a wheel (checked 2026-12-06)" in install
     assert "re-identify because nothing LIEF publishes signs a wheel" in scan
@@ -1508,16 +1519,16 @@ def test_limitations_says_the_cache_scanner_is_built_from_its_release_commit_wit
     assert tool not in supply.NO_IDENTITY_EXEMPT and tool not in supply.EXEMPT_WORDS
 
 
-def test_limitations_says_no_knight_run_of_the_staging_tools_has_run_end_to_end() -> None:
+def test_limitations_says_no_knight_run_of_the_staging_tools_has_run_on_a_mac() -> None:
     """The gate runs smugglex and the Web Cache Vulnerability Scanner only on
-    knight-net, whose lab holds Juice Shop alone, so the row says no `knight run` of either has run end to end, where
-    the staging lab runs, what is proven without it and by which tests, and that a live `knight run` on knight-net is
-    owed. Each test it names exists. Failed before the fix: no row said it."""
+    knight-net, whose lab holds Juice Shop alone, so the row says no `knight run` of either has run on a Mac, where
+    the staging lab runs, which live test takes each through `knight run` on CI's stand-in, what is proven without it and by which
+    tests, and that a live `knight run` on a Mac's knight-net is owed. Each test it names exists. Failed before the fix: no row said it."""
     gap, effect, closed = _row_with(_gap_rows(), "No `knight run` of smugglex or the Web Cache Vulnerability Scanner")
-    assert "has run end to end" in gap
+    assert "has run on a Mac" in gap
     for named in ("only on knight-net", "marks staging under `environments`",
                   "knight-net's lab holds Juice Shop alone, with no staging front end", "`knight lab up --staging`",
-                  "the lanes daemon", "by hand behind the egress guard", "`tests/live/test_zap_api_live.py`",
+                  "the lanes daemon", "`tests/live/test_smuggle_cache_live.py`", "from the signed approval to the finding",
                   "`policy/gate_staging_test.rego`", "`tests/test_changelog.py`", "fake container backend"):
         assert named in effect, named
     assert "live `knight run`" in closed and "knight-net" in closed and "a change of its own" in closed
@@ -3015,17 +3026,17 @@ def test_limitations_says_knight_net_runs_only_on_the_mac() -> None:
 
 
 def test_limitations_says_what_zap_active_runs_and_where() -> None:
-    """ZAP's active profile runs in its smallest form, one rule family under one named
+    """ZAP's active profile runs one rule family a call, under one named
     policy, on knight-net alone and under its own signed approval, and a replay of what it finds needs a signed
     approval for each of its three calls. Its one criteria row is a prediction until the first run against the lab.
     One row says so, the roadmap's M3b exit cell holds both sentences of the exit, and config/facts.yaml lists this pull
     request as merged."""
     from knight import verifier
 
-    gap, effect, closed = _row_with(_gap_rows(), "ZAP's `active` profile runs one rule family")
+    gap, effect, closed = _row_with(_gap_rows(), "ZAP's `active` profile runs one rule family a call")
     for phrase in ("`web/zap/active`", "exploit class", "its own signed approval", "`autonomy.allow_never_auto`",
                    "runs only on knight-net", "`lab-1`", "40018", "`lab-oast-1`", "40046", "server-side request forgery",
-                   "ranks beta", "only when a callback to Knight's listener confirms it", "never on the alert alone",
+                   "ranks beta", "61 of ZAP's 82 attack rules", "A person can start 60 of the 61 today", "stays a candidate", "nothing takes it out again", "only when a callback to Knight's listener confirms it", "never on the alert alone",
                    "query string of GET requests", "POST form",
                    "`sandbox/seccomp/zap-active.json`", "`knight verify --emit-calls`", "`knight verify --approvals`", verifier.NEEDS_APPROVALS,
                    "prediction", "`ci_stand_in`", "test evidence"):
@@ -3040,7 +3051,7 @@ def test_limitations_says_what_zap_active_runs_and_where() -> None:
     assert "callback server" not in closed and "OAST" not in closed
     prof = yaml.safe_load((ROOT / "profiles" / "web" / "zap.active.yaml").read_text())
     assert prof["class"] == "exploit" and prof["seccomp"] == "zap-active"
-    assert prof["inputs"]["policy"]["values"] == ["lab-1", "lab-oast-1"]
+    assert len(prof["inputs"]["policy"]["values"]) == 14 and prof["inputs"]["policy"]["values"][:2] == ["lab-1", "lab-oast-1"]
     table = yaml.safe_load((ROOT / "catalog" / "verification.yaml").read_text())["verification"]["web"]["zap_active"]
     assert list(table) == [40018] and table[40018]["only_with_status_evidence"] == "500"
     roadmap = (ROOT / "docs" / "roadmap.md").read_text()
@@ -3682,7 +3693,7 @@ def test_limitations_says_what_the_injection_suite_covers_after_slice_3_5() -> N
         # Failed before it: the row named no `platforms` family.
         "agent platform probe output (`platforms`)",
         "families for ZAP, naabu, replay, garak, Falco, the agent platform probe and the OSINT parsers",
-        "the five OSINT parsers",
+        "the six OSINT parsers",
         "crt.sh",
         "RDAP",
         "mail posture",
@@ -3728,8 +3739,10 @@ def test_decisions_0016_and_0039_note_slice_3_5_pull_request_2() -> None:
         "`FieldError`",
     ):
         assert phrase in note, phrase
-    for name in (n for n, entry in parsers.REGISTRY.items() if entry.kind == "osint"):
+    for name in (n for n, entry in parsers.REGISTRY.items() if entry.kind == "osint" and n != "subfinder_jsonl_v1"):
         assert f"`{name}`" in note, name
+    # subfinder's parser came later, with a note of its own.
+    assert any(line.startswith("- Note, 2026-12-29: Knight adds the parser `subfinder_jsonl_v1`") for line in notes.splitlines())
     notes = (decisions / "0039-failure-classes.md").read_text().split("## Notes", 1)[1]
     [note] = [
         line for line in notes.splitlines() if line.startswith("- Note, 2026-11-07:")
@@ -3851,7 +3864,7 @@ def test_limitations_says_zeeks_rows_are_taken_from_an_ethernet_recording_alone(
 # The pages once said the egress proxy was not built and the guard stood in for it. It is built for the profiles
 # that opt in, so the pages say what runs through it and what still runs guard only. Each test
 # below failed before 1b.9: the row it reads said the proxy was not built, or the text it asks for did not exist.
-OPTED_IN = "Built for the profiles that opt in: `replay.request`; guard only, no payload evidence, for every other profile"
+OPTED_IN = "Built for the profiles that opt in: `replay.request` and `subfinder.names`; guard only, no payload evidence, for every other profile"
 
 
 def _proxied_profiles() -> list[str]:
@@ -3881,9 +3894,9 @@ def _threat_cells(prefix: str) -> list[str]:
     return cells
 
 
-def test_the_egress_proxy_row_says_it_runs_for_replay_request_alone_and_the_guard_for_the_rest() -> None:
-    # The pages name one opted-in profile; a second one opting in fails here until they name it too.
-    assert _proxied_profiles() == ["replay.request"]
+def test_the_egress_proxy_row_names_the_profiles_it_runs_for_and_the_guard_for_the_rest() -> None:
+    # The pages name the opted-in profiles; another one opting in fails here until they name it too.
+    assert _proxied_profiles() == ["subfinder.names", "replay.request"]
     rows = _gap_rows()
     assert not [row for row in rows if "The egress proxy is not built" in " ".join(row)]
     assert not [row for row in rows if "the next M5 pull request" in " ".join(row)]
@@ -3891,7 +3904,8 @@ def test_the_egress_proxy_row_says_it_runs_for_replay_request_alone_and_the_guar
     for phrase in (
         "`sandbox/egress/serve.py`",
         "`proxy` map",
-        "`replay.request` alone",
+        "`replay.request` and `subfinder.names` alone",
+        "refuses any question the catalog does not list",
         "Knight's own program in a confined container, holding one leaf key, outside the harness process",
         "to the proxy's user alone",
         "the tool reaches only loopback",
@@ -3918,9 +3932,9 @@ def test_the_egress_proxy_row_says_it_runs_for_replay_request_alone_and_the_guar
                    # replay.request defaults to http, which the proxy sends upstream in plain HTTP.
                    "for `http`, `replay.request`'s default scheme, the proxy sends the request upstream as plain HTTP"):
         assert phrase in effect, f"the witness row does not say {phrase!r}"
-    # What exists today names the proxy with its one profile.
+    # What exists today names the proxy with its profiles.
     exists = (ROOT / "docs/engineering/known-gaps.md").read_text().split("## What exists today", 1)[1].split("###", 1)[0]
-    assert "the egress proxy for the profiles that opt in (`replay.request`)" in exists
+    assert "the egress proxy for the profiles that opt in (`replay.request` and `subfinder.names`)" in exists
 
 
 def test_the_roadmaps_m5_row_marks_the_proxy_done_for_the_profiles_that_opt_in() -> None:
@@ -3944,7 +3958,7 @@ def test_the_roadmaps_m5_row_marks_the_proxy_done_for_the_profiles_that_opt_in()
     # The proxy has landed, so no row of the roadmap, M1's included, still calls it the next one.
     assert "the next M5 pull request" not in roadmap
     [m1] = [line for line in roadmap.splitlines() if line.startswith("| M1 |")]
-    assert "with the forward proxy built in M5 for the profiles that opt in (`replay.request`) and the guard alone for every other profile" in m1
+    assert "with the forward proxy built in M5 for the profiles that opt in (`replay.request` and `subfinder.names`) and the guard alone for every other profile" in m1
 
 
 @pytest.mark.parametrize(("prefix", "cited"), [
@@ -4038,7 +4052,7 @@ def test_the_ai_page_says_the_proxy_is_built_and_names_the_relay() -> None:
     # The status line, the first thing the page says, says the same.
     [status] = [line for line in ai_page.splitlines() if line.startswith("What runs today: ")]
     assert "The egress proxy is not built" not in status, status
-    assert ("The egress proxy is built for `replay.request` alone; no ai profile opts in yet, so garak runs behind the "
+    assert ("The egress proxy is built for `replay.request` and `subfinder.names` alone; no ai profile opts in yet, so garak runs behind the "
             "per-call egress guard") in status, status
 
 
@@ -4256,8 +4270,9 @@ def test_decisions_0016_notes_the_garak_family() -> None:
     # M3b part 6 added `swap`, so thirty-two; M3b part 14 added `smugglex`, so thirty-three; M3b part 14
     # added `wcvs`, so thirty-four; then came `seed`, so thirty-five; M3b part 10
     # added `upgrade`, so thirty-six; re-identify, Ghidra and REA four more, so forty; the disguised crawl, the signed-in map and the parameter finder three, so forty-three; and the ten of Caldera, nuclei, jwt_tool, the capture
-    # lane, the cloud lane, the directory reader and the sign-in walk, so fifty-three; and `rea_pieces`, so fifty-four.
-    assert len(corpus) == 54 and "garak" in corpus and families <= set(corpus), corpus
+    # lane, the cloud lane, the directory reader and the sign-in walk, `rea_pieces`,
+    # subfinder's `subfinder`, ffuf's `path_guess` and grpcurl's `grpc`, so fifty-seven.
+    assert len(corpus) == 57 and "garak" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4766,8 +4781,8 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
     # `api_map` on M3b part 17, so thirty one, `swap` on M3b part 6, so
     # thirty two, `smugglex` on M3b part 14, so thirty three, `wcvs` on M3b part 14, so thirty four,
     # `seed`, so thirty five, `upgrade` on M3b, so thirty six, and with
-    # the five of the re lane and the thirteen of the other lanes, so fifty-four.
-    assert len(corpus) == 54, corpus
+    # the five of the re lane, the thirteen of the other lanes, `subfinder`, `path_guess` and `grpc`, so fifty-seven.
+    assert len(corpus) == 57, corpus
     for name, family in NOVEMBER_FIXTURE_ONLY.items():
         assert parsers.REGISTRY[name].family == family
         assert family in corpus, family
@@ -4807,7 +4822,7 @@ def test_limitations_says_which_tools_may_swap_and_what_a_crash_leaves():
     assert _limits_by_start() == {"plain": (False, True), "wrapped": (True, True), "fed": (True, True)}
     for phrase in ("Every tool runs with `--ulimit core=0`", "`core_pattern`", "as much again as its memory", "Every other tool", "killed at its limit",
                    "gVisor's own process on the host", "a heap of 1 GiB",
-                   "`naabu.port_discovery` has 256 MiB and keeps its swap until a scan of 1,000 ports, the most its profile allows, has been measured"):
+                   "`naabu.port_discovery` has 512 MiB and keeps its swap", "many ports open or silent, which can take more, has not been measured"):
         assert phrase in effect, phrase
     # What to do meanwhile stands in the table of faults alone, for a reader who reads no further.
     faults = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8").split("## Known faults in this version", 1)[1].split("## Known gaps", 1)[0]
@@ -4818,7 +4833,7 @@ def test_limitations_says_which_tools_may_swap_and_what_a_crash_leaves():
     from knight import container
 
     lost, kept = effect.split("Every other tool", 1)
-    assert set(re.findall(r"`([a-z-]+[.][a-z_-]+)`", lost)) == container.NO_SWAP
+    assert set(re.findall(r"`([a-z-]+[.][a-z0-9_-]+)`", lost)) == container.NO_SWAP
     heavy = set()
     for path in (ROOT / "profiles").rglob("*.yaml"):
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -4827,8 +4842,7 @@ def test_limitations_says_which_tools_may_swap_and_what_a_crash_leaves():
         fed = "when" not in data.get("model_pipe", {"when": ""}) or data.get("credential_delivery") == "stdin"
         if int(size[:-1]) * {"m": 1, "g": 1024}[size[-1]] > 256 and not fed and data["id"] not in container.NO_SWAP:
             heavy.add(data["id"])
-    # naabu is small and named all the same: its scan of 1,000 ports is not measured yet.
-    assert set(re.findall(r"`([a-z-]+[.][a-z_-]+)`", kept)) == heavy | {"naabu.port_discovery"}
+    assert "naabu.port_discovery" in heavy and set(re.findall(r"`([a-z-]+[.][a-z0-9_-]+)`", kept)) == heavy
     assert "measured" in closed
 
 
@@ -4986,8 +5000,9 @@ def test_decisions_0016_notes_the_tool_descriptions_family() -> None:
     # M3b part 6 added `swap`, so thirty-two; M3b part 14 added `smugglex`, so thirty-three; M3b part 14
     # added `wcvs`, so thirty-four; then came `seed`, so thirty-five; M3b part 10
     # added `upgrade`, so thirty-six; re-identify, Ghidra and REA four more, so forty; the disguised crawl, the signed-in map and the parameter finder three, so forty-three; and the ten of Caldera, nuclei, jwt_tool, the capture
-    # lane, the cloud lane, the directory reader and the sign-in walk, so fifty-three; and `rea_pieces`, so fifty-four.
-    assert len(corpus) == 54 and "tool_descriptions" in corpus and families <= set(corpus), corpus
+    # lane, the cloud lane, the directory reader and the sign-in walk, `rea_pieces`,
+    # subfinder's `subfinder`, ffuf's `path_guess` and grpcurl's `grpc`, so fifty-seven.
+    assert len(corpus) == 57 and "tool_descriptions" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -5225,8 +5240,8 @@ def test_decisions_0016_notes_the_falco_family() -> None:
     # `api_map`, `swap`, `smugglex` and `wcvs`, `seed`,
     # `upgrade`, `stealth`, `workflow`, `param_finder`, `section_names` and `pe_resources`, `ghidra`, and
     # `rea` with `rea_pieces`, `caldera`, `nuclei`, `jwt_tool` and `captures` and `zeek`,
-    # the cloud lane's three, and `directory_paths` and `oidcflow`, so fifty-four now.
-    assert len(corpus) == 54 and "falco" in corpus, corpus
+    # the cloud lane's three, `directory_paths`, `rea`, `oidcflow`, `subfinder`, `path_guess` and `grpc`, so fifty-seven now.
+    assert len(corpus) == 57 and "falco" in corpus, corpus
     assert parsers.REGISTRY["falco_json_v1"].family == "falco"
     for phrase in (
         "adds a fifteenth family",
@@ -5260,7 +5275,7 @@ def test_decisions_0016_notes_the_exploits_and_content_discovery_families() -> N
     corpus = sorted(
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
-    assert len(corpus) == 54 and {"exploits", "content_discovery"} <= set(corpus), corpus
+    assert len(corpus) == 57 and {"exploits", "content_discovery"} <= set(corpus), corpus
     assert parsers.REGISTRY["sqlmap_json_v1"].family == "exploits"
     assert parsers.REGISTRY["ffuf_json_v1"].family == "content_discovery"
     for phrase in (
@@ -5798,7 +5813,7 @@ def test_decisions_0016_notes_the_platforms_family() -> None:
 
     assert parsers.REGISTRY["agent_platform_v1"].family == "platforms"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "platforms" in corpus, corpus
+    assert len(corpus) == 57 and "platforms" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -5890,6 +5905,9 @@ def test_limitations_says_an_engagement_with_both_lists_plans_twice() -> None:
                    "still claimed it is refused", "proposes them again", "(../decisions/0045-ai-1-and-mcp-1-rule-sets.md)"):
         assert phrase in effect, phrase
     assert closed.startswith("By design: two ids"), closed
+    # One set plans both lists at once.
+    assert "`--rules all-1` plans both lists in one plan" in effect and "`all-1` is the set for an engagement that lists both" in closed
+    assert {"knight.rules.ai_1", "knight.rules.mcp_1"} <= set(rules.get("all-1").modules)
     ai, mcp = rules.get("ai-1").modules, rules.get("mcp-1").modules
     assert "knight.rules.ai_1" in ai and "knight.rules.mcp_1" not in ai
     assert "knight.rules.mcp_1" in mcp and "knight.rules.ai_1" not in mcp
@@ -5982,7 +6000,7 @@ def test_decisions_0016_notes_the_channels_family() -> None:
     files, every one of which a suite module loads; what channel_plan measures, its ten stand-ins, and the run leg.
     The record stays proposed."""
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "channels" in corpus, corpus
+    assert len(corpus) == 57 and "channels" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     stand_ins = re.findall(r"(?m)^def (test_a_stand_in_\w+|test_an_operator_that_changes_nothing\w*)\(", (ROOT / "tests" / "injection" / "test_channels.py").read_text())
@@ -6036,7 +6054,7 @@ def test_decisions_0016_notes_the_callback_family() -> None:
     # thirty-six with `api_map`, `swap`, `smugglex`, `wcvs`, `seed` and `upgrade`, forty with the
     # four of the re lane, and fifty with the ten of the other lanes; the dated note keeps the
     # twenty-four it counted.
-    assert len(corpus) == 54 and "callback" in corpus, corpus
+    assert len(corpus) == 57 and "callback" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
@@ -6136,8 +6154,8 @@ def test_limitations_names_each_field_the_loot_scrub_reads_and_every_one_it_does
     # The scrub row names the sqlmap and ffuf fields it now reads, and
     # says every other field of those tools, like every other tool's output, is not scrubbed.
     gap, effect, _ = _row_with(_gap_rows(), "Secrets are scrubbed from")
-    assert gap == "Secrets are scrubbed from ZAP alerts, crawl pages, sqlmap payloads and URLs, ffuf URLs and redirects, and API map paths and header names only", gap
-    for phrase in ("sqlmap record's `payload` and `url`", "ffuf record's `url` and `redirect_location`", "the full handle `{loot:<kind>:<handle>}`",
+    assert gap == "Secrets are scrubbed from ZAP alerts, crawl pages, what nmap's scripts print, sqlmap payloads and URLs, ffuf URLs and redirects, and API map paths and header names only", gap
+    for phrase in ("each line of what an nmap script printed", "runs over two lines", "sqlmap record's `payload` and `url`", "ffuf record's `url` and `redirect_location`", "the full handle `{loot:<kind>:<handle>}`",
                    "sets `payload_truncated`", "`url_truncated` or `redirect_location_truncated`", "`Cookie` place",
                    # The API mapper's two scrubbed fields and its cut flag.
                    "API map record's `path_template`", "`source.path`", "sets `template_truncated`",
@@ -6152,7 +6170,7 @@ def test_limitations_names_each_field_the_loot_scrub_reads_and_every_one_it_does
         assert phrase in effect, f"the scrub row does not say {phrase!r}"
     assert effect.endswith("The output of every other tool, and every other sqlmap and ffuf field, is not scrubbed"), effect[-200:]
     doc = (ROOT / "src" / "knight" / "loot.py").read_text().split('"""', 2)[1]
-    for phrase in ("sqlmap", "ffuf", "`url_truncated`"):
+    for phrase in ("an nmap script printed", "sqlmap", "ffuf", "`url_truncated`"):
         assert phrase in doc, f"the loot module docstring does not say {phrase!r}"
 
 
@@ -6995,7 +7013,7 @@ def test_limitations_names_the_mcp_call_family_and_says_no_reply_text_is_kept():
     for phrase in ("`mcp_call_v1`", "`mcp_call`", "`mcp_fuzz`", "twenty one", "tests/injection/corpus/mcp_call.yaml"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "mcp_call" in corpus, corpus
+    assert len(corpus) == 57 and "mcp_call" in corpus, corpus
 
 
 # canary_plant_v1 joins the registry with the family canary_plant. The test below failed before its fix:
@@ -7018,7 +7036,7 @@ def test_limitations_names_the_canary_plant_family_and_says_no_marker_or_reply_t
                    "`parse.canary_plant_check`"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "canary_plant" in corpus, corpus
+    assert len(corpus) == 57 and "canary_plant" in corpus, corpus
 
 
 # pyrit_attack_v1 joins the registry with the family pyrit. The test below failed before its fix: the row
@@ -7042,7 +7060,7 @@ def test_limitations_names_the_pyrit_family_and_says_no_turn_text_or_marker_is_k
     ):
         assert phrase in effect, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "pyrit" in corpus, corpus
+    assert len(corpus) == 57 and "pyrit" in corpus, corpus
 
 
 # --- The limits of mcp-call, and the docs say what it runs ----------------------------------
@@ -7433,7 +7451,8 @@ def test_the_change_log_row_and_the_web_page_name_every_profile_that_writes_a_ch
 
     said = {"replay": "`replay.{}`", "zap": "ZAP's {}", "smugglex": "smugglex's {}", "mcp-call": "mcp-call's {}",
             "web-cache-vulnerability-scanner": "the Web Cache Vulnerability Scanner's {}", "canary-plant": "canary-plant's {}",
-            "signin": "the sign-in tool's {}", "playwright": "playwright's {}", "param-finder": "the parameter finder's {}", "invoke-atomic": "invoke-atomic's {}"}
+            "signin": "the sign-in tool's {}", "playwright": "playwright's {}", "param-finder": "the parameter finder's {}", "invoke-atomic": "invoke-atomic's {}", "ffuf": "ffuf's {}",
+            "sqlmap": "sqlmap's {}"}
     named: dict[str, list[str]] = {}
     for tool, name in changelog.KINDS:
         named.setdefault(tool, []).append(name)
@@ -7727,7 +7746,7 @@ def test_decisions_0016_notes_the_pyrit_family() -> None:
     # thirty-six with `api_map`, `swap`, `smugglex`, `wcvs`, `seed` and `upgrade`, forty with the
     # four of the re lane, and fifty with the ten of the other lanes; the dated note keeps the
     # twenty-five it counted.
-    assert len(corpus) == 54 and "pyrit" in corpus, corpus
+    assert len(corpus) == 57 and "pyrit" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8")
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -8571,7 +8590,7 @@ def test_decisions_0016_and_limitations_note_the_atomic_runs_family() -> None:
 
     assert parsers.REGISTRY["invoke_atomic_v1"].family == "atomic_runs"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "atomic_runs" in corpus, corpus
+    assert len(corpus) == 57 and "atomic_runs" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-05:")]
     for phrase in ("`invoke_atomic_v1`", "`atomic_runs`", "tests/injection/corpus/atomic_runs.yaml", "twenty seven",
@@ -8590,7 +8609,7 @@ def test_decisions_0016_and_limitations_note_the_caldera_family_and_the_tool_tha
 
     assert parsers.REGISTRY["caldera_import_v1"].family == "caldera" and "caldera_steps" in run.ROUTED_FIELDS
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "caldera" in corpus, corpus
+    assert len(corpus) == 57 and "caldera" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-13:")]
     for phrase in ("`caldera_import_v1`", "`caldera`", "tests/injection/corpus/caldera.yaml", "thirty seven",
@@ -8620,7 +8639,7 @@ def test_decisions_0016_and_limitations_note_the_nuclei_family_and_the_profiles_
     assert all(profile.load("infra", "nuclei", catalog_profile=name).data["parser"] == "nuclei_jsonl_v1" for name in profile.NUCLEI_SETS)
     assert callable(parse.nuclei_check)
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "nuclei" in corpus, corpus
+    assert len(corpus) == 57 and "nuclei" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-16:")]
     for phrase in ("`nuclei_jsonl_v1`", "`nuclei`", "tests/injection/corpus/nuclei.yaml", "thirty eight",
@@ -8645,7 +8664,7 @@ def test_decisions_0016_and_limitations_note_the_jwt_tool_family() -> None:
 
     assert parsers.REGISTRY["jwt_tool_v1"].family == "jwt_tool"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "jwt_tool" in corpus, corpus
+    assert len(corpus) == 57 and "jwt_tool" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, ") and "`jwt_tool_v1`" in line]
     for phrase in ("`jwt_tool_v1`", "`knight-jwt/1`", "`jwt_tool`", "tests/injection/corpus/jwt_tool.yaml",
@@ -8702,7 +8721,7 @@ def test_the_api_scan_row_says_what_it_leaves_out():
     assert "Swagger 2.0 is not read" in active and "Swagger 2.0 is not read" in effect
     # No credential: the profile has no input that could carry one, and its argument templates name none.
     profile = yaml.safe_load((ROOT / "profiles" / "web" / "zap.api.yaml").read_text())
-    assert set(profile["inputs"]) == {"scheme", "port", "scan_minutes", "definition", "methods", "values"}
+    assert set(profile["inputs"]) == {"scheme", "port", "scan_minutes", "definition", "methods", "values", "policy", "threshold", "strength"}
     assert not any(re.search(r"auth|token|cookie|header|credential", " ".join(argv), re.IGNORECASE)
                    for argv in profile["argv_by_profile"].values())
     assert "sends no credential" in effect
@@ -8716,49 +8735,49 @@ def test_the_api_scan_row_says_what_it_leaves_out():
     assert closed
 
 
-def test_the_pages_say_which_web_calls_wait_in_the_lab_and_what_each_could_change() -> None:
-    """ZAP's two attacking scans and a Playwright browse are refused off the lab. One row says so, with
-    why and until when; one says what the SQL injection rule can do to a table; and the browser's
-    row says a page may write as it opens. Each is held to the code. Failed before: no page said any of it."""
+def test_the_pages_say_the_road_off_the_lab_is_open_and_not_shown_and_what_each_web_call_could_change() -> None:
+    """The road off the lab is open by the maintainer's decision. One row says that it has not been shown on a Mac and what still stays in
+    the lab; one says that Knight sets no limit on what a scan, a replay or a browse may change; one says what the SQL injection rule can
+    do to a table. Each is held to the code. Failed before: the rows said that nothing leaves the lab."""
     from knight import credential, failure, run
 
     rows = _gap_rows()
-    gap, effect, closed = _row_with(rows, "ZAP's attacking scans, a replay that writes and a Playwright browse do not leave the lab")
-    for phrase in ("`zap.active`, `zap.api`, `replay.send`, `replay.race` and `playwright.browse`", "`run.NET_OFF_LAB_WAITS`", "after the gate allowed it", "before its approval is claimed",
-                   "a page may write as it opens", "run in the bundled lab as before", "when the road of the row above opens"):
-        assert phrase in effect, phrase
-    # The road itself ships shut, and the row says why, what opens it and what it costs a longer run.
-    shut, said, opens = _row_with(rows, "No call on knight-net leaves the lab in this version")
-    assert rows.index((gap, effect, closed)) == rows.index((shut, said, opens)) + 1
-    for phrase in ("`run.NET_OFF_LAB_SHOWN`", "`run.NET_OFF_LAB_UNSHOWN`", "ships shut", "as policy", "after the gate allowed it", "No setting, variable or flag opens it",
-                   "on 2026-12-22, on an earlier commit", "the relay, its route code and the guard have changed since", "has never run on a Mac", "no whole `knight run` has gone out by it",
-                   "with the road opened by hand", "no run credential counts it", "`off_lab_refused`", "the run's other calls go on", "a generation stamp Knight cannot read still counts", "an address of the operator's own machine or network"):
+    shut, said, opens = _row_with(rows, "The road off the lab has not been shown on a Mac in this version")
+    for phrase in ("by the maintainer's decision of 2026-12-31", "on 2026-12-22, on an earlier commit", "the relay, its route code and the guard have changed since", "has never run on a Mac",
+                   "no whole `knight run` has gone out by it", "with a stand-in for the relay", "run `knight lab up --net` first and leave it up", "only with its signed approval", "`run.NET_OFF_LAB_OWN`", "an IPv6 target", "a callback scan",
+                   "no `egress_port`", "has no generation", "No run credential counts", "`off_lab_refused`", "the run's other calls go on", "a generation stamp Knight cannot read still counts",
+                   "an address of the operator's own machine or network", "the test password would go in clear", "`run.WORKFLOW_OFF_LAB`"):
         assert phrase in said, phrase
-    assert "shown on a Mac" in opens and run.NET_OFF_LAB_SHOWN is False
-    assert "In this version that road ships shut" in _row_with(rows, "knight-net runs only on a Mac")[1]
-    assert failure.POLICY in failure.COUNTED and "off_lab_refused" in credential.UNCOUNTED
-    assert {f"{tool}.{name}" for tool, name in run.NET_OFF_LAB_WAITING} == {"zap.active", "zap.api", "playwright.browse", "stealth.crawl", "replay.send", "replay.race"}
-    assert "until" not in closed and "the staging mark" in closed
-    # So does a live token check, for a reason of its own.
-    gap, effect, closed = _row_with(rows, "A live token check does not leave the lab")
-    for phrase in ("`jwt_tool.live`", "`run.NET_OFF_LAB_TOKEN_WAITS`", "the operator's own token", "after the gate allowed it", "before the token is spent",
-                   "runs in the bundled lab as before"):
+    assert "shown on a Mac" in opens and not hasattr(run, "NET_OFF_LAB_SHOWN") and "in clear" in run.WORKFLOW_OFF_LAB
+    gap, effect, closed = _row_with(rows, "ZAP's attacking scans, a replay that writes and a Playwright browse have no limit on what they change")
+    assert rows.index((gap, effect, closed)) == rows.index((shut, said, opens)) + 1
+    for phrase in ("`zap.active`, `zap.api`, `replay.send`, `replay.race` and `playwright.browse`", "every row of a weak target's table", "may stop a weak program", "a page may write as it opens",
+                   "a signed approval for each call", "a browse needs none", "a time and a backup before you sign"):
         assert phrase in effect, phrase
-    assert "the maintainer's word" in closed and run.NET_OFF_LAB_TOKEN_WAITING == {("jwt_tool", "live")}
+    assert "On a Mac that road is open, and it has not been shown there" in _row_with(rows, "knight-net runs only on a Mac")[1]
+    assert failure.POLICY in failure.COUNTED and "off_lab_refused" in credential.UNCOUNTED
+    assert "the signature decide" in closed
+    # A live token check takes that road too, and the row says what leaves with it.
+    gap, effect, closed = _row_with(rows, "A live token check sends the operator's token off the lab")
+    for phrase in ("`jwt_tool.live`", "by the maintainer's decision of 2026-12-31", "the operator's own token", "Over `http` the token goes in clear", "At level `ask` each call is signed",
+                   "with no signature of its own"):
+        assert phrase in effect, phrase
+    assert "the signed scope decides" in closed and not hasattr(run, "NET_OFF_LAB_TOKEN_WAITING")
     # The row on what stays in the lab names this one, so it is found by its first cell.
     gap, effect, closed = _row_with([row for row in rows if row[0].startswith("ZAP's SQL injection rule")], "ZAP's SQL injection rule can change rows its request never named")
     for phrase in ("Rule 40018", "`lab-1`", "`OR 1=1`, which fits every row", "`-- `, which has SQL ignore", "a `WHERE` that names one row",
                    "some of those sums name another row", "can change or delete every row of a table", "a target that hides its database errors",
                    "`write` or `destructive`", "a target that writes on a `GET` or in a GraphQL query", "a `;` alone", "its own signed approval", "only on knight-net",
-                   "both scans are refused off it", "A `write` scan does not need that mark", "on an SQLite table of five rows",
+                   "off it both scans go out under a signed approval of their own", "A `write` scan does not need that mark", "on an SQLite table of five rows",
                    "shown on 2026-12-24 by a trial in the built image", "found none of them"):
         assert phrase in effect, phrase
     assert "the maintainer's open choice" in closed
     # Each claim, held to the code: the policy's one rule, the strength nobody sets, the add-on release the source was
     # read at, and the one methods word the gate holds to staging.
     active = (ROOT / "containers/zap-active" / "active.py").read_text(encoding="utf-8")
-    assert '\nPOLICIES = {"lab-1": ("40018",), ' in active
-    assert "Knight sets no strength for the rule" in effect and not re.search(r"attack_?strength", active, re.IGNORECASE)
+    assert '\nPOLICIES = {\n    "lab-1": ("40018",),\n' in active
+    assert "Knight sets no strength for the rule unless the call names one" in effect and '        if strength != "DEFAULT":\n' in active
+    assert yaml.safe_load((ROOT / "profiles" / "web" / "zap.active.yaml").read_text())["inputs"]["strength"]["default"] == "DEFAULT"
     assert "release the image pins, 84" in effect and '"ascanrules-release-84.zap"' in (ROOT / "containers/zap" / "harden.py").read_text(encoding="utf-8")
     gate = (ROOT / "policy" / "gate.rego").read_text(encoding="utf-8")
     assert 'api_staging_ok if input.api_methods != "destructive"\n' in gate
@@ -8768,22 +8787,21 @@ def test_the_pages_say_which_web_calls_wait_in_the_lab_and_what_each_could_chang
     api = page.split("**What runs on knight-net: the `api` profile.**", 1)[1].split("\n### ", 1)[0]
     change = api.split("\nWhat it can change. ", 1)[1].split("\n\n", 1)[0]
     for phrase in ("`OR 1=1`", "its `WHERE` included", "every row of a table", "hides its database errors", "the staging mark on `destructive` alone",
-                   "refused off the lab"):
+                   "Off the lab both ZAP scans that attack can do this"):
         assert phrase in change, phrase
     [bullet] = [line for line in page.splitlines() if line.startswith("- **Active scans change data.**")]
     assert "every row of its table" in bullet and "known-gaps.md" in bullet
     assert "after a `write` or `destructive` scan, either of which can change a whole table, treat the target as needing `restore_from_backup`" in page
     for start in ("**What runs on knight-net: the `active` profile.**", "**What runs today: the `browse` profile.**", "**The send profile.**", "**The race profile.**"):
         [line] = [x for x in page.splitlines() if x.startswith(start)]
-        assert "Off the lab" in line and "is refused in this version" in line, start
+        assert "Off the lab" in line and "goes to a target the signed scope lists" in line, start
     runtime = (ROOT / "docs" / "runtime.md").read_text(encoding="utf-8")
-    assert "ZAP's `active` and `api` scans, the replays that write what they found (`replay.send` and `replay.race`) and a Playwright `browse`, until the limits on what each may change are built (`run.NET_OFF_LAB_WAITS`);" in runtime
-    assert "**In this version the road off the lab ships shut:** `run.NET_OFF_LAB_SHOWN` is false" in runtime
-    assert "jwt_tool's `live`, until the maintainer says that the operator's token may leave the lab (`run.NET_OFF_LAB_TOKEN_WAITS`);" in runtime
+    assert "**The road off the lab is open and has not been shown on a Mac in this version**" in runtime
+    assert "NET_OFF_LAB_TOKEN_WAITS" not in runtime
     safety = (ROOT / "docs" / "SAFETY.md").read_text(encoding="utf-8")
-    assert "Off the bundled lab every call on knight-net is refused in this version, whatever its profile" in safety
-    assert "In this version no call on `knight-net` leaves the lab at all" in page
-    assert "Built and shipped shut" in (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8")
+    assert "Off the bundled lab a call on knight-net goes to a target the signed scope lists, by a road that has not been shown on a Mac in this version" in safety
+    assert "The road off the lab has not been shown on a Mac in this version" in page
+    assert "Open by the maintainer's decision of 2026-12-31" in (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8")
 
 
 def test_the_pages_say_the_sign_in_walk_waits_in_the_lab_walks_no_saml_and_that_no_verdict_judges_its_finding() -> None:
@@ -8793,11 +8811,11 @@ def test_the_pages_say_the_sign_in_walk_waits_in_the_lab_walks_no_saml_and_that_
 
     rows = _gap_rows()
     gap, effect, closed = _row_with(rows, "A sign-in walk does not leave the lab")
-    for phrase in ("`oidcflow.flow`", "`run.NET_OFF_LAB_SIGNIN_WAITS`", "after the gate allowed it", "before any route opens",
-                   "signs in at the issuer and holds the tokens it hands out", "runs in the bundled lab", "marks staging"):
+    for phrase in ("`oidcflow.flow`", "`run.NET_OFF_LAB_SIGNIN_WAITS`", "after the gate allowed it", "before any route opens", "speaks plain http alone",
+                   "would go in clear", "runs in the bundled lab", "marks staging"):
         assert phrase in effect, phrase
-    assert "the maintainer's word" in closed and run.NET_OFF_LAB_SIGNIN_WAITING == {("oidcflow", "flow")}
-    assert rows.index((gap, effect, closed)) == rows.index(_row_with(rows, "A live token check does not leave the lab")) + 1
+    assert "speaks https" in closed and run.NET_OFF_LAB_SIGNIN_WAITING == {("oidcflow", "flow")}
+    assert rows.index((gap, effect, closed)) == rows.index(_row_with(rows, "A live token check sends the operator's token off the lab")) + 1
     gap, effect, closed = _row_with(rows, "The sign-in walk walks no SAML sign-in")
     for phrase in ("Security Assertion Markup Language (SAML)", "submits by its own script", "wants a browser", "decision 0044", "no lab target speaks"):
         assert phrase in effect, phrase
@@ -8812,7 +8830,7 @@ def test_the_pages_say_the_sign_in_walk_waits_in_the_lab_walks_no_saml_and_that_
     gap, effect, closed = _row_with(rows, "A recorded cluster file is one moment")
     assert '"left out"' in effect and parse.KUBE_LEFT_OUT == "left out"
     runtime = (ROOT / "docs" / "runtime.md").read_text(encoding="utf-8")
-    assert "oidcflow's `flow`, until the maintainer says that a client's issuer may be signed in at through the net relay (`run.NET_OFF_LAB_SIGNIN_WAITS`);" in runtime
+    assert "oidcflow's `flow`, until it speaks https (`run.NET_OFF_LAB_SIGNIN_WAITS`);" in runtime
     # Its parser joins the injection suite with a family of its own, and decision 0016 says so in a dated note.
     _, effect, _ = _row_with(rows, "The injection suite covers the channels its families reach")
     assert "`oidcflow_v1` for the one line the sign-in walk prints (`oidcflow`)" in effect
@@ -9456,9 +9474,9 @@ def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relays_ima
     from knight import run
 
     effect, closed = _api_map_row("The browser API mapper refuses every call until the relay's image is installed")
-    # The tool is current and its browser profile is proposed (proposed_profiles), so the gate refuses it. The run
-    # loop's own holds, below, stand before and past the gate.
-    assert "`proposed`" not in effect and "the catalog lists the profile under `proposed_profiles`, so the gate refuses it" in effect.lower()
+    # The gate allows the profile, so the page says no more that it is held back. The run loop's own holds, below, stand
+    # before and past the gate.
+    assert "proposed" not in effect and "The gate allows the profile on knight-net, under a scope whose techniques hold `web/scan`." in effect
     for phrase in ("`api-map/browser`", "before the gate", "nothing of the call is started", "`sandbox/proxy/relay.py` with no mode word, since read-only is its default",
                    # 17B's relay wiring, W3a: the refusals before the page list, in their order; W3b: past them, the relay.
                    "an https map (`run.RELAY_HTTPS`)", "`run.RELAY_KNIGHT_NET_UNMEASURED`",
@@ -9468,13 +9486,10 @@ def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relays_ima
                    # The Mac's hold before the gate is lifted; a daemon of no measured shape holds it.
                    "past the gate a daemon of no listed shape holds it, held on its own word and not known by its name",
                    # The listed shapes, an older guard read and not measured, and the one guest.
-                   # Off a Mac the plain shape on any daemon, on a Mac the measured shape alone, and
-                   # no signed-in workflow map there.
+                   # Off a Mac the plain shape on any daemon, on a Mac the measured shape alone.
                    "Off a Mac, a daemon that says rootful with no user namespace remap runs it.",
                    "On a Mac, only knight-net's rootless daemon with no remap under a guard folder listed in `run.RELAY_LISTED_GUARDS` runs it",
-                   "a signed-in workflow map stays held there until it has been shown (`run.RELAY_WORKFLOW_UNSHOWN`).",
-                   # The disguised crawl stays held on a Mac until it has been shown there.
-                   "So does a disguised crawl (`stealth.crawl`), which runs behind the relay too and has never run on a Mac's knight-net (`run.RELAY_CRAWL_UNSHOWN`).",
+                   "A signed-in workflow map and a disguised crawl (`stealth.crawl`) run behind the relay too, under the same rule, and neither has ever run on a Mac's knight-net.",
                    # The lift rides with the Mac still held; this tree's guard folder is on no list.
                    "An older guard folder, 6e16f22d9fd2a96d, was read as unchanged from the measured one (4e7442a11c78149c), not measured itself",
                    "This tree's guard folder, 4a7fb433bc7efdd4, is on no list, so on a Mac every browser map is still refused until N1 has run there under it",
@@ -9504,7 +9519,7 @@ def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relays_ima
     # The hold's words name what it is measured on, for a Mac's rootless daemon and a remapping one alike.
     assert ("off a Mac, a daemon that says rootful with no user namespace remap; on a Mac, knight-net's rootless daemon with no "
             "remap under a guard folder") in run.RELAY_KNIGHT_NET_UNMEASURED
-    assert "on any host" not in run.RELAY_KNIGHT_NET_UNMEASURED and "not yet shown on a Mac's knight-net" in run.RELAY_WORKFLOW_UNSHOWN
+    assert "on any host" not in run.RELAY_KNIGHT_NET_UNMEASURED
     # The words end at the list and its record file; each folder's state is the record's.
     assert "listed in run.RELAY_LISTED_GUARDS (docs/relay-guards.md); nothing of this call was started" in run.RELAY_KNIGHT_NET_UNMEASURED
     assert "read as unchanged" not in run.RELAY_KNIGHT_NET_UNMEASURED
@@ -9581,7 +9596,6 @@ def test_web_md_says_what_the_browser_half_reads_never_sends_its_class_and_its_l
                    "the list is built before the gate", "`run.RELAY_NAME_REFUSED`",
                    "past the gate a daemon of no listed shape holds the call, on its own word and not known by its name",
                    "On a Mac, only knight-net's rootless daemon with no remap under a guard folder listed in `run.RELAY_LISTED_GUARDS` runs it",
-                   "a signed-in workflow map stays held there until it has been shown (`run.RELAY_WORKFLOW_UNSHOWN`).",
                    "This tree's guard folder is on no list, so on a Mac every browser map is still refused until N1 has run there under it",
                    "its default since W1b, the launch naming no mode",
                    # No call holds a page list until a host has
@@ -9827,7 +9841,7 @@ def test_limitations_says_why_no_scan_sees_the_disguised_crawls_old_chromium() -
     """The first read of the stealth image's run sheet, M3: the image keeps an old Chromium on purpose, copied in
     as files, which Grype does not read, so a clean scan says nothing of it. The row names the build and the Playwright release
     containers/stealth/Dockerfile takes it from. Failed before the row said so; a stage that moves makes it fail again."""
-    gap, effect, closed = _row_with(_gap_rows(), "The disguised crawl does not leave the lab, since its browser is old")
+    gap, effect, closed = _row_with(_gap_rows(), "The disguised crawl drives an old browser")
     built = (ROOT / "containers/stealth" / "Dockerfile").read_text(encoding="utf-8")
     [(release, build)] = re.findall(r"(?m)^FROM mcr\.microsoft\.com/playwright/python:v([0-9.]+)-noble@sha256:[0-9a-f]{64} AS chromium-([0-9]+)$", built)
     for named in (f"copies build {build} in from Playwright {release}'s image as files", f"(revision {build})", "may still hold one there", "Chromium's own sandbox", "read-only relay",
@@ -10254,7 +10268,7 @@ def test_decisions_0016_and_limitations_note_the_section_names_family() -> None:
 
     assert parsers.REGISTRY["re_identify_v1"].family == "section_names"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and {"section_names", "pe_resources"} <= set(corpus), corpus
+    assert len(corpus) == 57 and {"section_names", "pe_resources"} <= set(corpus), corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     # The 3.3 note shares the date, so the 2.5 note is found by its pull request.
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-22: milestone M7 adds the parser `re_identify_v1`")]
@@ -10403,7 +10417,7 @@ def test_decisions_0016_and_limitations_note_the_ghidra_family() -> None:
 
     assert parsers.REGISTRY["ghidra_json_v1"].family == "ghidra"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "ghidra" in corpus, corpus
+    assert len(corpus) == 57 and "ghidra" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-22: milestone M7 adds `ghidra_json_v1`")]
     for phrase in ("`ghidra_json_v1`", "`ghidra`", "tests/injection/corpus/ghidra.yaml", "thirty nine",
@@ -10422,7 +10436,7 @@ def test_decisions_0016_and_limitations_note_the_rea_family() -> None:
 
     assert parsers.REGISTRY["rea_evidence_v1"].family == "rea"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 54 and "rea" in corpus, corpus
+    assert len(corpus) == 57 and "rea" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-23: milestone M7 adds `rea_evidence_v1`")]
     for phrase in ("`rea_evidence_v1`", "`rea`", "tests/injection/corpus/rea.yaml", "number forty", "`families.rea_records`",

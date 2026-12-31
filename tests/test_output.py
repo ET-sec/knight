@@ -43,6 +43,7 @@ def test_hostile_target_names_print_inert(tmp_path, monkeypatch, capsys):
         "target": hostile, "address": "10.0.0.1", "port": 80, "protocol": "tcp", "state": "open",
         "service": "http", "product": "nginx‮", "version": None, "basis": {"service": "derived"},
     }])
+    monkeypatch.setattr(run, "script_results", lambda engagement, run_id: [])  # the command's other read, of nmap's scripts
     assert cli.main(["assets", "lab-001", "r1"]) == 0
     out = capsys.readouterr().out
     assert "\x1b" not in out and "\x07" not in out and "‮" not in out

@@ -221,6 +221,18 @@ def test_nmap_is_owed_until_it_swept_the_address_naabu_swept():
     assert asked().nmap_owed(both, [*both, (NMAP, four)]) is True
 
 
+def test_nmap_is_not_owed_for_a_sweep_whose_own_count_tells_closed_from_silent():
+    # Failed before: a sweep that said how many ports refused still sent the tester to nmap to learn it.
+    naabu = {**NMAP, "tool": "naabu"}
+    for left in (0, 40, 100):
+        told = body(address="192.0.2.5", assets=[], requests={"asked": 100, "unanswered": left})
+        assert asked().nmap_owed([(naabu, told)], [(naabu, told)]) is False
+    # One with no count, or with one nobody can read, still is, and so is the pair of them.
+    old, broken = body(address="192.0.2.5", assets=[]), body(address="192.0.2.5", assets=[], requests=None)
+    assert asked().nmap_owed([(naabu, old)], [(naabu, old)]) is True and asked().nmap_owed([(naabu, broken)], [(naabu, broken)]) is True
+    assert asked().nmap_owed([(naabu, told), (naabu, old)], [(naabu, told), (naabu, old)]) is True
+
+
 def test_every_table_names_only_what_the_catalog_and_the_profiles_hold():
     # A tool or a profile that is renamed falls out of its table and reads as not known, so the table must follow it.
     from knight import profile, tools
@@ -327,6 +339,19 @@ def test_the_cache_scanners_refusals_are_read_from_its_checks():
     assert asked().state(wcvs, body(web_checks=[one])) == "partial" and asked().state(wcvs, body(web_checks=[{**row, "proxy_upstream_failed": 0}])) == "whole"
     assert asked().held(body(web_checks=[refused, row])) == (True, None)
     assert asked().held(body(web_checks=[{**refused, "proxy_target_refused": {"403": 39}}])) == (True, None)
+
+
+def test_a_web_scan_the_clock_stopped_is_never_whole_and_gives_its_proxys_counts():
+    wcvs = {"lane": "web", "tool": "web-cache-vulnerability-scanner", "profile": "scan"}
+    note = {"began": ["deception"], "confirmed": {"deception": 0}, "proxy_forwarded": 40, "proxy_upstream_failed": 0, "proxy_refused": {"host": 3, "path": 0}}
+    stopped = body(web_checks=[], scan_run=note)
+    assert asked().held(stopped) == (True, {"asked": 40, "unanswered": 0}) and asked().state(wcvs, stopped) == "partial"
+    assert asked().held_back(stopped) == {"host": 3} and asked().answered(wcvs, stopped)
+    # The stop alone keeps it from whole: one whose every request went out and was answered is short all the same.
+    assert asked().state(wcvs, body(web_checks=[], scan_run={**note, "proxy_refused": {"host": 0, "path": 0}})) == "partial"
+    # A scan with neither a record nor the note says nothing of its count.
+    assert asked().held(body(web_checks=[])) == (False, None)
+    assert asked().scan_cut(stopped) and not asked().scan_cut(body(web_checks=[]))
 
 
 def test_a_call_answered_with_one_reply_never_reads_as_whole():

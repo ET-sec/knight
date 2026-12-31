@@ -81,6 +81,11 @@ def _checker(tmp_path, monkeypatch, dirs):
     (tmp_path / "containers/stealth").mkdir(parents=True)
     shutil.copy(REPO / "containers/stealth" / "Dockerfile", tmp_path / "containers/stealth" / "Dockerfile")
     (tmp_path / "containers/param-finder").mkdir(parents=True)
+    (tmp_path / "containers/subfinder").mkdir(parents=True)
+    (tmp_path / "containers/ffuf").mkdir(parents=True)
+    (tmp_path / "containers/grpcurl").mkdir(parents=True)
+    (tmp_path / "containers/graphql-cop").mkdir(parents=True)
+    (tmp_path / "containers/sqlmap").mkdir(parents=True)
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, ".")
     spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")
@@ -154,6 +159,15 @@ def test_a_wrapper_is_an_existing_folder_around_a_third_party_tool(check):
     assert any("wrapper" in e for e in check(lambda t: t["scrapling"].update(wrapper="nope/")))
     (check.root / "w").mkdir()
     assert any("wrapper" in e for e in check(lambda t: t["mcp-fuzz"].update(wrapper="w/")))
+
+
+def test_image_of_names_a_tool_that_has_a_folder_of_its_own(check):
+    # nmap-scripts runs in the image containers/nmap/ builds. Failed before the key: check_repo.py read none.
+    for bad in ("nowhere", "nmap-scripts", "agent-probe", None, ["nmap"], ""):
+        assert any("nmap-scripts image_of" in e for e in check(lambda t, bad=bad: t["nmap-scripts"].update(image_of=bad))), bad
+    assert any("nmap-scripts image_of" in e for e in check(lambda t: t["nmap-scripts"].update(wrapper="nmap/")))
+    # Its profiles build that tool's folder and no other.
+    assert any("nmap/, which is not nmap-scripts's" in e for e in check(lambda t: t["nmap-scripts"].update(image_of="naabu")))
 
 
 def test_each_runnable_profile_needs_its_file(check):
@@ -1462,11 +1476,11 @@ def test_github_orgs_row_is_current_in_house_with_its_code_folder_and_its_two_pr
         assert words in check()
 
 
-# Wave 1 of the eight tool parsers: sqlmap and ffuf enter the catalog as proposed, in lane web. Each row is the id, the
-# license as each upstream LICENSE file states it, read on 2026-11-17, and the upstream repository.
+# Wave 1 of the eight tool parsers: sqlmap and ffuf, in lane web. Each row is the id, the status (sqlmap has no profile
+# file yet, so the gate refuses it), the license as each upstream LICENSE file states it, read on 2026-11-17, and the upstream repository.
 WEB_WAVE1 = (
-    ("sqlmap", "GPL-2.0-or-later", "/sqlmapproject/sqlmap"),
-    ("ffuf", "MIT", "/ffuf/ffuf"),
+    ("sqlmap", "current", "GPL-2.0-or-later", "/sqlmapproject/sqlmap"),
+    ("ffuf", "current", "MIT", "/ffuf/ffuf"),
 )
 WEB_WAVE1_IDS = tuple(row[0] for row in WEB_WAVE1)
 # sqlmap's detection runs, one per test depth (sqlmap's --risk 1 to 3). Every one sends injection payloads, and risk 3
@@ -1550,23 +1564,27 @@ def _row(name):
     return yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"][name]
 
 
-@pytest.mark.parametrize(("name", "license_id", "path"), WEB_WAVE1, ids=WEB_WAVE1_IDS)
-def test_sqlmap_and_ffuf_are_catalogued_as_proposed_third_party_tools_in_lane_web(check, name, license_id, path):
+@pytest.mark.parametrize(("name", "status", "license_id", "path"), WEB_WAVE1, ids=WEB_WAVE1_IDS)
+def test_sqlmap_and_ffuf_are_catalogued_as_third_party_tools_in_lane_web(check, name, status, license_id, path):
     assert check() == []
     t = _row(name)
-    assert set(t) - {"license_terms", "profile_never_auto", "planned_profiles"} == WEB_WAVE1_KEYS
+    assert set(t) - {"license_terms", "profile_never_auto", "planned_profiles", "wrapper", "single_port"} == WEB_WAVE1_KEYS
     assert t["lanes"] == ["web"]
     assert t["class"] == "exploit"
-    assert t["status"] == "proposed"
+    assert t["status"] == status
     assert t["origin"] == "third_party"
     assert t["license"] == license_id
     upstream = urlsplit(t["upstream"])
     assert (upstream.scheme, upstream.netloc, upstream.path) == ("https", "github.com", path)
-    assert "the gate refuses it because its status is proposed" in t["notes"]
+    # The notes say the gate refuses the tool while that is so, and no longer than that.
+    assert ("the gate refuses it because its status is proposed" in t["notes"]) is (status == "proposed")
+    if name == "ffuf":
+        assert "proposed" not in t["notes"] and "has not been built" not in t["notes"]
     # No version, tag or digest in the notes, which would read as a pin.
     assert isinstance(t["notes"], str) and not re.search(r"\d\.\d|\bv\d|sha256", t["notes"])
-    # No profile file exists for either tool yet, in any lane.
-    assert not list((REPO / "profiles").glob(f"*/{name}.*yaml"))
+    # sqlmap has a file for its three detection depths and for no planned profile; ffuf has one for each of its two profiles.
+    files = {"sqlmap": [f"web/sqlmap.{depth}.yaml" for depth in SQLMAP_DETECT], "ffuf": ["web/ffuf.dir.yaml", "web/ffuf.params.yaml"]}
+    assert sorted(f.relative_to(REPO / "profiles").as_posix() for f in (REPO / "profiles").glob(f"*/{name}.*yaml")) == files[name]
 
 
 def test_every_sqlmap_profile_sends_payloads_so_each_is_exploit_with_data_change():
@@ -1579,6 +1597,10 @@ def test_every_sqlmap_profile_sends_payloads_so_each_is_exploit_with_data_change
     # sqlmap's own license reads a program that runs sqlmap and parses its results as a derived work.
     assert t["license_terms"] == "https://github.com/sqlmapproject/sqlmap/blob/master/LICENSE"
     assert "derived work" in t["notes"] and "counsel to confirm" in t["notes"]
+    # So no profile hands its output to a parser that reads it.
+    for depth in SQLMAP_DETECT:
+        data = yaml.safe_load((REPO / "profiles" / "web" / f"sqlmap.{depth}.yaml").read_text())
+        assert data["parser"] == "kept_output_v1" and data["forbidden_flags"] == list(SQLMAP_REFUSED_FLAGS), depth
 
 
 def test_every_sqlmap_mode_flag_is_classed_under_one_planned_profile_in_the_catalog_and_on_the_web_page():
@@ -1608,22 +1630,24 @@ def test_the_sqlmap_flags_no_profile_may_set_and_those_held_to_the_origin_are_na
         assert re.findall(r"`(--?[\w-]+)`", line[0]) == list(group), lead
 
 
-def test_ffuf_has_one_profile_dir_classed_exploit():
+def test_ffufs_two_profiles_are_exploit_with_data_change_on_one_port():
+    # A guessed page can delete or change something when it is asked for, so neither profile runs without a signed
+    # approval of its own (policy/gate.rego d9_signed_only).
     t = _row("ffuf")
-    assert t["profiles"] == {"dir": "exploit"}
-    assert "profile_never_auto" not in t and "planned_profiles" not in t
+    assert t["profiles"] == {"dir": "exploit", "params": "exploit"}
+    assert t["profile_never_auto"] == {"dir": ["data_change"], "params": ["data_change"]}
+    assert t["single_port"] == ["dir", "params"]
+    assert "planned_profiles" not in t
 
 
-@pytest.mark.parametrize("name", WEB_WAVE1_IDS)
-def test_sqlmap_or_ffuf_set_to_current_fails_the_checker_for_want_of_a_profile_file(check, name):
-    errors = check(lambda t: t[name].update(status="current"))
-    expected = [check.mod._no_profile(name, "web")]
-    if name == "ffuf":
-        # ffuf's one profile, dir, is exploit class in lane web with no data_change or credential_use, so once ffuf is
-        # current WEB_EXPLOIT_UNSIGNED, a rule beside check_seccomp, also refuses it, since it would run
-        # unsigned at the autonomous level. sqlmap's every profile lists data_change, so only the missing file is read.
-        expected.append(check.mod._web_exploit_unsigned("ffuf", "dir"))
-    assert sorted(errors) == sorted(expected)
+@pytest.mark.parametrize("profile", ["dir", "params"])
+def test_a_current_ffuf_whose_profile_loses_data_change_is_refused(check, profile):
+    # Both files exist, so the effect is what the checker reads: without it the profile would run unsigned at the
+    # autonomous level.
+    def edit(tools):
+        assert tools["ffuf"]["status"] == "current"
+        del tools["ffuf"]["profile_never_auto"][profile]
+    assert check(edit) == [check.mod._web_exploit_unsigned("ffuf", profile)]
 
 
 # mcp-fuzz is current and in house, built from its code folder, and each of its profile files agrees
@@ -2060,25 +2084,28 @@ def test_the_disguised_mark_alone_holds_the_crawl_to_its_own_signature_and_witho
     assert check(beside) == [check.mod._web_exploit_unsigned("stealth", "plain")]
 
 
-def _bare_ffuf(**keys):
-    """An edit that takes ffuf's profiles map away, so it is a proposed web exploit tool with no profiles and no profile
-    file, then sets `keys` on it."""
+def _bare_sqlmap(**keys):
+    """An edit that takes sqlmap's profiles map and the two keys that name its profiles away, so it is a proposed web
+    exploit tool with no profiles and no profile file, then sets `keys` on it."""
     def edit(tools):
-        tools["ffuf"].pop("profiles")
-        tools["ffuf"].update(keys)
+        for key in ("profiles", "profile_never_auto", "planned_profiles"):
+            tools["sqlmap"].pop(key)
+        tools["sqlmap"].update(keys)
     return edit
 
 
 def test_a_web_exploit_tool_with_no_profiles_is_refused_once_it_can_run(check):
     # The gate classes a tool with no profiles map by the tool's own class (policy/gate.rego catalog_class), so a
     # proposed web exploit tool set to current is held to the same rule; the profile file it lacks is refused apart.
-    # No web exploit tool is proposed with no profiles map, so ffuf stands in with its map
-    # taken away; it has no profile file.
-    errors = check(_bare_ffuf(status="current"))
-    refused = [e for e in errors if e.startswith("catalog: ffuf is exploit class in lane web")]
+    # No web exploit tool is proposed with no profiles map, so sqlmap stands in with its map taken away. It has profile files,
+    # so burp, which has none, shows that refusal.
+    errors = check(_bare_sqlmap(status="current"))
+    refused = [e for e in errors if e.startswith("catalog: sqlmap is exploit class in lane web")]
     assert len(refused) == 1
-    assert refused == [check.mod._web_exploit_unsigned("ffuf", "")]
-    assert check(_bare_ffuf(status="current", never_auto=["data_change"])) == [check.mod._no_profile("ffuf", "web")]
+    assert refused == [check.mod._web_exploit_unsigned("sqlmap", "")]
+    held = check(_bare_sqlmap(status="current", never_auto=["data_change"]))
+    assert held and not [e for e in held if e.startswith("catalog: sqlmap is exploit class in lane web")], held
+    assert check.mod._no_profile("burp", "web") in check(lambda tools: tools["burp"].update(status="current"))
 
 
 def test_a_web_exploit_profile_named_with_a_reason_passes(check, monkeypatch):

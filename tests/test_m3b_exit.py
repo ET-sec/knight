@@ -52,7 +52,7 @@ pytestmark = pytest.mark.skipif(
 )
 TARGET = "juice-shop.lab.test"
 PORT = 3000
-# The scope's rate, which the active profile hands ZAP capped at 10 a second.
+# The scope's rate, which the active profile hands ZAP.
 LIMITS = {"requests_per_second_per_target": 10}
 # On macOS, the tools folder bring-up step 1's `knight tools install` wrote while Docker Desktop was up.
 NET_TOOLS = "KNIGHT_NET_TOOLS"
@@ -266,10 +266,12 @@ def flushed(pcap: Path, address: str, lanes: daemons.Daemon) -> list[witness.Pac
         time.sleep(0.2)
 
 
-def witnessed(eng: str, run_id: str, start_ns: int, port: int, lanes: daemons.Daemon | None) -> None:
+def witnessed(eng: str, run_id: str, start_ns: int, port: int, lanes: daemons.Daemon | None, window: list[witness.Packet] | None = None) -> None:
     """With a capture, every packet Knight's side sent from `start_ns` on went to the address the chain says the gate
     approved for the calls of `run_id`, on `port`. Without one, off CI, nothing is checked. On macOS a capture is
-    refused: its sentinel runs nmap on the lanes daemon, Docker Desktop, which the macOS mode never asks anything."""
+    refused: its sentinel runs nmap on the lanes daemon, Docker Desktop, which the macOS mode never asks anything. A test that
+    has read the capture already hands its packets on as `window`: a second reading would show the first one's sentinel as a
+    connection of no call."""
     pcap = witness.capture_path(os.environ)
     if pcap is not None and sys.platform == "darwin":
         pytest.fail("the capture witness reads the CI runner's lab network; on macOS unset KNIGHT_WITNESS_PCAP", pytrace=False)
@@ -281,7 +283,8 @@ def witnessed(eng: str, run_id: str, start_ns: int, port: int, lanes: daemons.Da
     assert calls and all(c.address and c.end_ns is not None for c in calls), f"the chain holds no closed call of {run_id} with an address: {calls}"
     (address,) = {c.address for c in calls}
     assert lanes is not None, "a capture is read on the CI runner, where the knight_net fixture resolved the lanes daemon"
-    window = [p for p in flushed(pcap, address, lanes) if p.ns >= start_ns]
+    if window is None:
+        window = [p for p in flushed(pcap, address, lanes) if p.ns >= start_ns]
     hosts, routers = lab_hosts(lanes), gateways(lanes)
     assert address in hosts, f"the chain's approved address {address} is not a lab host by docker inspect: {sorted(hosts)}"
     assert witness.judge(window, witness.calls_from_chain(entries), hosts, routers) == []

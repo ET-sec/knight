@@ -160,6 +160,10 @@ SINGLE_PORT = {
     ("confirm", "bearer"),
     # The static API map profile, reaching the one port of the origin its scripts are on.
     ("api-map", "static"),
+    # ffuf's two profiles, each reaching the one port of the site it guesses on.
+    ("ffuf", "dir"), ("ffuf", "params"),
+    # graphql-cop's checks of one endpoint and sqlmap's three depths on one page, each reaching the one port of its site.
+    ("graphql-cop", "checks"), ("sqlmap", "detect-risk1"), ("sqlmap", "detect-risk2"), ("sqlmap", "detect-risk3"),
     # The two-account read and the seeded read, reaching the same one port.
     ("signin", "swap"),
     ("signin", "swaplist"),
@@ -195,6 +199,8 @@ SINGLE_PORT = {
     ("stealth", "crawl"),
     # The sign-in walk, reaching the one port of its issuer.
     ("oidcflow", "flow"),
+    # The gRPC listing, reaching the one port of the server it asks.
+    ("grpcurl", "list"),
 }
 # The lane/class pairs the catalog's tools reach, the list a letter scope signs when the client's rules of engagement
 # allow every technique. A letter scope needs a list; the cases that are not about it carry this one.

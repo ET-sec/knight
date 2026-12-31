@@ -357,3 +357,82 @@ low = "1"
 "infra/nuclei/http" = 5
 "infra/nuclei/https" = 5
 "infra/nuclei/tcp" = 5
+
+# Rule set all-1 (rules/all_1.py, `knight plan --rules all-1`): one set for
+# the whole engagement, every older set's rules and the tools none of them
+# names. Its values are web-1's, it holds every cost of the tables above, and
+# it adds the costs of its own rows. A profile added to its rows needs a cost
+# here for each of its modes.
+[rules."all-1".planner]
+exploration_weight = "0.5"
+unreached_hops = 2
+recon_likelihood = "1.0"
+recon_confidence = "1.0"
+
+[rules."all-1".planner.tiers]
+crown_jewel = "3"
+standard = "2"
+low = "1"
+
+[rules."all-1".planner.cost]
+"scout/nmap/top100" = 1
+"scout/nmap/top1000" = 5
+"scout/naabu/top100" = 1
+"scout/naabu/top1000" = 3
+"scout/nmap/listed" = 2
+"scout/agent-probe/http" = 2
+"scout/agent-probe/https" = 2
+"web/scrapling/http" = 4
+"web/scrapling/https" = 4
+"web/signin/http" = 2
+"web/signin/https" = 2
+"web/playwright/http" = 6
+"ai/garak/promptinject" = 5
+"ai/garak/latentinjection" = 6
+"ai/garak/web_injection" = 6
+"ai/garak/encoding" = 6
+"ai/canary-plant/plant" = 1
+"ai/canary-plant/remove" = 1
+"ai/pyrit/red_teaming" = 8
+"ai/pyrit/crescendo" = 8
+"ai/pyrit/pair" = 8
+"ai/pyrit/suggest" = 8
+"mcp/mcp-scan/inspect" = 3
+# nuclei's detect set on one web port: a fixed handful of GET requests, a few
+# more than a fingerprint probe.
+"infra/nuclei/http" = 3
+"infra/nuclei/https" = 3
+# The static API map reads the scripts a crawl listed, at most 64 GET requests.
+"web/api-map/http" = 3
+"web/api-map/https" = 3
+# ZAP's baseline starts a scanner and spiders the origin for minutes, so it
+# comes after every other look at the same target and before a PyRIT run.
+"web/zap/http" = 7
+"web/zap/https" = 7
+# The mcp-fuzz checks that need no token, by how many requests each sends.
+"mcp/mcp-fuzz/origin" = 1
+"mcp/mcp-fuzz/authorization" = 1
+"mcp/mcp-fuzz/definitions" = 2
+"mcp/mcp-fuzz/protocol" = 2
+# Attacks at a staging target, each a job that waits for a signature: smugglex's
+# few hundred requests, the cache scanner's techniques one by one, and one page
+# asked about 6,453 parameter names.
+"web/smugglex/http" = 6
+"web/smugglex/https" = 6
+"web/web-cache-vulnerability-scanner/http" = 7
+"web/web-cache-vulnerability-scanner/https" = 7
+"web/param-finder/http" = 7
+# nmap's scripts that only look, one set at a time, each up to an hour. The set
+# plans none while a quicker job is left (rules/all_1.py WAITS).
+"scout/nmap-scripts/databases" = 10
+"scout/nmap-scripts/files_and_shares" = 10
+"scout/nmap-scripts/finished_scan" = 10
+"scout/nmap-scripts/mail_and_chat" = 10
+"scout/nmap-scripts/monitoring_and_middleware" = 10
+"scout/nmap-scripts/names" = 10
+"scout/nmap-scripts/remote_access" = 10
+"scout/nmap-scripts/tls" = 10
+"scout/nmap-scripts/web" = 12
+# Every TCP port of one target: 65,535 of them, and up to three tries of each
+# that does not answer, at the scope's rate. The last job of all.
+"scout/naabu/all" = 65

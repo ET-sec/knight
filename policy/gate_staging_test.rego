@@ -627,3 +627,26 @@ test_the_cache_scanner_is_refused_off_knight_net_and_without_its_one_port if {
 	not A(object.union(wcvs_signed, {"daemon": "lanes"}), staged, data.catalog.tools)
 	not A(object.remove(wcvs_signed, ["egress_port"]), staged, data.catalog.tools)
 }
+
+# nmap's scripts that only look: scan class in every profile, so no signature is asked, and the ones for plant
+# controllers and medical image servers run against a staging target alone. Each failed before the catalog had the tool.
+nmap_look(profile) := {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap-scripts", "profile": profile, "target": "juice-shop"}
+
+test_nmaps_look_scripts_run_unsigned_as_scans_at_a_target_not_marked_staging if {
+	every profile in ["look", "chosen"] {
+		A(nmap_look(profile), recorded_scope, data.catalog.tools)
+		not S(nmap_look(profile), recorded_scope, data.catalog.tools)
+	}
+}
+
+test_nmaps_fragile_scripts_run_at_a_staging_target_alone if {
+	A(nmap_look("fragile"), staged, data.catalog.tools)
+	not A(nmap_look("fragile"), recorded_scope, data.catalog.tools)
+	D(nmap_look("fragile"), recorded_scope, data.catalog.tools) == {real_msg("nmap-scripts")}
+}
+
+test_nmap_scripts_run_under_no_other_profile_and_in_no_other_lane if {
+	not A(object.remove(nmap_look("look"), ["profile"]), staged, data.catalog.tools)
+	not A(nmap_look("signed"), staged, data.catalog.tools)
+	not A(object.union(nmap_look("look"), {"lane": "web"}), staged, data.catalog.tools)
+}

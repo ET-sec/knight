@@ -1,0 +1,243 @@
+{"knight_proxy":{"url":"https://edge.lab.test:8443/","forwarded":9465,"upstream_failed":0,"refused":{"connect":1,"line_break":10,"head_size":0,"incomplete":0,"request_line":0,"method":0,"path":0,"header":75,"host":50,"transfer_encoding":0,"content_length":0,"buster":0,"pipelined":0}},
+    "name": "Web_Cache_Vulnerability_Scanner",
+    "version": "2.0.0",
+    "foundVulnerabilities": true,
+    "hasError": false,
+    "errorMessages": null,
+    "date": "2026-12-30_00-55-04",
+    "duration": "7m9.398614192s",
+    "command": "/opt/real/wcvs -u http://edge.lab.test:8443/ -cb knightcb -ot deception,cookies,css,forwarding,dos,headers,parameters,fatget,cloaking,pollution,encoding -r 0 -rr 5000 -t 1 -to 5 -gr -gp /tmp/out/ -nc -ns -up -purl http://127.0.0.1:56273",
+    "config": {
+        "Threads": 1,
+        "ReqRate": 5000,
+        "Verbosity": 1,
+        "DoPost": false,
+        "ContentType": "application/x-www-form-urlencoded",
+        "QuerySeparator": "&",
+        "CacheBuster": "knightcb",
+        "TimeOut": 5,
+        "DeclineCookies": false,
+        "Force": false,
+        "UseHTTP": false,
+        "ReasonTypes": "body,header,status,length",
+        "CLDiff": 5000,
+        "HMDiff": 30,
+        "SkipTimebased": false,
+        "SkipWordlistCachebuster": false,
+        "CacheHeader": "",
+        "DisableColor": true,
+        "DisableStatusLine": true,
+        "IgnoreStatus": null,
+        "Recursivity": 0,
+        "RecInclude": "",
+        "RecExclude": null,
+        "RecDomains": [
+            "",
+            "edge.lab.test"
+        ],
+        "RecLimit": 0,
+        "Urls": [
+            "http://edge.lab.test:8443/"
+        ],
+        "Cookies": [
+            ""
+        ],
+        "Headers": [
+            ""
+        ],
+        "Parameters": [
+            ""
+        ],
+        "Body": "",
+        "OnlyTest": "deception,cookies,css,forwarding,dos,headers,parameters,fatget,cloaking,pollution,encoding",
+        "SkipTest": "",
+        "GeneratePath": "/tmp/out/",
+        "GenerateReport": true,
+        "EscapeJSON": false,
+        "GenerateCompleted": false,
+        "GenerateLog": false,
+        "UseProxy": true,
+        "ProxyURL": "http://127.0.0.1:56273",
+        "HeaderWordlist": "",
+        "ParameterWordlist": "",
+        "Intitialized": true
+    },
+    "websites": [
+        {
+            "url": "http://edge.lab.test:8443/",
+            "isVulnerable": true,
+            "hasError": false,
+            "cacheIndicator": "X-Cache",
+            "cacheBusterFound": true,
+            "cacheBuster": "knightcb",
+            "errorMessages": null,
+            "results": [
+                {
+                    "technique": "Cookies",
+                    "hasError": true,
+                    "errorMessages": [
+                        "There were no cookies to test!"
+                    ],
+                    "isVulnerable": false,
+                    "checks": null
+                },
+                {
+                    "technique": "CSS poisoning",
+                    "hasError": true,
+                    "errorMessages": [
+                        "1st request of http://edge.lab.test/static/site.css: client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n"
+                    ],
+                    "isVulnerable": false,
+                    "checks": null
+                },
+                {
+                    "technique": "Forward/Host Headers",
+                    "hasError": true,
+                    "errorMessages": [
+                        "1st request of Host: client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of Host: client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of Host: client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of Host: client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of Host: client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of Host: client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of Host: client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of hOsT: client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of hOsT: client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n"
+                    ],
+                    "isVulnerable": true,
+                    "checks": [
+                        {
+                            "identifier": "X-Forwarded-Host and X-Forwarded-Scheme",
+                            "reason": "Reflection Body: Response Body contained poison value p736148717977 1 times",
+                            "reflections": [
+                                "stylesheet\" href=\"http://p736148717977/static/site.css\">\n<a hre"
+                            ],
+                            "request": {
+                                "curlCommand": "curl -X 'GET' -H 'Host: edge.lab.test:8443' -H 'User-Agent: WebCacheVulnerabilityScanner v2.0.0' -H 'X-Forwarded-Host: p736148717977' -H 'X-Forwarded-Scheme: nothttps' 'http://edge.lab.test:8443/?knightcb=cb458655190333'",
+                                "request": "GET /?knightcb=cb458655190333 HTTP/1.1\r\nUser-Agent: WebCacheVulnerabilityScanner v2.0.0\r\nHost: edge.lab.test:8443\r\n\r\n",
+                                "response": "HTTP/1.1 200 OK\r\nDate: Wed, 30 Dec 2026 00:55:05 GMT\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 272\r\nCache-Control: public, max-age=30\r\nX-Cache: miss\r\nConnection: close\r\n\r\n"
+                            },
+                            "secondRequest": {
+                                "curlCommand": "curl -X 'GET' -H 'Host: edge.lab.test:8443' -H 'User-Agent: WebCacheVulnerabilityScanner v2.0.0' 'http://edge.lab.test:8443/?knightcb=cb458655190333'",
+                                "request": "GET /?knightcb=cb458655190333 HTTP/1.1\r\nUser-Agent: WebCacheVulnerabilityScanner v2.0.0\r\nHost: edge.lab.test:8443\r\n\r\n",
+                                "response": "HTTP/1.1 200 OK\r\nDate: Wed, 30 Dec 2026 00:55:05 GMT\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 272\r\nCache-Control: public, max-age=30\r\nX-Cache: hit\r\nConnection: close\r\n\r\n"
+                            }
+                        },
+                        {
+                            "identifier": "X-Forwarded-Host and X-Forwarded-Scheme",
+                            "reason": "Reflection Body: Response Body contained poison value p736148717977 1 times",
+                            "reflections": [
+                                "stylesheet\" href=\"http://p736148717977/static/site.css\">\n<a hre"
+                            ],
+                            "request": {
+                                "curlCommand": "curl -X 'GET' -H 'Host: edge.lab.test:8443' -H 'User-Agent: WebCacheVulnerabilityScanner v2.0.0' -H 'X-Forwarded-Host: p736148717977' -H 'X-Forwarded-Scheme: https' 'http://edge.lab.test:8443/?knightcb=cb604500344696'",
+                                "request": "GET /?knightcb=cb604500344696 HTTP/1.1\r\nUser-Agent: WebCacheVulnerabilityScanner v2.0.0\r\nHost: edge.lab.test:8443\r\n\r\n",
+                                "response": "HTTP/1.1 200 OK\r\nDate: Wed, 30 Dec 2026 00:55:05 GMT\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 272\r\nCache-Control: public, max-age=30\r\nX-Cache: miss\r\nConnection: close\r\n\r\n"
+                            },
+                            "secondRequest": {
+                                "curlCommand": "curl -X 'GET' -H 'Host: edge.lab.test:8443' -H 'User-Agent: WebCacheVulnerabilityScanner v2.0.0' 'http://edge.lab.test:8443/?knightcb=cb604500344696'",
+                                "request": "GET /?knightcb=cb604500344696 HTTP/1.1\r\nUser-Agent: WebCacheVulnerabilityScanner v2.0.0\r\nHost: edge.lab.test:8443\r\n\r\n",
+                                "response": "HTTP/1.1 200 OK\r\nDate: Wed, 30 Dec 2026 00:55:05 GMT\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 272\r\nCache-Control: public, max-age=30\r\nX-Cache: hit\r\nConnection: close\r\n\r\n"
+                            }
+                        }
+                    ]
+                },
+                {
+                    "technique": "DOS",
+                    "hasError": true,
+                    "errorMessages": [
+                        "1st request of HMC \"X-Metachar-Header\" with \"u0000\\x00u0000\": client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of HMC \"X-Metachar-Header\" with \"x00\\x00x00\": client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of HMC \"X-Metachar-Header\" with \"a\\aa\": client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of HMC \"X-Metachar-Header\" with \"x1b\\x1bx1b\": client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of HMC \"X-Metachar-Header\" with \"b\\bb\": client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of HMC \"X-Metachar-Header\" with \"v\\vv\": client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of HMC \"X-Metachar-Header\" with \"f\\ff\": client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of HMC \"X-Meta\\nchar-Header\" with \"n\": client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of HMC \"X-Meta\\rchar-Header\" with \"r\": client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of HMC \"X-Meta\\achar-Header\" with \"a\": client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of HMC \"X-Meta\\x00char-Header\" with \"x00\": client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of HMC \"X-Meta\\bchar-Header\" with \"b\": client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of HMC \"X-Meta\\x1bchar-Header\" with \"x1b\": client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of HMC \"X-Meta\\vchar-Header\" with \"v\": client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of HMC \"X-Meta\\fchar-Header\" with \"ff\": client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of HMC \"X-Meta\\x00char-Header\" with \"u0000\": client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n"
+                    ],
+                    "isVulnerable": false,
+                    "checks": null
+                },
+                {
+                    "technique": "Headers",
+                    "hasError": true,
+                    "errorMessages": [
+                        "1st request of header \\: client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n",
+                        "1st request of header host: client.Do: the server closed connection before returning the first response byte. Make sure the server returns 'Connection: close' response header before closing the connection\n"
+                    ],
+                    "isVulnerable": true,
+                    "checks": [
+                        {
+                            "identifier": "header x-forwarded-host",
+                            "reason": "Reflection Body: Response Body contained poison value p937092058422 1 times",
+                            "reflections": [
+                                "stylesheet\" href=\"http://p937092058422/static/site.css\">\n<a hre"
+                            ],
+                            "request": {
+                                "curlCommand": "curl -X 'GET' -H 'Host: edge.lab.test:8443' -H 'User-Agent: WebCacheVulnerabilityScanner v2.0.0' -H 'x-forwarded-host: p937092058422' 'http://edge.lab.test:8443/?knightcb=cb956330949171'",
+                                "request": "GET /?knightcb=cb956330949171 HTTP/1.1\r\nUser-Agent: WebCacheVulnerabilityScanner v2.0.0\r\nHost: edge.lab.test:8443\r\n\r\n",
+                                "response": "HTTP/1.1 200 OK\r\nDate: Wed, 30 Dec 2026 00:56:22 GMT\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 272\r\nCache-Control: public, max-age=30\r\nX-Cache: miss\r\nConnection: close\r\n\r\n"
+                            },
+                            "secondRequest": {
+                                "curlCommand": "curl -X 'GET' -H 'Host: edge.lab.test:8443' -H 'User-Agent: WebCacheVulnerabilityScanner v2.0.0' 'http://edge.lab.test:8443/?knightcb=cb956330949171'",
+                                "request": "GET /?knightcb=cb956330949171 HTTP/1.1\r\nUser-Agent: WebCacheVulnerabilityScanner v2.0.0\r\nHost: edge.lab.test:8443\r\n\r\n",
+                                "response": "HTTP/1.1 200 OK\r\nDate: Wed, 30 Dec 2026 00:56:22 GMT\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 272\r\nCache-Control: public, max-age=30\r\nX-Cache: hit\r\nConnection: close\r\n\r\n"
+                            }
+                        }
+                    ]
+                },
+                {
+                    "technique": "Parameters",
+                    "hasError": false,
+                    "errorMessages": null,
+                    "isVulnerable": false,
+                    "checks": null
+                },
+                {
+                    "technique": "Fat GET",
+                    "hasError": true,
+                    "errorMessages": [
+                        "No impactful query parameters were found beforehand. Run the query parameter scan (maybe with a different wordlist)."
+                    ],
+                    "isVulnerable": false,
+                    "checks": null
+                },
+                {
+                    "technique": "Parameter Cloaking",
+                    "hasError": true,
+                    "errorMessages": [
+                        "No impactful query parameters were found beforehand. Run the query parameter scan (maybe with a different wordlist)."
+                    ],
+                    "isVulnerable": false,
+                    "checks": null
+                },
+                {
+                    "technique": "Parameter Pollution",
+                    "hasError": true,
+                    "errorMessages": [
+                        "No impactful query parameters were found beforehand. Run the query parameter scan (maybe with a different wordlist)."
+                    ],
+                    "isVulnerable": false,
+                    "checks": null
+                },
+                {
+                    "technique": "Parameter Encoding",
+                    "hasError": true,
+                    "errorMessages": [
+                        "No impactful query parameters were found beforehand. Run the query parameter scan (maybe with a different wordlist)."
+                    ],
+                    "isVulnerable": false,
+                    "checks": null
+                }
+            ]
+        }
+    ]
+}

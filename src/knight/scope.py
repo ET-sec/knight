@@ -419,6 +419,24 @@ def _techniques(scope: dict[str, Any]) -> str:
     return (_items(value) or "none") if isinstance(value, list) else _shown(value)
 
 
+def _unpaced(scope: dict[str, Any]) -> list[str]:
+    """The part that names each browser job the scope could run that is not held to its request rate (BROWSER_UNPACED), or no
+    part when its techniques allow none. A list the gate cannot read names them all: that scope runs nothing, and its
+    signer is told no less."""
+    allowed = scope.get("techniques")
+    jobs = [f"{job} (two runs)" if job == TWO_RUNS else job for job, technique in BROWSER_UNPACED.items() if not isinstance(allowed, list) or technique in allowed]
+    return [f"not held to any request rate: {', '.join(jobs)}, each {UNPACED_WORDS}"] if jobs else []
+
+
+def unpaced_words(call: Any) -> str:
+    """What a person reads before signing a call to a browser job that keeps no request rate, at the terminal and in the
+    passkey's own text (approval.summary, batch.summary), or ""."""
+    job = f"{call.get('tool')}.{call.get('profile')}" if isinstance(call, dict) and call.get("lane") == "web" else ""
+    if job not in BROWSER_UNPACED:
+        return ""
+    return f"is not held to any request rate: {UNPACED_WORDS}" + (", and it is two such runs" if job == TWO_RUNS else "")
+
+
 def _recheck(scope: dict[str, Any]) -> str:
     """The recheck interval the scope signs, or the default when it signs none."""
     auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
@@ -447,6 +465,15 @@ def _environments(value: Any) -> str:
 
 # The one request a tool may send for a page the target never named (containers/crawler/crawl.py), said to whoever signs.
 CRAWL_STRANGER = "a crawl answered alike throughout asks for one address nobody has, /knight- and twelve random hex characters"
+# The browser jobs whose command line takes no request rate, each with the lane/class pair a scope's `techniques` must hold
+# for it to run (catalog/tools.yaml browser_profiles), and the most requests one browser run sends (containers/browser/browse.py
+# MAX_REQUESTS); tests/test_scope.py holds both. Whoever signs a rate is told which jobs do not keep it.
+BROWSER_UNPACED = {"api-map.browser": "web/scan", "playwright.browse": "web/scan", "playwright.variant": "web/exploit",
+                   "playwright.workflow": "web/exploit"}
+BROWSER_REQUESTS = 512
+UNPACED_WORDS = f"up to {BROWSER_REQUESTS} requests in one browser run, as fast as the browser asks"
+# The one job whose call is two browser runs: its steps whole, and once more without one of them.
+TWO_RUNS = "playwright.variant"
 # What summary puts between its parts. separator_problem keeps it out of every value the summary prints.
 SEPARATOR = "; "
 # The words of an api_definitions entry the summary prints bare, the scope schema's lists (held equal by a test); any
@@ -527,7 +554,7 @@ SENSOR_INTERFACE = re.compile(r"(?!(?i:any)\Z|nflog|nfqueue|usbmon|bluetooth|dbu
 # tests/test_scope.py holds the tuple equal to the schema's.
 # The osint block's keys, in the order the summary prints them; any other key prints after them, sorted, as _shown
 # writes it. tests/test_scope.py holds the tuple equal to the schema's.
-OSINT_KEYS = ("subjects", "sources", "third_party_lookups", "personal_data", "keep_raw", "dkim_selectors", "key_max_age_days")
+OSINT_KEYS = ("subjects", "sources", "may_hear", "third_party_lookups", "personal_data", "keep_raw", "dkim_selectors", "key_max_age_days")
 MODEL_POLICIES = ("local_only", "allowlist")
 WEB_DAEMONS = ("lanes", "knight-net")
 # The top-level fields of a scope the signing summary does not print, each because it grants nothing a call may do:
@@ -785,7 +812,8 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None, chain: Ite
     The exclusions and decoys, the addresses resolved for them, the AI endpoints, the MCP servers, the objectives, the
     canaries, the limits, the osint block, the model policy, the web daemon and halted each show as one part when the
     scope holds the field; the limits part leaves out the five a campaign part
-    prints, and SUMMARY_LEAVES_OUT names the fields no part shows.
+    prints, and SUMMARY_LEAVES_OUT names the fields no part shows. Right behind the limits stands which browser jobs keep
+    no request rate (_unpaced), whether the scope signs a rate or not.
     The caldera_servers entries show in one part, each with the test account whose key it takes (_caldera_server).
 
     With the engagement's pin, the approvers the scope adds and removes are
@@ -883,10 +911,11 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None, chain: Ite
         limits = _limits(scope)
         if limits:
             parts.append(f"limits {limits}")
+    parts.extend(_unpaced(scope))
     # The lookup lane's block, whether typed data may go to a hosted model and to which, the daemon web calls run on,
     # and the kill switch the scope starts with, each only when the scope holds it.
     if "osint" in scope:
-        parts.append(f"osint {_osint(scope['osint'])}")
+        parts += _osint_shown(scope)
     if "model_policy" in scope or "model_providers" in scope:
         policy = _word(scope["model_policy"], MODEL_POLICIES) if "model_policy" in scope else "local_only by default"
         providers = (_items(scope["model_providers"]) or "none") if "model_providers" in scope else "none"
@@ -923,6 +952,13 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None, chain: Ite
     parts.extend(passkey.key_changes(passkey.approvers(scope), pin))
     parts.extend(_lapses(scope, pin, chain))
     return SEPARATOR.join(parts)
+
+
+def _osint_shown(scope: dict[str, Any]) -> list[str]:
+    """The lookup lane's block, and what each outside service it lists would hear."""
+    from knight import services
+
+    return [f"osint {_osint(scope['osint'])}", *services.summary_parts(scope)]
 
 
 def _emulation_shown(scope: dict[str, Any]) -> list[str]:
@@ -962,7 +998,8 @@ def _osint(block: Any) -> str:
     is no mapping shown whole, and an empty one as none."""
     if not isinstance(block, dict):
         return _shown(block)
-    keys = [k for k in OSINT_KEYS if k in block] + sorted((k for k in block if k not in OSINT_KEYS), key=repr)
+    # may_hear stands in parts of its own, a service each (services.summary_parts).
+    keys = [k for k in OSINT_KEYS if k in block and k != "may_hear"] + sorted((k for k in block if k not in OSINT_KEYS), key=repr)
     return ", ".join(f"{_word(k, OSINT_KEYS)} {_shown(block[k])}" for k in keys) or "none"
 
 
@@ -1398,12 +1435,15 @@ def target_lines(scope: dict[str, Any]) -> list[str]:
 def sign_problem(doc: dict[str, Any]) -> str | None:
     """Why a scope is not signed, or None: the one list of what sign and the sign command's first look (cli._sign_checked) both ask,
     so neither can lack a check the other has. After canonical_bytes, so a reason's values are plain JSON."""
+    from knight import services
+
     return (time_problem(doc) or ai_endpoint_problem(doc) or mcp_server_problem(doc) or api_definition_problem(doc) or account_problem(doc)
             or access_control_problem(doc) or emulate_problem(doc) or caldera_server_problem(doc)
             or campaign_problem(doc) or brief_problem(doc) or obtain_problem(doc) or token_check_problem(doc)
             or cloud_subject_problem(doc) or cloud_subject_unlisted(doc) or artifacts_problem(doc)
             or cluster_files_problem(doc)
-            or subjects_problem(doc) or separator_problem(doc) or capture_problem(doc) or tripwire_problem(doc))
+            or subjects_problem(doc) or separator_problem(doc) or capture_problem(doc) or tripwire_problem(doc)
+            or services.may_hear_problem(doc))
 
 
 def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner | None = None, change_approvers: bool = False) -> Path:
@@ -1422,8 +1462,9 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
     whose campaign block is unsound (campaign_problem), one with an unsound
     brief (brief_problem) or obtain block (obtain_problem), one with a repeated or client_letter artifact
     (artifacts_problem), one that lists no target, no artifact and no recorded cluster file (subjects_problem), one whose capture sensors or
-    capture consent are unsound (capture_problem), and one whose text could pass for a part of the
-    summary its signer reads (separator_problem), which verify does not refuse.
+    capture consent are unsound (capture_problem), one whose text could pass for a part of the
+    summary its signer reads (separator_problem), and one that lets a service hear the client's name whose row the signer
+    cannot have read (services.may_hear_problem), which verify does not refuse.
     """
     doc = load(scope_path)
     document = canonical_bytes(doc)

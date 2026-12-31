@@ -1,0 +1,1 @@
+{"artifacts":[{"h1":"h1:inkYnC/GiJiEiB95pyGF6xgywAJ8JwveybCDtWTzwNk=","name":"module","path":"github.com/ffuf/ffuf/v2","version":"v2.3.0"}],"folder":"ffuf","format":"knight-tool-lock/1","released":"2026-09-09","signature":"","signer":{"identity":"sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8","kind":"gosumdb"},"tier":"repo","tool":"ffuf","version":"2.3.0"}

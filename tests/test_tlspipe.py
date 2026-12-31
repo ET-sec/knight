@@ -20,9 +20,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 import pytest
+import imagescript
 from tlsstandin import Authority, LabBundle, PlainHTTP
 
-from knight import lab
+from knight import lab, parse, report, run
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "containers/smugglex" / "tlspipe.py"
@@ -459,6 +460,27 @@ def test_a_new_connection_seen_before_the_old_ones_end_is_still_no_second(mod, a
 # --- how a connection ends is passed on --------------------------------------------------------------------------------
 
 
+def test_a_wait_that_runs_out_after_the_request_went_out_is_no_connection_left_before_it(mod):
+    """That wait is the very sign of a hole. Failed before: over http each was counted as one the tool left before it had sent a thing."""
+    heard: list[bytes] = []
+    server = socket.create_server(("127.0.0.1", 0))
+
+    def silent() -> None:
+        conn, _ = server.accept()
+        with conn:
+            heard.append(conn.recv(65536))
+            conn.recv(1)
+    threading.Thread(target=silent, daemon=True).start()
+    pipe = mod.Pipe("127.0.0.1", server.getsockname()[1], NAME, "http")
+    with dial(pipe.start()) as tool:
+        tool.sendall(ODD)
+        assert until(lambda: heard == [ODD])
+    assert until(lambda: pipe.counts["connections"] == pipe.counts["opened"] == 1)
+    pipe.stop()
+    server.close()
+    assert {word: n for word, n in pipe.counts.items() if n} == {"connections": 1, "opened": 1}
+
+
 def test_a_tool_that_left_before_the_handshake_was_done_sends_nothing_then_or_later(authority, world):
     context, _ = authority.leaf(NAME)
     go = threading.Event()
@@ -658,12 +680,22 @@ def test_a_name_is_checked_in_lower_case_and_an_address_in_its_short_form(mod):
 # --- the two images ----------------------------------------------------------------------------------------------------
 
 
-def test_both_images_hold_the_one_pipe_and_the_pinned_list_and_neither_starts_it_yet():
+def test_both_images_hold_the_one_pipe_and_the_pinned_list_and_each_entry_point_reads_it():
     # Two copies, so that check_tool_trust, which reads a folder's own files alone, reads the pipe in both.
     assert (ROOT / "containers/wcvs" / "tlspipe.py").read_bytes() == SCRIPT.read_bytes()
     for folder, entry in (("smugglex", "smuggle.py"), ("wcvs", "cache.py")):
         lines = (ROOT / "containers" / folder / "Dockerfile").read_text(encoding="utf-8").splitlines()
         assert "COPY --chmod=0555 tlspipe.py /opt/knight/tlspipe.py" in lines, folder
         assert "COPY cacert.pem /opt/knight/cacert.pem" in lines and folder in lab.BUNDLE_BUILDS, folder
-        # Neither tool speaks through the pipe yet; each takes it with a scheme line and a proof of its own.
-        assert "tlspipe" not in (ROOT / "containers" / folder / entry).read_text(encoding="utf-8"), folder
+        # smugglex speaks through the pipe, and the cache scanner's own proxy takes the pipe's context for the one dial it makes.
+        text = (ROOT / "containers" / folder / entry).read_text(encoding="utf-8")
+        assert "\nimport tlspipe\n" in text and ("tlspipe.Pipe(" if folder == "smugglex" else "tlspipe.tls_context()") in text, folder
+
+
+def test_the_parser_holds_the_words_the_wrappers_end_a_call_with(mod):
+    wrapper = imagescript.load(SCRIPT.with_name("smuggle.py"), "tlspipe", "visitor")
+    assert parse.SCAN_FAULTS == (*mod.FAULTS, *wrapper.visitor.FAULTS) and set(run.SCAN_REFUSED) == set(parse.SCAN_FAULTS)
+    assert wrapper.TROUBLE == parse.SMUGGLEX_TROUBLE and set(wrapper.TROUBLE) < set(mod.COUNTS)
+    assert wrapper.RUN_KEY == parse.SCAN_RUN_KEY and set(report.PIPE_SAID) == set(wrapper.TROUBLE)
+    # Every count that is no plain connection is one of them.
+    assert set(mod.COUNTS) - set(wrapper.TROUBLE) == {"connections", "opened"}

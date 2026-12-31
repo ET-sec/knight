@@ -9,7 +9,7 @@
 version: 1
 https:
   port: 8443
-  hosts: [ledgerline.lab.test, reports.lab.test, assistant.lab.test]
+  hosts: [ledgerline.lab.test, reports.lab.test, assistant.lab.test, grpc.lab.test]
   tlsbad:
     host: tlsbad.lab.test
     cases:

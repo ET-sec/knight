@@ -120,7 +120,7 @@ What a tester looks for:
 - **Function-level authorization.** Can an ordinary user call `DELETE` or an `/admin/` path just by sending the request?
 - **Mass assignment.** If the client sends `{"name": "Ana", "role": "admin"}` to a profile update, does the server copy the `role` field too?
 
-> **In Knight:** ZAP's `api` scan tries each path of an OpenAPI file you hand it, under a signed approval, in the practice lab only. On a client's API you have the crawl and ZAP's `baseline` scan.
+> **In Knight:** ZAP's `api` scan tries each path of an OpenAPI file you hand it, under a signed approval.
 
 ## GraphQL
 
@@ -142,7 +142,7 @@ The server returns that shape and nothing more. This is convenient for clients a
 - **Batching.** Many operations in one request can slip past rate limits that count HTTP requests, for example a thousand login attempts in one POST.
 - **Authorization per field.** Each field needs its own access check; a check on the top-level object is not enough.
 
-> **In Knight:** ZAP's `api` scan takes a GraphQL schema too, in the practice lab only. The tool for introspection, depth and batches, graphql-cop, is `proposed`, so the gate refuses it.
+> **In Knight:** ZAP's `api` scan takes a GraphQL schema too. graphql-cop's `checks` asks whether introspection is open, among eight questions; Knight never sends its checks of depth and batches, which load the server.
 
 ## WebSockets
 
@@ -234,7 +234,7 @@ SSRF happens when an attacker can make the server send a request to a destinatio
 
 XSS happens when an application puts user input into a page without encoding it, so the browser runs it as script. A product review form saves text and later shows it to every visitor. An attacker submits a review containing `<script>` that sends `document.cookie` to the attacker's server. Every visitor who views the review runs that script in the shop's origin, with the shop's privileges. This is stored XSS; reflected XSS bounces input straight back in a response, and DOM-based XSS (Document Object Model, the browser's live model of the page) happens entirely in the page's own JavaScript. The fix is encoding output for the context it lands in, plus a Content Security Policy as a second layer. OWASP groups XSS under injection.
 
-> **In Knight:** On a client's site Knight looks for missing headers and open settings (ZAP's `baseline`). It tests for SQL injection and SSRF in the practice lab only. It does not test access between accounts, cross-site scripting, or the other classes above; test those by hand. Each finding names its weakness class, its Common Weakness Enumeration (CWE) id. Knight cleans what a target wrote before it prints it in the terminal (`src/knight/output.py`) or in a report (`src/knight/report.py`), so it cannot become script in a reader's browser.
+> **In Knight:** On a client's site Knight looks for missing headers and open settings (ZAP's `baseline`). Under a signed approval, ZAP's `active` scan tests for SQL injection, cross-site scripting and the other families [web.md](../tools/web.md) lists; SSRF it tests in the practice lab only. Each finding names its weakness class, its Common Weakness Enumeration (CWE) id. Knight cleans what a target wrote before it prints it in the terminal (`src/knight/output.py`) or in a report (`src/knight/report.py`), so it cannot become script in a reader's browser.
 
 ## Sources
 

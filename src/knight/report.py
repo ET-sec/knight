@@ -204,11 +204,17 @@ its front page (`NUCLEI_SAID`),
 a "Not mapped whole" line for each done API map call whose record says the
 cap cut its script or page list (`_map_cut`), with the count of paths found
 and the count handed to the mapper, or that the count was not recorded,
+a "Not named" line for each done naabu call that asked for versions and named
+no service on some open port (`_versions_unnamed`),
 a "Not scanned whole" line for each done ZAP call whose record says its
-passive scan left pages unexamined, whose spider was cut, or whose report was read in part (`_zap_cut`),
+passive scan left pages unexamined, whose spider or attack was cut, or whose report was read in part (`_zap_cut`),
 from `knight.report/16` on a "Not looked at whole" line for each done browse
 whose record says it stopped before its last step, does not say, or ended
 with requests still open (`_browse_cut`),
+and for each smugglex or cache scanner call the clock stopped, whose pipe met trouble, whose scanner never ran or whose
+cache deception check left something open (`_scan_cut`),
+a "Not guessed whole" line for each done path guess whose record says words
+got no answer or finds were left out (`_guess_cut`),
 from `knight.report/11` on a "The site refused the crawl" line for each done
 crawl whose target refused its home page, or refused pages and opened none
 but the site's files for crawlers (`_refused_crawls`),
@@ -2110,6 +2116,10 @@ SCAN_LIMITS = {
     web_checks.POISONING: ("The cache scanner judges by what a later reply holds, under a cache key no other user asks for, "
                            "so what an attacker could make other users see is not shown."),
 }
+# The same for a finding of Knight's own cache deception check, which the cache scanner's wrapper runs.
+DECEPTION_LIMIT = ("Knight asked for made-up paths that end like a file, each twice, and the cache gave the second answer: the page itself. The page asked for is "
+                   "one anybody may read. Whether the cache would keep a signed-in person's page the same way is not shown.")
+DECEPTION_SAID = "Knight's own check showed it by the answers; it gives no severity, and Knight adds none."
 # The proof such a finding names, said once under section 4's opening line when the section holds one, and never otherwise.
 SCAN_PROOF = "A request smuggling or a cache poisoning finding names another proof: fresh scans by the tool that found it."
 # Why such a finding leaves the list only by a person's word.
@@ -2123,6 +2133,8 @@ def _scan_said(f: dict[str, Any]) -> list[Part]:
     if findings.scan_kind(f) == web_checks.SMUGGLING:
         said = f"smugglex gave the check confidence {sev['confidence']}" if sev["confidence"] else "smugglex gave the check no confidence word"
         return [said, "; it gives no severity, and Knight adds none."]
+    if f["standards"].get("technique") == findings.DECEPTION:
+        return [DECEPTION_SAID]
     how = ", ".join(word.replace("_", " ") for word in sev["shown_by"]) or "no way the record counts"
     return ["The cache scanner's checks showed it by: ", how, "; it gives no severity, and Knight adds none."]
 
@@ -2162,7 +2174,7 @@ def scan_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[st
                        "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
                        _v(ver["time"], "time"), f", judged on {_plural(len(cites), 'fresh scan', 'fresh scans')} by the tool that found it, at audit chain "
                        f"{'entry' if len(cites) == 1 else 'entries'} {', '.join(map(str, cites))}: ", _v(ver["reason"], "text"), "."))
-    lines.append(_text(SCAN_LIMITS[kind]))
+    lines.append(_text(DECEPTION_LIMIT if std.get("technique") == findings.DECEPTION else SCAN_LIMITS[kind]))
     return lines
 
 
@@ -3183,6 +3195,23 @@ def _risk_class(catalog: dict[str, Any], tool: str, prof: str | None) -> str:
     return str(named or t.get("class") or "not in the catalog")
 
 
+def _left_in_cache(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]) -> list[Line]:
+    """Section 9's line for each cache scanner call whose deception check asked for its made-up paths: the word drawn for the run, which
+    stands in every one of them, since the target's cache may hold a copy of its answer under each until it drops it. No call before
+    had the check, so every renderer prints what it printed."""
+    lines: list[Line] = []
+    for entry, data, body in calls:
+        note = body.get(asked.SCAN_NOTE)
+        own = note.get("deception") if isinstance(note, dict) else None
+        if isinstance(own, dict) and isinstance(own.get("forms"), dict):
+            sent = parse.DECEPTION_ENDINGS - len(own["forms"]["unsent"])
+            lines.append(_fact(chain.claim("call", [entry["seq"]], [data.get("record_sha256")]),
+                               f"The call at audit chain entry {entry['seq']} asked ", _v(data.get("target"), "host"),
+                               f" for {_plural(sent, 'made-up path', 'made-up paths')}, each beginning with ", _v(f"/{own['word']}", "path"),
+                               " and a number. The target's cache may hold a copy of its answer under each until it drops it. Knight removes none of them."))
+    return lines
+
+
 def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
              failures: Mapping[int, Any] | None = None, renderer: str = RENDERER,
              confirm_records: Mapping[int, Mapping[str, Any]] | None = None) -> tuple[Section, list[list[str | None]]]:
@@ -3217,6 +3246,7 @@ def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], di
     lines += _authorities(chain)
     lines += _proxied(chain)
     lines += _relayed(chain)
+    lines += _left_in_cache(chain, calls)
     if renderer not in NO_DISGUISE:
         lines += _disguised(chain)
     lines += [] if renderer in NO_BROWSE_GUARD else _browsed(chain)
@@ -6815,9 +6845,11 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
         silent = any(_covers(entry, str(c[1].get("target"))) for c in testing)
         tried = [e for e in calls_at if _covers(entry, str(e["data"].get("target")))]
         passive = {c[1].get("lane") for c in calls if _covers(entry, str(c[1].get("target")))}
+        sweeps = [c[2] for c in calls if c[1].get("tool") in ("naabu", "nmap") and _covers(entry, str(c[1].get("target")))]
+        cut = _still_cut(sweeps)
         lines.append(_fact(chain.claim("call", [e["seq"] for e in tried], [e["data"].get("record_sha256") for e in tried]),
                            "No answer shown: target " if silent else "Target ", _v(entry, "host"),
-                           ": calls finished, and none of them shows that it answered." if silent else ": no call that tests it ran to completion, only passive ones of the capture lane." if passive == {run.CAPTURE_LANE}
+                           ": calls finished, and none of them shows that it answered" + (f"; {SWEEP_CUT}." if cut else ".") if silent else ": no call that tests it ran to completion, only passive ones of the capture lane." if passive == {run.CAPTURE_LANE}
                            else ": no call that tests it ran to completion, only ones that ask it nothing or read what others recorded." if passive else ": no call ran to completion."))
     added = {e["data"].get("sha256"): e["seq"] for e in chain.entries if e.get("kind") in (artifacts.ADDED, artifacts.DERIVED) and isinstance(e.get("data"), dict)}
     if _listed(sc, renderer):
@@ -6863,6 +6895,9 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
     lines += _zap_cut(chain, calls)
     if renderer not in NO_BROWSE_CUT:
         lines += _browse_cut(chain, calls)
+    lines += _versions_unnamed(chain, calls)
+    lines += _scan_cut(chain, calls)
+    lines += _guess_cut(chain, calls)
     if renderer not in NO_REFUSED:
         lines += _refused_crawls(chain, calls)
     lines += _cloud_reads(chain, calls)
@@ -7658,10 +7693,37 @@ def _browse_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
             for key, group in groups.items()]
 
 
+# The TCP ports naabu asks no version question, since a printer there would print it.
+PRINTER_PORTS = range(9100, 9108)
+
+
+def _versions_unnamed(chain: _Chain, calls: list[Ran]) -> list[Line]:
+    """Section 7's lines for each done naabu call that asked for versions and named no service on some open port. naabu's own output reads
+    the same for a port it asked and could not name as for a sweep that asked nothing, so the count stands here, one line a place."""
+    groups: dict[tuple[str, ...], list[Ran]] = {}
+    for c in calls:
+        # What a call was given stands in its run record alone; its entry in the audit chain holds a hash of it.
+        d, ports, call = c[1], c[2].get("assets"), c[2].get("call")
+        given = call.get("inputs") if isinstance(call, dict) else None
+        if d.get("tool") != "naabu" or not (isinstance(given, dict) and given.get("versions")) or not isinstance(ports, list):
+            continue
+        unnamed = [port for port in ports if isinstance(port, dict) and port.get("service") is None]
+        if unnamed:
+            passed = sum(port.get("protocol") == "tcp" and port.get("port") in PRINTER_PORTS for port in unnamed)
+            said = f"naabu was to ask for versions and named no service on {len(unnamed)} of {_plural(len(ports), 'open port', 'open ports')}"
+            if passed:
+                said += f", {passed} of them among TCP ports 9100 to 9107, which it asks nothing"
+            groups.setdefault((str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")), said + "."), []).append(c)
+    return [_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not named: ", *_where(group[0][1]),
+                  f", {_plural(len(group), 'call', 'calls')}: {key[4]}")
+            for key, group in groups.items()]
+
+
 def _zap_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
     """Section 7's lines for each done ZAP call whose record says its scan was not whole (`zap_scan`, from the report's
     knightScan key through the parser's summary), one per place and saying: fetched pages its passive scanner
-    never examined, with their count, or that ZAP gave no count; and a spider stopped at its time limit. A report past the parser's
+    never examined, with their count, or that ZAP gave no count; and a spider or an attack scan stopped at its time limit.
+    An attack scan's report keeps no passive alert, so what its passive scanner had left is no line. A report past the parser's
     cap was read in part, and its line says how many alert places are missing. Every alert that was read stays; these lines say what it did not look at, so a partial scan never reads as whole."""
     groups: dict[tuple[str, ...], list[Ran]] = {}
     for c in calls:
@@ -7670,19 +7732,188 @@ def _zap_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
             continue
         place = (str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")))
         left = note.get("passive_left")
-        # An image that says nothing of its passive scanner gets this line too, whether its report was read whole or in part.
-        if note.get("passive_whole") is not True:
+        # An image that says nothing of its passive scanner gets this line too, whether its report was read whole or in part. An
+        # active scan's record says how its attack ended (`attack_cut`), and has a line of its own.
+        if note.get("passive_whole") is not True and "attack_cut" not in note:
             said = (f"{left} fetched pages were never examined by its passive scanner, so an alert only they would raise is "
                     "not in the report." if type(left) is int and left > 0 else "ZAP did not say how many fetched pages its "
                     "passive scanner had left, so the scan is not taken as whole.")
             groups.setdefault((*place, said), []).append(c)
         if note.get("spider_cut") is True:
             groups.setdefault((*place, "the spider stopped at its time limit, so a page past it was never fetched or examined."), []).append(c)
+        if note.get("attack_cut") is True:
+            groups.setdefault((*place, "the attack scan stopped at its time limit, so some pages or some of its checks may not have been tried."), []).append(c)
         gone = note.get("alerts_left")
         if type(gone) is int and gone > 0:
             groups.setdefault((*place, f"{_plural(gone, 'alert place is', 'alert places are')} not in this report, since Knight reads at most {parse.MAX_ALERTS} of one "
                                        "ZAP report, the gravest first; the scan's sealed evidence holds them all."), []).append(c)
     return [_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not scanned whole: ", *_where(group[0][1]),
+                  f", {_plural(len(group), 'call', 'calls')}: {key[4]}")
+            for key, group in groups.items()]
+
+
+# How one smugglex check ended, in plain words, by its record's `run` and, for one that ran, its verdict.
+CHECK_ENDED = {"failed": "could not be run", "abandoned": "gave up part of the way"}
+# What the pipe counted for a check (parse.SMUGGLEX_TROUBLE), and what it may have changed of the check's word.
+PIPE_SAID = {
+    "refused": ("could not be made", "smugglex skips the request of each, so what the check did not find is not shown absent"),
+    "tls_failed": ("failed in the TLS handshake", "smugglex skips the request of each, so what the check did not find is not shown absent"),
+    "second": ("came while another was open and was turned away", "smugglex skips the request of each, so what the check did not find is not shown absent"),
+    "left": ("ran out of smugglex's time before a request was sent", "smugglex reads such a wait as a sign of a hole, so what the check found may be a slow connection"),
+    "cut": ("ended with no TLS close message", "a reply that was cut there reads to smugglex as a whole one"),
+}
+
+
+def _smuggling_cut(note: dict[str, Any], rows: Any) -> Iterable[tuple[str, str]]:
+    """What section 7 says of one smugglex call by its scan_run note, each with the words its line opens with."""
+    if note["stopped"] is not None or note["not_run"]:
+        ran = {row["check"]: ("says vulnerable" if row["vulnerable"] else "found nothing") if row["run"] == "ran" else CHECK_ENDED[row["run"]] for row in rows}
+        said = [f"{_said_in_order([f'{check} {ran[check]}' for check in note['ended']])}" if note["ended"] else "none of its checks ran to its end"]
+        if note["stopped"] is not None:
+            said.append(f"{note['stopped']} was stopped before its end")
+        if note["not_run"]:
+            said.append(f"{_said_in_order(note['not_run'])} never began")
+        yield "Not scanned whole: ", (f"the clock stopped smugglex: {'; '.join(said)}. What a check that did not end would have found is not in the report, and nothing "
+                                      "here says that it is absent.")
+    # In the parser's own orders: a sealed record holds its keys sorted.
+    for check, word in ((check, word) for check in parse.SMUGGLEX_CHECKS for word in PIPE_SAID):
+        n = note["pipe"].get(check, {}).get(word)
+        if n:
+            what, so = PIPE_SAID[word]
+            yield "Judged in part on Knight's own pipe: ", f"{_plural(n, 'connection', 'connections')} of smugglex's {check} check {what} ({word}); {so}."
+
+
+# Why Knight's own cache deception check asked for none of its made-up paths, by parse.DECEPTION_PAGE's word.
+DECEPTION_NOT_ASKED = {
+    "page_kept": "the cache keeps the front page itself, as it does for every visitor, so a made-up path that is kept as well would show nothing",
+    "page_refused": "the target or a filter in front of it refused the front page",
+    "page_other": "the front page did not answer with a page: a status of 200 and a body, small enough to compare",
+    "page_unanswered": "the front page gave no whole answer",
+}
+# How a made-up path of that check ended when it is neither found nor clean, and by which sign a kept answer is not shown to be the page.
+DECEPTION_OPEN = {
+    "kept": "kept by the cache, and not shown to be the page",
+    "untold": "answered with no cache header that settles it, so nobody can tell",
+    "first_hit": "said to come from the cache on the first asking, so the header cannot be believed",
+    "refused": "refused by the target or a filter in front of it",
+    "unanswered": "without a whole answer",
+    "unsent": "not asked for, since a cache could read the path as one a visitor asks for",
+}
+DECEPTION_FAILED = {
+    "changed": "its two answers differ", "status": "its status is not the page's", "type": "its media type is not the page's",
+    "not_page": "what the page always holds is not all in it", "thin": "the page changes too much from one answer to the next to be known again",
+    "large": "it or the page is too large to compare", "page_gone": "the page did not answer the same way at the end",
+}
+
+
+# The one technique of the cache scanner's that Knight asks for and whose every request its own proxy refuses (containers/wcvs/README.md):
+# its record says no, which is no answer. Said from the version on whose record holds the deception check's word.
+CSS_NOT_TRIED = ("the cache scanner's style sheet test (css) asks for each sheet's own path, which Knight's proxy does not let through, so what the scanner says of it "
+                 "is no answer.")
+
+
+def _deception_open(own: dict[str, Any]) -> Iterable[tuple[str, str]]:
+    """What section 7 says of Knight's own cache deception check in one cache scanner call: why it could not begin, or how each made-up
+    path ended that it neither found kept as the page nor found clean, and what its clean word does not say."""
+    if "forms" not in own:
+        yield "Not tested for cache deception: ", f"{DECEPTION_NOT_ASKED[own['page']]}."
+        return
+    # In the parser's own orders: a sealed record holds its keys sorted.
+    left = [(word, len(own["forms"][word])) for word in parse.DECEPTION_FORMS if word in DECEPTION_OPEN and own["forms"][word]]
+    if left:
+        why = [f"{own['signs'][word]} since {DECEPTION_FAILED[word]}" for word in parse.DECEPTION_SIGNS if own["signs"][word]]
+        said = [f"{n} {DECEPTION_OPEN[word]}{f' ({_said_in_order(why)})' if word == 'kept' else ''}" for word, n in left]
+        yield "Not settled for cache deception: ", (f"of {_plural(parse.DECEPTION_ENDINGS, 'made-up path', 'made-up paths')} {sum(n for _, n in left)}: {'; '.join(said)}. "
+                                                    "None of these says that the cache is safe.")
+    clean = len(own["forms"]["not_kept"])
+    if clean:
+        yield "What a clean answer leaves open: ", (f"{_plural(clean, 'made-up path', 'made-up paths')} of the cache deception check came from no cache in two askings, and one of them in "
+                                                    "six. That says nothing of a page behind a sign-in, of a cache that waits for more askings or stands on more than two machines, or "
+                                                    "of another page than the front page.")
+
+
+def _cache_cut(note: dict[str, Any]) -> Iterable[tuple[str, str]]:
+    """What section 7 says of one cache scanner call that did not go its whole way, by its scan_run note."""
+    if "deception" in note:
+        yield from _deception_open(note["deception"])
+        if "no_key" not in note:
+            yield "Not tried: ", CSS_NOT_TRIED
+    if "no_key" in note:
+        yield "Not scanned whole: ", ("the cache scanner itself never ran, since the cache did not show that it keeps two requests with different queries apart. Knight's own "
+                                      "check for cache deception is all this call tested.")
+    if "began" not in note:
+        return
+    began = note["began"]
+    left = [word for word in parse.WCVS_TECHNIQUES.values() if word not in began]
+    said = f"the clock stopped the cache scanner after {_plural(note['proxy_forwarded'], 'request', 'requests')}, "
+    said += f"in its {began[-1]} technique" if began else "before its first technique"
+    if began[:-1]:
+        said += f"; {_said_in_order(began[:-1])} began before that"
+    if left:
+        said += f"; {_said_in_order(left)} did not begin"
+    held = [f"{word} {note['confirmed'][word]}" for word in began if note["confirmed"][word]]
+    said += (f". It had confirmed poisonings by then ({', '.join(held)}). They are no findings, since the scanner writes its evidence at its end alone: a scan under a scope with a higher rate comes further."
+             if held else ". It had confirmed no poisoning by then, which does not say that there is none.")
+    yield "Not scanned whole: ", said
+
+
+def _scan_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
+    """Section 7's lines for each done smugglex or cache scanner call whose record says that it did not go its whole way, or that its
+    pipe did not carry every connection (`scan_run`, run.note_summary), one per place and saying: which checks ended and how,
+    which was stopped and which never began; how far the cache scanner came and how many poisonings it had confirmed, which are no
+    findings; what Knight's own cache deception check left open; and each count of the pipe's that may have changed a check's word. Closed words and counts alone, so both tiers print
+    it. No call before had the note, so every renderer prints what it printed."""
+    groups: dict[tuple[str, ...], list[Ran]] = {}
+    for c in calls:
+        d, note = c[1], c[2].get(asked.SCAN_NOTE)
+        if not isinstance(note, dict) or not note:
+            continue
+        for word, said in _smuggling_cut(note, c[2].get(findings.WEB_CHECKS_FIELD)) if "pipe" in note else _cache_cut(note):
+            groups.setdefault((str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")), word, said), []).append(c)
+    return [_fact(chain.claim("call", _done(group), _call_hashes(group)), key[4], *_where(group[0][1]),
+                  f", {_plural(len(group), 'call', 'calls')}: {key[5]}")
+            for key, group in groups.items()]
+
+
+# Why a path guess left words out (parse.FFUF_GUESS_WHY), as section 7 says it.
+GUESS_WHY = {
+    "time": "the run reached its time limit",
+    "job_time": "a folder reached its share of the time",
+    "requests": "the run reached the most requests it may send",
+    "folders": "the run reached the most folders it goes down into",
+    "changed": "the site began to answer names that do not exist in another way",
+    "forbidden": "the site refused nearly every request",
+    "errors": "too many requests failed",
+    "unanswered": "the site gave no answer to them",
+    "unasked": "the tool never asked for them",
+}
+
+
+def _guess_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
+    """Section 7's lines for each done path guess whose record says it was not whole (`path_guess`, the wrapper's own
+    count through the parser's summary), one per place and saying: words that got no answer that stands, with their
+    count and why; finds left out of the record, because no answer to compare them with was asked for or because
+    they were past the most a record holds; and lines of the word list that hold no name the tool may ask for. Every find the run kept stays."""
+    groups: dict[tuple[str, ...], list[Ran]] = {}
+    for c in calls:
+        d, note = c[1], c[2].get("path_guess")
+        if not isinstance(note, dict):
+            continue
+        place = (str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")))
+        cut = note.get("cut")
+        if cut != 0:
+            said = GUESS_WHY.get(str(note.get("why")), "the record does not say why")
+            many = _plural(cut, "word was", "words were") if type(cut) is int and cut > 0 else "a number of words the record does not give were"
+            groups.setdefault((*place, f"{many} not tested, since {said}, so a page only they would show is not in the report."), []).append(c)
+        lost = sum(n for n in (note.get("unjudged"), note.get("left_out")) if type(n) is int and n > 0)
+        if lost:
+            groups.setdefault((*place, f"{_plural(lost, 'name that got an answer is', 'names that got an answer are')} not in the record, "
+                               "since the run could not judge or hold them."), []).append(c)
+        unusable = note.get("unusable")
+        if type(unusable) is int and unusable > 0:
+            groups.setdefault((*place, f"{_plural(unusable, 'line of the word list was', 'lines of the word list were')} not used, since "
+                               f"{'it is' if unusable == 1 else 'they are'} not in the form of a name the tool may ask for."), []).append(c)
+    return [_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not guessed whole: ", *_where(group[0][1]),
                   f", {_plural(len(group), 'call', 'calls')}: {key[4]}")
             for key, group in groups.items()]
 
@@ -7826,7 +8057,10 @@ def _answered_lines(chain: _Chain, calls: list[Ran], renderer: str) -> list[Line
     still = [c for c in calls if c[0]["seq"] in left or plain and _nuclei_plain_said([c])]
     crawls = [c for c in still if _crawl_said(c[1], c[2], renderer) is not None]
     maps = [c for c in still if asked.map_short(c[2]) and asked.counted(c[1], c[2]) == "whole"]
-    named = {c[0]["seq"] for c in crawls + maps if not asked.lost(c[2])}
+    # A cache scan the clock stopped, with nothing more to say than its own line does (_scan_cut).
+    scans = [c for c in still if asked.scan_cut(c[2]) and asked.counted(c[1], c[2]) == "whole" and not asked.refusals(c[2])[0]
+             and (renderer in NO_RANGE_PART or not asked.held_back(c[2]))]
+    named = {c[0]["seq"] for c in crawls + maps + scans if not asked.lost(c[2])}
     return _crawl_cut(chain, crawls, renderer) + _not_whole(chain, calls, [c for c in still if c[0]["seq"] not in named], renderer not in NO_RANGE_PART, plain)
 
 
@@ -7961,6 +8195,28 @@ def _alike_said(group: list[Ran]) -> list[str]:
     return [("" if words.count(word) == len(group) else f"for {words.count(word)} of the calls ") + said for word, said in ALIKE_SAID.items() if word in words]
 
 
+# What section 7 says of a port sweep that ended at the time its call gave it (asked.sweep_cut).
+SWEEP_CUT = "the sweep was cut at the time the call gave it, so a port with no answer may never have been asked"
+
+
+def _still_cut(sweeps: list[dict[str, Any]]) -> bool:
+    """Whether a port sweep of a target was cut and none of the same mode ran to its end, by either tool: that one alone asked each of the
+    ports the cut one left. A call on a few listed ports, a slice or a sweep that left ports out takes the word off none."""
+    def mode(body: dict[str, Any]) -> str:
+        call = body.get("call")
+        given = call.get("inputs") if isinstance(call, dict) else None
+        if not isinstance(given, dict) or given.get("slice") or given.get("exclude_ports"):
+            return ""
+        return str(given.get("port_profile"))
+
+    whole = {mode(body) for body in sweeps if not asked.sweep_cut(body)} - {"", "listed", "udp_listed"}
+    return any(asked.sweep_cut(body) and mode(body) not in whole for body in sweeps)
+
+
+# And of one that asked UDP ports (asked.of_udp), whose count reads otherwise.
+UDP_PORTS = "the ports asked were UDP (User Datagram Protocol) ports, where one that is shut and one that says nothing look alike"
+
+
 # What the line says of a PyRIT call whose attack stopped early (asked.attack_short), which has no count, from knight.report/15 on.
 ATTACK_STOPPED = "the attack stopped before its last message, or its record was cut to fit"
 
@@ -7988,6 +8244,12 @@ def _not_whole(chain: _Chain, calls: list[Ran], left: list[Ran], attacks: bool =
         if refusals:
             rest = f" ({len(refusals) - COUNTS_LISTED} more such counts are not listed)" if len(refusals) > COUNTS_LISTED else ""
             said.append(f"the endpoint, or a filter in front of it, refused {_said_in_order(refusals[:COUNTS_LISTED])} checks{rest}")
+        udp = sum(asked.of_udp(body) for _entry, _data, body in group)
+        if udp:
+            said.append(("" if udp == len(group) else f"for {udp} of them ") + UDP_PORTS)
+        cut = sum(asked.sweep_cut(body) for _entry, _data, body in group)
+        if cut:
+            said.append(("" if cut == len(group) else f"for {cut} of them ") + SWEEP_CUT)
         said += _by_status_said(group) + _alike_said(group)
         idle = sum(not pair["asked"] for pair in pairs)
         if idle:

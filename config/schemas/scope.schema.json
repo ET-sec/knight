@@ -782,6 +782,20 @@
           "uniqueItems": true,
           "items": { "type": "string", "pattern": "^[a-z0-9_-]{1,64}$" }
         },
+        "may_hear": {
+          "description": "The outside services a program of another maker may ask, and so tell the client's name: each a row of that program's catalog entry by its name, with the SHA-256 of the row as the signer read it (knight osint services prints both). Missing or empty lets no program ask anybody. Knight's own lookups are listed under sources.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "required": ["service", "row_sha256"],
+            "additionalProperties": false,
+            "properties": {
+              "service": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$" },
+              "row_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            }
+          }
+        },
         "third_party_lookups": {
           "description": "allowed: each listed source is asked and sees the subject, the operator's IP address and any API key used. offline_only: only data bundled with Knight, for a covert engagement; every outside source is refused.",
           "enum": ["allowed", "offline_only"]

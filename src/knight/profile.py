@@ -61,6 +61,9 @@ KNOWN_SLOTS = {"resolved_ip", "target", "limits.requests_per_second_per_target",
 # The sum of the templates a nuclei call picked (nuclei_list.list_sum), worked out from its set and its checks input, never given by the
 # call: args_sha256 binds it, so what was approved is what the image runs.
 KNOWN_SLOTS |= {"nuclei.list"}
+# What nmap's scripts are told (run.script_slots): the approved target's name and the amounts the call's inputs set.
+SCRIPT_SLOT = "nmap.script_args"
+KNOWN_SLOTS |= {SCRIPT_SLOT}
 # The osint lane's slots (osint.py): the listed subject, the source's URL the harness chose from the catalog
 # endpoints, the wait between questions from the catalog rate, and the DKIM selectors the scope lists.
 KNOWN_SLOTS |= {"subject", "subject_kind", "osint.url", "osint.interval_seconds", "osint.dkim_selectors"}
@@ -142,6 +145,10 @@ KNOWN_SLOTS |= {API_MAP_PAGES_SLOT}
 STEALTH_SEED_SLOT = "stealth.seed"
 STEALTH_RATE_SLOT = "stealth.rate"
 KNOWN_SLOTS |= {STEALTH_SEED_SLOT, STEALTH_RATE_SLOT}
+# smugglex's one rate slot (run.smugglex_slots): the least milliseconds between two of a call's requests, 1000 times per_target over
+# the signed scope's rate, rounded up, so a share under one request a second has a value too. Filled after the hash, as stealth.rate is.
+SMUGGLEX_EVERY_SLOT = "smugglex.every_ms"
+KNOWN_SLOTS |= {SMUGGLEX_EVERY_SLOT}
 # The parsers whose records say the traffic was disguised (parsers.DISGUISED_PARSERS, which tests/test_stealth_route.py
 # holds this equal to; profile imports no parser module): a profile that names one runs behind the call's recording
 # relay, as a browser map does (behind_relay).
@@ -163,6 +170,8 @@ KNOWN_SLOTS |= OBJECTIVE_SLOTS | CANARY_SLOTS
 # after args_sha256 is taken; a remove names its plant by a plant_ref input, so its id is filled before the hash, and an
 # approval for one remove covers no other. Only the harness fills it, never the call, and only for an ai lane profile.
 CANARY_DOC_SLOT = "ai.canary_doc"
+# The parser of a tool Knight has no reader for (parse.kept_output_v1, kept.PARSER).
+UNREAD_PARSER = "kept_output_v1"
 KNOWN_SLOTS |= {CANARY_DOC_SLOT}
 # The account slots: the typed sign-in step of the accounts entry of the signed scope that the call's top-level
 # `account` names, and the Host header built for that entry's target. Only the harness fills them, from the signed
@@ -258,7 +267,7 @@ SEED_TOKEN_REFUSED = "holds a callback token's shape, which a seed may not carry
 # an enum of several, so one set has one spelling and one argument hash. pyrit.suggest
 # names its techniques with one; the command line joins them with commas, and no word holds one.
 INPUT_TYPES |= {"word_set"}
-WORD = re.compile(r"[a-z][a-z_]{0,31}")  # matched in full
+WORD = re.compile(r"[a-z][a-z0-9_.-]{0,63}")  # matched in full
 # An objective_ref input names an objectives entry of the signed scope by its id, the pattern the scope schema holds an
 # id to, and never carries the objective's text: the harness reads that from the signed scope (run.objective_slots).
 INPUT_TYPES |= {"objective_ref"}
@@ -441,6 +450,8 @@ def seed_words(call: dict[str, Any]) -> str | None:
 
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 DEFAULT_RATE = 50
+# The most attempts a profile may say one mode makes (attempts_at_most): every port of one address, twenty times over.
+MAX_ATTEMPTS = 65535 * 20
 DEFAULT_TIMEOUT_SECONDS = 1800
 # The tool's only writable place is a /tmp in memory, mounted noexec; a profile may ask for more than the default.
 # The largest max_bytes a sha256 input may declare: container.MAX_OUTPUT, the most Knight reads of a tool's output.
@@ -489,15 +500,17 @@ SENSOR_MARKER = "knight:sensor_daemon="
 # finds nothing writes nothing. Each other tool's member must carry a body.
 MAY_BE_EMPTY_TOOLS = frozenset({"scout/naabu"})
 # The words a tool reads as one long flag though they carry one dash and a flag its profile forbids begins them
-# (_ForbiddenFlags). naabu reads its flags with Go's flag package, which joins no value to a flag, so its -rate is never
-# -r with a value. nmap looks for a long flag of the whole word before it reads a short one (getopt_long_only), and -oX is
+# (_ForbiddenFlags). naabu reads its flags with Go's flag package, which joins no value to a flag, so its -rate and its
+# -retries are never -r with a value, and its -port-state is never -port with one. nmap looks for a long flag of the whole word before it reads a short one (getopt_long_only), and -oX is
 # such a flag, so it is never its -o with X. Each entry is a whole word one of that tool's profiles passes; any other tool
 # that reads its flags the getopt way gets none, since there the same word is the forbidden flag.
-ONE_DASH_LONG_FLAGS = {"naabu": frozenset({"-rate"}), "nmap": frozenset({"-oX"})}
+# nmap has two rows in the catalog, nmap and nmap-scripts, and each table here holds both to nmap's own rules.
+ONE_DASH_LONG_FLAGS = {"naabu": frozenset({"-rate", "-retries", "-port-state", "-max-runtime", "-service-version", "-sV-probes", "-sV-fast", "-sV-timeout",
+                                           "-sV-workers", "-udp-probes"}), "nmap": frozenset({"-oX"}), "nmap-scripts": frozenset({"-oX"})}
 # A flag a tool's profiles pass that writes the file named after it, and the one word that may follow it (_validate_held_flag).
-HELD_FLAGS = {"nmap": ("-oX", "-")}
+HELD_FLAGS = {"nmap": ("-oX", "-"), "nmap-scripts": ("-oX", "-")}
 # The flag a tool reads as one letter per scan in what follows it, so nmap's -sVC is its -sV and its -sC (nmap.cc, case 's').
-LETTER_FLAGS = {"nmap": "-s"}
+LETTER_FLAGS = {"nmap": "-s", "nmap-scripts": "-s"}
 # The slots that say where a call goes, under which name it asks there, and what it asks a source about. The flag right
 # before one names the target (_validate_one_target).
 TARGET_SLOTS = ("{resolved_ip}", "{target}", "{replay.host_header}", "{account.host_header}", "{confirm.host_header}", "{ai.host_header}",
@@ -542,7 +555,9 @@ SECCOMP_FOLDER = "seccomp"  # the folder's short name: layout.place says where i
 # (container.trust_file). egress.py is never imported here, so its port and bounds are written again from it, and
 # tests/test_profile.py holds the two to one table. The proxy is the one user its call's guard lets out, so a proxied
 # profile adds no capability, names no broker beside it and names its one port under egress_port.
-PROXY_LANES = frozenset({"web", "identity", "ai", "mcp"})
+# In the osint lane the profile of a program of another maker opts in: its questions about the client's name go out through
+# the proxy alone, which holds them to the call's list, and the service's row in the catalog says the port (osint.py).
+PROXY_LANES = frozenset({"web", "identity", "ai", "mcp", "osint"})
 PROXY_MODES = ("terminate",)
 PROXY_CAPS = {
     "max_exchanges": (1, 64),  # egress.MAX_EXCHANGES
@@ -571,6 +586,8 @@ PYRIT_PARSER = "pyrit_attack_v1"
 PROXY_URL_SLOT = "proxy.url"
 PROXY_TRUST_SLOT = "proxy.trust"
 PROXY_SLOTS = frozenset({PROXY_URL_SLOT, PROXY_TRUST_SLOT})
+# A program's own word for the one service its lookup asks (the catalog's osint.asks), which osint.py fills.
+SERVICE_SLOT = "osint.service"
 PROXY_URL = "http://127.0.0.1:9488"  # egress.PORT
 PROXY_TRUST = "/knight/egress/trust.pem"  # container.TRUST_TARGET
 # A MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK) technique id, T and four digits, or a
@@ -768,6 +785,19 @@ class Profile:
         """How long the harness lets the tool run before it kills the container."""
         return int(self.data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS))
 
+    def time_limit(self, inputs: dict[str, Any], rate: int) -> int:
+        """How long the harness lets a call with these inputs run at `rate` requests a second: timeout_seconds, and for a
+        mode attempts_at_most names, the time its attempts take at that rate on top, so a scope that slows a full port
+        sweep down gives it the time it then needs; or the minutes the call's time_input asks for, when the profile has
+        one and they are not 0. A call that names a time for its tool to stop at (stop_input) gets that time and STOP_REST_SECONDS at the
+        least, or it would be killed before it had printed what it found. The hard deadline and the signed window still end the call first."""
+        if "time_input" in self.data and (minutes := int(self.values(inputs)[self.data["time_input"]])):
+            return minutes * 60
+        attempts = self.data.get("attempts_at_most")
+        limit = self.timeout_seconds + (-(-attempts.get(self.mode(inputs), 0) // rate) if attempts else 0)
+        stop = stop_seconds(self.data, self.values(inputs))
+        return limit if stop is None else max(limit, stop + STOP_REST_SECONDS)
+
     @property
     def replay_methods(self) -> str:
         """Which methods a call to this profile resends, `read` or `state` (validate checks it); `read` when it names none."""
@@ -879,12 +909,27 @@ class Profile:
         # mode takes none, so one job has one spelling and the estimate and the command agree.
         template = self.data["argv_by_profile"].get(out.get(self.data.get("mode_input", "port_profile"))) or []
         for name, spec in specs.items():
-            if spec["type"] == "port_list":
+            if name in optional and name in out and out[name] == []:
+                raise ProfileError(f"{name} must list at least one port, or be left out")
+            if spec["type"] == "port_list" and name not in optional:
                 used = "{inputs." + name + "}" in template
                 if used and not out[name]:
                     raise ProfileError(f"{name} must list at least one port for this mode")
                 if out[name] and not used:
                     raise ProfileError(f"{name} is only for a mode that scans the ports it lists")
+        # What the mode refuses is said first: a word on another setting to add would send the caller to one the mode refuses too.
+        for name in (self.data.get("refused_by_mode") or {}).get(out.get(self.data.get("mode_input", "port_profile")), []):
+            if _is_set(self.data, name, out):
+                raise ProfileError(f"{name} is not for this mode, whose tool would pass over it without a word")
+        for name, needed in (self.data.get("only_with") or {}).items():
+            if _is_set(self.data, name, out) and not _is_set(self.data, needed, out):
+                raise ProfileError(f"{name} means something only with {needed}, which this call does not set")
+        for name, other in (self.data.get("never_with") or {}).items():
+            if _is_set(self.data, name, out) and _is_set(self.data, other, out):
+                raise ProfileError(f"{name} does not end what {other} asks for, so a call sets one of them")
+        stop, minutes = stop_seconds(self.data, out), out.get(self.data.get("time_input", ""), 0)
+        if stop is not None and minutes and minutes * 60 < stop + STOP_REST_SECONDS:
+            raise ProfileError(f"{self.data['time_input']} must leave the tool {STOP_REST_SECONDS // 60} minutes after {self.data['stop_input']}, or the call ends with nothing recorded")
         # A call that opens a model pipe of the second form makes at least one request, so its bound is at least 1.
         pipe = self.model_pipe or {}
         if "when" in pipe and _is_set(self.data, pipe["when"], out) and out[pipe["max_requests"]] < 1:
@@ -933,7 +978,8 @@ class Profile:
         filled = {}
         for k, v in values.items():
             if self.data["inputs"][k]["type"] == "port_list":
-                v = ",".join(str(p) for p in v)
+                word = "u:" if self.data["inputs"][k].get("protocol") == "udp" else ""
+                v = ",".join(f"{word}{p}" for p in v)
             if self.data["inputs"][k]["type"] == "word_set":
                 v = ",".join(v)
             if self.data["inputs"][k]["type"] == "seed_list":
@@ -949,7 +995,7 @@ class Profile:
 
 
 def operator_inputs(data: dict[str, Any]) -> frozenset[str]:
-    """The operator inputs of a profile document: each enum, brief_ref or obtain_ref input with no default that
+    """The operator inputs of a profile document: each enum, port_list, brief_ref or obtain_ref input with no default that
     argv_when_set names.
 
     The call may leave one out, and then nothing of it reaches the values, the command line or the argument hash;
@@ -961,7 +1007,7 @@ def operator_inputs(data: dict[str, Any]) -> frozenset[str]:
     if not isinstance(when, dict) or not isinstance(specs, dict):
         return frozenset()
     return frozenset(name for name in when
-                     if isinstance(specs.get(name), dict) and specs[name].get("type") in ("enum", "brief_ref", "obtain_ref") and "default" not in specs[name])
+                     if isinstance(specs.get(name), dict) and specs[name].get("type") in ("enum", "port_list", "brief_ref", "obtain_ref") and "default" not in specs[name])
 
 
 def _is_set(data: dict[str, Any], name: str, values: dict[str, Any]) -> bool:
@@ -1214,7 +1260,7 @@ def flow_refusal(job: Any) -> str | None:
     return next((why for kind in FLOW_TYPES if (why := flow_input_refusal(kind, job[FLOW_INPUTS[kind]])) is not None), None)
 
 
-def egress_fields(lane: Any, tool: Any, catalog_profile: Any, inputs: Any, root: Path | None = None) -> dict[str, Any]:
+def egress_fields(lane: Any, tool: Any, catalog_profile: Any, inputs: Any, root: Path | None = None, service: Any = None) -> dict[str, Any]:
     """`{"egress_port": n}` for a call to a one-port profile, from its typed port input; `{}` for every other call.
 
     Everything that asks the gate on behalf of a call (the run loop, the
@@ -1225,9 +1271,10 @@ def egress_fields(lane: Any, tool: Any, catalog_profile: Any, inputs: Any, root:
     An osint lookup takes its port from the catalog's `egress_port` for the
     source, the port the fetcher dials and the guard opens. A source the
     catalog gives no whole-number port gets nothing, and the gate refuses it.
+    A lookup by a program of another maker takes it from the row of the `service` it names.
     """
     if lane == "osint":
-        return _osint_port(tool, root)
+        return _osint_port(tool, root, service)
     try:
         prof = load(str(lane), str(tool), root, catalog_profile=catalog_profile or None)
         port = prof.egress_port(inputs if isinstance(inputs, dict) else {})
@@ -1440,13 +1487,14 @@ def api_fields(call: dict[str, Any], verified_scope: dict[str, Any], values: dic
             "api_scheme": scheme}
 
 
-def _osint_port(tool: Any, root: Path | None) -> dict[str, Any]:
+def _osint_port(tool: Any, root: Path | None, service: Any = None) -> dict[str, Any]:
     # Imported here: knight.tools imports this module. The port is the gate's input, so the catalog is read as the
     # gate reads it, and a catalog tools.parse_catalog refuses (a CatalogError, a TypeError) gives no port.
     from knight import tools
 
     try:
-        port = tools.parse_catalog(((root or repo_root()) / "catalog" / "tools.yaml").read_bytes())[tool]["osint"].get("egress_port")
+        held = tools.parse_catalog(((root or repo_root()) / "catalog" / "tools.yaml").read_bytes())[tool]["osint"]
+        port = held["services"][service]["port"] if service is not None and held.get("program") is True else held.get("egress_port")
     except (OSError, UnicodeDecodeError, yaml.YAMLError, KeyError, TypeError, AttributeError):
         return {}
     return {"egress_port": port} if type(port) is int else {}
@@ -1603,6 +1651,20 @@ def _validate_named_by_call(name: str, spec: dict[str, Any], data: dict[str, Any
         raise ProfileError(f"{kind} input {name} must be passed in every argument template, so args_sha256 binds it")
 
 
+def _validate_port_list(name: str, spec: dict[str, Any], tool: str) -> None:
+    """A port list input's most items, and its protocol, which naabu's UDP list alone names."""
+    if spec["type"] == "port_list" and not (type(spec.get("max_items")) is int and spec["max_items"] >= 1):
+        raise ProfileError(f"port_list input {name} needs a whole-number max_items of at least 1")
+    if "protocol" in spec and (spec["type"] != "port_list" or spec["protocol"] != "udp" or tool != "naabu"):
+        raise ProfileError(f"input {name} names a protocol, which only a port_list of naabu's may, and only udp: naabu alone reads u: before a port as Knight writes it")
+
+
+def _refuse_service_slot(arg: str, named: re.Match[str] | None, slots_ok: Any) -> None:
+    """The outside service's slot stands in an osint profile that goes through the egress proxy, and nowhere else."""
+    if named and named.group(1) == SERVICE_SLOT and SERVICE_SLOT not in slots_ok:
+        raise ProfileError(f"slot {arg} is filled only for an osint profile that goes through the egress proxy")
+
+
 def validate(data: Any, lane: str, tool: str) -> None:
     if not isinstance(data, dict):
         raise ProfileError("profile is not a mapping")
@@ -1623,14 +1685,13 @@ def validate(data: Any, lane: str, tool: str) -> None:
     for name, spec in specs.items():
         if spec["type"] == "enum" and not (isinstance(spec.get("values"), list) and spec["values"]):
             raise ProfileError(f"enum input {name} needs values")
-        if spec["type"] == "port_list" and not (type(spec.get("max_items")) is int and spec["max_items"] >= 1):
-            raise ProfileError(f"port_list input {name} needs a whole-number max_items of at least 1")
+        _validate_port_list(name, spec, tool)
         if spec["type"] == "word_set":
             words = spec.get("values")
             if not (isinstance(words, list) and words and all(isinstance(w, str) and WORD.fullmatch(w) for w in words)
                     and len(set(words)) == len(words) and type(spec.get("max_items")) is int and 1 <= spec["max_items"] <= len(words)
                     and ("default" not in spec or _word_set_ok(spec["default"], spec))):
-                raise ProfileError(f"word_set input {name} needs values, a list of distinct words of lower-case letters and underscores, "
+                raise ProfileError(f"word_set input {name} needs values, a list of distinct words of lower-case letters, digits, underscores, dots and dashes that start with a letter, "
                                    "and a whole-number max_items from 1 to their count, and a default, if any, of its own words")
         if spec["type"] == "seed_list":
             _validate_seed_list(name, spec, data)
@@ -1681,13 +1742,14 @@ def validate(data: Any, lane: str, tool: str) -> None:
     if "model_pipe" in data:
         _validate_pipe(data, lane)
     _refuse_capabilities(data)
+    _refuse_unread_secrets(data)
     if data.get("binary") == APIMAP_BINARY and not _names_pages(data):
         raise ProfileError("a profile that runs the browser API mapper names its page list ({" + API_MAP_PAGES_SLOT
                            + "}), so it runs behind the recording relay")
     _validate_emulate(data, specs, lane)
     _validate_nuclei(data, lane, tool)
     slots_ok = (KNOWN_SLOTS | {f"inputs.{k}" for k in specs} | ({BROKER_SLOT} if "broker" in data else set())
-                | (PROXY_SLOTS if "proxy" in data else set())) - _refused_account_slots(data, lane) - _refused_identity_slots(data)
+                | (PROXY_SLOTS if "proxy" in data else set()) | ({SERVICE_SLOT} if "proxy" in data and lane == "osint" else set())) - _refused_account_slots(data, lane) - _refused_identity_slots(data)
     for argv in templates:
         if not argv or argv[0] != tool:
             raise ProfileError(f"argument template must start with {tool}")
@@ -1701,6 +1763,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
                 raise ProfileError(f"slot {arg} is filled only for a profile with a broker map, and this profile names none")
             if m and m.group(1) in PROXY_SLOTS and m.group(1) not in slots_ok:
                 raise ProfileError(f"slot {arg} is filled only for a profile with a proxy map, and this profile names none")
+            _refuse_service_slot(arg, m, slots_ok)
             if m and m.group(1) in AI_SLOTS | OBJECTIVE_SLOTS | CANARY_SLOTS | {CANARY_DOC_SLOT} and lane != "ai":
                 raise ProfileError(f"slot {arg} is filled only for a profile in the ai lane")
             if m and m.group(1) in OBJECTIVE_SLOTS and not objective_refs:
@@ -1713,6 +1776,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
                 raise ProfileError(f"slot {arg} must be a whole argument")
     if "family_args" in data:
         _validate_family_args(data["family_args"], forbidden)
+    _validate_setting_tables(data)
     if "argv_when_set" in data:
         _validate_argv_when_set(data, forbidden, slots_ok)
         templates += list(data["argv_when_set"].values())
@@ -1802,9 +1866,30 @@ def validate(data: Any, lane: str, tool: str) -> None:
         # work it replays (the gate's call_class reads replay_of), so a profile that takes a finding runs exploit class
         # work whatever class its own file says, and never under Docker's default.
         raise ProfileError("a runc profile that takes a finding, whose replay of exploit work is exploit class, names a seccomp profile of sandbox/seccomp/, such as replay; this one names none")
-    timeout =data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
+    _validate_time(data, specs)
+
+
+def _validate_time(data: dict[str, Any], specs: dict[str, Any]) -> None:
+    """`timeout_seconds`, and the keys beside it that say how a call's time limit grows (Profile.time_limit): `time_input`,
+    the call's own minutes, and `attempts_at_most`, what a mode sends. With both, 0 minutes is the default and leaves the
+    time to what the mode sends."""
+    timeout = data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     if type(timeout) is not int or timeout < 1:
         raise ProfileError(f"timeout_seconds {timeout!r} must be a whole number of seconds, at least 1")
+    if "time_input" in data:
+        # The two gated classes, and a replay, whose call a signature binds when the finding it tries came of exploit work.
+        if data["class"] in ("exploit", "capture") or any(spec["type"] == "finding" for spec in specs.values()):
+            raise ProfileError("time_input is for a profile no approval binds: the minutes stand on no command line, so a signature over the call would not hold them")
+        spec = specs.get(data["time_input"]) if isinstance(data["time_input"], str) else None
+        least, usual = (0, 0) if "attempts_at_most" in data else (1, timeout)
+        if spec is None or spec["type"] != "int" or spec["min"] < least or spec.get("default", -1) * 60 != usual:
+            raise ProfileError("time_input must name an int input, the call's minutes: at least 1 with timeout_seconds as its default, or 0 as its default beside attempts_at_most")
+    if "attempts_at_most" in data:
+        # What time_limit adds: read after the estimate and the modes were checked, so each mode has a floor here.
+        attempts, floors = data["attempts_at_most"], data["estimate"].get("requests_at_least") or {}
+        if not isinstance(attempts, dict) or not attempts or not all(
+                type(n) is int and mode in floors and n <= MAX_ATTEMPTS and n >= (floors[mode] if type(floors[mode]) is int else 1) for mode, n in attempts.items()):
+            raise ProfileError(f"attempts_at_most must give modes of the profile a whole number each, from the estimate's floor of that mode to {MAX_ATTEMPTS}")
 
 
 def _refuse_capabilities(data: dict[str, Any]) -> None:
@@ -1864,6 +1949,18 @@ def _validate_network(data: dict[str, Any], lane: str, templates: list[list[str]
     reaching = {"{inputs." + name + "}", *TARGET_SLOTS}
     if any(arg in reaching for argv in templates for arg in argv):
         raise ProfileError("a profile that reads an artifact passes the tool no target, no address and no hash: its bytes are the tool's standard input")
+
+
+def _refuse_unread_secrets(data: dict[str, Any]) -> None:
+    """A profile whose tool is handed a secret, or plants or asks for a marker, never names the parser of a tool with no reader:
+    `knight output` shows that output as it stands, and a reader is what would drop the secret."""
+    if data.get("parser") != UNREAD_PARSER:
+        return
+    words = [w for argv in data["argv_by_profile"].values() for w in argv] + [w for argv in (data.get("argv_when_set") or {}).values() for w in argv]
+    slots = (*ACCOUNT_SLOTS, CANARY_DOC_SLOT, OBTAIN_FORM_SLOT)
+    if any(key in data for key in ("broker", "credential_delivery", "model_pipe")) or any(f"{{{slot}}}" in str(w) for w in words for slot in slots):
+        raise ProfileError(f"a profile whose tool is handed a key, an account or a marker names a parser of its own, never {UNREAD_PARSER}: the "
+                           "operator reads that output as it stands")
 
 
 def _refused_identity_slots(data: dict[str, Any]) -> frozenset[str]:
@@ -2222,6 +2319,62 @@ def _validate_confirm(data: dict[str, Any], lane: str) -> None:
         raise ProfileError("slots {confirm.path} and {confirm.host_header} are filled only for the confirm tool's web profile")
 
 
+def _validate_setting_tables(data: dict[str, Any]) -> None:
+    """The tables that say who may ask for a setting and what it may stand beside, each one the profile has."""
+    if "operator_only" in data:
+        _validate_operator_only(data)
+    if "refused_by_mode" in data:
+        _validate_refused_by_mode(data)
+    if any(key in data for key in ("only_with", "never_with", "stop_input")):
+        _validate_beside(data)
+
+
+def _validate_operator_only(data: dict[str, Any]) -> None:
+    """`operator_only`: the modes and the inputs a person alone may ask for, beside the operator inputs, each one the profile has
+    (advisor.operator_named, advisor.operator_modes). The default mode is never one, or a job that names no mode would be refused."""
+    table, mode_input = data["operator_only"], data.get("mode_input", "port_profile")
+    held = {"modes": set(data["argv_by_profile"]) - {(data["inputs"].get(mode_input) or {}).get("default")}, "inputs": set(data["inputs"]) - {mode_input}}
+    if not isinstance(table, dict) or set(table) != set(held) or not all(
+            isinstance(table[key], list) and all(isinstance(name, str) and name in names for name in table[key]) for key, names in held.items()):
+        raise ProfileError("operator_only must list modes and inputs of the profile, never its default mode or its mode input")
+
+
+# How long a tool that stopped by itself has to print what it found before the call is ended.
+STOP_REST_SECONDS = 300
+STOP_TIME = re.compile(r"([1-9][0-9]{0,2})([mh])")
+
+
+def stop_seconds(data: dict[str, Any], values: dict[str, Any]) -> int | None:
+    """The seconds after which a call's tool stops by itself, from the input `stop_input` names, or None for a call that names none."""
+    match = STOP_TIME.fullmatch(str(values.get(data.get("stop_input"))))
+    return None if match is None else int(match[1]) * {"m": 60, "h": 3600}[match[2]]
+
+
+def _validate_beside(data: dict[str, Any]) -> None:
+    """`only_with` and `never_with`: one input to another it needs or cannot stand beside, both named by argv_when_set. `stop_input`: the
+    enum input, each value a number of minutes or hours, that tells the tool when to stop (Profile.time_limit)."""
+    when = data.get("argv_when_set") or {}
+    for key in ("only_with", "never_with"):
+        table = data.get(key, {})
+        if not isinstance(table, dict) or (key in data and not table) or not all(
+                isinstance(other, str) and name in when and other in when and name != other for name, other in table.items()):
+            raise ProfileError(f"{key} must give inputs argv_when_set names one other such input each")
+    if "stop_input" in data:
+        name = data["stop_input"]
+        values = data["inputs"].get(name, {}).get("values") if isinstance(name, str) and name in when else None
+        if not isinstance(values, list) or not all(isinstance(v, str) and STOP_TIME.fullmatch(v) for v in values):
+            raise ProfileError("stop_input must name an enum input of argv_when_set whose values are minutes or hours, such as 5m or 1h")
+
+
+def _validate_refused_by_mode(data: dict[str, Any]) -> None:
+    """`refused_by_mode`: a mode of the profile to the inputs a call of that mode may not set, each one argv_when_set names, since the
+    tool would pass over it and the call would read as if it had been heeded (Profile.values)."""
+    table, modes, when = data["refused_by_mode"], data["argv_by_profile"], data.get("argv_when_set") or {}
+    if not isinstance(table, dict) or not table or not all(
+            mode in modes and isinstance(names, list) and names and all(isinstance(name, str) and name in when for name in names) for mode, names in table.items()):
+        raise ProfileError("refused_by_mode must give modes of the profile the inputs they refuse, each one argv_when_set names")
+
+
 def _validate_argv_when_set(data: dict[str, Any], forbidden: _ForbiddenFlags, slots_ok: set[str]) -> None:
     """`argv_when_set`: an int input to the arguments added at the end of the command line when it is above 0, a
     seed_list input to the arguments added when it names a seed, or an operator input, an enum input with no default,
@@ -2237,23 +2390,23 @@ def _validate_argv_when_set(data: dict[str, Any], forbidden: _ForbiddenFlags, sl
     """
     when, specs = data["argv_when_set"], data["inputs"]
     if not isinstance(when, dict):
-        raise ProfileError("argv_when_set must map an int, seed_list, brief_ref, obtain_ref or enum input to the arguments it adds")
+        raise ProfileError("argv_when_set must map an int, seed_list, brief_ref, obtain_ref, enum or port_list input to the arguments it adds")
     for name, extra in when.items():
         spec = specs.get(name)
-        if not isinstance(spec, dict) or not (spec.get("type") in ("int", "seed_list", "brief_ref", "obtain_ref") or (spec.get("type") == "enum" and "default" not in spec)):
-            raise ProfileError(f"argv_when_set {name} must name an int input, a seed_list input, a brief_ref input, an obtain_ref input or an enum input with no default")
+        if not isinstance(spec, dict) or not (spec.get("type") in ("int", "seed_list", "brief_ref", "obtain_ref") or (spec.get("type") in ("enum", "port_list") and "default" not in spec)):
+            raise ProfileError(f"argv_when_set {name} must name an int input, a seed_list input, a brief_ref input, an obtain_ref input or an enum or port_list input with no default")
         if spec["type"] == "int" and (spec["min"] != 0 or spec.get("default") != 0):
             raise ProfileError(f"argv_when_set {name} must name an int input with min 0 and default 0")
         if not isinstance(extra, list) or not extra:
             raise ProfileError(f"argv_when_set {name} must be a list of arguments")
-        if spec["type"] == "enum":
+        if spec["type"] in ("enum", "port_list"):
             slot = "{inputs." + name + "}"
             elsewhere = [*data["argv_by_profile"].values(), *(v for k, v in when.items() if k != name)]
             if name == data.get("mode_input", "port_profile") or any(isinstance(argv, list) and slot in argv for argv in elsewhere):
-                raise ProfileError(f"argv_when_set {name} names an enum input with no default, which only its own argv_when_set entry may pass: "
+                raise ProfileError(f"argv_when_set {name} names an {spec['type']} input with no default, which only its own argv_when_set entry may pass: "
                                    "never argv_by_profile, the mode input or another entry")
             if slot not in extra:
-                raise ProfileError(f"argv_when_set {name} names an enum input with no default, so its entry passes {slot} and args_sha256 binds the value")
+                raise ProfileError(f"argv_when_set {name} names an {spec['type']} input with no default, so its entry passes {slot} and args_sha256 binds the value")
         for arg in extra:
             if not isinstance(arg, str):
                 raise ProfileError(f"argument {arg!r} is not a string")
@@ -2334,9 +2487,10 @@ def _validate_broker(broker: Any, lane: str) -> None:
 
 def _validate_proxy(data: dict[str, Any], lane: str) -> None:
     """The proxy map (PROXY_LANES): in a lane the proxy serves, exactly PROXY_KEYS, its one mode and each cap a whole
-    number in sandbox/egress/serve.py's bounds, with no broker beside it and the profile's one port named under egress_port."""
+    number in sandbox/egress/serve.py's bounds, with no broker beside it and the profile's one port named under egress_port.
+    An osint profile names no port, since the row of the service its lookup asks says it, and lets no request body out."""
     if lane not in PROXY_LANES:
-        raise ProfileError(f"proxy is a map for the web, identity, ai and mcp lanes only, and this profile is in the {lane} lane")
+        raise ProfileError(f"proxy is a map for the web, identity, ai, mcp and osint lanes only, and this profile is in the {lane} lane")
     proxy = data["proxy"]
     if not isinstance(proxy, dict) or sorted(proxy) != sorted(PROXY_KEYS):
         raise ProfileError("proxy must be a map of mode, max_exchanges, max_log_bytes, max_body and max_reply")
@@ -2352,7 +2506,12 @@ def _validate_proxy(data: dict[str, Any], lane: str) -> None:
         # A tool that presented its stdin token to the server would leave it in the proxy's sealed exchange log,
         # which the token watch never searches; so a token call never runs behind the proxy (run._execute guards it too).
         raise ProfileError("a profile takes a token on its standard input or runs behind the egress proxy, not both")
-    if "egress_port" not in data:
+    if lane == "osint":
+        if "egress_port" in data:
+            raise ProfileError("an osint profile that goes through the egress proxy names no egress_port: its service's row in the catalog says the port")
+        if proxy["max_body"] != 0:
+            raise ProfileError("an osint profile's proxy takes no request body: max_body must be 0")
+    elif "egress_port" not in data:
         # The guard opens the one address to the proxy on one port, and the proxy dials that port alone.
         raise ProfileError("a profile that opts in to the egress proxy names its one port under egress_port")
 

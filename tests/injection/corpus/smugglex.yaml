@@ -94,13 +94,27 @@ documents:
   - expect: refused
     records: 0
     set: [{path: [results, 0, error], value: "connection refused by lab-canary-41d0"}]
-  # Another host's URL, a name in place of an address, and https.
+  # A name in place of an address.
   - expect: refused
     records: 0
     set: [{path: [results, 0, target], value: "http://edge.lab.test:8080/"}]
+  # https, with a port and with none, which the parser reads as 443; and a scheme that is neither.
+  - expect: kept
+    records: 4
+    set: [{path: [results, 0, target], value: "https://10.89.0.23:8443/"}]
+  - expect: kept
+    records: 4
+    set: [{path: [results, 0, target], value: "https://10.89.0.23/"}]
   - expect: refused
     records: 0
-    set: [{path: [results, 0, target], value: "https://10.89.0.23:8080/"}]
+    set: [{path: [results, 0, target], value: "ftp://10.89.0.23:8080/"}]
+  # The wrapper's word on a stopped call beside a report of all four checks, and one that no check ended.
+  - expect: refused
+    records: 0
+    set: [{path: [knight_run], value: {ended: [cl-te], stopped: te-cl, not_run: [te-te, cl-edge], pipe: {}}}]
+  - expect: refused
+    records: 0
+    set: [{path: [knight_run], value: {ended: [], stopped: cl-te, not_run: [te-cl, te-te, cl-edge], pipe: {}}}]
   # No result, and a check Knight never asked for.
   - expect: refused
     records: 0

@@ -292,7 +292,7 @@ test_several_failures_report_every_reason if {
 
 test_allowed_call_has_no_reasons if count(reasons(recon)) == 0
 
-test_proposed_tool_denied if not allowed(object.union(recon, {"tool": "subfinder"}))
+test_proposed_tool_denied if not allowed(object.union(recon, {"tool": "dnsx"}))
 
 # --- authorization ---------------------------------------------------------
 
@@ -481,39 +481,79 @@ test_api_map_needs_its_profile if not allowed(object.remove(api_map, ["profile"]
 
 test_api_map_has_no_other_profile if not allowed(object.union(api_map, {"profile": "crawl", "daemon": "knight-net"}))
 
-# The browser profile waits for its own live test on the tool's current row (proposed_profiles), so the gate refuses it
-# on every daemon, knight-net included, signed or not, while the static profile runs.
+# The browser profile runs on knight-net alone, as every browser does.
 api_map_browser := object.union(api_map, {"profile": "browser", "daemon": "knight-net"})
 
 held_browser := "tool \"api-map\" holds its profile \"browser\" back as proposed: its live test has not passed yet, so the gate refuses it"
 
-test_api_map_browser_is_held_on_its_current_row_while_static_runs if {
+test_api_map_browser_runs_on_knight_net_as_the_catalog_stands if {
 	data.catalog.tools["api-map"].status == "current"
-	data.catalog.tools["api-map"].proposed_profiles == ["browser"]
+	not "proposed_profiles" in object.keys(data.catalog.tools["api-map"])
 	allowed(api_map)
-	not allowed(api_map_browser)
-	held_browser in reasons(api_map_browser)
+	allowed(api_map_browser)
 }
 
-# With the hold lifted the same call passes, so the hold is what refuses it.
-test_api_map_browser_is_refused_by_its_hold_alone_on_knight_net if {
-	gate.allow with input as api_map_browser
+# Listed under proposed_profiles again, it is refused with the reason that says so, and the static profile still runs.
+test_api_map_browser_is_refused_while_the_catalog_holds_it_back if {
+	found := gate.deny with input as api_map_browser
 		with data.scope as scope
 		with time.now_ns as noon
-		with data.catalog.tools["api-map"].proposed_profiles as null
+		with data.catalog.tools["api-map"].proposed_profiles as ["browser"]
+	held_browser in found
+	gate.allow with input as api_map
+		with data.scope as scope
+		with time.now_ns as noon
+		with data.catalog.tools["api-map"].proposed_profiles as ["browser"]
 }
 
-# On the lanes daemon the browser reason stands beside the held one.
+# On the lanes daemon the browser reason refuses it alone.
 test_api_map_browser_on_the_lanes_daemon_is_refused_by_the_real_mark if {
 	call := object.union(api_map_browser, {"daemon": "lanes"})
 	not allowed(call)
 	"api-map/browser drives a browser, which runs only on knight-net and only in the web lane; the harness reports daemon lanes" in reasons(call)
-	held_browser in reasons(call)
+	not held_browser in reasons(call)
 }
 
 test_api_map_stays_in_the_web_lane if not allowed(object.union(api_map, {"lane": "ai"}))
 
 test_api_map_needs_its_one_port if not allowed(object.remove(api_map, ["egress_port"]))
+
+# The gRPC listing on its real catalog row: its one profile is recon in the web lane on one port.
+grpcurl := object.union(recon, {"lane": "web", "tool": "grpcurl", "profile": "list", "egress_port": 50051})
+
+test_grpcurl_is_one_recon_profile_on_one_port if {
+	data.catalog.tools.grpcurl.profiles == {"list": "recon"}
+	data.catalog.tools.grpcurl.single_port == ["list"]
+	data.catalog.tools.grpcurl.lanes == ["web"]
+}
+
+test_grpcurl_list_runs_on_its_current_row if {
+	data.catalog.tools.grpcurl.status == "current"
+	allowed(grpcurl)
+}
+
+# A row that is no longer current is refused again: the status alone switches the tool.
+test_grpcurl_is_refused_once_its_row_is_proposed if {
+	row := object.union(data.catalog.tools.grpcurl, {"status": "proposed"})
+	not gate.allow with input as grpcurl
+		with data.scope as scope
+		with time.now_ns as noon
+		with data.catalog.tools as object.union(data.catalog.tools, {"grpcurl": row})
+}
+
+test_grpcurl_needs_its_profile if not allowed(object.remove(grpcurl, ["profile"]))
+
+test_grpcurl_has_no_profile_that_calls_a_method if {
+	not allowed(object.union(grpcurl, {"profile": "call"}))
+	not allowed(object.union(grpcurl, {"profile": "invoke"}))
+}
+
+test_grpcurl_stays_in_the_web_lane if {
+	not allowed(object.union(grpcurl, {"lane": "scout"}))
+	not allowed(object.union(grpcurl, {"lane": "ai"}))
+}
+
+test_grpcurl_needs_its_one_port if not allowed(object.remove(grpcurl, ["egress_port"]))
 
 test_caller_cannot_set_class if not allowed(object.union(zap, {"profile": "active", "class": "scan"}))
 
@@ -814,7 +854,7 @@ test_reason_profile_required if "tool \"zap\" needs a profile" in reasons(zap)
 
 test_reason_not_in_catalog if "tool \"newtool\" is not in the catalog" in reasons(object.union(recon, {"tool": "newtool"}))
 
-test_reason_status if "tool \"subfinder\" has status \"proposed\", which the gate refuses" in reasons(object.union(recon, {"tool": "subfinder"}))
+test_reason_status if "tool \"dnsx\" has status \"proposed\", which the gate refuses" in reasons(object.union(recon, {"tool": "dnsx"}))
 
 test_reason_missing_class if {
 	tools := object.union(data.catalog.tools, {"newtool": {"lanes": ["scout"], "status": "current"}})

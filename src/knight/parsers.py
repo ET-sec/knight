@@ -59,7 +59,7 @@ statuses, lengths and counts, and a parameter name of 1 to 40 characters of a fi
 list of its own: the parser holds the form, and the run loop holds each name to the list (parse.param_finder_check).
 stealth_crawl_v1's records hold no text a target wrote but a path of the origin in printable ASCII: a status, a title's
 digest and counts, beside the driver's own user agent held to a user agent's shape in printable ASCII, a digest, true
-and a closed word.
+and a closed word. kept_output_v1's record, of a tool Knight has no reader for, holds two counts and true or false.
 re_identify_v1's record holds no text of the binary it describes while Knight's own image prints it: closed words for
 the container, the format, the arch, the RELocation Read-Only (RELRO) word and capa's run, true or false, whole numbers, each section's
 name as the hex of its bytes alone, capa rule ids of the rules folder's shape and the digests of the file and its programs. A compromised image
@@ -95,6 +95,9 @@ kubescape_json_v1's name an object of the cluster by its namespace, kind and nam
 no value of its settings.
 directory_paths_v1's records hold Windows security identifiers of one fixed shape, step words, counts and closed words,
 and never a name.
+grpcurl_list_v1's records do hold text the server chose: the names of its services, methods, message types and
+fields, each kept only in the protobuf name grammar, letters, digits, underscores and dots, and within a cap; the rest
+is closed words, counts and true or false.
 
 An OSINT parser returns facts of several kinds and a set of counts, which
 OSINT_FACTS and OSINT_COUNTS declare in the same style, and check_facts holds
@@ -121,7 +124,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from typing import Any, Literal
 
@@ -161,6 +164,13 @@ from knight.parse import (
     scrapling_crawl_summarized_v1,
     api_map_summarized_v1,
     zap_summarized_v1,
+    smugglex_run,
+    smugglex_summarized_v1,
+    wcvs_summarized_v1,
+    wcvs_summary,
+    ffuf_guess_summarized_v1,
+    FFUF_GUESS_COUNTS,
+    FFUF_GUESS_WHY,
     CALLBACK_METHODS,
     CALLBACK_PROTOS,
     CALLBACK_TOKEN_CHARS,
@@ -198,12 +208,18 @@ from knight.parse import (
     SWAP_ROUNDS,
     SWAPLIST_ENDED,
     SWAPLIST_STOPPED,
+    SCAN_FAULTS,
     SMUGGLEX_CHECKS,
     SMUGGLEX_CONFIDENCE,
     SMUGGLEX_RUN,
+    SMUGGLEX_TROUBLE,
     STEALTH_STOPPED,
     stealth_crawl_summarized_v1,
     STEALTH_UA_MAX,
+    DECEPTION_ENDINGS,
+    DECEPTION_FORMS,
+    DECEPTION_PAGE,
+    DECEPTION_SIGNS,
     WCVS_INDICATORS,
     WCVS_REFUSALS,
     WCVS_TECHNIQUES,
@@ -258,6 +274,15 @@ from knight.parse import (
     GARAK_NAME_MAX,
     GARAK_CLOSINGS,
     GARAK_SUFFIXES,
+    GRPC_CERTIFICATES,
+    GRPC_CUTS,
+    GRPC_KINDS,
+    GRPC_MAX_FIELDS,
+    GRPC_MAX_METHODS,
+    GRPC_NAME_MAX,
+    GRPC_REFLECTION,
+    GRPC_STATES,
+    GRPC_TYPE_MAX,
     FALCO_MAX_TAGS,
     HAR_QUERY_NAME,
     HAR_QUERY_NAMES,
@@ -296,9 +321,14 @@ from knight.parse import (
     PYRIT_VALUE_MAX,
     RECORD_FIELD,
     REPLAY_HEADERS_MAX,
+    SCRIPT_LINE,
+    SCRIPT_LINES,
+    SCRIPT_NAME,
+    SCRIPT_PLACES,
     ParseError,
     clean,
     garak_probe_known,
+    nmap_script,
     NUCLEI_MAX_IDS,
     NUCLEI_SEVERITIES,
     ghidra_record,
@@ -383,7 +413,18 @@ FIELDS: dict[str, dict[str, Field]] = {
         "fingerprint_unmatched": BOOL,
         "basis": _basis("state", "service", "version"),
     },
-    "naabu_json_v1": {"address": _text(), "port": INT, "protocol": _text(), "state": _text(), "basis": _basis("state")},
+    # The keys of a service stand only in the record of a port naabu was asked the version of and matched, each when naabu named it.
+    "naabu_json_v1": {
+        "address": _text(),
+        "port": INT,
+        "protocol": _text(),
+        "state": _text(),
+        "service": _text(optional=True),
+        "service_method": _text(optional=True),
+        "product": _text(optional=True),
+        "version": _text(optional=True),
+        "basis": Field("map", keys={"state": _text(), "service": _text(optional=True), "version": _text(optional=True)}),
+    },
     "scrapling_crawl_v1": {
         "path": _text(),
         "status": INT,
@@ -532,6 +573,22 @@ FIELDS: dict[str, dict[str, Field]] = {
         "redirect_location": _text(MAX_URL, nullable=True),
         "redirect_location_truncated": BOOL,
         "calibrated": BOOL,
+        "basis": _basis("status", "length"),
+    },
+    # One record per page or parameter Knight's ffuf wrapper found (parse.ffuf_guess_v1). Every run it prints was
+    # calibrated, so no record says so; what the run left out is in the summary.
+    "ffuf_guess_v1": {
+        "url": _text(MAX_URL),
+        "url_truncated": BOOL,
+        "word": _text(),
+        "status": INT,
+        "length": INT,
+        "words": INT,
+        "lines": INT,
+        "ms": INT,
+        "content_type": _text(nullable=True),
+        "redirect_location": _text(MAX_URL, nullable=True),
+        "redirect_location_truncated": BOOL,
         "basis": _basis("status", "length"),
     },
 }
@@ -1000,7 +1057,7 @@ FIELDS["api_map_v1"] = {
 }
 
 
-# One record for each of the four checks smugglex ran (parse.smugglex_json_v1): the target's scheme, address and port,
+# One record for each of the four checks smugglex ran to its end (parse.smugglex_json_v1): the target's scheme, address and port,
 # the check's word, how the check ended (ran, failed or abandoned, from smugglex's fixed prefixes alone), smugglex's
 # verdict and its confidence word (None when it gave none), the two statuses as whole numbers (None unless smugglex
 # reported an HTTP/1.0 or HTTP/1.1 status line, and an attack that got no reply has none), the two
@@ -1008,7 +1065,7 @@ FIELDS["api_map_v1"] = {
 # payload's SHA-256 and byte length, whether the attack met no answer in time, whether most of the ordinary requests after it
 # were answered otherwise, and whether its control request was, each from fixed words of smugglex's. No key holds the payload, a header, a fingerprint or anything else the target sent.
 FIELDS["smugglex_json_v1"] = {
-    "scheme": _text(4),
+    "scheme": _text(5),
     "host": _text(39),
     "port": INT,
     "check": _words(SMUGGLEX_CHECKS, nullable=False),
@@ -1036,7 +1093,7 @@ FIELDS["smugglex_json_v1"] = {
 # and whether that was every answer it gave. No key holds a
 # request, a response, a reflection or an error message.
 FIELDS["wcvs_json_v1"] = {
-    "scheme": _text(4),
+    "scheme": _text(5),
     "host": _text(253),
     "port": INT,
     "technique": _words(tuple(WCVS_TECHNIQUES.values()), nullable=False),
@@ -1075,6 +1132,10 @@ FIELDS["param_finder_v1"] = {
     "requests": INT,
     "unresolved": INT,
 }
+
+# The one record of an output Knight has no reader for (parse.kept_output_v1): its size, its count of lines and whether it is
+# text. No key holds a word of it.
+FIELDS["kept_output_v1"] = {"bytes": INT, "lines": INT, "text": BOOL}
 
 # One record for each page line of the disguised crawl (parse.stealth_crawl_v1): the path of the origin,
 # its status or null, whether it loaded in time, whether the driver gave up its tab, the title's
@@ -1391,6 +1452,43 @@ FIELDS["zeek_v1"] = {
     "reply_code": _COUNT,
 }
 
+# What a gRPC server says of itself over reflection (parse.grpcurl_list_v1). One shape for the three kinds of record, as
+# for the inspect records: the reflection record holds the server's answer to the question for reflection, how its
+# certificate was held, how many grpcurl processes ran, what was cut and the counts, a service its methods and a message
+# its fields, and each leaves every key of the others None. The names are the server's own, in the protobuf name grammar
+# alone.
+FIELDS["grpcurl_list_v1"] = {
+    "record": _words(GRPC_KINDS, nullable=False),
+    "reflection": _words(GRPC_REFLECTION),
+    "certificate": _words(GRPC_CERTIFICATES),
+    "calls": _COUNT,
+    "cut": Field("list", len(GRPC_CUTS), nullable=True, items=_words(GRPC_CUTS, nullable=False)),
+    "services": _COUNT,
+    "messages": _COUNT,
+    "name": _text(GRPC_NAME_MAX, nullable=True),
+    "state": _words(GRPC_STATES),
+    "methods": Field("list", GRPC_MAX_METHODS, nullable=True, items=_map({
+        "name": _text(GRPC_NAME_MAX), "input": _text(GRPC_NAME_MAX), "output": _text(GRPC_NAME_MAX),
+        "client_streaming": BOOL, "server_streaming": BOOL})),
+    "fields": Field("list", GRPC_MAX_FIELDS, nullable=True, items=_map({
+        "name": _text(GRPC_NAME_MAX), "type": _text(GRPC_TYPE_MAX), "repeated": BOOL})),
+}
+
+
+# A result of one of nmap's scripts (parse.nmap_script), which nmap_xml_v1 returns beside its ports: the run loop files
+# these rows apart, as script_results. They hold the target's own text in `lines`, cleaned and capped, so no planner
+# reads them; the address and the port are None where nmap ran the script for no one host or port.
+NMAP_SCRIPT_FIELDS: dict[str, Field] = {
+    "script": _text(64),
+    "place": _words(tuple(SCRIPT_PLACES.values()), nullable=False),
+    "address": _text(nullable=True),
+    "port": Field("int", nullable=True),
+    "protocol": _text(nullable=True),
+    "lines": _list(_text(SCRIPT_LINE), SCRIPT_LINES),
+    "cut": BOOL,
+    "basis": _basis("lines"),
+}
+
 
 def _fact(**keys: Field) -> dict[str, Field]:
     """A fact kind's keys: every fact has a kind, the value it is about and a basis, then its own keys."""
@@ -1473,6 +1571,7 @@ OSINT_FACTS: dict[str, dict[str, dict[str, Field]]] = {
             issuers=_list(_text(), 8),
         ),
     },
+    "subfinder_jsonl_v1": {"name": _fact(found_in=_text(), under_subject=BOOL, wildcard=BOOL)},
     "rdap_json_v1": {
         "registration": _fact(
             status=_list(_text(), len(osint_parse.RDAP_STATUS)),
@@ -1554,6 +1653,7 @@ OSINT_COUNTS: dict[str, dict[str, Field]] = {
         "unparseable",
         flags=("truncated",),
     ),
+    "subfinder_jsonl_v1": _counts("lines", "names", "outside_listed_subjects", "unparseable", flags=("truncated",)),
     "rdap_json_v1": _counts("contacts", "unknown_roles"),
     "mail_posture_v1": _counts("questions", "unanswered", "unparseable"),
     "censys_host_v1": _counts(
@@ -1579,7 +1679,7 @@ OSINT_COUNTS: dict[str, dict[str, Field]] = {
     ),
 }
 
-# The most facts one OSINT call may return: crtsh_json_v1 keeps at most MAX_NAMES names, and the other parsers far fewer.
+# The most facts one OSINT call may return: crtsh_json_v1 and subfinder_jsonl_v1 keep at most MAX_NAMES names, and the other parsers far fewer.
 MAX_FACTS = osint_parse.MAX_NAMES + 100
 
 
@@ -1627,6 +1727,7 @@ _FAMILIES = {
     "jwt_offline_v1": "jwt_tool",
     "directory_paths_v1": "directory_paths",
     "crtsh_json_v1": "crtsh",
+    "subfinder_jsonl_v1": "subfinder",
     "rdap_json_v1": "rdap",
     "mail_posture_v1": "mail_posture",
     "censys_host_v1": "hosts",
@@ -1634,6 +1735,7 @@ _FAMILIES = {
     "falco_json_v1": "falco",
     "sqlmap_json_v1": "exploits",
     "ffuf_json_v1": "content_discovery",
+    "ffuf_guess_v1": "path_guess",
     "signin_v1": "signin",
     "oidcflow_v1": "oidcflow",
     "api_map_v1": "api_map",
@@ -1659,12 +1761,16 @@ _FAMILIES = {
     "github_org_v1": "github_org",
     "github_repos_v1": "github_repos",
     "kubescape_json_v1": "kubescape",
+    # It keeps no text, so the hostile texts of the port scan's family, each a whole output, show that.
+    "kept_output_v1": "banners",
+    "grpcurl_list_v1": "grpc",
 }
 
 # The OSINT parsers, after the tool ones. Each returns facts of several kinds where a tool parser returns records of
 # one shape, so their `fields` is empty and OSINT_FACTS and OSINT_COUNTS declare what they return.
 _OSINT = (
     osint_parse.crtsh_json_v1,
+    osint_parse.subfinder_jsonl_v1,
     osint_parse.rdap_json_v1,
     osint_parse.mail_posture_v1,
     osint_parse.censys_host_v1,
@@ -1690,6 +1796,7 @@ SENSOR_REFUSAL = "its parser is a sensor parser, which reads a sensor's output, 
 # read as partial. A browser map's adds `passed`, how many requests the mapper let leave, which the run loop holds to
 # what the relay forwarded; a static map's has none. check_summary holds a summary to
 # these keys and to the records it came with.
+_SCAN_REFUSED = {"refused": _words(SCAN_FAULTS, nullable=False, optional=True), "opened": Field("int", optional=True)}
 SUMMARIES: dict[str, tuple[Callable[[bytes], dict[str, Any]], dict[str, Field]]] = {
     "api_map_v1": (api_map_summarized_v1,
                    {"stopped": BOOL, "reason": _words(API_STOPPED), "done": INT, "listed": INT,
@@ -1698,12 +1805,32 @@ SUMMARIES: dict[str, tuple[Callable[[bytes], dict[str, Any]], dict[str, Field]]]
     # A crawl's says why it stopped early, and holds nothing when it did not.
     "scrapling_crawl_v1": (scrapling_crawl_summarized_v1, {"stopped": _words(CRAWL_STOPPED, nullable=False, optional=True)}),
     # A ZAP report's knightScan key: empty for a report with none, else whether the passive scan was whole, its
-    # queue's count when ZAP gave one, whether the spider was cut, and how many alert places past the cap were
+    # queue's count when ZAP gave one, whether the spider or an attack scan was cut, and how many alert places past the cap were
     # left out, so a scan that was not whole keeps its alerts
     # and is read as not whole (run.note_summary's zap_scan, report._zap_cut).
     "zap_json_v1": (zap_summarized_v1,
                     {"passive_whole": Field("bool", optional=True), "passive_left": Field("int", optional=True),
-                     "spider_cut": Field("bool", optional=True), "alerts_left": Field("int", optional=True)}),
+                     "spider_cut": Field("bool", optional=True), "attack_cut": Field("bool", optional=True),
+                      "alerts_left": Field("int", optional=True)}),
+    # What the wrappers of the two web scans that run for an hour or more say of a run that did not go its whole way, empty for one
+    # that did: the certificate's word (`refused`, with the connections that had `opened` before it), or, for a run the clock
+    # stopped, smugglex's checks by how far each came, with what its pipe met (`pipe`), and the cache scanner's techniques
+    # that `began`, what each had `confirmed` and its proxy's counts (run.note_summary's scan_run, report._scan_cut).
+    "smugglex_json_v1": (smugglex_summarized_v1,
+                         {**_SCAN_REFUSED, "dropped": Field("int", optional=True), "reported": _list(_words(SMUGGLEX_CHECKS, nullable=False), len(SMUGGLEX_CHECKS), optional=True), "ended": _list(_words(SMUGGLEX_CHECKS, nullable=False), len(SMUGGLEX_CHECKS), optional=True),
+                          "stopped": _words(SMUGGLEX_CHECKS, optional=True),
+                          "not_run": _list(_words(SMUGGLEX_CHECKS, nullable=False), len(SMUGGLEX_CHECKS), optional=True),
+                          "pipe": _map({check: _map({word: Field("int", optional=True) for word in SMUGGLEX_TROUBLE}, optional=True)
+                                        for check in SMUGGLEX_CHECKS}, optional=True)}),
+    "wcvs_json_v1": (wcvs_summarized_v1,
+                     {**_SCAN_REFUSED, "no_key": Field("bool", optional=True),
+                      "deception": _map({"word": _text(8), "page": _words(DECEPTION_PAGE, nullable=False),
+                                         "forms": _map({word: _list(INT, DECEPTION_ENDINGS) for word in DECEPTION_FORMS}, optional=True),
+                                         "signs": _map(dict.fromkeys(DECEPTION_SIGNS, INT), optional=True)}, optional=True),
+                      "began": _list(_words(tuple(WCVS_TECHNIQUES.values()), nullable=False), len(WCVS_TECHNIQUES), optional=True),
+                      "confirmed": _map({word: Field("int", optional=True) for word in WCVS_TECHNIQUES.values()}, optional=True),
+                      **{key: replace(FIELDS["wcvs_json_v1"][key], optional=True) for key in (
+                          "proxy_forwarded", "proxy_upstream_failed", "proxy_refused", "proxy_target_refused", "proxy_target_blocked")}}),
     # The disguised crawl's stop, handed on the same way (a Low): its word of parse.STEALTH_STOPPED.
     "stealth_crawl_v1": (stealth_crawl_summarized_v1,
                          {"stopped": BOOL, "reason": _words(STEALTH_STOPPED), "done": INT, "listed": INT}),
@@ -1716,6 +1843,10 @@ SUMMARIES: dict[str, tuple[Callable[[bytes], dict[str, Any]], dict[str, Field]]]
     # A signed-in flow's says how many requests were still open when it ended, and is empty for an older image's record.
     "workflow_v1": (workflow_summarized_v1, {"pending": Field("int", optional=True)}),
     "workflow_variant_v1": (workflow_variant_summarized_v1, {"pending": Field("int", optional=True)}),
+    # An ffuf run's says how many of its words got no answer that stands and why, what the wrapper left out of its
+    # finds, and the requests it could send and did, so a run that ended early keeps its finds and is read as cut
+    # (run.note_summary's path_guess, report._guess_cut).
+    "ffuf_guess_v1": (ffuf_guess_summarized_v1, {**{key: INT for key in FFUF_GUESS_COUNTS}, "why": _words(FFUF_GUESS_WHY)}),
 }
 # The stop words each summary's reason is held to, by parser.
 SUMMARY_WORDS = {"api_map_v1": API_STOPPED, "stealth_crawl_v1": STEALTH_STOPPED}
@@ -1786,7 +1917,7 @@ def check_summary(name: str, summary: object, records: list[dict[str, Any]]) -> 
             raise FieldError(f"{name} summary field 'stopped' is no word the crawler writes")
         return
     if name == "zap_json_v1":
-        # How many alerts were left out is the parser's own word and stands without the wrapper's, which zap-active's report lacks.
+        # How many alerts were left out is the parser's own word and stands without the wrapper's, for an older image's report.
         if summary.get("alerts_left", 1) < 1:
             raise ParseError(f"{name} summary counts fewer than one of the alerts left out")
         summary = {key: value for key, value in summary.items() if key != "alerts_left"}
@@ -1804,6 +1935,32 @@ def check_summary(name: str, summary: object, records: list[dict[str, Any]]) -> 
     if name in ("workflow_v1", "workflow_variant_v1"):
         if not 0 <= summary.get("pending", 0) <= sum(r["kind"] == "request" for r in records):
             raise ParseError(f"{name} summary counts more requests open than the record holds, or fewer than none")
+        return
+    if name in ("smugglex_json_v1", "wcvs_json_v1"):
+        # Held to the wrapper's own rules again here, since a confined parser's summary comes from the child that read the output.
+        said = summary and (smugglex_run(summary) if name == "smugglex_json_v1" else wcvs_summary(summary))
+        if said != summary:
+            raise ParseError(f"{name} summary holds more than one form of a run's word")
+        if summary and [r["check"] for r in records if name == "smugglex_json_v1"] != summary.get("ended", []):
+            raise ParseError(f"{name} summary names other checks as ended than its records hold")
+        if name == "wcvs_json_v1" and ("began" in summary or "no_key" in summary):
+            # A scan with no report has the one record Knight's own deception check makes, and only when that check asked for its endings.
+            if [r["technique"] for r in records] != (["deception"] if "forms" in summary.get("deception", {}) else []):
+                raise ParseError(f"{name} summary says there is no report beside records of one")
+        if name == "wcvs_json_v1" and summary.get("deception", {}).get("forms"):
+            # What the check found and the record of its technique say the same, whichever of the two a hostile child wrote over.
+            found, alone = len(summary["deception"]["forms"]["found"]), "began" in summary or "no_key" in summary
+            held = [r for r in records if r["technique"] == "deception"]
+            if len(held) != 1 or held[0]["cached"] < found or (found and not held[0]["vulnerable"]) or (alone and (held[0]["cached"], held[0]["vulnerable"]) != (found, found > 0)):
+                raise ParseError(f"{name} summary and the record of its technique deception do not agree")
+        return
+    if name == "ffuf_guess_v1":
+        if any(summary[key] < 0 for key in FFUF_GUESS_COUNTS):
+            raise ParseError(f"{name} summary counts fewer than none")
+        if (summary["why"] is not None) is not (summary["cut"] > 0):
+            raise ParseError(f"{name} summary names a reason with no word missing, or missing words with no reason")
+        if summary["requests_sent"] > summary["requests_at_most"]:
+            raise ParseError(f"{name} summary says more requests sent than the call could send")
         return
     if summary["reason"] not in (None, *SUMMARY_WORDS.get(name, ())):
         raise FieldError(f"{name} summary field 'reason' is no word its tool writes")
@@ -1850,7 +2007,7 @@ def facts(
     if not answered:
         return {"facts": [], "counts": {}}
     body = next(iter(answered.values()))
-    if name == "crtsh_json_v1":
+    if name in ("crtsh_json_v1", "subfinder_jsonl_v1"):
         result = entry.function(body, subject, red, under or [subject])
     elif name == "rdap_json_v1":
         result = entry.function(body, subject, kind, red)
@@ -1865,7 +2022,8 @@ def check_records(name: str, records: object) -> None:
     """Refuse (FieldError) records the named parser's declaration does not allow, wherever they came from.
 
     Past the declared fields: at most MAX_RECORDS records, each a plain dict, and inside it only plain lists, dicts
-    with text keys, text, whole numbers, true or false and None. No text, key or value, holds a lone surrogate. A
+    with text keys, text, whole numbers, true or false and None. No text, key or value, holds a lone surrogate. An
+    nmap_xml_v1 record that names a script is held to NMAP_SCRIPT_FIELDS in place of a port's fields. A
     garak_report_v1 record's probe is one parse.garak_probe_known takes, and its suffix None or a key of
     parse.GARAK_SUFFIXES. A re_identify_v1 record passes every check parse.re_identify_record makes, and is the record
     it makes, with its keys read as a set: a run record is written with sorted keys, and the order of
@@ -1881,7 +2039,15 @@ def check_records(name: str, records: object) -> None:
         raise FieldError(f"{name} returned {len(records)} records, more than the cap of {MAX_RECORDS}")
     for n, record in enumerate(records):
         where = f"{name} record {n}"
-        _check(record, entry.fields, where)
+        scripted = name == "nmap_xml_v1" and isinstance(record, dict) and nmap_script(record)
+        _check(record, NMAP_SCRIPT_FIELDS if scripted else entry.fields, where)
+        # A script row written past the parser is held to the parser's own two closed shapes, in words that quote neither.
+        if scripted and (record["place"] not in SCRIPT_PLACES.values() or not SCRIPT_NAME.fullmatch(record["script"])):
+            raise FieldError(f"{where} names no script or no place nmap writes one")
+        # A row about a host with no address would pass the run loop's check of the address the gate approved.
+        if scripted and ((record["address"] is None) is not (record["place"] in ("before", "after"))
+                         or (record["port"] is None) is not (record["place"] != "port") or (record["protocol"] is None) is not (record["port"] is None)):
+            raise FieldError(f"{where} names a host or a port its place does not have, or lacks one it has")
         if type(record) is not dict:
             raise FieldError(f"{where} is not a plain mapping")
         for key, value in record.items():

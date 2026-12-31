@@ -1,0 +1,11 @@
+# Wheels alone, for Python 3.15 on x86_64 and aarch64 Linux: the SHA-256 the Python Package Index (PyPI) gives for each.
+grpcio==1.85.1 \
+    --hash=sha256:1f3064e209167e5fcb75a72cbc18918c06027b92b29fa06eaff0126f9a2aab5a \
+    --hash=sha256:759f7df78954e3ac0ed4c87612eff9125021b9271be37be8c88167aa533e29ee
+grpcio-reflection==1.85.1 \
+    --hash=sha256:476f98ec652a5d69f837781ef44c9ff65ebc116e58a6c1dc7712526ac071262a
+protobuf==7.36.2 \
+    --hash=sha256:89f23aa53c24553a2416fd4fd1ec06f74fa42b14b546d8883128813f775bbfd2 \
+    --hash=sha256:e11e1f0180583a2af89db6a2ecd9e8dc40aa6d2988ca175bfd0e6d12ea72d74e
+typing-extensions==4.16.0 \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8

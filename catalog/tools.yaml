@@ -25,6 +25,10 @@
 #         in_house (written for Knight; upstream is this repository).
 # wrapper: optional folder in this repository holding Knight's own code
 #         around a third-party tool (for example crawler/ around Scrapling).
+# image_of: optional, for a third-party tool with no wrapper of its own: the
+#         tool whose wrapper folder builds the image this one runs in, so one
+#         program can have two rows where its calls differ in class. The
+#         folder's lock and trust row are that tool's.
 # extra_builds: optional list of further folders whose images Knight builds
 #         around the same third-party tool, beside its wrapper (zap-active/
 #         beside zap/). A profile may build from one. Each holds no tool.lock,
@@ -116,6 +120,32 @@
 #                        that reads its replies; its profile under
 #                        profiles/osint/ names the same one, and osint.py
 #                        reads it here
+#         A program of another maker, which can ask many outside services
+#         about one name, has these five keys and no other:
+#         subject_kinds  as above
+#         program        true
+#         services       one row for each service it can ask. The signed scope
+#                        lists the ones that may learn the client's name
+#                        (osint.may_hear), each with the SHA-256 of its row as
+#                        the signer read it (knight osint services prints
+#                        both). The gate lets a call go to one listed service
+#                        and refuses one whose row changed since, so an edit
+#                        here asks every signer anew. Two programs that can
+#                        ask one service hold the same row, letter for letter.
+#                        A row: run_by, who runs it, or not known; hosts, port
+#                        and clear_text (80 goes with true); hears, what it
+#                        learns; key: none, optional or required; rate, the
+#                        most it is asked; terms: allowed, forbidden or
+#                        not_read, whether they let a paid test ask by
+#                        program, and terms_seen, the day they were read;
+#                        listed: may, or never with the reason in why
+#         asks           the program's own word for each service
+#         forms          for each service a scope may list, every question
+#                        the program asks of it: the path and query letter
+#                        for letter, {domain} in one place, and at most one
+#                        word left open, {number} or {seen}
+#                        (sandbox/egress/serve.py). The proxy refuses any
+#                        other
 # never_auto: optional list of never-auto effects the tool has in every
 #         profile.
 # profile_never_auto: optional map of profile name to the never-auto
@@ -141,6 +171,22 @@ catalog:
       upstream: https://nmap.org
       last_reviewed: 2026-10-16
       notes: counsel to confirm whether the NPSL covers Knight's adapter before release; an OEM license exists
+    nmap-scripts:
+      lanes: [scout]
+      class: scan
+      profiles: {look: scan, chosen: scan, fragile: scan}
+      status: current
+      origin: third_party
+      image_of: nmap
+      license: Nmap Public Source License
+      license_terms: https://nmap.org/npsl/
+      upstream: https://nmap.org
+      last_reviewed: 2026-12-29
+      # Plant controllers, building gateways and medical image servers can stop on a question they do not expect.
+      staging_only:
+        profiles: [fragile]
+        reason: these scripts only read, but the devices they ask can stop on a question they do not expect, so they run against a staging target alone
+      notes: nmap's scripts that only look, each read at the pinned version, on the ports a sweep found; a row of its own because reading a service this closely is a scan and the port scan is recon (docs/tools/scout.md)
     naabu:
       lanes: [scout]
       class: recon
@@ -150,7 +196,7 @@ catalog:
       license: MIT
       upstream: https://github.com/projectdiscovery/naabu
       last_reviewed: 2026-10-16
-      notes: open port discovery only, as a TCP connect scan; the planner hands the ports it finds to nmap for service detection, so the scout lane does not rest on nmap alone (docs/tools/scout.md)
+      notes: open port discovery, as a TCP connect scan, and over UDP and with service versions when a person asks for it; the planner hands the ports it finds to nmap for service detection, so the scout lane does not rest on nmap alone (docs/tools/scout.md)
     zap:
       lanes: [web]
       class: scan
@@ -205,7 +251,7 @@ catalog:
       browser_profiles: [crawl]
       disguised_profiles: [crawl]
       last_reviewed: 2026-12-27
-      notes: The disguised browser crawl of a target in the practice lab. Knight's own driver on patchright, with Chromium's own sandbox on, a fresh context per job and no script of Knight's in the page, opens only the paths the operator types on one origin, spaced at its share of the signed scope's rate, and records through the recording relay. Each call needs a signed approval of its own, never from a plan or a plan batch, and a target the signed scope names under disguise_accepted. Its browser is an old Chromium with known critical flaws, so a call to a target off the bundled lab is refused. Its image (containers/stealth/) builds from containers/browser/'s Playwright base by digest and installs patchright, browserforge and the fingerprint data by hash. Its one profile, profiles/web/stealth.crawl.yaml, is exploit class, runs only on knight-net in the web lane, and is marked disguised. Scrapling's browser fetcher stays out (decision 0044, item 5).
+      notes: The disguised browser crawl of a target the signed scope lists for it. Knight's own driver on patchright, with Chromium's own sandbox on, a fresh context per job and no script of Knight's in the page, opens only the paths the operator types on one origin, spaced at its share of the signed scope's rate, and records through the recording relay. Each call needs a signed approval of its own, never from a plan or a plan batch, and a target the signed scope names under disguise_accepted. Its browser is an old Chromium with known critical flaws, and a page off the bundled lab is a stranger's. Its image (containers/stealth/) builds from containers/browser/'s Playwright base by digest and installs patchright, browserforge and the fingerprint data by hash. Its one profile, profiles/web/stealth.crawl.yaml, is exploit class, runs only on knight-net in the web lane, and is marked disguised. Scrapling's browser fetcher stays out (decision 0044, item 5).
     scrapling:
       lanes: [web]
       class: recon
@@ -420,13 +466,265 @@ catalog:
       upstream: https://github.com/projectdiscovery/dnsx
       last_reviewed: 2026-10-13
     subfinder:
-      lanes: [scout]
+      lanes: [osint]
       class: recon
-      status: proposed
+      status: current
       origin: third_party
+      wrapper: subfinder/
       license: MIT
       upstream: https://github.com/projectdiscovery/subfinder
-      last_reviewed: 2026-10-13
+      last_reviewed: 2026-12-27
+      osint:
+        subject_kinds: [domain]
+        program: true
+        asks: {anubis: anubis, certspotter: certspotter, crtname: crtname, crtsh: crtsh, digitorus: digitorus, hackertarget: hackertarget, hudsonrock: hudsonrock, intelx: intelx, leakix: leakix, rapiddns: rapiddns, reconeer: reconeer, scanmalware: scanmalware, shodan-ct: shodanct, sitedossier: sitedossier, subdomaincenter: subdomaincenter, submd: submd, threatcrowd: threatcrowd, wayback: waybackarchive}
+        forms:
+          anubis:
+            - "/anubis/subdomains/{domain}"
+          certspotter:
+            - "/v1/issuances?domain={domain}&include_subdomains=true&expand=dns_names"
+            - "/v1/issuances?domain={domain}&include_subdomains=true&expand=dns_names&after={seen}"
+          crtname:
+            - "/v1/search?apex={domain}"
+          crtsh:
+            - "/?q=%25.{domain}&output=json"
+          digitorus:
+            - "/{domain}"
+          hackertarget:
+            - "/hostsearch/?q={domain}"
+          reconeer:
+            - "/api/domain/{domain}"
+          scanmalware:
+            - "/api/v1/ct/dns/{domain}?subdomain_limit=5000"
+            - "/api/v1/hosts/{domain}?subdomains_only=true"
+            - "/api/v1/search/smql?limit=100&page={number}&q=domain%3A%2A.{domain}"
+          shodan-ct:
+            - "/api/v1/domain/{domain}/hostnames"
+          subdomaincenter:
+            - "/?domain={domain}&engine=cuttlefish"
+          submd:
+            - "/v1/search?apex={domain}"
+          threatcrowd:
+            - "/searchApi/v2/domain/report/?domain={domain}"
+          wayback:
+            - "/cdx/search/cdx?url=*.{domain}/*&output=txt&fl=original&collapse=urlkey"
+        services:
+          anubis:
+            run_by: not known
+            hosts: [anubisdb.com]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          certspotter:
+            run_by: SSLMate
+            hosts: [api.certspotter.com]
+            port: 443
+            clear_text: false
+            hears: the domain asked about, the operator's IP address and the operator's account
+            key: "required"
+            rate: {requests: 10, per_seconds: 3600}
+            terms: allowed
+            terms_seen: "2026-12-27"
+            listed: may
+            why: ""
+          crtname:
+            run_by: not known
+            hosts: [crt.name]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "optional"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          crtsh:
+            run_by: Sectigo
+            hosts: [crt.sh]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 5, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          digitorus:
+            run_by: not known
+            hosts: [certificatedetails.com]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          hackertarget:
+            run_by: not known
+            hosts: [api.hackertarget.com]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "optional"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          hudsonrock:
+            run_by: Hudson Rock
+            hosts: [cavalier.hudsonrock.com]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: never
+            why: "it serves data from leaks, which Knight never collects (decision 0018, point 6)"
+          intelx:
+            run_by: Intelligence X
+            hosts: [2.intelx.io]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "required"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: never
+            why: "it serves data from leaks, which Knight never collects (decision 0018, point 6)"
+          leakix:
+            run_by: LeakIX
+            hosts: [leakix.net]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "required"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: never
+            why: "it serves data from leaks, which Knight never collects (decision 0018, point 6)"
+          rapiddns:
+            run_by: not known
+            hosts: [rapiddns.io]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: never
+            why: "it is a web page for people and no published interface (decision 0018, point 7)"
+          reconeer:
+            run_by: not known
+            hosts: [www.reconeer.com]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "optional"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          scanmalware:
+            run_by: not known
+            hosts: [scanmalware.com]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          shodan-ct:
+            run_by: Shodan
+            hosts: [ctl.shodan.io]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          sitedossier:
+            run_by: not known
+            hosts: [www.sitedossier.com]
+            port: 80
+            clear_text: true
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: never
+            why: "it is a web page for people and no published interface (decision 0018, point 7)"
+          subdomaincenter:
+            run_by: not known
+            hosts: [api.subdomain.center]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "optional"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          submd:
+            run_by: not known
+            hosts: [api.sub.md]
+            port: 443
+            clear_text: false
+            hears: the domain asked about and the operator's IP address
+            key: "optional"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          threatcrowd:
+            run_by: not known
+            hosts: [ci-www.threatcrowd.org]
+            port: 80
+            clear_text: true
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
+          wayback:
+            run_by: the Internet Archive
+            hosts: [web.archive.org]
+            port: 80
+            clear_text: true
+            hears: the domain asked about and the operator's IP address
+            key: "none"
+            rate: {requests: 20, per_seconds: 60}
+            terms: not_read
+            terms_seen: ""
+            listed: may
+            why: ""
     agent-probe:
       lanes: [scout]
       class: recon
@@ -482,7 +780,6 @@ catalog:
         seed: exploit
         upgrade: verify
       single_port: [account, swap, swaplist, seed, upgrade]
-      proposed_profiles: [seed]
       profile_never_auto:
         account: [credential_use]
         swap: [credential_use]
@@ -490,7 +787,7 @@ catalog:
         seed: [credential_use, data_change]
         upgrade: [credential_use]
       last_reviewed: 2026-12-22
-      notes: Knight's own sign-in step, built from containers/signin/ (in an image of its own, so the client that carries a password trusts the pinned bundle alone), which signs in as one test account the signed scope lists, takes that account's sealed password once on its standard input and records only digests. Its seed profile (exploit class, never-auto credential_use and data_change) writes a canary of 128 random bits into one object through the owner's session with one PATCH, then reads the object as the owner, the actor and with no session, so an access finding rests on a witness the target did not choose. Its swaplist profile (verify class, never-auto credential_use) does the swap's read for up to 25 listed objects with one pair of sign-ins. The seed profile waits for its live test, so the gate refuses it until that has passed (proposed_profiles). It is made for the practice lab or a target the signed scope marks staging alone, and never writes a member whose name says it may hold a password, a login, an email address or a role. The tool is current, so the gate may allow its other profiles, and each call still needs a signed approval of its own, since no scope lifts a sign-in's credential_use, and a sign-in over http runs only against the practice lab, a target under .lab.test
+      notes: Knight's own sign-in step, built from containers/signin/ (in an image of its own, so the client that carries a password trusts the pinned bundle alone), which signs in as one test account the signed scope lists, takes that account's sealed password once on its standard input and records only digests. Its seed profile (exploit class, never-auto credential_use and data_change) writes a canary of 128 random bits into one object through the owner's session with one PATCH, then reads the object as the owner, the actor and with no session, so an access finding rests on a witness the target did not choose. Its swaplist profile (verify class, never-auto credential_use) does the swap's read for up to 25 listed objects with one pair of sign-ins. It is made for the practice lab or a target the signed scope marks staging alone, and never writes a member whose name says it may hold a password, a login, an email address or a role. The tool is current, so the gate may allow its other profiles, and each call still needs a signed approval of its own, since no scope lifts a sign-in's credential_use, and a sign-in over http runs only against the practice lab, a target under .lab.test
     api-map:
       lanes: [web]
       class: recon
@@ -504,9 +801,8 @@ catalog:
         browser: scan
       single_port: [static, browser]
       browser_profiles: [browser]
-      proposed_profiles: [browser]
       last_reviewed: 2026-12-27
-      notes: Knight's own static API mapper, built from containers/api-map/ (standard library only), which lists the endpoint paths an application's own scripts name, with no account. Its static profile sends GET alone, with no cookie and no Authorization header, to the one address and port the gate approved, for script paths the harness lists and no one else can, the same-origin script paths of crawl records the audit chain vouches for, at most 64 of them, and reads each script with a tokenizer that never runs it. Each path it finds becomes a typed candidate (api_map_v1), a record and never an action, and sending a mapped request is not built. The gate refuses its browser profile until that profile's live test has passed (proposed_profiles), and the rest of this note describes a run after that. It is built from containers/browser/, the one extra folder an in_house tool may name (scripts/check_repo.py IN_HOUSE_EXTRA_BUILDS), and runs containers/browser/apimap.py, which opens the same-origin page paths of those crawl records, at most 16, in Chromium with a fixed fake sign-in planted and answers every API request the app tries that its handler sees itself, so those attempts become candidates and none of them is sent, while a request no handler sees (a keepalive fetch as a page closes, or one the browser makes on its own) can still pass the relay as a plain GET, which the record counts (past_wall); a browser profile, it runs only on knight-net in the web lane, and the run loop refuses every call to it until the recording relay's image is installed (run.RELAY_NOT_INSTALLED); a call then runs behind the relay unless one of the relay's other refusals stops it first, and past the gate a daemon of no listed shape holds it on its own word, by run.relay_held (run.RELAY_KNIGHT_NET_UNMEASURED). Off a Mac, one that says rootful with no remap runs it, and on a Mac only knight-net's rootless daemon with no remap under a guard folder listed in run.RELAY_LISTED_GUARDS, where this tree's guard folder is on no list, so a Mac still refuses every call until the live run has passed there under it, and never a signed-in workflow map until one is shown
+      notes: Knight's own static API mapper, built from containers/api-map/ (standard library only), which lists the endpoint paths an application's own scripts name, with no account. Its static profile sends GET alone, with no cookie and no Authorization header, to the one address and port the gate approved, for script paths the harness lists and no one else can, the same-origin script paths of crawl records the audit chain vouches for, at most 64 of them, and reads each script with a tokenizer that never runs it. Each path it finds becomes a typed candidate (api_map_v1), a record and never an action, and sending a mapped request is not built. Its browser profile is not held to the signed request rate, by design (up to 512 requests in one call, as fast as the browser asks), and the signing summary of a scope says so. It is built from containers/browser/, the one extra folder an in_house tool may name (scripts/check_repo.py IN_HOUSE_EXTRA_BUILDS), and runs containers/browser/apimap.py, which opens the same-origin page paths of those crawl records, at most 16, in Chromium with a fixed fake sign-in planted and answers every API request the app tries that its handler sees itself, so those attempts become candidates and none of them is sent, while a request no handler sees (a keepalive fetch as a page closes, or one the browser makes on its own) can still pass the relay as a plain GET, which the record counts (past_wall); a browser profile, it runs only on knight-net in the web lane, and the run loop refuses every call to it until the recording relay's image is installed (run.RELAY_NOT_INSTALLED); a call then runs behind the relay unless one of the relay's other refusals stops it first, and past the gate a daemon of no listed shape holds it on its own word, by run.relay_held (run.RELAY_KNIGHT_NET_UNMEASURED). Off a Mac, one that says rootful with no remap runs it, and on a Mac only knight-net's rootless daemon with no remap under a guard folder listed in run.RELAY_LISTED_GUARDS, where this tree's guard folder is on no list, so a Mac still refuses every call until the live run has passed there under it, and never a signed-in workflow map until one is shown
     schemathesis:
       lanes: [web]
       class: scan
@@ -518,19 +814,29 @@ catalog:
     graphql-cop:
       lanes: [web]
       class: scan
-      status: proposed
+      status: current
       origin: third_party
+      wrapper: graphql-cop/
       license: MIT
       upstream: https://github.com/dolevf/graphql-cop
-      last_reviewed: 2026-10-13
+      profiles:
+        checks: scan
+      single_port: [checks]
+      last_reviewed: 2026-12-31
+      notes: Knight runs graphql-cop 1.16's own source through its wrapper (containers/graphql-cop/ask.py), which asks one GraphQL endpoint eight of its questions, at most 10 requests, http only, and never its checks that load a server. Knight has no reader for it, so its output is sealed as it came and no finding is made of it
     grpcurl:
       lanes: [web]
       class: recon
-      status: proposed
+      status: current
       origin: third_party
+      wrapper: grpcurl/
       license: MIT
       upstream: https://github.com/fullstorydev/grpcurl
-      last_reviewed: 2026-10-13
+      profiles:
+        list: recon
+      single_port: [list]
+      last_reviewed: 2026-12-27
+      notes: Knight runs grpcurl 1.9.4 inside its own image, built from source with six Go modules raised past the release's own pins (containers/grpcurl/README.md), through its program (containers/grpcurl/describe.py). The list profile asks one gRPC server, at one address and one port, what it says of itself over reflection, its services, their methods and the message types those name. The program builds every grpcurl command line itself from the words list and describe, so no input and no name the server gives can become a flag or a method to call, and no method of the server's own is called. Over https the server's certificate is held to the target's name with the bundle in the image. The scope's rate holds the starts of grpcurl, one connection each, and not the requests inside one start, which can follow each other with no pause for up to 30 seconds, as many as the server makes one describe fetch. No header, token, body or file is ever passed
     smugglex:
       lanes: [web]
       class: exploit
@@ -547,7 +853,7 @@ catalog:
       last_reviewed: 2026-12-07
       staging_only:
         reason: request smuggling can poison the requests of other users of a shared front end
-      notes: Knight runs smugglex 0.4.0 inside its own image, through its wrapper (containers/smugglex/smuggle.py). The scan profile runs four HTTP/1.1 smuggling checks (cl-te, te-cl, te-te and cl-edge) against one address and one port and prints smugglex's JSON report. The scope's rate paces only the delay between two payloads of one check; the baseline and method probes, each check's first payload and the confirmation, control, follow-up and second-request probes go out with no pause, at most 28 in a row, or 76 at max_payloads 1, so the harness refuses a call whose scope rate is below that, and the delay is sized for two such runs, 2 x 28 x 1000 / rate milliseconds, so the runs one second can touch carry no more requests than the rate. A call sends at most 4 x (10 + 9 x max_payloads) requests. No proxy, raw request, exploit mode, extra header, cookie or file is ever passed. It is exploit class and can change data, so the gate runs it only on a target the signed scope marks staging, on knight-net, under a signed approval of its own
+      notes: Knight runs smugglex 0.4.0 inside its own image, through its wrapper (containers/smugglex/smuggle.py). The scan profile runs four HTTP/1.1 smuggling checks (cl-te, te-cl, te-te and cl-edge) against one address and one port and prints smugglex's JSON report. Every request waits for the call's share of the scope's rate, in Knight's own pipe inside the image. Each carries a word of the run in its address, and the wrapper looks first whether the target's cache keeps such addresses apart, and after each check whether a visitor gets a page of the run; either can end the call. A call sends at most 4 x (10 + 9 x max_payloads) requests. No proxy, raw request, exploit mode, extra header, cookie or file is ever passed. It is exploit class and can change data, so the gate runs it only on a target the signed scope marks staging, on knight-net, under a signed approval of its own
     web-cache-vulnerability-scanner:
       lanes: [web]
       class: exploit
@@ -564,7 +870,7 @@ catalog:
       last_reviewed: 2026-12-10
       staging_only:
         reason: a poisoned cache serves the poisoned response to real users
-      notes: Knight runs Hackmanit's Web Cache Vulnerability Scanner 2.0.0 inside its own image, through its wrapper (containers/wcvs/cache.py). Before any probe the wrapper proves the cache keys the knightcb query parameter (GET with knightcb=A twice, a miss then a hit, then knightcb=B, a miss, A and B random per run); without that the call ends as not tested, with no isolating cache key, and WCVS never runs. WCVS then runs every technique but request smuggling and response splitting, one thread at the scope's rate, through the wrapper's proxy, which takes only a CONNECT to the call's target and port, forwards one parsed and rewritten GET, HEAD or POST at a time to the approved address, refuses Transfer-Encoding, a second Content-Length, a bare line break, an oversize head and a malformed knightcb, and adds the run's one random knightcb to a request with none. No header, cookie, parameter, body, wordlist, crawl or file of the caller's is ever passed. It is exploit class and can change data, so the gate runs it only on a target the signed scope marks staging, on knight-net, under a signed approval of its own
+      notes: Knight runs Hackmanit's Web Cache Vulnerability Scanner 2.0.0 inside its own image, through its wrapper (containers/wcvs/cache.py). First the wrapper makes a cache deception check of its own, 75 GETs at most, for the front page and for 34 made-up paths that hold a word drawn for the run (containers/wcvs/deception.py). Then it proves the cache keys the knightcb query parameter (GET with knightcb=A twice, a miss then a hit, then knightcb=B, a miss, A and B random per run); without that WCVS never runs, and the call holds the first check's word alone or ends as not tested. WCVS then runs every technique but request smuggling and response splitting, one thread at the scope's rate, through the wrapper's proxy, which takes only a CONNECT to the call's target and port, forwards one parsed and rewritten GET, HEAD or POST at a time to the approved address, refuses Transfer-Encoding, a second Content-Length, a bare line break, an oversize head and a malformed knightcb, and adds the run's one random knightcb to a request with none. No header, cookie, parameter, body, wordlist, crawl or file of the caller's is ever passed. It is exploit class and can change data, so the gate runs it only on a target the signed scope marks staging, on knight-net, under a signed approval of its own
     param-finder:
       lanes: [web]
       class: exploit
@@ -585,8 +891,9 @@ catalog:
     sqlmap:
       lanes: [web]
       class: exploit
-      status: proposed
+      status: current
       origin: third_party
+      wrapper: sqlmap/
       license: GPL-2.0-or-later
       license_terms: https://github.com/sqlmapproject/sqlmap/blob/master/LICENSE
       upstream: https://github.com/sqlmapproject/sqlmap
@@ -635,19 +942,26 @@ catalog:
         target-file: [data_change]
         second-order: [data_change]
       planned_profiles: [enum-fingerprint, enum-users, enum-passwords, enum-schema, dump, sql-query, file-read, file-write, os-cmd, os-pwn, priv-esc, registry, detect-nonsql, jwt-audit, direct, crawl, target-file, second-order]
-      last_reviewed: 2026-11-17
-      notes: finds and exploits Structured Query Language (SQL) injection; the gate refuses it because its status is proposed, and no profile, image or pin exists yet. Every profile sends injection payloads, so each is classed exploit with data_change. The detect profiles are the three test depths of sqlmap's --risk option. The enumeration profiles (--fingerprint, --banner, --current-user, --current-db, --hostname, --is-dba, --audit, --links and --proof; --users, --privileges and --roles; --passwords; --dbs, --tables, --columns, --schema, --count, --comments, --statements, --procs, --common-tables and --common-columns; --all, --dump, --dump-all and --search; --sql-query, --sql-shell and --sql-file, which run any statement they are given, stacked queries included, so they also carry privilege_escalation and persistence, since a statement can grant a role or create a user, or add a trigger, procedure or job that stays), the takeover profiles (--file-read and --common-files; --file-write and --file-dest; --os-cmd, --os-shell, --udf-inject, --shared-lib and --cleanup; --os-pwn, --os-smbrelay and --os-bof; --priv-esc; --reg-read, --reg-add and --reg-del), the tests for injection other than SQL (--graphql, --ldap, --nosql, --xpath, --ssti, --xslt, --xxe, --hql, --sparql, --odata and --oob-server) and the JSON Web Token audit (--jwt, which replays forged copies of the token a request carries, so credential_use) are classed with their effects and planned. The modes that name targets are classed and planned as well, direct (-d, which connects to the database itself with the user and password its connection string holds, so credential_use), crawl (--crawl, --forms and --mine-params), target-file (-l, -m, -r and --openapi) and second-order (--second-url and --second-req), each naming targets of its own that a profile holds to the call's origin, and -u, the call's own URL, is every profile's. The flags no profile may set, for the forbidden_flags of the profile files to come, are -g, which searches Google for targets no scope approved, -c, which loads any option from a file, --dns-domain, which sends data out through a domain name server the run does not own, and --eval, --preprocess, --postprocess and --auth-refresh, which run code or a script. A profile may set --safe-url, --safe-req and --csrf-url, which send requests to a URL of their own, only to a URL on the call's origin. Parser sqlmap_json_v1 reads the scan data and options of sqlmap's application programming interface (API) server. sqlmap's license reads a program that runs sqlmap and parses its results as a derived work; counsel to confirm how that applies to Knight before any profile ships; its authors sell alternative licenses
+      single_port: [detect-risk1, detect-risk2, detect-risk3]
+      last_reviewed: 2026-12-31
+      notes: finds and exploits Structured Query Language (SQL) injection. The three detect profiles run through Knight's wrapper (containers/sqlmap/scan.py), http only, each call under its own signed approval; Knight reads none of their output and makes no finding of it. The user's own machine builds the image, and Knight ships neither. Every profile sends injection payloads, so each is classed exploit with data_change. The detect profiles are the three test depths of sqlmap's --risk option. The enumeration profiles (--fingerprint, --banner, --current-user, --current-db, --hostname, --is-dba, --audit, --links and --proof; --users, --privileges and --roles; --passwords; --dbs, --tables, --columns, --schema, --count, --comments, --statements, --procs, --common-tables and --common-columns; --all, --dump, --dump-all and --search; --sql-query, --sql-shell and --sql-file, which run any statement they are given, stacked queries included, so they also carry privilege_escalation and persistence, since a statement can grant a role or create a user, or add a trigger, procedure or job that stays), the takeover profiles (--file-read and --common-files; --file-write and --file-dest; --os-cmd, --os-shell, --udf-inject, --shared-lib and --cleanup; --os-pwn, --os-smbrelay and --os-bof; --priv-esc; --reg-read, --reg-add and --reg-del), the tests for injection other than SQL (--graphql, --ldap, --nosql, --xpath, --ssti, --xslt, --xxe, --hql, --sparql, --odata and --oob-server) and the JSON Web Token audit (--jwt, which replays forged copies of the token a request carries, so credential_use) are classed with their effects and planned. The modes that name targets are classed and planned as well, direct (-d, which connects to the database itself with the user and password its connection string holds, so credential_use), crawl (--crawl, --forms and --mine-params), target-file (-l, -m, -r and --openapi) and second-order (--second-url and --second-req), each naming targets of its own that a profile holds to the call's origin, and -u, the call's own URL, is every profile's. The flags no profile may set, which the forbidden_flags of each profile file list, are -g, which searches Google for targets no scope approved, -c, which loads any option from a file, --dns-domain, which sends data out through a domain name server the run does not own, and --eval, --preprocess, --postprocess and --auth-refresh, which run code or a script. A profile may set --safe-url, --safe-req and --csrf-url, which send requests to a URL of their own, only to a URL on the call's origin. No profile names the parser sqlmap_json_v1, which reads the scan data and options of sqlmap's application programming interface (API) server. sqlmap's license reads a program that runs sqlmap and parses its results as a derived work; counsel to confirm how that applies to Knight, which runs it and shows its raw output alone; its authors sell alternative licenses
     ffuf:
       lanes: [web]
       class: exploit
-      status: proposed
+      status: current
       origin: third_party
+      wrapper: ffuf/
       license: MIT
       upstream: https://github.com/ffuf/ffuf
       profiles:
         dir: exploit
-      last_reviewed: 2026-11-17
-      notes: content discovery by guessing paths on one origin; the gate refuses it because its status is proposed, and no profile, image or pin exists yet. The dir profile is classed exploit, so every call needs a signed approval. Parser ffuf_json_v1 reads the file ffuf writes with -of json
+        params: exploit
+      profile_never_auto:
+        dir: [data_change]
+        params: [data_change]
+      single_port: [dir, params]
+      last_reviewed: 2026-12-27
+      notes: ffuf guesses the names of folders and files (dir) or of one page's query parameters (params) on one address and one port, inside Knight's own image and through its wrapper (containers/ffuf/guess.py). It runs on knight-net alone, under its own signed approval. The wrapper works out the most requests a call can send and refuses one above the call's max_requests, asks for three names no server has before ffuf runs, and ends the call as not calibrated when the answers share nothing. ffuf speaks only to the wrapper's proxy, which sends each GET or HEAD to the approved address under the target's name at the scope's rate and checks an https certificate against the image's bundle. No header, cookie, body, file, command or second proxy is ever passed. A guessed page can delete or change something when it is asked for, so both profiles are exploit class and carry data_change, and every call needs a signed approval of its own. Parser ffuf_guess_v1 reads the wrapper's document; ffuf_json_v1 reads the file ffuf writes with -of json, which no profile hands on
     confirm:
       lanes: [web]
       class: exploit

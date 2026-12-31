@@ -256,8 +256,10 @@ def summary(approval: dict[str, Any], test: str | None = None, operation: str | 
     """What a person sees before touching an authenticator for one call, the test account it signs in as included, the
     Atomic test an emulate call runs (`atomic_test`), worded as batch.summary words both, and the Caldera operation an
     import reads (`caldera_operation`), and for
-    a seeded read that it writes, into which member of which object of `call` (profile.seed_words)."""
+    a seeded read that it writes, into which member of which object of `call` (profile.seed_words), and for a browser job that
+    it keeps no request rate (scope.unpaced_words)."""
     from knight.profile import seed_words
+    from knight.scope import unpaced_words
 
     writes = seed_words({**(call or {}), **{k: approval.get(k) for k in ("tool", "profile")}})
     profile = f"/{approval['profile']}" if approval.get("profile") else ""
@@ -276,6 +278,8 @@ def summary(approval: dict[str, Any], test: str | None = None, operation: str | 
         account += f" as cloud account {approval['cloud_account']}"
     if writes is not None:
         account += f" THIS CALL {writes},"
+    if unpaced := unpaced_words(approval):
+        account += f" THIS CALL {unpaced},"
     return (
         f"approve {approval['lane']}/{approval['tool']}{profile} on {approval['target']}{account} "
         f"for run {approval['run_id']} of {approval['engagement']}, args {approval['args_sha256'][:12]}, "

@@ -233,10 +233,20 @@ def test_the_menu_is_every_current_tool_with_a_profile_file():
     menu = advisor.menu()
     # The agent probe joined with its promotion to current; replay/active and playwright/browse joined later. The tools
     # of lane re are current and stay off: their calls name an artifact, and a proposal names a target.
-    assert [(m["lane"], m["tool"], m["profile"]) for m in menu] == [("ai", "garak", "fixed-probes"), ("mcp", "mcp-fuzz", "authorization"), ("mcp", "mcp-fuzz", "definitions"), ("mcp", "mcp-fuzz", "origin"), ("mcp", "mcp-fuzz", "protocol"), ("mcp", "mcp-scan", "inspect"), ("scout", "agent-probe", "fingerprint"), ("scout", "naabu", None), ("scout", "nmap", None), ("web", "api-map", "static"), ("web", "playwright", "browse"), ("web", "replay", "active"), ("web", "replay", "request"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline")]
+    assert [(m["lane"], m["tool"], m["profile"]) for m in menu] == [("ai", "garak", "fixed-probes"), ("mcp", "mcp-fuzz", "authorization"), ("mcp", "mcp-fuzz", "definitions"), ("mcp", "mcp-fuzz", "origin"), ("mcp", "mcp-fuzz", "protocol"), ("mcp", "mcp-scan", "inspect"), ("scout", "agent-probe", "fingerprint"), ("scout", "naabu", None), ("scout", "nmap", None), ("web", "api-map", "static"), ("web", "graphql-cop", "checks"), ("web", "grpcurl", "list"), ("web", "playwright", "browse"), ("web", "replay", "active"), ("web", "replay", "request"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline")]
     nmap = menu[8]["inputs"]
-    assert nmap["port_profile"]["values"] == ["top100", "top1000", "listed"]
+    assert nmap["port_profile"]["values"] == ["top100", "top1000", "all", "listed"]
     assert nmap["ports"] == {"type": "port_list", "default": [], "max_items": 1000, "only_when": {"port_profile": ["listed"]}}
+
+
+def test_the_menu_offers_grpcurl_list_with_its_three_inputs_and_no_name_of_a_method():
+    # The profile is recon and calls no method of the server's own, so the model may propose it; what it may choose is
+    # the scheme, the port and the time, never a service, a method, a header or a flag.
+    entry = next(m for m in advisor.menu() if m["tool"] == "grpcurl")
+    assert (entry["lane"], entry["profile"], entry["class"]) == ("web", "list", "recon")
+    assert set(entry["inputs"]) == {"scheme", "port", "seconds"}
+    assert entry["inputs"]["scheme"]["values"] == ["http", "https"]
+    assert (entry["inputs"]["seconds"]["min"], entry["inputs"]["seconds"]["max"]) == (10, 600)
 
 
 def test_the_advisor_menu_never_offers_a_grandfathered_tool(tmp_path):
@@ -833,6 +843,9 @@ def test_no_finished_job_of_one_profile_reads_as_another_profiles_job_for_any_sp
     pairs = 0
     for mine in split:
         inputs = _required(mine["_p"])
+        # A port list has the default of none, and a profile that scans one in every mode, as nmap's look scripts do, asks for a port.
+        inputs |= {k: [80] for k, spec in mine["_p"].data["inputs"].items()
+                   if spec["type"] == "port_list" and all("{inputs." + k + "}" in argv for argv in mine["_p"].data["argv_by_profile"].values())}
         mine["_p"].values(inputs)
         proposal = job(lane=mine["lane"], tool=mine["tool"], profile=mine["profile"], inputs=inputs)
         for other in split:
@@ -881,6 +894,25 @@ def test_an_advisor_proposal_for_canary_plant_or_pyrit_is_refused_and_neither_is
     monkeypatch.setattr(advisor, "MENU_NEVER", frozenset())
     offered = [(m["lane"], m["tool"], m["profile"], m["class"]) for m in advisor.menu() if m["tool"] == "canary-plant"]
     assert offered == [("ai", "canary-plant", "plant", "exploit"), ("ai", "canary-plant", "remove", "exploit")]
+
+
+FFUF_JOB = {"lane": "web", "tool": "ffuf", "profile": "dir", "target": "target#1", "inputs": {"port": 3000}, "why": "guess the pages"}
+
+
+def test_the_menu_never_offers_ffuf_whose_guessed_page_can_delete_something(monkeypatch):
+    """ffuf is current, so its class alone keeps its two profiles off the menu: every exploit class profile stays off
+    (MENU_NEVER). A person asks for a guessing run and signs it; the model never proposes one."""
+    from knight import tools
+
+    assert tools.catalog()["ffuf"]["status"] == "current"
+    v = advisor.view(recorded(["a.lab.test"]))
+    assert not [m for m in (*advisor.menu(), *v["shown"]["menu"]) if m["tool"] == "ffuf"]
+    assert "ffuf" not in json.dumps(advisor.messages(v))
+    assert kinds(advisor.check(answer(FFUF_JOB), v)) == ["menu"]
+    assert kinds(advisor.check(answer(dict(FFUF_JOB, profile="params", inputs={"port": 3000, "page": "/item?id=1"})), v)) == ["menu"]
+    # The control: with the class rule gone the menu would offer both.
+    monkeypatch.setattr(advisor, "MENU_NEVER", frozenset())
+    assert [(m["lane"], m["profile"], m["class"]) for m in advisor.menu() if m["tool"] == "ffuf"] == [("web", "dir", "exploit"), ("web", "params", "exploit")]
 
 
 def test_every_not_on_menu_name_is_a_catalog_entry():
@@ -1067,7 +1099,7 @@ def test_every_profile_off_the_menu_is_a_catalog_profile_of_a_current_tool():
     for name, prof in sorted(advisor.PROFILES_NOT_ON_MENU):
         assert name in catalog and catalog[name]["status"] == "current" and name not in advisor.NOT_ON_MENU, name
         assert prof in catalog[name]["profiles"], (name, prof)
-        # garak's are exploit class; api-map's browser map is a scan the gate holds until its live test has passed.
+        # garak's are exploit class; api-map's browser map is a scan that keeps no request rate, which only the operator asks for.
         assert catalog[name]["profiles"][prof] == {"garak": "exploit", "api-map": "scan"}[name], (name, prof)
         assert not [m for m in advisor.menu() if (m["tool"], m["profile"]) == (name, prof)], (name, prof)
 

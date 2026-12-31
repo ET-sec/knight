@@ -102,6 +102,7 @@ jobs:
           tests/live/test_egress_live.py
           tests/live/test_relay_live.py
           tests/live/test_stealth_live.py
+          tests/live/test_stealth_net_live.py
           tests/live/test_workflow_live.py
           tests/live/test_ipv6_live.py
           tests/live/test_m5_agents_live.py
@@ -110,6 +111,9 @@ jobs:
           tests/live/test_witness_live.py
           tests/live/test_zap_api_live.py
           tests/live/test_zap_oast_live.py
+          tests/live/test_zap_policies_live.py
+          tests/live/test_zap_policies_sound_live.py
+          tests/live/test_zap_policies_waits_live.py
           tests/property/test_gate_properties.py
           tests/test_audit.py
           tests/test_audit_workflows.py
@@ -137,12 +141,16 @@ jobs:
           tests/test_ghidra_folder.py
           tests/test_graph_web.py
           tests/test_graph_workflow.py
+          tests/test_graphql_cop.py
           tests/test_guard_checks.py
           tests/test_knightd_crash.py
           tests/test_limitations.py
           tests/test_m3b_browser.py
           tests/test_mode.py
           tests/test_nuclei_list.py
+          tests/test_naabu_options.py
+          tests/test_nmap_look_scripts.py
+          tests/test_nmap_scripts.py
           tests/test_nuclei_templates.py
           tests/test_oidcflow.py
           tests/test_output.py
@@ -153,6 +161,7 @@ jobs:
           tests/test_parse_param_finder.py
           tests/test_pins.py
           tests/test_plan_frozen.py
+          tests/test_port_scan_settings.py
           tests/test_quote.py
           tests/test_reader.py
           tests/test_report_isolation_basis.py
@@ -232,16 +241,22 @@ jobs:
           tests/injection/test_m2_exit.py
           tests/live/test_guard_counts_live.py
           tests/live/test_joust_live.py
+          tests/live/test_loop_all_1_live.py
           tests/live/test_m5_canary_exit.py
           tests/live/test_m5_proxy_exit.py
           tests/live/test_memory_record_live.py
+          tests/live/test_nmap_look_live.py
           tests/live/test_nuclei_live.py
           tests/live/test_param_finder_live.py
           tests/live/test_pyrit_strategies_measure.py
+          tests/live/test_smuggle_cache_https_live.py
           tests/live/test_smuggle_cache_live.py
+          tests/live/test_subfinder_live.py
+          tests/live/test_staging_faults_live.py
           tests/live/test_tools_install_live.py
           tests/test_advisor_eval.py
           tests/test_agents_lab.py
+          tests/test_all_ports.py
           tests/test_anchor_real.py
           tests/test_approvals_v2_exit.py
           tests/test_caldera_import.py
@@ -281,6 +296,7 @@ jobs:
           tests/test_mcp_fuzz.py
           tests/test_migrate.py
           tests/test_osint.py
+          tests/test_services.py
           tests/test_passkey.py
           tests/test_passkey_browser.py
           tests/test_passkey_signing.py
@@ -304,6 +320,9 @@ jobs:
           tests/test_report_canary.py
           tests/test_rules_ai_mcp.py
           tests/test_rules_infra.py
+          tests/test_rules_all_1.py
+          tests/test_rules_listed.py
+          tests/test_rules_ports.py
           tests/test_rules_hashing.py
           tests/test_rules_rank_hook.py
           tests/test_rules_common_v2.py
@@ -357,6 +376,8 @@ jobs:
           tests/injection/test_required_checks.py
           tests/live/test_api_map_live.py
           tests/live/test_ghidra_memory_live.py
+          tests/live/test_ffuf_live.py
+          tests/live/test_grpcurl_live.py
           tests/live/test_isolation_live.py
           tests/live/test_m3b_retest.py
           tests/live/test_m5_exit.py
@@ -402,6 +423,7 @@ jobs:
           tests/test_relay_route.py
           tests/test_notes.py
           tests/test_nuclei_folder.py
+          tests/test_subfinder_folder.py
           tests/test_oast.py
           tests/test_parity.py
           tests/test_parser_registry.py
@@ -523,7 +545,11 @@ jobs:
           tests/test_smugglex.py
           tests/test_tshark.py
           tests/test_zeek.py
+          tests/test_sqlmap.py
           tests/test_wcvs.py
+          tests/test_deception.py
+          tests/test_ffuf.py
+          tests/test_grpcurl.py
           tests/test_upgrade.py
           tests/test_parse_stealth.py
           tests/test_stealth.py
@@ -973,15 +999,12 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: >-
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/test_lab.py
-          tests/test_guard.py
           tests/test_graph.py
           tests/test_m1_exit.py
           tests/injection/test_m2_exit.py
           tests/live/test_witness_live.py
           tests/live/test_ipv6_live.py
-          tests/live/test_broker_live.py
           tests/live/test_joust_live.py
-          tests/test_wrapper_live.py
           tests/live/test_image_look_live.py
           tests/live/test_tools_install_live.py
           --durations=15
@@ -1256,6 +1279,7 @@ jobs:
           tests/live/test_swap_live.py
           tests/live/test_m5_proxy_exit.py
           tests/live/test_m6_identity_exit.py
+          tests/live/test_nmap_look_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -1492,6 +1516,9 @@ jobs:
           tests/live/test_websocket_live.py
           tests/test_api_map_browser.py
           tests/live/test_param_finder_live.py
+          tests/live/test_subfinder_live.py
+          tests/live/test_zap_policies_live.py
+          tests/live/test_zap_policies_waits_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -1724,6 +1751,9 @@ jobs:
           tests/live/test_m5_agents_live.py
           tests/live/test_crash_points_live.py
           tests/live/test_capture_live.py
+          tests/test_guard.py
+          tests/test_wrapper_live.py
+          tests/live/test_staging_faults_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -1948,6 +1978,7 @@ jobs:
           tests/live/test_stealth_live.py
           tests/live/test_workflow_live.py
           tests/live/test_seed_live.py
+          tests/live/test_smuggle_cache_https_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -2166,6 +2197,8 @@ jobs:
           tests/live/test_m6_exit.py
           tests/test_m3_exit.py
           tests/test_plan.py
+          tests/live/test_broker_live.py
+          tests/live/test_zap_policies_sound_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -2378,6 +2411,9 @@ jobs:
         run: >-
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/live/test_smuggle_cache_live.py
           tests/live/test_nuclei_live.py
+          tests/live/test_loop_all_1_live.py
+          tests/live/test_ffuf_live.py
+          tests/live/test_grpcurl_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a

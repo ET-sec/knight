@@ -349,6 +349,11 @@ def test_the_full_tier_never_reads_hidden(made):
 # 1123 -> 1124, nuclei's list: seven out and eight in. Out: Knight's own six template ids, which a summary by template named, and the
 # finding's title as it was. In: the count's field names (firewall, lost, picked, reached, sent, short; over is a leaf already), a match's (matcher), and the
 # title as it is.
+# 726 to 739, what Knight's own cache deception check says beside the cache scanner's two scans: two field names of the record's note
+# (scan_run, signs), the word drawn for the run, six of the eight ways a made-up path ends (parse.DECEPTION_FORMS) and four of the seven
+# signs a kept answer fails by (parse.DECEPTION_SIGNS), the other field names and words being leaves already. And the title of a deception
+# finding is a sentence of its own now, in place of the one the ten other techniques share. With the thirteen taken out and
+# the old title put back the 726 and their hash come back.
 EXCUSED_COUNT = 1124
 EXCUSED_SHA256 = "27f1434eca6232886278d11896e456b7ba5c3ce1d8bef87aad9886f1bbcaa498"
 
@@ -551,8 +556,10 @@ def _lane_sources(row):
 # The canary's record for each parser it runs: the run id it keeps the parser's output under.
 # replay_burst_v1 fills the field replay_v1 fills, with records of the same shape, so the canary's replay
 # record v1 plants the field the report reads for it.
+# ffuf_guess_v1 fills the field ffuf_json_v1 fills, with records of the same shape and a time, so the canary's ffuf
+# record ff1 plants the field for it.
 CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1": "n1", "naabu_json_v1": "n2", "replay_v1": "v1", "replay_burst_v1": "v1",
-                  "garak_report_v1": "g1", "pyrit_attack_v1": "p1", "agent_scan_inspect_v1": "m1", "sqlmap_json_v1": "sq1", "ffuf_json_v1": "ff1",
+                  "garak_report_v1": "g1", "pyrit_attack_v1": "p1", "agent_scan_inspect_v1": "m1", "sqlmap_json_v1": "sq1", "ffuf_json_v1": "ff1", "ffuf_guess_v1": "ff1",
                   "mcp_fuzz_v1": "m3", "mcp_call_v1": "m4", "agent_platform_v1": "ap1",
                   # Section 9 reads the confirm field, so the canary keeps a confirm
                   # record of a label a second tier call obtained (canary.confirm_scan).
@@ -597,6 +604,7 @@ LISTED = {
     "falco_json_v1": "a sensor parser: knight joust ingest reads it, and no run record the report reads holds its output",
     "callback_v1": "a sensor parser: the web verifier reads its interactions to confirm a blind finding, and no run record the report reads holds its output",
     "crtsh_json_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
+    "subfinder_jsonl_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
     "rdap_json_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
     "mail_posture_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
     "censys_host_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
@@ -631,6 +639,9 @@ LISTED = {
     # WebSocket Origin finding, never the field.
     "upgrade_v1": "the upgrade mode's parser: its records go to the field upgrades, which the report never reads, and "
                   "hold statuses, digests, byte counts, true or false, words from closed sets and a random nonce",
+    # What a gRPC server says of itself goes to a field no report section reads yet, held by the same check.
+    "grpcurl_list_v1": ("its records go to the field grpc_api, which no module under src/knight but parse, parsers and run "
+                        "names, so no section reads it"),
 }
 
 
@@ -669,14 +680,15 @@ def test_every_lane_source_and_parser_has_a_canary_record(made):
             # graph reads it for the plant rows the steer rule reads (a marker hash and closed words), which no report
             # section reads either.
             # The modules each such field may be named in, and no other: atomic_runs is read by none, and
-            # declared in parsers.py's corpus families as well, and so is web_checks, of which asked.py reads
+            # declared in parsers.py's corpus families as well, and so are grpc_api, which nothing else names, and web_checks, of which asked.py reads
             # since knight.report/14 the two proxy counts, and cli.py names the field to print the parameter finder's result under its call, and whether a status is there, and hands the report numbers alone. jwt_checks by
             # none either.
-            allowed = {"re_identify_v1": ("parse.py", "parsers.py", "run.py"), "ghidra_json_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py", "graph.py"),
+            # kept.py reads the size in kept_output, to unseal no more than that for knight output, and hands the report nothing.
+            allowed = {"re_identify_v1": ("parse.py", "parsers.py", "run.py"), "ghidra_json_v1": ("asked.py", "cli.py", "kept.py", "parse.py", "parsers.py", "profile.py", "run.py", "graph.py"),
                        "rea_evidence_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py"), "rea_pieces_v1": ("artifacts.py", "parse.py", "parsers.py", "run.py"),
                        "invoke_atomic_v1": ("parse.py", "parsers.py", "run.py"), "caldera_import_v1": ("parse.py", "parsers.py", "run.py"), "smugglex_json_v1": ("parse.py", "parsers.py", "run.py"),
                        "wcvs_json_v1": ("parse.py", "parsers.py", "run.py"),
-                       }.get(parser, ("parse.py", "run.py", "verifier.py", "findings.py", "graph.py"))
+                       "grpcurl_list_v1": ("parse.py", "parsers.py", "run.py")}.get(parser, ("parse.py", "run.py", "verifier.py", "findings.py", "graph.py"))
             # A field of the report's table of closed words is named there and nowhere else in it.
             closed = entry.record_field in importlib.import_module("knight.report").LANE_CLOSED
             if closed:

@@ -179,14 +179,20 @@ NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "npm_lock", "none"})
 # and containers/rea/tool.lock, which pins REA's own package by that SHA-512 and the four files Ghidra's build takes as
 # containers/ghidra/tool.lock does. rea leaves that list in the commit that pins its signer, once Knight has a Sigstore verifier.
 # None of the three is on this set: ORDERED holds each by its fingerprint, by the maintainer's order of 2026-12-27.
+# graphql-cop joined on 2026-12-31, by the maintainer's order of 2026-12-27 to turn on every tool: its upstream signs neither
+# its tags nor a release. Its control is containers/graphql-cop/tool.lock, which pins the one source tarball by address, SHA-256
+# and size, fetched by an ADD --checksum line (`_checked_adds`), and no package is installed beside it. It leaves this set in
+# the commit that finds a signature to check. sqlmap joined the same day by the same order, and by the maintainer's yes of
+# 2026-12-31 to build it on the user's machine as nmap is: its control is containers/sqlmap/tool.lock, of the same form.
 NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic", "jwt_tool", "playwright", "smugglex",
-                                "proxy", "stealth"})
+                                "proxy", "stealth", "graphql-cop", "sqlmap"})
 # The tools Knight may build here from their makers' Go source (trust kind gosumdb), by name. A tool of that kind that is
 # not named waits for the maintainer: the consent screen says so, the install and the daily freshness scan fetch and
 # build nothing for it, and knight doctor names it, though its modules verify against its go.sum. So nothing but a name
 # written here opens one: a new tool, a lost line and a no all leave it shut. naabu and the Web Cache Vulnerability
-# Scanner stood here first; nuclei and kubescape came with the maintainer's yes of 2026-12-27.
-GO_SOURCE_AGREED = frozenset({"kubescape", "naabu", "nuclei", "web-cache-vulnerability-scanner"})
+# Scanner stood here first; nuclei and kubescape came with the maintainer's yes of 2026-12-27,
+# and subfinder, ffuf and grpcurl with that of 2026-12-31.
+GO_SOURCE_AGREED = frozenset({"ffuf", "grpcurl", "kubescape", "naabu", "nuclei", "subfinder", "web-cache-vulnerability-scanner"})
 # The tools Knight may take by a list of hashes their makers sign and no signature on the file itself (trust kind
 # openpgp_list), by name, under the same rule. tshark stands here since the maintainer's yes of 2026-12-27 to packet capture in the
 # practice lab, which decision 0007's note says (tests/test_livelab.py holds the two together); src/knight/daemons.py refuses a
@@ -259,7 +265,7 @@ _RELAY_NO_ATTESTATION = ("installs h11 0.16.0 by pinned hash only: PyPI publishe
                          "there is no signer to check")
 EXEMPT_WORDS = {"zap": _UNTIL_P3, "scrapling": _UNTIL_P3, "garak": _NO_ATTESTATION, "mcp-scan": _NO_ATTESTATION,
                 "pyrit": _NO_ATTESTATION, "invoke-atomic": _NO_SIGNATURE, "jwt_tool": _NO_SIGNATURE, "playwright": _NO_VERIFIER,
-                "smugglex": _NO_SIGNATURE, "proxy": _RELAY_NO_ATTESTATION, "stealth": _NO_VERIFIER}
+                "smugglex": _NO_SIGNATURE, "graphql-cop": _NO_SIGNATURE, "sqlmap": _NO_SIGNATURE, "proxy": _RELAY_NO_ATTESTATION, "stealth": _NO_VERIFIER}
 # The build folders that take a tool lock and a trust row and are no
 # catalog tool, each with what a catalog entry would carry for the consent screen: its build folder, what it is, its
 # one package, and that package's official source and licence. The screen shows each after the catalog's tools. One

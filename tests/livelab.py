@@ -221,9 +221,9 @@ def agents_profile(**profiles: bool):
     """The lab up with the agents profile and `profiles` for the block, and the six agent platform responders removed
     after it.
 
-    Main's pinned down line names lab.PROFILES and leaves agents out, as it leaves ai out, so the one live module that
-    starts the agents profile (tests/live/test_m5_agents_live.py) does it here, in its agents_run fixture, and the
-    removal is in a finally, so it runs when the block raises and when the lab does not come up
+    Main's pinned down line names lab.PROFILES and leaves agents out, as it leaves ai out, so a live module that
+    starts the agents profile (tests/live/test_m5_agents_live.py, in its agents_run fixture, and test_nmap_look_live.py)
+    does it here, and the removal is in a finally, so it runs when the block raises and when the lab does not come up
     (tests/test_livelab.py test_only_livelab_starts_the_agents_profile).
     """
     try:
@@ -236,7 +236,7 @@ def agents_profile(**profiles: bool):
 @contextmanager
 def staging_profile(**profiles: bool):
     """The lab up with the staging profile and `profiles` for the block, and the edge, the cache and the origin removed
-    after it.
+    after it, and tlsbad with them when `profiles` asks for https, which starts it.
 
     Main's pinned down line names lab.PROFILES and leaves staging out, as it leaves agents out, so the live test that
     starts the staging profile does it here, and the removal is in a finally, so it runs when the block raises and when
@@ -246,7 +246,11 @@ def staging_profile(**profiles: bool):
         lab.up(staging=True, **profiles)
         yield
     finally:
-        remove_services(lab.STAGING)
+        try:
+            remove_services(lab.STAGING)
+        finally:
+            if profiles.get("https"):
+                remove_services(lab.HTTPS)
 
 
 @contextmanager
@@ -316,6 +320,19 @@ def module_home(tmp_path_factory: pytest.TempPathFactory, name: str) -> Iterator
         m.setattr(anchor, "anchor_path", lambda: base / "no-anchor" / "anchor.toml")
         m.setattr(anchor, "STOP_AT", base)
         yield
+
+
+@contextmanager
+def grpc_profile(**profiles: bool):
+    """The lab up with the grpc profile and `profiles` for the block, and the gRPC server removed after it, by the staging
+    profile's rules: main's pinned down line leaves grpc out, so the removal is in a finally here
+    (tests/test_livelab.py test_only_livelab_starts_the_grpc_profile).
+    """
+    try:
+        lab.up(grpc=True, **profiles)
+        yield
+    finally:
+        remove_services(lab.GRPC)
 
 
 # The staging scope's targets: Juice Shop as in the lab scope, and the staging profile's edge, the one target of its

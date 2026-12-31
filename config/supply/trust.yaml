@@ -351,6 +351,53 @@ rows:
       - https://sum.golang.org
     second_source: []
     cooldown_days: 7
+  # subfinder publishes no signature Knight can check: release v2.17.0 carries one checksums file and no .asc, .sig or
+  # Sigstore bundle, so Knight builds it from source, as naabu is built: containers/subfinder/go.mod names its command as a tool
+  # at v2.17.0 and raises three modules whose subfinder pins carry a fixable High or Critical row past those pins
+  # (containers/subfinder/Dockerfile), with the five golang.org/x modules the raised x/net asks for, and go mod download checks every module against go.sum, as naabu's does. The identity below
+  # is the Go checksum database's key line, as naabu's is. v2.17.0 was published 2026-10-08, more than 7 days before it was
+  # pinned.
+  - tool: subfinder
+    kind: gosumdb
+    identity: sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://proxy.golang.org
+      - https://sum.golang.org
+    second_source: []
+    cooldown_days: 7
+  # ffuf signs the checksum file of its release with OpenPGP, but its prebuilt binary carries the release's old modules
+  # (github.com/andybalholm/brotli v1.0.5, golang.org/x/net v0.7.0, golang.org/x/sys v0.5.0), so Knight builds it from
+  # source as WCVS is built: containers/ffuf/go.mod names the module at v2.3.0 and raises those past the release's pins,
+  # and go mod download checks every module against go.sum. The identity below is the Go checksum database's key line,
+  # pinned for a later release as naabu's is. v2.3.0 was released 2026-09-09.
+  - tool: ffuf
+    kind: gosumdb
+    identity: sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://proxy.golang.org
+      - https://sum.golang.org
+    second_source: []
+    cooldown_days: 7
+  # grpcurl is built from source, as naabu is: containers/grpcurl/go.mod names it as a tool at v1.9.4, tagged at commit
+  # cf21d4aca5e9b69c06ecfa42d78e9fb942b980e8, and raises six modules past the release's pins, golang.org/x/net, x/crypto,
+  # x/sys, x/text and x/sync and go-jose, since a scan found known flaws with a fix in modules the release brings along,
+  # so the binary is one the maker never released. go mod download checks every module against go.sum. The identity below
+  # is the Go checksum database's key line, pinned for a later release as naabu's is. v1.9.4 was published 2026-08-31,
+  # more than 7 days before it was pinned.
+  - tool: grpcurl
+    kind: gosumdb
+    identity: sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://proxy.golang.org
+      - https://sum.golang.org
+    second_source: []
+    cooldown_days: 7
   # 2026-11-13: no publisher identity is checked for Playwright. The browser image (containers/browser/Dockerfile) builds
   # from Microsoft's Playwright image pinned by digest, which carries the Chromium build of the same release, and
   # installs the Python package and its dependencies from containers/browser/requirements.txt with every wheel pinned by
@@ -442,4 +489,34 @@ rows:
     second_source:
       - the same release's image index digest on Amazon's public registry, public.ecr.aws/zeek/zeek
       - the SHA-256 of each package in Debian's signed package lists, deb.debian.org/debian-security, suite trixie-security
+    cooldown_days: 7
+  # Checked 2026-12-31: graphql-cop publishes no signature Knight can check: its repository has tags and no release file.
+  # containers/graphql-cop/tool.lock pins the source tarball of the commit tagged 1.16 by SHA-256 and size, the Dockerfile fetches
+  # it by an ADD --checksum line the build checks, and nothing else is fetched at build or at run time. The commit was published
+  # 2025-11-07, more than 7 days before it was pinned. The exemption (supply.NO_IDENTITY_EXEMPT) is the maintainer's order of
+  # 2026-12-27 to turn on every tool. A second place to compare: the commit id, which names every file of the source.
+  - tool: graphql-cop
+    kind: none
+    identity: ""
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://codeload.github.com
+    second_source:
+      - the commit id 2b7e086efae672f28b419c7fcdfe6b48d846c9dc of github.com/dolevf/graphql-cop, which names every file
+    cooldown_days: 7
+  # Checked 2026-12-31: sqlmap publishes no signature Knight can check: its repository has tags and no release file.
+  # containers/sqlmap/tool.lock pins the source tarball of the commit tagged 1.10.12 by SHA-256 and size, the Dockerfile fetches it
+  # by an ADD --checksum line the build checks, and nothing else is fetched at build or at run time. The commit was published
+  # 2026-12-03, more than 7 days before it was pinned. The exemption (supply.NO_IDENTITY_EXEMPT) is the maintainer's order of
+  # 2026-12-27 to turn on every tool. A second place to compare: the commit id, which names every file of the source.
+  - tool: sqlmap
+    kind: none
+    identity: ""
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://codeload.github.com
+    second_source:
+      - the commit id 0e3c13741aecc42dce4536d8a11d832c074d0fb5 of github.com/sqlmapproject/sqlmap, which names every file
     cooldown_days: 7

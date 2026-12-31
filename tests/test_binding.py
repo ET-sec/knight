@@ -534,8 +534,10 @@ def inputs_for(lane, tool, prof):
     """Inputs a call to this profile could carry: a finding id, a port, an MCP server id, a plant call's id, an objective
     id, a step list, a path list, an enum's first value and a word set's first word wherever the profile gives no default. garak's
     harmful-content takes no default module, so its call names its first, dan; pyrit.suggest
-    takes no default techniques, so its call names escalate."""
-    specs = profile.load(lane, tool, catalog_profile=prof).data["inputs"]
+    takes no default techniques, so its call names escalate. nmap's look scripts run on the ports a call names in every
+    mode, so theirs names one."""
+    data = profile.load(lane, tool, catalog_profile=prof).data
+    specs = data["inputs"]
     fill = {"finding": "F-" + "0" * 24, "port": 80, "mcp_server_ref": "reports", "sha256": hashlib.sha256(b"").hexdigest(),
             "plant_ref": "0" * 32, "objective_ref": "reveal-config", "object_path": "/api/notes/1", "marker": "knight-lab-note-of-owner",
             "object_list": [{"object": "/api/notes/1", "marker": "knight-lab-note-of-owner"}],
@@ -547,8 +549,12 @@ def inputs_for(lane, tool, prof):
             "workflow_steps": [{"type": "sign_in"}, {"type": "open", "path": "/"}],
             "int": 3}  # the variant's skip, the one whole number no profile gives a default
     # A port input that lists its values (invoke-atomic's) takes its first.
-    return {k: (s["values"][0] if s["type"] == "enum" or (s["type"] == "port" and "values" in s) else [s["values"][0]] if s["type"] == "word_set" else fill[s["type"]])
+    listed = {k: [80] for k, s in specs.items() if s["type"] == "port_list" and all("{inputs." + k + "}" in argv for argv in data["argv_by_profile"].values())}
+    filled = listed | {k: (s["values"][0] if s["type"] == "enum" or (s["type"] == "port" and "values" in s) else [s["values"][0]] if s["type"] == "word_set" else fill[s["type"]])
             for k, s in specs.items() if "default" not in s and (s["type"] in fill or s["type"] in ("enum", "word_set"))}
+    # An input that means something only beside another the call leaves at its default is left out, as a person's call would.
+    needs = data.get("only_with") or {}
+    return {k: v for k, v in filled.items() if k not in needs or needs[k] in filled}
 
 
 @pytest.mark.parametrize("lane,tool,prof", list(runnable()))
@@ -738,12 +744,14 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 # The other folders keep their hashes. Playwright's browse profile is here too: nmap looks its target's name up too.
 # api-map's browser profile is here for the
 # same reason.
-WRAPPER_MOVES ={"cloud-audit/github-org/settings", "cloud-audit/github-org/repositories", "ai/canary-plant/plant", "emulate/caldera-import/import", "emulate/invoke-atomic/run", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "identity/directory-paths", "identity/jwt_tool/live", "identity/jwt_tool/offline", "identity/oidcflow/flow", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/playwright/browse", "web/replay/active", "web/replay/race", "web/replay/request", "web/replay/send",
+WRAPPER_MOVES ={"cloud-audit/github-org/settings", "cloud-audit/github-org/repositories", "ai/canary-plant/plant", "emulate/caldera-import/import", "emulate/invoke-atomic/run", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "identity/directory-paths", "identity/jwt_tool/live", "identity/jwt_tool/offline", "identity/oidcflow/flow", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "osint/subfinder", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/playwright/browse", "web/replay/active", "web/replay/race", "web/replay/request", "web/replay/send",
                  "web/scrapling/fetch", "web/signin/account", "web/signin/seed", "web/signin/swap", "web/signin/swaplist", "web/signin/upgrade", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/zap/active", "web/zap/api", "web/zap/baseline", "web/confirm/bearer",
                  "web/api-map/static", "web/api-map/browser", "infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/file-read", "infra/nuclei/kev-verify", "infra/nuclei/services", "capture/tshark", "capture/zeek",
                  "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
-                 "web/param-finder/guess", "re/re-identify/identify", "re/ghidra/export", "re/rea/static", "re/rea/unpack",
-                 "cluster-audit/kubescape"}
+                 "web/param-finder/guess", "re/re-identify/identify", "re/ghidra/export", "re/rea/static", "re/rea/unpack", "web/ffuf/dir", "web/ffuf/params", "web/grpcurl/list",
+                 "cluster-audit/kubescape",
+                 "scout/nmap-scripts/look", "scout/nmap-scripts/chosen", "scout/nmap-scripts/fragile", "web/graphql-cop/checks",
+                 "web/sqlmap/detect-risk1", "web/sqlmap/detect-risk2", "web/sqlmap/detect-risk3"}
 
 
 def test_a_wrapper_edit_moves_the_exec_sha256_of_every_profile_that_builds_nmap_or_naabu(whole_root):
@@ -770,8 +778,8 @@ def test_an_nmap_lock_edit_moves_the_hash_of_every_profile_nmap_resolves_for(who
         assert after["resolver"]["image"] != before[key]["resolver"]["image"], key
         assert after["resolver"]["image"].startswith("build:nmap@")
         assert binding.digest(after) != binding.digest(before[key])
-        # Only the resolver moved: the call's own image is another folder's.
-        assert {m for m in after if after[m] != before[key][m]} == {"resolver"}, key
+        # Only the resolver moved: the call's own image is another folder's, but for nmap's look scripts, which run in it.
+        assert {m for m in after if after[m] != before[key][m]} == ({"resolver", "image"} if call[1] == "nmap-scripts" else {"resolver"}), key
 
 
 # A machine lock row in the Knight home (supply.machine_lock_path) replaces the folder's committed
@@ -889,7 +897,7 @@ def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root)
     # golden rows and no other. The sign-in
     # tool's seed profile names its own, and so does jwt_tool's live profile,
     # and its offline one a file that refuses a socket as well. api-map's browser names
-    # browser.json, as browse does, and so does the disguised crawl. The parameter finder names its own.
+    # browser.json, as browse does, and so does the disguised crawl. The parameter finder names its own. ffuf's two profiles share ffuf.json.
     recorded = golden_rows()
     named = {golden_key(*call) for call in runnable() if "seccomp_sha256" in binding.members(*call, inputs_for(*call))}
     assert named == {"ai/canary-plant/plant", "emulate/invoke-atomic/run", "ai/canary-plant/remove", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active",
@@ -900,7 +908,7 @@ def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root)
                      "infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/file-read", "infra/nuclei/kev-verify", "infra/nuclei/services",
                      "identity/jwt_tool/live", "identity/jwt_tool/offline", "identity/oidcflow/flow",
                      "capture/tshark", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
-                     "web/param-finder/guess"}
+                     "web/param-finder/guess", "web/ffuf/dir", "web/ffuf/params"}
     assert every_hash(root) == recorded
     append(root / "sandbox/seccomp" / "zap-active.json", "\n")
     edited = every_hash(root)
@@ -1033,11 +1041,9 @@ def test_the_proxys_caps_are_in_exec_sha256(whole_root):
         seen.add(binding.digest(moved))
 
 
-def test_the_exec_sha256_golden_moves_for_replay_request_only(whole_root):
-    # 1b.6: web/replay/request is the one shipped profile that opts in to the proxy, so it alone hashes a proxy member
-    # and its golden row moved with the map and the two proxy flags. Every other profile hashes none and keeps its row,
-    # and an edit to the proxy's build folder moves the replay row alone. Failed before 1b.6: no shipped profile named a
-    # proxy map, so the set below was empty.
+def test_the_proxys_folder_is_in_the_exec_sha256_of_the_profiles_that_opt_in_and_no_other(whole_root):
+    # The replay's request and subfinder's lookup are the shipped profiles that opt in to the proxy, so they alone hash a proxy
+    # member, and an edit to the proxy's build folder moves their rows alone.
     proxied = set()
     for call in runnable():
         if profile.load(call[0], call[1], catalog_profile=call[2]).proxy is not None:
@@ -1045,7 +1051,7 @@ def test_the_exec_sha256_golden_moves_for_replay_request_only(whole_root):
             assert "egress_proxy" in binding.members(*call, inputs_for(*call))
             continue
         assert "egress_proxy" not in binding.members(*call, inputs_for(*call))
-    assert proxied == {"web/replay/request"}
+    assert proxied == {"web/replay/request", "osint/subfinder"}
     assert profile.load(*REPLAY[:2], catalog_profile=REPLAY[2]).proxy == REPLAY_PROXY
     before = every_hash(whole_root)
     assert before == golden_rows()
@@ -1318,7 +1324,7 @@ def test_a_profile_held_back_has_another_hash_than_the_same_profile_let_go():
     from knight import tools
 
     real = yaml.safe_load(tools.catalog_path().read_text(encoding="utf-8"))["catalog"]["tools"]["signin"]
-    assert {p for p in real["profiles"] if "proposed" in binding.projection("signin", real, p)} == {"seed"}
+    assert {p for p in real["profiles"] if "proposed" in binding.projection("signin", real, p)} == set()
 
 
 def test_a_call_with_no_network_is_bound_as_one():

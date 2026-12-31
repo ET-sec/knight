@@ -3,18 +3,23 @@
 The lab comes up with its staging profile (livelab.staging_profile), which starts the edge, the cache and the origin of
 lab/staging/server.py and removes those three, and only those, when the module ends. lab/answers/staging.yaml is the
 answer key: smugglex reports CL.TE on the edge's weak port, 8080, and nothing on its clean port, 8081; WCVS passes its
-key check on 8080 and reports the unkeyed header on /, the one URL its profile reaches (the deception case is out of
-the key).
+key check on 8080 and reports the unkeyed header on /, the one URL its profile reaches. On 8082, whose front page changes with
+each answer and is never kept, Knight's own cache deception check finds that the cache keeps the page under a file's name, and on
+8080 it says that the front page itself is kept.
 
 Each tool runs in its real built image, installed by the one real install of this process (livelab.installed_tools) and
 found with images.ensure, in the network namespace of Knight's egress guard, open to the edge's address and the one
-port of the call alone, with the limits its profile names, as tests/live/test_zap_api_live.py runs the active image. The
-gate refuses both tools off knight-net, so no call goes through `knight run`: the image is started by hand behind the
-guard Knight starts for a call, with the flags its profile's template gives, at the scope's default rate. The edge is
-named by its address, read with docker inspect, never by a name, so the guard is what is tested and not the name lookup.
-The run path itself is proven without Docker: the staging refusal, the signed approval, knight-net and the one port by
-policy/gate_staging_test.rego, the change log's scan change by tests/test_changelog.py, and the run record by
-tests/test_run.py through run.execute on the fake container backend.
+port of the call alone, with the limits its profile names, as tests/live/test_zap_api_live.py runs the active image, in
+two ways:
+
+- By hand, with the flags its profile's template gives, at the scope's default rate, on any machine with Docker. The
+  edge is named by its address, read with docker inspect, never by a name, so the guard is what is tested and not the
+  name lookup.
+- smugglex, and the cache scanner on 8082, through `knight run`, from the signed approval to the finding (through_a_signed_run), on knight-net, where alone the
+  gate lets either tool run. On Linux knight-net is CI's stand-in, the lanes daemon beside the root-owned runner marker
+  (tests/test_m3b_exit.py `knight_net`). On a Mac the real knight-net starts Juice Shop alone and no staging service, so
+  these tests skip there: they show the run path and say nothing of a Mac. The same function runs in every unit shard on
+  the fake container backend, which answers with the reports recorded in the lab.
 
 How each case is asserted:
 
@@ -24,17 +29,20 @@ How each case is asserted:
   which smugglex 0.4.0 names te-cl; its cl-te check, the TE.CL probe, is not vulnerable. On 8081 no record is
   vulnerable. Each check's verdict and confidence, cl-edge's low-confidence report among them, goes in the run's
   record and is asserted no further.
-- WCVS: the wrapper (containers/wcvs/cache.py) exits 0 only when its key check passed and WCVS left a finished report, so exit 0 and
+- WCVS: the wrapper (containers/wcvs/cache.py) exits 0 only when its key check passed and WCVS left a finished report, or when
+  Knight's own deception check asked for its paths, so on 8080, where it asks for none, exit 0 and
   the proxy's counts line are the key check. Its report goes through parse.wcvs_json_v1. The wrapper hands WCVS one URL,
   the edge's root, with no crawl, and a record keeps no path, only the technique, so the case is read by the technique
-  WCVS reports it under: the unkeyed header as a vulnerable forwarding or headers record that counts a reflection.
+  WCVS reports it under: the unkeyed header as a vulnerable forwarding or headers record that counts a reflection. On 8082 the
+  scanner itself never runs, since the cache does not keep the front page, and the one record is Knight's own check's.
 - The guard's own address sends nothing to cache.lab.test or origin.lab.test: while each tool runs, the guard's `OUTPUT` `DROP`
   policy takes no IPv4 packet, the guard lets out no IPv6 connection, and it lets out at least one IPv4 connection to
   the edge (guard.counts). The IPv6 packets the policy drops, the container's own neighbour and router traffic, go in
   each run's record and are not held to 0. Where a capture witness
   runs (each of CI's lab jobs), it must show no packet from the guard's address to the cache's or the origin's.
-- The order: the cache scanner first, then smugglex on the clean port, then on the weak port at the
-  profile's longest timeout, 10 seconds, so no run comes after the weak port's smuggling probes.
+- The order: the cache scanner first, then smugglex on the clean port, then on the weak
+  port at the profile's longest timeout, 10 seconds. After the weak port's smuggling probes comes nothing but the
+  same probes again through `knight run`.
 - The proxy's counts show every request WCVS sent carried a knightcb: each forwarded request is counted as one whose
   knightcb was kept or added, and no request was refused for its buster.
 
@@ -43,7 +51,12 @@ written as lines to the job's log through pytest's terminal reporter, which a gr
 reports/ as smugglex-<port>.checks.json and <run>.counts.json.
 
 Each raw report is written to the test's own temporary folder, reports/, so a run on a workstation leaves the bytes the
-fixtures tests/fixtures/smugglex/lab.json and tests/fixtures/wcvs/lab.json are recorded from.
+fixtures tests/fixtures/smugglex/lab.json and tests/fixtures/wcvs/lab.json are recorded from. tests/fixtures/wcvs/lab-deception-six.json
+is the output of the built image on 8082, by hand on a network with no way out, and lab-deception.json beside it that of the image
+before, which asked for no path a third time.
+
+The same two runs over https, and the two certificates that end a call, are tests/live/test_smuggle_cache_https_live.py, which
+runs in lab-5 and takes through_a_signed_run and the checks of a run from here.
 
 Opt in with KNIGHT_LAB_TESTS=1; the capture test also needs KNIGHT_WITNESS_PCAP, which each of CI's lab jobs records
 (this module runs in lab-7, and ran in lab-6, lab-5 and lab-3 before).
@@ -53,10 +66,12 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import html
 import json
 import os
 import re
 import shutil
+import sys
 import types
 import time
 from collections.abc import Callable, Iterator
@@ -67,10 +82,16 @@ from typing import Any
 import pytest
 import yaml
 
+import conftest
+import fakebackend
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import witness
-from knight import daemons, guard, images, lab, parse, profile
+from knight import audit, changelog, cli, daemons, findings, guard, images, lab, parse, profile, records, report, scope
+from knight import run as run_loop
+from knight.verify import web_checks
+from opabin import needs_opa
+from test_m3b_exit import approve, call_entries, knight_net  # noqa: F401 - staged_net asks for knight_net by name
 # The capture witness's fixtures and its flush through a canary, from the module that holds them.
 from test_witness_live import canary, flush, pcap  # noqa: F401
 
@@ -87,12 +108,15 @@ captured = pytest.mark.skipif(
 
 ANSWERS = yaml.safe_load((ROOT / "lab" / "answers" / "staging.yaml").read_text(encoding="utf-8"))
 EDGE = ANSWERS["host"]
-SMUGGLING = {case["port"]: case["finding"] for case in ANSWERS["smuggling"]["cases"]}
+# The two ports this module runs smugglex on; the ports with one more fault each are tests/live/test_staging_faults_live.py's.
+SMUGGLING = {case["port"]: case["finding"] for case in ANSWERS["smuggling"]["cases"] if case["port"] in (8080, 8081)}
 CACHE = {case["path"]: case["finding"] for case in ANSWERS["cache"]["cases"]}
 CACHE_PORT = ANSWERS["cache"]["port"]
+DECEPTION = {case["port"]: case["finding"] for case in ANSWERS["deception"]["cases"]}
+(CHANGING_PORT,) = (port for port, finding in DECEPTION.items() if finding == "found")
 # The techniques a record of the cache finding is reported under, and the count it adds to (parse.WCVS_REASONS).
 CACHE_FINDINGS = {"unkeyed header": ({"forwarding", "headers"}, "reflected")}
-COUNTS = re.compile(r"cache: proxy key_checks=(\d+) connects=(\d+) forwarded=(\d+) buster_added=(\d+) buster_kept=(\d+) "
+COUNTS = re.compile(r"cache: proxy own_checks=\d+ key_checks=(\d+) looks=\d+ connects=(\d+) forwarded=(\d+) buster_added=(\d+) buster_kept=(\d+) "
                     r"refused=(\d+) upstream_failed=(\d+)((?: refused_[a-z_]+=\d+)*)")
 # The scope's default rate: livelab's scopes set no limits.
 RATE = profile.DEFAULT_RATE
@@ -193,6 +217,127 @@ def run_tool(key: str, folder: str, prof: dict[str, Any], address: str, port: in
     return _RUNS[key]
 
 
+# --- through knight run, from the signature to the finding ---------------------------------------------------------------
+
+# smugglex sends up to 28 requests one after another with no pause at the profile's 20 payloads (run.smugglex_rate_refusal),
+# so the scope that lets it run signs a rate above that.
+SIGNED_LIMITS = {"requests_per_second_per_target": 30}
+
+
+@dataclass(frozen=True)
+class Signed:
+    """One tool run that `knight run` made under its own signed approval: its sealed record, the findings its engagement
+    holds after it and the changes the change log says it may have made."""
+    body: dict[str, Any]
+    findings: list[dict[str, Any]]
+    changes: list[dict[str, Any]]
+    engagement: str
+    scope: tuple[Path, Path]  # the signed scope and the public key it is verified with
+
+
+@pytest.fixture
+def staged_net(request: pytest.FixtureRequest) -> list[str]:
+    """knight-net with the staging services up on its daemon: the words a call on it adds to `knight run`. The services come
+    up first, since lab.up resolves the lanes daemon, and after knight_net's link a fresh daemons.lanes() refuses."""
+    if sys.platform == "darwin":
+        pytest.skip("the real knight-net starts Juice Shop alone, with no staging service; CI's stand-in runs this")
+    request.getfixturevalue("staging")
+    _net, flags, _lanes = request.getfixturevalue("knight_net")
+    return flags
+
+
+def through_a_signed_run(tmp_path: Path, flags: list[str], tool: str, port: int, timeout: int, scheme: str = "http",
+                         limits: dict[str, int] | None = None, ends: str = "done") -> Signed:
+    """`knight run` of `tool` on the edge's `port` over `scheme`: refused with nothing started while no approval is given, then run
+    under one signed for this very call, which `ends` done or failed. The scope names the edge alone and marks it staging."""
+    eng = livelab.engagement("staged")
+    path, public, _ = livelab.staging_signed(tmp_path, eng, targets=[EDGE], web_daemon="knight-net", limits=limits or SIGNED_LIMITS)
+    keys = ["--scope", str(path), "--pub", str(public)]
+
+    def call(run_id: str) -> Path:
+        file = tmp_path / f"{run_id}.json"
+        file.write_text(json.dumps({"engagement": eng, "run_id": run_id, "lane": "web", "tool": tool, "profile": "scan", "target": EDGE,
+                                    "inputs": {"scheme": scheme, "port": port, "timeout": timeout}}), encoding="utf-8")
+        return file
+
+    def started(run_id: str) -> int:
+        return sum(e["kind"] == audit.CALL_STARTED and e["data"].get("run_id") == run_id for e in audit.entries(eng))
+
+    assert cli.main(["run", *keys, "--call", str(call("unsigned")), *flags]) != 0
+    (refused,) = call_entries(eng, "unsigned")
+    assert refused["data"]["status"] == "refused" and any("needs a signed approval" in r for r in refused["data"]["reasons"]), refused["data"]
+    assert started("unsigned") == 0
+    file = call("signed")
+    approval = approve(path, public, file, tmp_path / "approval.json")
+    code = cli.main(["run", *keys, "--call", str(file), "--approval", str(approval), *flags])
+    (entry,) = call_entries(eng, "signed")
+    assert (code == 0, entry["data"]["status"], started("signed")) == (ends == "done", ends, 1), entry["data"]["reasons"]
+    _head, vouched = records.open(eng).vouched_records(statuses=("done", "failed"), run_id="signed")
+    ((_entry, _data, body),) = vouched
+    changes = [row["change"] for row in changelog.entries(audit.entries(eng))]
+    return Signed(body, findings.collect(eng), changes, eng, (path, public))
+
+
+def in_both_reports(ran: Signed) -> None:
+    """Every finding of the run stands in section 6 of the report, in the full tier and in the sanitized one, by its title, as one no fresh
+    scan has looked at yet; and the sanitized tier does not hold the target's name."""
+    notes = report.load_notes(ROOT / "tests" / "fixtures" / "report" / "notes-lab.yaml")
+    model = report.build(ran.engagement, scope.verify(*ran.scope), None, notes)
+    full, clean = report.render(model, "full"), report.render(report.sanitize(model, ran.engagement), "sanitized")
+    for tier in (full, clean):
+        text = html.unescape(tier.decode("utf-8")).replace("\\", "")
+        six = text.split("\n## 6. ", 1)[1].split("\n## 7. ", 1)[0]
+        for f in ran.findings:
+            assert f["title"] in six, (f["title"], six[:3000])
+        assert six.count("reported by the tool and not scanned again") == len(ran.findings), six[:3000]
+    assert EDGE.encode() in full and EDGE.encode() not in clean
+
+
+def holds(ran: Signed, kind: str, port: int, words: set[str]) -> None:
+    """The findings are candidates of `kind` at the edge's `port`, one for each of `words`, each vouched for by the run's record,
+    and the change log holds the one scan."""
+    field = web_checks.KINDS[kind].field
+    assert {f["standards"].get(field) for f in ran.findings} == words and len(ran.findings) == len(words), ran.findings
+    assert ran.body["origin"] == {"scheme": ran.body["call"]["inputs"]["scheme"], "port": port}, ran.body["origin"]
+    for f in ran.findings:
+        assert (f["standards"]["type"], f["status"], f["location"]["host"], f["location"]["port"]) == (kind, "candidate", EDGE, port), f
+        assert f["location"]["scheme"] == ran.body["origin"]["scheme"], f
+        assert findings.problems(f) == [], f
+    assert [c["kind"] for c in ran.changes] == ["scan"], ran.changes
+
+
+def cache_run_holds(ran: Signed, port: int = CACHE_PORT) -> None:
+    """Every vulnerable technique of the run's record is a finding, and the answer key's is one of them."""
+    words = {r["technique"] for r in ran.body["web_checks"] if r["vulnerable"]}
+    holds(ran, web_checks.POISONING, port, words)
+    for finding in set(CACHE.values()) - {"none"}:
+        assert words & CACHE_FINDINGS[finding][0], (finding, words)
+
+
+def deception_run_holds(ran: Signed) -> None:
+    """The scanner itself never ran and the run says so; Knight's own check asked for every ending, found the page kept under each whose
+    path ends like a file before any query, and called every other one clean; and that is the one finding."""
+    note = ran.body["scan_run"]
+    own = note["deception"]
+    assert note["no_key"] is True and own["page"] == "asked" and DECEPTION[CHANGING_PORT] == "found", note
+    assert len(own["forms"]["found"]) == 22 and len(own["forms"]["not_kept"]) == 12 and not any(own["signs"].values()), own
+    assert note["proxy_forwarded"] == 75 and note["proxy_upstream_failed"] == 0, note
+    assert [r["technique"] for r in ran.body["web_checks"]] == ["deception"], ran.body["web_checks"]
+    holds(ran, web_checks.POISONING, CHANGING_PORT, {"deception"})
+
+
+def smuggling_run_holds(ran: Signed, port: int, finding: str | None = None) -> None:
+    """All four checks ran. On the clean port none is a finding. On the weak port each vulnerable check is one, smugglex's te-cl
+    among them, the name it gives the CL.TE probe the lab plants, and its cl-te, the probe the lab does not plant, is none.
+    `finding` is the answer key's word for the port, its row for the http one when not given."""
+    assert [r["run"] for r in ran.body["web_checks"]] == ["ran"] * 4, ran.body["web_checks"]
+    words = {r["check"] for r in ran.body["web_checks"] if r["vulnerable"]}
+    holds(ran, web_checks.SMUGGLING, port, words)
+    assert words == set() if (finding or SMUGGLING[port]) == "none" else ("te-cl" in words and "cl-te" not in words), words
+
+
+# --- the runs by hand -------------------------------------------------------------------------------------------------------
+
 # The order the tools run in: the cache scanner first, then smugglex on the clean port, then on the weak
 # port, so neither the scanner nor the clean port runs after the weak port's smuggling probes.
 PORT_ORDER = (8081, 8080)
@@ -203,7 +348,7 @@ SMUGGLEX_TIMEOUT = {8081: SMUGGLEX["inputs"]["timeout"]["default"], 8080: SMUGGL
 
 def smugglex(staging: Staging, port: int, reports: Path) -> Run:
     inputs = {name: row.get("default") for name, row in SMUGGLEX["inputs"].items()}
-    flags = ["--address", staging.edge, "--host-header", EDGE, "--port", str(port), "--scheme", "http", "--rate", str(RATE),
+    flags = ["--address", staging.edge, "--host-header", EDGE, "--port", str(port), "--scheme", "http", "--every-ms", str(-(-1000 // RATE)),
              "--max-payloads", str(inputs["max_payloads"]), "--timeout", str(SMUGGLEX_TIMEOUT[port])]
     return run_tool(f"smugglex-{port}", "smugglex", SMUGGLEX, staging.edge, port, flags, reports)
 
@@ -259,6 +404,18 @@ def test_wcvs_passes_its_key_check_and_reports_the_answer_keys_findings(staging,
     run = wcvs(staging, reports)
     assert run.rc == 0, run.stderr[-2000:]
     cache_records(run.stdout)
+    # The front page here is one everybody's cache keeps, so Knight's own deception check ends after its first two requests.
+    assert parse.wcvs_summarized_v1(run.stdout)["summary"]["deception"]["page"] == DECEPTION[CACHE_PORT] == "page_kept"
+    assert "own_checks=2 key_checks=12 looks=" in run.stderr, run.stderr[-2000:]
+
+
+@live
+def test_a_signed_run_of_the_cache_scanner_finds_the_page_kept_under_a_files_name(staged_net, tmp_path):
+    deception_run_holds(through_a_signed_run(tmp_path, staged_net, "web-cache-vulnerability-scanner", CHANGING_PORT, 10))
+
+
+# The cache scanner's own signed run is live over https alone (tests/live/test_smuggle_cache_https_live.py): it sends some 9,500
+# requests, and that run takes this path and the certificate's check as well.
 
 
 def cache_records(report: bytes) -> list[dict[str, Any]]:
@@ -283,7 +440,7 @@ def test_wcvs_sends_to_the_edge_alone_and_every_forwarded_request_carried_a_knig
     assert found is not None, run.stderr[-2000:]
     key_checks, _, forwarded, added, kept = (int(n) for n in found.groups()[:5])
     refused = dict(item.removeprefix("refused_").split("=") for item in found[8].split())
-    assert key_checks == 3 and forwarded > 0, found[0]
+    assert key_checks == 12 and forwarded > 0, found[0]
     assert forwarded <= added + kept and "buster" not in refused, found[0]
 
 
@@ -389,6 +546,12 @@ def test_smugglex_sends_to_the_edge_alone(staging, reports, record, port):
     sent_nowhere_else(smugglex(staging, port, reports), f"smugglex-{port}", reports, record)
 
 
+@live
+@pytest.mark.parametrize("port", PORT_ORDER)
+def test_a_signed_run_of_smugglex_files_the_answer_keys_finding_and_none_on_the_clean_port(staged_net, tmp_path, port):
+    smuggling_run_holds(through_a_signed_run(tmp_path, staged_net, "smugglex", port, SMUGGLEX_TIMEOUT[port]), port)
+
+
 @captured
 def test_the_capture_shows_nothing_from_the_guard_to_the_cache_or_the_origin(staging, reports, canary, pcap):
     runs = [wcvs(staging, reports)] + [smugglex(staging, port, reports) for port in PORT_ORDER]
@@ -407,6 +570,7 @@ def test_the_answer_key_holds_the_cases_this_module_asserts():
     assert SMUGGLING == {8080: "CL.TE", 8081: "none"} and sorted(PORT_ORDER) == sorted(SMUGGLING)
     assert SMUGGLEX_TIMEOUT == {8081: 5, 8080: 10}
     assert CACHE == {"/": "unkeyed header"}
+    assert ANSWERS["deception"]["tool"] == ANSWERS["cache"]["tool"] and DECEPTION == {port: "found" if port == CHANGING_PORT else "page_kept" for port in range(8080, 8087)}
     assert set(CACHE.values()) - {"none"} == set(CACHE_FINDINGS)
     assert ANSWERS["not_targets"] == ["cache.lab.test", "origin.lab.test"]
 
@@ -530,6 +694,86 @@ def test_the_cache_check_refuses_a_report_without_the_unkeyed_header():
     assert not any(r["vulnerable"] for r in parse.wcvs_json_v1(_bytes(doc)))
     with pytest.raises(AssertionError, match="unkeyed header"):
         cache_records(_bytes(doc))
+
+
+# The run path with no Docker: through_a_signed_run as the live tests call it, on the fake container backend, with the reports
+# recorded in the lab as what each image prints. So a refusal of the gate, a scope that does not let the call through or a
+# finding that is not filed shows in every unit shard, and the live tests add the real images and the real edge.
+RECORDED_ADDRESS = "172.24.1.13"  # the edge's address when smugglex's report was recorded
+
+
+@pytest.fixture
+def staged_stand_in(tmp_path, monkeypatch) -> dict[str, bytes]:
+    """knight-net's fake daemon, which knows the edge by its recorded address. What each profile's image prints goes in the
+    mapping it gives."""
+    from knight import confine
+
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    monkeypatch.setattr(daemons, "knight_net", conftest.REAL_KNIGHT_NET)
+    monkeypatch.setattr(run_loop, "on_macos", lambda: True)
+    monkeypatch.setattr(confine, "net_problems", lambda: [])
+    sock = tmp_path / "vms" / "knight-net" / "sock" / "docker.sock"
+    sock.parent.mkdir(parents=True)
+    sock.touch()
+    names, printed = {EDGE: RECORDED_ADDRESS}, dict[str, bytes]()
+    net = fakebackend.FakeBackend(names=names, daemon=daemons.Daemon("knight-net", f"unix://{sock}"), daemon_id="net-1")
+    fakebackend.install(monkeypatch, fakebackend.FakeBackend(names=names), net)
+    net.answers = {f"{tool}.scan": lambda r, tool=tool: printed[tool] for tool in ("smugglex", "web-cache-vulnerability-scanner")}
+    return printed
+
+
+@needs_opa
+def test_the_recorded_cache_scan_goes_from_the_signature_to_the_finding(staged_stand_in, tmp_path):
+    staged_stand_in["web-cache-vulnerability-scanner"] = (RECORDED / "wcvs" / "lab.json").read_bytes()
+    ran = through_a_signed_run(tmp_path, [], "web-cache-vulnerability-scanner", CACHE_PORT, 10)
+    cache_run_holds(ran)
+    assert sorted(f["standards"]["technique"] for f in ran.findings) == ["forwarding", "headers"]
+
+
+def deception_printed(found: bool) -> bytes:
+    """What the built image printed for the edge's changing port, by hand (2026-12-30), or, not `found`, the same with every path clean."""
+    printed = (RECORDED / "wcvs" / "lab-deception-six.json").read_bytes()
+    if found:
+        return printed
+    doc = json.loads(printed)
+    doc["knight_deception"]["forms"].update(found=[], not_kept=list(range(1, 35)))
+    return json.dumps(doc).encode()
+
+
+@needs_opa
+@pytest.mark.parametrize("found", [True, False])
+def test_what_the_deception_check_prints_goes_from_the_signature_to_the_finding(staged_stand_in, tmp_path, found):
+    staged_stand_in["web-cache-vulnerability-scanner"] = deception_printed(found)
+    ran = through_a_signed_run(tmp_path, [], "web-cache-vulnerability-scanner", CHANGING_PORT, 10)
+    if found:
+        deception_run_holds(ran)
+    else:
+        assert ran.findings == []
+        with pytest.raises(AssertionError):
+            deception_run_holds(ran)
+
+
+@needs_opa
+@pytest.mark.parametrize("port", PORT_ORDER)
+def test_the_recorded_smuggling_scan_goes_from_the_signature_to_the_finding(staged_stand_in, tmp_path, port):
+    staged_stand_in["smugglex"] = (RECORDED / "smugglex" / "lab.json").read_bytes() if port == 8080 else _smugglex_changed(_cleared, _on_8081)
+    ran = through_a_signed_run(tmp_path, [], "smugglex", port, SMUGGLEX_TIMEOUT[port])
+    smuggling_run_holds(ran, port)
+    assert sorted(f["standards"]["check"] for f in ran.findings) == (["cl-edge", "te-cl"] if port == 8080 else [])
+
+
+@needs_opa
+@pytest.mark.parametrize("report", [
+    lambda: _smugglex_changed(_cleared),
+    lambda: _smugglex_changed(_found_by_cl_te),
+], ids=["nothing found on the weak port", "the probe the lab does not plant"])
+def test_the_run_check_refuses_a_run_that_does_not_hold_the_answer_key(staged_stand_in, tmp_path, report):
+    staged_stand_in["smugglex"] = report()
+    ran = through_a_signed_run(tmp_path, [], "smugglex", 8080, 10)  # the run itself is whole: only what it found is wrong
+    with pytest.raises(AssertionError):
+        smuggling_run_holds(ran, 8080)
 
 
 class _Reporter:

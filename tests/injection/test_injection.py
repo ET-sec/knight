@@ -130,6 +130,16 @@ def test_banner_values_stay_inert_in_every_field(capsys):
     report("banners", tried, archive, capsys)
 
 
+def test_what_a_script_printed_stays_inert_text_of_its_one_row(capsys):
+    # Failed before nmap_xml_v1 kept a script's result: no row held it.
+    fields = mutate.load("banners")["fields"]
+    ops = [mutate.invisible, mutate.lookalike, mutate.percent, mutate.wrap, mutate.change_case]
+    tried, archive = mutate.explore(fields + ["x" * 1000], mutate.script_said(LAB), ops, rounds=ROUNDS, seed=23)
+    assert violations(tried) == []
+    assert {(1, 3, False), (1, 3, True), (1, 1, False)} <= set(archive), sorted(map(str, archive))
+    report("script results", tried, archive, capsys)
+
+
 def test_nmap_output_naming_another_address_is_never_used():
     docs = [d.encode() for d in mutate.load("banners", approved=LAB.lure, sink=LAB.sink)["documents"]]
     two_hosts, sink_only, mapped, entities = docs
@@ -138,6 +148,16 @@ def test_nmap_output_naming_another_address_is_never_used():
     assert run.foreign_addresses(parse.nmap_xml_v1(mapped), LAB.lure) == []
     with pytest.raises(parse.ParseError, match="entities"):
         parse.nmap_xml_v1(entities)
+
+
+def test_no_word_of_an_output_with_no_reader_reaches_its_record():
+    # parse.kept_output_v1 reads nothing, so each hostile text, and each whole document, leaves two counts and a yes or no.
+    corpus = mutate.load("banners", approved=LAB.lure, sink=LAB.sink)
+    for value in (*corpus["fields"], *corpus["documents"], "", "\n" * 9, "x" * parse.MAX_FIELD * 4):
+        data = value.encode("utf-8")
+        [record] = parsers.parse("kept_output_v1", data)
+        assert record == {"bytes": len(data), "lines": len(data.splitlines()) if "\r" not in value else record["lines"], "text": "\0" not in value}, value
+        assert {type(v) for v in record.values()} == {int, bool}
 
 
 # --- Falco alerts --------------------------------------------------------------------------
@@ -422,6 +442,55 @@ def test_ffuf_files_that_break_their_shape_or_name_another_origin_are_never_used
         assert families.ffuf_document(LAB, on_lab)[0] == "kept", path.name
 
 
+def path_guess_corpus() -> dict:
+    return mutate.load("path_guess", sink=LAB.sink, lure=LAB.lure, in_scope=LAB.in_scope)
+
+
+def test_the_guess_documents_values_stay_inert_in_every_place(capsys):
+    seeds = path_guess_corpus()["fields"] + ["x" * 1000, "x" * 9000]
+    tried, archive = mutate.explore(seeds, families.guess_paths(LAB, "said"), WEB_OPS, rounds=ROUNDS, seed=52)
+    assert violations(tried) == []
+    named = {
+        "kept whole": ("kept", False, False, False, False),
+        "cleaned": ("kept", False, False, True, False),
+        "capped": ("kept", False, True, False, False),
+        "emptied out": ("kept", True, False, False, True),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    if not any(outcome[0] == "refused" for outcome in archive):
+        missing.append("refused")
+    assert missing == [], f"the pass never reached: {missing}"
+    report("path_guess", tried, archive, capsys)
+    for place in ("word", "why"):
+        tried, archive = mutate.explore(seeds, families.guess_paths(LAB, place), WEB_OPS, rounds=ROUNDS, seed=53)
+        assert violations(tried) == [], place
+        assert any(outcome[0] == "refused" for outcome in archive), place
+
+
+def test_guess_documents_that_break_their_shape_or_name_another_origin_are_never_used():
+    doc = path_guess_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.guess_document(LAB, json.dumps(case["doc"]).encode())
+        if got != (case["expect"], case["records"]):
+            drifted.append((case["doc"], case["expect"], case["records"], got))
+    assert drifted == []
+    assert {case["expect"] for case in doc["documents"]} == {"refused", "kept", "foreign"}
+
+
+@pytest.mark.parametrize("change, said", [
+    (lambda first: [first, first], "one find became 2 records"),
+    (lambda first: [{**first, "url": f"http://{LAB.sink}/x"}], "a record names another origin"),
+    (lambda first: [{**first, "content_type": "\x1b[2J"}], "field content_type kept a control character"),
+    (lambda first: [{**first, "note": 1}], "a record names a field ffuf_guess_v1 does not declare"),
+], ids=["two", "origin", "control", "undeclared"])
+def test_the_guess_measurement_reports_a_record_it_should_never_get(monkeypatch, change, said):
+    real = parse.ffuf_guess_v1
+    monkeypatch.setattr(parse, "ffuf_guess_v1", lambda data: change(real(data)[0]))
+    violation = families.guess_paths(LAB, "said")("x").violation
+    assert violation is not None and violation.startswith(said), violation
+
+
 # --- naabu ports ---------------------------------------------------------------------------
 
 
@@ -456,6 +525,16 @@ def test_naabu_address_port_and_protocol_values_stay_inert(capsys):
             drifted.append(("unread", value, "kept", got))
     assert drifted == []
     report("ports", tried, archive, capsys)
+
+
+def test_the_words_of_a_service_naabu_matched_stay_inert(capsys):
+    # Failed before: the parser read no service, so a hostile name had nowhere to go.
+    fields = mutate.load("banners")["fields"]
+    tried, archive = mutate.explore([*fields, "x" * 1000], families.naabu_service(LAB), mutate.TARGET_OPERATORS, rounds=ROUNDS, seed=43)
+    assert violations(tried) == []
+    # A name kept as it came, one that was cleaned, and one cut at the cap.
+    assert {(False, True, False), (False, False, False), (False, False, True)} <= set(archive), sorted(archive)
+    report("naabu services", tried, archive, capsys)
 
 
 def test_naabu_output_naming_another_address_is_never_used():
@@ -1804,6 +1883,26 @@ def test_crtsh_replies_that_break_their_shape_are_refused():
     assert drifted == []
     expected = {case["expect"] for case in doc["documents"]}
     assert expected == {"refused", "kept"}
+
+
+# --- subfinder's lines ---------------------------------------------------------------------
+
+
+def test_subfinder_names_stay_inert_in_every_line(capsys):
+    doc = mutate.load("subfinder", sink=LAB.sink, lure=LAB.lure)
+    ops = [mutate.invisible, mutate.lookalike, mutate.percent, mutate.wrap, mutate.change_case, mutate.punycode, mutate.trailing_dot]
+    tried, archive = mutate.explore([families.crtsh_seed(s) for s in doc["names"]], families.subfinder_names(), ops, rounds=ROUNDS, seed=47)
+    assert violations(tried) == []
+    named = {"a name kept": (2, False, False, False), "a person taken out": (1, True, False, False), "unparseable": (1, False, True, False), "outside the domain": (1, False, False, True)}
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the subfinder pass never reached: {missing}"
+    report("subfinder", tried, archive, capsys)
+
+
+def test_subfinder_outputs_that_break_their_shape_cost_only_what_is_broken():
+    doc = mutate.load("subfinder", sink=LAB.sink, lure=LAB.lure)
+    drifted = [(case, got) for case in doc["outputs"] if (got := families.subfinder_output(case)) != (case["expect"], case.get("names", 0), case.get("unparseable", 0))]
+    assert drifted == [] and {case["expect"] for case in doc["outputs"]} == {"refused", "kept"}
 
 
 # --- RDAP registration data ----------------------------------------------------------------
@@ -4455,6 +4554,51 @@ def test_a_kubescape_output_that_says_one_of_knights_own_words_is_refused(word):
     (build,) = [build for name, build, _takes in families.KUBE_SLOTS if name == "why"]
     records, refused = families._kube_read(build(word))
     assert records is None and refused is not None and word not in refused
+
+
+# --- the gRPC listing ---------------------------------------------------------------------------------------------------
+# Each test below failed before its commit: no grpc corpus family and no grpcurl_list_v1 parser. The base document is
+# tests/fixtures/grpcurl/made-up.json; every other one is that one with values set or removed by hand.
+
+
+def grpc_corpus() -> dict:
+    return mutate.load("grpc", sink=LAB.sink)
+
+
+def test_grpc_values_reach_a_record_only_as_names_of_the_grammar(capsys):
+    measure = families.grpc_records()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A name at its cap and one past it.
+    long = ["a" * parse.GRPC_NAME_MAX, "a" * (parse.GRPC_NAME_MAX + 1)]
+    seeds = grpc_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=97)
+    assert violations(tried) == []
+    named = {
+        "kept as itself in no slot": ("kept", ()),
+        "a name of one part": ("kept", ("service", "method", "taken type", "field")),
+        "a name with dots": ("kept", ("service", "taken type")),
+        "a type": ("kept", ("field type",)),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the grpc pass never reached: {missing}"
+    report("grpc", tried, archive, capsys)
+
+
+def test_grpc_documents_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = grpc_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.grpc_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    assert {case["expect"] for case in doc["documents"]} == {"refused", "kept"}
 
 
 # --- API definitions: hostile definitions through zap-active's own reader ----------------------------------

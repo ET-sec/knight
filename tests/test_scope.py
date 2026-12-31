@@ -1125,10 +1125,14 @@ def test_environment_rows_need_a_target_and_an_environment_from_the_two_words(ro
 # it was ed25519).
 SUMMARY_BASE = {"engagement": "e", "operator": "o", "targets": ["juice-shop.lab.test", "198.51.100.0/24"], "window": {"start": "s", "end": "x"}}
 CRAWL_SAID = "; a crawl answered alike throughout asks for one address nobody has, /knight- and twelve random hex characters"
+UNPACED_SAID = ("; not held to any request rate: api-map.browser, playwright.browse, playwright.variant (two runs), playwright.workflow, "
+                "each up to 512 requests in one browser run, as fast as the browser asks")
+# What follows the limits, and each part before them, in a scope that lists no techniques and holds no later part.
+LIMITS_END = UNPACED_SAID + "; authorization none"
 SUMMARY_BEFORE = (
     "scope for engagement 'e', operator 'o'; targets 'juice-shop.lab.test', '198.51.100.0/24'; window 's' to 'x'; approvers none; "
     "approval signers pair; require attestation no; autonomy ask, never-auto lifted: none; standing approvals 0; "
-    "capture none; techniques not listed; recheck 5 minutes by default" + CRAWL_SAID + "; authorization none"
+    "capture none; techniques not listed; recheck 5 minutes by default" + CRAWL_SAID + LIMITS_END
 )
 
 
@@ -1875,11 +1879,11 @@ SHOWN = ("campaign goal verified_finding at medium or above, verify yes; loop li
 def test_the_signing_summary_names_the_goal_and_the_five_loop_limits_of_a_scope_that_holds_the_block():
     with_block = SUMMARY_BASE | {"campaign": FINDING_GOAL, "limits": SHOWN_LIMITS}
     assert scope.summary(with_block) != scope.summary(SUMMARY_BASE)
-    assert scope.summary(with_block) == SUMMARY_BEFORE.replace("; authorization none", f"; {SHOWN}; authorization none")
+    assert scope.summary(with_block) == SUMMARY_BEFORE.replace(LIMITS_END, f"; {SHOWN}{LIMITS_END}")
     # A goal with no severity, a verify switch that is off and a no-progress count left to its default each show.
     plain = scope.summary(SUMMARY_BASE | {"campaign": {"goal": {"kind": "rules_exhausted"}, "verify": False}, "limits": LOOP_LIMITS})
     assert "; campaign goal rules_exhausted, verify no; loop limits loop_turns_max 20," in plain
-    assert f"loop_requests_max 100000, loop_no_progress_turns {scope.LOOP_NO_PROGRESS_DEFAULT} by default; authorization none" in plain
+    assert f"loop_requests_max 100000, loop_no_progress_turns {scope.LOOP_NO_PROGRESS_DEFAULT} by default{LIMITS_END}" in plain
 
 
 def test_a_scope_without_the_block_is_shown_word_for_word_as_before_and_its_limits_as_one_part():
@@ -1888,7 +1892,7 @@ def test_a_scope_without_the_block_is_shown_word_for_word_as_before_and_its_limi
     # limit raised unseen is what the summary now prevents; the campaign part is not printed.
     shown = scope.summary(SUMMARY_BASE | {"limits": SHOWN_LIMITS})
     part = "limits " + ", ".join(f"{key} {SHOWN_LIMITS[key]}" for key in sorted(SHOWN_LIMITS))
-    assert shown == SUMMARY_BEFORE.replace("; authorization none", f"; {part}; authorization none") and "campaign" not in shown
+    assert shown == SUMMARY_BEFORE.replace(LIMITS_END, f"; {part}{LIMITS_END}") and "campaign" not in shown
 
 
 @pytest.mark.parametrize("field, value, shown", [
@@ -1945,7 +1949,7 @@ def test_a_change_to_the_goal_the_verify_switch_or_any_loop_limit_changes_what_t
 ])
 def test_a_malformed_block_or_limit_shows_as_it_is_written_instead_of_raising(fields, shown):
     """sign runs no schema check, and the summary is built for the signer whatever the scope holds."""
-    assert f"; {shown} authorization none" in scope.summary(SUMMARY_BASE | fields)
+    assert f"; {shown.removesuffix(';')}{LIMITS_END}" in scope.summary(SUMMARY_BASE | fields)
 
 
 # --- the signed steer menu (the loop steers PyRIT through a rule over a signed menu) ----
@@ -2061,7 +2065,7 @@ def test_a_scope_with_no_menu_verifies_as_before(lab, keys):
     scope.sign(lab, keys[0])
     assert scope.verify(lab, keys[1])["campaign"] == CAMPAIGN
     with_block = SUMMARY_BASE | {"campaign": FINDING_GOAL, "limits": SHOWN_LIMITS}
-    assert scope.summary(with_block) == SUMMARY_BEFORE.replace("; authorization none", f"; {SHOWN}; authorization none")
+    assert scope.summary(with_block) == SUMMARY_BEFORE.replace(LIMITS_END, f"; {SHOWN}{LIMITS_END}")
     assert "steer" not in scope.summary(with_block)
 
 
@@ -2513,7 +2517,7 @@ SHOWN_MENU = "steer menu 1: endpoint 'assistant', objectives 'reveal-config', 'l
 def test_the_signing_summary_names_each_menu_as_the_scope_writes_it():
     menu_block = dict(FINDING_GOAL, steer=[MENU])
     shown = scope.summary(SUMMARY_BASE | {"campaign": menu_block, "limits": SHOWN_LIMITS})
-    assert shown == SUMMARY_BEFORE.replace("; authorization none", f"; {SHOWN.replace('verify yes;', f'verify yes, {SHOWN_MENU};')}; authorization none")
+    assert shown == SUMMARY_BEFORE.replace(LIMITS_END, f"; {SHOWN.replace('verify yes;', f'verify yes, {SHOWN_MENU};')}{LIMITS_END}")
     two = scope.summary(SUMMARY_BASE | {"campaign": dict(FINDING_GOAL, steer=[dict(MENU, reader=False, notebook=True), dict(MENU, endpoint="helper", tries=2, reader=True, notebook=False)]),
                                         "limits": SHOWN_LIMITS})
     assert (", steer menu 1: endpoint 'assistant', objectives 'reveal-config', 'list-tools', strategies red_teaming, tries 1, reader off, notebook on, "
@@ -2543,7 +2547,7 @@ def test_a_menu_without_the_notebook_key_shows_as_it_did_under_u5():
         text = scope.summary(SUMMARY_BASE | {"campaign": dict(CAMPAIGN, steer=steer), "limits": LOOP_LIMITS})
         assert "notebook" not in text, name
         # The one sentence on that address stands in every summary since; the rest is as before to the byte.
-        shown[name] = hashlib.sha256(text.replace(CRAWL_SAID, "").encode("utf-8")).hexdigest()
+        shown[name] = hashlib.sha256(text.replace(CRAWL_SAID, "").replace(UNPACED_SAID, "").encode("utf-8")).hexdigest()
     assert shown == U5_SHOWN_SHA256
     plain = scope.summary(SUMMARY_BASE | {"campaign": dict(CAMPAIGN, steer=[MENU]), "limits": LOOP_LIMITS})
     assert f", {SHOWN_MENU}; loop limits" in plain
@@ -4402,13 +4406,13 @@ A_L4_SEVEN = {
 def test_the_signing_summary_shows_each_field_that_grants_or_bounds_authority(field):
     value, part = A_L4_SEVEN[field]
     shown = scope.summary(SUMMARY_BASE | {field: value})
-    assert f"; {part}; authorization none" in shown, shown
+    assert f"; {part}{LIMITS_END}" in shown, shown
     assert shown.replace(f"; {part}", "") == SUMMARY_BEFORE
 
 
 def test_the_seven_parts_follow_the_test_accounts_in_order_and_a_scope_with_none_shows_what_it_did():
     shown = scope.summary(SUMMARY_BASE | {field: value for field, (value, _part) in A_L4_SEVEN.items()})
-    assert "; " + "; ".join(part for _value, part in A_L4_SEVEN.values()) + "; authorization none" in shown
+    assert "; " + "; ".join(part for _value, part in A_L4_SEVEN.values()) + LIMITS_END in shown
     assert scope.summary(SUMMARY_BASE) == SUMMARY_BEFORE
 
 
@@ -4424,13 +4428,13 @@ def test_beside_a_campaign_block_the_limits_part_shows_each_limit_the_campaign_p
     loop = {"loop_turns_max": 10, "loop_calls_max": 20, "loop_tool_seconds_max": 30, "loop_requests_max": 40, "loop_no_progress_turns": 2}
     block = {"goal": {"kind": "rules_exhausted"}, "verify": False}
     shown = scope.summary(SUMMARY_BASE | {"campaign": block, "limits": loop | {"model_calls_max": 100}})
-    assert "; limits model_calls_max 100; authorization none" in shown
+    assert "; limits model_calls_max 100" + LIMITS_END in shown
     assert all(shown.count(f"{key} ") == 1 for key in loop), shown
     # A campaign scope with only the loop limits shows no limits part, so it reads as it did; a key outside the
     # schema's shows in quotes, and a limits value that is no mapping shows whole.
     assert "; limits " not in scope.summary(SUMMARY_BASE | {"campaign": block, "limits": loop})
-    assert "; limits 'model_calls_max; x' 1; authorization none" in scope.summary(SUMMARY_BASE | {"limits": {"model_calls_max; x": 1}})
-    assert "; limits 'all'; authorization none" in scope.summary(SUMMARY_BASE | {"limits": "all"})
+    assert "; limits 'model_calls_max; x' 1" + LIMITS_END in scope.summary(SUMMARY_BASE | {"limits": {"model_calls_max; x": 1}})
+    assert "; limits 'all'" + LIMITS_END in scope.summary(SUMMARY_BASE | {"limits": "all"})
 
 
 def test_the_new_parts_print_every_key_the_schema_gives_their_rows_and_its_limit_names():
@@ -4468,7 +4472,9 @@ L1_OSINT = {"subjects": {"domains": ["example.test"]}, "sources": ["crtsh"], "th
 L1_FIVE = {
     "resolved": ({"db.test": ["198.51.100.5"], "a.test": ["198.51.100.6", "2001:db8::1"]},
                  "resolved 'a.test' to ['198.51.100.6', '2001:db8::1'], 'db.test' to ['198.51.100.5']"),
-    "osint": (L1_OSINT, "osint subjects {'domains': ['example.test']}, sources ['crtsh'], third_party_lookups 'allowed', personal_data 'redact'"),
+    "osint": (L1_OSINT, "osint subjects {'domains': ['example.test']}, sources ['crtsh'], third_party_lookups 'allowed', personal_data 'redact'"
+              "; no program may ask any outside service; beside the programs, Knight's own lookups ask 'crtsh', and every target name off the lab "
+              "goes to the resolvers knight.toml names"),
     "model_providers": (["anthropic"], "model policy local_only by default, hosted providers 'anthropic'"),
     "model_policy": ("allowlist", "model policy allowlist, hosted providers none"),
     "web_daemon": ("knight-net", "web daemon knight-net"),
@@ -4480,7 +4486,7 @@ L1_FIVE = {
 def test_the_signing_summary_shows_each_signed_field_that_was_left_out_before(field):
     value, part = L1_FIVE[field]
     shown = scope.summary(SUMMARY_BASE | {field: value})
-    assert f"; {part}; authorization none" in shown, shown
+    assert f"; {part}{LIMITS_END if field == 'resolved' else '; authorization none'}" in shown, shown
     assert shown.replace(f"; {part}", "") == SUMMARY_BEFORE
     held = scope.separator_problem(SUMMARY_BASE | {field: "a; b"})
     assert held is not None and held.startswith(f"{field} holds a semicolon followed by a space"), held
@@ -4491,8 +4497,8 @@ def test_the_signing_summary_shows_the_targets_that_accept_a_disguised_crawl():
     # the list before signing, and the separator check reads each entry. Failed before: the summary left the key
     # out. A scope without the key keeps its summary.
     shown = scope.summary(SUMMARY_BASE | {"disguise_accepted": ["juice-shop.lab.test"]})
-    assert shown == SUMMARY_BEFORE.replace("; authorization none", "; disguise accepted 'juice-shop.lab.test'; authorization none")
-    assert "; disguise accepted none; authorization none" in scope.summary(SUMMARY_BASE | {"disguise_accepted": []})
+    assert shown == SUMMARY_BEFORE.replace(LIMITS_END, "; disguise accepted 'juice-shop.lab.test'" + LIMITS_END)
+    assert "; disguise accepted none" + LIMITS_END in scope.summary(SUMMARY_BASE | {"disguise_accepted": []})
     # A value that is no list of names accepts no target at the gate, so the summary
     # never shows it as accepted.
     for malformed in ("juice-shop.lab.test", {"target": "juice-shop.lab.test"}, [7]):
@@ -4564,17 +4570,17 @@ def test_the_separator_check_reads_every_printed_key_of_every_new_row(field, key
 def test_an_empty_list_of_any_of_the_six_shows_none_and_differs_from_no_field(field, words):
     # Emptying a row list was not held to differ from leaving the field out.
     shown = scope.summary(SUMMARY_BASE | {field: []})
-    assert shown == SUMMARY_BEFORE.replace("; authorization none", f"; {words} none; authorization none") != scope.summary(SUMMARY_BASE)
+    assert shown == SUMMARY_BEFORE.replace(LIMITS_END, f"; {words} none{LIMITS_END}") != scope.summary(SUMMARY_BASE)
 
 
 def test_a_limits_value_shows_in_quotes_so_it_cannot_pass_for_another_limit():
     # Every value in the limits part was a whole number, so an unquoted value went unseen.
-    assert "; limits wall_clock_max '4h' (model calls only); authorization none" in scope.summary(SUMMARY_BASE | {"limits": {"wall_clock_max": "4h"}})
+    assert "; limits wall_clock_max '4h' (model calls only)" + LIMITS_END in scope.summary(SUMMARY_BASE | {"limits": {"wall_clock_max": "4h"}})
     shown = scope.summary(SUMMARY_BASE | {"limits": {"wall_clock_max": "1h, tokens_max 1000"}})
-    assert "; limits wall_clock_max '1h, tokens_max 1000' (model calls only); authorization none" in shown
+    assert "; limits wall_clock_max '1h, tokens_max 1000' (model calls only)" + LIMITS_END in shown
     # Nor can a value write the words that stand beside a limit, or take them away.
     shown = scope.summary(SUMMARY_BASE | {"limits": {"memory_per_lane": "2GiB (enforced)", "tokens_max": "5 (not enforced yet)"}})
-    assert "; limits memory_per_lane '2GiB (enforced)' (not enforced yet), tokens_max '5 (not enforced yet)'; authorization none" in shown
+    assert "; limits memory_per_lane '2GiB (enforced)' (not enforced yet), tokens_max '5 (not enforced yet)'" + LIMITS_END in shown
 
 
 def test_the_signing_summary_says_which_limits_knight_does_not_hold():
@@ -4584,11 +4590,61 @@ def test_the_signing_summary_says_which_limits_knight_does_not_hold():
               "memory_per_lane": "2GiB", "wall_clock_max": "8h", "requests_per_second_per_target": 5, "model_calls_max": 100}
     words = ("; limits bytes_out_per_target_max '50MB' (not enforced yet), concurrent_lanes 3 (not enforced yet), cpu_per_lane 2 (not enforced yet), "
              "memory_per_lane '2GiB' (not enforced yet), model_calls_max 100, no_progress_steps 5 (not enforced yet), requests_per_second_per_target 5, "
-             "steps_per_job_max 50 (not enforced yet), wall_clock_max '8h' (model calls only); authorization none")
+             "steps_per_job_max 50 (not enforced yet), wall_clock_max '8h' (model calls only)" + UNPACED_SAID + "; authorization none")
     assert words in scope.summary(SUMMARY_BASE | {"limits": limits})
     # Beside a campaign block too, whose own limits are printed in its part and are held.
     beside = scope.summary(SUMMARY_BASE | {"campaign": {"goal": {"kind": "rules_exhausted"}, "verify": False}, "limits": LOOP_LIMITS | {"concurrent_lanes": 3}})
-    assert "; limits concurrent_lanes 3 (not enforced yet); authorization none" in beside and beside.count("not enforced") == 1
+    assert "; limits concurrent_lanes 3 (not enforced yet)" + UNPACED_SAID + "; authorization none" in beside and beside.count("not enforced") == 1
+
+
+# Each test below failed before: the summary printed the signed rate and never said which jobs do not keep it.
+@pytest.mark.parametrize("techniques, named", [
+    (None, ["api-map.browser", "playwright.browse", "playwright.variant (two runs)", "playwright.workflow"]),
+    (["web/scan"], ["api-map.browser", "playwright.browse"]),
+    (["web/exploit", "scout/recon"], ["playwright.variant (two runs)", "playwright.workflow"]),
+    (["scout/recon", "ai/scan"], []),
+    ([], []),
+    # The gate refuses every call of a scope whose list it cannot read. The signer is told all the same.
+    ("web/scan", ["api-map.browser", "playwright.browse", "playwright.variant (two runs)", "playwright.workflow"]),
+], ids=["no-list", "scans", "exploits", "neither", "empty", "malformed"])
+def test_the_signing_summary_names_each_browser_job_the_scope_could_run_that_keeps_no_rate(techniques, named):
+    for limits in ({}, {"limits": {"requests_per_second_per_target": 5}}):
+        body = SUMMARY_BASE | limits | ({} if techniques is None else {"techniques": techniques})
+        said = [part for part in scope.summary(body).split(scope.SEPARATOR) if part.startswith("not held to any request rate")]
+        assert said == ([f"not held to any request rate: {', '.join(named)}, each up to 512 requests in one browser run, as fast as the "
+                         "browser asks"] if named else []), said
+        # Right behind the rate, where a signer reads one.
+        parts = scope.summary(body).split(scope.SEPARATOR)
+        assert not (limits and named) or parts[parts.index(said[0]) - 1] == "limits requests_per_second_per_target 5"
+
+
+def test_the_jobs_the_summary_says_keep_no_rate_are_the_browser_jobs_whose_command_line_takes_none():
+    # A browser job that is given a rate, or a new one that is not, changes the summary in the same commit.
+    import ast
+
+    from knight import profile, tools
+
+    unpaced = {}
+    for name, row in tools.catalog().items():
+        for job in row.get("browser_profiles") or []:
+            prof = profile.load("web", name, catalog_profile=job).data
+            if not [word for argv in prof["argv_by_profile"].values() for word in argv if word == "--rate"]:
+                unpaced[f"{name}.{job}"] = f"web/{row['profiles'][job]}"
+    assert unpaced == scope.BROWSER_UNPACED and "api-map.browser" in unpaced
+    tree = ast.parse((REPO / "containers" / "browser" / "browse.py").read_text(encoding="utf-8"))
+    [cap] = [node.value.value for node in tree.body if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "MAX_REQUESTS"]
+    assert cap == scope.BROWSER_REQUESTS
+
+
+def test_the_pages_say_which_browser_jobs_keep_no_rate():
+    pages = {name: (REPO / "docs" / name).read_text(encoding="utf-8") for name in ("scope.md", "tools/web.md", "SAFETY.md")}
+    [rate] = [line for line in pages["scope.md"].splitlines() if line.startswith("| `limits.requests_per_second_per_target` |")]
+    for job in scope.BROWSER_UNPACED:
+        assert f"`{job}`" in rate, job
+        [row] = [line for line in pages["SAFETY.md"].splitlines() if line.startswith(f"| `{job}` |")]
+        assert "no rate per second, at most 512 requests" in row, job
+    assert "up to 512 requests in one browser run, as fast as the browser asks" in rate
+    assert "It is not held to the signed request rate" in pages["tools/web.md"]
 
 
 def test_each_limit_the_summary_calls_not_enforced_is_read_by_nothing_that_could_enforce_it():
@@ -4623,11 +4679,11 @@ def test_the_signing_summary_shows_the_addresses_resolved_for_the_excluded_and_d
     resolved = {"db.test": ["198.51.100.5"], "a.test": ["198.51.100.6", "2001:db8::1"]}
     part = "resolved 'a.test' to ['198.51.100.6', '2001:db8::1'], 'db.test' to ['198.51.100.5']"
     shown = scope.summary(SUMMARY_BASE | {"excluded": ["db.test"], "resolved": resolved})
-    assert f"; excluded 'db.test'; {part}; authorization none" in shown
+    assert f"; excluded 'db.test'; {part}{LIMITS_END}" in shown
     assert shown != scope.summary(SUMMARY_BASE | {"excluded": ["db.test"], "resolved": {**resolved, "db.test": ["198.51.100.7"]}})
     assert shown != scope.summary(SUMMARY_BASE | {"excluded": ["db.test"], "resolved": {"a.test": resolved["a.test"]}})
-    assert "; resolved none; authorization none" in scope.summary(SUMMARY_BASE | {"resolved": {}})
-    assert "; resolved 'db.test'; authorization none" in scope.summary(SUMMARY_BASE | {"resolved": "db.test"})
+    assert "; resolved none" + LIMITS_END in scope.summary(SUMMARY_BASE | {"resolved": {}})
+    assert "; resolved 'db.test'" + LIMITS_END in scope.summary(SUMMARY_BASE | {"resolved": "db.test"})
     assert ("resolved", resolved) in scope._printed(SUMMARY_BASE | {"resolved": resolved})
 
 
@@ -5220,7 +5276,7 @@ TARGETS_READERS = {
     "cli.py:_authorize_record": "guarded", "cli.py:_authorize_check": "guarded",
     "estimate.py:_budgets": "batch", "estimate.py:lines": "batch",
     "report.py:_scope": "guarded", "report.py:_not_tested": "guarded",
-    "rules/common.py:_targets": "call", "rules/common.py:_advisor_target": "call",
+    "rules/common.py:_targets": "call", "rules/common.py:_advisor_target": "call", "rules/listed.py:staging": "call",
     "sarif.py:_named": "call",
     "scope.py:summary": "call", "scope.py:target_lines": "call", "scope.py:account_problem": "call", "scope.py:access_control_problem": "call",
     "scope.py:_target_names": "call", "scope.py:_obtain_fault": "guarded", "scope.py:subjects_problem": "call",
@@ -5231,7 +5287,7 @@ def test_every_reader_of_targets_takes_an_empty_list(lab, keys):
     import ipaddress
 
     from knight import advisor, authorize, ci, estimate, ranges, report, sarif
-    from knight.rules import common
+    from knight.rules import common, listed
 
     src = REPO / "src" / "knight"
     reads = {}
@@ -5260,6 +5316,8 @@ def test_every_reader_of_targets_takes_an_empty_list(lab, keys):
         "ci.py:_refusals": (ci._refusals([], verified), []),
         "rules/common.py:_targets": (common._targets(verified), ([], [])),
         "rules/common.py:_advisor_target": (common._advisor_target(host, verified), "is outside the scope"),
+        # The scope marks the host staging and lists no target, so the host is none of its targets.
+        "rules/listed.py:staging": (listed.staging(host, {**verified, "environments": [{"target": host, "environment": "staging"}]}), False),
         "sarif.py:_named": (sarif._named(verified, host), None),
         # A capture segment is held by one entry of the targets, so with none no recording is planned for it.
         "estimate.py:_capture_unheld": (estimate._capture_unheld({"target": "198.51.100.7", "inputs": {}}, {**verified, "capture": ["198.51.100.0/24"]}),
@@ -5296,6 +5354,8 @@ ALL_OF_TARGETS = {
     "policy/gate.rego:authorized": True,
     # Every scope target must be ASCII: an empty list holds none to check, which is harmless.
     "policy/gate.rego:scope_targets_ascii": True,
+    # Every target must be a text, and a target among them, so an empty list holds no staging target.
+    "src/knight/rules/listed.py:staging": False,
     # Not any of the blocks built from the targets holds the range, so with none the range is refused.
     "src/knight/advisor.py:_range_forbidden": "a range that reaches outside the scope",
     # all() over a job's focus words, not over the targets, inside a function that reads them: unchanged.
@@ -5385,6 +5445,7 @@ def test_every_all_of_check_over_targets_is_listed_with_its_empty_answer(lab, ke
     import ipaddress
 
     from knight import advisor, ci
+    from knight.rules import listed
 
     found = set()
     unguarded = []
@@ -5454,6 +5515,8 @@ def test_every_all_of_check_over_targets_is_listed_with_its_empty_answer(lab, ke
         assert got == wanted and type(got) is type(wanted), rule
     assert advisor._range_forbidden(ipaddress.ip_network("198.51.100.0/24"), verified) == ALL_OF_TARGETS["src/knight/advisor.py:_range_forbidden"]
     assert ci._refusals([], verified) == ALL_OF_TARGETS["src/knight/ci.py:_refusals"]
+    marked = {**verified, "environments": [{"target": "juice-shop.lab.test", "environment": "staging"}]}
+    assert listed.staging("juice-shop.lab.test", marked) is ALL_OF_TARGETS["src/knight/rules/listed.py:staging"]
     assert ALL_OF_TARGETS["src/knight/scope.py:summary"] in scope.summary(verified)
 
 

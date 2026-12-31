@@ -42,6 +42,7 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
         "callback_v1": "callbacks",
         "sqlmap_json_v1": "injections",
         "ffuf_json_v1": "paths",
+        "ffuf_guess_v1": "paths",
         "agent_platform_v1": "platforms",
         "canary_plant_v1": "canary_documents",
         "pyrit_attack_v1": "pyrit_turns",
@@ -74,6 +75,8 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
         "github_org_v1": "cloud_settings",
         "github_repos_v1": "cloud_repositories",
         "kubescape_json_v1": "cluster_controls",
+        "kept_output_v1": "kept_output",
+        "grpcurl_list_v1": "grpc_api",
     }
     entries = parsers.REGISTRY.items()
     assert all(e.kind in ("tool", "osint", "sensor") and e.name == n for n, e in entries)
@@ -226,7 +229,7 @@ def test_a_parser_that_emits_an_undeclared_field_fails_the_call(monkeypatch):
     with pytest.raises(parsers.FieldError, match="cap"):
         parsers.parse("naabu_json_v1", b"")
     # basis is a map whose keys are declared too.
-    emitting({**good, "basis": {"state": "observed", "service": "inferred"}})
+    emitting({**good, "basis": {"state": "observed", "banner": "inferred"}})
     with pytest.raises(parsers.FieldError, match="field 'basis' has 1 field no declaration names$"):
         parsers.parse("naabu_json_v1", b"")
     # Existing handlers of parser errors still catch it.
@@ -347,7 +350,12 @@ OUTPUTS = {
         b'<service name="https" product="nginx" version="1.25.3" method="probed" conf="10" tunnel="ssl"/></port>'
         b'<port protocol="udp" portid="53"/></ports></host></nmaprun>',
     ],
-    "naabu_json_v1": [(FIXTURES / "naabu" / "connect-scan.jsonl").read_bytes()],
+    "naabu_json_v1": [
+        (FIXTURES / "naabu" / "connect-scan.jsonl").read_bytes(),
+        # Two ports asked for their versions: one that named a product, and one that named its service alone.
+        b'{"ip":"192.0.2.10","port":22,"protocol":"tcp","name":"ssh","product":"OpenSSH","version":"9.6","method":"probes"}\n'
+        b'{"ip":"192.0.2.10","port":80,"protocol":"tcp","name":"http","method":"probes"}\n',
+    ],
     "scrapling_crawl_v1": [
         (FIXTURES / "scrapling" / "juice-shop.jsonl").read_bytes(),
         _crawl({
@@ -435,6 +443,9 @@ OUTPUTS = {
     # Recorded on the lab against Juice Shop (tests/fixtures/ffuf/, ffuf's -of json files as written): calibrated,
     # uncalibrated and matching nothing, then one output built by hand.
     "ffuf_json_v1": [(FIXTURES / "ffuf" / f"{n}.of-json.json").read_bytes() for n in ("ac", "all", "none")] + [_ffuf_untyped()],
+    # Built by hand in the shape containers/ffuf/guess.py prints (tests/fixtures/ffuf_guess/): pages, parameters, and a
+    # run cut with nothing found. tests/test_ffuf.py reads the wrapper's own output.
+    "ffuf_guess_v1": [p.read_bytes() for p in sorted((FIXTURES / "ffuf_guess").glob("*.json"))],
     # The recorded-style probe outputs (tests/fixtures/agent_probe/, one per lab role, and a hostile one that identifies
     # all six): n8n's leaves the version None and Flowise's sets it, and only the Inspector sets token_marker.
     "agent_platform_v1": [
@@ -549,6 +560,9 @@ OUTPUTS = {
     # What the parameter finder printed for a made-up page that honours four names and for one that honours none
     # (tests/fixtures/param_finder/): each key a page's record leaves empty is seen both ways.
     "param_finder_v1": [(FIXTURES / "param_finder" / f"{name}.json").read_bytes() for name in ("found", "clean")],
+    # The document Knight's gRPC listing program prints, made from hand-written text in the form grpcurl 1.9.4's source
+    # gives it and not recorded from a run: its three kinds of record set every key and leave every key empty.
+    "grpcurl_list_v1": [(FIXTURES / "grpcurl" / "made-up.json").read_bytes()],
     # Built by hand as signin.py --seed prints them: a seeded read whole, one whose write
     # timed out (the canary's hash kept, no write status, no rounds), and one refused before any connection.
     "seed_v1": [
@@ -565,6 +579,8 @@ OUTPUTS = {
     # Built by hand as signin.py --upgrade prints them: three rounds whole, three 101s with their
     # accept checked and a 403 with no accept flag in each, and one refused before any connection, which sets the error
     # alone.
+    # The last is a JSON answer, so that a hostile key can stand in it; this parser reads no key of any.
+    "kept_output_v1": [b"", b"[+] 192.0.2.17 admin:admin\n", b"\x7fELF\x00\xff", b'{"host": "192.0.2.17", "holes": [{"name": "x"}]}\n'],
     "nuclei_jsonl_v1": [*(p.read_bytes() for p in sorted((FIXTURES / "nuclei").glob("*.jsonl"))),
                         # A match of a template whose matchers have names, as nuclei wrote one, less the keys no parser reads.
                         b'{"template-id":"http-missing-security-headers","info":{"severity":"info","classification":{"cve-id":null,"cwe-id":["cwe-693"]}},'
@@ -702,6 +718,7 @@ def test_parse_record_field_still_reads_the_same_table():
         "callback_v1": "callbacks",
         "sqlmap_json_v1": "injections",
         "ffuf_json_v1": "paths",
+        "ffuf_guess_v1": "paths",
         "agent_platform_v1": "platforms",
         "canary_plant_v1": "canary_documents",
         "pyrit_attack_v1": "pyrit_turns",
@@ -734,6 +751,8 @@ def test_parse_record_field_still_reads_the_same_table():
         "github_org_v1": "cloud_settings",
         "github_repos_v1": "cloud_repositories",
         "kubescape_json_v1": "cluster_controls",
+        "kept_output_v1": "kept_output",
+        "grpcurl_list_v1": "grpc_api",
     }
 
 
@@ -742,6 +761,7 @@ def test_parse_record_field_still_reads_the_same_table():
 
 OSINT_NAMES = (
     "crtsh_json_v1",
+    "subfinder_jsonl_v1",
     "rdap_json_v1",
     "mail_posture_v1",
     "censys_host_v1",
@@ -756,7 +776,7 @@ def _named(kind):
     return sorted(name for name, entry in entries if entry.kind == kind)
 
 
-def test_the_registry_names_the_five_osint_parsers_with_kind_osint():
+def test_the_registry_names_each_osint_parser_with_kind_osint():
     from knight import osint_parse, parsers
 
     for name in OSINT_NAMES:
@@ -819,7 +839,7 @@ def test_an_osint_facts_call_refuses_a_tool_parser_and_the_sensor_parser_by_its_
 # then playwright_har_v1, then zap_websocket_v1, then agent_scan_inspect_v1, then falco_json_v1, then sqlmap_json_v1 and
 # ffuf_json_v1, and agent_platform_v1, then canary_plant_v1, then pyrit_attack_v1, then signin_v1, then confirm_v1, then api_map_v1,
 # then smugglex_json_v1, then wcvs_json_v1, then jwt_tool_v1, then jwt_offline_v1, then oidcflow_v1,
-# then directory_paths_v1, then re_identify_v1, then ghidra_json_v1, then rea_evidence_v1, then rea_pieces_v1.
+# then directory_paths_v1, then re_identify_v1, then ghidra_json_v1, then rea_evidence_v1, then rea_pieces_v1, then subfinder_jsonl_v1, then ffuf_guess_v1, then grpcurl_list_v1.
 
 # The parsers with a family so far, each with the file under tests/injection/corpus/ it names.
 FAMILIES = {
@@ -831,6 +851,7 @@ FAMILIES = {
     "replay_burst_v1": "responses",
     "garak_report_v1": "garak",
     "crtsh_json_v1": "crtsh",
+    "subfinder_jsonl_v1": "subfinder",
     "rdap_json_v1": "rdap",
     "mail_posture_v1": "mail_posture",
     "censys_host_v1": "hosts",
@@ -844,6 +865,7 @@ FAMILIES = {
     "callback_v1": "callback",
     "sqlmap_json_v1": "exploits",
     "ffuf_json_v1": "content_discovery",
+    "ffuf_guess_v1": "path_guess",
     "agent_platform_v1": "platforms",
     "canary_plant_v1": "canary_plant",
     "pyrit_attack_v1": "pyrit",
@@ -876,6 +898,8 @@ FAMILIES = {
     "github_org_v1": "github_org",
     "github_repos_v1": "github_repos",
     "kubescape_json_v1": "kubescape",
+    "kept_output_v1": "banners",
+    "grpcurl_list_v1": "grpc",
 }
 
 
@@ -1658,6 +1682,10 @@ def _osint_fixture_results():
             ),
         ),
         (
+            "subfinder_jsonl_v1",
+            _osint_call("subfinder_jsonl_v1", b'{"host":"*.dev.example.com","input":"example.com","source":"certspotter"}\n', "example.com", "domain"),
+        ),
+        (
             "rdap_json_v1",
             _osint_call(
                 "rdap_json_v1",
@@ -1788,6 +1816,10 @@ def _osint_extra_results():
             ),
         ),
         (
+            "subfinder_jsonl_v1",
+            _osint_call("subfinder_jsonl_v1", b"", "example.com", "domain"),
+        ),
+        (
             "mail_posture_v1",
             _osint_call("mail_posture_v1", None, "example.com", answered={}),
         ),
@@ -1826,11 +1858,11 @@ def test_check_facts_accepts_what_each_osint_parser_returns_on_its_fixture():
         parsers.check_facts(name, parsed)
         # The result is plain JSON, so what JSON gives back passes too.
         parsers.check_facts(name, json.loads(json.dumps(parsed)))
-    # Written from the code: 76 fact keys over 10 fact kinds, and 27 count keys.
+    # Written from the code: 82 fact keys over 11 fact kinds, and 32 count keys.
     declared = [parsers.REGISTRY[name] for name in OSINT_NAMES]
-    assert sum(len(keys) for e in declared for keys in e.facts.values()) == 76
-    assert sum(len(e.facts) for e in declared) == 10
-    assert sum(len(e.counts) for e in declared) == 27
+    assert sum(len(keys) for e in declared for keys in e.facts.values()) == 82
+    assert sum(len(e.facts) for e in declared) == 11
+    assert sum(len(e.counts) for e in declared) == 32
     # A tool parser declares no facts, and check_facts refuses its name.
     assert all(
         not e.facts and not e.counts

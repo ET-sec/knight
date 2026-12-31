@@ -74,6 +74,8 @@ TESTS_NOTHING: Table = frozenset({
 FAILS_WHEN_DEAD = frozenset({
     ("scout", "agent-probe", "fingerprint"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline"), ("web", "zap", "api"),
     ("web", "playwright", "browse"), ("web", "api-map", "static"), ("web", "web-cache-vulnerability-scanner", "scan"),
+    # ffuf's wrapper ends the call when one of the three names it asks first gets no answer, or a gateway's.
+    ("web", "ffuf", "dir"), ("web", "ffuf", "params"),
 })
 
 # The same, for a record that holds a count it can read: ZAP's active wrapper fails a dead target by the counters its pair
@@ -101,6 +103,39 @@ def _pair(asked: Any, unanswered: Any, refused: Any = 0) -> dict[str, int] | Non
     return {"asked": asked, "unanswered": unanswered, **({"refused": refused} if refused else {})}
 
 
+# The run record's note of a smugglex or cache scanner run that did not go its whole way, and of any cache scan what Knight's own
+# deception check saw (run.note_summary).
+SCAN_NOTE = "scan_run"
+
+
+def _scan_rows(body: dict[str, Any]) -> Any:
+    """The rows of a web scan's record; for a cache scan the clock stopped, which has none, its note, which holds its proxy's counts
+    under the names a row does."""
+    checks, note = body.get("web_checks"), body.get(SCAN_NOTE)
+    return [note] if checks == [] and isinstance(note, dict) and "proxy_forwarded" in note else checks
+
+
+# The ways an ending of Knight's own cache deception check may end that settle it (parse.DECEPTION_FORMS).
+DECEPTION_SETTLED = ("found", "not_kept")
+
+
+def deception_open(note: Any) -> bool:
+    """Whether Knight's own cache deception check, as a cache scanner run's note tells it, left something open: the page gave it
+    nothing to go by, or an ending was neither found nor clean. False for a run from before that check."""
+    own = note.get("deception") if isinstance(note, dict) else None
+    if not isinstance(own, dict):
+        return False
+    forms = own.get("forms")
+    return not isinstance(forms, dict) or any(rows for word, rows in forms.items() if word not in DECEPTION_SETTLED)
+
+
+def scan_cut(body: dict[str, Any]) -> bool:
+    """Whether a smugglex or cache scanner run says that something was left out of it: checks or techniques the clock stopped or never
+    let begin, connections its pipe did not carry whole, a scanner that never ran, or a deception check that left something open."""
+    note = body.get(SCAN_NOTE)
+    return isinstance(note, dict) and (bool(set(note) - {"deception"}) or deception_open(note))
+
+
 def _told(body: dict[str, Any]) -> tuple[bool, Any]:
     """Whether a run record says anything of its count, and what it says, as it stands there."""
     if "requests" in body:
@@ -110,7 +145,7 @@ def _told(body: dict[str, Any]) -> tuple[bool, Any]:
     note = body.get("stealth")
     if isinstance(note, dict):
         return True, note.get("requests")
-    checks = body.get("web_checks")
+    checks = _scan_rows(body)
     if isinstance(checks, list) and checks and all(isinstance(c, dict) and "proxy_forwarded" in c for c in checks):
         told = [{name: c.get(key) for name, key in (("asked", "proxy_forwarded"), ("unanswered", "proxy_upstream_failed"), ("refused", "proxy_target_refused"),
                                                     ("blocked", "proxy_target_blocked")) if key in c} for c in checks]
@@ -156,11 +191,26 @@ def alike(body: dict[str, Any]) -> str | None:
     return given.get("alike") if isinstance(given, dict) and held(body)[1] is not None else None
 
 
+def sweep_cut(body: dict[str, Any]) -> bool:
+    """Whether a port sweep was cut at the time its call gave it (parse.NAABU_STOPPED), so that a port with no answer may never have been
+    asked. A cut sweep in which every port answered left nothing open."""
+    _says, given = _told(body)
+    pair = held(body)[1]
+    return isinstance(given, dict) and given.get("stopped") is True and pair is not None and pair["unanswered"] > 0
+
+
+def of_udp(body: dict[str, Any]) -> bool:
+    """Whether a port sweep asked UDP ports: one of naabu's two modes for them, whose names no other tool has."""
+    call = body.get("call")
+    given = call.get("inputs") if isinstance(call, dict) else None
+    return isinstance(given, dict) and given.get("port_profile") in ("udp_common", "udp_listed")
+
+
 def held_back(body: dict[str, Any]) -> dict[str, int]:
     """How many of the cache scanner's requests Knight's own proxy refused, by the proxy's word for why, those with none left out
     (containers/wcvs/cache.py REASONS): the proxy holds the scan to one page, one host name and one cache entry, so what a refused one
     would have tried was never tested. Each record holds the whole run's counts. {} for every other call."""
-    checks = body.get("web_checks")
+    checks = _scan_rows(body)
     first = checks[0] if isinstance(checks, list) and checks else None
     refused = first.get("proxy_refused") if isinstance(first, dict) else None
     return {word: refused[word] for word in parse.WCVS_REFUSALS if type(refused.get(word)) is int and refused[word] > 0} if isinstance(refused, dict) else {}
@@ -230,12 +280,12 @@ def counted(data: dict[str, Any], body: dict[str, Any]) -> str:
 def state(data: dict[str, Any], body: dict[str, Any], attacks: bool = True, later: bool = True) -> str:
     """What is known of a finished call, one of STATES: its own count's word, and never `whole` when its relay lost a
     connection, when its target refused a check by status (refusals) or answered all alike (alike), for a disguised crawl that stopped or whose pages' own requests the relay refused, for
-    an API map handed only the first of its scripts or with a script its reader left part of (map_short), for a nuclei call whose answers
+    a smugglex or cache scan the clock stopped (scan_cut), for an API map handed only the first of its scripts or with a script its reader left part of (map_short), for a nuclei call whose answers
     leave something open (nuclei_left), or for a token check with a token nobody judged (tokens_left); nor, with `attacks`, for an attack that stopped early
     (attack_short) or a cache scan whose requests Knight's own proxy refused in part (held_back), which knight.report/15 is the first to read, so a report of version 14 renders again as it was. `later` is true from
     knight.report/19 on, the first to read tokens_left."""
     word = counted(data, body)
-    short = lost(body) or refusals(body)[0] or alike(body) or crawl_short(body) or map_short(body) or nuclei_left(body) or (later and tokens_left(body)) or (attacks and (attack_short(data, body) or held_back(body)))
+    short = lost(body) or refusals(body)[0] or alike(body) or crawl_short(body) or scan_cut(body) or map_short(body) or nuclei_left(body) or (later and tokens_left(body)) or (attacks and (attack_short(data, body) or held_back(body)))
     return "partial" if word == "whole" and short else word
 
 
@@ -447,11 +497,12 @@ def job(data: dict[str, Any], body: dict[str, Any]) -> tuple[str, ...]:
 
 def nmap_owed(group: list[tuple[dict[str, Any], dict[str, Any]]], calls: list[tuple[dict[str, Any], dict[str, Any]]]) -> bool:
     """Whether naabu's finished calls on one place, `group`, found no port and one of the addresses they swept had no sweep
-    of nmap's own finish on it, among all finished `calls`. naabu cannot tell a quiet port from a closed
-    one, nmap can, and the planner sends nmap only to ports a sweep found, so on a silent target nobody asks unless the
-    tester does. A scan of listed ports is no sweep, and one of a target's IPv4 address says nothing of its IPv6 one."""
-    if not group or any((data.get("lane"), data.get("tool")) != ("scout", "naabu") or body.get("assets") for data, body in group):
+    of nmap's own finish on it, among all finished `calls`. A sweep with a count of its own says how many ports refused and how many stayed
+    silent, so nmap is owed only for one without: an older record, or one whose count nobody can say. The planner sends nmap only to ports a
+    sweep found, so on a silent target nobody asks unless the tester does. A scan of listed ports is no sweep, and one of a target's IPv4 address says nothing of its IPv6 one."""
+    if any((data.get("lane"), data.get("tool")) != ("scout", "naabu") or body.get("assets") for data, body in group):
         return False
+    group = [(data, body) for data, body in group if held(body)[1] is None]
     swept = {(data.get("target"), (body.get("call") or {}).get("resolved_address")) for data, body in calls
              if (data.get("lane"), data.get("tool")) == ("scout", "nmap")
              and ((body.get("call") or {}).get("inputs") or {}).get("port_profile") != "listed"}

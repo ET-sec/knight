@@ -50,9 +50,15 @@ inputs:
   definition: {type: sha256, max_bytes: 4194304}
   methods: {type: enum, values: [read, write, destructive], default: read}
   values: {type: enum, values: [fixed, examples], default: fixed}
+  # The family of ZAP's rules the call runs (containers/zap-active/active.py POLICIES): those that test a value, so each request keeps the
+  # method the methods word allows.
+  policy: {type: enum, values: [lab-1, files, xss, code, query, requests, sql-time, crash, remote-file], default: lab-1}
+  # How sure a rule must be to raise an alert, and how many requests it may send for each value, in ZAP's own words.
+  threshold: {type: enum, values: [DEFAULT, LOW, MEDIUM, HIGH], default: DEFAULT}
+  strength: {type: enum, values: [DEFAULT, LOW, MEDIUM, HIGH, INSANE], default: DEFAULT}
 argv_by_profile:
-  http: [zap, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, http, --rate, "{limits.requests_per_second_per_target}", --scan-minutes, "{inputs.scan_minutes}", --policy, lab-1, --plan, api, --definition-sha256, "{inputs.definition}", --api-kind, "{api.kind}", --api-format, "{api.format}", --api-base-path, "{api.base_path}", --api-methods, "{inputs.methods}", --api-values, "{inputs.values}"]
-  https: [zap, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, https, --rate, "{limits.requests_per_second_per_target}", --scan-minutes, "{inputs.scan_minutes}", --policy, lab-1, --plan, api, --definition-sha256, "{inputs.definition}", --api-kind, "{api.kind}", --api-format, "{api.format}", --api-base-path, "{api.base_path}", --api-methods, "{inputs.methods}", --api-values, "{inputs.values}"]
+  http: [zap, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, http, --rate, "{limits.requests_per_second_per_target}", --scan-minutes, "{inputs.scan_minutes}", --policy, "{inputs.policy}", --threshold, "{inputs.threshold}", --strength, "{inputs.strength}", --plan, api, --definition-sha256, "{inputs.definition}", --api-kind, "{api.kind}", --api-format, "{api.format}", --api-base-path, "{api.base_path}", --api-methods, "{inputs.methods}", --api-values, "{inputs.values}"]
+  https: [zap, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, https, --rate, "{limits.requests_per_second_per_target}", --scan-minutes, "{inputs.scan_minutes}", --policy, "{inputs.policy}", --threshold, "{inputs.threshold}", --strength, "{inputs.strength}", --plan, api, --definition-sha256, "{inputs.definition}", --api-kind, "{api.kind}", --api-format, "{api.format}", --api-base-path, "{api.base_path}", --api-methods, "{inputs.methods}", --api-values, "{inputs.values}"]
 forbidden_flags: []
 capabilities: []
 # ZAP takes up to four minutes to start on one CPU, the reader seconds before it, the node scans up to ten and a half
@@ -68,7 +74,7 @@ evidence: [stdout_json, stderr_summary]
 output:
   report.json: {max_bytes: 16777216}
 # What `knight plan --estimate` counts (decision 0017): one request for each operation the definition names, at the
-# least, and the policy's attack requests for each, at the scope's rate capped at 10 a second.
+# least, and the policy's attack requests for each, at the scope's rate.
 estimate:
   requests_at_least: {http: 1, https: 1}
-  more_when: one request for each operation the definition names, up to 200, then the policy's requests for each query and body value of each, JSON or form, for at most scan_minutes, at the scope's rate capped at 10 a second
+  more_when: one request for each operation the definition names, up to 200, then the policy's requests for each query and body value of each, JSON or form, for at most scan_minutes, at the scope's rate

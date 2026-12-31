@@ -23,6 +23,9 @@
 # 52957848874 whose first live set-up pytest printed: 909.54, 980.95, 877.81 and 1033.04 s. The two other jobs of that run, lab and lab-4, were stopped by
 # their live step's clock with every test before it green; their installs took some 1230 and 1040 s, worked out from the log's times. It was 630.32 s
 # before the tools of the identity, infrastructure, emulation, capture and cluster lanes joined.
+# To that come some 120 s for graphql-cop, sqlmap, subfinder, ffuf and grpcurl: with them the install took 682 s on average in the eight jobs of
+# run 52963371026, and 566 s without them on run 52955446159. The guard's tests, the in-image wrapper's and the credential broker's left lab
+# for that.
 # In every other job it is a projection: the job builds the tools of its own files' [images] rows, each reckoned from its
 # seconds built alone on one machine, scaled to that average, with some 100 s for the base images. The first run gives the numbers.
 #
@@ -34,27 +37,24 @@ note = "the pull request run at fef6068d: lab 2576 s (live step 2483 s), lab-2 1
 
 [lab]
 setup_seconds = 93
-install_seconds = 950.5
+install_seconds = 1070.0
 
 [lab.modules]
 "tests/test_lab.py" = 145.115
-"tests/test_guard.py" = 60.735
 "tests/test_graph.py" = 20.873
 "tests/test_m1_exit.py" = 43.212
 "tests/injection/test_m2_exit.py" = 299.263
 # Read from the log of the later run, which printed no table for this job.
 "tests/live/test_witness_live.py" = 214.0
 "tests/live/test_ipv6_live.py" = 72.128
-"tests/live/test_broker_live.py" = 26.355
 "tests/live/test_joust_live.py" = 106.0
-"tests/test_wrapper_live.py" = 71.814
 "tests/live/test_tools_install_live.py" = 25.613
-# A projection: one start of each of ten images and two exports. Its images were probed in lab-2 until each job built its own.
-"tests/live/test_image_look_live.py" = 28.0
+# A projection: one start of each of fourteen images and two exports. Its images were probed in lab-2 until each job built its own.
+"tests/live/test_image_look_live.py" = 40.0
 
 [lab-2]
 setup_seconds = 62
-install_seconds = 300.0
+install_seconds = 335.0
 
 [lab-2.modules]
 "tests/test_audit.py" = 94.205
@@ -67,10 +67,11 @@ install_seconds = 300.0
 "tests/live/test_swap_live.py" = 63.23
 "tests/live/test_m5_proxy_exit.py" = 107.749
 "tests/live/test_m6_identity_exit.py" = 89.471
+"tests/live/test_nmap_look_live.py" = 517.0
 
 [lab-3]
 setup_seconds = 63
-install_seconds = 370.0
+install_seconds = 400.0
 
 [lab-3.modules]
 "tests/test_m3b_exit.py" = 82.712
@@ -86,10 +87,13 @@ install_seconds = 370.0
 "tests/live/test_websocket_live.py" = 49.052
 "tests/test_api_map_browser.py" = 6.754
 "tests/live/test_param_finder_live.py" = 43.202
+"tests/live/test_subfinder_live.py" = 15.0
+"tests/live/test_zap_policies_live.py" = 246.3
+"tests/live/test_zap_policies_waits_live.py" = 300.8
 
 [lab-4]
 setup_seconds = 65
-install_seconds = 320.0
+install_seconds = 400.0
 
 [lab-4.modules]
 "tests/test_zap.py" = 370.346
@@ -102,10 +106,13 @@ install_seconds = 320.0
 "tests/live/test_m5_agents_live.py" = 119.0
 "tests/live/test_crash_points_live.py" = 117.0
 "tests/live/test_capture_live.py" = 113.465
+"tests/test_guard.py" = 60.735
+"tests/test_wrapper_live.py" = 71.814
+"tests/live/test_staging_faults_live.py" = 398.0
 
 [lab-5]
 setup_seconds = 31
-install_seconds = 270.0
+install_seconds = 350.0
 
 [lab-5.modules]
 "tests/live/test_browser_egress_live.py" = 317.509
@@ -114,6 +121,7 @@ install_seconds = 270.0
 "tests/live/test_stealth_live.py" = 157.552
 "tests/live/test_workflow_live.py" = 424.142
 "tests/live/test_seed_live.py" = 16.698
+"tests/live/test_smuggle_cache_https_live.py" = 618.6
 
 # The sixth lab job. Its set-up is a projection, the largest of lab-2 to lab-5 (lab alone runs the
 # gVisor tests and the quickstart steps).
@@ -129,16 +137,21 @@ install_seconds = 780.0
 # Read from the log of the later run, in lab.
 "tests/test_m3_exit.py" = 318.0
 "tests/test_plan.py" = 186.712
+"tests/live/test_broker_live.py" = 26.355
+"tests/live/test_zap_policies_sound_live.py" = 181.6
 
 # The seventh lab job. Its set-up is a projection, lab-6's own, replaced with the measured number after its first run.
 [lab-7]
 setup_seconds = 65
-install_seconds = 280.0
+install_seconds = 485.0
 
 [lab-7.modules]
 "tests/live/test_smuggle_cache_live.py" = 480.739
 # A projection: two runs of nuclei's whole list and one lab up. On the first run they were stopped after 461 s, before their end.
 "tests/live/test_nuclei_live.py" = 560.0
+"tests/live/test_loop_all_1_live.py" = 341.2
+"tests/live/test_ffuf_live.py" = 105.4
+"tests/live/test_grpcurl_live.py" = 45.4
 
 # The tools each live test file starts (tests/labimages.py): a job builds the ones its own files name and no other, and
 # scripts/check_repo.py check_lab_images holds the table to the job lists, to what the tests name in their code and to
@@ -205,6 +218,16 @@ install_seconds = 280.0
 "tests/test_plan.py" = ["naabu", "nmap", "scrapling"]
 "tests/live/test_smuggle_cache_live.py" = ["nmap", "smugglex", "web-cache-vulnerability-scanner"]
 "tests/live/test_nuclei_live.py" = ["nmap", "nuclei"]
+"tests/live/test_nmap_look_live.py" = ["naabu", "nmap"]
+"tests/live/test_loop_all_1_live.py" = ["naabu", "nmap", "nuclei", "scrapling", "zap"]
+"tests/live/test_subfinder_live.py" = ["nmap", "subfinder"]
+"tests/live/test_smuggle_cache_https_live.py" = ["nmap", "smugglex", "web-cache-vulnerability-scanner"]
+"tests/live/test_staging_faults_live.py" = ["nmap", "smugglex", "web-cache-vulnerability-scanner"]
+"tests/live/test_ffuf_live.py" = ["ffuf", "nmap"]
+"tests/live/test_grpcurl_live.py" = ["grpcurl", "nmap"]
+"tests/live/test_zap_policies_live.py" = ["nmap"]
+"tests/live/test_zap_policies_sound_live.py" = ["nmap"]
+"tests/live/test_zap_policies_waits_live.py" = ["nmap"]
 
 # A tool a file's live tests name in their code though no image of it is started, with the reason.
 [not_started."tests/test_m3b_exit.py"]
@@ -223,6 +246,9 @@ zap = "the active profile runs zap-active, which Knight builds itself from its o
 proxy = "the word is a key of a call's record, and no recording relay runs"
 
 [not_started."tests/test_tools.py"]
+ffuf = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
+graphql-cop = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
+grpcurl = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
 jwt_tool = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
 kubescape = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
 nuclei = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
@@ -230,5 +256,6 @@ playwright = "tests/live/test_browser_egress_live.py probes this image; here the
 proxy = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
 pyrit = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
 smugglex = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
+sqlmap = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"
 stealth = "tests/live/test_browser_egress_live.py probes this image; here the name stands in the lists that split the images"
 web-cache-vulnerability-scanner = "tests/live/test_image_look_live.py probes this image; here the name stands in the lists that split the images"

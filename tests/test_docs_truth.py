@@ -112,11 +112,11 @@ def test_the_rule_set_docs_say_what_the_registry_does():
     assert "The graph lists failed crawls by job" not in decides
     assert "rule set registry" in arch and "`knight-plan/2`" in arch and "Failed jobs" in arch
     assert "Today the only planner rule set" not in arch and "**Failed crawls.**" not in arch
-    # Thirteen sets: six plan exploit-class calls, web-2 and web-3 sign in, and five plan calls that need no signature. The three pages said no set plans one, which stopped being
-    # true when the set ai-2 joined. Failed before for all three.
+    # Fourteen sets: seven plan exploit-class calls, all-1 among them, web-2 and web-3 sign in, and five plan calls that need no
+    # signature. The three pages said no set plans one, which stopped being true when the set ai-2 joined. Failed before for all three.
     from knight import rules
 
-    assert set(rules.RULE_SETS) == {"web-1", "web-2", "web-3", "ai-1", "ai-2", "mcp-1", "re-1", "re-2", "verify-ai-1", "emulate-1", "actor-1", "infra-1", "infra-2"}
+    assert set(rules.RULE_SETS) == {"web-1", "web-2", "web-3", "ai-1", "ai-2", "all-1", "mcp-1", "re-1", "re-2", "verify-ai-1", "emulate-1", "actor-1", "infra-1", "infra-2"}
     for page in (ROOT / "docs" / "what-runs-today.md", ROOT / "docs" / "threat-model.md", ROOT / "docs" / "tools" / "README.md"):
         text = page.read_text()
         assert "Today the only planner rule set" not in text, page
@@ -126,6 +126,17 @@ def test_the_rule_set_docs_say_what_the_registry_does():
         assert "yet is not signed-only" not in text, page
         assert "`web-2` also plans a read with two test accounts, and `web-3` a signed-in flow with one step left out: both sign in" in text, page
         assert "`re-1` and `re-2` plan analyze-class calls alone, on the artifacts a scope lists, and their tools run on `knight-re` alone" in text, page
+        assert "`all-1` plans the work of all of these but `verify-ai-1`, `re-1`, `re-2`, `infra-1`, `infra-2`, `emulate-1` and `actor-1` together, and eight more tools. The calls of five are recon or scan class: ZAP's `baseline`, the static API map, nuclei's `detect`, the four mcp-fuzz checks" in text, page
+        assert "are exploit class work that can change data, so each such call needs a signed approval, its own or a plan batch's" in text, page
+    # The new set's own bullet names each of its rules, and the set a plan uses when none is named.
+    from knight.rules import all_1, listed, ports
+
+    (bullet,) = [line for line in decides.splitlines() if line.startswith("- **Rule set `all-1`.**")]
+    own = {*(row.rule for row in all_1.ROWS), *(row.rule for row in listed.ATTACKS), listed.API_RULE, ports.LOOK_RULE, ports.EVERY_RULE}
+    assert len(own) == 14 and "adds fourteen rules of its own" in bullet and all(f"`{rule}`" in bullet for rule in own)
+    assert f"at most {ports.SET_PORTS} ports of a target for one set" in bullet and f"more than {ports.MAX_NAMED:,} ports" in bullet
+    assert f"failure cap of {all_1.FAILURE_CAP}" in bullet
+    assert f"`{rules.DEFAULT}` stays the set `knight plan` uses when no `--rules` is given" in bullet
     assert "`knight plan --rules <id>`" in decides
     assert "always plans with it" not in decides and "this version holds one set" not in decides
     assert "knight plan --rules" not in arch and "`--rules`" not in arch
@@ -144,7 +155,7 @@ def test_the_page_of_who_decides_counts_and_names_every_rule_set_the_registry_ho
     [said] = re.findall(r"this version holds (\w+) sets, (.+?), and `knight plan` plans with", text)
     named = re.findall(r"`([a-z0-9-]+)`", said[1])
     assert sorted(named) == sorted(rules.RULE_SETS), named
-    words = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen")
+    words = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen")
     assert said[0] == words[len(rules.RULE_SETS)], said[0]
     bullets = [line for line in text.splitlines() if re.match(r"- \*\*(Rules?|Rule set) `", line)]
     assert not [name for name in rules.RULE_SETS if name != "ai-2" and not any(f"`{name}`" in line.split("**")[1] for line in bullets)]
@@ -699,6 +710,13 @@ def _safety_rate(data: dict, entry: dict) -> str:
         # A profile with no network has no rate slot to fill and an estimate of 0 requests.
         assert "--rate" not in argv and set(data["estimate"]["requests_at_least"].values()) == {0}, data["id"]
         return "sends nothing"
+    if data["tool"] == "nmap-scripts":
+        # nmap holds its port scan to --max-rate and not its scripts, which --max-parallelism lets work at_once at a time.
+        for template in data["argv_by_profile"].values():
+            assert template[template.index("--max-rate") + 1] == "{limits.requests_per_second_per_target}"
+            assert template[template.index("--max-parallelism") + 1] == "{inputs.at_once}"
+        assert data["inputs"]["at_once"]["default"] == 1
+        return f"port scan {profile.DEFAULT_RATE} a second per target; the scripts one at a time"
     if data["build"] == "agent-probe":
         # Read before the per-target branch, since the probe takes the scope's rate too. probe.py main sends the GETs of
         # its list in turn: one fetch per path in one loop, each started at least 1 / --rate seconds after the one
@@ -731,15 +749,19 @@ def _safety_rate(data: dict, entry: dict) -> str:
                 f"{profile.DEFAULT_RATE} a second per target")
     if "{limits.requests_per_second_per_target}" in argv:
         text = f"{profile.DEFAULT_RATE} a second per target"
-        caps = {"crawler": (ROOT / "containers/crawler" / "crawl.py", r"a\.rate = min\(a\.rate, ([0-9.]+)\)"),
-                "zap": (ROOT / "containers/zap" / "baseline.py", r"\nMAX_RATE = ([0-9.]+)"),
-                "zap-active": (ROOT / "containers/zap-active" / "active.py", r"\nMAX_RATE = ([0-9.]+)")}
+        caps = {"crawler": (ROOT / "containers/crawler" / "crawl.py", r"a\.rate = min\(a\.rate, ([0-9.]+)\)")}
         if data["build"] in caps:
             path, pattern = caps[data["build"]]
             match = re.search(pattern, path.read_text())
             assert match, f"{path.name} no longer caps the rate where this test reads it"
             text += f", capped at {float(match.group(1)):g}"
         return text
+    if "{smugglex.every_ms}" in argv:
+        # The run loop hands smugglex the wait between two requests: the scope's rate, shared by the calls it lets go at once.
+        from knight import run
+
+        assert run.smugglex_every(profile.DEFAULT_RATE, 1) == 1000 // profile.DEFAULT_RATE and run.smugglex_every(profile.DEFAULT_RATE, 2) == 2000 // profile.DEFAULT_RATE
+        return f"{profile.DEFAULT_RATE} a second per target"
     if "{stealth.rate}" in argv:
         # The run loop hands the crawl its share of the scope's rate, and the job stops at the browser driver's own cap.
         code = (ROOT / "src" / "knight" / "run.py").read_text(encoding="utf-8")
@@ -747,6 +769,12 @@ def _safety_rate(data: dict, entry: dict) -> str:
         most = re.search(r"\nMAX_REQUESTS = ([0-9]+)", (ROOT / "containers/browser" / "browse.py").read_text(encoding="utf-8"))
         assert most, "containers/browser/browse.py no longer sets MAX_REQUESTS where this test reads it"
         return f"the call's share of {profile.DEFAULT_RATE} a second per target, at most {most.group(1)} requests in one job"
+    if "{osint.service}" in argv:
+        # A program of another maker goes at the pace of the service it asks (osint._door gives the proxy the row's interval).
+        rates = {name: "{requests} every {per_seconds}".format(**row["rate"]) for name, row in entry["osint"]["services"].items() if row["listed"] == "may" and row["key"] != "required"}
+        others = {rate for name, rate in rates.items() if name != "crtsh"}
+        assert len(others) == 1, others
+        return f"its service's own: {rates['crtsh']} seconds for crtsh, {others.pop()} for each other"
     if "{osint.interval_seconds}" in argv:
         rate = entry["osint"]["rate"]
         text = f"{rate['requests']} a second" if rate["per_seconds"] == 1 else f"{rate['requests']} every {rate['per_seconds']} seconds"
@@ -1196,11 +1224,14 @@ def test_decision_0023_notes_how_a_knight_net_call_leaves_the_lab_and_how_it_was
     assert "knight-net has no route off the lab before M3b pull request 13." in adr
     # It is built since, and a note of 2026-12-21 says how, a note and never a rewrite of the one above it;
     # the note of 2026-12-22, the last, follows it.
-    # The note of 2026-12-24 is the last: the road ships shut, and three web calls wait behind it.
-    assert notes[-1].startswith("- Note, 2026-12-24:") and notes[-2].startswith("- Note, 2026-12-22:")
+    # The note of 2026-12-24 shipped the road shut, and the note of 2026-12-31, the last, opens it.
+    assert notes[-1].startswith("- Note, 2026-12-31: the maintainer opens the road off the lab.")
+    for phrase in ("are gone", "an exploit class call under its signed approval", "has not been shown on a Mac", "no limit on what", "stays in the lab"):
+        assert phrase in notes[-1], f"the note of 2026-12-31 does not say {phrase!r}"
+    assert notes[-2].startswith("- Note, 2026-12-24:") and notes[-3].startswith("- Note, 2026-12-22:")
     for phrase in ("`replay.send` and `replay.race`", "`zap.active`, `zap.api` and `playwright.browse`", "`run.NET_OFF_LAB_WAITS`", "as `policy`", "until the road was shown on a Mac", "`run.NET_OFF_LAB_SHOWN` is false", "`run.NET_OFF_LAB_UNSHOWN`", "the road as built"):
-        assert phrase in notes[-1], f"the note of 2026-12-24 does not say {phrase!r}"
-    built = notes[-3]
+        assert phrase in notes[-2], f"the note of 2026-12-24 does not say {phrase!r}"
+    built = notes[-4]
     assert built.startswith("- Note, 2026-12-21: M3b pull request 13 commit 5 builds the note of 2026-12-20 in the run loop, and this note holds where they differ.")
     for phrase in ("`run.NET_OFF_LAB` and the refusal that stopped the run are gone", "one IPv4 address and port",
                    "Still refused for the one call, as `policy`", "`run.NET_OFF_LAB_STAND_IN`", "an IPv6 target", "an OAST scan",
@@ -1217,7 +1248,7 @@ def test_decision_0023_notes_how_a_knight_net_call_leaves_the_lab_and_how_it_was
     assert not hasattr(run, "NET_OFF_LAB")
     source = (ROOT / "src" / "knight" / "run.py").read_text()
     assert "refuse([NET_OFF_LAB]" not in source and "return refuse([refused_off_lab], failure.POLICY)\n" in source
-    for name in ("NET_OFF_LAB_IPV6", "NET_OFF_LAB_OAST", "NET_OFF_LAB_NO_PORT", "NET_OFF_LAB_WAITS", "NET_OFF_LAB_UNSHOWN"):
+    for name in ("NET_OFF_LAB_IPV6", "NET_OFF_LAB_OAST", "NET_OFF_LAB_NO_PORT"):
         assert isinstance(getattr(run, name), str), name
     assert callable(run.is_oast_call)
 
@@ -2588,17 +2619,21 @@ def test_the_tools_index_names_every_proposed_tool_and_every_classed_profile():
     assert rows == {(name, profile, klass) for name, t in tools.items() for profile, klass in (t.get("profiles") or {}).items()}
 
 
-def test_the_web_page_says_sqlmap_and_ffuf_are_proposed_and_what_their_parsers_keep():
-    """Wave 1 of the eight tool parsers: docs/tools/web.md gives sqlmap and ffuf a section each that says the gate
-    refuses the tool while it is proposed, names every catalog profile with its class and never-auto effects, and names
+def test_the_web_page_says_what_the_gate_does_with_sqlmap_and_ffuf_and_what_their_parsers_keep():
+    """Wave 1 of the eight tool parsers: docs/tools/web.md gives sqlmap and ffuf a section each. Each says that
+    every call needs a signed approval of its own, and ffuf's, that it runs only on knight-net. Each names every catalog profile with its class and never-auto effects, and names
     the parser, its run record field and its injection corpus family as the registry holds them."""
     from knight import parse, parsers
 
     web = (ROOT / "docs" / "tools" / "web.md").read_text()
     tools = _catalog_tools()
-    for tool, parser in (("sqlmap", "sqlmap_json_v1"), ("ffuf", "ffuf_json_v1")):
+    for tool, parser in (("sqlmap", "sqlmap_json_v1"), ("ffuf", "ffuf_json_v1"), ("ffuf", "ffuf_guess_v1")):
         section = " ".join(web.split(f"\n### {tool}\n", 1)[1].split("\n## ", 1)[0].split("\n### ", 1)[0].split())
-        assert "`proposed`" in section and "so the gate refuses it" in section, tool
+        assert tools[tool]["status"] == "current" and "so the gate refuses it" not in section, tool
+        # sqlmap's page says who builds it and who reads it.
+        for said in {"sqlmap": ("It ships neither sqlmap nor an image of it", "a question for counsel, and it is open", "no finding is made of it", "Every call needs its own signed approval"),
+                     "ffuf": ("every call needs a signed approval of its own and runs only on knight-net",)}[tool]:
+            assert said in section, said
         for profile, klass in tools[tool]["profiles"].items():
             assert f"`{profile}`" in section, (tool, profile)
             assert klass == "exploit", (tool, profile)
@@ -3206,7 +3241,7 @@ def test_decision_0043_notes_the_signin_reuse_and_keeps_its_pinned_phrases():
     assert [n.split(":", 1)[0] for n in notes] == ["- Note, 2026-11-23", "- Note, 2026-11-24", "- Note, 2026-11-27",
                                                    "- Note, 2026-11-30", "- Note, 2026-12-01",
                                                    "- Note, 2026-12-15", "- Note, 2026-12-22", "- Note, 2026-12-23", "- Note, 2026-12-23",
-                                                   "- Note, 2026-12-25", "- Note, 2026-12-26",
+                                                   "- Note, 2026-12-25", "- Note, 2026-12-26", "- Note, 2026-12-31",
                                                    ]
     [note] = [n for n in notes if n.startswith("- Note, 2026-12-01:")]
     for phrase in ("`profiles/web/signin.account.yaml`", "third", "a third profile takes its secret", "`accounts.PROFILES`",
@@ -4032,12 +4067,30 @@ def test_web_md_says_browse_py_reports_the_traces_hash_and_length_and_keeps_no_t
     assert ";" not in bullet, bullet
 
 
+def test_the_pages_say_what_a_smuggled_request_asks_for_and_what_the_cache_deception_check_asks_and_cannot_see():
+    # smugglex 0.4.0 src/payloads/cl_edge.rs: the 14th and the 27th payload of cl-edge hold a whole GET /admin, and no payload of
+    # the four checks holds another. A call sends 20 of each check unless it says otherwise, so the first is in a usual run.
+    row = next(line for line in (ROOT / "docs" / "SAFETY.md").read_text(encoding="utf-8").split("\n") if line.startswith("| `smugglex.scan` |"))
+    page = (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8")
+    smugglex, scanner = (page.split(f"\n### {name}\n", 1)[1].split("\n### ", 1)[0] for name in ("smugglex", "Web Cache Vulnerability Scanner"))
+    for text in (row, smugglex):
+        assert "`GET /admin`" in text and "14th" in text and "27th" in text
+    assert "that test never runs; Knight's wrapper makes a cache deception check of its own" in scanner
+    # Who signs reads how much is asked for and what may stay behind, and every page says which site the check does not find out.
+    cache = next(line for line in (ROOT / "docs" / "SAFETY.md").read_text(encoding="utf-8").split("\n") if line.startswith("| `web-cache-vulnerability-scanner.scan` |"))
+    assert "WCVS's style sheet test is not tried at all" in scanner and "its style sheet test, which asks for other paths, is not tried" in cache
+    assert "75 requests at most" in cache and "the target's cache may then hold its answers, the front page or an error page, under up to 34 made-up paths" in cache
+    gaps = (ROOT / "docs" / "engineering" / "known-gaps.md").read_text(encoding="utf-8")
+    for text in (scanner, gaps, (ROOT / "containers" / "wcvs" / "README.md").read_text(encoding="utf-8")):
+        assert "A server that cuts a path at a mark such as `;` and answers every other unknown path with 404 is not found out" in text
+
+
 def test_web_md_describes_the_smuggling_and_cache_profiles_and_the_staging_rule():
     """web.md's Status line names smugglex and the Web Cache
     Vulnerability Scanner among the current tools, and each tool's section says it is exploit class with the never-auto
     effect `data_change`, runs only on knight-net against a target the signed scope marks staging, that the mark is the
     operator's claim and not proof, that the change log is Knight's only log of what a call changed, and the knight-net
-    gap: knight-net's lab has no staging front end, so no `knight run` of the tool has run end to end. The cache section
+    gap: a Mac's knight-net has no staging front end, so no `knight run` of the tool has run there. The cache section
     says the wrapper enforces cache-busted keys through its proxy. Both image READMEs carry the gap, and docs/scope.md
     shows an `environments` block that marks one target staging. Failed before the fix: the Status line named neither
     tool, and no section said the mark is the operator's claim or named the gap."""
@@ -4056,7 +4109,7 @@ def test_web_md_describes_the_smuggling_and_cache_profiles_and_the_staging_rule(
                        "The staging mark is the operator's claim, signed with the scope, and not proof the host is staging",
                        "Knight keeps no log of what a call changed except the change log",
                        "knight-net's lab holds Juice Shop alone, with no staging front end",
-                       "has run end to end yet", "`knight lab up --staging`", "the lanes daemon",
+                       "has run on a Mac yet", f"in CI's {'lab-7' if name == 'smugglex' else 'lab-5'} job, from the signed approval to the finding", "`knight lab up --staging`", "the lanes daemon",
                        "by hand behind the egress guard", "`policy/gate_staging_test.rego`", "a change of its own"):
             assert phrase in text, f"web.md's {name} section does not say {phrase!r}"
     cache = sections["Web Cache Vulnerability Scanner"]
@@ -4072,8 +4125,9 @@ def test_web_md_describes_the_smuggling_and_cache_profiles_and_the_staging_rule(
         assert phrase in finder, f"web.md's parameter finder section does not say {phrase!r}"
     for readme in ("containers/smugglex/README.md", "containers/wcvs/README.md"):
         text = " ".join((ROOT / readme).read_text(encoding="utf-8").split())
-        for phrase in ("knight-net's lab holds Juice Shop alone, with no staging front end", "has run end to end yet",
-                       "`knight lab up --staging`", "Still to do, after M3b: a live `knight run`"):
+        # What web.md says: a live test takes each tool through `knight run` in CI, and none has run on a Mac.
+        for phrase in ("knight-net's lab holds Juice Shop alone, with no staging front end", "has run on a Mac yet",
+                       "`knight lab up --staging`", f"in CI's {'lab-7' if 'smugglex' in readme else 'lab-5'} job, from the signed approval to the finding", "Still to do: a staging front end on a Mac's knight-net"):
             assert phrase in text, f"{readme} does not say {phrase!r}"
     # Every current exploit class profile that changes data is on the page's list of signed-only ones.
     tools = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]

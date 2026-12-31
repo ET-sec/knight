@@ -22,6 +22,9 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | ISATAP | Intra-Site Automatic Tunnel Addressing Protocol, which carries IPv6 inside IPv4 and writes the IPv4 address into the IPv6 one |
 | RSA | Rivest, Shamir and Adleman, a public key signature scheme named after its authors |
 | CWE | Common Weakness Enumeration, MITRE's numbered list of software weakness types, which a report's findings cite |
+| PHP | PHP: Hypertext Preprocessor, a language many web servers run pages in |
+| ASP | Active Server Pages, Microsoft's older language for pages a web server runs |
+| XSLT | Extensible Stylesheet Language Transformations, a language that turns one XML document into another |
 | OWASP | Open Worldwide Application Security Project, the foundation that publishes the Top 10 list of web application risks a report's findings cite |
 | OSINT | Open source intelligence: facts read from public sources, the work of Knight's OSINT lane |
 | OOM | Out of memory: the kernel finds no memory left for a process in the system or a cgroup and kills a process (an OOM kill). Knight runs each call's container under a parent cgroup of its own and reads that cgroup's kill count, so a call fails when a process under it was killed for memory. These docs call that check OOM-FC |
@@ -161,6 +164,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | ARIN | American Registry for Internet Numbers, which hands out address blocks in the United States, Canada and parts of the Caribbean |
 | LDAP | Lightweight Directory Access Protocol: how programs look up people and accounts in a company's directory |
 | JWT | JSON Web Token: a signed token that carries facts, such as who its holder is and until when it counts |
+| gRPC | A way for programs to call each other over HTTP/2; its reflection service lets a server name its own services and methods |
 | HAR | HTTP Archive: a file of the requests a browser made and the replies it got |
 | FIFO | First in, first out: a named pipe, through which one program hands bytes to another; opening one can wait forever |
 | PKCS | Public-Key Cryptography Standards, among them the formats a key file is written in |
@@ -169,3 +173,5 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | LIEF | Library to Instrument Executable Formats, the library the re-identify image reads binaries with |
 | ELF | Executable and Linkable Format, the binary format of Linux and most Unix systems |
 | PE | Portable Executable, the binary format of Windows |
+| FUZZ | The word ffuf replaces, in the address it is given, by each word of a list in turn |
+| EXT | The mark `%EXT%` in a word of a list, which ffuf replaces by each file extension it is given |

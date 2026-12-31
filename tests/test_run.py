@@ -44,6 +44,7 @@ import dockercli
 import dockerinfo
 import fakebackend
 import jwtline
+import imagescript
 import sealed
 from fakedns import R1, R2, World
 from test_binding import read_from, reclassed, set_entry
@@ -4609,7 +4610,8 @@ def test_the_routed_fields_still_land_where_they_did(verified, home, monkeypatch
     # upgrades arm. The confirm_results arm runs with its real parser in
     # test_an_obtained_value_reaches_the_confirm_tool_on_its_standard_input_alone. The api_endpoints arm
     # runs in test_every_routed_field_has_a_branch_of_its_own; no profile names its parser here.
-    # Exchanges in test_a_browse_call_files_its_exchanges_on_the_origin_in_the_record below.
+    # Exchanges in test_a_browse_call_files_its_exchanges_on_the_origin_in_the_record below, and the grpc_api arm in
+    # test_what_a_grpc_server_says_of_itself_lands_in_a_field_of_its_own.
     # The nuclei_matches arm runs with its real parser in test_a_nuclei_record_is_never_stored_as_assets.
     # The jwt_checks arm runs with its real parser on the live call's own lines in
     # test_live_needs_a_signature_unless_scope_names_credential_use, and the jwt_keys arm on the offline
@@ -4618,7 +4620,7 @@ def test_the_routed_fields_still_land_where_they_did(verified, home, monkeypatch
                                  "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints",
                                  "exchanges", "web_checks", "disguised_pages", "workflows", "workflow_variants",
                                  "re_identities", "re_functions", "re_overviews", "caldera_steps", "nuclei_matches", "jwt_checks", "jwt_keys", "directory_paths", "captures", "traffic",
-                                 "cloud_settings", "cloud_repositories", "cluster_controls", "sign_in_walks", "re_pieces")
+                                 "cloud_settings", "cloud_repositories", "cluster_controls", "sign_in_walks", "re_pieces", "kept_output", "grpc_api")
     # The sign-in walk's field has an arm of its own, the sign-in arm, which runs with the walk's real parser in
     # test_a_walk_line_with_an_error_word_fails_the_call_and_files_no_walk.
     # Of the capture lane's two fields, the captures arm runs with its real parser in
@@ -4894,7 +4896,7 @@ def _on_target(recorded: bytes) -> bytes:
 def _parsed_by(monkeypatch, name, stdout):
     """A ZAP baseline call whose profile hands its output to the `name` parser, the gate approving and the fake backend answering `stdout`.
 
-    No shipped profile names sqlmap or ffuf yet, so the ZAP profile stands in: its typed inputs give the call's origin
+    No shipped profile names sqlmap's parser or the one for ffuf's own file, so the ZAP profile stands in: its typed inputs give the call's origin
     (http, port 3000) as such a profile would, and the parse, the scrub and the route all read the `name` parser.
     """
     monkeypatch.setitem(parsers.REGISTRY, "zap_json_v1", parsers.REGISTRY[name])
@@ -4987,6 +4989,87 @@ def test_a_sqlmap_target_url_that_carries_a_session_value_keeps_a_handle(verifie
     (point,) = record["injections"]
     assert re.fullmatch(r"http://juice-shop\.lab\.test:3000/shop;jsessionid=\{loot:url_secret:L-[0-9a-f]{12}\}/item/1", point["url"]), point["url"]
     assert "KNIGHTCANARY" not in json.dumps(record)
+
+
+def _call_id_of(result):
+    """The call id the audit chain gives the finished call `result` is of."""
+    [data] = [e["data"] for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"].get("record") == result.record.name]
+    return data["call_id"]
+
+
+# A tool Knight has no reader for (parse.kept_output_v1). Failed before: no parser took an output it could not read, so such a tool
+# could not run at all.
+@pytest.mark.parametrize("stdout, kept, words", [
+    (b"VULNERABLE admin:admin at 203.0.113.9\nand http://evil.example.com/\x1b[2J\n", {"bytes": 71, "lines": 2, "text": True}, "71 bytes in 2 lines;"),
+    (b"\x7fELF\x00\xff", {"bytes": 6, "lines": 1, "text": False}, "6 bytes in 1 lines, not text;"),
+], ids=["text", "binary"])
+def test_the_output_of_a_tool_with_no_reader_is_sealed_whole_and_nothing_of_it_reaches_the_record(verified, home, monkeypatch, stdout, kept, words):
+    _parsed_by(monkeypatch, "kept_output_v1", stdout)
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    record = _kept_only(result, "kept_output")
+    # Another host in it fails nothing: Knight read none of it, so it believes none of it.
+    assert result.kept_output == [{"target": "juice-shop.lab.test", **kept}] == record["kept_output"]
+    assert record["evidence_sha256"] == hashlib.sha256(stdout).hexdigest()
+    for word in ("VULNERABLE", "admin", "203.0.113.9", "evil"):
+        assert word not in json.dumps(record, ensure_ascii=False)
+    from knight import asked, cli, coverage
+
+    [line] = cli._kept_lines(result)
+    assert words in line and "made no finding of it" in line and "VULNERABLE" not in line
+    # It never reads as a clean target or a tested place: no count, and no row among the tools that look for a weakness.
+    data = {"lane": "web", "tool": "x", "profile": "y"}
+    assert asked.state(data, record) == "not_known" and not coverage._seeks(data)
+
+
+def test_knight_output_shows_a_kept_output_escaped_and_no_other_tools(verified, home, monkeypatch, capsys):
+    # Failed before: a tool with no reader could run, and nobody could read what it printed.
+    from knight import cli, kept
+
+    stdout = b"open admin\x1b[2J\xe2\x80\xae panel\n\xffraw\n\nlast"
+    fake = _parsed_by(monkeypatch, "kept_output_v1", stdout)
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    call_id = _call_id_of(result)
+    assert kept.lines("lab-001", call_id) == ["open admin\\x1b[2J\\u202e panel", "\\xffraw", "", "last"]
+    monkeypatch.setattr(cli, "_verify_expected", lambda *a, **k: verified[0])
+    asked = ["output", "lab-001", "--call", call_id, "--scope", "s.yaml", "--pub", "p.pem"]
+    capsys.readouterr()
+    assert cli.main(asked) == 0
+    said = capsys.readouterr()
+    assert said.out.splitlines() == ["open admin\\x1b[2J\\u202e panel", "\\xffraw", "", "last"] and "\x1b" not in said.out
+    assert said.err.startswith(kept.STRANGERS)
+    # An empty output is shown as nothing, and is no error.
+    fake.answers["zap.baseline"] = lambda r: b""
+    quiet = run.execute(dict(ZAP_SCAN, run_id="r-quiet"), verified[0], verified[2])
+    assert quiet.kept_output[0]["bytes"] == 0 and kept.lines("lab-001", _call_id_of(quiet)) == []
+    # No call of that id, and a call whose tool has a reader: refused in fixed words, with nothing of either on the screen.
+    with pytest.raises(kept.OutputError, match="holds no one call of that id"):
+        kept.lines("lab-001", "no-such-call")
+    # A call that failed keeps what its tool printed, and the refusal does not say that nothing was kept.
+    monkeypatch.setattr(kept.records, "chain", lambda engagement, real=kept.records.chain: [
+        {**e, "data": {**e["data"], "status": "failed"}} if e.get("kind") == "call" else e for e in real(engagement)])
+    with pytest.raises(kept.OutputError, match="did not finish, so its output is not shown here"):
+        kept.lines("lab-001", call_id)
+
+
+def test_knight_output_never_opens_the_output_of_a_tool_that_has_a_reader(verified, home, monkeypatch, capsys):
+    # Its reader kept what may be shown, and may have dropped a secret or a marker (kept.HAS_A_READER).
+    from knight import cli, kept, records
+
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake.answers["zap.baseline"] = lambda r: ZAP_JUICE_SHOP.read_bytes()
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    monkeypatch.setattr(records.Reader, "evidence_bytes", lambda *a, **k: pytest.fail("the output was opened"))
+    monkeypatch.setattr(cli, "_verify_expected", lambda *a, **k: verified[0])
+    capsys.readouterr()
+    assert cli.main(["output", "lab-001", "--call", _call_id_of(result), "--scope", "s.yaml", "--pub", "p.pem"]) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and said.err == f"refuse: {kept.HAS_A_READER}\n"
+    # A scope of another engagement opens nothing either.
+    monkeypatch.setattr(cli, "_verify_expected", lambda *a, **k: dict(verified[0], engagement="other"))
+    assert cli.main(["output", "lab-001", "--call", _call_id_of(result), "--scope", "s.yaml", "--pub", "p.pem"]) != 0
+    assert capsys.readouterr().out == ""
 
 
 # The two tests below failed before it: parse had no smugglex_json_v1, and Result no web_checks.
@@ -5107,18 +5190,116 @@ def test_the_word_list_is_asked_of_the_param_finders_records_alone(verified, hom
     assert _kept_only(run.execute(dict(ZAP_SCAN), verified[0], verified[2]), "web_checks")["web_checks"]
 
 
-# smugglex paces only the delay between one check's
-# payloads, so the baseline, the probes after a suspicious payload and the probes between two checks go out one after
-# another with no pause. The test below failed before the fix: run sent such a call under any scope rate.
+def test_what_a_grpc_server_says_of_itself_lands_in_a_field_of_its_own(verified, home, monkeypatch):
+    # Failed before the field had its arm: the records reached no field. The ZAP profile stands in (_parsed_by). A record
+    # names no address, only what the server calls its services and messages, so nothing else is held to the call here.
+    stdout = (ROOT / "tests" / "fixtures" / "grpcurl" / "made-up.json").read_bytes()
+    _parsed_by(monkeypatch, "grpcurl_list_v1", stdout)
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    record = _kept_only(result, "grpc_api")
+    assert result.grpc_api == [{"target": "juice-shop.lab.test", **r} for r in parse.grpcurl_list_v1(stdout)]
+    assert [(r["record"], r["name"]) for r in record["grpc_api"]] == [
+        ("reflection", None), ("service", "lab.v1.Shop"), ("message", "lab.v1.Order"), ("message", "lab.v1.Receipt")]
+
+
+# A web scan's wrapper checks the target's certificate itself, and says how far a run the clock stopped came.
+@pytest.mark.parametrize("parser", ["smugglex_json_v1", "wcvs_json_v1"])
+@pytest.mark.parametrize(("word", "opened", "said"), [
+    ("cert_name", 0, "the target's certificate is for another name than the call's target (cert_name), so the call ended before any request was sent; nothing from it is used"),
+    ("cert_untrusted", 0, "the target's certificate was signed by no authority of the trust list the tool ships (cert_untrusted), so the call ended before any request was sent; "
+                          "nothing from it is used"),
+    ("cert_expired", 1, "the target's certificate is not valid at this time (cert_expired), so the call ended after 1 connection had been made to it; nothing from it is used"),
+    ("cert_other", 7, "the target's certificate failed its check (cert_other), so the call ended after 7 connections had been made to it; nothing from it is used"),
+    ("pipe_failed", 0, "Knight's own pipe failed (pipe_failed), so the call ended before any request was sent; nothing from it is used"),
+    ("page_left", 260, "a page this scan left in a cache was what every visitor of the target got, so have the front page cleared from that cache now (page_left), "
+                       "so the call ended after 260 connections had been made to it; nothing from it is used"),
+    ("not_looked", 30, "the target gave no page as it did before the scan, so nothing says whether a page this scan left is what a visitor of it gets; look at its front page yourself "
+                       "(not_looked), so the call ended after 30 connections had been made to it; nothing from it is used"),
+    ("cache_shared", 5, "the cache in front of the target did not show that it keeps one address's page from another's, so a broken answer could have reached every visitor "
+                        "(cache_shared), so the call ended after 5 connections had been made to it; nothing from it is used"),
+])
+def test_a_scan_its_own_certificate_check_ended_fails_with_the_word_and_files_nothing(verified, home, monkeypatch, parser, word, opened, said):
+    _parsed_by(monkeypatch, parser, json.dumps({"knight_run": {"refused": word, "opened": opened}}).encode())
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    own = word == "pipe_failed"
+    assert (result.status, result.reasons, result.web_checks) == ("failed", [said], None)
+    assert result.failure_class == (failure.INFRA_FATAL if own else failure.TOOL) and _failure(result) == ("harness" if own else "tool_exit")
+    record = sealed.body(result.record)
+    assert record["scan_run"] == {"refused": word, "opened": opened} and "web_checks" not in record and "api_map" not in record
+
+
+@pytest.mark.parametrize(("dropped", "said"), [(1, "1 finished check is dropped with it"), (3, "3 finished checks are dropped with it")])
+def test_a_smugglex_call_a_later_certificate_ended_says_how_many_finished_checks_are_dropped(verified, home, monkeypatch, dropped, said):
+    _parsed_by(monkeypatch, "smugglex_json_v1", json.dumps({"knight_run": {"refused": "cert_name", "opened": 40, "dropped": dropped}}).encode())
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.web_checks is None and result.reasons == [
+        "the target's certificate is for another name than the call's target (cert_name), so the call ended after 40 connections had been made to it; "
+        f"{said}, and nothing from it is used"]
+
+
+def test_a_smugglex_call_that_ended_after_a_check_reported_a_hole_names_the_check(verified, home, monkeypatch):
+    said = {"refused": "not_looked", "opened": 40, "dropped": 2, "reported": ["cl-te", "te-cl"]}
+    _parsed_by(monkeypatch, "smugglex_json_v1", json.dumps({"knight_run": said}).encode())
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.web_checks is None and sealed.body(result.record)["scan_run"] == said
+    assert result.reasons[0].endswith("2 finished checks are dropped with it, though cl-te and te-cl had reported request smuggling, so look at it by hand, and nothing from it is used")
+
+
+def test_a_smugglex_call_the_clock_stopped_is_done_with_the_checks_that_ended_and_says_which_did_not(verified, home, monkeypatch):
+    doc = json.loads(_smugglex_on("http://172.18.0.2:3000/"))
+    said = {"ended": ["cl-te", "te-cl"], "stopped": "te-te", "not_run": ["cl-edge"], "pipe": {}}
+    checks = doc["results"][0]["checks"] = doc["results"][0]["checks"][:2]
+    doc["summary"].update(total_checks=2, vulnerable_checks=sum(c["vulnerable"] for c in checks))
+    _parsed_by(monkeypatch, "smugglex_json_v1", json.dumps({**doc, "knight_run": said}).encode())
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    record = _kept_only(result, "web_checks")
+    assert result.status == "done" and record["scan_run"] == said and [c["check"] for c in record["web_checks"]] == ["cl-te", "te-cl"]
+
+
+def test_a_cache_scan_the_clock_stopped_is_done_with_no_record_and_its_counts_in_the_note(verified, home, monkeypatch):
+    refused = {reason: 0 for reason in parse.WCVS_REFUSALS}
+    _parsed_by(monkeypatch, "wcvs_json_v1", json.dumps({"knight_proxy": {"forwarded": 40, "upstream_failed": 2, "refused": refused}, "knight_run": {
+        "began": ["deception", "cookies"], "confirmed": {"deception": 0, "cookies": 1}}}).encode())
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    record = sealed.body(result.record)
+    assert result.status == "done" and result.web_checks == record["web_checks"] == [], result.reasons
+    assert record["scan_run"] == {"began": ["deception", "cookies"], "confirmed": {"deception": 0, "cookies": 1}, "proxy_forwarded": 40,
+                                  "proxy_upstream_failed": 2, "proxy_refused": refused}
+
+
+@pytest.mark.parametrize("target", ["https://127.0.0.1:41234/", "http://127.0.0.1:3000/", "https://172.18.0.2:3000/"])
+def test_a_smugglex_report_that_names_the_pipe_or_another_scheme_fails_the_call(verified, home, monkeypatch, target):
+    # The wrapper writes the approved origin in place of its pipe's. Were one to print the pipe's own, no record would hold it.
+    _parsed_by(monkeypatch, "smugglex_json_v1", _smugglex_on(target))
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    _refused_as_foreign(result, "web_checks", target.removesuffix("/"))
+
+
+# smugglex sends up to 28 requests in a row with no pause of its own. Until its image spoke through Knight's pipe the run refused a call
+# whose share of the signed rate was below that, so on a site that signs five or ten a second it never ran. The pipe spaces every
+# request now, and the run hands it the wait: the call's share, never the whole rate where a run lets several calls go at one target.
 SMUGGLEX_CALL = {"engagement": "lab-001", "run_id": "s1", "lane": "web", "tool": "smugglex", "profile": "scan",
                  "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000, "max_payloads": 20, "timeout": 5}}
-SMUGGLEX_UNPACED_WORDS = ("this smugglex call can send {group} requests one after another with no pause between them, more than "
-                          "the {rate} requests a second the signed scope allows to one target "
-                          "(limits.requests_per_second_per_target); ")
+
+
+@pytest.mark.parametrize(("rate", "per_target", "every"), [
+    (1, 1, "1000"), (5, 1, "200"), (5, 2, "400"), (5, 3, "600"), (30, 1, "34"), (30, 2, "67"), (10000, 1, "1"),
+    # A share under one request a second: one in two seconds, and never none and never one a second.
+    (1, 2, "2000"), (3, 4, "1334")])
+def test_a_smugglex_call_is_handed_its_share_of_the_signed_rate_as_the_wait_before_each_request(rate, per_target, every):
+    """Failed before: at a rate of 5 the call was refused, and the image was handed the scope's whole rate whatever per_target was."""
+    prof = profile.load("web", "smugglex", None, "scan")
+    slots = run.smugglex_slots(prof, rate, per_target)
+    assert slots == {profile.SMUGGLEX_EVERY_SLOT: every}
+    # The calls a run lets go at the target together stay within the rate.
+    assert per_target * 1000 / int(every) <= rate
+    argv = prof.argv(SMUGGLEX_CALL["inputs"], {"target": "juice-shop.lab.test", "resolved_ip": "172.18.0.2", **slots}, family=4)
+    assert argv[argv.index("--every-ms") + 1] == every and "--rate" not in argv
+    assert run.smugglex_slots(profile.load("web", "zap", None, "baseline"), rate, per_target) == {}
 
 
 @needs_opa
-def test_a_smugglex_call_under_a_scope_rate_below_its_unpaced_group_is_refused_before_anything_starts(net_scope, home, tmp_path, monkeypatch):
+def test_a_smugglex_call_runs_at_a_low_rate_and_is_refused_only_when_its_time_cannot_hold_it(net_scope, home, tmp_path, monkeypatch):
     lanes, net, _ = _two_daemons(monkeypatch, tmp_path)
     _net_rows(monkeypatch, macos=False)
     _ci_marker(monkeypatch, tmp_path, "root")
@@ -5127,64 +5308,38 @@ def test_a_smugglex_call_under_a_scope_rate_below_its_unpaced_group_is_refused_b
     def at(rate):
         return {**scope_doc, "limits": {**(scope_doc.get("limits") or {}), "requests_per_second_per_target": rate}}
 
-    one = dict(SMUGGLEX_CALL, inputs={**SMUGGLEX_CALL["inputs"], "max_payloads": 1})
-    many = SMUGGLEX_UNPACED_WORDS.format(group=28, rate=27) + "it runs only under a scope rate of 28 or more"
-    single = (SMUGGLEX_UNPACED_WORDS.format(group=76, rate=75) + "at max_payloads 1 smugglex paces none of them, so ask "
-              "for 2 payloads or more, or a scope rate of 76 or more")
-    for call, rate, words in ((SMUGGLEX_CALL, 27, many), (one, 75, single)):
+    def asks(payloads):
+        return dict(SMUGGLEX_CALL, inputs={**SMUGGLEX_CALL["inputs"], "max_payloads": payloads})
+
+    # Its argument hash is one and the same at any rate and per_target, as a paced tool's is, so an approval holds for each.
+    hashes = set()
+    for payloads, rate, per_target in ((20, 5, 1), (20, 1, 1), (20, 5, 3), (20, 50, 1), (20, 1, 4)):
+        held = run.execute(asks(payloads), at(rate), public, dry_run=True, per_target=per_target)
+        assert "args_sha256" in held.call and not any("this smugglex call" in r for r in held.reasons), held.reasons
+        hashes.add(held.call["args_sha256"])
+    assert len(hashes) == 1
+    words = "this smugglex call can send {n} requests, one every {every} ms at its share of the signed scope's rate (limits.requests_per_second_per_target), and its time ends after 3600 seconds; {way}"
+    for payloads, rate, per_target, n, every, way in (
+            (20, 1, 5, 826, 5000, "ask for 17 payloads or fewer, or run with per_target 1"),
+            (78, 1, 2, 2914, 2000, "ask for 47 payloads or fewer, or run with per_target 1"),
+            (1, 1, 60, 142, 60000, "run with per_target 1")):
         for dry_run in (True, False):
-            below = run.execute(dict(call), at(rate), public, dry_run=dry_run)
-            assert (below.status, below.reasons, below.failure_class) == ("refused", [words], failure.POLICY)
-            assert "args_sha256" not in below.call
+            refused = run.execute(asks(payloads), at(rate), public, dry_run=dry_run, per_target=per_target)
+            assert (refused.status, refused.reasons, refused.failure_class) == ("refused", [words.format(n=n, every=every, way=way)], failure.POLICY)
+    # The number it names is the most that fits.
+    for every, fits in ((5000, 17), (2000, 47)):
+        assert run.smugglex_requests(fits) * every <= 3_600_000 < run.smugglex_requests(fits + 1) * every
     assert lanes.runs == lanes.events == lanes.tools == net.runs == net.events == net.tools == []
-    # At the group or above, this rule lets the call on: it gets its argument hash, and whatever the gate then says
-    # about a target the scope does not mark staging, it never says these words.
-    for call, rate in ((SMUGGLEX_CALL, 28), (SMUGGLEX_CALL, 50), (one, 76)):
-        at_group = run.execute(dict(call), at(rate), public, dry_run=True)
-        assert "args_sha256" in at_group.call and not any("no pause between them" in r for r in at_group.reasons), at_group.reasons
 
 
-# Failed before: a smugglex call's unpaced run was held to the scope's whole rate
-# while a race call's burst was held to its share (run.burst_refusal), so at a rate of 30 and per_target 2 a
-# smugglex call of 28 and a burst of 15 ran at one target together. The run is held to the rate divided by per_target,
-# and each way out is named only where it lets the call through, as a burst's are. This test failed before the fix.
-SMUGGLEX_SHARE_WORDS = ("this smugglex call can send {group} requests one after another with no pause between them, more than {share}, "
-                        "its share of the {rate} requests a second the signed scope allows to one target "
-                        "(limits.requests_per_second_per_target): per_target {per_target} lets {per_target} calls run at one target "
-                        "together, so a call's unpaced run may take the rate divided by per_target; {way}")
+def test_a_call_of_another_tool_is_handed_on_as_it_came():
+    prof, values = profile.load("web", "zap", None, "baseline").as_called(ZAP_SCAN["inputs"])
+    assert run.smugglex_held((prof, values), 1, 60) == (prof, values)
 
 
-@needs_opa
-def test_a_smugglex_call_at_a_per_target_above_1_is_held_to_the_scopes_rate_divided_by_it(net_scope, home, tmp_path, monkeypatch):
-    lanes, net, _ = _two_daemons(monkeypatch, tmp_path)
-    _net_rows(monkeypatch, macos=False)
-    _ci_marker(monkeypatch, tmp_path, "root")
-    scope_doc, public = net_scope
-
-    def at(rate):
-        return {**scope_doc, "limits": {**(scope_doc.get("limits") or {}), "requests_per_second_per_target": rate}}
-
-    one = dict(SMUGGLEX_CALL, inputs={**SMUGGLEX_CALL["inputs"], "max_payloads": 1})
-    for call, group, rate, per_target, way in (
-            (SMUGGLEX_CALL, 28, 30, 2, "run with per_target 1, or ask for a scope rate of 56 or more"),
-            (SMUGGLEX_CALL, 28, 55, 2, "run with per_target 1, or ask for a scope rate of 56 or more"),
-            (SMUGGLEX_CALL, 28, 27, 2, "ask for a scope rate of 56 or more"),
-            (SMUGGLEX_CALL, 28, 83, 3, "run with per_target 1, or ask for a scope rate of 84 or more"),
-            (one, 76, 100, 2, "ask for 2 payloads or more, or run with per_target 1, or ask for a scope rate of 152 or more"),
-            (one, 76, 60, 2, "ask for 2 payloads or more, or ask for a scope rate of 152 or more"),
-            (one, 76, 40, 2, "run with per_target 1 and ask for 2 payloads or more, or ask for a scope rate of 152 or more"),
-            # Past the scope's highest rate, 10000, no rate lets the call run at that per_target.
-            (SMUGGLEX_CALL, 28, 27, 400, "run with per_target 1 and ask for a scope rate of 28 or more")):
-        words = SMUGGLEX_SHARE_WORDS.format(group=group, share=rate // per_target, rate=rate, per_target=per_target, way=way)
-        for dry_run in (True, False):
-            held = run.execute(dict(call), at(rate), public, dry_run=dry_run, per_target=per_target)
-            assert (held.status, held.reasons, held.failure_class) == ("refused", [words], failure.POLICY), (rate, per_target)
-            assert "args_sha256" not in held.call
-    assert lanes.runs == lanes.events == lanes.tools == net.runs == net.events == net.tools == []
-    # At the share or above, this rule lets the call on, and at per_target 1 the whole rate is the share, as before.
-    for call, rate, per_target in ((SMUGGLEX_CALL, 56, 2), (SMUGGLEX_CALL, 84, 3), (one, 152, 2), (SMUGGLEX_CALL, 30, 1), (one, 100, 1)):
-        at_share = run.execute(dict(call), at(rate), public, dry_run=True, per_target=per_target)
-        assert "args_sha256" in at_share.call and not any("no pause between them" in r for r in at_share.reasons), at_share.reasons
+def test_the_runs_word_on_smugglexs_requests_and_time_is_the_images():
+    smuggle = imagescript.load(ROOT / "containers/smugglex" / "smuggle.py", "tlspipe", "visitor")
+    assert (run.SMUGGLEX_LOOKS, run.SMUGGLEX_WALL_SECONDS) == (smuggle.LOOKS, smuggle.WALL_SECONDS)
 
 
 def test_ffuf_paths_on_the_calls_origin_land_in_the_run_record(verified, home, monkeypatch):
@@ -16399,12 +16554,6 @@ REAL_MARK_GENERATION_SPENT = run.mark_generation_spent
 REAL_MARK_GENERATION_TOUCHED = getattr(run, "mark_generation_touched", None)
 
 
-def _road_open(monkeypatch):
-    """The road off the lab opened by hand, as the commit that follows its showing on a Mac will open it:
-    it ships shut, and test_the_road_off_the_lab_ships_shut_and_nothing_but_a_commit_opens_it holds that."""
-    monkeypatch.setattr(run, "NET_OFF_LAB_SHOWN", True, raising=False)
-
-
 def _a_generation(monkeypatch):
     """knight-net with a generation of its own, as sandbox/vm/knight-net.sh create writes one on a Mac, its two marks stood in
     as _route and _routed stand them in. On macOS route_waits refuses every off-lab route on a
@@ -16442,7 +16591,6 @@ def _route(monkeypatch, net, *, fail=None, problems=(), off_lab=True):
     # knight lab up --net pinned the lab subnets the stand-in daemon reports (tested on its own).
     monkeypatch.setattr(run, "pinned_lab_subnets", lambda box: box.lab_subnets())
     if off_lab:
-        _road_open(monkeypatch)
         # ZAP's report for the off-lab target names that origin, as the scanner would.
         net.answers["zap.baseline"] = lambda r: ZAP_JUICE_SHOP.read_bytes().replace(b"juice-shop.lab.test", b"203.0.113.7")
     return seen
@@ -16513,9 +16661,6 @@ def test_an_off_lab_call_is_refused_per_call_for_ipv6_an_oast_scan_a_profile_wit
     cat = binding.read_catalog()
     monkeypatch.setattr(run, "on_macos", lambda: True)
     monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
-    # The active scan off the lab is refused for itself; with nothing waiting, what refuses it is as before.
-    monkeypatch.setattr(run, "NET_OFF_LAB_WAITING", frozenset(), raising=False)
-    _road_open(monkeypatch)
     zap = {"tool": "zap", "profile": "active"}
     assert run.net_off_lab_refusal(zap, {"oast": 0}, cat, 4, "203.0.113.7", 443) is None
     assert run.net_off_lab_refusal(zap, {"oast": 1}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_OAST
@@ -19488,7 +19633,8 @@ def test_a_calls_own_document_or_inputs_never_set_its_atlas_ids(verified, home, 
     # A key of its inputs: the input check refuses an input the profile does not declare, before `extra` exists, so it
     # is that check which holds this half, and the refused call carries no ATLAS ids at all.
     refused = run.execute(dict(SCAN, inputs={**SCAN["inputs"], "atlas_ids": planted}), verified[0], verified[2])
-    assert refused.status == "refused" and refused.reasons == ["unknown input 'atlas_ids'; this profile takes port_profile, ports"], refused.reasons
+    takes = ", ".join(sorted(profile.load("scout", "nmap").data["inputs"]))
+    assert refused.status == "refused" and refused.reasons == [f"unknown input 'atlas_ids'; this profile takes {takes}"], refused.reasons
     held_refused = _record_and_entry(refused)
     for (record, entry), expected in ((held_ran, list(names) or None), (held_refused, None)):
         for held in (record, entry):
@@ -23955,6 +24101,19 @@ def test_a_lab_call_of_a_bundle_image_is_handed_the_lab_bundle_and_its_record_na
     assert run.execute(dict(CALL, run_id="lh2"), clear, verified[2]).status == "done"
 
 
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_a_web_call_of_a_bundle_image_is_handed_the_lab_bundle_by_the_scheme_the_call_names(verified, home, monkeypatch, scheme):
+    """No entry of the scope names a web call's scheme; its typed input does. Failed before: such a call was read as http, so over
+    https the tool never had the lab's authority. The ZAP profile stands in, as if its image shipped the pinned bundle."""
+    monkeypatch.setattr(lab, "BUNDLE_BUILDS", (*lab.BUNDLE_BUILDS, "zap"))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
+    fake.answers["zap.baseline"] = lambda r: ZAP_JUICE_SHOP.read_bytes()
+    _keep_a_lab_authority()
+    run.execute({**ZAP_SCAN, "inputs": {**ZAP_SCAN["inputs"], "scheme": scheme}}, verified[0], verified[2])
+    [ran] = fake.tools
+    assert ran.bundle == (lab.bundle() if scheme == "https" else None)
+
+
 def test_the_lab_bundle_goes_to_a_bundle_image_on_the_lab_network_alone_and_nothing_a_caller_sets_reaches_the_test(home, monkeypatch):
     import inspect
 
@@ -24454,41 +24613,75 @@ def _arg(argv, flag):
     return argv[argv.index(flag) + 1]
 
 
-# Until the limits on what each may change are built, ZAP's two attacking scans and a Playwright browse
-# do not leave the lab. Without this refusal nothing but an approval, or for the browse the scope alone, kept them in it
-# once knight-net had its road off the lab: the hold on a Mac (relay_refusal, relay_held) is for the browser map alone.
-WAITING = {("zap", "active"), ("zap", "api"), ("playwright", "browse"), ("stealth", "crawl"), ("replay", "send"), ("replay", "race")}
+# The web calls that change data or drive a browser. The gate, the signed scope and, for all but the browse, a signature decide
+# whether one leaves the lab, and Knight adds no hold of its own.
+FREED = {("zap", "active"), ("zap", "api"), ("playwright", "browse"), ("stealth", "crawl"), ("replay", "send"), ("replay", "race")}
 
 
-def _shipped_call(name, net_scope, home, tmp_path):
-    """As _waiting_call, off the lab, with two that no list names: ZAP's baseline and the crawler."""
+def _off_lab_call(name, net_scope, home, tmp_path):
+    """As _changing_call, off the lab, with two that change nothing: ZAP's baseline and the crawler."""
     if name == "zap.baseline":
         return dict(OFF_LAB_ZAP), _net_off_lab_scope(), None
     if name == "scrapling.fetch":
         return {"engagement": "lab-001", "run_id": "s1", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": "203.0.113.7",
                 "inputs": {"scheme": "http", "port": 3000}}, _net_off_lab_scope(), None
-    return _waiting_call(name, net_scope, home, tmp_path, "203.0.113.7")
+    return _changing_call(name, net_scope, home, tmp_path, "203.0.113.7")
 
 
 @needs_opa
-@pytest.mark.parametrize("name", ["zap.baseline", "scrapling.fetch", "zap.active", "zap.api", "playwright.browse"])
-def test_as_shipped_every_knight_net_call_off_the_lab_is_refused_before_any_route(name, net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
-    # The road was not yet shown on a Mac, so it ships shut. The gate allows the call, signed where it
-    # must be, and the run loop refuses it for itself, as policy, before a claim, a route or a container. The road is not
-    # opened by hand here. Failed before: each call reached its container.
+@pytest.mark.parametrize("name", ["zap.baseline", "scrapling.fetch", "zap.active", "zap.api", "playwright.browse", "replay.send", "replay.race"])
+def test_every_knight_net_call_the_gate_allows_goes_off_the_lab_through_its_own_route(name, net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+    # The gate allows the call, signed where it must be, and it opens one route, runs its tool on knight-net and closes the
+    # route. Failed before: the run loop refused each for itself after the gate, and no route opened.
     lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
     _net_rows(monkeypatch)
-    seen = _route(monkeypatch, net, off_lab=False)
+    seen = _route(monkeypatch, net)
+    net.answers["zap.active"] = net.answers["zap.api"] = net.answers["zap.baseline"]
+    net.answers["scrapling.fetch"] = lambda r: (ROOT / "tests" / "fixtures" / "scrapling" / "juice-shop.jsonl").read_bytes()
+    net.answers["playwright.browse"] = lambda r: _har(("http://203.0.113.7:3000/", 200))
     asked = []
     real = run.gate.ask
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: asked.append(real(*a, **k)) or asked[-1])
-    call, held, signed = _shipped_call(name, net_scope, home, tmp_path)
+    call, held, signed = _off_lab_call(name, net_scope, home, tmp_path)
+    sent = call.get("inputs", {}).get("finding") and findings.request_bytes("POST", "/api/BasketItems", "203.0.113.7:3000")[1]
+    net.answers["replay.send"], net.answers["replay.race"] = (lambda r: replies(sent, sends=1)), (lambda r: replies(sent, sends=5))
     asked.clear()
-    result = run.execute(dict(call), held, net_scope[1], prover=World().prover(), approval_doc=signed)
+    result = run.execute(dict(call), held, net_scope[1], prover=World().prover(), approval_doc=signed, reader=_reads(call))
     assert asked and all(a.allow for a in asked), [a.reasons for a in asked]
-    assert result.status == "refused" and result.reasons == [run.NET_OFF_LAB_UNSHOWN], result.reasons
-    assert result.failure_class == failure.POLICY and result.run_wide is False
-    assert seen == [] and net.tools == [] and lanes.tools == [] and "call_started" not in [e["kind"] for e in audit.read("lab-001")]
+    assert result.status != "refused", result.reasons
+    assert [s[0] for s in seen] == ["open", "close"] and [r.profile_id for r in net.tools] == [name] and lanes.tools == []
+
+
+@needs_opa
+@pytest.mark.parametrize("name", ["zap.active", "zap.api", "replay.send", "replay.race"])
+def test_an_attack_off_the_lab_without_its_signature_is_refused_by_the_gate_and_opens_no_route(name, net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+    # The road is open, and the signature is what holds an attack: the same call with no approval never reaches it.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    seen = _route(monkeypatch, net)
+    call, held, signed = _off_lab_call(name, net_scope, home, tmp_path)
+    assert signed is not None
+    result = run.execute(dict(call), held, net_scope[1], prover=World().prover(), reader=_reads(call))
+    assert result.status == "refused" and "signed approval" in " ".join(result.reasons), result.reasons
+    assert seen == [] and net.tools == [] and lanes.tools == []
+
+
+@needs_opa
+@pytest.mark.parametrize(("accepted", "words"), [(True, "it runs only on its own signed approval"), (False, "disguise_accepted does not name \"203.0.113.7\"")])
+def test_a_disguised_crawl_off_the_lab_waits_for_its_signature_and_for_the_clients_word(accepted, words, net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+    # The crawl had a refusal of its own off the lab, which is gone. The gate holds it there: with no signature it opens no route, and a
+    # target the scope's disguise_accepted does not name is refused in those words, signed or not.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    seen = _route(monkeypatch, net)
+    monkeypatch.setattr(run, "relay_installed", lambda: True)
+    call = {"engagement": "lab-001", "run_id": "c1", "lane": "web", "tool": "stealth", "profile": "crawl", "target": "203.0.113.7",
+            "inputs": {"scheme": "http", "port": 3000, "pages": ["/"]}}
+    held = {**_net_off_lab_scope(), **({"disguise_accepted": ["203.0.113.7"]} if accepted else {})}
+    result = run.execute(call, held, net_scope[1], prover=World().prover())
+    assert result.status == "refused" and result.gate_refused and words in " ".join(result.reasons), result.reasons
+    assert ("disguise_accepted does not name" in " ".join(result.reasons)) is not accepted
+    assert seen == [] and net.tools == [] and lanes.tools == []
 
 
 def _marked():
@@ -24498,7 +24691,7 @@ def _marked():
 
 
 @needs_opa
-def test_a_browse_refused_off_the_lab_does_not_end_the_run_the_baseline_after_it_belongs_to(net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+def test_a_call_knight_keeps_in_the_lab_does_not_end_the_run_the_baseline_after_it_belongs_to(net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
     # The run credential is renewed every minute, and it counted this refusal, so the run
     # took no call after it. One renewal between the two calls here. Failed before: the credential was revoked and the baseline
     # never started.
@@ -24507,8 +24700,11 @@ def test_a_browse_refused_off_the_lab_does_not_end_the_run_the_baseline_after_it
     lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
     _net_rows(monkeypatch)
     _route(monkeypatch, net)
-    browse, held, signed = _waiting_call("playwright.browse", net_scope, home, tmp_path, "203.0.113.7")
+    browse, held, signed = _changing_call("playwright.browse", net_scope, home, tmp_path, "203.0.113.7")
     assert signed is None
+    # The browse stands for a call Knight keeps in the lab for a reason of its own, here a profile that names no port.
+    asked = run.net_off_lab_refusal
+    monkeypatch.setattr(run, "net_off_lab_refusal", lambda call, *a: run.NET_OFF_LAB_NO_PORT if call["tool"] == "playwright" else asked(call, *a))
     made, renewed, real, execute = [], [], credential.RunCredential, run.execute
 
     class Kept(real):
@@ -24526,7 +24722,7 @@ def test_a_browse_refused_off_the_lab_does_not_end_the_run_the_baseline_after_it
     monkeypatch.setattr(run, "execute", one)
     prover = World().prover()
     first, second = dispatch.execute_many([browse, dict(OFF_LAB_ZAP)], held, net_scope[1], workers=1, prover=prover, recheck=lambda: held)
-    assert (first.status, first.reasons, first.failure_class) == ("refused", [run.NET_OFF_LAB_WAITS], failure.POLICY)
+    assert (first.status, first.reasons, first.failure_class) == ("refused", [run.NET_OFF_LAB_NO_PORT], failure.POLICY)
     assert renewed == [True], made[0].revoked_reason
     assert second.status == "done", second.reasons
     assert [e.get("off_lab_refused") for e in _calls()] == [True, None]
@@ -24563,26 +24759,28 @@ def test_a_generation_stamp_nobody_can_read_still_counts_off_the_lab(net_scope, 
 
 
 @needs_opa
-@pytest.mark.parametrize(("tool", "shown", "target"), [("baseline", False, "10.77.100.20"), ("browse", True, "10.77.100.20"), ("baseline", True, "2001:db8:1:100::20"),
-                                                       ("baseline", False, "10.77.100.30"), ("baseline", False, "unread")],
-                         ids=["this-machine-road-shut", "this-machine-a-browse", "this-machine-over-ipv6", "a-network-it-is-on", "its-addresses-cannot-be-read"])
-def test_an_address_of_the_operators_own_machine_still_counts_whatever_knight_says_first(tool, shown, target, home, tmp_path, monkeypatch):
-    # Off knight-net this address is refused as the target's own and ends the run (literal_refusal). On knight-net the
-    # off-lab question comes first, and its reason took the mark, so a page that sends the agent at the operator could try again and again.
+@pytest.mark.parametrize(("tool", "target"), [("baseline", "10.77.100.20"), ("browse", "10.77.100.20"), ("baseline", "2001:db8:1:100::20"), ("baseline", "10.77.100.30"),
+                                              ("baseline", "unread")],
+                         ids=["this-machine", "this-machine-a-browse", "this-machine-over-ipv6", "a-network-it-is-on", "its-addresses-cannot-be-read"])
+def test_an_address_of_the_operators_own_machine_never_opens_the_road(tool, target, home, tmp_path, monkeypatch):
+    # Off knight-net this address is refused as the target's own and ends the run (literal_refusal), and so it is on knight-net with
+    # the road open. The off-lab question comes first there, and over IPv6 its reason once took the mark, so a page that sends the agent
+    # at the operator could try again and again. Addresses that cannot be read open no road either, and no target causes that.
     def unreadable():
         raise authorize.AuthorizationError("cannot read this machine's own addresses")
 
     lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
     _net_rows(monkeypatch)
-    _route(monkeypatch, net, off_lab=shown)
+    seen = _route(monkeypatch, net)
     allow_every_call(monkeypatch)
     monkeypatch.setattr(authorize, "host_networks", unreadable if target == "unread" else lambda: list(HOST_OWN))
     monkeypatch.setattr(run.container.Docker, "egress_subnets", lambda self: [])
     held = {**off_lab_scope("10.0.0.0/8", "203.0.113.0/24", "2001:db8:1::/48"), "web_daemon": "knight-net", "address_families": [4, 6]}
     call = dict(ZAP_SCAN if tool == "baseline" else BROWSE, target="203.0.113.7" if target == "unread" else target, **({"address_family": 6} if ":" in target else {}))
     result = run.execute(call, held, Path("unused.pub"), prover=World().prover())
-    assert result.status == "refused" and result.reasons[0] in run.NET_OFF_LAB_OWN and result.failure_class == failure.POLICY, result.reasons
-    assert _marked() == (None, True) and net.tools == []
+    said = {"unread": failure.INFRA_TRANSIENT, "2001:db8:1:100::20": failure.POLICY}.get(target, failure.TARGET_CAUSED)
+    assert result.status == "refused" and result.failure_class == said and (result.reasons[0] == run.NET_OFF_LAB_IPV6) is (":" in target), result.reasons
+    assert _marked() == (None, target != "unread") and seen == [] and net.tools == []
 
 
 @needs_opa
@@ -24598,23 +24796,20 @@ def test_no_call_and_no_target_can_put_the_off_lab_mark_on_a_refusal(net_scope, 
     assert source.count('extra["off_lab_refused"] = True') == 1 and source.count("in NET_OFF_LAB_OWN") == 1
 
 
-def test_the_road_off_the_lab_ships_shut_and_nothing_but_a_commit_opens_it(monkeypatch):
-    # The shipped word is no. It stands once, as code: no other module of Knight names it, nothing sets it a second time,
-    # and no fixture opens the road for every test, which would make this one prove nothing.
-    assert run.NET_OFF_LAB_SHOWN is False
-    sources = {path.name: path.read_text(encoding="utf-8") for path in sorted((ROOT / "src" / "knight").glob("**/*.py"))}
-    assert [name for name, text in sources.items() if "NET_OFF_LAB_SHOWN" in text] == ["run.py"]
-    assert [x for x in sources["run.py"].splitlines() if re.search(r"NET_OFF_LAB_SHOWN[ ]*(:[^=]*)?=(?!=)", x)] == ["NET_OFF_LAB_SHOWN = False"]
-    assert "NET_OFF_LAB_SHOWN" not in (ROOT / "tests" / "conftest.py").read_text(encoding="utf-8")
-    # On a Mac with a knight-net made new, so with nothing else to refuse it, no web profile gets past the shut road.
+def test_no_web_profile_is_kept_in_the_lab_for_what_it_is(monkeypatch):
+    # On a Mac with a knight-net made new, no web profile the repository holds is refused for its name. What is left of Knight's own
+    # refusals names a piece the road lacks: no relay off macOS, no generation, IPv6, a callback scan, no port. Failed before: every one
+    # was refused, since the road shipped shut.
     monkeypatch.setattr(run, "on_macos", lambda: True)
     monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    cat, seen = binding.read_catalog(), set()
     for path in sorted((ROOT / "profiles" / "web").glob("*.yaml")):
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
         call = {"tool": data["tool"], "profile": data.get("catalog_profile")}
-        assert run.net_off_lab_refusal(call, {}, binding.read_catalog(), 4, "203.0.113.7", 443) == run.NET_OFF_LAB_UNSHOWN, path.name
-    for words in ("knight-net", "off the lab", "ships shut", "shown on a Mac"):
-        assert words in run.NET_OFF_LAB_UNSHOWN, words
+        seen.add((call["tool"], call["profile"]))
+        assert run.net_off_lab_refusal(call, {}, cat, 4, "203.0.113.7", 443) is None, path.name
+    assert FREED < seen
+    assert run.NET_OFF_LAB_OWN == {run.NET_OFF_LAB_STAND_IN, run.NET_OFF_LAB_NO_GENERATION, run.NET_OFF_LAB_IPV6, run.NET_OFF_LAB_OAST, run.NET_OFF_LAB_NO_PORT}
 
 
 def _writing_replay(profile_, target):
@@ -24638,8 +24833,8 @@ def _reads(call):
     return run.replay_reader([call], "lab-001") if call["tool"] == "replay" else None
 
 
-def _waiting_call(name, net_scope, home, tmp_path, target):
-    """(the call, its scope, its approval) for one waiting profile on `target`: ZAP's two and the two replays that write
+def _changing_call(name, net_scope, home, tmp_path, target):
+    """(the call, its scope, its approval) for one of the profiles that change data or browse on `target`: ZAP's two and the two replays that write
     are signed, a browse needs none. A replay resends what a finished API scan of the target found with POST."""
     held = dict(net_scope[0]) if target == "juice-shop.lab.test" else _net_off_lab_scope()
     if name == "zap.api":
@@ -24657,112 +24852,52 @@ def _waiting_call(name, net_scope, home, tmp_path, target):
 
 @needs_opa
 @pytest.mark.parametrize("name", ["zap.active", "zap.api", "playwright.browse", "replay.send", "replay.race"])
-def test_zaps_attacks_a_replay_that_writes_and_a_browse_the_gate_allows_are_refused_off_the_lab_before_any_route(name, net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
-    # Through the run loop with the real gate: the gate allows the call, signed where it must be, and the run loop refuses
-    # it for itself, as policy, before its approval is claimed, a route opens or a container starts. The road is opened by
-    # hand (_route), as on the day it was shown: the next call, a baseline scan of the same target, goes out. Failed
-    # before: each opened the route.
-    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
-    _net_rows(monkeypatch)
-    seen = _route(monkeypatch, net)
-    asked = []
-    real = run.gate.ask
-    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: asked.append(real(*a, **k)) or asked[-1])
-    call, held, signed = _waiting_call(name, net_scope, home, tmp_path, "203.0.113.7")
-    asked.clear()
-    result = run.execute(dict(call), held, net_scope[1], prover=World().prover(), approval_doc=signed, reader=_reads(call))
-    assert asked and all(a.allow for a in asked), [a.reasons for a in asked]
-    assert result.status == "refused" and result.reasons == [run.NET_OFF_LAB_WAITS], result.reasons
-    assert result.failure_class == failure.POLICY and result.run_wide is False
-    assert seen == [] and net.tools == [] and lanes.tools == [] and "call_started" not in [e["kind"] for e in audit.read("lab-001")]
-    nxt = run.execute(dict(OFF_LAB_ZAP, run_id="z2"), _net_off_lab_scope(), net_scope[1], prover=World().prover())
-    assert nxt.status == "done", nxt.reasons
-    assert [s[0] for s in seen] == ["open", "close"] and [r.profile_id for r in net.tools] == ["zap.baseline"]
-
-
-@needs_opa
-@pytest.mark.parametrize("name", ["zap.active", "zap.api", "playwright.browse", "replay.send", "replay.race"])
-def test_the_same_five_still_run_in_the_lab(name, net_scope, home, tmp_path, monkeypatch):
-    # As shipped, the road shut, the lab is as it was: each reaches its container on knight-net, with no route opened. The API scan's stand-in
+def test_the_five_that_change_data_or_browse_run_in_the_lab_with_no_route(name, net_scope, home, tmp_path, monkeypatch):
+    # In the lab each reaches its container on knight-net, with no route opened. The API scan's stand-in
     # answers with no frame, so its call fails past its start; that it started is what is asked here.
     lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
     _net_rows(monkeypatch)
     seen = _route(monkeypatch, net, off_lab=False)
     net.answers["zap.active"] = net.answers["zap.api"] = lambda r: ZAP_JUICE_SHOP.read_bytes()
     net.answers["playwright.browse"] = lambda r: _har(("http://juice-shop.lab.test:3000/", 200))
-    call, held, signed = _waiting_call(name, net_scope, home, tmp_path, "juice-shop.lab.test")
+    call, held, signed = _changing_call(name, net_scope, home, tmp_path, "juice-shop.lab.test")
     sent = call.get("inputs", {}).get("finding") and findings.request_bytes("POST", "/api/BasketItems", "juice-shop.lab.test:3000")[1]
     net.answers["replay.send"], net.answers["replay.race"] = (lambda r: replies(sent, sends=1)), (lambda r: replies(sent, sends=5))
     result = run.execute(dict(call), held, net_scope[1], approval_doc=signed, reader=_reads(call))
-    assert getattr(run, "NET_OFF_LAB_WAITS", "off the lab") not in " ".join(result.reasons) and (name == "zap.api" or result.status == "done"), result.reasons
+    assert "off the lab" not in " ".join(result.reasons) and (name == "zap.api" or result.status == "done"), result.reasons
     assert [r.profile_id for r in net.tools] == [name] and lanes.tools == [] and seen == []
 
 
-def test_every_other_web_profile_still_goes_off_the_lab_through_the_net_relay(monkeypatch):
-    # With the road opened by hand, the set behind it is exactly the five, each a profile the repository holds, and no
-    # other web profile is refused for it.
-    _road_open(monkeypatch)
-    monkeypatch.setattr(run, "on_macos", lambda: True)
-    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
-    assert run.NET_OFF_LAB_WAITING == WAITING
-    cat, seen = binding.read_catalog(), set()
-    for path in sorted((ROOT / "profiles" / "web").glob("*.yaml")):
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        call = {"tool": data["tool"], "profile": data.get("catalog_profile")}
-        refused = run.net_off_lab_refusal(call, {}, cat, 4, "203.0.113.7", 443)
-        seen.add((call["tool"], call["profile"]))
-        waits = run.NET_OFF_LAB_OLD_BROWSER if (call["tool"], call["profile"]) == ("stealth", "crawl") else run.NET_OFF_LAB_WAITS
-        assert refused == (waits if (call["tool"], call["profile"]) in WAITING else None), path.name
-    assert WAITING < seen
-    # Said before what else would refuse them, so nobody makes knight-net new, or drops the callback, for a call that waits.
-    monkeypatch.setattr(run, "net_generation", lambda: None)
-    assert run.net_off_lab_refusal({"tool": "zap", "profile": "active"}, {"oast": 1}, cat, 6, "2001:db8::7", None) == run.NET_OFF_LAB_WAITS
-    for words in ("off the lab", "ZAP's active and API scans", "(send, race)", "Playwright browse", "every row", "as it opens", "until"):
-        assert words in run.NET_OFF_LAB_WAITS, words
-
-
-def test_a_live_token_check_waits_in_the_lab_when_the_road_off_it_opens(monkeypatch):
-    # Failed before: with the road opened by hand nothing held it,
-    # so the client's own token would have left the lab with the web calls, by nobody's decision.
+def test_a_live_token_check_goes_off_the_lab_as_every_other_call_the_gate_allows(monkeypatch):
+    # Failed before: a list in run.py kept jwt_tool.live in the lab, whatever the signed scope allowed. What refuses every such call
+    # refuses it too: IPv6, a knight-net with no generation, a host that is no Mac.
     monkeypatch.setattr(run, "on_macos", lambda: True)
     monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
     cat, live = binding.read_catalog(), {"tool": "jwt_tool", "profile": "live"}
-    assert run.net_off_lab_refusal(live, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_UNSHOWN
-    _road_open(monkeypatch)
-    assert run.net_off_lab_refusal(live, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_TOKEN_WAITS
-    # Said before what else would refuse it, as for the web calls that wait, and said of no other call.
+    assert run.net_off_lab_refusal(live, {}, cat, 4, "203.0.113.7", 443) is None
+    assert run.net_off_lab_refusal(live, {}, cat, 6, "2001:db8::7", 443) == run.NET_OFF_LAB_IPV6
     monkeypatch.setattr(run, "net_generation", lambda: None)
-    assert run.net_off_lab_refusal(live, {}, cat, 6, "2001:db8::7", None) == run.NET_OFF_LAB_TOKEN_WAITS
-    assert run.net_off_lab_refusal({"tool": "zap", "profile": "active"}, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_WAITS
-    # Every identity profile of exploit class, the ones knight-net runs, is on one of the two lists, so a new one is asked
-    # about here. oidcflow's flow has its own.
-    held = {(d["tool"], d.get("catalog_profile")) for d in (yaml.safe_load(p.read_text(encoding="utf-8")) for p in sorted((ROOT / "profiles" / "identity").glob("*.yaml")))
-            if d["class"] == "exploit"}
-    assert run.NET_OFF_LAB_TOKEN_WAITING == {("jwt_tool", "live")}
-    assert run.NET_OFF_LAB_TOKEN_WAITING | run.NET_OFF_LAB_SIGNIN_WAITING == held == {("jwt_tool", "live"), ("oidcflow", "flow")}
-    for words in ("off the lab", "the operator's own token", "in the bundled lab", "until"):
-        assert words in run.NET_OFF_LAB_TOKEN_WAITS, words
+    assert run.net_off_lab_refusal(live, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_NO_GENERATION
+    monkeypatch.setattr(run, "on_macos", lambda: False)
+    assert run.net_off_lab_refusal(live, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_STAND_IN
+    # Of the exploit profiles of the identity lane one is still held, for want of https. A profile that joins is asked about here.
+    held = {(d["tool"], d["catalog_profile"]) for d in (yaml.safe_load(p.read_text(encoding="utf-8")) for p in sorted((ROOT / "profiles" / "identity").glob("*.yaml"))) if d["class"] == "exploit"}
+    assert held == {("jwt_tool", "live"), ("oidcflow", "flow")} and held & run.NET_OFF_LAB_SIGNIN_WAITING == {("oidcflow", "flow")}
 
 
-def test_a_sign_in_walk_waits_in_the_lab_when_the_road_off_it_opens(monkeypatch):
-    # Failed before: with the road opened by hand
-    # nothing held oidcflow's flow in the lab, so it would have signed in at a client's issuer through the net relay, by
-    # nobody's decision. The catalog's staging_only is the operator's word; this list is the network's.
+def test_a_sign_in_walk_waits_in_the_lab_until_it_speaks_https(monkeypatch):
+    # The walk's client takes http alone, so off the lab a real sign-in and its tokens would go in clear. The catalog's staging_only
+    # is the operator's word; this list is the network's.
     monkeypatch.setattr(run, "on_macos", lambda: True)
     monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
     cat, walk = binding.read_catalog(), {"tool": "oidcflow", "profile": "flow"}
-    assert run.net_off_lab_refusal(walk, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_UNSHOWN
-    _road_open(monkeypatch)
-    assert run.NET_OFF_LAB_SIGNIN_WAITING == {("oidcflow", "flow")}
+    assert run.NET_OFF_LAB_SIGNIN_WAITING == {("oidcflow", "flow")} and list(profile.load("identity", "oidcflow", catalog_profile="flow").data["argv_by_profile"]) == ["http"]
     assert run.net_off_lab_refusal(walk, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_SIGNIN_WAITS
-    # Said before what else would refuse it, and said of no other call: each waiting list keeps its own words.
+    # Said before what else would refuse it, and said of no other call.
     monkeypatch.setattr(run, "net_generation", lambda: None)
     assert run.net_off_lab_refusal(walk, {}, cat, 6, "2001:db8::7", None) == run.NET_OFF_LAB_SIGNIN_WAITS
-    assert run.net_off_lab_refusal({"tool": "jwt_tool", "profile": "live"}, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_TOKEN_WAITS
-    assert run.net_off_lab_refusal({"tool": "zap", "profile": "active"}, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_WAITS
-    assert run.NET_OFF_LAB_SIGNIN_WAITS not in (run.NET_OFF_LAB_WAITS, run.NET_OFF_LAB_TOKEN_WAITS)
-    assert not run.NET_OFF_LAB_SIGNIN_WAITING & (run.NET_OFF_LAB_WAITING | run.NET_OFF_LAB_TOKEN_WAITING)
-    for words in ("off the lab", "signs in at the issuer", "its tokens", "in the bundled lab", "until"):
+    assert run.net_off_lab_refusal({"tool": "zap", "profile": "active"}, {}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_NO_GENERATION
+    for words in ("off the lab", "http alone", "in clear", "in the bundled lab", "until it speaks https"):
         assert words in run.NET_OFF_LAB_SIGNIN_WAITS, words
 
 
@@ -24852,38 +24987,20 @@ def test_a_walk_that_answers_other_checks_than_the_call_asked_is_refused_as_the_
         assert refused.reasons == ["parser refused the output"], refused.reasons  # the one sentence for any refused output
 
 
-def test_with_the_road_open_the_disguised_crawl_is_still_refused_off_the_lab_in_its_own_words(monkeypatch):
-    """The road opened by hand, on a Mac with knight-net made new, the disguised crawl to a target off the
-    lab is refused for its old browser, before anything else that might refuse it. Failed before 2391: nothing refused
-    it, so it went out through the net relay."""
-    _road_open(monkeypatch)
-    monkeypatch.setattr(run, "on_macos", lambda: True)
-    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
-    cat, crawl = binding.read_catalog(), {"tool": "stealth", "profile": "crawl"}
-    assert run.net_off_lab_refusal(crawl, {}, cat, 4, "203.0.113.7", 3000) == run.NET_OFF_LAB_OLD_BROWSER
-    monkeypatch.setattr(run, "net_generation", lambda: None)
-    assert run.net_off_lab_refusal(crawl, {}, cat, 6, "2001:db8::7", None) == run.NET_OFF_LAB_OLD_BROWSER
-    for words in ("disguised crawl", "off the lab", "Chromium 156", "patchright", "used in real attacks", "stranger's", "bundled lab"):
-        assert words in run.NET_OFF_LAB_OLD_BROWSER, words
-
-
 # The Chromium build each patchright release drives, read from its own browsers.json (revision 1248 for 1.64.4).
 PATCHRIGHT_CHROMIUM = {"1.64.4": "156.0.8078.4"}
 
 
-def test_the_crawl_waits_in_the_lab_while_its_chromium_is_older_than_the_mended_build():
-    """The crawl may leave NET_OFF_LAB_WAITING only once its browser is at least STEALTH_CHROMIUM_MENDED.
-    STEALTH_CHROMIUM is held to the patchright containers/stealth/requirements.txt pins, so a new pin must name its Chromium here.
-    Failed before 2391: run.py named no Chromium and the crawl was in no list."""
+def test_the_pages_name_the_old_chromium_the_pinned_patchright_drives():
+    """The disguised crawl may leave the lab with an old browser, so known-gaps.md names its build. The row is held to the patchright
+    containers/stealth/requirements.txt pins, so a new pin must name its Chromium here and there."""
     [pin] = [line.split("==")[1].split()[0] for line in (ROOT / "containers/stealth" / "requirements.txt").read_text(encoding="utf-8").splitlines()
              if line.startswith("patchright==")]
-    assert PATCHRIGHT_CHROMIUM.get(pin) == run.STEALTH_CHROMIUM, f"patchright {pin} is pinned: name its Chromium build here and in run.STEALTH_CHROMIUM"
-
-    def version(text):
-        return tuple(int(part) for part in text.split("."))
-
-    if version(run.STEALTH_CHROMIUM) < version(run.STEALTH_CHROMIUM_MENDED):
-        assert ("stealth", "crawl") in run.NET_OFF_LAB_WAITING, "the crawl's Chromium is older than the mended build: it waits in the lab"
+    assert pin in PATCHRIGHT_CHROMIUM, f"patchright {pin} is pinned: name its Chromium build here"
+    page = (ROOT / "docs" / "engineering" / "known-gaps.md").read_text(encoding="utf-8")
+    [row] = [line for line in page.splitlines() if line.startswith("| The disguised crawl drives an old browser |")]
+    assert f"drives Chromium {PATCHRIGHT_CHROMIUM[pin]}, the one build its pinned patchright {pin} drives" in row
+    assert "a page off the lab is a stranger's" in row
 
 
 def test_a_callers_api_fields_are_discarded_and_the_harness_sets_them_from_the_scope(verified, home, docker):
@@ -27407,7 +27524,6 @@ def test_knight_nets_generation_is_the_wrappers_file_for_this_lima_home(tmp_path
     path.write_text(GENERATION)
     assert run.net_generation() == GENERATION
     # Only a missing file is none; one that is there and malformed or unreadable refuses.
-    _road_open(monkeypatch)
     for bad in ("", "xyz", GENERATION + "0", GENERATION.upper()):
         path.write_text(bad)
         with pytest.raises(run.NetStampError):
@@ -27425,7 +27541,6 @@ def test_knight_nets_generation_is_the_wrappers_file_for_this_lima_home(tmp_path
 
 
 def test_an_off_lab_call_is_refused_while_knight_net_has_no_generation(monkeypatch):
-    _road_open(monkeypatch)
     monkeypatch.setattr(run, "on_macos", lambda: True)
     monkeypatch.setattr(run, "net_generation", lambda: None)
     refused = run.net_off_lab_refusal({"tool": "zap", "profile": "baseline"}, {}, binding.read_catalog(), 4, "203.0.113.7", 443)

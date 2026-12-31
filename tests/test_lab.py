@@ -27,6 +27,7 @@ import yaml
 
 import dockerargv
 import dockercli
+import imagescript
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 from opabin import needs_opa
@@ -285,14 +286,14 @@ def test_a_lab_that_fails_ipv4_only_too_says_both(monkeypatch):
 def test_down_removes_the_project(fake, capsys):
     run = fake()
     assert cli.main(["lab", "down"]) == 0
-    # The injection, verify, joust, ai, mcp, agents, infra, tls, tls-pair, oast, api, staging, capture, identity, accounts,
+    # The injection, verify, joust, ai, mcp, agents, infra, tls, tls-pair, oast, api, staging, capture, identity, grpc, accounts,
     # retest-switch, https, https-pair, emulate and emulate-keys profiles are named so their services come down too, and the
     # tls, retest, https and emulate volumes go with what they hold (agents;
     # oast; https and https-pair; api; accounts; retest-switch; staging; identity; emulate and emulate-keys; infra;
     # capture).
     assert dockerargv.args(run.calls[0])[5:] == ["--profile", "injection", "--profile", "verify", "--profile", "joust",
                                                 "--profile", "ai", "--profile", "mcp", "--profile", "agents", "--profile", "infra", "--profile", "tls", "--profile", "tls-pair",
-                                                "--profile", "oast", "--profile", "api", "--profile", "staging", "--profile", "identity", "--profile", "capture", "--profile", "accounts", "--profile", "retest-switch",
+                                                "--profile", "oast", "--profile", "api", "--profile", "staging", "--profile", "identity", "--profile", "capture", "--profile", "grpc", "--profile", "accounts", "--profile", "retest-switch",
                                                 "--profile", "https", "--profile", "https-pair", "--profile", "emulate", "--profile", "emulate-keys",
                                                 "down", "--remove-orphans",
                                                 "--volumes"]
@@ -858,7 +859,7 @@ def test_the_ai_profile_is_outside_the_default_services_and_named_by_up_down_and
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR, lab.EMULATE, lab.EMULATE_KEYS]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.GRPC, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR, lab.EMULATE, lab.EMULATE_KEYS]
 
 
 def test_the_lab_down_line_names_every_profile(monkeypatch):
@@ -885,7 +886,7 @@ def test_the_lab_down_line_names_every_profile(monkeypatch):
     assert words[6:-2] == [word for name in lab.PROFILES for word in ("--profile", name)]
     assert lab.AI not in lab.PROFILES and lab.MCP not in lab.PROFILES and lab.AGENTS not in lab.PROFILES
     # Every compose profile but the self-removing ones and the ones nothing in CI starts (ai, mcp, agents, tls,
-    # tls-pair, oast, api, staging, identity, capture, and accounts, whose seeder runs as a one-off container removed when it ends)
+    # tls-pair, oast, api, staging, identity, capture, grpc, and accounts, whose seeder runs as a one-off container removed when it ends)
     # is one the line names. Failed before its change: lab.py had no TLS or
     # TLS_PAIR profile.
     assert lab.TLS not in lab.PROFILES and lab.TLS_PAIR not in lab.PROFILES and lab.OAST not in lab.PROFILES
@@ -897,12 +898,13 @@ def test_the_lab_down_line_names_every_profile(monkeypatch):
     assert lab.INFRA not in lab.PROFILES
     assert lab.IDENTITY not in lab.PROFILES
     assert lab.CAPTURE not in lab.PROFILES
+    assert lab.GRPC not in lab.PROFILES
     doc = yaml.safe_load(lab.compose_file().read_text())
     profiles = {name for service in doc["services"].values() for name in service.get("profiles", [])}
     # botcheck removes itself as crash does: tests/live/test_stealth_live.py starts it and
     # removes it in its fixture's finally.
-    assert {"crash", "botcheck", lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.ACCOUNTS} <= profiles
-    assert (profiles - {"crash", "botcheck", lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.ACCOUNTS, lab.HTTPS,
+    assert {"crash", "botcheck", lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.GRPC, lab.ACCOUNTS} <= profiles
+    assert (profiles - {"crash", "botcheck", lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.GRPC, lab.ACCOUNTS, lab.HTTPS,
                         lab.HTTPS_PAIR, lab.RETEST_SWITCH, lab.EMULATE, lab.EMULATE_KEYS}
             == set(lab.PROFILES))
     # No CI step names the tls profile: the lab jobs never start the responder, so their pinned down line need not name it.
@@ -1516,7 +1518,7 @@ def test_the_mcp_profile_is_outside_the_default_services_and_named_by_up_down_an
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR, lab.EMULATE, lab.EMULATE_KEYS]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.GRPC, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR, lab.EMULATE, lab.EMULATE_KEYS]
 
 
 def _ledgerline_server():
@@ -1845,7 +1847,7 @@ def test_the_agents_profile_is_outside_the_default_services_and_named_by_up_down
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR, lab.EMULATE, lab.EMULATE_KEYS]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.GRPC, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR, lab.EMULATE, lab.EMULATE_KEYS]
 
 
 def test_the_agents_answer_key_rows_match_their_one_source():
@@ -2048,7 +2050,7 @@ def test_lab_up_net_with_no_knight_net_socket_is_refused(net, capsys):
     assert fake.calls == []
 
 
-@pytest.mark.parametrize("flag", ["--injection", "--verify", "--ai", "--mcp", "--agents", "--infra", "--api", "--staging", "--identity", "--capture"])
+@pytest.mark.parametrize("flag", ["--injection", "--verify", "--ai", "--mcp", "--agents", "--infra", "--api", "--staging", "--identity", "--capture", "--grpc"])
 def test_lab_up_net_refuses_the_other_profiles(net, capsys, flag):
     # The other services are compose's, on the lab network, and knight-net starts Juice Shop alone; --infra
     _, install = net
@@ -2924,7 +2926,7 @@ def test_the_lab_makes_a_fresh_pair_at_start_in_an_owner_only_folder_mounted_rea
     lab.down()
     named = dockerargv.args(run.calls[-1])
     assert named[-3:] == ["down", "--remove-orphans", "--volumes"]
-    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR, lab.EMULATE, lab.EMULATE_KEYS]
+    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.GRPC, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR, lab.EMULATE, lab.EMULATE_KEYS]
     assert not folder.exists() and lab.trust() == b""
 
 
@@ -3621,14 +3623,17 @@ def test_the_lab_authority_permits_lab_test_alone_and_each_leaf_verifies_under_i
         assert _pem_blocks(pair.encode() if isinstance(pair, str) else pair) == [b"CERTIFICATE", b"PRIVATE KEY"], slot
         leaf = x509.load_pem_x509_certificate(pair)
         assert leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName) == [lab.HTTPS_SLOTS[slot]]
-    good = [slot for slot in lab.HTTPS_SLOTS if not slot.startswith("tlsbad-") or slot == "tlsbad-redirect"]
-    assert good == ["ledgerline", "reports", "assistant", "tlsbad-redirect"]
+    good = [slot for slot in lab.HTTPS_SLOTS if "-" not in slot or slot == "tlsbad-redirect"]
+    assert good == ["ledgerline", "reports", "assistant", "grpc", "tlsbad-redirect", "edge"]
     for slot in good:
         assert _lab_handshake(pairs[slot], authority_pem, lab.HTTPS_SLOTS[slot]) is None, slot
     # tlsbad's three: another name (62, hostname mismatch), expired (10), signed by no lab authority (18, self signed).
     assert _lab_handshake(pairs["tlsbad-name"], authority_pem, lab.TLSBAD_HOST) == 62
     assert _lab_handshake(pairs["tlsbad-expired"], authority_pem, lab.TLSBAD_HOST) == 10
     assert _lab_handshake(pairs["tlsbad-untrusted"], authority_pem, lab.TLSBAD_HOST) == 18
+    # The staging edge's two: another name, and its own name by an authority of the same shape that nothing keeps (20).
+    assert _lab_handshake(pairs["edge-name"], authority_pem, lab.EDGE_HOST) == 62
+    assert _lab_handshake(pairs["edge-untrusted"], authority_pem, lab.EDGE_HOST) == 20
     # A leaf the authority signs for a name outside lab.test is refused by its name constraint (47), and a second start
     # makes a fresh authority.
     import datetime as _dt
@@ -3724,7 +3729,7 @@ def test_tlsbad_and_the_https_filler_have_the_lures_hardening_and_only_the_https
         elif name not in (lab.TLSBAD_SERVICE, lab.HTTPS_PAIR):
             assert lab.HTTPS_VOLUME not in mounts, name
     # A fresh volume takes the owner and mode of the first mounting image's folder, so each image makes it owner only.
-    for folder in ("lure", "ledgerline", "assistant"):
+    for folder in ("lure", "ledgerline", "assistant", "staging", "grpc"):
         dockerfile = (lab.compose_file().parent / folder / "Dockerfile").read_text()
         assert f"\nRUN mkdir -m 0700 {lab.HTTPS_MOUNT} && chown 65534:65534 {lab.HTTPS_MOUNT}\n" in dockerfile, folder
     server = _lure_server()
@@ -3761,12 +3766,14 @@ def test_the_https_filler_writes_each_pair_owner_only_and_refuses_a_set_that_is_
         assert stat_mode(out / slot / "key.pem") == 0o400
 
 
-@pytest.mark.parametrize("folder, slot", [("ledgerline", "ledgerline"), ("ledgerline", "reports"), ("assistant", "assistant")])
+@pytest.mark.parametrize("folder, slot", [("ledgerline", "ledgerline"), ("ledgerline", "reports"), ("assistant", "assistant"),
+                                          *(("staging", slot) for slot in lab.EDGE_PORTS)])
 def test_each_https_server_serves_its_pair_when_the_volume_holds_it_and_http_alone_when_not(tmp_path, monkeypatch, folder, slot):
     spec = importlib.util.spec_from_file_location(f"{folder}_https_under_test", ROOT / "lab" / folder / "server.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert (mod.HTTPS_DIR, mod.HTTPS_PORT) == (lab.HTTPS_MOUNT, lab.HTTPS_PORT)
+    assert mod.HTTPS_DIR == lab.HTTPS_MOUNT
+    assert mod.HTTPS_PORTS == lab.EDGE_PORTS if folder == "staging" else mod.HTTPS_PORT == lab.HTTPS_PORT
     monkeypatch.setattr(mod, "HTTPS_DIR", str(tmp_path))
     assert mod.https_context(slot) is None
     _, pairs = lab.make_https_pairs()
@@ -3907,7 +3914,7 @@ def test_the_https_answer_key_rows_match_their_one_source(tmp_path):
     assert key["version"] == 1 and list(key) == ["version", "https"]
     https = key["https"]
     assert https["port"] == lab.HTTPS_PORT
-    assert https["hosts"] == [lab.HTTPS_SLOTS[slot] for slot in ("ledgerline", "reports", "assistant")]
+    assert https["hosts"] == [lab.HTTPS_SLOTS[slot] for slot in ("ledgerline", "reports", "assistant", "grpc")]
     doc = yaml.safe_load(lab.compose_file().read_text())
     nets = [service["networks"] for service in doc["services"].values() if isinstance(service.get("networks"), dict)]
     aliases = {alias for net in nets for alias in (net.get("lab") or {}).get("aliases", [])}
@@ -5034,7 +5041,7 @@ def test_the_accounts_profile_is_one_of_the_known_profiles(fake):
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
         assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [
-            *lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR, lab.EMULATE, lab.EMULATE_KEYS]
+            *lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.GRPC, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR, lab.EMULATE, lab.EMULATE_KEYS]
 
 
 def test_the_seeder_service_names_no_secret_in_its_image_environment_or_command():
@@ -5788,7 +5795,13 @@ def test_the_staging_profile_is_started_by_its_own_flag_and_named_by_down_and_st
     assert cli.main(["lab", "up", "--staging"]) == 0
     assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "staging", "up"]
     out = capsys.readouterr().out
-    assert "edge.lab.test:8080" in out and "edge.lab.test:8081" in out and "lab/answers/staging.yaml" in out
+    assert all(f"edge.lab.test:{port}" in out for port in _staging_server().PORTS["edge"]) and "lab/answers/staging.yaml" in out
+    # The edge mounts its https pairs, so the filler makes their folders first, with --https or without.
+    assert dockerargv.args(run.calls[-2])[-2:] == [lab.HTTPS_PAIR, lab.HTTPS_SLOTS_COMMAND] and "8443" not in out
+    assert cli.main(["lab", "up", "--staging", "--https"]) == 0
+    assert dockerargv.args(run.calls[-1])[-2:] == [lab.TLSBAD_SERVICE, "edge"]
+    out = capsys.readouterr().out
+    assert "over https the weak edge on 8443, and on 8444 and 8446 under a certificate for another name and one of a foreign authority" in out
     # Out of PROFILES, as api is: no CI step starts it, and its one live module removes its services itself
     # (tests/livelab.py staging_profile), so down and status name it beside the others.
     lab.down()
@@ -5796,7 +5809,7 @@ def test_the_staging_profile_is_started_by_its_own_flag_and_named_by_down_and_st
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
         assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [
-            *lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR, lab.EMULATE, lab.EMULATE_KEYS]
+            *lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.INFRA, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.IDENTITY, lab.CAPTURE, lab.GRPC, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR, lab.EMULATE, lab.EMULATE_KEYS]
 
 
 def test_the_staging_services_keep_the_lure_rules_on_the_one_lab_network():
@@ -5812,8 +5825,10 @@ def test_the_staging_services_keep_the_lure_rules_on_the_one_lab_network():
         service = doc["services"][name]
         assert service["profiles"] == [lab.STAGING]
         assert service["networks"] == {"lab": {"aliases": [server.HOSTS[name]]}} and server.HOSTS[name] == f"{name}.lab.test"
-        for absent in ("ports", "expose", "network_mode", "sysctls", "cap_add", "privileged", "user", "volumes", "environment"):
+        for absent in ("ports", "expose", "network_mode", "sysctls", "cap_add", "privileged", "user", "environment"):
             assert absent not in service, (name, absent)
+        # The edge mounts its own https pairs, read only, and the two behind it nothing.
+        assert _only_the_https_mount(name, service) and ("volumes" in service) is (name == "edge"), name
         for key in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
             assert service[key] == lure[key], (name, key)
         assert (service["read_only"], service["cap_drop"], service["security_opt"]) == (True, ["ALL"], ["no-new-privileges:true"])
@@ -5832,16 +5847,20 @@ def test_the_staging_services_keep_the_lure_rules_on_the_one_lab_network():
     assert doc["networks"] == {"lab": {"name": "knight-lab", "internal": True}}
     # The edge forwards to the cache alone and the cache to the origin alone, each at a fixed port; no name or address
     # comes from a request.
-    assert server.UPSTREAM == {"origin": None, "cache": (server.HOSTS["origin"], server.ORIGIN_PORT),
-                               "edge": (server.HOSTS["cache"], server.CACHE_PORT)}
-    assert server.PORTS == {"origin": (server.ORIGIN_PORT,), "cache": (server.CACHE_PORT,), "edge": (server.WEAK_PORT, server.CLEAN_PORT)}
+    assert server.UPSTREAM == {"origin": (), "cache": ((server.HOSTS["origin"], server.ORIGIN_PORT),),
+                               "edge": tuple((server.HOSTS["cache"], port) for port in server.PORTS["cache"])}
+    assert server.PORTS == {"origin": (8080,), "cache": (8080, 8081, 8082, 8083, 8084), "edge": (8080, 8081, 8082, 8083, 8084, 8085, 8086)}
     # The image is apishop's: the lure's base, pip, ensurepip and every shell removed, a non-root user.
     dockerfile = (ROOT / "lab" / "staging" / "Dockerfile").read_text()
     apishop = (ROOT / "lab" / "apishop" / "Dockerfile").read_text()
     assert "\nUSER 65534:65534\n" in dockerfile and 'ENTRYPOINT ["/opt/lab/server.py"]' in dockerfile
     assert [line for line in dockerfile.splitlines() if line.startswith("FROM ")] == [
         line for line in (ROOT / "lab" / "lure" / "Dockerfile").read_text().splitlines() if line.startswith("FROM ")]
-    assert dockerfile[dockerfile.index("\nFROM "):] == apishop[apishop.index("\nFROM "):]
+    # And the folder the https pairs are mounted under, owner only, as the other https servers' images make it.
+    made = ("# The https pairs' volume takes this folder's owner and mode, whichever service mounts it first (lab/compose.yaml).\n"
+            f"RUN mkdir -m 0700 {lab.HTTPS_MOUNT} && chown 65534:65534 {lab.HTTPS_MOUNT}\n")
+    assert dockerfile.count(made) == 1
+    assert dockerfile.replace(made, "")[dockerfile.index("\nFROM "):] == apishop[apishop.index("\nFROM "):]
     assert not set(STAGING_SERVICES) & set(yaml.safe_load(lab.ipv6_file().read_text())["services"])
     watched = [entry for entry in yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text())["updates"]
                if entry["package-ecosystem"] == "docker"]
@@ -5849,26 +5868,48 @@ def test_the_staging_services_keep_the_lure_rules_on_the_one_lab_network():
 
 
 def test_the_staging_answer_key_matches_its_sources():
-    # lab/answers/staging.yaml, version 1: a closed field set, each value tied to the one place it comes from.
+    # lab/answers/staging.yaml, version 3: a closed field set, each value tied to the one place it comes from.
     key, server = _staging_key(), _staging_server()
     doc = yaml.safe_load(lab.compose_file().read_text())
     aliases = {name: doc["services"][name]["networks"]["lab"]["aliases"] for name in STAGING_SERVICES}
-    assert list(key) == ["version", "host", "ports", "not_targets", "smuggling", "cache"] and key["version"] == 1
+    assert list(key) == ["version", "host", "ports", "not_targets", "smuggling", "cache", "deception", "https"] and key["version"] == 4
     assert [key["host"]] == aliases["edge"] and key["host"] == server.HOSTS["edge"]
-    assert key["ports"] == {"weak": server.WEAK_PORT, "clean": server.CLEAN_PORT} == {"weak": 8080, "clean": 8081}
+    assert key["ports"] == {"weak": server.WEAK_PORT, "clean": server.CLEAN_PORT, "chunks": server.CHUNKS_PORT, "twice": server.TWICE_PORT,
+                            "lengths": server.LENGTHS_PORT, "leaky": server.LEAKY_PORT}
+    assert list(key["ports"].values()) == [8080, 8081, 8083, 8084, 8085, 8086]
     check = doc["services"]["edge"]["healthcheck"]["test"][-1]
     assert all(f"('127.0.0.1', {port})" in check for port in key["ports"].values())
     assert key["not_targets"] == aliases["cache"] + aliases["origin"] == [server.HOSTS["cache"], server.HOSTS["origin"]]
     assert set(key["smuggling"]) == {"tool", "cases"} and key["smuggling"]["tool"] == "smugglex"
     assert {row["port"]: row["finding"] for row in key["smuggling"]["cases"]} == server.SMUGGLING
-    assert set(server.SMUGGLING) == set(key["ports"].values())
-    assert set(key["cache"]) == {"tool", "port", "header", "cases"} and key["cache"]["tool"] == "web-cache-vulnerability-scanner"
+    assert set(server.SMUGGLING) == set(key["ports"].values()) - {server.LEAKY_PORT}
+    # Every check of smugglex has a port where it must speak, and speaks nowhere on the clean one.
+    said = {row["port"]: row["checks"] for row in key["smuggling"]["cases"]}
+    assert {check for checks in said.values() for check in checks} == set(parse.SMUGGLEX_CHECKS)
+    assert [port for port, checks in said.items() if not checks] == [server.CLEAN_PORT]
+    # And every technique of the cache scanner that can reach the target has its fault.
+    leaks = key["cache"]["leaky"]
+    assert leaks["port"] == server.LEAKY_PORT and leaks["cases"] == server.LEAKS
+    asked = imagescript.load(ROOT / "containers/wcvs" / "cache.py", "deception", "tlspipe", "visitor").TECHNIQUES.split(",")
+    assert [t for t in asked if t not in server.LEAKS] == ["deception", "css", "headers"]
+    assert set(key["cache"]) == {"tool", "port", "header", "cases", "leaky"} and key["cache"]["tool"] == "web-cache-vulnerability-scanner"
     assert key["cache"]["port"] == server.WEAK_PORT and key["cache"]["header"] == server.UNKEYED
     assert {row["path"]: row["finding"] for row in key["cache"]["cases"]} == server.CACHE_CASES
     # The cache scanner's profile has no path input and its wrapper
-    # runs it on the URL / alone, so the key names only what / can show, and no deception case.
+    # runs it on the URL / alone, so the key names only what / can show.
     assert [row["path"] for row in key["cache"]["cases"]] == ["/"]
     assert "deception" not in server.CACHE_CASES.values()
+    # Knight's own deception check runs on every port the healthcheck opens, and finds the planted case on the one that changes.
+    assert set(key["deception"]) == {"tool", "cases"} and key["deception"]["tool"] == key["cache"]["tool"]
+    assert {row["port"]: row["finding"] for row in key["deception"]["cases"]} == server.DECEPTION
+    assert set(server.DECEPTION) == set(server.PORTS["edge"]) and server.DECEPTION[server.CHANGING_PORT] == "found" and server.CHANGING_PORT == 8082
+    # Over https: the port of the edge's own name, which shows what the weak port shows, and the two each tool ends its call at.
+    https = key["https"]
+    assert set(https) == {"port", "smuggling", "cache", "refused"} and https["port"] == lab.EDGE_PORTS["edge"] == lab.HTTPS_PORT
+    assert https["smuggling"] == server.SMUGGLING[server.WEAK_PORT] and [https["cache"]] == key["cache"]["cases"]
+    assert {**https["refused"], https["port"]: None} == server.CERTIFICATES and list(server.CERTIFICATES) == list(server.HTTPS_PORTS.values())
+    assert lab.HTTPS_SLOTS_OF["edge"] == tuple(server.HTTPS_PORTS) and {lab.HTTPS_SLOTS[s] for s in ("edge", "edge-untrusted")} == {key["host"]}
+    assert set(https["refused"].values()) < set(parse.SCAN_FAULTS)
     # Both tools are in the catalog, each marked staging only.
     tools = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]
     for tool in (key["smuggling"]["tool"], key["cache"]["tool"]):
@@ -5909,7 +5950,7 @@ def test_the_gate_refuses_the_cache_and_the_origin_under_the_lab_scope_and_the_s
 @contextlib.contextmanager
 def _staging_up(server):
     """The origin, the cache and the edge of lab/staging/server.py on loopback, each on a port the kernel picks, the
-    cache pointed at this origin and the edge at this cache: yields the edge's weak and clean ports."""
+    cache pointed at this origin and the edge at this cache: yields the edge's ports in the order of PORTS."""
     started = []
 
     def serve(found):
@@ -5919,10 +5960,11 @@ def _staging_up(server):
         return found
 
     try:
-        (origin,) = serve(server.servers("origin", "127.0.0.1", (0,), None))
-        (cache,) = serve(server.servers("cache", "127.0.0.1", (0,), origin.server_address[:2]))
-        weak, clean = serve(server.servers("edge", "127.0.0.1", (0, 0), cache.server_address[:2]))
-        yield weak.server_address[1], clean.server_address[1]
+        def at(role, *upstream):
+            return tuple(one.server_address[:2] for one in serve(server.servers(role, "127.0.0.1", (0,) * len(server.PORTS[role]), upstream)))
+
+        ports = [port for _, port in at("edge", *at("cache", *at("origin")))]
+        yield tuple(ports)
     finally:
         for one in started:
             one.shutdown()
@@ -5961,7 +6003,7 @@ def test_the_staging_edge_and_cache_disagree_on_8080_and_the_clean_edge_refuses_
     # upstream connection per request, so nothing is left over.
     server = _staging_server()
     attack = _smuggle(b"GET /smuggled/ HTTP/1.1\r\nX-Ignore: x")
-    with _staging_up(server) as (weak, clean):
+    with _staging_up(server) as (weak, clean, *_):
         assert _status(_exchange(clean, attack)) == 400
         assert _status(_exchange(clean, VICTIM)) == 200
         assert _status(_exchange(weak, attack)) == 200
@@ -5981,7 +6023,7 @@ def test_the_staging_weak_port_holds_a_timing_probe_and_the_clean_port_refuses_i
     server = _staging_server()
     monkeypatch.setattr(server, "READ_TIMEOUT", 5.0)
     probe = b"POST / HTTP/1.1\r\nHost: edge.lab.test\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA"
-    with _staging_up(server) as (weak, clean):
+    with _staging_up(server) as (weak, clean, *_):
         began = time.monotonic()
         assert _status(_exchange(clean, probe)) == 400
         assert time.monotonic() - began < 4.0
@@ -5989,6 +6031,140 @@ def test_the_staging_weak_port_holds_a_timing_probe_and_the_clean_port_refuses_i
         assert _status(_exchange(weak, probe)) == 502
         assert time.monotonic() - began >= 5.0
         assert _status(_exchange(weak, VICTIM)) == 200
+
+
+# The first request of each smugglex check that a fault of the lab answers, with its number in smugglex 0.4.0's own list
+# (payload.rs): the header lines between Connection and the blank line, and the body.
+CHUNKED = "Transfer-Encoding: chunked"
+SMUGGLEX_ASKS = {
+    ("cl-te", 0): (["Content-Length: 6", CHUNKED], "0\r\n\r\nG"),
+    ("te-cl", 0): (["Content-Length: 4", CHUNKED], "1\r\nA\r\n0\r\n\r\n"),
+    ("te-te", 0): (["Content-Length: 4", CHUNKED, "Transfer-Encoding: identity"], "1\r\nA\r\n0\r\n\r\n"),
+    ("cl-edge", 0): (["Content-Length: 0", "Content-Length: 6"], "SMUGGL"),
+    ("cl-edge", 14): (["Content-Length: 0", CHUNKED], "1\r\nA\r\n0\r\n\r\n"),
+    ("cl-edge", 18): (["content-length: 6", CHUNKED], "0\r\n\r\nG"),
+}
+
+
+def _smugglex_ask(name: tuple[str, int]) -> bytes:
+    lines, body = SMUGGLEX_ASKS[name]
+    return "\r\n".join(["POST / HTTP/1.1", "Host: edge.lab.test", "Connection: keep-alive", *lines, "", body]).encode()
+
+
+def test_each_check_of_smugglex_waits_on_the_port_its_fault_stands_on_and_on_no_other(monkeypatch):
+    """smugglex takes a request that outlives its clock for a finding, so the fault behind each check is one side waiting for
+    bytes the other never sent. Failed before: cl-te and te-te waited nowhere, so the lab could not show that they find anything."""
+    server = _staging_server()
+    monkeypatch.setattr(server, "READ_TIMEOUT", 1.5)
+    want = {row["port"]: set(row["checks"]) for row in _staging_key()["smuggling"]["cases"]}
+    with _staging_up(server) as ports:
+        def waits(at, name):
+            began = time.monotonic()
+            status = _status(_exchange(at, _smugglex_ask(name)))
+            waited = time.monotonic() - began >= 1.5
+            assert (status == 502) == waited, (at, name, status)
+            return waited
+
+        for port, at in zip(server.PORTS["edge"], ports, strict=False):
+            if port in want:
+                assert {name[0] for name in SMUGGLEX_ASKS if waits(at, name)} == want[port], port
+                assert _status(_exchange(at, VICTIM)) == 200, port
+
+
+def test_what_a_request_leaves_over_on_the_ports_with_one_fault_reaches_no_other_client():
+    """Those three ports are for the timing alone: each request has a connection of its own to the cache, so the planted harm stays 8080's."""
+    server = _staging_server()
+    with _staging_up(server) as ports:
+        at = dict(zip(server.PORTS["edge"], ports, strict=False))
+        for port in server.APART:
+            _exchange(at[port], _smugglex_ask(("te-cl", 0)))
+            for _ in range(3):
+                reply = _exchange(at[port], VICTIM)
+                assert _status(reply) == 200 and b"<title>staging</title>" in reply, port
+
+
+# What the cache scanner sends for each technique, as WCVS 2.0.0 writes it (techniques.go), BUST for its cache buster: the
+# request that poisons, its header lines and body, then the request that must come back with the poison in it. The dos
+# technique looks for another status in place of a word.
+BUST, POISON = "knightcb=cb123456789012", "p736148717977"
+WCVS_ASKS = {
+    "cookies": (f"/?{BUST}", [f"Cookie: theme={POISON}"], "", f"/?{BUST}"),
+    "forwarding": (f"/?{BUST}", ["X-Forwarded-Port: 31337"], "", f"/?{BUST}"),
+    "dos": (f"/?{BUST}", [f"X-Oversized-Header-{n}: Big-Value-{'0' * 80}" for n in range(1, 51)], "", f"/?{BUST}"),
+    "parameters": (f"/?utm_source={POISON}&{BUST}", [], "", f"/?{BUST}"),
+    "fatget": (f"/?{BUST}", [], f"q={POISON}", f"/?{BUST}"),
+    "cloaking": (f"/?utm_source=foobar;q={POISON}&{BUST}", [], "", f"/?{BUST}"),
+    "pollution": (f"/?q=foobar&q={POISON}&{BUST}", [], "", f"/?q=foobar&{BUST}"),
+    "encoding": (f"/?q=foobar&%71={POISON}&{BUST}", [], "", f"/?q=foobar&{BUST}"),
+}
+
+
+def _poisoned(at: int, technique: str) -> bool:
+    """Whether the second request of `technique` gets what the first one put in the cache, by the way the cache scanner's own requests
+    take: its head goes through the filter of Knight's proxy (containers/wcvs/cache.py rewrite) before it goes out."""
+    wrapper = imagescript.load(ROOT / "containers/wcvs" / "cache.py", "deception", "tlspipe", "visitor")
+    poison, lines, body, again = WCVS_ASKS[technique]
+    # A cache buster of its own for each technique, as WCVS draws one for each request, so none is answered from another's entry.
+    own_bust = f"knightcb=cb{100000000000 + list(WCVS_ASKS).index(technique)}"
+    poison, again = poison.replace(BUST, own_bust), again.replace(BUST, own_bust)
+
+    def ask(target, lines=(), body=""):
+        told = [*lines, *([f"Content-Length: {len(body)}"] if body else [])]
+        head = "\r\n".join([f"GET {target} HTTP/1.1", f"Host: edge.lab.test:{at}", *told]).encode()
+        sent, size, own = wrapper.rewrite(head, "cb999999999999", f"edge.lab.test:{at}")
+        assert (size, own) == (len(body), True), technique
+        return _exchange(at, sent.rstrip(b"\r\n") + b"\r\n\r\n" + body.encode())
+
+    word = b"31337" if technique == "forwarding" else POISON.encode()
+    ask(poison, lines, body)
+    reply = ask(again)
+    if b"X-Cache: hit" not in reply:
+        return False
+    return _status(reply) == 400 if technique == "dos" else word in reply
+
+
+@pytest.mark.parametrize("technique", list(WCVS_ASKS))
+def test_each_technique_of_the_cache_scanner_poisons_the_leaky_site_and_not_the_clean_one(technique):
+    """Failed before: the lab had an unkeyed header alone, so eight techniques could find nothing there, and a scan that found
+    nothing said nothing of whether they work."""
+    server = _staging_server()
+    assert set(WCVS_ASKS) == set(server.LEAKS)
+    with _staging_up(server) as ports:
+        at = dict(zip(server.PORTS["edge"], ports, strict=False))
+        assert _poisoned(at[server.LEAKY_PORT], technique)
+        assert not _poisoned(at[server.CLEAN_PORT], technique)
+
+
+def test_each_technique_needs_its_own_fault(monkeypatch):
+    """One fault for each technique: with one closed, its technique alone falls silent, so a finding names its cause."""
+    whole = {"leaky_key": lambda query: query}
+    server = _staging_server()
+
+    def silent():
+        with _staging_up(server) as ports:
+            return {t for t in server.LEAKS if not _poisoned(ports[server.PORTS["edge"].index(server.LEAKY_PORT)], t)}
+
+    assert silent() == set()
+    # The key of the whole query closes the four that rest on what it leaves out, and touches no other.
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "leaky_key", whole["leaky_key"])
+        assert silent() == {"parameters", "cloaking", "pollution", "encoding"}
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "LEAKY_LINES", 1000)
+        assert silent() == {"dos"}
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "LEAKY_COOKIE", "other")
+        assert silent() == {"cookies"}
+
+
+def test_the_cache_scanners_key_check_passes_on_the_leaky_site(monkeypatch):
+    server = _staging_server()
+    wrapper = imagescript.load(ROOT / "containers/wcvs" / "cache.py", "deception", "tlspipe", "visitor")
+    monkeypatch.setattr(wrapper, "KEY_GAP", 0)
+    with _staging_up(server) as ports:
+        at = ports[server.PORTS["edge"].index(server.LEAKY_PORT)]
+        a, b = wrapper.key_busters()
+        assert wrapper.key_check(wrapper.Proxy(wrapper.Call("127.0.0.1", server.HOSTS["edge"], at, 1000, 5), {a, b}), a, b)
 
 
 TIMING_PROBE = b"POST / HTTP/1.1\r\nHost: edge.lab.test\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA"
@@ -6015,7 +6191,7 @@ def test_a_timing_probe_on_8080_holds_no_request_on_another_client_connection(mo
     server = _staging_server()
     monkeypatch.setattr(server, "READ_TIMEOUT", 5.0)
     answers: list[bytes] = []
-    with _staging_up(server) as (weak, _):
+    with _staging_up(server) as (weak, *_):
         began = time.monotonic()
         with _probe_held(weak, answers):
             asked = time.monotonic()
@@ -6033,7 +6209,7 @@ def test_the_planted_cl_te_still_desyncs_the_next_request_on_its_upstream_connec
     server = _staging_server()
     monkeypatch.setattr(server, "READ_TIMEOUT", 5.0)
     answers: list[bytes] = []
-    with _staging_up(server) as (weak, _):
+    with _staging_up(server) as (weak, *_):
         with _probe_held(weak, answers):
             assert _status(_exchange(weak, _smuggle(b"GET /smuggled/ HTTP/1.1\r\nX-Ignore: x"), timeout=3.0)) == 200
             poisoned = _exchange(weak, VICTIM, timeout=3.0)
@@ -6044,7 +6220,7 @@ def test_the_planted_cl_te_still_desyncs_the_next_request_on_its_upstream_connec
 
 def test_the_weak_edge_keeps_at_most_its_bound_of_idle_upstream_connections():
     server = _staging_server()
-    edge = server.Edge(("127.0.0.1", 9))
+    edge = server.Edge((("127.0.0.1", 9),))
     pairs = [socket.socketpair() for _ in range(server.POOL_IDLE + 2)]
     for ours, _ in pairs:
         edge._give_back((ours, ours.makefile("rb")))
@@ -6166,19 +6342,117 @@ def test_the_cache_scanners_key_check_passes_on_the_staging_edge(monkeypatch):
     # in-process edge, cache and origin. Before the fix the second probe was a miss, so every call ended with
     # NO_KEY and the scanner never started.
     server = _staging_server()
-    spec = importlib.util.spec_from_file_location("wcvs_cache_for_staging", ROOT / "containers/wcvs" / "cache.py")
-    wrapper = importlib.util.module_from_spec(spec)
-    before = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
-    try:
-        spec.loader.exec_module(wrapper)
-    finally:
-        sys.dont_write_bytecode = before
+    wrapper = imagescript.load(ROOT / "containers/wcvs" / "cache.py", "deception", "tlspipe", "visitor")
     monkeypatch.setattr(wrapper, "KEY_GAP", 0)
-    with _staging_up(server) as (weak, _clean):
+    with _staging_up(server) as (weak, *_):
         call = wrapper.Call("127.0.0.1", server.HOSTS["edge"], weak, 1000, 5)
         a, b = wrapper.key_busters()
         assert wrapper.key_check(wrapper.Proxy(call, {a, b}), a, b)
+
+
+def test_knights_deception_check_finds_the_page_the_staging_cache_keeps_under_a_files_name_and_only_there(monkeypatch):
+    server = _staging_server()
+    wrapper = imagescript.load(ROOT / "containers/wcvs" / "cache.py", "deception", "tlspipe", "visitor")
+    monkeypatch.setattr(wrapper, "KEY_GAP", 0)
+    with _staging_up(server) as ports:
+        for port, at in zip(server.PORTS["edge"], ports, strict=False):
+            proxy = wrapper.Proxy(wrapper.Call("127.0.0.1", server.HOSTS["edge"], at, 1000, 5), set())
+            own = wrapper.deceive(proxy)
+            if server.DECEPTION[port] == "page_kept":
+                assert (own["page"], set(own), proxy.counts["forwarded"]) == ("page_kept", {"url", "word", "page"}, 2), port
+                continue
+            # Every ending that leaves the path ending in a static suffix before any query; the lab's cache keeps nothing else.
+            files = [n for n, path in enumerate(wrapper.deception.paths(own["word"]), 1) if path.partition("?")[0].endswith(server.STATIC)]
+            assert own["page"] == "asked" and own["forms"]["found"] == files and len(files) == 22, own
+            assert own["forms"]["not_kept"] == sorted(set(range(1, 35)) - set(files)) and not any(own["signs"].values()), own
+            assert proxy.counts["forwarded"] == 75 and proxy.counts["upstream_failed"] == 0
+            # The page every visitor gets is not among what the cache holds now.
+            assert b"X-Cache: miss" in _exchange(at, f"GET / HTTP/1.1\r\nHost: {server.HOSTS['edge']}:{at}\r\nConnection: close\r\n\r\n".encode())
+
+
+@pytest.fixture
+def staging_https(tmp_path, monkeypatch):
+    """The staging front end with its https pairs in place, as `knight lab up --staging --https` leaves them, and the bundle a lab
+    call's tool reads: (the edge's ports by name, that bundle's path)."""
+    from knight import trust
+
+    server = _staging_server()
+    monkeypatch.setattr(server, "HTTPS_DIR", str(tmp_path / "https"))
+    (tmp_path / "https").mkdir()
+    authority, pairs = lab.make_https_pairs()
+    _lure_server().write_pairs(json.dumps({s: p.decode("ascii") for s, p in pairs.items()}).encode(), str(tmp_path / "https"))
+    bundle = tmp_path / "bundle.pem"
+    bundle.write_bytes(trust.verified(trust.CA_BUNDLE) + b"\n" + authority)
+    with _staging_up(server) as ports:
+        yield dict(zip(("weak", "clean", "changing", "chunks", "twice", "lengths", "leaky", *server.HTTPS_PORTS), ports, strict=True)), bundle
+
+
+def test_the_staging_edge_over_tls_disagrees_with_its_cache_as_its_weak_port_does(staging_https):
+    ports, bundle = staging_https
+    smuggle = imagescript.load(ROOT / "containers/smugglex" / "smuggle.py", "tlspipe", "visitor")
+    smuggle.tlspipe.BUNDLE = str(bundle)
+    pipe = smuggle.tlspipe.Pipe("127.0.0.1", ports["edge"], lab.EDGE_HOST)
+    at = pipe.start()
+    try:
+        # The bytes smugglex would write reach the edge as they are, and the next request reads what they left behind.
+        assert _status(_exchange_whole(at, _smuggle(b"GET /account/ HTTP/1.1\r\nX: "))) == 200
+        assert b"Signed in as lab-user" in _exchange_whole(at, VICTIM)
+    finally:
+        pipe.stop()
+    # Each close said so, so nothing of the lab's own reads as a cut reply.
+    assert pipe.fault is None and {k: v for k, v in pipe.counts.items() if v} == {"connections": 2, "opened": 2}
+
+
+def _exchange_whole(port: int, data: bytes) -> bytes:
+    """Send `data` and read one whole reply, the sending half left open, as a client that waits for its answer does."""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as conn, conn.makefile("rb") as rfile:
+        conn.sendall(data)
+        head = b""
+        while (line := rfile.readline()) not in (b"\r\n", b""):
+            head += line
+        return head + b"\r\n" + rfile.read(int(re.search(rb"(?i)content-length: (\d+)", head)[1]))
+
+
+def test_the_staging_edge_over_tls_gives_its_whole_reply_to_a_client_that_wrote_past_it(staging_https):
+    import ssl
+
+    ports, bundle = staging_https
+    context = ssl.create_default_context(cafile=str(bundle))
+    # The edge refuses the head and closes with this much unread, as it does on its http port.
+    long_head = b"GET / HTTP/1.1\r\nX-Long: " + b"a" * 65536 + b"\r\n\r\n"
+    with socket.create_connection(("127.0.0.1", ports["edge"]), timeout=10) as raw, \
+            context.wrap_socket(raw, server_hostname=lab.EDGE_HOST, suppress_ragged_eofs=False) as conn:
+        conn.sendall(long_head)
+        got = b""
+        while chunk := conn.recv(65536):
+            got += chunk
+    assert _status(got) == 431 and got.endswith(b"too large\n")
+
+
+def test_the_cache_scanners_key_check_passes_over_tls_and_stops_at_the_two_bad_certificates(staging_https, monkeypatch):
+    ports, bundle = staging_https
+    wrapper = imagescript.load(ROOT / "containers/wcvs" / "cache.py", "deception", "tlspipe", "visitor")
+    wrapper.tlspipe.BUNDLE = str(bundle)
+    monkeypatch.setattr(wrapper, "KEY_GAP", 0)
+    refused = _staging_key()["https"]["refused"]
+    for slot, port in lab.EDGE_PORTS.items():
+        proxy = wrapper.Proxy(wrapper.Call("127.0.0.1", lab.EDGE_HOST, ports[slot], 1000, 5, "https"), set())
+        assert wrapper.key_check(proxy, *wrapper.key_busters()) is (slot == "edge"), slot
+        # A and A again, then each of the new addresses with A right after it.
+        assert proxy.fault == refused.get(port) and proxy.opened == (2 + 2 * wrapper.visitor.ROUNDS if slot == "edge" else 0), slot
+
+
+def test_the_staging_edge_serves_http_alone_with_no_pair(tmp_path, monkeypatch):
+    server = _staging_server()
+    monkeypatch.setattr(server, "HTTPS_DIR", str(tmp_path))
+    upstream = (("127.0.0.1", 1),) * len(server.PORTS["cache"])
+    assert [type(one) for one in _closed(server.servers("edge", "127.0.0.1", (0,) * 7, upstream))] == [server.Server] * 7
+
+
+def _closed(found):
+    for one in found:
+        one.server_close()
+    return found
 
 
 def test_the_staging_cache_entries_expire_and_are_bounded():
@@ -7903,3 +8177,155 @@ def test_the_clean_page_answers_alike_with_and_without_the_hidden_name():
     assert got(drift) != got(drift)
     # A write to any of them is 405.
     assert {server.answer(m, p, b"").status for m in ("POST", "PUT", "DELETE") for p in server.PARAM_PATHS} == {405}
+
+
+# --- The grpc profile: a gRPC server that lists its interface over reflection, for grpcurl's list profile --------------
+# Each test below failed before the change: the compose file had no grpc service, lab.py no GRPC profile, and lab/grpc and
+# lab/answers/grpc.yaml did not exist. None of them starts the server: its packages are in its image alone, so what gRPC
+# itself does with it is shown by tests/live/test_grpcurl_live.py and nowhere else.
+
+
+def _grpc_server():
+    return _apishop_module("grpc_server_under_test", ROOT / "lab" / "grpc" / "server.py")
+
+
+def _grpc_key() -> dict:
+    return yaml.safe_load((ROOT / "lab" / "answers" / "grpc.yaml").read_text())
+
+
+def test_the_grpc_profile_is_started_by_its_own_flag_and_named_by_down_and_status(fake, capsys):
+    assert lab.GRPC == "grpc" and lab.GRPC not in lab.PROFILES
+    run = fake()
+    assert lab.up() is None
+    assert lab.GRPC not in dockerargv.args(run.calls[-1])
+    lab.up(grpc=True)
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "grpc", "up"]
+    assert cli.main(["lab", "up", "--grpc"]) == 0
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "grpc", "up"]
+    out = capsys.readouterr().out
+    ports = _grpc_key()["ports"]
+    assert f"grpc.lab.test:{ports['clear']}" in out and f"grpc.lab.test:{ports['bare']}" in out and "lab/answers/grpc.yaml" in out
+    # With --https the service is made again once its pair is there, since it reads the pair only when it starts.
+    lab.up(grpc=True, https=True)
+    assert dockerargv.args(run.calls[-1])[-2:] == [lab.TLSBAD_SERVICE, "grpc"] and "--force-recreate" in dockerargv.args(run.calls[-1])
+    lab.down()
+    lab.status()
+    for argv in run.calls[-2:]:
+        assert dockerargv.args(argv).count(lab.GRPC) == 1
+
+
+def test_the_grpc_service_keeps_the_lure_rules_on_the_one_lab_network():
+    # It installs packages, which no other lab image does, so it gets every one of the lure's rules: its own profile, no
+    # published or exposed port, a read-only root, no capability, no new privileges, the memory and process limits, and
+    # the one internal lab network.
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    server, key, lure = _grpc_server(), _grpc_key(), doc["services"]["lure"]
+    assert [name for name, s in doc["services"].items() if lab.GRPC in s.get("profiles", [])] == ["grpc"]
+    service = doc["services"]["grpc"]
+    assert service["profiles"] == [lab.GRPC]
+    assert service["networks"] == {"lab": {"aliases": [key["host"], key["other_name"]]}}
+    assert (service["build"], service["image"], service["pull_policy"]) == ("grpc", "knight-lab-grpc:local", "build")
+    for absent in ("ports", "expose", "network_mode", "sysctls", "cap_add", "privileged", "user", "environment", "command", "depends_on"):
+        assert absent not in service, absent
+    for name in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
+        assert service[name] == lure[name], name
+    assert (service["read_only"], service["cap_drop"], service["security_opt"]) == (True, ["ALL"], ["no-new-privileges:true"])
+    assert _only_the_https_mount("grpc", service)
+    check = service["healthcheck"]["test"]
+    assert check[:3] == ["CMD", "/usr/local/bin/python", "-c"]
+    assert [int(port) for port in re.findall(r"\('127\.0\.0\.1', (\d+)\)", check[-1])] == [server.PORT, server.BARE_PORT]
+    assert "grpc" not in yaml.safe_load(lab.ipv6_file().read_text())["services"]
+    # The lure's base, a non-root user, and packages by hash and from built wheels alone.
+    dockerfile = (ROOT / "lab" / "grpc" / "Dockerfile").read_text()
+    assert [line for line in dockerfile.splitlines() if line.startswith("FROM ")] == [
+        line for line in (ROOT / "lab" / "lure" / "Dockerfile").read_text().splitlines() if line.startswith("FROM ")]
+    assert "\nUSER 65534:65534\n" in dockerfile and 'ENTRYPOINT ["/opt/lab/server.py"]' in dockerfile
+    installs = [line for line in dockerfile.splitlines() if "pip install" in line]
+    assert installs == ["RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/lab/requirements.txt"]
+    # The lock holds the three packages of requirements.in at its versions, and the one more grpcio asks for, by hash.
+    lock = (ROOT / "lab" / "grpc" / "requirements.txt").read_text()
+    pinned = re.findall(r"^([a-z-]+==[0-9.]+) \\((?:\n    --hash=sha256:[0-9a-f]{64}(?: \\)?)+)$", lock, re.M)
+    names = [name for name, _ in pinned]
+    assert len(names) == len(re.findall(r"==", lock)) == 4
+    assert names[:3] == (ROOT / "lab" / "grpc" / "requirements.in").read_text().split() and names[3].startswith("typing-extensions==")
+    watched = yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text())["updates"]
+    assert [e for e in watched if e["package-ecosystem"] == "docker" and "/lab/grpc" in e.get("directories", [])] != []
+    assert [e for e in watched if e["package-ecosystem"] == "pip" and e.get("directory") == "/lab/grpc"] != []
+
+
+def _shown_type(message: dict, field: dict) -> dict:
+    """A field's type as the answer key writes it: a scalar's word, a full name after a dot, or a map's two types."""
+    def word(one: dict) -> str:
+        return one["type_name"] if one["type"] in ("TYPE_MESSAGE", "TYPE_ENUM") else one["type"].removeprefix("TYPE_").lower()
+
+    for nested in message.get("nested_type", []):
+        if nested.get("options", {}).get("map_entry") and field.get("type_name", "").endswith(f".{message['name']}.{nested['name']}"):
+            key, value = nested["field"]
+            return {"type": f"map<{word(key)},{word(value)}>", "repeated": False}
+    return {"type": word(field), "repeated": field["label"] == "LABEL_REPEATED"}
+
+
+def test_the_grpc_answer_key_matches_its_sources():
+    # lab/answers/grpc.yaml, version 1: a closed field set, each value tied to the one place it comes from. This holds the
+    # interface as data; it is no proof that grpcurl reads it so.
+    key, server = _grpc_key(), _grpc_server()
+    assert list(key) == ["version", "host", "other_name", "ports", "not_a_method", "services", "messages"] and key["version"] == 1
+    assert key["ports"] == {"clear": server.PORT, "bare": server.BARE_PORT, "https": server.HTTPS_PORT}
+    assert server.HTTPS_PORT == lab.HTTPS_PORT and server.HTTPS_DIR == lab.HTTPS_MOUNT
+    assert key["host"] == lab.HTTPS_SLOTS[server.SLOT] and key["other_name"] not in lab.HTTPS_SLOTS.values()
+    # None of the three is the port its scheme means when none is named.
+    assert not {80, 443} & set(key["ports"].values())
+    services = {f"{file['package']}.{service['name']}": {
+        m["name"]: {"input": m["input_type"][1:], "output": m["output_type"][1:],
+                    "client_streaming": m["client_streaming"], "server_streaming": m["server_streaming"]} for m in service["method"]}
+        for file in server.FILES.values() for service in file["service"]}
+    assert key["services"] == services and tuple(sorted(services)) == server.SERVICES
+    messages = {f"{file['package']}.{message['name']}": message for file in server.FILES.values() for message in file["message_type"]}
+    named = {method[end] for service in services.values() for method in service.values() for end in ("input", "output")}
+    assert key["messages"] == {name: {f["name"]: _shown_type(messages[name], f) for f in messages[name]["field"]} for name in named}
+    # One of everything the program reads: each kind of call, a map, a group, an enum, a one-of and a nested message.
+    calls = {(m["client_streaming"], m["server_streaming"]) for service in services.values() for m in service.values()}
+    assert calls == {(False, False), (False, True), (True, False), (True, True)}
+    types = {f["type"] for fields in key["messages"].values() for f in fields.values()}
+    assert {"group", "string", ".knight.lab.v1.Kind", ".knight.lab.v1.Item.Size"} <= types and any(t.startswith("map<") for t in types)
+    item = messages["knight.lab.v1.Item"]
+    assert [f["name"] for f in item["field"] if "oneof_index" in f] == ["shelf", "loan"] and item["oneof_decl"] == [{"name": "place"}]
+    # The comment ends a block comment and goes on as a method would; no service holds that method.
+    assert f"*/ rpc {key['not_a_method']}(" in server.COMMENT and not any(key["not_a_method"] in methods for methods in services.values())
+    [placed] = server.FILES["knight/lab/v1/shelf.proto"]["source_code_info"]["location"]
+    assert placed["path"] == [6, 0, 2, 1] and placed["leading_comments"] == server.COMMENT
+    assert server.FILES["knight/lab/v1/shelf.proto"]["service"][0]["method"][1]["name"] == "WatchItems"
+
+
+def test_the_grpc_server_answers_reflection_from_its_own_files_and_nothing_else():
+    server = _grpc_server()
+    past, shelf = "knight/lab/v1/past.proto", "knight/lab/v1/shelf.proto"
+    assert server.answer("list_services", "") == ("services", ["knight.lab.v1.Past", "knight.lab.v1.Shelf"])
+    assert server.answer("file_by_filename", past) == ("files", [past])
+    # A file goes out with the one it imports, so a reader has every type it names.
+    assert server.answer("file_by_filename", shelf) == ("files", [shelf, past])
+    for name in ("Shelf", "Shelf.GetItem", "Item", "Item.Size", "Item.PricesEntry", "Kind"):
+        assert server.answer("file_containing_symbol", f"knight.lab.v1.{name}") == ("files", [shelf, past]), name
+    for name in ("Past", "Past.ReadPast", "PastRecord", "PastRecord.Section"):
+        assert server.answer("file_containing_symbol", f"knight.lab.v1.{name}") == ("files", [past]), name
+    for kind, asked in (("file_containing_symbol", "knight.lab.v1.Shelf.Extra"), ("file_containing_symbol", ""), ("file_by_filename", "../server.py"),
+                        ("all_extension_numbers_of_type", "knight.lab.v1.Item"), ("file_containing_extension", ""), (None, "")):
+        assert server.answer(kind, asked) == ("error", ["not found"]), (kind, asked)
+    # Every type a field or a method names is one the files declare, or the descriptors would not build in any reader.
+    declared = {f".{name}" for file in server.FILES.values() for name in server.symbols(file)}
+    named = set(re.findall(r"'type_name': '([^']+)'|'(?:in|out)put_type': '([^']+)'", repr(server.FILES)))
+    assert named and {a or b for a, b in named} <= declared
+
+
+def test_the_grpc_server_reads_its_own_pair_when_the_volume_holds_one(tmp_path, monkeypatch):
+    server = _grpc_server()
+    monkeypatch.setattr(server, "HTTPS_DIR", str(tmp_path))
+    assert server.pair() is None
+    _, pairs = lab.make_https_pairs()
+    _lure_server().make_slots(str(tmp_path))
+    # An empty folder, as a start without --https leaves it, is no pair.
+    assert server.pair() is None
+    _lure_server().write_pairs(json.dumps({s: p.decode("ascii") for s, p in pairs.items()}).encode(), str(tmp_path))
+    held = server.pair()
+    assert held is not None and _pem_blocks(held[0]) == [b"PRIVATE KEY"] and _pem_blocks(held[1]) == [b"CERTIFICATE"]
+    assert b"".join(sorted(held)) == b"".join(sorted(((tmp_path / "grpc" / n).read_bytes()) for n in ("key.pem", "cert.pem")))

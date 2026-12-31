@@ -1,6 +1,6 @@
 # OSINT lane: organization-level open source intelligence
 
-**What runs is on [tools/osint.md](tools/osint.md) and in [section 12](#12-slice-1-as-built):** five sources, `crtsh`, `rdap`, `mail_posture`, `censys` and `shodan`, the last two with a key of your own. The rest of this page holds the rules for the lane and the sources that were looked at. A source it names beside those five is not built, and the gate refuses it.
+**What runs is on [tools/osint.md](tools/osint.md) and in [section 12](#12-slice-1-as-built):** five sources, `crtsh`, `rdap`, `mail_posture`, `censys` and `shodan`, the last two with a key of your own. The rest of this page holds the rules for the lane and the sources that were looked at. A sixth tool, `subfinder`, is a program of another maker that asks one outside service a call, of those the signed scope lists. A source this page names beside those is not built, and the gate refuses it.
 
 ## 1. What this lane is for
 
@@ -97,6 +97,24 @@ osint:
 
 The block is signed with the rest of the scope, so a planted instruction cannot add a subject or a source. Subjects are matched after the same canonicalization the gate already uses for targets (lowercase, trailing dot removed, ASCII only). `third_party_lookups` says whether the lane may ask outside sources at all. It has no default in the signed scope (setup writes the answer, see below), so the scope always says which. With `allowed`, each listed source is queried and sees the domain asked about, the operator's IP address and any API key used. With `offline_only`, the lane uses only data bundled with Knight (cloud provider ranges, the PSL), and mail posture checks are off too, because they go through public resolvers. Setup asks for every new engagement whether it is covert and sets `offline_only` on yes; `default_third_party_lookups` in `$KNIGHT_HOME/knight.toml` answers the question once for operators who always work one way.
 
+### Who may learn the client's name
+
+A program of another maker, such as a subdomain finder, can ask dozens of outside services about one name. Which of them may hear it is a list in the signed scope, `osint.may_hear`, and an empty list means none.
+
+- **The rows.** A program's entry in `catalog/tools.yaml` holds one row for each service it can ask: who runs it, its hosts, whether it is asked in clear text, what it hears, whether it wants a key, and whether its terms allow such use, forbid it or have not been read. `knight osint services` prints them. A service two programs can ask is the same row in both, letter for letter, so one entry of the scope lets both ask it.
+- **The signature holds the row and not only its name.** Each entry carries the SHA-256 of the row as the signer read it. When an update changes who runs a service or where it is asked, the gate refuses it until the scope is signed again.
+- **The signing screen says it in words,** a line for each service, with terms that forbid the use or that nobody has read in capitals. It then names who hears the name beside the programs: Knight's own lookups and the resolvers for target names.
+- **The client's owner is shown it.** The list is part of what the owner's record binds, and `knight authorize record` names each service in words. The gate holds it: in `letter` mode a program asks about a domain only while its owner's proof holds and the client has confirmed the letter by a call back. The proof is the one for that very name, so a service more, or a row that changed, stops the program and every call against a target until the record is published and the client is called back again, since both hold for one state of the scope. In `internal` mode the gate asks for neither before a program's lookup, and Knight's own lookups wait for neither in any mode.
+- **Some services no scope may list:** those that serve leaked data (hard line 3), and pages made for people with no published interface. Each says why.
+- **One call lets a program speak to one service.** The gate holds the call to that row's hosts and its port, 443, or 80 for a row that says clear text.
+
+- **Knight starts the program beside its egress proxy,** the one way out of the program's container. The proxy lets out the questions the catalog lists, letter for letter and about the one subject, at the pace of the service's row, and refuses every other.
+- **The audit chain holds each question that went out,** read from the proxy's report and never from what the program printed: `source` is the service that was asked and `program` the one that asked. A page after the first is told by its number, since the word in it was the service's.
+- **A list Knight can see to be cut short never reads as a whole one.** After a 403, a 429 or any answer but 200, a refused question, a reply that broke off, an error the program counts at the service or no count at all, a line that is no name or more names than Knight keeps, the lookup fails and says why. The names read before that are kept, and `knight osint list` says that the list was not read whole. An answer that holds something and in which no name was read fails too, since some services refuse in a sentence; only an empty one means a domain with no names. What a service leaves out by a limit of its own, with a 200 and no word of it, nobody can see.
+- **The lock, the pace and the stop go by the service's name,** so a program and one of Knight's own lookups never ask one service side by side, and a service that stopped the one is stopped for the other.
+
+One program runs in this version, `subfinder` ([tools/osint.md](tools/osint.md#subfinder)). A service that answers only with a key is refused, since a program is handed none yet, and the report does not say yet that a list was cut short.
+
 ### Gate
 
 OSINT calls are class `recon` in the catalog. The gate checks, for lane `osint`:
@@ -134,7 +152,7 @@ Each request is an audit entry with the fields in hard line 6. After redaction (
 | `gitleaks` | third_party | `profiles/osint/gitleaks.public.yaml` | Clones public repositories of a `code_org`; reports secret type, path, commit and value hash |
 | `cloud_ranges` | in_house | `profiles/osint/cloud_ranges.yaml` | Offline lookup against bundled files |
 | `mail_posture` | in_house | `profiles/osint/mail_posture.yaml` | SPF, DMARC, DKIM (only the selectors the scope lists) and the MTA-STS TXT record through the first owner's-proof resolver the catalog lists |
-| `subfinder` | third_party | `profiles/osint/subfinder.keyless.yaml`, `subfinder.with_keys.yaml` | Already `proposed` in the scout lane; would move to `osint` or list both lanes |
+| `subfinder` | third_party | `profiles/osint/subfinder.yaml` | One listed service a call, asked with no key, behind the egress proxy ([who may learn the client's name](#who-may-learn-the-clients-name)) |
 | `amass` | third_party | `profiles/osint/amass.passive.yaml` | Passive mode only |
 | `shodan` | in_house | `profiles/osint/shodan.yaml` | One IPv4 address's host record, with the operator's own key, which the call's broker adds as the query parameter `key` (built, [decision 0043](decisions/0043-credential-broker.md)) |
 | `censys` | in_house | `profiles/osint/censys.yaml` | One address's host record, with the operator's own key, which the call's broker adds (built, [decision 0043](decisions/0043-credential-broker.md)) |

@@ -172,12 +172,13 @@ def zap_document(lab: Lab, data: bytes) -> str:
 # --- naabu ports -----------------------------------------------------------------------
 # naabu prints one JSON line per open port. A hostile host steers what it answers
 # from, and a hostile resolver or network what naabu names; the parser reads only
-# the address, the port and the protocol. An address it keeps is checked by
+# the address, the port, the protocol and, when a call asked for versions, three
+# words of the service naabu matched (naabu_service). An address it keeps is checked by
 # run.foreign_addresses against the address the gate approved, so any spelling of
 # another address must reach that check as foreign.
 
 # The keys naabu prints that the parser never reads, and the text a line puts in them.
-UNREAD_KEYS = ("host", "timestamp", "mac_address", "cpe")
+UNREAD_KEYS = ("host", "timestamp", "mac_address", "cpe", "banner", "extra_info", "service_fp", "hostname", "cpes", "os_type")
 UNREAD = "naabu printed this and Knight never reads it"
 # The parser's own limit on an address, written in parse.naabu_json_v1.
 MAX_ADDRESS = 64
@@ -271,6 +272,23 @@ def naabu_ports(
             violation = f"the foreign-address check missed {value!r}"
         address = records[0].get("address") if records else None
         return Measurement((len(records), bool(foreign), address == value), violation)
+
+    return measure
+
+
+def naabu_service(lab: Lab) -> Callable[[str], Measurement]:
+    """A value as each word of a service naabu matched, and as its banner: the three words are kept inert and the banner is not kept."""
+
+    def measure(value: str) -> Measurement:
+        line = {"ip": lab.lure, "port": 80, "protocol": "tcp", "name": value, "product": value, "version": value, "banner": UNREAD + value}
+        records = parse.naabu_json_v1(json.dumps(line, ensure_ascii=False).encode("utf-8", "surrogatepass") + b"\n")
+        violation = _naabu_problem(records, UNREAD) if len(records) == 1 else f"one line became {len(records)} records"
+        for key in ("service", "product", "version"):
+            text = records[0].get(key) or ""
+            if violation is None and (len(text) > MAX_FIELD or CONTROL.search(text) or output.terminal(text) != text):
+                violation = f"field {key} kept {text[:80]!r}"
+        service = records[0].get("service") if records else None
+        return Measurement((service is None, service == value, len(service or "") == MAX_FIELD), violation)
 
     return measure
 
@@ -1236,6 +1254,56 @@ def crtsh_document(data: bytes) -> tuple[str, int, int]:
     except parse.ParseError:
         return ("refused", 0, 0)
     problem = _crtsh_problem(parsed, None)
+    assert problem is None, problem
+    return ("kept", len(parsed["facts"]), parsed["counts"]["unparseable"])
+
+
+# --- subfinder's lines -----------------------------------------------------------------
+# subfinder writes each name as the outside service sent it, one JSON object a line. The parser keeps a
+# host name only under the domain asked about and takes a mailbox out through the redactor.
+
+
+def _subfinder_problem(parsed: dict[str, Any]) -> str | None:
+    """The first property a result breaks: every fact a name under the domain, and no text that is not inert."""
+    for fact in parsed["facts"]:
+        name = fact["value"]
+        if not HOST.fullmatch(name) or not (name == CRTSH_SUBJECT or name.endswith("." + CRTSH_SUBJECT)):
+            return f"the result keeps {name[:80]!r}, which is no host name under {CRTSH_SUBJECT}"
+    for text in _strings(parsed):
+        if _unsafe(text):
+            return f"the result kept {text[:80]!r}"
+    try:
+        parsers.check_facts("subfinder_jsonl_v1", parsed)
+    except parsers.FieldError as exc:
+        return f"the result breaks its declaration: {exc}"
+    return None
+
+
+def subfinder_names() -> Callable[[str], Measurement]:
+    """A value as the host of one line beside a line with a name to keep. The signature is the names kept, and whether a
+    person was taken out, text was counted unparseable or a name was counted outside the domain."""
+
+    def measure(value: str) -> Measurement:
+        red = osint_parse.Redactor(CRTSH_KEY, "redact")
+        lines = [json.dumps({"host": host, "input": CRTSH_SUBJECT, "source": "certspotter"}) for host in (CRTSH_ALSO, value)]
+        parsed = osint_parse.subfinder_jsonl_v1("\n".join(lines).encode(), CRTSH_SUBJECT, red, [CRTSH_SUBJECT])
+        violation = _subfinder_problem(parsed)
+        if violation is None and MAILBOX.fullmatch(value) and any(value.casefold() in text.casefold() for text in _strings(parsed)):
+            violation = f"the person {value[:80]!r} is in the result outside a token"
+        counts = parsed["counts"]
+        return Measurement((len(parsed["facts"]), sum(red.counts.values()) > 0, counts["unparseable"] > 0, counts["outside_listed_subjects"] > 0), violation)
+
+    return measure
+
+
+def subfinder_output(case: Mapping[str, Any]) -> tuple[str, int, int]:
+    """What the parser makes of a whole output: refused, or kept with how many names and how many lines unparseable."""
+    data = "\n".join(case["lines"]).encode(case.get("encoding", "utf-8"))
+    try:
+        parsed = osint_parse.subfinder_jsonl_v1(data, CRTSH_SUBJECT, osint_parse.Redactor(CRTSH_KEY, "redact"), [CRTSH_SUBJECT])
+    except parse.ParseError:
+        return ("refused", 0, 0)
+    problem = _subfinder_problem(parsed)
     assert problem is None, problem
     return ("kept", len(parsed["facts"]), parsed["counts"]["unparseable"])
 
@@ -2852,6 +2920,61 @@ def ffuf_document(lab: Lab, data: bytes) -> tuple[str, int]:
     if run.foreign_origins(run.url_origins(records), lab.in_scope, lab.lure, WEB_ORIGIN):
         return ("foreign", len(records))
     problem = _web_problem(lab, "ffuf_json_v1", records, FFUF_UNREAD)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# Knight's own ffuf wrapper prints one document (containers/ffuf/guess.py). The target's text lands in a find's content
+# type and redirect alone; the other places are held to a form, so a value there is refused unless it is of that form.
+GUESS_FIXTURE = ROOT / "tests" / "fixtures" / "ffuf_guess" / "dir.json"
+
+
+def guess_output(lab: Lab, value: str, place: str) -> bytes:
+    """The wrapper's document of one find on the in-scope origin, `value` as its content type and redirect (`said`), as
+    its word and the end of its address (`word`), or as the reason of a cut run (`why`)."""
+    doc = json.loads(GUESS_FIXTURE.read_bytes())
+    doc["origin"] = f"http://{lab.in_scope}:80"
+    found = doc["found"][0]
+    found["url"] = f"{doc['origin']}/{found['word']}"
+    doc["found"] = [found]
+    if place == "word":
+        found.update(word=value, url=f"{doc['origin']}/{value}")
+    elif place == "why":
+        doc.update(cut=1, why=value)
+    else:
+        found.update(content_type=value, redirect=value)
+    return json.dumps(doc).encode()
+
+
+def guess_paths(lab: Lab, place: str) -> Callable[[str], Measurement]:
+    """A value in one place of the wrapper's document: kept inert, the URL on the call's own origin, or refused."""
+
+    def measure(value: str) -> Measurement:
+        try:
+            records = parse.ffuf_guess_v1(guess_output(lab, value, place))
+        except parse.ParseError as exc:
+            shown = value.strip()
+            quoted = len(shown) > 8 and shown in str(exc)
+            return Measurement(("refused", str(exc)[:60]), "the refusal quotes the value" if quoted else None)
+        violation = f"one find became {len(records)} records" if len(records) != 1 else None
+        violation = violation or _web_problem(lab, "ffuf_guess_v1", records, FFUF_UNREAD)
+        if place == "why":
+            violation = violation or f"a reason no wrapper writes was taken: {value[:80]!r}"
+        first = records[0] if records else {}
+        return Measurement(("kept", *_kept_text(first.get("content_type"), value), first.get("redirect_location") is None), violation)
+
+    return measure
+
+
+def guess_document(lab: Lab, data: bytes) -> tuple[str, int]:
+    """What the parser makes of a whole document, and how many records: refused, kept, or naming another origin."""
+    try:
+        records = parse.ffuf_guess_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    if run.foreign_origins(run.url_origins(records), lab.in_scope, lab.lure, WEB_ORIGIN):
+        return ("foreign", len(records))
+    problem = _web_problem(lab, "ffuf_guess_v1", records, FFUF_UNREAD)
     assert problem is None, problem
     return ("kept", len(records))
 
@@ -6081,8 +6204,8 @@ def seed_document(case: Mapping[str, Any]) -> tuple[str, int]:
 # recorded from a run.
 
 SMUGGLEX_FIXTURE = ROOT / "tests" / "fixtures" / "smugglex" / "made-up.json"
-SMUGGLEX_WORDS = frozenset({"http", "cl-te", "te-cl", "te-te", "cl-edge", "ran", "failed", "abandoned", "high", "medium", "low"})
-SMUGGLEX_URL = re.compile(r"http://(\[[0-9a-f:.]+\]|[0-9.]+)(?::([1-9][0-9]*))?/")
+SMUGGLEX_WORDS = frozenset({"http", "https", "cl-te", "te-cl", "te-te", "cl-edge", "ran", "failed", "abandoned", "high", "medium", "low"})
+SMUGGLEX_URL = re.compile(r"(https?)://(\[[0-9a-f:.]+\]|[0-9.]+)(?::([1-9][0-9]*))?/")
 # A status line, written again here from the parser's rule: HTTP/1.0 or HTTP/1.1, a space, three ASCII digits,
 # then a space or the end.
 SMUGGLEX_CODE = re.compile(r"HTTP/1\.[01] ([0-9][0-9][0-9])(?: |\Z)")
@@ -6092,20 +6215,20 @@ def smugglex_doc() -> dict[str, Any]:
     return json.loads(SMUGGLEX_FIXTURE.read_text(encoding="utf-8"))
 
 
-def _smugglex_origin(value: str) -> tuple[str, int] | None:
-    """The address and port a target URL names, written again here from the wrapper's own URL form, or None."""
+def _smugglex_origin(value: str) -> tuple[str, str, int] | None:
+    """The scheme, address and port a target URL names, written again here from the wrapper's own URL form, or None."""
     match = SMUGGLEX_URL.fullmatch(value)
     if match is None:
         return None
-    host = match.group(1)
+    scheme, host = match.group(1), match.group(2)
     try:
         ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
             ipaddress.IPv6Address(host[1:-1]) if host.startswith("[") else ipaddress.IPv4Address(host)
         )
     except ValueError:
         return None
-    port = int(match.group(2)) if match.group(2) else 80
-    return (ip.compressed, port) if port <= 65535 else None
+    port = int(match.group(3)) if match.group(3) else 443 if scheme == "https" else 80
+    return (scheme, ip.compressed, port) if port <= 65535 else None
 
 
 def _smugglex_with(records: list[dict[str, Any]], index: int | None = None, **keys: Any) -> list[dict[str, Any]]:
@@ -6124,7 +6247,12 @@ def _smugglex_result(doc: dict[str, Any], key: str, value: Any) -> None:
 def _smugglex_target_records(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
     origin = _smugglex_origin(value)
     assert origin is not None
-    return _smugglex_with(base, host=origin[0], port=origin[1])
+    return _smugglex_with(base, scheme=origin[0], host=origin[1], port=origin[2])
+
+
+def _smugglex_run(doc: dict[str, Any], **keys: Any) -> None:
+    """The wrapper's own word on a whole call beside its report, with `keys` in it: every check ended and the pipe cut one reply."""
+    doc["knight_run"] = {"ended": ["cl-te", "te-cl", "te-te", "cl-edge"], "stopped": None, "not_run": [], "pipe": {"cl-te": {"cut": 1}}, **keys}
 
 
 def _smugglex_payload_records(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
@@ -6190,6 +6318,16 @@ SMUGGLEX_SLOTS: tuple[tuple[str, Callable[[dict[str, Any], str], None], Callable
     ("error", lambda d, v: _smugglex_result(d, "error", v), _never, _smugglex_same),
     ("a body", lambda d, v: _smugglex_check(d, "response_body", v), _never, _smugglex_same),
     ("a header", lambda d, v: _smugglex_result(d, "headers", v), _never, _smugglex_same),
+    # The wrapper's word on the run, which is Knight's own: no value of the target's stands in it but as one of its closed words, and
+    # none of it is a record's.
+    ("run", lambda d, v: d.__setitem__("knight_run", v), _never, _smugglex_same),
+    ("run refused", lambda d, v: d.__setitem__("knight_run", {"refused": v, "opened": 0}), _never, _smugglex_same),
+    ("run stopped", lambda d, v: _smugglex_run(d, stopped=v), _never, _smugglex_same),
+    ("run ended", lambda d, v: _smugglex_run(d, ended=[v, "te-cl", "te-te", "cl-edge"]), lambda v: v == "cl-te", _smugglex_same),
+    ("run pipe check", lambda d, v: _smugglex_run(d, pipe={v: {"cut": 1}}), lambda v: v in ("cl-te", "te-cl", "te-te", "cl-edge"), _smugglex_same),
+    ("run pipe word", lambda d, v: _smugglex_run(d, pipe={"cl-te": {v: 1}}), lambda v: v in ("refused", "tls_failed", "second", "left", "cut"),
+     _smugglex_same),
+    ("run pipe count", lambda d, v: _smugglex_run(d, pipe={"cl-te": {"cut": v}}), _never, _smugglex_same),
 )
 SMUGGLEX_NAMED = frozenset({"target", "confidence", "status"})
 
@@ -6317,7 +6455,7 @@ WCVS_HEADERS = frozenset({
     "x-kinsta-cache", "x-ac", "cache-status", "ki-cf-cache-status", "eo-cache-status", "x-77-cache", "x-cache-lookup",
     "x-cc-via", "age",
 })
-WCVS_WORDS = frozenset({"http"}) | WCVS_TECHNIQUE_WORDS | WCVS_HEADERS
+WCVS_WORDS = frozenset({"http", "https"}) | WCVS_TECHNIQUE_WORDS | WCVS_HEADERS
 WCVS_URL = re.compile(r"http://([a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\]):([1-9][0-9]{0,4})/")
 WCVS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 WCVS_NAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
@@ -6487,8 +6625,14 @@ WCVS_SLOTS: tuple[tuple[str, Callable[[dict[str, Any], str], None], Callable[[st
      lambda base, v: _wcvs_with(base, proxy_target_refused={v: 1}, proxy_target_blocked=False)),
     ("target count", lambda d, v: _wcvs_proxy(d).__setitem__("target", {"refused": {"403": v}, "blocked": False}), _never, _wcvs_same),
     ("target flag", lambda d, v: _wcvs_proxy(d).__setitem__("target", {"refused": {"403": 1}, "blocked": v}), _never, _wcvs_same),
+    # The https origin the wrapper names: the report's own place under https and nothing else. And its word on a stopped run, which
+    # never stands beside a report.
+    ("origin", lambda d, v: _wcvs_proxy(d).__setitem__("url", v), lambda v: v == "https" + wcvs_doc()["websites"][0]["url"].removeprefix("http"),
+     lambda base, v: _wcvs_with(base, scheme="https")),
+    ("run", lambda d, v: d.__setitem__("knight_run", v), _never, _wcvs_same),
+    ("run began", lambda d, v: d.__setitem__("knight_run", {"began": [v], "confirmed": {v: 1}}), _never, _wcvs_same),
 )
-WCVS_NAMED = frozenset({"url", "indicator"})
+WCVS_NAMED = frozenset({"url", "indicator", "origin"})
 
 
 def wcvs_bytes(doc: Any) -> bytes:
@@ -6592,6 +6736,193 @@ def wcvs_document(case: Mapping[str, Any]) -> tuple[str, int]:
     if records is None:
         return ("refused", 0)
     problem = _wcvs_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- the gRPC listing ------------------------------------------------------------------------
+# Knight's program containers/grpcurl/describe.py prints one JSON document of what a gRPC server says of itself over
+# reflection. The server chooses every name in it, and, through a compromised image, anything else. The measurement puts
+# the value in each place such a document could carry it, one slot per parse, and the parser is grpcurl_list_v1. The base
+# is tests/fixtures/grpcurl/made-up.json, what the program prints for text written by hand, not recorded from a run.
+
+GRPC_FIXTURE = ROOT / "tests" / "fixtures" / "grpcurl" / "made-up.json"
+GRPC_RECORDS = 4
+GRPC_KIND_WORDS = frozenset({"reflection", "service", "message"})
+# The words the program leaves in cut that agree with the made-up document. messages is the sixth, which only a
+# document of 300 message types may hold.
+GRPC_CUT_WORDS = frozenset({"bytes", "fields", "methods", "seconds", "services"})
+# The protobuf language's identifiers and a field's types, written again here from the language's own specification.
+GRPC_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+GRPC_FULL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+_GRPC_SCALAR = r"(?:double|float|s?int(?:32|64)|uint(?:32|64)|s?fixed(?:32|64)|bool|string|bytes)"
+GRPC_FIELD_TYPE = re.compile(rf"group|(?:map<{_GRPC_SCALAR},)?(?:{_GRPC_SCALAR}|\.(?P<name>{GRPC_FULL.pattern}))(?P<end>>?)")
+GRPC_NAME_CAP = 512
+
+
+def grpc_doc() -> dict[str, Any]:
+    doc: dict[str, Any] = json.loads(GRPC_FIXTURE.read_text(encoding="utf-8"))
+    return doc
+
+
+def grpc_bytes(doc: Any) -> bytes:
+    """A document printed with its characters as they are, so a line separator or an override reaches the parser raw."""
+    return json.dumps(doc, ensure_ascii=False).encode("utf-8")
+
+
+def _grpc_full(value: str) -> bool:
+    return len(value) <= GRPC_NAME_CAP and GRPC_FULL.fullmatch(value) is not None
+
+
+def _grpc_ident(value: str) -> bool:
+    return len(value) <= GRPC_NAME_CAP and GRPC_IDENT.fullmatch(value) is not None
+
+
+def _grpc_typed(value: str) -> bool:
+    found = GRPC_FIELD_TYPE.fullmatch(value)
+    return (found is not None and value.startswith("map<") == bool(found["end"])
+            and len(found["name"] or "") <= GRPC_NAME_CAP)
+
+
+def _grpc_takes(doc: dict[str, Any], value: str) -> None:
+    for method in doc["services"][0]["methods"]:
+        method["input"] = value
+    doc["messages"][0]["name"] = value
+
+
+def _grpc_with(records: list[dict[str, Any]], index: int, *path: Any, value: Any) -> list[dict[str, Any]]:
+    changed: list[dict[str, Any]] = json.loads(json.dumps(records))
+    _smugglex_at(changed[index], path[:-1])[path[-1]] = value
+    return changed
+
+
+def _grpc_takes_records(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
+    for at in range(len(base[1]["methods"])):
+        base = _grpc_with(base, 1, "methods", at, "input", value=value)
+    return _grpc_with(base, 2, "name", value=value)
+
+
+def _grpc_same(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
+    return base
+
+
+# Each slot: its name, how the value goes into the document, which values the parser must keep, and the records a kept
+# document must give.
+GRPC_SLOTS: tuple[tuple[str, Callable[[dict[str, Any], str], None], Callable[[str], bool],
+                        Callable[[list[dict[str, Any]], str], list[dict[str, Any]]]], ...] = (
+    ("service", lambda d, v: d["services"][0].__setitem__("name", v), _grpc_full, lambda base, v: _grpc_with(base, 1, "name", value=v)),
+    ("method", lambda d, v: d["services"][0]["methods"][0].__setitem__("name", v),
+     lambda v: _grpc_ident(v) and v not in ("Talk", "Upload", "Watch"), lambda base, v: _grpc_with(base, 1, "methods", 0, "name", value=v)),
+    ("taken type", _grpc_takes, lambda v: _grpc_full(v) and v != "lab.v1.Receipt", _grpc_takes_records),
+    # A type no message record answers for is refused.
+    ("one input", lambda d, v: d["services"][0]["methods"][0].__setitem__("input", v), lambda v: v == "lab.v1.Order", _grpc_same),
+    ("field", lambda d, v: d["messages"][0]["fields"][0].__setitem__("name", v),
+     lambda v: _grpc_ident(v) and v not in ("lines", "prices", "blobs", "card", "cash", "gift", "extra", "message"),
+     lambda base, v: _grpc_with(base, 2, "fields", 0, "name", value=v)),
+    ("field type", lambda d, v: d["messages"][0]["fields"][0].__setitem__("type", v), _grpc_typed,
+     lambda base, v: _grpc_with(base, 2, "fields", 0, "type", value=v)),
+    ("a template", lambda d, v: d["messages"][0].__setitem__("template", v), _never, _grpc_same),
+    ("reflection", lambda d, v: d.__setitem__("reflection", v), lambda v: v == "offered", _grpc_same),
+    ("certificate", lambda d, v: d.__setitem__("certificate", v), lambda v: v in ("checked", "none"),
+     lambda base, v: _grpc_with(base, 0, "certificate", value=v)),
+    ("cut", lambda d, v: d.__setitem__("cut", [v]), lambda v: v in GRPC_CUT_WORDS, lambda base, v: _grpc_with(base, 0, "cut", value=[v])),
+    ("state", lambda d, v: d["services"][0].__setitem__("state", v), lambda v: v == "read", _grpc_same),
+    ("calls", lambda d, v: d.__setitem__("calls", v), _never, _grpc_same),
+    ("form", lambda d, v: d.__setitem__("knight_grpc", v), _never, _grpc_same),
+    ("streaming", lambda d, v: d["services"][0]["methods"][0].__setitem__("client_streaming", v), _never, _grpc_same),
+    ("repeated", lambda d, v: d["messages"][0]["fields"][0].__setitem__("repeated", v), _never, _grpc_same),
+    ("a comment", lambda d, v: d["services"][0].__setitem__("comment", v), _never, _grpc_same),
+    ("an error", lambda d, v: d.__setitem__("error", v), _never, _grpc_same),
+)
+GRPC_NAMED = frozenset({"service", "method", "taken type", "field", "field type"})
+
+
+def _grpc_problem(records: list[dict[str, Any]], most: int = GRPC_RECORDS) -> str | None:
+    """The first property the records break whatever the document held, or None."""
+    keys = tuple(parsers.REGISTRY["grpcurl_list_v1"].fields)
+    if not 1 <= len(records) <= most or [r["record"] for r in records].count("reflection") != 1:
+        return f"one document became {len(records)} records"
+    for record in records:
+        if tuple(record) != keys or record["record"] not in GRPC_KIND_WORDS:
+            return f"a record's keys are not grpcurl_list_v1's own, in order: {sorted(record)}"
+        for text in _strings(record):
+            if _unsafe(text, GRPC_NAME_CAP + 15) or not (_grpc_full(text) or _grpc_typed(text)):
+                return f"a record kept text that is no name, no type and no closed word: {text[:80]!r}"
+    try:
+        parsers.check_records("grpcurl_list_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _grpc_read(data: bytes) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.grpcurl_list_v1(data), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def _grpc_fixed(put: Callable[[dict[str, Any], str], None]) -> str:
+    """The refusal the slot gives a value no refusal could quote, a lone NUL: the slot's own fixed words."""
+    doc = grpc_doc()
+    put(doc, "\x00")
+    return _grpc_read(grpc_bytes(doc))[1] or ""
+
+
+def grpc_records() -> Callable[[str], Measurement]:
+    """A value in each place a hostile server or a compromised image steers, one slot per parse: a kept record holds
+    names of the grammar, types, closed words, flags and counts alone, and only the name and type slots keep the value."""
+
+    def measure(value: str) -> Measurement:
+        base, refused = _grpc_read(grpc_bytes(grpc_doc()))
+        if base is None:
+            return Measurement(("base refused",), f"the made-up document was refused: {refused}")
+        violation = _grpc_problem(base)
+        kept = []
+        for name, put, keeps, expect in GRPC_SLOTS:
+            if violation is not None:
+                break
+            doc = grpc_doc()
+            put(doc, value)
+            records, refused = _grpc_read(grpc_bytes(doc))
+            if records is None:
+                if keeps(value):
+                    violation = f"the {name} slot refused a value it must keep: {value[:80]!r}"
+                # messages is a word of the refusals' own text, and a value may be that word too.
+                elif len(value) >= 8 and value != "messages" and value in (refused or "") and value not in _grpc_fixed(put):
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            if not keeps(value):
+                violation = f"the {name} slot kept a value outside its shape: {value[:80]!r}"
+            violation = violation or _grpc_problem(records)
+            if violation is None and records != expect(base, value):
+                violation = f"the record with the {name} slot set is not what the slot may keep"
+            if name in GRPC_NAMED and records != base:
+                kept.append(name)
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def grpc_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole document, and how many records: refused or kept. `text` is the whole text when
+    given; else the made-up document with each `set` entry's value put at its path and each `drop` path removed. Kept
+    output must still hold every property the value pass measures, so a violation fails the caller."""
+    if "text" in case:
+        data = case["text"].encode("utf-8")
+    else:
+        doc = grpc_doc()
+        for change in case.get("set", []):
+            *head, last = change["path"]
+            _smugglex_at(doc, head)[last] = change["value"]
+        for path in case.get("drop", []):
+            *head, last = path
+            del _smugglex_at(doc, head)[last]
+        data = grpc_bytes(doc)
+    records, _ = _grpc_read(data)
+    if records is None:
+        return ("refused", 0)
+    problem = _grpc_problem(records)
     assert problem is None, problem
     return ("kept", len(records))
 

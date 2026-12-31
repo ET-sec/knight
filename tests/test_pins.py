@@ -617,16 +617,16 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
                                                   ".github/workflows/tool-freshness.yml",
                                                   ".github/workflows/workflow-guard.yml", "containers/agent-scan/Dockerfile",
                                                   "containers/browser-signin/Dockerfile", "containers/browser/Dockerfile", "containers/crawler/Dockerfile", "containers/garak/Dockerfile",
-                                                  "containers/jwt_tool/Dockerfile", "containers/pyrit/Dockerfile", "containers/re-identify/Dockerfile", "containers/stealth/Dockerfile", "sandbox/proxy/Dockerfile"]
+                                                  "containers/jwt_tool/Dockerfile", "containers/pyrit/Dockerfile", "containers/re-identify/Dockerfile", "containers/stealth/Dockerfile", "lab/grpc/Dockerfile", "sandbox/proxy/Dockerfile"]
     # Twenty-seven: the fourth unit shard brought two, and PyRIT two. Thirty since
     # the fourth lab job, lab-4, brought one, thirty-one with the browser's one,
     # and thirty-two since the fifth lab job, lab-5, brought one,
     # thirty-three with the recording relay's one, thirty-four with the disguised crawl's one,
     # thirty-five with the signed-in browser's one, the browser's own over again, thirty-six with the sixth lab job's one,
-    # and thirty-eight with the milestone macOS workflow's two, the dev requirements and the Semgrep environment;
+    # thirty-eight with the milestone macOS workflow's two, the dev requirements and the Semgrep environment;
     # thirty-nine with re-identify's one, LIEF alone, and forty-one with the freshness workflow's arm64 check, whose two are the
-    # check job's; and forty-three with jwt_tool's image's two, and forty-four with the seventh lab job's one.
-    assert len(installs) == 44
+    # check job's; forty-three with jwt_tool's image's two, and forty-four with the seventh lab job's one, and forty-five with the one of the practice lab's gRPC server.
+    assert len(installs) == 45
 
 
 def apk(root, rel, text):

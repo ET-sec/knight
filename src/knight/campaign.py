@@ -708,7 +708,7 @@ def idle_turns(entries: list[dict[str, Any]]) -> int:
 class Goal:
     """What a goal check found in the chain: `reason`, one of EXHAUSTED, GAPS and FOUND; `entries`, the numbers of the
     entries that prove it, the plan entries of the pass or the verdicts; `gaps`, for GAPS, how many rows the `skipped`
-    lists of the pass's plans hold, how many targets they name under `silent` and how many ports under `passed_over`."""
+    lists of the pass's plans hold, how many targets they name under `silent` or `part_swept` and how many ports under `passed_over`."""
 
     reason: str
     entries: tuple[int, ...]
@@ -740,12 +740,13 @@ def rules_exhausted(entries: list[dict[str, Any]], *, public_key: Path | None = 
     plan of the pass holds rows under `skipped`, capped jobs and the scope's own exclusions among them, the answer is
     GAPS with the count of those rows, each plan's counted, and never the plain EXHAUSTED. So it is when a plan of the
     pass names a target under `silent`, one a finished port sweep found nothing open on (decision.silent_targets): no rule
-    plans more work for it, and nothing shows it was up. Each such target counts once, whichever plans name it. And so
+    plans more work for it, and nothing shows it was up; or one under `part_swept`, which answered and whose wider sweep
+    left ports untried (decision.part_swept). Each such target counts once, whichever plans name it. And so
     does each port a plan names under `passed_over`, one a finished service scan ended on and no rule took (decision.passed_over).
 
     None is the answer for everything else: no loop, rule sets or a scope hash that cannot be read, a pass that is
     short, holds an open turn or a rule set twice, a turn that left no plan entry, as after a plan child that failed,
-    and a plan entry whose three lists are not lists, or whose `silent` or `passed_over`, when it holds one, is no list of names or of ports. So the answer is None for as long as the newest turn is open:
+    and a plan entry whose three lists are not lists, or whose `silent`, `part_swept` or `passed_over`, when it holds one, is no list of names or of ports. So the answer is None for as long as the newest turn is open:
     the check has something to say only between a turn's end and the next `loop_turn`. A turn before the newest
     `loop_resumed` that moved the loop's mark (Loop.since) is no part of a pass, since what a person did before that
     resume may have changed what its rule set would plan. A call or a lookup that started and names a record, whatever its status (_left_a_fact), or an entry
@@ -761,14 +762,15 @@ def rules_exhausted(entries: list[dict[str, Any]], *, public_key: Path | None = 
     if plans is None:
         return None
     gaps = 0
-    silent: set[str] = set()
+    unfinished: set[str] = set()
     over: set[tuple[str, int]] = set()
     for made in plans:
         # A plan with no such target, and one recorded before this was read, names none.
-        unheard = _data(made).get("silent", [])
-        if not isinstance(unheard, list) or any(not isinstance(target, str) for target in unheard):
-            return None
-        silent.update(unheard)
+        for key in ("silent", "part_swept"):
+            targets = _data(made).get(key, [])
+            if not isinstance(targets, list) or any(not isinstance(target, str) for target in targets):
+                return None
+            unfinished.update(targets)
         ports = _passed_over(_data(made).get("passed_over", []))
         if ports is None:
             return None
@@ -777,7 +779,7 @@ def rules_exhausted(entries: list[dict[str, Any]], *, public_key: Path | None = 
         if not isinstance(candidates, list) or not isinstance(waiting, list) or not isinstance(skipped, list) or candidates or waiting:
             return None
         gaps += len(skipped)
-    gaps += len(silent) + len(over)
+    gaps += len(unfinished) + len(over)
     if _reopened(entries, plans[0]["seq"], _rejection_signed(entries, public_key, verified_scope)):
         return None
     return Goal(GAPS if gaps else EXHAUSTED, tuple(p["seq"] for p in plans), gaps)

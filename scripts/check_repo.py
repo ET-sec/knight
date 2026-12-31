@@ -157,7 +157,7 @@ except ModuleNotFoundError as missing:
 if __name__ != "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from knight.schema import validate  # noqa: E402  the checker and the harness share one validator
-from knight import emulate_screen, layout, supply  # noqa: E402  the checker and the harness find a build folder, read the trust root table and the screen, one way
+from knight import emulate_screen, layout, services, supply  # noqa: E402  the checker and the harness find a build folder, read the trust root table and the screen and the programs' services, one way
 
 SCRIPTS = Path(__file__).resolve().parent
 if __name__ != "__main__" and str(SCRIPTS) not in sys.path:
@@ -615,7 +615,8 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
     known = tracked.files(ROOT)
     browsers = {layout.short(folder) or folder for folder in browser_folders(ROOT)}  # by the name a profile's build gives
     lanes: set[str] = set()
-    for name, t in data["tools"].items():
+    data_tools = data["tools"]
+    for name, t in data_tools.items():
         missing = required - t.keys()
         if missing:
             errors.append(f"catalog: {name} missing {sorted(missing)}")
@@ -642,6 +643,11 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
         if extras is not None and (t["origin"] != "third_party" or not wrapper or not isinstance(extras, list) or not extras
                                    or not all(isinstance(e, str) and supply.FOLDER.fullmatch(e) and layout.folder(e, ROOT).is_dir() for e in extras)):
             errors.append(f"catalog: {name} extra_builds {extras} must list existing folders, each a second image Knight builds around a third_party tool's wrapper")
+        # A tool that runs in the image another tool's wrapper folder builds has no folder, lock or trust row of its own.
+        if "image_of" in t:
+            owner = data_tools.get(t["image_of"]) if isinstance(t["image_of"], str) else None
+            if wrapper is not None or t["origin"] != "third_party" or not isinstance(owner, dict) or not owner.get("wrapper"):
+                errors.append(f"catalog: {name} image_of {t['image_of']!r} must name another third_party tool that has a wrapper folder, on a tool that has none")
         code = t.get("code")
         if code is not None and (t["origin"] != "in_house" or not _short_folder(code)):
             errors.append(f"catalog: {name} code {code} must be an existing folder holding an in_house tool's code")
@@ -722,7 +728,8 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
                 # A third-party tool's image is built from its wrapper folder or one of its extra_builds, an in-house
                 # tool's from its code folder or the one extra folder IN_HOUSE_EXTRA_BUILDS lists for it.
                 key = "code" if t["origin"] == "in_house" else "wrapper"
-                built = {str(t.get(key, "")).rstrip("/")} | ({str(e) for e in extras} if key == "wrapper" and isinstance(extras, list) else set())
+                shared = data_tools.get(t["image_of"]) if isinstance(t.get("image_of"), str) else None  # the tool whose image this one runs in
+                built = {str((shared or t).get(key, "")).rstrip("/")} | ({str(e) for e in extras} if key == "wrapper" and isinstance(extras, list) else set())
                 if key == "code":
                     built |= {folder for tool, folder in IN_HOUSE_EXTRA_BUILDS if tool == name}
                 if "build" in data and data["build"] not in built:
@@ -1319,6 +1326,8 @@ PARSER_NAME = re.compile(r"[a-z][a-z0-9_]*_v[0-9]+")
 # egress_port: the port an online source is reached on, which the harness hands the gate. The fetcher dials 443 and
 # the egress guard opens that port alone (osint.EGRESS_PORT), so an online source carries 443 and an offline one none.
 OSINT_OPTIONAL = {"egress_port"}
+# The keys of a program of another maker, which can ask many outside services.
+OSINT_PROGRAM_KEYS = {"subject_kinds", "program", "services", "asks", "forms"}
 ENDPOINT = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+")
 
 
@@ -1328,6 +1337,9 @@ def check_osint_source(errors: list[str], name: str, t: dict) -> None:
     o = t.get("osint")
     if t["lanes"] != ["osint"] or not isinstance(o, dict):
         errors.append(f"catalog: {name} is an osint source only when it lists lane osint alone and carries an osint map")
+        return
+    if "program" in o:
+        check_osint_program(errors, name, t, o)
         return
     if not OSINT_KEYS <= set(o) <= OSINT_KEYS | OSINT_OPTIONAL:
         errors.append(f"catalog: {name} osint fields: {_difference(set(o) - OSINT_OPTIONAL, OSINT_KEYS) or _difference(set(o), OSINT_KEYS | OSINT_OPTIONAL)}")
@@ -1357,6 +1369,36 @@ def check_osint_source(errors: list[str], name: str, t: dict) -> None:
         errors.append(
             f"catalog: {name} osint parser must name the parser of its replies, such as crtsh_json_v1"
         )
+
+
+def check_osint_program(errors: list[str], name: str, t: dict, o: dict) -> None:
+    """A program of another maker says which subject kinds it takes and which outside services it can ask, and nothing a
+    lookup of Knight's own says of itself: it has no endpoint, port, rate or parser beside its services' rows."""
+    if set(o) != OSINT_PROGRAM_KEYS or o["program"] is not True:
+        errors.append(f"catalog: {name} osint fields: a program of another maker has program: true, {', '.join(sorted(OSINT_PROGRAM_KEYS - {'program'}))} and nothing else")
+        return
+    if t["class"] != "recon" or t.get("profiles"):
+        errors.append(f"catalog: {name} is an osint program, which is recon class with no profiles")
+    kinds = o["subject_kinds"]
+    if not isinstance(kinds, list) or not kinds or not set(kinds) <= OSINT_KINDS or len(set(kinds)) != len(kinds):
+        errors.append(f"catalog: {name} osint subject_kinds must list some of {', '.join(sorted(OSINT_KINDS))}, each once")
+
+
+def check_services(errors: list[str]) -> None:
+    """The outside services in the programs' catalog entries: every row in form, no host in two services, one service the
+    same row in every program that can ask it, letter for letter, and a word of the program's own for each
+    (src/knight/services.py problems)."""
+    try:
+        loader = _GateReader((ROOT / "catalog/tools.yaml").read_text(encoding="utf-8"))  # driven by hand, as check_catalog does
+        try:
+            held = loader.get_single_data()["catalog"]
+        finally:
+            loader.dispose()
+        errors.extend(services.problems(held["tools"]))
+    except (_KeyRepeated, _KeyNotText, _KeyNotName) as exc:
+        errors.append(f"catalog/tools.yaml line {exc.args[0]}: the key there is repeated or is no plain name, so the programs' services are not read")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError) as exc:
+        errors.append(f"catalog/tools.yaml: cannot read the programs' services: {exc}")
 
 
 def check_lane_index(errors: list[str], lanes: set[str]) -> None:
@@ -1521,7 +1563,7 @@ def check_authority_tls(errors: list[str]) -> None:
 # the folder a COPY makes the COPY's mode, so a first COPY --chmod=0444 into /opt/knight leaves it unenterable by the
 # image's user (the in-image pyrit proof of 2026-12-03). A profile that takes a credential
 # (credential_delivery) builds from one of them, so a secret never goes out on a client that cannot check a certificate.
-TOOL_TRUST_FOLDERS = ("agent-scan", "caldera-import", "browser-signin", "canary", "garak", "github-org", "jwt_tool", "mcp-call", "mcpfuzz", "pyrit", "signin", "smugglex", "wcvs")
+TOOL_TRUST_FOLDERS = ("agent-scan", "caldera-import", "browser-signin", "canary", "ffuf", "garak", "github-org", "jwt_tool", "grpcurl", "mcp-call", "mcpfuzz", "pyrit", "signin", "smugglex", "wcvs")
 # The folders of those whose upstream signs nothing (config/supply/trust.yaml, kind none): supply._checked_adds has each
 # fetch its tool by an ADD line that names the file's SHA-256, which BuildKit checks and never unpacks. Such a line is
 # taken in a stage before the last, for one plain file name in /tmp (_checked_fetch). What it fetched has one way into
@@ -6789,6 +6831,8 @@ IMPORT_PATH_UNCHECKED = {
                           " yaml/ alone and those files match their SHA-256 pins",
     "/opt/jwt_tool": "a folder inside the built jwt_tool image, outside the checkout; containers/jwt_tool/Dockerfile unpacks into it"
                      " the one source archive its SHA-256 pin names, and nothing of Knight's",
+    "/opt/graphql-cop": "a folder inside the built graphql-cop image, outside the checkout; containers/graphql-cop/Dockerfile unpacks only"
+                        " graphql-cop's own source into it, at one commit whose tarball its SHA-256 pins",
 }
 # In those folders, no module, package or link takes the name of a standard library module or of a top-level module a
 # hash-locked requirement installs, since Python searches them first.
@@ -7584,11 +7628,12 @@ def _names_evidence_folder(node: ast.AST) -> bool:
     return False
 
 
-# The folders that may hold Go: the in-image wrapper's module, the module file naabu's image builds from, and the
+# The folders that may hold Go: the in-image wrapper's module, the module file naabu's image builds from with Knight's three
+# additions to naabu's package beside it (knight.go), and the
 # module nuclei's image builds from, whose screen/ is Knight's template screen in Go. A folder of GO_MODULE_ONLY holds a
-# module file and no Go source: the ones the Web Cache Vulnerability Scanner's and kubescape's images build from.
+# module file and no Go source: the ones the images of grpcurl, ffuf, subfinder, kubescape and the Web Cache Vulnerability Scanner build from.
 GO_FOLDERS = (layout.place("wrapper"), layout.place("naabu"), layout.place("nuclei"))
-GO_MODULE_ONLY = (layout.place("wcvs"), layout.place("kubescape"))
+GO_MODULE_ONLY = (layout.place("wcvs"), layout.place("kubescape"), layout.place("subfinder"), layout.place("ffuf"), layout.place("grpcurl"))
 WRAPPER_GO_MOD = f"{GO_FOLDERS[0]}/go.mod"
 GO_MOD_DIRECTIVE = re.compile(r"^\s*(require|toolchain)\b")
 # Go's lexical tokens as far as the import check needs them: comments, the three string forms, rune literals,
@@ -9042,7 +9087,7 @@ def check_pins(errors: list[str], tree: facts.Tree | None = None) -> None:
 
 
 # The guard each Python image runs after removing pip and ensurepip and before the shells go, word for word in each one
-# (agent-scan, broker, crawler, garak, lab/assistant, lab/counter, lab/ledgerline, lab/lure, osint and replay). It exits
+# (agent-scan, broker, crawler, garak, lab/assistant, lab/counter, lab/grpc, lab/ledgerline, lab/lure, osint and replay). It exits
 # non-zero, naming what it found, while the interpreter can still find pip or ensurepip, a pip command is left in
 # /usr/local/bin, or a pip wheel or a pip dist-info folder is left anywhere in the image's filesystem, / itself
 # included, as the live probe walks it (ensurepip bundles a wheel; a dist-info left alone makes importlib.metadata
@@ -9603,6 +9648,7 @@ def run(args: argparse.Namespace) -> int:
     check_links(errors)
     check_facts(errors)
     check_catalog(errors, warnings, args.strict_freshness)
+    check_services(errors)
     check_profiles(errors)
     check_attack_ids(errors)
     check_key_delivery(errors)

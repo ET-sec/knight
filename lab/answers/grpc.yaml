@@ -1,0 +1,48 @@
+# The answer key for the bundled lab's grpc profile (`knight lab up --grpc`): what the gRPC server at grpc.lab.test
+# says of itself over reflection, as Knight's grpcurl list profile should record it. Version 1, every value tied by
+# tests/test_lab.py to the one place it comes from: the host and the other name from the network aliases in
+# lab/compose.yaml, the ports and the interface from lab/grpc/server.py.
+#
+# The server holds one of everything the program reads: a unary method and each kind of stream, a map, a one-of (shelf
+# and loan), an enum, a nested message and, in a file of proto2, a group. The fields of a one-of are the message's own.
+# A message type only a field names is not asked for, so Price, Loan and the nested types are in no list of messages.
+#
+# not_a_method is the name a comment of the server spells out as a method would be, behind the mark that ends a block
+# comment. It is in no service: a record that holds it took a comment for the interface.
+#
+# On the port `bare` the server offers no reflection. Over https (`knight lab up --grpc --https`) its certificate holds
+# for `host` alone, so a call that names `other_name` is refused before a question is asked. No method below is ever
+# called: the server counts each call by name.
+version: 1
+host: grpc.lab.test
+other_name: grpc-other.lab.test
+ports: {clear: 50051, bare: 50052, https: 8443}
+not_a_method: Extra
+services:
+  knight.lab.v1.Past:
+    ReadPast: {input: knight.lab.v1.PastRequest, output: knight.lab.v1.PastRecord, client_streaming: false, server_streaming: false}
+  knight.lab.v1.Shelf:
+    GetItem: {input: knight.lab.v1.ItemRequest, output: knight.lab.v1.Item, client_streaming: false, server_streaming: false}
+    WatchItems: {input: knight.lab.v1.ItemRequest, output: knight.lab.v1.Item, client_streaming: false, server_streaming: true}
+    LoadItems: {input: knight.lab.v1.Item, output: knight.lab.v1.Tally, client_streaming: true, server_streaming: false}
+    TradeItems: {input: knight.lab.v1.Item, output: knight.lab.v1.Item, client_streaming: true, server_streaming: true}
+messages:
+  knight.lab.v1.PastRequest:
+    year: {type: int32, repeated: false}
+  knight.lab.v1.PastRecord:
+    title: {type: string, repeated: false}
+    section: {type: group, repeated: true}
+  knight.lab.v1.ItemRequest:
+    id: {type: string, repeated: false}
+    kind: {type: .knight.lab.v1.Kind, repeated: false}
+  knight.lab.v1.Item:
+    id: {type: string, repeated: false}
+    kind: {type: .knight.lab.v1.Kind, repeated: false}
+    prices: {type: "map<string,.knight.lab.v1.Price>", repeated: false}
+    tags: {type: string, repeated: true}
+    size: {type: .knight.lab.v1.Item.Size, repeated: false}
+    past: {type: .knight.lab.v1.PastRecord, repeated: false}
+    shelf: {type: string, repeated: false}
+    loan: {type: .knight.lab.v1.Loan, repeated: false}
+  knight.lab.v1.Tally:
+    count: {type: uint64, repeated: false}

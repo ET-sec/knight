@@ -33,7 +33,8 @@ TARBALL = "nmap-7.993.tar.bz2"
 # The tools the consent screen lists and the install takes, in catalog order, with each one's build folder.
 FOLDERS = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "playwright": "browser", "stealth": "stealth", "scrapling": "crawler", "jwt_tool": "jwt_tool", "garak": "garak",
            "pyrit": "pyrit", "mcp-scan": "agent-scan", "nuclei": "nuclei", "rea": "rea", "ghidra": "ghidra", "re-identify": "re-identify",
-           "tshark": "tshark", "zeek": "zeek", "smugglex": "smugglex", "web-cache-vulnerability-scanner": "wcvs", "kubescape": "kubescape",
+           "subfinder": "subfinder", "graphql-cop": "graphql-cop", "grpcurl": "grpcurl",
+           "tshark": "tshark", "zeek": "zeek", "smugglex": "smugglex", "web-cache-vulnerability-scanner": "wcvs", "kubescape": "kubescape", "sqlmap": "sqlmap", "ffuf": "ffuf",
            # Knight's own recording relay, after the catalog's tools (17B's W1a, supply.IN_HOUSE).
            "proxy": "proxy"}
 ROW_KEYS = {"tool", "version", "lock_entry_sha256", "context_sha256", "tag", "image_id", "daemon", "built"}
@@ -147,8 +148,8 @@ def consent(repo: Path) -> dict:
                           root=repo)
 
 
-# The tools the screen lists and every install here refuses: the copied catalog calls invoke-atomic proposed (repo), and supply.PROPOSED_AGREED holds
-# no yes to it. ghidra, re-identify and rea are current (the maintainer's decision of 2026-12-31), so the install takes
+# The tools the screen lists and every install here refuses: the copied catalog calls invoke-atomic proposed (repo), and
+# supply.PROPOSED_AGREED holds no yes to it. ghidra, re-identify and rea are current (the maintainer's decision of 2026-12-31), so the install takes
 # them. The helpers below hold the refused tool to its sentence and hand the tests the rest.
 REFUSED = {"invoke-atomic": "invoke-atomic is proposed in the catalog and Knight's maintainer has not agreed yet to install it, so this install refuses invoke-atomic and fetches nothing for it"}
 # What the install says of a proposed tool with a whole line in PROPOSED_AGREED that nobody asked for by name. No shipped tool
@@ -289,7 +290,7 @@ def test_a_consented_install_records_each_image_id_in_the_manifest(repo, store):
     for e in entries:
         tool = e["data"]["tool"]
         # Ghidra, REA and re-identify install by the maintainer's order (supply.ORDERED), which says the same word.
-        if tool in ("zap", "scrapling", "jwt_tool", "garak", "mcp-scan", "pyrit", "smugglex", "invoke-atomic", "playwright", "proxy", "stealth", *supply.ORDERED):
+        if tool in ("zap", "scrapling", "jwt_tool", "garak", "mcp-scan", "pyrit", "smugglex", "invoke-atomic", "playwright", "proxy", "stealth", "graphql-cop", "sqlmap", *supply.ORDERED):
             assert e["data"] == rows[tool].as_dict() | {"exempt": supply.EXEMPT_BY_NAME}, e["data"]
         else:
             assert set(e["data"]) == ROW_KEYS and e["data"] == rows[tool].as_dict()
@@ -302,7 +303,7 @@ def test_only_the_tools_exempt_by_name_install_without_a_signer_identity(repo, s
     # ZAP, still on the list, installs with no identity. A listed tool that has an identity, nmap here, is fetched and
     # verified like any other, and its entry says nothing of an exemption.
     assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic",
-                                                   "jwt_tool", "playwright", "smugglex", "proxy", "stealth"})
+                                                   "jwt_tool", "playwright", "smugglex", "proxy", "stealth", "graphql-cop", "sqlmap"})
     assert supply.EXEMPT_WORDS["smugglex"] == supply._NO_SIGNATURE
     assert supply.EXEMPT_WORDS["jwt_tool"] == supply._NO_SIGNATURE
     monkeypatch.setattr(supply, "NO_IDENTITY_EXEMPT", frozenset({"zap", "nmap"}))
@@ -425,7 +426,7 @@ def test_a_tool_whose_name_is_off_its_kinds_list_is_refused_and_builds_nothing_t
 def test_a_list_that_is_lost_shuts_every_tool_of_its_kind(repo, monkeypatch):
     """Shut unless named: a new tool of either kind is born shut."""
     rows = [row for row in supply.trust_rows(repo) if row.kind in ("gosumdb", supply.SIGNED_LIST)]
-    assert {row.tool for row in rows} == supply.GO_SOURCE_AGREED | supply.SIGNED_LIST_AGREED == {"kubescape", "naabu", "nuclei", "web-cache-vulnerability-scanner", "tshark"}
+    assert {row.tool for row in rows} == supply.GO_SOURCE_AGREED | supply.SIGNED_LIST_AGREED == {"ffuf", "grpcurl", "kubescape", "naabu", "nuclei", "subfinder", "web-cache-vulnerability-scanner", "tshark"}
     assert not any(supply.unasked(row) for row in rows)
     for named in ("GO_SOURCE_AGREED", "SIGNED_LIST_AGREED"):
         monkeypatch.setattr(supply, named, frozenset())
@@ -903,7 +904,7 @@ def test_the_exempt_list_is_one_constant_that_nothing_extends():
                 bound.append((path.relative_to(root).as_posix(), ast.unparse(node)))
     assert bound == [("src/knight/supply.py",
                       "frozenset({'zap', 'scrapling', 'garak', 'mcp-scan', 'pyrit', 'invoke-atomic', 'jwt_tool', 'playwright', "
-                      "'smugglex', 'proxy', 'stealth'})")], bound
+                      "'smugglex', 'proxy', 'stealth', 'graphql-cop', 'sqlmap'})")], bound
     assert type(supply.NO_IDENTITY_EXEMPT) is frozenset
     body = inspect.getsource(supply.exempt)
     assert not any(word in body for word in ("environ", "getenv", "open(", "read_", "argv", "config")), body
@@ -1081,7 +1082,7 @@ def test_a_yes_holds_what_the_screen_said_and_not_the_lock_alone(repo, store, mo
         supply.install(given, repo, docker=daemons.lanes())
     assert store.built() == [] and supply.manifest() == {} and install_entries() == []
     # A yes to the screen as it stands now installs.
-    assert {r["status"] for r in supply.install(consent(repo), repo, docker=daemons.lanes()) if r["tool"] not in REFUSED or (moved == "status" and r["tool"] == "invoke-atomic")} == {"installed"}
+    assert {r["status"] for r in supply.install(consent(repo), repo, docker=daemons.lanes()) if r["tool"] not in REFUSED or (moved, r["tool"]) == ("status", "invoke-atomic")} == {"installed"}
 
 
 def test_the_install_says_as_each_tool_it_takes_begins_and_ends(repo, store):

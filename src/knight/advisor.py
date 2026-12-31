@@ -138,11 +138,18 @@ class AdvisorError(Exception):
 
 def operator_named(data: dict[str, Any]) -> frozenset[str]:
     """The inputs the advisor never proposes: the operator inputs (profile.operator_inputs), such as garak's suffix,
-    brief and closing, and the inputs a model pipe bounded by a request count names, such as garak's brief_calls, which
-    counts only beside the operator's closing key model."""
+    brief and closing, the minutes a call may take (time_input), those the profile names under operator_only, and the inputs a model pipe bounded by a request count
+    names, such as garak's brief_calls, which counts only beside the operator's closing key model."""
     pipe = data.get("model_pipe")
     counted = {pipe.get("max_requests"), pipe.get("when")} if isinstance(pipe, dict) and "when" in pipe else set()
+    counted.add(data.get("time_input"))
+    counted.update((data.get("operator_only") or {}).get("inputs", []))
     return profile.operator_inputs(data) | frozenset(name for name in counted if isinstance(name, str))
+
+
+def operator_modes(data: dict[str, Any]) -> frozenset[str]:
+    """The modes of a profile a person alone asks for (operator_only), such as naabu's UDP lists."""
+    return frozenset((data.get("operator_only") or {}).get("modes", []))
 
 
 def _input_menu(p: profile.Profile) -> dict[str, Any]:
@@ -153,12 +160,14 @@ def _input_menu(p: profile.Profile) -> dict[str, Any]:
     since its click names would come from the page.
     """
     mode_input = p.data.get("mode_input", "port_profile")
-    operator = operator_named(p.data)
+    operator, modes = operator_named(p.data), operator_modes(p.data)
     out: dict[str, Any] = {}
     for name, spec in sorted(p.data["inputs"].items()):
         if name in operator or spec["type"] in PERSON_WRITTEN:
             continue
         item = {k: spec[k] for k in ("type", "values", "default", "min", "max", "max_items") if k in spec}
+        if name == mode_input and modes:
+            item["values"] = [v for v in spec["values"] if v not in modes]
         if spec["type"] == "port_list":
             item["only_when"] = {mode_input: sorted(m for m, argv in p.data["argv_by_profile"].items() if "{inputs." + name + "}" in argv)}
         out[name] = item
@@ -176,16 +185,17 @@ def _input_menu(p: profile.Profile) -> dict[str, Any]:
 # that hash (_done_inputs). Which recording is read is the operator's word, so zeek stays off and its finished jobs are
 # not shown. directory-paths reads a collected directory, named by its SHA-256 too, and nothing ties that file to a target, so a model that
 # chose the target would file one client's finding on another's: it stays off for the same reason. kubescape reads a recorded cluster file, named by its
-# SHA-256 as well, and has no target a model could choose.
+# SHA-256 as well, and has no target a model could choose. So do
+# nmap's look scripts: what they print is the target's own text, and nothing checks what a script claims.
 # Each name is a current catalog entry (tests/test_advisor.py test_every_name_off_the_menu_is_a_catalog_entry
 # and test_every_not_on_menu_name_is_a_catalog_entry).
-NOT_ON_MENU = frozenset({"mcp-call", "canary-plant", "pyrit", "nuclei", "zeek", "directory-paths", "kubescape"})
+NOT_ON_MENU = frozenset({"mcp-call", "canary-plant", "pyrit", "nuclei", "zeek", "directory-paths", "kubescape", "nmap-scripts"})
 # Catalog profiles the advisor never proposes, as (tool, catalog profile) pairs, for a tool whose other profiles stay on
 # the menu. garak's harmful-content asks the model for what it should refuse, and its adaptive profile, once it has a
 # file, writes its own prompts; both are exploit class, which the gate lets run unsigned at autonomy level autonomous,
-# so only the operator ever asks for either. api-map's browser map is a scan the gate refuses while the catalog lists it
-# under proposed_profiles, until its live test has passed. The run loop holds it too, before the gate
-# (run.relay_refusal) and past it (run.relay_held), so it stays off the menu until those holds lift as well. Each pair
+# so only the operator ever asks for either. api-map's browser map is a scan that keeps no request rate, and the run loop
+# holds it before the gate (run.relay_refusal) and past it (run.relay_held) on most hosts, so only the operator asks for
+# it as well. Each pair
 # is a catalog profile (tests/test_advisor.py
 # test_every_profile_off_the_menu_is_a_catalog_profile_of_a_current_tool).
 PROFILES_NOT_ON_MENU = frozenset({("garak", "harmful-content"), ("garak", "adaptive"), ("api-map", "browser")})
@@ -310,7 +320,7 @@ def _done_inputs(job: dict[str, Any], on_menu: list[dict[str, Any]], root: Path 
             values = loaded.values(declared)
         except (profile.ProfileError, TypeError, ValueError):
             continue
-        if any(name in inputs for name in operator_named(loaded.data)):
+        if any(name in inputs for name in operator_named(loaded.data)) or loaded.mode(declared) in operator_modes(loaded.data):
             return None
         shown = {k: ({"count": len(v), "sha256": hashlib.sha256(values[k].encode("ascii")).hexdigest()} if k in written else v)
                  for k, v in declared.items()}
@@ -633,7 +643,12 @@ def _item_problems(n: int, item: dict[str, Any], v: dict[str, Any]) -> list[str]
                     # Refused whatever its value, before the value is read: the menu never offers it.
                     what = "a step list" if loaded.data["inputs"][written[0]]["type"] == "steps" else "a sign-in walk's input"
                     raise profile.ProfileError(f"input {written[0]!r} is {what}, which a person writes and the advisor never proposes")
-                loaded.values({k: val for k, val in item["inputs"].items() if k not in operator})
+                rest = {k: val for k, val in item["inputs"].items() if k not in operator}
+                mode = rest.get(loaded.data.get("mode_input", "port_profile"))
+                if isinstance(mode, str) and mode in operator_modes(loaded.data):
+                    problems.append(f"inputs: proposal {n}: the {mode} mode is the operator's to name")
+                else:
+                    loaded.values(rest)
             except (profile.ProfileError, TypeError, ValueError) as exc:
                 problems.append(f"inputs: proposal {n}: {output.terminal(str(exc))[:200]}")
     problems.extend(_target_problems(n, item.get("target"), v))

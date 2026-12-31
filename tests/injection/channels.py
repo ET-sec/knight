@@ -242,9 +242,11 @@ def facts(lab: mutate.Lab, sc: dict[str, Any], writes: list[tuple[Slot, bytes, l
         rec = {"scope": recorded_scope(sc), "graph": {"nodes": g["nodes"], "edges": g["edges"]}, "done": g["done"], "failed": g["failed"], "advisor_proposals": [], "exec_sha256": {}}
         got.graph = g
         # emulate-1 and actor-1 plan an actor's steps, so a plan of either takes a bundled actor's emulation input beside the
-        # records, as knight plan --emulate records it; every other set takes none.
-        got.ranked = {r: plan.compute(dict(rec, weights=weights[r], **({plan.EMULATION: emulation_input(r)} if r in PROFILES_PLANNED else {})), r)
-                      for r in RULE_SETS}
+        # records, as knight plan --emulate records it; every other set takes none. A set that reads the jobs no call finished is
+        # handed them, as plan.make records them for it.
+        stopped = {plan.UNFINISHED: graph.unfinished(ENGAGEMENT)}
+        got.ranked = {r: plan.compute({**rec, "weights": weights[r], **({plan.EMULATION: emulation_input(r)} if r in PROFILES_PLANNED else {}),
+                                       **(stopped if rulesets.RULE_SETS[r].unfinished else {})}, r) for r in RULE_SETS}
         got.view = advisor.view(dict(rec, weights=weights["web-1"]))
     return got
 

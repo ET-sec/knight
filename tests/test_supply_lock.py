@@ -38,9 +38,9 @@ from knight import binding, layout, parse, supply
 REPO = Path(__file__).resolve().parents[1]
 # Each third-party build folder and the trust row its lock answers to.
 LOCKED = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "crawler": "scrapling", "garak": "garak",
-          "agent-scan": "mcp-scan", "pyrit": "pyrit", "nuclei": "nuclei", "invoke-atomic": "invoke-atomic", "kubescape": "kubescape", "browser": "playwright",
-          "smugglex": "smugglex", "wcvs": "web-cache-vulnerability-scanner",
-          "proxy": "proxy", "jwt_tool": "jwt_tool", "tshark": "tshark",
+          "agent-scan": "mcp-scan", "pyrit": "pyrit", "nuclei": "nuclei", "subfinder": "subfinder", "invoke-atomic": "invoke-atomic", "kubescape": "kubescape", "browser": "playwright",
+          "smugglex": "smugglex", "wcvs": "web-cache-vulnerability-scanner", "graphql-cop": "graphql-cop", "sqlmap": "sqlmap",
+          "ffuf": "ffuf", "grpcurl": "grpcurl", "proxy": "proxy", "jwt_tool": "jwt_tool", "tshark": "tshark",
           "zeek": "zeek", "stealth": "stealth", "re-identify": "re-identify", "ghidra": "ghidra", "rea": "rea"}
 
 
@@ -2509,8 +2509,8 @@ def test_the_consent_screen_lists_garak_so_the_lab_job_installs_it():
     # installs exempt by name, the Web Cache Vulnerability Scanner too, which builds from source as
     # naabu does, and jwt_tool, exempt by name.
     assert [t["tool"] for t in supply.screen(REPO).tools] == ["nmap", "naabu", "zap", "playwright", "stealth", "scrapling", "jwt_tool", "garak", "pyrit",
-                                                                  "mcp-scan", "nuclei", "rea", "ghidra", "re-identify", "tshark", "zeek", "smugglex", "web-cache-vulnerability-scanner",
-                                                                  "invoke-atomic", "kubescape", "proxy"]
+                                                                  "mcp-scan", "nuclei", "rea", "ghidra", "re-identify", "tshark", "zeek", "subfinder", "graphql-cop", "grpcurl", "smugglex", "web-cache-vulnerability-scanner",
+                                                                  "sqlmap", "ffuf", "invoke-atomic", "kubescape", "proxy"]
 
 
 def test_the_live_install_test_holds_the_screens_tools_exempt_by_name_and_verifies_the_rest(monkeypatch):
@@ -3179,8 +3179,8 @@ def test_check_tool_locks_reports_an_exempt_lock_released_inside_its_cooldown(re
     rows = {row.tool: row for row in supply.trust_rows(repo)}
     # Eight: seven with smugglex, and playwright is the eighth. Nine with
     # proxy, the recording relay's build. Ten with jwt_tool, exempt by name. Then stealth, the disguised crawl's image, and eleven with
-    # invoke-atomic. re-identify, ghidra, rea and zeek are held by supply.ORDERED.
-    assert len(EXEMPT_FOLDERS) == len(supply.NO_IDENTITY_EXEMPT) == 11
+    # invoke-atomic. Twelve: graphql-cop and sqlmap. re-identify, ghidra, rea and zeek are held by supply.ORDERED.
+    assert len(EXEMPT_FOLDERS) == len(supply.NO_IDENTITY_EXEMPT) == 13
     want = []
     for name in EXEMPT_FOLDERS:
         tool, days = LOCKED[name], rows[LOCKED[name]].cooldown_days
@@ -3712,7 +3712,7 @@ def test_the_context_refuses_renegotiation(garak_requests, monkeypatch, tmp_path
 # none holds, with the one networked step a Go build from source needs: exactly one `RUN go mod download`, from the Go
 # module proxy alone (note 1), after which a sealed step holds go.sum unchanged and runs go mod verify. naabu's
 # Alpine packages, each pinned by version, are the one other networked step. Each test below failed before the fix.
-GOSUMDB = {"naabu": "naabu", "wcvs": "web-cache-vulnerability-scanner"}
+GOSUMDB = {"grpcurl": "grpcurl", "naabu": "naabu", "subfinder": "subfinder", "wcvs": "web-cache-vulnerability-scanner", "ffuf": "ffuf"}
 
 
 def gosumdb_problems(folder: Path, name: str) -> list[str]:
@@ -3758,7 +3758,7 @@ def test_each_gosumdb_folder_downloads_once_from_the_proxy_alone_and_holds_go_su
         argv = json.loads(line.removeprefix("RUN "))
         assert argv[:3] == ["apk", "add", "--no-cache"] and all(
             arg == "--upgrade" or re.fullmatch(r"[a-z0-9][a-z0-9._+-]*=[0-9][0-9A-Za-z._+~-]*", arg) for arg in argv[3:]), line
-    assert (len(apk), name) in ((2, "naabu"), (0, "wcvs"))
+    assert (len(apk), name) in ((2, "naabu"), (0, "subfinder"), (0, "grpcurl"), (0, "wcvs"), (0, "ffuf"))
 
 
 _PROXY = "GOPROXY=https://proxy.golang.org"
@@ -3804,8 +3804,8 @@ def test_naabus_alpine_packages_must_each_be_pinned_by_version(tmp_path, package
 
 def test_an_alpine_install_in_shell_form_or_with_another_flag_is_refused(tmp_path):
     for old, new in ((['"apk", "add", "--no-cache", ', '"apk", "add", "--no-cache", "--allow-untrusted", ']),
-                     (['RUN ["apk", "add", "--no-cache", "build-base=0.5-r4", "libpcap-dev=1.10.7-r0"]',
-                       "RUN apk add --no-cache build-base=0.5-r4 libpcap-dev=1.10.7-r0"])):
+                     (['RUN ["apk", "add", "--no-cache", "build-base=0.5-r4", "libpcap-dev=1.10.7-r0", "nmap=7.99-r0"]',
+                       "RUN apk add --no-cache build-base=0.5-r4 libpcap-dev=1.10.7-r0 nmap=7.99-r0"])):
         folder = gosumdb_copy(tmp_path / str(len(old)), "naabu", lambda t, old=old, new=new: t.replace(old, new, 1))
         problems = gosumdb_problems(folder, "naabu")
         assert any("a RUN with the network" in problem for problem in problems), (new, problems)
@@ -3975,7 +3975,7 @@ def test_envs_other_form_after_the_download_names_only_the_variable_it_sets(tmp_
 # had the check while it was exempt by name and lost it in the move to kind gosumdb (3ef0914ee); naabu's gap is older.
 # Both tests failed before the fix: _fetchable returned no artifact and read no date, and check_tool_locks read the
 # cooldown of an exempt tool's lock alone.
-GOSUMDB_FOLDERS = ("naabu", "wcvs")
+GOSUMDB_FOLDERS = ("ffuf", "grpcurl", "naabu", "subfinder", "wcvs")
 
 
 def test_the_fetch_refuses_a_gosumdb_lock_released_inside_its_cooldown(repo):

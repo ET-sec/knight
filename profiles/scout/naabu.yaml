@@ -1,10 +1,12 @@
 # naabu open port discovery for the scout lane. Field reference: docs/tools/scout.md.
 #
-# naabu finds which ports answer and nothing more; the planner hands the open
-# ports to nmap's `listed` mode for service detection. The harness fills only
+# naabu finds which ports answer; the planner hands the open ports to nmap's
+# `listed` mode for service detection. A person may have naabu ask for the
+# service and version itself, or ask UDP (User Datagram Protocol) ports. The harness fills only
 # the {slots} below, each as a whole argument. {resolved_ip} is the address
 # the harness resolved and the gate approved. The scan is a TCP connect scan
 # (-scan-type c), which works without raw sockets under rootless containers;
+# -port-state names each port that refused too, so a dead host is told from one with every port closed;
 # host discovery is skipped (-Pn) and the update check is off (-duc).
 #
 # naabu itself turns -rate 1000 into 1500 when it runs unprivileged
@@ -28,35 +30,103 @@ license: MIT
 upstream: https://github.com/projectdiscovery/naabu
 attack: [T1046]
 inputs:
-  port_profile: {type: enum, values: [top100, top1000], default: top100}
+  port_profile: {type: enum, values: [top100, top1000, all, listed, udp_common, udp_listed], default: top100}
+  # The ports of the `listed` mode: as many as one argument of a command line holds with room to spare.
+  ports: {type: port_list, max_items: 20000, default: []}
+  # The ports of the `udp_listed` mode. The mode puts the word for UDP before each.
+  udp_ports: {type: port_list, protocol: udp, max_items: 1000, default: []}
+  # One slice of a sweep, such as the second of four, so a full sweep fits several short test windows. A call that
+  # names none sweeps the whole list.
+  slice: {type: enum, values: ["1/2", "2/2", "1/4", "2/4", "3/4", "4/4", "1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"]}
+  # Settings a person may give a call. One left out leaves naabu's own default, and the command as it was.
+  # Ports to leave alone, such as a printer's 9100 or a controller's 502.
+  exclude_ports: {type: port_list, max_items: 1000}
+  # How many times naabu goes over the ports it has not found open (3), how many milliseconds it waits for each (1000),
+  # and how many seconds it rests between the parts of a sweep (2).
+  retries: {type: enum, values: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]}
+  wait_ms: {type: enum, values: ["250", "500", "1000", "2000", "5000", "10000", "30000"]}
+  pause_seconds: {type: enum, values: ["1", "2", "5", "10", "30", "60"]}
+  # After this long naabu starts no further question, which can take a second to come to rest, and prints what it found. The
+  # record then says that the sweep was cut, since a port with no answer may never have been asked. The call's own time limit is
+  # kept above it (stop_input).
+  stop_after: {type: enum, values: [1m, 5m, 10m, 30m, 1h, 2h, 4h, 8h]}
+  # 1 asks each open port which service and version it is, with nmap's own questions. Each question is a connection of its
+  # own and takes its turn at the scope's rate, as a port does. With versions_quick at 1 a port is asked only the questions
+  # nmap ties to its number. How long one question waits (5s), and how many ports are asked at once (25).
+  versions: {type: int, min: 0, max: 1, default: 0}
+  versions_quick: {type: int, min: 0, max: 1, default: 0}
+  versions_wait: {type: enum, values: [1s, 2s, 5s, 10s, 30s]}
+  versions_at_once: {type: enum, values: ["1", "2", "5", "10", "25", "50"]}
+  # The most minutes the call may take. 0 leaves it to the harness, which reckons them from the ports and the scope's rate;
+  # name them for a slow setting, since a call that runs out of time ends with its sweep unfinished.
+  minutes: {type: int, min: 0, max: 10080, default: 0}
 argv_by_profile:
-  top100: [naabu, -host, "{resolved_ip}", -top-ports, "100", -rate, "{limits.requests_per_second_per_target}", -scan-type, c, -Pn, -json, -silent, -duc, -no-stdin]
-  top1000: [naabu, -host, "{resolved_ip}", -top-ports, "1000", -rate, "{limits.requests_per_second_per_target}", -scan-type, c, -Pn, -json, -silent, -duc, -no-stdin]
+  top100: [naabu, -host, "{resolved_ip}", -top-ports, "100", -rate, "{limits.requests_per_second_per_target}", -scan-type, c, -Pn, -port-state, -json, -silent, -duc, -no-stdin]
+  top1000: [naabu, -host, "{resolved_ip}", -top-ports, "1000", -rate, "{limits.requests_per_second_per_target}", -scan-type, c, -Pn, -port-state, -json, -silent, -duc, -no-stdin]
+  # Every TCP port, 1 to 65535.
+  all: [naabu, -host, "{resolved_ip}", -top-ports, full, -rate, "{limits.requests_per_second_per_target}", -scan-type, c, -Pn, -port-state, -json, -silent, -duc, -no-stdin]
+  listed: [naabu, -host, "{resolved_ip}", -p, "{inputs.ports}", -rate, "{limits.requests_per_second_per_target}", -scan-type, c, -Pn, -port-state, -json, -silent, -duc, -no-stdin]
+  # The 28 UDP ports a service most often answers on. Each pass sends the next of the packets nmap's file holds for the port, so a
+  # port with more than one is asked in each (containers/naabu/knight.go). An open UDP port says so only when its service answers,
+  # so a port with no answer is not known to be shut. Port 69, file transfer, is left out: its server answers from another port,
+  # which naabu's socket never hears.
+  udp_common: [naabu, -host, "{resolved_ip}", -p, "u:53,u:67,u:111,u:123,u:137,u:161,u:177,u:389,u:427,u:443,u:500,u:520,u:523,u:623,u:1194,u:1434,u:1701,u:1812,u:1900,u:2049,u:3283,u:3478,u:5060,u:5351,u:5353,u:5632,u:5683,u:11211", -rate, "{limits.requests_per_second_per_target}", -scan-type, c, -Pn, -json, -silent, -duc, -no-stdin, -udp-probes, -sV-probes, /usr/share/nmap/nmap-service-probes]
+  udp_listed: [naabu, -host, "{resolved_ip}", -p, "{inputs.udp_ports}", -rate, "{limits.requests_per_second_per_target}", -scan-type, c, -Pn, -json, -silent, -duc, -no-stdin, -udp-probes, -sV-probes, /usr/share/nmap/nmap-service-probes]
+argv_when_set:
+  slice: [-shard, "{inputs.slice}"]
+  exclude_ports: [-exclude-ports, "{inputs.exclude_ports}"]
+  retries: [-retries, "{inputs.retries}"]
+  wait_ms: [-timeout, "{inputs.wait_ms}"]
+  pause_seconds: [-warm-up-time, "{inputs.pause_seconds}"]
+  stop_after: [-max-runtime, "{inputs.stop_after}"]
+  # A banner is all a service said, of any length, and Knight reads none of it, so naabu leaves it out of its lines.
+  versions: [-service-version, -sV-probes, /usr/share/nmap/nmap-service-probes, -exclude-output-fields, banner]
+  versions_quick: [-sV-fast]
+  versions_wait: [-sV-timeout, "{inputs.versions_wait}"]
+  versions_at_once: [-sV-workers, "{inputs.versions_at_once}"]
+# What only a person asks for. The advisor is offered none of it, and a proposal that names one is refused.
+operator_only: {modes: [udp_common, udp_listed], inputs: [udp_ports, versions, versions_quick]}
+# What means something only beside another input, and what may not stand beside one: naabu would pass over the first without a
+# word, and its time to stop ends the sweep alone, while its questions about versions go on.
+only_with: {versions_quick: versions, versions_wait: versions, versions_at_once: versions}
+never_with: {stop_after: versions}
+# The input that names the time to stop at. The call's own time limit stays above it.
+stop_input: stop_after
+# What a mode refuses, by name: naabu takes a port left out as a TCP port, so in a UDP mode it would ask it all the same, and
+# it asks no UDP port for a version.
+refused_by_mode:
+  udp_common: [exclude_ports, slice, versions, versions_quick, versions_wait, versions_at_once]
+  udp_listed: [exclude_ports, slice, versions, versions_quick, versions_wait, versions_at_once]
 # Anything that reads files, writes files, reaches a third party, changes how
-# names resolve, scans ports beyond the list, sends probes or payloads beyond a
-# connect, runs nmap itself, or updates naabu is refused, in -flag and --flag
+# names resolve, sends a payload of the call's own, runs nmap itself, or updates naabu is refused, in -flag and --flag
 # spelling alike.
 # naabu 2.8.0 reads both address families by default (-ip-version 4,6), so a
 # family 6 call runs the commands above as written. -iv stays forbidden, so no
 # call narrows or widens it; an upgrade that changes the default must name
 # its family 6 arguments here.
 family_args: {"6": []}
-forbidden_flags: [-l, -list, -ef, -exclude-file, -pf, -ports-file, -o, -output, -config, -nmap, -nmap-cli, -passive, -proxy, -proxy-auth, -r, -sr, -system-resolver, -resume, -up, -update, -cp, -connect-payload, -sa, -scan-all-ips, -source-ip, -i, -interface, -il, -interface-list, -sn, -host-discovery, -wn, -with-host-discovery, -ps, -probe-tcp-syn, -pa, -probe-tcp-ack, -pe, -probe-icmp-echo, -pp, -probe-icmp-timestamp, -pm, -probe-icmp-address-mask, -arp, -arp-ping, -nd, -nd-ping, -rev-ptr, -sD, -service-discovery, -sV, -service-version, -pd, -dashboard, -pdu, -dashboard-upload, -auth, -ac, -auth-config, -tid, -team-id, -aid, -asset-id, -aname, -asset-name, -mp, -metrics-port, -hc, -health-check, -iv, -ip-version, -dns-order, -ss, -smart-scan, -pt, -verify, -ping, -stream, -p, -port, -tp, -ep, -exclude-ports, -oX, -xml-output, -oG, -grep-output, -oA, -output-all, -sV-probes, -uP, -udp-probes, -port-state, -mrt, -max-runtime, -T, -timing]
+forbidden_flags: [-l, -list, -ef, -exclude-file, -pf, -ports-file, -o, -output, -config, -nmap, -nmap-cli, -passive, -proxy, -proxy-auth, -r, -sr, -system-resolver, -resume, -up, -update, -cp, -connect-payload, -sa, -scan-all-ips, -source-ip, -i, -interface, -il, -interface-list, -sn, -host-discovery, -wn, -with-host-discovery, -ps, -probe-tcp-syn, -pa, -probe-tcp-ack, -pe, -probe-icmp-echo, -pp, -probe-icmp-timestamp, -pm, -probe-icmp-address-mask, -arp, -arp-ping, -nd, -nd-ping, -rev-ptr, -sD, -service-discovery, -sV, -pd, -dashboard, -pdu, -dashboard-upload, -auth, -ac, -auth-config, -tid, -team-id, -aid, -asset-id, -aname, -asset-name, -mp, -metrics-port, -hc, -health-check, -iv, -ip-version, -dns-order, -ss, -smart-scan, -pt, -verify, -ping, -stream, -port, -tp, -ep, -oX, -xml-output, -oG, -grep-output, -oA, -output-all, -uP, -mrt, -T, -timing]
 capabilities: []
 timeout_seconds: 900
-memory: 256m
+# What a mode sends at the most, for its time limit alone: timeout_seconds, and on top the time these attempts take at
+# the scope's rate (profile.py time_limit). naabu goes over the list three times, past the ports it found open; a
+# call that asks for more passes or a longer wait names its minutes.
+time_input: minutes
+attempts_at_most: {all: 196605, listed: 60000, udp_listed: 3000}
+memory: 512m
 pids: 128
 parser: naabu_json_v1
 evidence: [stdout_jsonl]
 # What `knight plan --estimate` counts (decision 0017): a connect attempt per
 # listed port at the least; naabu retries a port that does not answer.
 estimate:
-  requests_at_least: {top100: 100, top1000: 1000}
-  more_when: naabu retries each port that does not answer, up to 3 times
+  requests_at_least: {top100: 100, top1000: 1000, all: 65535, listed: ports, udp_common: 28, udp_listed: udp_ports}
+  more_when: naabu retries each port that does not answer, up to 3 times, and with versions set asks each open port several questions
 # The one member the in-image wrapper fills from naabu's stdout (sandbox/wrapper/,
 # built into containers/naabu/'s image), so a sweep runs under the wrapper and records
 # framed. A sweep that finds no open port writes nothing, so the member may
-# arrive empty. The cap is 1 MiB: the largest honest sweep is top1000 with
-# every port open, one JSON line of about 100 bytes each, about 100 KiB.
+# arrive empty. The cap is 16 MiB: the largest honest sweep is `all` on a host
+# that answers on every port, one JSON line of about 200 bytes each for a long
+# IPv6 address, about 13 MiB.
 output:
-  ports.jsonl: {max_bytes: 1048576, may_be_empty: true}
+  ports.jsonl: {max_bytes: 16777216, may_be_empty: true}

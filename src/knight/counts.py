@@ -95,6 +95,17 @@ def nmap_counts_v1(data: bytes) -> list[dict[str, Any]]:
     return _record(asked, silent, groups)
 
 
+def naabu_counts_v1(data: bytes) -> list[dict[str, Any]]:
+    """The ports of naabu's one host that answered: those that took a connection and those that refused one, each once. naabu names no
+    port that stayed silent and does not say how many it asked, so here `asked` is the answers alone; counting.py knows the call and puts in
+    the ports it named. A UDP port says only that it is open: one that is shut and one that says nothing are alike here. `stopped` stands
+    beside them when the sweep was cut at its own time, so a port with no answer may never have been asked."""
+    ports, cut = parse.naabu_ports(data)
+    if len({address for address, _port, _protocol in ports}) > 1 or len({protocol for _address, _port, protocol in ports}) > 1:
+        raise parse.ParseError("naabu output holds ports of more than one host, or of two protocols, and no mode asks for both")
+    return [{**_record(len(ports), 0)[0], **({"stopped": True} if cut else {})}]
+
+
 def agent_counts_v1(data: bytes) -> list[dict[str, Any]]:
     """The agent probe's paths: it prints one line for each, with status 0 for one that got no whole reply."""
     if len(data) > parse.MAX_INPUT:

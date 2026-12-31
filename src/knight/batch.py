@@ -221,6 +221,15 @@ def sign(
     return batch
 
 
+def _unpaced(item: dict[str, Any]) -> str:
+    """That a browser job among a batch's items keeps no request rate, for the person who signs (scope.unpaced_words); empty
+    for any other item."""
+    from knight.scope import unpaced_words
+
+    words = unpaced_words(item)
+    return f", and THIS CALL {words}" if words else ""
+
+
 def _writes(item: dict[str, Any], calls: dict[int, dict[str, Any]] | None) -> str:
     """What a seeded read among a batch's items writes, and where, for the person who signs (profile.seed_words); empty for
     any other item. The item holds hashes alone, so the member and the object are read from its call."""
@@ -233,7 +242,7 @@ def _writes(item: dict[str, Any], calls: dict[int, dict[str, Any]] | None) -> st
 def summary(batch: dict[str, Any], calls: dict[int, dict[str, Any]] | None = None) -> str:
     """What a person sees before touching an authenticator for a batch: every job it covers, with its test account and,
     for an emulate call, the Atomic test it runs on its host, so two steps on one host read as two, and for a
-    seeded read that it writes, and where, from `calls`, the calls by rank."""
+    seeded read that it writes, and where, from `calls`, the calls by rank, and which of them keep no request rate."""
     jobs = "; ".join(
         f"rank {i['rank']} {i['lane']}/{i['tool']}{'/' + i['profile'] if i.get('profile') else ''} on {i['target']}"
         f"{' as account ' + str(i['account']) if 'account' in i else ''}"
@@ -242,7 +251,7 @@ def summary(batch: dict[str, Any], calls: dict[int, dict[str, Any]] | None = Non
         # A cloud-audit item's subject and account: the host is the same for every subject.
         f"{', reading subject ' + str(i['subject']) if 'subject' in i else ''}"
         f"{' as cloud account ' + str(i['cloud_account']) if 'cloud_account' in i else ''}"
-        f"{_writes(i, calls)}"
+        f"{_writes(i, calls)}{_unpaced(i)}"
         for i in batch["items"]
     )
     return f"approve plan {batch['plan_sha256'][:12]} (record {batch['plan_entry']}) for run {batch['run_id']} of {batch['engagement']} until {batch['expires']}: {jobs}"

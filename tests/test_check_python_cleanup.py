@@ -266,10 +266,10 @@ def at(check_repo, folder):
     return folder if folder.startswith("lab/") else check_repo.layout.place(folder)
 
 
-PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "browser", "caldera-import", "browser-signin", "canary", "confirm", "crawler", "directory-paths", "egress", "garak", "github-org", "jwt_tool", "kubescape", "lab/accounts", "lab/agents",
-                 "lab/apishop", "lab/assistant", "lab/capture", "lab/botcheck", "lab/counter", "lab/identity", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "lab/staging",
+PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "browser", "caldera-import", "browser-signin", "canary", "confirm", "crawler", "directory-paths", "egress", "ffuf", "garak", "github-org", "jwt_tool", "kubescape", "graphql-cop", "grpcurl", "lab/accounts", "lab/agents",
+                 "lab/apishop", "lab/assistant", "lab/capture", "lab/botcheck", "lab/counter", "lab/identity", "lab/grpc", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "lab/staging",
                  "mcp-call",
-                 "mcpfuzz", "nuclei", "oast", "oidcflow", "osint", "param-finder", "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "stealth", "wcvs")
+                 "mcpfuzz", "nuclei", "oast", "oidcflow", "osint", "param-finder", "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "sqlmap", "stealth", "wcvs")
 
 
 def test_the_python_images_the_tests_cover_are_the_ones_the_check_finds(check_repo, monkeypatch):
@@ -315,12 +315,15 @@ BEFORE = {
     "caldera-import": BUNDLE_CHECK,
     "canary": BUNDLE_CHECK,
     "github-org": BUNDLE_CHECK,
+    "grpcurl": BUNDLE_CHECK,
     "mcp-call": BUNDLE_CHECK,
     "mcpfuzz": BUNDLE_CHECK,
     "signin": BUNDLE_CHECK,
     # The two images that hold the https pipe (containers/smugglex/tlspipe.py).
     "smugglex": BUNDLE_CHECK,
     "wcvs": BUNDLE_CHECK,
+    # ffuf installs nothing with pip; its cleanup RUN checks the bundle first.
+    "ffuf": BUNDLE_CHECK,
     # The browser image is built on Playwright's Ubuntu image, whose own pip installs.
     "browser": BROWSER_INSTALL,
     # The signed-in browser's image checks the bundle first, then runs the browser image's steps.
@@ -401,12 +404,12 @@ BETWEEN = {
              '&& rm /opt/knight/knight_suffix.py '
              '&& rm /opt/knight/knight_brief.py && ',
 }
-COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "caldera-import", "canary", "confirm", "crawler", "directory-paths", "egress", "garak", "github-org", "jwt_tool", "kubescape", "mcp-call", "mcpfuzz", "nuclei", "oast", "oidcflow", "osint", "param-finder", "proxy", "pyrit",
-            "re-identify", "replay", "signin", "smugglex", "wcvs"}
-# The flags each image's cleanup RUN carries before its command: every RUN of nuclei, smugglex and wcvs but the one download
+COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "caldera-import", "canary", "confirm", "crawler", "directory-paths", "egress", "ffuf", "garak", "github-org", "jwt_tool", "kubescape", "graphql-cop", "grpcurl", "mcp-call", "mcpfuzz", "nuclei", "oast", "oidcflow", "osint", "param-finder", "proxy", "pyrit",
+            "re-identify", "replay", "signin", "smugglex", "sqlmap", "wcvs"}
+# The flags each image's cleanup RUN carries before its command: every RUN of graphql-cop, nuclei, grpcurl, smugglex, sqlmap, wcvs and ffuf but the one download
 # runs with --network=none, its cleanup's included.
 # nuclei's does too, as every RUN after its one download.
-FLAGS = {"kubescape": "--network=none ", "nuclei": "--network=none ", "smugglex": "--network=none ", "wcvs": "--network=none "}
+FLAGS = {"kubescape": "--network=none ", "graphql-cop": "--network=none ", "nuclei": "--network=none ", "grpcurl": "--network=none ", "smugglex": "--network=none ", "sqlmap": "--network=none ", "wcvs": "--network=none ", "ffuf": "--network=none "}
 
 
 @pytest.mark.parametrize("folder", PYTHON_IMAGES)

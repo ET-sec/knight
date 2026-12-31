@@ -13,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import gitrepo
@@ -482,13 +483,14 @@ def test_the_run_loops_live_tests_have_a_module_of_their_own():
     assert not [n for n in _lab_jobs(doc) if "tests/test_run.py" in _lab_modules(doc, n)]
 
 
-def test_the_three_modules_that_left_lab_run_in_lab_4():
+def test_the_three_modules_that_left_lab_run_in_lab_4_and_lab_6():
     # On run 51794078655 lab's live step used 2483 of its 2520 seconds, and lab-4's 1179. These three
-    # moved; what the pages tie to lab stays there. Failed before: they ran in lab.
+    # moved; what the pages tie to lab stays there. Failed before: they ran in lab. The agents' went on to lab-6, to leave
+    # room in lab-4 for one run of the campaign loop.
     doc = yaml.safe_load((REPO / CI).read_text())
-    for module in ("m5_agents", "crash_points", "zap_api"):
+    for module, job in (("m5_agents", "lab-6"), ("crash_points", "lab-4"), ("zap_api", "lab-4"), ("loop_all_1", "lab-4")):
         holding = [n for n in _lab_jobs(doc) if f"tests/live/test_{module}_live.py" in _lab_modules(doc, n)]
-        assert holding == ["lab-4"], (module, holding)
+        assert holding == [job], (module, holding)
     kept = {"tests/injection/test_m2_exit.py", "tests/live/test_witness_live.py", "tests/live/test_ipv6_live.py", "tests/live/test_joust_live.py"}
     assert kept <= set(_lab_modules(doc, "lab"))
 
@@ -500,7 +502,8 @@ def test_the_three_modules_of_the_sixth_job_run_there_alone():
     three = {f"tests/live/test_{m}_live.py" for m in ("zap_oast", "api_map", "guard_counts")}
     assert three <= set(_lab_modules(doc, "lab-6"))
     assert not [(n, m) for n in _lab_jobs(doc) if n != "lab-6" for m in three & set(_lab_modules(doc, n))]
-    assert [n for n in _lab_jobs(doc) if "tests/live/test_smuggle_cache_live.py" in _lab_modules(doc, n)] == ["lab-7"]
+    for module in ("smuggle_cache", "smuggle_cache_https"):
+        assert [n for n in _lab_jobs(doc) if f"tests/live/test_{module}_live.py" in _lab_modules(doc, n)] == ["lab-7"], module
 
 
 # The one live module that runs knight tools install for itself (tests/test_livelab.py INSTALLS_ITSELF).
@@ -971,22 +974,33 @@ def test_the_real_lab_minutes_pass(lab_minutes):
     assert errors == [] and sorted(warnings) == REAL_LAB_WARNINGS, (errors, warnings)
 
 
+def _lab_at(total):
+    """An edit of the table that raises one module's seconds until lab's recorded total is `total`, whatever each row holds."""
+    def edit(text):
+        lab = tomllib.loads(text)["lab"]
+        module = "tests/injection/test_m2_exit.py"
+        more = total - lab["setup_seconds"] - lab["install_seconds"] - sum(lab["modules"].values())
+        assert more > 0, "lab stands over that total already"
+        return re.sub(rf'(?m)^"{re.escape(module)}" = [0-9.]+$', f'"{module}" = {lab["modules"][module] + more}', text, count=1)
+    return edit
+
+
 def test_a_lab_job_over_the_stop_line_is_an_error(lab_minutes):
     # One module's seconds are raised so lab's recorded total (1500 puts it at ~3329 s) passes the 2400 s stop line.
-    errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/injection/test_m2_exit.py" = 299.263', '"tests/injection/test_m2_exit.py" = 1500.0'))
+    errors, _ = lab_minutes.toml(_lab_at('"tests/injection/test_m2_exit.py" = 299.263', '"tests/injection/test_m2_exit.py" = 1500.0'))
     assert any("the lab job's recorded minutes total" in e and "stop line" in e for e in errors), errors
 
 
 def test_over_the_warning_line_is_a_warning_not_an_error(lab_minutes):
-    # 360 puts lab at ~2189 s, inside the 2160 to 2400 band (lab's recorded base is ~2128 s). It is chosen close to 2160 so that dropping
-    # setup_seconds (93) or install_seconds (950.5) from the total would fall below 2160: both are load-bearing in the check.
-    errors, warnings = lab_minutes.toml(lambda t: t.replace('"tests/injection/test_m2_exit.py" = 299.263', '"tests/injection/test_m2_exit.py" = 360.0'))
+    # 360 puts lab at ~2189 s, inside the 2160 to 2400 band (lab's recorded base is ~2128 s). It is chosen close to a check that dropping
+    # setup_seconds or install_seconds (950.5) from the total would fall below 2160: both are load-bearing in the check.
+    errors, warnings = lab_minutes.toml(_lab_at('"tests/injection/test_m2_exit.py" = 299.263', '"tests/injection/test_m2_exit.py" = 360.0'))
     assert any("the lab job's recorded minutes total" in w and "warning line" in w for w in warnings), (errors, warnings)
     assert not any("stop line" in e for e in errors), errors
 
 
 def test_a_row_missing_for_a_listed_module_is_an_error(lab_minutes):
-    errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_graph.py" = 20.873\n', ""))
+    errors, _ = lab_minutes.toml(lambda t: re.sub(r'(?m)^"tests/test_graph\.py" = [0-9.]+\n', "", t))
     assert any("no row for" in e and "tests/test_graph.py" in e for e in errors), errors
 
 

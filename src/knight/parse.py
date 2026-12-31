@@ -283,12 +283,54 @@ def _xml(text: str) -> ET.Element:
     return parser.close()
 
 
+# One result of one of nmap's scripts: the most characters of one line and the most lines the record keeps. nmap indents
+# its tables, so one result is many short lines; the stored output keeps every byte.
+SCRIPT_LINE = 512
+SCRIPT_LINES = 500
+# A script's file name without its ending, as nmap writes it: http-robots.txt, smb-vuln-cve-2017-7494.
+SCRIPT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# Where nmap writes a script's result, by the elements around it, and the word the record keeps for each.
+SCRIPT_PLACES = {"prescript": "before", "port": "port", "hostscript": "host", "postscript": "after"}
+# What stands in a result's lines for a private key a script printed. The scrub knows a key by its first line, so the
+# key's other lines would pass it one by one; the whole key stays in the stored output alone.
+SCRIPT_KEY_LEFT_OUT = "[a private key, left out here; the stored output holds it]"
+
+
+def nmap_script(record: Mapping[str, Any]) -> bool:
+    """Whether a record of nmap_xml_v1 is a script's result; every other one is a port."""
+    return "script" in record
+
+
+def _script_row(element: ET.Element, address: str | None = None, port: Mapping[str, Any] | None = None, *, place: str) -> dict[str, Any]:
+    """What one script said, as a record of its own. Most of its text is the target's, so the basis is `inferred`: a
+    script that calls a service weak is a lead for a person or a verifier, and no finding."""
+    name, said = element.get("id"), element.get("output")
+    if name is None or said is None or not SCRIPT_NAME.fullmatch(name):
+        raise ParseError("nmap output holds a script result without a script's name or without its output")
+    bare = SHAPES["private_key"].sub(f"\n{SCRIPT_KEY_LEFT_OUT}\n", said)
+    whole = [line for line in (CONTROL.sub("", part).strip() for part in bare.split("\n")) if line]
+    lines = [line for line in (cut(line, SCRIPT_LINE) for line in whole[:SCRIPT_LINES]) if line]
+    return {
+        "script": name,
+        "place": place,
+        "address": address,
+        "port": port["port"] if port is not None else None,
+        "protocol": port["protocol"] if port is not None else None,
+        "lines": lines,
+        # Whether the record holds less than the script printed: a line or a result past its cap, or a private key.
+        "cut": bare != said or lines != whole,
+        "basis": {"lines": "inferred"},
+    }
+
+
 def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
-    """One record per scanned port from nmap's XML output (`-oX -`).
+    """One record per scanned port from nmap's XML output (`-oX -`), and one per result of a script nmap ran (nmap_script).
 
     A host is read under the root and a port under its host's `ports`, where nmap writes them. One anywhere else
     refuses the output: a host inside a host would have its ports read once for each host around it, under the wrong
-    address, and one left out without a word would read as a port that is not open. The ports are counted as they are
+    address, and one left out without a word would read as a port that is not open. A script's result is read under its
+    port, or in the element nmap writes for the scripts of a host, of the scan's start and of its end, and one anywhere
+    else refuses the output too. The records are counted as they are
     read: past parsers.MAX_RECORDS the output is refused before the next record is made, wherever the parser runs.
     """
     if len(data) > MAX_INPUT:
@@ -314,10 +356,21 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
     placed = sum(1 for _ in root.iterfind("host")) + sum(1 for _ in root.iterfind("host/ports/port"))
     if sum(1 for element in root.iter() if element.tag in ("host", "port")) != placed:
         raise ParseError("nmap output holds a host or a port out of its place")
+    placed = sum(1 for path in ("prescript/script", "host/ports/port/script", "host/hostscript/script", "postscript/script") for _ in root.iterfind(path))
+    if sum(1 for _ in root.iter("script")) != placed:
+        raise ParseError("nmap output holds a script result out of its place")
     # Imported here because knight.parsers imports this module to build its table.
     from knight import parsers
 
     records: list[dict[str, Any]] = []
+
+    def room() -> None:
+        if len(records) == parsers.MAX_RECORDS:
+            raise ParseError(f"nmap output holds more than {parsers.MAX_RECORDS} ports and script results")
+
+    for element in root.iterfind("prescript/script"):
+        room()
+        records.append(_script_row(element, place="before"))
     for n, host in enumerate(root.iterfind("host"), 1):
         address = next(
             (clean(a.get("addr")) for a in host.findall("address") if a.get("addrtype") in ("ipv4", "ipv6")),
@@ -328,8 +381,7 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
         status = host.find("status")
         host_state = clean(status.get("state")) if status is not None else None
         for port in host.iterfind("ports/port"):
-            if len(records) == parsers.MAX_RECORDS:
-                raise ParseError(f"nmap output holds more than {parsers.MAX_RECORDS} ports")
+            room()
             state_el = port.find("state")
             service = port.find("service")
             name, method = _service_name(service)
@@ -357,6 +409,15 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
                 # The address is any text the tool wrote there, and the reason is kept as Knight's words, so the host is named by its place.
                 raise ParseError(f"nmap output holds a port record without a valid port or protocol, on host {n}")
             records.append(record)
+            for element in port.iterfind("script"):
+                room()
+                records.append(_script_row(element, address, record, place="port"))
+        for element in host.iterfind("hostscript/script"):
+            room()
+            records.append(_script_row(element, address, place="host"))
+    for element in root.iterfind("postscript/script"):
+        room()
+        records.append(_script_row(element, place="after"))
     return records
 
 
@@ -818,6 +879,10 @@ def api_map_check(records: list[dict[str, Any]], listed: Any, *, pages: bool = F
 MAX_PORTS = 65535 * 2
 
 
+# What a port's record says of the service and the product it names, and of no other.
+OF_ONE_SERVICE = ("product", "version", "conf", "fingerprint_unmatched")
+
+
 def merge_port(old: dict[str, Any], new: dict[str, Any], fields: Any) -> dict[str, Any]:
     """One port as two records describe it, the later one second, over `fields`.
 
@@ -825,45 +890,103 @@ def merge_port(old: dict[str, Any], new: dict[str, Any], fields: Any) -> dict[st
     earlier record said, so a sweep that finds the door open again never erases
     the service nmap identified there. When the port's state changed, what was
     said about the old state no longer holds, so nothing carries over. The
-    graph and `knight assets` both read ports through this one rule.
+    graph and `knight assets` both read ports through this one rule. Nor does the product or the version of one service carry over to
+    another: a record that names a new service says nothing of the old one's, and one that names a new product nothing of the old one's version.
     """
     same = new.get("state", old.get("state")) == old.get("state")
-    out = {k: new[k] if k in new else (old.get(k) if same else None) for k in fields}
+    renamed = ("service" in new and new["service"] != old.get("service")) or new.get("product") not in (None, old.get("product"))
+    kept = {k for k in fields if same and not (renamed and k in OF_ONE_SERVICE)}
+    out = {k: new[k] if k in new else (old.get(k) if k in kept else None) for k in fields}
     if same and isinstance(old.get("basis"), dict) and isinstance(new.get("basis"), dict):
         out["basis"] = {**old["basis"], **new["basis"]}
     return out
 
 
-def naabu_json_v1(data: bytes) -> list[dict[str, Any]]:
-    """naabu JSON Lines: one open port per line. Only the address, port, protocol and state are read: from 2.8.0 a line
-    can name its port closed or filtered (-port-state, which the profile forbids), and one that is not open is refused.
+# The line Knight's build of naabu prints when the sweep reached the time the call gave it (containers/naabu/knight.go).
+NAABU_STOPPED = {"knight-stopped": "max-runtime"}
 
-    naabu can print one port twice (once more with a MAC address), so a port
-    is recorded once. Its records say only that the port answered: no
-    service, product or version, so the graph keeps whatever nmap later
-    finds on that port (graph.py).
-    """
+
+class NaabuPort(NamedTuple):
+    """What naabu's lines say of one port: `state`, and with versions asked its `service`, `product` and `version`, each None when
+    naabu names none."""
+
+    state: str
+    service: str | None = None
+    product: str | None = None
+    version: str | None = None
+
+
+def naabu_ports(data: bytes) -> tuple[dict[tuple[str, int, str], NaabuPort], bool]:
+    """What naabu's JSON Lines say of each port, by address, port and protocol, and whether the sweep was cut (NAABU_STOPPED), for the
+    parser and for the counter (counts.naabu_counts_v1), so the two never read one line in two ways.
+
+    From 2.8.0 a line can name its port's state (-port-state): one that names none is open, `closed` is a tcp port that refused, and
+    any other word is refused. naabu can print one port twice (once more with a media access control (MAC) address), and it goes over the ports more than
+    once: a port that is open in one line is open, whatever another says, and a line that names its service stands before one
+    that names none. A banner, which is the target's own text, is never read."""
     if len(data) > MAX_INPUT:
         raise ParseError("naabu output is larger than the input cap")
     text = utf8(data, "naabu output")
-    seen: dict[tuple[str, int, str], dict[str, Any]] = {}
-    for n, line in enumerate(text.splitlines(), 1):
+    seen: dict[tuple[str, int, str], NaabuPort] = {}
+    cut = False
+    # A line ends at the line feed alone. splitlines would cut at a character a target can put into a name, U+0085 among them.
+    for n, line in enumerate(text.split("\n"), 1):
         if not line.strip():
             continue
         item = loads(line, f"naabu output line {n}")
         if not isinstance(item, dict):
             raise ParseError(f"naabu output line {n} is not an object")
+        if "knight-stopped" in item:
+            if item != NAABU_STOPPED or cut:
+                raise ParseError(f"naabu output line {n} says in no known way that the sweep was cut")
+            cut = True
+            continue
         address, port, protocol = item.get("ip"), item.get("port"), item.get("protocol", "tcp")
         if not isinstance(address, str) or not address or len(address) > 64 or CONTROL.search(address):
             raise ParseError(f"naabu output line {n} has no usable address")
         if type(port) is not int or not 1 <= port <= 65535 or protocol not in ("tcp", "udp"):
             raise ParseError(f"naabu output line {n} has no valid port and protocol")
-        if item.get("state", "open") != "open":
-            raise ParseError(f"naabu output line {n} names a port that is not open")
-        seen.setdefault((address, port, protocol), {"address": address, "port": port, "protocol": protocol, "state": "open", "basis": {"state": "observed"}})
+        state = item.get("state", "open")
+        if state != "open" and (state != "closed" or protocol != "tcp"):
+            raise ParseError(f"naabu output line {n} names a port that is neither open nor closed")
+        said = _naabu_said(item, n) if state == "open" else NaabuPort(state)
+        had = seen.get((address, port, protocol))
+        if had is None or had.state != "open" or (had.service is None and said.service is not None):
+            seen[(address, port, protocol)] = said
         if len(seen) > MAX_PORTS:
             raise ParseError("naabu output holds more ports than one host has")
-    return [seen[k] for k in sorted(seen)]
+    return seen, cut
+
+
+def _naabu_said(item: dict[str, Any], n: int) -> NaabuPort:
+    """An open port's line. A service naabu reached inside TLS is named `ssl/<name>`, as nmap's is (_service_name)."""
+    name, product, version = (item.get(key) for key in ("name", "product", "version"))
+    if any(value is not None and not isinstance(value, str) for value in (name, product, version)) or type(item.get("tls", False)) is not bool:
+        raise ParseError(f"naabu output line {n} names a service that is not text")
+    service = clean(name)
+    if service is None or service == "tcpwrapped":  # a connection that was closed at once names no service
+        return NaabuPort("open")
+    if item.get("tls") and not service.startswith("ssl/"):
+        service = clean("ssl/" + service)
+    return NaabuPort("open", service, clean(product), clean(version))
+
+
+def naabu_json_v1(data: bytes) -> list[dict[str, Any]]:
+    """naabu JSON Lines: one record for each open port, once. Only the address, port, protocol and state are read (naabu_ports). A port
+    naabu found closed is no record: the run record counts those and names none.
+
+    A call that asked for no versions says only that the port answered, so the graph keeps whatever nmap later finds on that port
+    (graph.py). One that asked names the service it matched as nmap's records do, found by asking and never guessed from the port.
+    """
+    records = []
+    for (address, port, protocol), said in sorted(naabu_ports(data)[0].items()):
+        if said.state == "open":
+            named = {} if said.service is None else {"service": said.service, "service_method": "probed"}
+            # What naabu did not name is left out, so it takes nothing from what nmap recorded there (merge_port).
+            named.update({key: value for key, value in (("product", said.product), ("version", said.version)) if named and value is not None})
+            basis = {"state": "observed", **({"service": "derived"} if named else {}), **({"version": "inferred"} if "version" in named else {})}
+            records.append({"address": address, "port": port, "protocol": protocol, "state": "open", **named, "basis": basis})
+    return records
 
 
 MAX_ALERTS = 5000  # alert instances read from one report; past it one of each alert and then the gravest are kept, the rest counted
@@ -1115,14 +1238,15 @@ def _zap_records(doc: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
     return records, max(0, total - room)
 
 
-# What the baseline's wrapper adds to ZAP's report (containers/zap/baseline.py SCAN_KEY): whether the passive scan was whole,
-# how many records its queue still held when ZAP gave a count, and whether the spider was cut at its limit.
+# What Knight's two wrappers add to ZAP's report (SCAN_KEY in containers/zap/baseline.py and containers/zap-active/active.py):
+# whether the passive scan was whole, how many records its queue still held when ZAP gave a count, whether the spider was cut
+# at its limit, and, from an attack scan alone, whether the attack was.
 ZAP_SCAN = "knightScan"
 
 
 def zap_summarized_v1(data: bytes) -> dict[str, Any]:
     """zap_json_v1's records and the scan's summary, read once: the report's knightScan key, checked whole, or an empty
-    summary for a report with none (zap-active's, an older baseline's). `alerts_left`, how many instances past MAX_ALERTS were left out, is the
+    summary for a report with none (an older image's). `alerts_left`, how many instances past MAX_ALERTS were left out, is the
     parser's own word and stands only when there are some. Every alert stays whatever the key says; the
     run loop notes the summary as zap_scan and section 7 names a scan that was not whole (parsers.SUMMARIES)."""
     doc = _zap_doc(data)
@@ -1131,8 +1255,8 @@ def zap_summarized_v1(data: bytes) -> dict[str, Any]:
     block = doc.get(ZAP_SCAN)
     if block is None:
         return {"records": records, "summary": cut}
-    if not isinstance(block, dict) or not {"passive_whole", "spider_cut"} <= set(block) <= {"passive_whole", "passive_left", "spider_cut"}:
-        raise ParseError(f"ZAP report {ZAP_SCAN} is not a mapping of passive_whole, spider_cut and an optional passive_left")
+    if not isinstance(block, dict) or not {"passive_whole", "spider_cut"} <= set(block) <= {"passive_whole", "passive_left", "spider_cut", "attack_cut"}:
+        raise ParseError(f"ZAP report {ZAP_SCAN} is not a mapping of passive_whole, spider_cut and an optional passive_left and attack_cut")
     return {"records": records, "summary": {**block, **cut}}
 
 
@@ -3250,6 +3374,125 @@ def ffuf_json_v1(data: bytes) -> list[dict[str, Any]]:
             "calibrated": calibrated,
             "basis": {"status": "observed", "length": "observed"},
         })
+    return records
+
+
+# --- ffuf_guess_v1: the document of Knight's own ffuf wrapper ---------------------------------------------------------
+# containers/ffuf/guess.py prints one JSON object with json.dumps and no spaces, after ffuf has ended and each of its
+# finds was held against what nonsense gets. ffuf's own file never leaves the container. Two values repeat what the
+# target answered, a content type and a redirect; every other one is a word, a path or a count of Knight's own. A
+# wrapper a target compromised could print anything, so the document is read as strictly as another tool's.
+FFUF_GUESS = "the ffuf wrapper's document"
+FFUF_GUESS_FORMAT = "knight-ffuf/1"
+FFUF_GUESS_FOUND = 1500  # finds of one document (containers/ffuf/guess.py MAX_FOUND)
+FFUF_GUESS_REQUESTS = 50_000  # requests of one call (containers/ffuf/guess.py MAX_REQUESTS)
+FFUF_GUESS_FOLDERS = 21  # the first folder and the ones a recursion may go down into (containers/ffuf/guess.py MAX_FOLDERS)
+# Why a run left words out, as the wrapper says it: its time, one folder's share of it, its number of requests, its number
+# of folders, answers that changed while it ran, ffuf's own stop at too many 403 answers or errors, words that got no
+# answer, and words ffuf never asked.
+FFUF_GUESS_WHY = ("time", "job_time", "requests", "folders", "changed", "forbidden", "errors", "unanswered", "unasked")
+FFUF_GUESS_COUNTS = ("words", "unusable", "requests_at_most", "requests_sent", "folders", "cut", "alike", "unjudged",
+                     "by_time", "left_out")
+FFUF_GUESS_KEYS = {"format", "find", "origin", "path", "method", "list", "list_sha256", "calibrated", "why", "found",
+                   *FFUF_GUESS_COUNTS}
+FFUF_GUESS_FOUND_KEYS = {"url", "word", "status", "length", "words", "lines", "ms", "content_type", "redirect", "redirect_cut"}
+FFUF_GUESS_ORIGIN = re.compile(r"https?://(?:[a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\]):[1-9][0-9]{0,4}")
+FFUF_GUESS_PATH = re.compile(r"/[A-Za-z0-9._~/-]{0,512}(?:\?[A-Za-z0-9._~=&-]{1,256})?")
+FFUF_GUESS_LIST = re.compile(r"[a-z][a-z0-9_]{0,31}")
+FFUF_GUESS_WORD = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=:@/\[\]\"<>^`{|}-]{1,160}")
+# What stands between the folder a call guesses below and a word found in a folder further down.
+FFUF_GUESS_DEEPER = re.compile(r"(?:[A-Za-z0-9._~!$&'()*+,;=:@/\[\]\"<>^`{|}-]+/)?")
+
+
+def _ffuf_guess_count(value: Any, name: str, most: int = 2**53) -> int:
+    if type(value) is not int or not 0 <= value <= most:
+        raise ParseError(f"{FFUF_GUESS}: {name} is not a whole number from 0 to {most}")
+    return value
+
+
+def ffuf_guess_summarized_v1(data: bytes) -> dict[str, Any]:
+    """ffuf_guess_v1's records and the run's summary, read once: how many words and folders the call had, the most
+    requests it could send and those it sent, how many words got no answer that stands (`cut`) and why, and how many
+    finds the wrapper left out. The run loop notes the summary as path_guess, and section 7 names a run that was not
+    whole (parsers.SUMMARIES), so one that ended early never reads as finished."""
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{FFUF_GUESS} is larger than {MAX_INPUT} bytes")
+    doc = loads(utf8(data, FFUF_GUESS), FFUF_GUESS, unique_keys=True)
+    if type(doc) is not dict or set(doc) != FFUF_GUESS_KEYS:
+        raise ParseError(f"{FFUF_GUESS} is not one JSON object with exactly the keys the wrapper writes")
+    if doc["format"] != FFUF_GUESS_FORMAT:
+        raise ParseError(f"{FFUF_GUESS} is not of the format {FFUF_GUESS_FORMAT}")
+    if doc["calibrated"] is not True:
+        raise ParseError(f"{FFUF_GUESS} does not say that the run was calibrated")
+    if doc["find"] not in ("dir", "params") or doc["method"] not in ("GET", "HEAD"):
+        raise ParseError(f"{FFUF_GUESS}: find or method is not a word the wrapper writes")
+    for key, form in (("origin", FFUF_GUESS_ORIGIN), ("path", FFUF_GUESS_PATH), ("list", FFUF_GUESS_LIST), ("list_sha256", SHA256)):
+        if type(doc[key]) is not str or not form.fullmatch(doc[key]):
+            raise ParseError(f"{FFUF_GUESS}: {key} is off its form")
+    count = {key: _ffuf_guess_count(doc[key], key) for key in FFUF_GUESS_COUNTS}
+    if not 1 <= count["requests_sent"] <= count["requests_at_most"] <= FFUF_GUESS_REQUESTS:
+        raise ParseError(f"{FFUF_GUESS}: the requests sent are not from 1 to the most the call could send")
+    if not 1 <= count["folders"] <= FFUF_GUESS_FOLDERS or count["words"] < 1:
+        raise ParseError(f"{FFUF_GUESS} counts no word, or no folder or too many")
+    why = doc["why"]
+    if (why != "") is not (count["cut"] > 0) or (why != "" and why not in FFUF_GUESS_WHY):
+        raise ParseError(f"{FFUF_GUESS} does not say why words are missing, or says it with none missing")
+    if type(doc["found"]) is not list or len(doc["found"]) > FFUF_GUESS_FOUND:
+        raise ParseError(f"{FFUF_GUESS}: found is not a list of at most {FFUF_GUESS_FOUND} finds")
+    if len(doc["found"]) + sum(count[key] for key in ("alike", "unjudged", "by_time", "left_out")) > count["words"] * count["folders"]:
+        raise ParseError(f"{FFUF_GUESS} holds more finds than words were asked")
+    start = doc["origin"] + doc["path"]
+    records = [_ffuf_guess_found(found, start, doc["find"], f"{FFUF_GUESS}, find {n}") for n, found in enumerate(doc["found"])]
+    if len({record["url"] for record in records}) != len(records):
+        raise ParseError(f"{FFUF_GUESS} names one address twice")
+    return {"records": records, "summary": {**count, "why": why or None}}
+
+
+def _ffuf_guess_found(found: Any, start: str, find: str, where: str) -> dict[str, Any]:
+    if type(found) is not dict or set(found) != FFUF_GUESS_FOUND_KEYS:
+        raise ParseError(f"{where} does not hold exactly the keys the wrapper writes")
+    url, word = _said_url(found["url"], "url", where), found["word"]
+    if type(word) is not str or not FFUF_GUESS_WORD.fullmatch(word):
+        raise ParseError(f"{where}: word is off its form")
+    # The address is the call's own start with the word behind it, so a find never speaks for another place.
+    if find == "params":
+        there = url == start + ("&" if "?" in start else "?") + word + "=1"
+    else:
+        there = (url == found["url"] and url is not None and url.startswith(start) and url.endswith(word)
+                 and len(url) >= len(start) + len(word)
+                 and FFUF_GUESS_DEEPER.fullmatch(url[len(start):len(url) - len(word)]) is not None)
+    if not there:
+        raise ParseError(f"{where}: url is not the call's own start with the word behind it")
+    if type(found["redirect_cut"]) is not bool:
+        raise ParseError(f"{where}: redirect_cut is not true or false")
+    status = _ffuf_guess_count(found["status"], "status", 999)
+    if status < 200:
+        raise ParseError(f"{where}: status is not one a finished answer has")
+    return {
+        "url": url,
+        # The parser refuses a URL past MAX_URL and never cuts one; the loot scrub sets this when a handle pushes the URL
+        # past the cap and it is cut there (loot.CUT_FLAG).
+        "url_truncated": False,
+        "word": word,
+        "status": status,
+        **{key: _ffuf_guess_count(found[key], key) for key in ("length", "words", "lines", "ms")},
+        "content_type": _said(found["content_type"], "content_type", where, nullable=True),
+        "redirect_location": _said_url(found["redirect"], "redirect", where, nullable=True),
+        "redirect_location_truncated": found["redirect_cut"],
+        "basis": {"status": "observed", "length": "observed"},
+    }
+
+
+def ffuf_guess_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record per page or parameter Knight's ffuf wrapper found, from the one document it prints.
+
+    Each record keeps the URL on the target, the word, the status, the reply's length in bytes, words and lines, the
+    milliseconds to its head, its content type and its redirect (None where the server gave none). The document is
+    refused whole when a key is missing, repeated or not the wrapper's, when it does not say that the run was
+    calibrated, when a find's URL is not the call's own start with the word behind it, when its counts do not agree, or
+    when words are missing with no reason given. No refusal quotes a value.
+    """
+    records: list[dict[str, Any]] = ffuf_guess_summarized_v1(data)["records"]
     return records
 
 
@@ -6057,11 +6300,43 @@ def atomic_ran(records: list[dict[str, Any]], technique: Any, guid: Any) -> bool
     return record.get("technique") == technique and record.get("guid") == guid and type(code) is int and code not in (126, 127)
 
 
-# --- smugglex's --json report (containers/smugglex/smuggle.py prints it unchanged) and its parser --------
+# --- what a wrapper of a web scan says of its own run, beside or in place of the scanner's report --------
+# containers/smugglex/smuggle.py and containers/wcvs/cache.py put it in the printed document under one key of Knight's own.
+SCAN_RUN_KEY = "knight_run"
+# Why Knight's side ended a call before or between requests: the certificate's closed words, a fault of the pipe's own
+# (containers/smugglex/tlspipe.py FAULTS), or what a look at the target's cache showed (visitor.py FAULTS), held equal by a test.
+SCAN_FAULTS = ("cert_untrusted", "cert_name", "cert_expired", "cert_other", "pipe_failed", "page_left", "cache_shared", "not_looked")
+SCAN_MAX_COUNT = 2**63 - 1
+
+
+def _scan_count(value: Any, least: int, what: str) -> int:
+    if type(value) is not int or not least <= value <= SCAN_MAX_COUNT:
+        raise ParseError(f"{what}: a count of Knight's own is not a whole number in its range")
+    return value
+
+
+def _scan_refused(value: dict[str, Any], what: str, parts: tuple[str, ...] = ()) -> dict[str, Any]:
+    """A run Knight's side ended over a certificate, its own fault or what a look at the target's cache showed: the word, how many connections had passed before it and, for a
+    tool that runs in `parts`, how many of them had ended by then, when any had, and which of those had reported a hole. They run in
+    their order, so the ones that ended are the first."""
+    dropped = {key: value[key] for key in ("dropped", "reported") if parts and key in value}
+    if dropped:
+        n, reported = value.get("dropped"), value.get("reported", [])
+        if type(n) is not int or not 1 <= n <= len(parts):
+            raise ParseError(f"{what}: {SCAN_RUN_KEY} does not count parts of the call that can have ended")
+        if type(reported) is not list or ("reported" in value and not reported) or reported != [part for part in parts[:n] if part in reported]:
+            raise ParseError(f"{what}: {SCAN_RUN_KEY} does not name parts of the call that ended, once each and in their order")
+    if set(value) - set(dropped) != {"refused", "opened"} or type(value["refused"]) is not str or value["refused"] not in SCAN_FAULTS:
+        raise ParseError(f"{what}: {SCAN_RUN_KEY} names no reason Knight ends a call for")
+    return {"refused": value["refused"], "opened": _scan_count(value["opened"], 0, what), **dropped}
+
+
+# --- smugglex's --json reports, joined (containers/smugglex/smuggle.py), and their parser --------
 # smugglex 0.4.0 prints one JSON document: its version and a time, one result per target with the target's URL, the
 # method, a time, an optional fingerprint of the front end's headers, the checks and an optional error, and a summary of
-# counts. Knight's wrapper hands it one target and asks for exactly four checks, so a document of another shape is
-# refused whole. A check holds the check's word, whether smugglex judged it vulnerable, the index of the payload that
+# counts. Knight's wrapper hands it one target, runs it once for each of four checks and joins the four reports into one
+# document of that shape, so a document of another shape is refused whole. A call the clock stopped holds the checks that ended
+# and Knight's own word on the rest (SCAN_RUN_KEY, smugglex_run). A check holds the check's word, whether smugglex judged it vulnerable, the index of the payload that
 # showed it, two statuses and two durations, and optionally the payload, a confidence word, detection signals and
 # diagnostics. The fingerprint, the statuses' text, the signals and the diagnostics quote what the target sent, and the
 # payload names the target, so a record keeps none of that text: the target's scheme, address and port as Knight
@@ -6094,10 +6369,10 @@ SMUGGLEX_CHECK_REQUIRED = {"check_type", "vulnerable", "payload_index", "normal_
                            "attack_duration_ms", "timestamp"}
 SMUGGLEX_CHECK_KEYS = SMUGGLEX_CHECK_REQUIRED | {"payload", "confidence", "detection_signals", "diagnostics"}
 SMUGGLEX_SUMMARY_KEYS = ("total_targets", "vulnerable_targets", "total_checks", "vulnerable_checks")
-# smugglex prints the target URL as it was given (main.rs), not a normalized one: http:// and the IP address, as the
-# wrapper wrote it. The wrapper always writes the port; a URL with none is read as port 80, the port http means. The
-# address is an IPv4 address, or an IPv6 one in brackets; nothing else.
-SMUGGLEX_TARGET = re.compile(r"http://(?:(?P<v4>[0-9.]{7,15})|\[(?P<v6>[0-9a-f:.]{2,45})\])(?::(?P<port>[1-9][0-9]{0,4}))?/")
+# smugglex prints the target URL as it was given (main.rs), not a normalized one, and over https the wrapper writes the
+# approved origin in place of its own pipe's: the scheme and the IP address. The wrapper always writes the port; a URL with none
+# is read as the port its scheme means, 80 or 443. The address is an IPv4 address, or an IPv6 one in brackets; nothing else.
+SMUGGLEX_TARGET = re.compile(r"(?P<scheme>https?)://(?:(?P<v4>[0-9.]{7,15})|\[(?P<v6>[0-9a-f:.]{2,45})\])(?::(?P<port>[1-9][0-9]{0,4}))?/")
 # Every key a smugglex record holds, in this order.
 SMUGGLEX_KEYS = ("scheme", "host", "port", "check", "run", "vulnerable", "confidence", "normal_status", "attack_status",
                  "normal_ms", "attack_ms", "payload_index", "payload_sha256", "payload_bytes", "silent", "followup", "control")
@@ -6109,6 +6384,10 @@ SMUGGLEX_FOLLOWUP, SMUGGLEX_SECOND_REQUEST = "followup_divergence:", "second_req
 SMUGGLEX_SHARE = re.compile(r"followup_divergence:([0-9]{1,3})/([0-9]{1,3})", re.ASCII)
 SMUGGLEX_CONTROL = ("body_divergence_vs_control", "header_divergence_vs_control:")
 SMUGGLEX_SILENCE = "Connection Timeout"  # what it writes for an attack that got no answer in time
+# What of the pipe's counts may have changed what a check judged by (containers/smugglex/smuggle.py TROUBLE, held equal by
+# a test): connections it could not make, whose handshake failed or that came while another was open, which smugglex skips, ones
+# whose handshake smugglex did not wait for, and ones the target closed with no TLS close message.
+SMUGGLEX_TROUBLE = ("refused", "tls_failed", "second", "left", "cut")
 
 
 def _smugglex_later(signals: list[str]) -> bool:
@@ -6149,8 +6428,29 @@ def _smugglex_run(normal_status: str, diagnostics: list[str]) -> str:
     return "abandoned" if any(d.startswith(SMUGGLEX_ABANDONED) for d in diagnostics) else "ran"
 
 
-def _smugglex_target(value: Any) -> tuple[str, int]:
-    words = f"{SMUGGLEX}: the result's target is not http:// and an IP address with an optional port"
+def smugglex_run(value: Any) -> dict[str, Any]:
+    """What the wrapper says of a call that did not go its whole way or whose pipe met trouble, checked: either the word its
+    certificate was refused with (_scan_refused), or the checks that ended, the one the clock stopped or None, the ones never
+    started, which together are the four in their order, and for each ended check the pipe's counts above 0."""
+    if type(value) is not dict:
+        raise ParseError(f"{SMUGGLEX}: {SCAN_RUN_KEY} is not an object")
+    if "refused" in value:
+        return _scan_refused(value, SMUGGLEX, SMUGGLEX_CHECKS)
+    if set(value) != {"ended", "stopped", "not_run", "pipe"} or type(value["ended"]) is not list or type(value["not_run"]) is not list or type(value["pipe"]) is not dict:
+        raise ParseError(f"{SMUGGLEX}: {SCAN_RUN_KEY} is not the four keys the wrapper writes")
+    ended, stopped, pipe = value["ended"], value["stopped"], value["pipe"]
+    if [*ended, *([] if stopped is None else [stopped]), *value["not_run"]] != list(SMUGGLEX_CHECKS):
+        raise ParseError(f"{SMUGGLEX}: {SCAN_RUN_KEY} does not name the four checks once each, in their order")
+    if len(ended) == len(SMUGGLEX_CHECKS) and not pipe:
+        raise ParseError(f"{SMUGGLEX}: {SCAN_RUN_KEY} says nothing a whole call needs said")
+    if not set(pipe) <= set(ended) or any(type(met) is not dict or not met or not set(met) <= set(SMUGGLEX_TROUBLE) for met in pipe.values()):
+        raise ParseError(f"{SMUGGLEX}: the pipe's counts name no check that ended, or no word the wrapper writes")
+    counts = {check: {word: _scan_count(n, 1, SMUGGLEX) for word, n in met.items()} for check, met in pipe.items()}
+    return {"ended": list(ended), "stopped": stopped, "not_run": list(value["not_run"]), "pipe": counts}
+
+
+def _smugglex_target(value: Any) -> tuple[str, str, int]:
+    words = f"{SMUGGLEX}: the result's target is not http:// or https:// and an IP address with an optional port"
     match = SMUGGLEX_TARGET.fullmatch(value) if type(value) is str else None
     if match is None:
         raise ParseError(words)
@@ -6160,10 +6460,10 @@ def _smugglex_target(value: Any) -> tuple[str, int]:
         raise ParseError(words) from None
     if (match["v4"] is not None) != (ip.version == 4):
         raise ParseError(words)
-    port = int(match["port"]) if match["port"] is not None else 80
+    port = int(match["port"]) if match["port"] is not None else {"http": 80, "https": 443}[match["scheme"]]
     if port > 65535:
         raise ParseError(words)
-    return ip.compressed, port
+    return match["scheme"], ip.compressed, port
 
 
 def _smugglex_texts(value: Any, key: str) -> None:
@@ -6172,7 +6472,7 @@ def _smugglex_texts(value: Any, key: str) -> None:
         raise ParseError(f"{SMUGGLEX}: {key} is not a list of text")
 
 
-def _smugglex_check(check: Any, host: str, port: int) -> dict[str, Any]:
+def _smugglex_check(check: Any, scheme: str, host: str, port: int) -> dict[str, Any]:
     check = _smugglex_keys(check, SMUGGLEX_CHECK_KEYS, SMUGGLEX_CHECK_REQUIRED, "a check")
     if type(check["check_type"]) is not str or check["check_type"] not in SMUGGLEX_CHECKS:
         raise ParseError(f"{SMUGGLEX}: a check_type is not one of the four checks Knight asks for")
@@ -6195,7 +6495,7 @@ def _smugglex_check(check: Any, host: str, port: int) -> dict[str, Any]:
     attack = _smugglex_whole(check["attack_duration_ms"], "attack_duration_ms", 2**63 - 1, nullable=True)
     raw = payload.encode("utf-8") if isinstance(payload, str) else None
     return {
-        "scheme": "http",
+        "scheme": scheme,
         "host": host,
         "port": port,
         "check": check["check_type"],
@@ -6216,14 +6516,23 @@ def _smugglex_check(check: Any, host: str, port: int) -> dict[str, Any]:
 
 
 def smugglex_json_v1(data: bytes) -> list[dict[str, Any]]:
-    """One record for each of the four checks of the one result smugglex's --json report holds, in the report's order.
+    """The check records of smugglex_summarized_v1 alone."""
+    records: list[dict[str, Any]] = smugglex_summarized_v1(data)["records"]
+    return records
+
+
+def smugglex_summarized_v1(data: bytes) -> dict[str, Any]:
+    """One record for each check of the one result the joined report holds, in the report's order, and the wrapper's word on
+    the run (smugglex_run), empty for a call all of whose four checks ended with nothing to say of its pipe.
 
     Refused whole: an empty report, one over SMUGGLEX_MAX_INPUT bytes, one with a byte order mark or that is not UTF-8
     or not one JSON object, a key repeated, added or missing at any level, anything but exactly one result, a result
-    that reports an error, a target that is not http:// and an IP address with an optional port, anything but the four
-    checks Knight asks for each once, a value of the wrong type or out of range, and a summary whose counts disagree
+    that reports an error, a target that is not http:// or https:// and an IP address with an optional port, anything but the
+    four checks Knight asks for each once, or, in a call the clock stopped, anything but the checks the wrapper says ended, a
+    value of the wrong type or out of range, and a summary whose counts disagree
     with the checks. A refusal names a key, never a value. A status is kept only as the code of a status line,
-    and a duration over SMUGGLEX_MS_CAP is kept as the cap.
+    and a duration over SMUGGLEX_MS_CAP is kept as the cap. A check that did not end has no record, so nothing reads it as one
+    that found nothing.
     """
     if not data:
         raise ParseError(f"{SMUGGLEX} is empty")
@@ -6234,6 +6543,11 @@ def smugglex_json_v1(data: bytes) -> list[dict[str, Any]]:
     doc = loads(utf8(data, SMUGGLEX), SMUGGLEX, unique_keys=True)
     if type(doc) is not dict:
         raise ParseError(f"{SMUGGLEX} is not one JSON object")
+    run = smugglex_run(doc.pop(SCAN_RUN_KEY)) if SCAN_RUN_KEY in doc else {}
+    if not doc and not run.get("ended"):
+        return {"records": [], "summary": run}  # a refused certificate, or a call stopped before any check ended
+    if "refused" in run or run.get("ended") == []:
+        raise ParseError(f"{SMUGGLEX}: a report stands beside the wrapper's word that no check ended")
     doc = _smugglex_keys(doc, SMUGGLEX_TOP_KEYS, SMUGGLEX_TOP_REQUIRED, "the document")
     if "smugglex_version" in doc and type(doc["smugglex_version"]) is not str:
         raise ParseError(f"{SMUGGLEX}: smugglex_version is not text")
@@ -6249,13 +6563,14 @@ def smugglex_json_v1(data: bytes) -> list[dict[str, Any]]:
         raise ParseError(f"{SMUGGLEX}: the result's method or timestamp is not text")
     if "fingerprint" in result and result["fingerprint"] is not None and type(result["fingerprint"]) is not dict:
         raise ParseError(f"{SMUGGLEX}: the fingerprint is not an object")
-    host, port = _smugglex_target(result["target"])
-    checks = result["checks"]
-    if type(checks) is not list or len(checks) != len(SMUGGLEX_CHECKS):
-        raise ParseError(f"{SMUGGLEX}: the result does not hold the four checks Knight asks for, each once")
-    records = [_smugglex_check(check, host, port) for check in checks]
-    if sorted(r["check"] for r in records) != sorted(SMUGGLEX_CHECKS):
-        raise ParseError(f"{SMUGGLEX}: the result does not hold the four checks Knight asks for, each once")
+    scheme, host, port = _smugglex_target(result["target"])
+    checks, asked = result["checks"], run.get("ended", SMUGGLEX_CHECKS)
+    words = f"{SMUGGLEX}: the result does not hold the four checks Knight asks for, each once" + (", or those the wrapper says ended" if run else "")
+    if type(checks) is not list or len(checks) != len(asked):
+        raise ParseError(words)
+    records = [_smugglex_check(check, scheme, host, port) for check in checks]
+    if sorted(r["check"] for r in records) != sorted(asked):
+        raise ParseError(words)
     summary = doc["summary"]
     if type(summary) is not dict or tuple(sorted(summary)) != tuple(sorted(SMUGGLEX_SUMMARY_KEYS)):
         raise ParseError(f"{SMUGGLEX}: the summary does not hold exactly its four counts")
@@ -6263,7 +6578,7 @@ def smugglex_json_v1(data: bytes) -> list[dict[str, Any]]:
     want = {"total_targets": 1, "vulnerable_targets": int(vulnerable > 0), "total_checks": len(records), "vulnerable_checks": vulnerable}
     if any(type(summary[k]) is not int or summary[k] != want[k] for k in SMUGGLEX_SUMMARY_KEYS):
         raise ParseError(f"{SMUGGLEX}: the summary does not agree with the result's checks")
-    return records
+    return {"records": records, "summary": run}
 
 
 # --- WCVS's JSON report (containers/wcvs/cache.py prints it with its proxy's counts first) and its parser
@@ -6278,6 +6593,10 @@ def smugglex_json_v1(data: bytes) -> list[dict[str, Any]]:
 # flags, the cache header as a closed word, the count of checks and the counts of each kind of reason, and the wrapper's
 # proxy counts it put first in the report: requests forwarded, the forwarded ones the target never answered with an
 # HTTP head, and requests refused under each closed reason (WCVS_REFUSALS). A refusal names a key, never a value.
+# A scan the clock stopped left no report: the wrapper prints its proxy's counts and its own word on the run alone
+# (SCAN_RUN_KEY, wcvs_run), which make no record. Neither did one whose cache keeps no two requests apart, on which WCVS never ran.
+# What Knight's own cache deception check saw stands beside each of the three (WCVS_OWN): it is the word on the technique
+# `deception`, whose own test WCVS never comes to behind the wrapper's key check.
 WCVS = "wcvs output"
 # The wrapper reads at most 32 MiB of WCVS's report (containers/wcvs/cache.py MAX_REPORT) and puts its proxy's counts first, which
 # take well under 4096 bytes.
@@ -6326,12 +6645,22 @@ WCVS_DURATION = re.compile(r"0s|(?:[0-9]+h)?(?:[0-9]+m)?[0-9]+(?:\.[0-9]+)?s|[0-
 # The URL as the wrapper writes it: http://, a lower-case host name, an IPv4 address or an IPv6 one in brackets, a
 # port with no leading zero, and /.
 WCVS_URL = re.compile(r"http://(?:(?P<name>[a-z0-9.-]{1,253})|\[(?P<v6>[0-9a-f:.]{2,45})\]):(?P<port>[1-9][0-9]{0,4})/")
+# The origin of a scan over https, which the wrapper puts under its own key: WCVS speaks plain http to the wrapper's proxy, and the
+# proxy https to the target, so WCVS's report names the same host and port under http. 443 is left out.
+WCVS_ORIGIN = re.compile(r"https(?P<rest>://(?:(?P<name>[a-z0-9.-]{1,253})|\[(?P<v6>[0-9a-f:.]{2,45})\])(?::(?P<port>[1-9][0-9]{0,4}))?/)")
 WCVS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 # The key the wrapper puts first in the report: its proxy's forwarded count,
 # every request it sent on, the count of those the target did not answer, always fewer, and
 # its refused count under each reason, the closed words containers/wcvs/cache.py REASONS names, in its order. WCVS never writes
 # it, and the wrapper refuses a report that holds it, so a report that names it twice is refused as any repeated key is.
 WCVS_PROXY = "knight_proxy"
+# What Knight's own check for cache deception saw, by the closed words of containers/wcvs/deception.py, held equal by a test.
+WCVS_OWN = "knight_deception"
+DECEPTION_ENDINGS = 34
+DECEPTION_PAGE = ("asked", "page_kept", "page_refused", "page_other", "page_unanswered")
+DECEPTION_FORMS = ("found", "kept", "not_kept", "untold", "first_hit", "refused", "unanswered", "unsent")
+DECEPTION_SIGNS = ("changed", "status", "type", "not_page", "thin", "large", "page_gone")
+DECEPTION_WORD = re.compile(r"[bcdfghjklmnpqrstvwxz]{8}")
 WCVS_REFUSALS = ("connect", "line_break", "head_size", "incomplete", "request_line", "method", "path", "header", "host",
                  "transfer_encoding", "content_length", "buster", "pipelined")
 # The most a count can be: a record keeps whole numbers that fit a signed 64-bit integer.
@@ -6377,12 +6706,23 @@ def _wcvs_texts(value: Any, key: str) -> None:
         raise ParseError(f"{WCVS}: {key} is not a list of text or null")
 
 
-def _wcvs_url(value: Any) -> tuple[str, int]:
-    words = f"{WCVS}: the website's url is not http://, a lower-case host name or an IP address, a port and /"
-    match = WCVS_URL.fullmatch(value) if type(value) is str else None
-    if match is None or int(match["port"]) > 65535:
+def _wcvs_origin(site: Any, named: list[Any]) -> tuple[str, str, int]:
+    """The scheme, host and port the scan reached: those of the website's url, or of the one https origin the wrapper `named`, which
+    must be that url's own under https."""
+    if not named:
+        words = f"{WCVS}: the website's url is not http://, a lower-case host name or an IP address, a port and /"
+        return "http", *_wcvs_place(WCVS_URL.fullmatch(site) if type(site) is str else None, words)
+    words = f"{WCVS}: the https origin is not https://, a lower-case host name or an IP address, an optional port and /, or the website's url is another place"
+    match = WCVS_ORIGIN.fullmatch(named[0]) if type(named[0]) is str else None
+    if match is None or match["port"] == "443" or site != f"http{match['rest']}":
         raise ParseError(words)
-    port = int(match["port"])
+    return "https", *_wcvs_place(match, words)
+
+
+def _wcvs_place(match: re.Match[str] | None, words: str) -> tuple[str, int]:
+    port = 443 if match is not None and match["port"] is None else int(match["port"]) if match is not None else 0
+    if match is None or port > 65535:
+        raise ParseError(words)
     if match["v6"] is not None:
         try:
             ip = ipaddress.ip_address(match["v6"])
@@ -6410,6 +6750,93 @@ def _wcvs_count(value: Any) -> int:
     if type(value) is not int or not 0 <= value <= WCVS_MAX_COUNT:
         raise ParseError(f"{WCVS}: a proxy count is not a whole number from 0 to 2**63 - 1")
     return value
+
+
+def wcvs_run(value: Any) -> dict[str, Any]:
+    """What the wrapper says of a scan with no report, checked: the word its certificate was refused with (_scan_refused); that the
+    cache keeps no two requests apart, so WCVS never ran; or the techniques that began, in their order, the last of which the clock stopped, and how many poisonings each had confirmed."""
+    if type(value) is not dict:
+        raise ParseError(f"{WCVS}: {SCAN_RUN_KEY} is not an object")
+    if "refused" in value:
+        return _scan_refused(value, WCVS)
+    if "no_key" in value:
+        if value != {"no_key": True} or value["no_key"] is not True:
+            raise ParseError(f"{WCVS}: {SCAN_RUN_KEY} does not say in the wrapper's one form that the cache keeps no two requests apart")
+        return {"no_key": True}
+    if set(value) != {"began", "confirmed"} or type(value["began"]) is not list or type(value["confirmed"]) is not dict:
+        raise ParseError(f"{WCVS}: {SCAN_RUN_KEY} is not the two keys the wrapper writes")
+    began, confirmed = value["began"], value["confirmed"]
+    if began != [word for word in WCVS_TECHNIQUES.values() if word in began] or set(confirmed) != set(began):
+        raise ParseError(f"{WCVS}: {SCAN_RUN_KEY} does not name techniques Knight asks for once each, in their order, each with its count")
+    return {"began": list(began), "confirmed": {word: _scan_count(confirmed[word], 0, WCVS) for word in began}}
+
+
+def wcvs_deception(value: Any) -> dict[str, Any]:
+    """What Knight's own deception check saw, checked, without the origin beside it: the run's word, what it could do with the page and,
+    when it asked for the endings, which of them ended how, each once, and how many kept answers failed by each sign."""
+    asked = type(value) is dict and value.get("page") == DECEPTION_PAGE[0]
+    if type(value) is not dict or set(value) != {"word", "page", *(("forms", "signs") if asked else ())}:
+        raise ParseError(f"{WCVS}: {WCVS_OWN} is not the keys the wrapper writes")
+    if type(value["word"]) is not str or not DECEPTION_WORD.fullmatch(value["word"]) or type(value["page"]) is not str or value["page"] not in DECEPTION_PAGE:
+        raise ParseError(f"{WCVS}: {WCVS_OWN} holds no word the wrapper draws, or no word for the page")
+    said = {"word": value["word"], "page": value["page"]}
+    if not asked:
+        return said
+    forms, signs = value["forms"], value["signs"]
+    if type(forms) is not dict or set(forms) != set(DECEPTION_FORMS) or any(type(row) is not list or any(type(n) is not int for n in row) for row in forms.values()):
+        raise ParseError(f"{WCVS}: {WCVS_OWN} does not hold one list of endings for each way one ends")
+    if any(row != sorted(row) for row in forms.values()) or sorted(n for row in forms.values() for n in row) != list(range(1, DECEPTION_ENDINGS + 1)):
+        raise ParseError(f"{WCVS}: {WCVS_OWN} does not name each ending once, in their order")
+    if type(signs) is not dict or set(signs) != set(DECEPTION_SIGNS) or sum(_scan_count(n, 0, WCVS) for n in signs.values()) != len(forms["kept"]):
+        raise ParseError(f"{WCVS}: {WCVS_OWN} does not name one sign for each kept answer that is not shown to be the page")
+    return {**said, "forms": {word: list(forms[word]) for word in DECEPTION_FORMS}, "signs": {word: signs[word] for word in DECEPTION_SIGNS}}
+
+
+def _wcvs_own(value: Any) -> tuple[tuple[str, str, int], dict[str, Any]]:
+    """The origin Knight's own deception check asked, and what it saw."""
+    if type(value) is not dict or type(value.get("url")) is not str:
+        raise ParseError(f"{WCVS}: {WCVS_OWN} names no origin")
+    url, rest = value["url"], {key: held for key, held in value.items() if key != "url"}
+    words = f"{WCVS}: the origin beside {WCVS_OWN} is not http:// or https://, a lower-case host name or an IP address, a port and /"
+    scheme, form = ("https", WCVS_ORIGIN) if url.startswith("https:") else ("http", WCVS_URL)
+    return (scheme, *_wcvs_place(form.fullmatch(url), words)), wcvs_deception(rest)
+
+
+def _wcvs_judged(records: list[dict[str, Any]], own: tuple[tuple[str, str, int], dict[str, Any]], proxy: tuple[int, int, dict[str, int], dict[str, Any]]) -> None:
+    """Put what Knight's own check found into the record of the technique `deception`, made here when WCVS gave none. A check that asked
+    for no ending judged nothing, so it changes and makes none."""
+    (scheme, host, port), said = own
+    if "forms" not in said:
+        return
+    held = next((r for r in records if r["technique"] == "deception"), None)
+    if held is None:
+        held = {"scheme": scheme, "host": host, "port": port, "technique": "deception", "vulnerable": False, "error": False, "indicator": None, "checks": 0,
+                "reflected": 0, "status_changed": 0, "length_changed": 0, "cached": 0, "void": 0, **_wcvs_counts(proxy)}
+        records.insert(0, held)
+    found = len(said["forms"]["found"])
+    held["vulnerable"] = held["vulnerable"] or found > 0
+    held["checks"] += found
+    held["cached"] += found
+
+
+def wcvs_summary(value: dict[str, Any]) -> dict[str, Any]:
+    """A summary of wcvs_summarized_v1 that is not empty, checked: a refused certificate; or what Knight's own deception check saw, and
+    for a scan with no report the wrapper's word on it with its proxy's counts under the names a record keeps them by."""
+    if "refused" in value:
+        return wcvs_run(value)
+    own = {"deception": wcvs_deception(value["deception"])} if "deception" in value else {}
+    if own and set(value) == {"deception"}:
+        return own
+    run = {**wcvs_run({key: value[key] for key in ("no_key", "began", "confirmed") if key in value}), **own}
+    counts = _wcvs_proxy({"forwarded": value.get("proxy_forwarded"), "upstream_failed": value.get("proxy_upstream_failed"), "refused": value.get("proxy_refused"),
+                          **({"target": {"refused": value.get("proxy_target_refused"), "blocked": value.get("proxy_target_blocked")}}
+                             if "proxy_target_refused" in value or "proxy_target_blocked" in value else {})})
+    return {**run, **_wcvs_counts(counts)}
+
+
+def _wcvs_counts(proxy: tuple[int, int, dict[str, int], dict[str, Any]]) -> dict[str, Any]:
+    """The proxy's counts as a record keeps them, in maps of its own."""
+    return {"proxy_forwarded": proxy[0], "proxy_upstream_failed": proxy[1], "proxy_refused": dict(proxy[2]), **copy.deepcopy(proxy[3])}
 
 
 def _wcvs_proxy(value: Any) -> tuple[int, int, dict[str, int], dict[str, Any]]:
@@ -6491,7 +6918,7 @@ def _wcvs_check(check: Any, counts: dict[str, int]) -> None:
         counts[kind[1]] += 1
 
 
-def _wcvs_result(result: Any, host: str, port: int, indicator: str | None, proxy: tuple[int, int, dict[str, int], dict[str, Any]]) -> dict[str, Any]:
+def _wcvs_result(result: Any, scheme: str, host: str, port: int, indicator: str | None, proxy: tuple[int, int, dict[str, int], dict[str, Any]]) -> dict[str, Any]:
     result = _wcvs_keys(result, WCVS_RESULT_KEYS, WCVS_RESULT_KEYS, "a result")
     technique = result["technique"]
     if type(technique) is not str or technique not in WCVS_TECHNIQUES:
@@ -6507,7 +6934,7 @@ def _wcvs_result(result: Any, host: str, port: int, indicator: str | None, proxy
     for check in checks:
         _wcvs_check(check, counts)
     return {
-        "scheme": "http",
+        "scheme": scheme,
         "host": host,
         "port": port,
         "technique": WCVS_TECHNIQUES[technique],
@@ -6516,16 +6943,22 @@ def _wcvs_result(result: Any, host: str, port: int, indicator: str | None, proxy
         "indicator": indicator,
         "checks": len(checks),
         **counts,
-        # The proxy's counts are of the whole run, so each record holds them, in a map of its own.
-        "proxy_forwarded": proxy[0],
-        "proxy_upstream_failed": proxy[1],
-        "proxy_refused": dict(proxy[2]),
-        **copy.deepcopy(proxy[3]),
+        # The proxy's counts are of the whole run, so each record holds them.
+        **_wcvs_counts(proxy),
     }
 
 
 def wcvs_json_v1(data: bytes) -> list[dict[str, Any]]:
-    """One record for each technique result of the one website WCVS's report holds, in the report's order.
+    """The technique records of wcvs_summarized_v1 alone."""
+    records: list[dict[str, Any]] = wcvs_summarized_v1(data)["records"]
+    return records
+
+
+def wcvs_summarized_v1(data: bytes) -> dict[str, Any]:
+    """One record for each technique result of the one website WCVS's report holds, in the report's order, and an empty summary; or,
+    for a scan with no report, no record of WCVS's and the wrapper's word on the run with its proxy's counts (wcvs_run, wcvs_summary). What a
+    stopped scan had confirmed is a count alone: WCVS wrote no evidence of it, so it is no record and no finding. What Knight's own
+    deception check saw (WCVS_OWN) is in the summary whenever the wrapper wrote it, and in the record of that technique.
 
     Refused whole: an empty report, one over WCVS_MAX_INPUT bytes, one with a byte order mark or that is not UTF-8 or
     not one JSON object, a key repeated, added or missing at any level, another tool's report, a report of a scan that
@@ -6546,10 +6979,27 @@ def wcvs_json_v1(data: bytes) -> list[dict[str, Any]]:
     doc = loads(utf8(data, WCVS), WCVS, unique_keys=True)
     if type(doc) is not dict:
         raise ParseError(f"{WCVS} is not one JSON object")
+    own = _wcvs_own(doc.pop(WCVS_OWN)) if WCVS_OWN in doc else None
+    seen = {} if own is None else {"deception": own[1]}
+    if SCAN_RUN_KEY in doc:
+        said = wcvs_run(doc.pop(SCAN_RUN_KEY))
+        if set(doc) != (set() if "refused" in said else {WCVS_PROXY}) or ("refused" in said and own is not None):
+            raise ParseError(f"{WCVS}: a report stands beside the wrapper's word that there is none, or its proxy's counts are missing")
+        if "refused" in said:
+            return {"records": [], "summary": said}
+        counts = _wcvs_proxy(doc[WCVS_PROXY])
+        alone: list[dict[str, Any]] = []
+        if own is not None:
+            _wcvs_judged(alone, own, counts)
+        if "no_key" in said and not alone:
+            raise ParseError(f"{WCVS}: the wrapper says that nothing was tested, which it ends a call for")
+        return {"records": alone, "summary": {**said, **_wcvs_counts(counts), **seen}}
     doc = _wcvs_keys(doc, WCVS_TOP_KEYS | {"config"}, WCVS_TOP_KEYS, "the report")
     if doc["name"] != WCVS_NAME:
         raise ParseError(f"{WCVS} is not a WCVS report")
-    proxy = _wcvs_proxy(doc[WCVS_PROXY])
+    counted = doc[WCVS_PROXY]
+    named_origin = [counted.pop("url")] if type(counted) is dict and "url" in counted else []
+    proxy = _wcvs_proxy(counted)
     for key in ("version", "date"):
         if type(doc[key]) is not str:
             raise ParseError(f"{WCVS}: the report's {key} is not text")
@@ -6567,7 +7017,7 @@ def wcvs_json_v1(data: bytes) -> list[dict[str, Any]]:
     if type(sites) is not list or len(sites) != 1:
         raise ParseError(f"{WCVS} does not hold exactly one website")
     site = _wcvs_keys(sites[0], WCVS_SITE_KEYS, WCVS_SITE_KEYS, "the website")
-    host, port = _wcvs_url(site["url"])
+    scheme, host, port = _wcvs_origin(site["url"], named_origin)
     if site["cacheBusterFound"] is not True or site["cacheBuster"] != "knightcb":
         raise ParseError(f"{WCVS}: the website did not test with the knightcb cache buster")
     named = site["cacheIndicator"]
@@ -6584,13 +7034,17 @@ def wcvs_json_v1(data: bytes) -> list[dict[str, Any]]:
     # Each technique is named once at most, so more results than techniques are refused before a record is made of any.
     if len(results) > len(WCVS_TECHNIQUES):
         raise ParseError(f"{WCVS}: the website holds more results than the techniques Knight asks for")
-    records = [_wcvs_result(result, host, port, indicator, proxy) for result in results]
+    records = [_wcvs_result(result, scheme, host, port, indicator, proxy) for result in results]
     if len({r["technique"] for r in records}) != len(records):
         raise ParseError(f"{WCVS}: the website names a technique twice")
     any_found = any(r["vulnerable"] for r in records)
     if vulnerable != any_found or found != any_found:
         raise ParseError(f"{WCVS}: the website or the report does not agree with its results")
-    return records
+    if own is not None:
+        if own[0] != (scheme, host, port):
+            raise ParseError(f"{WCVS}: {WCVS_OWN} is of another origin than the website")
+        _wcvs_judged(records, own, proxy)
+    return {"records": records, "summary": seen}
 
 
 # --- the disguised browser crawl -------------------------------------------------
@@ -7192,6 +7646,23 @@ def param_finder_v1(data: bytes) -> list[dict[str, Any]]:
     if line != json.dumps(doc, separators=(",", ":")):
         raise ParseError(f"{PARAM} is not spelled as the finder prints it")
     return [{"record": "name" if one["name"] else "page", **origin, **one, **run} for one in (page, *found)]
+
+
+# --- kept_output_v1: a tool Knight has no reader for ---------------------------------------------------------------
+# The tool runs as any other does, and its output is sealed as it came. Knight takes nothing out of it: the record says how
+# large it is and whether it is text, so no word a target or the tool wrote is in it, and nothing downstream can mistake it
+# for a finding, an asset or a clean result. Its SHA-256 stands in the run record already (evidence_sha256).
+
+
+def kept_output_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record for a whole output, whatever it holds, an empty one too: its size in bytes, its count of lines, and whether it
+    is UTF-8 text with no NUL byte. Nothing is refused, since nothing is read."""
+    try:
+        text = b"\0" not in data and data.decode("utf-8") is not None
+    except UnicodeDecodeError:
+        text = False
+    return [{"bytes": len(data), "lines": data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0), "text": text}]
+
 
 
 def param_finder_check(records: list[dict[str, Any]], names: Collection[str]) -> None:
@@ -10206,6 +10677,178 @@ def zeek_end(data: bytes, rows: int | None = None) -> dict[str, int]:
     return {"rows": int(found[1]), "packets": int(found[2]), "violations": int(found[3]), "gaps": int(found[4])}
 
 
+# --- grpcurl_list_v1: what a gRPC server says of itself over reflection ---------------------------------------------
+# Knight's program containers/grpcurl/describe.py runs grpcurl's list and describe and prints one JSON document
+# (knight_grpc). Every name in it is the server's own text, so each is held to the protobuf name grammar here again,
+# and every count to the program's caps; tests/test_grpcurl.py holds the two files to the same words, caps and grammar.
+GRPC = "the gRPC listing"
+GRPC_MAX_INPUT = 16 * 1024 * 1024
+GRPC_REFLECTION = ("offered", "absent", "refused")
+# Whether the server's certificate was held to the target's name: checked for https, none for http, which has none.
+GRPC_CERTIFICATES = ("checked", "none")
+GRPC_CUTS = ("bytes", "fields", "messages", "methods", "seconds", "services")
+GRPC_STATES = ("read", "failed", "unread", "not_asked")
+GRPC_KINDS = ("reflection", "service", "message")
+GRPC_MAX_SERVICES = 100
+GRPC_MAX_METHODS = 200  # of one service
+GRPC_MAX_MESSAGES = 300
+GRPC_MAX_FIELDS = 300  # of one message
+GRPC_NAME_MAX = 512
+# The longest type: map<, a scalar's word, a comma, a dot, a name and >.
+GRPC_TYPE_MAX = GRPC_NAME_MAX + 15
+GRPC_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+GRPC_SCALARS = frozenset(("double", "float", "int32", "int64", "uint32", "uint64", "sint32", "sint64", "fixed32", "fixed64",
+                          "sfixed32", "sfixed64", "bool", "string", "bytes"))
+
+
+def _grpc_keys(value: Any, keys: set[str], what: str) -> dict[str, Any]:
+    if type(value) is not dict or set(value) != keys:
+        raise ParseError(f"{GRPC}: {what} does not hold exactly the keys Knight's program writes")
+    return value
+
+
+def _grpc_list(value: Any, most: int, what: str) -> list[Any]:
+    if type(value) is not list or len(value) > most:
+        raise ParseError(f"{GRPC}: {what} are not a list of at most {most}")
+    return value
+
+
+def _grpc_word(value: Any, words: tuple[str, ...], what: str) -> str:
+    if type(value) is not str or value not in words:
+        raise ParseError(f"{GRPC}: {what} is not a word Knight's program writes")
+    return value
+
+
+def _grpc_name(value: Any, what: str, *, one_part: bool = False) -> str:
+    if type(value) is not str or len(value) > GRPC_NAME_MAX or not GRPC_NAME.fullmatch(value) or (one_part and "." in value):
+        raise ParseError(f"{GRPC}: {what} is not a protobuf name")
+    return value
+
+
+def _grpc_flag(value: Any, what: str) -> bool:
+    if type(value) is not bool:
+        raise ParseError(f"{GRPC}: {what} is not true or false")
+    return value
+
+
+def _grpc_type(value: Any) -> str:
+    """A field's type: a scalar's word, group, a full name after a dot, or a map of a scalar to a scalar or a full name."""
+    words = "a field's type"
+    if type(value) is not str:
+        raise ParseError(f"{GRPC}: {words} is not text")
+    inner = value
+    if value.startswith("map<") and value.endswith(">"):
+        key, comma, inner = value[4:-1].partition(",")
+        if not comma or key not in GRPC_SCALARS:
+            raise ParseError(f"{GRPC}: {words} is a map whose key is no scalar")
+    elif value == "group":
+        return value
+    if inner not in GRPC_SCALARS:
+        if not inner.startswith("."):
+            raise ParseError(f"{GRPC}: {words} is no scalar, no map and no full name")
+        _grpc_name(inner[1:], words)
+    return value
+
+
+def _grpc_method(value: Any) -> dict[str, Any]:
+    value = _grpc_keys(value, {"name", "input", "output", "client_streaming", "server_streaming"}, "a method")
+    return {
+        "name": _grpc_name(value["name"], "a method's name", one_part=True),
+        "input": _grpc_name(value["input"], "a method's input type"),
+        "output": _grpc_name(value["output"], "a method's output type"),
+        "client_streaming": _grpc_flag(value["client_streaming"], "a method's client_streaming"),
+        "server_streaming": _grpc_flag(value["server_streaming"], "a method's server_streaming"),
+    }
+
+
+def _grpc_field(value: Any) -> dict[str, Any]:
+    value = _grpc_keys(value, {"name", "type", "repeated"}, "a field")
+    return {
+        "name": _grpc_name(value["name"], "a field's name", one_part=True),
+        "type": _grpc_type(value["type"]),
+        "repeated": _grpc_flag(value["repeated"], "a field's repeated"),
+    }
+
+
+def _grpc_state(value: dict[str, Any], held: list[dict[str, Any]], cut: list[str], what: str) -> str:
+    state = _grpc_word(value["state"], GRPC_STATES, f"{what}'s state")
+    if state != "read" and held:
+        raise ParseError(f"{GRPC}: {what} that was not read holds entries")
+    if state == "not_asked" and not {"bytes", "seconds"} & set(cut):
+        raise ParseError(f"{GRPC}: {what} was not asked for, and cut names no byte cap and no deadline")
+    if len({entry["name"] for entry in held}) != len(held):
+        raise ParseError(f"{GRPC}: {what} holds one name twice")
+    return state
+
+
+def _grpc_service(value: Any, cut: list[str]) -> dict[str, Any]:
+    value = _grpc_keys(value, {"name", "state", "methods"}, "a service")
+    methods = [_grpc_method(entry) for entry in _grpc_list(value["methods"], GRPC_MAX_METHODS, "a service's methods")]
+    return {"name": _grpc_name(value["name"], "a service's name"), "state": _grpc_state(value, methods, cut, "a service"), "methods": methods}
+
+
+def _grpc_message(value: Any, cut: list[str]) -> dict[str, Any]:
+    value = _grpc_keys(value, {"name", "state", "fields"}, "a message")
+    fields = [_grpc_field(entry) for entry in _grpc_list(value["fields"], GRPC_MAX_FIELDS, "a message's fields")]
+    state = _grpc_state(value, fields, cut, "a message")
+    return {"name": _grpc_name(value["name"], "a message's name"), "state": state, "fields": fields}
+
+
+def _grpc_record(kind: str, **keys: Any) -> dict[str, Any]:
+    """One record: every key always there, None where it belongs to another kind."""
+    empty = dict.fromkeys(("reflection", "certificate", "calls", "cut", "services", "messages", "name", "state", "methods", "fields"))
+    return {"record": kind, **empty, **keys}
+
+
+def grpcurl_list_v1(data: bytes) -> list[dict[str, Any]]:
+    """What a gRPC server says of itself over reflection: first one record of the run, with the server's answer to the
+    question for reflection (offered, absent or refused), whether its certificate was checked, how many grpcurl
+    processes ran, what a cap or the deadline cut and the counts; then one record for each service with its methods, and
+    one for each message type a method names with its fields, in the document's order.
+
+    Refused whole: an empty document, one over GRPC_MAX_INPUT bytes, one with a byte order mark or that is not UTF-8 or
+    not one JSON object, a key repeated, added or missing at any level, a list over its cap, a name off the protobuf
+    name grammar or over GRPC_NAME_MAX characters, a type or a word the program does not write, a name given twice in
+    one list, a service or a message of a server that offers no reflection, one that was not read and holds entries, a
+    count of processes that disagrees with the names asked for, and messages that are not exactly the ones the methods
+    name. A refusal names a key, never a value. The names are the server's own text, held to the grammar; its
+    comments and its options are not in the document.
+    """
+    if not data:
+        raise ParseError(f"{GRPC} is empty")
+    if len(data) > GRPC_MAX_INPUT:
+        raise ParseError(f"{GRPC} is larger than {GRPC_MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{GRPC} starts with a byte order mark")
+    doc = _grpc_keys(loads(utf8(data, GRPC), GRPC, unique_keys=True),
+                     {"knight_grpc", "reflection", "certificate", "calls", "cut", "services", "messages"}, "the document")
+    if type(doc["knight_grpc"]) is not int or doc["knight_grpc"] != 1:
+        raise ParseError(f"{GRPC} is not a document of form 1")
+    reflection = _grpc_word(doc["reflection"], GRPC_REFLECTION, "reflection")
+    certificate = _grpc_word(doc["certificate"], GRPC_CERTIFICATES, "certificate")
+    cut = [_grpc_word(word, GRPC_CUTS, "a word of cut") for word in _grpc_list(doc["cut"], len(GRPC_CUTS), "the words of cut")]
+    if cut != sorted(set(cut)):
+        raise ParseError(f"{GRPC}: the words of cut are not in order, each once")
+    services = [_grpc_service(entry, cut) for entry in _grpc_list(doc["services"], GRPC_MAX_SERVICES, "the services")]
+    messages = [_grpc_message(entry, cut) for entry in _grpc_list(doc["messages"], GRPC_MAX_MESSAGES, "the messages")]
+    if reflection != "offered" and (cut or services or messages):
+        raise ParseError(f"{GRPC} names a service, a message or a cut of a server that offers no reflection")
+    if len({service["name"] for service in services}) != len(services):
+        raise ParseError(f"{GRPC} names a service twice")
+    # The program asks for the types the methods name, each once and in order, up to its cap.
+    wanted = list(dict.fromkeys(method[side] for service in services for method in service["methods"] for side in ("input", "output")))
+    if [message["name"] for message in messages] != wanted[:GRPC_MAX_MESSAGES] or ("messages" in cut) != (len(wanted) > GRPC_MAX_MESSAGES):
+        raise ParseError(f"{GRPC}: the messages are not the ones the methods name")
+    # One grpcurl process for the list, and one for each name that was asked for.
+    calls = 1 + sum(entry["state"] != "not_asked" for entry in (*services, *messages))
+    if type(doc["calls"]) is not int or doc["calls"] != calls:
+        raise ParseError(f"{GRPC}: calls is not one for the list and one for each name asked for")
+    return [_grpc_record("reflection", reflection=reflection, certificate=certificate, calls=calls, cut=cut, services=len(services),
+                         messages=len(messages)),
+            *(_grpc_record("service", **service) for service in services),
+            *(_grpc_record("message", **message) for message in messages)]
+
+
 PARSERS = {
     "nmap_xml_v1": nmap_xml_v1,
     "scrapling_crawl_v1": scrapling_crawl_v1,
@@ -10220,6 +10863,7 @@ PARSERS = {
     "falco_json_v1": falco_json_v1,
     "sqlmap_json_v1": sqlmap_json_v1,
     "ffuf_json_v1": ffuf_json_v1,
+    "ffuf_guess_v1": ffuf_guess_v1,
     "mcp_fuzz_v1": mcp_fuzz_v1,
     "mcp_call_v1": mcp_call_v1,
     "agent_platform_v1": agent_platform_v1,
@@ -10255,6 +10899,8 @@ PARSERS = {
     "github_org_v1": github_org_v1,
     "github_repos_v1": github_repos_v1,
     "kubescape_json_v1": kubescape_json_v1,
+    "kept_output_v1": kept_output_v1,
+    "grpcurl_list_v1": grpcurl_list_v1,
 }
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
 # `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, probes hold
@@ -10265,7 +10911,7 @@ PARSERS = {
 # tools/call, by count, hash and closed word. No profile names falco_json_v1 or callback_v1, so their records, the
 # alerts a sensor saw and the callbacks the listener recorded, reach no run record field; the Joust reads the alerts
 # and the verifier reads the callbacks. injections hold the injection points sqlmap found, and paths the paths ffuf
-# found, and platforms hold the agent platforms the agent probe identified, with no text of any reply.
+# found, from its own file or from the document of Knight's wrapper, and platforms hold the agent platforms the agent probe identified, with no text of any reply.
 # canary_documents hold what Knight's own canary-plant tool planted or removed: an op, a status word, the harness's
 # document id and a marker's SHA-256, never a marker. pyrit_turns hold PyRIT's exported conversations: the attack,
 # PyRIT's outcome word, and each turn's hash, length and marker count, never a prompt or a reply. atomic_runs hold the
@@ -10310,6 +10956,8 @@ PARSERS = {
 # the same of six settings over the account's repositories, each with counts and GitHub's numbers of them, never a repository's name.
 # directory_paths hold what Knight's own reader worked out from a collected Windows directory: each path by security
 # identifiers and step words, and one last record of counts and of what it did not read, never a name.
+# kept_output holds the size of an output Knight has no reader for, and whether it is text, and nothing out of it.
+# grpc_api holds what a gRPC server says of itself over reflection: whether it offers it, its services with their methods and the message types those name, by name alone.
 RECORD_FIELD = {
     "nmap_xml_v1": "assets",
     "scrapling_crawl_v1": "pages",
@@ -10324,6 +10972,7 @@ RECORD_FIELD = {
     "falco_json_v1": "alerts_seen",
     "sqlmap_json_v1": "injections",
     "ffuf_json_v1": "paths",
+    "ffuf_guess_v1": "paths",
     "mcp_fuzz_v1": "fuzz",
     "mcp_call_v1": "tool_calls",
     "agent_platform_v1": "platforms",
@@ -10359,6 +11008,8 @@ RECORD_FIELD = {
     "github_org_v1": "cloud_settings",
     "github_repos_v1": "cloud_repositories",
     "kubescape_json_v1": "cluster_controls",
+    "kept_output_v1": "kept_output",
+    "grpcurl_list_v1": "grpc_api",
 }
 
 
