@@ -8,11 +8,13 @@ on any command that would remove an image.
 
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import warnings
 from pathlib import Path
 
@@ -20,7 +22,7 @@ import pytest
 import yaml
 
 import dockerargv
-from knight import credential, daemons, images, layout, packed, paths, supply
+from knight import credential, daemons, images, layout, packed, paths, supply, trust
 from test_supply_lock import copy_repo, edit_lock, lock, replace
 from test_supply_consent import _a_mac, _no_run_credential_left_by_another_test  # noqa: F401 - autouse fixtures
 
@@ -952,6 +954,100 @@ def test_the_build_context_holds_only_artifacts_that_rehash_to_the_lock(repo, st
     assert f"artifact {TARBALL}" in found["nmap"]["reason"] and BODY_SHA in found["nmap"]["reason"]
     assert len([tag for tag in store.built() if tag.startswith("knight-nmap:")]) == count
     assert supply.manifest()["nmap"] == before
+
+
+PAGE = b"<html><head><title>429 Too Many Requests</title>"
+GOT = hashlib.sha256(PAGE).hexdigest()
+
+
+def _refused_for_its_sum(repo: Path, monkeypatch, answer) -> tuple[str, dict, list[str]]:
+    """What the install adds to a build Docker ended because Gradle's signature came with the SHA-256 of PAGE, when the address then gives
+    `answer`: bytes, or an error to raise; with the artifact, and the addresses asked."""
+    entry = supply.read_lock("ghidra", repo)
+    artifact = next(a for a in entry["artifacts"] if a["name"].endswith(".zip.asc"))
+    row = next(row for row in supply.trust_rows(repo) if row.tool == "ghidra")
+    asked: list[str] = []
+
+    def opened(opener, address, what, cap):
+        asked.append(address)
+        if isinstance(answer, Exception):
+            raise answer
+        return io.BytesIO(answer)
+
+    monkeypatch.setattr(supply, "_open", opened)
+    said = f"cannot build ghidra: ERROR: failed to solve: digest mismatch sha256:{GOT}: sha256:{artifact['sha256']}; run docker build on the folder for the full log"
+    return supply._asked_again(said, entry, row), artifact, asked
+
+
+def test_a_file_docker_refused_for_its_sum_is_asked_for_once_more_and_its_size_and_first_bytes_are_said(repo, monkeypatch):
+    # A runner got other bytes for one file and the log held two hashes alone, so nobody could tell an error page from something worse.
+    said, artifact, asked = _refused_for_its_sum(repo, monkeypatch, PAGE)
+    assert said == (f". Asked once more, {artifact['url']} sent the refused bytes again: {len(PAGE)} bytes that begin with "
+                    "3c 68 74 6d 6c 3e 3c 68 65 61 64 3e 3c 74 69 74 in hexadecimal")
+    assert asked == [artifact["url"]] and "html" not in said and "429" not in said
+
+
+def test_a_second_answer_that_is_another_one_or_none_is_said_as_that(repo, monkeypatch):
+    said, artifact, _ = _refused_for_its_sum(repo, monkeypatch, b"PK")
+    assert f"{artifact['url']} sent others, with SHA-256 {hashlib.sha256(b'PK').hexdigest()}: 2 bytes that begin with 50 4b in hexadecimal" in said
+    assert _refused_for_its_sum(repo, monkeypatch, b"")[0].endswith(": 0 bytes")
+    for no in (supply.FetchError("no answer"), trust.TrustError("no answer"), OSError("no answer")):
+        assert _refused_for_its_sum(repo, monkeypatch, no)[0] == ". Asked once more, to see what it sends: no answer"
+    monkeypatch.setattr(supply, "_look", lambda chunks: (artifact["sha256"], "7 bytes"))
+    assert "sent the pinned file, 7 bytes: the first answer was another, so run knight tools install again" in _refused_for_its_sum(repo, monkeypatch, PAGE)[0]
+
+
+def test_an_address_that_never_ends_its_answer_holds_the_install_for_no_longer_than_the_look_may_take(repo, monkeypatch):
+    # A server that sends a byte now and then keeps each read inside its own limit, so the limit is the whole look's.
+    held = threading.Event()
+
+    class Drips:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self, _):
+            held.wait(30)
+            return b""
+
+    entry = supply.read_lock("ghidra", repo)
+    artifact = next(a for a in entry["artifacts"] if a["name"].endswith(".zip.asc"))
+    row = next(row for row in supply.trust_rows(repo) if row.tool == "ghidra")
+    monkeypatch.setattr(supply, "LOOK_SECONDS", 0.05)
+    monkeypatch.setattr(supply, "_open", lambda *args: Drips())
+    try:
+        said = supply._asked_again(f"digest mismatch sha256:{GOT}: sha256:{artifact['sha256']}", entry, row)
+        assert not held.is_set() and said == f". Asked once more, {artifact['url']} sent no whole answer in 0.05 seconds"
+    finally:
+        held.set()
+
+
+def test_the_query_of_an_address_a_server_sent_on_to_is_not_said(repo, monkeypatch):
+    said = _refused_for_its_sum(repo, monkeypatch, supply.FetchError("a redirect to https://cdn.example.test/file?sig=made-up&until=1, and cdn.example.test is not one of the hosts"))[0]
+    assert "https://cdn.example.test/file?... and cdn.example.test is not one of the hosts" in said and "made-up" not in said
+
+
+@pytest.mark.parametrize("reason", ["cannot build ghidra: failed to fetch the base image: network unreachable", f"digest mismatch sha256:{GOT}: sha256:{'0' * 64}", ""])
+def test_a_build_that_failed_for_another_reason_asks_no_address(repo, monkeypatch, reason):
+    monkeypatch.setattr(supply, "_open", lambda *args: pytest.fail("an address was asked"))
+    row = next(row for row in supply.trust_rows(repo) if row.tool == "ghidra")
+    assert supply._asked_again(reason, supply.read_lock("ghidra", repo), row) == ""
+
+
+def test_an_install_says_what_it_saw_and_is_failed_all_the_same(repo, store, monkeypatch):
+    def asked(reason, entry, row):
+        # The build's own reason is in the tools chain by now, so a look that is cut off loses nothing.
+        last = supply.tools_entries()[-1]["data"]
+        assert (last["tool"], last["reason"]) == (row.tool, reason)
+        return f" [{row.tool} {entry['version']} asked]"
+
+    monkeypatch.setattr(supply, "_asked_again", asked)
+    store.fail_build = f"digest mismatch sha256:{GOT}: sha256:{'0' * 64}"
+    found = install(repo)["zap"]
+    assert (found["status"], found["stage"], found["not_installable"]) == ("failed", "build", False)
+    assert store.fail_build in found["reason"] and found["reason"].endswith(f" [zap {found['version']} asked]")
 
 
 def test_a_failed_build_keeps_the_previous_install_and_says_why(repo, store):
