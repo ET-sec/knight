@@ -516,11 +516,16 @@ catalog:
     graphql-cop:
       lanes: [web]
       class: scan
-      status: proposed
+      status: current
       origin: third_party
+      wrapper: graphql-cop/
       license: MIT
       upstream: https://github.com/dolevf/graphql-cop
-      last_reviewed: 2026-10-13
+      profiles:
+        checks: scan
+      single_port: [checks]
+      last_reviewed: 2026-12-31
+      notes: Knight runs graphql-cop 1.16's own source through its wrapper (containers/graphql-cop/ask.py), which asks one GraphQL endpoint eight of its questions, at most 10 requests, http only, and never its checks that load a server. Knight has no reader for it, so its output is sealed as it came and no finding is made of it
     grpcurl:
       lanes: [web]
       class: recon

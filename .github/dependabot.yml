@@ -129,6 +129,7 @@ updates:
       - /lab/oast
       - /lab/re/toolchain
       - /lab/staging
+      - /containers/graphql-cop
       - /containers/mcp-call
       - /containers/mcpfuzz
       - /containers/naabu
