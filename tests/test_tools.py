@@ -22,7 +22,7 @@ import dockerargv
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
-from knight import advisor, binding, cli, container, daemons, gate, images, layout, parse, profile, run, tools
+from knight import advisor, binding, cli, container, daemons, gate, images, layout, parse, profile, run, supply, tools
 import test_check_python_cleanup
 from test_crawler import load_crawler
 from test_supply_lock import load_garak_run
@@ -736,6 +736,11 @@ def test_every_python_image_the_live_probe_builds_has_a_road_and_its_compiled_se
 @pytest.mark.parametrize("name", [n for n in PYTHON_IMAGES if n not in LAB_5_IMAGES])
 def test_each_built_python_image_has_no_shell_no_pip_no_ensurepip_and_no_pip_wheel(name):
     # Failed before its change: ensurepip and its bundled pip-25.0.1 wheel were left in every image.
+    if supply.not_for_here(tools.catalog().get(name)):
+        # The install leaves a tool of lane re alone out by name on a machine that is no Mac, so no image of it is here to
+        # probe; on a Mac it is installed and probed. Said in the skip's reason, never passed over in silence.
+        pytest.skip(f"{name}: a call to {name} runs on a Mac alone, in knight-re, and this machine is none, so the install "
+                    "left it out and no image of it is here to probe")
     found = probed(python_image(name))
     assert {k: found[k] for k in CLEAN} == CLEAN, (name, found)
     # Both ways, so the lab's two (no compileall, PYTHONDONTWRITEBYTECODE=1) show the probe can say False.
