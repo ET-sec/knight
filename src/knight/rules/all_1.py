@@ -19,9 +19,10 @@ the set leave out a job of a kind of work the client's letter does not list, sin
 The slow jobs come last (SLOW): the look scripts and the sweep of every port wait until no quicker job of the same target that
 starts by itself is left, and then rank after every other job of the plan, the sweeps last of all. A loop takes a plan's jobs from
 the top until its signed budget is full, so an hour's sweep of one target would otherwise stand in front of every crawl of the
-next. A note names each target whose slow job waits. A job that waits for a signature holds nothing back, nor does one that failed
-before, nor a job of another target. The failed jobs a plan reads name what the target caused alone, so a job Knight stopped at
-its time limit is not among them and still holds its own target's slow jobs back.
+next. A note names each target whose slow job waits. A job that waits for a signature holds nothing back, nor does a job of another
+target, nor one a call tried and did not finish, whether the target broke it, Knight stopped it at its time limit or the run loop
+refused it: a target that answers slowly cannot keep its own high ports from being swept. That list (graph.unfinished) only lets
+slow jobs go. It caps no job and drops none.
 
 A new profile is one row, and a cost for each of its modes in config/knight.toml. A row says after what it comes, the inputs
 its call fixes and how many of its jobs go in one plan. Every row is planned the same way: once for each port that has what
@@ -92,6 +93,8 @@ PORT_TOOLS = frozenset({("scout", "naabu"), ("scout", "nmap"), ("scout", "nmap-s
 SWEEP_RULES = frozenset({"scout.first-look", "scout.wider-ports"})
 # The slow rules in the order their jobs rank, after every other job, and what a plan says of one that waits.
 SLOW = {ports.LOOK_RULE: "nmap's look scripts wait", ports.EVERY_RULE: "the sweep of every port waits"}
+# The node that holds the jobs a call tried and never finished (plan.UNFINISHED).
+UNFINISHED = "unfinished"
 # At most this many jobs of ports.py, of the attacks or of the API scans for one target in one plan.
 MAX_ASKED = 16
 
@@ -250,11 +253,11 @@ def _rule_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, An
     return kept, [note for _, more in parts for note in more] + left
 
 
-def _in_turn(ranked: dict[str, Any], failed: list[dict[str, Any]]) -> dict[str, Any]:
-    """The ranking with each target's slow jobs left out while a quicker job of it that starts by itself and never failed is left,
-    with a note, and the slow jobs that stay ranked after every other job, in the order of SLOW. A quick job that failed once, for
-    whatever cause the failed jobs name, stays in the plan and holds nothing back."""
-    tried = {cap_key(j) for j in failed if isinstance(j, dict)}
+def _in_turn(ranked: dict[str, Any], tried_jobs: list[dict[str, Any]]) -> dict[str, Any]:
+    """The ranking with each target's slow jobs left out while a quicker job of it that starts by itself and no call has tried is
+    left, with a note, and the slow jobs that stay ranked after every other job, in the order of SLOW. A quick job a call tried and
+    did not finish, for whatever cause, stays in the plan and holds nothing back."""
+    tried = {cap_key(j) for j in tried_jobs if isinstance(j, dict)}
     order = {rule: n for n, rule in enumerate(SLOW, start=1)}
     busy = {row["target"] for row in ranked["candidates"] if listed.starts(row) and row["rule"] not in SLOW and cap_key(row) not in tried}
     kept = [row for row in ranked["candidates"] if row["rule"] not in SLOW or row["target"] not in busy]
@@ -267,4 +270,5 @@ def _in_turn(ranked: dict[str, Any], failed: list[dict[str, Any]]) -> dict[str, 
 def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any], nodes: list[dict[str, Any]], proposals: Any = (), failed: list[dict[str, Any]] = (), hashes: dict[str, Any] | None = None, *, jobs: JobRule, score: Score) -> dict[str, Any]:
     """all-1's ranking: web-2's, which carries the test accounts, its job rule handed the scope's signed lists too, and the slow
     jobs held back (_in_turn)."""
-    return _in_turn(web_2._rank(sc, done, w, [*nodes, listed.node(sc)], proposals, failed, hashes, jobs=jobs, score=score), list(failed))
+    unfinished = [j for n in nodes if isinstance(n, dict) and n.get("kind") == UNFINISHED for j in n["jobs"]]
+    return _in_turn(web_2._rank(sc, done, w, [*nodes, listed.node(sc)], proposals, failed, hashes, jobs=jobs, score=score), [*failed, *unfinished])

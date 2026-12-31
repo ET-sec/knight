@@ -14,7 +14,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from opabin import needs_opa
 from test_plan import GARAK_ENDPOINT, home, keys, scan, signed, sweep  # noqa: F401 - fixtures
-from test_rules_all_1 import CRAWLED, PORT, TARGET, app, job, notes, service
+from test_rules_all_1 import CRAWLED, PORT, TARGET, app, job, notes, service, under
 from test_rules_all_1 import recorded as recorded_by
 
 from knight import decision, plan, profile, tools
@@ -76,7 +76,7 @@ def test_a_finished_sweep_of_every_port_ends_it_and_brings_no_narrow_one_back(do
     # And with no other sweep before it: web-1 reads a sweep of every port as none.
     alone = {**recorded(), "done": done}
     assert plan.compute(alone, rules="all-1")["candidates"] == []
-    assert [c["rule"] for c in plan.compute({**alone, "weights": plan.load_weights(None, "web-1")}, rules="web-1")["candidates"]] == ["scout.first-look"]
+    assert [c["rule"] for c in plan.compute(under(alone, "web-1"), rules="web-1")["candidates"]] == ["scout.first-look"]
 
 
 @pytest.mark.parametrize("done", [[swept(slice="1/2")], [swept(slice="1/2"), swept(slice="2/4")], [swept(target=OTHER)], [swept("listed", ports=[1, 2])]],
@@ -262,17 +262,24 @@ def test_one_targets_quick_job_ranks_before_anothers_slow_one_and_keeps_only_its
 GARAK = {"ai_endpoints": [GARAK_ENDPOINT]}
 
 
-@pytest.mark.parametrize("cause", ["timeout", "parser"])
-def test_a_quick_job_that_failed_once_holds_nothing_back_and_ranks_before_the_slow_ones(cause):
+@pytest.mark.parametrize("held", ["failed", "unfinished"])
+def test_a_quick_job_a_call_tried_holds_nothing_back_and_ranks_before_the_slow_ones(held):
     """A slow AI endpoint would else keep the target's look scripts and its sweep of every port waiting for good."""
     before = ranked(**GARAK)
     quick = [c for c in before["candidates"] if c["tool"] == "garak"]
     assert len(quick) == len(before["candidates"]) and "the sweep of every port waits" in notes(before)
-    failed = [{**job("ai", "garak", c["profile"], c["inputs"]), "failures": 1, "causes": [cause]} for c in quick]
-    after = ranked(failed=failed, **GARAK)
+    jobs = [job("ai", "garak", c["profile"], c["inputs"]) for c in quick]
+    tried = [{**j, "failures": 1, "causes": ["parser"]} for j in jobs] if held == "failed" else jobs
+
+    def planned(some: list[dict]) -> dict:
+        return plan.compute({**recorded(**GARAK), held: some}, rules="all-1")
+
+    after = planned(tried)
     assert [c["tool"] for c in after["candidates"]] == ["garak"] * len(quick) + ["naabu"] and "waits" not in notes(after)
     # One that never failed is still left, so the slow jobs wait for that one.
-    assert "naabu" not in {c["tool"] for c in ranked(failed=failed[1:], **GARAK)["candidates"]}
+    assert "naabu" not in {c["tool"] for c in planned(tried[1:])["candidates"]}
+    # Nor does one tried at another target.
+    assert "naabu" not in {c["tool"] for c in planned([{**j, "target": OTHER} for j in tried])["candidates"]}
 
 
 def test_a_job_that_waits_for_a_signature_holds_nothing_back():

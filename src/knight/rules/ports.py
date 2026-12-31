@@ -41,7 +41,7 @@ SETS: dict[str, frozenset[str]] = {
     "names": frozenset({"domain", "domain-s"}),
     TLS: frozenset({"ftps", "ftps-data", "ftps-control", "https", "https-alt", "imaps", "ircs", "ldapssl", "ldaps", "ms-wbt-server", "pop3s", "sip-tls", "smtps", "telnets", "tor-orport",
                     "snews", "domain-s", "ftp", "nntp", "imap", "ldap", "lmtp", "pop3", "postgresql", "smtp", "submission", "mysql", "xmpp", "xmpp-client", "xmpp-server", "vnc", "ms-sql-s"}),
-    # The set of the rest, for the names another set takes too and one of its own scripts fits: CUPS's printer queues.
+    # The set of the rest, for the names another set takes too and one of its own scripts fits: a print server's queues.
     REST: frozenset({"ipp"}),
 }
 
