@@ -119,7 +119,7 @@ USER_AGENT = "knight-zap (authorized security test)"
 MAX_SPIDER_MINUTES = 5
 MAX_SCAN_MINUTES = 10
 MAX_DEPTH = 10
-MAX_RATE = 10  # requests a second, whatever the scope allows
+MAX_RATE = 10000  # requests a second, the most a signed scope may name; the scan runs at the scope's own rate
 START_SECONDS = 240  # ZAP's start on one CPU
 PASSIVE_SECONDS = 300  # the passive scanner's backlog after the scans stop
 MAX_REPORT = 16 * 1024 * 1024
@@ -1113,8 +1113,8 @@ def check(a: argparse.Namespace) -> None:
     elif api_given:
         raise ScanError("a full scan takes no api argument; --plan api names them")
     if (not 1 <= a.port <= 65535 or (a.plan == "full" and (not 1 <= a.spider_minutes <= MAX_SPIDER_MINUTES or not 1 <= a.max_depth <= MAX_DEPTH))
-            or not 1 <= a.rate <= 10000 or not 1 <= a.scan_minutes <= MAX_SCAN_MINUTES):
-        raise ScanError(f"out of range: port 1 to 65535, spider minutes 1 to {MAX_SPIDER_MINUTES}, depth 1 to {MAX_DEPTH}, rate 1 to 10000, scan minutes 1 to {MAX_SCAN_MINUTES}")
+            or not 1 <= a.rate <= MAX_RATE or not 1 <= a.scan_minutes <= MAX_SCAN_MINUTES):
+        raise ScanError(f"out of range: port 1 to 65535, spider minutes 1 to {MAX_SPIDER_MINUTES}, depth 1 to {MAX_DEPTH}, rate 1 to {MAX_RATE}, scan minutes 1 to {MAX_SCAN_MINUTES}")
     if a.policy not in POLICIES:
         raise ScanError(f"--policy must be one of {', '.join(sorted(POLICIES))}")
     seed_urls(a, seeds(a))
@@ -1436,7 +1436,7 @@ def scope_zap(a: argparse.Namespace, zap: Zap) -> tuple[str, int]:
     if not isinstance(context_id, str) or not context_id.isdigit():
         raise ScanError(f"ZAP did not make the scan's context: {str(made)[:200]}")
     zap.action("context", "includeInContext", contextName="knight", regex=scope_regex(a))
-    rate = min(a.rate, MAX_RATE)
+    rate = a.rate
     # The rule names the bare host, the one the origin and the scope pattern are built from, with no brackets.
     zap.action("network", "addRateLimitRule", description="knight scope rate", enabled="true", matchRegex="false", matchString=bare_host(a), requestsPerSecond=rate, groupBy="rule")
     kept = zap.view("network", "getRateLimitRules").get("getRateLimitRules")

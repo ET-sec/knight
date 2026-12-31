@@ -11,8 +11,7 @@
 # anything to another address. Every active rule is off but those of the
 # named policy, which the wrapper reads back from ZAP before the active scan
 # starts. The active scanner changes only the query string of GET requests
-# the spider found or the call's seeds named, at the scope's rate capped at
-# 10 a second.
+# the spider found or the call's seeds named, at the scope's rate.
 #
 # A single page application links no URL with a query string, so its spider
 # finds nothing for the active scanner to test. The seeds input lets the call
@@ -88,8 +87,8 @@ evidence: [stdout_json, stderr_summary]
 # at most spider_minutes, and the active scanner the policy's attack requests
 # for each GET query parameter it found or a seed named, for at most
 # scan_minutes, both at the
-# scope's rate capped at 10 a second by a ZAP rate limit rule; neither has a
+# scope's rate by a ZAP rate limit rule; neither has a
 # request budget of its own.
 estimate:
   requests_at_least: {http: 1, https: 1}
-  more_when: the spider sends one request per page it finds, for at most spider_minutes, and the active scanner the policy's requests for each GET query parameter it found or a seed named, for at most scan_minutes, at the scope's rate capped at 10 a second
+  more_when: the spider sends one request per page it finds, for at most spider_minutes, and the active scanner the policy's requests for each GET query parameter it found or a seed named, for at most scan_minutes, at the scope's rate

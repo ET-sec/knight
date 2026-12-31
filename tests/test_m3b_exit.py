@@ -51,7 +51,7 @@ pytestmark = pytest.mark.skipif(
 )
 TARGET = "juice-shop.lab.test"
 PORT = 3000
-# The scope's rate, which the active profile hands ZAP capped at 10 a second.
+# The scope's rate, which the active profile hands ZAP.
 LIMITS = {"requests_per_second_per_target": 10}
 # On macOS, the tools folder bring-up step 1's `knight tools install` wrote while Docker Desktop was up.
 NET_TOOLS = "KNIGHT_NET_TOOLS"
