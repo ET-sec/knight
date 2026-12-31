@@ -7247,7 +7247,10 @@ def test_every_copy_of_a_secrets_shape_is_known_and_says_which_shapes_it_leaves_
     """A copy in an image was missed when the table gained a shape: it was known by name, and nobody read the tree."""
     root = Path(__file__).resolve().parents[1]
     assert set(SHAPE_MARKS) == set(parse.SHAPES)
-    files = [path for folder in ("src", "containers", "scripts", "sandbox", "guard", "lab", "vm", "profiles", "policy", "catalog", "config") for path in sorted((root / folder).rglob("*"))]
+    # Every folder at the top but the two that show a shape or speak of one, so a folder that joins the tree is read too.
+    folders = [folder for folder in sorted(root.iterdir()) if folder.is_dir() and not folder.name.startswith(".") and folder.name not in ("tests", "docs")]
+    assert {"src", "containers", "checker", "scripts"} <= {folder.name for folder in folders}
+    files = [path for folder in folders for path in sorted(folder.rglob("*"))]
     found = {}
     for path in [*files, root / ".gitleaks.toml"]:
         if not path.is_file() or path.is_symlink() or {"__pycache__", "node_modules", "_resources"} & set(path.parts) or b"\0" in (data := path.read_bytes())[:4096]:
