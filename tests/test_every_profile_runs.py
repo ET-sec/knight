@@ -29,6 +29,7 @@ import yaml
 
 import fakebackend
 import test_many_reads as listing
+import test_nmap_scripts as said_by
 import test_replay as rp
 import test_run as run_lab
 import test_run_api_map as mapping
@@ -122,6 +123,15 @@ def token_for(tool: str) -> Callable[[World], None]:
 
 # The web lane.
 STAGING = {"environments": [{"target": TARGET, "environment": "staging"}]}
+
+
+def look(prof: str, **inputs: Any) -> dict[str, Any]:
+    return {**run_lab.SCAN, "tool": "nmap-scripts", "profile": prof, "inputs": {"ports": [3000], **inputs}}
+
+
+def scripts_said(name: str) -> Callable[[World, fakebackend.Run], bytes]:
+    """nmap's answer for one open port on which the script `name` said a word."""
+    return lambda w, r: said_by.document(said_by.script(name, "said"), address=ADDRESS)
 
 
 def crawled(w: World) -> None:
@@ -251,6 +261,9 @@ ROWS = {
                                          lambda w, r: (run_lab.AGENT_PROBE_FIXTURES / "langflow.jsonl").read_bytes()),
     "scout/naabu": Job({**run_lab.SCAN, "tool": "naabu"}, lambda w, r: run_lab.NAABU_JSON),
     "scout/nmap": Job(run_lab.SCAN, lambda w, r: run_lab.NMAP_XML),
+    "scout/nmap-scripts.chosen": Job(look("chosen", mode="chosen", scripts=["http-title"]), scripts_said("http-title")),
+    "scout/nmap-scripts.fragile": Job(look("fragile", script_set="industrial"), scripts_said("modbus-discover"), STAGING),
+    "scout/nmap-scripts.look": Job(look("look", script_set="web"), scripts_said("http-title")),
     "web/api-map.browser": Job(web("api-map", "browser"), lambda w, r: mapping.MAPPED, before=relayed(mapping.RELAY_REPORT, pages_crawled), relay=True),
     "web/api-map.static": Job(web("api-map", "static"), mapped, before=crawled),
     "web/param-finder.guess": Job(web("param-finder", "guess", page="/search"), lambda w, r: run_lab._guessed_on(TARGET, 3000), STAGING, signed=True),

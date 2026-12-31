@@ -234,7 +234,7 @@ def test_the_menu_is_every_current_tool_with_a_profile_file():
     # The agent probe joined with its promotion to current; replay/active and playwright/browse joined later.
     assert [(m["lane"], m["tool"], m["profile"]) for m in menu] == [("ai", "garak", "fixed-probes"), ("mcp", "mcp-fuzz", "authorization"), ("mcp", "mcp-fuzz", "definitions"), ("mcp", "mcp-fuzz", "origin"), ("mcp", "mcp-fuzz", "protocol"), ("mcp", "mcp-scan", "inspect"), ("scout", "agent-probe", "fingerprint"), ("scout", "naabu", None), ("scout", "nmap", None), ("web", "api-map", "static"), ("web", "playwright", "browse"), ("web", "replay", "active"), ("web", "replay", "request"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline")]
     nmap = menu[8]["inputs"]
-    assert nmap["port_profile"]["values"] == ["top100", "top1000", "listed"]
+    assert nmap["port_profile"]["values"] == ["top100", "top1000", "all", "listed"]
     assert nmap["ports"] == {"type": "port_list", "default": [], "max_items": 1000, "only_when": {"port_profile": ["listed"]}}
 
 
@@ -828,6 +828,9 @@ def test_no_finished_job_of_one_profile_reads_as_another_profiles_job_for_any_sp
     pairs = 0
     for mine in split:
         inputs = _required(mine["_p"])
+        # A port list has the default of none, and a profile that scans one in every mode, as nmap's look scripts do, asks for a port.
+        inputs |= {k: [80] for k, spec in mine["_p"].data["inputs"].items()
+                   if spec["type"] == "port_list" and all("{inputs." + k + "}" in argv for argv in mine["_p"].data["argv_by_profile"].values())}
         mine["_p"].values(inputs)
         proposal = job(lane=mine["lane"], tool=mine["tool"], profile=mine["profile"], inputs=inputs)
         for other in split:
@@ -881,7 +884,7 @@ def test_an_advisor_proposal_for_canary_plant_or_pyrit_is_refused_and_neither_is
 def test_every_not_on_menu_name_is_a_catalog_entry():
     from knight import tools
 
-    assert advisor.NOT_ON_MENU == frozenset({"mcp-call", "canary-plant", "nuclei", "pyrit"})
+    assert advisor.NOT_ON_MENU == frozenset({"mcp-call", "canary-plant", "nuclei", "nmap-scripts", "pyrit"})
     catalog = tools.catalog()
     for name in sorted(advisor.NOT_ON_MENU):
         assert name in catalog and catalog[name]["status"] == "current", name

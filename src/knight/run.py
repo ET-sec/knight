@@ -1053,6 +1053,9 @@ class Result:
     # match of a template of the one set the call ran. They hold a template id, a severity, CVE and CWE ids and two
     # hashes, never a URL, an extracted value or a payload.
     nuclei_matches: list[dict[str, Any]] | None = None
+    # What nmap's scripts said (parse.nmap_script), one row a result, filed beside `assets` by the same call: None when no
+    # script said anything. The rows hold the target's text, so no planner and no finding reads them.
+    script_results: list[dict[str, Any]] | None = None
     # A failure whose full text quotes the tool's output: that text, kept only in the sealed run record, and its code
     # (FOREIGN_ADDRESSES and the rest), which the chain entry carries beside the fixed reason in `reasons`.
     detail: list[str] | None = None
@@ -1714,6 +1717,8 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         **({"workflow_variants": result.workflow_variants} if result.workflow_variants is not None else {}),
         # Only a nuclei call adds what it matched, likewise.
         **({"nuclei_matches": result.nuclei_matches} if result.nuclei_matches is not None else {}),
+        # Only an nmap scan whose scripts said something adds what they said, likewise.
+        **({"script_results": result.script_results} if result.script_results is not None else {}),
         # Only a failure whose full text quotes the tool's output keeps that text, here and never in the chain.
         **({"detail": result.detail} if result.detail else {}),
         # The daemon the call asked before its claim, or None for a call refused before that.
@@ -6102,6 +6107,33 @@ def _staged(result: Result, prof: profile.Profile, values: dict[str, Any], signe
         return NOTE_UNWRITTEN, None
 
 
+def script_slots(prof: profile.Profile, values: dict[str, Any], target: Any, rate: int) -> dict[str, str]:
+    """The slot of what nmap's scripts are told, for a profile whose templates use it, and none for any other.
+
+    nmap is handed the approved address alone, so a script that asks a web server, a TLS server or a DNS server for a
+    site by name would ask for none: the target's own name goes with it here, and none does for a target named by
+    address. nmap splits the arguments on commas and braces, and one of them (newtargets) lets a script add hosts, so a
+    target of any other shape than a host name or an address is refused. No text of the call but that name and a whole
+    number reaches a script.
+
+    nmap holds its port scan to `rate`, the signed requests a second, and not its scripts, so a call that asks for more
+    of them at once than that is refused: no caller raises what the scope's owner signed."""
+    if not any("{" + profile.SCRIPT_SLOT + "}" in argv for argv in prof.data["argv_by_profile"].values()):
+        return {}
+    if values["at_once"] > rate:
+        raise profile.ProfileError(f"at_once {values['at_once']} is above the {rate} requests a second the signed scope allows for a target")
+    said = []
+    try:
+        ipaddress.ip_address(str(target))
+    except ValueError:
+        if not isinstance(target, str) or not parse.HOSTNAME.fullmatch(target := target.lower()):
+            raise profile.ProfileError("the call's target is neither a host name nor an address, so Knight cannot name the site to nmap's scripts") from None
+        said = [f"{key}={target}" for key in ("http.host", "tls.servername", "dns-zone-transfer.domain", "dns-nsec-enum.domains", "dns-nsec3-enum.domains")]
+    # smb2-vuln-uptime waits for nmap's system detection, which needs raw packets, unless it is told not to.
+    said += [f"httpspider.maxpagecount={int(values['pages'])}", "smb2-vuln-uptime.skip-os=true", "http.useragent=knight-nmap-scripts"]
+    return {profile.SCRIPT_SLOT: ",".join(said)}
+
+
 def entry_slots(prof: profile.Profile, values: dict[str, Any], call: dict[str, Any], egress_port: int | None,
                 verified_scope: dict[str, Any]) -> dict[str, str]:
     """The slots the harness fills from the signed scope entries the call's inputs name: a confirm call's system
@@ -6865,7 +6897,7 @@ def _execute(
         # An ai lane profile's objective, brief and obtain form, from the signed scope entries its objective_ref, brief_ref
         # and obtain_ref inputs name (entry_slots), and a planting profile's canary, the scope's one entry for the endpoint the harness set on the call.
         # The canary field holds that entry's id and is set here alone; a profile that plants nothing carries none.
-        slots |= entry_slots(prof, values, call, egress_port, signed_scope)
+        slots |= entry_slots(prof, values, call, egress_port, signed_scope) | script_slots(prof, values, call["target"], rate)
         # So is the id of the one document a canary-plant call writes or deletes (document_slots).
         planted = canary_slots(prof.template(inputs, family=family), call.get("ai_endpoint"), signed_scope)
         if planted is not None:
@@ -7316,7 +7348,8 @@ def _execute(
         # budget's end, the latest the commit can land, so it is known before the first container and labels them all.
         budget = commit.Deadline()
         window_end = credential.window_end(verified_scope)
-        hard = commit.hard_deadline(budget, prof.timeout_seconds, window_end)
+        time_limit = prof.time_limit(inputs, rate)
+        hard = commit.hard_deadline(budget, time_limit, window_end)
         # Whether the hard deadline is the window end, so a tool cut or never started there was stopped by the window.
         window_bound = commit.window_bound(hard, window_end)
         try:
@@ -7876,7 +7909,7 @@ def _execute(
         # docker commands wait only for what is left of the budget.
         try:
             outcome = taken(note, extra, lambda: through_route(routes_off_lab(ident, network), call["engagement"], address, egress_port, extra, lambda: box.run(
-                prof, argv, image, isolation, name=tool_name, timeout=prof.timeout_seconds, stopped=stopped, deadline=hard, clock=lambda: credential._now(),
+                prof, argv, image, isolation, name=tool_name, timeout=time_limit, stopped=stopped, deadline=hard, clock=lambda: credential._now(),
                 commit=commit_call, step=budget.step, **({} if capture is None else {"consume": capture}), **({"inputs": sent} if sent else {}),
                 **({} if token is None and password is None else {"credential": token if token is not None else stdin_frames(password, owner_password, relay_key, kept)}),
                 **({} if launch is None else {"egress": launch}), **_lab_bundle(prof, network, extra, inputs.get("scheme") if account else _signed_scheme(call.get("lane"), mcp, ai)),
@@ -8295,9 +8328,9 @@ def _execute(
         else:
             # The planner refers to hosts by the in-scope name, the gate approved the address.
             named = [{"target": call["target"], **r} for r in records]
-            # A fuzz record of any kind but the server's holds None at address, which names no host, so only the
-            # records that name one are compared.
-            named_hosts = [r for r in records if r.get("address") is not None] if entry.record_field == "fuzz" else records
+            # A fuzz record of any kind but the server's holds None at address, which names no host, and so does the
+            # result of an nmap script that ran for the whole scan, so only the records that name one are compared.
+            named_hosts = [r for r in records if r.get("address") is not None] if entry.record_field in ("fuzz", "assets") else records
             foreign = foreign_addresses(named_hosts, address)
             # Each routed field has its own branch (_BRANCHED); any other field fails the call first, unscrubbed and
             # before the foreign-address branch, so its records reach no Result attribute, no loot object and no reason.
@@ -8579,7 +8612,8 @@ def _execute(
                 result.reason_code = FOREIGN_ADDRESSES
             else:
                 # Only the assets field reaches here: every other field _BRANCHED admits has an arm above.
-                result.assets = named
+                result.assets = [r for r in named if not parse.nmap_script(r)]
+                result.script_results = [r for r in named if parse.nmap_script(r)] or None
     result.record = write_kept(result, extra, prof, values, model_pipe, signed_scope)
     return result
 
@@ -8623,6 +8657,15 @@ def pages(engagement: str, run_id: str) -> list[dict[str, Any]]:
     for held in _vouched_lists(engagement, run_id, "pages"):
         for page in held:
             merged[(page["target"], page["path"])] = page
+    return [merged[k] for k in sorted(merged)]
+
+
+def script_results(engagement: str, run_id: str) -> list[dict[str, Any]]:
+    """What nmap's scripts said in a run's finished calls, one row per target, address, port and script; of two, the later one stands."""
+    merged: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for held in _vouched_lists(engagement, run_id, "script_results"):
+        for row in held:
+            merged[(row["target"], row["address"] or "", row["port"] or 0, row["protocol"] or "", row["place"], row["script"])] = row
     return [merged[k] for k in sorted(merged)]
 
 

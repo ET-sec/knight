@@ -670,6 +670,13 @@ def _safety_rate(data: dict, entry: dict) -> str:
     from knight import profile
 
     argv = [arg for template in data["argv_by_profile"].values() for arg in template]
+    if data["tool"] == "nmap-scripts":
+        # nmap holds its port scan to --max-rate and not its scripts, which --max-parallelism lets work at_once at a time.
+        for template in data["argv_by_profile"].values():
+            assert template[template.index("--max-rate") + 1] == "{limits.requests_per_second_per_target}"
+            assert template[template.index("--max-parallelism") + 1] == "{inputs.at_once}"
+        assert data["inputs"]["at_once"]["default"] == 1
+        return f"port scan {profile.DEFAULT_RATE} a second per target; the scripts one at a time"
     if data["build"] == "agent-probe":
         # Read before the per-target branch, since the probe takes the scope's rate too. probe.py main sends the GETs of
         # its list in turn: one fetch per path in one loop, each started at least 1 / --rate seconds after the one
