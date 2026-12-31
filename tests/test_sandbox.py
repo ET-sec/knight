@@ -1451,11 +1451,11 @@ def _hostile():
         ffuf_docs.append(json.dumps(doc).encode())
     # The ffuf wrapper's document: the target's text lands in a find's content type and redirect.
     guessed = json.loads((FIXTURES / "ffuf_guess" / "dir.json").read_text(encoding="utf-8"))
-    guess_docs = []
+    ffuf_guess_docs = []
     for value in fields:
         doc = json.loads(json.dumps(guessed))
         doc["found"][0]["content_type"] = doc["found"][0]["redirect"] = value
-        guess_docs.append(json.dumps(doc).encode())
+        ffuf_guess_docs.append(json.dumps(doc).encode())
 
     garak = [json.loads(line) for line in (FIXTURES / "garak" / "hostile.jsonl").read_text(encoding="utf-8").split("\n") if line]
     garak_docs = []
@@ -1711,7 +1711,7 @@ def _hostile():
         ],
         "sqlmap_json_v1": sqlmap_docs,
         "ffuf_json_v1": ffuf_docs,
-        "ffuf_guess_v1": guess_docs,
+        "ffuf_guess_v1": ffuf_guess_docs,
         "agent_platform_v1": agent_docs,
         "callback_v1": callback_docs,
         "canary_plant_v1": plant_docs,

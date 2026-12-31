@@ -3712,14 +3712,14 @@ def test_the_routed_fields_still_land_where_they_did(verified, home, monkeypatch
     # test_what_a_grpc_server_says_of_itself_lands_in_a_field_of_its_own.
     assert run.ROUTED_FIELDS == ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms",
                                  "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints",
-                                 "exchanges", "web_checks", "grpc_api", "disguised_pages", "workflows", "workflow_variants", "nuclei_matches",
-                                 "re_identities", "re_functions", "re_overviews", "re_pieces")
+                                 "exchanges", "web_checks", "disguised_pages", "workflows", "workflow_variants", "nuclei_matches",
+                                 "re_identities", "re_functions", "re_overviews", "re_pieces", "kept_output", "grpc_api")
     # The re_identities arm (2.5's arm) runs with its real parser in tests/test_artifact.py
     # test_a_re_identify_record_is_filed_in_its_own_field_under_the_artifact, and the re_functions arm (3.3's arm) in
     # test_a_ghidra_export_is_filed_in_its_own_field_under_the_artifact, and the re_overviews arm in
     # test_reas_overview_is_filed_in_its_own_field_under_the_artifact, and the re_pieces arm in
     # test_the_files_of_a_package_are_filed_by_their_hashes_and_sealed_with_the_output; ARTIFACT_FIELDS routes the four, never _BRANCHED.
-    assert run.ARTIFACT_FIELDS == ("re_identities", "re_functions", "re_overviews", "re_pieces") and not set(run.ARTIFACT_FIELDS) & set(run._BRANCHED, "kept_output")
+    assert run.ARTIFACT_FIELDS == ("re_identities", "re_functions", "re_overviews", "re_pieces") and not set(run.ARTIFACT_FIELDS) & set(run._BRANCHED)
     # The two-account read routed the swap mode's field and the browse profile the browser's exchanges, so frames alone is refused;
     # The disguised crawl pages were refused from its parser until its run arm routed them,
     # and the workflow map's workflows from its parser until its profile and arm came.

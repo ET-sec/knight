@@ -11569,7 +11569,7 @@ def test_section_7_counts_each_made_up_path_the_check_did_not_settle_and_section
         (row,) = rows_with(raw, 7, "Not settled for cache deception: ")
         assert row[0].partition("1 call: ")[2] == (
             "of 34 made-up paths 8: 3 kept by the cache, and not shown to be the page (2 since its two answers differ and 1 since what the page always holds is not all in it); "
-            "1 answered with no cache header, so nobody can tell; 1 said to come from the cache on the first asking, so the header cannot be believed; "
+            "1 answered with no cache header that settles it, so nobody can tell; 1 said to come from the cache on the first asking, so the header cannot be believed; "
             "1 refused by the target or a filter in front of it; 1 without a whole answer; 1 not asked for, since a cache could read the path as one a visitor asks for. "
             "None of these says that the cache is safe."), row[0]
         (never,) = rows_with(raw, 7, "Not scanned whole: ")

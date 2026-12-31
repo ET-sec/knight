@@ -100,7 +100,7 @@ def ran(knight_net: Any, tmp_path: Path, profile: str, **inputs: Any) -> Ran:  #
         count = asked(window, address, PORT, not_ours)
         if count:
             # Everything Knight's side sent went to the address and port the gate approved.
-            witnessed(eng, run_id, start_ns, PORT, lanes)
+            witnessed(eng, run_id, start_ns, PORT, lanes, window)
         else:
             # No request means no connection either.
             assert [p for p in window if p.dst == address and p.src not in not_ours] == []

@@ -506,7 +506,7 @@ def test_the_added_buster_is_one_per_run_and_never_the_key_checks_a_or_b(cache, 
     assert first.buster != second.buster
     # A draw that equals the key check's A or B is drawn again, from the secrets module.
     draws = iter([5, 7, 5, 7, 9])
-    monkeypatch.setattr(cache.secrets, "randbelow", lambda n: next(draws))
+    monkeypatch.setattr(cache.visitor.secrets, "randbelow", lambda n: next(draws))
     a, b = cache.buster(), cache.buster()
     assert (a, b) == ("cb100000000005", "cb100000000007")
     assert cache.Proxy(call, avoid={a, b}).buster == "cb100000000009"
@@ -668,12 +668,13 @@ def own_of(out: bytes) -> dict:
 def run(cache, upstream, tmp_path, monkeypatch, capfdbinary):
     """main() against a stand-in target whose front page is kept (KEPT), so Knight's own deception check ends after two requests, and
     whose next twelve replies pass the key check, with WCVS replaced by `body`. `replies` start with the three a key check begins with, and
-    what follows them is what WCVS gets: the other nine, and the page as a visitor gets it before WCVS starts, are put between. Of the
-    requests the target saw the same are taken out again, with every later look at that page."""
+    what follows them is what WCVS gets: the other nine, and the page as a visitor gets it before WCVS starts, are put between. The last
+    reply is given again and again, the look after the scan among its askers. Of the
+    requests the target saw the same are taken out again, with every later look at that page. `replies` that begin in another way are a
+    key check that does not pass, and are given as they stand."""
 
     def go(body: str, replies: tuple[bytes, ...] = (MISS, HIT, MISS, MISS), page: bytes = MISS) -> tuple[int, bytes, bytes, Upstream]:
-        assert replies[:3] == (MISS, HIT, MISS)
-        server = upstream(*KEPT, *KEYED, page, *replies[3:])
+        server = upstream(*KEPT, *((*KEYED, page, *replies[3:]) if replies[:3] == (MISS, HIT, MISS) else replies))
         monkeypatch.setattr(cache, "BINARY", str(stand_in(tmp_path, body)))
         code = cache.main(flags(address="127.0.0.1", port=str(server.port), rate="10000"))
         out, err = capfdbinary.readouterr()
@@ -748,21 +749,24 @@ def test_a_page_the_scan_did_not_leave_ends_no_call(run, after):
     assert code == 0 and "knight_run" not in json.loads(out)
 
 
-def test_a_broken_page_the_cache_stored_for_the_look_itself_is_found(run):
+def test_a_broken_page_the_cache_stored_for_the_look_itself_is_found(run, tmp_path):
     """A miss is the moment a cache stores. Failed before: the look took a broken page called a miss for the site's own, ended clean, and the
     next visitor got that very copy."""
     broken = b"400 Bad Request"
     code, out, _err, _ = run("fetch(); report()", replies=(MISS, HIT, MISS, MISS, reply(b"X-Cache: MISS", status=broken), reply(b"X-Cache: HIT", status=broken)))
     assert code == 0 and json.loads(out)["knight_run"]["refused"] == "page_left"
+    shutil.rmtree(tmp_path / "out")
     code, out, _err, _ = run("fetch(); report()", replies=(MISS, HIT, MISS, MISS, reply(b"X-Cache: MISS", status=broken)))
     assert code == 0 and json.loads(out)["knight_run"]["refused"] == "not_looked"
 
 
 @pytest.mark.parametrize("before", [b"", reply(b"X-Cache: MISS", extra=b"Content-Encoding: br\r\n", body=b"\x0b\x02")], ids=["no answer", "brotli"])
-def test_a_page_nobody_can_read_before_the_scan_ends_the_call_before_wcvs_starts(run, before):
+def test_a_page_nobody_can_read_before_the_scan_ends_the_call_before_wcvs_starts(run, tmp_path, before):
     """Failed before: the scan ran whole, and only its last look said that it could not be judged."""
-    code, out, _err, server = run("fetch(); report()", replies=(MISS, HIT, MISS, before, MISS))
-    assert code == 0 and json.loads(out)["knight_run"]["refused"] == "not_looked" and server.seen[-1].startswith(b"GET / HTTP/1.1")
+    code, out, _err, server = run("fetch(); report()", replies=(MISS, HIT, MISS), page=before)
+    assert code == 0 and json.loads(out) == {"knight_run": {"refused": "not_looked", "opened": 15}}
+    # Nothing of the scanner's: it never started, and the key check's requests are all that is left of what the target saw.
+    assert not (tmp_path / "seen.json").exists() and len(server.seen) == 3
 
 
 @pytest.mark.parametrize("after", [
@@ -1133,7 +1137,7 @@ def test_a_found_page_stands_beside_the_scanners_own_results(run, cache, monkeyp
 
 def test_a_target_that_refuses_only_the_scanner_is_still_said_to_refuse_every_request(run):
     refused = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
-    code, out, _err, _ = run(f"fetch(); report(site={{'results': [{CLEAN_COOKIES}]}})", replies=(MISS, HIT, MISS, refused))
+    code, out, _err, _ = run(f"fetch(); report(site={{'results': [{CLEAN_COOKIES}]}})", replies=(MISS, HIT, MISS, refused, MISS))
     assert code == 0 and json.loads(out)["knight_proxy"]["target"] == {"refused": {"403": 1}, "blocked": True}
 
 
@@ -1175,8 +1179,8 @@ def test_what_is_no_http_answer_is_none(cache, parts, close):
 
 
 def test_a_page_over_the_cap_is_not_read_to_its_end(cache, monkeypatch):
-    monkeypatch.setattr(cache.deception, "MAX_PAGE", 10)
-    monkeypatch.setattr(cache, "MAX_ANSWER", 20)
+    monkeypatch.setattr(cache.visitor, "MAX_PAGE", 10)
+    monkeypatch.setattr(cache.visitor, "MAX_ANSWER", 20)
     assert whole(cache, HEAD + b"\r\n" + b"x" * 30, close=False)[1:] == (None, True)
     assert whole(cache, HEAD + b"\r\n" + b"x" * 15)[1:] == (None, True)
     assert whole(cache, HEAD + b"Transfer-Encoding: chunked\r\n\r\nb\r\n" + b"x" * 11 + b"\r\n0\r\n\r\n")[1:] == (None, True)
@@ -1492,7 +1496,7 @@ FORBIDDEN, GONE_AWAY, FAILED_ON_IT = (status_reply(s) for s in (b"403 Forbidden"
     ((FORBIDDEN, status_reply(b"404 Not Found"), FORBIDDEN), 0, {"refused": {"403": 2}, "blocked": False}),
 ], ids=["403-to-all", "a-gateways-among-them", "a-redirect-is-an-answer", "a-sign-in-everywhere", "refused-but-for-a-gateway", "a-404-is-an-answer"])
 def test_the_proxy_counts_what_the_target_refused_by_status(run, replies, failed, target):
-    code, out, err, server = run(f"fetch(); fetch(); fetch(); report(site={{'results': [{CLEAN_COOKIES}, {CLEAN_PARAMETERS}]}})", replies=(MISS, HIT, MISS, *replies))
+    code, out, err, server = run(f"fetch(); fetch(); fetch(); report(site={{'results': [{CLEAN_COOKIES}, {CLEAN_PARAMETERS}]}})", replies=(MISS, HIT, MISS, *replies, MISS))
     assert code == 0, err
     counts = json.loads(out)["knight_proxy"]
     assert counts["forwarded"] == 3 and counts["upstream_failed"] == failed and counts["target"] == target
@@ -1509,7 +1513,7 @@ def test_a_run_a_gateway_alone_answered_prints_no_report(run):
 
 def test_a_site_that_fails_on_a_poisoned_request_refused_nothing(run):
     # New: it holds the exception the proxy makes for what a technique looks for.
-    code, out, _err, _ = run(f"fetch(); report(site={{'results': [{CLEAN_COOKIES}]}})", replies=(MISS, HIT, MISS, FAILED_ON_IT))
+    code, out, _err, _ = run(f"fetch(); report(site={{'results': [{CLEAN_COOKIES}]}})", replies=(MISS, HIT, MISS, FAILED_ON_IT, MISS))
     assert code == 0 and json.loads(out)["knight_proxy"] == {"forwarded": 1, "upstream_failed": 0, "refused": {reason: 0 for reason in parse.WCVS_REFUSALS}}
 
 
