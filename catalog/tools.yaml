@@ -943,14 +943,20 @@ catalog:
     ffuf:
       lanes: [web]
       class: exploit
-      status: proposed
+      status: current
       origin: third_party
+      wrapper: ffuf/
       license: MIT
       upstream: https://github.com/ffuf/ffuf
       profiles:
         dir: exploit
-      last_reviewed: 2026-11-17
-      notes: content discovery by guessing paths on one origin; the gate refuses it because its status is proposed, and no profile, image or pin exists yet. The dir profile is classed exploit, so every call needs a signed approval. Parser ffuf_json_v1 reads the file ffuf writes with -of json
+        params: exploit
+      profile_never_auto:
+        dir: [data_change]
+        params: [data_change]
+      single_port: [dir, params]
+      last_reviewed: 2026-12-27
+      notes: ffuf guesses the names of folders and files (dir) or of one page's query parameters (params) on one address and one port, inside Knight's own image and through its wrapper (containers/ffuf/guess.py). It runs on knight-net alone, under its own signed approval. The wrapper works out the most requests a call can send and refuses one above the call's max_requests, asks for three names no server has before ffuf runs, and ends the call as not calibrated when the answers share nothing. ffuf speaks only to the wrapper's proxy, which sends each GET or HEAD to the approved address under the target's name at the scope's rate and checks an https certificate against the image's bundle. No header, cookie, body, file, command or second proxy is ever passed. A guessed page can delete or change something when it is asked for, so both profiles are exploit class and carry data_change, and every call needs a signed approval of its own. Parser ffuf_guess_v1 reads the wrapper's document; ffuf_json_v1 reads the file ffuf writes with -of json, which no profile hands on
     confirm:
       lanes: [web]
       class: exploit

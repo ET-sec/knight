@@ -1397,7 +1397,10 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     # type as the swap's object. What it rests on is held at the end of this test.
     guess = "profiles/web/param-finder.guess.yaml"
     guess_inputs = {f"{guess}:page": "object_path"}
-    named = {**send_body, **race_body, **seeds, **definition, **swap_inputs, **steps, **seed_inputs, **upgrade_inputs, **walk_inputs, **collected, **recorded, **pages, **listed, **guess_inputs}
+    # The eleventh: the folder ffuf guesses names below and the page whose parameters it guesses, each a path on the
+    # call's own origin, of the same type as the swap's object. What they rest on is held at the end of this test.
+    guessed = {"profiles/web/ffuf.dir.yaml:base": "object_path", "profiles/web/ffuf.params.yaml:page": "object_path"}
+    named = {**send_body, **race_body, **seeds, **definition, **swap_inputs, **steps, **seed_inputs, **upgrade_inputs, **walk_inputs, **collected, **recorded, **pages, **listed, **guess_inputs, **guessed}
     free_text, replay_finding = {}, {}
     for f in sorted((ROOT / "profiles").glob("*/*.yaml")):
         data = yaml.safe_load(f.read_text(encoding="utf-8"))
@@ -1598,6 +1601,26 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     assert asked["inputs"]["page"] == {"type": "object_path"} and set(asked["inputs"]) == {"scheme", "port", "page"}
     for argv in asked["argv_by_profile"].values():
         assert [argv[i - 1] for i, a in enumerate(argv) if a == "{inputs.page}"] == ["--page"], argv
+    # The guessed paths' exception stands on five things, each held here. One: both profiles are exploit class with the
+    # never-auto effect data_change in the catalog's row, so the gate signs every call by itself, the path inside the
+    # argument hash that signature binds.
+    ffuf_row = tools.parse_catalog((ROOT / "catalog" / "tools.yaml").read_bytes())["ffuf"]
+    for name, word in (("dir", "base"), ("params", "page")):
+        guess = yaml.safe_load((ROOT / f"profiles/web/ffuf.{name}.yaml").read_text(encoding="utf-8"))
+        assert guess["class"] == "exploit" and ffuf_row["profiles"][name] == "exploit"
+        assert "data_change" in [*(ffuf_row.get("never_auto") or []), *((ffuf_row.get("profile_never_auto") or {}).get(name) or [])], ffuf_row
+        # Two: the path is an object_path, the closed pattern above, so it names no scheme, host or port, and
+        # containers/ffuf/guess.py holds it to the same pattern again (tests/test_ffuf.py).
+        assert guess["inputs"][word] in ({"type": "object_path"}, {"type": "object_path", "default": "/"}), guess["inputs"][word]
+        # Three: the call names the method, GET or HEAD, and no header, cookie or body.
+        assert guess["inputs"]["method"] == {"type": "enum", "values": ["GET", "HEAD"], "default": "GET"}
+        # Four: it reaches the command line once, as the value of its own flag, which the wrapper sends to the address
+        # the gate approved alone.
+        for argv in guess["argv_by_profile"].values():
+            assert [argv[i - 1] for i, a in enumerate(argv) if word in str(a) and a.startswith("{")] == [f"--{word}"], argv
+    # Five: each call runs on knight-net alone. The gate's own test asks it of both profiles; it must stay there.
+    held_alone = "test_a_guessing_call_is_refused_off_knight_net_and_without_its_one_port if {\n\tevery p in profiles {"
+    assert held_alone in (ROOT / "policy/gate_ffuf_test.rego").read_text(encoding="utf-8")
 
 
 # A canonical UUID, built from its groups so the secret scan does not read the made-up value as a key.
@@ -3608,6 +3631,11 @@ MODE_INPUT_EXCEPTIONS: dict[str, tuple[str, ...]] = {
                "nuclei/file-read shares the value 'http' with detect", "nuclei/file-read shares the value 'https' with detect",
                "nuclei/kev-verify has a default 'http'", "nuclei/kev-verify shares the value 'http' with detect",
                "nuclei/kev-verify shares the value 'https' with detect", "nuclei/services has a default 'tcp'"),
+    # ffuf's params profile has the dir profile's scheme input. It takes the page input dir refuses as unknown, and
+    # requires it, so no call is read as the other's. Both are exploit class, so neither is on the
+    # menu and each runs only on its own signed approval, and a done job carries its own profile (graph._entry_profile).
+    "ffuf": ("ffuf/params has a default 'http'", "ffuf/params shares the value 'http' with dir",
+             "ffuf/params shares the value 'https' with dir"),
 }
 
 

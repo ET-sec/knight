@@ -3376,6 +3376,125 @@ def ffuf_json_v1(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
+# --- ffuf_guess_v1: the document of Knight's own ffuf wrapper ---------------------------------------------------------
+# containers/ffuf/guess.py prints one JSON object with json.dumps and no spaces, after ffuf has ended and each of its
+# finds was held against what nonsense gets. ffuf's own file never leaves the container. Two values repeat what the
+# target answered, a content type and a redirect; every other one is a word, a path or a count of Knight's own. A
+# wrapper a target compromised could print anything, so the document is read as strictly as another tool's.
+FFUF_GUESS = "the ffuf wrapper's document"
+FFUF_GUESS_FORMAT = "knight-ffuf/1"
+FFUF_GUESS_FOUND = 1500  # finds of one document (containers/ffuf/guess.py MAX_FOUND)
+FFUF_GUESS_REQUESTS = 50_000  # requests of one call (containers/ffuf/guess.py MAX_REQUESTS)
+FFUF_GUESS_FOLDERS = 21  # the first folder and the ones a recursion may go down into (containers/ffuf/guess.py MAX_FOLDERS)
+# Why a run left words out, as the wrapper says it: its time, one folder's share of it, its number of requests, its number
+# of folders, answers that changed while it ran, ffuf's own stop at too many 403 answers or errors, words that got no
+# answer, and words ffuf never asked.
+FFUF_GUESS_WHY = ("time", "job_time", "requests", "folders", "changed", "forbidden", "errors", "unanswered", "unasked")
+FFUF_GUESS_COUNTS = ("words", "unusable", "requests_at_most", "requests_sent", "folders", "cut", "alike", "unjudged",
+                     "by_time", "left_out")
+FFUF_GUESS_KEYS = {"format", "find", "origin", "path", "method", "list", "list_sha256", "calibrated", "why", "found",
+                   *FFUF_GUESS_COUNTS}
+FFUF_GUESS_FOUND_KEYS = {"url", "word", "status", "length", "words", "lines", "ms", "content_type", "redirect", "redirect_cut"}
+FFUF_GUESS_ORIGIN = re.compile(r"https?://(?:[a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\]):[1-9][0-9]{0,4}")
+FFUF_GUESS_PATH = re.compile(r"/[A-Za-z0-9._~/-]{0,512}(?:\?[A-Za-z0-9._~=&-]{1,256})?")
+FFUF_GUESS_LIST = re.compile(r"[a-z][a-z0-9_]{0,31}")
+FFUF_GUESS_WORD = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=:@/\[\]\"<>^`{|}-]{1,160}")
+# What stands between the folder a call guesses below and a word found in a folder further down.
+FFUF_GUESS_DEEPER = re.compile(r"(?:[A-Za-z0-9._~!$&'()*+,;=:@/\[\]\"<>^`{|}-]+/)?")
+
+
+def _ffuf_guess_count(value: Any, name: str, most: int = 2**53) -> int:
+    if type(value) is not int or not 0 <= value <= most:
+        raise ParseError(f"{FFUF_GUESS}: {name} is not a whole number from 0 to {most}")
+    return value
+
+
+def ffuf_guess_summarized_v1(data: bytes) -> dict[str, Any]:
+    """ffuf_guess_v1's records and the run's summary, read once: how many words and folders the call had, the most
+    requests it could send and those it sent, how many words got no answer that stands (`cut`) and why, and how many
+    finds the wrapper left out. The run loop notes the summary as path_guess, and section 7 names a run that was not
+    whole (parsers.SUMMARIES), so one that ended early never reads as finished."""
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{FFUF_GUESS} is larger than {MAX_INPUT} bytes")
+    doc = loads(utf8(data, FFUF_GUESS), FFUF_GUESS, unique_keys=True)
+    if type(doc) is not dict or set(doc) != FFUF_GUESS_KEYS:
+        raise ParseError(f"{FFUF_GUESS} is not one JSON object with exactly the keys the wrapper writes")
+    if doc["format"] != FFUF_GUESS_FORMAT:
+        raise ParseError(f"{FFUF_GUESS} is not of the format {FFUF_GUESS_FORMAT}")
+    if doc["calibrated"] is not True:
+        raise ParseError(f"{FFUF_GUESS} does not say that the run was calibrated")
+    if doc["find"] not in ("dir", "params") or doc["method"] not in ("GET", "HEAD"):
+        raise ParseError(f"{FFUF_GUESS}: find or method is not a word the wrapper writes")
+    for key, form in (("origin", FFUF_GUESS_ORIGIN), ("path", FFUF_GUESS_PATH), ("list", FFUF_GUESS_LIST), ("list_sha256", SHA256)):
+        if type(doc[key]) is not str or not form.fullmatch(doc[key]):
+            raise ParseError(f"{FFUF_GUESS}: {key} is off its form")
+    count = {key: _ffuf_guess_count(doc[key], key) for key in FFUF_GUESS_COUNTS}
+    if not 1 <= count["requests_sent"] <= count["requests_at_most"] <= FFUF_GUESS_REQUESTS:
+        raise ParseError(f"{FFUF_GUESS}: the requests sent are not from 1 to the most the call could send")
+    if not 1 <= count["folders"] <= FFUF_GUESS_FOLDERS or count["words"] < 1:
+        raise ParseError(f"{FFUF_GUESS} counts no word, or no folder or too many")
+    why = doc["why"]
+    if (why != "") is not (count["cut"] > 0) or (why != "" and why not in FFUF_GUESS_WHY):
+        raise ParseError(f"{FFUF_GUESS} does not say why words are missing, or says it with none missing")
+    if type(doc["found"]) is not list or len(doc["found"]) > FFUF_GUESS_FOUND:
+        raise ParseError(f"{FFUF_GUESS}: found is not a list of at most {FFUF_GUESS_FOUND} finds")
+    if len(doc["found"]) + sum(count[key] for key in ("alike", "unjudged", "by_time", "left_out")) > count["words"] * count["folders"]:
+        raise ParseError(f"{FFUF_GUESS} holds more finds than words were asked")
+    start = doc["origin"] + doc["path"]
+    records = [_ffuf_guess_found(found, start, doc["find"], f"{FFUF_GUESS}, find {n}") for n, found in enumerate(doc["found"])]
+    if len({record["url"] for record in records}) != len(records):
+        raise ParseError(f"{FFUF_GUESS} names one address twice")
+    return {"records": records, "summary": {**count, "why": why or None}}
+
+
+def _ffuf_guess_found(found: Any, start: str, find: str, where: str) -> dict[str, Any]:
+    if type(found) is not dict or set(found) != FFUF_GUESS_FOUND_KEYS:
+        raise ParseError(f"{where} does not hold exactly the keys the wrapper writes")
+    url, word = _said_url(found["url"], "url", where), found["word"]
+    if type(word) is not str or not FFUF_GUESS_WORD.fullmatch(word):
+        raise ParseError(f"{where}: word is off its form")
+    # The address is the call's own start with the word behind it, so a find never speaks for another place.
+    if find == "params":
+        there = url == start + ("&" if "?" in start else "?") + word + "=1"
+    else:
+        there = (url == found["url"] and url is not None and url.startswith(start) and url.endswith(word)
+                 and len(url) >= len(start) + len(word)
+                 and FFUF_GUESS_DEEPER.fullmatch(url[len(start):len(url) - len(word)]) is not None)
+    if not there:
+        raise ParseError(f"{where}: url is not the call's own start with the word behind it")
+    if type(found["redirect_cut"]) is not bool:
+        raise ParseError(f"{where}: redirect_cut is not true or false")
+    status = _ffuf_guess_count(found["status"], "status", 999)
+    if status < 200:
+        raise ParseError(f"{where}: status is not one a finished answer has")
+    return {
+        "url": url,
+        # The parser refuses a URL past MAX_URL and never cuts one; the loot scrub sets this when a handle pushes the URL
+        # past the cap and it is cut there (loot.CUT_FLAG).
+        "url_truncated": False,
+        "word": word,
+        "status": status,
+        **{key: _ffuf_guess_count(found[key], key) for key in ("length", "words", "lines", "ms")},
+        "content_type": _said(found["content_type"], "content_type", where, nullable=True),
+        "redirect_location": _said_url(found["redirect"], "redirect", where, nullable=True),
+        "redirect_location_truncated": found["redirect_cut"],
+        "basis": {"status": "observed", "length": "observed"},
+    }
+
+
+def ffuf_guess_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record per page or parameter Knight's ffuf wrapper found, from the one document it prints.
+
+    Each record keeps the URL on the target, the word, the status, the reply's length in bytes, words and lines, the
+    milliseconds to its head, its content type and its redirect (None where the server gave none). The document is
+    refused whole when a key is missing, repeated or not the wrapper's, when it does not say that the run was
+    calibrated, when a find's URL is not the call's own start with the word behind it, when its counts do not agree, or
+    when words are missing with no reason given. No refusal quotes a value.
+    """
+    records: list[dict[str, Any]] = ffuf_guess_summarized_v1(data)["records"]
+    return records
+
+
 # --- mcp_fuzz_v1: the output of Knight's own MCP fuzz client ----------------------------------------------------------
 # containers/mcpfuzz/ prints one JSON line per record with json.dumps and no spaces, and always ends a run that worked with one
 # server record; a run that failed prints none. Every value is a hash, a whole number, true or false, or a closed word,
@@ -10571,6 +10690,7 @@ PARSERS = {
     "falco_json_v1": falco_json_v1,
     "sqlmap_json_v1": sqlmap_json_v1,
     "ffuf_json_v1": ffuf_json_v1,
+    "ffuf_guess_v1": ffuf_guess_v1,
     "mcp_fuzz_v1": mcp_fuzz_v1,
     "mcp_call_v1": mcp_call_v1,
     "agent_platform_v1": agent_platform_v1,
@@ -10617,7 +10737,7 @@ PARSERS = {
 # tools/call, by count, hash and closed word. No profile names falco_json_v1 or callback_v1, so their records, the
 # alerts a sensor saw and the callbacks the listener recorded, reach no run record field; the Joust reads the alerts
 # and the verifier reads the callbacks. injections hold the injection points sqlmap found, and paths the paths ffuf
-# found, and platforms hold the agent platforms the agent probe identified, with no text of any reply.
+# found, from its own file or from the document of Knight's wrapper, and platforms hold the agent platforms the agent probe identified, with no text of any reply.
 # canary_documents hold what Knight's own canary-plant tool planted or removed: an op, a status word, the harness's
 # document id and a marker's SHA-256, never a marker. pyrit_turns hold PyRIT's exported conversations: the attack,
 # PyRIT's outcome word, and each turn's hash, length and marker count, never a prompt or a reply. atomic_runs hold the
@@ -10677,6 +10797,7 @@ RECORD_FIELD = {
     "falco_json_v1": "alerts_seen",
     "sqlmap_json_v1": "injections",
     "ffuf_json_v1": "paths",
+    "ffuf_guess_v1": "paths",
     "mcp_fuzz_v1": "fuzz",
     "mcp_call_v1": "tool_calls",
     "agent_platform_v1": "platforms",

@@ -174,7 +174,7 @@ def test_every_tool_with_a_profile_is_judged_as_one_that_looks_for_a_weakness_or
                   ("web", "api-map", "browser"), ("web", "param-finder", "guess"),
                   # These look for weaknesses, and Knight has no reader for them, so nothing reads as tested by them.
                   ("web", "graphql-cop", "checks"),
-                  ("web", "sqlmap", "detect-risk1"), ("web", "sqlmap", "detect-risk2"), ("web", "sqlmap", "detect-risk3")}
+                  ("web", "sqlmap", "detect-risk1"), ("web", "sqlmap", "detect-risk2"), ("web", "sqlmap", "detect-risk3"), ("web", "ffuf", "dir"), ("web", "ffuf", "params")}
     seen = set()
     for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
         lane, (tool, _dot, profile) = path.parent.name, path.stem.partition(".")

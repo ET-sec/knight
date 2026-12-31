@@ -33,7 +33,7 @@ TARBALL = "nmap-7.993.tar.bz2"
 # The tools the consent screen lists and the install takes, in catalog order, with each one's build folder.
 FOLDERS = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "playwright": "browser", "stealth": "stealth", "scrapling": "crawler", "jwt_tool": "jwt_tool", "garak": "garak",
            "pyrit": "pyrit", "mcp-scan": "agent-scan", "nuclei": "nuclei", "graphql-cop": "graphql-cop", "subfinder": "subfinder", "rea": "rea", "ghidra": "ghidra", "re-identify": "re-identify",
-           "tshark": "tshark", "zeek": "zeek", "smugglex": "smugglex", "web-cache-vulnerability-scanner": "wcvs", "kubescape": "kubescape",
+           "tshark": "tshark", "zeek": "zeek", "smugglex": "smugglex", "web-cache-vulnerability-scanner": "wcvs", "kubescape": "kubescape", "ffuf": "ffuf",
            "sqlmap": "sqlmap",
            # Knight's own recording relay, after the catalog's tools (17B's W1a, supply.IN_HOUSE).
            "proxy": "proxy"}
@@ -148,8 +148,8 @@ def consent(repo: Path) -> dict:
                           root=repo)
 
 
-# The tools the screen lists and every install here refuses: the copied catalog calls invoke-atomic proposed (repo), and supply.PROPOSED_AGREED holds
-# no yes to it. ghidra, re-identify and rea are current (the maintainer's decision of 2026-12-31), so the install takes
+# The tools the screen lists and every install here refuses: the copied catalog calls invoke-atomic proposed (repo), and
+# supply.PROPOSED_AGREED holds no yes to it. ghidra, re-identify and rea are current (the maintainer's decision of 2026-12-31), so the install takes
 # them. The helpers below hold the refused tool to its sentence and hand the tests the rest.
 REFUSED = {"invoke-atomic": "invoke-atomic is proposed in the catalog and Knight's maintainer has not agreed yet to install it, so this install refuses invoke-atomic and fetches nothing for it"}
 # What the install says of a proposed tool with a whole line in PROPOSED_AGREED that nobody asked for by name. No shipped tool
@@ -1082,7 +1082,7 @@ def test_a_yes_holds_what_the_screen_said_and_not_the_lock_alone(repo, store, mo
         supply.install(given, repo, docker=daemons.lanes())
     assert store.built() == [] and supply.manifest() == {} and install_entries() == []
     # A yes to the screen as it stands now installs.
-    assert {r["status"] for r in supply.install(consent(repo), repo, docker=daemons.lanes()) if r["tool"] not in REFUSED or (moved == "status" and r["tool"] == "invoke-atomic")} == {"installed"}
+    assert {r["status"] for r in supply.install(consent(repo), repo, docker=daemons.lanes()) if r["tool"] not in REFUSED or (moved, r["tool"]) == ("status", "invoke-atomic")} == {"installed"}
 
 
 def test_the_install_says_as_each_tool_it_takes_begins_and_ends(repo, store):

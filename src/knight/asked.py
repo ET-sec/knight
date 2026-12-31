@@ -74,6 +74,8 @@ TESTS_NOTHING: Table = frozenset({
 FAILS_WHEN_DEAD = frozenset({
     ("scout", "agent-probe", "fingerprint"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline"), ("web", "zap", "api"),
     ("web", "playwright", "browse"), ("web", "api-map", "static"), ("web", "web-cache-vulnerability-scanner", "scan"),
+    # ffuf's wrapper ends the call when one of the three names it asks first gets no answer, or a gateway's.
+    ("web", "ffuf", "dir"), ("web", "ffuf", "params"),
 })
 
 # The same, for a record that holds a count it can read: ZAP's active wrapper fails a dead target by the counters its pair

@@ -825,7 +825,8 @@ def test_every_catalog_profile_with_data_change_has_a_kind_or_is_refused_and_the
                                ("web-cache-vulnerability-scanner", "scan"): "scan", ("param-finder", "guess"): "scan", ("mcp-call", "call"): "call",
                                **{("sqlmap", f"detect-risk{n}"): "scan" for n in (1, 2, 3)},
                                ("mcp-call", "call_token"): "call", ("canary-plant", "plant"): "canary", ("canary-plant", "remove"): "canary",
-                               ("signin", "seed"): "seed", ("invoke-atomic", "run"): "emulate", ("playwright", "workflow"): "workflow", ("playwright", "variant"): "workflow"}
+                               ("signin", "seed"): "seed", ("invoke-atomic", "run"): "emulate", ("playwright", "workflow"): "workflow", ("playwright", "variant"): "workflow",
+                               ("ffuf", "dir"): "scan", ("ffuf", "params"): "scan"}
     assert sorted(set(changelog.KINDS.values())) == ["call", "canary", "emulate", "replay", "scan", "seed", "workflow"]
     refused = []
     for tool in tools.catalog():

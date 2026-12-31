@@ -318,8 +318,8 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     # ai/garak/harmful-content, web/zap/api (with no hash until a call names its definition),
     # web/smugglex/scan and web/web-cache-vulnerability-scanner/scan, emulate/invoke-atomic/run (which signs in as a test account, so only a
     # signed approval for that call runs it), infra/nuclei/default-logins and infra/nuclei/file-read (with no hash until a call names its port),
-    # web/param-finder/guess (the same part, with no hash until a call names its page) and web/confirm/bearer (refused
-    # by the gate while its tool is proposed) as the exploit class profiles
+    # web/param-finder/guess (the same part, with no hash until a call names its page), web/ffuf/dir, web/ffuf/params and
+    # web/confirm/bearer (refused by the gate while its tool is proposed) as the exploit class profiles
     # with a file, and docs/scope.md and
     # docs/architecture.md name capture/tshark as the one of the capture class. web/zap/active and nuclei's two are signed-only, so docs/scope.md's standing-entry example names
     # garak's harmful-content, with a placeholder for the hash knight run --dry-run prints, and no standing entry there names either; docs/architecture.md's names
@@ -333,7 +333,8 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
         "emulate/invoke-atomic/run", "infra/nuclei/default-logins", "infra/nuclei/file-read", "infra/nuclei/kev-verify", "identity/jwt_tool/live", "capture/tshark",
         "identity/oidcflow/flow",
         "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
-        "web/param-finder/guess"}
+        "web/param-finder/guess",
+        "web/ffuf/dir", "web/ffuf/params"}
     scope_md = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")
     assert "<the hash knight run --dry-run prints for a garak harmful-content call that names its module and port>" in scope_md
     example = scope_md.split("\nstanding_approvals:\n", 1)[1].split("```", 1)[0]
@@ -354,7 +355,7 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
               "web-cache-vulnerability-scanner": "the Web Cache Vulnerability Scanner's", "signin": "the sign-in tool's",
               "invoke-atomic": "invoke-atomic's", "nuclei": "nuclei's", "jwt_tool": "jwt_tool's", "oidcflow": "the sign-in walk's",
                   "stealth": "the disguised crawl's", "playwright": "Playwright's",
-                  "param-finder": "the parameter finder's", "sqlmap": "sqlmap's"}
+                  "param-finder": "the parameter finder's", "sqlmap": "sqlmap's", "ffuf": "ffuf's"}
     for name in exploit:
         lane_tool_profile = name.split("/")
         assert owners[lane_tool_profile[1]] in readme and f"`{lane_tool_profile[2]}`" in readme, name
@@ -671,9 +672,9 @@ PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
 LAB_5_IMAGES = ("browser", "browser-signin", "stealth")
 # The ones knight tools install builds, probed by tests/live/test_image_look_live.py in the one job that installs every
 # tool, so that lab-2 builds the images its own tests start and not these for a look inside.
-INSTALLED_IMAGES = ("agent-scan", "crawler", "garak", "graphql-cop", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "sqlmap", "wcvs")
+INSTALLED_IMAGES = ("agent-scan", "crawler", "ffuf", "garak", "graphql-cop", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "sqlmap", "wcvs")
 # The images whose cleanup compiles the standard library first (the lab's eleven do not).
-COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "caldera-import", "canary", "confirm", "crawler", "directory-paths", "egress", "garak", "github-org", "jwt_tool", "kubescape", "graphql-cop", "mcp-call", "mcpfuzz", "nuclei", "oast", "oidcflow", "osint", "param-finder",
+COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "caldera-import", "canary", "confirm", "crawler", "directory-paths", "egress", "ffuf", "garak", "github-org", "jwt_tool", "kubescape", "graphql-cop", "mcp-call", "mcpfuzz", "nuclei", "oast", "oidcflow", "osint", "param-finder",
             "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "sqlmap", "wcvs"}
 
 
@@ -703,7 +704,8 @@ def probed(tag: str) -> dict:
 
 def python_image(name: str) -> str:
     """The tag of one of the Python images other than the browsers' (LAB_5_IMAGES), built as it is built for real: the
-    crawler, garak, jwt_tool, PyRIT and Snyk Agent Scan as the debut install's images and kubescape, nuclei, re-identify, smugglex and wcvs as installed third-party
+    crawler, garak, jwt_tool, PyRIT and Snyk Agent Scan as the debut install's images and kubescape, nuclei, re-identify, smugglex, wcvs and ffuf as installed
+    third-party
     ones (images.ensure), Knight's own by images.ready, and the lab's by the lab's compose file, as the lab job builds
     them (Q-B), under compose's own tags. The recording relay's image (proxy) is the install's too, as
     run.relay_image readies it (17B; kept-in-step.md's new image row)."""
@@ -776,7 +778,7 @@ def test_every_python_image_has_one_way_to_be_built_for_its_probe(monkeypatch):
     for name in probed_here:
         tag = python_image(name)
         assert tag and (name.startswith("lab/") or ways[name] in ("ensure", "ready")), name
-    assert {name for name, way in ways.items() if way == "ensure"} == {"agent-scan", "crawler", "garak", "graphql-cop", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "sqlmap", "wcvs"}
+    assert {name for name, way in ways.items() if way == "ensure"} == {"agent-scan", "crawler", "ffuf", "garak", "graphql-cop", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "sqlmap", "wcvs"}
     assert {name for name, way in ways.items() if way == "ready"} == {"agent-probe", "api-map", "broker", "caldera-import", "canary", "confirm", "directory-paths", "egress", "github-org", "mcp-call",
                                                                        "mcpfuzz", "oast", "oidcflow", "osint", "param-finder", "replay", "signin"}
     assert plain == ["botcheck"] and len(ways) + len(built) + len(plain) == len(probed_here) and set(built) == services and len(built) == len(services)

@@ -18,7 +18,7 @@ import make_seccomp  # noqa: E402
 import pins  # noqa: E402
 
 CONTAINERS = ["agent-probe", "agent-scan", "api-map", "browser", "browser-signin", "caldera-import", "canary", "confirm", "crawler", "directory-paths",
-              "garak", "ghidra", "github-org", "invoke-atomic", "jwt_tool", "kubescape", "mcp-call", "mcpfuzz", "metasploit", "naabu", "nmap", "nuclei", "oast",
+              "ffuf", "garak", "ghidra", "github-org", "invoke-atomic", "jwt_tool", "kubescape", "mcp-call", "mcpfuzz", "metasploit", "naabu", "nmap", "nuclei", "oast",
               "oidcflow", "osint", "param-finder", "pyrit", "re-identify", "rea", "replay", "signin", "smugglex", "stealth", "tshark", "subfinder", "wcvs", "zap", "zap-active", "zeek"]
 SANDBOX = ["broker", "egress", "guard", "holder", "proxy", "seccomp", "vm", "wrapper"]
 

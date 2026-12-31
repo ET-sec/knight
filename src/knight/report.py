@@ -213,6 +213,8 @@ whose record says it stopped before its last step, does not say, or ended
 with requests still open (`_browse_cut`),
 and for each smugglex or cache scanner call the clock stopped, whose pipe met trouble, whose scanner never ran or whose
 cache deception check left something open (`_scan_cut`),
+a "Not guessed whole" line for each done path guess whose record says words
+got no answer or finds were left out (`_guess_cut`),
 from `knight.report/11` on a "The site refused the crawl" line for each done
 crawl whose target refused its home page, or refused pages and opened none
 but the site's files for crawlers (`_refused_crawls`),
@@ -6896,6 +6898,7 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
         lines += _browse_cut(chain, calls)
     lines += _versions_unnamed(chain, calls)
     lines += _scan_cut(chain, calls)
+    lines += _guess_cut(chain, calls)
     if renderer not in NO_REFUSED:
         lines += _refused_crawls(chain, calls)
     lines += _cloud_reads(chain, calls)
@@ -7864,6 +7867,49 @@ def _scan_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
             groups.setdefault((str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")), word, said), []).append(c)
     return [_fact(chain.claim("call", _done(group), _call_hashes(group)), key[4], *_where(group[0][1]),
                   f", {_plural(len(group), 'call', 'calls')}: {key[5]}")
+            for key, group in groups.items()]
+
+
+# Why a path guess left words out (parse.FFUF_GUESS_WHY), as section 7 says it.
+GUESS_WHY = {
+    "time": "the run reached its time limit",
+    "job_time": "a folder reached its share of the time",
+    "requests": "the run reached the most requests it may send",
+    "folders": "the run reached the most folders it goes down into",
+    "changed": "the site began to answer names that do not exist in another way",
+    "forbidden": "the site refused nearly every request",
+    "errors": "too many requests failed",
+    "unanswered": "the site gave no answer to them",
+    "unasked": "the tool never asked for them",
+}
+
+
+def _guess_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
+    """Section 7's lines for each done path guess whose record says it was not whole (`path_guess`, the wrapper's own
+    count through the parser's summary), one per place and saying: words that got no answer that stands, with their
+    count and why; finds left out of the record, because no answer to compare them with was asked for or because
+    they were past the most a record holds; and lines of the word list that hold no name the tool may ask for. Every find the run kept stays."""
+    groups: dict[tuple[str, ...], list[Ran]] = {}
+    for c in calls:
+        d, note = c[1], c[2].get("path_guess")
+        if not isinstance(note, dict):
+            continue
+        place = (str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")))
+        cut = note.get("cut")
+        if cut != 0:
+            said = GUESS_WHY.get(str(note.get("why")), "the record does not say why")
+            many = _plural(cut, "word was", "words were") if type(cut) is int and cut > 0 else "a number of words the record does not give were"
+            groups.setdefault((*place, f"{many} not tested, since {said}, so a page only they would show is not in the report."), []).append(c)
+        lost = sum(n for n in (note.get("unjudged"), note.get("left_out")) if type(n) is int and n > 0)
+        if lost:
+            groups.setdefault((*place, f"{_plural(lost, 'name that got an answer is', 'names that got an answer are')} not in the record, "
+                               "since the run could not judge or hold them."), []).append(c)
+        unusable = note.get("unusable")
+        if type(unusable) is int and unusable > 0:
+            groups.setdefault((*place, f"{_plural(unusable, 'line of the word list was', 'lines of the word list were')} not used, since "
+                               f"{'it is' if unusable == 1 else 'they are'} not in the form of a name the tool may ask for."), []).append(c)
+    return [_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not guessed whole: ", *_where(group[0][1]),
+                  f", {_plural(len(group), 'call', 'calls')}: {key[4]}")
             for key, group in groups.items()]
 
 

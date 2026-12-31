@@ -92,6 +92,17 @@ def test_the_nuclei_module_and_its_screen_pass_and_go_elsewhere_still_fails(tmp_
     assert len(errors) == 1 and errors[0].startswith("nuclei/inner/go.mod: a Go module file outside"), errors
 
 
+def test_the_ffuf_module_file_passes_and_no_go_source_beside_it(tmp_path):
+    # containers/ffuf/ builds ffuf from source as containers/wcvs/ builds the cache scanner, so its go.mod and go.sum may
+    # be tracked, and Go source there still fails. Failed before the folder joined GO_MODULE_ONLY: its go.mod was refused.
+    mod = "module knight/ffuf\n\ngo 1.27.3\n\ntool example.com/ffuf\n\nrequire example.com/ffuf v2.3.0\n"
+    assert checked(tmp_path / "ok", base(**{"containers__ffuf__go.mod": mod, "containers__ffuf__go.sum": "example.com/ffuf v2.3.0 h1:AAAA=\n"})) == []
+    errors = checked(tmp_path / "source", base(**{"containers__ffuf__go.mod": mod, "containers__ffuf__main.go": "package main\n"}))
+    assert len(errors) == 1 and errors[0].startswith("containers/ffuf/main.go: a Go source file outside sandbox/wrapper/, containers/naabu/ and containers/nuclei/"), errors
+    errors = checked(tmp_path / "nested", base(**{"containers__ffuf__inner__go.mod": "module knight/ffuf/inner\n"}))
+    assert len(errors) == 1 and errors[0].startswith("containers/ffuf/inner/go.mod: a Go module file outside"), errors
+
+
 def test_a_wrapper_requirement_fails(tmp_path):
     one = GOOD_MOD + "\nrequire golang.org/x/sys v0.1.0\n"
     block = GOOD_MOD + "\nrequire (\n\tgolang.org/x/sys v0.1.0 // indirect\n)\n"

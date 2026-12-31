@@ -886,6 +886,25 @@ def test_an_advisor_proposal_for_canary_plant_or_pyrit_is_refused_and_neither_is
     assert offered == [("ai", "canary-plant", "plant", "exploit"), ("ai", "canary-plant", "remove", "exploit")]
 
 
+FFUF_JOB = {"lane": "web", "tool": "ffuf", "profile": "dir", "target": "target#1", "inputs": {"port": 3000}, "why": "guess the pages"}
+
+
+def test_the_menu_never_offers_ffuf_whose_guessed_page_can_delete_something(monkeypatch):
+    """ffuf is current, so its class alone keeps its two profiles off the menu: every exploit class profile stays off
+    (MENU_NEVER). A person asks for a guessing run and signs it; the model never proposes one."""
+    from knight import tools
+
+    assert tools.catalog()["ffuf"]["status"] == "current"
+    v = advisor.view(recorded(["a.lab.test"]))
+    assert not [m for m in (*advisor.menu(), *v["shown"]["menu"]) if m["tool"] == "ffuf"]
+    assert "ffuf" not in json.dumps(advisor.messages(v))
+    assert kinds(advisor.check(answer(FFUF_JOB), v)) == ["menu"]
+    assert kinds(advisor.check(answer(dict(FFUF_JOB, profile="params", inputs={"port": 3000, "page": "/item?id=1"})), v)) == ["menu"]
+    # The control: with the class rule gone the menu would offer both.
+    monkeypatch.setattr(advisor, "MENU_NEVER", frozenset())
+    assert [(m["lane"], m["profile"], m["class"]) for m in advisor.menu() if m["tool"] == "ffuf"] == [("web", "dir", "exploit"), ("web", "params", "exploit")]
+
+
 def test_every_not_on_menu_name_is_a_catalog_entry():
     from knight import tools
 

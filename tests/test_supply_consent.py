@@ -51,6 +51,7 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("smugglex", "smugglex", "MIT", "https://github.com/hahwul/smugglex"),
          ("web-cache-vulnerability-scanner", "wcvs", "Apache-2.0", "https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner"),
          ("sqlmap", "sqlmap", "GPL-2.0-or-later", "https://github.com/sqlmapproject/sqlmap"),
+         ("ffuf", "ffuf", "MIT", "https://github.com/ffuf/ffuf"),
          ("invoke-atomic", "invoke-atomic", "MIT", "https://github.com/redcanaryco/invoke-atomicredteam"),
          ("kubescape", "kubescape", "Apache-2.0", "https://github.com/kubescape/kubescape"),
          # Knight's own relay, after the catalog's tools (17B's W1a, D8 A): its source and licence are h11's.
