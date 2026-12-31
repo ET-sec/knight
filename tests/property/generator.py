@@ -208,7 +208,7 @@ TECHNIQUES = [
     "ai/exploit", "ai/scan", "capture/analyze", "capture/capture", "cicd/analyze", "cicd/recon", "cloud-audit/analyze", "cloud-audit/scan",
     "cluster-audit/scan",
     "emulate/analyze", "emulate/exploit", "identity/analyze", "identity/exploit", "infra/exploit", "infra/scan",
-    "mcp/exploit", "mcp/scan", "osint/recon", "re/analyze", "scout/recon", "scout/scan", "web/exploit", "web/recon",
+    "mcp/exploit", "mcp/scan", "osint/recon", "re/analyze", "scout/exploit", "scout/recon", "scout/scan", "web/exploit", "web/recon",
     "web/scan", "web/verify",
 ]
 # What the harness writes in letter mode when a signed phone callback record confirms the signer's authority for the

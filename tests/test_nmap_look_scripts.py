@@ -110,7 +110,7 @@ def test_every_tool_that_runs_the_nmap_program_is_held_to_nmaps_own_flag_rules()
 @pytest.mark.parametrize("words", [["-oX", "/tmp/x"], ["-oX/tmp/x"], ["-oN", "-"], ["-sVC"], ["-sC"], ["-sTI"], ["-A"], ["-iL", "/x"], ["--script-args-file", "/x"],
                                    ["--datadir", "/x"], ["--proxies", "x"], ["-b", "x"]], ids="_".join)
 def test_a_script_profile_that_writes_a_file_or_runs_more_is_refused(words):
-    for name in ("look", "chosen", "fragile"):
+    for name in ("look", "chosen", "fragile", "guest"):
         data = yaml.safe_load((ROOT / "profiles" / "scout" / f"nmap-scripts.{name}.yaml").read_text(encoding="utf-8"))
         profile.validate(data, "scout", "nmap-scripts")
         mode = next(iter(data["argv_by_profile"]))
@@ -130,12 +130,12 @@ def test_the_scripts_are_told_the_approved_name_and_who_asks():
     words = told("www.example.com", pages=500).split(",")
     assert words == ["http.host=www.example.com", "tls.servername=www.example.com", "dns-zone-transfer.domain=www.example.com",
                      "dns-nsec-enum.domains=www.example.com", "dns-nsec3-enum.domains=www.example.com", "httpspider.maxpagecount=500",
-                     "smb2-vuln-uptime.skip-os=true", "http.useragent=knight-nmap-scripts"]
+                     "smb2-vuln-uptime.skip-os=true", "http.useragent=knight-nmap-scripts", "smbnoguest=true"]
 
 
 @pytest.mark.parametrize("address", ["192.0.2.10", "2001:db8::10"])
 def test_a_target_named_by_address_gives_no_site_name(address):
-    assert told(address) == "httpspider.maxpagecount=20,smb2-vuln-uptime.skip-os=true,http.useragent=knight-nmap-scripts"
+    assert told(address) == "httpspider.maxpagecount=20,smb2-vuln-uptime.skip-os=true,http.useragent=knight-nmap-scripts,smbnoguest=true"
 
 
 @pytest.mark.parametrize("target", ["a,newtargets", "a b", "a={x}", 'a"b', "a\nb", "", "a'b", "-a", "a..b", None, 7])
@@ -148,6 +148,25 @@ def test_a_target_that_could_end_its_argument_is_refused(target):
 def test_no_word_the_scripts_are_told_lets_one_write_sign_in_or_add_a_target():
     words = {w.partition("=")[0] for w in told("www.example.com").split(",")}
     assert not {w for w in words if re.search(r"newtargets|user|pass|method|save|filename|out$|test-all|intensive|lookup|check-latest|nameserver", w.replace("useragent", ""))}
+
+
+@pytest.mark.parametrize("target", ["www.example.com", "192.0.2.10"])
+def test_the_guest_profile_alone_tries_the_windows_guest_account(target):
+    # Failed before: the three ms-sql scripts, on a call that also names an open port 139 or 445, had nmap sign in as guest with an empty
+    # password in the look and chosen profiles, which no signature covers.
+    for name in ("look", "chosen", "fragile"):
+        assert "smbnoguest=true" in run.script_slots(prof(name), {"pages": 20, "at_once": 1}, target, 50)["nmap.script_args"].split(",")
+    words = run.script_slots(prof("guest"), {"at_once": 1}, target, 50)["nmap.script_args"].split(",")
+    assert not [w for w in words if w.startswith(("smbnoguest", "httpspider"))] and words[-1] == "http.useragent=knight-nmap-scripts"
+
+
+def test_the_guest_profile_runs_the_three_scripts_that_look_for_a_database_through_file_sharing_and_no_other():
+    argv = prof("guest").argv({"mode": "guest", "ports": [445, 1433]}, SLOTS)
+    assert named(argv) == ["ms-sql-dac", "ms-sql-info", "ms-sql-ntlm-info"] and argv[argv.index("-p") + 1] == "445,1433"
+    # Each stays in the profiles that only look as well, so nothing nmap does left the tool: the try moved under a signature.
+    assert set(named(argv)) <= set(prof("chosen").data["inputs"]["scripts"]["values"]) and set(named(argv)) <= set(every()[("look", "databases")])
+    with pytest.raises(profile.ProfileError, match="unknown input"):
+        prof("guest").argv({"mode": "guest", "ports": [445], "minutes": 5}, SLOTS)
 
 
 def test_a_profile_that_asks_for_no_script_argument_gets_none():
@@ -199,6 +218,36 @@ def test_the_page_names_every_look_script_its_maker_marks_as_more_than_a_look():
     assert len(named) == 29 and named <= on
 
 
+# Read in the sources of nmap 7.993, each script and the library it calls: the look scripts that may send to a port the call does not name, and
+# those that open a session with no account. Read them again when nmap moves.
+OTHER_PORTS = {
+    "nbstat", "smb-protocols", "smb-security-mode", "smb2-capabilities", "smb2-security-mode", "smb2-time", "smb2-vuln-uptime",
+    "nfs-ls", "nfs-showmount", "nfs-statfs", "ms-sql-dac", "ms-sql-info", "ms-sql-ntlm-info", "dns-nsec3-enum", "versant-info", "p2p-conficker",
+    "http-cross-domain-policy", "http-mobileversion-checker", "http-security-headers", "http-useragent-tester",
+}
+NO_ACCOUNT = {
+    "iscsi-info", "ldap-rootdse", "rpcap-info", "daap-get-library", "irc-info", "irc-botnet-channels", "nfs-ls", "nfs-statfs",
+    "ms-sql-dac", "ms-sql-info", "ms-sql-ntlm-info",
+}
+
+
+@pytest.mark.parametrize("title, scripts", [("**Where they send.**", OTHER_PORTS), ("**With no account.**", NO_ACCOUNT)], ids=["other-ports", "no-account"])
+def test_the_page_names_every_script_that_goes_to_another_port_or_opens_a_session(title, scripts):
+    # Failed before: the page and the profile said that the scripts run on the ports a call names and that none signs in, and no more.
+    page = (ROOT / "docs" / "tools" / "scout.md").read_text(encoding="utf-8")
+    part = page.split(title, 1)[1].split("\n\n**", 1)[0]
+    assert set(re.findall(r"`([a-z0-9]+(?:-[a-z0-9]+)+|nbstat)`", part)) == scripts
+    assert scripts <= set(prof("chosen").data["inputs"]["scripts"]["values"])
+
+
+@pytest.mark.parametrize("name", ["look", "chosen"])
+def test_the_profile_and_the_safety_page_say_that_a_script_may_go_to_another_port(name):
+    said = (ROOT / "profiles" / "scout" / f"nmap-scripts.{name}.yaml").read_text(encoding="utf-8")
+    assert "another port of the same address" in " ".join(said.replace("\n#", " ").split())
+    (row,) = [line for line in (ROOT / "docs" / "SAFETY.md").read_text(encoding="utf-8").splitlines() if line.startswith(f"| `nmap-scripts.{name}` |")]
+    assert "another port of the same address" in row and "with no account" in row
+
+
 def test_the_estimate_counts_a_look_calls_ports():
     p, inputs = prof("look"), {"ports": [80, 443], "minutes": 90}
     job = estimate._job({"rank": 1, "key": "k", "target": "t", "inputs": inputs}, p, p.values(inputs), 50)
@@ -210,7 +259,8 @@ def test_the_estimate_counts_a_look_calls_ports():
 
 def test_the_catalog_calls_them_scans_and_holds_the_fragile_ones_to_staging():
     entry = CATALOG["nmap-scripts"]
-    assert entry["profiles"] == {"look": "scan", "chosen": "scan", "fragile": "scan"} and entry["lanes"] == ["scout"] and entry["status"] == "current"
+    assert entry["profiles"] == {"look": "scan", "chosen": "scan", "fragile": "scan", "guest": "exploit"} and entry["profile_never_auto"] == {"guest": ["credential_use"]}
+    assert entry["lanes"] == ["scout"] and entry["status"] == "current"
     assert entry["staging_only"]["profiles"] == ["fragile"] and entry["image_of"] == "nmap" and "wrapper" not in entry
     assert "profiles" not in CATALOG["nmap"], "the frozen rule sets propose nmap with no profile"
 

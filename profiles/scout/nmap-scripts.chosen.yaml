@@ -3,7 +3,9 @@
 #
 # A call names 1 or more of them, in the order below, and nothing outside the list.
 #
-# The scripts run in the image containers/nmap/ builds for the service scan, on the ports the call names. nmap names
+# The scripts run in the image containers/nmap/ builds for the service scan, on the ports the call names. Some
+# go on to another port of the same address, over UDP too, which the target's own answer may name, and some open a session
+# with no account; docs/tools/scout.md names each. The guard opens the one approved address, on every port. nmap names
 # each service first (-sV), since a script picks its ports by the service it finds there. The harness fills
 # {nmap.script_args} from the approved target (src/knight/run.py script_slots): the site's name, so a server with
 # several sites answers for the right one, the pages one crawl reads and a user agent that names Knight. No call passes

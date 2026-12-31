@@ -628,7 +628,7 @@ test_the_cache_scanner_is_refused_off_knight_net_and_without_its_one_port if {
 	not A(object.remove(wcvs_signed, ["egress_port"]), staged, data.catalog.tools)
 }
 
-# nmap's scripts that only look: scan class in every profile, so no signature is asked, and the ones for plant
+# nmap's scripts that only look: scan class in three profiles, so no signature is asked, and the ones for plant
 # controllers and medical image servers run against a staging target alone. Each failed before the catalog had the tool.
 nmap_look(profile) := {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap-scripts", "profile": profile, "target": "juice-shop"}
 
@@ -643,6 +643,30 @@ test_nmaps_fragile_scripts_run_at_a_staging_target_alone if {
 	A(nmap_look("fragile"), staged, data.catalog.tools)
 	not A(nmap_look("fragile"), recorded_scope, data.catalog.tools)
 	D(nmap_look("fragile"), recorded_scope, data.catalog.tools) == {real_msg("nmap-scripts")}
+}
+
+# The fourth signs in as the Windows account guest with an empty password. It is exploit class and carries credential_use, so it runs on a
+# signature: the call's own, or, for a planned call, the scope's, where its signer listed the effect and set level autonomous.
+nmap_guest := object.union(nmap_look("guest"), {"args_sha256": "aaa", "exec_sha256": "eee", "planned": true})
+
+nmap_guest_signed := object.union(nmap_guest, {"approval": object.union(g.signoff, {"lane": "scout", "tool": "nmap-scripts", "profile": "guest"})})
+
+test_nmaps_try_of_the_guest_account_runs_on_a_signature_and_the_look_profiles_need_none if {
+	A(nmap_guest_signed, recorded_scope, data.catalog.tools)
+	not A(nmap_guest, recorded_scope, data.catalog.tools)
+	S(nmap_guest, recorded_scope, data.catalog.tools)
+	"\"nmap-scripts\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan" in D(nmap_guest, recorded_scope, data.catalog.tools)
+
+	# Level autonomous alone does not open it, since it signs in; a scope whose signer lists credential_use does.
+	every autonomy in [{"level": "ask", "allow_never_auto": ["credential_use"]}, {"level": "autonomous"}] {
+		not A(nmap_guest, object.union(recorded_scope, {"autonomy": autonomy}), data.catalog.tools)
+		A(nmap_guest_signed, object.union(recorded_scope, {"autonomy": autonomy}), data.catalog.tools)
+	}
+	A(nmap_guest, object.union(recorded_scope, {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}}), data.catalog.tools)
+
+	# An approval of a look profile covers no sign-in, and a look call still needs no signature.
+	not A(object.union(nmap_guest_signed, {"approval": object.union(nmap_guest_signed.approval, {"profile": "look"})}), recorded_scope, data.catalog.tools)
+	A(nmap_look("look"), recorded_scope, data.catalog.tools)
 }
 
 test_nmap_scripts_run_under_no_other_profile_and_in_no_other_lane if {

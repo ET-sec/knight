@@ -354,7 +354,7 @@ def test_each_long_word_with_one_dash_is_one_a_profile_needs(monkeypatch):
         except profile.ProfileError as exc:
             refused.add((path.name, str(exc)))
     assert refused == {("naabu.yaml", "argument -rate is a forbidden flag"), ("nmap.yaml", "argument -oX is a forbidden flag"),
-                       *((f"nmap-scripts.{name}.yaml", "argument -oX is a forbidden flag") for name in ("look", "chosen", "fragile"))}
+                       *((f"nmap-scripts.{name}.yaml", "argument -oX is a forbidden flag") for name in ("look", "chosen", "fragile", "guest"))}
 
 
 # --- flags that write a file, read one by name, or bring in another host ---------------------
@@ -790,7 +790,7 @@ def test_the_shipped_scout_profiles_declare_a_member_the_call_cap_allows():
     # And the capture profile, whose recording is the one member its image's wrapper fills, and Zeek's
     # parse profile, whose rows are.
     assert declared == {"capture/tshark.yaml", "capture/zeek.yaml", "cluster-audit/kubescape.yaml", "identity/directory-paths.yaml", "re/ghidra.export.yaml", "re/re-identify.identify.yaml", "re/rea.static.yaml", "re/rea.unpack.yaml", "scout/nmap.yaml", "scout/naabu.yaml", "web/zap.api.yaml",
-                        *(f"scout/nmap-scripts.{name}.yaml" for name in ("look", "chosen", "fragile"))}
+                        *(f"scout/nmap-scripts.{name}.yaml" for name in ("look", "chosen", "fragile", "guest"))}
     api = profile.load("web", "zap", catalog_profile="api")
     assert api.data["build"] == "zap-active" and list(api.output_manifest or {}) == ["report.json"] and api.may_be_empty == frozenset()
 

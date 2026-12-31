@@ -750,7 +750,7 @@ WRAPPER_MOVES ={"cloud-audit/github-org/settings", "cloud-audit/github-org/repos
                  "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
                  "web/param-finder/guess", "re/re-identify/identify", "re/ghidra/export", "re/rea/static", "re/rea/unpack", "web/ffuf/dir", "web/ffuf/params", "web/grpcurl/list",
                  "cluster-audit/kubescape",
-                 "scout/nmap-scripts/look", "scout/nmap-scripts/chosen", "scout/nmap-scripts/fragile", "web/graphql-cop/checks",
+                 "scout/nmap-scripts/look", "scout/nmap-scripts/chosen", "scout/nmap-scripts/fragile", "scout/nmap-scripts/guest", "web/graphql-cop/checks",
                  "web/sqlmap/detect-risk1", "web/sqlmap/detect-risk2", "web/sqlmap/detect-risk3"}
 
 
@@ -909,7 +909,7 @@ def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root)
                      "infra/nuclei/default-logins", "infra/nuclei/detect", "infra/nuclei/file-read", "infra/nuclei/kev-verify", "infra/nuclei/services",
                      "identity/jwt_tool/live", "identity/jwt_tool/offline", "identity/oidcflow/flow",
                      "capture/tshark", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
-                     "web/param-finder/guess", "web/ffuf/dir", "web/ffuf/params"}
+                     "web/param-finder/guess", "web/ffuf/dir", "web/ffuf/params", "scout/nmap-scripts/guest"}
     assert every_hash(root) == recorded
     append(root / "sandbox/seccomp" / "zap-active.json", "\n")
     edited = every_hash(root)

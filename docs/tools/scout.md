@@ -61,6 +61,8 @@ When nmap matches no product, it names the port from its port table (`method="ta
 | [`chosen`](../../profiles/scout/nmap-scripts.chosen.yaml) | the same 191 | `mode: chosen` and `scripts`: any of them, by name, in the profile's order |
 | [`fragile`](../../profiles/scout/nmap-scripts.fragile.yaml) | 7 | `script_set`: `medical` or `industrial`, against a staging target alone |
 
+A fourth profile, [`guest`](../../profiles/scout/nmap-scripts.guest.yaml), signs in, so it is exploit class and runs on a signature (below).
+
 **Nine ask about a known weakness.** `http-vuln-cve2011-3192`, `http-vuln-cve2014-2126`, `http-vuln-cve2014-2127`, `http-vuln-cve2014-2128`, `http-vuln-cve2014-2129`, `rsa-vuln-roca`, `smb2-vuln-uptime`, `ssl-poodle` and `ssl-dh-params` read what a service shows and say whether it is weak. What one says is a lead for a person and makes no finding. The coverage map counts all three profiles among the tools that only find, so a place they reached never reads as tested for weaknesses, though these nine were asked.
 
 **Which look scripts are off, and why.** 12: `dicom-cfind-ls` lists patients by name; `http-vhosts` asks the address for sites the scope does not name; `dns-client-subnet-scan` asks the container's own resolver; `http-fetch` saves files into a container that is thrown away; `iec61850-mms` is not in the image, and its library is broken in this version; `ip-geolocation-maxmind` needs a database the image does not hold; `ip-geolocation-map-kml` writes a file; the four `targets-` scripts make new targets; and `unittest` tests nmap itself.
@@ -71,7 +73,27 @@ When nmap matches no product, it names the port from its port table (`method="ta
 
 **What they do not keep to.** `--max-rate` holds nmap's port scan alone. The scripts take turns at `at_once: 1`, which is the brake there is, and the signed requests a second do not bind them ([known-gaps.md](../engineering/known-gaps.md)). A call that asks for more scripts at once than the scope's requests a second is refused.
 
-**Marked by their maker, and on all the same.** nmap sorts its scripts into categories. 29 of the 198 stand in one that says more than a look, `intrusive`, `brute`, `exploit`, `malware` or `external`. Knight read each one: none signs in, changes anything on the target or asks another host as Knight runs it.
+**Where they send.** A script starts from the ports a call names. Some go on to another port of the same address, over the User Datagram Protocol (UDP) too, and the target's own answer may name that port:
+
+- `nbstat` asks UDP port 137 when port 135, 139 or 445 is open. `smb-protocols`, `smb-security-mode`, `smb2-capabilities`, `smb2-security-mode`, `smb2-time` and `smb2-vuln-uptime` ask it when 139 is open and 445 is not.
+- `nfs-ls`, `nfs-showmount` and `nfs-statfs` go to the ports the target's port mapper names, over TCP or UDP.
+- `ms-sql-dac`, `ms-sql-info` and `ms-sql-ntlm-info` ask UDP port 1434, and the first then tries the port the answer names.
+- `dns-nsec3-enum` asks UDP port 53, and `versant-info` goes to the port the database names.
+- `p2p-conficker` tries two TCP and two UDP ports that the worm Conficker would use at that address in that week.
+- `http-cross-domain-policy`, `http-mobileversion-checker`, `http-security-headers` and `http-useragent-tester` follow a redirect to whatever port it names, and a script that crawls may follow a link to one.
+
+Knight's guard opens the one approved address, on every port, so a script can reach none but that address: a redirect or a link to another host ends there. Who wants one of them alone names it under `chosen` with its ports. `knight approve --call` signs such a call too, though a scan needs no signature: the signature then binds the scripts and the ports the call names, and the further ports are the ones listed here.
+
+**With no account.** Knight gives no script a user name or a password, and in these three profiles tells nmap not to try the Windows account `guest`. These open a session without an account, which the target may log:
+
+- `iscsi-info` asks for the list of disks, then opens each one to see whether it wants a password. `ldap-rootdse`, `rpcap-info` and `daap-get-library` open a session that gives no name.
+- `irc-info` and `irc-botnet-channels` join a chat server under a made up name, and enter no channel.
+- `nfs-ls` and `nfs-statfs` mount each folder a file server offers, read it and let it go.
+- `ms-sql-dac`, `ms-sql-info` and `ms-sql-ntlm-info` open a nameless session with Windows file sharing when the call also names an open port 139 or 445. The last starts a sign-in to the database and stops before its end.
+
+**The guest account, under a signature.** Left to itself, nmap has the three `ms-sql` scripts sign in to Windows file sharing as `guest` with an empty password, where port 139 or 445 is open, since a database may answer there alone. That is a sign-in, so it stands in a profile of its own: `nmap-scripts` with the profile `guest`, `mode: guest` and the `ports`, 139 or 445 among them. It is exploit class and carries the never-auto effect `credential_use`: a call runs on its own signed approval, or, planned, where the scope's signer allowed the effect. A refused try may count against the account. What the scripts say is kept as any script's; no line says which account was let in, and Knight makes no finding of it. No lab service has met this profile yet.
+
+**Marked by their maker, and on all the same.** nmap sorts its scripts into categories. 29 of the 198 stand in one that says more than a look, `intrusive`, `brute`, `exploit`, `malware` or `external`. Knight read each one: none signs in to an account, changes anything on the target or asks another host as Knight runs it.
 
 - Ask for many addresses, by GET or its like: `http-config-backup`, `http-drupal-enum`, `http-drupal-enum-users`, `http-userdir-enum`, `http-wordpress-enum`, `http-wordpress-users` and `rtsp-url-brute`, whose name means a list of addresses and no password.
 - Read page after page, up to `pages`: `http-chrono`, `http-csrf`, `http-devframework`, `http-dombased-xss`, `http-errors`, `http-exif-spider`, `http-feed` and `http-sitemap-generator`.

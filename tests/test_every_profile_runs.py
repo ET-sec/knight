@@ -339,6 +339,7 @@ ROWS = {
     "scout/nmap": Job(run_lab.SCAN, lambda w, r: run_lab.NMAP_XML),
     "scout/nmap-scripts.chosen": Job(look("chosen", mode="chosen", scripts=["http-title"]), scripts_said("http-title")),
     "scout/nmap-scripts.fragile": Job(look("fragile", script_set="industrial"), scripts_said("modbus-discover"), STAGING),
+    "scout/nmap-scripts.guest": Job(look("guest", mode="guest"), scripts_said("ms-sql-info"), signed=True),
     "scout/nmap-scripts.look": Job(look("look", script_set="web"), scripts_said("http-title")),
     "web/api-map.browser": Job(web("api-map", "browser"), lambda w, r: mapping.MAPPED, before=relayed(mapping.RELAY_REPORT, pages_crawled), relay=True),
     "web/api-map.static": Job(web("api-map", "static"), mapped, before=crawled),

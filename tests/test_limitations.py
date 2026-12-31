@@ -376,7 +376,7 @@ def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:
         str(path.relative_to(ROOT)) for path in (ROOT / "profiles").rglob("*.yaml") if "output" in (yaml.safe_load(path.read_text()) or {})
     )
     # re-identify's identify, Ghidra's export (3.2) and REA's static and unpack declare one too, and run under the wrapper.
-    scripts = [f"profiles/scout/nmap-scripts.{name}.yaml" for name in ("chosen", "fragile", "look")]
+    scripts = [f"profiles/scout/nmap-scripts.{name}.yaml" for name in ("chosen", "fragile", "guest", "look")]
     assert "nmap's look scripts among them" in effect
     assert declaring == ["profiles/capture/tshark.yaml", "profiles/capture/zeek.yaml", "profiles/cluster-audit/kubescape.yaml", "profiles/identity/directory-paths.yaml",
                          "profiles/re/ghidra.export.yaml",

@@ -7609,7 +7609,11 @@ def script_slots(prof: profile.Profile, values: dict[str, Any], target: Any, rat
             raise profile.ProfileError("the call's target is neither a host name nor an address, so Knight cannot name the site to nmap's scripts") from None
         said = [f"{key}={target}" for key in ("http.host", "tls.servername", "dns-zone-transfer.domain", "dns-nsec-enum.domains", "dns-nsec3-enum.domains")]
     # smb2-vuln-uptime waits for nmap's system detection, which needs raw packets, unless it is told not to.
-    said += [f"httpspider.maxpagecount={int(values['pages'])}", "smb2-vuln-uptime.skip-os=true", "http.useragent=knight-nmap-scripts"]
+    said += [f"httpspider.maxpagecount={int(values['pages'])}"] if "pages" in values else []
+    said += ["smb2-vuln-uptime.skip-os=true", "http.useragent=knight-nmap-scripts"]
+    # Where a call names an open port 139 or 445, the ms-sql scripts have nmap sign in as the Windows account guest with an empty password.
+    # A profile that only looks tells nmap to leave that out; the guest profile, which a signature covers, is the one that does it.
+    said += [] if prof.data["class"] == "exploit" else ["smbnoguest=true"]
     return {profile.SCRIPT_SLOT: ",".join(said)}
 
 

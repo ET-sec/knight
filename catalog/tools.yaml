@@ -174,7 +174,9 @@ catalog:
     nmap-scripts:
       lanes: [scout]
       class: scan
-      profiles: {look: scan, chosen: scan, fragile: scan}
+      profiles: {look: scan, chosen: scan, fragile: scan, guest: exploit}
+      profile_never_auto:
+        guest: [credential_use]
       status: current
       origin: third_party
       image_of: nmap
@@ -186,7 +188,7 @@ catalog:
       staging_only:
         profiles: [fragile]
         reason: these scripts only read, but the devices they ask can stop on a question they do not expect, so they run against a staging target alone
-      notes: nmap's scripts that only look, each read at the pinned version, on the ports a sweep found; a row of its own because reading a service this closely is a scan and the port scan is recon (docs/tools/scout.md)
+      notes: nmap's scripts that only look, each read at the pinned version, on the ports a sweep found; a row of its own because reading a service this closely is a scan and the port scan is recon; its guest profile alone signs in, as the Windows account guest with an empty password, and is exploit class (docs/tools/scout.md)
     naabu:
       lanes: [scout]
       class: recon

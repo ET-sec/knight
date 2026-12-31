@@ -53,7 +53,7 @@ needs_ssh_keygen = pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason
 TECHNIQUES = [
     "ai/exploit", "ai/scan", "capture/analyze", "capture/capture", "cicd/analyze", "cicd/recon", "cloud-audit/analyze", "cloud-audit/scan", "cluster-audit/scan", "emulate/analyze",
     "emulate/exploit", "identity/analyze", "identity/exploit", "infra/exploit", "infra/scan", "mcp/exploit", "mcp/scan", "osint/recon",
-    "re/analyze", "scout/recon", "scout/scan", "web/exploit", "web/recon", "web/scan", "web/verify",
+    "re/analyze", "scout/exploit", "scout/recon", "scout/scan", "web/exploit", "web/recon", "web/scan", "web/verify",
 ]
 
 

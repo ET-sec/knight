@@ -331,7 +331,8 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
         "identity/oidcflow/flow",
         "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
         "web/param-finder/guess",
-        "web/ffuf/dir", "web/ffuf/params", "web/sqlmap/detect-risk1", "web/sqlmap/detect-risk2", "web/sqlmap/detect-risk3"}
+        "web/ffuf/dir", "web/ffuf/params", "web/sqlmap/detect-risk1", "web/sqlmap/detect-risk2", "web/sqlmap/detect-risk3",
+        "scout/nmap-scripts/guest"}
     scope_md = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")
     assert "<the hash knight run --dry-run prints for a garak harmful-content call that names its module and port>" in scope_md
     example = scope_md.split("\nstanding_approvals:\n", 1)[1].split("```", 1)[0]
@@ -352,7 +353,7 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
               "web-cache-vulnerability-scanner": "the Web Cache Vulnerability Scanner's", "signin": "the sign-in tool's",
               "invoke-atomic": "invoke-atomic's", "nuclei": "nuclei's", "jwt_tool": "jwt_tool's", "oidcflow": "the sign-in walk's",
                   "stealth": "the disguised crawl's", "playwright": "Playwright's",
-                  "param-finder": "the parameter finder's", "sqlmap": "sqlmap's", "ffuf": "ffuf's"}
+                  "param-finder": "the parameter finder's", "sqlmap": "sqlmap's", "ffuf": "ffuf's", "nmap-scripts": "nmap's"}
     for name in exploit:
         lane_tool_profile = name.split("/")
         assert owners[lane_tool_profile[1]] in readme and f"`{lane_tool_profile[2]}`" in readme, name

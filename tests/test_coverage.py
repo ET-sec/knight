@@ -168,7 +168,7 @@ def test_a_port_a_fingerprint_was_only_half_answered_at_is_still_not_said_to_be_
 
 def test_every_tool_with_a_profile_is_judged_as_one_that_looks_for_a_weakness_or_not():
     # A new tool or profile stands in none of these, so somebody has to say which it is before it lands.
-    only_finds = {("infra", "nuclei", "detect"), ("infra", "nuclei", "services"), ("scout", "nmap", None), ("scout", "naabu", None), *(("scout", "nmap-scripts", name) for name in ("look", "chosen", "fragile")),
+    only_finds = {("infra", "nuclei", "detect"), ("infra", "nuclei", "services"), ("scout", "nmap", None), ("scout", "naabu", None), *(("scout", "nmap-scripts", name) for name in ("look", "chosen", "fragile", "guest")),
                   ("scout", "agent-probe", "fingerprint"), ("web", "scrapling", "fetch"),
                   ("web", "playwright", "browse"), ("web", "playwright", "workflow"), ("web", "stealth", "crawl"), ("web", "api-map", "static"),
                   ("web", "api-map", "browser"), ("web", "param-finder", "guess"),
