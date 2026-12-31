@@ -152,6 +152,18 @@ def test_a_refused_target_that_is_missing_or_holds_a_secret_as_it_was_typed_is_s
             records.open(ENGAGEMENT).read_record(data)
 
 
+def test_a_refused_target_an_older_knight_kept_with_githubs_longer_token_is_read_as_it_was_and_todays_words_too():
+    # The shape was learned after such entries had been written. Asked of one, it turned the entry down, and with it every report of the engagement.
+    longer = "gh" + "s_" + "1234567_" + "eyJ" + "A" * 24 + ".eyJ" + "B" * 24 + "." + "C" * 32
+    asked = [f"https://beside-the-token.example/hooks/{longer}"]
+    for n, words in enumerate((asked, records.TYPED_SECRET)):
+        body, entry = _kept_call(asked, name=f"record-{n}.json", target=words)
+        assert records.open(ENGAGEMENT).read_record(entry) == body
+    # What Knight writes today withholds it.
+    from knight import loot
+    assert loot.entry_text({"target": asked}, "target") == records.TYPED_SECRET
+
+
 def files_under(home: Path) -> set[Path]:
     return {p for p in home.rglob("*") if p.is_file()} if home.exists() else set()
 
