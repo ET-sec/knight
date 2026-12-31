@@ -75,7 +75,7 @@ install_seconds = 325
 
 [lab-3]
 setup_seconds = 63
-install_seconds = 425
+install_seconds = 455.0
 
 [lab-3.modules]
 "tests/test_m3b_exit.py" = 82.712
@@ -93,6 +93,7 @@ install_seconds = 425
 "tests/live/test_param_finder_live.py" = 43.202
 "tests/live/test_subfinder_live.py" = 15.0
 "tests/live/test_zap_policies_waits_live.py" = 300.8
+"tests/live/test_grpcurl_live.py" = 45.4
 
 [lab-4]
 setup_seconds = 65
@@ -148,15 +149,15 @@ install_seconds = 780.0
 # The seventh lab job. Its set-up is a projection, lab-6's own, replaced with the measured number after its first run.
 [lab-7]
 setup_seconds = 65
-install_seconds = 455
+install_seconds = 425.0
 
 [lab-7.modules]
 "tests/live/test_smuggle_cache_live.py" = 456.7
 # A projection: two runs of nuclei's whole list and one lab up. On the first run they were stopped after 461 s, before their end.
 "tests/live/test_nuclei_live.py" = 477.6
-# A projection: the loop meets nuclei's whole list four times, once in the scan and once in each of the three fresh calls that judge a match.
-"tests/live/test_loop_all_1_live.py" = 560.0
-"tests/live/test_grpcurl_live.py" = 45.4
+# The loop meets nuclei's whole list ten times, once in the scan and again in the fresh calls that judge its matches: 848 s at 200
+# requests a second in run 52999681370, and projected here at 300.
+"tests/live/test_loop_all_1_live.py" = 670.0
 
 # The tools each live test file starts (tests/labimages.py): a job builds the ones its own files name and no other, and
 # scripts/check_repo.py check_lab_images holds the table to the job lists, to what the tests name in their code and to

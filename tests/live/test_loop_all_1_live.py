@@ -36,9 +36,9 @@ from test_run_egress import exchanged
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests" / "fixtures"
 TARGET, PORT, ADDRESS = "juice-shop.lab.test", 3000, "172.18.0.2"
-# The rate is above the default of 50 a second: nuclei sends its whole list four times here, once in the scan and once in each of the
-# three fresh calls that judge its match, some four minutes each at the default.
-LIMITS = {"requests_per_second_per_target": 200, "loop_turns_max": 12, "loop_calls_max": 400, "loop_tool_seconds_max": 200_000, "loop_requests_max": 1_000_000}
+# The rate is above the default of 50 a second: nuclei sends its whole list ten times here, once in the scan and again in the fresh
+# calls that judge its matches, some four minutes each at the default.
+LIMITS = {"requests_per_second_per_target": 300, "loop_turns_max": 12, "loop_calls_max": 400, "loop_tool_seconds_max": 200_000, "loop_requests_max": 1_000_000}
 
 live = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
@@ -68,7 +68,7 @@ def looped(tmp: Path, eng: str, rules: str = "all-1", goal: dict[str, str] | Non
 
 
 def check(eng: str, chain: list[dict[str, Any]], said: list[str]) -> list[tuple[str, str | None]]:
-    """The loop reached its goal by itself; the calls it finished, in order, each tool and profile once, but for the sweeps."""
+    """The loop reached its goal by itself; the calls its plans asked for, in order, each tool and profile once, but for the sweeps."""
     (stop,) = [e["data"] for e in chain if e["kind"] == campaign.STOPPED]
     assert stop["reason"] == campaign.FOUND, (stop, said)
     # The entry that ended it is the verifier's own verdict on a finding ZAP reported in this loop.
@@ -81,7 +81,9 @@ def check(eng: str, chain: list[dict[str, Any]], said: list[str]) -> list[tuple[
     calls = [e["data"] for e in chain if e["kind"] == "call"]
     assert {c["status"] for c in calls} == {"done"}, [(c["tool"], c["status"], c.get("reasons")) for c in calls]
     assert not any(e["kind"].startswith("approval") for e in chain)
-    planned = [(c["tool"], c.get("profile")) for c in calls if c["tool"] != "replay"]
+    # A turn's entry names the run of its planned step; a verify step's run is another, whose fresh calls ask a tool again.
+    steps = {e["data"]["run_id"] for e in chain if e["kind"] == campaign.TURN}
+    planned = [(c["tool"], c.get("profile")) for c in calls if c["run_id"] in steps]
     assert len([p for p in planned if p[1] is not None]) == len({p for p in planned if p[1] is not None}), planned
     # What it did, in the order it could: nothing asks a web port before nmap named it, and ZAP comes after the crawl.
     first = {tool: n for n, (tool, _) in reversed(list(enumerate(planned)))}

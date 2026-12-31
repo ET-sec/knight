@@ -1,6 +1,6 @@
 """grpcurl's list profile against the bundled lab's gRPC server (lab/grpc/server.py), held to its answer key.
 
-Opt in with KNIGHT_LAB_TESTS=1, in CI's lab-7 job.
+Opt in with KNIGHT_LAB_TESTS=1, in CI's lab-3 job.
 """
 
 from __future__ import annotations

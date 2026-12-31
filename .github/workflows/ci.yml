@@ -1518,6 +1518,7 @@ jobs:
           tests/live/test_param_finder_live.py
           tests/live/test_subfinder_live.py
           tests/live/test_zap_policies_waits_live.py
+          tests/live/test_grpcurl_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -2413,7 +2414,6 @@ jobs:
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/live/test_smuggle_cache_live.py
           tests/live/test_nuclei_live.py
           tests/live/test_loop_all_1_live.py
-          tests/live/test_grpcurl_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
