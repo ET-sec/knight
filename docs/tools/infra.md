@@ -142,7 +142,7 @@ Running `module.execute`, once the `execute` profile exists, follows the same sh
 
 | Replaces | Product | What it adds | Pricing model | When the upgrade is worth it |
 |----------|---------|-------------|---------------|-----------------------------|
-| nuclei | ProjectDiscovery Cloud | Hosted scanning, asset tracking and team features from nuclei's maintainer | Public: free tier, then $200, $400 or $800 per seat per month pay as you go; enterprise on request [11] | When the same team wants continuous scanning between engagements |
+| nuclei | ProjectDiscovery Cloud | Hosted scanning, asset tracking and team features from nuclei's maintainer | Public: free tier, then $200, $400 or $800 per user per month pay as you go; enterprise on request [11] | When the same team wants continuous scanning between engagements |
 | nuclei | Nessus Professional | Large commercial plugin library and authenticated host checks | $4,790 for one year on the Tenable store, tax included [12] | For manual use only: Tenable's docs say the Nessus scanning application programming interface (API) may not be used to configure or launch scans outside its enterprise platforms [13], so Knight cannot drive it |
 | Metasploit Framework | Metasploit Pro | Workflow automation, reporting and a Representational State Transfer (REST) API (v2) that needs a Pro license [14] | Quote only [15] | When a team already runs Rapid7 tools and wants the Pro API in its pipeline |
 | Metasploit Framework | Core Impact (Fortra) | Commercial exploit library with vendor quality assurance | Not public; vendor pages did not load (UNVERIFIED) [16] | When an engagement requires vendor-supported exploits |
@@ -155,7 +155,7 @@ Running `module.execute`, once the `execute` profile exists, follows the same sh
 | Accuracy | Matcher hits can be version guesses; Knight's verifier must reproduce | Vendor quality assurance, still not a substitute for verification |
 | Automation API | Command line (nuclei) and MessagePack RPC (Metasploit) | ProjectDiscovery Cloud and Metasploit Pro have APIs [11][14]; Nessus Professional scan automation is not permitted [13] |
 | License terms for automated use | MIT and BSD 3-Clause, no restriction on automated use | Per contract; read Tenable's API restriction before planning automation |
-| Cost | Free | From $200 per seat per month to quote-only enterprise pricing |
+| Cost | Free | From $200 per user per month to quote-only enterprise pricing |
 
 ## Swapping a tool
 
