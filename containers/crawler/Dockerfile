@@ -7,7 +7,7 @@
 # this locally and tags it by the hash of this folder. pip, ensurepip and
 # every shell are removed after install, and the build fails if pip or
 # ensurepip is left.
-FROM python:3.15-slim-trixie@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
+FROM python:3.15-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 # SCRAPLING_INTERNAL_REQUESTS=1 keeps private addresses reachable. Scrapling 0.5.4 can refuse them itself (0); 1 is its
 # default today, set here by name so a release that changes the default cannot end crawls of an approved internal
 # host. The gate and the egress guard decide which addresses a crawl may reach.

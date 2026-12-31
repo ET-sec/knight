@@ -27,7 +27,7 @@
 # line, naming the 11 add-ons the baseline keeps, each with its version, and
 # that every dependency they declare is met. A harden.py that does nothing, or
 # keeps one add-on fewer, cannot pass it. The step adds no file to the image.
-FROM ghcr.io/zaproxy/zaproxy:2.17.1@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
+FROM ghcr.io/zaproxy/zaproxy:2.17.1@sha256:fe2488fefce791fb4cb8588a19b0a3b055f50c66fb6fb729e0f91e3a2c9d88d8
 USER root
 COPY --chmod=0555 baseline.py harden.py /opt/knight/
 RUN ["/usr/bin/python3", "-B", "/opt/knight/harden.py", "strip", "baseline"]
