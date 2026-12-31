@@ -6438,7 +6438,8 @@ def test_the_cache_scanners_key_check_passes_over_tls_and_stops_at_the_two_bad_c
     for slot, port in lab.EDGE_PORTS.items():
         proxy = wrapper.Proxy(wrapper.Call("127.0.0.1", lab.EDGE_HOST, ports[slot], 1000, 5, "https"), set())
         assert wrapper.key_check(proxy, *wrapper.key_busters()) is (slot == "edge"), slot
-        assert proxy.fault == refused.get(port) and proxy.opened == (3 if slot == "edge" else 0), slot
+        # A and A again, then each of the new addresses with A right after it.
+        assert proxy.fault == refused.get(port) and proxy.opened == (2 + 2 * wrapper.visitor.ROUNDS if slot == "edge" else 0), slot
 
 
 def test_the_staging_edge_serves_http_alone_with_no_pair(tmp_path, monkeypatch):

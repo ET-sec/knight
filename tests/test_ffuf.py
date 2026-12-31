@@ -1429,8 +1429,8 @@ def test_the_time_of_one_request_begins_before_its_connection(guess, site, monke
     assert 2.9 < took < 4.5
 
 
-def test_the_page_says_that_ffuf_reaches_the_practice_lab_alone_as_long_as_the_road_off_it_is_shut():
-    # Exploit class web work runs on knight-net alone, and knight-net's road off the lab ships shut.
+def test_the_page_says_from_where_ffuf_leaves_the_practice_lab():
+    # Exploit class web work runs on knight-net alone, and the relay that takes a call of knight-net's off the lab runs on macOS alone.
     page = " ".join((ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8").split("### ffuf", 1)[1].split("\n### ", 1)[0].split())
-    said = "**In this version it reaches the practice lab alone.**" in page
-    assert said is not run_loop.NET_OFF_LAB_SHOWN
+    assert "**Off the practice lab it runs from a Mac alone.**" in page and "it reaches the practice lab alone" not in page
+    assert "runs only beside knight-net on macOS" in run_loop.NET_OFF_LAB_STAND_IN

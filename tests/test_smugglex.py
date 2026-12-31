@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -382,18 +383,38 @@ def test_a_certificate_that_fails_in_a_later_check_says_how_many_finished_checks
     assert code == 0 and json.loads(out) == {"knight_run": said} and parse.smugglex_summarized_v1(out) == {"records": [], "summary": said}
 
 
-def test_a_check_whose_connections_the_pipe_could_not_make_is_named_with_their_count(smuggle, authority, go):
+def asks_in_te_cl(times: int) -> str:
+    return f"for _ in range({times} if check == 'te-cl' else 0):\n    try:\n        ask()\n    except OSError:\n        pass\nreport()"
+
+
+def test_a_check_some_of_whose_connections_the_pipe_could_not_make_is_named_with_their_count(smuggle, authority, site, go):
+    good, _ = authority.leaf("edge.lab.test")
+    s = site(good)
+    met = []
+
+    def turn(_sock, _name, _context):
+        met.append(1)
+        # The first handshake passes. The server ends the next two itself, which says nothing of its certificate.
+        return ssl.ALERT_DESCRIPTION_HANDSHAKE_FAILURE if len(met) > 1 else None
+
+    good.sni_callback = turn
+    code, out, err = over_https(go, s.port, asks_in_te_cl(3))
+    assert code == 0, err
+    # No verdict of a check the pipe failed reads as the whole check's word: the document says which, and how often.
+    said = json.loads(out)["knight_run"]
+    assert (said["ended"], said["stopped"], said["not_run"], set(said["pipe"])) == (list(smuggle.CHECKS), None, [], {"te-cl"})
+    assert said["pipe"]["te-cl"]["tls_failed"] == 2 and parse.smugglex_summarized_v1(out)["summary"] == said
+    assert len(s.requests) == 1
+
+
+def test_a_check_none_of_whose_connections_got_through_the_handshake_fails_the_call(authority, go):
     plain = PlainHTTP()
     try:
-        body = "for _ in range(2 if check == 'te-cl' else 0):\n    try:\n        ask()\n    except OSError:\n        pass\nreport()"
-        code, out, _err = over_https(go, plain.port, body)
+        code, out, err = over_https(go, plain.port, asks_in_te_cl(2))
     finally:
         plain.close()
-    assert code == 0
-    # No verdict of a check the pipe failed reads as the whole check's word: the document says which, and how often.
-    said = {"ended": list(smuggle.CHECKS), "stopped": None, "not_run": [], "pipe": {"te-cl": {"tls_failed": 2}}}
-    assert json.loads(out)["knight_run"] == said and parse.smugglex_summarized_v1(out)["summary"] == said
-    assert not any(b"POST" in read for read in plain.read)
+    assert (code, out, err) == (2, b"", b"smuggle: no request of a check reached the target\n")
+    assert plain.read and not any(b"POST" in read for read in plain.read)
 
 
 def test_a_payload_that_names_the_pipe_is_refused(authority, site, go):
@@ -518,6 +539,8 @@ def test_a_target_no_request_reaches_fails_the_call_and_never_reads_as_four_clea
                     conn, _ = listener.accept()
                 except OSError:
                     return
+                # Once a byte of the request is here the target was reached for certain; a reset before it can pass for a refusal.
+                conn.recv(1)
                 conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\0\0\0\0\0\0\0")
                 conn.close()
         threading.Thread(target=hang_up, daemon=True).start()

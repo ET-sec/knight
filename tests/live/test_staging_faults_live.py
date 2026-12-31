@@ -30,6 +30,7 @@ import pytest
 
 from knight import parse
 from knight.verify import web_checks
+from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 from opabin import needs_opa
 from test_m3b_exit import knight_net  # noqa: F401 - staged_net asks for knight_net by name
 from test_smuggle_cache_live import (  # noqa: F401 - the fixtures by name

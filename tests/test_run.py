@@ -4618,9 +4618,9 @@ def test_the_routed_fields_still_land_where_they_did(verified, home, monkeypatch
     # call's one line in test_an_offline_call_runs_with_no_network_and_its_record_says_the_algorithm_and_found_alone.
     assert run.ROUTED_FIELDS == ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms",
                                  "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints",
-                                 "exchanges", "web_checks", "grpc_api", "disguised_pages", "workflows", "workflow_variants",
+                                 "exchanges", "web_checks", "disguised_pages", "workflows", "workflow_variants",
                                  "re_identities", "re_functions", "re_overviews", "caldera_steps", "nuclei_matches", "jwt_checks", "jwt_keys", "directory_paths", "captures", "traffic",
-                                 "cloud_settings", "cloud_repositories", "cluster_controls", "sign_in_walks", "re_pieces")
+                                 "cloud_settings", "cloud_repositories", "cluster_controls", "sign_in_walks", "re_pieces", "kept_output", "grpc_api")
     # The sign-in walk's field has an arm of its own, the sign-in arm, which runs with the walk's real parser in
     # test_a_walk_line_with_an_error_word_fails_the_call_and_files_no_walk.
     # Of the capture lane's two fields, the captures arm runs with its real parser in
@@ -4633,7 +4633,7 @@ def test_the_routed_fields_still_land_where_they_did(verified, home, monkeypatch
     # test_a_ghidra_export_is_filed_in_its_own_field_under_the_artifact, and the re_overviews arm in
     # test_reas_overview_is_filed_in_its_own_field_under_the_artifact, and the re_pieces arm in
     # test_the_files_of_a_package_are_filed_by_their_hashes_and_sealed_with_the_output; ARTIFACT_FIELDS routes the four, never _BRANCHED.
-    assert run.ARTIFACT_FIELDS == ("re_identities", "re_functions", "re_overviews", "re_pieces") and not set(run.ARTIFACT_FIELDS) & set(run._BRANCHED, "kept_output")
+    assert run.ARTIFACT_FIELDS == ("re_identities", "re_functions", "re_overviews", "re_pieces") and not set(run.ARTIFACT_FIELDS) & set(run._BRANCHED)
     # The two-account read routed the swap mode's field and the browse profile the browser's exchanges, so frames alone is refused;
     # The disguised crawl pages were refused from its parser until its run arm routed them,
     # and the workflow map's workflows from its parser until its profile and arm came.
