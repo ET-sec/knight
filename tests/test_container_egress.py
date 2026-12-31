@@ -989,15 +989,15 @@ def test_a_proxy_said_error_is_its_fixed_code_and_not_complete(cli):
     assert report.log == out(b"Q", REQUEST) and report.request_bytes == len(REQUEST) and report.response_bytes == 0
 
 
-@pytest.mark.parametrize("code", ["upstream", "reply_cap", "call_ended"])
+@pytest.mark.parametrize("code", ["upstream", "reply_cap", "call_ended", "cut_403", "cut_429"])
 def test_an_exchange_whose_request_went_upstream_may_end_in_a_refusal_that_comes_after_it(cli, code):
-    # sandbox/egress/serve.py can end an open exchange, its request framed and sent and no reply framed, with these three:
-    # the upstream failed, the reply passed its cap, or the call ended while the reply was still arriving.
+    # sandbox/egress/serve.py can end an open exchange, its request framed and sent and no reply framed, with these five:
+    # the upstream failed, the reply passed its cap, the call ended while the reply was still arriving, or a reply that said stop broke off.
     cli.set("egress_after_ready.bin", said(exchange=1, scheme="https") + out(b"Q", REQUEST) + said(refused=code))
     report = container.Docker(daemons.lanes()).run(UNWRAPPED, ARGV, "knight-nmap:test", PROXIED, name=NAME, timeout=30, egress=a_proxy()).egress
     assert report.complete and not report.garbled and report.exchanges == 1 and report.refused == {code: 1}
     assert report.log == out(b"Q", REQUEST) and report.request_bytes == len(REQUEST) and report.response_bytes == 0
-    assert egress.EXCHANGE_REFUSALS == ("upstream", "reply_cap", "call_ended")
+    assert egress.EXCHANGE_REFUSALS == ("upstream", "reply_cap", "call_ended", "cut_403", "cut_429")
     # The ordered outcomes carry exactly one slot for the open exchange its request framed, no reply,
     # and no extra slot for the in-exchange refusal (that refusal does not open a new connection).
     assert report.hashes == ((hashlib.sha256(REQUEST).hexdigest(), None),)
