@@ -15037,7 +15037,7 @@ def test_the_renderers_before_14_say_nothing_of_counts(home, signed):
     report = importlib.import_module("knight.report")
     asked_of("n1", requests={"asked": 100, "unanswered": 100})
     notes = report.load_notes(NOTES)
-    assert report.NO_COUNTS == (*report.BEFORE_13, THIRTEEN) and report.RENDERERS == (*report.NO_COUNTS, FOURTEEN, FIFTEEN, SIXTEEN, NEWEST)
+    assert report.NO_COUNTS == (*report.BEFORE_13, THIRTEEN) and report.RENDERERS == (*report.NO_COUNTS, FOURTEEN, FIFTEEN, SIXTEEN, SEVENTEEN, NEWEST)
     for renderer in report.NO_COUNTS:
         raw = report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer=renderer), "full")
         assert rows_with(raw, 7, "Not fully tested: ") == rows_with(raw, 7, "No answer shown: ") == [], renderer
