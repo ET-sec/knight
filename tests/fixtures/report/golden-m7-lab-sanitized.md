@@ -1,6 +1,6 @@
 # Findings report for engagement `lab-001`
 
-Tier\: sanitized\. Renderer\: `knight.report/17`\.
+Tier\: sanitized\. Renderer\: `knight.report/18`\.
 
 In this tier hosts and addresses are H\- and A\- handles\, and paths and parameter names are P\- handles\, each made under this engagement\'s key and not reversible without it\. A session value shows only its kind\. Evidence excerpts\, attacks\, reproduce steps\, image digests\, scope entries\, resolved addresses\, OSINT names and the machine\-only appendix are left out\. The engagement\'s id and the run ids are printed as they were typed\, so an id that names a client names it here\. A line that names an artifact\, a binary Knight read\, names it by an R\- handle of its SHA\-256\, made under the same key\.
 
@@ -56,7 +56,7 @@ Every finding a scanner reported that is not in section 4\, and why\. A finding 
 
 No finding was reported as of audit chain entry 8\.
 
-What Knight\'s tools read of each artifact the scope lists\. These lines describe a file\: none is a finding\, and none says that a file is safe\. Something not seen is something the tool did not see\, which does not show that it is missing\.
+What Knight\'s tools read of each artifact the scope lists\, and of each file that was taken out of one and read\. These lines describe a file\: none is a finding\, and none says that a file is safe\. Something not seen is something the tool did not see\, which does not show that it is missing\.
 
 - Artifact `R-92e8a44caea6`\: format `elf`\, processor `x86_64`\, 64 bit\; no symbol table seen\; protections seen\: code that loads at any address\, memory for data that cannot run\, stack canaries\, all of its relocations made read\-only\; not seen\: checked library calls\. <!--claim:c5-->
 - Artifact `R-92e8a44caea6`\: text in the form of a key was found in 1 to 9 section names\, taken out of the record and sealed in the engagement\'s loot store\. <!--claim:c5-->

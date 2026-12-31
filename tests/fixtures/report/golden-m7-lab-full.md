@@ -1,6 +1,6 @@
 # Findings report for engagement `lab-001`
 
-Tier\: full\. Renderer\: `knight.report/17`\.
+Tier\: full\. Renderer\: `knight.report/18`\.
 
 As of audit chain entry 8\, hash `2b742b3dada98b11ff17c8b56cb323da9c956020d2e94b8228ed8d91429d5c85`\. That entry was written `2027-12-30T10:00:00.023000Z`\.
 
@@ -59,7 +59,7 @@ Every finding a scanner reported that is not in section 4\, and why\. A finding 
 
 No finding was reported as of audit chain entry 8\.
 
-What Knight\'s tools read of each artifact the scope lists\. These lines describe a file\: none is a finding\, and none says that a file is safe\. Something not seen is something the tool did not see\, which does not show that it is missing\.
+What Knight\'s tools read of each artifact the scope lists\, and of each file that was taken out of one and read\. These lines describe a file\: none is a finding\, and none says that a file is safe\. Something not seen is something the tool did not see\, which does not show that it is missing\.
 
 - Artifact `2d05f1e7b20903f0ac2c2d97331c7ce723ffdf4856035e4a89dab60872881ddd` is named `record-store-amd64` in the signed scope\. <!--claim:c6-->
 - Artifact `2d05f1e7b20903f0ac2c2d97331c7ce723ffdf4856035e4a89dab60872881ddd`\: format `elf`\, processor `x86_64`\, 64 bit\; no symbol table seen\; protections seen\: code that loads at any address\, memory for data that cannot run\, stack canaries\, all of its relocations made read\-only\; not seen\: checked library calls\. <!--claim:c5-->

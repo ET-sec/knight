@@ -1,6 +1,6 @@
 # Findings report for engagement `lab-001`
 
-Tier\: sanitized\. Renderer\: `knight.report/17`\.
+Tier\: sanitized\. Renderer\: `knight.report/18`\.
 
 In this tier hosts and addresses are H\- and A\- handles\, and paths and parameter names are P\- handles\, each made under this engagement\'s key and not reversible without it\. A session value shows only its kind\. Evidence excerpts\, attacks\, reproduce steps\, image digests\, scope entries\, resolved addresses\, OSINT names and the machine\-only appendix are left out\. The engagement\'s id and the run ids are printed as they were typed\, so an id that names a client names it here\.
 
