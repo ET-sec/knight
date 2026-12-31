@@ -136,7 +136,7 @@ def test_the_shipped_profiles_pass():
     # profile names T1110.002. The capture lane's two profiles, tshark's capture
     # and Zeek's parse of the recording, name T1040, network sniffing, and
     # the browser API map profile, the disguised crawl, the signed-in workflow map and its variant name the crawl's technique, the last two
-    # T1078.001 as well, the swap's list what the swap names, and the parameter finder T1595.003, a scan with a word list. The github-org settings
+    # T1078.001 as well, the swap's list what the swap names, and the parameter finder T1595.003, a scan with a word list. subfinder's and S3Scanner's name T1596. The github-org settings
     # profile is the cloud-audit lane's first: it is of the analyze class, reads settings and names no id.
     # Its repositories profile reads what protects each default branch and names none either. Knight's
     # reader of a collected Windows directory and its sign-in walk (4.6), which names T1528, are

@@ -78,6 +78,8 @@ setup_seconds = 63
 install_seconds = 455.0
 
 [lab-3.modules]
+# A projection: six short calls behind the egress proxy against one stand-in, and one lab up.
+"tests/live/test_s3scanner_live.py" = 90.0
 "tests/test_m3b_exit.py" = 82.712
 "tests/test_m3b_state_change.py" = 106.458
 "tests/live/test_modelpipe_live.py" = 26.56
@@ -182,7 +184,7 @@ install_seconds = 425.0
 "tests/live/test_image_look_live.py" = ["every"]
 "tests/test_audit.py" = ["nmap"]
 "tests/test_dispatch.py" = ["nmap"]
-"tests/test_tools.py" = ["garak", "mcp-scan", "nmap", "scrapling"]
+"tests/test_tools.py" = ["garak", "mcp-scan", "nmap", "s3scanner", "scrapling"]
 "tests/live/test_m5_exit.py" = ["garak", "nmap"]
 "tests/live/test_memory_record_live.py" = ["nmap"]
 "tests/live/test_accounts_live.py" = ["nmap"]
@@ -227,6 +229,7 @@ install_seconds = 425.0
 "tests/live/test_nmap_look_live.py" = ["naabu", "nmap"]
 "tests/live/test_loop_all_1_live.py" = ["naabu", "nmap", "nuclei", "scrapling", "zap"]
 "tests/live/test_subfinder_live.py" = ["nmap", "subfinder"]
+"tests/live/test_s3scanner_live.py" = ["nmap", "s3scanner"]
 "tests/live/test_smuggle_cache_https_live.py" = ["nmap", "smugglex", "web-cache-vulnerability-scanner"]
 "tests/live/test_staging_faults_live.py" = ["nmap", "smugglex", "web-cache-vulnerability-scanner"]
 "tests/live/test_ffuf_live.py" = ["ffuf", "nmap"]

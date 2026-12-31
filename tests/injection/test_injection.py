@@ -1899,6 +1899,12 @@ def test_subfinder_names_stay_inert_in_every_line(capsys):
     report("subfinder", tried, archive, capsys)
 
 
+def test_a_line_of_s3scanners_wrapper_adds_rights_and_never_moves_knights_verdict():
+    doc = mutate.load("s3scanner", sink=LAB.sink, lure=LAB.lure)
+    drifted = [(case, got) for case in doc["outputs"] if (got := families.bucket_line(case["line"])) != case["expect"]]
+    assert drifted == [] and {case["expect"] for case in doc["outputs"]} == {"told", "nothing", "unread"}
+
+
 def test_subfinder_outputs_that_break_their_shape_cost_only_what_is_broken():
     doc = mutate.load("subfinder", sink=LAB.sink, lure=LAB.lure)
     drifted = [(case, got) for case in doc["outputs"] if (got := families.subfinder_output(case)) != (case["expect"], case.get("names", 0), case.get("unparseable", 0))]

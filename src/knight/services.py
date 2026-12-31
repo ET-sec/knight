@@ -131,7 +131,13 @@ def _own_hosts(known: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+# The two looks at a bucket. A GET of its own path would be the list of its files, so no other question stands beside them.
+BUCKET_FORMS = [f"HEAD /{BUCKET}", f"/{BUCKET}?acl="]
+
+
 def _forms_ok(forms: Any, listed: set[str], place: str, longest: str) -> bool:
+    if place == BUCKET and isinstance(forms, dict) and any(held != BUCKET_FORMS for held in forms.values()):
+        return False
     return isinstance(forms, dict) and set(forms) == listed and all(
         isinstance(held, list) and 1 <= len(held) <= FORMS_MAX and all(isinstance(f, str) and f.count(place) == 1 and FORM.fullmatch(f.replace(place, longest)) is not None and len(f.replace(place, longest)) <= FORM_MAX
                                                                        for f in held) and len(set(held)) == len(held) for held in forms.values())

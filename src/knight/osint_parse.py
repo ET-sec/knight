@@ -364,6 +364,38 @@ def subfinder_jsonl_v1(body: bytes, subject: str, red: Redactor, under: list[str
     return {"facts": facts, "counts": counts}
 
 
+BUCKET_ANSWERS = ("yes", "no", "not known", "not asked")
+# The rights S3Scanner names for each of the two groups of strangers, and Knight's words for them.
+BUCKET_RIGHTS = {"read": "list its files", "write": "write files", "read_acl": "read the rights", "write_acl": "change the rights", "full_control": "everything"}
+
+
+def s3scanner_json_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any]:
+    """One fact about one bucket: Knight's own verdict on what the store answered (buckets.judged), and, where a stranger may
+    read the permission list, the rights the two groups of strangers hold in it, from the line of the image's wrapper.
+
+    That line is held to its whole form, and one that is not in it gives no right and is counted, and so is one with no result
+    where a stranger may read the list, since no right told would read as no right held. It holds nothing of the
+    bucket's owner, and nor does the fact."""
+    doc = loads(utf8(body, "bucket answer"), "bucket answer", unique_keys=True)
+    verdict = doc.get("verdict") if isinstance(doc, dict) else None
+    if not isinstance(verdict, dict) or set(verdict) != {"exists", "listing", "permissions", "elsewhere"} or not all(v in BUCKET_ANSWERS for v in verdict.values()) or not isinstance(doc.get("printed"), str):
+        raise ParseError("the bucket answer holds no verdict of Knight's")
+    name = subject.partition("/")[2]
+    groups = {"everyone": "all_users", "signed_in": "auth_users"}
+    try:
+        line = loads(doc["printed"], "the wrapper's line", unique_keys=True) if len(doc["printed"]) <= MAX_LINE else None
+    except ParseError:
+        line = None
+    keys = {f"{who}_{right}" for who in groups.values() for right in BUCKET_RIGHTS}
+    sound = isinstance(line, dict) and line.get("bucket") == name and (
+        (line.get("result") is True and set(line) == {"bucket", "result", *keys} and all(type(line[k]) is int and line[k] in (0, 1, 2) for k in keys))
+        or (line.get("result") is False and set(line) == {"bucket", "result"}))
+    told = sound and line["result"] and verdict["permissions"] == "yes"
+    held = {key: [said for right, said in BUCKET_RIGHTS.items() if told and line[f"{who}_{right}"] == 1] for key, who in groups.items()}
+    fact = {"kind": "bucket", "value": subject, "basis": "derived", "name": name, **{k: verdict[k] for k in ("exists", "listing", "permissions")}, **held}
+    return {"facts": [fact], "counts": {"rights_told": sum(len(v) for v in held.values()), "unparseable": 0 if sound and (told or verdict["permissions"] != "yes") else 1}}
+
+
 # --- RDAP ----------------------------------------------------------------------
 
 

@@ -772,6 +772,9 @@ def _safety_rate(data: dict, entry: dict) -> str:
     if "{osint.service}" in argv:
         # A program of another maker goes at the pace of the service it asks (osint._door gives the proxy the row's interval).
         rates = {name: "{requests} every {per_seconds}".format(**row["rate"]) for name, row in entry["osint"]["services"].items() if row["listed"] == "may" and row["key"] != "required"}
+        if "crtsh" not in rates:
+            [each] = set(rates.values())
+            return f"{each} seconds for each service"
         others = {rate for name, rate in rates.items() if name != "crtsh"}
         assert len(others) == 1, others
         return f"its service's own: {rates['crtsh']} seconds for crtsh, {others.pop()} for each other"

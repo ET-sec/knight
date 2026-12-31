@@ -139,7 +139,7 @@ from typing import Any, NoReturn
 
 import dns.rdata
 
-from knight import anchor, audit, authorize, binding, commit, container, credential, daemons, egress, eventlog, failure, gate, guard, images, keystore, loot, observe, osint_parse, parse, parsers, paths, profile, reconcile, run, services, supply, tools
+from knight import anchor, audit, authorize, binding, buckets, commit, container, credential, daemons, egress, eventlog, failure, gate, guard, images, keystore, loot, observe, osint_parse, parse, parsers, paths, profile, reconcile, run, services, supply, tools
 # Imported under other names: `records` below is this module's own public reader, and `broker` a profile's map.
 from knight import broker as brokers
 from knight import records as record_store
@@ -405,7 +405,8 @@ def source(tool: str) -> dict[str, Any]:
 
 
 # The reasons of a program's lookup that is refused before the gate is asked. Fixed text: the service is the caller's word.
-NO_QUESTION = "a program's question holds a plain domain alone: lower case letters, digits and hyphens, in two labels or more"
+NO_QUESTION = "a program's question holds a plain domain alone, in lower case letters, digits and hyphens and two labels or more, or a bucket as the scope lists one"
+ANOTHER_STORE = "a storage bucket is asked of the service its entry begins with, and of no other"
 NO_SERVICE = "the call names no program of the catalog with a sound row for the service it names"
 KEY_WANTED = "the service answers only with a key, and this version hands a program none, so nothing was asked"
 
@@ -434,6 +435,8 @@ def asked_row(call: dict[str, Any]) -> dict[str, Any]:
     try:
         questions = services.questions(call["tool"], call[SERVICE], call["subject"], known=known) if row["listed"] == services.MAY else ()
     except services.ServiceError as exc:
+        if services.bucket_of(call["subject"]) is not None:
+            raise SubjectError(ANOTHER_STORE) from exc
         if services.HOST.fullmatch(call["subject"]) is None:
             raise SubjectError(NO_QUESTION) from exc
         raise OsintError(NO_SERVICE) from exc
@@ -1003,6 +1006,7 @@ def door_short(report: egress.Report, stops: tuple[int, ...] = STOP_STATUSES) ->
 ALWAYS_FAILED = {"crtsh": 1}
 # The programs that end with a count of their own errors (own_errors). Of any other the proxy's report says what was answered.
 COUNTS_ERRORS = ("subfinder",)
+COUNTS_NO_ERRORS = ("s3scanner",)
 
 
 def own_errors(said: bytes, word: str) -> int | None:
@@ -1022,7 +1026,8 @@ def _program_short(report: egress.Report, envs: list[dict[str, Any]], proc: Any,
     """Why the names a program printed are not all its service holds, as far as its run shows: the service answered a question
     with a status that is no answer to it (answers_of), a question got no whole answer (door_short), the program failed, or it
     counts an error of its own or does not give its count. `word` is None for a program that gives none. None when nothing speaks against the list; what its names show is _names_short's to say."""
-    odd = next((env["status"] for env in envs if env["status"] not in (None, *answers_of(stops))), None)
+    # Of a bucket's three questions buckets.py says what each status means, a try after a 5xx among them.
+    odd = next((env["status"] for env in envs if env["status"] not in (None, 200)), None) if 403 in stops else None
     if odd is not None:
         return f"the service answered HTTP {odd}"
     if (why := door_short(report, stops)) is not None:
@@ -2412,7 +2417,8 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
     it has and fails, in the record, in one more query and in its result, so a list cut short never reads as a whole one."""
     engagement = call["engagement"]
     block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
-    if not any(e["status"] == 200 and e["body"] is not None for e in envs):
+    verdict = buckets.judged(envs) if kind == "bucket" else None
+    if verdict is None and not any(e["status"] == 200 and e["body"] is not None for e in envs):
         result.status = "failed"
         setup = [s for e in envs if not e["skipped"] and not e["error"] and (s := SETUP_STATUSES.get(call["tool"], {}).get(e["status"])) is not None]
         if setup:
@@ -2427,7 +2433,7 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
     red = osint_parse.Redactor(token_key(engagement), block.get("personal_data", "redact"))
     try:
         started = time.monotonic()
-        read = envs if printed is None else [{"question": call["tool"], "status": 200, "body": printed[0]}]
+        read = envs if printed is None else [{"question": call["tool"], "status": 200, "body": printed[0] if verdict is None else buckets.handed(verdict, printed[0])}]
         parsed = _facts(parser, read, call["subject"], kind, selectors, red, _listed_names(scope))
         # How long the bounded parse took, its fork, wait and reap included, in whole milliseconds.
         # The query entries are already in the chain, so the time goes in the facts entry written below.
@@ -2456,7 +2462,7 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         _query(call, status="failed", reasons=[PARSE_BOUND], reason_code=exc.code, failure_class=failure.INFRA_FATAL, **after)
         result.queries += 1
         return result
-    short = None if printed is None else printed[1] or _names_short(parsed["counts"], envs)
+    short = None if printed is None else (buckets.short(verdict, bool(parsed["counts"]["unparseable"])) if verdict is not None else None) or printed[1] or (_names_short(parsed["counts"], envs) if verdict is None else None)
     facts = []
     for fact in parsed["facts"]:
         question = fact.pop("question", None)
@@ -2505,12 +2511,12 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         "facts": len(facts), "candidates": candidates, "people": sum(people["people_by_category"].values()),
         "parse_ms": parse_ms,
     })
-    failed = [e for e in envs if e["status"] != 200 or e["error"]]
+    failed = [e for e in envs if e["status"] != 200 or e["error"]] if verdict is None else []
     result.status = "failed" if failed and not facts else "done"
     result.reasons = [f"{e['question']}: {e['skipped'] or e['error'] or ('HTTP ' + str(e['status']))}" for e in failed]
     result.facts, result.candidates, result.people, result.record = len(facts), candidates, sum(people["people_by_category"].values()), path
     if short:
-        said = f"{short}, so the list of {asked_as(call)} was not read whole; the names read before that are kept: {len(facts)}"
+        said = short if verdict is not None else f"{short}, so the list of {asked_as(call)} was not read whole; the names read before that are kept: {len(facts)}"
         _query(call, status="failed", reasons=[said], failure_class=failure.TOOL, **after)
         result.status, result.reasons, result.failure_class, result.queries = "failed", [said], failure.TOOL, result.queries + 1
     return result

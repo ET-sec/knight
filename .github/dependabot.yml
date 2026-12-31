@@ -97,6 +97,12 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+  # S3Scanner is built from source against this module file (containers/s3scanner/Dockerfile).
+  - package-ecosystem: gomod
+    directory: /containers/s3scanner
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
   # ffuf is built from source against this module file as well (containers/ffuf/Dockerfile).
   - package-ecosystem: gomod
     directory: /containers/ffuf
@@ -186,6 +192,7 @@ updates:
       - /containers/re-identify
       - /containers/rea
       - /containers/replay
+      - /containers/s3scanner
       - /containers/signin
       - /containers/smugglex
       - /containers/tshark

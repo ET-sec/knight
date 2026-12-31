@@ -42,6 +42,7 @@ The [public services](#public-services-knight-can-ask) below are asked by Knight
 | [Burp Suite](https://portswigger.net/burp) | PortSwigger | Commercial; bring your own |
 | [Apache Caldera](https://github.com/apache/caldera) | The Apache Software Foundation, from work begun at MITRE | Apache-2.0 |
 | [CloudGoat](https://github.com/RhinoSecurityLabs/cloudgoat) | Rhino Security Labs | BSD-3-Clause |
+| [S3Scanner](https://github.com/sa7mon/S3Scanner) | sa7mon | MIT |
 | [dnsx](https://github.com/projectdiscovery/dnsx), [nuclei](https://github.com/projectdiscovery/nuclei) and [subfinder](https://github.com/projectdiscovery/subfinder) | ProjectDiscovery | MIT |
 | [Gato-X](https://github.com/AdnaneKhan/gato-x) | Adnan Khan | Apache-2.0 |
 | [Ghidra](https://github.com/NationalSecurityAgency/ghidra) | National Security Agency | Apache-2.0 |

@@ -211,6 +211,8 @@ Every cloud call names an account, subscription or project the signed scope list
 
 ### S3Scanner
 
+**It runs, in the osint lane:** one bucket the signed scope names a call, as [osint.md](osint.md#s3scanner) tells. The rest of this section is the design from before it was built.
+
 **What it does.** Checks named Amazon Simple Storage Service (S3) buckets for existence and their read, write and access control list permissions; works with S3-compatible providers. MIT license, last push 2026-08-03 [28].
 
 **Why this one.** It goes deeper than cloud_enum on S3 permissions, which are the most common cloud storage exposure.

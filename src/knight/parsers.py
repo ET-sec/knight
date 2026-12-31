@@ -1572,6 +1572,8 @@ OSINT_FACTS: dict[str, dict[str, dict[str, Field]]] = {
         ),
     },
     "subfinder_jsonl_v1": {"name": _fact(found_in=_text(), under_subject=BOOL, wildcard=BOOL)},
+    "s3scanner_json_v1": {"bucket": _fact(name=_text(), exists=_text(), listing=_text(), permissions=_text(), everyone=_list(_text(), len(osint_parse.BUCKET_RIGHTS)),
+                                          signed_in=_list(_text(), len(osint_parse.BUCKET_RIGHTS)))},
     "rdap_json_v1": {
         "registration": _fact(
             status=_list(_text(), len(osint_parse.RDAP_STATUS)),
@@ -1654,6 +1656,7 @@ OSINT_COUNTS: dict[str, dict[str, Field]] = {
         flags=("truncated",),
     ),
     "subfinder_jsonl_v1": _counts("lines", "names", "outside_listed_subjects", "unparseable", flags=("truncated",)),
+    "s3scanner_json_v1": _counts("rights_told", "unparseable"),
     "rdap_json_v1": _counts("contacts", "unknown_roles"),
     "mail_posture_v1": _counts("questions", "unanswered", "unparseable"),
     "censys_host_v1": _counts(
@@ -1728,6 +1731,7 @@ _FAMILIES = {
     "directory_paths_v1": "directory_paths",
     "crtsh_json_v1": "crtsh",
     "subfinder_jsonl_v1": "subfinder",
+    "s3scanner_json_v1": "s3scanner",
     "rdap_json_v1": "rdap",
     "mail_posture_v1": "mail_posture",
     "censys_host_v1": "hosts",
@@ -1771,6 +1775,7 @@ _FAMILIES = {
 _OSINT = (
     osint_parse.crtsh_json_v1,
     osint_parse.subfinder_jsonl_v1,
+    osint_parse.s3scanner_json_v1,
     osint_parse.rdap_json_v1,
     osint_parse.mail_posture_v1,
     osint_parse.censys_host_v1,
@@ -2012,7 +2017,7 @@ def facts(
     elif name == "rdap_json_v1":
         result = entry.function(body, subject, kind, red)
     else:
-        # censys_host_v1 and shodan_host_v1 take the body, the subject and the redactor alone.
+        # censys_host_v1, shodan_host_v1 and s3scanner_json_v1 take the body, the subject and the redactor alone.
         result = entry.function(body, subject, red)
     found: dict[str, Any] = result
     return found
