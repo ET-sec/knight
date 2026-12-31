@@ -702,7 +702,7 @@ def probed(tag: str) -> dict:
 
 def python_image(name: str) -> str:
     """The tag of one of the Python images other than the browsers' (LAB_5_IMAGES), built as it is built for real: the
-    crawler, garak, jwt_tool, PyRIT and Snyk Agent Scan as the debut install's images and kubescape, nuclei, re-identify, smugglex, wcvs and ffuf as installed
+    crawler, garak, jwt_tool, PyRIT and Snyk Agent Scan as the debut install's images and kubescape, nuclei, re-identify, smugglex, wcvs, ffuf, S3Scanner and dnsx as installed
     third-party
     ones (images.ensure), Knight's own by images.ready, and the lab's by the lab's compose file, as the lab job builds
     them (Q-B), under compose's own tags. The recording relay's image (proxy) is the install's too, as
@@ -777,7 +777,7 @@ def test_every_python_image_has_one_way_to_be_built_for_its_probe(monkeypatch):
     for name in probed_here:
         tag = python_image(name)
         assert tag and (name.startswith("lab/") or ways[name] in ("ensure", "ready")), name
-    assert {name for name, way in ways.items() if way == "ensure"} == {"agent-scan", "crawler", "ffuf", "garak", "graphql-cop", "grpcurl", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "sqlmap", "wcvs"}
+    assert {name for name, way in ways.items() if way == "ensure"} == {"agent-scan", "crawler", "dnsx", "ffuf", "garak", "graphql-cop", "grpcurl", "jwt_tool", "kubescape", "nuclei", "proxy", "pyrit", "re-identify", "s3scanner", "smugglex", "sqlmap", "wcvs"}
     assert {name for name, way in ways.items() if way == "ready"} == {"agent-probe", "api-map", "broker", "caldera-import", "canary", "confirm", "directory-paths", "egress", "github-org", "mcp-call",
                                                                        "mcpfuzz", "oast", "oidcflow", "osint", "param-finder", "replay", "signin"}
     assert plain == ["botcheck"] and len(ways) + len(built) + len(plain) == len(probed_here) and set(built) == services and len(built) == len(services)
