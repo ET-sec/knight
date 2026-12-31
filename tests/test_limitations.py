@@ -10701,7 +10701,7 @@ def test_the_jwt_tool_rows_say_what_its_slot_its_record_and_its_placements_leave
     gap, effect, closed = _row_with(_gap_rows(), "The identity lab does not start on a Mac's knight-net")
     for phrase in ("exploit class identity work runs on knight-net alone", "`knight lab up --net` starts Juice Shop alone", "refuses `--identity`",
                    "`idp.lab.test`", "`ci_stand_in`", "rootful override", "Juice Shop, which does start there", "has not been tried",
-                   "`tests/live/test_m6_identity_exit.py` does so", "the one run of jwt_tool's own forging functions against a server, and it passed on 2026-12-31"):
+                   "`tests/live/test_m6_identity_exit.py` does so", "the one run of jwt_tool's own forging functions against a server, and it passes there"):
         assert phrase in effect, phrase
     assert "no live test does so yet" not in effect
     assert "a knight-net that loads the lab's built images" in closed, closed
