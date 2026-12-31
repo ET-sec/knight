@@ -15,6 +15,8 @@ What it reads, with no list to keep up to date:
   saved to needs a `sha256sum -c` or `shasum -a 256 -c` of its own in the same
   `run:`, against a SHA-256 written there or held in the env
 - the setup actions in SETUP_ACTIONS, which need a fixed `version`
+- every file of the virtual machines, sandbox/vm/ (machine_pins): the gVisor release a script names, and each line that could
+  bring a program into a machine and is none of the known ones
 - every `pip install` in a workflow `run:` and in a Dockerfile `RUN` (pip_installs): it needs
   --require-hashes -r FILE, and every requirement line in FILE needs a --hash=sha256:. A Dockerfile's FILE
   is the destination of a COPY in the same file, read from the tracked file that COPY takes. The requirements
@@ -22,6 +24,7 @@ What it reads, with no list to keep up to date:
   editable install
 - every package an `apk add` in a Dockerfile `RUN` installs (apk_pins): its exact revision, and the Alpine
   branch whose package index serves it, read from the tag of the stage's base image
+- the tools of RELEASE_LISTS (lock_pins), Ghidra and LIEF: the version their folder's tool.lock names
 
 A new profile, a new build folder or a new compose service is picked up the
 day it lands, once git tracks it: only the files git tracks are read
@@ -41,6 +44,7 @@ import fnmatch
 import json
 import os
 import posixpath
+import hashlib
 import re
 import shlex
 import sys
@@ -119,6 +123,8 @@ class Pin:
     problem: str = ""  # why the pin is not a pin; empty when it is
     used_in: list[str] = field(default_factory=list)
     base: bool = False  # only ever an input to a build in this repository, never run as it is
+    release_tag: str = ""  # the tag its maker's list gives a release, {} for the version; empty but for lock_pins
+    wait: int = 0  # the days a new release of it waits, counted from the day it was published
 
     @property
     def pinned(self) -> bool:
@@ -542,6 +548,121 @@ def workflow_pins(root: Path | Source) -> list[Pin]:
     return pins
 
 
+# What brings a program into a virtual machine (sandbox/vm/). GitHub runs the repository check on a pull request and not the unit
+# tests, so what is known stands here, in two halves.
+#
+# The two scripts that build a machine run as root in it while it has the internet, and no list of the ways that are wrong would ever
+# be whole. So each is held as a whole: GUEST_SCRIPTS has the SHA-256 of its lines (`_script_sum`), comments aside, with only the versions and
+# sums taken out that have a check of their own. Any other change to one of them is refused until its new sum is written here, by
+# somebody who has read what the line brings in.
+#
+# In every other file here a line with one of the words of BRINGS is refused unless it is a known one as a whole, so a pipe, a variable or a
+# second command makes it another. That keeps a change from drifting in. It does not stop a person who hides a fetch behind other words.
+#
+# gVisor is the wall around each tool in knight-re. Its lines are these six, in this order, the first four one behind the
+# other: the archive of one named release, its check, the unpacking, the clean-up, the registration with Docker, the version.
+GVISOR_STEPS = tuple(re.compile(step) for step in (
+    r"curl -fsSL -o /root/gvisor\.tar\.bz2 https://github\.com/gvisor/gvisor/releases/download/release-\d{8}\.\d+/gvisor-aarch64\.tar\.bz2",
+    r'echo "[0-9a-f]{64}  /root/gvisor\.tar\.bz2" \| sha256sum -c -',
+    r"tar -xjf /root/gvisor\.tar\.bz2 --no-same-owner --no-same-permissions -C /usr/bin runsc gvisor-bin",
+    r"rm -f /root/gvisor\.tar\.bz2",
+    r' *"runsc": \{"path": "/usr/bin/runsc", "runtimeArgs": \["--platform=systrap"\]\}',
+    r"runsc --version"))
+# The other known lines: apt, told its packages by plain names and Docker's by exact versions too (DOCKER_PACKAGE), and Docker's signing key and repository.
+MACHINE_LINES = tuple(re.compile(line) for line in (
+    r"apt-get update -q", r"apt-get clean", r"apt-get install -y -q(?: [a-z0-9][a-z0-9.+-]*(?:=[0-9][0-9A-Za-z.:~+-]*)?)+",
+    r"install -m 0755 -d /etc/apt/keyrings",
+    r"curl -fsSL https://download\.docker\.com/linux/ubuntu/gpg \| gpg --dearmor --yes -o /etc/apt/keyrings/docker\.gpg",
+    r'echo "deb \[arch=arm64 signed-by=/etc/apt/keyrings/docker\.gpg\] https://download\.docker\.com/linux/ubuntu \$VERSION_CODENAME stable"'
+    r" > /etc/apt/sources\.list\.d/docker\.list",
+    # An image by its digest, and the wrapper's own load of a tar it has checked against the manifest.
+    r'(?:as_user docker --host "\$sock"|docker) pull [a-z0-9][a-z0-9./_-]*:[\w.-]+@sha256:[0-9a-f]{64}',
+    r' *"\$docker" --host "unix://\$sock" load -i "\$work/image\.tar" >/dev/null \|\| die "docker load failed for \$file"',
+    # What the wrappers have the guest run: the two scripts above, and in the run phase, which has no way out, the probes and knight-net's turn.
+    r' +limactl shell "\$NAME" -- sudo sh -s <"\$HERE/provision(?:-net)?\.sh" \|\| die "provision(?:-net)?\.sh failed; knight-(?:re|net) stopped"',
+    r' +"\$limactl_path" shell "\$NAME" -- sudo sh -s <"\$HERE/probes/\$name\.sh" >/dev/null 2>&1; then',
+    r' +"\$limactl_path" shell "\$NAME" -- sudo sh -s -- "\$@" <"\$HERE/net-turn\.sh" >/dev/null 2>&1; then'))
+GUEST_SCRIPTS = {
+    "sandbox/vm/provision.sh": "7068296c4829b4044b1d79dda8ca3b232b6966f7c4990ce9da1d781fa5360e3a",
+    "sandbox/vm/provision-net.sh": "3edcf286793f6f564b39e619fd5d36bc3d0d9c1105b4c205e6e252c89ad9e225"}
+# The words of a line that could bring a program in, and the packages whose version only the line itself says.
+BRINGS = re.compile(r"\b(?:apt|apt-get|aptitude|add-apt-repository|dpkg|dnf|yum|apk|snap|flatpak|pip3?|pipx|npm|npx|gem|cargo|git|curl|wget|scp|sftp|rsync)\b"
+                    r'|\bgo (?:install|get|run)\b|\bdocker"?(?=\s)[^|;&]*\s(?:pull|cp|run|load|import|create|build|exec)\s|https?://|\.deb\b|\blimactl(?:_path)?"? +(?:shell|copy|cp)\b', re.IGNORECASE)
+DOCKER_PACKAGE = re.compile(r"^(?:docker[\w.-]*|containerd[\w.-]*)$")
+# The keys a machine's template may have. Lima knows others that run commands in the guest or take another template in.
+TEMPLATE_KEYS = frozenset({"vmType", "arch", "cpus", "memory", "disk", "images", "mounts", "mountType", "containerd", "ssh", "portForwards",
+                           "hostResolver", "propagateProxyEnv", "dns", "video"})
+NOT_A_STEP = "a line that names gVisor and is none of its known steps (scripts/pins.py GVISOR_STEPS), so nothing says which gVisor it brings"
+NOT_IN_ORDER = "gVisor in other steps than fetch, check, unpack and clean up, one behind the other, then registered, then its version"
+NOT_KNOWN = "a line that can bring a program into the machine and is none of the known ones (scripts/pins.py MACHINE_LINES)"
+NO_VERSION = "installed by apt at no exact version, so it takes whatever its repository serves that day"
+NOT_THE_SCRIPT = ("a script that builds a machine and is not the one whose lines have their sum in scripts/pins.py GUEST_SCRIPTS: read what each changed line "
+                  "brings into the machine, then write the new sum, {found}")
+NOT_A_KEY = "a key of a machine's template that is none of the known ones (scripts/pins.py TEMPLATE_KEYS); what a machine holds is said in its script alone"
+A_DOOR = "a way into the machine beside its script: no folder of the Mac is mounted, Lima's own containerd stays off, and each image has its location, its arch and a SHA-256 digest, and nothing beside them"
+
+
+def _template_doors(text: str) -> list[tuple[int, str, str]]:
+    """What a machine's template holds beside the known keys, or under one of them that opens another way in."""
+    doc = yaml.safe_load(text)
+    if not isinstance(doc, dict):
+        return [(1, "the template", NOT_A_KEY)]
+    found = [(str(key), NOT_A_KEY) for key in doc if key not in TEMPLATE_KEYS]
+    images = doc.get("images")
+    sound = {"mounts": doc.get("mounts") == [], "containerd": doc.get("containerd") == {"system": False, "user": False},
+             "images": isinstance(images, list) and bool(images) and all(isinstance(i, dict) and set(i) == {"location", "arch", "digest"} and DIGEST.fullmatch(str(i["digest"])) for i in images)}
+    found += [(key, A_DOOR) for key, holds in sound.items() if not holds]
+    return [(_line_of(text, f"{key}:"), f"{key}:", why) for key, why in found]
+
+
+def _script_sum(text: str) -> str:
+    """The SHA-256 of a build script's lines, comments and empty lines aside, with what has a check of its own taken out: the version of a package on an
+    apt line, and gVisor's release and its SHA-256, which tests/test_vm_wrappers.py GVISOR records."""
+    lines = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    lines = [re.sub(r"=[0-9][0-9A-Za-z.:~+-]*", "=", line) if line.startswith("apt-get install ") else line for line in lines]
+    lines = [re.sub(r"\b[0-9a-f]{64}\b|(?<=/)release-\d{8}\.\d+(?=/)", "", line) if any(step.fullmatch(line) for step in GVISOR_STEPS) else line for line in lines]
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+
+def machine_pins(root: Path | Source) -> list[Pin]:
+    """The gVisor release the scripts of sandbox/vm/ name, held as a workflow's download is, so the daily check follows it, and
+    every line of a file there that could bring a program into a machine another way, each with why it is refused.
+
+    A comment is no command: a whole line that starts with `#`, or with `;` in a sandbox profile. C source is not read."""
+    src = source(root)
+    pins: list[Pin] = []
+    for rel in (name for name in src.names() if name.startswith("sandbox/vm/") and not name.endswith(".c")):
+        text = src.path(rel).read_text(encoding="utf-8")
+        mark = ";" if rel.endswith(".sb") else "#"
+        script = not rel.endswith((".sb", ".yaml", ".yml"))
+        steps: list[tuple[int, int]] = []
+        found: list[tuple[int, str, str]] = []
+        for n, line in enumerate(text.splitlines(), 1):
+            if line.lstrip().startswith(mark):
+                continue
+            step = next((k for k, form in enumerate(GVISOR_STEPS) if form.fullmatch(line)), None)
+            if step is not None:
+                steps.append((n, step))
+            elif re.search(r"gvisor|runsc", line, re.IGNORECASE):
+                found.append((n, line, NOT_A_STEP))
+            elif script and BRINGS.search(line):
+                if not any(form.fullmatch(line) for form in MACHINE_LINES):
+                    found.append((n, line, NOT_KNOWN))
+                elif line.startswith("apt-get install "):
+                    packages = (word.partition("=") for word in line.split()[4:])
+                    found += [(n, name, NO_VERSION) for name, _, version in packages if DOCKER_PACKAGE.fullmatch(name) and not version]
+        if steps and ([k for _, k in steps] != list(range(len(GVISOR_STEPS))) or steps[3][0] - steps[0][0] != 3):
+            found.append((steps[0][0], "gVisor", NOT_IN_ORDER))
+        elif steps:
+            pins += download_pins(rel, text, 0, "\n".join(line for line in text.splitlines() if any(form.fullmatch(line) for form in GVISOR_STEPS)), {})[0]
+        if rel.endswith((".yaml", ".yml")):
+            found += _template_doors(text)
+        if rel in GUEST_SCRIPTS and (held := _script_sum(text)) != GUEST_SCRIPTS[rel]:
+            found.append((1, "the script as a whole", NOT_THE_SCRIPT.format(found=held)))
+        pins += [Pin("release", "a machine's own", rel, n, said.strip()[:80], problem=why) for n, said, why in found]
+    return pins
+
+
 @dataclass
 class PipInstall:
     file: str  # the workflow or Dockerfile, from the repository root
@@ -875,10 +996,49 @@ def uv_locks(root: Path | Source = ROOT) -> list[tuple[str, int, str]]:
     return out
 
 
+# Tools whose files a folder's tool lock pins, so nothing above finds them, with the list of releases their maker publishes on
+# GitHub: the repository, and the tag it gives a release, {} standing for the version. The daily freshness check follows each
+# (tool_freshness.check_listed). Ghidra's zip comes from there; LIEF's wheels come from PyPI, and Dependabot proposes them too.
+RELEASE_LISTS = {"ghidra": ("NationalSecurityAgency/ghidra", "Ghidra_{}_build"), "re-identify": ("lief-project/LIEF", "{}")}
+NUMBERS = re.compile(r"^\d+(\.\d+){1,3}$")
+# Where a tool's build folder lies: layout.CONTAINERS, written here since this script loads without Knight's package (tests/test_pins.py
+# holds the two equal).
+CONTAINERS = "containers"
+
+
+def lock_pins(root: Path | Source = ROOT) -> list[Pin]:
+    """One pin for each tool of RELEASE_LISTS whose folder holds a tracked tool lock: the version its lock names, and as `wait`
+    the days its trust row makes a new release wait. What cannot be read is the pin's problem, so it is never called current."""
+    src = source(root)
+    names = set(src.names())
+    out = []
+    for folder, (upstream, form) in RELEASE_LISTS.items():
+        lock, trust = f"{CONTAINERS}/{folder}/tool.lock", "config/supply/trust.yaml"
+        if lock not in names:
+            continue
+        version, days, problem = "", None, ""
+        try:
+            entry = json.loads(src.path(lock).read_text(encoding="utf-8"))
+            version = str(entry.get("version") or "") if isinstance(entry, dict) else ""
+        except (OSError, ValueError):
+            problem = "not followed: its tool lock cannot be read"
+        if not problem and not NUMBERS.fullmatch(version):
+            problem = "not followed: its tool lock names no version of numbers"
+        rows = yaml.safe_load(src.path(trust).read_text(encoding="utf-8")) if trust in names else None
+        for row in (rows.get("rows") or []) if isinstance(rows, dict) else []:
+            if isinstance(row, dict) and row.get("tool") == folder:
+                days = row.get("cooldown_days")
+        if not problem and (type(days) is not int or days < 0):
+            problem = "not followed: its trust row names no whole number of days a release waits"
+        out.append(Pin("release", upstream.split("/")[1], lock, 1, f"{upstream}@{version or 'unread'}", upstream=upstream, version=version,
+                       problem=problem, release_tag=form, wait=days if type(days) is int else 0))
+    return out
+
+
 def discover(root: Path | Source = ROOT) -> list[Pin]:
     """Every pin in the tree, one entry per place it is written. `root` is a repository root, or a Source."""
     src = source(root)
-    return profile_pins(src) + dockerfile_pins(src) + compose_pins(src) + workflow_pins(src)
+    return profile_pins(src) + dockerfile_pins(src) + compose_pins(src) + workflow_pins(src) + machine_pins(src)
 
 
 def grouped(pins: list[Pin]) -> list[Pin]:

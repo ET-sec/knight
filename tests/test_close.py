@@ -28,7 +28,7 @@ import yaml
 import knightd_fixtures as kf
 import queue_rows
 from knight import (accounts, approval, audit, cli, close, commit, commitsvc, credential, decision, dispatch, eventlog, graph, keystore,
-                    knightd, parse, paths, queuestore, records, run, scope, signer)
+                    knightd, parse, paths, queuestore, records, run, scope, signer, vmstamp)
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 from test_scope import ADMIN, CUSTOMER, accounts_doc
 
@@ -200,6 +200,60 @@ def test_close_purges_the_evidence_copy(two, keys, tmp_path, capsys):
     for unreached in close.UNREACHED:
         assert unreached in out
     assert "agent client transcripts" in out and "knight-re" in out
+
+
+BY_HAND = (f"if {ENGAGEMENT} ran work on knight-re, recreate the knight-re VM by hand: close does not recreate it, and what the "
+           "work left there survives until it is")
+SERVED = (f"knight-re served {ENGAGEMENT} and takes no further call; recreate it with sandbox/vm/knight-re.sh delete, create, build and start: "
+          "close does not recreate it, and what the work left there survives until it is")
+
+
+@pytest.fixture
+def generation(tmp_path, monkeypatch):
+    """A knight-re instance's generation, in the test's own VM folder (tests/conftest.py `_private_vm_state`)."""
+    (tmp_path / "vms").mkdir()
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    path = vmstamp.generation_path()
+    path.parent.mkdir(parents=True, mode=0o700)
+    path.write_text("a1" * 32 + "\n")
+    path.chmod(0o600)
+    return "a1" * 32
+
+
+def test_close_spends_the_generation_its_engagement_was_served_by_and_prints_the_recreate_step(two, keys, generation):
+    # Failed before: close wrote no mark, so the VM still read as
+    # the closed engagement's own, and the step said "if".
+    assert vmstamp.bind(generation, "re-1", ENGAGEMENT) is None
+    out = closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    assert "knight-re" in out.purged and SERVED in out.manual and BY_HAND not in out.manual
+    assert vmstamp.read_stamp(generation) == {"generation": generation, "daemon_id": "re-1", "engagement": ENGAGEMENT,
+                                              "spent": f"engagement {ENGAGEMENT}, which it served, is closed"}
+    assert f"engagement {ENGAGEMENT}, which it served, is closed" in str(vmstamp.refusal(generation, "re-1", OTHER))
+
+
+@pytest.mark.parametrize("case", ["no generation", "no stamp", "another engagement's", "a stamp that cannot be read"])
+def test_close_marks_no_generation_its_engagement_did_not_use(two, keys, request, case):
+    if case != "no generation":
+        generation = request.getfixturevalue("generation")
+    if case == "another engagement's":
+        assert vmstamp.bind(generation, "re-1", OTHER) is None
+    if case == "a stamp that cannot be read":
+        vmstamp.stamp_path(generation).write_text("{")
+        vmstamp.stamp_path(generation).chmod(0o600)
+    before = {p.name: p.read_bytes() for p in paths.vm_state().iterdir()} if case != "no generation" else None
+    out = closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    assert "knight-re" in out.purged and BY_HAND in out.manual and SERVED not in out.manual
+    assert before == ({p.name: p.read_bytes() for p in paths.vm_state().iterdir()} if before is not None else None)
+
+
+def test_a_close_that_cannot_write_the_mark_says_so_beside_the_step(two, keys, generation, monkeypatch):
+    # Nothing runs there all the same: the stamp still names the closed engagement, so every other one is refused.
+    assert vmstamp.bind(generation, "re-1", ENGAGEMENT) is None
+    monkeypatch.setattr(vmstamp, "mark_spent", lambda *a: "knight-re could not be marked for recreate: no space")
+    out = closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    at = out.manual.index(SERVED)
+    assert out.manual[at + 1] == "knight-re could not be marked for recreate: no space" and "knight-re" in out.purged
+    assert f"served engagement {ENGAGEMENT}" in str(vmstamp.refusal(generation, "re-1", OTHER))
 
 
 def test_the_close_record_names_the_engagement_event_log_among_what_close_cannot_reach(two, keys, home):

@@ -335,7 +335,7 @@ def test_the_image_arch_workflow_names_every_file_scripts_pins_reads_a_pin_from(
         assert any(fnmatch.fnmatchcase(name, g) for g in globs), name
     # The kinds of file scripts/pins.py reads, in names it would read them from that no pin uses today.
     for name in ("Dockerfile", "a/b/Dockerfile.dev", "x/tool.Containerfile", "Containerfile", "ops/docker-compose.dev.yml",
-                 "compose.yaml", "lab/compose.override.yaml", "profiles/web/new.yaml", ".github/workflows/new.yaml"):
+                 "compose.yaml", "lab/compose.override.yaml", "profiles/web/new.yaml", ".github/workflows/new.yaml", "sandbox/vm/new.sh", "sandbox/vm/new.yaml"):
         assert any(fnmatch.fnmatchcase(name, g) for g in globs), name
     for name in ("src/knight/cli.py", "docs/runtime.md", "catalog/tools.yaml", "README.md"):
         assert not any(fnmatch.fnmatchcase(name, g) for g in globs), name

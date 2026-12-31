@@ -60,7 +60,8 @@ def root_in_vm(vm, script):
                   "--runtime", "runc", ALPINE, "sh", "-s", stdin=script)
 
 
-def test_doctor_reports_confined_vm_and_both_runtimes(vm):
+def test_doctor_reports_confined_vm_and_both_runtimes(vm, real_vm_state):
+    # The row on the runtimes reads which build script made this machine, a mark in the VM's own folder on the Mac.
     assert doctor.re_vm() == doctor.Check("knight-re", doctor.OK, doctor.RE_VM_OK)
     runtimes = doctor.re_runtimes()
     assert runtimes.status == doctor.OK

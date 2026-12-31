@@ -270,7 +270,7 @@ import ipaddress
 
 import yaml
 
-from knight import accounts, accountsource, addresses, anchor, approval, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, counting, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, layout, loot, mac_ranges, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, relaycall, scope, supply, tools, keystore, frames, sandbox, toolkey, wire
+from knight import accounts, accountsource, addresses, anchor, approval, artifacts, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, counting, credential, daemons, decision, egress, evidence, failure, findings, frames, gate, guard, images, keystore, lab, layout, loot, mac_ranges, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, relaycall, sandbox, scope, supply, toolkey, tools, vmstamp, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.verify import VerifyError, access, web
@@ -278,12 +278,16 @@ from knight.container import RunError
 from knight.scope import session_send
 
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target")
+# The record fields a call on an artifact may keep, and no call on a target. Each joins it in the commit that adds its branch
+# and its check; any other field a parser returns for such a call is refused as unrouted, since every other branch was
+# written for a target. _BRANCHED names none of them, so a call on a target is refused as unrouted with one of these.
+ARTIFACT_FIELDS: tuple[str, ...] = ("re_identities", "re_functions", "re_overviews", "re_pieces")
 # How a family 6 call with no IPv6 path is refused before the claim; ipv6_path_refusal adds which part failed.
 NO_IPV6_PATH = "no IPv6 path from this machine"
 # What the call runs, as only the harness may say it (binding.py): a caller's value is discarded, here and by knight
-# gate check, and the harness sets exec_sha256. subject_kind stays the caller's for now, since an OSINT call
-# carries it.
-EXEC_FIELDS = ("exec_sha256", "isolation", "network_mode", "effective_class", "artifact_proofs")
+# gate check, and the harness sets exec_sha256. subject_kind is not here, since an OSINT lookup types its own subject:
+# _execute, which runs no lookup, drops a caller's and sets it for an artifact call alone (profile.subject_fields).
+EXEC_FIELDS = ("exec_sha256", "isolation", "network_mode", "memory_record", "effective_class", "artifact_proofs")
 # The other fields only the harness sets on a call. _execute drops a caller's value of each, and admission.py
 # HARNESS_FIELDS reads this tuple, so the queue drops the same ones.
 HARNESS_ONLY = ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy", "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach", "canary", *profile.API_FIELDS, "api_map_scripts", "api_map_pages", "host_platform")
@@ -337,6 +341,8 @@ NO_READER = ("a replay call reads its finding from the engagement's sealed evide
              "holds {engagement}'s key; run it from knight run or knight verify, which unlock the key once before the first call")
 # The same refusal for an API map call, whose script or page list comes from the engagement's sealed crawl records
 # (api_map_scripts, api_map_pages). knight verify runs no such call, so these words name knight run alone.
+NO_ARTIFACT_READER = ("an artifact call reads its artifact from the engagement's sealed evidence, and this run was given no reader that "
+                      "holds engagement {engagement}'s key: knight run opens one before its first call; nothing was run")
 NO_MAP_READER = ("an API map call reads its script or page list from the engagement's sealed evidence, and this run was given no "
                  "reader that holds {engagement}'s key; run it from knight run, which unlocks the key once before the first call")
 # Why a call to a profile that uses the ai slots is refused when the signed scope gives it no one endpoint entry.
@@ -827,15 +833,20 @@ UNASKED_FUZZ_REASON = ("the fuzz report holds a record or a check the profile th
 # the scheme, host and port WCVS echoed of its one URL, and is held the same way. nuclei_matches hold what nuclei matched
 # (parse.nuclei_jsonl_v1): a match names no address, so its arm holds it to the foreign check as the probes arm does, and
 # parse.nuclei_check holds it first to a template of the one set the call ran.
+# re_identities hold the one record Knight's re-identify tool printed of an artifact (parse.re_identify_v1),
+# re_functions the one of Ghidra's export (parse.ghidra_json_v1), re_overviews the one of REA's overview
+# (parse.rea_evidence_v1) and re_pieces the one of the files REA took out of a package (parse.rea_pieces_v1); ARTIFACT_FIELDS
+# routes each, and no call on a target files one.
 ROUTED_FIELDS = ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms",
                  "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints",
-                 "exchanges", "web_checks", "disguised_pages", "workflows", "workflow_variants", "nuclei_matches")
+                 "exchanges", "web_checks", "disguised_pages", "workflows", "workflow_variants", "nuclei_matches",
+                 "re_identities", "re_functions", "re_overviews", "re_pieces")
 # disguised_pages hold the disguised crawl's pages (parse.stealth_crawl_v1), routed since its run arm came,
 # which runs the call behind its recording relay; its records name no address, and stealth_check holds them to the
 # pages the operator typed, in order.
 REFUSED_FIELDS = ("frames",)
-# The fields execute's branch chain has an arm of its own for, the one list it reads to route a parse (never
-# ROUTED_FIELDS): a field joins it in the same edit as its arm. One here with no arm would reach the assets arm, so
+# The fields execute's branch chain has an arm of its own for, the one list it reads to route a parse of a call on a target
+# (never ROUTED_FIELDS), as ARTIFACT_FIELDS is for a call on an artifact: a field joins it in the same edit as its arm. One here with no arm would reach the assets arm, so
 # tests/test_run.py test_every_routed_field_has_a_branch_of_its_own runs every field here as well as ROUTED_FIELDS.
 _BRANCHED = ("pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms", "canary_documents",
              "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints", "exchanges", "web_checks",
@@ -895,6 +906,14 @@ MEM_COUNT_ONLY = "a memory kill was counted in the call's cgroup; Docker's recor
 MEM_NO_DOCKER = "cannot tell whether the memory limit killed a process: Docker's record cannot be read"
 MEM_NO_COUNT = "cannot tell whether the memory limit killed a process: the call's cgroup cannot be read"
 MEM_NEITHER = "cannot tell whether the memory limit killed a process: neither record can be read"
+# The four a call under gVisor on knight-re adds, where no cgroup count exists (sandbox_verdict). The first two say what was seen
+# and what it most likely was: exit 137 that Knight did not cause has other makers, and nothing tells them apart.
+MEM_SANDBOX = ("its gVisor sandbox ended with exit 137, and no kill of this call's own is on record: most likely its memory limit; a halt from another "
+               "Knight home or a docker kill by hand reads the same")
+MEM_TOOL = ("its tool ended with exit 137 in a sandbox that lived on, and no kill of this call's own is on record: most likely its memory limit; a tool "
+            "that gives this number itself reads the same")
+MEM_NOT_RUNSC = "cannot tell whether the memory limit killed a process: Docker does not say the tool's container ran under runsc"
+MEM_UNRULED = "cannot tell whether the memory limit killed a process: no record of a memory kill is trusted under gVisor yet"
 
 
 @dataclass(frozen=True)
@@ -904,7 +923,7 @@ class MemoryVerdict:
 
     - "clean": no memory kill and no uncertainty. The tool's exit alone decides done or failed, as before OOM-FC. The
       only outcome a call may end done on (at exit 0).
-    - "killed": a memory kill. The call fails whatever the tool exited and nothing it wrote is parsed, as a tool's own
+    - "killed": a memory kill, or under gVisor an end that reads as one (sandbox_verdict). The call fails whatever the tool exited and nothing it wrote is parsed, as a tool's own
       exit does (the class of a 137); `reason` is the fixed phrase, failure class TOOL.
     - "unknown": neither source could settle it. The call fails closed, class INFRA_TRANSIENT, with `reason` the fixed
       phrase; no reader reads it done. The caller keeps the `_docker_own` guard: a 125 to 127
@@ -954,6 +973,54 @@ def memory_verdict(docker: bool | None, count: bool | None) -> MemoryVerdict:
     if count is None:
         return MemoryVerdict("unknown", MEM_NO_COUNT)
     return MemoryVerdict("unknown", MEM_NO_DOCKER)
+
+
+def sandbox_verdict(memory: container.MemoryRecord | None, code: int | None, ours: bool, lived: bool = False) -> MemoryVerdict:
+    """The memory verdict of a call under gVisor on knight-re, by the one record confine.MEMORY_RECORD names.
+
+    No holder can watch such a call, so no cgroup count is weighed. `memory` is Docker's record of the exited container,
+    `code` docker run's exit, `ours` whether a kill of Knight's own, the in-image wrapper's, gave it, and `lived` whether the
+    wrapper itself told that exit, so the sandbox outlived the tool. In order:
+
+    - a kill Docker recorded is a kill, whichever record is trusted;
+    - a record nobody could read, or one of a container Docker does not say ran under runsc, tells nothing;
+    - `exit_137`: exit 137 that Knight did not cause fails the call as a memory kill does, in words that say what was seen, and
+      any other end is none;
+    - with no record ruled, nothing is believed. The gate and the container pipeline refuse such a call before it runs.
+    """
+    if memory is not None and memory.oom_killed is True:
+        return MemoryVerdict("killed", MEM_BOTH)
+    if memory is None or memory.oom_killed is None:
+        return MemoryVerdict("unknown", MEM_NO_DOCKER)
+    if memory.ran_runtime != "runsc":
+        return MemoryVerdict("unknown", MEM_NOT_RUNSC)
+    if confine.MEMORY_RECORD == "exit_137" and code == 137 and not ours:
+        return MemoryVerdict("killed", MEM_TOOL if lived else MEM_SANDBOX)
+    if confine.MEMORY_RECORD in confine.MEMORY_RECORDS:
+        return MemoryVerdict("clean", None)
+    return MemoryVerdict("unknown", MEM_UNRULED)
+
+
+def killed_by_wrapper(proc: subprocess.CompletedProcess[bytes] | None, capture: FramedCapture | None) -> bool:
+    """Whether a verified kill frame says the in-image wrapper killed the tool (a member cap or the deadline), with its
+    status the process's exit: Knight's own kill."""
+    return (proc is not None and capture is not None and capture.error is None and capture.fault is None
+            and capture.end is not None and bool(capture.end.kill) and capture.end.status == proc.returncode)
+
+
+def told_by_wrapper(proc: subprocess.CompletedProcess[bytes] | None, capture: FramedCapture | None) -> bool:
+    """Whether a verified last frame with no kill in it gives the process's exit: the wrapper lived to say how its tool ended."""
+    return (proc is not None and capture is not None and capture.error is None and capture.fault is None
+            and capture.end is not None and not capture.end.kill and capture.end.status == proc.returncode)
+
+
+def tool_verdict(isolation_class: str, memory: container.MemoryRecord | None, proc: subprocess.CompletedProcess[bytes] | None,
+                 capture: FramedCapture | None) -> MemoryVerdict:
+    """The memory verdict of a tool call that ended: sandbox_verdict's for the gvisor class, which runs on knight-re
+    alone, and otherwise memory_verdict's, from Docker's record and the call's own parent cgroup count."""
+    if isolation_class == "gvisor":
+        return sandbox_verdict(memory, proc.returncode if proc is not None else None, killed_by_wrapper(proc, capture), told_by_wrapper(proc, capture))
+    return memory_verdict(memory.oom_killed if memory is not None else None, memory.counted if memory is not None else None)
 
 
 class NotResolvedError(RunError):
@@ -1058,6 +1125,18 @@ class Result:
     # match of a template of the one set the call ran. They hold a template id, a severity, CVE and CWE ids and two
     # hashes, never a URL, an extracted value or a payload.
     nuclei_matches: list[dict[str, Any]] | None = None
+    # What Knight's own re-identify tool said of the call's artifact (parse.re_identify_v1), held to the file itself by
+    # parse.re_identify_check: numbers, flags, closed words and each section's name as hex, never text of the binary.
+    re_identities: list[dict[str, Any]] | None = None
+    # Ghidra's export of the call's artifact (parse.ghidra_json_v1): functions by segment and offset, and import names of the
+    # knowledge base's pattern, which are the binary's own text. No other module reads the field.
+    re_functions: list[dict[str, Any]] | None = None
+    # REA's overview of the call's artifact as Knight's own driver prints it (parse.rea_evidence_v1): closed words, counts
+    # and hashes, never text of REA's answer or of the binary.
+    re_overviews: list[dict[str, Any]] | None = None
+    # What REA took out of the call's artifact, a package or a firmware image (parse.rea_pieces_v1): counts, closed words, and each file
+    # by its SHA-256 and size, never a name. The files stand in the call's sealed output; `knight artifact take` brings them in (artifacts.take).
+    re_pieces: list[dict[str, Any]] | None = None
     # A failure whose full text quotes the tool's output: that text, kept only in the sealed run record, and its code
     # (FOREIGN_ADDRESSES and the rest), which the chain entry carries beside the fixed reason in `reasons`.
     detail: list[str] | None = None
@@ -1652,6 +1731,7 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         # (cli._cleanup_lines, from Result.cleanup), as for a call on any daemon, so the standing lines leave it out.
         # A call that is never recorded prints it through unrecorded, which gives every line net_left_standing gives.
         result.standing = net_left_standing(daemon, None)
+    unmarked = unmarked or mark_vm_spent(result, extra)
     # A place on this machine in the call's reasons or its cleanup words becomes fixed words in the record, so those
     # two hold the same text in the record and its chain entry (audit.append replaces the same
     # in every entry it writes). The record's other reason keys, such as kill_error, stopped_error, left_why and
@@ -1719,6 +1799,11 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         **({"workflow_variants": result.workflow_variants} if result.workflow_variants is not None else {}),
         # Only a nuclei call adds what it matched, likewise.
         **({"nuclei_matches": result.nuclei_matches} if result.nuclei_matches is not None else {}),
+        # Only a call on an artifact adds what its tool said of it, likewise.
+        **({"re_identities": result.re_identities} if result.re_identities is not None else {}),
+        **({"re_functions": result.re_functions} if result.re_functions is not None else {}),
+        **({"re_overviews": result.re_overviews} if result.re_overviews is not None else {}),
+        **({"re_pieces": result.re_pieces} if result.re_pieces is not None else {}),
         # Only a failure whose full text quotes the tool's output keeps that text, here and never in the chain.
         **({"detail": result.detail} if result.detail else {}),
         # The daemon the call asked before its claim, or None for a call refused before that.
@@ -1880,7 +1965,7 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             "lane": result.call["lane"],
             "tool": result.call["tool"],
             "profile": named["profile"],
-            "target": named["target"],
+            **{field: named.get(field, value) for field, value in commit.subject(result.call).items()},
             "resolved_address": result.call.get("resolved_address"),
             "source_address": extra.get("source_address"),
             "args_sha256": result.call.get("args_sha256"),
@@ -1930,6 +2015,8 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             **{key: extra[key] for key in ACCOUNT_ENTRY if key in extra},
             # Only a call whose kill or guard removal its daemon did not confirm: its start stays open (audit.open_starts).
             **({"unstopped": True} if extra.get("unstopped") else {}),
+            # Only a started call that spends the knight-re instance it ran on whatever its end (vmstamp.chain_refusal).
+            **({vmstamp.SPENDS_KEY: extra[vmstamp.SPENDS_KEY]} if extra.get(vmstamp.SPENDS_KEY) and type(start) is int else {}),
             # Only a finished tool whose guard removal was not confirmed: why, beside its kept output.
             **({"cleanup": extra["cleanup"]} if extra.get("cleanup") else {}),
             # Only a call refused as untested in a family it has no path or profile for carries it (ipv6_path_refusal).
@@ -1983,8 +2070,9 @@ def _server_host_matches(host: Any, address: Any) -> bool:
         return False
 
 
-def foreign_addresses(records: list[dict[str, Any]], approved: str) -> list[str]:
-    """Addresses parsed records name other than the one the gate approved, sorted; empty when all match."""
+def foreign_addresses(records: list[dict[str, Any]], approved: str | None) -> list[str]:
+    """Addresses parsed records name other than the one the gate approved, sorted; empty when all match. With none
+    approved, for a call on an artifact, any address a record names is foreign."""
     return sorted({str(r.get("address")) for r in records if "address" in r and not same_address(r.get("address"), approved)})
 
 
@@ -2330,8 +2418,8 @@ def maps_origin(prof: profile.Profile) -> bool:
 
 
 def replay_reader(calls: list[dict[str, Any]], engagement: str) -> records.Reader | None:
-    """The engagement's reader, unlocked now, when any of `calls` replays a finding or maps an origin's scripts or
-    pages (maps_origin); None when none does.
+    """The engagement's reader, unlocked now, when any of `calls` replays a finding, reads an artifact, or maps an
+    origin's scripts or pages (maps_origin); None when none does.
 
     The run loop never asks for a passphrase (decision 0022), so the command that runs such calls unwraps the root
     here, once, before its first call, and hands the reader to every call. A call whose profile does not load is left
@@ -2342,7 +2430,7 @@ def replay_reader(calls: list[dict[str, Any]], engagement: str) -> records.Reade
             prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile") or None)
         except (KeyError, TypeError, profile.ProfileError):
             continue
-        if replays(prof) or maps_origin(prof):
+        if replays(prof) or maps_origin(prof) or prof.artifact_input is not None:
             return records.open(engagement).unlock()
     return None
 
@@ -2447,12 +2535,15 @@ def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str
     return slots, replay_of
 
 
-def network_for(target: str, box: container.Backend) -> str:
-    """Lab names and lab addresses use the internal lab network; everything else the egress bridge.
+def network_for(target: str | None, box: container.Backend) -> str:
+    """Lab names and lab addresses use the internal lab network; everything else the egress bridge. A call on an artifact
+    has no target and runs on no network at all.
 
     A lab address is one inside the lab network's subnets on the call's own backend, the daemon its containers run on.
     The daemons.DaemonError of a daemon that cannot name them is let through, and execute refuses before the claim.
     """
+    if target is None:
+        return container.NONE
     name = gate_canonical(target)
     if name.endswith(".lab.test"):
         return lab.NETWORK
@@ -3841,7 +3932,7 @@ def runtime_record(ident: dict[str, Any], isolation_class: str) -> dict[str, Any
     return {"class": isolation_class, "name": name, "entry": dict(entry) if isinstance(entry, dict) else None, "engine_version": ident.get("version")}
 
 
-def lookup_refusal(target: str, network: str, ident: dict[str, Any]) -> str | None:
+def lookup_refusal(target: str | None, network: str, ident: dict[str, Any]) -> str | None:
     """Why this call's lab name will not be looked up on the daemon `ident` describes, or None, decided before any claim.
 
     A lab name is looked up behind a guard open only to Docker's resolver, which holds only on a Docker Engine whose
@@ -3850,7 +3941,7 @@ def lookup_refusal(target: str, network: str, ident: dict[str, Any]) -> str | No
     of it helps and it is refused in those words. An address needs no lookup, and a name off the lab is looked up by
     the harness over DNS over HTTPS, on no daemon at all.
     """
-    if gate.is_ip_literal(target) or network != lab.NETWORK:
+    if target is None or gate.is_ip_literal(target) or network != lab.NETWORK:
         return None
     version = ident.get("version")
     major = daemons.engine_major(version)
@@ -3874,8 +3965,11 @@ def call_family(call: dict[str, Any]) -> tuple[int, str | None]:
 
     The gate's reading: `address_family` when the call names one, else 6 for an IPv6 address target in
     its one spelling and 4 for anything else, an IPv4-mapped address and a name included. A family the call names must
-    be the number 4 or 6, a bool not counting as one, and an address target must be of it.
+    be the number 4 or 6, a bool not counting as one, and an address target must be of it. A call on an artifact
+    connects over none: it reads as 4, whose command line carries no family's arguments.
     """
+    if "target" not in call:
+        return 4, None
     try:
         target = addresses.canonical(gate_canonical(call["target"]))
     except addresses.AddressError:
@@ -4324,11 +4418,12 @@ def _file_nuclei(result: Result, extra: dict[str, Any], records: list[dict[str, 
 
 def _hold_to_call(field: str, records: list[dict[str, Any]], call: dict[str, Any], prof: profile.Profile, values: dict[str, Any],
                   slots: dict[str, Any], late: dict[str, Any], extra: dict[str, Any], signed_scope: dict[str, Any],
-                  summary: tuple[dict[str, Any] | None, str] = (None, "")) -> None:
+                  summary: tuple[dict[str, Any] | None, str] = (None, ""), handed: list[tuple[str, str, bytes]] | None = None) -> None:
     """Refuse (parse.ParseError) the records of a field whose parser holds them to the call that ran, as the parser's
     in fixed words: a canary-plant record of another op or document, a PyRIT export of another objective, brief,
     attack, bound, obtain label or form, an Atomic row of another test, an api map candidate of a script the call did not
-    list, a parameter name that is not on the finder's word list. Records of any other field pass."""
+    list, a parameter name that is not on the finder's word list, a record of another artifact than the one the gate judged or of another action than the call's. `handed`
+    is the input members the call sent the tool. Records of any other field pass."""
     if field == "canary_documents":
         # The one record of a call that did what its profile asked, on the document id the harness handed the
         # tool: any other is the tool's word alone, refused as the parser's in fixed words.
@@ -4370,9 +4465,51 @@ def _hold_to_call(field: str, records: list[dict[str, Any]], call: dict[str, Any
     elif field == "web_checks" and extra.get("parser") == "param_finder_v1":
         # Each name is one of the list the finder's image is built from, and never a word a page put there.
         parse.param_finder_check(records, tools.param_names())
+    elif field == "re_identities":
+        # The one record of the artifact the gate judged, held to the bytes Knight handed the tool (parse.re_identify_check).
+        parse.re_identify_check(records, call.get("artifact"), handed[0][2] if handed else None)
+    elif field == "re_functions":
+        # The one export of the artifact the gate judged and of the action the call asked for (parse.ghidra_check).
+        parse.ghidra_check(records, call.get("artifact"), values.get("action"))
+    elif field == "re_overviews":
+        # What came of the action the call asked for, on the artifact the gate judged (parse.rea_check).
+        parse.rea_check(records, call.get("artifact"), values.get("action"))
+    elif field == "re_pieces":
+        # What REA took out of the artifact the gate judged, from the place the call named (parse.rea_pieces_check).
+        parse.rea_pieces_check(records, call.get("artifact"), values.get("begin"))
     # The summary a parser declares joins the record's note only once its records are held to the call:
     # a refused crawl or map files no done count from the tool's word.
     note_summary(extra, records, *summary)
+
+
+def scrub_artifact_record(call: dict[str, Any], parser: str, records: list[dict[str, Any]], extra: dict[str, Any]) -> list[dict[str, Any]]:
+    """What the parser of a call on an artifact returned, with each key a detector finds in it removed and sealed in the
+    loot store. When a binary holds more keys than the scrub seals, how many were removed without a seal goes in the sealed
+    run record as `secrets_unsealed`; the raw output in the evidence store still holds them."""
+    unsealed = 0
+    if parser in loot.HEX_NAMES:
+        records, unsealed = loot.scrub_names(call["engagement"], call["run_id"], call["tool"], records)
+    elif parser in loot.FIELDS:
+        dropped_keys: set[str] = set()
+        records, _ = loot.scrub(call["engagement"], call["run_id"], call["tool"], records, loot.FIELDS[parser], unsealed=dropped_keys)
+        unsealed = len(dropped_keys)
+    if unsealed:
+        extra["secrets_unsealed"] = unsealed
+    return records
+
+
+def tool_ending(prof: profile.Profile, code: int) -> str:
+    """What a call's reason adds after an exit code that Knight's own re-identify tool, its Ghidra export entry or its driver of
+    REA gives a meaning, or nothing. The tool's own line ends in sealed output, so without these words a file that was not looked at
+    reads as a tool that broke. Exit 1 of re-identify is Python's own failure and the watchdog's end of a hang alike, so its
+    words name no cause; the export entry and the driver give it no meaning."""
+    parser = prof.data.get("parser")
+    words = {"re_identify_v1": parse.re_identify_ending, "ghidra_json_v1": parse.ghidra_ending, "rea_evidence_v1": parse.rea_ending,
+             "rea_pieces_v1": parse.rea_ending}.get(parser)
+    if words is None:
+        return ""
+    said = "re-identify: the tool did not finish, so the file was not looked at" if parser == "re_identify_v1" and code == 1 else words(code)
+    return f": {said}" if said else ""
 
 
 def _hold_tls_to_signed_scheme(field: str, records: list[dict[str, Any]], lane: Any, mcp: dict[str, str], ai: dict[str, str]) -> None:
@@ -5328,18 +5465,176 @@ def relay_installed() -> bool:
     return _relay_row() is not None
 
 
+# --- a call on an artifact: milestone M7 (decision 0020) ---------------------------------------------
+#
+# A call of lane re names an artifact by its SHA-256 and no target. It runs under gVisor on knight-re, on no network, so
+# the run loop looks nothing up, starts no guard and proves no address. In place of those: the VM's generation and what
+# it has served (vmstamp), its confinement rows inside the call, and the artifact's bytes, opened once the gate has
+# allowed the call and hashed again here and by the in-image wrapper. _execute asks each helper below in a line or two;
+# none of them runs a call.
+
+# What an artifact call's record says it ran on, when knight-re's rows passed inside it (decision 0020, point 6).
+CONFINED_VM = "confined_vm"
+RE_ROWS_FAILED = "knight-re's confinement rows failed inside this call, so no call runs on it (decision 0020, point 5)"
+
+
+def required(call: dict[str, Any]) -> tuple[str, ...]:
+    """The fields `call` must hold: REQUIRED, with the artifact in place of the target for a call of lane re."""
+    return tuple("artifact" if f == "target" and call.get("lane") == profile.ARTIFACT_LANE else f for f in REQUIRED)
+
+
+def subject_problem(call: dict[str, Any]) -> str | None:
+    """Why what `call` names cannot be what it is about, or None: a call of lane re names an artifact by its SHA-256 and
+    neither a target nor an address family, which only a call that connects has."""
+    if call.get("lane") != profile.ARTIFACT_LANE:
+        return None
+    if held := [f for f in ("target", "address_family") if f in call]:
+        return f"a call of lane {profile.ARTIFACT_LANE} reads an artifact on no network, so it names no {held[0]}"
+    if not artifacts.SHA256.fullmatch(call["artifact"]):
+        return "a call's artifact is a SHA-256: 64 lower-case hex digits"
+    return None
+
+
+def artifact_input_refusal(prof: profile.Profile, values: dict[str, Any], call: dict[str, Any]) -> str | None:
+    """Why the profile's artifact input is not the artifact the call names and the gate judges, or None."""
+    if prof.artifact_input is None or values[prof.artifact_input[0]] == call.get("artifact"):
+        return None
+    return f"input {prof.artifact_input[0]} names another artifact than the call does; the two are one SHA-256"
+
+
+def artifact_member(prof: profile.Profile, call: dict[str, Any], reader: records.Reader | None) -> tuple[list[tuple[str, str, bytes]], str | None]:
+    """The one input member an artifact call sends, its input's name, the SHA-256 the gate judged and the bytes that hash
+    to it, or no member and why. Asked last before the tool, so nothing is opened for a call the gate refused; the bytes
+    stay in memory and go to the wrapper alone, which holds them to the same SHA-256 before the tool starts."""
+    if prof.artifact_input is None or reader is None:
+        return [], "the call's profile reads no artifact, or no reader holds the engagement's key; no tool was started"
+    name, most = prof.artifact_input
+    try:
+        data = artifacts.sealed_bytes(reader, call["artifact"], most)
+        wire.inputs_section([(name, call["artifact"], len(data))])
+    except (artifacts.ArtifactError, wire.WireError) as exc:
+        return [], str(exc)
+    return [(name, call["artifact"], data)], None
+
+
+def vm_prepare(target: str | None, extra: dict[str, Any]) -> tuple[str | None, tuple[list[str], str] | None]:
+    """For a call with no target, the generation of the knight-re instance it runs on, by the name its host gave it, and
+    why no call runs there, as (reasons, failure class), or None: a generation that cannot be read refuses as policy,
+    then the confinement rows are asked (vm_rows_refusal). Both come before any docker command. A call with a target
+    asks neither."""
+    if target is not None:
+        return None, None
+    try:
+        generation = vmstamp.read_generation()
+    except vmstamp.VmStampError as exc:
+        return None, ([str(exc)], failure.POLICY)
+    return generation, vm_rows_refusal(generation, extra)
+
+
+def vm_rows_refusal(generation: str, extra: dict[str, Any]) -> tuple[list[str], str] | None:
+    """Why no call runs on knight-re by its confinement rows, as (reasons, failure class), or None when every row
+    passes. Asked inside an artifact call before any docker command reaches the VM's socket, so a VM that fails its rows
+    is asked nothing (decision 0020, point 5); a reader that raises is a row that failed. A host agent seen under a
+    profile that lets the guest reach the internet or the host (confine.OPEN_PROFILES) marks the instance spent when a
+    stamp binds it to an engagement already (vmstamp.mark_open), so a restart under the run profile does not let it serve
+    that engagement again. Every refusal is the VM's, so the whole run meets it."""
+    try:
+        problems = confine.re_problems()
+    except Exception as exc:  # noqa: BLE001 - fail closed: a row that cannot be read is a row that failed
+        problems = [f"{type(exc).__name__}: {exc}"]
+    if not problems:
+        return None
+    extra["failure"] = "harness"
+    reasons = [f"{RE_ROWS_FAILED}: {'; '.join(parse.clean(p) or 'a row with no words' for p in problems)}"]
+    if {confine.profile_problem(kind, confine.NAME) for kind in confine.OPEN_PROFILES} & set(problems):
+        unmarked = vmstamp.mark_open(generation)
+        reasons += [unmarked] if unmarked else []
+    return reasons, failure.INFRA_FATAL
+
+
+def vm_refusal(call: dict[str, Any], ident: dict[str, Any], generation: str, cls: str, extra: dict[str, Any]) -> tuple[list[str], str] | None:
+    """Why no call runs on the knight-re instance `generation` names, as (reasons, failure class), or None once the
+    instance is bound to the call's engagement. Asked on the daemon's own reply `ident`, before any claim or spend.
+
+    Its confinement rows were asked before any docker command (vm_rows_refusal). In order: what the instance has
+    served, by its stamp and then by the engagement's chain, whose finding is marked in the stamp again; then the bind.
+    Every refusal is the VM's, so the whole run meets it. The generation and the basis go in `extra`, for the call's
+    start and its `call` entry, and so does the word that an exploit class call spends the instance, though the gate
+    allows none on an artifact yet."""
+    engagement = call["engagement"]
+    extra["daemon"][vmstamp.GENERATION_KEY] = generation
+    stamped = vmstamp.refusal(generation, ident["id"], engagement)
+    if stamped:
+        return [stamped], failure.POLICY
+    chained = vmstamp.chain_refusal(generation, engagement, _lease_held)
+    if chained:
+        unmarked = vmstamp.mark_spent(generation, ident["id"], engagement, chained[2]) if chained[2] else None
+        return [chained[0], *([unmarked] if unmarked else [])], chained[1]
+    bound = vmstamp.bind(generation, ident["id"], engagement)
+    if bound:
+        if bound[1] == failure.INFRA_FATAL:
+            extra["failure"] = "harness"
+        return [bound[0]], bound[1]
+    extra["isolation_basis"] = CONFINED_VM
+    if cls == "exploit":
+        extra[vmstamp.SPENDS_KEY] = vmstamp.EXPLOIT
+    return None
+
+
+def vm_commit_refusal(chain: list[dict[str, Any]], generation: str, engagement: str) -> tuple[str, str] | None:
+    """Why the knight-re instance a call was checked on may not take it at its commit, with the class, or None.
+
+    The generation is read once more, since a VM deleted and made again while the call prepared is another VM: the stamp
+    the call was bound by names the one that is gone, and another engagement may bind the new one. Then the chain the
+    commit verified under its lock is asked, as vm_refusal asked it before the claim (vmstamp.commit_refusal)."""
+    try:
+        now = vmstamp.read_generation()
+    except vmstamp.VmStampError as exc:
+        return str(exc), failure.POLICY
+    if now != generation:
+        return "knight-re was deleted and made again while this call was prepared, so it was checked on a VM that is gone; run it again", failure.INFRA_TRANSIENT
+    return vmstamp.commit_refusal(chain, generation, engagement)
+
+
+def mark_vm_spent(result: Result, extra: dict[str, Any]) -> str | None:
+    """Mark the knight-re instance a call ran on spent, when it ended `unstopped` or was a started exploit class call, and
+    give None, or why the mark could not be written, which joins the call's reasons. The call's `call` entry is the
+    second means (vmstamp.chain_refusal). For an unstopped call the terminal's lines say so (Result.standing), and
+    execute settles no such start, as on knight-net."""
+    daemon = extra.get("daemon")
+    generation = daemon.get(vmstamp.GENERATION_KEY) if isinstance(daemon, dict) else None
+    spends = extra.get(vmstamp.SPENDS_KEY) and type(extra.get("start_entry")) is int
+    if generation is None or not (extra.get("unstopped") or spends):
+        return None
+    engagement = result.call["engagement"]
+    why = vmstamp.SPENT_UNSTOPPED if extra.get("unstopped") else vmstamp.SPENT_EXPLOIT
+    unmarked = vmstamp.mark_spent(generation, str(daemon.get("id")), engagement, why.format(engagement=engagement))
+    if unmarked:
+        result.reasons = [*result.reasons, unmarked]
+    if extra.get("unstopped"):
+        result.standing = [f"daemon: {daemon['name']} at {daemon['host']}, daemon id {daemon.get('id')}",
+                           "warning: a container of this call may still stand on knight-re, and this VM takes no further call until it is "
+                           f"recreated; {vmstamp.RECREATE}"]
+    return unmarked
+
+
 def early_refusal(prof: profile.Profile, values: dict[str, Any], call: dict[str, Any], scope: dict[str, Any],
                   reader: records.Reader | None, dry_run: bool) -> tuple[str, str] | None:
     """The refusals _execute meets right after a call's key route, before any sealed record is read and any docker
     command, with each one's failure class; None when there is none. First a browser map's relay refusals
-    (relay_refusal). Then a call that reads a finding, or an API mapper's script or page list, from sealed evidence
-    with no reader unlocked for its engagement (NO_READER, NO_MAP_READER): the run loop never unwraps a root or asks
+    (relay_refusal), and an artifact input that is not the call's artifact. Then a call that reads a finding, an
+    artifact, or an API mapper's script or page list, from sealed evidence with no reader unlocked for its engagement
+    (NO_READER, NO_ARTIFACT_READER, NO_MAP_READER): the run loop never unwraps a root or asks
     for a passphrase, so Knight's own setup failed and no run credential counts the refusal (infra_fatal). It stands
     apart from _execute, so _execute stays within its recorded length."""
-    if (relayed := relay_refusal(prof, values, call["lane"], scope, call["target"])) is not None:
+    if (relayed := relay_refusal(prof, values, call["lane"], scope, call.get("target"))) is not None:
         return relayed
-    if (replays(prof) or maps_origin(prof)) and not dry_run and not (reader is not None and reader.engagement == call["engagement"] and reader.unlocked):
-        return (NO_READER if replays(prof) else NO_MAP_READER).format(engagement=call["engagement"]), failure.INFRA_FATAL
+    if (other := artifact_input_refusal(prof, values, call)) is not None:
+        return other, failure.POLICY
+    reads = replays(prof) or maps_origin(prof) or prof.artifact_input is not None
+    if reads and not dry_run and not (reader is not None and reader.engagement == call["engagement"] and reader.unlocked):
+        words = NO_ARTIFACT_READER if prof.artifact_input is not None else NO_READER if replays(prof) else NO_MAP_READER
+        return words.format(engagement=call["engagement"]), failure.INFRA_FATAL
     return None
 
 
@@ -6800,7 +7095,8 @@ def _execute(
         raise RunError(f"per_target {per_target!r} must be a whole number from 1")
     attempt = 1
     # Fields only the harness may set; a caller's value is discarded.
-    call = {k: v for k, v in call.items() if k not in ("approval", *HARNESS_ONLY, *gate.EMBEDDED_FIELDS, *EXEC_FIELDS)}
+    call = {k: v for k, v in call.items() if k not in ("approval", "subject_kind", *profile.dropped_fields(call.get("lane")), *HARNESS_ONLY, *gate.EMBEDDED_FIELDS, *EXEC_FIELDS)}
+    call |= profile.subject_fields(call.get("lane"))
     call, too_deep = recordable(call)
     try:
         # The plan reference is the harness's business; the gate never sees it.
@@ -6815,9 +7111,11 @@ def _execute(
     elif not isinstance(call["profile"], str):
         raise RunError(f"call profile {call['profile']!r} must be a profile name")
     signed_scope = verified_scope
-    missing = [f for f in REQUIRED if not isinstance(call.get(f), str) or not call[f]]
+    missing = [f for f in required(call) if not isinstance(call.get(f), str) or not call[f]]
     if missing:
         raise RunError(f"call is missing {', '.join(missing)}")
+    if (wrong := subject_problem(call)) is not None:
+        raise RunError(wrong)
     for key in ("engagement", "run_id"):
         if not paths.safe_id(call[key]):
             raise RunError(f"call {key} {call[key]!r} must be letters, digits, dot, dash or underscore")
@@ -6888,7 +7186,7 @@ def _execute(
     rate = (verified_scope.get("limits") or {}).get("requests_per_second_per_target", profile.DEFAULT_RATE)
     if not isinstance(rate, int) or isinstance(rate, bool) or not 1 <= rate <= 10000:
         raise RunError(f"scope limits.requests_per_second_per_target {rate!r} is not a whole number from 1 to 10000")
-    slots = {"target": call["target"], "limits.requests_per_second_per_target": str(rate)}
+    slots = {**({"target": call["target"]} if "target" in call else {}), "limits.requests_per_second_per_target": str(rate)}
     # Slots filled with the address, after args_sha256 is taken: a plant's own document id (document_slots).
     late: dict[str, str] = {}
     # A plant's document, which its start entry carries as plant_doc, and the started plant a remove deletes: set
@@ -7099,10 +7397,10 @@ def _execute(
     # The class the profile names is a gate input, judged against the tool's catalog minimum. A profile
     # that names none adds no key and the gate reads runc; the call and its claim carry no class, while the record's
     # runtime entry names the class the call ran under (runc when the profile names none).
-    gate_class = {"isolation": prof.isolation} if "isolation" in prof.data else {}
+    gate_class = profile.gate_fields(call, prof)
     # The gate has no network, so the harness checks the owner's proof and hands the gate the result.
     prover = prover or authorize.Prover(public_key=public_key)
-    verified_scope = prover.attach(verified_scope, call["target"])
+    verified_scope = prover.attach(verified_scope, call.get("target"), call.get("artifact"))
 
     # The containers of the lookup or the tool last started, named here so a call that may still run can name them.
     may_run: list[str] = []
@@ -7129,7 +7427,7 @@ def _execute(
             # The one reason is an owner's proof Knight could not check (decision 0014): no owner and no resolver
             # said no, so the refusal is Knight's own and no run credential counts it.
             return refuse(verdict.reasons, failure.INFRA_TRANSIENT, by_gate=True, run_wide=verdict.run_wide)
-        stop = verdict.stop_lane or prover.decoy_reason(verified_scope, call["target"]) is not None  # a decoy stops the lane
+        stop = verdict.stop_lane or prover.decoy_reason(verified_scope, call.get("target")) is not None  # a decoy stops the lane; a call on a binary has no target
         cls = failure.DECOY if stop else failure.POLICY if verdict.run_wide else failure.TARGET_CAUSED
         return refuse(verdict.reasons, cls, stop, by_gate=True, run_wide=verdict.run_wide)
 
@@ -7267,8 +7565,8 @@ def _execute(
         try:
             # One spelling from here on, after the gate judged the call as given: an IPv4-mapped address is its IPv4
             # address in the record, the guard and the tool's {resolved_ip}, and a trailing dot leaves an address an
-            # address. A zone is free text and refuses.
-            target = addresses.canonical(gate_canonical(call["target"]))
+            # address. A zone is free text and refuses. None for a call on an artifact, which reaches no address.
+            target = addresses.canonical(gate_canonical(call["target"])) if "target" in call else None
         except addresses.AddressError as exc:
             return refuse([str(exc)], failure.TARGET_CAUSED)
         # The backend names its daemon first, once for the whole call: every image, lookup, guard and tool
@@ -7276,6 +7574,10 @@ def _execute(
         # name needs the list scan's image; it asks the daemon nothing but a lab address's subnets. The daemon is the
         # one the signed scope names for the call's lane: knight-net for a web call when its web_daemon says so, and
         # never the lanes daemon in its place when knight-net's socket is not there (daemons.for_call).
+        # The VM an artifact call runs in and its confinement rows, before any docker command (vm_prepare).
+        generation, vm_held = vm_prepare(target, extra)
+        if vm_held:
+            return refuse(vm_held[0], vm_held[1], run_wide=True)
         try:
             box = container.backend(daemons.for_call(call["lane"], verified_scope))
             network = network_for(target, box)
@@ -7316,20 +7618,21 @@ def _execute(
                     raise images.SourceMoved(f"the image {image!r} is not {bound['image']!r}, the one the call's exec_sha256 is bound to; nothing was run")
                 if lookup and lookup_prof is prof:
                     resolve_image = image
-                guard_image = box.guard_image(call["engagement"], bound=bound["guard_image"])
+                # A call on no network starts neither a guard nor, on knight-re, a holder, so it readies neither image.
+                guard_image = box.guard_image(call["engagement"], bound=bound["guard_image"]) if target is not None else None
                 # OOM-FC: the holder image is readied and held to the build ref the call's
                 # exec_sha256 is bound to, here before any claim, as the guard image is. A sandbox/holder/ folder changed after
                 # the hash was taken raises SourceMoved and nothing is claimed or run; a daemon that cannot build or load
                 # it (knight-re, a stale knight-net export) refuses here, before the tool runs. The tag is handed through
                 # Isolation so _run never ensures one unbound at call time.
-                holder_image = box.holder_image(call["engagement"], bound=bound["holder_image"])
+                holder_image = box.holder_image(call["engagement"], bound=bound["holder_image"]) if target is not None else None
                 # A proxied call's egress proxy image, Knight's own folder, held to the build ref its exec_sha256 bound.
                 egress_image = proxy_image(box, call["engagement"], bound["egress_proxy"]["image"]) if prof.proxy is not None else None
                 relay_tag, relay_key = relay_image(box, call["engagement"], bound["relay_image"]) if profile.behind_relay(prof) else None, workflow_key(prof, kept)
                 # The id the daemon gives each image the call readied, asked now, before any container: the record says
                 # which images the daemon held when the call was let through, None for one it has no id for (a pinned image
                 # it has not pulled). The daemon's own word, never what ran, and nothing runs by id (GA-032).
-                image_ids = {"image_id": box.image_id(image), "guard_image_id": box.image_id(guard_image)}
+                image_ids = {"image_id": box.image_id(image), **({"guard_image_id": box.image_id(guard_image)} if guard_image is not None else {})}
                 if resolve_image:
                     image_ids["resolve_image_id"] = box.image_id(resolve_image)
         except daemons.DaemonError as exc:
@@ -7413,12 +7716,15 @@ def _execute(
             extra["lookup_refused"] = True
             return refuse([refused_lookup], failure.INFRA_FATAL)
         # The profile's isolation class, judged on the same daemon reply and in the same place: a class this call's
-        # guarded tool spec cannot run in (container.class_refusal: vm, and every gvisor call, since gvisor runs only
+        # tool spec cannot run in (container.class_refusal: vm, and gvisor behind a guard, since gvisor runs only
         # with no network) fails the call before the run stop, the claim and the start, so no plan rank is spent, no
         # container starts and the call never runs under a weaker class. Knight's own failure, which no target caused,
-        # so a run credential does not count it. class_refusal answers first for every class the run loop meets, so
-        # daemons.runtime_refusal is a second check that does not fire here; a direct backend call reaches it.
-        refused_class = container.class_refusal(isolation_class, container.GUARDED) or daemons.runtime_refusal(ident, isolation_class)
+        # so a run credential does not count it. class_refusal answers first for every guarded call, so
+        # daemons.runtime_refusal decides for a call on no network alone.
+        # Judged in the mode the call's spec runs in, the profile's own `network`, which the gate heard and exec_sha256
+        # binds: on no network gvisor may run, and runtime_refusal decides.
+        mode = prof.network or container.GUARDED
+        refused_class = container.class_refusal(isolation_class, mode) or daemons.runtime_refusal(ident, isolation_class)
         if refused_class:
             unavailable = Result("failed", call, reasons=[refused_class], argv=template, failure_class=failure.INFRA_FATAL)
             extra["failure"] = "harness"
@@ -7479,6 +7785,8 @@ def _execute(
                     extra["failure"] = "harness"
                 return refuse([stamp_refused[0]], stamp_refused[1], run_wide=True)
             extra["isolation_basis"] = basis
+        if generation is not None and (vm_refused := vm_refusal(call, ident, generation, call_class(call, prof, catalog_raw), extra)):
+            return refuse(vm_refused[0], vm_refused[1], run_wide=True)
         # A scope signed again while this call was checked or its image built: asked first, since the read can take a while.
         moved = scope_moved() if scope_moved is not None else None
         if moved is not None:
@@ -7507,7 +7815,10 @@ def _execute(
             if refused_gateway:
                 return refuse([refused_gateway], failure.TARGET_CAUSED)
         found: authorize.TargetAddress | None = None
-        if network != lab.NETWORK and gate.is_ip_literal(target):
+        address: str | None = None
+        if target is None:
+            pass  # Nothing to look up, to screen or to prove: the call reaches no address.
+        elif network != lab.NETWORK and gate.is_ip_literal(target):
             if ipaddress.ip_address(target).version == 6:
                 # An IPv4 address this IPv6 address carries in a form the gate does not fold still meets the scope's
                 # decoys and exclusions, and a match is the target's refusal.
@@ -7583,7 +7894,7 @@ def _execute(
             return refuse([refused], failure.POLICY)
         if overridden:
             extra["rootful_override"] = True
-        if network == lab.NETWORK and not gate.is_ip_literal(target):
+        if network == lab.NETWORK and target is not None and not gate.is_ip_literal(target):
             # Where the name is looked up, written once the lookup is tried, so a lookup a stop or its guard ended
             # still names it; the record's hash in the chain's `call` entry binds it.
             extra["resolve"] = {"via": "docker", "network": network, "nameserver": guard.EMBEDDED_RESOLVER, "port": guard.DNS_PORT}
@@ -7592,7 +7903,7 @@ def _execute(
                 # The lowest address of the call's family every resolver returned: the one the gate judges again and
                 # the guard opens.
                 address = found.address
-            else:
+            elif target is not None:
                 # An address is its own; a lab name is looked up here, behind its guard.
                 lookup = f"knight-{call_id}-{attempt}-resolve"
                 may_run[:] = [lookup, f"{lookup}-guard", f"{lookup}-holder"]
@@ -7629,7 +7940,7 @@ def _execute(
             if held_said:
                 return held_back()
             return refuse([guard.words_with_left(exc)], stop_class() if stop_said else failure.INFRA_TRANSIENT)
-        call["resolved_address"] = address
+        call |= {"resolved_address": address} if address is not None else {}
         # An OAST call plants the address of Knight's recorded callback listener: the harness reads the started
         # listener from the daemon and sets the harness-only fields the gate proves that address against, exactly as
         # resolved_address above is set and admission drops from a caller. A call that is not one (the catalog does not
@@ -7665,7 +7976,7 @@ def _execute(
                                       "last_index": oast_snapshot.last_index, "log_bytes": oast_snapshot.log_bytes,
                                       "log_sha256": oast_snapshot.log_sha256}
         # A name's owner can point it anywhere, so in letter mode, and in internal mode outside the free ranges, the address needs its owner's proof too.
-        verified_scope = prover.attach_address(verified_scope, address, call.get("target"))
+        verified_scope = prover.attach_address(verified_scope, address, call.get("target")) if address is not None else verified_scope
         with observe.in_flight("opa eval"):
             # Now the daemon the call's identity names by its socket, the one its containers run on.
             verdict = gate.ask({**call, **gate_class, "daemon": daemons.role(daemons.Daemon(ident["name"], ident["host"]))}, verified_scope, catalog=catalog_raw)
@@ -7744,6 +8055,15 @@ def _execute(
                     if late:
                         classed.append(late[1])
                         return late[0]
+                # knight-re's too, and that it is still the VM whose generation the call read before its first docker command.
+                if generation is not None and (spent_vm := vm_commit_refusal(entries, generation, call["engagement"])):
+                    classed.append(spent_vm[1])
+                    return spent_vm[0]
+                # One call on knight-re at a time, held by the open starts on this VM in this verified chain
+                # (vmstamp.holders): Knight's own scheduling, so no run credential counts the refusal.
+                if generation is not None and (re_held := vmstamp.holders(entries, generation)):
+                    classed.append(failure.INFRA_TRANSIENT)
+                    return vmstamp.busy(re_held)
                 # The caller's hold, asked once more now the check has passed and before the start is built: a pause
                 # that landed while this append waited for the lock hands the call back, with nothing written for it.
                 if holding(under_lock=True):
@@ -7839,7 +8159,8 @@ def _execute(
         # (guard.start, container.Isolation); no call is handed one.
         isolation = container.Isolation(
             network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image, call_id=call_id, attempt=attempt,
-            deadline=hard, until=commit.guard_until(hard, window_end), isolation=isolation_class, max_output=output_cap, holder_image=holder_image, seccomp_sha256=seccomp_sha256,
+            deadline=hard, until=commit.guard_until(hard, window_end) if target is not None else None, isolation=isolation_class, max_output=output_cap,
+            holder_image=holder_image, seccomp_sha256=seccomp_sha256, mode=mode,
         )
         if cut_by is not None:
             # The cap the member ran under, which the control header handed the wrapper, when the call's cap cut it
@@ -7848,7 +8169,12 @@ def _execute(
         tool_name = f"knight-{call_id}-{attempt}"
         # The holder joins the list, as the lookup's does (above): a call that carries an id runs its tool under a holder
         # of its own, so an unstopped tool call may leave it standing too.
-        may_run[:] = [tool_name, f"{tool_name}-guard", f"{tool_name}-holder", *([f"{tool_name}-relay"] if relay_tag else [])]
+        may_run[:] = [tool_name, *([f"{tool_name}-guard", f"{tool_name}-holder"] if target is not None else []), *([f"{tool_name}-relay"] if relay_tag else [])]
+        if target is None:
+            # The artifact's own bytes, opened only now that the gate has allowed the call, as its one input member.
+            sent, unread = artifact_member(prof, call, reader)
+            if unread is not None:
+                return refuse([unread], failure.INFRA_FATAL)
 
         def halt(why: str, cls: str, proc: subprocess.CompletedProcess[bytes] | None, withheld: str | None = None,
                  facts: Sequence[str] = (), detail: list[str] | None = None) -> Result:
@@ -8010,7 +8336,8 @@ def _execute(
     if outcome.cleanup:
         # The tool finished and its output is kept; why its guard may still stand goes beside it.
         extra["cleanup"] = outcome.cleanup
-    if outcome.guarded:
+    if outcome.guarded or target is None:
+        # What the guard opened, or, for a call on an artifact, that it had no network at all.
         extra["egress"] = guarded_to
     if outcome.closed and not window_bound:
         # A hard deadline before the window end passed before the tool started, which only a wall clock that jumped (a
@@ -8127,10 +8454,8 @@ def _execute(
     # OOM-FC: Docker's record (State.OOMKilled) and the call's own parent cgroup count, weighed in one
     # place (memory_verdict). "killed" fails the call whatever the tool exited, as a recorded kill did before OOM-FC;
     # "unknown" fails it closed; "clean" lets the exit decide done or failed.
-    verdict = memory_verdict(
-        memory.oom_killed if memory is not None else None,
-        memory.counted if memory is not None else None,
-    )
+    # A call under gVisor has one record in place of the two (tool_verdict).
+    verdict = tool_verdict(isolation_class, memory, proc, capture)
     mem_killed = verdict.outcome == "killed"
     # The specific words for the sealed record (never the public reason), when the verdict is unknown: which source
     # could not be read.
@@ -8185,9 +8510,7 @@ def _execute(
     # own kill. When Docker's record was read clean and only the parent count could not be read, that kill's reason comes
     # first, as before OOM-FC, with the count's why kept beside it in the record; a record Knight could not read at all
     # still fails closed.
-    wrapper_killed = (proc is not None and capture is not None and capture.error is None and capture.fault is None
-                      and capture.end is not None and bool(capture.end.kill) and capture.end.status == proc.returncode)
-    unknown_closes = verdict.outcome == "unknown" and not (wrapper_killed and memory is not None and memory.oom_killed is not None)
+    unknown_closes = verdict.outcome == "unknown" and not (killed_by_wrapper(proc, capture) and memory is not None and memory.oom_killed is not None)
     if unknown_closes and (proc is None or not _docker_own(proc.returncode, mem_started)):
         # Neither source could say whether a process the tool ran was killed for memory while the tool went on: the call
         # fails closed as Docker's, and nothing the tool wrote is parsed. An unwrapped call's stdout is stored as its
@@ -8264,6 +8587,7 @@ def _execute(
             reason, extra["failure"] = over_the_cap(proc.returncode, output, outcome.relay,
                                                     _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared, mem_started))
             exit_sign_ins(prof, extra, proc.returncode, mem_started, output)
+            reason += tool_ending(prof, proc.returncode)
         result.reasons = [reason]
         # docker run's own exits are the daemon failing, never the tool, but only when its container never started:
         # a tool that started and exited 125 to 127 by itself is the tool's exit. A memory kill is
@@ -8284,11 +8608,11 @@ def _execute(
                 records = sandbox.parse(entry, output, summary=said)
                 extra.update(counting.counted(entry.name, output, prof, values))  # how much of what it asked got an answer
             extra.update(nuclei_count(entry.name, output))
-            _hold_to_call(entry.record_field, records, call, prof, values, slots, late, extra, signed_scope, (said or None, entry.name))
+            _hold_to_call(entry.record_field, records, call, prof, values, slots, late, extra, signed_scope, (said or None, entry.name), handed=sent)
             _hold_tls_to_signed_scheme(entry.record_field, records, call.get("lane"), mcp, ai)
             # The route is decided here, from _BRANCHED and never ROUTED_FIELDS, before the scrub, so a call refused as
             # unrouted stores nothing its parser returned but the raw evidence.
-            routed = entry.record_field in _BRANCHED
+            routed = entry.record_field in (_BRANCHED if target is not None else ARTIFACT_FIELDS)
             # Each URL's origin as the tool gave it: the scrub below can move a session value that repeats the host and
             # port out of every URL, which would leave a handle where the origin check needs the host.
             origins = url_origins(records)
@@ -8296,7 +8620,9 @@ def _execute(
                 seal_obtained(call["engagement"], signed_scope, records, obtain_named(prof, values, slots), plan=extra.get("plan"),
                               call_id=extra.get("call_id"))
             fields = loot.FIELDS.get(entry.name)
-            if fields and routed:
+            if routed and target is None:
+                records = scrub_artifact_record(call, entry.name, records, extra)
+            elif fields and routed:
                 # A session value or other secret the target sent moves to the loot store and the record keeps a handle (loot.py);
                 # the raw output above is stored whole, so the chain's evidence hash is still the tool's own bytes.
                 records = loot.scrub_written(call, entry.name, records)
@@ -8370,7 +8696,7 @@ def _execute(
             result.failure_class = failure.INFRA_TRANSIENT
         else:
             # The planner refers to hosts by the in-scope name, the gate approved the address.
-            named = [{"target": call["target"], **r} for r in records]
+            named = [{**commit.subject(call), **r} for r in records]
             # A fuzz record of any kind but the server's holds None at address, which names no host, so only the
             # records that name one are compared.
             named_hosts = [r for r in records if r.get("address") is not None] if entry.record_field == "fuzz" else records
@@ -8643,6 +8969,15 @@ def _execute(
                 _file_pages(result, extra, records, named, entry.record_field, (call.get("inputs") or {}).get("steps"))
             elif entry.record_field == "nuclei_matches" and not foreign:
                 _file_nuclei(result, extra, records, named, values, call)
+            elif entry.record_field == "re_identities" and not foreign:
+                # The record of the call's own artifact, filed under its SHA-256 (commit.subject); it names no address.
+                result.re_identities = named
+            elif entry.record_field == "re_functions" and not foreign:
+                result.re_functions = named
+            elif entry.record_field == "re_overviews" and not foreign:
+                result.re_overviews = named
+            elif entry.record_field == "re_pieces" and not foreign:
+                result.re_pieces = named
             elif entry.record_field == "exchanges":
                 _file_exchanges(result, extra, records, named, values, call, address)
             elif foreign:

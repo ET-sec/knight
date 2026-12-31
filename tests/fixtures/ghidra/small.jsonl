@@ -1,0 +1,6 @@
+{"analysis":"finished","artifact_sha256":"9f4ff04d6daf5fcdb07be2e3480b33408bc6dbbcd0c9f324938dca667f80736c","code_bytes":368,"code_unread":32,"error_marks":0,"fid":"off","format":"knight-ghidra-export/1","image_base":1048576,"import_lines":14,"language":"x86:LE:64:default","loader":"elf","pie":true}
+{"callers":[],"callers_dropped":0,"imports":[{"calls":1,"name":"__libc_start_main"}],"imports_dropped":0,"offset":1052672,"segment":0,"size":48}
+{"callers":[[0,1052672]],"callers_dropped":0,"imports":[{"calls":2,"name":"memcpy"},{"calls":1,"name":"printf"},{"calls":1,"name":"strcpy"}],"imports_dropped":0,"offset":1052720,"segment":0,"size":160}
+{"callers":[[0,1052720]],"callers_dropped":0,"imports":[{"calls":1,"name":"strcpy"}],"imports_dropped":0,"offset":1052880,"segment":0,"size":96}
+{"callers":[[0,1052720],[0,1052880]],"callers_dropped":0,"imports":[],"imports_dropped":0,"offset":1052976,"segment":0,"size":32}
+{"functions_dropped":0,"lines":5,"sha256":"58ef896714126c158af556c66ebe4beae3a3ac5773ad208ef684c4108cfb267e","trailer":"end"}

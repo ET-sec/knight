@@ -367,9 +367,12 @@ def test_a_signal_during_the_wait_is_followed_by_no_further_pass(monkeypatch):
 
 
 # What each file hands to signal.signal: a handler of its own, by name; the one that stood there before, put back; or the system's.
+# re-identify's identify.py hands its alarm signal to _deadline, which only raises Deadline: it takes no lock and calls nothing, so
+# the read it cuts short ends where it stands, and main turns the exception into the tool's own exit.
 HANDED = {"relay.py": {"stop"}, "cli.py": {"_interrupt", "handler"}, "knightd.py": {"stop.signalled", "handler"},
-          "netrelay.py": {"on_signal(box)"}, "osint.py": {"signal.SIG_IGN", "signal.SIG_DFL"}}
-HANDLERS = {"relay.py": ["stop"], "cli.py": ["_interrupt"], "knightd.py": ["signalled", "signalled"], "netrelay.py": ["stop"], "osint.py": []}
+          "netrelay.py": {"on_signal(box)"}, "osint.py": {"signal.SIG_IGN", "signal.SIG_DFL"}, "identify.py": {"_deadline"}}
+HANDLERS = {"relay.py": ["stop"], "cli.py": ["_interrupt"], "knightd.py": ["signalled", "signalled"], "netrelay.py": ["stop"], "osint.py": [],
+            "identify.py": ["_deadline"]}
 # What a handler may call: the way out of the process, the exception it raises, and knightd's own mark.
 MAY_CALL = {"_exit_now", "signal.Signals", "KeyboardInterrupt", "self.stop.signalled"}
 

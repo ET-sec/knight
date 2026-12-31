@@ -25,9 +25,10 @@ import html
 import ipaddress
 import json
 import re
+import struct
 import xml.etree.ElementTree as ET
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from datetime import datetime
 from types import MappingProxyType
 from typing import Any, NamedTuple
@@ -7051,6 +7052,1257 @@ def param_finder_check(records: list[dict[str, Any]], names: Collection[str]) ->
             raise ParseError(f"{PARAM} name {n}: it is not on the finder's word list")
 
 
+# --- Knight's re-identify tool (containers/re-identify/identify.py) and its parser ------------------------------------------------
+# The tool reads one binary the engagement holds with the Library to Instrument Executable Formats (LIEF) and prints one
+# JSON object: the file's SHA-256, whether it is one program or a universal Mach-O file of several, how many bytes that are
+# not zero lie in no program, and each program with its place, hash and processor (the universal record), in
+# closed words, true or false, whole numbers, each section's name as the hex of its first 64 bytes and the capa rule ids
+# that fit their pattern. The binary is the target's own and can carry any bytes,
+# so the tool never prints its text as text; a compromised image could still print anything, so the line is read as
+# strictly as invoke_atomic_v1 reads its logger's: exactly the tool's keys in its order, each of its type, word set or
+# pattern, a refusal that names a key and never a value, and the record is the object, so no field holds text of the
+# binary.
+RE_IDENTIFY = "re-identify output"
+# The tool's MAX_STDOUT: its one object is far smaller even at every cap.
+IDENTIFY_MAX_INPUT = 256 * 1024
+# The tool's keys, the file's and each program's, in the order it prints them; the record holds the same keys in the same order.
+IDENTIFY_KEYS = ("artifact_sha256", "container", "outside_bytes", "programs")
+IDENTIFY_PROGRAM_KEYS = ("offset", "size", "sha256", "cpu_type", "cpu_subtype", "after_bytes", "format", "arch", "bits", "pie", "stripped",
+                         "nx", "canary", "fortify", "relro", "wx_segment", "sections", "sections_capped", "pe_resource_types", "pe_resource_types_capped",
+                         "capa", "capa_rule_ids", "capa_dropped")
+IDENTIFY_CONTAINERS = ("single", "universal")
+# The most programs the tool describes, and the largest file Knight hands a tool on its standard input, 64 MiB
+# (container.MAX_OUTPUT is the same number for what comes back).
+IDENTIFY_MAX_PROGRAMS, IDENTIFY_MAX_FILE = 16, 64 * 1024 * 1024
+# A Mach-O processor type and subtype are 32 bit numbers, and the subtype's top byte holds capability bits, which the table and
+# the program may set apart. A universal file's table is 8 bytes and at least 20 for each program.
+IDENTIFY_NUMBER_LIMIT, IDENTIFY_SUBTYPE = 2**32, 0x00FFFFFF
+IDENTIFY_FORMATS = ("elf", "pe", "macho", "unknown")
+IDENTIFY_ARCHES = ("x86", "x86_64", "arm64", "arm", "other")
+IDENTIFY_RELRO = ("none", "partial", "full", "n/a")
+IDENTIFY_CAPA = ("ran", "not_built", "not_applicable")
+IDENTIFY_FLAGS = ("pie", "stripped", "nx", "canary", "fortify")
+# False until capa and its rules are in the re-identify image: re_identify_check refuses a record that says capa ran, since
+# its rule ids would be text only a compromised image could have printed.
+# The parser itself takes one, so the run loop's arm must call the check: tests/test_parser_registry.py fails when a record
+# of re_identify_v1 goes anywhere and run.py does not.
+IDENTIFY_IMAGE_HOLDS_CAPA = False
+IDENTIFY_SECTION_KEYS = ("name_hex", "size", "exec", "write")
+# The tool's caps: 64 sections, 64 resource types, 256 rule ids, a name cut at 64 bytes, so 128 hexadecimal digits.
+IDENTIFY_MAX_SECTIONS, IDENTIFY_MAX_RESOURCES, IDENTIFY_MAX_RULES, IDENTIFY_MAX_NAME_HEX = 64, 64, 256, 128
+# A section name's bytes as lower-case hex, two digits a byte; a section with no name is the empty string.
+IDENTIFY_NAME_HEX = re.compile(r"(?:[0-9a-f]{2}){0,64}")
+# A capa rule id as the tool keeps it: a rule's path under the rules folder, so at most 160 characters and ".yml".
+# Segments of the rules folder joined by single slashes, none empty and none starting with a slash
+# or a dash, at most 160 characters before ".yml"; the tool's own pattern took "/x.yml", "-x.yml" and "a//b.yml".
+IDENTIFY_RULE_ID = re.compile(r"(?=[a-z0-9_/.-]{5,164}\Z)(?:[a-z0-9_][a-z0-9_-]*/)*[a-z0-9_][a-z0-9_-]*\.yml")
+IDENTIFY_RULE_ID_MAX = 164
+IDENTIFY_SHA256 = re.compile(r"[0-9a-f]{64}")
+# A section's size is below 2**64, a resource type id below 2**32; a count of rule ids dropped stays far below 2**31.
+IDENTIFY_SIZE_LIMIT, IDENTIFY_RESOURCE_LIMIT, IDENTIFY_DROPPED_LIMIT = 2**64, 2**32, 2**31
+
+
+# What Knight says of a call the tool ended with an exit code of its own (containers/re-identify/identify.py, its table of exit codes and of refusals): the tool's
+# own line, which names the place in the table, ends in sealed output. Each file refused is one nobody looked at, never a
+# clean one. 1 is the watchdog's and Python's own, which says nothing of the file.
+IDENTIFY_ENDINGS = {
+    2: "the file could not be read, so it was not looked at",
+    3: "the tool was started with an argument, which it never takes",
+    4: "no file reached the tool",
+    5: "the analysis ran past its time, so the file was not looked at",
+    7: "the file holds other programs inside it, as a kernel collection or a core dump does, and was not looked at",
+    8: "the file, or a program in it, could not be read whole, so it was not looked at",
+    9: "the file, or a program in it, is of a kind the tool does not describe, such as an object file, and was not looked at",
+    10: "the output passed its cap, so nothing of it was kept",
+    11: "the file's table of programs is in the reversed byte order, which no Mac reads, so it was not looked at",
+    12: "the file's table names no program or more than 16, so it was not looked at",
+    13: "a program of the file's table lies outside the file, over the table or over another program, so it was not looked at",
+    14: "an entry of the file's table does not start as a plain Mac program does, so the file was not looked at",
+    15: "a program's processor is not the one the file's table names, or the table names one twice, so it was not looked at",
+}
+
+
+def re_identify_ending(code: Any) -> str | None:
+    """Knight's words for the exit code the re-identify tool ended with, or None for a code that is none of the tool's own."""
+    return f"re-identify: {IDENTIFY_ENDINGS[code]}" if type(code) is int and code in IDENTIFY_ENDINGS else None
+
+
+def _identify_line(data: bytes) -> dict[str, Any]:
+    """The one object of the tool's one line, with exactly its keys in its order, or a refusal in fixed words."""
+    if not data:
+        raise ParseError(f"{RE_IDENTIFY}: the tool printed nothing")
+    if len(data) > IDENTIFY_MAX_INPUT:
+        raise ParseError(f"{RE_IDENTIFY} is larger than {IDENTIFY_MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{RE_IDENTIFY} starts with a byte order mark")
+    text = utf8(data, RE_IDENTIFY)
+    if not text.endswith("\n"):
+        raise ParseError(f"{RE_IDENTIFY} does not end with a line feed")
+    raw = text[:-1]
+    if not raw or raw != raw.strip() or "\n" in raw or "\r" in raw:
+        raise ParseError(f"{RE_IDENTIFY} is not one line, or the line starts or ends with white space")
+    doc = loads(raw, RE_IDENTIFY, unique_keys=True)
+    if type(doc) is not dict:
+        raise ParseError(f"{RE_IDENTIFY} is not an object")
+    return doc
+
+
+def _identify_word(value: Any, key: str, words: tuple[str, ...]) -> str:
+    if type(value) is not str or value not in words:
+        raise ParseError(f"{RE_IDENTIFY}: {key} is not one of the tool's words for it")
+    return value
+
+
+def _identify_bool(value: Any, key: str) -> bool:
+    if type(value) is not bool:
+        raise ParseError(f"{RE_IDENTIFY}: {key} is not true or false")
+    return value
+
+
+def _identify_whole(value: Any, key: str, limit: int) -> int:
+    if type(value) is not int or not 0 <= value < limit:
+        raise ParseError(f"{RE_IDENTIFY}: {key} is not a whole number in the tool's range")
+    return value
+
+
+def _identify_list(value: Any, key: str, cap: int) -> list[Any]:
+    if type(value) is not list or len(value) > cap:
+        raise ParseError(f"{RE_IDENTIFY}: {key} is not a list of at most {cap} entries")
+    return value
+
+
+def _identify_keys(doc: dict[str, Any], keys: tuple[str, ...], ordered: bool) -> bool:
+    """True when `doc` holds exactly `keys`: in the tool's order where its own line is read, and as a set for a stored
+    record, which run.py writes with its keys sorted."""
+    return tuple(doc) == keys if ordered else set(doc) == set(keys)
+
+
+def _identify_section(section: Any, ordered: bool = True) -> dict[str, Any]:
+    """One section as the tool prints it: its name's hex, its size and two flags, each checked again."""
+    if type(section) is not dict or not _identify_keys(section, IDENTIFY_SECTION_KEYS, ordered):
+        raise ParseError(f"{RE_IDENTIFY}: a section in sections does not hold exactly the keys the tool prints"
+                         + (", in its order" if ordered else ""))
+    name = section["name_hex"]
+    if type(name) is not str or len(name) > IDENTIFY_MAX_NAME_HEX or not IDENTIFY_NAME_HEX.fullmatch(name):
+        raise ParseError(f"{RE_IDENTIFY}: a section's name_hex is not lower-case hex of at most 64 bytes")
+    return {"name_hex": name, "size": _identify_whole(section["size"], "a section's size", IDENTIFY_SIZE_LIMIT),
+            "exec": _identify_bool(section["exec"], "a section's exec"),
+            "write": _identify_bool(section["write"], "a section's write")}
+
+
+def _identify_capa(doc: dict[str, Any]) -> tuple[str, list[str], int]:
+    """capa's word, its rule ids and the count it dropped, each agreeing with the format and the arch as the tool's
+    capa_applies decides: capa reads an x86 or x86-64 Executable and Linkable Format (ELF) or Portable Executable (PE)
+    alone, and only a run keeps or drops a rule id."""
+    capa = _identify_word(doc["capa"], "capa", IDENTIFY_CAPA)
+    applies = doc["format"] in ("elf", "pe") and doc["arch"] in ("x86", "x86_64")
+    if (capa != "not_applicable") != applies:
+        raise ParseError(f"{RE_IDENTIFY}: capa does not agree with the format and the arch")
+    rules = _identify_list(doc["capa_rule_ids"], "capa_rule_ids", IDENTIFY_MAX_RULES)
+    if any(type(rule) is not str or not IDENTIFY_RULE_ID.fullmatch(rule) for rule in rules):
+        raise ParseError(f"{RE_IDENTIFY}: capa_rule_ids holds an entry that is not a capa rule id")
+    dropped = _identify_whole(doc["capa_dropped"], "capa_dropped", IDENTIFY_DROPPED_LIMIT)
+    if capa != "ran" and rules:
+        raise ParseError(f"{RE_IDENTIFY}: capa_rule_ids is not empty, and capa did not run")
+    if capa != "ran" and dropped:
+        raise ParseError(f"{RE_IDENTIFY}: capa_dropped is not 0, and capa did not run")
+    return capa, list(rules), dropped
+
+
+def _identify_resources(doc: dict[str, Any]) -> tuple[list[int], bool]:
+    """A PE's resource type ids and whether the tool cut them at its cap, which only a full list can say."""
+    resources = _identify_list(doc["pe_resource_types"], "pe_resource_types", IDENTIFY_MAX_RESOURCES)
+    kept = [_identify_whole(r, "pe_resource_types", IDENTIFY_RESOURCE_LIMIT) for r in resources]
+    if kept and doc["format"] != "pe":
+        raise ParseError(f"{RE_IDENTIFY}: pe_resource_types is not empty for a binary that is not a PE")
+    capped = _identify_bool(doc["pe_resource_types_capped"], "pe_resource_types_capped")
+    if capped and len(kept) != IDENTIFY_MAX_RESOURCES:
+        raise ParseError(f"{RE_IDENTIFY}: pe_resource_types_capped is true with fewer than {IDENTIFY_MAX_RESOURCES} types")
+    return kept, capped
+
+
+def _identify_hardening(fmt: str, fortify: bool, relro: str) -> None:
+    """relro and fortify as the tool sets them for the format: relro is "n/a" for every binary that is not an ELF, and for
+    an ELF with no program header, and fortify is true only for an ELF or a Mach-O, the two formats whose imports the tool
+    reads."""
+    if relro != "n/a" and fmt != "elf":
+        raise ParseError(f"{RE_IDENTIFY}: relro does not agree with the format")
+    if fortify and fmt not in ("elf", "macho"):
+        raise ParseError(f"{RE_IDENTIFY}: fortify is true for a format the tool never sets it for")
+
+
+def _identify_unknown(arch: str, bits: int, flags: dict[str, bool], sections: list[dict[str, Any]]) -> None:
+    """A file of no format the tool reads: it prints nothing else of it."""
+    if arch != "other" or bits != 32 or any(flags.values()) or sections:
+        raise ParseError(f"{RE_IDENTIFY}: the format is unknown, and the output says more of the file")
+
+
+def _identify_hash(value: Any, key: str) -> str:
+    if type(value) is not str or not IDENTIFY_SHA256.fullmatch(value):
+        raise ParseError(f"{RE_IDENTIFY}: {key} is not a lower-case SHA-256")
+    return value
+
+
+def _identify_program(doc: Any, ordered: bool) -> dict[str, Any]:
+    """One program of the file, every key the tool prints of it: where it lies, its own hash and processor, how many bytes
+    that are not zero lie behind what its headers describe, and what it is. `after_bytes` is null, not measured, for a file of
+    no format the tool reads, and for no other."""
+    if type(doc) is not dict or not _identify_keys(doc, IDENTIFY_PROGRAM_KEYS, ordered):
+        raise ParseError(f"{RE_IDENTIFY}: a program in programs does not hold exactly the keys the tool prints" + (", in its order" if ordered else ""))
+    fmt = _identify_word(doc["format"], "format", IDENTIFY_FORMATS)
+    arch = _identify_word(doc["arch"], "arch", IDENTIFY_ARCHES)
+    offset = _identify_whole(doc["offset"], "a program's offset", IDENTIFY_MAX_FILE)
+    size = _identify_whole(doc["size"], "a program's size", IDENTIFY_MAX_FILE + 1)
+    if not size or offset + size > IDENTIFY_MAX_FILE:
+        raise ParseError(f"{RE_IDENTIFY}: a program's size is 0, or its offset and size pass the 64 MiB a file may hold")
+    cpu = {key: _identify_whole(doc[key], key, IDENTIFY_NUMBER_LIMIT) for key in ("cpu_type", "cpu_subtype")}
+    if fmt != "macho" and any(cpu.values()):
+        raise ParseError(f"{RE_IDENTIFY}: cpu_type or cpu_subtype is not 0 for a program that is not a Mach-O")
+    after = doc["after_bytes"]
+    if (after is None) != (fmt == "unknown"):
+        raise ParseError(f"{RE_IDENTIFY}: after_bytes does not agree with the format")
+    if after is not None:
+        _identify_whole(after, "after_bytes", size + 1)
+    if type(doc["bits"]) is not int or doc["bits"] not in (32, 64):
+        raise ParseError(f"{RE_IDENTIFY}: bits is not 32 or 64")
+    flags = {flag: _identify_bool(doc[flag], flag) for flag in IDENTIFY_FLAGS}
+    relro = _identify_word(doc["relro"], "relro", IDENTIFY_RELRO)
+    both = _identify_bool(doc["wx_segment"], "wx_segment")
+    sections = [_identify_section(s, ordered) for s in _identify_list(doc["sections"], "sections", IDENTIFY_MAX_SECTIONS)]
+    capped = _identify_bool(doc["sections_capped"], "sections_capped")
+    if capped and len(sections) != IDENTIFY_MAX_SECTIONS:
+        raise ParseError(f"{RE_IDENTIFY}: sections_capped is true with fewer than {IDENTIFY_MAX_SECTIONS} sections")
+    resources, resources_capped = _identify_resources(doc)
+    capa, rules, dropped = _identify_capa(doc)
+    _identify_hardening(fmt, flags["fortify"], relro)
+    if fmt == "unknown":
+        _identify_unknown(arch, doc["bits"], {**flags, "wx_segment": both}, sections)
+    return {"offset": offset, "size": size, "sha256": _identify_hash(doc["sha256"], "a program's sha256"), **cpu, "after_bytes": after,
+            "format": fmt, "arch": arch, "bits": doc["bits"], **flags, "relro": relro, "wx_segment": both, "sections": sections,
+            "sections_capped": capped, "pe_resource_types": resources, "pe_resource_types_capped": resources_capped,
+            "capa": capa, "capa_rule_ids": rules, "capa_dropped": dropped}
+
+
+def _identify_file(container: str, sha: str, outside: int, programs: list[dict[str, Any]]) -> None:
+    """The programs as the file's container holds them. "single" is one program that is the whole file. "universal" is a table
+    and then Mach-O programs alone, each behind the table and over no other, each processor once."""
+    if container == "single":
+        if len(programs) != 1 or programs[0]["offset"] or programs[0]["sha256"] != sha or outside:
+            raise ParseError(f"{RE_IDENTIFY}: the container is single, and the output does not say one program that is the whole file")
+        return
+    if any(p["format"] != "macho" for p in programs):
+        raise ParseError(f"{RE_IDENTIFY}: a program is not a Mach-O, and the container holds Mach-O programs alone")
+    end = 8 + 20 * len(programs)
+    for program in sorted(programs, key=lambda p: (p["offset"], p["size"])):
+        if program["offset"] < end:
+            raise ParseError(f"{RE_IDENTIFY}: a program's offset lies over the table or over another program")
+        end = program["offset"] + program["size"]
+    if len({(p["cpu_type"], p["cpu_subtype"] & IDENTIFY_SUBTYPE) for p in programs}) != len(programs):
+        raise ParseError(f"{RE_IDENTIFY}: programs names one processor twice")
+
+
+def re_identify_v1(data: bytes) -> list[dict[str, Any]]:
+    """The one record of the object the re-identify tool prints for one file: the file's SHA-256, its container, how many
+    bytes that are not zero lie in no program, and each program, 16 at most: its place, size, SHA-256 and processor, the bytes
+    behind what its headers describe, its format, arch and bits, five hardening flags, its RELocation Read-Only (RELRO)
+    word, its sections by name hex, size and two flags, a Portable Executable's (PE) resource type ids, and capa's word with
+    its rule ids and the count it dropped.
+
+    The record holds the tool's keys and values as it printed them, each program and section a dict of its own, and no text
+    of the binary: a section's name is hex alone, every other string is a closed word, a rule id of the tool's pattern or a
+    hash. An empty output is refused, since the tool prints its object or exits with an error. Anything else must be
+    exactly one object and one final line feed: a key repeated, added, missing or out of order, a word off its set, a
+    number written as text, a float or a bool or out of the tool's range, a name that is not lower-case hex of at most
+    64 bytes, a list past its cap, or values that do not agree (capa's word with the format and the arch, a rule id or
+    a dropped count with no capa run, resources on a binary that is not a PE, sections_capped or
+    pe_resource_types_capped with fewer than 64 entries, a relro other than "n/a" exactly when the format is not ELF, fortify true for a PE or an unknown format, a program that does
+    not lie as the file's container holds it: _identify_file)
+    refuses the whole output. A refusal names a key, never a value.
+    """
+    return [re_identify_record(_identify_line(data))]
+
+
+def re_identify_record(doc: dict[str, Any], *, ordered: bool = True) -> dict[str, Any]:
+    """The record of one object of the tool's, held to every check re_identify_v1 makes past reading the line: the
+    parser's own path, and parsers.check_records' for a record that reached the parent some other way. `ordered` holds
+    the keys, the record's, each program's and each section's, to the tool's order, as its own line prints them; a stored record, which
+    run.py writes with sorted keys, is read with ordered=False, its keys as a set and every value exactly as before."""
+    if not _identify_keys(doc, IDENTIFY_KEYS, ordered):
+        raise ParseError(f"{RE_IDENTIFY} does not hold exactly the keys the tool prints" + (", in its order" if ordered else ""))
+    sha = _identify_hash(doc["artifact_sha256"], "artifact_sha256")
+    container = _identify_word(doc["container"], "container", IDENTIFY_CONTAINERS)
+    outside = _identify_whole(doc["outside_bytes"], "outside_bytes", IDENTIFY_MAX_FILE + 1)
+    programs = [_identify_program(p, ordered) for p in _identify_list(doc["programs"], "programs", IDENTIFY_MAX_PROGRAMS)]
+    if not programs:
+        raise ParseError(f"{RE_IDENTIFY}: programs is empty")
+    _identify_file(container, sha, outside, programs)
+    return {"artifact_sha256": sha, "container": container, "outside_bytes": outside, "programs": programs}
+
+
+# A universal Mach-O file's table, by its first number, big-endian: a count of programs and, for each, its processor type and
+# subtype, where it lies and how large it is. The 32 bit form starts as a Java class does, whose version, 45 or more, stands
+# where the count would. A plain Mach-O program starts with one of IDENTIFY_THIN.
+IDENTIFY_TABLES = {0xCAFEBABE: ">IIIII", 0xCAFEBABF: ">IIQQII"}
+IDENTIFY_FIRST_JAVA_VERSION = 45
+IDENTIFY_THIN = (b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe")
+
+
+# What the check reads of each program, its first number and its processor's two, and the least a Mach-O header takes, as the
+# tool has it. The most it reads of a file as numbers: the table's head, its largest entries, and that of each.
+IDENTIFY_HEAD, IDENTIFY_LEAST_MACHO = 12, 28
+IDENTIFY_MAX_READ = 8 + IDENTIFY_MAX_PROGRAMS * (struct.calcsize(IDENTIFY_TABLES[0xCAFEBABF]) + IDENTIFY_HEAD)
+
+
+def _identify_bytes(data: bytes, at: int, size: int) -> bytes:
+    """The one door through which the check below reads a hostile file's bytes as anything but bytes to hash or count: a piece
+    of a fixed size at a time, IDENTIFY_MAX_READ in all at most."""
+    return data[at:at + size]
+
+
+def _identify_table(data: bytes) -> tuple[int, list[tuple[int, int, int, int]]] | None:
+    """Where a universal file's own table ends, and the processor type and subtype, offset and size of each program it names,
+    or None for a file that has no such table. ParseError for a table the tool refuses, since then no record of the file can be the tool's:
+    one in the reversed byte order, of no program or more than 16, or cut short."""
+    head = _identify_bytes(data, 0, 8)
+    if len(head) < 8:
+        return None
+    first, count = struct.unpack(">II", head)
+    if first not in IDENTIFY_TABLES:
+        turned, count = struct.unpack("<II", head)
+        if turned not in IDENTIFY_TABLES or not count:
+            return None
+        raise ParseError(f"{RE_IDENTIFY}: the file starts with a table the tool makes no record of")
+    if first == 0xCAFEBABE and count >= IDENTIFY_FIRST_JAVA_VERSION:
+        # A Java class, or a table the tool refuses. The tool may only call it unknown, which its first bytes hold it to.
+        return None
+    entry = struct.Struct(IDENTIFY_TABLES[first])
+    if not 1 <= count <= IDENTIFY_MAX_PROGRAMS or 8 + count * entry.size > len(data):
+        raise ParseError(f"{RE_IDENTIFY}: the file starts with a table the tool makes no record of")
+    entries = (entry.unpack(_identify_bytes(data, 8 + n * entry.size, entry.size)) for n in range(count))
+    return 8 + count * entry.size, [(cpu, subtype, offset, size) for cpu, subtype, offset, size, *_ in entries]
+
+
+def _identify_start(data: bytes, program: dict[str, Any]) -> None:
+    """A program held to its own first bytes. Its format: an ELF, a plain Mach-O or a Windows program is what it starts as and
+    nothing else is one, so a universal file inside one is no program, and an image that was compromised cannot call a Linux, a
+    Mac or a Windows program unknown. Its processor: a Mach-O's type and whole subtype are the two numbers behind its first."""
+    head, fmt = _identify_bytes(data, program["offset"], IDENTIFY_HEAD), program["format"]
+    # Only a file of one program can start as a Windows one here: every program of a universal file is a Mach-O by now (_identify_file).
+    windows = head[:2] == b"MZ" and fmt != "macho" and _identify_windows(data)
+    if (head[:4] == b"\x7fELF") != (fmt == "elf") or (head[:4] in IDENTIFY_THIN) != (fmt == "macho") or windows != (fmt == "pe"):
+        raise ParseError(f"{RE_IDENTIFY}: a program's format is not what its first bytes say")
+    if fmt == "macho" and struct.unpack(">II" if head[:1] == b"\xfe" else "<II", head[4:]) != (program["cpu_type"], program["cpu_subtype"]):
+        raise ParseError(f"{RE_IDENTIFY}: a program's processor is not the one its own first bytes name")
+
+
+def _identify_windows(data: bytes) -> bool:
+    """Whether byte 60 leads to the four bytes that mark a Windows program. The caller has seen the two letters it starts with."""
+    if len(data) < 64:
+        return False
+    return _identify_bytes(data, int.from_bytes(_identify_bytes(data, 60, 4), "little"), 4) == b"PE\0\0"
+
+
+def _identify_whole_file(data: bytes, record: dict[str, Any]) -> None:
+    """The record held to the file itself, whose table Knight reads here: its container, how many programs there are, in the
+    table's order, each one's place, size, processor and hash, its own first bytes, and how many bytes that are not zero lie
+    in no program. What the record says inside a program, from its arch and bits to capa's word, stays the image's."""
+    table = _identify_table(data)
+    programs = record["programs"]
+    if record["container"] != ("single" if table is None else "universal"):
+        raise ParseError(f"{RE_IDENTIFY}: the container is not what the file's own first bytes say")
+    if table is None:
+        end, named = 0, [(0, len(data))]
+        same = [(p["offset"], p["size"]) for p in programs] == named
+    else:
+        end, entries = table
+        named = [(offset, size) for _, _, offset, size in entries]
+        same = ([(p["cpu_type"], p["cpu_subtype"] & IDENTIFY_SUBTYPE, p["offset"], p["size"]) for p in programs]
+                == [(cpu, subtype & IDENTIFY_SUBTYPE, offset, size) for cpu, subtype, offset, size in entries])
+    if not same or any(offset + size > len(data) for offset, size in named):
+        raise ParseError(f"{RE_IDENTIFY}: the programs are not the ones the file's own table names")
+    if any(p["offset"] < end or p["size"] < IDENTIFY_LEAST_MACHO for p in programs if p["format"] == "macho"):
+        raise ParseError(f"{RE_IDENTIFY}: a program lies over the file's own table or is too small for a Mach-O header")
+    whole = memoryview(data)
+    for program in programs:
+        _identify_start(data, program)
+        if hashlib.sha256(whole[program["offset"]:program["offset"] + program["size"]]).hexdigest() != program["sha256"]:
+            raise ParseError(f"{RE_IDENTIFY}: a program's sha256 is not that of its bytes")
+    if table is None:
+        return
+    # The table itself is in no program either, and is not counted: it is what the numbers above came from.
+    outside, at = 0, end
+    for offset, size in [*sorted(named), (len(data), 0)]:
+        outside += max(offset - at, 0) - data.count(0, at, max(offset, at))
+        at = offset + size
+    if outside != record["outside_bytes"]:
+        raise ParseError(f"{RE_IDENTIFY}: outside_bytes is not how many the file holds in no program")
+
+
+def re_identify_check(records: list[dict[str, Any]], artifact_sha256: Any, data: Any) -> None:
+    """Refuse a re-identify output that is not of the artifact the gate judged for the call: no record or more than one, an
+    artifact_sha256 other than the given one, which must itself be a lower-case SHA-256, or a record
+    that is not the file's own table. `data` is the artifact's bytes, which Knight holds before it hands them to
+    the tool, and which must hash to artifact_sha256.
+
+    The parser sees the tool's output alone, and every word of it is the image's, which a compromised image controls; the run
+    loop calls this after re_identify_v1 with the artifact the gate judged, as ghidra_check, pyrit_check and atomic_check
+    hold their outputs to the call. Knight's own process reads at most IDENTIFY_MAX_READ bytes of the file as numbers, in
+    pieces of a fixed size (_identify_bytes), and hashes and counts the rest. The words quote nothing.
+    """
+    if type(artifact_sha256) is not str or not IDENTIFY_SHA256.fullmatch(artifact_sha256):
+        raise ParseError(f"{RE_IDENTIFY}: the call names no artifact")
+    if type(data) is not bytes or not data:
+        raise ParseError(f"{RE_IDENTIFY}: the call holds no bytes of the artifact")
+    if hashlib.sha256(data).hexdigest() != artifact_sha256:
+        raise ParseError(f"{RE_IDENTIFY}: the bytes are not the artifact the gate judged")
+    if type(records) is not list or len(records) != 1 or type(records[0]) is not dict:
+        raise ParseError(f"{RE_IDENTIFY}: the output does not hold exactly one record")
+    # The record as the parser keeps it, so one that reached here some other way is held to the parser's checks first.
+    record = re_identify_record(records[0], ordered=False)
+    if record["artifact_sha256"] != artifact_sha256:
+        raise ParseError(f"{RE_IDENTIFY}: the output is not of the artifact the gate judged")
+    if any(program["capa"] == "ran" for program in record["programs"]) and not IDENTIFY_IMAGE_HOLDS_CAPA:
+        raise ParseError(f"{RE_IDENTIFY}: capa ran, and the image holds no capa")
+    _identify_whole_file(data, record)
+
+
+# --- Ghidra's canonical export of one binary and its parser -------------------------
+# The export script in the Ghidra image (containers/ghidra/export/KnightExport.java) writes the export as lines of JSON. The binary is the
+# target's own and can carry any bytes as a symbol, and an image that was compromised could print anything, so the
+# parser holds every line to the one form the script writes, every value to its range, word set or pattern, and the
+# whole to a trailer that counts and hashes the lines before it, so a cut export never parses. No id is made from text
+# of the binary: a function and a caller are named by (segment, offset), and the only text of the binary a record holds
+# is an import name of the knowledge base's own pattern. A refusal names a key and a line or a function, never a value.
+GHIDRA = "Ghidra export"
+GHIDRA_FORMAT = "knight-ghidra-export/1"
+# One line of the export at most, without its line feed; the longest a function line of the caps below can be is far
+# shorter (64 import names of 64 characters and 32 callers), so this bounds what one json.loads call reads.
+GHIDRA_MAX_LINE = 64 * 1024
+# The export script stops at this many functions and counts the rest in the trailer's functions_dropped; it is half of
+# parsers.MAX_RECORDS, though the parser returns one record that holds them.
+GHIDRA_MAX_FUNCTIONS = 50_000
+GHIDRA_MAX_IMPORTS, GHIDRA_MAX_CALLERS = 64, 32
+# The languages the lane analyzes, each as Ghidra's language id; and whether Function ID, which knows common
+# library functions again by their bytes, named any: it runs for the action `contents` alone. Ghidra loads a Mac program for arm64 as AppleSilicon and never as v8A (12.2's AARCH64.opinion).
+GHIDRA_LANGUAGES = ("x86:LE:32:default", "x86:LE:64:default", "AARCH64:LE:64:v8A", "AARCH64:LE:64:AppleSilicon", "ARM:LE:32:v8")
+GHIDRA_FID = ("off", "on")
+# How far the analysis came and how Ghidra took the file in. A run whose time ran out gives no
+# export at all. in_part is an export all the same, with its name on it: an analyzer failed or the import logged an error,
+# which Ghidra only logs, the decompiler gave no answer about a jump worked out in the run, which 12.2 does not even log, the
+# program is for a 32 bit ARM processor, or executable bytes of the file were laid out nowhere. Refused, it would let a file choose not to
+# be read. Two signs an honest file can have too are counted beside it and turn no word: the places
+# Ghidra marked as errors (error_marks) and the lines its loader wrote about the import (import_lines). A loader outside
+# the three the entry lets through, the one that takes any bytes as raw code above all, has no word.
+GHIDRA_ANALYSIS = ("finished", "in_part")
+GHIDRA_LOADERS = ("elf", "pe", "macho")
+# Each line's keys, in the sorted order the script writes them.
+GHIDRA_HEADER_KEYS = ("analysis", "artifact_sha256", "code_bytes", "code_unread", "error_marks", "fid", "format", "image_base", "import_lines",
+                      "language", "loader", "pie")
+GHIDRA_FUNCTION_KEYS = ("callers", "callers_dropped", "imports", "imports_dropped", "offset", "segment", "size")
+GHIDRA_IMPORT_KEYS = ("calls", "name")
+GHIDRA_TRAILER_KEYS = ("functions_dropped", "lines", "sha256", "trailer")
+# The record's keys and a function's, in the record's order.
+GHIDRA_RECORD_KEYS = ("artifact_sha256", "image_base", "pie", "language", "fid", "analysis", "loader", "code_bytes", "code_unread",
+                      "error_marks", "import_lines", "functions", "functions_dropped", "export_sha256", "contents")
+# What the action `contents` prints behind the export: a first line with the form's word, lines of these kinds, and a last line that
+# counts each kind, what was left out of it and the functions the decompiler gave no code for, and hashes the lines before it. The
+# lines hold the program's own words, so they are counted by how they start and never decoded; each byte of them is printable ASCII.
+GHIDRA_CONTENTS = "knight-ghidra-contents/1"
+GHIDRA_CONTENTS_KINDS = ("string", "type", "call", "reference", "code")
+GHIDRA_CONTENTS_COUNTS = (*(key for kind in GHIDRA_CONTENTS_KINDS for key in (kind, f"{kind}_left")), "code_failed")
+GHIDRA_CONTENTS_KEYS = (*GHIDRA_CONTENTS_COUNTS, "bytes", "sha256")
+GHIDRA_MAX_CONTENTS, GHIDRA_MAX_CONTENTS_LINE = 40 * 1024 * 1024, 4 * 1024 * 1024
+_GHIDRA_CONTENTS_FIRST = b'{"contents":"' + GHIDRA_CONTENTS.encode() + b'"}\n'
+_GHIDRA_NOT_PLAIN = re.compile(rb"[^\x20-\x7e\n]")
+_GHIDRA_KIND = re.compile(rb'^\{"kind":"([a-z]{1,16})",', re.M)
+GHIDRA_RECORD_FUNCTION_KEYS = ("segment", "offset", "size", "imports", "imports_dropped", "callers", "callers_dropped")
+# An import name as the knowledge base names a sink import (kb.NAME, written again here so the confined child does not
+# import the knowledge base's reader): a C identifier of at most 64 characters, so no URL, path, space or override.
+GHIDRA_IMPORT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+GHIDRA_SHA256 = re.compile(r"[0-9a-f]{64}")
+# A segment is below 2**16, an offset or an image base below 2**64, a size below 2**32, and so is every count.
+GHIDRA_SEGMENT_LIMIT, GHIDRA_OFFSET_LIMIT, GHIDRA_SIZE_LIMIT, GHIDRA_COUNT_LIMIT = 2**16, 2**64, 2**32, 2**32
+# The deepest a line of the form nests: a function line's callers ([[segment, offset]]) and imports ([{...}]) are three
+# brackets deep. A line nested deeper, counted outside its strings, is refused before json.loads reads it, so no
+# hostile depth reaches the reader or the one-form check's json.dumps.
+GHIDRA_MAX_DEPTH = 4
+# The callers and the imports the whole export may hold, beside each function's own caps: the
+# script stops at the first function that would pass either and counts it and every function after it in the
+# trailer's functions_dropped. 50,000 functions of 32 callers would make a run record near 100 MB; these keep one far
+# smaller: one export at every cap is 14 MiB, its parse took 47 MiB beside it and its record is 26 MiB, measured by
+# hand on 12-25.
+GHIDRA_MAX_TOTAL_CALLERS, GHIDRA_MAX_TOTAL_IMPORTS = 65_536, 65_536
+_GHIDRA_BRACKETS = bytes.maketrans(b"", b"")
+_GHIDRA_NOT_BRACKETS = bytes(b for b in range(256) if b not in b"[]{}")
+# A JSON string, its escapes included, so the depth check counts no bracket that stands inside one: a string of closers would otherwise drive the count down and hide real nesting after it. A string that
+# never closes is taken to the end of the line, as json.loads reads it, and the possessive repeat gives nothing back, so
+# a line costs one pass whatever it holds; without either, each quote of such a line starts the search again.
+_GHIDRA_STRING = re.compile(rb'(?s)"(?:[^"\\]|\\.)*+(?:"|\\?\Z)')
+
+
+# What each exit code of the export entry (containers/ghidra/export/entry.sh) means, in Knight's words, as IDENTIFY_ENDINGS for
+# re-identify: the entry's own line ends in sealed output.
+GHIDRA_ENDINGS = {
+    2: "Ghidra did not import or analyse the file, so it was not looked at",
+    3: "the tool was started with a word that is no action of its own",
+    4: "no file reached the tool",
+    5: "Ghidra ran past its time, so the file was not looked at",
+    6: "the file holds more than one program, and an export describes one, so it was not looked at",
+    7: "the file holds other programs inside it, as a kernel collection or a core dump does, and was not looked at",
+    9: "the file is of a kind the export does not describe, or its headers do not agree, so it was not looked at",
+    10: "the export passed its cap, so nothing of it was kept",
+    11: "the file's table of programs is in the reversed byte order, which no Mac reads, so it was not looked at",
+    16: "the file is larger than 64 MiB, so it was not looked at",
+    17: "Ghidra found no function in the file, so nothing is said of it",
+    18: "the program's strings and code could not be written out, so nothing of the run was kept",
+}
+
+
+def ghidra_ending(code: Any) -> str | None:
+    """Knight's words for the exit code the export entry ended with, or None for a code that is none of the entry's own."""
+    return f"ghidra: {GHIDRA_ENDINGS[code]}" if type(code) is int and code in GHIDRA_ENDINGS else None
+
+
+def _ghidra_frame(data: bytes) -> None:
+    """Refuse an export that is empty, past MAX_INPUT, behind a byte order mark, or not UTF-8."""
+    if not data:
+        raise ParseError(f"{GHIDRA} is empty")
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{GHIDRA} is larger than {MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{GHIDRA} starts with a byte order mark")
+    utf8(data, GHIDRA)
+
+
+def _ghidra_lines(data: bytes) -> Iterator[tuple[int, bytes, int]]:
+    """Each line of the export as its number from 1, its bytes without the line feed, and where it starts, one at a
+    time, so no list of every line is held. A last line with no line feed is refused when it is reached."""
+    start, n = 0, 1
+    while start < len(data):
+        end = data.find(b"\n", start)
+        if end < 0:
+            raise ParseError(f"{GHIDRA} does not end with a line feed")
+        yield n, data[start:end], start
+        start, n = end + 1, n + 1
+
+
+def _ghidra_line(raw: bytes, n: int, keys: tuple[str, ...], kind: str) -> dict[str, Any]:
+    """Line `n` as the script writes it: one JSON object of exactly `keys` in that order, in the one form
+    json.dumps(sort_keys=True, separators=(",", ":")) writes, so no space, escape or number is written another way."""
+    doc = _ghidra_object(raw, n)
+    if set(doc) != set(keys):
+        raise ParseError(f"{GHIDRA} line {n} does not hold exactly the keys of {kind}")
+    _ghidra_form(doc, raw, n, keys, kind)
+    return doc
+
+
+def _ghidra_depth(raw: bytes, n: int) -> None:
+    """Refuse line `n` when its brackets nest past GHIDRA_MAX_DEPTH, counted with every string taken out first, so no
+    bracket inside a string moves the count either way. A closer with no opener is refused too: no line of the form
+    holds one, and json.loads would refuse it anyway."""
+    depth = 0
+    for byte in _GHIDRA_STRING.sub(b'""', raw).translate(_GHIDRA_BRACKETS, _GHIDRA_NOT_BRACKETS):
+        depth += 1 if byte in b"[{" else -1
+        if depth < 0:
+            raise ParseError(f"{GHIDRA} line {n} closes a bracket it never opened")
+        if depth > GHIDRA_MAX_DEPTH:
+            raise ParseError(f"{GHIDRA} line {n} nests deeper than {GHIDRA_MAX_DEPTH} brackets")
+
+
+def _ghidra_object(raw: bytes, n: int) -> dict[str, Any]:
+    if len(raw) > GHIDRA_MAX_LINE:
+        raise ParseError(f"{GHIDRA} line {n} is longer than {GHIDRA_MAX_LINE} bytes")
+    _ghidra_depth(raw, n)
+    doc = loads(raw.decode("utf-8"), f"{GHIDRA} line {n}", unique_keys=True)
+    if type(doc) is not dict:
+        raise ParseError(f"{GHIDRA} line {n} is not a JSON object")
+    return doc
+
+
+def _ghidra_form(doc: dict[str, Any], raw: bytes, n: int, keys: tuple[str, ...], kind: str) -> None:
+    if tuple(doc) != keys:
+        raise ParseError(f"{GHIDRA} line {n}: the keys of {kind} are not in sorted order")
+    try:
+        form = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("ascii")
+    except (RecursionError, ValueError) as exc:
+        # The depth check above leaves no line deep enough for this; the arm is a second line so a reader or writer
+        # that recurses on some other shape still refuses as the parser, never as Knight's own fault.
+        raise ParseError(f"{GHIDRA} line {n} is not in the export's one form") from exc
+    if form != raw:
+        raise ParseError(f"{GHIDRA} line {n} is not in the export's one form")
+
+
+def _ghidra_functions(data: bytes, lines: Iterator[tuple[int, bytes, int]]) -> tuple[list[dict[str, Any]], dict[str, Any], int]:
+    """The function lines after the header, each held to every value check and to its order after the one before as
+    it is read, so only the checked copy is kept and a bad line is refused before any line after it is loaded; then
+    the trailer, which must be the last line with nothing after its line feed, and the offset it starts at."""
+    functions: list[dict[str, Any]] = []
+    callers = imports = 0
+    for n, raw, start in lines:
+        doc = _ghidra_object(raw, n)
+        if set(doc) == set(GHIDRA_TRAILER_KEYS):
+            if start + len(raw) + 1 != len(data):
+                raise ParseError(f"{GHIDRA}: bytes follow the trailer")
+            _ghidra_form(doc, raw, n, GHIDRA_TRAILER_KEYS, "the trailer")
+            return functions, doc, start
+        if len(functions) == GHIDRA_MAX_FUNCTIONS:
+            raise ParseError(f"{GHIDRA} holds more than {GHIDRA_MAX_FUNCTIONS} function lines")
+        if set(doc) != set(GHIDRA_FUNCTION_KEYS):
+            raise ParseError(f"{GHIDRA} line {n} does not hold exactly the keys of a function line")
+        _ghidra_form(doc, raw, n, GHIDRA_FUNCTION_KEYS, "a function line")
+        functions.append(_ghidra_function(doc, n - 1))
+        _ghidra_after(functions)
+        # The totals are held as the lines are read too, so an export past one is refused at the line that passes it,
+        # before any later line loads; _ghidra_counts holds them again on the whole record, on both paths.
+        callers, imports = callers + len(functions[-1]["callers"]), imports + len(functions[-1]["imports"])
+        if callers > GHIDRA_MAX_TOTAL_CALLERS or imports > GHIDRA_MAX_TOTAL_IMPORTS:
+            raise ParseError(f"{GHIDRA}: line {n} passes the export's total of callers or imports")
+    raise ParseError(f"{GHIDRA} has no trailer")
+
+
+def _ghidra_contents(part: bytes) -> dict[str, Any]:
+    """The counts of what stands behind an export, held to its last line, to its hash and to one form for every line. Nothing in it is
+    decoded: a line is counted by the kind it starts with, and one that starts any other way is refused."""
+    if len(part) > GHIDRA_MAX_CONTENTS:
+        raise ParseError(f"{GHIDRA}: the contents are larger than {GHIDRA_MAX_CONTENTS} bytes")
+    if not part.startswith(_GHIDRA_CONTENTS_FIRST) or not part.endswith(b"\n"):
+        raise ParseError(f"{GHIDRA}: the contents do not start and end as the script writes them")
+    if _GHIDRA_NOT_PLAIN.search(part):
+        raise ParseError(f"{GHIDRA}: the contents hold a byte that is no printable ASCII")
+    start = part.rfind(b"\n", 0, len(part) - 1) + 1
+    keys = tuple(sorted((*GHIDRA_CONTENTS_COUNTS, "end", "sha256")))
+    end = _ghidra_line(part[start:-1], part.count(b"\n"), keys, "the contents' last line")
+    if end["end"] != GHIDRA_CONTENTS:
+        raise ParseError(f"{GHIDRA}: the contents' last word is not {GHIDRA_CONTENTS}")
+    if end["sha256"] != hashlib.sha256(part[:start]).hexdigest():
+        raise ParseError(f"{GHIDRA}: the contents' hash does not match the lines before it")
+    held, longest, at = dict.fromkeys(GHIDRA_CONTENTS_KINDS, 0), 0, len(_GHIDRA_CONTENTS_FIRST)
+    for found in _GHIDRA_KIND.finditer(part, at, start):
+        kind = found[1].decode("ascii")
+        if kind not in held:
+            raise ParseError(f"{GHIDRA}: a line of the contents is of no kind the script writes")
+        held[kind] += 1
+    while at < start:
+        after = part.index(b"\n", at) + 1
+        longest, at = max(longest, after - at - 1), after
+    if longest > GHIDRA_MAX_CONTENTS_LINE:
+        raise ParseError(f"{GHIDRA}: a line of the contents is longer than {GHIDRA_MAX_CONTENTS_LINE} bytes")
+    if sum(held.values()) != part.count(b"\n") - 2 or any(type(end[kind]) is not int or end[kind] != n for kind, n in held.items()):
+        raise ParseError(f"{GHIDRA}: the contents' counts do not match the lines")
+    return _ghidra_counted({**{key: end[key] for key in GHIDRA_CONTENTS_COUNTS}, "bytes": len(part), "sha256": hashlib.sha256(part).hexdigest()})
+
+
+def _ghidra_counted(contents: Any) -> dict[str, Any] | None:
+    """The record's `contents`, held to its keys and their ranges, or None for an export with nothing behind it."""
+    if contents is None:
+        return None
+    if type(contents) is not dict or set(contents) != set(GHIDRA_CONTENTS_KEYS):
+        raise ParseError(f"{GHIDRA}: contents does not hold exactly the keys of its counts")
+    return {**{key: _ghidra_whole(contents[key], "contents: ", key, GHIDRA_COUNT_LIMIT) for key in GHIDRA_CONTENTS_COUNTS},
+            "bytes": _ghidra_whole(contents["bytes"], "contents: ", "bytes", GHIDRA_MAX_CONTENTS + 1, 1), "sha256": _ghidra_hash(contents["sha256"], "contents' sha256")}
+
+
+def ghidra_json_v1(data: bytes) -> list[dict[str, Any]]:
+    """The one record of Ghidra's canonical export of one binary: the artifact's SHA-256, the image base, whether it is
+    position independent, its language and the Function ID word, whether the analysis finished or read the file in part,
+    the loader that took the file in, how much executable code there is and how much of it no function covers, its functions, how many the export
+    dropped, the export's own SHA-256, and, for the action `contents`, the counts of what stands behind it.
+
+    The form, which the export script writes and nothing else reads: lines of UTF-8 with no byte order mark, each
+    one JSON object written as json.dumps(doc, sort_keys=True, separators=(",", ":")) writes it, so its keys are sorted
+    and it holds no space, and each ending in one line feed, with nothing after the last. At most MAX_INPUT (16 MiB) in
+    all and GHIDRA_MAX_LINE (64 KiB) a line, its line feed apart.
+
+    - Line 1, the header, with exactly these keys: `analysis`, one of GHIDRA_ANALYSIS; `artifact_sha256`, 64 lower-case hexadecimal
+      characters, the SHA-256 of the bytes the script read; `code_bytes`, the executable bytes Ghidra laid out
+      and those of the file, zeros apart, it laid out nowhere, below 2**32;
+      `code_unread`, those of them no function covers, at most `code_bytes`; `error_marks`, the places Ghidra marked as errors, below
+      2**32; `import_lines`, the lines its loader's messages took, below 2**32; `fid`, one of GHIDRA_FID; `format`,
+      "knight-ghidra-export/1"; `image_base`, a whole number below 2**64; `language`, one of GHIDRA_LANGUAGES; `loader`,
+      one of GHIDRA_LOADERS; `pie`, true or false.
+    - Then 0 to GHIDRA_MAX_FUNCTIONS (50,000) function lines, in strictly increasing (segment, offset) order, each with
+      exactly these keys: `callers`, at most 32 [segment, offset] pairs in strictly increasing order; `callers_dropped`;
+      `imports`, at most 64 objects of exactly `calls`, a whole number from 1, and `name`, which fullmatches the
+      knowledge base's name pattern [A-Za-z_][A-Za-z0-9_]{0,63}, in strictly increasing name order; `imports_dropped`;
+      `offset`, below 2**64; `segment`, below 2**16; `size`, below 2**32. A count is a whole number below 2**32. The
+      script writes no name that does not fit the pattern and counts it in `imports_dropped`.
+    - The last line, the trailer, with exactly these keys: `functions_dropped`, the functions past the cap; `lines`, the
+      count of lines before it, the header's included; `sha256`, the SHA-256 of the exact bytes of every line before
+      it, line feeds included; `trailer`, "end".
+
+    - Across the export: no line nests deeper than GHIDRA_MAX_DEPTH (4) brackets; at
+      most GHIDRA_MAX_TOTAL_CALLERS callers and GHIDRA_MAX_TOTAL_IMPORTS imports in all; a function's `callers_dropped`
+      is 0 unless it holds GHIDRA_MAX_CALLERS callers; and the trailer's `functions_dropped` is 0 unless the export holds
+      GHIDRA_MAX_FUNCTIONS functions or a total stands within one function's cap of its end.
+
+    Behind the trailer may stand the contents, up to GHIDRA_MAX_CONTENTS: what the program itself says, as _ghidra_contents reads it.
+    They are held to their first and last line, their hash, their counts by kind and printable ASCII, and never decoded, so no text
+    of them reaches the record. An export whose `fid` is "on" has them, and one whose `fid` is "off" has none.
+
+    A whole number is a JSON integer: never true or false, a float, text or 1e400, which reads as an infinite float. A
+    refusal is in fixed words that name a key and a line or a function (function n is line n + 1), and quote nothing:
+    empty input, either cap passed, a byte order mark, bytes that are not UTF-8 or hold NUL, a line that is not a JSON
+    object, a key repeated, unknown or missing, keys out of order or a line written any other way, a value off its type,
+    range, word set or pattern, no header or another format word, no trailer, a trailer whose count, hash or word does
+    not match, more function lines than the cap, any byte after the trailer's line feed that is not the contents, a last line with no line feed,
+    or functions, imports or callers out of order or repeated. So every proper prefix of an export is refused.
+
+    The record: the header's values but its format word, `functions` with each function's keys in the order
+    GHIDRA_RECORD_FUNCTION_KEYS names, the trailer's `functions_dropped`, `export_sha256`, the SHA-256 of the export up to its
+    trailer, and `contents`, the counts of what stands behind it with its own length and SHA-256, or None. Every value check is ghidra_record's, which parsers.check_records runs on a record that reached the
+    parent some other way; here each function line is held to them, and to its order after the line before, as it is
+    read, and only its checked copy is kept, so a bad line is refused before a later line is loaded. The record does
+    not say which binary the call judged: the run loop holds the artifact_sha256 to the artifact the gate judged with
+    ghidra_check.
+    """
+    at = data.find(b"\n" + _GHIDRA_CONTENTS_FIRST) + 1
+    behind = data[at:] if at else b""
+    data = data[:at] if at else data
+    _ghidra_frame(data)
+    lines = _ghidra_lines(data)
+    _, raw, _ = next(lines)
+    header = _ghidra_line(raw, 1, GHIDRA_HEADER_KEYS, "the header")
+    if header["format"] != GHIDRA_FORMAT:
+        raise ParseError(f"{GHIDRA}: the header's format is not {GHIDRA_FORMAT}")
+    functions, trailer, start = _ghidra_functions(data, lines)
+    if trailer["trailer"] != "end":
+        raise ParseError(f"{GHIDRA}: the trailer's word is not end")
+    if type(trailer["lines"]) is not int or trailer["lines"] != len(functions) + 1:
+        raise ParseError(f"{GHIDRA}: the trailer's line count does not match the lines before it")
+    if trailer["sha256"] != hashlib.sha256(data[:start]).hexdigest():
+        raise ParseError(f"{GHIDRA}: the trailer's hash does not match the lines before it")
+    record = {**{key: header[key] for key in GHIDRA_RECORD_KEYS if key in GHIDRA_HEADER_KEYS}, "functions": functions,
+              "functions_dropped": trailer["functions_dropped"], "export_sha256": hashlib.sha256(data).hexdigest(),
+              "contents": _ghidra_contents(behind) if at else None}
+    return [_ghidra_top(record, functions)]
+
+
+def _ghidra_whole(value: Any, where: str, key: str, limit: int, least: int = 0) -> int:
+    if type(value) is not int or not least <= value < limit:
+        raise ParseError(f"{GHIDRA}: {where}{key} is not a whole number in its range")
+    return value
+
+
+def _ghidra_imports(value: Any, where: str) -> list[dict[str, Any]]:
+    if type(value) is not list or len(value) > GHIDRA_MAX_IMPORTS:
+        raise ParseError(f"{GHIDRA}: {where}imports is not a list of at most {GHIDRA_MAX_IMPORTS} entries")
+    kept = []
+    for entry in value:
+        if type(entry) is not dict or set(entry) != set(GHIDRA_IMPORT_KEYS):
+            raise ParseError(f"{GHIDRA}: {where}an entry of imports does not hold exactly calls and name")
+        name = entry["name"]
+        if type(name) is not str or not GHIDRA_IMPORT_NAME.fullmatch(name):
+            raise ParseError(f"{GHIDRA}: {where}an import's name is not a name of the knowledge base's pattern")
+        kept.append({"calls": _ghidra_whole(entry["calls"], where, "an import's calls", GHIDRA_COUNT_LIMIT, 1), "name": name})
+    if any(a["name"] >= b["name"] for a, b in zip(kept, kept[1:], strict=False)):
+        raise ParseError(f"{GHIDRA}: {where}imports are not in strictly increasing name order")
+    return kept
+
+
+def _ghidra_callers(value: Any, where: str) -> list[list[int]]:
+    if type(value) is not list or len(value) > GHIDRA_MAX_CALLERS:
+        raise ParseError(f"{GHIDRA}: {where}callers is not a list of at most {GHIDRA_MAX_CALLERS} entries")
+    kept = []
+    for entry in value:
+        if (type(entry) is not list or len(entry) != 2 or type(entry[0]) is not int or type(entry[1]) is not int
+                or not 0 <= entry[0] < GHIDRA_SEGMENT_LIMIT or not 0 <= entry[1] < GHIDRA_OFFSET_LIMIT):
+            raise ParseError(f"{GHIDRA}: {where}an entry of callers is not a pair of a segment and an offset in range")
+        kept.append([entry[0], entry[1]])
+    if any(a >= b for a, b in zip(kept, kept[1:], strict=False)):
+        raise ParseError(f"{GHIDRA}: {where}callers are not in strictly increasing order")
+    return kept
+
+
+def _ghidra_function(fn: Any, n: int) -> dict[str, Any]:
+    """Function `n` (from 1) of a record, each value held to its range, pattern and order."""
+    where = f"function {n}: "
+    if type(fn) is not dict or set(fn) != set(GHIDRA_RECORD_FUNCTION_KEYS):
+        raise ParseError(f"{GHIDRA}: function {n} does not hold exactly a function's keys")
+    return {"segment": _ghidra_whole(fn["segment"], where, "segment", GHIDRA_SEGMENT_LIMIT),
+            "offset": _ghidra_whole(fn["offset"], where, "offset", GHIDRA_OFFSET_LIMIT),
+            "size": _ghidra_whole(fn["size"], where, "size", GHIDRA_SIZE_LIMIT),
+            "imports": _ghidra_imports(fn["imports"], where),
+            "imports_dropped": _ghidra_whole(fn["imports_dropped"], where, "imports_dropped", GHIDRA_COUNT_LIMIT),
+            "callers": _ghidra_callers(fn["callers"], where),
+            "callers_dropped": _ghidra_whole(fn["callers_dropped"], where, "callers_dropped", GHIDRA_COUNT_LIMIT)}
+
+
+def _ghidra_hash(value: Any, key: str) -> str:
+    if type(value) is not str or not GHIDRA_SHA256.fullmatch(value):
+        raise ParseError(f"{GHIDRA}: {key} is not a lower-case SHA-256")
+    return value
+
+
+def ghidra_record(record: Any) -> dict[str, Any]:
+    """The record of one export, held to every value check ghidra_json_v1 makes past reading its lines: the parser's
+    own path, and parsers.check_records' for a record that reached the parent some other way. Functions must stand in
+    strictly increasing (segment, offset) order, so none is repeated.
+
+    Keys are held as a set here, the record's and each nested map's, and the values exactly: run.write_record writes a
+    run record with sort_keys, so a record read back from one holds its keys in sorted order. Key order is held only on
+    the live parse, where each line must be in the export's one form. The record it returns is in the record's order."""
+    if type(record) is not dict or set(record) != set(GHIDRA_RECORD_KEYS):
+        raise ParseError(f"{GHIDRA}: the record does not hold exactly its keys")
+    functions = record["functions"]
+    if type(functions) is not list or len(functions) > GHIDRA_MAX_FUNCTIONS:
+        raise ParseError(f"{GHIDRA}: functions is not a list of at most {GHIDRA_MAX_FUNCTIONS} entries")
+    kept: list[dict[str, Any]] = []
+    for n, fn in enumerate(functions, start=1):
+        kept.append(_ghidra_function(fn, n))
+        _ghidra_after(kept)
+    return _ghidra_top(record, kept, stored=True)
+
+
+def _ghidra_after(functions: list[dict[str, Any]]) -> None:
+    """Refuse the last of `functions` unless it stands after the one before it in (segment, offset) order."""
+    if len(functions) > 1 and (functions[-2]["segment"], functions[-2]["offset"]) >= (functions[-1]["segment"], functions[-1]["offset"]):
+        raise ParseError(f"{GHIDRA}: function {len(functions)} is not after the function before it in (segment, offset) order")
+
+
+def _ghidra_counts(kept: list[dict[str, Any]], functions_dropped: int, stored: bool = False) -> None:
+    """Refuse counts the script could not have written: the export's callers or imports
+    past their totals; a function that says it dropped callers while it holds fewer than GHIDRA_MAX_CALLERS; and a
+    trailer that says functions were dropped while the export holds fewer than GHIDRA_MAX_FUNCTIONS and neither total
+    stands within one function's cap of its end, which is the only way the script stops early. A function's
+    imports_dropped is not held so: the script counts there every name off the pattern too, and the loot scrub every
+    name it drops.
+
+    `stored` is the record's own check (ghidra_record, run by parsers.check_records on a record read back or handed up
+    by a confined child): the loot scrub has dropped key-shaped names from it and counted them in imports_dropped, so
+    whether the import total was reached is read from the names kept and dropped together (read 5.6 of the 1936
+    patches); the live parse, where nothing is scrubbed yet, reads the names kept alone. A binary that imports 64
+    key-shaped names at the import total no longer makes its own stored record fail Knight's check."""
+    callers = sum(len(fn["callers"]) for fn in kept)
+    imports = sum(len(fn["imports"]) for fn in kept)
+    reached = imports + sum(fn["imports_dropped"] for fn in kept) if stored else imports
+    if callers > GHIDRA_MAX_TOTAL_CALLERS:
+        raise ParseError(f"{GHIDRA}: the export holds more than {GHIDRA_MAX_TOTAL_CALLERS} callers in all")
+    if imports > GHIDRA_MAX_TOTAL_IMPORTS:
+        raise ParseError(f"{GHIDRA}: the export holds more than {GHIDRA_MAX_TOTAL_IMPORTS} imports in all")
+    for n, fn in enumerate(kept, start=1):
+        if fn["callers_dropped"] and len(fn["callers"]) < GHIDRA_MAX_CALLERS:
+            raise ParseError(f"{GHIDRA}: function {n}: callers_dropped is not 0 while callers is under its cap")
+    full = (len(kept) == GHIDRA_MAX_FUNCTIONS or callers > GHIDRA_MAX_TOTAL_CALLERS - GHIDRA_MAX_CALLERS
+            or reached > GHIDRA_MAX_TOTAL_IMPORTS - GHIDRA_MAX_IMPORTS)
+    if functions_dropped and not full:
+        raise ParseError(f"{GHIDRA}: functions_dropped is not 0 while no cap of the export was reached")
+
+
+def _ghidra_top(record: dict[str, Any], kept: list[dict[str, Any]], stored: bool = False) -> dict[str, Any]:
+    """The record's own values held to their checks, with `kept`, its functions already checked, in its place."""
+    language, fid, pie = record["language"], record["fid"], record["pie"]
+    if type(language) is not str or language not in GHIDRA_LANGUAGES:
+        raise ParseError(f"{GHIDRA}: language is not one of the export's words for it")
+    if type(fid) is not str or fid not in GHIDRA_FID:
+        raise ParseError(f"{GHIDRA}: fid is not one of the export's words for it")
+    if type(pie) is not bool:
+        raise ParseError(f"{GHIDRA}: pie is not true or false")
+    if type(record["analysis"]) is not str or record["analysis"] not in GHIDRA_ANALYSIS:
+        raise ParseError(f"{GHIDRA}: analysis is not one of the export's words for it")
+    # Ghidra 12.2 misses functions of such a program with no sign of it (issue 10200), so the export script never says it.
+    if language.startswith("ARM:") and record["analysis"] == "finished":
+        raise ParseError(f"{GHIDRA}: an export of a 32 bit ARM program says finished")
+    if type(record["loader"]) is not str or record["loader"] not in GHIDRA_LOADERS:
+        raise ParseError(f"{GHIDRA}: loader is not one of the export's words for it")
+    code, unread = (_ghidra_whole(record[key], "", key, GHIDRA_COUNT_LIMIT) for key in ("code_bytes", "code_unread"))
+    if unread > code:
+        raise ParseError(f"{GHIDRA}: code_unread is more than code_bytes")
+    marks, lines = (_ghidra_whole(record[key], "", key, GHIDRA_COUNT_LIMIT) for key in ("error_marks", "import_lines"))
+    dropped = _ghidra_whole(record["functions_dropped"], "", "functions_dropped", GHIDRA_COUNT_LIMIT)
+    contents = _ghidra_counted(record["contents"])
+    if (contents is not None) != (fid == "on"):
+        raise ParseError(f"{GHIDRA}: fid is not the word of an export with these contents, or with none")
+    _ghidra_counts(kept, dropped, stored)
+    return {"artifact_sha256": _ghidra_hash(record["artifact_sha256"], "artifact_sha256"),
+            "image_base": _ghidra_whole(record["image_base"], "", "image_base", GHIDRA_OFFSET_LIMIT),
+            "pie": pie, "language": language, "fid": fid, "analysis": record["analysis"], "loader": record["loader"],
+            "code_bytes": code, "code_unread": unread, "error_marks": marks, "import_lines": lines, "functions": kept, "functions_dropped": dropped,
+            "export_sha256": _ghidra_hash(record["export_sha256"], "export_sha256"), "contents": contents}
+
+
+# The actions a call may ask Ghidra for, the profile's default first (profiles/re/ghidra.export.yaml; a test holds the two equal). A call
+# that names none asked for the first.
+GHIDRA_ACTIONS = ("functions", "contents")
+
+
+def ghidra_check(records: list[dict[str, Any]], artifact_sha256: Any, action: Any) -> None:
+    """Refuse a Ghidra export that is not of the artifact the gate judged for the call: no record or more than one, or
+    an artifact_sha256 other than the given one, which must itself be a lower-case SHA-256. Refuse too one that is not of the
+    `action` the call asked for: with nothing behind it when the contents were asked for, or with contents nobody asked for.
+
+    The parser sees bytes alone, and the header's hash is the image's word, which a compromised image controls; the run
+    loop calls this after ghidra_json_v1 with the artifact the gate judged, as pyrit_check and atomic_check hold their
+    exports to the call. The words quote nothing.
+    """
+    if type(artifact_sha256) is not str or not GHIDRA_SHA256.fullmatch(artifact_sha256):
+        raise ParseError(f"{GHIDRA}: the call names no artifact")
+    if type(records) is not list or len(records) != 1 or type(records[0]) is not dict:
+        raise ParseError(f"{GHIDRA}: the export does not hold exactly one record")
+    if records[0].get("artifact_sha256") != artifact_sha256:
+        raise ParseError(f"{GHIDRA}: the export is not of the artifact the gate judged")
+    asked = GHIDRA_ACTIONS[0] if action is None else action
+    if asked not in GHIDRA_ACTIONS or (records[0].get("contents") is not None) != (asked == "contents"):
+        raise ParseError(f"{GHIDRA}: the export is not of the action the call asked for")
+
+
+# --- REA's answers about one file, as Knight's own driver prints them, and their parser ---
+# REA is a Model Context Protocol (MCP) server that drives Ghidra and reads many kinds of file by itself. Knight's driver
+# (containers/rea/driver/driver.mjs) hands it the call's one file, asks the questions of the call's action, and prints one line of its
+# own and then REA's raw answers as the body, one on each line. REA, Ghidra and the driver share one container with a hostile binary, so the line is the binary's word: it is
+# held to closed words, whole numbers in a range and two hashes, and nothing may be decided on more than that. The body is
+# the evidence. It is counted and hashed here and never decoded, so no byte of it can be read as the line. A refusal names
+# a key, never a value.
+REA = "REA output"
+# The driver's caps: its own line, and REA's answers together.
+REA_MAX_LINE, REA_MAX_ANSWER = 8192, 16 * 1024 * 1024
+REA_MAX_INPUT = REA_MAX_LINE + 1 + REA_MAX_ANSWER
+# The line's keys, in the order the driver writes them; the record holds the same keys in the same order.
+REA_KEYS = ("action", "format", "arch", "backend", "procedures", "strings", "segments", "coverage", "asked", "next", "artifact_sha256",
+            "answer_sha256", "answer_bytes")
+# Each action a call may name, and the questions the driver asks for it, in its order (containers/rea/driver/questions.mjs; a test
+# holds the two equal). Before them an action with Ghidra behind it asks open_binary and binary_overview, whose answers come first.
+REA_QUESTIONS: dict[str, tuple[str, ...]] = {
+    "binary_overview": (),
+    "whole_program": (
+        "binary_session", "inspect_native_load_image", "list_documents", "list_segments", "list_procedures", "list_strings", "list_names",
+        "inspect_native_dispatch_metadata", "get_objc_classes", "get_objc_protocols", "analyze_swift_types",
+    ),
+    "functions": (
+        "list_procedures", "analyze_function", "inspect_native_api", "inspect_procedure_hardware_instructions",
+    ),
+    "one_address": (
+        "resolve_containing_procedure", "address_name", "inspect_address_context", "address_to_file_offset", "read_bytes", "xrefs", "inspect_native_instruction",
+        "inspect_native_data_type", "resolve_native_call_targets", "procedure_address", "procedure_info", "analyze_function",
+        "procedure_pseudo_code", "batch_decompile", "procedure_assembly", "read_function_instructions", "procedure_callers", "procedure_callees",
+        "procedure_references", "inspect_native_api", "inspect_procedure_hardware_instructions", "trace_native_values", "get_call_graph",
+        "trace_call_path",
+    ),
+    "look_for": (
+        "search_strings", "search_procedures", "find_xrefs_to_name", "trace_feature", "search_bytes", "search_instructions",
+    ),
+    "program_file": (
+        "inspect_binary_hardening", "identify_native_toolchain", "inspect_native_exports", "inspect_native_initializers",
+        "inspect_elf_dependencies", "inspect_elf_notes", "inspect_elf_debug_link", "inspect_elf_unwind_ranges", "inspect_dwarf_units",
+        "inspect_kernel_module", "inspect_pe_imports", "inspect_pe_certificates", "inspect_pe_resources", "inspect_pe_load_config",
+        "inspect_pe_overlay", "inspect_pe_unwind_ranges", "inspect_macho_function_starts", "inspect_go_binary", "inspect_rust_binary",
+        "inspect_gpu_code_objects", "inspect_uniffi_library", "inspect_electron_fuses", "inspect_managed_artifact", "inspect_managed_members",
+        "inspect_managed_native_boundaries", "inventory_managed_features", "recover_protobuf_descriptors", "project_managed_application_graph",
+        "audit_release_exposure", "inspect_artifact", "inspect_byte_entropy", "inspect_file_strings",
+    ),
+    "other_file": (
+        "inspect_artifact", "project_android_application_graph", "project_apple_application_graph", "project_harmony_application_graph",
+        "inspect_apk_signature", "identify_flutter_build", "inspect_dart_aot", "inspect_deb_package", "inspect_nuget_nupkg",
+        "inspect_python_wheel", "inspect_vsix_package", "inspect_python_pyc", "inspect_erlang_beam", "inspect_v8_code_cache",
+        "analyze_javascript_application", "inspect_maven_gradle_metadata", "inspect_api_contract", "inspect_model_artifact",
+        "inspect_sqlite_database", "inspect_evtx_archive", "inspect_windows_shortcut", "inspect_apple_ips", "inspect_playwright_trace",
+        "inspect_web_network_capture", "inspect_baml", "inspect_il2cpp_metadata", "inspect_labview_artifact", "inspect_evm_interface",
+        "inspect_devicetree", "inspect_esp_nvs", "inspect_kernel_build_config", "inspect_uefi_firmware", "inspect_uefi_nvram",
+        "inspect_firmware_architecture_candidates", "inspect_firmware_vector_table", "inspect_firmware_mmio", "inspect_byte_entropy",
+        "inspect_file_strings",
+    ),
+}
+REA_ACTIONS = tuple(REA_QUESTIONS)
+# The actions that never start Ghidra, so nothing of their line speaks for it.
+REA_WITHOUT_GHIDRA = ("program_file", "other_file")
+# What came of one question: how often REA answered it, how often it refused, how often an answer was over what was left of the cap or
+# did not come in time, and how often the question was not asked, since the time was up or a word of it could not be filled in.
+# Where `functions` was left, as the driver writes an address: the call that names it goes on from there.
+REA_NEXT = re.compile(r"0x(?:0|[1-9a-f][0-9a-f]{0,15})")
+REA_ASKED_KEYS = ("question", "answered", "refused", "over", "unasked")
+REA_FORMATS = ("elf", "pe", "macho", "other")
+# "unknown" is an answer that names no architecture.
+REA_ARCHES = ("x86", "x86_64", "arm64", "arm", "other", "unknown")
+# "none" is an action that never asks an engine: REA read the file by itself.
+REA_BACKENDS = ("ghidra", "other", "none")
+# What REA says of its own counts. REA 7.2.0 knows this one word: no engine it drives tells whether every function and
+# string of the file was found. A later REA that says anything else is refused until somebody has read what it means.
+REA_COVERAGE = ("unknown",)
+REA_SHA256 = re.compile(r"[0-9a-f]{64}")
+REA_COUNT_LIMIT = 2**31
+# What each exit code of the driver (`EXIT` of containers/rea/driver/driver.mjs) means, in Knight's words, as IDENTIFY_ENDINGS for re-identify:
+# the driver's own line ends in sealed output. None of them is a clean file. 1 is Node's own and says nothing of the file.
+REA_ENDINGS = {
+    2: "the driver met a fault of its own, so nothing is said of the file",
+    3: "the driver was started with a word that is no action of its own, or with an address the action does not take",
+    4: "no file reached the driver",
+    5: "the run passed its deadline, so nothing is said of the file",
+    6: "the file holds more than one program, and REA would describe one of them, so it was not looked at",
+    7: "the file holds other programs inside it, as a kernel collection or a core dump does, and was not looked at",
+    8: "the file's table or its load commands are not what they say, so it was not looked at",
+    9: "the file is no Linux, Windows or Mac program, so it was not looked at",
+    10: "REA's answers passed their cap, so nothing of them was kept",
+    11: "the file is larger than 64 MiB, so it was not looked at",
+    12: "REA could not be started, or it ended before it answered",
+    13: "REA wrote something that is not its protocol's, so nothing of it was kept",
+    14: "REA asked the driver for something or told it something unasked, so nothing of it was kept",
+    15: "REA refused the file or the question",
+    16: "an answer of REA's has not the shape this version gives, so nothing of it was kept",
+    17: "REA answered for another file than the one it was handed, so nothing of it was kept",
+    18: "a program ran beside the driver that the image does not know, so nothing of the run was kept",
+    19: "REA's log passed its cap, so the run was ended",
+    20: "REA gave no answer to any question, so there is nothing to keep",
+}
+
+
+def rea_ending(code: Any) -> str | None:
+    """Knight's words for the exit code REA's driver ended with, or None for a code that is none of the driver's own."""
+    return f"rea: {REA_ENDINGS[code]}" if type(code) is int and code in REA_ENDINGS else None
+
+
+def _rea_word(doc: dict[str, Any], key: str, words: tuple[str, ...]) -> str:
+    value = doc[key]
+    if type(value) is not str or value not in words:
+        raise ParseError(f"{REA}: {key} is not one of the driver's words for it")
+    return value
+
+
+def _rea_whole(doc: dict[str, Any], key: str, least: int, limit: int) -> int:
+    value = doc[key]
+    if type(value) is not int or not least <= value < limit:
+        raise ParseError(f"{REA}: {key} is not a whole number in the driver's range")
+    return value
+
+
+def _rea_hash(doc: dict[str, Any], key: str) -> str:
+    value = doc[key]
+    if type(value) is not str or not REA_SHA256.fullmatch(value):
+        raise ParseError(f"{REA}: {key} is not a lower-case SHA-256")
+    return value
+
+
+def _rea_asked(value: Any, questions: tuple[str, ...], ordered: bool) -> list[dict[str, Any]]:
+    """What came of each question of the action: every one of them, in the table's order, and nothing else."""
+    if type(value) is not list or any(type(row) is not dict or (tuple(row) != REA_ASKED_KEYS if ordered else set(row) != set(REA_ASKED_KEYS)) for row in value):
+        raise ParseError(f"{REA}: asked is not a list of what the driver writes for a question")
+    if tuple(row["question"] for row in value) != questions:
+        raise ParseError(f"{REA}: asked does not name each question of the action, in its order")
+    return [{"question": question, **{key: _rea_whole(row, key, 0, REA_COUNT_LIMIT) for key in REA_ASKED_KEYS[1:]}}
+            for question, row in zip(questions, value, strict=True)]
+
+
+def _rea_next(value: Any, action: str) -> str | None:
+    if value is not None and (action != "functions" or type(value) is not str or not REA_NEXT.fullmatch(value)):
+        raise ParseError(f"{REA}: next is not the address of a function that was left")
+    return value
+
+
+def rea_evidence_v1(data: bytes) -> list[dict[str, Any]]:
+    """The one record of what REA was asked about one file: closed words for the action, the format, the architecture, the
+    engine behind REA and the coverage of its counts, three counts, what came of each question, the address of the function to go
+    on from when some were left, the file's SHA-256, and the SHA-256 and length of REA's own answers. No text that REA or the file wrote reaches it.
+
+    The form, which Knight's driver writes and nothing else: one line, one line feed, and the body. The line is one JSON
+    object with exactly REA_KEYS in that order, written as json.dumps(doc, separators=(",", ":")) writes it, of at most
+    REA_MAX_LINE bytes. The body is everything after the first line feed, at most REA_MAX_ANSWER: REA's answers in the order they
+    came, one on each line, none empty and each with its line feed, and the line's answer_bytes and answer_sha256 are its
+    length and its hash. `asked` holds every question REA_QUESTIONS has for the action, in that order, so one that was left out
+    cannot go unseen, and the body has a line for each answer and each refusal it counts, behind the two to open_binary and
+    binary_overview when an engine stands behind REA. The body is hashed and never decoded, so what it holds,
+    a second well-formed line among it, changes nothing but the two values the line must match.
+
+    Refused in fixed words that quote nothing: no output, a cap passed, no line feed, no body, a byte order mark, a line
+    that is not UTF-8 or not one JSON object, a key repeated, added, missing or out of order, a line written any other
+    way, a word off its set, a count that is no whole number from 0 below 2**31 (segments may be null with another engine than
+    Ghidra, which always gives REA a list, and with no engine all three are), a question off the action's list, a hash off its
+    shape, and a length, a hash or a number of lines that is not the body's. So a cut output is refused.
+
+    The hash shows that the line and the evidence belong together, not that either is true: a REA the binary has taken
+    over can write both. The run loop holds artifact_sha256 to the binary the gate judged, with rea_check.
+    """
+    if not data:
+        raise ParseError(f"{REA}: the driver printed nothing")
+    if len(data) > REA_MAX_INPUT:
+        raise ParseError(f"{REA} is larger than {REA_MAX_INPUT} bytes")
+    line, feed, body = data.partition(b"\n")
+    if len(line) > REA_MAX_LINE:
+        raise ParseError(f"{REA}: the line is longer than {REA_MAX_LINE} bytes")
+    if not feed or not body:
+        raise ParseError(f"{REA} holds no answer after its line")
+    if line.startswith(UTF8_BOM):
+        raise ParseError(f"{REA} starts with a byte order mark")
+    text = utf8(line, REA)
+    doc = loads(text, REA, unique_keys=True)
+    if type(doc) is not dict:
+        raise ParseError(f"{REA}: the line is not an object")
+    record = rea_record(doc)
+    if json.dumps(record, separators=(",", ":")) != text:
+        raise ParseError(f"{REA}: the line is not written as the driver writes it")
+    if record["answer_bytes"] != len(body):
+        raise ParseError(f"{REA}: answer_bytes is not the length of the answer")
+    if record["answer_sha256"] != hashlib.sha256(body).hexdigest():
+        raise ParseError(f"{REA}: answer_sha256 is not the hash of the answer")
+    # The hash shows that the line and the body belong together, never that the body is whole: a REA that ended after its
+    # first answer would read as an overview.
+    told = 2 * (record["backend"] != "none") + sum(row["answered"] + row["refused"] for row in record["asked"])
+    if body.count(b"\n") != told or not body.endswith(b"\n") or body.startswith(b"\n") or b"\n\n" in body:
+        raise ParseError(f"{REA}: the answer is not REA's answers the line counts, one on each line")
+    return [record]
+
+
+def rea_record(doc: dict[str, Any], *, ordered: bool = True) -> dict[str, Any]:
+    """The record of one line of the driver's, held to every check rea_evidence_v1 makes past reading the bytes: the
+    parser's own path, and parsers.check_records' for a record that reached the parent some other way. That one passes
+    ordered=False, since a run record is written with its keys sorted; the body is not at hand there,
+    so its length and hash are held to their shape alone."""
+    if tuple(doc) != REA_KEYS if ordered else set(doc) != set(REA_KEYS):
+        raise ParseError(f"{REA}: the line does not hold exactly the keys the driver writes, in its order")
+    if doc["segments"] is None and doc["backend"] == "ghidra":
+        raise ParseError(f"{REA}: Ghidra named no segments, so it did not load the file")
+    action, backend = _rea_word(doc, "action", REA_ACTIONS), _rea_word(doc, "backend", REA_BACKENDS)
+    alone = backend == "none"
+    if alone != (action in REA_WITHOUT_GHIDRA):
+        raise ParseError(f"{REA}: the backend is not the one the action has")
+    if alone and (doc["arch"] != "unknown" or any(doc[key] is not None for key in ("procedures", "strings", "segments"))):
+        raise ParseError(f"{REA}: a line with no engine behind it speaks for one")
+    return {"action": action, "format": _rea_word(doc, "format", REA_FORMATS),
+            "arch": _rea_word(doc, "arch", REA_ARCHES), "backend": backend,
+            "procedures": None if alone else _rea_whole(doc, "procedures", 0, REA_COUNT_LIMIT),
+            "strings": None if alone else _rea_whole(doc, "strings", 0, REA_COUNT_LIMIT),
+            "segments": None if doc["segments"] is None else _rea_whole(doc, "segments", 0, REA_COUNT_LIMIT),
+            "coverage": _rea_word(doc, "coverage", REA_COVERAGE), "asked": _rea_asked(doc["asked"], REA_QUESTIONS[action], ordered), "next": _rea_next(doc["next"], action),
+            "artifact_sha256": _rea_hash(doc, "artifact_sha256"),
+            "answer_sha256": _rea_hash(doc, "answer_sha256"),
+            "answer_bytes": _rea_whole(doc, "answer_bytes", 1, REA_MAX_ANSWER + 1)}
+
+
+def rea_check(records: list[dict[str, Any]], artifact_sha256: Any, action: Any) -> None:
+    """Refuse a REA output that is not of the artifact the gate judged for the call: no record or more than one, or an
+    artifact_sha256 other than the given one, which must itself be a lower-case SHA-256. Refuse too one of another action than
+    the call's: its counts are sound for the action it names, so nothing else would say what was never asked. A call that names
+    no action asked for the profile's default, the first of REA_ACTIONS.
+
+    The parser sees bytes alone, and the line's hash and its action are the image's word; the run loop calls this after rea_evidence_v1
+    with the artifact the gate judged, as re_identify_check and ghidra_check hold theirs. The words
+    quote nothing.
+    """
+    if type(artifact_sha256) is not str or not REA_SHA256.fullmatch(artifact_sha256):
+        raise ParseError(f"{REA}: the call names no artifact")
+    if type(records) is not list or len(records) != 1 or type(records[0]) is not dict:
+        raise ParseError(f"{REA}: the output does not hold exactly one record")
+    if records[0].get("artifact_sha256") != artifact_sha256:
+        raise ParseError(f"{REA}: the output is not of the artifact the gate judged")
+    if records[0].get("action") != (REA_ACTIONS[0] if action is None else action):
+        raise ParseError(f"{REA}: the output is not of the action the call asked for")
+
+
+# --- the files REA takes out of a package or a firmware image, as the same driver hands them back ---
+# The line, REA's answers one on each line, and behind them the files themselves, one behind the other with nothing between. The line names each by its size
+# and its hash alone: no name out of the package reaches it, so none reaches a record. The files are a stranger's bytes. They are cut apart by those sizes and
+# hashed here, and never opened.
+REA_UNPACK = "unpack"
+REA_UNPACKING = ("open_binary", "inspect_artifact", "extract_artifact", "inspect_desktop_application", "inspect_oci_image_layout", "extract_uefi_firmware",
+                 "open_bundle_resources", "decode_interface_builder", "inspect_keyed_archive", "open_binary", "trace_dylib_resolution")
+# The driver's caps: the files one call hands back, and all of them together.
+REA_MAX_PIECES, REA_MAX_PIECE_BYTES = 64, 40 * 1024 * 1024
+# REA's words for an entry of a package. It takes out files and slices, and says nothing of what it leaves.
+REA_ENTRIES = ("file", "directory", "symlink", "slice", "metadata")
+# Why REA took nothing out of a package: a path in it that leads out of its folder, more than REA's limits allow, or another reason.
+REA_REFUSED = ("path", "limit", "other")
+REA_PIECES_KEYS = ("action", "listed", "refused", "files", "same", "empty", "begin", "large", "next", "pieces", "asked", "artifact_sha256", "answer_sha256", "answer_bytes")
+
+
+def rea_pieces_v1(data: bytes) -> list[dict[str, Any]]:
+    """The one record of what REA took out of one package: how many entries of each kind it listed, why it refused the package if it did, how many files came out, how many of them are
+    another's twin or empty, the place the call began at, how many were too large for any call, the place to go on from, and each file handed back by
+    its hash and size. No name, and no word of REA or of the package.
+
+    The form is rea_evidence_v1's, with the files behind the answers. The body is answer_bytes of answers, held to their hash and to the line's counts,
+    then each file of `pieces` in its order, each held to its size and hash, and then nothing. Refused in fixed words that quote nothing."""
+    if not data:
+        raise ParseError(f"{REA}: the driver printed nothing")
+    if len(data) > REA_MAX_INPUT + REA_MAX_PIECE_BYTES:
+        raise ParseError(f"{REA} is larger than {REA_MAX_INPUT + REA_MAX_PIECE_BYTES} bytes")
+    line, feed, body = data.partition(b"\n")
+    if len(line) > REA_MAX_LINE:
+        raise ParseError(f"{REA}: the line is longer than {REA_MAX_LINE} bytes")
+    if not feed or not body:
+        raise ParseError(f"{REA} holds no answer after its line")
+    if line.startswith(UTF8_BOM):
+        raise ParseError(f"{REA} starts with a byte order mark")
+    text = utf8(line, REA)
+    doc = loads(text, REA, unique_keys=True)
+    if type(doc) is not dict:
+        raise ParseError(f"{REA}: the line is not an object")
+    record = rea_pieces_record(doc)
+    if json.dumps(record, separators=(",", ":")) != text:
+        raise ParseError(f"{REA}: the line is not written as the driver writes it")
+    answers = body[:record["answer_bytes"]]
+    if len(answers) != record["answer_bytes"] or record["answer_sha256"] != hashlib.sha256(answers).hexdigest():
+        raise ParseError(f"{REA}: answer_sha256 is not the hash of the answer")
+    told = sum(row["answered"] + row["refused"] for row in record["asked"])
+    if answers.count(b"\n") != told or not answers.endswith(b"\n") or answers.startswith(b"\n") or b"\n\n" in answers:
+        raise ParseError(f"{REA}: the answer is not REA's answers the line counts, one on each line")
+    rea_pieces(data, record)
+    return [record]
+
+
+def rea_pieces_record(doc: dict[str, Any], *, ordered: bool = True) -> dict[str, Any]:
+    """The record of one such line, held to every check rea_pieces_v1 makes past reading the bytes, as rea_record is for the other actions."""
+    if tuple(doc) != REA_PIECES_KEYS if ordered else set(doc) != set(REA_PIECES_KEYS):
+        raise ParseError(f"{REA}: the line does not hold exactly the keys the driver writes, in its order")
+    _rea_word(doc, "action", (REA_UNPACK,))
+    listed = doc["listed"]
+    if listed is not None and (type(listed) is not dict or (tuple(listed) != REA_ENTRIES if ordered else set(listed) != set(REA_ENTRIES))):
+        raise ParseError(f"{REA}: listed does not count each kind of entry")
+    counts = {key: _rea_whole(doc, key, 0, REA_COUNT_LIMIT) for key in ("files", "same", "empty", "begin", "large")}
+    after = None if doc["next"] is None else _rea_whole(doc, "next", 1, REA_COUNT_LIMIT)
+    refused = None if doc["refused"] is None else _rea_word(doc, "refused", REA_REFUSED)
+    rows = doc["pieces"]
+    if type(rows) is not list or len(rows) > REA_MAX_PIECES or any(type(row) is not dict or (tuple(row) != ("sha256", "size") if ordered else set(row) != {"sha256", "size"}) for row in rows):
+        raise ParseError(f"{REA}: pieces is not a list of what the driver writes for a file")
+    pieces = [{"sha256": _rea_hash(row, "sha256"), "size": _rea_whole(row, "size", 1, REA_MAX_PIECE_BYTES + 1)} for row in rows]
+    package = _rea_hash(doc, "artifact_sha256")
+    if len({row["sha256"] for row in pieces} | {package}) != len(pieces) + 1 or sum(row["size"] for row in pieces) > REA_MAX_PIECE_BYTES:
+        raise ParseError(f"{REA}: the files are not each another one than the package and the others, within their cap")
+    # Each file that came out is counted once: a twin, an empty one, one before the call's place, one handed back or passed over here, or one behind its end.
+    apart = counts["files"] - counts["same"] - counts["empty"]
+    end = apart if after is None else after
+    if after is not None and after <= counts["begin"]:
+        raise ParseError(f"{REA}: next is not behind the place the call began at")
+    if apart < 0 or counts["large"] > 1 or not (after is None or after < apart) or max(end - counts["begin"], 0) != len(pieces) + counts["large"]:
+        raise ParseError(f"{REA}: the counts of the files do not add up")
+    asked = _rea_asked(doc["asked"], REA_UNPACKING, ordered)
+    if (refused is not None) != (asked[REA_UNPACKING.index("extract_artifact")]["refused"] > 0):
+        raise ParseError(f"{REA}: the reason and the count of what REA refused do not agree")
+    return {"action": REA_UNPACK, "listed": None if listed is None else {kind: _rea_whole(listed, kind, 0, REA_COUNT_LIMIT) for kind in REA_ENTRIES}, "refused": refused, **counts, "next": after,
+            "pieces": pieces, "asked": asked, "artifact_sha256": package,
+            "answer_sha256": _rea_hash(doc, "answer_sha256"), "answer_bytes": _rea_whole(doc, "answer_bytes", 1, REA_MAX_ANSWER + 1)}
+
+
+def rea_pieces_cut(record: dict[str, Any]) -> bool:
+    """Whether one of the two questions that write a package's files has no answer in a checked `record`, by its time or its size: what came out may then be less than there is."""
+    return any(row["over"] + row["unasked"] for row in record["asked"] if row["question"] in ("extract_artifact", "extract_uefi_firmware"))
+
+
+def rea_pieces(data: bytes, record: dict[str, Any]) -> list[bytes]:
+    """The files behind the answers of one such output, cut apart by the sizes of its own checked `record`, each held to its hash. ParseError when one is
+    another than its hash says, or when the bytes end early or go on."""
+    at = data.index(b"\n") + 1 + record["answer_bytes"]
+    found = []
+    for row in record["pieces"]:
+        piece = data[at:at + row["size"]]
+        if len(piece) != row["size"] or hashlib.sha256(piece).hexdigest() != row["sha256"]:
+            raise ParseError(f"{REA}: a file is not the one the line names")
+        found.append(piece)
+        at += row["size"]
+    if at != len(data):
+        raise ParseError(f"{REA}: bytes stand behind the last file")
+    return found
+
+
+def rea_pieces_check(records: list[dict[str, Any]], artifact_sha256: Any, begin: Any) -> None:
+    """Refuse an output that is not of the package the gate judged, or that does not begin at the place the call named: its counts are sound for the place
+    it names itself, so nothing else would say that files before it were passed over."""
+    if type(artifact_sha256) is not str or not REA_SHA256.fullmatch(artifact_sha256):
+        raise ParseError(f"{REA}: the call names no artifact")
+    if type(records) is not list or len(records) != 1 or type(records[0]) is not dict:
+        raise ParseError(f"{REA}: the output does not hold exactly one record")
+    if records[0].get("artifact_sha256") != artifact_sha256:
+        raise ParseError(f"{REA}: the output is not of the artifact the gate judged")
+    if records[0].get("begin") != (0 if begin is None else begin):
+        raise ParseError(f"{REA}: the output does not begin where the call asked it to")
+
+
 PARSERS = {
     "nmap_xml_v1": nmap_xml_v1,
     "scrapling_crawl_v1": scrapling_crawl_v1,
@@ -7086,6 +8338,10 @@ PARSERS = {
     "workflow_v1": workflow_v1,
     "workflow_variant_v1": workflow_variant_v1,
     "nuclei_jsonl_v1": nuclei_jsonl_v1,
+    "re_identify_v1": re_identify_v1,
+    "ghidra_json_v1": ghidra_json_v1,
+    "rea_evidence_v1": rea_evidence_v1,
+    "rea_pieces_v1": rea_pieces_v1,
 }
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
 # `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, probes hold
@@ -7115,6 +8371,16 @@ PARSERS = {
 # disguised_pages hold the disguised crawl's pages: a path, a
 # status, a title's hash and counts, with the job's user agent, fingerprint hash and counts; no planner reads them. nuclei_matches hold what nuclei matched: a template's id, its
 # severity, CVE and CWE ids and two hashes, never an address, an extracted value or a payload.
+# re_identities hold the one object Knight's own re-identify
+# tool printed for a binary: closed words, true or false, whole numbers, each section's name as hex, capa rule ids and
+# the file's SHA-256, never text of the binary; run.ARTIFACT_FIELDS files it for a call on an artifact alone.
+# re_functions hold the one record of Ghidra's export of a binary: the artifact's and the export's SHA-256, closed
+# words, whole numbers, each function by segment and offset with its callers so named, and import names of the
+# knowledge base's pattern, never other text of the binary; run.ARTIFACT_FIELDS files it likewise.
+# re_overviews hold the one line Knight's driver prints of REA's overview of a binary: closed words, counts, the
+# binary's SHA-256 and the SHA-256 and length of REA's own answers, never text of either; run.ARTIFACT_FIELDS files it likewise.
+# re_pieces hold the line of the same driver on the files REA took out of a package: counts, closed words, and the SHA-256 and size of
+# each file handed back, never a name out of the package; run.ARTIFACT_FIELDS files it likewise, and artifacts.take reads it.
 RECORD_FIELD = {
     "nmap_xml_v1": "assets",
     "scrapling_crawl_v1": "pages",
@@ -7150,6 +8416,10 @@ RECORD_FIELD = {
     "workflow_v1": "workflows",
     "workflow_variant_v1": "workflow_variants",
     "nuclei_jsonl_v1": "nuclei_matches",
+    "re_identify_v1": "re_identities",
+    "ghidra_json_v1": "re_functions",
+    "rea_evidence_v1": "re_overviews",
+    "rea_pieces_v1": "re_pieces",
 }
 
 

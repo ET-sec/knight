@@ -182,6 +182,29 @@ def test_a_commit_with_no_outcome_becomes_abandoned_and_closes_its_claim(verifie
     decision.record_plan(plan.make(ENGAGEMENT, verified[3], verified[2]), "p2.json")
 
 
+@pytest.mark.parametrize("closed", [False, True])
+def test_a_dead_call_on_a_binary_keeps_the_binarys_name_and_gains_no_target(verified, fake, monkeypatch, capsys, closed):
+    # A call of lane re commits its artifact and no target (commit.subject). The abandoned outcome copied the target alone,
+    # so the chain, and every report on it, lost the one word that says which binary the dead call was on.
+    call_id, sha = secrets.token_hex(16), "ab" * 32
+    asked = {"run_id": "r1", "lane": "re", "tool": "re-identify", "artifact": sha}
+    start = audit.append(ENGAGEMENT, audit.CALL_STARTED, commit.entry_data(asked, daemon=dict(DAEMON), plan=None, address=None, call_id=call_id))
+    if closed:
+        _halt_reaching_the_daemon(monkeypatch)
+        _resumed(verified)
+    code, out, _ = _reconcile(capsys)
+    assert code == 0, out
+    (ended,) = [e["data"] for e in _entries() if e["kind"] == "call"]
+    assert ended["status"] == reconcile.ABANDONED and ended["start_entry"] == start["seq"]
+    assert ended.get("artifact") == sha and "target" not in ended
+
+
+@pytest.mark.parametrize("held, named", [({"target": "a.test"}, {"target": "a.test"}), ({}, {"target": None}), (None, {"target": None})])
+def test_an_abandoned_outcome_names_what_its_start_names_and_a_start_that_names_nothing_stops_no_reconcile(held, named):
+    ended = reconcile._abandoned({"seq": 4, "data": held}, "c", "said", [], unstopped=False)
+    assert {k: ended[k] for k in ("target", "artifact") if k in ended} == named
+
+
 def test_a_call_that_ended_unknown_is_left_failed_and_never_settled_done(verified, fake, capsys):
     # OOM-FC Q2(b), reconcile: a call whose memory verdict was unknown wrote its own failed call entry (run.MEM_NO_DOCKER
     # here), which closes its start, so reconcile settles nothing of it. It is never written done or released as a clean

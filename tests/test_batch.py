@@ -626,9 +626,11 @@ def test_the_attempt_log_records_the_profile(home, tmp_path, keys, capsys, docke
 def test_preflight_asks_the_gate_about_candidates_as_planned(home, tmp_path, keys, capsys, monkeypatch):
     seen = []
     real = gate.ask
-    monkeypatch.setattr(plan_module().gate, "ask", lambda call, s, **k: seen.append(call) or real(call, s, **k))
+    monkeypatch.setattr(plan_module().gate, "ask", lambda call, s, **k: seen.append((call, k)) or real(call, s, **k))
     planned(tmp_path, keys, capsys)
-    assert seen and all(c.get("planned") is True for c in seen)
+    assert seen and all(c.get("planned") is True for c, _ in seen)
+    # By the catalog the run will read, so the plan and the run are judged alike.
+    assert all(k == {"catalog": plan_module().binding.read_catalog()} for _, k in seen)
 
 
 def plan_module():

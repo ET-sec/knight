@@ -79,6 +79,10 @@ FIELDS: dict[str, dict[str, int]] = {
     # cap, as the API mapper's template does.
     "workflow_v1": {"path_template": parse.MAX_FIELD},
     "workflow_variant_v1": {"path_template": parse.MAX_FIELD},
+    # An import name of a Ghidra export is the binary's own text, and a binary can hold a key that fits the knowledge
+    # base's name pattern. An import whose name the scrub changes is dropped and counted
+    # (SCRUB_DROP), so the stored record still holds only names of the pattern.
+    "ghidra_json_v1": {"functions[].imports[].name": 64},
 }
 # The fields that get the kind alone: the ones findings.finding_id hashes (path, param), so the id holds across session
 # values, a crawl page's links (its redirect target, form actions and script URLs), which the graph reads as URLs, and
@@ -188,6 +192,11 @@ CUT_FLAG = {
 # longer the name it was, so it is dropped and counted under the second key, and the list is sorted with each item once
 # again, since two names can scrub to one placeholder.
 CUT_DROP = {"header_names[]": ("header_names", "header_names_dropped")}
+# A field whose text the scrub changes is no longer a value its parser keeps: the Ghidra export's import name must
+# fullmatch the knowledge base's name pattern, which a handle never does. So the item holding a changed name is dropped
+# from the named list of the mapping that holds that item, the rest kept in order, and counted under the second key,
+# which saturates at the third, the parser's range.
+SCRUB_DROP = {"functions[].imports[].name": ("imports", "imports_dropped", 2**32 - 1)}
 # A placeholder or a handle as scrub writes it.
 WRITTEN = re.compile(r"\{loot:[a-z_]+(?::L-[0-9a-f]{12})?\}")
 
@@ -208,6 +217,13 @@ AUTHORIZATION = re.compile(r"(?i)\bauthorization[ \t]*:[ \t]*(?:[a-z][a-z0-9-]*[
 AUTH_SCHEMES = frozenset({"basic", "bearer", "digest", "dpop", "gnap", "hoba", "mutual", "negotiate", "ntlm", "oauth", "privatetoken", "scram-sha-1", "scram-sha-256", "vapid"})
 
 Found = list[tuple[str, str]]
+
+
+# A re-identify record keeps each section's name as the hex of its bytes, which no detector reads, and a name can be a key.
+# So scrub_names reads each name decoded, and these words, as hex, stand in the record in place of one that held a key. They
+# fit the parser's 64 bytes, and a binary that gives a section this very name says nothing but that.
+HEX_NAMES = frozenset({"re_identify_v1"})
+KEY_NAME_HEX = b"(a key, removed by Knight)".hex()
 
 
 class LootError(Exception):
@@ -631,8 +647,26 @@ def _payload_pairs(text: str, row: Mapping[str, Any]) -> Found:
     return out
 
 
+# The access key and token shapes of parse.SHAPES with no word boundary around them: an import
+# name is a C identifier, so a key inside one (`x_AKIA...`, `ghp_..._x`) stands between word characters, where the
+# shapes' `\b` never forms and DETECTORS leave it bare.
+IDENTIFIER_SHAPES: Mapping[str, re.Pattern[str]] = {
+    "aws_access_key_id": re.compile(r"(?:AKIA|ASIA)[A-Z0-9]{16}"),
+    "github_token": re.compile(r"gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255}"),
+}
+
+
+def _identifier_keys(text: str, row: Mapping[str, Any]) -> Found:
+    """Each access key or token shape inside an identifier, as IDENTIFIER_SHAPES finds it; the row is not read."""
+    return [(kind, m.group(0)) for kind, pattern in IDENTIFIER_SHAPES.items() for m in pattern.finditer(text)
+            if _worth(m.group(0))]
+
+
 # The detectors a field gets on top of DETECTORS, each reading the field's text with the rest of its row.
-ROW_DETECTORS: dict[str, Callable[[str, Mapping[str, Any]], Found]] = {"payload": _payload_pairs}
+ROW_DETECTORS: dict[str, Callable[[str, Mapping[str, Any]], Found]] = {
+    "payload": _payload_pairs,
+    "functions[].imports[].name": _identifier_keys,
+}
 
 
 def _detect_in(field: str, text: str, row: Mapping[str, Any]) -> Found:
@@ -957,6 +991,86 @@ def _mark_cut(row: dict[str, Any], field: str, cut: set[Any]) -> None:
     row[name] = kept
 
 
+def _drop_changed(row: dict[str, Any], field: str, changed: set[int]) -> None:
+    """For a field SCRUB_DROP names, each item of `row` whose text under `field` the scrub changed (`changed` holds the
+    ids of the mappings that held it) dropped from its list, the others kept in order, and counted on the mapping that
+    holds the list, up to the count's range and never below what it held."""
+    if not changed or field not in SCRUB_DROP:
+        return
+    name, count, most = SCRUB_DROP[field]
+    parts = field.split(".")[:-2]
+    holders = [container[key] for container, key in _slots(row, parts)] if parts else [row]
+    for holder in holders:
+        items = holder.get(name) if isinstance(holder, dict) else None
+        if not isinstance(items, list):
+            continue
+        kept = [item for item in items if id(item) not in changed]
+        if type(holder.get(count)) is int:
+            holder[count] = max(holder[count], min(holder[count] + len(items) - len(kept), most))
+        holder[name] = kept
+
+
+def _drop_past_cap(rows: list[Any], fields: Mapping[str, int], unsealed: set[str] | None = None) -> list[Any]:
+    """`rows` with every item of a SCRUB_DROP field whose secrets would take the batch's distinct secrets in those
+    fields past MAX_SECRETS dropped and counted, as _drop_changed drops one the scrub changed, the rest untouched.
+    A binary chooses its import names, so a flood of key-shaped names would otherwise refuse the whole
+    record as TooManySecrets; it now loses those names alone. The names kept carry at most MAX_SECRETS distinct secrets,
+    which the rounds then seal. Only SCRUB_DROP fields are counted here: a parser whose other fields also carry secrets
+    can still meet the cap in the rounds, and no such parser names a SCRUB_DROP field today. Each secret dropped so is put
+    in `unsealed` when the caller gives one, since a count that also counts misshapen names does not say it."""
+    drop = [field for field in fields if field in SCRUB_DROP]
+    if not drop:
+        return rows
+    seen: set[str] = set()
+    out: list[Any] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            out.append(row)
+            continue
+        new = copy.deepcopy(row)
+        for field in drop:
+            past: set[int] = set()
+            for container, _slot, text in _texts(new, field):
+                found = {secret for _, secret in _detect_in(field, WRITTEN.sub(_MASK, text), new)}
+                if len(seen | found) > MAX_SECRETS:
+                    past.add(id(container))
+                    if unsealed is not None:
+                        unsealed |= found - seen
+                else:
+                    seen |= found
+            _drop_changed(new, field, past)
+        out.append(new)
+    return out
+
+
+def scrub_names(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """The records of a HEX_NAMES parser with every section name that holds a secret replaced whole by KEY_NAME_HEX, and how
+    many distinct secrets were removed and not sealed. Up to MAX_SECRETS are sealed in the loot store, as scrub seals one; a
+    binary chooses its names, so a flood past that costs those secrets their seal and never the record.
+
+    Each name is read alone, one character a byte and then again without its zero bytes, since a Windows program may write
+    a name in two bytes a letter, with every detector and the unbounded key shapes. So a key cut at the name's 64 bytes or
+    spread over two names is not seen. The input is not changed."""
+    out = copy.deepcopy(rows)
+    sealed: dict[str, str] = {}
+    unsealed: set[str] = set()
+    for section in (s for row in out for program in row["programs"] for s in program["sections"]):
+        text = bytes.fromhex(section["name_hex"]).decode("latin-1")
+        found = {value: kind for read in (text, text.replace("\0", "")) for kind, value in (*_identifier_keys(read, {}), *detect(read))}
+        if not found:
+            continue
+        section["name_hex"] = KEY_NAME_HEX
+        for value, kind in found.items():
+            if value in sealed or len(sealed) < MAX_SECRETS:
+                sealed.setdefault(value, kind)
+            else:
+                unsealed.add(value)
+    key = _key(engagement) if sealed else b""
+    for value, kind in sealed.items():
+        _keep(engagement, run_id, tool, key, kind, value)
+    return out, len(unsealed)
+
+
 class _Places:
     """scrub's places, which its `scope` names: the place of each row of the batch, the places each secret was found
     in, and for each place a scanner of the secrets found there. With no scope the whole batch is one place, and each
@@ -1059,7 +1173,7 @@ def scrub_written(call: Mapping[str, Any], parser: str, rows: list[dict[str, Any
     return _told_apart(call["engagement"], rows, kept, FIELDS[parser]) if parser in PLACED else kept
 
 
-def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], fields: Mapping[str, int], scope: Callable[[Mapping[str, Any]], object] | None = None) -> tuple[list[dict[str, Any]], int]:
+def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], fields: Mapping[str, int], scope: Callable[[Mapping[str, Any]], object] | None = None, unsealed: set[str] | None = None) -> tuple[list[dict[str, Any]], int]:
     """The parsed records with every secret in `fields` (field name to its parser's cap, as FIELDS lists them) moved to the loot store, and how many distinct secrets moved.
 
     The detectors find the values across the whole batch, every occurrence of each is replaced in every text field, then
@@ -1205,13 +1319,17 @@ def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], f
             secrets_found = where.scanner(i, secrets_found)
             new = copy.deepcopy(row)
             for field in fields:
-                cut = set()
+                cut: set[Any] = set()
+                changed: set[int] = set()
                 for container, slot, text in _texts(new, field):
                     grown = kind_only(field, text) if field in KIND_ONLY else every_handle(field, text)
                     container[slot] = _cap(fields[field], grown)
                     if container[slot] != grown:
                         cut.add(slot)
+                    if container[slot] != text:
+                        changed.add(id(container))
                 _mark_cut(new, field, cut)
+                _drop_changed(new, field, changed)
             out.append(new)
         return out
 
@@ -1223,8 +1341,8 @@ def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], f
     # header and the read would not be idempotent), so handle text (`cookie:`) is never read as a header and
     # only a real exposed value chains; a detector splits its capture at any handle boundary so a real secret beside a
     # masked or planted handle is still isolated (`_pieces`); the rounds are capped.
-    scrubbed: list[dict[str, Any]] = list(rows)
-    where = _Places(rows, scope)
+    scrubbed: list[dict[str, Any]] = _drop_past_cap(list(rows), fields, unsealed)
+    where = _Places(scrubbed, scope)
     rounds = 0
     while True:
         rounds += 1

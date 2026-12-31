@@ -1489,9 +1489,9 @@ def test_the_graph_exposes_the_five_kinds_of_node_silent_targets_was_written_for
             held = {k.value: v for k, v in zip(node.keys, node.values, strict=True) if isinstance(k, ast.Constant)}
             if "id" in held and isinstance(held.get("kind"), ast.Constant):
                 made.add(held["kind"].value)
-    # No edge exposes the vantage point, a host, a page (its application is), a fact about an endpoint, a candidate, or a
-    # signed-in workflow's map and steps.
-    exposed = made - {"vantage", "host", "page", *graph.FACT_KINDS, *graph.CANDIDATE_KINDS, *graph.WORKFLOW_KINDS}
+    # No edge exposes the vantage point, a host, a page (its application is), a fact about an endpoint, a candidate, a
+    # signed-in workflow's map and steps, or a file and what was read of it, which name no host (M7).
+    exposed = made - {"vantage", "host", "page", "artifact", "sink_stage", "sink_candidate", *graph.FACT_KINDS, *graph.CANDIDATE_KINDS, *graph.WORKFLOW_KINDS}
     assert exposed == {"service", "web_app", "ai_endpoint", "mcp_server", "agent_platform"}
 
 

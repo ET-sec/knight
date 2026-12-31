@@ -28,6 +28,7 @@ Acronyms: YAML Ain't Markup Language (YAML), Unicode Transformation Format 8-bit
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -181,6 +182,12 @@ def _entry(shown: str, data: bytes) -> Entry:
 
 def load(root: Path | None = None) -> dict[str, Entry]:
     """Every entry in config/kb/, keyed and ordered by id; raises KbError on the first problem, so none is used then."""
+    return read(root)[0]
+
+
+def read(root: Path | None = None) -> tuple[dict[str, Entry], dict[str, str]]:
+    """load's entries, and the SHA-256 of each file they came from by its name, from one read of each file, so a plan can
+    record what it was made from and a check can name the file that moved. The README is no entry and is left out."""
     where = folder(root)
     try:
         info = where.lstat()
@@ -189,6 +196,7 @@ def load(root: Path | None = None) -> dict[str, Entry]:
     if not stat.S_ISDIR(info.st_mode):
         raise KbError("kb: not a folder")
     entries: dict[str, Entry] = {}
+    files: dict[str, str] = {}
     for path in sorted(where.iterdir(), key=lambda each: each.name):
         shown = f"config/kb/{_shown(path.name)}"
         data = _read(path)
@@ -202,7 +210,8 @@ def load(root: Path | None = None) -> dict[str, Entry]:
         if entry.id != f"kb-{path.stem}":
             raise KbError(f"{shown}: an id other than kb- and the file name")
         entries[entry.id] = entry
-    return dict(sorted(entries.items()))
+        files[path.name] = hashlib.sha256(data).hexdigest()
+    return dict(sorted(entries.items())), files
 
 
 def by_sink(entries: Mapping[str, Entry]) -> dict[str, tuple[str, ...]]:

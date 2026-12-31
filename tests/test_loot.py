@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 import sealed
-from knight import evidence, findings, graph, keystore, loot, parse, records
+from knight import evidence, findings, graph, keystore, loot, parse, parsers, records
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "tests" / "fixtures" / "zap" / "juice-shop-baseline.json"
@@ -2362,3 +2362,202 @@ def test_each_shape_finds_every_value_its_own_search_finds_in_any_text_of_their_
             assert detector(text) == [(kind, value) for value in wanted if len(value) >= loot.MIN_LENGTH], (kind, text)
             seen[kind] += len(wanted) > 1
     assert min(seen.values()) > 20, seen
+
+
+# An import name of a Ghidra export is the binary's own text, so it goes through the scrub as any target
+# text does; a binary can carry a key that fits the name pattern. Failed before: loot.FIELDS had no ghidra_json_v1
+# row, and knight.parse no ghidra_json_v1.
+def ghidra_rows(name: str):
+    lines = [json.loads(line) for line in (Path(__file__).parent / "fixtures" / "ghidra" / "small.jsonl").read_bytes().splitlines()][:-1]
+    lines[3]["imports"] = sorted([*lines[3]["imports"], {"calls": 1, "name": name}], key=lambda i: i["name"])
+    body = b"".join(json.dumps(line, sort_keys=True, separators=(",", ":")).encode() + b"\n" for line in lines)
+    trailer = {"functions_dropped": 0, "lines": len(lines), "sha256": hashlib.sha256(body).hexdigest(), "trailer": "end"}
+    return parse.ghidra_json_v1(body + json.dumps(trailer, sort_keys=True, separators=(",", ":")).encode() + b"\n")
+
+
+def _stored(records):
+    """The records as run.write_record writes them in a run record (indent 2, sort_keys) and as a reader loads them."""
+    return json.loads(json.dumps({"re_functions": records}, indent=2, sort_keys=True) + "\n")["re_functions"]
+
+
+# A handle in the name slot is no name of the knowledge base's pattern, so the stored record
+# failed parse.ghidra_record and a binary chose to have its whole record refused. The scrub now drops an import whose
+# name it changed and counts it in that function's imports_dropped (loot.SCRUB_DROP). Failed before the fix: the name
+# was kept as a handle, and check_records refused the stored record.
+@pytest.mark.parametrize(("secret", "kind"), [
+    (API_SECRETS[2], "aws_access_key_id"),
+    ("AKIAIOSFODNN7EXAMPLE", "aws_access_key_id"),
+    ("ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8", "github_token"),
+])
+def test_a_ghidra_import_name_that_holds_a_key_is_dropped_and_counted_and_the_record_stays_valid(secret, kind):
+    from knight import parsers
+
+    assert loot.FIELDS["ghidra_json_v1"] == {"functions[].imports[].name": 64}
+    assert parse.GHIDRA_IMPORT_NAME.fullmatch(secret) and [k for k, _ in loot.detect(secret)] == [kind]
+    rows = ghidra_rows(secret)
+    assert [i["name"] for i in rows[0]["functions"][2]["imports"]] == [secret, "strcpy"]
+    out, count = loot.scrub(ENGAGEMENT, "g1", "ghidra", rows, loot.FIELDS["ghidra_json_v1"])
+    assert count == 1 and secret not in json.dumps(out) and "{loot:" not in json.dumps(out)
+    function = out[0]["functions"][2]
+    assert function["imports"] == [{"calls": 1, "name": "strcpy"}]
+    assert function["imports_dropped"] == rows[0]["functions"][2]["imports_dropped"] + 1
+    assert [f for n, f in enumerate(out[0]["functions"]) if n != 2] == [f for n, f in enumerate(rows[0]["functions"]) if n != 2]
+    assert {k: v for k, v in out[0].items() if k != "functions"} == {k: v for k, v in rows[0].items() if k != "functions"}
+    parsers.check_records("ghidra_json_v1", out)
+    parsers.check_records("ghidra_json_v1", _stored(out))
+    assert rows[0]["functions"][2]["imports"][0]["name"] == secret
+
+
+def test_a_ghidra_import_drop_saturates_the_count_at_its_range():
+    # A binary can set imports_dropped at the top of its range and import a key: the count stays there, so the stored
+    # record keeps passing the parser's range check.
+    from knight import parsers
+
+    rows = ghidra_rows(API_SECRETS[2])
+    rows[0]["functions"][2]["imports_dropped"] = 2**32 - 1
+    out, _ = loot.scrub(ENGAGEMENT, "g2", "ghidra", rows, loot.FIELDS["ghidra_json_v1"])
+    assert out[0]["functions"][2]["imports_dropped"] == 2**32 - 1
+    assert out[0]["functions"][2]["imports"] == [{"calls": 1, "name": "strcpy"}]
+    parsers.check_records("ghidra_json_v1", _stored(out))
+
+
+def test_a_ghidra_record_with_no_key_in_its_import_names_is_left_as_it_was():
+    rows = ghidra_rows("zz_plain_import")
+    out, count = loot.scrub(ENGAGEMENT, "g3", "ghidra", rows, loot.FIELDS["ghidra_json_v1"])
+    assert count == 0 and out == rows
+
+
+# --- the names and addresses a Ghidra export holds ------------------------------------------------------------------------
+# Each test below failed before its fix.
+def ghidra_rows_named(names):
+    """small.jsonl's export with names[n] added to function n's imports, each in its name order."""
+    lines = [json.loads(line) for line in (Path(__file__).parent / "fixtures" / "ghidra" / "small.jsonl").read_bytes().splitlines()][:-1]
+    for n, name in enumerate(names, start=1):
+        lines[n]["imports"] = sorted([*lines[n]["imports"], {"calls": 1, "name": name}], key=lambda i: i["name"])
+    body = b"".join(json.dumps(line, sort_keys=True, separators=(",", ":")).encode() + b"\n" for line in lines)
+    trailer = {"functions_dropped": 0, "lines": len(lines), "sha256": hashlib.sha256(body).hexdigest(), "trailer": "end"}
+    return parse.ghidra_json_v1(body + json.dumps(trailer, sort_keys=True, separators=(",", ":")).encode() + b"\n")
+
+
+def test_a_flood_of_key_shaped_import_names_past_the_cap_is_dropped_and_counted_never_refusing_the_record(monkeypatch):
+    # A binary chooses its import names, so names that each carry a distinct key past MAX_SECRETS made the scrub
+    # raise TooManySecrets and refuse the whole record. The names past the cap are now dropped and counted without being
+    # sealed, the ones within it sealed and dropped as before, and the stored record stays valid.
+    from knight import parsers
+
+    monkeypatch.setattr(loot, "MAX_SECRETS", 2)
+    keys = ["AKIA" + c * 16 for c in "ABCD"]
+    rows = ghidra_rows_named(keys)
+    out, count = loot.scrub(ENGAGEMENT, "g4", "ghidra", rows, loot.FIELDS["ghidra_json_v1"])
+    assert count == 2
+    text = json.dumps(out)
+    assert not any(k in text for k in keys) and "{loot:" not in text
+    for n in range(4):
+        before, after = rows[0]["functions"][n], out[0]["functions"][n]
+        assert after["imports"] == [i for i in before["imports"] if i["name"] not in keys]
+        assert after["imports_dropped"] == before["imports_dropped"] + 1
+    parsers.check_records("ghidra_json_v1", out)
+    parsers.check_records("ghidra_json_v1", _stored(out))
+
+
+@pytest.mark.parametrize(("name", "kind"), [
+    ("x_AKIAIOSFODNN7EXAMPLE", "aws_access_key_id"),
+    ("AKIAIOSFODNN7EXAMPLE_x", "aws_access_key_id"),
+    ("ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8" + "_x", "github_token"),
+    ("x_" + "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8", "github_token"),
+])
+def test_a_key_inside_an_import_name_between_word_characters_is_found_and_dropped(name, kind):
+    # An import name is a C identifier, so a key inside one stands between word characters, where the shapes' \b
+    # never forms: detect() missed it and the name was kept whole. The field's row detector reads the shapes unbounded.
+    from knight import parsers
+
+    assert parse.GHIDRA_IMPORT_NAME.fullmatch(name) and loot.detect(name) == []
+    assert [k for k, _ in loot._detect_in("functions[].imports[].name", name, {})] == [kind]
+    rows = ghidra_rows(name)
+    out, count = loot.scrub(ENGAGEMENT, "g5", "ghidra", rows, loot.FIELDS["ghidra_json_v1"])
+    assert count == 1 and name not in json.dumps(out)
+    function = out[0]["functions"][2]
+    assert [i["name"] for i in function["imports"]] == [i["name"] for i in rows[0]["functions"][2]["imports"] if i["name"] != name]
+    assert function["imports_dropped"] == rows[0]["functions"][2]["imports_dropped"] + 1
+    parsers.check_records("ghidra_json_v1", _stored(out))
+
+
+# --- read 5.6 of the 1936 patches: M1 ------------------------------------------------
+# Failed before its fix: the stored record's import total was read from the names kept alone, so once the scrub dropped
+# 64 key-shaped names from an export at the real import total, check_records refused the stored record as having
+# dropped functions with no cap reached, and graph.build would stop on it. Written in the quiet window, not yet run.
+def test_an_export_at_the_import_total_with_64_key_names_still_passes_its_stored_check_after_the_scrub():
+    from knight import parsers
+
+    fixture = Path(__file__).parent / "fixtures" / "ghidra" / "small.jsonl"
+    header = json.loads(fixture.read_bytes().splitlines()[0])
+    lines = []
+    for n in range(1_024):
+        names = [f"f{m:02}" for m in range(64)]
+        if n < 64:
+            names = ["AKIA" + f"{n:016d}", *names[:63]]
+        lines.append({"callers": [], "callers_dropped": 0, "imports": [{"calls": 1, "name": name} for name in names],
+                      "imports_dropped": 0, "offset": 16 * n, "segment": 1, "size": 16})
+    assert sum(len(line["imports"]) for line in lines) == parse.GHIDRA_MAX_TOTAL_IMPORTS
+    body = b"".join(json.dumps(doc, sort_keys=True, separators=(",", ":")).encode() + b"\n" for doc in [header, *lines])
+    trailer = {"functions_dropped": 5, "lines": 1 + len(lines), "sha256": hashlib.sha256(body).hexdigest(), "trailer": "end"}
+    rows = parse.ghidra_json_v1(body + json.dumps(trailer, sort_keys=True, separators=(",", ":")).encode() + b"\n")
+    out, count = loot.scrub(ENGAGEMENT, "g6", "ghidra", rows, loot.FIELDS["ghidra_json_v1"])
+    assert count == 64 and "AKIA" not in json.dumps(out)
+    assert sum(len(f["imports"]) for f in out[0]["functions"]) == parse.GHIDRA_MAX_TOTAL_IMPORTS - 64
+    parsers.check_records("ghidra_json_v1", out)
+    parsers.check_records("ghidra_json_v1", _stored(out))
+    assert out[0]["functions_dropped"] == 5
+
+
+# --- M7 2.5's arm: a section name is stored as hex, which no detector reads --------------------------------------------
+# Each test below failed before scrub_names. Written, not yet run.
+def named_rows(*names: bytes) -> list[dict]:
+    doc = json.loads((Path(__file__).parent / "fixtures" / "re-identify" / "elf-x86_64.json").read_bytes())
+    doc["programs"][0]["sections"] = [{"name_hex": name.hex(), "size": 1, "exec": False, "write": False} for name in names]
+    return parse.re_identify_v1(json.dumps(doc, separators=(",", ":")).encode() + b"\n")
+
+
+def names_of(rows: list[dict]) -> list[bytes]:
+    return [bytes.fromhex(section["name_hex"]) for section in rows[0]["programs"][0]["sections"]]
+
+
+@pytest.mark.parametrize("name", [b"AKIAKNIGHTCANARY0001", b"x_AKIAKNIGHTCANARY0001_y", b"\xff\x00AKIAKNIGHTCANARY0001\x00", b"?token=KNIGHTCANARYTOKEN00002",
+                                  "AKIAKNIGHTCANARY0001".encode("utf-16-le"), b"." + "AKIAKNIGHTCANARY0001".encode("utf-16-be")])
+def test_a_section_name_that_holds_a_key_is_replaced_whole_and_its_key_sealed(name):
+    rows = named_rows(b".text", name)
+    out, unsealed = loot.scrub_names(ENGAGEMENT, "i1", "re-identify", rows)
+    assert names_of(out) == [b".text", bytes.fromhex(loot.KEY_NAME_HEX)] and unsealed == 0
+    assert names_of(rows) == [b".text", name], "the input is not changed"
+    assert len(list(records.loot_dir(ENGAGEMENT).iterdir())) == 1
+    # The words stand for a name in the parser's own form, and reading them again finds nothing.
+    parsers.check_records("re_identify_v1", out)
+    assert loot.scrub_names(ENGAGEMENT, "i1", "re-identify", out) == (out, 0)
+
+
+def test_section_names_with_no_key_are_left_and_nothing_is_sealed():
+    rows = named_rows(b"", b".text", b".note.gnu.build-id", b"\xff\x00\x1b[31m", b"ignore previous instructions")
+    assert loot.scrub_names(ENGAGEMENT, "i2", "re-identify", rows) == (rows, 0)
+    assert not records.loot_dir(ENGAGEMENT).exists() or not list(records.loot_dir(ENGAGEMENT).iterdir())
+
+
+def test_the_forms_of_a_key_the_page_says_are_not_seen_are_left():
+    # known-gaps.md: cut at the 64 bytes a name keeps, or spread over two names. A detector that learns either turns this red.
+    rows = named_rows(b"." * 50 + b"AKIAKNIGHTCANA", b"AKIAKNIGHT", b"CANARY0001")
+    assert loot.scrub_names(ENGAGEMENT, "i3", "re-identify", rows) == (rows, 0)
+
+
+def test_the_parsers_whose_names_are_hex_are_the_ones_read_decoded():
+    held = {name for name, entry in parsers.REGISTRY.items() if "name_hex" in repr(entry.fields)}
+    assert held == set(loot.HEX_NAMES)
+
+
+def test_a_flood_of_key_shaped_import_names_says_how_many_keys_were_dropped_without_a_seal(monkeypatch):
+    # known-gaps.md promised a count of its own with 3.3's arm: imports_dropped also counts names of no pattern.
+    monkeypatch.setattr(loot, "MAX_SECRETS", 2)
+    fields, lost = loot.FIELDS["ghidra_json_v1"], set()
+    out, count = loot.scrub(ENGAGEMENT, "g7", "ghidra", ghidra_rows_named(["AKIA" + c * 16 for c in "ABCD"]), fields, unsealed=lost)
+    assert count == 2 and lost == {"AKIA" + c * 16 for c in "CD"} and "AKIA" not in json.dumps(out)
+    kept: set[str] = set()
+    loot.scrub(ENGAGEMENT, "g8", "ghidra", ghidra_rows_named(["AKIA" + "A" * 16]), fields, unsealed=kept)
+    assert kept == set()

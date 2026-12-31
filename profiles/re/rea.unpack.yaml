@@ -1,0 +1,53 @@
+# The files inside one package or firmware image, for the reverse engineering lane: Knight's own driver
+# (containers/rea/driver/driver.mjs) has REA take them out, and hands them back behind REA's answers, each by its size and SHA-256.
+# Field reference: docs/tools/reverse-engineering.md.
+#
+# The call names its package by SHA-256 as rea.static names its binary, under the same gate rule, and the bytes reach the driver on
+# standard input. REA writes the files into a folder of the call's own, which goes with the container. No name out of the package leaves
+# it: the call's record holds counts, closed words, sizes and hashes.
+#
+# Nothing the call hands back is a file of the engagement yet. It lies in the call's sealed output until a person runs
+# `knight artifact take`, which records the package as each file's parent. Until then no call can name one of them.
+#
+# One call hands back 64 files and 40 MiB at most, programs first. begin is the place of the file to begin at, 0 for the first: a call that
+# left some says in its record where the next one goes on.
+#
+# NOT MEASURED: memory, tmp_mb and pids are those of rea.static, whose image this is. Ghidra never starts here. What REA takes out lies in
+# the container's memory: its own limit is 256 MiB for a package and as much again for a firmware image, beside the package itself, which is
+# 64 MiB at most. This profile is measured on knight-re as the other one is, each with a line of its own.
+id: rea.unpack
+tool: rea
+lane: re
+class: analyze
+build: rea
+binary: /opt/knight/driver/driver.mjs
+version: "7.2.0"
+license: MIT
+upstream: https://github.com/morluto/rea
+isolation: gvisor
+network: none
+catalog_profile: unpack
+mode_input: mode
+# It reads a file and tries nothing on anybody, so it names no ATT&CK technique (scripts/check_repo.py READING_LANES).
+inputs:
+  # No default, as for every profile of a tool behind its first: the call names the job.
+  mode: {type: enum, values: [unpack]}
+  begin: {type: int, min: 0, max: 2147483647, default: 0}
+  artifact: {type: artifact, max_bytes: 67108864}
+argv_by_profile:
+  unpack: [rea, unpack, "{inputs.begin}"]
+forbidden_flags: []
+capabilities: []
+# The driver ends its run after 900 seconds by itself (DEADLINE_MS), with a word of its own.
+timeout_seconds: 1200
+memory: 3584m
+tmp_mb: 1024
+pids: 256
+parser: rea_pieces_v1
+evidence: [stdout_jsonl]
+# It has no network, so it sends nothing to anybody.
+estimate:
+  requests_at_least: {unpack: 0}
+output:
+  # The driver's line and REA's answers (parse.REA_MAX_INPUT), and behind them the files, 40 MiB together (parse.REA_MAX_PIECE_BYTES).
+  pieces.bin: {max_bytes: 58728449}

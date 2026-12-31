@@ -94,6 +94,8 @@ KNIGHT_NET = confine.NET
 LANES = "lanes"
 # The one lane a signed scope may send to knight-net (planned_role).
 WEB = "web"
+# The one lane whose calls run on knight-re, whatever the scope names, and nothing else runs there (planned_role).
+RE = "re"
 # Docker's own rule for a context name (docker/cli, cli/context/store/store.go).
 CONTEXT_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.+-]+")
 KEYS = ("context",)
@@ -1027,22 +1029,33 @@ def knight_net() -> Daemon | None:
 
 
 def planned_role(lane: str, scope: dict[str, Any]) -> str:
-    """The daemon a call of `lane` runs on under the signed `scope`: "knight-net" or "lanes", read with no Docker command.
+    """The daemon a call of `lane` runs on under the signed `scope`: "knight-re", "knight-net" or "lanes", read with no
+    Docker command.
 
-    A web call runs on knight-net when the scope names it as `web_daemon` (decision 0020, as amended); every other
-    call, and every call of a scope with no `web_daemon`, runs on the lanes daemon. The gate's first ask needs this
-    before any daemon is reached, so it comes from the signed scope and the lane alone.
+    A reverse engineering call reads an artifact, so it runs on knight-re whatever the scope says;
+    the gate refuses it on any other daemon. A web call runs on knight-net when the scope names it as `web_daemon`
+    (decision 0020, as amended); every other call, and every web call of a scope with no `web_daemon`, runs on the lanes
+    daemon. The gate's first ask needs this before any daemon is reached, so it comes from the signed scope and the lane
+    alone.
     """
+    if lane == RE:
+        return KNIGHT_RE
     return KNIGHT_NET if lane == WEB and scope.get("web_daemon") == KNIGHT_NET else LANES
 
 
 def for_call(lane: str, scope: dict[str, Any]) -> Daemon:
     """The daemon a call of `lane` under the signed `scope` runs on, resolved to its socket now.
 
-    knight-net's when planned_role names it, refused when its socket is not there: a web call of a knight-net
-    engagement never falls back to the lanes daemon. The lanes daemon otherwise.
+    knight-re's or knight-net's when planned_role names it, refused when its socket is not there: a reverse engineering
+    call, and a web call of a knight-net engagement, never falls back to the lanes daemon. The lanes daemon otherwise.
     """
-    if planned_role(lane, scope) == KNIGHT_NET:
+    planned = planned_role(lane, scope)
+    if planned == KNIGHT_RE:
+        found = knight_re()
+        if found is None:
+            raise DaemonError(f"knight-re is not running: its socket {knight_re_socket()} is not there; sandbox/vm/knight-re.sh start")
+        return found
+    if planned == KNIGHT_NET:
         found = knight_net()
         if found is None:
             raise DaemonError(f"knight-net is not running: its socket {knight_net_socket()} is not there; sandbox/vm/knight-net.sh start")

@@ -66,7 +66,7 @@ from typing import Any, NoReturn
 
 import getpass
 
-from knight import __version__, accounts, accountsource, anchor, approval, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, coverage, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, layout, loot, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, screen, supply, tokens, toolkey, tools, verifier
+from knight import __version__, accounts, accountsource, anchor, approval, artifacts, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, coverage, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, layout, loot, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, screen, supply, tokens, toolkey, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -415,6 +415,18 @@ def _input_add(args: argparse.Namespace) -> int:
     return 0
 
 
+def _artifact_add(args: argparse.Namespace) -> int:
+    """knight artifact add: seal a file the signed scope lists by its SHA-256 into its engagement's evidence store and
+    record it (artifacts.add). Prints the hash, the size and the chain entry, and nothing of the file."""
+    added = artifacts.add(Path(args.file), scope.verify(Path(args.scope), Path(args.pub)))
+    print(f"sha256 {added.sha256}")
+    print(f"bytes {added.size}")
+    if added.found:
+        print("a sealed file of this name was already there and was not looked at; a reader refuses one that does not open to this hash")
+    print(f"audit chain entry {added.entry['seq']}{', written when it was first added' if added.already else ''}")
+    return 0
+
+
 def _sign_checked(path: Path, key: Path, signer: Callable[[], Any], change_approvers: bool,
                   before: Callable[[dict[str, Any]], None] | None = None) -> Path:
     """Sign the scope at `path` as one read of it found it, and write the signatures beside it only while it still holds that.
@@ -760,6 +772,9 @@ def _approve(args: argparse.Namespace) -> int:
         if args.no_passkey:
             raise approval.ApprovalError("on a host with an anchor every approval needs a passkey signature, so this approval needs one; drop --no-passkey")
     call = approval.load_json(Path(args.call), "call")
+    if call.get("lane") == profile.ARTIFACT_LANE:
+        # An approval names no artifact (approval.BOUND), so a signature on such a call would not say which file it is for.
+        raise approval.ApprovalError("the call reads an artifact, and an approval names none, so nothing was signed; a call that only reads an artifact needs no signature")
     # The exec hash is the harness's: a dry run sets it the way knight run will, as batch.sign does for a plan. A dry
     # run returns before the gate and reads no key, so the scope as loaded serves. A value in the file must be the same.
     # Signing runs nothing, so a retest's call file, which knight verify --retest --emit-calls wrote for a verified or
@@ -859,6 +874,13 @@ def _check(args: argparse.Namespace) -> int:
     # from the same binding call knight run makes.
     for key in run.EXEC_FIELDS:
         call.pop(key, None)
+    # So is what the call says its subject is, but for a lookup's, and the class and the network the gate judges come from the
+    # call's own profile, as knight run hands them over.
+    if call.get("lane") != "osint":
+        call.pop("subject_kind", None)
+    for key in profile.dropped_fields(call.get("lane")):
+        call.pop(key, None)
+    call |= profile.subject_fields(call.get("lane")) | profile.gate_fields(call)
     try:
         call |= _exec_fields(call)
     except binding.BindingError as exc:
@@ -912,7 +934,7 @@ def _check(args: argparse.Namespace) -> int:
             ledger.close()
     # The owner's proof for the target, checked now, as the run loop would.
     prover = authorize.Prover(Path(args.scope), public_key=Path(args.pub))
-    verified = prover.attach(verified, call.get("target"))
+    verified = prover.attach(verified, call.get("target"), call.get("artifact"))
     if isinstance(call.get("resolved_address"), str):
         verified = prover.attach_address(verified, call["resolved_address"], call.get("target"))
     # The daemon the signed scope plans for the call's lane, as the run loop's first ask names it; an open source intelligence (OSINT) ask names none.
@@ -994,6 +1016,15 @@ def _load_calls(path: Path) -> list[dict]:
 DRY_SHOWN = 256
 
 
+def _about(call: dict[str, Any], none: str | None = None) -> Any:
+    """What a call or its chain entry is about, for a line a person reads: its target, or for a call on a binary, which has
+    none, "binary" and the first 12 characters of its hash, as a plan's own list names it. `none` when it names neither.
+    Untrusted as the call is: every caller cleans it for the terminal."""
+    if call.get("target") is None and isinstance(call.get("artifact"), str):
+        return f"binary {call['artifact'][:12]}"
+    return call.get("target", none)
+
+
 def _dry_shown(value: Any) -> str:
     """`value` cleaned for the terminal and cut to DRY_SHOWN characters, so no line carries unbounded file text."""
     text = t(value)
@@ -1035,10 +1066,10 @@ def _dry_ask(call: dict[str, Any], halted: dict[str, Any], prover: authorize.Pro
     daemon the scope plans for its lane, as the run loop hands them to the gate. `halted` is the verified scope with the
     halt file applied."""
     prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile"))
-    gate_class = {"isolation": prof.isolation} if "isolation" in prof.data else {}
+    gate_class = profile.gate_fields(call, prof)
     # The daemon the signed scope plans for the call's lane, as the run loop's first ask names it.
     daemon = {"daemon": daemons.planned_role(call["lane"], halted)}
-    return gate.ask({**call, **gate_class, **daemon}, prover.attach(halted, call["target"]))
+    return gate.ask({**call, **gate_class, **daemon}, prover.attach(halted, call.get("target"), call.get("artifact")))
 
 
 # Printed beside the gate's answer for a call whose planned daemon is knight-net: a dry run reaches no daemon, so the
@@ -1139,7 +1170,7 @@ def _dry_blocks(calls: list[dict], verified: dict[str, Any], pub: Path, prover: 
     allowed = refused = unchecked = 0
     for n, call in enumerate(calls, first):
         named = f"{call.get('lane')}/{call.get('tool')}" + (f"/{call['profile']}" if call.get("profile") else "")
-        print(f"call {n}: {_dry_shown(named)} on {_dry_shown(call.get('target'))}")
+        print(f"call {n}: {_dry_shown(named)} on {_dry_shown(_about(call))}")
         if call.get("lane") == osint.LANE:
             print("  not checked: a lookup in the osint lane has no dry run")
             unchecked += 1
@@ -1445,10 +1476,10 @@ def _run(args: argparse.Namespace) -> int:
         chains: dict[str, list[dict[str, Any]] | None] = {}
         for n, r in enumerate(results):
             if n in back:
-                print(f"{n:>3}  {'held':<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {HEED_HELD}")
+                print(f"{n:>3}  {'held':<8} {t(r.call.get('tool', '?'))} {t(_about(r.call, '?'))}  {HEED_HELD}")
                 continue
             cut = failure.partial(getattr(r, "partial", None)) if r.status == "done" else None
-            print(f"{n:>3}  {PARTIAL if cut else r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {cut or t('; '.join(r.reasons))}")
+            print(f"{n:>3}  {PARTIAL if cut else r.status:<8} {t(r.call.get('tool', '?'))} {t(_about(r.call, '?'))}  {cut or t('; '.join(r.reasons))}")
             for line in [*_note_lines(r), *_finder_lines(r), *_cleanup_lines(r), *_earlier_left_lines(r, chains)]:
                 print(f"       {line}")
             # A call that ended unstopped on knight-net's daemon: what may still stand there, beneath its row and the
@@ -3012,7 +3043,7 @@ def _audit_show(args: argparse.Namespace) -> int:
     for e in [json.loads(line) for line in whole.splitlines() if line.strip()]:
         d = e["data"]
         if e["kind"] == "call":
-            what = f"{d.get('status', '')} {d.get('tool', '')} {d.get('target', '')}".strip()
+            what = f"{d.get('status', '')} {d.get('tool', '')} {_about(d, '')}".strip()
         elif e["kind"] == decision.PLAN:
             what = f"{d.get('sha256')} selected {d.get('selected')}"
         elif e["kind"] == decision.CLAIM:
@@ -3188,7 +3219,7 @@ def _audit_attempts(args: argparse.Namespace) -> int:
             continue
         if e["seq"] in started:
             # Listed, never refused: the tool started and may have reached the target, and no entry says how it ended.
-            print(f"{e['seq']:>4}  {t(e['time'])}  {ATTEMPTS_STARTED}  {t(d.get('lane'))}/{t(d.get('tool'))} {t(d.get('target'))}  address {t(d.get('address'))}"
+            print(f"{e['seq']:>4}  {t(e['time'])}  {ATTEMPTS_STARTED}  {t(d.get('lane'))}/{t(d.get('tool'))} {t(_about(d))}  address {t(d.get('address'))}"
                   f"  call {t(d.get('call_id'))}  run {t(d.get('run_id'))}  {_plan_ref(d)}")
             print(f"{'':>6}- {_started_says(e)}")
             continue
@@ -3210,7 +3241,7 @@ def _audit_attempts(args: argparse.Namespace) -> int:
         cls = failure.of(d) if d.get("status") != "done" else None
         why = f"[{t(cls)}] " if cls else ""
         cut = failure.partial(d.get("partial"))
-        print(f"{e['seq']:>4}  {t(e['time'])}  {PARTIAL if cut else t(d.get('status')):<8} {why}{t(d.get('lane'))}/{t(d.get('tool'))} {t(d.get('target'))}  run {t(d.get('run_id'))}  {_plan_ref(d)}{how}")
+        print(f"{e['seq']:>4}  {t(e['time'])}  {PARTIAL if cut else t(d.get('status')):<8} {why}{t(d.get('lane'))}/{t(d.get('tool'))} {t(_about(d))}  run {t(d.get('run_id'))}  {_plan_ref(d)}{how}")
         if cut:
             print(f"{'':>6}- {cut}")
         for reason in d.get("reasons") or []:
@@ -3416,7 +3447,7 @@ def _joust_show(args: argparse.Namespace) -> int:
     print(f"not judged: {len(unjudged)}")
     for row in unjudged:
         print(f"  call entry {t(row.get('call_entry'))} start entry {t(row.get('start_entry'))}  call {t(row.get('call_id'))} run {t(row.get('run_id'))}"
-              f" {t(row.get('target'))}: {t(row.get('reason'))}")
+              f" {t(_about(row))}: {t(row.get('reason'))}")
     return 0
 
 
@@ -3570,7 +3601,7 @@ def _tools_install(args: argparse.Namespace) -> int:
     tool's previous install as it was. Each tool installed is logged as a `tool_installed` notice (eventlog.py) once
     the install has returned; a log that cannot be written changes no exit code."""
     try:
-        entry = supply.consent(at_terminal=_at_a_terminal(), confirm=_typed_yes, accept_lock=args.accept_lock, show=print)
+        entry = supply.consent(at_terminal=_at_a_terminal(), confirm=_typed_yes, accept_lock=args.accept_lock, show=print, also=args.also)
         if entry["kind"] != supply.CONSENT:
             print(f"you did not type yes, so nothing was installed; the answer is recorded in {t(supply.tools_chain())}, entry {entry['seq']}")
             return 1
@@ -3654,6 +3685,8 @@ def _graph(args: argparse.Namespace) -> int:
             print(f"  {t(n['id']):<48} {t(n['state']):<9} {what}  [{_basis_label(n['basis'])}]")
         elif n["kind"] == "host":
             print(f"  {t(n['id']):<48} {', '.join(t(a) for a in n['addresses'])}")
+        elif n["kind"] == "artifact":
+            print(f"  {t(n['id'])} {t(n['entered'])}, written by {t(n['author'])}")
         elif n["kind"] == "web_app":
             tech = ", ".join(f"{t(x.get('header'))} {t(x.get('value'))}" for x in n.get("technologies") or [])
             print(f"  {t(n['id']):<48} {tech}{'  [inferred]' if tech else ''}")
@@ -4486,7 +4519,7 @@ def _dry_candidates(doc: dict[str, Any], verified: dict[str, Any], pub: Path) ->
     as there. Returns the counts allowed, waiting for a signature, refused and not checked.
     """
     engagement = doc["engagement"]
-    calls = [{"engagement": engagement, "run_id": "plan-dry-run", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"]} | ({"profile": c["profile"]} if c.get("profile") else {}) | plan._accounts(c) for c in doc["candidates"]]
+    calls = [{"engagement": engagement, "run_id": "plan-dry-run", "lane": c["lane"], "tool": c["tool"], **plan._subject(c), "inputs": c["inputs"]} | ({"profile": c["profile"]} if c.get("profile") else {}) | plan._accounts(c) for c in doc["candidates"]]
     halted = audit.apply_halt(verified)
     prover = authorize.Prover(public_key=pub)
     allowed = needs = refused = unchecked = 0
@@ -4696,11 +4729,17 @@ def _plan(args: argparse.Namespace) -> int:
             listed += _steps_shown(c)
             origin = f"advisor proposal {c['proposal']}" if c.get("origin") == "advisor" else c["rule"]
             print(f"  {c['rank']:>3}  {c['priority']}  cost {c['cost']:<3} {t(c['key'])}{t(listed)}")
-            print(f"       {f['reach']} reach ({f['tier']}, {f['hops']} hops) x {f['impact']} x {f['likelihood']} x {f['confidence']}; {t(origin)}: {t(c['why'])}")
+            # A set that ranks every job alike says its order in place of a score's factors (rules/re_1.py).
+            scored = t(f["order"]) if "order" in f else f"{f['reach']} reach ({f['tier']}, {f['hops']} hops) x {f['impact']} x {f['likelihood']} x {f['confidence']}"
+            print(f"       {scored}; {t(origin)}: {t(c['why'])}")
             if isinstance(c.get("hypothesis"), dict):
                 print(f"       {t(_hypothesis_line(c['hypothesis']))}")
             for line in notes.lines(review, c["rank"]):
                 print(f"       {t(line)}")
+        # The ranked places of a binary (rules/re_2.py): what a person reads first, and no call.
+        for p in doc.get("places") or []:
+            segment = f" in segment {p['segment']}" if p['segment'] else ""
+            print(f"  place {p['rank']:>2}  {t(p['address'])}{segment} of {t(p['artifact'][:12])}: {t(', '.join(p['kb_ids']))}, {p['calls']} call sites; to read, not a call")
         for s in doc["skipped"]:
             print(f"  skipped {t(s['entry'])}: {t(s['why'])}")
         for target in decision.silent_targets(doc["recorded"]):
@@ -5048,6 +5087,15 @@ def _net_images_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def _re_images_export(args: argparse.Namespace) -> int:
+    folder = Path(args.to) if args.to else images.re_images_folder()
+    rows = images.export_re(folder, daemon=daemons.lanes())
+    for row in rows:
+        print(f"{t(row.file)}: {t(row.image)} ({row.image_id[:19]})")
+    print(f"wrote {len(rows)} images and their manifest {t(str(folder / images.NET_MANIFEST))}")
+    return 0
+
+
 def _doctor(args: argparse.Namespace) -> int:
     checks = doctor.run_all(Path(args.key) if args.key else None, args.role)
     labels = {c.status: ("not checked" if c.status == doctor.SKIP else c.status) for c in checks}
@@ -5149,6 +5197,40 @@ def _input_parser(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
                                      "hash and size; nothing of the file is read but its bytes, and nothing of it is printed")
     input_add.add_argument("file")
     input_add.set_defaults(func=_input_add)
+
+
+def _artifact_take(args: argparse.Namespace) -> int:
+    """knight artifact take: bring the files that finished calls took out of a package into its engagement (artifacts.take). Prints counts, and each new
+    file's hash and size, and nothing a package said."""
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    taken = artifacts.take(args.sha256, verified, records.open(str(verified.get("engagement"))).unlock())
+    for entry in taken.entries:
+        print(f"taken in: {entry['data']['sha256']}  {entry['data']['bytes']} bytes, entry {entry['seq']}")
+    print(f"{len(taken.entries)} files taken in from {taken.calls} finished calls, {taken.held} were in the engagement already, {taken.large} too large to hand over")
+    if taken.listed:
+        print(f"{taken.listed} are listed in the signed scope themselves and were left out: bring each in with knight artifact add.")
+    if not taken.whole:
+        print("The calls did not reach every file of the package, or were cut before their end: the newest call's record names the place to go on from, if it knows one.")
+    return 0
+
+
+def _artifact_parser(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    """`knight artifact add FILE` (_artifact_add) and `knight artifact take SHA256` (_artifact_take), each with the signed scope and its public key, on the top-level
+    subcommands `sub`."""
+    artifact_cmd = sub.add_parser("artifact", help="bring a binary, firmware image or sample the signed scope lists into its engagement")
+    artifact_sub = artifact_cmd.add_subparsers(dest="action", required=True)
+    artifact_add = artifact_sub.add_parser("add", help="seal a file into the engagement's evidence store and record its SHA-256 in the audit "
+                                           "chain; the signed scope must list that SHA-256 under artifacts, and nothing of the file is printed")
+    artifact_add.add_argument("file")
+    artifact_add.add_argument("--scope", required=True)
+    artifact_add.add_argument("--pub", required=True, help="the operator's public key")
+    artifact_add.set_defaults(func=_artifact_add)
+    artifact_take = artifact_sub.add_parser("take", help="bring the files that finished calls took out of a package into the engagement, each held to what the "
+                                            "package may do; nothing of a file and no name out of the package is printed")
+    artifact_take.add_argument("sha256", help="the package's SHA-256")
+    artifact_take.add_argument("--scope", required=True)
+    artifact_take.add_argument("--pub", required=True, help="the operator's public key")
+    artifact_take.set_defaults(func=_artifact_take)
 
 
 def _account_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> argparse.ArgumentParser:
@@ -5257,6 +5339,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.set_defaults(func=_anchor_init)
 
     _input_parser(sub)
+    _artifact_parser(sub)
     approver_cmd = sub.add_parser("approver", help="add or list the passkeys that sign an engagement's scope and approvals")
     approver_sub = approver_cmd.add_subparsers(dest="action", required=True)
     add = approver_sub.add_parser("add", help="enroll a passkey and sign the scope with it; optional in solo and team mode. On a host with "
@@ -5347,6 +5430,7 @@ def build_parser() -> argparse.ArgumentParser:
     tools_scan.set_defaults(func=_tools_scan)
     tools_install = tools_sub.add_parser("install", help="show the consent screen for every third-party tool Knight builds, record the answer in the tools chain, and install nothing without a yes")
     tools_install.add_argument("--accept-lock", metavar="SHA256", help="in CI mode only, consent without a terminal to exactly the lock hash the screen shows")
+    tools_install.add_argument("--also", action="append", default=[], metavar="TOOL", help="install this tool too, which the install leaves out because no call can use it yet; the screen names each such tool, and the option may be given once for each; the lock hash is the same with it and without it")
     tools_install.set_defaults(func=_tools_install)
     tools_lock_hash = tools_sub.add_parser("lock-hash", help="print only the lock hash the consent screen shows and --accept-lock takes; write "
                                            "nothing, fetch nothing, and exit 2 when it cannot be read")
@@ -5792,6 +5876,11 @@ def build_parser() -> argparse.ArgumentParser:
     net_export = net_images_sub.add_parser("export", help="save every image a knight-net call runs from the lanes daemon, with a manifest sandbox/vm/knight-net.sh build loads")
     net_export.add_argument("--to", help="the folder to write, instead of knight-net-images beside LIMA_HOME, in its parent; sandbox/vm/knight-net.sh build loads only that folder, so --to is for inspection or a different LIMA_HOME, and a folder inside LIMA_HOME is refused")
     net_export.set_defaults(func=_net_images_export)
+    re_images = sub.add_parser("re", help="the images knight-re loads").add_subparsers(dest="action", required=True).add_parser(
+        "images", help="the images knight-re loads in its build phase").add_subparsers(dest="images_action", required=True)
+    re_export = re_images.add_parser("export", help="save every image a reverse engineering call runs from the lanes daemon, with a manifest sandbox/vm/knight-re.sh build loads")
+    re_export.add_argument("--to", help="the folder to write, instead of knight-re-images beside LIMA_HOME, in its parent; sandbox/vm/knight-re.sh build loads only that folder, so --to is for inspection or a different LIMA_HOME, and a folder inside LIMA_HOME is refused")
+    re_export.set_defaults(func=_re_images_export)
     evidence_cmd = sub.add_parser("evidence", help="seal an engagement's evidence under its own key")
     evidence_sub = evidence_cmd.add_subparsers(dest="action", required=True)
     ev_migrate = evidence_sub.add_parser("migrate", help="make the engagement's evidence key when it has none, seal the records it wrote before it had one, and delete the plaintext no audit chain still needs")
@@ -5976,7 +6065,7 @@ def _unwind_on_signals() -> dict[int, Any]:
 
 
 # The errors main prints as its one refusal line and turns into exit 2 (ci.ERROR for knight ci).
-REFUSALS: tuple[type[Exception], ...] = (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, run.NetStampError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, schedjournal.JournalError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError, demo.DemoError, joust.JoustError, defender.DefenderError, toolkey.ToolKeyError, accounts.AccountError)
+REFUSALS: tuple[type[Exception], ...] = (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, run.NetStampError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, schedjournal.JournalError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError, demo.DemoError, joust.JoustError, defender.DefenderError, toolkey.ToolKeyError, accounts.AccountError, artifacts.ArtifactError)
 
 
 def main(argv: list[str] | None = None) -> int:

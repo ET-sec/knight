@@ -30,6 +30,7 @@ from pathlib import Path
 
 import childenv
 import pytest
+import reapieces
 from injection import mutate
 from sandbox_fixtures import probes, reports
 
@@ -1637,6 +1638,38 @@ def _hostile():
                 holder = holder[key]
             holder[path[-1]] = value
             nuclei_docs.append(json.dumps(line, ensure_ascii=False).encode() + b"\n")
+    # The re-identify parser too: each value as a section name's hex, which it keeps,
+    # and as the name itself or the format word, which it refuses, since a name reaches its record as hex alone.
+    identify = json.loads((FIXTURES / "re-identify" / "pe-x86_64.json").read_text(encoding="ascii"))
+    [program] = identify["programs"]
+    identify_docs = []
+    for value in fields:
+        named = [{**section, "name_hex": value.encode()[:64].hex()} for section in program["sections"]]
+        raw = [{**section, "name_hex": value} for section in program["sections"]]
+        for change in ({"sections": named}, {"sections": raw}, {"format": value}):
+            identify_docs.append(json.dumps({**identify, "programs": [{**program, **change}]}, separators=(",", ":")).encode() + b"\n")
+    # The Ghidra export's parser too: each value as an import name, which it keeps only
+    # when it fits the knowledge base's name pattern, and as the language word, which it refuses; the trailer is made
+    # to match, so only the value decides.
+    ghidra = [json.loads(line) for line in (FIXTURES / "ghidra" / "small.jsonl").read_bytes().splitlines()][:-1]
+    ghidra_docs = []
+    for value in fields:
+        named = json.loads(json.dumps(ghidra))
+        named[4]["imports"] = [{"calls": 1, "name": value}]
+        worded = json.loads(json.dumps(ghidra))
+        worded[0]["language"] = value
+        for lines in (named, worded):
+            body = b"".join(json.dumps(line, sort_keys=True, separators=(",", ":")).encode() + b"\n" for line in lines)
+            trailer = {"functions_dropped": 0, "lines": len(lines), "sha256": hashlib.sha256(body).hexdigest(), "trailer": "end"}
+            ghidra_docs.append(body + json.dumps(trailer, sort_keys=True, separators=(",", ":")).encode() + b"\n")
+    # REA's parser too: each value inside REA's answer, which it hashes and never decodes,
+    # and as the format word, which it refuses; the length and the hash are made to match, so only the value decides.
+    rea_line, _, rea_answer = (FIXTURES / "rea" / "elf-x86_64.txt").read_bytes().partition(b"\n")
+    rea_docs = []
+    for value in fields:
+        answer = rea_answer + value.encode() + b"\n"
+        line = {**json.loads(rea_line), "answer_sha256": hashlib.sha256(answer).hexdigest(), "answer_bytes": len(answer)}
+        rea_docs += [json.dumps(doc, separators=(",", ":")).encode() + b"\n" + answer for doc in (line, {**line, "format": value})]
     return {
         "nmap_xml_v1": [mutate.nmap_document(approved, value) for value in fields] + [d.encode() for d in banners["documents"]],
         "naabu_json_v1": [json.dumps({"ip": value, "port": 80, "protocol": "tcp"}).encode() + b"\n" for value in fields],
@@ -1677,6 +1710,12 @@ def _hostile():
         "workflow_v1": workflow_docs,
         "workflow_variant_v1": variant_docs,
         "nuclei_jsonl_v1": nuclei_docs,
+        "re_identify_v1": identify_docs,
+        "ghidra_json_v1": ghidra_docs,
+        "rea_evidence_v1": rea_docs,
+        # A name a package gives a file, as REA's answer and as a file's own bytes, and as a reason the line cannot hold.
+        "rea_pieces_v1": [doc for value in fields for doc in (reapieces.output("a" * 64, [b"held: " + value.encode()], json.dumps({"name": value}).encode() + b"\n"),
+                                                              reapieces.refused("a" * 64, value))],
     }
 
 
@@ -1723,7 +1762,8 @@ def _samples():
              "pyrit_attack_v1": "pyrit/*.jsonl", "invoke_atomic_v1": "invoke-atomic/*.jsonl", "confirm_v1": "confirm/*.json",
              "smugglex_json_v1": "smugglex/*.json", "wcvs_json_v1": "wcvs/*.json", "workflow_v1": "workflow/*.json",
              "workflow_variant_v1": "workflow_variant/*.json", "nuclei_jsonl_v1": "nuclei/*.jsonl",
-             "param_finder_v1": "param_finder/*.json"}
+             "param_finder_v1": "param_finder/*.json", "re_identify_v1": "re-identify/*.json", "ghidra_json_v1": "ghidra/*.jsonl",
+             "rea_evidence_v1": "rea/*.txt"}
     hostile = _hostile()
     recorded = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] for name, pattern in globs.items()}
     recorded["signin_v1"] = _signin_lines()
@@ -1732,6 +1772,7 @@ def _samples():
     recorded["swaplist_v1"] = _swap_list_lines()
     recorded["seed_v1"] = _seed_lines()
     recorded["upgrade_v1"] = _upgrade_lines()
+    recorded["rea_pieces_v1"] = reapieces.samples("a" * 64)
     recorded["stealth_crawl_v1"] = [_stealth_with(None, None)]
     samples = {name: kept + hostile[name] + [b"\xff\xfe not this"] for name, kept in recorded.items()}
     assert set(samples) == set(parse.PARSERS) and all(len(s) > 1 for s in samples.values())
@@ -1790,11 +1831,15 @@ def test_the_tool_parsers_confined_return_what_they_return_in_process(name, chil
     # a disguised crawl record a path and a user agent in printable ASCII, hashes, counts, true and a closed word,
     # and a workflow record closed words, counts, true or false and a path template in a fixed ASCII set, and a
     # nuclei record a template id and a severity of closed sets, CVE and CWE ids of ASCII shapes, counts and two hashes,
-    # and a parameter finder record a host, a name of a fixed ASCII set, closed words, statuses, lengths and counts.
+    # and a parameter finder record a host, a name of a fixed ASCII set, closed words, statuses, lengths and counts; a re-identify
+    # record closed words, true or false, counts, hex, capa rule ids of [a-z0-9_/-] and a hash, a Ghidra export's record
+    # whole numbers, true or false, closed words, two hashes and import names of [A-Za-z0-9_], and a REA record closed words,
+    # whole numbers and hashes, the one on a package's files as well.
     assert beyond_ascii or name in ("garak_report_v1", "agent_scan_inspect_v1", "mcp_fuzz_v1", "mcp_call_v1", "agent_platform_v1",
                                     "callback_v1", "canary_plant_v1", "pyrit_attack_v1", "invoke_atomic_v1", "signin_v1",
                                     "confirm_v1", "api_map_v1", "swap_v1", "swaplist_v1", "seed_v1", "upgrade_v1", "smugglex_json_v1",
-                                    "wcvs_json_v1", "stealth_crawl_v1", "workflow_v1", "workflow_variant_v1", "nuclei_jsonl_v1", "param_finder_v1"), name
+                                    "wcvs_json_v1", "stealth_crawl_v1", "workflow_v1", "workflow_variant_v1", "nuclei_jsonl_v1", "param_finder_v1",
+                                    "re_identify_v1", "ghidra_json_v1", "rea_evidence_v1", "rea_pieces_v1"), name
     # Every parse, the refused ones too, ran in a child of its own.
     assert len(children) == parses and [pid for pid in children if pid in (None, os.getpid())] == []
 

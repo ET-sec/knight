@@ -239,6 +239,15 @@ def test_everything_current_closes_the_issue(monkeypatch):
     assert fake.verbs() == ["comment", "close"]
 
 
+def test_the_closing_comment_claims_only_the_pins_the_check_follows(monkeypatch):
+    # A tool lock's artifacts are looked up only for the tools pins.RELEASE_LISTS names, Ghidra and LIEF; REA's npm
+    # packages, Gradle and guava stand in tool locks and are never looked up, so "every pin" would say too much.
+    _, fake = sync(monkeypatch, [issue(7)], report([row()]))
+    [body] = [c[c.index("--body") + 1] for c in fake.calls if c[1] == "comment"]
+    assert body.startswith("Every pin the check follows is current"), body
+    assert "the other artifacts a tool lock pins" in body and "are not looked up" in body
+
+
 def test_failed_checks_reopen_a_closed_issue_instead_of_leaving_it_clean(monkeypatch):
     did, fake = sync(monkeypatch, [issue(3, state="CLOSED")], report([row()], errors=["x: upstream check failed"]))
     assert did == "reopened #3"
@@ -517,6 +526,89 @@ def test_days_behind_for_a_release_counts_from_the_first_newer_release_after_the
         {"tag_name": "v1.16.1", "published_at": "2026-09-20T00:00:00Z"}])
     got = tf.check_release(release_pin(), TODAY)
     assert (got["latest"], got["days_behind"]) == ("1.16.1", 26)
+
+
+# --- Ghidra and LIEF: a release list of their own, and the days a release has to stand in it ------------------------
+
+
+def listed(upstream="NationalSecurityAgency/ghidra", version="12.2", form="Ghidra_{}_build", wait=7):
+    return pins.Pin("release", upstream.split("/")[1], "containers/ghidra/tool.lock", 1, f"{upstream}@{version}", upstream=upstream, version=version,
+                    release_tag=form, wait=wait, used_in=["containers/ghidra/tool.lock:1"])
+
+
+def on_the_list(monkeypatch, *rows):
+    """The public list: each release's tag, the day it was published, and anything else of its row."""
+    answer = [{"tag_name": tag, "published_at": f"{day}T09:00:00Z" if day else None, **more} for tag, day, more in rows]
+    monkeypatch.setattr(tf, "github", lambda path: answer)
+
+
+OURS = ("Ghidra_12.2_build", "2026-10-01", {})
+
+
+@pytest.mark.parametrize(("rows", "latest", "days"), [
+    ([OURS], "12.2", 0),
+    # 12.2.1 has one number more than 12.2, which is no newer version of the same shape for any other pin.
+    ([OURS, ("Ghidra_12.2.1_build", "2026-10-10", {})], "12.2.1 (published 2026-10-10, old enough from 2026-10-17)", 6),
+    ([OURS, ("Ghidra_12.2.1_build", "2026-10-09", {})], "12.2.1 (published 2026-10-09, old enough since 2026-10-16)", 7),
+    ([("Ghidra_12.3_build", "2026-10-15", {}), ("Ghidra_12.2.1_build", "2026-10-03", {}), OURS],
+     "12.3 (published 2026-10-15, old enough from 2026-10-22; 12.2.1 is old enough now)", 13),
+    # An older branch's later release, a draft, one marked as a trial and a second name for our own are no newer release.
+    ([OURS, ("Ghidra_12.1.5_build", "2026-10-12", {}), ("Ghidra_12.4_build", "2026-10-02", {"prerelease": True}),
+      ("Ghidra_12.5_build", "2026-10-02", {"draft": True}), ("Ghidra_12.2.0_build", "2026-10-02", {})], "12.2", 0),
+    # A name the form does not read, from before our own release, hides nothing.
+    ([OURS, ("Ghidra_beta", "2026-09-01", {})], "12.2", 0),
+], ids=["none", "six-days", "seven-days", "two", "not-newer", "old-name"])
+def test_a_release_on_the_makers_own_list_is_named_with_the_day_it_is_old_enough(monkeypatch, rows, latest, days):
+    # Failed before, as no check read either list and 12.2.1 could not be compared with 12.2.
+    on_the_list(monkeypatch, *rows)
+    got = tf.check_listed(listed(), TODAY)
+    assert (got["latest"], got["days_behind"], got["behind"]) == (latest, days, latest != "12.2")
+
+
+@pytest.mark.parametrize(("rows", "said"), [
+    ([("Ghidra_12.2.1_build", "2026-10-10", {})], "12.2 is not among the 1 newest stable releases"),
+    ([OURS, ("Ghidra-13", "2026-10-10", {})], "names a release this check cannot read"),
+    ([OURS, ("Ghidra_12.2.1_build", None, {})], "gives no day for 12.2.1"),
+    ([("Ghidra_12.2_build", None, {})], "gives no day for 12.2"),
+    ([], "12.2 is not among the 0 newest stable releases"),
+], ids=["ours-gone", "another-name", "no-day", "ours-no-day", "empty"])
+def test_a_release_list_that_cannot_be_read_is_an_error_and_never_current(tmp_path, monkeypatch, rows, said):
+    on_the_list(monkeypatch, *rows)
+    with pytest.raises(RuntimeError, match=said):
+        tf.check_listed(listed(), TODAY)
+    monkeypatch.setattr(tf, "find_pins", StubPins([listed()]))
+    r = tf.check(tmp_path, "grype", TODAY)
+    assert any("upstream check failed" in e and said in e for e in r["errors"])
+
+
+def test_the_issue_names_the_release_from_the_first_day_and_changes_once_when_it_is_old_enough(tmp_path, monkeypatch):
+    on_the_list(monkeypatch, OURS, ("Ghidra_12.2.1_build", "2026-10-09", {}))
+    monkeypatch.setattr(tf, "find_pins", StubPins([listed()]))
+    days = [dt.date(2026, 10, day) for day in (14, 15, 16, 17)]
+    reports = [tf.check(tmp_path / str(day), "grype", day) for day in days]
+    assert all(r["findings"] is True and r["errors"] == [] for r in reports)
+    assert [r["fingerprint"] for r in reports].count(reports[0]["fingerprint"]) == 2 and reports[2]["fingerprint"] == reports[3]["fingerprint"]
+    assert reports[1]["fingerprint"] != reports[2]["fingerprint"]
+    assert "| 12.2 | 12.2.1 (published 2026-10-09, old enough since 2026-10-16) | 7 | n/a | none |" in (tmp_path / "2026-10-16" / "issue.md").read_text()
+    assert tf.vet(reports[2])["findings"] is True
+
+
+def test_the_daily_check_finds_the_two_tools_by_their_locks_and_their_trust_rows():
+    found = {p.name: p for p in tf.find_pins()[0] if p.release_tag}
+    assert sorted(found) == ["LIEF", "ghidra"]
+    rows = {row.tool: row for row in supply.trust_rows(REPO)}
+    for name, folder, upstream in (("ghidra", "ghidra", "NationalSecurityAgency/ghidra"), ("LIEF", "re-identify", "lief-project/LIEF")):
+        pin, entry = found[name], supply.read_lock(folder, REPO)
+        assert (pin.kind, pin.upstream, pin.version, pin.used_in) == ("release", upstream, entry["version"], [f"{layout.place(folder)}/tool.lock:1"]) and pin.pinned
+        # The days are the ones an install waits too, and the upstream is the one the lock or its trust row names.
+        assert pin.wait == rows[folder].cooldown_days == 7
+        named = " ".join([a["url"] for a in entry["artifacts"]] + list(rows[folder].second_source))
+        assert f"github.com/{upstream}" in named, named
+    # Ghidra's own address holds the very tag the form makes.
+    tag = found["ghidra"].release_tag.format(found["ghidra"].version)
+    assert supply.read_lock("ghidra", REPO)["artifacts"][0]["url"].startswith(f"https://github.com/NationalSecurityAgency/ghidra/releases/download/{tag}/")
+    page = " ".join((REPO / "docs" / "tool-freshness.md").read_text(encoding="utf-8").split())
+    assert "Ghidra and LIEF are followed by the list of releases each maker publishes on GitHub" in page
 
 
 # --- builds: the image Knight ships is what gets scanned --------------------------------------------------
@@ -823,11 +915,12 @@ def unsigned_repo(tmp_path, monkeypatch, tool, edit=None):
     return root
 
 
-def test_the_exemption_list_holds_exactly_zap_the_scrapling_crawler_garak_mcp_scan_pyrit_invoke_atomic_playwright_and_smugglex():
+def test_the_exemption_list_holds_exactly_zap_the_scrapling_crawler_garak_mcp_scan_pyrit_invoke_atomic_playwright_smugglex_and_proxy():
     # One list for the daily scan and knight tools install (default D-A): supply's, which the scan
     # reads, with no copy of its own. garak, mcp-scan (Snyk Agent Scan), PyRIT, invoke-atomic and smugglex joined later.
     # The Web Cache Vulnerability Scanner is not among them, since Knight builds it from source
-    # under the Go checksum database. Playwright joined it with its hash-only row.
+    # under the Go checksum database. Playwright joined it with its hash-only row. re-identify and ghidra are held by
+    # supply.ORDERED, each by its fingerprint.
     assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic",
                                                    "playwright", "smugglex", "proxy", "stealth"})
     assert supply.EXEMPT_WORDS["smugglex"] == supply._NO_SIGNATURE
@@ -842,12 +935,25 @@ def test_the_exemption_list_holds_exactly_zap_the_scrapling_crawler_garak_mcp_sc
          "stealth": "stealth"}
 
 
+@pytest.mark.parametrize("folder", ["ghidra", "re-identify", "rea"])
+def test_the_daily_scan_builds_no_tool_of_the_order_without_its_line_in_the_order(tmp_path, monkeypatch, routes, fakes, folder):
+    monkeypatch.setattr(supply, "ORDERED", {})
+    locked_build_rows(monkeypatch, folder)
+    docker, log, _ = capturing_docker(tmp_path)
+    r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
+    assert not log.exists() and [u for h in routes["seen"] for u in h.seen] == []
+    [error] = [e for e in r["errors"] if e.startswith(f"{layout.place(folder)}/Dockerfile: ")]
+    assert "fetch refused, not built" in error and "pins no identity" in error and not r["rows"][0]["scanned"]
+
+
 @pytest.mark.parametrize("folder", ["zap", "crawler", "garak", "agent-scan", "pyrit", "invoke-atomic", "smugglex"])
 def test_each_listed_tool_passes_the_scan_with_no_identity(tmp_path, monkeypatch, routes, fakes, folder):
     # invoke-atomic is proposed and has no yes to its install, so the scan builds it only with one.
     monkeypatch.setattr(supply, "PROPOSED_AGREED", supply.PROPOSED_AGREED | {"invoke-atomic": ("2026-12-22", "a yes in a test", "a test")})
     tool = supply.read_lock(folder, REPO)["tool"]
     assert {row.tool: row for row in supply.trust_rows(REPO)}[tool].identity == ""
+    # Only a folder that takes no file from elsewhere builds as it is; the others have a test of their own below.
+    assert not tf._images().stages(folder)
     locked_build_rows(monkeypatch, folder)
     docker, log, seen = capturing_docker(tmp_path)
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
@@ -864,11 +970,23 @@ def _files_under(path: Path) -> dict[str, bytes]:
     return {str(f.relative_to(path)): f.read_bytes() for f in sorted(path.rglob("*")) if f.is_file()}
 
 
-@pytest.mark.parametrize("folder", ["nmap", "naabu"])
+def test_every_locked_folder_that_takes_the_wrapper_is_held_to_it_in_the_scan():
+    # Each locked folder of images.WRAPPED is a case of the stage test below, which shows that the daily scan's context
+    # holds the wrapper tree where the Dockerfile copies it. Whoever adds a locked folder to images.WRAPPED adds it to that
+    # test's cases too. The set comes from images.WRAPPED alone, because images.stages also counts the folders of
+    # images.STAGED. One of them, stealth, takes a file of another folder and no wrapper.
+    [names] = [m.args[1] for m in test_a_freshness_stage_holds_the_wrapper_tree_at_the_path_the_dockerfile_copies.pytestmark
+               if m.name == "parametrize"]
+    images = tf._images()
+    assert set(names) == {folder for folder in supply.locked_folders(REPO) if folder in images.WRAPPED}
+
+
+@pytest.mark.parametrize("folder", ["nmap", "naabu", "re-identify", "ghidra", "rea"])
 def test_a_freshness_stage_holds_the_wrapper_tree_at_the_path_the_dockerfile_copies(tmp_path, monkeypatch, routes, fakes,
                                                                                     request, folder):
     # nmap and naabu carry the in-image wrapper (images.WRAPPED), and their Dockerfiles copy it from the context, so
     # the context supply.stage makes for the daily scan holds the wrapper tree as images._build's private copy does.
+    # re-identify, ghidra and rea carry it too and pin no identity, so build_image fills a copy of the folder itself.
     text = (layout.folder(folder, REPO) / "Dockerfile").read_text()
     sources = [[w for w in line.split()[1:] if not w.startswith("--")][0] for line in text.splitlines() if line.startswith("COPY ")]
     copied = [source for source in sources if source.startswith("wrapper")]
@@ -884,6 +1002,8 @@ def test_a_freshness_stage_holds_the_wrapper_tree_at_the_path_the_dockerfile_cop
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
     assert r["errors"] == []
     assert _files_under(seen / copied[0]) == _files_under(REPO / "sandbox/wrapper")
+    assert (seen / "Dockerfile").read_bytes() == (layout.folder(folder, REPO) / "Dockerfile").read_bytes()
+    assert not (layout.folder(folder, REPO) / "wrapper").exists(), "the copy is filled, never the checkout"
     assert (r["rows"][0]["scanned"], r["rows"][0]["not_scanned"]) == (True, "")
     code, _ = issue_run(monkeypatch, tmp_path)
     assert code == 0
@@ -952,8 +1072,12 @@ def test_every_tool_in_use_has_its_row_and_is_scanned(tmp_path, monkeypatch, rou
     in_use = _in_use()
     assert set(map(layout.place, ("nmap", "naabu", "zap", "zap-active", "browser", "crawler", "garak", "pyrit", "agent-scan", "guard"))) <= in_use and len(in_use) >= 20, in_use
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=fakes["docker"])
-    assert _unscanned(r["rows"], in_use | {b[0] for b in built}) == {"containers/invoke-atomic"} and r["errors"] == []
-    assert {row["target"]["build"][0] for row in r["rows"] if row["not_scanned"]} == {"containers/invoke-atomic"}
+    # The lab's toolchain builds on arm64 alone, so on any other machine it is left to the run there and is no quiet row.
+    away = {b[0] for b in built if tf.build_platform(b[0]) not in ("", tf.HERE)}
+    assert away <= {"lab/re/toolchain"}
+    assert _unscanned(r["rows"], in_use | {b[0] for b in built}) - away == {"containers/invoke-atomic"}
+    assert r["errors"] == [f"{folder}/Dockerfile: NOT SCANNED: it builds on {tf.build_platform(folder)} alone, and no run there scanned it" for folder in sorted(away)]
+    assert {row["ref"] for row in r["rows"] if row["not_scanned"]} - {f"{folder}/Dockerfile" for folder in away} == {"containers/invoke-atomic/Dockerfile"}
     # The check above sees a slip: a folder the scan calls quiet, and one it has no row for.
     held = supply.status_refusal
     monkeypatch.setattr(supply, "status_refusal", lambda row, root=None: "a planted slip" if row.tool == "garak" else held(row, root))
@@ -1498,3 +1622,221 @@ def test_a_control_character_never_reaches_a_stale_line_or_the_issue(tmp_path, m
     (line, *_) = tf.stale_apk_lines(tf.vet(r))
     assert line == "stale apk pin: iptables pinned 1.8.13-r0, Alpine v3.24 x86_64 index holds 1.8 31m x , sandbox/guard/Dockerfile:11"
     assert tf.cell("a\x00b\x1bc\x85d") == "a b c d"
+
+
+# --- An image that builds on arm64 alone is scanned on an arm64 runner -------------
+# A folder names its one platform in a file of its own, `platform`; the check job leaves such a folder to the run on a
+# runner of that platform, and the issue joins that run's rows to its report. A row no run scanned is `NOT SCANNED`,
+# never clean. Each test below failed before that change: the script read no platform file and joined no report.
+
+ARM = "lab/re/toolchain/Dockerfile"
+NOT_SCANNED_ARM = f"{ARM}: NOT SCANNED: it builds on linux/arm64 alone, and no run there scanned it"
+ADVISORY = {"id": "CVE-2026-5", "severity": "High", "url": "https://example.com/CVE-2026-5"}
+
+
+def arm_row(**over):
+    return row(name="lab/re/toolchain image, built on linux/arm64", kind="build", ref=ARM, pinned="n/a", latest="n/a",
+               days_behind=None, used_in=[ARM], scanned=False, platform="linux/arm64") | over
+
+
+@pytest.mark.parametrize(("text", "said"), [
+    ("linux/riscv64\n", "names 'linux/riscv64'"), ("linux/arm64", "names 'linux/arm64'"),
+    ("linux/arm64\nlinux/amd64\n", "names 'linux/arm64\\nlinux/amd64'"), (" linux/arm64\n", "names 'linux/arm64'"),
+])
+def test_a_folder_names_its_one_platform_in_a_file_of_its_own(tmp_path, text, said):
+    (tmp_path / "box").mkdir()
+    assert tf.build_platform("box", tmp_path) == ""
+    (tmp_path / "box" / "platform").write_text("linux/arm64\n")
+    assert tf.build_platform("box", tmp_path) == "linux/arm64"
+    (tmp_path / "box" / "platform").write_text(text)
+    with pytest.raises(ValueError, match=re.escape(f"box/platform {said}; it is one line, one of linux/amd64, linux/arm64")):
+        tf.build_platform("box", tmp_path)
+    (tmp_path / "box" / "platform").unlink()
+    (tmp_path / "box" / "platform").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(ValueError, match=r"^box/platform is a symbolic link"):
+        tf.build_platform("box", tmp_path)
+    # lab/re/toolchain, whose six hashes were shown on arm64 alone, names that platform.
+    assert tf.build_platform("lab/re/toolchain") == "linux/arm64"
+
+
+def test_the_check_job_leaves_a_folder_that_names_arm64_to_that_run_and_alone_it_reads_not_scanned(tmp_path, monkeypatch, fakes):
+    monkeypatch.setattr(tf, "find_pins", StubPins([base_pin(), image_pin()],
+                                                  builds=[("guard", "sandbox/guard/Dockerfile"), ("lab/re/toolchain", ARM)]))
+    monkeypatch.setattr(tf, "Registry", FakeRegistry(tags=["3.23.6", "1.2.3"]))
+    r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=fakes["docker"])
+    builds = [c for c in fakes["log"].read_text().splitlines() if c.startswith("docker build")]
+    assert len(builds) == 1 and "-f sandbox/guard/Dockerfile" in builds[0] and "--platform" not in builds[0]
+    (arm,) = [x for x in r["rows"] if x["ref"] == ARM]
+    assert (arm["platform"], arm["target"], arm["scanned"]) == ("linux/arm64", None, False)
+    assert r["errors"] == [NOT_SCANNED_ARM]
+
+
+def test_the_arm64_run_builds_and_scans_only_the_folders_that_name_it(tmp_path, monkeypatch, fakes):
+    monkeypatch.setattr(tf, "find_pins", StubPins([base_pin()], builds=[("guard", "sandbox/guard/Dockerfile"), ("lab/re/toolchain", ARM)]))
+    r = tf.finish(tf.scan_rows(tf.platform_rows(TODAY, "linux/arm64"), fakes["grype"], fakes["docker"]), tmp_path / "arm")
+    calls = fakes["log"].read_text().splitlines()
+    assert [c for c in calls if c.startswith("docker build")] == [
+        "docker build -q --platform linux/arm64 -f lab/re/toolchain/Dockerfile -t knight-freshness/lab-re-toolchain-dockerfile:check "
+        "lab/re/toolchain"]
+    assert [c.split()[1] for c in calls if c.startswith("grype")] == ["docker:knight-freshness/lab-re-toolchain-dockerfile:check"]
+    (arm,) = r["rows"]
+    assert (arm["ref"], arm["scanned"], [a["id"] for a in arm["advisories"]]) == (ARM, True, ["CVE-2026-5"])
+    assert r["errors"] == [] and r["unpinned"] == []
+
+
+def test_the_issue_joins_the_arm64_rows_and_a_run_that_gave_none_leaves_them_not_scanned():
+    mine = tf.vet(report([row(), arm_row()]))
+    assert NOT_SCANNED_ARM in mine["errors"]
+    joined = tf.vet(tf.join_platform(mine, tf.vet(report([arm_row(scanned=True, advisories=[ADVISORY])])), "linux/arm64"))
+    (arm,) = [r for r in joined["rows"] if r["ref"] == ARM]
+    assert (arm["scanned"], arm["advisories"], joined["errors"], joined["findings"]) == (True, [ADVISORY], [], False)
+    # No report, a report without the row, or one whose row only says why it was not scanned: never clean.
+    for other, why in ((None, "the check-arm64 job ended with failure"), (tf.vet(report([])), ""),
+                       (tf.vet(report([arm_row(not_scanned="the scan step's budget ran out")])), "")):
+        joined = tf.vet(tf.join_platform(mine, other, "linux/arm64", why))
+        assert NOT_SCANNED_ARM in joined["errors"] and joined["errors"].count(NOT_SCANNED_ARM) == 1, joined["errors"]
+        assert other is not None or f"the linux/arm64 run gave no report: {why}" in joined["errors"]
+        assert not [r for r in joined["rows"] if r["ref"] == ARM][0]["scanned"]
+
+
+@pytest.mark.parametrize("bad", [row(platform="linux/s390x"), row(platform="linux/arm64"), arm_row(platform=7)])
+def test_a_row_names_a_known_platform_and_only_a_build_row_names_one(bad):
+    with pytest.raises(tf.BadReport, match=r"a platform is one of linux/amd64, linux/arm64, and only a build row names one"):
+        tf.vet(report([bad]))
+
+
+def run_joined_issue(monkeypatch, tmp_path, theirs, arm_result="success"):
+    """The issue step with the check job's report holding one arm64 row, and the arm64 run's report `theirs`, or none."""
+    (tmp_path / "report.json").write_text(json.dumps(report([row(), arm_row()])))
+    (tmp_path / "arm").mkdir()
+    if theirs is not None:
+        (tmp_path / "arm" / "report.json").write_text(json.dumps(theirs))
+    fake = FakeGH([issue(7)])
+    monkeypatch.setattr(tf, "gh", fake)
+    monkeypatch.setenv("RUN_URL", "https://github.com/example/knight/actions/runs/42")
+    monkeypatch.setenv("CHECK_RESULT", "success")
+    monkeypatch.setenv("CHECK_ARM64_RESULT", arm_result)
+    monkeypatch.setattr(sys, "argv", ["tool_freshness.py", "issue", "--report", str(tmp_path / "report.json"),
+                                      "--arm64-report", str(tmp_path / "arm" / "report.json")])
+    return tf.main(), fake
+
+
+@pytest.mark.parametrize(("theirs", "arm_result", "said"), [
+    (None, "success", "the linux/arm64 run gave no report: "),
+    (report([arm_row(scanned=True)]), "failure", "the linux/arm64 run gave no report: the check-arm64 job ended with failure"),
+    (report([arm_row(scanned=True)]), "cancelled", "the check-arm64 job ended with cancelled"),
+], ids=["missing", "failed", "cancelled"])
+def test_the_issue_step_fails_and_says_not_scanned_while_the_arm64_run_gave_no_result(monkeypatch, tmp_path, theirs, arm_result, said):
+    code, fake = run_joined_issue(monkeypatch, tmp_path, theirs, arm_result)
+    sent = "\n".join(str(c) for c in fake.calls)
+    assert code == 1 and NOT_SCANNED_ARM in sent and said in sent, sent
+
+
+def test_the_issue_step_takes_the_arm64_rows_and_reads_clean_once_they_are_scanned(monkeypatch, tmp_path):
+    code, fake = run_joined_issue(monkeypatch, tmp_path, report([arm_row(scanned=True)]))
+    assert code == 0 and "NOT SCANNED" not in "\n".join(str(c) for c in fake.calls)
+
+
+# --- one frozen image is scanned every day, and what is found there is printed under
+# Frozen and keeps no issue open. Each test below failed before that change, its advisories counted like any other's, but
+# for the two that say so: they hold what the change must leave alone.
+
+
+def test_the_frozen_list_holds_the_lab_toolchain_alone():
+    import yaml
+    assert list(tf.FROZEN) == [ARM]
+    assert tf.FROZEN[ARM][0] == hashlib.sha256((REPO / ARM).read_bytes()).hexdigest(), (
+        f"{ARM} is another file than the frozen one, so its flaws count again: write the new sum in FROZEN only when a person "
+        "has decided that the new file is frozen too")
+    # Why it may stay as it is: lab/re/build.sh runs it with no network, and no workflow runs it, by whatever command or by
+    # a live test that does. The daily scan builds the image and never runs it, and finds the folder by itself.
+
+    def texts(node):
+        return [t for v in (node.values() if isinstance(node, dict) else node) for t in texts(v)] if isinstance(node, (dict, list)) else [str(node)]
+    assert "--network none" in (REPO / "lab/re/build.sh").read_text()
+    workflows = sorted((REPO / ".github/workflows").glob("*.y*ml"))
+    assert workflows and not [w.name for w in workflows if re.search(r"lab/re\b|live/test_lab_re", "\n".join(texts(yaml.safe_load(w.read_text()))))]
+
+
+def test_the_toolchains_base_has_a_dated_name_the_daily_lookup_can_compare():
+    # Failed before: trixie-slim holds no number, so the lookup called it an error and every daily run would have been red.
+    (tag,) = re.findall(r"^FROM debian:([^@\s]+)@sha256:[0-9a-f]{64}$", (REPO / ARM).read_text(), re.MULTILINE)
+    number = re.fullmatch(r"trixie-(\d{8})-slim", tag)[1]
+    later = f"trixie-{int(number) + 1}-slim"
+    assert tf.newer_tags(tag, ["trixie-slim", "trixie-20200101-slim", "trixie-99999999", "bookworm-99999999-slim", later]) == [later]
+
+
+@pytest.mark.parametrize("change", ["a byte more", "no file"])
+def test_a_changed_toolchain_file_is_not_frozen_and_its_flaws_count(tmp_path, monkeypatch, change):
+    # The owner froze the file as it is, and a package added to it would have been frozen from its first day.
+    r = report([row(), arm_row(scanned=True, advisories=[ADVISORY])])
+    assert tf.vet(r)["findings"] is False
+    shutil.copytree(REPO / "lab/re/toolchain", tmp_path / "lab/re/toolchain")
+    monkeypatch.setattr(tf, "ROOT", tmp_path)
+    assert tf.vet(r)["findings"] is False
+    if change == "no file":
+        (tmp_path / ARM).unlink()
+    else:
+        with (tmp_path / ARM).open("a") as f:
+            f.write("\n")
+    vetted = tf.vet(r)
+    assert vetted["findings"] is True and "### Frozen" not in tf.render(vetted) and tf.frozen_lines(vetted) == []
+
+
+def test_a_flaw_in_the_frozen_image_is_printed_under_frozen_and_the_issue_closes(monkeypatch, tmp_path, capsys):
+    many = [ADVISORY | {"id": f"CVE-2026-{n}"} for n in range(100, 120)]
+    code, fake = run_joined_issue(monkeypatch, tmp_path, report([arm_row(scanned=True, advisories=many)]))
+    out = capsys.readouterr().out
+    assert code == 0 and [c[:2] for c in fake.calls if c[1] != "list"] == [("issue", "comment"), ("issue", "close")]
+    said = next(str(c) for c in fake.calls if c[1] == "comment")
+    for text in (out, said):  # every id each day, in the log and in the closing comment: no cap hides one
+        assert "Frozen" in text and ARM in text and all(a["id"] in text for a in many), text
+
+
+def test_the_issue_body_lists_the_frozen_image_under_its_own_heading_and_never_in_the_table():
+    r = tf.vet(report([row(behind=True, latest="9.9.9"), arm_row(scanned=True, advisories=[ADVISORY])]))
+    table, frozen = tf.render(r).split("\n### Frozen\n")
+    assert ARM not in table and ARM in frozen and "CVE-2026-5" in frozen and tf.FROZEN[ARM][1] in frozen
+    # The fingerprint follows it, so an open issue is written again when the frozen image's findings move.
+    clean = tf.vet(report([row(behind=True, latest="9.9.9"), arm_row(scanned=True)]))
+    assert r["findings"] and clean["fingerprint"] != r["fingerprint"] and "none" in tf.render(clean).split("### Frozen")[1]
+
+
+@pytest.mark.parametrize("found", [
+    row(advisories=[ADVISORY]),  # an image that runs as it is
+    row(kind="build", ref="sandbox/guard/Dockerfile", latest="n/a", days_behind=None, scanned=True, advisories=[ADVISORY]),
+    row(ref=ARM, advisories=[ADVISORY]),  # its name on a row that is no build
+    arm_row(platform="", scanned=True, advisories=[ADVISORY]),  # built where its hashes were never shown
+    arm_row(problem="lab/re/toolchain/platform is a symbolic link", scanned=True),
+    row(ref="debian:trixie-20261123-slim@" + D1, behind=True, latest="trixie-20261207-slim"),  # its base, behind
+], ids=["an image", "another folder", "no build", "another platform", "a problem", "its base"])
+def test_everything_but_the_frozen_images_own_flaws_counts_as_before(found, tmp_path):
+    # A guard: it passed before the change too.
+    assert tf.vet(report([row(), found]))["findings"] is True
+    assert tf.finish(report([row(), found]), tmp_path)["findings"] is True
+
+
+def test_a_frozen_image_no_run_scanned_still_fails_the_run(monkeypatch, tmp_path):
+    # A guard: it passed before the change too.
+    code, fake = run_joined_issue(monkeypatch, tmp_path, report([arm_row(not_scanned="frozen")]))
+    assert code == 1 and NOT_SCANNED_ARM in "\n".join(str(c) for c in fake.calls)
+
+
+def test_the_arm64_check_runs_on_an_arm64_runner_and_the_issue_joins_it():
+    import yaml
+    wf = yaml.safe_load((REPO / ".github/workflows/tool-freshness.yml").read_text())
+    arm, issue_job = wf["jobs"]["check-arm64"], wf["jobs"]["issue"]
+    assert arm["runs-on"] == "ubuntu-24.04-arm" and arm["permissions"] == {"contents": "read"}
+    steps = {s.get("name", ""): s for s in arm["steps"]}
+    scan = next(s for n, s in steps.items() if n.startswith("Build each folder that names linux/arm64"))
+    assert "python scripts/tool_freshness.py scan --platform linux/arm64 --grype ./grype --out freshness-arm64" in scan["run"]
+    assert "GITHUB_TOKEN" not in str(arm)
+    assert sum(s.get("timeout-minutes", 0) for s in arm["steps"]) < arm["timeout-minutes"]
+    assert all("timeout-minutes" in s for s in arm["steps"] if "run" in s)
+    upload = next(s for s in arm["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
+    assert upload["with"]["name"] == "freshness-arm64" and upload["with"]["if-no-files-found"] == "error"
+    # The issue job waits for both, runs whatever they ended in, and joins the arm64 report by name.
+    assert issue_job["needs"] == ["check", "check-arm64"] and issue_job["if"] == "always()"
+    final = issue_job["steps"][-1]
+    assert final["env"]["CHECK_ARM64_RESULT"] == "${{ needs.check-arm64.result }}"
+    assert final["run"].endswith("--report freshness/report.json --arm64-report freshness-arm64/report.json")

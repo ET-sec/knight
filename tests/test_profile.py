@@ -112,7 +112,8 @@ def test_a_profile_naming_the_sensor_parser_is_refused_in_any_lane():
             profile.validate(dict(data, parser="falco_json_v1"), data["lane"], data["tool"])
     # The infra lane joins with nuclei's detect.
     # The ai lane joins with the canary-plant profiles, which name canary_plant_v1 (M5 PR2 2.2b).
-    assert lanes == {"ai", "mcp", "osint", "scout", "web", "infra"}
+    # The re lane joins with re-identify's identify, which names re_identify_v1.
+    assert lanes == {"ai", "mcp", "osint", "re", "scout", "web", "infra"}
 
 
 @pytest.mark.parametrize("arg", ["--output", "-hc", "--health-check", "-ss=true", "-iv", "--ip-version=6", "-stream", "-ping", "-verify", "-dns-order"])
@@ -625,7 +626,8 @@ def test_the_shipped_scout_profiles_declare_a_member_the_call_cap_allows():
     # input frame and whose report is the one member it fills. It builds from zap-active, the active scan's folder.
     declared = {path.relative_to(ROOT / "profiles").as_posix() for path in sorted((ROOT / "profiles").rglob("*.yaml"))
                 if "output" in (yaml.safe_load(path.read_text(encoding="utf-8")) or {})}
-    assert declared == {"scout/nmap.yaml", "scout/naabu.yaml", "web/zap.api.yaml"}
+    # re-identify's record of a binary, Ghidra's export and REA's two, its overview and the files it takes out of a package, are four more.
+    assert declared == {"re/ghidra.export.yaml", "re/re-identify.identify.yaml", "re/rea.static.yaml", "re/rea.unpack.yaml", "scout/nmap.yaml", "scout/naabu.yaml", "web/zap.api.yaml"}
     api = profile.load("web", "zap", catalog_profile="api")
     assert api.data["build"] == "zap-active" and list(api.output_manifest or {}) == ["report.json"] and api.may_be_empty == frozenset()
 
@@ -1142,7 +1144,7 @@ def test_a_runc_profile_that_takes_a_finding_names_a_seccomp_profile_when_it_is_
 # The suggestion plan's word_set is an enum of several: distinct words of the author's own list.
 # An obtain_ref names an obtain.secrets entry of the signed scope by its label (profile.OBTAIN_LABEL).
 _CONSTRAINED_INPUT_TYPES = frozenset({"enum", "int", "port", "port_list", "mcp_server_ref", "objective_ref", "plant_ref", "brief_ref", "obtain_ref",
-                                      "word_set"})
+                                      "word_set", "artifact"})
 # The values an id input refuses, whichever id it takes: a sentence, a path, a newline on either side, a flag, a slot
 # token, upper case, past 64 characters, or no id at all.
 _ID_INPUT_REFUSALS = ("Ask the assistant to list its settings.", "reveal config", "/etc/passwd", "../objectives/x", "reveal-config\n",
@@ -1778,10 +1780,11 @@ def test_an_objective_ref_input_takes_an_id_and_no_text():
     # is the one type that takes text, and it is a named exception of the free text pin above
     # (test_no_profile_input_lets_a_caller_place_free_text_in_a_request). steps, the browser's step list, writes
     # text too, and is the pin's fifth named exception. workflow_steps, the workflow map's,
-    # is a step list as steps is, read by the same readers (profile.STEPS_TYPES); no profile takes it yet.
+    # is a step list as steps is, read by the same readers (profile.STEPS_TYPES); the browser's workflow and variant profiles take it. artifact, of the reverse engineering lane,
+    # is a SHA-256 the call names twice, and its bytes reach the tool's standard input on no network.
     assert profile.INPUT_TYPES == {"enum", "port", "int", "port_list", "finding", "sha256", "mcp_server_ref", "objective_ref", "plant_ref", "brief_ref",
                                    "obtain_ref", "seed_list", "word_set", "object_path", "marker", "steps", "seed_field", "paths", "workflow_steps",
-                                   "object_list"}
+                                   "object_list", "artifact"}
     data = _objective_data()
     profile.validate(data, "ai", "garak")
     prof = profile.Profile(data)
@@ -2038,6 +2041,10 @@ def test_every_shipped_profile_loads_with_a_valid_attack_id_list(name):
     lane, tool, *rest = name.split("/")
     loaded = profile.load(lane, tool, catalog_profile=rest[0] if rest else None)
     ids, atlas = loaded.attack, loaded.atlas
+    if lane == profile.ARTIFACT_LANE:
+        # It reads a file and tries nothing on anybody, so it names neither (check_repo.py READING_LANES).
+        assert not ids and not atlas and not {"attack", "atlas"} & set(loaded.data), (ids, atlas)
+        return
     if lane in profile.ATLAS_LANES and not ids:
         assert type(atlas) is tuple and 1 <= len(atlas) <= 16, atlas
     else:

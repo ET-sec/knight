@@ -1,0 +1,14 @@
+# The tester's notes for a report of one binary of the lab (tests/test_report_m7_lab.py). The tester is fictional, and the
+# prose says what the binary is in the tester's own words: no run of its bytes stands here.
+tester:
+  name: Avery Example
+  organization: Example Testing Ltd
+  qualifications: Ten years of reading programs for flaws
+  independence: Independent of the people who run the tested systems
+summary: >
+  One program of the lab was described by three tools in a sealed machine with no network. Nothing was run and no flaw is
+  claimed.
+findings: {}
+not_tested:
+  - area: The program while it runs
+    reason: No call of this engagement starts it.

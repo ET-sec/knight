@@ -17,12 +17,18 @@
 #                    Knight checks.
 #                  pypi_hash: the Python Package Index (PyPI) files are pinned by the hashes in the tool lock; PyPI
 #                    signs nothing Knight checks.
+#                  npm_lock: every package of the tool's tree is pinned by the SHA-512 in its folder's
+#                    package-lock.json, and installed by one npm step of one exact form, the one step of a tool with no
+#                    signer that uses the network. The folder's package-dates.json gives each package's version and
+#                    the day it came out, and the newest is held to cooldown_days; a person reads the days from the registry, and npm
+#                    checks none. rea is the one tool of this kind, by the maintainer's order of 2026-12-27 to turn on
+#                    every tool.
 #                  sigstore: identity is the certificate identity, a space, and the issuer. Knight has no Sigstore
 #                    verifier yet, so such a row is treated as unsigned and needs a second source.
 #                  none: the upstream signs nothing.
 #   hosts          https://<host name>, one per host; empty means no fetch for the tool is allowed yet.
 #   second_source  where a version is checked a second time; required for registry_digest, pypi_hash,
-#                    sigstore and none.
+#                    npm_lock, sigstore and none.
 #   cooldown_days  days a release waits before Knight fetches it: supply.fetch refuses a lock whose released
 #                    date is fewer days ago, and so do the install of a tool exempt by name, which fetches
 #                    nothing, and scripts/check_repo.py (supply.cooldown). 2 for an upstream that signs, 7 for
@@ -131,6 +137,81 @@ rows:
       - https://files.pythonhosted.org
     second_source:
       - the matching release tag in the upstream repository, github.com/microsoft/PyRIT
+    cooldown_days: 7
+  # Checked 2026-12-05 and again 2026-12-06 and 2026-12-22: PyPI publishes no attestation for LIEF 1.0.0 (its
+  # provenance address answers 404 for the cp312-abi3 manylinux x86_64 and aarch64 wheels this row's lock pins, and for the source file),
+  # GitHub holds no artifact attestation for those wheels, and LIEF's 1.0.0 release carries no signature or checksum
+  # file. LIEF signs its source alone: the tag 1.0.0 is OpenPGP signed by the key with fingerprint
+  # 15E3463748FE6F81D8EEB0CE1CD1ECEDEF86C95E, which covers no wheel. So this row pins no identity, and knight
+  # tools install takes it by its fingerprint alone, by the maintainer's order of 2026-12-27: supply.ORDERED holds it. The hashes in containers/re-identify/requirements.txt, which pip checks for LIEF, are
+  # what Knight checks; every one comes from PyPI. LIEF is the only package the image installs, since it declares no
+  # dependency and capa is not in the image: the flare-capa wheel ships no rules (containers/re-identify/README.md).
+  - tool: re-identify
+    kind: pypi_hash
+    identity: ""
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://pypi.org
+      - https://files.pythonhosted.org
+    second_source:
+      - the matching release tag in the upstream repository, github.com/lief-project/LIEF, OpenPGP signed by the key with fingerprint 15E3463748FE6F81D8EEB0CE1CD1ECEDEF86C95E (not checked by Knight yet)
+    cooldown_days: 7
+  # Checked 2026-12-22 on the release page: Ghidra's 12.2 release carries
+  # one zip and no signature file, and GitHub holds no artifact attestation for it. The arm64 build of the image also
+  # needs Gradle, and Gradle's 9.9.4 release does carry an OpenPGP signature, gradle-9.9.4-bin.zip.asc, made by the key
+  # with fingerprint EA96F38569C044AAEF7FCF732887F479B0B9771A (https://gradle.org/keys/, read 2026-12-22): the unpack
+  # stage checks it with gpgv against that key, containers/ghidra/gradle-signing-key.asc, before anything opens the zip. It passes
+  # as supply.verify_openpgp does, so a bad, expired or revoked signature or key stops the build. A row holds one signer
+  # for the whole tool and Ghidra has none. So this row pins no identity, and supply.ORDERED
+  # holds ghidra by its fingerprint, by the maintainer's order of 2026-12-27.
+  # The build also takes guava 33.7.2 from Maven Central in place of the 32.1.3 inside Ghidra's zip, which has a published hole. Maven
+  # Central carries an OpenPGP signature beside it that nothing here checks, so its SHA-256 alone holds it. It came out on 2026-09-29.
+  # containers/ghidra/tool.lock pins both zips and the signature by SHA-256 and size, and guava too, the Dockerfile fetches each by an ADD
+  # --checksum line the build checks, and nothing else is fetched at build or at run time. Ghidra 12.2 was published
+  # 2026-10-22, past its 7 day cooldown on 2026-10-29, and Gradle 9.9.4 on 2026-12-10, past its 7 day cooldown on
+  # 2026-12-17; they were pinned on 2026-12-22 and 2026-12-27. services.gradle.org sends the Gradle zip on to github.com and its
+  # signature to downloads.gradle.org, and GitHub sends release files on to a host of its own; those redirects are the
+  # Docker build's, and the hash on each ADD line holds the bytes wherever they come from.
+  - tool: ghidra
+    kind: none
+    identity: ""
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://github.com
+      - https://services.gradle.org
+      - https://repo1.maven.org
+    second_source:
+      - the SHA-256 in the release notes of Ghidra 12.2, github.com/NationalSecurityAgency/ghidra
+      - the .sha256 file Gradle publishes beside its zip, services.gradle.org, and its .asc signature, which the image's build checks against the key with fingerprint EA96F38569C044AAEF7FCF732887F479B0B9771A, https://gradle.org/keys/
+      - the .sha256 file Maven Central publishes beside guava 33.7.2, repo1.maven.org, and its .asc signature, by the key with fingerprint BDB5FA4FE719D787FB3D3197F6D4A1D411E9D1AE (not checked by Knight)
+    cooldown_days: 7
+  # Checked 2026-12-27: npm attests rea-agents 7.2.0 with Sigstore: its signed statement names REA's repository, the commit
+  # below and the SHA-512 npm gives for the package. Knight has no verifier for Sigstore, so the signature on that statement
+  # was not checked and this row pins no identity. supply.ORDERED holds rea by its fingerprint, by the maintainer's order of
+  # 2026-12-27. containers/rea/package-lock.json pins every package by its address on the npm registry and its SHA-512, and one
+  # npm step of one exact form installs what it names and runs no package's script. containers/rea/tool.lock pins REA's own
+  # package by the same SHA-512, and Ghidra's zip, Gradle's zip, Gradle's signature and guava by SHA-256 and size as
+  # containers/ghidra/tool.lock does; the Dockerfile fetches those four by an ADD --checksum line each, and Gradle's signature
+  # is checked as in ghidra's image. REA 7.2.0 was published 2026-12-17, past its 7 day cooldown on 2026-12-24, and no other
+  # package of the tree is newer (containers/rea/package-dates.json). GitHub's and Gradle's redirects are ghidra's row's.
+  - tool: rea
+    kind: npm_lock
+    identity: ""
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://registry.npmjs.org
+      - https://github.com
+      - https://services.gradle.org
+      - https://repo1.maven.org
+    second_source:
+      - npm's own record of rea-agents 7.2.0, registry.npmjs.org, with its SHA-512, and the signed statement npm publishes beside it (its signature is not checked by Knight)
+      - REA's own list of its packages at the commit that statement names, github.com/morluto/rea b945c9c83362fc49e12082378d09f77b2a386544
+      - the SHA-256 in the release notes of Ghidra 12.2, github.com/NationalSecurityAgency/ghidra
+      - the .sha256 file Gradle publishes beside its zip, services.gradle.org, and its .asc signature, which the image's build checks against the key with fingerprint EA96F38569C044AAEF7FCF732887F479B0B9771A, https://gradle.org/keys/
+      - the .sha256 file Maven Central publishes beside guava 33.7.2, repo1.maven.org, and its .asc signature, by the key with fingerprint BDB5FA4FE719D787FB3D3197F6D4A1D411E9D1AE (not checked by Knight)
     cooldown_days: 7
   # Checked 2026-12-05: no upstream of invoke-atomic publishes a signature
   # Knight can check. The PowerShell 7.7.0 release carries hashes.sha256 and no .asc or .sig file; Invoke-AtomicRedTeam

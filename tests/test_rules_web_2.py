@@ -86,10 +86,14 @@ def test_web_1s_candidates_stand_as_web_1_plans_them():
 
 
 def test_no_frozen_sets_job_rule_sees_the_access_control_node(monkeypatch):
-    # Every set but web-2 and web-3, which shares its ranking, names none, so each ranks with common._rank, which
-    # hands its job rule the nodes compute gives it; web-1 is asked here, the others' job rules read the same nodes. No
-    # access_control node among them.
-    assert [id for id, s in rules.RULE_SETS.items() if s.rank is not None] == ["web-2", "web-3"]
+    # Every web, ai, mcp and verify set but web-2 and web-3, which shares its ranking, names none, so each ranks with
+    # common._rank, which hands its job rule the nodes compute gives it; web-1 is asked here, the others' job rules read
+    # the same nodes. No access_control node among them. Each re set ranks the scope's artifacts with a ranking of its
+    # own rule module (re_1._rank, which the later re sets call whole), which never calls common._rank.
+    own = {id: s.rank for id, s in rules.RULE_SETS.items() if s.rank is not None}
+    assert sorted(id for id in own if not id.startswith("re-")) == ["web-2", "web-3"]
+    assert {id for id in rules.RULE_SETS if id.startswith("re-")} == {id for id in own if id.startswith("re-")}
+    assert all(own[id].__module__.startswith("knight.rules.re_") for id in own if id.startswith("re-"))
     seen = []
     real = common._rank
     monkeypatch.setattr(common, "_rank", lambda sc, done, w, nodes, *a, **k: seen.append([n.get("kind") for n in nodes]) or real(sc, done, w, nodes, *a, **k))

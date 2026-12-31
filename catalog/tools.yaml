@@ -340,21 +340,36 @@ catalog:
     rea:
       lanes: [re]
       class: analyze
-      status: proposed
+      status: current
       origin: third_party
+      wrapper: rea/
       license: MIT
       upstream: https://github.com/morluto/rea
       last_reviewed: 2026-10-13
-      notes: single maintainer, organization unverified; proposed until it has a profile, a policy test and a lab fixture; Track C uses Ghidra headless
+      profiles: {static: analyze, unpack: analyze}
+      notes: single maintainer, organization unverified; Knight's own driver asks it the questions that only read, about one file, and two that take a package's files out into a folder of the call's own; current by the maintainer's decision of 2026-12-31 with the limits its profile holds, before they were measured on knight-re
     ghidra:
       lanes: [re]
       class: analyze
-      status: proposed
+      status: current
       origin: third_party
+      wrapper: ghidra/
       license: Apache-2.0
       upstream: https://github.com/NationalSecurityAgency/ghidra
-      last_reviewed: 2026-10-13
-      notes: Track C runs it headless; proposed until it has a profile, a policy test and a lab fixture
+      last_reviewed: 2026-12-22
+      profiles: {export: analyze}
+      notes: Track C runs it headless and takes one export of a binary; current by the maintainer's decision of 2026-12-31 with the limits its profile holds, before they were measured on knight-re
+    re-identify:
+      lanes: [re]
+      class: analyze
+      status: current
+      origin: third_party
+      wrapper: re-identify/
+      license: Apache-2.0
+      upstream: https://github.com/lief-project/LIEF
+      last_reviewed: 2026-12-05
+      profiles: {identify: analyze}
+      notes: reads a binary's format, architecture and hardening flags with LIEF, and capa rule ids on x86 and x86-64 only (capa waits for its rules); current by the maintainer's decision of 2026-12-31 with the limits its profile holds, before they were measured on knight-re
     tshark:
       lanes: [capture]
       class: capture

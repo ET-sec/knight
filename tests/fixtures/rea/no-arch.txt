@@ -1,0 +1,3 @@
+{"action":"binary_overview","format":"other","arch":"unknown","backend":"other","procedures":0,"strings":5,"segments":null,"coverage":"unknown","asked":[],"next":null,"artifact_sha256":"901451511a031e73b5fa5b0dec052adc0e57a12e759ee2bfae0445b6985d0004","answer_sha256":"96238c1b37aeedc6dd9579af1bf977af3a345e6d4266bfb65a4a88152c29af74","answer_bytes":333}
+{"result":{"path":"/tmp/artifact","sha256":"901451511a031e73b5fa5b0dec052adc0e57a12e759ee2bfae0445b6985d0004","kind":"archive","format":"uimage","architecture":null}}
+{"normalized_result":{"document":"artifact","procedure_count":0,"string_count":5,"inventory_coverage":{"scope":"provider_inventory","discovery_coverage":"unknown"}}}

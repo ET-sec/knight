@@ -132,7 +132,7 @@ knight-net's VM mounts no host folder, so the run loop refuses a proxied
 call there before anything is built or claimed (run.PROXY_KNIGHT_NET).
 
 A call runs under the in-image wrapper (sandbox/wrapper/, at WRAPPER in nmap's,
-naabu's and zap-active's images) when `wrapped` says so: its profile declares `output` and its
+naabu's, re-identify's, ghidra's, rea's and zap-active's images) when `wrapped` says so: its profile declares `output` and its
 spec is not a resolve lookup, so nmap's lab name lookup runs the tool itself.
 Such a container starts with stdin open and the wrapper as its entrypoint, and
 nothing follows the image: `control_feed` writes the control header, which
@@ -203,7 +203,7 @@ from typing import IO, Any, Protocol
 
 from knight import broker as brokers
 from knight import commit as commits
-from knight import anchor, daemons, frames, guard, images, lab, layout, observe, parse, paths, profile, relaycall, wire
+from knight import anchor, confine, daemons, frames, guard, images, lab, layout, observe, parse, paths, profile, relaycall, wire
 from knight import egress as proxies
 
 MAX_OUTPUT = 64 * 1024 * 1024
@@ -1477,7 +1477,8 @@ def second_source_unavailable(on_knight_re: bool, isolation: str, default_runtim
     clean count there would be vacuous. It cannot watch a tool under a default runtime that is not runc either: a runc
     call names no runtime, so it and the holder run under the daemon's default, and only runc is a runtime the holder is
     shown to watch (keyed on the runtime that actually runs the tool, not the declared class). It cannot
-    exist on knight-re, whose daemon builds and loads no image (decision 0020), so no holder image is ever there. A
+    exist on knight-re, whose daemon builds no image and loads only the images a reverse engineering profile names
+    (decision 0020; M7 2.1), so no holder image is ever there. A
     holder-path call whose verdict could therefore only be unknown is refused before its tool runs, never run for a
     result that can only be unknown, as a doomed before-read is (holder_before_fault). The
     runtime strings are compared, never printed, so a daemon's own word never reaches a reason (sanitized tier). A
@@ -1485,16 +1486,43 @@ def second_source_unavailable(on_knight_re: bool, isolation: str, default_runtim
     says to run the call again, so a runsc default cannot slip past on one failed read; it is named behind gVisor and
     knight-re, the reasons no retry can fix, so the "run again" hint is given only where a retry could succeed (an unread
     read must still be named ahead of the plain non-runc reason, since RUNTIME_UNREAD is itself not "runc"). No shipped
-    profile or catalog entry runs under runsc, under a non-runc default runtime, or on knight-re today."""
+    profile or catalog entry runs under runsc, under a non-runc default runtime, or on knight-re today.
+
+    One case is ruled apart (`one_record`): a gvisor call on knight-re, by its class and its daemon together, whose
+    verdict rests on the one record confine.MEMORY_RECORD names. While it names none, that call is refused here too."""
+    if one_record(on_knight_re, isolation):
+        return None if confine.MEMORY_RECORD in confine.MEMORY_RECORDS else MEMORY_UNRULED
     if isolation == "gvisor":
         return "the tool runs under gVisor, whose sandbox a memory kill can end without the call's cgroup counting it, so the call's memory verdict cannot be told"
     if on_knight_re:
-        return "the call runs on knight-re, which builds and loads no image, so the holder that reads the call's cgroup cannot exist there"
+        return ("the call runs on knight-re, which builds no image and loads only the images a reverse engineering profile names, "
+                "so the holder that reads the call's cgroup cannot exist there")
     if default_runtime == RUNTIME_UNREAD:
         return "the daemon's default runtime could not be read, so whether the holder watches the tool cannot be told; run the call again"
     if default_runtime != "runc":
         return "the daemon's default runtime is not runc, so the tool and the holder run under a runtime the holder is not shown to watch, where a memory kill can go uncounted in the call's cgroup; the call's memory verdict cannot be told"
     return None
+
+
+# Why a call under gVisor on knight-re is refused while confine.MEMORY_RECORD names no record.
+MEMORY_UNRULED = ("no record of a memory kill is trusted for a call under gVisor on knight-re yet (confine.MEMORY_RECORD), "
+                  "so the call's memory verdict could only be unknown")
+
+
+def one_record(on_knight_re: bool, isolation: str) -> bool:
+    """Whether a call's memory verdict rests on one record with no holder: a gvisor call on knight-re's daemon alone."""
+    return on_knight_re and isolation == "gvisor"
+
+
+def holder_needed(on_knight_re: bool, isolation: str, default_runtime: Callable[[], str]) -> bool:
+    """Whether a call that carries an id runs beside a holder, asked before its commit. RunError when its memory verdict
+    could only be unknown (second_source_unavailable), so its tool is not run. The daemon is asked for its default
+    runtime only when a holder would run under it."""
+    alone = one_record(on_knight_re, isolation)
+    blocked = second_source_unavailable(on_knight_re, isolation, "" if alone else default_runtime())
+    if blocked is not None:
+        raise RunError(f"{blocked}; its tool was not run")
+    return not alone
 
 
 def holder_before_fault(before: HolderAnswer) -> str | None:
@@ -2465,7 +2493,8 @@ class Docker:
                 # commit: check_isolation refuses it by class above, and this is the backstop should the class rule ever
                 # let one through. Its own reason comes before the holder's runsc refusal, since it never runs at all.
                 raise RunError(UNGUARDED_GVISOR)
-            if not why and isolation.call_id is not None and isolation.attempt is not None:
+            if (not why and isolation.call_id is not None and isolation.attempt is not None
+                    and holder_needed(self.daemon.on_knight_re, isolation.isolation, self._default_runtime)):
                 # OOM-FC: the holder and the runtime refusal come before the commit, so a call whose memory verdict could
                 # only be unknown spends nothing. Since such a call ends unknown and never done
                 # (run.memory_verdict), a runtime the holder is not shown to watch (gVisor/runsc, or a default runtime
@@ -2475,9 +2504,6 @@ class Docker:
                 # its full traffic against the target for a result that can only be unknown): the call fails closed with
                 # the reason, before the commit writes any claim or spends any approval (findings 2 and 3). The holder
                 # depends only on the guard, already up, and the daemon, not on the commit, so nothing orders it after it.
-                blocked = second_source_unavailable(self.daemon.on_knight_re, isolation.isolation, self._default_runtime())
-                if blocked is not None:
-                    raise RunError(f"{blocked}; its tool was not run")
                 parent = holder_parent(name, systemd=self._driver() == "systemd")
                 holder_name = f"{name}-holder"
                 try:

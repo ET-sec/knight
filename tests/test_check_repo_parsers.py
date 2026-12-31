@@ -330,3 +330,18 @@ def test_check_parsers_runs_the_disguised_check(monkeypatch):
     monkeypatch.setattr(mod, "check_disguised_parsers", lambda errors, names, tools: seen.append((names, sorted(tools))))
     assert check(mod) == []
     assert seen and seen[0][0] == ("stealth_crawl_v1",) and "stealth" in seen[0][1]
+
+
+# M7 2.5's arm: the run loop files a binary's record for a call on an artifact alone, and lane re holds every such call.
+# Failed before the arm: any lane's profile could name any routed parser.
+def test_a_binarys_parser_belongs_to_lane_re_and_a_targets_parser_does_not(tree):
+    profiles = {
+        "profiles/re/ok.yaml": "tool: ok\nparser: re_identify_v1\n",
+        "profiles/re/scan.yaml": "tool: scan\nparser: nmap_xml_v1\n",
+        "profiles/web/identify.yaml": "tool: identify\nparser: re_identify_v1\n",
+        "profiles/scout/nmap.yaml": "tool: nmap\nparser: nmap_xml_v1\n",
+    }
+    assert check(tree(CORPUS | profiles)) == [
+        "profiles/re/scan.yaml: parser 'nmap_xml_v1' has the record field assets, which src/knight/run.py files for a call on a target alone (ARTIFACT_FIELDS)",
+        "profiles/web/identify.yaml: parser 're_identify_v1' has the record field re_identities, which src/knight/run.py files for a call on an artifact alone (ARTIFACT_FIELDS)",
+    ]

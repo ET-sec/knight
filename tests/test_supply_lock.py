@@ -40,7 +40,7 @@ REPO = Path(__file__).resolve().parents[1]
 LOCKED = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "crawler": "scrapling", "garak": "garak",
           "agent-scan": "mcp-scan", "pyrit": "pyrit", "nuclei": "nuclei", "invoke-atomic": "invoke-atomic", "browser": "playwright",
           "smugglex": "smugglex", "wcvs": "web-cache-vulnerability-scanner",
-          "proxy": "proxy", "stealth": "stealth"}
+          "proxy": "proxy", "stealth": "stealth", "re-identify": "re-identify", "ghidra": "ghidra", "rea": "rea"}
 
 
 def copy_repo(root: Path) -> Path:
@@ -2496,7 +2496,7 @@ def test_the_consent_screen_lists_garak_so_the_lab_job_installs_it():
     # installs exempt by name, and the Web Cache Vulnerability Scanner too, which builds from source as
     # naabu does.
     assert [t["tool"] for t in supply.screen(REPO).tools] == ["nmap", "naabu", "zap", "playwright", "stealth", "scrapling", "garak", "pyrit",
-                                                                  "mcp-scan", "nuclei", "smugglex", "web-cache-vulnerability-scanner",
+                                                                  "mcp-scan", "nuclei", "rea", "ghidra", "re-identify", "smugglex", "web-cache-vulnerability-scanner",
                                                                   "invoke-atomic", "proxy"]
 
 
@@ -2510,13 +2510,18 @@ def test_the_live_install_test_holds_the_screens_tools_exempt_by_name_and_verifi
     [value] = [node.value for node in ast.parse(source).body if isinstance(node, ast.Assign)
                and ast.unparse(node.targets[0]) == "(VERIFIED, EXEMPT)"]
     verified, exempt = ast.literal_eval(value)
+    # A screen tool the install refuses in words, whose row pins no identity off the exempt list, is in `REFUSED`,
+    # so the live test holds it to its refusal and never to an install.
+    [value] = [node.value for node in ast.parse(source).body if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "REFUSED"]
+    refused = ast.literal_eval(value)
     screened = [t["tool"] for t in supply.screen(REPO).tools]
     # A screen tool the install refuses is in `REFUSED`, so the live test holds it to its refusal.
     [value] = [node.value for node in ast.parse(source).body if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "REFUSED"]
     refused = ast.literal_eval(value)
     assert set(refused) == set(supply.screen(REPO).refused), refused
-    assert set(exempt) == {tool for tool in screened if tool in supply.NO_IDENTITY_EXEMPT} - set(refused), exempt
-    assert set(verified) == {tool for tool in screened if tool not in supply.NO_IDENTITY_EXEMPT} - set(refused), verified
+    unsigned = supply.NO_IDENTITY_EXEMPT | set(supply.ORDERED)
+    assert set(exempt) == {tool for tool in screened if tool in unsigned} - set(refused), exempt
+    assert set(verified) == {tool for tool in screened if tool not in unsigned} - set(refused), verified
     assert len(exempt) + len(verified) + len(refused) == len(set(exempt) | set(verified) | set(refused)) == len(screened)
 
 
@@ -3095,10 +3100,11 @@ def _check_released(repo: Path, monkeypatch, released: datetime.date, today: dat
 
 
 def test_check_tool_locks_reports_an_exempt_lock_released_inside_its_cooldown(repo, monkeypatch):
-    today = datetime.date(2026, 12, 7)
+    today = datetime.date(2026, 12, 24)  # the first day on which no other lock of the checkout is inside its own cooldown: REA's ends then
     rows = {row.tool: row for row in supply.trust_rows(repo)}
     # Eight: seven with smugglex, and playwright is the eighth. Nine with
-    # proxy, the recording relay's build. Ten: stealth, the disguised crawl's image.
+    # proxy, the recording relay's build. Ten: stealth, the disguised crawl's image. re-identify, ghidra and rea are held by
+    # supply.ORDERED.
     assert len(EXEMPT_FOLDERS) == len(supply.NO_IDENTITY_EXEMPT) == 10
     want = []
     for name in EXEMPT_FOLDERS:
@@ -3109,7 +3115,7 @@ def test_check_tool_locks_reports_an_exempt_lock_released_inside_its_cooldown(re
 
 
 def test_check_tool_locks_takes_an_exempt_lock_on_the_day_its_cooldown_ends(repo, monkeypatch):
-    today = datetime.date(2026, 12, 7)
+    today = datetime.date(2026, 12, 24)  # the day REA's own ends, as above
     assert {row.cooldown_days for row in supply.trust_rows(repo) if row.tool in supply.NO_IDENTITY_EXEMPT} == {7}
     assert _check_released(repo, monkeypatch, today - datetime.timedelta(days=7), today) == []
 
@@ -3927,3 +3933,315 @@ def test_check_tool_locks_reports_a_gosumdb_lock_released_inside_its_cooldown(re
         want.append(f"{layout.place(name)}/{supply.LOCK}: {tool} {lock(repo, name)['version']} came out on {today}, under the {days}-day "
                     f"cooldown its trust row sets; it can be fetched from {today + datetime.timedelta(days=days)}")
     assert errors == want
+
+
+# The npm_lock kind. containers/rea is the one folder of this kind, and tests/test_rea_folder.py holds it; each test here plants one:
+# a tool with a scoped package, an alias and an optional package that asks to run an install script, which the build leaves
+# out, beside one file a checked ADD fetches. Every package and address is made up.
+NPM_CI_LINE = "RUN npm ci --ignore-scripts --omit=dev --omit=optional --no-audit --no-fund"
+NPM_COPY_LINE = "COPY package.json package-lock.json ./"
+NPM_REGISTRY = "https://registry.npmjs.org"
+NPM_DOCKERFILE = "\n".join([
+    f"FROM docker.io/library/node:24-slim@sha256:{'a' * 64} AS tree", "WORKDIR /opt/tool", NPM_COPY_LINE, NPM_CI_LINE,
+    f"FROM docker.io/library/debian:13-slim@sha256:{'b' * 64}",
+    f"ADD --checksum=sha256:{'c' * 64} https://downloads.example.com/data-1.zip /opt/data-1.zip",
+    "COPY --from=tree /opt/tool /opt/tool", "RUN --network=none chmod -R a-w /opt/tool", 'ENTRYPOINT ["/opt/tool/run"]', ""])
+
+
+def npm_integrity(letter: str) -> str:
+    return "sha512-" + letter * 86 + "=="
+
+
+def npm_package(whose: str, version: str, letter: str, **more) -> dict:
+    return {"version": version, "resolved": f"{NPM_REGISTRY}/{whose}/-/{whose.rsplit('/', 1)[-1]}-{version}.tgz", "integrity": npm_integrity(letter), **more}
+
+
+class NpmFolder:
+    """A build folder of an npm tool, its lock and its trust row, each changed by a test before it is asked about."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.path = layout.folder("labtool", tmp_path)
+        self.path.mkdir(parents=True)
+        self.dockerfile = NPM_DOCKERFILE
+        self.package = {"name": "labtool", "private": True, "dependencies": {"lab-tool": "7.2.0"}}
+        self.tree = {"name": "labtool", "lockfileVersion": 3, "requires": True, "packages": {
+            "": {"name": "labtool", "dependencies": {"lab-tool": "7.2.0"}},
+            "node_modules/lab-tool": npm_package("lab-tool", "7.2.0", "A", bin={"lab-tool": "cli.js"}, dependencies={"@scope/part": "^1.0.0", "old-part": "npm:part@^0.9.0"}),
+            "node_modules/lab-tool/node_modules/@scope/part": npm_package("@scope/part", "1.0.3", "B"),
+            "node_modules/old-part": npm_package("part", "0.9.0", "C", name="part"),
+            "node_modules/hook": npm_package("hook", "2.0.0", "D", optional=True, hasInstallScript=True)}}
+        self.entry = {"format": "knight-tool-lock/1", "tool": "labtool", "version": "7.2.0", "tier": "repo", "folder": "labtool", "released": "2026-12-17",
+                      "signature": "", "signer": {"kind": "npm_lock", "identity": ""}, "artifacts": [
+                          {"name": "lab-tool", "url": f"{NPM_REGISTRY}/lab-tool/-/lab-tool-7.2.0.tgz", "integrity": npm_integrity("A")},
+                          {"name": "data-1.zip", "url": "https://downloads.example.com/data-1.zip", "sha256": "c" * 64, "size": 12}]}
+        self.hosts = ("registry.npmjs.org", "downloads.example.com")
+        self.raw_tree: str | None = None
+        # Each package's version and the day it came out, by its place in the lock: the tool's own day is the lock's.
+        self.dates: dict[str, object] | None = {place: {"version": one["version"], "day": "2026-12-17" if place == "node_modules/lab-tool" else "2026-11-30"}
+                                                for place, one in self.tree["packages"].items() if place}
+
+    def row(self) -> supply.TrustRow:
+        return supply.TrustRow("labtool", "npm_lock", "", "", "", b"", self.hosts, ("the registry's own record",), 7)
+
+    def problems(self) -> list[str]:
+        (self.path / "Dockerfile").write_text(self.dockerfile)
+        (self.path / "package.json").write_text(json.dumps(self.package))
+        (self.path / "package-lock.json").write_text(self.raw_tree or json.dumps(self.tree))
+        if self.dates is not None:
+            (self.path / "package-dates.json").write_text(json.dumps(self.dates))
+        return supply.pin_problems(self.path, self.entry, self.row())
+
+    def part(self) -> dict:
+        return self.tree["packages"]["node_modules/lab-tool/node_modules/@scope/part"]
+
+
+@pytest.fixture
+def npm_folder(tmp_path):
+    return NpmFolder(tmp_path)
+
+
+def test_an_npm_tools_folder_held_by_its_lock_has_no_problem_and_its_lock_reads(npm_folder):
+    assert npm_folder.problems() == []
+    data = supply.canonical_lock_bytes(npm_folder.entry)
+    assert supply.parse_lock(data, "containers/labtool/tool.lock") == npm_folder.entry
+
+
+def _drop(entry, key):
+    del entry[key]
+
+
+# Another stage of the build, before the one npm runs in.
+MINE = f"FROM docker.io/library/debian:13-slim@sha256:{'b' * 64} AS mine\n"
+# Each fault put alone in the clean folder, and words of the one refusal it must bring.
+NPM_FAULTS = {
+    "a package with no integrity": (lambda f: _drop(f.part(), "integrity"), "@scope/part: integrity is not exactly one SHA-512"),
+    "a SHA-1 integrity": (lambda f: f.part().update(integrity="sha1-" + "A" * 27 + "="), "integrity is not exactly one SHA-512"),
+    "two hashes": (lambda f: f.part().update(integrity=f"{npm_integrity('B')} {npm_integrity('E')}"), "integrity is not exactly one SHA-512"),
+    "a foreign host": (lambda f: f.part().update(resolved="https://npm.example.com/@scope/part/-/part-1.0.3.tgz"), "is not the address of a package on"),
+    "a plain http address": (lambda f: f.part().update(resolved=f.part()["resolved"].replace("https:", "http:")), "is not the address of a package on"),
+    "a git address": (lambda f: f.part().update(resolved="git+ssh://git@example.com/part.git#" + "a" * 40), "is not the address of a package on"),
+    "a local file": (lambda f: f.part().update(resolved="file:../part"), "is not the address of a package on"),
+    "no address": (lambda f: _drop(f.part(), "resolved"), "is not the address of a package on"),
+    "another package's address": (lambda f: f.part().update(resolved=f"{NPM_REGISTRY}/@scope/other/-/other-1.0.3.tgz"), "is not the address of @scope/part 1.0.3"),
+    "another version's address": (lambda f: f.part().update(version="1.0.4"), "is not the address of @scope/part 1.0.4"),
+    # Npm reads the lock inside such a package and installs by it, after it has compared ours.
+    "the tool's own lock inside": (lambda f: f.tree["packages"]["node_modules/lab-tool"].update(hasShrinkwrap=True), "node_modules/lab-tool: holds hasShrinkwrap, and"),
+    "the same by npm's older mark": (lambda f: f.part().update(_hasShrinkwrap=True), "@scope/part: holds _hasShrinkwrap, and"),
+    "a package that brings others in": (lambda f: f.part().update(bundleDependencies=["other"]), "@scope/part: holds bundleDependencies, and"),
+    "a package said to come in another": (lambda f: f.part().update(inBundle=True), "@scope/part: holds inBundle, and"),
+    "a key Knight does not know": (lambda f: f.part().update(whatever=1), "@scope/part: holds whatever, and"),
+    "a link": (lambda f: f.part().update(link=True), "is a link, not a package held by hash"),
+    "an install script": (lambda f: f.part().update(hasInstallScript=True), "asks to run a script as it is installed"),
+    "a folder outside node_modules": (lambda f: f.tree["packages"].update({"packages/part": npm_package("part", "1.0.0", "E")}), "is not a package npm installs under node_modules"),
+    "a fault in a package left out": (lambda f: _drop(f.tree["packages"]["node_modules/hook"], "integrity"), "node_modules/hook: integrity is not exactly one SHA-512"),
+    "an .npmrc": (lambda f: (f.path / ".npmrc").write_text("registry=https://npm.example.com\n"), "containers/labtool/.npmrc: npm reads its settings or its tree"),
+    "an .npmrc further down": (lambda f: ((f.path / "etc").mkdir(), (f.path / "etc" / ".npmrc").write_text("")), "containers/labtool/etc/.npmrc: npm reads"),
+    "a shrinkwrap file": (lambda f: (f.path / "npm-shrinkwrap.json").write_text("{}"), "containers/labtool/npm-shrinkwrap.json: npm reads"),
+    # An empty object was no problem to anyone: nothing in it was wrong.
+    "a package.json that says nothing": (lambda f: f.package.clear(), "containers/labtool/package.json: must be one JSON object, and not an empty one"),
+    "a lock that says nothing": (lambda f: f.tree.clear(), "containers/labtool/package-lock.json: must be one JSON object, and not an empty one"),
+    "days that say nothing": (lambda f: f.dates.clear(), "containers/labtool/package-dates.json: must be one JSON object, and not an empty one"),
+    "a range in package.json": (lambda f: f.package.update(dependencies={"lab-tool": "^7.2.0"}), "containers/labtool/package.json: must be private and ask for lab-tool at exactly 7.2.0"),
+    "a second dependency": (lambda f: f.package["dependencies"].update(part="0.9.0"), "containers/labtool/package.json: must be private and ask for lab-tool"),
+    "a script in package.json": (lambda f: f.package.update(scripts={"preinstall": "true"}), "containers/labtool/package.json: must be private and ask for lab-tool"),
+    "a root that asks for more": (lambda f: f.tree["packages"][""]["dependencies"].update(part="0.9.0"), "containers/labtool/package-lock.json: its root must ask for lab-tool"),
+    "an older lock form": (lambda f: f.tree.update(lockfileVersion=2, dependencies={}), "containers/labtool/package-lock.json: must be npm's lock version 3"),
+    "another version in tool.lock": (lambda f: f.entry["artifacts"][0].update(url=f"{NPM_REGISTRY}/lab-tool/-/lab-tool-7.1.0.tgz"), "is not the package containers/labtool/package-lock.json installs"),
+    "another hash in tool.lock": (lambda f: f.entry["artifacts"][0].update(integrity=npm_integrity("E")), "is not the package containers/labtool/package-lock.json installs"),
+    "no package in tool.lock": (lambda f: f.entry["artifacts"].pop(0), "names 0 npm packages, and must name one"),
+    "the registry not in the trust row": (lambda f: setattr(f, "hosts", ("downloads.example.com",)), "trust row does not name it"),
+    "npm install": (lambda f: _line(f, NPM_CI_LINE, NPM_CI_LINE.replace("npm ci", "npm install")), "holds 0 `RUN npm ci"),
+    "install scripts on": (lambda f: _line(f, NPM_CI_LINE, NPM_CI_LINE.replace(" --ignore-scripts", "")), "holds 0 `RUN npm ci"),
+    "a registry on the line": (lambda f: _line(f, NPM_CI_LINE, NPM_CI_LINE + " --registry=https://npm.example.com"), "holds 0 `RUN npm ci"),
+    "the step twice": (lambda f: _line(f, NPM_CI_LINE, f"{NPM_CI_LINE}\n{NPM_CI_LINE}"), "holds 2 `RUN npm ci"),
+    # Each of these is sealed, and runs the scripts or adds to the tree all the same.
+    "a sealed rebuild": (lambda f: _after(f, "RUN --network=none npm rebuild --prefix /opt/tool"), "a RUN beside the npm step names npm"),
+    "a sealed rebuild in the exec form": (lambda f: _after(f, 'RUN --network=none ["node", "/usr/lib/npm-cli.js", "rebuild"]'), "a RUN beside the npm step names npm"),
+    "a sealed node-gyp": (lambda f: _after(f, "RUN --network=none node-gyp rebuild"), "a RUN beside the npm step names node-gyp"),
+    "a tarball of the folder": (lambda f: (f.path / "extra.tgz").write_bytes(b""), "containers/labtool/extra.tgz: a package kept in the folder"),
+    "a node_modules of the folder": (lambda f: (f.path / "node_modules").mkdir(), "containers/labtool/node_modules: a package kept in the folder"),
+    "files laid over the tree": (lambda f: _after(f, "COPY mine/ /opt/tool/node_modules/"), "a file of the folder lands under /opt/knight alone"),
+    # The same file by a place the line does not spell out, and through a stage.
+    "a file by a WORKDIR in the tree": (lambda f: _after(f, "WORKDIR /opt/tool/node_modules/lab-tool\nCOPY cli.js ./"), "a file of the folder lands under /opt/knight alone"),
+    "a file by a variable": (lambda f: _after(f, "ENV T=/opt/tool/node_modules\nCOPY cli.js $T/lab-tool/"), "where this lands cannot be read"),
+    "a file through a stage": (lambda f: (_line(f, NPM_DOCKERFILE.split("\n")[0], f"{MINE}COPY fix/ /x/\n" + NPM_DOCKERFILE.split("\n")[0]),
+                                          _after(f, "COPY --from=mine /x/ /opt/tool/node_modules/")), "a file of the folder lands under /opt/knight alone"),
+    "Knight's own by a stage": (lambda f: (_line(f, NPM_DOCKERFILE.split("\n")[0], f"{MINE}COPY fix/ /opt/knight/x/\n" + NPM_DOCKERFILE.split("\n")[0]),
+                                           _after(f, "COPY --from=mine /opt/knight/x /opt/tool/node_modules/lab-tool")), "a file of the folder lands under /opt/knight alone"),
+    "a checked file on the tree": (lambda f: _line(f, "/opt/data-1.zip", "/opt/tool/node_modules/data-1.zip"), "lands on the tree npm checked: ADD"),
+    "another image's folder over the tree": (lambda f: _after(f, f"COPY --from=docker.io/lab/x@sha256:{'d' * 64} /y /opt/tool/node_modules/lab-tool"), "lands on the tree npm checked: COPY"),
+    "a stage's folder above the tree": (lambda f: (_line(f, NPM_DOCKERFILE.split("\n")[0], f"{MINE}RUN --network=none mkdir /y\n" + NPM_DOCKERFILE.split("\n")[0]),
+                                                   _after(f, "COPY --from=mine /y /opt")), "lands on the tree npm checked: COPY"),
+    "the tree in Knight's folder": (lambda f: _after(f, "COPY --from=tree /opt/tool /opt/knight/tool"), "and nothing else does: COPY"),
+    "a file on a moved tree": (lambda f: (_line(f, "COPY --from=tree /opt/tool /opt/tool", "COPY --from=tree /opt /srv"), _line(f, "/opt/data-1.zip", "/srv/tool/data-1.zip")), "lands on the tree npm checked: ADD"),
+    "a relative place with no WORKDIR": (lambda f: _after(f, "COPY cli.js ./"), "where this lands cannot be read"),
+    "a pattern of a stage": (lambda f: _after(f, "COPY --from=tree /opt/too* /opt/tool"), "where this lands cannot be read"),
+    "the parents of a file": (lambda f: _after(f, "COPY --parents opt/knight/x /"), "where this lands cannot be read"),
+    # Npm checks no date, and a package a thief took over is a day old.
+    "no days": (lambda f: setattr(f, "dates", None), "containers/labtool/package-dates.json: missing"),
+    "a package with no day": (lambda f: _drop(f.dates, "node_modules/hook"), "containers/labtool/package-dates.json: gives no day for node_modules/hook"),
+    "a day of no package": (lambda f: f.dates.update({"node_modules/other": {"version": "1.0.0", "day": "2026-11-30"}}), "containers/labtool/package-dates.json: names node_modules/other"),
+    "a day in another form": (lambda f: f.dates["node_modules/hook"].update(day="20261130"), "'20261130' is not a day written YYYY-MM-DD"),
+    "a day that is no text": (lambda f: f.dates["node_modules/hook"].update(day=20261130), "20261130 is not a day written YYYY-MM-DD"),
+    "another day for the tool": (lambda f: f.dates["node_modules/lab-tool"].update(day="2026-12-01"), "gives lab-tool another day than containers/labtool/tool.lock, 2026-12-17"),
+    # A package moved up, its address and hash with it, and the days were left alone.
+    "a package moved up and its day left alone": (lambda f: f.part().update(npm_package("@scope/part", "1.0.4", "E")),
+                                                  "@scope/part: gives the day of version '1.0.3', and package-lock.json installs '1.0.4'"),
+    "a day with no version": (lambda f: f.dates.update({"node_modules/hook": "2026-11-30"}), "node_modules/hook: must hold exactly version and day"),
+    "a day with more beside it": (lambda f: f.dates["node_modules/hook"].update(why="x"), "node_modules/hook: must hold exactly version and day"),
+    # The reader reads one name and npm installs another package.
+    "a name nobody asks for": (lambda f: (f.tree["packages"].update({"node_modules/lab-dep": npm_package("other-pkg", "9.9.9", "E", name="other-pkg")}), f.dates.update({"node_modules/lab-dep": {"version": "9.9.9", "day": "2026-11-30"}})),
+                               "node_modules/lab-dep: calls itself other-pkg, and no package of the lock asks for npm:other-pkg under the name lab-dep"),
+    # What an entry asks for: npm fetches a request the lock does not answer, puts it in that place and asks for no hash.
+    "an address asked for": (lambda f: _asks(f, part="https://elsewhere.example.com/part-1.0.3.tgz"), "node_modules/lab-tool: asks for part by 'https://elsewhere.example.com/part-1.0.3.tgz'"),
+    # npm ci took the other package under the lock's version, put it in the place, never fetched the lock's own and ended well.
+    "an address for a package that stands in the lock unchanged": (lambda f: _asks(f, hook="https://elsewhere.example.com/hook-2.0.0.tgz"), "node_modules/lab-tool: asks for hook by"),
+    "an address on the registry asked for": (lambda f: _asks(f, part=f"{NPM_REGISTRY}/part/-/part-1.0.3.tgz"), "node_modules/lab-tool: asks for part by"),
+    "an address asked for as an optional one": (lambda f: _asks(f, "optionalDependencies", hook="http://elsewhere.example.com/hook.tgz"), "node_modules/lab-tool: asks for hook by"),
+    "an address asked for as a peer": (lambda f: f.part().update(peerDependencies={"hook": "https://elsewhere.example.com/hook.tgz"}), "@scope/part: asks for hook by"),
+    "an address in a package left out": (lambda f: f.tree["packages"]["node_modules/hook"].update(dependencies={"part": "https://elsewhere.example.com/p.tgz"}), "node_modules/hook: asks for part by"),
+    "a git address asked for": (lambda f: _asks(f, part="git+https://git.example.com/part.git"), "asks for part by"),
+    "a repository asked for by its short name": (lambda f: _asks(f, part="someone/part"), "asks for part by"),
+    "the same with its host": (lambda f: _asks(f, part="github:someone/part"), "asks for part by"),
+    "a file asked for": (lambda f: _asks(f, part="file:../part"), "asks for part by"),
+    "a folder asked for": (lambda f: _asks(f, part="../part"), "asks for part by"),
+    "a tag asked for": (lambda f: _asks(f, part="latest"), "asks for part by"),
+    "a range with an address behind it": (lambda f: _asks(f, part="^1.0.0 || https://elsewhere.example.com/p.tgz"), "asks for part by"),
+    # A version by its form, and npm reads each as a file by its end, in either case of letters.
+    "a file by its end": (lambda f: _asks(f, hook="1.0.0-a.tgz"), "asks for hook by '1.0.0-a.tgz'"),
+    "a file by its other end": (lambda f: _asks(f, hook="1.0.0-a.tar.gz"), "asks for hook by '1.0.0-a.tar.gz'"),
+    "a file by its third end": (lambda f: _asks(f, hook="1.0.0+b.tar"), "asks for hook by '1.0.0+b.tar'"),
+    "a file by its end in capitals": (lambda f: _asks(f, hook="^2.0.0-a.TGZ"), "asks for hook by '^2.0.0-a.TGZ'"),
+    "a file behind a range": (lambda f: _asks(f, hook="1.0.0 || 2.0.0-a.tgz"), "asks for hook by '1.0.0 || 2.0.0-a.tgz'"),
+    "an alias of a file by its end": (lambda f: _asks(f, **{"old-part": "npm:part@^0.9.0-a.tgz"}), "asks for old-part by 'npm:part@^0.9.0-a.tgz'"),
+    "a range with a line behind it": (lambda f: _asks(f, part="1.0.0\n"), "asks for part by"),
+    "a request that is no text": (lambda f: _asks(f, part=1), "asks for part by 1"),
+    "requests that are no object": (lambda f: f.part().update(dependencies=["part"]), "@scope/part: dependencies is not an object of names and ranges"),
+    "a name that is a path": (lambda f: _asks(f, **{"../part": "1.0.0"}), "asks for '../part', which is no package's name"),
+    # An alias is answered by the package it names alone; for any other npm fetches that one from the registry.
+    "an alias of another package": (lambda f: _asks(f, **{"old-part": "npm:other@^0.9.0"}), "asks for old-part by 'npm:other@^0.9.0'"),
+    "an alias where the package itself stands": (lambda f: _asks(f, hook="npm:other@2.0.0"), "asks for hook by 'npm:other@2.0.0'"),
+    "an alias of nothing that stands": (lambda f: _asks(f, gone="npm:part@0.9.0"), "asks for gone by 'npm:part@0.9.0'"),
+    "an alias by an address": (lambda f: _asks(f, **{"old-part": "npm:part@https://elsewhere.example.com/p.tgz"}), "asks for old-part by"),
+    "an alias by a tag": (lambda f: _asks(f, **{"old-part": "npm:part@latest"}), "asks for old-part by"),
+    "an alias with no version": (lambda f: _asks(f, **{"old-part": "npm:part"}), "asks for old-part by"),
+    "an alias answered further in alone": (lambda f: (f.tree["packages"]["node_modules/hook"].update(dependencies={"@scope/part": "npm:@scope/part@^1.0.0"})), "node_modules/hook: asks for @scope/part by"),
+    # A place in quotes or with two slashes, which Docker reads as one on the tree.
+    "a file by a place in quotes": (lambda f: _after(f, 'COPY cli.js /opt/knight/"../tool/node_modules/lab-tool"/cli.js'), "COPY holds the word"),
+    "Knight's own by two slashes": (lambda f: (_line(f, NPM_DOCKERFILE.split("\n")[0], f"{MINE}COPY cli.js /opt/knight/cli.js\n" + NPM_DOCKERFILE.split("\n")[0]),
+                                               _after(f, "COPY --from=mine //opt/knight/cli.js //opt/tool/node_modules/lab-tool/cli.js")), "COPY holds the word"),
+    "a checked file by a place in quotes": (lambda f: _line(f, " /opt/data-1.zip", ' /opt/"tool/node_modules/data-1.zip"'), "ADD holds the word"),
+    # The npm line ends here for Python and goes on for Docker.
+    "a form feed in the step": (lambda f: _line(f, NPM_CI_LINE, NPM_CI_LINE + "\x0c --registry=https://npm.example.com"), "containers/labtool/Dockerfile:4: holds the character U+000C"),
+    "a carriage return in the step": (lambda f: _line(f, NPM_CI_LINE, NPM_CI_LINE + "\r; node -e 1"), "containers/labtool/Dockerfile:4: holds the character U+000D"),
+    "a line separator in the step": (lambda f: _line(f, NPM_CI_LINE, NPM_CI_LINE + "\u2028 --ignore-scripts=false"), "containers/labtool/Dockerfile:4: holds the character U+2028"),
+    "a next line in a sealed step": (lambda f: _line(f, "RUN --network=none chmod", "RUN --network=none true\x85 && chmod"), "holds the character U+0085"),
+    "two spaces in the step": (lambda f: _line(f, NPM_CI_LINE, NPM_CI_LINE.replace("npm ci", "npm  ci")), "letter for letter"),
+    "a no-break space after the step": (lambda f: _line(f, NPM_CI_LINE, NPM_CI_LINE + "\u00a0"), "letter for letter"),
+    "npm's own folder as the place": (lambda f: _line(f, "WORKDIR /opt/tool", "WORKDIR /usr/local/lib/node_modules/npm"), "names one WORKDIR before the step"),
+    "a place reached by dots": (lambda f: _line(f, "WORKDIR /opt/tool", "WORKDIR /opt/tool\nWORKDIR ../etc"), "holds a line that could move what npm reads"),
+    "no place": (lambda f: _line(f, "WORKDIR /opt/tool\n", ""), "names one WORKDIR before the step"),
+    "a second step with the network": (lambda f: _line(f, "RUN --network=none chmod", "RUN chmod"), "a RUN without --network=none as its one flag"),
+    "a setting before the step": (lambda f: _line(f, "WORKDIR /opt/tool", "WORKDIR /opt/tool\nENV npm_config_ignore_scripts=false"), "holds a line that could move what npm reads"),
+    "a sealed step before the step": (lambda f: _line(f, "WORKDIR /opt/tool", "WORKDIR /opt/tool\nRUN --network=none npm config set registry x"), "holds a line that could move what npm reads"),
+    "more copied than the two files": (lambda f: _line(f, NPM_COPY_LINE, "COPY . ./"), "holds 0 `COPY package.json package-lock.json ./` lines"),
+    "the step on an earlier stage": (lambda f: _line(f, "WORKDIR /opt/tool", "RUN --network=none true\nFROM tree AS next\nWORKDIR /opt/tool"), "does not start from an image pinned by digest"),
+    "a base by tag": (lambda f: _line(f, f"node:24-slim@sha256:{'a' * 64}", "node:24-slim"), "is not pinned by digest"),
+    "a file with no checksum": (lambda f: _line(f, f"ADD --checksum=sha256:{'c' * 64} ", "ADD "), "an ADD that is not one HTTPS file with --checksum=sha256"),
+    "a continued line": (lambda f: _line(f, " --no-audit --no-fund", " \\\n --no-audit --no-fund"), "a continued line"),
+}
+
+
+def _asks(folder, key="dependencies", **asked):
+    """The tool's own entry asks for these too, by their names."""
+    folder.tree["packages"]["node_modules/lab-tool"].setdefault(key, {}).update(asked)
+
+
+def _line(folder, old, new):
+    assert folder.dockerfile.count(old) == 1, old
+    folder.dockerfile = folder.dockerfile.replace(old, new)
+
+
+def _after(folder, line):
+    _line(folder, "RUN --network=none chmod", f"{line}\nRUN --network=none chmod")
+
+
+@pytest.mark.parametrize("fault", sorted(NPM_FAULTS))
+def test_an_npm_folder_with_one_fault_is_refused_for_that_fault(npm_folder, fault):
+    plant, words = NPM_FAULTS[fault]
+    plant(npm_folder)
+    found = npm_folder.problems()
+    assert any(words in problem for problem in found), (fault, found)
+
+
+@pytest.mark.parametrize("asked", ["1.2.3", "^1.0.0", "~2.4.1", ">=18.0.0", ">= 18", "2", "1.x", "*", "=1.0.0", "v1.2.3", "3.0.0-beta.2", "1.0.0+build.5", "1.0.0-tgz", "1.0.0-a.tar.1",
+                                   "^5.0.0 || 6.0.0-beta.10 || 6.0.0-beta.11", ">=1.2.0 <2", "1.2.0 - 1.9.9", "^1||^2"])
+def test_a_plain_range_of_versions_is_what_a_package_of_the_tree_may_ask_for(npm_folder, asked):
+    _asks(npm_folder, hook=asked)
+    npm_folder.part()["peerDependencies"] = {"hook": asked}
+    assert npm_folder.problems() == []
+
+
+def test_an_alias_is_answered_by_the_nearest_package_as_npm_looks_for_it(npm_folder):
+    """The scoped part stands inside the tool, so a request by the tool finds it there, and the tool's own alias finds the one beside it."""
+    npm_folder.part()["dependencies"] = {"old-part": "npm:part@0.9.0"}
+    _asks(npm_folder, **{"@scope/part": "npm:@scope/part@^1.0.0"})
+    assert npm_folder.problems() == []
+
+
+@pytest.mark.parametrize("line", ["COPY cli.js /opt/knight/", "COPY a.js b.js /opt/knight/x/", "WORKDIR /opt/knight\nCOPY cli.js ./", "COPY --from=mine /opt/knight/x /opt/knight/x",
+                                  "COPY --from=mine /y /srv/y", "COPY --from=tree /opt/tool/node_modules/lab-tool /srv/lab-tool", 'COPY ["cli.js", "/opt/knight/"]'])
+def test_an_npm_tools_own_files_land_in_knights_folder_and_the_rest_beside_the_tree(npm_folder, line):
+    _line(npm_folder, NPM_DOCKERFILE.split("\n")[0], f"{MINE}COPY fix/ /opt/knight/x/\n" + NPM_DOCKERFILE.split("\n")[0])
+    _after(npm_folder, line)
+    assert npm_folder.problems() == []
+
+
+def test_the_newest_package_of_an_npm_tool_is_held_to_the_cooldown_and_not_the_tool_alone(npm_folder):
+    assert npm_folder.problems() == []
+    row, day = npm_folder.row(), datetime.date
+    assert supply.npm_cooldown(npm_folder.path, row, day(2026, 12, 24)) is None
+    npm_folder.dates["node_modules/lab-tool/node_modules/@scope/part"]["day"] = "2026-12-20"
+    assert npm_folder.problems() == [] and supply.cooldown(npm_folder.entry, row, day(2026, 12, 26)) is None
+    assert supply.npm_cooldown(npm_folder.path, row, day(2026, 12, 26)) == (
+        "labtool's package node_modules/lab-tool/node_modules/@scope/part came out on 2026-12-20, under the 7-day cooldown its trust row sets; the tool can be built from 2026-12-27")
+    assert supply.npm_cooldown(npm_folder.path, row, day(2026, 12, 27)) is None
+    (npm_folder.path / "package-dates.json").unlink()
+    assert "cannot be read: containers/labtool/package-dates.json: missing" in supply.npm_cooldown(npm_folder.path, row, day(2026, 12, 27))
+    assert supply.npm_cooldown(npm_folder.path, dataclasses.replace(row, kind="none"), day(2026, 12, 27)) is None
+
+
+def test_both_readers_of_a_tools_cooldown_ask_about_an_npm_tools_packages_too():
+    # The one tool of the kind is not on supply.NO_IDENTITY_EXEMPT, so the source is read: the lock check and the install each ask beside the
+    # tool's own.
+    source = (REPO / "src" / "knight" / "supply.py").read_text(encoding="utf-8")
+    assert source.count(":= npm_cooldown(packed.tree(repo, layout.place(name)), ") == 2 and source.count(":= cooldown(entry, rows[tool], today)") == source.count(":= cooldown(lock_entry, row, ") == 1
+
+
+def test_a_package_named_twice_in_an_npm_lock_is_refused_since_npm_reads_one_of_the_two(npm_folder):
+    text = json.dumps(npm_folder.tree)
+    npm_folder.raw_tree = text.replace('"node_modules/hook":', '"node_modules/lab-tool": {}, "node_modules/hook":', 1)
+    assert any("package-lock.json: cannot be read as JSON: duplicate key 'node_modules/lab-tool'" in p for p in npm_folder.problems())
+
+
+def test_an_npm_package_in_a_lock_is_named_by_its_sha512_and_never_by_a_sha256_nothing_checks(npm_folder):
+    # npm ci checks the SHA-512 of package-lock.json. A SHA-256 beside it would be shown on the consent screen as checked.
+    package = npm_folder.entry["artifacts"][0]
+    shown = supply._artifact_line(package)
+    assert package["integrity"] in shown and "package-lock.json" in shown and "SHA-256" not in shown
+    for change, words in ((dict(sha256="c" * 64), "must hold exactly integrity, name, url"), (dict(integrity="sha256-" + "A" * 43 + "="), "must be one SHA-512"),
+                          (dict(name="other"), "name must be the npm package its url names, lab-tool"), (dict(url="https://npm.example.com/lab-tool/-/lab-tool-7.2.0.tgz"), "url '")):
+        entry = copy.deepcopy(npm_folder.entry)
+        entry["artifacts"][0].update(change)
+        with pytest.raises(supply.LockError, match=re.escape(words)):
+            supply.parse_lock(supply.canonical_lock_bytes(entry), "containers/labtool/tool.lock")
+
+
+def test_rea_alone_is_of_the_npm_kind_and_a_tool_of_it_with_no_exemption_is_not_installed():
+    # The kind is a road to the network for a tool with no signer, so each folder of it needs the maintainer's own word. rea has it by the
+    # maintainer's order of 2026-12-27 to turn on every tool. A second one makes this test fail, and its commit names the word it has.
+    assert [row.tool for row in supply.trust_rows(REPO) if row.kind == "npm_lock"] == ["rea"]
+    # The word alone opens nothing: rea is not exempt by name, so it installs only once supply.ORDERED holds it by its fingerprint.
+    assert "rea" not in supply.NO_IDENTITY_EXEMPT
+    row = supply.TrustRow("labtool", "npm_lock", "", "", "", b"", ("registry.npmjs.org",), ("x",), 7)
+    assert "Knight pins no identity for labtool's upstream" in str(supply.unfetchable(row)) and "each package's SHA-512" in supply._signs(row)

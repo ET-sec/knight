@@ -16,7 +16,8 @@ the same sandbox profiles, so every reader takes the instance name, defaulting t
 knight-re, and gives knight-re exactly the answers it gave before. What differs is
 knight-net's own: its Docker socket forward reaches the rootless daemon, its daemon must
 be rootless with no runsc (`net_runtime_problems`), and `net_problems` is the one list
-doctor's knight-net rows and a knight-net call both read.
+doctor's knight-net rows and a knight-net call both read. `re_problems` is knight-re's: the
+same readers in the same order, asked by an artifact call before it runs.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from __future__ import annotations
 import atexit
 import ctypes
 import functools
+import hashlib
 import json
 import os
 import platform
@@ -37,6 +39,8 @@ import tempfile
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from knight import paths
 
 from knight import layout
 
@@ -61,6 +65,24 @@ LSOF, PGREP = "/usr/sbin/lsof", "/usr/bin/pgrep"
 # daemon.json: a runsc entry pointing at runc, or carrying --network=host,
 # --host-uds=all, --allow-flag-override or --ignore-cgroups, would pass a denylist.
 RUNSC = {"path": "/usr/bin/runsc", "runtimeArgs": ["--platform=systrap"]}
+# Which record of a memory kill Knight trusts for a call under gVisor (runsc) on knight-re, one word of MEMORY_RECORDS,
+# or None while nobody has ruled. A call there has no holder (container.second_source_unavailable), so one record has to
+# do alone what two do under runc. None refuses every artifact call, by the gate and again by the container pipeline
+# before its commit. The word is set once, by the maintainer, from the memory probe run inside knight-re, and it
+# holds for the runsc that probe ran under: another release is measured again.
+#
+# - exit_137: the container's end. A memory kill ends the whole sandbox with exit 137, so a call that ended any other way
+#   was not killed. The probe must show that no kill left the container running or gave another exit. gVisor's source
+#   has one path that ends a single guest process and leaves the rest (systrap, a dead stub process), so this is
+#   measured, never argued.
+#
+# Docker's own word, State.OOMKilled, is no record to trust alone: on a Mac's knight-re it missed 4 of 50 kills, and a missed one
+# would read as a clean end. A kill Docker does record still fails the call, and a record that cannot be read fails it closed.
+MEMORY_RECORDS = ("exit_137",)
+# Set from the probe of 2026-12-31 on a Mac's knight-re: Docker recorded 46 of 50 memory kills, and every one of the 50 ended its container with exit 137,
+# and all 10 containers that stayed under their limit read clean. The release of runsc on that machine was not written down, and
+# the release this version pins has not been probed yet.
+MEMORY_RECORD: str | None = "exit_137"
 # sandbox/vm/knight-re.sh starts the limactl tree with exactly these variables (env -i).
 HOST_AGENT_ENV = frozenset({"HOME", "PATH", "LIMA_HOME", "TMPDIR"})
 # Daemons the profiles deny, asked of the live tree: each would fetch, launch or read the
@@ -683,6 +705,37 @@ def runtime_problems(info: dict) -> list[str]:
     return problems
 
 
+RE_ANEW = "sandbox/vm/knight-re.sh delete, then create, build and start, makes it anew"
+
+
+def built_by_path() -> Path:
+    """Where sandbox/vm/knight-re.sh build leaves the SHA-256 of the provision.sh that made the instance under this LIMA_HOME: on
+    the Mac, beside the run stamp and under the same key, where the guest cannot reach it."""
+    instance = Path(os.path.realpath(lima_home())) / NAME
+    return paths.vm_state() / f"built-by.{hashlib.sha256(os.fsencode(instance)).hexdigest()[:16]}"
+
+
+def build_script_problems() -> list[str]:
+    """Why knight-re cannot be taken for the machine this checkout's sandbox/vm/provision.sh makes, the gVisor and Docker releases
+    it names with it. Nothing the guest says of itself would do: Docker reports runsc's path and flags and no release."""
+    from knight.gate import repo_root
+
+    path = built_by_path()
+    try:
+        held = path.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return [f"nothing says which build script made this machine, so its gVisor release has no name; {RE_ANEW}"]
+    except (OSError, UnicodeDecodeError) as exc:
+        return [f"{path}, which says which build script made this machine, cannot be read ({type(exc).__name__}); {RE_ANEW}"]
+    try:
+        ours = hashlib.sha256((repo_root() / "sandbox" / "vm" / "provision.sh").read_bytes()).hexdigest()
+    except OSError as exc:
+        return [f"sandbox/vm/provision.sh cannot be read ({type(exc).__name__}), so nothing says whether it made this machine"]
+    if held != ours:
+        return [f"another sandbox/vm/provision.sh than this checkout's made this machine, so its gVisor and Docker can be other releases than the ones named there; {RE_ANEW}"]
+    return []
+
+
 def docker_desktop_vm_running() -> bool:
     """Whether Docker Desktop's VM runs. A pgrep that cannot look raises, never reads as not running."""
     proc = _run([PGREP, "-f", "com.docker.virtualization|com.docker.hyperkit|com.docker.krun"])
@@ -745,20 +798,40 @@ NET_START = "sandbox/vm/knight-net.sh start"
 
 
 def _net_vm_problems() -> list[str]:
-    """knight-net's confinement, in doctor's order: the instance, its config, its host agent and profile, the ssh
-    master, the listeners, the logs, the guest, its neighbours and FileVault. Each reader that cannot look is named
-    as a problem, and the readers after it still run, so one list names every failure."""
+    """knight-net's confinement (`_vm_problems`): doctor's `knight-net` row, and half of `net_problems`."""
+    return _vm_problems(NET)
+
+
+# The host agent profiles under which the guest could reach the internet or the host: an artifact call that meets either
+# marks a knight-re instance that already serves an engagement spent (run.py `vm_rows_refusal`, vmstamp.mark_open).
+OPEN_PROFILES = ("none", "build")
+
+
+def profile_problem(profile: str, name: str) -> str:
+    """The profile row's words for a host agent of the VM `name` that runs under `profile`, any but run."""
+    if profile == "none":
+        return "its host agent is not sandboxed, so the guest can reach the host and the internet"
+    if profile == "build":
+        return f"it runs under the build profile, which allows the internet; restart it with sandbox/vm/{name}.sh start"
+    return "the host agent's sandbox profile cannot be identified"
+
+
+def _vm_problems(name: str) -> list[str]:
+    """The confinement of the VM `name`, knight-re or knight-net, in doctor's order: the instance, its config, its host
+    agent and profile, the ssh master, the listeners, the logs, the guest, its neighbours and FileVault. Each reader
+    that cannot look is named as a problem, and the readers after it still run, so one list names every failure."""
+    start, other = f"sandbox/vm/{name}.sh start", NAME if name == NET else NET
     try:
-        inst = instance(NET)
+        inst = instance(name)
     except ConfineError as exc:
         return [str(exc)]
     if inst is None:
-        return ["knight-net is not created; sandbox/vm/knight-net.sh create, build, then start"]
-    problems = config_problems(inst, NET)
+        return [f"{name} is not created; sandbox/vm/{name}.sh create, build, then start"]
+    problems = config_problems(inst, name)
     if inst.get("status") != "Running":
-        return [*problems, f"knight-net is {str(inst.get('status', 'unknown')).lower()}, not running; {NET_START} runs it confined"]
+        return [*problems, f"{name} is {str(inst.get('status', 'unknown')).lower()}, not running; {start} runs it confined"]
     try:
-        problems += host_agent_problems(inst, NET)
+        problems += host_agent_problems(inst, name)
     except ConfineError as exc:
         problems.append(str(exc))
     try:
@@ -767,30 +840,50 @@ def _net_vm_problems() -> list[str]:
         problems.append(str(exc))
     else:
         if profile != "run":
-            why = {"none": "its host agent is not sandboxed, so the guest can reach the host and the internet",
-                   "build": f"it runs under the build profile, which allows the internet; restart it with {NET_START}"}
-            problems.append(why.get(profile, "the host agent's sandbox profile cannot be identified"))
+            problems.append(profile_problem(profile, name))
     # The net relay's port is read with the listeners: the run profile allows it on every address
-    # the Mac owns, so a call's basis, and doctor's knight-net row, need it held on 127.0.0.1 alone.
-    for reader in (profile_problems, net_run_profile_problems, master_problems, listener_problems, relay_holder_problems, log_problems):
+    # the Mac owns, so a call's basis, and doctor's knight-net row, need it held on 127.0.0.1 alone. knight-re's profile
+    # allows no such port and no relay runs beside it, so its list holds neither of the two readers.
+    on_net = name == NET
+    for reader in (profile_problems, *((net_run_profile_problems,) if on_net else ()), master_problems, listener_problems,
+                   *((relay_holder_problems,) if on_net else ()), log_problems):
         try:
             problems += reader(inst)
         except ConfineError as exc:
             problems.append(str(exc))
     if not guest_alive(inst):
-        problems.append("limactl says knight-net runs but the guest does not answer; sandbox/vm/knight-net.sh stop, then start")
+        problems.append(f"limactl says {name} runs but the guest does not answer; sandbox/vm/{name}.sh stop, then start")
     try:
         if docker_desktop_vm_running():
-            problems.append("Docker Desktop's VM runs beside knight-net; quit it (both do not fit in memory)")
+            problems.append(f"Docker Desktop's VM runs beside {name}; quit it (both do not fit in memory)")
     except ConfineError as exc:
         problems.append(str(exc))
     try:
-        if host_agent_running(NAME):
-            problems.append("knight-re's host agent runs beside knight-net; sandbox/vm/knight-re.sh stop (both do not fit in memory)")
+        if host_agent_running(other):
+            problems.append(f"{other}'s host agent runs beside {name}; sandbox/vm/{other}.sh stop (both do not fit in memory)")
     except ConfineError as exc:
         problems.append(str(exc))
     if filevault_on() is not True:
-        problems.append("FileVault is not on; knight-net's calls need it")
+        problems.append(f"FileVault is not on; {name}'s calls need it")
+    return problems
+
+
+def re_problems() -> list[str]:
+    """Every reason knight-re cannot run a call now, empty only when every reader passes: its confinement, read as
+    doctor's `knight-re` row reads it, then its daemon against `runtime_problems`. An artifact call asks this before it
+    runs, since a failing check refuses artifact calls (decision 0020, point 5). Off macOS there is no knight-re, and
+    the one problem says so. It reads and never starts or changes anything.
+
+    It is stricter than doctor's row on one point: knight-net's host agent beside knight-re is a problem here, where
+    doctor names the pair in its neighbours row.
+    """
+    if sys.platform != "darwin":
+        return ["not macOS"]
+    problems = _vm_problems(NAME)
+    try:
+        problems += runtime_problems(docker_info(NAME))
+    except ConfineError as exc:
+        problems.append(str(exc))
     return problems
 
 

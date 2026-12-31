@@ -966,8 +966,8 @@ def test_a_caller_value_for_exec_sha256_isolation_or_artifact_proofs_is_replaced
     (seen,) = asked
     assert seen["exec_sha256"] == want
     assert not {"isolation", "network_mode", "effective_class", "artifact_proofs"} & seen.keys()
-    # subject_kind is the caller's, since an OSINT call carries it.
-    assert seen["subject_kind"] == "host"
+    # subject_kind is the harness's too: a host call carries none, and the gate reads a host.
+    assert "subject_kind" not in seen and "subject_kind" not in result.call
     # The run record says what ran, refused or not.
     record = sealed.body(result.record)
     assert record["exec_sha256"] == want and record["call"]["exec_sha256"] == want
@@ -978,6 +978,38 @@ def test_a_caller_value_for_exec_sha256_isolation_or_artifact_proofs_is_replaced
     # A call with no catalog profile gets its own hash.
     scan = run.execute(dict(SCAN, **FORGED), verified[0], verified[2], dry_run=True)
     assert scan.call["exec_sha256"] == binding.exec_sha256("scout", "nmap", None, SCAN["inputs"]) != want
+
+
+def test_the_harness_sets_subject_kind_and_drops_the_callers(verified, home, docker, monkeypatch):
+    # Before it, a caller's subject_kind reached the gate and the run record as the caller wrote it.
+    asked = []
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: asked.append(dict(call)) or run.gate.Decision(False, ["recorded"]))
+    result = run.execute(dict(ZAP_SCAN, subject_kind="artifact"), verified[0], verified[2])
+    assert result.status == "refused" and "subject_kind" not in asked[0] and "subject_kind" not in sealed.body(result.record)["call"]
+    # A call of lane re says artifact, whatever its author wrote. It has no profile yet, so it is refused before the gate.
+    for caller in ({}, {"subject_kind": "host"}):
+        of_re = {k: v for k, v in ZAP_SCAN.items() if k != "target"} | {"lane": "re", "tool": "rea", "profile": None, "inputs": {}, "artifact": "ab" * 32}
+        result = run.execute({**of_re, **caller}, verified[0], verified[2])
+        assert result.status == "refused" and len(asked) == 1
+        assert result.call["subject_kind"] == "artifact" == sealed.body(result.record)["call"]["subject_kind"]
+
+
+def test_the_gate_is_asked_with_profile_gate_fields_and_the_artifacts_proofs(verified, home, docker, monkeypatch):
+    # The run loop hands the gate the one helper's fields, and the prover the artifact the call names.
+    asked, attached = [], []
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: asked.append(dict(call)) or run.gate.Decision(False, ["recorded"]))
+    monkeypatch.setattr(run.profile, "gate_fields", lambda call, prof=None: {"isolation": f"{call['tool']} {prof.tool_class}"})
+    monkeypatch.setattr(run.authorize.Prover, "attach", lambda self, s, target, artifact=None: attached.append((target, artifact)) or s)
+    with monkeypatch.context() as lane:
+        # No tool of lane re has a profile yet, so a web call stands in for one that keeps its artifact.
+        lane.setattr(run.profile, "dropped_fields", lambda lane: ())
+        run.execute(dict(ZAP_SCAN, artifact="ab" * 32), verified[0], verified[2])
+    # A call on a host loses a caller's artifact, so its record never names a file the call did not read.
+    result = run.execute(dict(ZAP_SCAN, run_id="z2", artifact="ab" * 32), verified[0], verified[2])
+    assert [call["isolation"] for call in asked] == ["zap scan", "zap scan"]
+    assert attached == [("juice-shop.lab.test", "ab" * 32), ("juice-shop.lab.test", None)]
+    assert "artifact" in asked[0] and "artifact" not in asked[1]
+    assert "artifact" not in result.call and "artifact" not in sealed.body(result.record)["call"]
 
 
 # Slice 3.7a: gate.ask works out the IPv4 addresses an IPv6 address carries, so the harness drops a caller's value
@@ -3266,7 +3298,7 @@ class _DecoyProofProver(authorize.Prover):
         super().__init__()
         self.decoy = decoy
 
-    def attach(self, scope: dict, target: str) -> dict:
+    def attach(self, scope: dict, target: str, artifact: str | None = None) -> dict:
         out = copy.deepcopy(scope)
         proof = {"verified": False, "method": "well_known", "reason": "its name points at a decoy", **({"decoy": True} if self.decoy else {})}
         out.setdefault("authorization", {})["domain_proofs"] = {target: proof}
@@ -3678,10 +3710,19 @@ def test_the_routed_fields_still_land_where_they_did(verified, home, monkeypatch
     # Exchanges in test_a_browse_call_files_its_exchanges_on_the_origin_in_the_record below.
     assert run.ROUTED_FIELDS == ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms",
                                  "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints",
-                                 "exchanges", "web_checks", "disguised_pages", "workflows", "workflow_variants", "nuclei_matches")
+                                 "exchanges", "web_checks", "disguised_pages", "workflows", "workflow_variants", "nuclei_matches",
+                                 "re_identities", "re_functions", "re_overviews", "re_pieces")
+    # The re_identities arm (2.5's arm) runs with its real parser in tests/test_artifact.py
+    # test_a_re_identify_record_is_filed_in_its_own_field_under_the_artifact, and the re_functions arm (3.3's arm) in
+    # test_a_ghidra_export_is_filed_in_its_own_field_under_the_artifact, and the re_overviews arm in
+    # test_reas_overview_is_filed_in_its_own_field_under_the_artifact, and the re_pieces arm in
+    # test_the_files_of_a_package_are_filed_by_their_hashes_and_sealed_with_the_output; ARTIFACT_FIELDS routes the four, never _BRANCHED.
+    assert run.ARTIFACT_FIELDS == ("re_identities", "re_functions", "re_overviews", "re_pieces") and not set(run.ARTIFACT_FIELDS) & set(run._BRANCHED)
     # The two-account read routed the swap mode's field and the browse profile the browser's exchanges, so frames alone is refused;
     # The disguised crawl pages were refused from its parser until its run arm routed them,
     # and the workflow map's workflows from its parser until its profile and arm came.
+    # Milestone M7 added the re-identify parser's re_identities, the Ghidra export's re_functions and REA's re_overviews. The
+    # first two were refused until their run arms routed them; all three are routed now, and re_pieces came routed.
     assert run.REFUSED_FIELDS == ("frames",)
     assert not set(run.ROUTED_FIELDS) & set(run.REFUSED_FIELDS)
     assert all(hasattr(run.Result("done", {}), name) for name in run.ROUTED_FIELDS)
@@ -3796,6 +3837,11 @@ def test_every_routed_field_has_a_branch_of_its_own(verified, home, monkeypatch,
         # loop on nuclei's own lines in test_a_nuclei_record_is_never_stored_as_assets.
         assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.nuclei_matches is None, result.reasons
         assert result.detail == [NUCLEI_NO_SET], result.detail
+    elif field in run.ARTIFACT_FIELDS:
+        # The scan's call names a target and no artifact, so the check ahead of a binary's arm refuses its records, and
+        # _BRANCHED, which routes a call on a target, does not name the field. Its keeping side is in tests/test_artifact.py.
+        assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and getattr(result, field) is None, result.reasons
+        assert "the call names no artifact" in result.detail[0], result.detail
     else:
         assert result.status == "done", result.reasons
         assert getattr(result, field) and record[field] == getattr(result, field)
@@ -5169,6 +5215,9 @@ def _branch_answered(field: str, result) -> bool:
         # made nuclei's three profiles name nuclei_jsonl_v1, so the shipped walk reaches
         # this arm).
         return result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.detail == [NUCLEI_NO_SET]
+    if field in run.ARTIFACT_FIELDS:
+        # The scan's call names a target and no artifact, so the check ahead of a binary's arm refuses it (milestone M7).
+        return result.status == "failed" and result.reason_code == run.PARSER_REFUSED and "the call names no artifact" in result.detail[0]
     return field == "tool_calls" and result.status == "failed" and result.reasons == [run.UNASKED_CALL_REASON]
 
 
@@ -7451,14 +7500,10 @@ def _spends():
     return list(approval.spends(audit.read("lab-001")))
 
 
-def _planned_sweep(verified, monkeypatch, gate_first=False):
-    """A recorded plan and its rank 1, the first-look naabu sweep, as a call; the gate says yes to it. With `gate_first`
-    it says yes from the plan's preflight on, so a test that reclasses the tool in a configured catalog (which preflight
-    now judges) plans the rank as allowed and pins what it pins, not the class's signature."""
+def _planned_sweep(verified, monkeypatch):
+    """A recorded plan and its rank 1, the first-look naabu sweep, as a call; the gate says yes to it."""
     from knight import decision, plan
 
-    if gate_first:
-        monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     doc = plan.make("lab-001", verified[3], verified[2])
     decision.record_plan(doc, "p.json")
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
@@ -7522,13 +7567,20 @@ def test_a_rootless_refusal_spends_no_plan_rank(verified, home, docker, tmp_path
     # The harness reads a profile once (profile.read) and hashes those bytes, so the stand-in is the bytes of `data`,
     # in place before the plan is made so the plan's exec_sha256 is the one the call runs with.
     monkeypatch.setattr(profile, "read", lambda lane, tool, root=None, catalog_profile=None: (profile.Profile(data), f"profiles/{lane}/{tool}.yaml", yaml.safe_dump(data).encode()) if tool == "naabu" else real_read(lane, tool, root, catalog_profile))
-    _, call = _planned_sweep(verified, monkeypatch, gate_first=True)
-    refused = run.execute(dict(call), verified[0], verified[2])
+    doc, call = _planned_sweep(verified, monkeypatch)
+    # The plan is judged by the catalog the call runs with, so it lists this exploit rank as one that waits for a
+    # signature, and an unsigned call stops there.
+    assert doc["recorded"]["gate_preflight"]["needs_signature"] == [1]
+    unsigned = run.execute(dict(call), verified[0], verified[2])
+    assert unsigned.status == "refused" and "rank 1 waits for your signature" in unsigned.reasons[0]
+    signed = _approve(verified, dict(SCAN, tool="naabu"))
+    refused = run.execute(dict(call), verified[0], verified[2], approval_doc=signed)
     assert refused.status == "refused" and "needs a rootless runtime" in refused.reasons[0]
     assert _claims() == [] and "call_started" not in [e["kind"] for e in audit.read("lab-001")]
-    over = run.execute(dict(call), verified[0], verified[2], allow_rootful=True)
+    assert not _nonce_spent(signed["nonce"]), "the refusal spends no approval either"
+    over = run.execute(dict(call), verified[0], verified[2], approval_doc=signed, allow_rootful=True)
     assert over.status == "done", over.reasons
-    assert len(_claims()) == 1
+    assert len(_claims()) == 1 and _nonce_spent(signed["nonce"])
 
 
 def _isolated_naabu(monkeypatch, isolation):
@@ -9911,6 +9963,10 @@ def test_a_family_6_call_on_a_dual_stack_name_connects_to_its_lowest_agreed_ipv6
     assert (families["4"]["pick"], families["4"]["connected"]) == ("203.0.113.7", False)
 
 
+# What the call's own docker info says when the daemon behind it is knight-re's.
+ON_KNIGHT_RE = {**conftest.TEST_IDENTITY, "name": daemons.KNIGHT_RE, "host": "unix:///nowhere/docker.sock"}
+
+
 @needs_opa
 @pytest.mark.parametrize(("case", "why"), [
     ("knight-re", "the call's daemon is knight-re, which carries no egress"),
@@ -9925,7 +9981,10 @@ def test_with_no_ipv6_path_on_the_calls_daemon_an_ipv6_call_is_refused_before_th
     ipv6_path(monkeypatch, egress=("172.19.0.0/16",) if case == "egress-v4" else ("172.19.0.0/16", EGRESS_ULA),
               route=None if case == "no-route" else "en0", lab=("172.18.0.0/16",) if case == "lab-v4" else ("172.18.0.0/16", LAB_ULA))
     if case == "knight-re":
-        monkeypatch.setattr(run.container.Docker, "identity", lambda self: {**conftest.TEST_IDENTITY, "name": daemons.KNIGHT_RE, "host": "unix:///nowhere/docker.sock"})
+        # The gate refuses a scan on knight-re first (the next test); stubbed to allow, the path's own refusal is shown to stand
+        # without it.
+        monkeypatch.setattr(run.container.Docker, "identity", lambda self: ON_KNIGHT_RE)
+        allow_every_call(monkeypatch)
     if case == "lab-v4":
         allow_every_call(monkeypatch)
         sc, public = signed_lab(tmp_path)
@@ -9940,6 +9999,17 @@ def test_with_no_ipv6_path_on_the_calls_daemon_an_ipv6_call_is_refused_before_th
     assert _claims() == [] and "call_started" not in [e["kind"] for e in audit.read("lab-001")]
     assert _calls()[-1]["family_untested"] is True
     assert cred._refused_since_renewal() == 0
+
+
+@needs_opa
+def test_a_scan_whose_daemon_says_it_is_knight_re_is_refused_by_the_gate_before_its_path_is_asked(home, docker, quiet_host, tmp_path, monkeypatch):
+    ipv6_path(monkeypatch, egress=("172.19.0.0/16", EGRESS_ULA), route="en0", lab=("172.18.0.0/16", LAB_ULA))
+    monkeypatch.setattr(run.container.Docker, "identity", lambda self: ON_KNIGHT_RE)
+    sc, public, call = first_look(tmp_path, "fd00::5", targets=("fd00::5",), address_families=[4, 6])
+    result = run.execute(call, sc, public, prover=World().prover())
+    assert result.status == "refused" and result.reasons == ["lane scout never runs on knight-re, which runs artifact work only"], result.reasons
+    assert docker.calls == [] and docker.guard_events == [] and _claims() == []
+    assert "call_started" not in [e["kind"] for e in audit.read("lab-001")]
 
 
 @needs_opa
@@ -16999,6 +17069,66 @@ def test_memory_verdict_one_outcome_per_truth_table_row(docker_oom, count, outco
     # parent, read, did not count) is sealed through the MEM_DISAGREE reason, not a separate flag.
     expected = getattr(run, reason) if reason is not None else None
     assert run.memory_verdict(docker_oom, count) == run.MemoryVerdict(outcome, expected)
+
+
+def _runsc(oom: bool | None, runtime: str | None = "runsc") -> container.MemoryRecord:
+    return container.MemoryRecord(oom, None if oom is not None else "docker inspect exited with 1", ran_runtime=runtime)
+
+
+@pytest.mark.parametrize(("ruled", "memory", "code", "ours", "outcome", "reason"), [
+    # Whichever record is trusted: a kill Docker recorded is a kill, whatever the tool exited, and an unread record or a
+    # container Docker does not say ran under runsc tells nothing.
+    ("exit_137", _runsc(True), 0, False, "killed", "MEM_BOTH"),
+    (None, _runsc(True), 0, False, "killed", "MEM_BOTH"),
+    ("exit_137", _runsc(None), 0, False, "unknown", "MEM_NO_DOCKER"),
+    ("exit_137", None, 0, False, "unknown", "MEM_NO_DOCKER"),
+    ("exit_137", _runsc(False, "runc"), 0, False, "unknown", "MEM_NOT_RUNSC"),
+    ("exit_137", _runsc(False, "runc"), 137, False, "unknown", "MEM_NOT_RUNSC"),
+    ("exit_137", _runsc(False, None), 0, False, "unknown", "MEM_NOT_RUNSC"),
+    # The record that is trusted decides what is left.
+    # Docker's own record alone is no word to trust: under it a kill Docker missed read as a clean end.
+    ("oom_killed", _runsc(False), 0, False, "unknown", "MEM_UNRULED"),
+    ("oom_killed", _runsc(False), 137, False, "unknown", "MEM_UNRULED"),
+    ("exit_137", _runsc(False), 0, False, "clean", None),
+    ("exit_137", _runsc(False), 1, False, "clean", None),
+    ("exit_137", _runsc(False), 137, False, "killed", "MEM_SANDBOX"),
+    ("exit_137", _runsc(False), 137, True, "clean", None),
+    # None ruled, or a word that names no record: nothing is believed.
+    (None, _runsc(False), 0, False, "unknown", "MEM_UNRULED"),
+    ("holder", _runsc(False), 0, False, "unknown", "MEM_UNRULED"),
+])
+def test_sandbox_verdict_one_outcome_per_row(monkeypatch, ruled, memory, code, ours, outcome, reason):
+    # A call under gVisor on knight-re has no holder, so one record does alone what two do under runc.
+    monkeypatch.setattr(run.confine, "MEMORY_RECORD", ruled)
+    assert run.sandbox_verdict(memory, code, ours) == run.MemoryVerdict(outcome, getattr(run, reason) if reason else None)
+
+
+def test_a_tool_calls_verdict_is_the_sandboxes_for_the_gvisor_class_alone(monkeypatch):
+    monkeypatch.setattr(run.confine, "MEMORY_RECORD", "exit_137")
+    proc = subprocess.CompletedProcess([], 137, b"", b"")
+    assert run.tool_verdict("gvisor", _runsc(False), proc, None).reason == run.MEM_SANDBOX
+    assert run.tool_verdict("gvisor", _runsc(False), None, None).outcome == "clean"
+    # The runc class weighs the two records as before, whatever the container's runtime word and whatever is ruled.
+    both = dataclasses.replace(_runsc(False), counted=False)
+    assert run.tool_verdict("runc", both, proc, None) == run.memory_verdict(False, False)
+    assert run.tool_verdict("runc", _runsc(False), proc, None) == run.memory_verdict(False, None)
+    assert run.tool_verdict("runc", None, proc, None) == run.memory_verdict(None, None)
+
+
+@pytest.mark.parametrize("why", ["", *frames.KILLS, None, "cut"])
+def test_exit_137_says_what_was_seen_and_never_reads_knights_own_kill_as_memory(monkeypatch, why):
+    # The wrapper ends a tool at the time limit, or for any other reason of Knight's, with exit 137 too, and its last frame names it.
+    # With no such frame nobody knows who sent the kill: a halt from another Knight home, a docker kill by hand and the memory limit
+    # all end the sandbox so. With a last frame that names no kill the sandbox lived and the tool alone ended. Failed before: each
+    # was called a memory kill, as if it had been seen.
+    monkeypatch.setattr(run.confine, "MEMORY_RECORD", "exit_137")
+    proc = subprocess.CompletedProcess([], 137, b"", b"")
+    end = None if why is None else frames.End(137 if why != "cut" else 0, 0, "" if why == "cut" else why)
+    got = run.tool_verdict("gvisor", _runsc(False), proc, SimpleNamespace(error=None, fault=None, end=end))
+    wanted = run.MemoryVerdict("clean", None) if why in frames.KILLS else run.MemoryVerdict("killed", run.MEM_TOOL if why == "" else run.MEM_SANDBOX)
+    assert got == wanted
+    for said, other in ((run.MEM_SANDBOX, "another Knight home or a docker kill by hand reads the same"), (run.MEM_TOOL, "a tool that gives this number itself reads the same")):
+        assert "exit 137" in said and "no kill of this call's own is on record: most likely its memory limit" in said and said.endswith(other) and not said.startswith("killed")
 
 
 def test_the_memory_verdict_is_frozen_once_weighed():

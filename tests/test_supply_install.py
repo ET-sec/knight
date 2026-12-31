@@ -28,7 +28,7 @@ from test_supply_consent import _no_run_credential_left_by_another_test  # noqa:
 BODY = b"nmap source tarball, a stand-in\n"
 BODY_SHA = hashlib.sha256(BODY).hexdigest()
 TARBALL = "nmap-7.993.tar.bz2"
-# The tools the consent screen lists, in catalog order, with each one's build folder.
+# The tools the consent screen lists and the install takes, in catalog order, with each one's build folder.
 FOLDERS = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "playwright": "browser", "stealth": "stealth", "scrapling": "crawler", "garak": "garak",
            "pyrit": "pyrit", "mcp-scan": "agent-scan", "nuclei": "nuclei", "smugglex": "smugglex", "web-cache-vulnerability-scanner": "wcvs",
            # Knight's own recording relay, after the catalog's tools (17B's W1a, supply.IN_HOUSE).
@@ -138,8 +138,11 @@ def consent(repo: Path) -> dict:
 
 
 # The tools the screen lists and every install refuses: the catalog calls invoke-atomic proposed, and supply.PROPOSED_AGREED holds
-# no yes to it. The helpers below hold it to that refusal and hand the tests the rest.
-REFUSED = {"invoke-atomic": "invoke-atomic is proposed in the catalog and Knight's maintainer has not agreed yet to install it, so this install refuses invoke-atomic and fetches nothing for it"}
+# no yes to it; ghidra, re-identify and rea are left out until somebody asks for them by name (supply.left_out). The helpers below hold
+# each to its sentence and hand the tests the rest.
+REFUSED = {"invoke-atomic": "invoke-atomic is proposed in the catalog and Knight's maintainer has not agreed yet to install it, so this install refuses invoke-atomic and fetches nothing for it",
+           **{tool: f"no call can use {tool} yet, so this install leaves it out and fetches nothing for it; to install it all the same, "
+                    f"run knight tools install --also {tool}" for tool in ("ghidra", "re-identify", "rea")}}
 
 
 def taken(results: list[dict]) -> list[dict]:
@@ -169,7 +172,7 @@ def test_a_proposed_tool_nobody_agreed_to_is_refused_and_builds_nothing(repo, st
     assert (results["invoke-atomic"]["status"], results["invoke-atomic"]["not_installable"], results["invoke-atomic"]["reason"]) == ("failed", True, REFUSED["invoke-atomic"])
     assert not [t for t in store.built() if t.startswith("knight-invoke-atomic:")] and "invoke-atomic" not in supply.manifest()
     catalog = supply._catalog_tools(repo)
-    assert catalog["invoke-atomic"]["status"] == "proposed" and supply.PROPOSED_AGREED == {}
+    assert catalog["invoke-atomic"]["status"] == "proposed" and "invoke-atomic" not in supply.PROPOSED_AGREED
     rows = {row.tool: row for row in supply.trust_rows(repo)}
     for status in ("proposed", "retired", "refused", "withdrawn", "Current", "", None):
         listed = catalog | {"nmap": catalog["nmap"] | {"status": status}}
@@ -179,17 +182,18 @@ def test_a_proposed_tool_nobody_agreed_to_is_refused_and_builds_nothing(repo, st
     assert "refuses nmap" in supply.refusal(rows["nmap"], {}) and supply.refusal(rows["nmap"], catalog) is None
     # Knight's own relay is no catalog tool; a whole line opens a proposed tool, and neither a retired one nor a missing signer.
     assert supply.refusal(rows["proxy"], catalog) is None
-    monkeypatch.setattr(supply, "PROPOSED_AGREED", {"invoke-atomic": ("2026-12-22", "a yes in a test", "a test")})
-    assert supply.refusal(rows["invoke-atomic"], catalog) is None
-    assert "refuses invoke-atomic" in supply.refusal(rows["invoke-atomic"], catalog | {"invoke-atomic": catalog["invoke-atomic"] | {"status": "retired"}})
+    monkeypatch.setattr(supply, "PROPOSED_AGREED", supply.PROPOSED_AGREED | {"invoke-atomic": ("2026-12-22", "a yes in a test", "a test")})
+    assert supply.refusal(rows["invoke-atomic"], catalog, ("invoke-atomic",)) is None
+    assert "leaves it out" in supply.refusal(rows["invoke-atomic"], catalog)
+    assert "refuses invoke-atomic" in supply.refusal(rows["invoke-atomic"], catalog | {"invoke-atomic": catalog["invoke-atomic"] | {"status": "retired"}}, ("invoke-atomic",))
     monkeypatch.setattr(supply, "NO_IDENTITY_EXEMPT", frozenset())
     assert supply.refusal(rows["invoke-atomic"], catalog) == "Knight pins no identity for invoke-atomic's upstream, so this install refuses invoke-atomic and fetches nothing for it"
 
 
-def test_a_proposed_tool_with_a_whole_yes_installs(repo, store, monkeypatch):
-    """The other way round: the line, and nothing else, is what lets a proposed tool in."""
-    monkeypatch.setattr(supply, "PROPOSED_AGREED", {"invoke-atomic": ("2026-12-22", "a yes in a test", "a test")})
-    results = {r["tool"]: r for r in supply.install(consent(repo), repo, docker=daemons.lanes())}
+def test_a_proposed_tool_with_a_whole_yes_installs_when_it_is_asked_for(repo, store, monkeypatch):
+    """The other way round: the line, and the asking by name, are what let a proposed tool in."""
+    monkeypatch.setattr(supply, "PROPOSED_AGREED", supply.PROPOSED_AGREED | {"invoke-atomic": ("2026-12-22", "a yes in a test", "a test")})
+    results = {r["tool"]: r for r in supply.install(asked(repo, "invoke-atomic"), repo, docker=daemons.lanes())}
     assert results["invoke-atomic"]["status"] == "installed" and "invoke-atomic" in supply.manifest()
 
 
@@ -202,17 +206,17 @@ NO_YES = [None, "yes", (), (DAY, WORDS), (DAY, WORDS, WHERE, "more"), [DAY, WORD
 def test_a_line_that_is_no_whole_yes_opens_nothing_and_fails_the_checker(repo, monkeypatch, line):
     """The install asked for the name alone, and a line with no day and no words installed, in lab jobs
     that run beside check_repo and do not wait for it. One function reads a line for both."""
-    monkeypatch.setattr(supply, "PROPOSED_AGREED", {"invoke-atomic": line})
+    monkeypatch.setattr(supply, "PROPOSED_AGREED", supply.PROPOSED_AGREED | {"invoke-atomic": line})
     (row,) = [row for row in supply.trust_rows(repo) if row.tool == "invoke-atomic"]
     assert "Knight's maintainer has not agreed yet to install it, so this install refuses invoke-atomic" in supply.refusal(row, supply._catalog_tools(repo))
-    assert supply.screen(repo).refused.keys() == {"invoke-atomic"}
+    assert supply.screen(repo).refused.keys() == REFUSED.keys()
     (problem,) = supply.agreed_problems(repo)
     assert problem.startswith("supply.PROPOSED_AGREED: invoke-atomic ")
 
 
 def test_every_line_the_install_goes_by_is_whole_and_its_tool_is_still_proposed(repo, monkeypatch):
-    assert supply.agreed_problems(repo) == [] and supply.PROPOSED_AGREED == {}
-    monkeypatch.setattr(supply, "PROPOSED_AGREED", {"invoke-atomic": (DAY, WORDS, WHERE)})
+    assert supply.agreed_problems(repo) == [] and set(supply.PROPOSED_AGREED) == {"ghidra", "rea", "re-identify"} == set(supply.ORDERED)
+    monkeypatch.setattr(supply, "PROPOSED_AGREED", supply.PROPOSED_AGREED | {"invoke-atomic": (DAY, WORDS, WHERE)})
     day = datetime.date.fromisoformat(DAY)
     assert supply.agreed_problems(repo) == [] and supply.agreed_problem("invoke-atomic", today=day) is None
     assert supply.agreed_problem("invoke-atomic", today=day - datetime.timedelta(days=1)) == "invoke-atomic names a day to come, 2026-12-22"
@@ -281,6 +285,62 @@ def test_only_the_tools_exempt_by_name_install_without_a_signer_identity(repo, s
     assert "Knight pins no identity for scrapling's upstream" in off["reason"]
     assert not [t for t in store.built() if t.startswith("knight-crawler:")]
     assert "scrapling" not in supply.manifest() and "scrapling" not in supply.machine_lock()
+
+
+def asked(repo: Path, *also: str) -> dict:
+    return supply.consent(at_terminal=True, confirm=lambda question: True, accept_lock=None, show=lambda text: None, root=repo, also=also)
+
+
+@pytest.mark.parametrize("tool", ["ghidra", "rea", "re-identify"])
+def test_a_tool_no_call_can_use_yet_is_left_out_until_it_is_asked_for_by_name(repo, store, tool):
+    """The install took both, so a stranger's first install fetched 721 MB for a tool the gate refuses. Left out, nothing of it is
+    built and the screen says how to ask; named with --also, that one is installed and the other is not."""
+    other = {"ghidra": "rea", "rea": "re-identify", "re-identify": "ghidra"}[tool]
+    plain = {r["tool"]: r for r in supply.install(consent(repo), repo, docker=daemons.lanes())}
+    assert (plain[tool]["status"], plain[tool]["stage"], plain[tool]["not_installable"], plain[tool]["reason"]) == ("failed", "fetch", True, REFUSED[tool])
+    assert not [t for t in store.built() if t.startswith(f"knight-{tool}:")] and tool not in supply.manifest()
+    assert f"  Not installed yet: {REFUSED[tool]}" in supply.screen(repo).text
+    entry = asked(repo, tool)
+    assert entry["data"]["also"] == [tool] and "also" not in consent(repo)["data"]
+    entry = asked(repo, tool)
+    found = {r["tool"]: r for r in supply.install(entry, repo, docker=daemons.lanes())}
+    assert found[tool]["status"] == "installed" and tool in supply.manifest()
+    assert (found[other]["status"], found[other]["reason"]) == ("failed", REFUSED[other]) and other not in supply.manifest()
+    assert [e for e in supply.tools_entries() if e["kind"] == supply.INSTALLED and e["data"]["tool"] == tool][-1]["data"]["exempt"] == supply.EXEMPT_BY_NAME
+
+
+def test_a_yes_covers_only_the_tools_its_own_screen_took(repo, store, monkeypatch):
+    """The names stand in the consent, so the install reads them there and nowhere else, and a name put in after the yes is refused."""
+    assert supply.screen(repo, ("ghidra",)).screen_sha256 != supply.screen(repo).screen_sha256 and supply.screen(repo, ("ghidra",)).lock_sha256 == supply.screen(repo).lock_sha256
+    entry = asked(repo, "ghidra")
+    for forged in ({**entry["data"], "also": ["ghidra", "re-identify"]}, {k: v for k, v in entry["data"].items() if k != "also"}):
+        with pytest.raises(supply.ConsentError, match="not an entry of the tools chain"):
+            supply.install({**entry, "data": forged}, repo, docker=daemons.lanes())
+    # The screen is made again under the names the entry holds, so a tool that is no longer left out stops the install.
+    monkeypatch.setattr(supply, "PROPOSED_AGREED", {})
+    with pytest.raises(supply.ConsentError, match="--also is for a tool this install leaves out, and ghidra is none of them: there is none now"):
+        supply.install(entry, repo, docker=daemons.lanes())
+    assert store.built() == []
+
+
+@pytest.mark.parametrize("name", ["nmap", "invoke-atomic", "proxy", "nobody", ""])
+def test_also_takes_no_tool_but_one_the_install_leaves_out(repo, store, name):
+    """nmap needs no asking, nobody agreed to invoke-atomic, proxy is Knight's own, and the last two are no tools: nothing is asked."""
+    before = supply.tools_entries()
+    with pytest.raises(supply.ConsentError, match="is none of them: rea, ghidra, re-identify"):
+        asked(repo, name)
+    assert supply.tools_entries() == before and store.built() == []
+
+
+@pytest.mark.parametrize("tool", ["ghidra", "rea", "re-identify"])
+def test_a_tool_asked_for_by_name_is_refused_without_its_line_in_the_order(repo, monkeypatch, tool):
+    assert tool not in supply.NO_IDENTITY_EXEMPT and supply.ORDERED[tool] == supply.fingerprint(layout.folder(tool, repo), lock(repo, tool))
+    monkeypatch.setattr(supply, "ORDERED", {t: held for t, held in supply.ORDERED.items() if t != tool})
+    (row,) = [row for row in supply.trust_rows(repo) if row.tool == tool]
+    why = f"Knight pins no identity for {tool}'s upstream, so this install refuses {tool} and fetches nothing for it"
+    assert supply.refusal(row, supply._catalog_tools(repo), (tool,)) == why == supply.screen(repo).refused[tool]
+    with pytest.raises(supply.ConsentError, match=f"{tool} is none of them"):
+        supply.screen(repo, (tool,))
 
 
 @pytest.mark.parametrize("tool", ["zap", "scrapling"])
@@ -565,6 +625,119 @@ def test_an_exempt_folder_edited_while_its_pins_are_checked_refuses(repo, store,
 COOLDOWN_DAY = datetime.date(2026, 12, 7)
 
 
+SMUGGLEX = ("6469aa6bebee8616678aaca7157322b70797691e40667e4bd2e1fec4d56d75ea, "
+            "d1acd0be6b3da24fbad1cb5159309963aeed5eee518146fba3fd6d180257d004")
+
+
+def test_a_tool_the_maintainer_ordered_on_installs_by_its_fingerprint_and_no_other(repo, store, monkeypatch):
+    """smugglex stands in for a tool no list names: refused; with its line in ORDERED it installs, exempt by name; and with a line
+    that holds other bytes it is refused at the screen and builds nothing. Failed before: there was no such list."""
+    (row,) = [row for row in supply.trust_rows(repo) if row.tool == "smugglex"]
+    held = lock(repo, "smugglex")
+    assert supply.fingerprint(layout.folder("smugglex", repo), held) == SMUGGLEX
+    monkeypatch.setattr(supply, "NO_IDENTITY_EXEMPT", supply.NO_IDENTITY_EXEMPT - {"smugglex"})
+    assert not supply.exempt(row) and "Knight pins no identity for smugglex's upstream" in supply.unfetchable(row)
+    ours = supply.ORDERED
+    monkeypatch.setattr(supply, "ORDERED", ours | {"smugglex": SMUGGLEX})
+    assert supply.exempt(row) and supply.unfetchable(row) is None and supply.lock_problems(repo) == []
+    assert install(repo)["smugglex"]["status"] == "installed"
+    assert [e for e in install_entries() if e["data"]["tool"] == "smugglex"][-1]["data"]["exempt"] == supply.EXEMPT_BY_NAME
+    for other in ("0" * 64, SMUGGLEX.split(", ")[0], ""):
+        monkeypatch.setattr(supply, "ORDERED", ours | {"smugglex": other})
+        (problem,) = supply.lock_problems(repo)
+        assert problem.endswith(f"its fingerprint is {SMUGGLEX}, and supply.ORDERED holds smugglex by {other or 'none'}")
+        with pytest.raises(supply.ConsentError, match="Knight asks nothing: .*supply.ORDERED holds smugglex by"):
+            supply.screen(repo)
+
+
+def test_the_order_names_these_tools_and_no_other():
+    """The sentence of ORDER is the maintainer's of one day. A name that joins the list changes this line too, so it is seen."""
+    assert set(supply.ORDERED) == {"ghidra", "rea", "re-identify"}
+
+
+def test_an_ordered_tools_fingerprint_covers_every_package_its_image_installs(repo, monkeypatch):
+    """garak stands in for a tool from PyPI: its lock names one wheel, its requirements files the tree. Failed before: another package,
+    version or hash there left the fingerprint as it was."""
+    folder = layout.folder("garak", repo)
+    monkeypatch.setattr(supply, "NO_IDENTITY_EXEMPT", supply.NO_IDENTITY_EXEMPT - {"garak"})
+    before = supply.fingerprint(folder, lock(repo, "garak"))
+    assert re.fullmatch(r"[0-9a-f]{64}(, [0-9a-f]{64})*, packages:[0-9a-f]{64}", before), before
+    monkeypatch.setattr(supply, "ORDERED", {"garak": before})
+    assert supply.lock_problems(repo) == []
+    for name in ("requirements.txt", "build-requirements.txt"):
+        file = folder / name
+        text = file.read_text(encoding="utf-8")
+        file.write_text("# another comment\n\n" + text, encoding="utf-8")
+        assert supply.fingerprint(folder, lock(repo, "garak")) == before
+        first = re.search(r"--hash=sha256:[0-9a-f]{64}", text).group()
+        for other in (text.replace(first, "--hash=sha256:" + "0" * 64, 1), text + "added==1.0 --hash=sha256:" + "1" * 64 + "\n"):
+            file.write_text(other, encoding="utf-8")
+            assert any("supply.ORDERED holds garak by" in problem for problem in supply.lock_problems(repo)), name
+        file.write_text(text, encoding="utf-8")
+    assert supply.lock_problems(repo) == []
+
+
+def test_an_ordered_npm_tools_fingerprint_covers_every_package_of_its_tree(repo):
+    """REA's lock names its own package; what it needs stands in package-lock.json. Failed before: another package there left the
+    fingerprint as it was."""
+    folder, held = layout.folder("rea", repo), lock(repo, "rea")
+    before = supply.fingerprint(folder, held)
+    assert before == supply.ORDERED["rea"] and before.count("npm:") == 1
+    file = folder / "package-lock.json"
+    text = file.read_text(encoding="utf-8")
+    doc = json.loads(text)
+    file.write_text(json.dumps(doc), encoding="utf-8")
+    assert supply.fingerprint(folder, held) == before, "the spacing of the file moved it"
+    place = sorted(p for p in doc["packages"] if p)[0]
+    # A mark decides what `npm ci --omit=dev --omit=optional` installs, so it is held as an address is.
+    for change in ({"version": "0.0.0"}, {"integrity": "sha512-other"}, {"resolved": "https://registry.npmjs.org/other"}, {"dev": "moved"}, {"optional": "moved"}):
+        file.write_text(json.dumps({**doc, "packages": {**doc["packages"], place: {**doc["packages"][place], **change}}}), encoding="utf-8")
+        assert supply.fingerprint(folder, held) != before, change
+    file.write_text(json.dumps({**doc, "packages": {p: v for p, v in doc["packages"].items() if p != place}}), encoding="utf-8")
+    assert supply.fingerprint(folder, held) != before
+
+
+@pytest.mark.parametrize("text", ["{", "{}", '{"packages": {"node_modules/x": 5}}', "\xff"], ids=["no-json", "empty", "no-entry", "no-utf8"])
+def test_a_broken_npm_lock_is_refused_in_words_and_never_raises(repo, text):
+    """The fingerprint is asked before the lock itself is judged, so a broken file ended the screen and the checker in a traceback."""
+    (layout.folder("rea", repo) / "package-lock.json").write_bytes(text.encode("latin-1"))
+    found = [problem for problem in supply.lock_problems(repo) if "rea" in problem]
+    assert any("supply.ORDERED holds rea by" in problem for problem in found) and any("package-lock.json" in problem for problem in found), found
+    with pytest.raises(supply.ConsentError, match="Knight asks nothing: "):
+        supply.screen(repo)
+
+
+def test_a_module_of_go_is_held_by_the_hash_its_lock_gives(repo):
+    """No tool of that kind needs a line, since its row pins a signer; asked for one all the same, the function ended in a KeyError."""
+    held = lock(repo, "naabu")
+    assert supply.fingerprint(layout.folder("naabu", repo), held) == ", ".join(sorted(a["h1"] for a in held["artifacts"]))
+
+
+def test_an_ordered_image_is_held_by_its_digest(repo):
+    held = lock(repo, "zap")
+    assert supply.fingerprint(layout.folder("zap", repo), held) == ", ".join(sorted({a["ref"].rpartition("@")[2] for a in held["artifacts"]}))
+    assert supply.fingerprint(layout.folder("zap", repo), held).startswith("sha256:")
+
+
+def test_an_ordered_tool_is_told_so_on_the_screen_and_a_signed_one_is_never_exempt(repo, monkeypatch):
+    monkeypatch.setattr(supply, "NO_IDENTITY_EXEMPT", supply.NO_IDENTITY_EXEMPT - {"smugglex"})
+    monkeypatch.setattr(supply, "EXEMPT_WORDS", {k: v for k, v in supply.EXEMPT_WORDS.items() if k != "smugglex"})
+    monkeypatch.setattr(supply, "ORDERED", {"smugglex": SMUGGLEX, "nmap": "0" * 64})
+    assert supply.ORDER == "by the maintainer's order of 2026-12-27 to turn on every tool"
+    assert supply._exempt_words("smugglex") == f"installs by its fingerprint alone, {supply.ORDER}: Knight checks no signature on it"
+    rows = {row.tool: row for row in supply.trust_rows(repo)}
+    assert supply.exempt(rows["smugglex"]) and not supply.exempt(rows["nmap"])
+
+
+def test_a_line_of_the_order_that_opens_nothing_is_named(repo, monkeypatch):
+    assert supply.ordered_problems(repo) == []
+    monkeypatch.setattr(supply, "ORDERED", {"nobody": "0" * 64, "nmap": "0" * 64, "garak": "0" * 64})
+    assert supply.ordered_problems(repo) == [
+        "supply.ORDERED: NO_IDENTITY_EXEMPT names garak already, so one of the two goes out",
+        "supply.ORDERED: nmap's trust row pins a signer, so it needs no line here",
+        "supply.ORDERED: nobody has no trust row, so its line opens nothing and goes out"]
+
+
 def _released(repo: Path, released: datetime.date) -> dict[str, dict]:
     """Each exempt tool's lock dated `released`, installed on COOLDOWN_DAY; one refused before its lock is read (REFUSED) aside."""
     for tool in supply.NO_IDENTITY_EXEMPT - set(REFUSED):
@@ -592,6 +765,19 @@ def test_a_tool_exempt_by_name_installs_on_the_day_its_cooldown_ends(repo, store
     assert set(days.values()) == {7}
     found = _released(repo, COOLDOWN_DAY - datetime.timedelta(days=7))
     assert {t: r["status"] for t, r in found.items()} == dict.fromkeys(FOLDERS, "installed"), found
+
+
+def test_an_archive_that_cannot_be_read_at_the_package_dates_fails_the_fetch_and_never_raises(repo, store, monkeypatch):
+    # An installed Knight reads an npm tool's package dates from its archive, which a fault or a newer install can leave
+    # unreadable. Failed before: the archive's error ended the install in a traceback, with no failed result for the tool.
+    def unreadable(*_args):
+        raise packed.PackedError("folders.zip cannot be read for this test")
+
+    monkeypatch.setattr(supply, "npm_cooldown", unreadable)
+    found = _released(repo, COOLDOWN_DAY - datetime.timedelta(days=7))
+    for tool in sorted(supply.NO_IDENTITY_EXEMPT - set(REFUSED)):
+        assert (found[tool]["status"], found[tool]["stage"], found[tool]["reason"]) == ("failed", "fetch", "folders.zip cannot be read for this test"), found[tool]
+        assert tool not in supply.manifest()
 
 
 def test_the_exempt_list_is_one_constant_that_nothing_extends():
@@ -721,7 +907,7 @@ def test_a_yes_holds_what_the_screen_said_and_not_the_lock_alone(repo, store, mo
         supply.install(given, repo, docker=daemons.lanes())
     assert store.built() == [] and supply.manifest() == {} and install_entries() == []
     # A yes to the screen as it stands now installs.
-    assert {r["status"] for r in supply.install(consent(repo), repo, docker=daemons.lanes()) if r["tool"] not in REFUSED or moved == "status"} == {"installed"}
+    assert {r["status"] for r in supply.install(consent(repo), repo, docker=daemons.lanes()) if r["tool"] not in REFUSED or (moved == "status" and r["tool"] == "invoke-atomic")} == {"installed"}
 
 
 def test_the_install_says_as_each_tool_it_takes_begins_and_ends(repo, store):

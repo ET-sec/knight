@@ -44,12 +44,14 @@ NAMED_APART: Table = frozenset({("mcp", "mcp-scan")})
 # The tools that look for nothing, so none of their calls is ever read as a clean target: a replay's replies are judged by
 # the verifier, which calls a silent one inconclusive, and the others do the one thing they were asked and say how it ended.
 # The two-account reads (`swap`, `swaplist`, `seed`) do look for something, and each finished one files its candidate whatever it read, so
-# none is read as clean either. Each profile is named, so a new one of these tools has to be judged.
+# none is read as clean either. A call of lane re reads a binary the engagement holds and names no target, so it asks
+# nobody anything and has no answers to count. Each profile is named, so a new one of these tools has to be judged.
 LOOKS_FOR_NOTHING: Table = frozenset({
     ("web", "replay", "request"), ("web", "replay", "active"), ("web", "replay", "race"), ("web", "replay", "send"),
     ("web", "signin", "account"), ("web", "signin", "swap"), ("web", "signin", "swaplist"), ("web", "signin", "seed"), ("web", "signin", "upgrade"),
     ("web", "confirm", "bearer"), ("mcp", "mcp-call", "call"), ("mcp", "mcp-call", "call_token"),
     ("ai", "canary-plant", "plant"), ("ai", "canary-plant", "remove"),
+    ("re", "re-identify", "identify"), ("re", "ghidra", "export"), ("re", "rea", "static"),
 })
 # The profiles whose run fails when nothing at all came back, by lane, tool and profile (None for a tool with no catalog
 # profile): the call finished, so the target answered at least once, whatever it did later. ZAP's active profile is one

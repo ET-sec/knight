@@ -52,8 +52,12 @@ instance_dir() { (cd "$LIMA_HOME/$NAME" && pwd -P); }
 
 # Outside every profile's reach, under the operator's home and keyed on the instance's
 # resolved path: a run boot leaves this stamp, and build refuses an instance that has run
-# calls until delete and create make a fresh one.
-STATE="$HOME/.knight/knight-net"
+# calls until delete and create make a fresh one. The home is the account's own, from the
+# password database as paths.account_home reads it, never $HOME: a caller with HOME pointed
+# elsewhere must find the one stamp and generation every other caller finds.
+ACCOUNT_HOME=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: //p') || ACCOUNT_HOME=
+[ -n "$ACCOUNT_HOME" ] && [ -d "$ACCOUNT_HOME" ] || die "the account's home cannot be read from the password database (dscl), so knight-net's state folder has no place; nothing was done"
+STATE="$ACCOUNT_HOME/.knight/knight-net"
 stamp() { printf '%s/run-booted.%s' "$STATE" "$(printf %s "$LIMA_HOME/$NAME" | shasum -a 256 | cut -c1-16)"; }
 # The instance's generation: a random value create writes beside the stamp
 # and delete removes, which the guest cannot reach, so an off-lab call's spend is keyed on it and never on the id the
@@ -65,6 +69,12 @@ state() {
   [ -e "$LIMA_HOME/$NAME" ] || { echo Missing; return; }
   limactl list --format '{{.Status}}' "$NAME" 2>/dev/null || echo Unknown
 }
+
+# Which build script made this instance: the SHA-256 of the file the build phase ran, written once it has run to its end,
+# beside the stamp, where the guest cannot reach it. knight doctor holds knight-re's to the script of its own checkout, so a
+# machine an older script made, with older pins in it, is said and never passes in silence.
+built_by() { s=$(stamp); printf '%s/built-by.%s' "$STATE" "${s##*.}"; }
+script_sum() { shasum -a 256 "$HERE/provision-net.sh" | cut -d' ' -f1; }
 
 # Docker Desktop's VM and knight-net never run together on an 8 GiB Mac (the same
 # processes confine.docker_desktop_vm_running looks for).
@@ -152,7 +162,7 @@ stop() {
   i=0; while [ -n "$(agents)" ] && [ $i -lt 15 ]; do sleep 1; i=$((i+1)); done
   for sig in TERM KILL; do
     left=$(agents); [ -z "$left" ] && return 0
-    echo "knight-net: ending host agent $left with SIG$sig" >&2
+    echo "knight-net: ending host agent $left with SIG$sig" >&2 || true
     kill -s "$sig" $left 2>/dev/null || true
     sleep 3
   done
@@ -347,17 +357,23 @@ case "${1:-}" in
     [ ! -e "$(stamp)" ] || die "knight-net has run calls since it was created; sandbox/vm/knight-net.sh delete, then create"
     [ "$(state)" = Stopped ] || die "instance is $(state); stop it first"
     # The VM never stays up under the build profile: every exit stops it, whether
-    # provisioning succeeds, fails, times out or is interrupted.
-    trap 'stop' EXIT
-    trap 'exit 130' INT TERM
+    # provisioning succeeds, fails, times out, is interrupted or loses its terminal (SIGHUP).
+    # The stop ignores a second signal, so a second Ctrl-C or SIGHUP cannot cut it short.
+    trap 'trap "" INT TERM HUP; stop' EXIT
+    trap 'exit 130' INT TERM HUP
     boot build
+    sum=$(script_sum)
+    rm -f "$(built_by)"
     limactl shell "$NAME" -- sudo sh -s <"$HERE/provision-net.sh" || die "provision-net.sh failed; knight-net stopped"
+    [ "$(script_sum)" = "$sum" ] || die "sandbox/vm/provision-net.sh changed while it ran, so nothing says which script made this instance; build again"
+    mkdir -p "$STATE"
+    (umask 077; set -C; printf '%s\n' "$sum" >"$(built_by)")
     # Before the trap stops the VM: the build profile is the only phase that loads images.
     load
     ;;
   start) boot net-run ;;
   stop) stop ;;
-  delete) s=$(stamp); g=$(generation); stop; limactl delete -f "$NAME"; rm -f "$s" "$g" ;;
+  delete) s=$(stamp); g=$(generation); b=$(built_by); stop; limactl delete -f "$NAME"; rm -f "$s" "$g" "$b" ;;
   update)
     [ "$(state)" = Stopped ] || die "instance is $(state); stop it first"
     # Removed first, so a symlink planted in its place is never written through.

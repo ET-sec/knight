@@ -9,8 +9,8 @@ name: image-arch
 # A branch that changes a file a pin comes from, or the code that reads them, gets a run of this workflow by hand on
 # that branch (gh workflow run image-arch.yml --ref <branch>), and the pull request links the run. PIN_SOURCES below
 # names those files as shell case patterns, where * crosses folders, so a pattern matches at least every name
-# scripts/pins.py reads (discover: tool profiles, Dockerfiles and Containerfiles at any depth, compose files and
-# workflows); tests/test_check_images_arch.py holds every file a pin comes from to one of them.
+# scripts/pins.py reads (discover: tool profiles, Dockerfiles and Containerfiles at any depth, compose files,
+# workflows and the files of sandbox/vm/); tests/test_check_images_arch.py holds every file a pin comes from to one of them.
 on:
   schedule:
     - cron: "29 7 * * *"
@@ -41,7 +41,7 @@ jobs:
         env:
           PIN_SOURCES: >-
             scripts/pins.py scripts/tracked.py scripts/check_images_arch.py
-            profiles/*/*.yaml .github/workflows/*.y*ml
+            profiles/*/*.yaml .github/workflows/*.y*ml sandbox/vm/*
             Dockerfile Dockerfile.* */Dockerfile */Dockerfile.* *.Dockerfile
             Containerfile Containerfile.* */Containerfile */Containerfile.* *.Containerfile
             compose.y*ml compose.*.y*ml */compose.y*ml */compose.*.y*ml

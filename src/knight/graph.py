@@ -131,6 +131,23 @@ account, which the graph does not read: account_role gives it from the scope a r
 mapped again as the same account replaces its steps, as a later scan replaces a service's facts. No edge names either
 kind: a map says what the operator's own steps sent, signed in, and a rule set reads it to plan.
 
+A finished call of lane re whose record holds Ghidra's export of a binary (`re_functions`) adds places worth reading,
+after every node above, and only when the caller hands `kb`, the knowledge base's sink imports, each with the ids of
+the entries that list it (kb.by_sink); without it the graph is the one it was. One `sink_candidate` node stands for a
+function of the binary that calls such an import, at most MAX_SINK_CANDIDATES for one binary: first the functions that
+match the most entries, then those with the most call sites of such imports, then the lowest address. It holds the
+binary's SHA-256, the address, the entries' ids, the count of those call sites and its rank, and no name of a function
+or an import and no other text of the export; its ID is a hash of the binary's hash and the address. One `sink_stage`
+node for each binary that has an export counts the functions the export holds, the places kept and those past the bound,
+and the functions, the import names and the callers the export itself left out, so nobody reads a short list as a clean
+file, or a missing edge as a call that is not there. A `flows_to` edge joins two kept places of
+one binary where the first calls the second. No host, service or vantage names a binary, so no other edge does, and
+the advisor is shown neither kind. The last export of a binary in chain order is the one read.
+
+Each `artifact_added` or `artifact_derived` entry adds an `artifact` node, after every node above: the artifact's
+SHA-256, how it entered the engagement, who wrote it and, for a derived one, the artifact it was made from, so rule set
+re-1 knows which of the scope's artifacts Knight holds and what each is held to. A job of lane re names its artifact in place of a target.
+
 Jobs that failed are listed too, by job, with how many times each failed and
 why, under `failed` with its own hash `failed_sha256`, so the selector can stop
 proposing a job that keeps failing. `build` lists the web lane's failed jobs
@@ -151,10 +168,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import parse_qsl
 
-from knight import accountsource, loot, parse, parsers, profile, records
+from knight import accountsource, artifacts, loot, parse, parsers, profile, records
 # The spelling of a target, an address and an origin, and the error a refusal raises, live in naming.py so the planner's
 # rules can read them without this module; every name stays importable from here.
 from knight.naming import SCHEMES, GraphError, _ip, canonical_target, origin
@@ -174,6 +192,11 @@ MAX_APP_PAGES = 500
 # set's failure cap counts the same set (rules/caps.py COUNTED). secrets_capped joins the tool's own exit and a parser
 # refusal: the target floods the scrub, so a crawl that keeps drawing it must stop rather than be planned again.
 COUNTED_FAILURES = ("tool_exit", "parser", "secrets_capped")
+# What counts besides against a call on a binary. Such a call has no network, so nothing but the file decides how long the
+# tool works and how much it prints: a call Knight ended at its own time limit, one whose output passed its cap, and one
+# whose output was no whole member. Without them a file that hangs its tool is planned again at every plan. For a host
+# they stay Knight's own, since a slow network gives them too.
+ARTIFACT_COUNTED_FAILURES = (*COUNTED_FAILURES, "knight_timeout", "output_cap", "output_manifest")
 ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
 UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 TECH_HEADERS = {"server": "server", "powered_by": "x-powered-by"}
@@ -199,6 +222,8 @@ FACT_KINDS = ("pyrit_runs", "canary_plants")
 # The node kinds of the API mapper: an origin's map and its candidates. A candidate was read out of a script or answered
 # in the browser by the mapper itself, and never sent to the server by Knight, so no edge names either kind.
 CANDIDATE_KINDS = ("api_map", "api_endpoint")
+# The most functions of one binary the graph names as places worth reading (_sinks), the rest counted.
+MAX_SINK_CANDIDATES = 64
 # Candidates one origin keeps across all its maps, the first in chain order; the rest are counted on its api_map node.
 MAX_ORIGIN_API_ENDPOINTS = 1024
 # The node kinds of a signed-in workflow map: one map and its steps. A map's requests are what the
@@ -309,10 +334,40 @@ def without_accounts(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(out.values())
 
 
+def _artifact_name(value: Any, where: str) -> str:
+    """`value` when it is an artifact's name, a SHA-256 in lower case hexadecimal; GraphError naming `where` otherwise."""
+    if not isinstance(value, str) or not artifacts.SHA256.fullmatch(value):
+        raise GraphError(f"{where} names no artifact by its SHA-256")
+    return value
+
+
+def _artifact_node(entry: dict[str, Any], held: dict[str, dict[str, Any]]) -> None:
+    """The node for the artifact an artifact_added or artifact_derived entry names: its hash, how it entered the
+    engagement and who wrote it, each the stricter word where entries differ, as artifacts.proofs joins them. A derived
+    one holds its `parent` too, the artifact it was made from, or None when its entries name no parent or two, so a rule
+    can judge the whole line back to the added root as the gate does. It holds no name, no path and nothing of the
+    bytes, and no edge names it, since nothing exposes or reaches an artifact."""
+    where = f"audit chain entry {entry.get('seq')}"
+    data = entry["data"] if isinstance(entry.get("data"), dict) else {}
+    sha256, author = _artifact_name(data.get("sha256"), where), data.get("author")
+    if author not in artifacts.AUTHORS:
+        raise GraphError(f"{where} names no author for artifact {sha256}")
+    said: dict[str, Any] = {"kind": "added", "author": author}
+    if entry["kind"] == artifacts.DERIVED:
+        named = data.get("parent")
+        said = {"kind": "derived", "author": author, "parent": _artifact_name(named, f"{where}, as the parent of {sha256},") if named is not None else None}
+    old = held.get(sha256)
+    # The proof's own join, never a second copy of it, so the graph and the gate's question cannot come to differ.
+    joined = artifacts._joined({"kind": old["entered"], "author": old["author"], **({"parent": old["parent"]} if "parent" in old else {})} if old else None, said)
+    held[sha256] = {"id": f"artifact:{sha256}", "kind": "artifact", "sha256": sha256, "entered": joined["kind"], "author": joined["author"],
+                    **({"parent": joined["parent"]} if "parent" in joined else {}), "evidence": [sha256]}
+
+
 def _done_job(call: dict[str, Any], name: str, prof: str | None) -> dict[str, Any]:
     """The job a finished call did: lane, tool, the catalog profile its chain entry names (`prof`, only when it names
-    one), canonical target and inputs, nothing a target wrote. Two calls of different profiles are two jobs. A job of
-    ACCOUNT_JOBS adds the account ids its call names, so two readers of one object are two jobs."""
+    one), canonical target, or the artifact a job of lane re read, and inputs, nothing a target wrote. Two calls of
+    different profiles are two jobs. A job of ACCOUNT_JOBS adds the account ids its call names, so two readers of one
+    object are two jobs."""
     lane, tool, inputs = call.get("lane"), call.get("tool"), call.get("inputs") or {}
     if not isinstance(lane, str) or not NAME.fullmatch(lane) or not isinstance(tool, str) or not NAME.fullmatch(tool):
         raise GraphError(f"record {name} names a lane or tool that is not a plain name")
@@ -329,7 +384,9 @@ def _done_job(call: dict[str, Any], name: str, prof: str | None) -> dict[str, An
     if not isinstance(inputs, dict) or not all(isinstance(k, str) and _plain_input(v) for k, v in inputs.items()):
         raise GraphError(f"record {name} holds inputs that are not plain text, whole numbers or lists of them")
     # Only a job whose call named a catalog profile carries one, so every other job keeps the shape plans recorded.
-    job = {"lane": lane, "tool": tool, **({"profile": prof} if prof else {}), "target": canonical_target(call["target"]), "inputs": dict(sorted(inputs.items()))}
+    # A job of lane re read an artifact, so it names that in place of a target.
+    subject = {"artifact": _artifact_name(call.get("artifact"), name)} if lane == profile.ARTIFACT_LANE else {"target": canonical_target(call["target"])}
+    job = {"lane": lane, "tool": tool, **({"profile": prof} if prof else {}), **subject, "inputs": dict(sorted(inputs.items()))}
     if (lane, tool, prof) in ACCOUNT_JOBS:
         for field in ACCOUNT_FIELDS:
             value = call.get(field)
@@ -339,6 +396,11 @@ def _done_job(call: dict[str, Any], name: str, prof: str | None) -> dict[str, An
                 raise GraphError(f"record {name} names an account that is not a plain id")
             job[field] = value
     return job
+
+
+def _about(job: dict[str, Any]) -> str:
+    """What a job was about, to sort by: its target, or the artifact it read."""
+    return str(job["target"] if "target" in job else job["artifact"])
 
 
 # The two-account read's list, whose finished objects are each the job a swap of that object would do.
@@ -474,7 +536,8 @@ def _page(page: Any, target: str, name: str) -> dict[str, Any]:
     }
 
 
-def build(engagement: str, upto: int | None = None, lanes: tuple[str, ...] | None = ("web",)) -> dict[str, Any]:
+def build(engagement: str, upto: int | None = None, lanes: tuple[str, ...] | None = ("web",), *,
+          kb: Mapping[str, Sequence[str]] | None = None) -> dict[str, Any]:
     """Build the engagement's graph. Raises GraphError rather than build from records it cannot trust.
 
     With `upto`, only chain entries up to and including that sequence number
@@ -487,14 +550,48 @@ def build(engagement: str, upto: int | None = None, lanes: tuple[str, ...] | Non
     each failed call in those lanes passed over because its profile, as this
     checkout holds it, does not read a null input the call recorded, so a
     later profile change never blocks a plan.
+
+    `kb` is the knowledge base's sink imports, each with the ids of the entries that list it (kb.by_sink). With it the
+    graph names the places worth reading in each binary Ghidra exported (_sinks); with None it names none.
     """
     try:
-        return _build(engagement, upto, lanes)
+        return _build(engagement, upto, lanes, kb)
     except records.RecordError as exc:
         raise GraphError(str(exc)) from exc
 
 
-def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("web",)) -> dict[str, Any]:
+def _scanned(call: dict[str, Any], assets: list[Any], name: str, evidence: str, hosts: dict[str, dict[str, Any]], services: dict[str, dict[str, Any]]) -> None:
+    """The host and the services one finished scan's assets show, added to `hosts` and `services` by node ID; `evidence` is
+    the hash of the bytes behind them and `name` the run record's, for an error."""
+    target = canonical_target(call["target"])
+    approved = call.get("resolved_address")
+    for asset in assets:
+        address, port, protocol = _asset(asset, name)
+        # A fact is about the one address the gate approved for this call; an address the output names counts for nothing.
+        if not isinstance(approved, str) or _ip(approved) != address:
+            raise GraphError(f"record {name} holds an asset for {address}, an address the gate did not approve for this call")
+        if not isinstance(asset.get("target"), str) or canonical_target(asset["target"]) != target:
+            raise GraphError(f"record {name} holds an asset for another target")
+        host_id = f"host:{target}"
+        host = hosts.setdefault(host_id, {"id": host_id, "kind": "host", "target": target, "addresses": [], "evidence": []})
+        host["addresses"] = sorted({*host["addresses"], address})
+        host["evidence"] = sorted({*host["evidence"], evidence})
+        service_id = f"service:{target}@{address}:{port}/{protocol}"
+        old = services.get(service_id, {})
+        fields = parse.merge_port(old, asset, SERVICE_FIELDS)
+        services[service_id] = {
+            "id": service_id,
+            "kind": "service",
+            "host": host_id,
+            "address": address,
+            "port": port,
+            "protocol": protocol,
+            **fields,
+            "evidence": sorted({*old.get("evidence", []), evidence}),
+        }
+
+
+def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("web",), kb: Mapping[str, Sequence[str]] | None = None) -> dict[str, Any]:
     """build's work: records and evidence come through records.py, whose RecordError build turns into a GraphError."""
     head, entries = records.counted(engagement, upto)
     reader = records.open(engagement)
@@ -513,13 +610,20 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
     done: dict[str, dict[str, Any]] = {}
     failed: dict[str, dict[str, Any]] = {}
     skipped: list[dict[str, str]] = []
+    # Ghidra's last export of each binary, by the binary's SHA-256, with the hash of the evidence behind it.
+    exports: dict[str, tuple[dict[str, Any], str]] = {}
+    # The artifacts brought into the engagement, by SHA-256.
+    brought: dict[str, dict[str, Any]] = {}
     for entry in entries:
         data = entry.get("data")
+        if entry.get("kind") in (artifacts.ADDED, artifacts.DERIVED):
+            _artifact_node(entry, brought)
+            continue
         if entry.get("kind") == "call" and isinstance(data, dict) and data.get("status") != "done":
             _failed_plant(entry, channels["canary_documents"], ledger)
         if entry.get("kind") == "call" and isinstance(data, dict) and data.get("status") == "failed" and (lanes is None or data.get("lane") in lanes):
             # A job that failed, in a lane asked for: the job, how often and why, so the selector can stop proposing a job
-            # that keeps failing. Only the target's doing counts, the causes COUNTED_FAILURES lists: the tool's own exit,
+            # that keeps failing. Only the target's doing counts, the causes COUNTED_FAILURES lists, and for a binary those of ARTIFACT_COUNTED_FAILURES: the tool's own exit,
             # output the parser refused, and a scrub flood past the secret cap (secrets_capped). Docker's own exits,
             # Knight's output cap, a kill at Knight's timeout and a harness error do not.
             if "record" not in data:
@@ -527,7 +631,7 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
                 raise GraphError(f"audit chain entry {entry.get('seq')} records a failed call with no run record, which knight run writes for every call; the chain is damaged or was not written by knight run")
             body = reader.read_record(data)
             cause = body.get("failure")
-            if cause not in COUNTED_FAILURES:
+            if cause not in (ARTIFACT_COUNTED_FAILURES if data.get("lane") == profile.ARTIFACT_LANE else COUNTED_FAILURES):
                 continue
             try:
                 job = _done_job(body["call"], data["record"], _entry_profile(data, body["call"], data["record"]))
@@ -554,6 +658,9 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
         for field in CHANNELS:
             if body.get(field) is not None and _channel(reader, body, job, name, field, hosts, channels[field], entry, ledger):
                 sources.append(data["record_sha256"])
+        if kb is not None and body.get("re_functions") is not None:
+            exports[_exported(body, job, name)] = (body["re_functions"][0], reader.evidence_digest(body, name))
+            sources.append(data["record_sha256"])
         assets = body.get("assets")
         if assets is None:
             continue
@@ -563,32 +670,7 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
             continue
         evidence = reader.evidence_digest(body, name)
         sources.append(data["record_sha256"])
-        target = canonical_target(body["call"]["target"])
-        approved = body["call"].get("resolved_address")
-        for asset in assets:
-            address, port, protocol = _asset(asset, name)
-            # A fact is about the one address the gate approved for this call; an address the output names counts for nothing.
-            if not isinstance(approved, str) or _ip(approved) != address:
-                raise GraphError(f"record {name} holds an asset for {address}, an address the gate did not approve for this call")
-            if not isinstance(asset.get("target"), str) or canonical_target(asset["target"]) != target:
-                raise GraphError(f"record {name} holds an asset for another target")
-            host_id = f"host:{target}"
-            host = hosts.setdefault(host_id, {"id": host_id, "kind": "host", "target": target, "addresses": [], "evidence": []})
-            host["addresses"] = sorted({*host["addresses"], address})
-            host["evidence"] = sorted({*host["evidence"], evidence})
-            service_id = f"service:{target}@{address}:{port}/{protocol}"
-            old = services.get(service_id, {})
-            fields = parse.merge_port(old, asset, SERVICE_FIELDS)
-            services[service_id] = {
-                "id": service_id,
-                "kind": "service",
-                "host": host_id,
-                "address": address,
-                "port": port,
-                "protocol": protocol,
-                **fields,
-                "evidence": sorted({*old.get("evidence", []), evidence}),
-            }
+        _scanned(body["call"], assets, name, evidence, hosts, services)
 
     ordered = sorted(services.values(), key=lambda s: (s["host"], s["address"], s["protocol"], s["port"]))
     edges = []
@@ -622,11 +704,15 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
             n["probes"] = [{"probe": probe, **counts} for probe, counts in sorted(n["probes"].items())]
         edges.append({"from": n["host"], "to": n["id"], "kind": "exposes", "evidence": n["evidence"]})
         edges.append({"from": VANTAGE, "to": n["id"], "kind": "reaches", "evidence": n["evidence"]})
-    nodes = ([{"id": VANTAGE, "kind": "vantage"}] if services or web or reached else []) + [hosts[k] for k in sorted(hosts)] + ordered + web + paged + found
+    nodes = ([{"id": VANTAGE, "kind": "vantage"}] if services or web or reached else []) + [hosts[k] for k in sorted(hosts)] + ordered + web + paged + found + [brought[k] for k in sorted(brought)]
+    # The places worth reading in each binary come last, so a chain with no export builds the graph it built before.
+    for artifact in sorted(exports):
+        places, flows = _sinks(artifact, *exports[artifact], kb or {})
+        nodes, edges = nodes + places, edges + flows
     facts = {"nodes": nodes, "edges": edges}
     bare = {k: [{f: v for f, v in item.items() if f != "evidence"} for item in items] for k, items in facts.items()}
-    done_jobs = [done[k] for k in sorted(done, key=lambda k: (done[k]["target"], done[k]["lane"], done[k]["tool"], done[k].get("profile", ""), k))]
-    failed_jobs = [failed[k] for k in sorted(failed, key=lambda k: (failed[k]["target"], failed[k]["lane"], failed[k]["tool"], failed[k].get("profile", ""), json.dumps(failed[k]["inputs"], sort_keys=True)))]
+    done_jobs = [done[k] for k in sorted(done, key=lambda k: (_about(done[k]), done[k]["lane"], done[k]["tool"], done[k].get("profile", ""), k))]
+    failed_jobs = [failed[k] for k in sorted(failed, key=lambda k: (_about(failed[k]), failed[k]["lane"], failed[k]["tool"], failed[k].get("profile", ""), json.dumps(failed[k]["inputs"], sort_keys=True)))]
     return {
         "engagement": engagement,
         "sha256": _hash(facts),
@@ -640,6 +726,62 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
         "skipped": skipped,
         "chain_head": head,
     }
+
+
+def _exported(body: dict[str, Any], job: dict[str, Any], name: str) -> str:
+    """The binary a finished call's Ghidra export describes, by its SHA-256, once the record is lane re's own, names the
+    call's artifact as knight run does (commit.subject), holds to its parser's declaration again and is of the artifact
+    the gate judged and of the action the call asked for. The words quote nothing the record holds."""
+    if (job["lane"], job["tool"]) != (profile.ARTIFACT_LANE, "ghidra"):
+        raise GraphError(f"record {name} holds re_functions from a call of another lane or tool; only lane re with ghidra writes them")
+    found = body["re_functions"] if isinstance(body["re_functions"], list) else []
+    if any(not isinstance(r, dict) or r.get("artifact") != job["artifact"] for r in found):
+        raise GraphError(f"record {name} holds re_functions for another artifact")
+    kept = [{k: v for k, v in r.items() if k != "artifact"} for r in found]
+    try:
+        parse.ghidra_check(kept, job["artifact"], job["inputs"].get("action"))
+        parsers.check_records("ghidra_json_v1", kept)
+    except (parse.ParseError, parsers.FieldError):
+        # The parser's reason can quote a key the record holds, so the refusal names the parser alone.
+        raise GraphError(f"record {name} holds re_functions that ghidra_json_v1 does not write for the call's artifact") from None
+    return str(job["artifact"])
+
+
+def _sink_id(artifact: str, segment: int, offset: int) -> str:
+    """The node ID of one place of one binary: a hash of the binary's hash and the address, so no text of it shapes an ID."""
+    return "sink:" + hashlib.sha256(f"{artifact}:{segment:x}:{offset:x}".encode()).hexdigest()[:24]
+
+
+def _sinks(artifact: str, export: dict[str, Any], evidence: str, kb: Mapping[str, Sequence[str]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The places worth reading in one binary, and the calls between them: its sink_stage node, then at most
+    MAX_SINK_CANDIDATES sink_candidate nodes in rank order, then one flows_to edge for each kept place that calls another.
+
+    A function is a place when it calls an import of `kb`. The rank is by the most entries matched, then the most call
+    sites of those imports, then the lowest address, so one export always gives one order. An import's name is read here
+    to look it up, and stays here: no node and no edge holds it."""
+    found = []
+    for fn in export["functions"]:
+        known = [one for one in fn["imports"] if one["name"] in kb]
+        if known:
+            found.append((sorted({i for one in known for i in kb[one["name"]]}), sum(one["calls"] for one in known), fn))
+    found.sort(key=lambda each: (-len(each[0]), -each[1], each[2]["segment"], each[2]["offset"]))
+    kept = {(fn["segment"], fn["offset"]): _sink_id(artifact, fn["segment"], fn["offset"]) for _ids, _calls, fn in found[:MAX_SINK_CANDIDATES]}
+    nodes: list[dict[str, Any]] = [{"id": f"sinks:{artifact}", "kind": "sink_stage", "artifact": artifact, "functions": len(export["functions"]), "kept": len(kept),
+                                    "capped": len(found) - len(kept), "functions_dropped": export["functions_dropped"],
+                                    "names_dropped": sum(fn["imports_dropped"] for fn in export["functions"]),
+                                    "callers_dropped": sum(fn["callers_dropped"] for fn in export["functions"]),
+                                    # Whether the look was whole, and how much code stands in no function.
+                                    "analysis": export["analysis"], "code_bytes": export["code_bytes"], "code_unread": export["code_unread"],
+                                    "error_marks": export["error_marks"], "import_lines": export["import_lines"],
+                                    "evidence": [evidence]}]
+    edges = []
+    for rank, (ids, calls, fn) in enumerate(found[:MAX_SINK_CANDIDATES], start=1):
+        place = kept[fn["segment"], fn["offset"]]
+        nodes.append({"id": place, "kind": "sink_candidate", "artifact": artifact, "segment": fn["segment"], "address": f"0x{fn['offset']:x}", "kb_ids": ids,
+                      "calls": calls, "rank": rank, "evidence": [evidence]})
+        edges += [{"from": kept[segment, offset], "to": place, "kind": "flows_to", "evidence": [evidence]}
+                  for segment, offset in fn["callers"] if (segment, offset) in kept]
+    return nodes, edges
 
 
 def _technologies(app_pages: list[dict[str, Any]]) -> list[dict[str, str]]:

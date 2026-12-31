@@ -84,7 +84,7 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | The container socket is never mounted into any container | planned | No milestone set |
 | Lane containers: non-root user, read-only root filesystem, all capabilities dropped, seccomp, resource limits | auto | `test_an_in_scope_scan_runs_hardened_and_keeps_its_output`: `src/knight/run.py` starts every tool with `--cap-drop ALL`, `no-new-privileges`, `--read-only`, user 65534 and memory, process and central processing unit (CPU) limits, all asserted by the test, under Docker's default seccomp profile; the compose and Helm lint has no milestone set |
 | No profile asks for a capability | planned | True today; no test holds it for every profile |
-| Reverse engineering tools run in `knight-re` alone, with no network | planned | M7; no such tool runs yet |
+| Reverse engineering tools run in `knight-re` alone, a virtual machine with no network made anew for each engagement | planned | M7. The machine and its walls are built, and the gate refuses a call on a file anywhere else (`policy/gate_artifact_test.rego`); no such tool runs yet |
 
 ## 6. Records and telemetry
 

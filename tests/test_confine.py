@@ -788,6 +788,85 @@ def test_net_problems_fails_while_knight_re_or_docker_desktops_vm_runs(net_confi
     assert any(phrase in p for p in problems), problems
 
 
+RE_INST = {"name": "knight-re", "status": "Running", "dir": "/x/knight-re", "hostAgentPID": 4242, "config": {}}
+
+
+@pytest.fixture
+def re_confined(monkeypatch, real_re_problems):
+    """A knight-re that passes every reader an artifact call asks; each test breaks one. Calls are kept by reader, with
+    their name argument."""
+    seen = []
+    monkeypatch.setattr(confine.sys, "platform", "darwin")
+    monkeypatch.setattr(confine, "instance", lambda name=confine.NAME: seen.append(("instance", name)) or (RE_INST if name == confine.NAME else None))
+    for reader in ("config_problems", "host_agent_problems"):
+        monkeypatch.setattr(confine, reader, lambda inst, name=confine.NAME, _r=reader: seen.append((_r, name)) or [])
+    for reader in ("profile_problems", "master_problems", "listener_problems", "log_problems"):
+        monkeypatch.setattr(confine, reader, lambda inst, _r=reader: seen.append((_r, inst["dir"])) or [])
+    monkeypatch.setattr(confine, "host_agent_profile", lambda inst: "run")
+    monkeypatch.setattr(confine, "guest_alive", lambda inst: True)
+    monkeypatch.setattr(confine, "docker_desktop_vm_running", lambda: False)
+    monkeypatch.setattr(confine, "host_agent_running", lambda name: seen.append(("host_agent_running", name)) or False)
+    monkeypatch.setattr(confine, "filevault_on", lambda: True)
+    monkeypatch.setattr(confine, "docker_info", lambda name=confine.NAME, daemon=None: seen.append(("docker_info", name)) or INFO)
+    # knight-net's own two readers, of the net relay's port: a knight-re call never asks them.
+    for reader in ("net_run_profile_problems", "relay_holder_problems"):
+        monkeypatch.setattr(confine, reader, lambda inst, _r=reader: pytest.fail(f"{_r} was asked about knight-re"))
+    return monkeypatch, seen
+
+
+@pytest.mark.parametrize(("reader", "value", "phrase"), [
+    ("config_problems", ["host folders are mounted"], "host folders are mounted"),
+    ("host_agent_problems", ["process 4242 is not this instance's limactl host agent"], "not this instance's"),
+    ("host_agent_profile", "none", "so the guest can reach the host and the internet"),
+    ("host_agent_profile", "build", "restart it with sandbox/vm/knight-re.sh start"),
+    ("host_agent_profile", "unknown", "cannot be identified"),
+    ("host_agent_profile", _raises(confine.ConfineError("the host agent is not running")), "the host agent is not running"),
+    ("profile_problems", ["it can start a shell"], "it can start a shell"),
+    ("master_problems", ["Lima's ssh master (pid 7) is not under the run profile"], "ssh master"),
+    ("listener_problems", ["the host agent listens on TCP 127.0.0.1:17890 (LISTEN)"], "17890"),
+    ("listener_problems", _raises(confine.ConfineError("could not list the host agent's sockets (lsof failed or timed out)")), "lsof failed"),
+    ("log_problems", ["the instance logs hold 2048 MiB"], "2048 MiB"),
+    ("guest_alive", False, "limactl says knight-re runs but the guest does not answer; sandbox/vm/knight-re.sh stop, then start"),
+    ("docker_desktop_vm_running", True, "Docker Desktop's VM runs beside knight-re"),
+    ("docker_desktop_vm_running", _raises(confine.ConfineError("could not tell whether Docker Desktop's VM runs (pgrep failed)")), "pgrep failed"),
+    ("host_agent_running", True, "knight-net's host agent runs beside knight-re; sandbox/vm/knight-net.sh stop"),
+    ("filevault_on", None, "FileVault is not on; knight-re's calls need it"),
+    ("filevault_on", False, "FileVault is not on; knight-re's calls need it"),
+    ("docker_info", {**INFO, "Runtimes": {"runc": {}}}, "runsc is not registered"),
+    ("docker_info", {**INFO, "LoggingDriver": "json-file"}, "container logs are on (json-file)"),
+    ("docker_info", _raises(confine.ConfineError("the Docker daemon inside knight-re is not answering on its forwarded socket")), "not answering"),
+    ("instance", lambda name=confine.NAME: None, "knight-re is not created; sandbox/vm/knight-re.sh create, build, then start"),
+    ("instance", lambda name=confine.NAME: {**RE_INST, "status": "Stopped"}, "knight-re is stopped, not running; sandbox/vm/knight-re.sh start runs it confined"),
+    ("instance", _raises(confine.ConfineError("limactl is not installed or did not answer")), "limactl is not installed"),
+])
+def test_re_problems_names_each_failed_reader_and_is_empty_only_when_every_one_passes(re_confined, reader, value, phrase):
+    # Decision 0020, point 5: a failing check refuses artifact calls, so the call needs the list doctor's rows read.
+    monkeypatch, seen = re_confined
+    assert confine.re_problems() == []
+    # Every reader asked about knight-re, by its name or its folder, and the neighbour's host agent by knight-net's name.
+    assert ("instance", confine.NAME) in seen and ("config_problems", confine.NAME) in seen
+    assert ("host_agent_problems", confine.NAME) in seen and ("docker_info", confine.NAME) in seen
+    assert ("host_agent_running", confine.NET) in seen
+    assert {r for r, arg in seen if arg == RE_INST["dir"]} == {"profile_problems", "master_problems", "listener_problems", "log_problems"}
+    monkeypatch.setattr(confine, reader, value if callable(value) else (lambda *a, _v=value, **k: _v))
+    problems = confine.re_problems()
+    assert any(phrase in p for p in problems), problems
+
+
+def test_re_problems_off_macos_is_one_fixed_problem(re_confined):
+    monkeypatch, seen = re_confined
+    monkeypatch.setattr(confine.sys, "platform", "linux")
+    assert confine.re_problems() == ["not macOS"]
+    assert seen == []
+
+
+def test_a_unit_test_that_stands_in_no_knight_re_row_fails_when_it_reaches_re_problems(monkeypatch):
+    # Off macOS here, so the real function would answer at once and read nothing.
+    monkeypatch.setattr(confine.sys, "platform", "linux")
+    with pytest.raises(pytest.fail.Exception, match=r"^a test reached for knight-re's VM and its daemon through confine\.re_problems\(\); "):
+        confine.re_problems()
+
+
 def test_a_unit_test_that_stands_in_no_knight_net_row_fails_when_it_reaches_net_problems(monkeypatch):
     # Failed before its change: confine.net_problems stood for every unit test, so a knight-net call
     # that stood in no rows ran limactl, lsof, pgrep and docker info against the guest's daemon. Off macOS here, so the

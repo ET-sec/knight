@@ -26,6 +26,12 @@ net_scope := object.union(g.scope, {"web_daemon": "knight-net"})
 
 on(call, daemon) := object.union(call, {"daemon": daemon})
 
+# What the daemon rule adds for a call outside lane re that names knight-re, which runs artifact work alone since M7
+# PR1's artifact branch, and for a call on any other daemon: nothing.
+off_re(daemon, lane) := {sprintf("lane %s never runs on knight-re, which runs artifact work only", [lane])} if {
+	daemon == "knight-re"
+} else := set()
+
 exploit_reason(daemon) := sprintf("zap/active is exploit class web work, which runs only on knight-net (decision 0020, as amended); the harness reports daemon %s", [daemon])
 
 scope_reason(daemon) := sprintf("the scope names knight-net as the web daemon of engagement lab-001, and the harness reports daemon %s", [daemon])
@@ -39,7 +45,7 @@ test_web_exploit_on_lanes_is_refused_with_its_reason if {
 	g.allowed(on(signed_active, "knight-net"))
 	every daemon in ["lanes", "knight-re"] {
 		not g.allowed(on(signed_active, daemon))
-		g.reasons(on(signed_active, daemon)) == {exploit_reason(daemon)}
+		g.reasons(on(signed_active, daemon)) == {exploit_reason(daemon)} | off_re(daemon, "web")
 	}
 
 	# Unsigned, the call is one a signature would let through only on knight-net.
@@ -67,7 +73,7 @@ test_a_knight_net_scope_refuses_a_baseline_on_lanes if {
 	count(g.reasons_with(on(baseline, "knight-net"), net_scope)) == 0
 	every daemon in ["lanes", "knight-re"] {
 		not g.allowed_with(on(baseline, daemon), net_scope)
-		g.reasons_with(on(baseline, daemon), net_scope) == {scope_reason(daemon)}
+		g.reasons_with(on(baseline, daemon), net_scope) == {scope_reason(daemon)} | off_re(daemon, "web")
 	}
 	not g.allowed_with(baseline, net_scope)
 	g.reasons_with(baseline, net_scope) == {scope_reason("unnamed")}
@@ -118,11 +124,16 @@ test_every_daemon_refusal_is_run_wide if {
 
 test_a_baseline_under_a_lanes_scope_needs_no_daemon if {
 	not "web_daemon" in object.keys(g.scope)
-	every call in [baseline, on(baseline, "lanes"), on(baseline, "knight-net"), on(baseline, "knight-re")] {
+	every call in [baseline, on(baseline, "lanes"), on(baseline, "knight-net")] {
 		g.allowed(call)
 		count(g.reasons(call)) == 0
 		not run_wide(call, g.scope)
 	}
+
+	# knight-re runs artifact work alone: a baseline there is refused, run-wide, by that rule alone.
+	not g.allowed(on(baseline, "knight-re"))
+	g.reasons(on(baseline, "knight-re")) == off_re("knight-re", "web")
+	run_wide(on(baseline, "knight-re"), g.scope)
 	g.allowed_with(baseline, object.union(g.scope, {"web_daemon": "lanes"}))
 }
 

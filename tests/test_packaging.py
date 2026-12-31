@@ -108,7 +108,13 @@ def test_nothing_else_of_the_repository_is_carried():
     # Tests, docs, workflows and the scripts stay out: an installed copy has no use for them.
     tops = {name.split("/")[0] for name in bundled()}
     assert not tops & {"tests", "docs", "scripts", ".github", "src", "evals"}
-    assert not [name for name in bundled() if "/" not in name or name.startswith(("sandbox/vm/", "config/kb/")) or name == "config/facts.yaml"]
+    assert not [name for name in bundled() if "/" not in name or name.startswith("sandbox/vm/") or name == "config/facts.yaml"]
+
+
+def test_the_knowledge_base_is_carried_whole_since_a_plan_of_re_2_reads_it():
+    # Failed before: the folder was left out by name, so an installed Knight refused every plan under rule set re-2.
+    here = {f"config/kb/{path.name}" for path in (ROOT / "config" / "kb").glob("*.yaml")}
+    assert len(here) >= 5 and here <= set(bundled())
 
 
 def test_the_list_of_a_source_package_is_never_tracked(tmp_path, monkeypatch, capsys):

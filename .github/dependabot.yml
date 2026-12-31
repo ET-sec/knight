@@ -37,6 +37,12 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+  # re-identify's lock file: LIEF, by the hashes of the two wheels its image installs (containers/re-identify/README.md).
+  - package-ecosystem: pip
+    directory: /containers/re-identify
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
   # Snyk Agent Scan's lock file, compiled from requirements.in with hashes (containers/agent-scan/README.md).
   - package-ecosystem: pip
     directory: /containers/agent-scan
@@ -106,6 +112,7 @@ updates:
       - /containers/crawler
       - /sandbox/egress
       - /containers/garak
+      - /containers/ghidra
       - /sandbox/guard
       - /sandbox/holder
       - /containers/invoke-atomic
@@ -120,6 +127,7 @@ updates:
       - /lab/ledgerline
       - /lab/lure
       - /lab/oast
+      - /lab/re/toolchain
       - /lab/staging
       - /containers/mcp-call
       - /containers/mcpfuzz
@@ -131,6 +139,8 @@ updates:
       - /containers/param-finder
       - /sandbox/proxy
       - /containers/pyrit
+      - /containers/re-identify
+      - /containers/rea
       - /containers/replay
       - /containers/signin
       - /containers/smugglex

@@ -543,7 +543,9 @@ def _unjudged(call: dict[str, Any] | None, start: dict[str, Any] | None, reason:
     named = (call or start or {}).get("data")
     data = named if isinstance(named, dict) else {}
     return {"call_entry": call["seq"] if call is not None else None, "start_entry": start["seq"] if start is not None else None,
-            "call_id": data.get("call_id"), "run_id": data.get("run_id"), "target": data.get("target"), "reason": reason}
+            "call_id": data.get("call_id"), "run_id": data.get("run_id"), "target": data.get("target"),
+            # A call on a binary has no target: its hash names it. Every other row keeps its fields.
+            **({"artifact": data["artifact"]} if data.get("target") is None and data.get("artifact") is not None else {}), "reason": reason}
 
 
 def steps(entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -551,8 +553,8 @@ def steps(entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
 
     `entries` must come from a verified read (audit.entries). A step holds its call's ids and target, its two chain
     entries, its canonical address and source address, its ATT&CK ids as the call entry has them, and the window's
-    `start` and `end`. Each call not judged holds its ids, target, entries and a fixed reason. An OSINT lookup is
-    neither.
+    `start` and `end`. Each call not judged holds its ids, target (or, on a binary, its hash as
+    `artifact`), entries and a fixed reason. An OSINT lookup is neither.
     """
     starts: dict[int, dict[str, Any]] = {}
     for e in entries:

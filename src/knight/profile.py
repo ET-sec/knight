@@ -52,7 +52,7 @@ from typing import Any
 
 import yaml
 
-from knight import accountsource, frames, layout, onekey, parsers, wire
+from knight import accountsource, confine, frames, layout, onekey, parsers, wire
 from knight.gate import repo_root
 
 SLOT = re.compile(r"^\{([a-z_.]+)\}$")
@@ -322,6 +322,10 @@ _EMBEDDED_URL = re.compile(r"(?i)([?&=#;]\s*/{2,}([^/?#]*@)?(localhost\b|0x[0-9a
                            r"|[0-9]{1,3}(\.[0-9]{1,3}){3}|[\w-]+(\.[\w-]+)+)"
                            r"|(^|[/=?&;,])(https?|wss?|ftp|file|data|javascript|gopher):)")
 PATHS_MAX_PATH = 256  # stealth.py MAX_PAGE_PATH, parse.MAX_FIELD
+# An artifact input takes the SHA-256 of the artifact a call of lane re names, the same one the call's `artifact` field
+# holds. The harness unseals those bytes from the engagement's evidence and sends them to the in-image wrapper, which
+# feeds them to the tool's standard input, so no template names the input and no argument tells the tool about it.
+INPUT_TYPES |= {"artifact"}
 SEED_FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 # The members a seeded read never writes: one that holds a credential, a login, an address mail goes to
 # or what the user may do, since the canary cannot be taken back and would lock the test account out or change its rights.
@@ -376,6 +380,13 @@ MAX_TMP_MB = 1024
 # the run loop's class check (container.class_refusal, in run.execute) refuses vm as unavailable and every gvisor
 # call, since the loop's tool specs are guarded and gvisor runs only with no network.
 DEFAULT_ISOLATION = "runc"
+# The one lane whose calls read an artifact the signed scope lists and never a target (daemons.RE, policy/gate.rego
+# artifact_call), what such a call says its subject is, and the network it runs on, none (container.NONE).
+ARTIFACT_LANE = "re"
+ARTIFACT_SUBJECT = "artifact"
+ARTIFACT_NETWORK = "none"
+# The input types a profile of lane re may name beside its artifact: words and numbers of the profile's own, never a file.
+ARTIFACT_PLAIN = ("enum", "int", "word_set")
 ISOLATION_CLASSES = ("runc", "gvisor", "vm")
 # The address families a call may connect over. A profile serves family 6 only when it names its family 6
 # arguments under `family_args`, which go right after the binary in every template and in the list scan; family 4 is
@@ -638,6 +649,16 @@ class Profile:
         return int(self.data.get("tmp_mb", DEFAULT_TMP_MB))
 
     @property
+    def network(self) -> str | None:
+        """The profile's `network` key, none alone, or None for a profile whose tool runs behind a guard (_validate_network)."""
+        return self.data.get("network")
+
+    @property
+    def artifact_input(self) -> tuple[str, int] | None:
+        """The name of the profile's artifact input and the most bytes it takes, or None for a profile that reads none."""
+        return next(((name, spec["max_bytes"]) for name, spec in self.data["inputs"].items() if spec["type"] == "artifact"), None)
+
+    @property
     def isolation(self) -> str:
         """The isolation class the call runs under, which the gate judges against the catalog's minimum for the tool."""
         return str(self.data.get("isolation", DEFAULT_ISOLATION))
@@ -683,7 +704,7 @@ class Profile:
                     raise ProfileError(f"{name} {value!r} is not a whole number from {low} to {high}")
             if kind == "finding" and not (isinstance(value, str) and FINDING_ID.fullmatch(value)):
                 raise ProfileError(f"{name} {value!r} is not a finding id: F- and 24 lower-case hex digits")
-            if kind == "sha256" and not (isinstance(value, str) and SHA256_HEX.fullmatch(value)):
+            if kind in ("sha256", "artifact") and not (isinstance(value, str) and SHA256_HEX.fullmatch(value)):
                 raise ProfileError(f"{name} {value!r} is not a SHA-256: 64 lower-case hex digits")
             # Fixed words: the value may be any text a caller wrote, so the refusal quotes none of it.
             if kind == "mcp_server_ref" and not (isinstance(value, str) and MCP_SERVER_ID.fullmatch(value)):
@@ -1075,6 +1096,53 @@ def egress_fields(lane: Any, tool: Any, catalog_profile: Any, inputs: Any, root:
     return {} if port is None else {"egress_port": port}
 
 
+def subject_fields(lane: Any) -> dict[str, str]:
+    """`{"subject_kind": "artifact"}` for a call of lane re, and `{}` for every other call but an open source
+    intelligence (OSINT) lookup, which types its own subject.
+
+    The harness sets the field and drops a caller's. A host call gets none, since the gate reads a missing kind as a
+    host's, so its run record and its chain entries keep the bytes they had.
+    """
+    return {"subject_kind": ARTIFACT_SUBJECT} if lane == ARTIFACT_LANE else {}
+
+
+def dropped_fields(lane: Any) -> tuple[str, ...]:
+    """The key a caller's call loses because no call of its lane has it: `artifact`, for every lane but re.
+
+    The gate holds a call of lane re to a closed list of keys and a call on a host to none, so without this the record
+    of a scan could name a binary the scan never read. The run loop, the queue and `knight gate check` drop it.
+    """
+    return () if lane == ARTIFACT_LANE else ("artifact",)
+
+
+def gate_fields(call: dict[str, Any], prof: Profile | None = None) -> dict[str, str]:
+    """What the gate is told of the container `call` runs in: `isolation`, the class its profile names, and, for a call
+    of lane re alone, `network_mode`, the profile's own `network` key, and `memory_record`, the record of a memory kill
+    Knight trusts on knight-re (confine.MEMORY_RECORD), left out while none is ruled, so the gate refuses the call. The
+    container's spec and exec_sha256 read the same key, so the gate never hears of another network than the call's.
+
+    Everything that asks the gate about a call before it runs adds this (the run loop, the two dry runs, the planner's
+    preflight and `knight gate check`), so all of them ask the same question. What shuts the network is
+    container.class_refusal and container_argv, which refuse gVisor on any network but none.
+    `prof` is the call's profile when the caller has read it. One that names no class adds no key, and the gate reads
+    runc. A call whose profile cannot be read gets nothing, so the gate refuses it on lane re, which needs both. An
+    OSINT lookup gets nothing either: its lane judges no class.
+    """
+    lane = call.get("lane")
+    if lane == "osint":
+        return {}
+    if prof is None:
+        try:
+            prof = load(str(lane), str(call.get("tool")), catalog_profile=call.get("profile") or None)
+        except (ProfileError, TypeError):
+            return {}
+    named = {"isolation": prof.isolation} if "isolation" in prof.data else {}
+    if lane != ARTIFACT_LANE:
+        return named
+    trusted = {} if confine.MEMORY_RECORD is None else {"memory_record": confine.MEMORY_RECORD}
+    return named | ({"network_mode": prof.network} if prof.network is not None else {}) | trusted
+
+
 def ai_endpoint(call: dict[str, Any], verified_scope: dict[str, Any]) -> str | None:
     """The id of the one ai_endpoints entry of the signed scope whose target is an ai lane call's target, else None.
 
@@ -1419,7 +1487,9 @@ def validate(data: Any, lane: str, tool: str) -> None:
         _validate_atlas(data["atlas"])
     if "cleanup" in data and not (isinstance(data["cleanup"], str) and data["cleanup"].strip()):
         raise ProfileError("cleanup must say in words how the step is undone")
-    _validate_estimate(data.get("estimate"), specs, data["argv_by_profile"])
+    # Before the estimate, whose rule follows from the network: a profile of the wrong kind is told so, not that its floor is off.
+    _validate_network(data, lane, templates, data.get("isolation", DEFAULT_ISOLATION))
+    _validate_estimate(data.get("estimate"), specs, data["argv_by_profile"], silent=data.get("network") == ARTIFACT_NETWORK)
     # A one-port profile names the port input its command uses, and every template must pass that input,
     # so the port the gate and the egress guard read is the port the tool is told to reach.
     if "egress_port" in data:
@@ -1483,6 +1553,50 @@ def _refuse_capabilities(data: dict[str, Any]) -> None:
         raise ProfileError("a profile whose tool reaches its target through the egress proxy adds no capability")
     if _names_pages(data) or data.get("parser") in DISGUISED_PARSERS:
         raise ProfileError("a profile whose browser reaches its target through the recording relay adds no capability")
+
+
+# The keys of a profile that reaches something over a network, which one that has none may not hold.
+NETWORK_KEYS = ("egress_port", "proxy", "broker", "credential_delivery", "model_pipe", "resolve_argv", "family_args", "capabilities")
+
+
+def _validate_network(data: dict[str, Any], lane: str, templates: list[list[str]], isolation: str) -> None:
+    """A profile of lane re reads one artifact, on no network, and no other lane's does either (decision 0020).
+
+    `network: none` is the one value the key takes; a profile without it runs behind a guard, as every one did before
+    the key. It goes with the gvisor class, which runs on no network alone, and with one artifact input, whose bytes
+    reach the tool through the in-image wrapper, so the profile declares `output`. Its image is a build folder, never a
+    pinned image, so the id `knight re images export` recorded on the Mac decides what runs (M7 2.1). The input takes no default and no
+    template names it: the call's `artifact` field, which the gate judges, is the artifact's name, and the harness holds
+    the two equal. Beside it stand only the plain types of ARTIFACT_PLAIN: a sha256 input's member is a file of the Knight
+    home that nobody signed for and the gate never judged, and the next type that reads a file is refused until a commit
+    adds it here. Nothing in the profile may name a target, an address or a key that belongs to a network."""
+    network, named = data.get("network"), [name for name, spec in data["inputs"].items() if spec["type"] == "artifact"]
+    if "network" in data and network != ARTIFACT_NETWORK:
+        raise ProfileError(f"network {network!r} is refused: the key takes {ARTIFACT_NETWORK!r} alone, and a profile without it runs behind a guard")
+    if lane != ARTIFACT_LANE:
+        if "network" in data or named:
+            raise ProfileError(f"network none and an artifact input belong to lane {ARTIFACT_LANE}, whose calls read an artifact and reach nothing")
+        return
+    if network != ARTIFACT_NETWORK or len(named) != 1 or isolation != "gvisor" or "output" not in data:
+        raise ProfileError(f"a profile of lane {ARTIFACT_LANE} names network none, isolation gvisor, one artifact input and an output manifest")
+    if "build" not in data:
+        # A pinned image would reach the call by its registry digest alone, past the id the Mac recorded (images._re_loaded).
+        raise ProfileError(f"a profile of lane {ARTIFACT_LANE} names a build folder and never a pinned image: knight-re runs only the images "
+                           "Knight builds, saved by knight re images export and used by the id it recorded")
+    (name,) = named
+    spec = data["inputs"][name]
+    if set(spec) != {"type", "max_bytes"} or type(spec["max_bytes"]) is not int or not 1 <= spec["max_bytes"] <= MAX_INPUT_BYTES:
+        raise ProfileError(f"artifact input {name} needs a whole-number max_bytes from 1 to {MAX_INPUT_BYTES}, and no other key")
+    if pinned := [name for name, spec in data["inputs"].items() if spec["type"] == "sha256"]:
+        raise ProfileError(f"a profile of lane {ARTIFACT_LANE} takes no sha256 input, and this one names {pinned[0]}: its bytes are the artifact's, "
+                           "from the engagement's evidence, for the hash the gate judged")
+    if other := [(name, spec["type"]) for name, spec in data["inputs"].items() if spec["type"] not in ("artifact", *ARTIFACT_PLAIN)]:
+        raise ProfileError(f"a profile of lane {ARTIFACT_LANE} takes one artifact and inputs of type {', '.join(ARTIFACT_PLAIN)} alone, and {other[0][0]} is a {other[0][1]}")
+    if held := [key for key in NETWORK_KEYS if data.get(key)]:
+        raise ProfileError(f"a profile that runs on no network names no {held[0]}")
+    reaching = {"{inputs." + name + "}", *TARGET_SLOTS}
+    if any(arg in reaching for argv in templates for arg in argv):
+        raise ProfileError("a profile that reads an artifact passes the tool no target, no address and no hash: its bytes are the tool's standard input")
 
 
 def _refused_account_slots(data: dict[str, Any], lane: str) -> frozenset[str]:
@@ -2268,8 +2382,9 @@ def _held_spelling(arg: str) -> bool:
     return any(flag.startswith(name) for flag in REPLAY_HELD_FLAGS)
 
 
-def _validate_estimate(est: Any, specs: dict[str, Any], templates: dict[str, Any]) -> None:
-    """What the estimate counts: a floor per mode, or the int input that caps the requests. Every profile declares one."""
+def _validate_estimate(est: Any, specs: dict[str, Any], templates: dict[str, Any], silent: bool = False) -> None:
+    """What the estimate counts: a floor per mode, or the int input that caps the requests. Every profile declares one.
+    One that runs on no network (`silent`) sends nothing, so its floor is 0 in every mode."""
     modes = set(templates)
     if not isinstance(est, dict) or not set(est) <= ESTIMATE_KEYS:
         raise ProfileError(f"profile needs an estimate mapping with keys from {sorted(ESTIMATE_KEYS)}")
@@ -2282,10 +2397,11 @@ def _validate_estimate(est: Any, specs: dict[str, Any], templates: dict[str, Any
         # A list counts only in the mode whose command scans it, and that mode counts its list, never a fixed number.
         def floor_ok(m: str, n: Any) -> bool:
             scans = [k for k in listed if "{inputs." + k + "}" in templates[m]]
-            return n in scans if scans else type(n) is int and n >= 1
+            return n in scans if scans else type(n) is int and (n == 0 if silent else n >= 1)
 
         if not isinstance(floors, dict) or set(floors) != modes or not all(floor_ok(m, n) for m, n in floors.items()):
-            raise ProfileError(f"estimate requests_at_least must give a whole number of at least 1, or a port_list input, for each mode in {sorted(modes)}")
+            least = "0, since the profile runs on no network," if silent else "a whole number of at least 1, or a port_list input,"
+            raise ProfileError(f"estimate requests_at_least must give {least} for each mode in {sorted(modes)}")
         if "bytes_out_per_request_max" in est:
             # A floor on requests bounds nothing above, so a per-request bound cannot give a total.
             raise ProfileError("estimate bytes_out_per_request_max needs requests_at_most, since a floor on requests bounds no total")

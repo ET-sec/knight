@@ -46,6 +46,11 @@
         {
           "if": { "required": ["authorization"], "properties": { "authorization": { "required": ["mode"], "properties": { "mode": { "const": "letter" } } } } },
           "then": { "required": ["techniques"] }
+        },
+        {
+          "$comment": "A scope lists at least one target unless its artifacts block lists at least one artifact (docs/scope.md, Artifacts).",
+          "if": { "properties": { "artifacts": { "maxItems": 0 } } },
+          "then": { "properties": { "targets": { "minItems": 1 } } }
         }
       ],
       "properties": {
@@ -62,7 +67,16 @@
           }
         },
         "authorization": { "$ref": "#/$defs/authorization" },
-        "targets": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/entry" } },
+        "targets": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/entry" },
+          "description": "At least one entry, unless the artifacts block lists an artifact; then the list may be empty."
+        },
+        "artifacts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/artifact" },
+          "description": "The binaries, firmware images and samples the engagement may read, each by its SHA-256 (docs/scope.md, Artifacts)."
+        },
         "excluded": { "$ref": "#/$defs/entries" },
         "flagged_decoys": { "$ref": "#/$defs/entries" },
         "capture": { "$ref": "#/$defs/entries", "description": "Segments where capture class tools may run." },
@@ -560,6 +574,36 @@
             }
           }
         }
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "required": ["sha256", "name", "kind", "basis", "added", "provenance", "author"],
+      "additionalProperties": false,
+      "properties": {
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "pattern": "^[^/\\\\\\u0000-\\u001f\\u007f]+$",
+          "description": "A file name with no slash, backslash or control character."
+        },
+        "kind": { "enum": ["binary", "firmware", "sample"] },
+        "basis": {
+          "enum": ["lab", "self_owned", "client_letter"],
+          "description": "Why the tester may hold it. client_letter is refused until a holding proof exists (scope.py artifacts_problem)."
+        },
+        "classes_allowed": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "enum": ["recon", "scan", "analyze", "verify", "exploit", "capture"] },
+          "description": "The call classes the artifact allows; absent means analyze alone."
+        },
+        "added": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "description": "The day it was listed, YYYY-MM-DD, quoted." },
+        "provenance": { "$ref": "#/$defs/nonempty", "description": "Where the artifact came from." },
+        "author": { "enum": ["tester", "tool", "model"] }
       }
     },
     "osint_name": {

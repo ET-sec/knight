@@ -124,9 +124,10 @@ chain entry (engagement, run, target or evidence hash) stops the reader.
 `Reader.evidence_digest` checks a record's stored evidence the same way, and
 `Reader.evidence_bytes` makes that check and then hands a call's stored tool
 output back in the clear, under a size cap its caller gives. It is there for
-report lint's rule 10, and tests/test_records.py lets no other shipped file
-name it. No other code in Knight unseals a call's stored tool output and keeps
-its bytes: `Reader.query_detail` and `Reader.callback_detail` open other
+report lint's rule 10, for the quarantined reader (`reader._replies`), and for
+`artifacts.take`, which cuts the files of a package out of the output that holds
+them; tests/test_records.py names each place that may call it. No other code in Knight unseals a call's stored tool
+output and keeps its bytes: `Reader.query_detail` and `Reader.callback_detail` open other
 objects of the same store, and `Reader.sealed` a raw OSINT reply.
 `Reader.vouched_osint` does the same for OSINT facts records, and
 `Reader.callback_detail` opens a phone callback's sealed personal fields
@@ -2124,23 +2125,25 @@ class Reader:
         if not isinstance(body, dict):
             raise RecordError(f"record {name} has no call with a target")
         call = body.get("call")
-        if not isinstance(call, dict) or not (isinstance(call.get("target"), str) or _refused_as_asked(data, call)):
+        # A call of lane re names the artifact it read in place of a target, and the entry names the same one.
+        about = "artifact" if isinstance(call, dict) and "target" not in call else "target"
+        if not isinstance(call, dict) or not (isinstance(call.get(about), str) or _refused_as_asked(data, call)):
             raise RecordError(f"record {name} has no call with a target")
         if call.get("engagement") != self.engagement or call.get("run_id") != run_id:
             raise RecordError(f"record {name} belongs to another engagement or run")
-        said = data.get("target")
-        if not isinstance(call["target"], str):
-            said = call["target"]  # held to the entry above (_refused_as_asked)
+        said = data.get(about)
+        if not isinstance(call[about], str):
+            said = call[about]  # held to the entry above (_refused_as_asked)
         elif said == TYPED_SECRET and data.get("status") in ("refused", "halted"):
             # A refused call's target that holds a secret is withheld from its entry (run._record_call). The words stand for
             # this record's own target only when the same function says so of the sealed call.
             from knight import loot
 
-            said = call["target"] if call["target"] in loot.typed_secrets(call) else said
+            said = call[about] if call[about] in loot.typed_secrets(call) else said
         elif said == UNSEARCHED and data.get("status") in ("refused", "halted"):
             # The search raised, so no function can say it again: the entry's own hash of this record, held above, vouches.
-            said = call["target"]
-        if call["target"] != said or body.get("evidence_sha256") != data.get("evidence_sha256"):
+            said = call[about]
+        if call[about] != said or body.get("evidence_sha256") != data.get("evidence_sha256"):
             raise RecordError(f"record {name} does not match its audit chain entry")
         return body
 
@@ -2245,7 +2248,7 @@ class Reader:
 
         `limit` is the most bytes the caller takes. A stored file larger than any plaintext of that size seals to
         (`sealed_bound`) is refused before it is opened, with no more asked of the file than that and one byte,
-        and one that opens to more than `limit` bytes is refused too. The method is there for report lint's rule 10.
+        and one that opens to more than `limit` bytes is refused too. The method is there for report lint's rule 10, `reader._replies` and `artifacts.take`.
         No other code in Knight unseals a call's stored tool output and keeps its bytes (`query_detail` and
         `callback_detail` open other objects of this store), and tests/test_records.py fails when another shipped file
         names this method.

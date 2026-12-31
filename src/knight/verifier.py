@@ -2129,8 +2129,8 @@ def _dry_gate(call: dict[str, Any], verified_scope: dict[str, Any], prover: auth
     """The gate's answer about a dry-run call, with the class its profile names, the daemon the scope plans for its lane
     and the owner's proof for its target, as the run loop's first ask hands them to the gate (cli._dry_ask)."""
     prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile"))
-    gate_class = {"isolation": prof.isolation} if "isolation" in prof.data else {}
-    return gate.ask({**call, **gate_class, "daemon": daemons.planned_role(call["lane"], verified_scope)}, prover.attach(verified_scope, call["target"]))
+    gate_class = profile.gate_fields(call, prof)
+    return gate.ask({**call, **gate_class, "daemon": daemons.planned_role(call["lane"], verified_scope)}, prover.attach(verified_scope, call.get("target"), call.get("artifact")))
 
 
 def _gate_refusal(dried: list[tuple[str, dict[str, Any]]], approvals: list[dict[str, Any]], verified_scope: dict[str, Any], public_key: Path,

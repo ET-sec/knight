@@ -191,7 +191,9 @@ def test_the_layer_names_only_ids_the_shipped_profiles_declare(verified, home, d
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
         # An ai or mcp profile may name MITRE ATLAS ids under atlas alone, and then declares no ATT&CK id
         # for the layer. attack is read whenever it is there, as before, so a profile that names neither still fails.
-        declared[f"{path.parent.name}/{path.stem}"] = data["attack"] if "attack" in data or "atlas" not in data else []
+        # A profile of lane re reads a file and tries nothing, so it names neither (check_repo.py READING_LANES).
+        silent = "atlas" in data or path.parent.name == "re"
+        declared[f"{path.parent.name}/{path.stem}"] = data["attack"] if "attack" in data or not silent else []
     assert declared["scout/nmap"] and declared["scout/naabu"]
     engagement(verified)
     doc, _ = navigator(tmp_path, capsys)

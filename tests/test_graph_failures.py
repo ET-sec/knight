@@ -177,3 +177,31 @@ def test_a_knight_plan_2_plan_is_checked_against_every_lanes_records(home, tmp_p
     failed_call("scout", "nmap", "rs5", inputs={"port_profile": "top1000"}).unlink()
     problems = plan.against_chain(doc)["problems"]
     assert len(problems) == 1 and problems[0].startswith("the audit chain cannot vouch for the plan's inputs: "), problems
+
+
+SHA256 = "ab" * 32
+EXPORT = {"lane": "re", "tool": "ghidra", "profile": "export", "artifact": SHA256, "inputs": {"artifact": SHA256}}
+
+
+def failed_export(run_id: str, failure: str):
+    call = {"engagement": "lab-001", "run_id": run_id, **EXPORT}
+    return run.write_record(run.Result(status="failed", call=call, reasons=["the tool was killed at its deadline"]), {"failure": failure})
+
+
+@pytest.mark.parametrize("failure", ["knight_timeout", "output_cap", "output_manifest"])
+def test_a_binary_that_hangs_or_floods_its_tool_is_counted_and_a_host_is_not(home, failure):
+    # A Ghidra call Knight ended at its own 20 minutes counted as nothing, so the export was planned at every plan.
+    scan("top100")
+    failed_export("re1", failure)
+    failed_export("re2", failure)
+    failed_call("scout", "nmap", "rs1", failure=failure, inputs={"port_profile": "top1000"})
+    [job] = graph.build("lab-001", lanes=None)["failed"]
+    assert (job["lane"], job["tool"], job["artifact"], job["failures"], job["causes"]) == ("re", "ghidra", SHA256, 2, [failure])
+
+
+@pytest.mark.parametrize("failure", ["docker", "harness"])
+def test_knights_own_failures_count_against_no_binary(home, failure):
+    scan("top100")
+    failed_export("re1", failure)
+    assert graph.build("lab-001", lanes=None)["failed"] == []
+    assert set(graph.COUNTED_FAILURES) < set(graph.ARTIFACT_COUNTED_FAILURES) <= set(run.FAILURES)
