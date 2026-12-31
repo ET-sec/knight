@@ -128,7 +128,8 @@ def _own_script(page: Any, source: Any) -> bool:
         elif part != ".":
             parts.append(part)
     path = "/" + "/".join(parts) + (f"?{query}" if query else "")
-    return name.rpartition("/")[2] not in ("", ".", "..") and len(path) <= SCRIPT_MAX and SCRIPT_PATH.fullmatch(path) is not None
+    # A browser reads a last part such as ;x as no name at all, and strips a lone ; away, so what stands before it has to be a name.
+    return name.rpartition("/")[2].partition(";")[0] not in ("", ".", "..") and len(path) <= SCRIPT_MAX and SCRIPT_PATH.fullmatch(path) is not None
 
 
 def _servers(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:

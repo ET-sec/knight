@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from opabin import needs_opa
 from test_graph_channels import inspect
@@ -433,6 +433,9 @@ SOURCES = st.one_of(st.none(), st.text(max_size=30), st.text(alphabet="/.a?;#%2e
 
 @settings(max_examples=600, deadline=None)
 @given(page=st.one_of(st.sampled_from(["/", "/a/b", "/a/b/", "/a/../b", "/a?x=/y/z", "/a;p/b"]), st.text(alphabet="/.a?;#%2e", max_size=16).map(lambda s: "/" + s)), source=SOURCES)
+@example(page="/", source=";")
+@example(page="/a/b", source="..;")
+@example(page="/a/b", source="/;x")
 def test_a_script_the_rule_counts_is_one_the_run_loop_hands_the_mapper(page, source):
     """The rule reads fewer scripts than the run loop and never one the run loop drops, so no planned map finds its list empty."""
     if all_1._own_script(page, source):
