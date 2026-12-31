@@ -58,6 +58,8 @@ def test_a_sweep_of_every_port_finds_the_shops_one_port(asked, tool):
     result, body = asked(tool, port_profile="all")
     assert result.status == "done", (result.reasons, result.detail)
     assert [a["port"] for a in body["assets"] if a["state"] == "open"] == [PORT]
+    # The shop refuses at every other port, so each of them answered (naabu's -port-state, nmap's extraports).
+    assert body["requests"] == {"asked": 65535, "unanswered": 0}
 
 
 @live

@@ -1439,12 +1439,17 @@ def test_a_swept_target_nothing_answered_from_is_silent_and_any_answer_ends_that
     assert decision.silent_targets(_recorded()) == ["a.lab.test"]
     # nmap's sweep counts, by its default width too.
     assert decision.silent_targets(_recorded(done=[("nmap", None)])) == ["a.lab.test"]
-    # So does a sweep of every port, and one slice of it does not: the ports of the other slices were never tried.
+    # So does a sweep of every port.
     # Failed before the `all` mode counted as a sweep: a host that kept silent on all 65,535 ports was named nowhere.
     every = _recorded(done=[("naabu", "all")])
     assert decision.silent_targets(every) == ["a.lab.test"]
-    every["done"][0]["inputs"]["slice"] = "1/2"
-    assert decision.silent_targets(every) == []
+    # And so does one slice of a sweep, or one with ports left out. web-1 reads the width alone, so it plans no second look
+    # after either. Failed before: a host asked on a quarter of its ports was neither planned nor named, and read as tested.
+    for width in ("top100", "top1000", "all"):
+        for part in ({"slice": "1/4"}, {"exclude_ports": [22, 80]}):
+            cut = _recorded(done=[("naabu", width)])
+            cut["done"][0]["inputs"].update(part)
+            assert decision.silent_targets(cut) == ["a.lab.test"], (width, part)
     # An open port answers, and so does one the target refused. A filtered one, or a word nobody knows, does not.
     for state, silent in (("open", False), ("closed", False), ("unfiltered", False), ("filtered", True), ("open|filtered", True), (None, True)):
         assert bool(decision.silent_targets(_recorded(*_service(state)))) is silent, state
@@ -1470,6 +1475,55 @@ def test_a_target_no_sweep_finished_on_or_the_scope_leaves_out_is_not_silent():
     assert decision.silent_targets(_recorded(done=[])) == [] and decision.silent_targets(_recorded(done=[("nmap", "listed")])) == []
     assert decision.silent_targets(_recorded(targets=["a.lab.test", "b.lab.test"])) == ["a.lab.test"]
     assert decision.silent_targets(_recorded(excluded=["a.lab.test"])) == []
+
+
+def _swept_in_part(*sweeps, **scope_fields):
+    """The recorded facts of a.lab.test, which answered on one port, after these finished sweeps: a tool, a width and what else the call named."""
+    recorded = _recorded(*_service("open"), done=[(tool, width) for tool, width, _ in sweeps], **scope_fields)
+    for job, (_, _, inputs) in zip(recorded["done"], sweeps, strict=True):
+        job["inputs"].update(inputs)
+    return recorded
+
+
+SLICE, LEFT_OUT = {"slice": "1/4"}, {"exclude_ports": [443, 8080]}
+
+
+@pytest.mark.parametrize("sweeps", [
+    [("naabu", "top1000", SLICE)], [("naabu", "top1000", LEFT_OUT)], [("nmap", "top1000", LEFT_OUT)],
+    [("naabu", "top100", {}), ("naabu", "top1000", SLICE)],
+    [("naabu", "top1000", {"slice": f"{n}/4"}) for n in (1, 2, 3)],
+    [("naabu", "top1000", {"slice": "1/2"}), ("naabu", "top1000", {"slice": "2/4"})],
+    [("naabu", "top1000", {"slice": "1/2"}), ("naabu", "top1000", {"slice": "2/2", **LEFT_OUT})],
+    [("naabu", "top1000", {"slice": "1/2"}), ("naabu", "all", {"slice": "2/2"})],
+    [("naabu", "top1000", SLICE), ("naabu", "all", LEFT_OUT)],
+], ids=["a slice", "ports left out", "ports left out of nmap's", "after a whole top100", "three of four", "slices of two sets", "a slice with ports left out",
+        "slices of two widths", "and part of every port"])
+def test_a_target_that_answered_and_was_swept_in_part_is_named(sweeps):
+    # Failed before: web-1 reads the width alone and plans no other sweep, and a host that answered is not silent, so
+    # nothing said that most of its ports were never tried.
+    assert decision.part_swept(_swept_in_part(*sweeps)) == ["a.lab.test"]
+
+
+@pytest.mark.parametrize("sweeps", [
+    [], [("naabu", "top1000", {})], [("naabu", "top1000", {"exclude_ports": []})], [("nmap", "top1000", {})],
+    [("naabu", "top1000", SLICE), ("naabu", "top1000", {})], [("naabu", "top1000", LEFT_OUT), ("nmap", "all", {})],
+    [("naabu", "top1000", {"slice": f"{n}/4"}) for n in (3, 1, 4, 2)],
+    [("naabu", "top1000", LEFT_OUT), *(("naabu", "all", {"slice": f"{n}/2"}) for n in (1, 2))],
+    [("naabu", "top100", SLICE)], [("naabu", "all", SLICE)], [("nmap", "listed", {"ports": [22]})],
+], ids=["no sweep", "a whole one", "nothing left out", "nmap's whole one", "a whole one too", "every port too", "each slice of a set", "each slice of every port",
+        "a top100", "every port in part", "listed ports"])
+def test_a_target_swept_whole_or_with_a_sweep_still_to_come_is_not_named(sweeps):
+    # After a top100 or `all` in part web-1 plans the wider sweep itself, whole, so nothing is closed yet.
+    assert decision.part_swept(_swept_in_part(*sweeps)) == []
+
+
+def test_a_target_swept_in_part_is_named_once_and_only_when_the_scope_holds_it():
+    quiet = _swept_in_part(("naabu", "top1000", SLICE))
+    quiet["graph"] = {"nodes": [], "edges": []}
+    # Nothing answered there, so it is silent, and one line about it is enough.
+    assert decision.silent_targets(quiet) == ["a.lab.test"] and decision.part_swept(quiet) == []
+    assert decision.part_swept(_swept_in_part(("naabu", "top1000", SLICE), excluded=["a.lab.test"])) == []
+    assert decision.part_swept(_swept_in_part(("naabu", "top1000", SLICE), targets=["b.lab.test"])) == []
 
 
 def test_the_graph_exposes_the_five_kinds_of_node_silent_targets_was_written_for():
