@@ -729,6 +729,9 @@ def _approve(args: argparse.Namespace) -> int:
                 # So is what a seeded read writes.
                 if isinstance(c, dict) and c.get("rank") in ranks and (writes := profile.seed_words(c)):
                     print(f"  rank {c['rank']}: this call {t(writes)}")
+                # And a browser job that keeps no request rate.
+                if isinstance(c, dict) and c.get("rank") in ranks and (unpaced := scope.unpaced_words(c)):
+                    print(f"  rank {c['rank']}: this call {t(unpaced)}")
             # So is each command line, with the accounts it uses: the batch binds it by its hash.
             planned = {c.get("rank"): c for c in doc.get("candidates") or [] if isinstance(c, dict)}
             for rank, (item, lines) in bound.items():
@@ -793,6 +796,9 @@ def _approve(args: argparse.Namespace) -> int:
     # So is what a seeded read writes, on every route that signs, the key file alone among them.
     if writes := profile.seed_words(call):
         print(f"{t(call['tool'])}/{t(call['profile'])} on {t(call['target'])}: this call {t(writes)}")
+    # And a browser job that keeps no request rate, whatever the scope signs.
+    if unpaced := scope.unpaced_words(call):
+        print(f"{t(call['tool'])}/{t(call['profile'])} on {t(call['target'])}: this call {t(unpaced)}")
     # The whole command line, before anything is signed, with the accounts and the seeds: the approval binds each by hash or by
     # id, and a hash tells a person nothing.
     family, members = run.call_family(dry.call)[0], approval.member_lines(call)
