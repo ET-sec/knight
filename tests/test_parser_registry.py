@@ -74,6 +74,7 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
         "github_org_v1": "cloud_settings",
         "github_repos_v1": "cloud_repositories",
         "kubescape_json_v1": "cluster_controls",
+        "kept_output_v1": "kept_output",
     }
     entries = parsers.REGISTRY.items()
     assert all(e.kind in ("tool", "osint", "sensor") and e.name == n for n, e in entries)
@@ -570,6 +571,7 @@ OUTPUTS = {
     # Built by hand as signin.py --upgrade prints them: three rounds whole, three 101s with their
     # accept checked and a 403 with no accept flag in each, and one refused before any connection, which sets the error
     # alone.
+    "kept_output_v1": [b"", b"[+] 192.0.2.17 admin:admin\n", b"\x7fELF\x00\xff"],
     "nuclei_jsonl_v1": [*(p.read_bytes() for p in sorted((FIXTURES / "nuclei").glob("*.jsonl"))),
                         # A match of a template whose matchers have names, as nuclei wrote one, less the keys no parser reads.
                         b'{"template-id":"http-missing-security-headers","info":{"severity":"info","classification":{"cve-id":null,"cwe-id":["cwe-693"]}},'
@@ -739,6 +741,7 @@ def test_parse_record_field_still_reads_the_same_table():
         "github_org_v1": "cloud_settings",
         "github_repos_v1": "cloud_repositories",
         "kubescape_json_v1": "cluster_controls",
+        "kept_output_v1": "kept_output",
     }
 
 
@@ -881,6 +884,7 @@ FAMILIES = {
     "github_org_v1": "github_org",
     "github_repos_v1": "github_repos",
     "kubescape_json_v1": "kubescape",
+    "kept_output_v1": "banners",
 }
 
 

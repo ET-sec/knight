@@ -1802,6 +1802,7 @@ def _hostile():
         "jwt_offline_v1": jwt_offline_docs,
         "tshark_v1": capture_docs,
         "zeek_v1": zeek_docs,
+        "kept_output_v1": [value.encode() for value in fields],
     }
 
 
@@ -1974,7 +1975,8 @@ def test_the_tool_parsers_confined_return_what_they_return_in_process(name, chil
     # and a parameter finder record a host, a name of a fixed ASCII set, closed words, statuses, lengths and counts; a re-identify
     # record closed words, true or false, counts, hex, capa rule ids of [a-z0-9_/-] and a hash, a Ghidra export's record
     # whole numbers, true or false, closed words, two hashes and import names of [A-Za-z0-9_], and a REA record closed words,
-    # whole numbers and hashes, the one on a package's files as well.
+    # whole numbers and hashes, the one on a package's files as well, and the
+    # record of an output with no reader two counts and true or false.
     assert beyond_ascii or name in ASCII_ONLY, name
     # Every parse, the refused ones too, ran in a child of its own.
     assert len(children) == parses and [pid for pid in children if pid in (None, os.getpid())] == []

@@ -7317,6 +7317,23 @@ def param_finder_v1(data: bytes) -> list[dict[str, Any]]:
     return [{"record": "name" if one["name"] else "page", **origin, **one, **run} for one in (page, *found)]
 
 
+# --- kept_output_v1: a tool Knight has no reader for ---------------------------------------------------------------
+# The tool runs as any other does, and its output is sealed as it came. Knight takes nothing out of it: the record says how
+# large it is and whether it is text, so no word a target or the tool wrote is in it, and nothing downstream can mistake it
+# for a finding, an asset or a clean result. Its SHA-256 stands in the run record already (evidence_sha256).
+
+
+def kept_output_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record for a whole output, whatever it holds, an empty one too: its size in bytes, its count of lines, and whether it
+    is UTF-8 text with no NUL byte. Nothing is refused, since nothing is read."""
+    try:
+        text = b"\0" not in data and data.decode("utf-8") is not None
+    except UnicodeDecodeError:
+        text = False
+    return [{"bytes": len(data), "lines": data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0), "text": text}]
+
+
+
 def param_finder_check(records: list[dict[str, Any]], names: Collection[str]) -> None:
     """Refuse (ParseError) the finder's records when a name is not one of `names`, the word list its image is built from
     (tools.param_names). The run loop calls this after param_finder_v1, whose confined child sees the printed line alone.
@@ -10378,6 +10395,7 @@ PARSERS = {
     "github_org_v1": github_org_v1,
     "github_repos_v1": github_repos_v1,
     "kubescape_json_v1": kubescape_json_v1,
+    "kept_output_v1": kept_output_v1,
 }
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
 # `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, probes hold
@@ -10433,6 +10451,7 @@ PARSERS = {
 # the same of six settings over the account's repositories, each with counts and GitHub's numbers of them, never a repository's name.
 # directory_paths hold what Knight's own reader worked out from a collected Windows directory: each path by security
 # identifiers and step words, and one last record of counts and of what it did not read, never a name.
+# kept_output holds the size of an output Knight has no reader for, and whether it is text, and nothing out of it.
 RECORD_FIELD = {
     "nmap_xml_v1": "assets",
     "scrapling_crawl_v1": "pages",
@@ -10482,6 +10501,7 @@ RECORD_FIELD = {
     "github_org_v1": "cloud_settings",
     "github_repos_v1": "cloud_repositories",
     "kubescape_json_v1": "cluster_controls",
+    "kept_output_v1": "kept_output",
 }
 
 

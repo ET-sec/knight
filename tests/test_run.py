@@ -4631,7 +4631,7 @@ def test_the_routed_fields_still_land_where_they_did(verified, home, monkeypatch
     # test_a_ghidra_export_is_filed_in_its_own_field_under_the_artifact, and the re_overviews arm in
     # test_reas_overview_is_filed_in_its_own_field_under_the_artifact, and the re_pieces arm in
     # test_the_files_of_a_package_are_filed_by_their_hashes_and_sealed_with_the_output; ARTIFACT_FIELDS routes the four, never _BRANCHED.
-    assert run.ARTIFACT_FIELDS == ("re_identities", "re_functions", "re_overviews", "re_pieces") and not set(run.ARTIFACT_FIELDS) & set(run._BRANCHED)
+    assert run.ARTIFACT_FIELDS == ("re_identities", "re_functions", "re_overviews", "re_pieces") and not set(run.ARTIFACT_FIELDS) & set(run._BRANCHED, "kept_output")
     # The two-account read routed the swap mode's field and the browse profile the browser's exchanges, so frames alone is refused;
     # The disguised crawl pages were refused from its parser until its run arm routed them,
     # and the workflow map's workflows from its parser until its profile and arm came.
@@ -4987,6 +4987,30 @@ def test_a_sqlmap_target_url_that_carries_a_session_value_keeps_a_handle(verifie
     (point,) = record["injections"]
     assert re.fullmatch(r"http://juice-shop\.lab\.test:3000/shop;jsessionid=\{loot:url_secret:L-[0-9a-f]{12}\}/item/1", point["url"]), point["url"]
     assert "KNIGHTCANARY" not in json.dumps(record)
+
+
+# A tool Knight has no reader for (parse.kept_output_v1). Failed before: no parser took an output it could not read, so such a tool
+# could not run at all.
+@pytest.mark.parametrize("stdout, kept, words", [
+    (b"VULNERABLE admin:admin at 203.0.113.9\nand http://evil.example.com/\x1b[2J\n", {"bytes": 71, "lines": 2, "text": True}, "71 bytes in 2 lines;"),
+    (b"\x7fELF\x00\xff", {"bytes": 6, "lines": 1, "text": False}, "6 bytes in 1 lines, not text;"),
+], ids=["text", "binary"])
+def test_the_output_of_a_tool_with_no_reader_is_sealed_whole_and_nothing_of_it_reaches_the_record(verified, home, monkeypatch, stdout, kept, words):
+    _parsed_by(monkeypatch, "kept_output_v1", stdout)
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    record = _kept_only(result, "kept_output")
+    # Another host in it fails nothing: Knight read none of it, so it believes none of it.
+    assert result.kept_output == [{"target": "juice-shop.lab.test", **kept}] == record["kept_output"]
+    assert record["evidence_sha256"] == hashlib.sha256(stdout).hexdigest()
+    for word in ("VULNERABLE", "admin", "203.0.113.9", "evil"):
+        assert word not in json.dumps(record, ensure_ascii=False)
+    from knight import asked, cli, coverage
+
+    [line] = cli._kept_lines(result)
+    assert words in line and "made no finding of it" in line and "VULNERABLE" not in line
+    # It never reads as a clean target or a tested place: no count, and no row among the tools that look for a weakness.
+    data = {"lane": "web", "tool": "x", "profile": "y"}
+    assert asked.state(data, record) == "not_known" and not coverage._seeks(data)
 
 
 # The two tests below failed before it: parse had no smugglex_json_v1, and Result no web_checks.
