@@ -3763,6 +3763,89 @@ def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
             errors.append(f"{CI}: the {name} job's live test step names {n}, which is not a tracked test module with a {livemods.LAB} marker")
 
 
+# The workflows that run ci.yml's own test jobs on another system, each with the one job in it, the matrix key, whether the
+# lab jobs run there too, the system's name in SYSTEM_SKIPS, and the whole text of the step its matrix is handed to. The live switch stands
+# in ci.yml alone (check_lab_list), and scripts/ci_job.py takes it from there, so no other workflow may call these programs.
+SYSTEM_JOBS = {
+    ".github/workflows/kali.yml": ("kali", "job", True, "kali", "bash scripts/kali_vm.sh ${{ matrix.job }}\n"),
+    ".github/workflows/windows.yml": ("wsl2", "job", True, "wsl2", "./scripts/wsl2.ps1 ${{ matrix.job }}\n"),
+    ".github/workflows/milestone-macos.yml": ("unit-macos", "shard", False, "macos", (
+        'mkdir -p "$TMPDIR"\nulimit -n 4096\npython scripts/ci_job.py --system macos --basetemp /private/tmp/kt/b --leave-out'
+        ' "Check the OPA binary against the SHA-256 src/knight/opa.py pins" ${{ matrix.shard }}\n')),
+}
+SYSTEM_PROGRAMS = ("ci_job", "kali_vm", "wsl2.ps1", "system_setup")
+SYSTEM_SKIPS = "scripts/system-skips.toml"
+# What a shell script under scripts/ may fetch. A workflow's downloads are GitHub releases (scripts/pins.py); the two images
+# here are published by Kali and by Canonical alone. Each image is held by a SHA-256 written in its script, and Open Policy
+# Agent by the one in src/knight/opa.py; the script checks it before use, by the whole line given last.
+SCRIPT_DOWNLOADS = {
+    "scripts/kali_vm.sh": ("https://kali.download/cloud-images/kali-${RELEASE}/kali-linux-${RELEASE}-cloud-genericcloud-amd64.tar.xz",
+                           r"^SHA256=[0-9a-f]{64}$", 'echo "${SHA256}  kali.tar.xz" | sha256sum --check --strict -'),
+    "scripts/system_setup.sh": ("https://github.com/open-policy-agent/opa/releases/download/v${version}/opa_linux_amd64",
+                                r"^want=.*src/knight/opa\.py", 'echo "$want  /srv/knight/opa" | sha256sum --check --strict -'),
+    "scripts/wsl2.ps1": ("https://releases.ubuntu.com/24.04/ubuntu-${Release}-wsl-amd64.wsl",
+                         r"^\$Sha256 = '[0-9a-f]{64}'$", 'if ($got -ne $Sha256) { throw "the Ubuntu image has SHA-256 $got, not $Sha256" }'),
+}
+FETCHES = re.compile(r"(?:^|[;&|({!'\"`]\s*|\b(?:sudo|then|do|else|if|while|until|exec|env|timeout\s+\S+)\s+)(?:curl|wget)(?:\.exe)?\s|\b(?:Invoke-WebRequest|Invoke-RestMethod|iwr|irm|Start-BitsTransfer)\b|--web-download")
+
+
+def _check_system_skips(errors: list[str], source: facts.Tree, wanted: set[tuple[str, str]]) -> None:
+    try:
+        tables = tomllib.loads(source.read(SYSTEM_SKIPS))
+    except (KeyError, OSError, facts.FactError, tomllib.TOMLDecodeError) as exc:
+        errors.append(f"{SYSTEM_SKIPS}: could not be read ({type(exc).__name__}: {exc})")
+        return
+    found = {(system, job) for system, jobs in tables.items() if isinstance(jobs, dict) for job in jobs}
+    for system, job in sorted(found ^ wanted):
+        errors.append(f"{SYSTEM_SKIPS}: {'a table for' if (system, job) in found else 'no table for'} {system}.{job}, "
+                      f"which its workflow {'does not run' if (system, job) in found else 'runs'}")
+    for system, job in sorted(found & wanted):
+        for reason, most in (tables[system][job].items() if isinstance(tables[system][job], dict) else [("", tables[system][job])]):
+            if type(most) is not int or most < 1 or not reason.strip():
+                errors.append(f"{SYSTEM_SKIPS}: {system}.{job} allows {most!r} for {reason!r}; a row is a reason and a whole number above 0")
+
+
+def check_system_jobs(errors: list[str], tree: facts.Tree | None = None) -> None:
+    """Each workflow of SYSTEM_JOBS runs every test job of ci.yml, no other workflow calls those programs, every skip list
+    belongs to a job that runs, and a script under scripts/ downloads only what SCRIPT_DOWNLOADS names."""
+    source = tree or facts.Tree(ROOT)
+    names = source.names()
+    ci = facts.load_yaml(source.read(CI), CI).get("jobs") or {}
+    shards = [n for n in ci if re.fullmatch(r"unit-\d+", str(n))]
+    labs = [n for n in ci if LAB_JOB.fullmatch(str(n))]
+    skips: set[tuple[str, str]] = set()
+    for name, (job, key, lab_too, system, command) in SYSTEM_JOBS.items():
+        want = shards + labs if lab_too else shards
+        skips |= {(system, n) for n in want}
+        if name not in names:
+            errors.append(f"{name}: missing or not tracked; it runs the test jobs of {CI} on another system")
+            continue
+        jobs = facts.load_yaml(source.read(name), name).get("jobs") or {}
+        body = jobs.get(job) or {}
+        if list(jobs) != [job] or (body.get("strategy") or {}).get("matrix") != {key: want}:
+            errors.append(f"{name}: needs the one job {job} with the matrix {key}: {want}, the test jobs of {CI}")
+        steps = [s for s in body.get("steps") or [] if str(s.get("run", "")).strip() == command.strip()]
+        if len(steps) != 1 or {"if", "continue-on-error"} & (set(steps[0]) | set(body)):
+            errors.append(f"{name}: job {job} needs exactly one step that runs `{command.strip()}` and nothing else, with no if: and no continue-on-error:")
+    for name in sorted(n for n in names if n.startswith(".github/") and n not in SYSTEM_JOBS):
+        for program in SYSTEM_PROGRAMS:
+            # ci.yml's shard lists tests/test_ci_job.py, the tests of the program and no call of it.
+            if program in source.read(name).replace("tests/test_ci_job.py", ""):
+                errors.append(f"{name}: names scripts/{program}; only {', '.join(SYSTEM_JOBS)} run a test job of {CI} on another system")
+    _check_system_skips(errors, source, skips)
+    for name in sorted(n for n in names if n.startswith("scripts/") and n.endswith((".sh", ".ps1"))):
+        lines = [line.strip() for line in source.read(name).splitlines() if not line.lstrip().startswith("#")]
+        urls = [url for line in lines for url in re.findall(r"https?://[^\s\"']+", line) if "/etc/apt/" not in line]
+        fetches = [line for line in lines if FETCHES.search(line)]
+        if not urls and not fetches:
+            continue
+        url, held, checked = SCRIPT_DOWNLOADS.get(name, ("", "", ""))
+        if not url or urls != [url] or len(fetches) != 1:
+            errors.append(f"{name}: downloads {urls or fetches}; a script downloads only what SCRIPT_DOWNLOADS in scripts/check_repo.py names for it")
+        elif not any(re.search(held, line) for line in lines) or checked not in lines:
+            errors.append(f"{name}: does not hold its download to a SHA-256 written in the script or in src/knight/opa.py")
+
+
 def check_lab_minutes(errors: list[str], warnings: list[str], tree: facts.Tree | None = None) -> None:
     """scripts/lab-minutes.toml is a committed record of each lab job's minutes, for a person to read; the limit that
     binds a job's wall clock is its own timeout-minutes, which GitHub enforces by stopping the job, not this check.
@@ -5801,8 +5884,7 @@ REGULAR_MODES = ("100644", "100755")
 STUB_SUFFIX = ".pyi"
 EXTENSION_SUFFIXES = (".so", ".pyd")
 PACKAGE_INIT = "__init__.py"
-# The suffixes Python imports a module's source by: importlib.machinery.SOURCE_SUFFIXES on Windows, where the unit
-# shards of milestone-windows.yml run, adds .pyw to .py.
+# The suffixes Python imports a module's source by: importlib.machinery.SOURCE_SUFFIXES on Windows adds .pyw to .py.
 SOURCE_SUFFIXES = (".py", ".pyw")
 # python -m scripts.check_repo imports the package scripts from the repository root before the checker's first line, so
 # what it runs then, scripts/__init__.py or a root module named scripts that Python takes ahead of the folder, is
@@ -8421,6 +8503,7 @@ def run(args: argparse.Namespace) -> int:
     check_lab_list(errors)
     check_lab_minutes(errors, warnings)
     check_shards(errors)
+    check_system_jobs(errors)
     check_test_hooks(errors)
     check_xfail_marks(errors)
     check_floor_held(errors)

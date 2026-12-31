@@ -2448,7 +2448,7 @@ def test_known_gaps_names_a_run_of_ci_by_hand_on_a_pull_requests_branch(monkeypa
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
     assert "workflow_dispatch" in ci[True]
     maintenance = (ROOT / "docs" / "maintenance.md").read_text()
-    assert "A run by hand is for `main` only" in maintenance
+    assert "A run of `ci.yml` by hand is for `main` only" in maintenance
     freshness = (ROOT / "docs" / "tool-freshness.md").read_text()
     assert "by hand on its branch" not in freshness
     step = next(line for line in freshness.splitlines() if line.startswith("2. **The lab CI.**"))

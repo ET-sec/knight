@@ -821,9 +821,71 @@ def test_check_repo_run_calls_the_guard_rules():
     assert "check_workflow_guard" in calls
 
 
+# The test jobs on Kali, Windows and macOS: when they start, and with which token. What they run is in tests/test_ci_job.py.
+SYSTEMS = ("kali.yml", "windows.yml", "milestone-macos.yml")
+
+
+def _workflow(name):
+    return yaml.safe_load((REPO / ".github/workflows" / name).read_text(encoding="utf-8"))
+
+
+def _starts(doc):
+    """What starts a workflow, with every filter it sets; the unquoted key `on` loads as True."""
+    return {event: None if event == "schedule" else rule for event, rule in doc[True].items()}
+
+
+def test_the_tests_on_the_other_systems_start_whenever_ci_does():
+    """On every pull request with no filter of paths, branches or people, once a day, and by hand, as ci.yml. Failed before:
+    macOS and Windows ran only when somebody started them, and Kali nowhere."""
+    want = _starts(_workflow("ci.yml"))
+    assert want == {"pull_request": None, "workflow_dispatch": None, "schedule": None}
+    crons = {}
+    for name in ("ci.yml", *SYSTEMS):
+        doc = _workflow(name)
+        assert _starts(doc) == want, name
+        [row] = doc[True]["schedule"]
+        minute, hour, *every_day = row["cron"].split()
+        assert minute.isdigit() and hour.isdigit() and every_day == ["*", "*", "*"], name
+        crons[name] = row["cron"]
+        assert doc["concurrency"] == {"group": f"{name.removesuffix('.yml')}-${{{{ github.ref }}}}", "cancel-in-progress": True}, name
+    assert len(set(crons.values())) == len(crons), crons
+
+
+@pytest.mark.parametrize("name", SYSTEMS)
+def test_a_pull_request_from_a_fork_gets_no_more_than_a_read_token_on_the_other_systems(name):
+    text, doc = (REPO / ".github/workflows" / name).read_text(encoding="utf-8"), _workflow(name)
+    assert doc["permissions"] == {} and "secrets." not in text
+    assert [job["permissions"] for job in doc["jobs"].values()] == [{"contents": "read"}] * len(doc["jobs"])
+
+
+def test_the_long_matrices_leave_room_for_the_checks_a_merge_waits_for():
+    """GitHub runs a fixed number of jobs at once for an account. Failed before: the 22 jobs on Kali and Windows could take all of
+    them, and the required checks could wait behind jobs that block nothing."""
+    for name in ("kali.yml", "windows.yml"):
+        [job] = _workflow(name)["jobs"].values()
+        assert job["strategy"]["max-parallel"] == 3 and len(job["strategy"]["matrix"]["job"]) > 3, name
+
+
+def test_the_page_says_when_each_system_is_tested():
+    rows = (REPO / "docs/maintenance.md").read_text(encoding="utf-8").splitlines()
+    for name in SYSTEMS:
+        [row] = [line for line in rows if line.startswith("|") and line.endswith(f"(`.github/workflows/{name}`) |")]
+        assert row.startswith("| Every pull request, daily on `main`, and by hand |") and "does not block the merge" in row, name
+
+
 def test_no_dependabot_entry_rebases_by_itself_and_each_has_at_most_two_open():
     """When main moved on 2026-12-27, Dependabot's open pull requests were rebased at once and each ran all of CI again, before the
     pull request a person waited for."""
     entries = yaml.safe_load((REPO / ".github/dependabot.yml").read_text(encoding="utf-8"))["updates"]
     assert len(entries) >= 13
     assert [e for e in entries if e.get("rebase-strategy") != "disabled" or e.get("open-pull-requests-limit") != 2] == []
+
+
+def test_no_job_of_ci_is_left_out_for_a_dependabot_pull_request():
+    """A required check that is skipped counts as passed, so a shorter run for them would let one in untested."""
+    for name in ("ci.yml", *SYSTEMS):
+        code = [line.split(" #")[0] for line in (REPO / ".github/workflows" / name).read_text(encoding="utf-8").splitlines()
+                if not line.lstrip().startswith("#")]
+        assert not [line for line in code if "dependabot" in line.casefold() or "github.actor" in line], name
+    # The only job condition in ci.yml is always(), on the policy job: it runs even after a shard failed, and skips nothing.
+    assert {job["if"] for job in _workflow("ci.yml")["jobs"].values() if "if" in job} <= {"always()"}

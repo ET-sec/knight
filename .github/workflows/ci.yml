@@ -539,6 +539,7 @@ jobs:
           tests/test_check_repo_lab_list.py
           tests/test_check_repo_quality.py
           tests/test_check_repo_supply.py
+          tests/test_ci_job.py
           tests/test_cli_datastatus.py
           tests/test_crawler.py
           tests/test_daemons.py
