@@ -10272,6 +10272,77 @@ def test_a_lab_address_at_a_lab_subnets_gateway_is_refused_before_the_claim(home
     assert cred._refused_since_renewal() == 1
 
 
+class _ProofGiven:
+    """A prover whose owner's proof stands, so a letter scope's call gets as far as an internal one's."""
+
+    def attach(self, doc, target):
+        return doc
+
+    def attach_address(self, doc, address, host=None):
+        return doc
+
+
+@pytest.mark.parametrize("mode", ["internal", "letter"])
+@pytest.mark.parametrize("target", ["172.18.0.4", "::ffff:172.18.0.4"])
+def test_a_clients_address_in_the_labs_own_range_never_runs_against_the_lab(home, docker, quiet_host, tmp_path, monkeypatch, mode, target):
+    # Docker picks the lab's range out of the private ranges, which a client's network uses too. A call to such an
+    # address ran on the lab network, against a practice service with planted holes, and its findings bore the client's
+    # address. It is refused before the claim, as the operator's own machine's doing, so no run credential counts it.
+    allow_every_call(monkeypatch)
+    scanned_at(docker, "172.18.0.4")
+    _, public = signed_lab(tmp_path)
+    sc = off_lab_scope("172.18.0.0/16")
+    sc["authorization"]["mode"] = mode
+    if mode == "letter":  # which takes no evidence key kept in a file, and a run makes no other
+        (home / "knight.toml").write_text('[evidence]\ncustody = "passphrase"\n')
+        keystore.create("lab-001", keystore.PassphraseCustody(lambda new: conftest.TEST_PASSPHRASE), scope=sc)
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
+    result = run.execute(dict(SCAN, target=target), sc, public, prover=_ProofGiven())
+    assert (result.status, [g[:2] for g in docker.guards]) == ("refused", []), result.reasons
+    assert len(result.reasons) == 1 and result.reasons[0].startswith(f"{target!r} is inside the range Docker gave the practice lab's network knight-lab on this machine")
+    assert "knight lab down, then run the call again" in result.reasons[0]
+    assert result.failure_class == failure.OPERATOR and cred._refused_since_renewal() == 0
+    assert docker.calls == [] and docker.guard_events == [] and docker.resolve_guards == [] and docker.inspected == [] and _claims() == []
+    assert "call_started" not in [e["kind"] for e in audit.read("lab-001")]
+
+
+def test_a_clients_address_is_tested_once_the_lab_that_held_its_range_is_down(home, docker, quiet_host, tmp_path, monkeypatch):
+    # What the refusal tells the operator to do: with no lab network on the daemon the same call goes to the client.
+    allow_every_call(monkeypatch)
+    monkeypatch.setattr(run.container.Docker, "lab_subnets", lambda self: [])
+    scanned_at(docker, "172.18.0.4")
+    _, public = signed_lab(tmp_path)
+    result = run.execute(dict(SCAN, target="172.18.0.4"), off_lab_scope("172.18.0.0/16"), public)
+    assert result.status == "done", result.reasons
+    assert docker.guards[0][:2] == ("172.18.0.4", "knight-egress")
+    # The sealed record says which network a call ran on, by which an older finding at a private address is told apart.
+    assert json.loads(sealed.text(result.record))["egress"]["network"] == "knight-egress"
+
+
+def test_only_a_clients_address_in_the_labs_range_is_refused_there():
+    lanes, net = (fakebackend.FakeBackend(subnets=["172.18.0.0/16"]) for _ in range(2))
+    net.daemon = daemons.Daemon("knight-net", "unix:///knight-test/net.sock")
+    refused = functools.partial(run.client_on_lab_refusal, "172.18.0.4", "172.18.0.4", run.lab.NETWORK)
+    # The lab's own name is the lab, whatever the scope; an address off the lab's range runs elsewhere; and a
+    # self_owned scope lists the lab's addresses as its owner's own.
+    assert run.client_on_lab_refusal("juice-shop.lab.test", "juice-shop.lab.test", run.lab.NETWORK, {"authorization": {"mode": "internal"}}, lanes) is None
+    assert run.client_on_lab_refusal("172.21.0.4", "172.21.0.4", run.guard.EGRESS_NETWORK, {"authorization": {"mode": "internal"}}, lanes) is None
+    assert refused({"authorization": {"mode": "self_owned"}}, lanes) is None
+    # A scope that names no mode Knight knows is no lab scope.
+    for scope_doc in ({}, {"authorization": None}, {"authorization": {}}, {"authorization": {"mode": "letter"}}):
+        assert "knight lab down, then run the call again" in refused(scope_doc, lanes)
+    # knight-net leaves the lab for no call yet, so taking the lab down there would not open the client's address.
+    assert run.NET_OFF_LAB_SHOWN is False
+    said = refused({"authorization": {"mode": "letter"}}, net)
+    # Docker gives a new network the first free range, so Knight's own network stands before the lab gives its range back.
+    made = []
+    lanes.egress_subnets = lambda: made.append(1) or []
+    refused({"authorization": {"mode": "letter"}}, lanes)
+    refused({"authorization": {"mode": "self_owned"}}, lanes)
+    assert made == [1]
+    assert "no call on knight-net leaves the lab in this version" in said and "knight lab down" not in said
+
+
 @needs_opa
 def test_a_lab_gateway_check_the_daemon_does_not_answer_refuses_uncounted(home, docker, tmp_path, monkeypatch):
     # The read that places the address on the lab answers, and the gateway check's own read of the lab's gateways does

@@ -3943,6 +3943,34 @@ def literal_refusal(call_target: str, target: str, own: Callable[[], list[author
     return f"{call_target!r} is {authorize._where(net)}; {tail}"
 
 
+def client_on_lab_refusal(call_target: str, target: str, network: str, scope: dict[str, Any], box: container.Backend) -> str | None:
+    """Why an address given as a target runs nowhere while the lab holds its range, or None.
+
+    Docker gives the lab network a range out of the private ones, which a client's network uses too, and network_for
+    sends every address in that range to the lab. The call would then test a practice service with planted holes, and
+    its findings would bear the client's address. Only a self_owned scope, whose owner lists the lab's addresses as
+    their own, names the lab by address; a letter and an internal scope name it as *.lab.test alone.
+
+    The words send the operator to take the lab down. Docker gives a new network the first range that is free, so
+    knight-egress is made to exist first, while the lab still holds its own: made after, it could take the very range
+    the lab gave back, and the client's address would then be refused as Knight's own. Raises daemons.DaemonError when
+    the daemon does not answer.
+    """
+    if network != lab.NETWORK or not gate.is_ip_literal(target):
+        return None
+    authorization = scope.get("authorization")
+    if isinstance(authorization, dict) and authorization.get("mode") == "self_owned":
+        return None
+    said = (f"{call_target!r} is inside the range Docker gave the practice lab's network {lab.NETWORK} on this machine, so the call would test the "
+            "practice lab and its findings would bear the client's address; ")
+    # Taking the lab down opens no client's address on knight-net while the road off the lab is shut (NET_OFF_LAB_SHOWN).
+    daemon = getattr(box, "daemon", None)
+    if daemon is not None and daemon.on_knight_net:
+        return said + "no call on knight-net leaves the lab in this version, so this address cannot be tested from there"
+    box.egress_subnets()
+    return said + "take the lab down with knight lab down, then run the call again"
+
+
 def lab_gateway_refusal(
     call_target: str, target: str,
     gateways: list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ipaddress.IPv4Address | ipaddress.IPv6Address | None]],
@@ -7207,9 +7235,13 @@ def _execute(
         try:
             box = container.backend(daemons.for_call(call["lane"], verified_scope))
             network = network_for(target, box)
+            client_on_lab = client_on_lab_refusal(call["target"], target, network, verified_scope, box)
         except (RunError, daemons.DaemonError) as exc:
             # The backend or its daemon could not be reached or named: Knight's own, so no run credential counts it.
             return refuse([str(exc)], failure.INFRA_TRANSIENT)
+        # Which range the lab's network has is this machine's own state, which no target steers, so nothing counts it.
+        if client_on_lab:
+            return refuse([client_on_lab], failure.OPERATOR)
         if prof.proxy is not None and isinstance(getattr(box, "daemon", None), daemons.Daemon) and box.daemon.on_knight_net:
             # The tool's trust file is a bind mount of a host path, which knight-net's VM cannot see: refused here, before
             # any image, authority or commit, rather than failing at the tool's start.

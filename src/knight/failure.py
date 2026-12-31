@@ -18,7 +18,8 @@ Every refusal and every failed or halted call this version writes carries one cl
 - `tool`: the tool's own exit, its timeout or its output cap, a stream that broke its declared output manifest
   (`output_manifest`), a source that stopped answering, or a token call whose output held its token (`key_in_output`).
 - `operator`: a pause or cancel by the operator, a call whose scope was signed again while it got ready
-  (credential.SCOPE_MOVED), or a call to a third-party tool not installed, with no manifest, no
+  (credential.SCOPE_MOVED), a call to a client's address inside the range the operator's own practice lab holds
+  (run.client_on_lab_refusal), or a call to a third-party tool not installed, with no manifest, no
   manifest row for it, or a row whose tag the Docker daemon holds no image for, as after a prune or a Docker reset
   (`tool_not_installed`, run.py), which is the operator's install state and never the target's doing, or a call under
   an installed Knight that was replaced while it ran (images.Replaced).
