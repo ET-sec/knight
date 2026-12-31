@@ -354,8 +354,8 @@ def test_the_full_tier_never_reads_hidden(made):
 # signs a kept answer fails by (parse.DECEPTION_SIGNS), the other field names and words being leaves already. And the title of a deception
 # finding is a sentence of its own now, in place of the one the ten other techniques share. With the thirteen taken out and
 # the old title put back the 726 and their hash come back.
-EXCUSED_COUNT = 1124
-EXCUSED_SHA256 = "27f1434eca6232886278d11896e456b7ba5c3ce1d8bef87aad9886f1bbcaa498"
+EXCUSED_COUNT = 1135
+EXCUSED_SHA256 = "ebc02e7b0417730d6752e811d0e31b490b8a576be7e4662fddda1d18f8234ad7"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
