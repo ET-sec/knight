@@ -51,7 +51,7 @@ import fakebackend
 import gitrepo
 import sealed
 import dnsanswer
-from bucketlist import EVERYONE, permissions
+from bucketlist import EVERYONE, NO_KEY_USER, permissions, to_user
 from knight import audit, cli, commit, credential, daemons, dispatch, doctor, dnsnames, egress, evidence, failure, gate, graph, images, keystore, layout, observe, osint, osint_parse, parse, parsers, paths, profile, reconcile, records, run, scope, services, supply
 from knight import broker as kbroker
 from test_observe import inflight_writes
@@ -9055,7 +9055,17 @@ def test_a_permission_list_cut_at_the_most_knight_reads_is_no_answer(signed, roa
     bucket_run(road, (HEAD_IT, NO_BODY % 200), (ACL_IT, http(200, long)), (HEAD_IT, NO_BODY % 200), all_users_read=1, all_users_read_acl=1)
     result = look(road, bucket_scope(signed), about())
     [fact] = osint.records("lab-001")[0]["facts"]
-    assert result.status == "failed" and (fact["listing"], fact["permissions"], fact["everyone"]) == ("yes", "not known", None)
+    assert result.status == "failed" and (fact["listing"], fact["permissions"], fact["everyone"]) == ("not known", "not known", None)
+
+
+def test_the_record_tells_a_right_given_to_amazons_id_for_a_caller_with_no_key(signed, road, capsys):
+    """Failed before its fix: the lookup was done and said that the list gives no right to everyone."""
+    listed = permissions(more=to_user(NO_KEY_USER, "WRITE"))
+    bucket_run(road, (HEAD_IT, NO_BODY % 403), (ACL_IT, http(200, listed.encode())), (HEAD_IT, NO_BODY % 403), all_users_read_acl=1)
+    assert look(road, bucket_scope(signed), about()).status == "done"
+    [fact] = osint.records("lab-001")[0]["facts"]
+    assert (fact["everyone"], fact["signed_in"]) == (["write files"], [])
+    assert cli.main(["osint", "list", "lab-001"]) == 0 and "rights given to everyone: write files" in capsys.readouterr().out
 
 
 def test_a_bucket_named_with_another_stores_service_is_refused_for_that(signed, road):

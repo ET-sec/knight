@@ -12,8 +12,14 @@ def grant(group: str, right: str) -> str:
     return f"<Grant>{grantee('Group', f'<URI>{group}</URI>')}<Permission>{right}</Permission></Grant>"
 
 
+# Amazon's id for a caller with no key.
+NO_KEY_USER = "65a011a29cdf8ec533ec3d1ccaae921c"
 OWNER = "<ID>0f1e2d3c4b5a</ID><DisplayName>lab-owner</DisplayName>"
 OWNERS_GRANT = f"<Grant>{grantee('CanonicalUser', OWNER)}<Permission>FULL_CONTROL</Permission></Grant>"
+
+
+def to_user(user: str, right: str) -> str:
+    return f"<Grant>{grantee('CanonicalUser', f'<ID>{user}</ID><DisplayName>lab-owner</DisplayName>')}<Permission>{right}</Permission></Grant>"
 
 
 def permissions(*held: tuple[str, str], more: str = "") -> str:

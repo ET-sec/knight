@@ -22,6 +22,9 @@ OPEN_OR_CLOSED = {200: YES, 403: NO}
 DENIED = b"<Code>AccessDenied</Code>"
 # The start of a bucket at Google, whose list comes in a form of its own that S3Scanner does not read.
 GOOGLE = "gcs/"
+# The first element of a permission list, at Amazon and at Google. A 200 without it, such as a page of something in front of the
+# store, is no list.
+LISTS = {False: b"<AccessControlPolicy", True: b"<AccessControlList"}
 # Google answers with a 400 where a bucket's rights stand in its policy alone, so that it has no list. That it does was read on its
 # pages; these words stand in its answers to like questions and were not seen for this one. Without them nothing is known.
 POLICY_ALONE = b"uniform bucket-level access"
@@ -45,36 +48,39 @@ def answered(env: dict[str, Any]) -> int | None:
     return None if env.get("error") else env["status"]
 
 
+def _own_word(rights: list[dict[str, Any]], google: bool) -> str | None:
+    """What the store itself said to the last question for the permission list: yes with a list, no with its own word for a closed one or,
+    at Google, for a bucket that has none, and None for anything else, which something in front of the store can say too."""
+    if not rights:
+        return None
+    status, body = answered(rights[-1]), rights[-1]["body"] or b""
+    if status == 200 and LISTS[google] in body:
+        return YES
+    return NO if status == 403 and DENIED in body or google and status == 400 and POLICY_ALONE in body else None
+
+
 def judged(envs: list[dict[str, Any]], bucket: str) -> dict[str, str]:
     """`exists`, `listing` and `permissions`, each yes, no or not known, and `elsewhere` when the store sent the caller on.
 
     `listing` is no when a stranger cannot list the files. Whether a stranger can read a file whose name it knows was not
-    looked at, and nothing here says so. Two HEADs that speak against each other settle nothing. Nor does a HEAD's 403 by itself: it
-    has no word of the store's with it, and something in front of the store can answer so for every name. It counts beside an
-    answer to the question for the list that the store itself gave. At Google a 400 to that question with
-    POLICY_ALONE in it says that the bucket has no list, so a stranger cannot read it."""
+    looked at, and nothing here says so. Two HEADs that speak against each other settle nothing. Nor does a HEAD by itself, whatever it
+    says: it has no word of the store's with it, and something in front of the store can answer so for every name. It counts
+    beside an answer to the question for the list that the store itself gave (_own_word)."""
     first, rights, last = asked(envs)
-    no_list = 400 if bucket.startswith(GOOGLE) and rights and POLICY_ALONE in (rights[-1]["body"] or b"") else None
-    statuses = [answered(env) for env in (*first, *last)] + [answered(env) for env in rights if no_list is None or answered(env) != no_list]
+    google = bucket.startswith(GOOGLE)
+    said = _own_word(rights, google)
     nothing = {"exists": NOT_KNOWN, "listing": NOT_KNOWN, "permissions": NOT_KNOWN}
+    statuses = [answered(env) for env in (*first, *last)] + [answered(env) for env in rights if not (google and said == NO and answered(env) == 400)]
     if any(status in ELSEWHERE for status in statuses):
         return {**nothing, "elsewhere": YES}
-    # A 403 that is not the store's own word, and a 404 after an answer that says the bucket is there.
-    if any(answered(env) == 403 and DENIED not in (env["body"] or b"") for env in rights[-1:]) or any(answered(tries[-1]) == 404 for tries in (rights, last) if tries):
-        return {**nothing, "elsewhere": NO}
-    listed = answered(rights[-1]) if rights else None
-    if listed is None or listed not in (*OPEN_OR_CLOSED, no_list):
-        if any(answered(tries[-1]) == 403 for tries in (first, last) if tries):
-            return {**nothing, "elsewhere": NO}
     found = answered(first[-1]) if first else None
-    there = found in OPEN_OR_CLOSED
+    if found == 404 and not rights and not last:
+        return {**nothing, "exists": NO, "elsewhere": NO}
+    # A 404 after an answer that says the bucket is there settles nothing either.
+    if said is None or found not in OPEN_OR_CLOSED or last and answered(last[-1]) == 404:
+        return {**nothing, "elsewhere": NO}
     looks = {OPEN_OR_CLOSED[status] for tries in (first, last) if tries and (status := answered(tries[-1])) in OPEN_OR_CLOSED}
-    return {
-        "exists": YES if there else NO if found == 404 and not rights and not last else NOT_KNOWN,
-        "listing": looks.pop() if there and len(looks) == 1 else NOT_KNOWN,
-        "permissions": NOT_KNOWN if not there or listed is None else NO if listed == no_list else OPEN_OR_CLOSED.get(listed, NOT_KNOWN),
-        "elsewhere": NO,
-    }
+    return {"exists": YES, "listing": looks.pop() if len(looks) == 1 else NOT_KNOWN, "permissions": said, "elsewhere": NO}
 
 
 def short(verdict: dict[str, str], bucket: str, parsed: dict[str, Any] | None = None) -> str | None:
