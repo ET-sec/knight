@@ -301,7 +301,7 @@ def test_the_baseline_profile_fills_typed_inputs_and_is_built_from_zap():
     prof = profile.load("web", "zap", catalog_profile="baseline")
     argv = prof.argv(SCAN["inputs"], SLOTS)
     assert argv == ["zap", "--address", "172.18.0.2", "--host", "juice-shop.lab.test", "--port", "3000", "--scheme", "http",
-                    "--spider-minutes", "1", "--max-depth", "3", "--rate", "5"]
+                    "--spider-minutes", "1", "--max-depth", "3", "--rate", "5", "--threshold", "DEFAULT"]
     assert prof.data["build"] == "zap" and prof.tool_class == "scan" and prof.data["parser"] == "zap_json_v1"
     assert prof.tmp_mb == 512 and prof.data["capabilities"] == []
     # The timeout covers the wrapper's own waits at their caps. The wait for the passive scanner ends at PASSIVE_UNTIL,
@@ -943,10 +943,105 @@ def test_the_wrapper_refuses_arguments_out_of_range(changes):
         w.check(wargs(w, **changes))
 
 
-def test_the_wrapper_never_calls_the_active_scanner_and_caps_the_rate():
+def test_the_wrapper_never_calls_the_active_scanner():
     text = (ROOT / "containers/zap" / "baseline.py").read_text()
     assert "ascan" not in text and '"-silent"' in text and 'setOptionPostForm", Boolean="false"' in text
-    assert load_wrapper().MAX_RATE == 10
+
+
+# The reading rules the image's add-ons bring, by ZAP's number, less the one about ZAP itself: written here apart from baseline.py's list.
+READS = {2, 3, 10003, 10009, 10010, 10011, 10015, 10017, 10019, 10020, 10021, 10023, 10024, 10025, 10027, 10028, 10029, 10030, 10031,
+               10032, 10033, 10034, 10035, 10036, 10037, 10038, 10039, 10040, 10041, 10042, 10043, 10044, 10050, 10052, 10054, 10055, 10056,
+               10057, 10061, 10062, 10096, 10097, 10098, 10105, 10108, 10109, 10115, 10202, 20020, 50003, 90001, 90002, 90003, 90011, 90022, 90033}
+
+
+def test_the_baseline_reads_with_56_rules_and_not_the_one_about_zap_itself():
+    w = load_wrapper()
+    assert len(w.PASSIVE_RULES) == len(READS) == 56
+    assert set(w.PASSIVE_RULES) == READS and w.RULES_ON == 56
+    assert w.SKIP_RULES == (10116,) and not set(w.SKIP_RULES) & set(w.PASSIVE_RULES)
+    # Rule 10113 sends requests of its own, so no reading scan may hold it.
+    assert 10113 not in w.PASSIVE_RULES
+
+
+def at(w, zap, **changes):
+    summary = {}
+    w.set_rules(wargs(w, **changes), zap, summary)
+    return summary
+
+
+@pytest.mark.parametrize("threshold", ["DEFAULT", "LOW", "MEDIUM", "HIGH"])
+def test_the_rules_are_turned_on_at_the_calls_threshold_and_read_back(threshold):
+    w = load_wrapper()
+    zap = stub_zap(w, [sent()])
+    said = at(w, zap, threshold=threshold)
+    assert said == {"passive_rules": 56, "threshold": threshold}
+    # ZAP's reader holds one more rule, the one about ZAP itself, and it alone is off.
+    assert {i for i, r in zap.reader.items() if r["enabled"] == "false"} == {"10116"}
+    assert {r["alertThreshold"] for i, r in zap.reader.items() if i != "10116"} == {threshold}
+    names = [(c, n) for c, n, _ in zap.calls]
+    assert names[0] == ("pscan", "disableAllScanners") and names[1] == ("pscan", "enableScanners") and names[-1] == ("pscan", "scanners")
+
+
+def test_a_scan_sets_its_rules_before_the_spider_sends_anything_and_says_how_many_read(answers, monkeypatch, tmp_path, capsysbinary):
+    w = load_wrapper()
+    t = answers(OK_REPLY)
+    rc, zap, _ = run_wrapper(w, monkeypatch, tmp_path, t.port, [sent()])
+    _, err = capsysbinary.readouterr()
+    names = [(c, n) for c, n, _ in zap.calls]
+    assert rc == 0 and names.index(("pscan", "scanners")) < names.index(("spider", "scan"))
+    assert summary(err.decode())["passive_rules"] == 56 and summary(err.decode())["threshold"] == "DEFAULT"
+
+
+def listed(w, drop=(), on=(), at=()):
+    """ZAP's list of reading rules with one thing wrong: a rule gone, one on that nobody asked for, or one at another threshold."""
+    rows = {str(i): {"id": str(i), "enabled": "true", "alertThreshold": "DEFAULT"} for i in w.PASSIVE_RULES if i not in drop}
+    rows.update({str(i): {"id": str(i), "enabled": "true", "alertThreshold": "DEFAULT"} for i in on})
+    rows.update({str(i): {"id": str(i), "enabled": "true", "alertThreshold": "HIGH"} for i in at})
+    return {"scanners": list(rows.values())}
+
+
+@pytest.mark.parametrize(("wrong", "named"), [({"drop": (10021,)}, "10021"), ({"on": (10116,)}, "10116"), ({"on": (10113,)}, "10113"),
+                                              ({"at": (10038,)}, "10038")])
+def test_a_rule_zap_did_not_set_as_asked_ends_the_scan_before_the_spider(answers, monkeypatch, tmp_path, capsysbinary, wrong, named):
+    w = load_wrapper()
+    t = answers(OK_REPLY)
+    rc, zap, _ = run_wrapper(w, monkeypatch, tmp_path, t.port, [sent()], views={("pscan", "scanners"): listed(w, **wrong)})
+    out, err = capsysbinary.readouterr()
+    assert rc == 3 and out == b"" and f"as asked ({named}); nothing was scanned" in err.decode()
+    assert ("spider", "scan") not in [(c, n) for c, n, _ in zap.calls]
+
+
+@pytest.mark.parametrize("answer", [{}, {"scanners": "56"}, {"scanners": ["10021"]}, []])
+def test_a_rule_list_that_is_no_list_ends_the_scan(answer):
+    w = load_wrapper()
+    with pytest.raises(w.ScanError, match="list of passive rules is not a list"):
+        at(w, stub_zap(w, [], views={("pscan", "scanners"): answer}))
+
+
+@pytest.mark.parametrize("rate", ["1", "10", "11", "50", "10000"])
+def test_the_baseline_runs_at_the_scopes_own_rate(rate):
+    """The wrapper held every scan to 10 requests a second whatever the signed scope said. Failed before the change at 11 and above."""
+    w = load_wrapper()
+    a = wargs(w, rate=rate)
+    w.check(a)
+    kept = {"getRateLimitRules": [{"matchString": "juice-shop.lab.test", "requestsPerSecond": int(rate), "enabled": True}]}
+    zap = stub_zap(w, [sent()], views={("network", "getRateLimitRules"): kept})
+    said = {}
+    w.scan(a, zap, said)
+    assert said["rate"] == int(rate)
+    assert [p["requestsPerSecond"] for c, n, p in zap.calls if (c, n) == ("network", "addRateLimitRule")] == [int(rate)]
+    with pytest.raises(w.ScanError, match="rate 1 to 10000"):
+        w.check(wargs(w, rate="10001"))
+
+
+def test_an_unknown_threshold_is_refused():
+    w = load_wrapper()
+    for bad in ("OFF", "low", ""):
+        with pytest.raises(SystemExit):
+            wargs(w, threshold=bad)
+    # `OFF` would turn a rule off and still read as a whole scan, so it is no choice of the profile either.
+    prof = profile.load("web", "zap", catalog_profile="baseline")
+    assert tuple(prof.data["inputs"]["threshold"]["values"]) == w.THRESHOLDS and prof.data["inputs"]["threshold"]["default"] == "DEFAULT"
 
 
 # --- the active wrapper (containers/zap-active/active.py), without ZAP ------------------------------
@@ -1074,7 +1169,10 @@ def test_the_active_wrapper_scopes_zap_to_one_origin_and_enables_only_the_named_
     with pytest.raises(w.ScanError, match="rate limit"):
         w.scan(a, zap)
     assert zap.named("spider", "scan") == [] and zap.named("ascan", "scan") == []
-    assert w.MAX_RATE == 10 and w.scan(aargs(w, rate="50"), FakeZap(rate=10))["rate"] == 10
+    # The scan runs at the signed scope's own rate, which held it to 10 a second before.
+    for asked in (10, 11, 50, 10000):
+        zap = FakeZap(rate=asked)
+        assert w.scan(aargs(w, rate=str(asked)), zap)["rate"] == asked and zap.named("network", "addRateLimitRule")[0]["requestsPerSecond"] == asked
 
 
 class StoringZap(FakeZap):
@@ -2938,9 +3036,19 @@ def stub_zap(w, history, spider=None, views=None, capped=False, sent_counts=None
         def __init__(self) -> None:
             super().__init__(1, "k")
             self.calls: list[tuple[str, str, dict]] = []
+            # ZAP's reading rules as its reader lists them, all on at the start, the one about ZAP itself among them.
+            self.reader = {str(i): {"id": str(i), "enabled": "true", "alertThreshold": "DEFAULT"} for i in (*w.PASSIVE_RULES, *w.SKIP_RULES)}
 
         def call(self, kind, component, name, timeout=30, **params):
             self.calls.append((component, name, params))
+            if (component, name) == ("pscan", "disableAllScanners"):
+                for rule in self.reader.values():
+                    rule["enabled"] = "false"
+            if (component, name) == ("pscan", "enableScanners"):
+                for i in params["ids"].split(","):
+                    self.reader[i]["enabled"] = "true"
+            if (component, name) == ("pscan", "setScannerAlertThreshold"):
+                self.reader[str(params["id"])].update(enabled="true", alertThreshold=params["alertThreshold"])
             if (component, name) == ("core", "messages"):
                 first = max(int(params["start"]), 1) - 1
                 page = {"messages": history[first:first + int(params["count"])]}
@@ -2955,6 +3063,7 @@ def stub_zap(w, history, spider=None, views=None, capped=False, sent_counts=None
                 ("spider", "scan"): spider or {"scan": "0"},
                 ("spider", "status"): {"status": "100"},
                 ("pscan", "recordsToScan"): {"recordsToScan": "0"},
+                ("pscan", "scanners"): {"scanners": [dict(r) for r in self.reader.values()]},
                 ("core", "numberOfMessages"): {"numberOfMessages": str(len(history))},
                 ("core", "jsonreport"): raw(report()),
                 ("stats", "optionInMemoryEnabled"): {"InMemoryEnabled": "true"},

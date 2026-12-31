@@ -76,7 +76,7 @@ HEAP = "-Xmx1g"
 USER_AGENT = "knight-zap (authorized security test)"
 MAX_MINUTES = 10
 MAX_DEPTH = 10
-MAX_RATE = 10  # requests a second, whatever the scope allows
+MAX_RATE = 10000  # requests a second, the most a signed scope may name; the scan runs at the scope's own rate
 START_SECONDS = 240  # ZAP's start on one CPU
 # The passive scanner's queue is waited for until END_SECONDS before the profile's own limit (profiles/web/zap.baseline.yaml
 # timeout_seconds), counted from the wrapper's start; the last END_SECONDS stay for the history, the report and ZAP's end.
@@ -90,6 +90,19 @@ SPIDER_SLACK = 5
 SCAN_KEY = "knightScan"
 MAX_REPORT = 16 * 1024 * 1024
 SKIP_RULES = (10116,)  # passive rules that describe ZAP itself
+# Every passive rule the image's add-ons bring, by ZAP's own number, less SKIP_RULES. The scan turns every
+# rule off, turns these on and reads the list back, so a rule an add-on update adds, drops or renames stops the scan
+# before the first request of ZAP's, and a report never comes from fewer rules than these.
+PASSIVE_RULES = (
+    # pscanrules, with 10003 from retire and 50003 from pscan
+    2, 3, 10003, 10009, 10010, 10011, 10015, 10017, 10019, 10020, 10021, 10023, 10024, 10025, 10027, 10028, 10029, 10030,
+    10031, 10032, 10033, 10034, 10035, 10036, 10037, 10038, 10039, 10040, 10041, 10042, 10043, 10044, 10050, 10052, 10054,
+    10055, 10056, 10057, 10061, 10062, 10096, 10097, 10098, 10105, 10108, 10109, 10115, 10202, 20020, 50003, 90001, 90002,
+    90003, 90011, 90022, 90033,
+)
+RULES_ON = 56  # PASSIVE_RULES, of the 86 passive rules ZAP's add-ons for 2.17 hold
+# How sure a rule must be before it raises an alert, in ZAP's words. `LOW` reports weaker signs too.
+THRESHOLDS = ("DEFAULT", "LOW", "MEDIUM", "HIGH")
 HOSTNAME = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
 # The wrapper's own GET: the connection, the handshake and the status line, all within it. It is above ZAP's own
 # connection timeout, 20 seconds for a read (E0 case G measured an rtt of about 20 s before ZAP's made-up reply), so a
@@ -162,6 +175,7 @@ def args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--spider-minutes", type=int, required=True)
     p.add_argument("--max-depth", type=int, required=True)
     p.add_argument("--rate", type=int, required=True, help="requests per second, at most")
+    p.add_argument("--threshold", choices=THRESHOLDS, default="DEFAULT", help="how sure a passive rule must be to raise an alert")
     return p.parse_args(argv)
 
 
@@ -177,8 +191,8 @@ def check(a: argparse.Namespace) -> None:
     except ValueError:
         if not HOSTNAME.fullmatch(host):
             raise ScanError("--host must be a DNS name or an IP address") from None
-    if not 1 <= a.port <= 65535 or not 1 <= a.spider_minutes <= MAX_MINUTES or not 1 <= a.max_depth <= MAX_DEPTH or not 1 <= a.rate <= 10000:
-        raise ScanError(f"out of range: port 1 to 65535, spider minutes 1 to {MAX_MINUTES}, depth 1 to {MAX_DEPTH}, rate 1 to 10000")
+    if not 1 <= a.port <= 65535 or not 1 <= a.spider_minutes <= MAX_MINUTES or not 1 <= a.max_depth <= MAX_DEPTH or not 1 <= a.rate <= MAX_RATE:
+        raise ScanError(f"out of range: port 1 to 65535, spider minutes 1 to {MAX_MINUTES}, depth 1 to {MAX_DEPTH}, rate 1 to {MAX_RATE}")
 
 
 def url_host(a: argparse.Namespace) -> str:
@@ -578,6 +592,26 @@ def wait_up(zap: Zap, proc: subprocess.Popen) -> None:
     raise ScanError(f"ZAP's API did not answer in {START_SECONDS} seconds")
 
 
+def set_rules(a: argparse.Namespace, zap: Zap, summary: dict[str, object]) -> None:
+    """Turn on PASSIVE_RULES and no other rule, each at the call's threshold, and read the list back from ZAP. A list that
+    differs by one rule or one threshold ends the scan."""
+    zap.action("pscan", "disableAllScanners")
+    zap.action("pscan", "enableScanners", ids=",".join(str(i) for i in PASSIVE_RULES))
+    if a.threshold != "DEFAULT":
+        for rule in PASSIVE_RULES:
+            zap.action("pscan", "setScannerAlertThreshold", id=rule, alertThreshold=a.threshold)
+    listed = zap.view("pscan", "scanners")
+    rules = listed.get("scanners") if isinstance(listed, dict) else None
+    if not isinstance(rules, list) or not all(isinstance(r, dict) for r in rules):
+        raise ScanError("ZAP's list of passive rules is not a list; nothing was scanned")
+    on = {str(r.get("id")): r.get("alertThreshold") for r in rules if r.get("enabled") == "true"}
+    asked = {str(i): a.threshold for i in PASSIVE_RULES}
+    if on != asked:
+        wrong = sorted(i for i in set(on) | set(asked) if on.get(i) != asked.get(i))
+        raise ScanError(f"ZAP did not turn on the passive rules as asked ({', '.join(wrong[:20])}); nothing was scanned")
+    summary.update(passive_rules=RULES_ON, threshold=a.threshold)
+
+
 def scan(a: argparse.Namespace, zap: Zap, summary: dict[str, object], begun: float | None = None) -> None:
     """The scan, with what it learns written into `summary` as it goes, so a scan that fails still says how far it got."""
     url = origin(a) + "/"
@@ -585,13 +619,12 @@ def scan(a: argparse.Namespace, zap: Zap, summary: dict[str, object], begun: flo
     zap.action("core", "setMode", mode="protect")
     zap.action("context", "newContext", contextName="knight")
     zap.action("context", "includeInContext", contextName="knight", regex=scope_regex(a))
-    rate = min(a.rate, MAX_RATE)
+    rate = a.rate
     zap.action("network", "addRateLimitRule", description="knight scope rate", enabled="true", matchRegex="false", matchString=a.host.lower(), requestsPerSecond=rate, groupBy="rule")
     rules = zap.view("network", "getRateLimitRules").get("getRateLimitRules")
     if not any(r.get("matchString") == a.host.lower() and r.get("requestsPerSecond") == rate and r.get("enabled") is True for r in rules or []):
         raise ScanError("ZAP did not keep the rate limit rule; nothing was scanned")
-    # "ZAP is Out of Date" speaks about the scanner, not the target, so it never becomes a finding.
-    zap.action("pscan", "disableScanners", ids=",".join(str(i) for i in SKIP_RULES))
+    set_rules(a, zap, summary)
     zap.action("spider", "setOptionMaxDepth", Integer=a.max_depth)
     zap.action("spider", "setOptionMaxDuration", Integer=a.spider_minutes)
     zap.action("spider", "setOptionThreadCount", Integer=2)
