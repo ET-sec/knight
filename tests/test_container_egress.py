@@ -202,7 +202,7 @@ def test_the_proxys_user_and_codes_are_its_images_and_its_programs():
     source = (ROOT / "sandbox/egress" / "serve.py").read_text()
     for code in (*egress.REFUSAL_CODES, *egress.ERROR_CODES):
         assert f'"{code}"' in source, code
-    assert len(set(egress.REFUSAL_CODES)) == 19 and len(set(egress.ERROR_CODES)) == 10
+    assert len(set(egress.REFUSAL_CODES)) == 21 and len(set(egress.ERROR_CODES)) == 10
 
 
 # --- the order: guard, commit, proxy, tool; the proxy closed before the guard ---------------------------------------
