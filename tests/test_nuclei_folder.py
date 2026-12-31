@@ -210,7 +210,7 @@ for file in files:
                                                      error="i/o timeout" if lost else "none")) + "\\n")
         status, body, place, end = (plan["reply"].get(path) or plan["reply"].get("*") or [200, {front!r}, None, None]) if "reply" in plan else [404, "", None, None]
         moved = "\\r\\nLocation: " + place if place else ""
-        if not lost:
+        if not lost or plan.get("spoke"):
             with open(store / (file.replace("/", "_") + ".txt"), "a", newline="") as out:
                 out.write("[%s] Dumped HTTP request for %s%s\\n\\n\\nGET %s HTTP/1.1\\r\\n\\r\\n\\n" % (file.split("/")[-1][:-5], {site!r}, path, path)
                           + "[%s] Dumped HTTP response %s%s\\n\\nHTTP/1.1 %s X\\r\\nDate: %d%s%s%s\\n" % (
@@ -532,6 +532,18 @@ def test_answers_in_between_start_the_count_of_silence_again(image):
     lines, _ = image.run({"lost": [n for n in range(1, 61) if n % 20], "pause": 0.005})
     assert _summary(lines) == {"picked": 60, "reached": 60} | WHOLE | {"lost": 57, "codes": {"404": 3}}
     assert _requests(lines) == {"asked": 60, "unanswered": 57}
+
+
+@pytest.mark.parametrize("asks", [[1] * 40, [40]], ids=["forty-checks", "one-check-of-forty-requests"])
+def test_a_target_that_sends_every_request_to_a_place_nobody_answers_is_not_silent(image, asks):
+    """A site whose port 80 leads to its port 443, which the call may not reach: nuclei calls each request lost, and a third of the list never ran."""
+    for n, many in enumerate(asks):
+        image.add(f"panel-{n:02}", [f"/{n}/{m}" for m in range(many)], hops=2)
+    lines, _ = image.run({"lost_from": 1, "spoke": True, "pause": 0.03, "reply": {"*": [302, "", "https://grafana.knight-lab.test/", None]}}, rate="1000")
+    said = _summary(lines)
+    assert said["stopped"] is None and said["reached"] == len(asks) and _requests(lines) == {"asked": 40, "unanswered": 40}
+    # The same run with no reply at all is a silent target.
+    assert _summary(image.run({"lost_from": 1, "pause": 0.03}, rate="1000")[0])["stopped"] == "silent"
 
 
 def test_the_second_start_never_comes_after_a_silent_first(image):

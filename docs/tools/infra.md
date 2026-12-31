@@ -29,6 +29,7 @@ echo '{"engagement": "lab-001", "run_id": "n1", "lane": "infra", "tool": "nuclei
 
 **When it says less than it seems.**
 - Some requests got no answer: the call is done and not whole, and says how many.
+- The site sends http on to https: a call reaches one port, so nuclei cannot follow, and such checks count as not answered. Ask the https port with a call of its own.
 - The target stops answering: after 20 requests in a row with no answer Knight ends the run. It keeps every match, the call is done and not whole, and it says after how many checks it stopped. The stored output names each check that never ran. A call out of time does the same.
 - None got an answer: the call fails as inconclusive. It never reads as "nothing found".
 - Every answer was a refusal (401, 403, 407 or 429) or a server's error: the call fails as turned away, with the numbers it got. A filter, a rate limit or a sign-in page in front does that, and so does a service that is down.

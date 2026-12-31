@@ -71,7 +71,9 @@ row, or after a single one it holds permanent, such as a refused connection, sen
 -max-host-error; pkg/protocols/common/hosterrorscache/hosterrorscache.go). -nmhe turns that off, and the script keeps the watch
 itself: -tlog has nuclei log each request it sent, as it is sent, with the error word none for one that got a reply
 (pkg/output/output.go, JSONLogRequest). The script reads the log while nuclei writes it. After SILENT requests in a row with
-no answer it stops nuclei, and so it does SPARE_SECONDS before the call's time is over. Every match made until then is kept,
+no answer it stops nuclei, and so it does SPARE_SECONDS before the call's time is over. A request whose redirect led where nobody
+answers, as from http to an https port the call may not reach, is logged as lost too, though the target did answer it: its reply is stored
+(below), so a row of those is no silence. Every match made until then is kept,
 the output says why the run was stopped, and each template it never reached is named. A reply whose body stops part way is logged as
 answered, since nuclei writes its line once the headers are in. Nothing of the log itself is passed on.
 
@@ -189,6 +191,7 @@ MAX_HEADINGS = 100_000
 SLASHES = ("/", "%2F", "%2f", "\\/", "&#x2F;", "&#x2f;", "&#47;")
 # A heading of a stored request or reply, and the parts of a reply a page is known by.
 STORED = re.compile(rb"^\[[A-Za-z0-9._-]{1,100}\] Dumped HTTP (request for|response(?: \(Truncated\))?) (\S+)\n\n", re.MULTILINE)
+SPOKEN = re.compile(rb"^\[([A-Za-z0-9._-]{1,100})\] Dumped HTTP response(?: \(Truncated\))? \S+\n\nHTTP/[0-9.]{1,3} [1-5][0-9]{2}\b", re.MULTILINE)
 STATUS = re.compile(rb"HTTP/[0-9.]{1,3} ([1-5][0-9]{2})\b")
 LOCATION = re.compile(rb"^location:[ \t]*([^\r\n]*)", re.MULTILINE | re.IGNORECASE)
 # What -hps prints: a heading nuclei paints whatever -nc says, and a row for each status code.
@@ -417,6 +420,8 @@ class Log:
         self.path, self.folder = path, folder.rstrip("/") + "/"
         self.sent: dict[str, int] = {}
         self.lost: dict[str, int] = {}
+        # The templates of the requests that got no answer since the last one that did.
+        self.quiet: set[str] = set()
         self.silent, self.last, self.error, self.sound = 0, "", "", True
         self._at, self._rest = 0, b""
 
@@ -444,9 +449,10 @@ class Log:
     def _heard(self, answered: bool) -> None:
         self.sent[self.last] = self.sent.get(self.last, 0) + 1
         if answered:
-            self.silent = 0
+            self.silent, self.quiet = 0, set()
         else:
             self.silent += 1
+            self.quiet.add(self.last)
             self.lost[self.last] = self.lost.get(self.last, 0) + 1
 
     def ended(self) -> None:
@@ -486,8 +492,10 @@ class Pages:
     template's requests and replies in a file of its own; a file is read and removed once nuclei is at another, so the store never
     grows with the list. None of a reply's text is kept, but its status and a hash."""
 
-    def __init__(self, folder: str) -> None:
-        self.folder = folder
+    def __init__(self, folder: str, names: dict[str, str] | None = None) -> None:
+        # `names` is the id of each template by its path, under which nuclei stores what it was answered.
+        self.folder, self.names = folder, names or {}
+        self.spoke: set[str] = set()
         self.front: set[tuple[bytes, str]] = set()
         self.others: set[str] = set()
         # What every page but the front one has been known by so far; None before the first.
@@ -508,6 +516,7 @@ class Pages:
                     # Read where it lies, one reply in memory at a time: a template of 1,300 requests has as many replies here.
                     with mmap.mmap(stored.fileno(), 0, access=mmap.ACCESS_READ) as text:
                         found = pages(text)
+                        self.spoke |= speakers(text)
                 for path, code, page in found:
                     if code:
                         self.codes[code] = self.codes.get(code, 0) + 1
@@ -516,6 +525,22 @@ class Pages:
                     self._add(path, page)
         except OSError:
             self.missed, self.nameless = True, self.nameless + 1
+
+    def heard(self, log: Log) -> bool:
+        """Whether the target answered a check every request of which the log calls lost, among those of the silence so far."""
+        ids = {self.names[path] for path in log.quiet if path in self.names and log.sent.get(path) == log.lost.get(path)}
+        if ids & self.spoke:
+            return True
+        # The file nuclei is at is not read yet. It stays where it is.
+        try:
+            for file in Path(self.folder).rglob("*"):
+                if file.is_file() and file.stat().st_size:
+                    with open(file, "rb") as stored, mmap.mmap(stored.fileno(), 0, access=mmap.ACCESS_READ) as text:
+                        if ids & speakers(text):
+                            return True
+        except OSError:
+            pass
+        return False
 
     def _add(self, path: str, page: set[tuple[bytes, str]]) -> None:
         if not page:
@@ -534,6 +559,11 @@ class Pages:
         alike = self.alike or set()
         return (not self.missed and bool(self.front) and len(self.others) >= 2 and bool(alike)
                 and not alike & self.front and min(alike)[0][:1] in (b"2", b"3"))
+
+
+def speakers(text: bytes | mmap.mmap) -> set[str]:
+    """The ids of the templates one stored file holds a reply with a status for."""
+    return {found[1].decode("ascii") for found in itertools.islice(SPOKEN.finditer(text), MAX_HEADINGS)}
 
 
 def pages(text: bytes | mmap.mmap) -> list[tuple[str, str, set[tuple[bytes, str]]]]:
@@ -629,6 +659,8 @@ def watched(argv: list[str], env: dict[str, str], own: str, log: Log, pages_: Pa
                 time.sleep(LOOK_SECONDS)
                 log.read()
                 pages_.read()
+                if log.silent >= SILENT and pages_.heard(log):
+                    log.silent, log.quiet = 0, set()
                 if log.silent >= SILENT:
                     stopped = "silent"
                 elif time.monotonic() >= ends:
@@ -729,7 +761,7 @@ def ran(call: Call, picks: list[Template]) -> int:
             env["HOSTS_PATH"] = hosts
         if call.set == SERVICES:
             return spoken(call, picks, own, env, ends)
-        store = Pages(os.path.join(own, "replies"))
+        store = Pages(os.path.join(own, "replies"), {one.path: one.id for one in picks})
         # Those that follow a redirect run apart, at a slower turn, so the others lose nothing by them.
         for n, (hops, held) in enumerate(sorted({(one.hops, one.held) for one in picks})):
             part = os.path.join(own, str(n))
@@ -738,7 +770,8 @@ def ran(call: Call, picks: list[Template]) -> int:
             laid([one for one in picks if (one.hops, one.held) == (hops, held)], call, folder)
             log = Log(os.path.join(part, "log"), folder)
             # Silence goes on from one start to the next.
-            log.silent = logs[-1].silent if logs else 0
+            if logs:
+                log.silent, log.quiet = logs[-1].silent, set(logs[-1].quiet)
             if n:
                 time.sleep((1 + hops) / max(call.rate - 2, call.rate / 2))
             got = watched(command(call, folder, log.path, store.folder, hops, held), env, part, log, store, ends)
