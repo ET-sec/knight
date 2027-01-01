@@ -2742,16 +2742,25 @@ def test_no_profile_file_under_profiles_names_credential_delivery_stdin_outside_
     # The files of the two tables name it: the audience file since K3, the call_token file since K4 and the sign-in
     # file, the swap file, the seed file, the upgrade
     # file, the invoke-atomic run file, the caldera-import import file, jwt_tool's live file and its offline one,
-    # and github-org's two files
+    # and github-org's two files; the confirm's file stands in a pin of its own, for the one value a call found.
     assert [rel for rel, _ in named] == ["profiles/cloud-audit/github-org.repositories.yaml", "profiles/cloud-audit/github-org.settings.yaml",
                                          "profiles/emulate/caldera-import.import.yaml", "profiles/emulate/invoke-atomic.run.yaml",
                                          "profiles/identity/jwt_tool.live.yaml", "profiles/identity/jwt_tool.offline.yaml",
                                          "profiles/mcp/mcp-call.call_token.yaml",
-                                         "profiles/mcp/mcp-fuzz.audience.yaml", "profiles/web/playwright.variant.yaml", "profiles/web/playwright.workflow.yaml",
+                                         "profiles/mcp/mcp-fuzz.audience.yaml", "profiles/web/confirm.bearer.yaml", "profiles/web/playwright.variant.yaml",
+                                         "profiles/web/playwright.workflow.yaml",
                                          "profiles/web/signin.account.yaml",
                                          "profiles/web/signin.seed.yaml", "profiles/web/signin.swap.yaml", "profiles/web/signin.swaplist.yaml",
                                          "profiles/web/signin.upgrade.yaml"]
     for rel, data in named:
+        if rel in _check_repo().OBTAIN_KEY_PROFILES:
+            # No row of either table: the token route refuses it, and key_route hands it the value of its label's slot.
+            assert rel not in table and (data["lane"], data["tool"], data["catalog_profile"]) == tuple(getattr(toolkey.CONFIRM, k) for k in ("lane", "tool", "profile"))
+            loaded = profile.load(data["lane"], data["tool"], catalog_profile=data["catalog_profile"])
+            with pytest.raises(profile.ProfileError) as refused:
+                run.token_route(loaded, {"lane": data["lane"], "tool": data["tool"]}, {})
+            assert str(refused.value) == run.STDIN_OUTSIDE_TABLE
+            continue
         assert rel in table, rel
         if rel in ("profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml", "profiles/web/signin.seed.yaml",
                    "profiles/web/signin.swaplist.yaml",

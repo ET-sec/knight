@@ -2721,6 +2721,9 @@ def test_each_list_beside_the_profile_count_names_every_profile_file():
     assert {"fixed-probes", "harmful-content"} <= named
     catalog = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
     found = 0
+    # The proposed tools that have a profile file: none since the confirm tool runs, and each is called so where one has.
+    proposed = sorted({tool for path in (ROOT / "profiles").glob("*/*.yaml")
+                       if catalog[tool := yaml.safe_load(path.read_text(encoding="utf-8"))["tool"]]["status"] == "proposed"})
     # CONTRIBUTING says the catalog lists every tool and holds no list of profiles.
     for doc in ("docs/maintenance.md", "docs/tools/README.md"):
         for line in (ROOT / doc).read_text(encoding="utf-8").splitlines():
@@ -2731,8 +2734,7 @@ def test_each_list_beside_the_profile_count_names_every_profile_file():
             missing = sorted(p for p in named if not re.search(rf"(?<![\w-]){re.escape(p)}(?![\w-])", sentence))
             assert missing == [], (doc, missing)
             # A tool the catalog calls current is never called proposed there.
-            called = re.findall(r"the proposed ([a-z][a-z-]+)", sentence)
-            assert called and [tool for tool in called if catalog[tool]["status"] != "proposed"] == [], (doc, called)
+            assert sorted(re.findall(r"the proposed ([a-z][a-z-]+)", sentence)) == proposed, doc
     assert found == 3
     index = (ROOT / "docs" / "tools" / "README.md").read_text(encoding="utf-8")
     assert "all but the garak scan with a parser" not in index

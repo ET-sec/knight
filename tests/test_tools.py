@@ -454,7 +454,7 @@ def test_tools_build_builds_each_folder_once(capsys, monkeypatch):
     # agent probe and the canary tool are harness images too, and zap-active carries no tool.lock of its
     # own (it builds from the line containers/zap/tool.lock locks), so it is built here, and so is the sign-in tool since it is current;
     # the third-party folders are left to knight tools install, and browser-signin waits for the operator's yes to Playwright, which this home never gave.
-    assert built == ["agent-probe", "api-map", "broker", "caldera-import", "canary", "directory-paths", "egress", "github-org", "guard", "holder", "mcp-call", "mcpfuzz", "oidcflow", "osint",
+    assert built == ["agent-probe", "api-map", "broker", "caldera-import", "canary", "confirm", "directory-paths", "egress", "github-org", "guard", "holder", "mcp-call", "mcpfuzz", "oidcflow", "osint",
                      "param-finder", "replay", "signin", "zap-active"]
     out = capsys.readouterr().out
     assert "osint: knight-osint:x" in out and "browser-signin: not built here: tool_not_installed: " in out
@@ -483,7 +483,7 @@ def test_tools_build_refuses_a_locked_folder_and_still_builds_in_house_ones(tmp_
     built = []
     monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
     assert cli.main(["tools", "build"]) == 0
-    assert built == ["agent-probe", "api-map", "broker", "caldera-import", "canary", "directory-paths", "egress", "github-org", "guard", "holder", "mcp-call", "mcpfuzz", "oidcflow", "osint",
+    assert built == ["agent-probe", "api-map", "broker", "caldera-import", "canary", "confirm", "directory-paths", "egress", "github-org", "guard", "holder", "mcp-call", "mcpfuzz", "oidcflow", "osint",
                      "param-finder", "replay", "signin", "zap-active"]
     out = capsys.readouterr().out
     assert "guard: knight-guard:x" in out

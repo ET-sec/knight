@@ -3561,7 +3561,7 @@ def test_limitations_says_a_stdin_tools_output_passes_no_scrub() -> None:
     assert stdin == ["profiles/cloud-audit/github-org.repositories.yaml", "profiles/cloud-audit/github-org.settings.yaml", "profiles/emulate/caldera-import.import.yaml", "profiles/emulate/invoke-atomic.run.yaml",
                      "profiles/identity/jwt_tool.live.yaml", "profiles/identity/jwt_tool.offline.yaml",
                      "profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
-                     "profiles/web/playwright.variant.yaml", "profiles/web/playwright.workflow.yaml",
+                     "profiles/web/confirm.bearer.yaml", "profiles/web/playwright.variant.yaml", "profiles/web/playwright.workflow.yaml",
                      "profiles/web/signin.account.yaml", "profiles/web/signin.seed.yaml", "profiles/web/signin.swap.yaml",
                      "profiles/web/signin.swaplist.yaml",
                      "profiles/web/signin.upgrade.yaml"]
@@ -3573,6 +3573,9 @@ def test_limitations_says_a_stdin_tools_output_passes_no_scrub() -> None:
     assert ("The two github-org profiles, `settings` and `repositories`, take a "
             "`cloud_token` account's token the same way, on the account route, and their output "
             "is searched as the Caldera key's is.") in effect
+    # The confirm's value, watched as a token is (tests/test_run.py holds the withheld output).
+    assert ("The confirm tool's `bearer` profile takes the value an AI endpoint gave away the same way, once, from the slot its label "
+            "names, and the harness searches its output for the value's raw bytes and withholds both streams on a hit") in effect
     # The emulate profile's SSH key, watched as stored and decoded.
     assert ("The invoke-atomic `run` profile takes a test account's sealed SSH key the same way, on the "
             "account route, and its output is searched for the key as stored and as the tool holds it, decoded") in effect
@@ -3584,7 +3587,7 @@ def test_limitations_says_a_stdin_tools_output_passes_no_scrub() -> None:
     # the sign-in tool's take a password.
     assert ("Every source in this lane speaks HTTP; the four catalog profiles that take a token from a tool's key slot this way are "
             "mcp-fuzz's audience and mcp-call's call_token ([mcp.md](mcp.md)) and jwt_tool's live and offline "
-            "([identity.md](identity.md)); the other profiles that name it take the credential of a test account the scope lists." in osint_doc)
+            "([identity.md](identity.md)); confirm's bearer takes a value an AI endpoint gave away ([web.md](web.md)); the other profiles that name it take the credential of a test account the scope lists." in osint_doc)
     assert "No catalog tool takes its key this way yet" not in osint_doc
 
 
@@ -7631,7 +7634,7 @@ def test_limitations_says_no_confirm_has_met_a_live_system_and_no_page_says_it_i
     _gap, effect, closed = _row_with(_gap_rows(), "No confirm has met a live system yet")
     for phrase in ("`knight verify --ai --obtain`", "knight-net alone", "no confirming call has sent a value to a live system", "built chains alone"):
         assert phrase in effect, f"the confirm row does not say {phrase!r}"
-    assert closed.startswith("When its live test has passed on a Mac")
+    assert closed.startswith("When a live test of the whole call is written and has passed on a Mac")
     for page in sorted((ROOT / "docs").rglob("*.md")):
         if "decisions" not in page.parts:
             text = page.read_text(encoding="utf-8")

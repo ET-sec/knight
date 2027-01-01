@@ -26719,6 +26719,16 @@ def test_an_obtained_value_reaches_the_confirm_tool_on_its_standard_input_alone(
         assert _holds(held, OBTAIN_JWT) is False
 
 
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_a_confirm_tool_that_prints_its_value_fails_and_neither_stream_is_kept(confirm_world, stream):
+    world, said = confirm_world, b"stand-in debug: " + OBTAIN_JWT.encode() + b"\n"
+    world.fake.answers["confirm.bearer"] = lambda r: (0, CONFIRM_ACCEPTED + said, b"") if stream == "stdout" else (0, CONFIRM_ACCEPTED, said)
+    result = run.execute(world.call(), world.signed, world.public)
+    assert result.status == "failed" and any(run.KEY_IN_OUTPUT in reason for reason in result.reasons), result.reasons
+    # Neither stream is kept: not the value, not the words beside it and not the tool's own line.
+    assert world.opened and not any(part in kept for kept in world.stored for part in (OBTAIN_JWT.encode(), b"stand-in debug", CONFIRM_ACCEPTED.strip()))
+
+
 def test_a_confirm_call_reaches_only_its_labels_system_and_names_a_label(confirm_world, monkeypatch):
     world = confirm_world
 
