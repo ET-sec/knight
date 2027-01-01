@@ -3,17 +3,11 @@
 apify-fingerprint-datapoints==0.17.0 \
     --hash=sha256:03edaeb3e2d106367456fe48d6e818675d9dc868385f8887a552bf4df055d7c7 \
     --hash=sha256:9404ac1956c133ef2a2bff3ad700d0fe606a3ada3c06b13cb98bb4dd1dbc691b
-    # via
-    #   browserforge
-    #   -r requirements.in
-browserforge==1.2.4 \
-    --hash=sha256:05686473793769856ebd3528c69071f5be0e511260993e8b2ba839863711a0c4 \
-    --hash=sha256:fb1c14e62ac09de221dcfc73074200269f697596c642cb200ceaab1127a17542
     # via -r requirements.in
-click==8.5.0 \
-    --hash=sha256:255bc9599cf7748b4b1a446ccc735421bd08a2ae529a8b88597d3de5664ee360 \
-    --hash=sha256:ba0d2089de75ea0310e2dde03160e6ca10009947fb95a182f9b54021bb272e34
-    # via browserforge
+browserforge==2.1.0 \
+    --hash=sha256:e71569f2c3c9cf3de22400bec4bd5a2a171cf121098f83668a3e097123d25afc \
+    --hash=sha256:fa2385ca05801f303735cb940c092980f287fa21e78175bdeee4f42c6c826dc3
+    # via -r requirements.in
 greenlet==3.5.6 \
     --hash=sha256:0616b8f878098c5681fd8f0dc92d887551717402342a70f0abcbfea5f5ad8a44 \
     --hash=sha256:06c0e933290fba8ffe53ead4ae1b8044b0e9754b75cebf381aa2bc3e50d82fac \
