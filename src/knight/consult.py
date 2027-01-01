@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from knight import advisor, audit, plan, providers
+from knight import advisor, audit, credential, plan, providers
 from knight.advisor import lines, review  # noqa: F401 - the printouts live in advisor.py, which loads no model client
 from knight.gate import repo_root
 
@@ -397,6 +397,23 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def ended(engagement: str, sc: dict[str, Any], entries: list[dict[str, Any]]) -> tuple[str, str] | None:
+    """Why no model outside the harness may be asked about this engagement any more, as the word and the reason a plan's advisor record
+    keeps, or None: it is closed, halted, by the halt file or by a halt in `entries` that no resume lifted, or past the window of its scope."""
+    shut = audit.not_closed(engagement)(entries)
+    if shut is not None:
+        return "closed", shut
+    if audit.halted(engagement):
+        return "halted", "the engagement was halted while the plan was made, so nothing was sent to the model"
+    standing = audit.standing(entries)
+    if standing is not None:
+        return "halted", standing
+    end = credential.window_end(sc)
+    if "window" in sc and (end is None or datetime.now(UTC) > end):
+        return "window", "the engagement window is over, so nothing was sent to the model"
+    return None
+
+
 def base_record(config: dict[str, Any]) -> dict[str, Any]:
     return {
         "provider": config["provider"],
@@ -464,6 +481,12 @@ def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], r
     held: dict[str, Any] = {}
 
     def reserve(entries: list[dict[str, Any]]) -> str | None:
+        # Asked under the chain's lock, so a stop written before the reservation refuses it: the question holds the client's targets and
+        # what was found on them. The plan asked at its start, and reading the chain and asking the gate took their time since.
+        over = ended(engagement, sc, entries)
+        if over is not None:
+            held["ended"] = over
+            return over[1]
         calls = used(entries)
         problem, exhausted = budget_problem(limits, calls, worst, config, now)
         if problem:
@@ -477,6 +500,8 @@ def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], r
     try:
         call = audit.append(engagement, CALL, data, check=reserve)
     except audit.AuditError as exc:
+        if "ended" in held:
+            return stop(*held["ended"])
         if "budget" in held:
             if held["exhausted"]:
                 record["budget_exhausted"] = now.strftime(TIME_FORMAT)

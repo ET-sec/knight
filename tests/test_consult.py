@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from knight import advisor, consult, providers
+from knight import advisor, audit, consult, providers
 
 ROOT = Path(__file__).resolve().parents[1]
 # The real exchange, taken when this file is collected, before the conftest guard replaces it in each test.
@@ -974,3 +974,61 @@ def test_a_listed_digest_in_its_shape_is_read_as_before():
         assert providers.ollama_digest_word(OLLAMA, "gemma4:e4b", 30, Recorder((200, tags))) == providers.Digest(read, None, None, None)
         # The shape read is the one a pinned digest is written in.
         assert consult.DIGEST.fullmatch(read)
+
+
+# --- no question once the engagement is over ------------------------------------------
+
+
+@pytest.fixture
+def asks(tmp_path, monkeypatch, idle_daemons):
+    """One advisor round on an engagement of its own: what was sent, and the record. `asks.name` is the engagement."""
+    from test_advisor import recorded
+
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    audit.append("acme", "note", {})
+
+    def go(**scope):
+        wire = Recorder((200, ollama_reply('{"proposals": []}')))
+        record, accepted = consult.consult("acme", recorded(["10.0.0.5"], **scope), gemma(), transport=wire)
+        assert accepted == []
+        return wire.calls, record
+
+    return go
+
+
+def test_an_open_engagement_is_asked_once(asks):
+    now = datetime.now(UTC)
+    sent, record = asks(window={"start": (now - timedelta(hours=1)).isoformat(), "end": (now + timedelta(hours=1)).isoformat()})
+    assert len(sent) == 1 and record["stopped_by"] is None
+
+
+def _halted():
+    audit.halt("acme", "the client said stop", "operator-1")
+
+
+def _halted_with_no_file():
+    # The halt file was lost, or never written: the chain alone holds the halt.
+    audit.append("acme", "halt", {"reason": "the client said stop", "by": "operator-1"})
+
+
+def _closed():
+    audit.append("acme", audit.CLOSED, {})
+
+
+@pytest.mark.parametrize("over, by, says", [(_halted, "halted", "halted while the plan was made"), (_halted_with_no_file, "halted", "a halt no resume has lifted"),
+                                            (_closed, "closed", "closed")])
+def test_nothing_goes_to_the_advisors_model_once_the_engagement_is_over(asks, over, by, says):
+    """The plan asks for a halt at its start, and what it reads and asks the gate after that takes its time. The question holds the
+    client's targets and what was found on them, so a stop that lands meanwhile must reach it."""
+    over()
+    sent, record = asks()
+    assert sent == [] and (record["status"], record["stopped_by"]) == ("not_called", by) and says in record["reason"], record
+    assert not [e for e in audit.read("acme") if e["kind"] == consult.CALL]  # nothing is reserved, so no budget is spent
+    [line] = advisor.lines(record)
+    assert f"not called ({by}): " in line
+
+
+@pytest.mark.parametrize("end", ["2026-01-02T00:00:00Z", "no time"])
+def test_nothing_goes_to_the_advisors_model_past_the_signed_window(asks, end):
+    sent, record = asks(window={"start": "2026-01-01T00:00:00Z", "end": end})
+    assert sent == [] and (record["status"], record["stopped_by"], record["call_entry"]) == ("not_called", "window", None)
