@@ -16,10 +16,14 @@ import functools
 import hashlib
 from typing import NamedTuple
 
+from knight import wire
 from knight.nuclei_rows import ROWS
 
 # How severe a template must call itself to run, that word and up; all runs those of no known severity too.
 CHECKS = ("all", "low", "medium", "high", "critical")
+# The most characters a list of ids may have, each of one byte: it goes to the image as one argument, and the wire carries no longer one. That is
+# some 3,500 of the detect set's ids; a call for more asks by a word of CHECKS.
+MAX_IDS = wire.MAX_ARG
 # The set whose checks speak no web request: each is for the ports its template names, and a call runs those for its own port.
 SERVICES = "services"
 
@@ -78,8 +82,8 @@ def picked(name: str, checks: str, port: int | None = None) -> dict[str, Templat
     if by_id(checks):
         ids = checks.split(",")
         found = {id_: one for id_, one in held.items() if id_ in set(ids)}
-        if name == SERVICES or len(found) != len(ids):
-            raise ValueError(f"checks is not one of {list(CHECKS)}, nor ids of the set's templates, each once")
+        if name == SERVICES or len(found) != len(ids) or len(checks) > MAX_IDS:
+            raise ValueError(f"checks is not one of {list(CHECKS)}, nor ids of the set's templates, each once, in {MAX_IDS} characters at most")
         return found
     if name == SERVICES:
         held = {id_: one for id_, one in held.items() if type(port) is int and (not one.ports or port in one.ports)}
@@ -96,7 +100,7 @@ def by_id(checks: str) -> bool:
 
 
 def takes(name: str, checks: object) -> bool:
-    """Whether a call of this set may name `checks`: a pick the set offers, or ids of its own templates, each once. The services set takes no
+    """Whether a call of this set may name `checks`: a pick the set offers, or ids of its own templates, each once, within MAX_IDS. The services set takes no
     ids: its pick is the port's, and a plan counts any finished call of it as that port's (rules/infra_2.py)."""
     if not isinstance(checks, str):
         return False

@@ -1893,8 +1893,12 @@ def test_a_check_that_matched_on_a_refusal_is_not_said_to_be_untested_behind_it(
     data = {"lane": "infra", "tool": "nuclei", "profile": "detect"}
     body = {"nuclei_requests": {"asked": 1, "unanswered": 0, "answers": {"403": 1}}, "nuclei_matches": []}
     assert "not tested behind the block" in report._not_plain(body, data)
-    said = report._not_plain(body | {"nuclei_matches": [{"template": "grafana-detect"}]}, data)
+    one = {"nuclei_matches": [{"template": "grafana-detect"}]}
+    said = report._not_plain(body | one | {"call": {"inputs": {"checks": "grafana-detect"}}}, data)
     assert said and "not tested behind the block" not in said
+    # A check named beside it that matched nothing was not tested, and nor was the rest of a whole list. Failed before: one match took the words away.
+    for checks in ("grafana-detect,knight-agent-ollama", "all", None):
+        assert "not tested behind the block" in report._not_plain(body | one | {"call": {"inputs": {"checks": checks} if checks else {}}}, data), checks
 
 
 # Section 7 names every done nuclei call whose target left a request unanswered, in both tiers, with

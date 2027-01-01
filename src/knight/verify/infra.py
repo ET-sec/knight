@@ -184,10 +184,12 @@ def _key(finding: Mapping[str, Any]) -> tuple[str, str] | None:
 
 def matched(found: Sequence[Mapping[str, Any]]) -> str:
     """What the first fresh calls of these findings of one set ask: the templates that matched and no other, by their ids. The services set has
-    one pick, the checks of the call's port."""
+    one pick, the checks of the call's port. Where so many matched that their ids are more than one argument carries (nuclei_list.MAX_IDS), the
+    calls are whole ones at once, by the widest of the findings' own picks."""
     if any((finding.get("found_by") or {}).get("profile") == nuclei_list.SERVICES for finding in found):
         return nuclei_list.CHECKS[0]
-    return ",".join(sorted({finding["standards"]["template"] for finding in found}))
+    ids = ",".join(sorted({finding["standards"]["template"] for finding in found}))
+    return ids if len(ids) <= nuclei_list.MAX_IDS else min(map(pick, found), key=nuclei_list.CHECKS.index)
 
 
 def pick(finding: Mapping[str, Any]) -> str:

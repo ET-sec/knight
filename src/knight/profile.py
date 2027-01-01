@@ -835,7 +835,8 @@ class Profile:
             if kind == "enum" and value not in spec["values"]:
                 raise ProfileError(f"{name} {value!r} is not one of {spec['values']}")
             if kind == NUCLEI_CHECKS and not nuclei_list.takes(self.data["catalog_profile"], value):
-                raise ProfileError(f"the {name} input is one of {spec['values']}, or ids of checks the set holds, each once, joined by commas with no space")
+                raise ProfileError(f"the {name} input is one of {spec['values']}, or ids of checks the set holds, each once, joined by commas with no space, "
+                                   f"{nuclei_list.MAX_IDS} characters at most")
             if kind in ("port", "int"):
                 low, high = (1, 65535) if kind == "port" else (spec["min"], spec["max"])
                 if type(value) is not int or not low <= value <= high:
