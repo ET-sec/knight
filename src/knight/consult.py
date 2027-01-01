@@ -47,13 +47,14 @@ import os
 import re
 import time
 import tomllib
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from knight import advisor, audit, credential, plan, providers
+from knight import advisor, audit, credential, plan, providers, scope
 from knight.advisor import lines, review  # noqa: F401 - the printouts live in advisor.py, which loads no model client
 from knight.gate import repo_root
 
@@ -400,7 +401,7 @@ def _sha256(text: str) -> str:
 def ended(engagement: str, sc: dict[str, Any], entries: list[dict[str, Any]], public_key: Path | None = None) -> tuple[str, str] | None:
     """Why no model outside the harness may be asked about this engagement any more, as the word and the reason a plan's advisor record
     keeps, or None: it is closed, halted, by the halt file or by a halt in `entries` that no resume
-    signed with the key in `public_key` lifted (audit.standing), or past the window of its scope."""
+    signed with the key in `public_key` lifted (audit.standing), or outside the window of its scope."""
     shut = audit.not_closed(engagement)(entries)
     if shut is not None:
         return "closed", shut
@@ -409,10 +410,43 @@ def ended(engagement: str, sc: dict[str, Any], entries: list[dict[str, Any]], pu
     standing = audit.standing(entries, public_key, sc)
     if standing is not None:
         return "halted", standing
-    end = credential.window_end(sc)
-    if "window" in sc and (end is None or datetime.now(UTC) > end):
-        return "window", "the engagement window is over, so nothing was sent to the model"
+    if "window" in sc and not credential.in_window(sc):
+        return "window", "now is outside the signed engagement window, so nothing was sent to the model"
     return None
+
+
+# What `asked_again` gives: why no question may go out under the scope file as it is now, and whether that file still stands as it was read.
+Again = tuple[tuple[str, str] | None, Callable[[], bool]]
+
+
+def asked_again(scope_path: Path, pub: Path, expected: str | None, sc: dict[str, Any]) -> Again:
+    """The scope file verified once more, read only, just before a question goes out: the plan read it at its start, and the client may
+    have had it signed again since, as halted, with a shorter window or with a target taken out. Any other content than `sc`, the
+    plan's own, ends the round. The second value is asked under the chain's lock, where a verify, which can read the chain,
+    must not be: whether the file and its signatures are still the bytes that were read."""
+    def held() -> list[bytes | None]:
+        return [p.read_bytes() if p.is_file() else None for p in (scope_path, scope.signature_path(scope_path), scope.passkey_path(scope_path))]
+
+    try:
+        before = held()
+        now = scope.verify(scope_path, pub, read_only=True, expected=expected)
+    except Exception as exc:  # noqa: BLE001 - a scope that cannot be read or does not verify lets no question out, whatever it raised
+        return ("scope", f"the scope file was read again before the question and does not hold, so nothing was sent to the model: {exc}"), lambda: False
+    if now.get("halted") is not False:
+        return ("halted", "the scope was signed again as halted while the plan was made, so nothing was sent to the model"), lambda: False
+    if scope.canonical_bytes(now) != scope.canonical_bytes(sc):
+        return ("scope", SCOPE_AGAIN), lambda: False
+
+    def same() -> bool:
+        try:
+            return held() == before
+        except OSError:
+            return False
+
+    return None, same
+
+
+SCOPE_AGAIN = "the scope was signed again while the plan was made, so nothing was sent to the model; plan again"
 
 
 def base_record(config: dict[str, Any]) -> dict[str, Any]:
@@ -452,8 +486,35 @@ def _chain(engagement: str) -> list[dict[str, Any]]:
     return audit.verified_entries(text, engagement) if text else []
 
 
-def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], root: Path | None = None, transport: providers.Send | None = None, environ: dict[str, str] | None = None, public_key: Path | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """One advisor round for a plan: the record for its recorded inputs, and the proposals accepted as candidates."""
+def _reservation(engagement: str, sc: dict[str, Any], config: dict[str, Any], limits: dict[str, Any], worst: dict[str, Any], now: datetime,
+                 held: dict[str, Any], public_key: Path | None, same: Callable[[], bool] | None) -> Callable[[list[dict[str, Any]]], str | None]:
+    """The check audit.append asks under the chain's lock as the question is reserved. It says why the question must not go out, or None, and
+    leaves in `held` what ended the round or what the reservation holds."""
+    def reserve(entries: list[dict[str, Any]]) -> str | None:
+        # Under the lock, so a stop written before the reservation refuses it: the question holds the client's targets and what was
+        # found on them. The plan asked at its start, and reading the chain and asking the gate took their time since.
+        over = ended(engagement, sc, entries, public_key) or (None if same is None or same() else ("scope", SCOPE_AGAIN))
+        if over is not None:
+            held["ended"] = over
+            return over[1]
+        calls = used(entries)
+        problem, exhausted = budget_problem(limits, calls, worst, config, now)
+        if problem:
+            held["budget"], held["exhausted"] = problem, exhausted
+            return problem
+        held["timeout"] = _timeout(limits, calls, config)
+        held["calls"] = calls
+        return None
+
+    return reserve
+
+
+def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], root: Path | None = None, transport: providers.Send | None = None, environ: dict[str, str] | None = None,
+            public_key: Path | None = None, again: Callable[[dict[str, Any]], Again] | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """One advisor round for a plan: the record for its recorded inputs, and the proposals accepted as candidates.
+
+    `public_key` is the operator's, which a resume of a halt is held to, and `again` reads the plan's scope file once more before
+    anything is reserved (`asked_again`); make_plan gives both."""
     record = base_record(config)
     sc = recorded["scope"]
     limits = sc.get("limits") if isinstance(sc.get("limits"), dict) else {}
@@ -481,23 +542,13 @@ def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], r
     now = datetime.now(UTC)
     held: dict[str, Any] = {}
 
-    def reserve(entries: list[dict[str, Any]]) -> str | None:
-        # Asked under the chain's lock, so a stop written before the reservation refuses it: the question holds the client's targets and
-        # what was found on them. The plan asked at its start, and reading the chain and asking the gate took their time since.
-        over = ended(engagement, sc, entries, public_key)
-        if over is not None:
-            held["ended"] = over
-            return over[1]
-        calls = used(entries)
-        problem, exhausted = budget_problem(limits, calls, worst, config, now)
-        if problem:
-            held["budget"], held["exhausted"] = problem, exhausted
-            return problem
-        held["timeout"] = _timeout(limits, calls, config)
-        held["calls"] = calls
-        return None
-
+    same: Callable[[], bool] | None = None
+    if again is not None:
+        moved, same = again(sc)
+        if moved is not None:
+            return stop(*moved)
     data = {"provider": config["provider"], "model": config["model"], "endpoint": endpoint(config), "sent_to": HOSTED.get(config["provider"]), **advisor.prompt_hashes(v), "worst": worst}
+    reserve = _reservation(engagement, sc, config, limits, worst, now, held, public_key, same)
     try:
         call = audit.append(engagement, CALL, data, check=reserve)
     except audit.AuditError as exc:
@@ -617,6 +668,7 @@ def make_plan(engagement: str, scope_path: Path, pub: Path, weights_path: Path |
     chosen = config
 
     def advise(recorded: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        return consult(engagement, recorded, chosen, transport=transport, environ=environ, public_key=pub)
+        return consult(engagement, recorded, chosen, transport=transport, environ=environ, public_key=pub,
+                       again=lambda sc: asked_again(scope_path, pub, expect_scope, sc))
 
     return plan.make(engagement, scope_path, pub, weights_path, advise=None if config["provider"] == "off" else advise, expect_scope=expect_scope)

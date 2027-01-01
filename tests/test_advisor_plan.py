@@ -1087,3 +1087,48 @@ def test_a_failure_that_may_have_run_counts_at_its_worst_case(tmp_path, keys, fa
     worst = call["data"]["worst"]
     assert rec["usage"] == {"input_tokens": worst["input_tokens"], "output_tokens": worst["output_tokens"], "counted": "bound"}
     assert rec["usd"] == worst["usd"] != "0.000000"
+
+
+# --- a scope signed again while the plan is made --------------------------------------
+
+
+@needs_opa
+@pytest.mark.parametrize("what, by, says", [("halted", "halted", "signed again as halted"), ("taken-out", "scope", "signed again while the plan was made"),
+                                            ("unsigned", "scope", "does not hold"), ("under-the-lock", "scope", "signed again while the plan was made"), ("same", None, None)])
+def test_no_question_goes_out_under_a_scope_signed_again_while_the_plan_was_made(tmp_path, keys, monkeypatch, what, by, says):
+    """The plan reads the scope file once, at its start, and asks the gate about every candidate before the advisor. A scope signed as halted
+    in that time is the client's stop, and one with a target taken out no longer lets Knight send what was found there."""
+    sweep()
+    fake, asked, append = gemma_says(job()), plan.preflight, audit.append
+    path, changed = tmp_path / "scope.yaml", []
+
+    def again():
+        if changed:
+            return
+        changed.append(what)
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        doc["scope"].update({"halted": {"halted": True}, "taken-out": {"operator": "operator-2"}, "under-the-lock": {"halted": True}}.get(what, {}))
+        path.write_text(yaml.safe_dump(doc) + ("# another word\n" if what == "unsigned" else ""), encoding="utf-8")
+        if what == "unsigned":
+            scope.signature_path(path).unlink()
+        else:
+            scope.sign(path, keys[0])
+
+    def late(engagement, kind, data, *args, **kwargs):
+        if kind == consult.CALL:
+            again()
+        return append(engagement, kind, data, *args, **kwargs)
+
+    if what == "under-the-lock":
+        monkeypatch.setattr(audit, "append", late)
+    else:
+        monkeypatch.setattr(plan, "preflight", lambda *args: (asked(*args), again())[0])
+    doc = make(tmp_path, keys, fake)
+    record = doc["recorded"]["advisor"]
+    assert changed == [what] and record["stopped_by"] == by, record
+    if by is None:
+        assert len(fake.calls) == 1 and record["status"] == "answered"
+    else:
+        assert fake.calls == [] and says in record["reason"] and not [e for e in audit.read("lab-001") if e["kind"] == consult.CALL]
+    # The plan itself goes on with the rules alone.
+    assert doc["candidates"]

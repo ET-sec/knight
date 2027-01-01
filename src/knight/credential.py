@@ -145,6 +145,11 @@ def _in_window(scope: dict[str, Any], now: datetime) -> bool:
     return start <= now <= end
 
 
+def in_window(scope: dict[str, Any]) -> bool:
+    """Whether now is inside the scope's signed window; False for one Knight cannot read."""
+    return _in_window(scope, _now())
+
+
 def window_end(scope: dict[str, Any]) -> datetime | None:
     """When the scope's engagement window ends, or None when it has no end Knight can read."""
     try:
