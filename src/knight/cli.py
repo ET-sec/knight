@@ -1227,7 +1227,7 @@ def _dry_claim(call: dict[str, Any], built: dict[str, Any], halted: dict[str, An
 DRY_CLAIM_REFUSED = "  refused at the plan claim, which a run asks after the gate and the name lookup:"
 
 
-def _dry_plan_claim(call: dict[str, Any], built: dict[str, Any], verified: dict[str, Any]) -> str | None:
+def _dry_plan_claim(call: dict[str, Any], built: dict[str, Any], verified: dict[str, Any], pub: Path) -> str | None:
     """The run loop's own plan check of the file's planned `call`: why it refuses the call, or None when it passes.
 
     It is commit.check, called as run._execute calls it, read only, before the call's first container: on the verified
@@ -1240,7 +1240,7 @@ def _dry_plan_claim(call: dict[str, Any], built: dict[str, Any], verified: dict[
         ref = decision.plan_ref(call)
         if ref is None:
             return None
-        verdict = commit.check(audit.entries(built["engagement"]), {**built, "planned": True}, nonce=None, ref=ref, verified_scope=verified, expect_entry=None)
+        verdict = commit.check(audit.entries(built["engagement"]), {**built, "planned": True}, nonce=None, ref=ref, verified_scope=verified, expect_entry=None, public_key=pub)
     except Exception as exc:  # noqa: BLE001 - one bad call must not stop the dry run, as it does not stop the batch
         return f"the call's plan claim cannot be checked ({type(exc).__name__})"
     return verdict.reason
@@ -1312,7 +1312,7 @@ def _dry_blocks(calls: list[dict], verified: dict[str, Any], pub: Path, prover: 
             unchecked += 1
             continue
         verdict = _dry_ask({**dry.call, **run.planned_as(dry.call["engagement"], decision.plan_ref(call))} if planned else dry.call, halted, prover)
-        claimed = _dry_plan_claim(call, dry.call, verified) if planned and verdict.allow else None
+        claimed = _dry_plan_claim(call, dry.call, verified, pub) if planned and verdict.allow else None
         if claimed is not None:
             print(DRY_CLAIM_REFUSED)
             print(f"    - {_dry_shown(claimed)}")

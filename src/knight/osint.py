@@ -1763,12 +1763,13 @@ def _refusal(call: dict[str, Any], call_id: str, result: Result, reasons: list[s
     return result
 
 
-def _start_refusal(engagement: str, chained: list[dict[str, Any]], held: Callable[[], bool] | None, held_under_lock: list[bool], unanswered: list[str]) -> str | None:
+def _start_refusal(engagement: str, chained: list[dict[str, Any]], held: Callable[[], bool] | None, held_under_lock: list[bool], unanswered: list[str],
+                   public_key: Path | None, verified_scope: dict[str, Any]) -> str | None:
     """Why a lookup's start must not be written, asked under the chain's lock, or None. What refused it is left in
     `unanswered` or `held_under_lock`, for the caller to say."""
     # A halt only the chain shows refuses this start as it does a tool's (commit.last_moment). Where the file
     # stands, `stopped` refuses just after the start, in the kill switch's own words.
-    standing = None if audit.halted(engagement) else audit.standing(chained)
+    standing = None if audit.halted(engagement) else audit.standing(chained, public_key, verified_scope)
     if standing is not None:
         unanswered.append(standing)
         return standing
@@ -2167,7 +2168,7 @@ def _execute(
                     # Only for a brokered lookup, so every other start keeps its shape: the id of the key it runs with,
                     # and the max age that key was held to, which knight doctor reads its warning from.
                     **({"key_id": call["key_id"], "key_max_age_days": key_max_days} if "key_id" in call else {}),
-                }, check=audit.not_closed(call["engagement"], lambda chained: _start_refusal(call["engagement"], chained, held, held_under_lock, unanswered)))
+                }, check=audit.not_closed(call["engagement"], lambda chained: _start_refusal(call["engagement"], chained, held, held_under_lock, unanswered, public_key, verified_scope)))
         except audit.AuditError:
             if held_under_lock:
                 return held_back()

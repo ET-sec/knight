@@ -1630,7 +1630,7 @@ def test_the_limits_the_checker_prints_are_the_limits_the_docs_state():
     for first, words in (("A bundle carries the whole audit chain", ("every target, address and refusal reason", "no sanitized bundle")),
                          ("A client's witness bounds a rewrite only from the moment the client signed", ("could have written the whole chain again before the export",)),
                          ("The bundle's checker verifies one client key type itself", ("`ssh-ed25519`", "takes no other key type")),
-                         ("Passkeys and approvals cannot be checked from a bundle", ("no approval, resume or report signature keeps one", "the checker does not verify it", "kept only when")),
+                         ("Passkeys and approvals cannot be checked from a bundle", ("no approval or report signature keeps one", "the checker does not verify it", "kept only when")),
                          ("Text no signature covers can leave in a bundle", ("text after a `#`", "any top-level key", "nothing verifies it")),
                          ("Three things of an export that are known and left as they are", ("`passkey-counters.json`", "by path", "line feeds alone"))):
         body = _gap_row(first).split(" | ")[1]

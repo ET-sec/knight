@@ -2282,24 +2282,68 @@ def stranger(engagement: str) -> list[str] | None:
     return [p.name.removesuffix(".jsonl") for p in chains if not _only_halts(p)]
 
 
-def _unanswered(engagement: str) -> bool:
-    """Whether the chain verifies and its newest halt was answered by no resume. For a resume that finds no halt file."""
+def _unanswered(engagement: str, public_key: Path, verified_scope: dict[str, Any]) -> bool:
+    """Whether the chain verifies and no resume that counts answered its newest halt. For a resume that finds no halt file."""
     try:
-        return _unlifted(entries(engagement)) is not None
+        return _halt_standing(entries(engagement), public_key, verified_scope) is not None
     except (AuditError, OSError, ValueError):
         return False
 
 
-def standing(chain: list[dict[str, Any]]) -> str | None:
-    """Why nothing may start while the newest halt of `chain` is answered by no resume, or None. For every start, where no
-    halt file refused it already: the file can be lost, or never have been written."""
-    halt = _unlifted(chain)
-    return None if halt is None else (f"audit chain entry {halt['seq']} is a halt no resume has lifted, though no halt file stands, so nothing "
-                                      "starts; run knight resume to lift it")
+def standing(chain: list[dict[str, Any]], public_key: Path | None = None, verified_scope: dict[str, Any] | None = None) -> str | None:
+    """Why nothing may start while the newest halt of `chain` is answered by no resume that counts, or None. For every start, where no
+    halt file refused it already: the file can be lost, taken away, or never have been written.
+
+    A resume counts as `_lifts` reads it: signed with the operator's key in `public_key`, and with the passkey `verified_scope`, the scope in
+    force, asks for. Without the key none counts. `chain` is the whole verified chain."""
+    halt = _halt_standing(chain, public_key, verified_scope)
+    if halt is None:
+        return None
+    after = [e["seq"] for e in chain if e.get("kind") == "resume" and e["seq"] > halt["seq"]]
+    return (f"audit chain entry {halt['seq']} is a halt no resume has lifted, though no halt file stands, so nothing starts"
+            + (f" (the resume at entry {after[-1]} does not count: it is not signed for that halt as the scope asks)" if after else "") + "; run knight resume to lift it")
+
+
+def _halt_standing(chain: list[dict[str, Any]], public_key: Path | None, verified_scope: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The newest `halt` entry no resume that counts answered (`_lifts`), as its seq and hash, or None."""
+    named: dict[str, Any] | None = None
+    resumes: list[dict[str, Any]] = []
+    for e in chain:
+        if e.get("kind") == "halt":
+            named, resumes = {"seq": e["seq"], "hash": e["hash"]}, []
+        elif e.get("kind") == "resume":
+            resumes.append(e)
+    if named is None or not resumes or public_key is None:
+        return named
+    from knight import scope
+
+    try:
+        key = scope.public_pair(public_key)
+    except Exception:  # noqa: BLE001 - loading the key, as in paused: without the operator's pair no resume can count
+        return named
+    place = place_for(chain, public_key)
+    return None if place is not None and any(_lifts(e, named, key, place, verified_scope) for e in resumes) else named
+
+
+def _lifts(entry: dict[str, Any], halt: dict[str, Any], key: Any, place: int, verified_scope: dict[str, Any] | None) -> bool:
+    """Whether a `resume` entry lifts `halt`, named by its seq and hash: the operator signed a resume naming this engagement and that
+    halt, and its passkey half holds where the scope asks for one (touched). An entry of that kind alone lifts nothing."""
+    from knight import signer
+
+    if not statement_signed("resume", entry, key, place) or not touched(entry, verified_scope):
+        return False
+    data = entry["data"]
+    try:
+        said = signer.loads(data["statement"])
+    except signer.SignerError:
+        return False
+    return (isinstance(said, dict) and said.get("engagement") == entry.get("engagement") and said.get("resume") is True
+            and said.get("halt_entry") == halt and data.get("halt_entry") == halt)
 
 
 def _unlifted(chain: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """The newest `halt` entry no `resume` answered, as its seq and hash, or None."""
+    """The newest `halt` entry no later `resume` follows, as its seq and hash, or None: what the chain shows to whoever reads it, signed
+    or not. It lets nothing start; that is `standing`'s to say."""
     named = None
     for e in chain:
         if e.get("kind") == "halt":
@@ -2567,7 +2611,7 @@ def signer_holds(entry: dict[str, Any], place: int, verified_scope: dict[str, An
 
 
 def touched(entry: dict[str, Any], verified_scope: dict[str, Any] | None) -> bool:
-    """Whether a pause's acknowledgement, a hold's release or a continue after a crash, one `statement_signed` passed, holds the second
+    """Whether a resume, a pause's acknowledgement, a hold's release or a continue after a crash, one `statement_signed` passed, holds the second
     signature its engagement asks for, as its writer asked for it: none where the key file alone may sign, and else a listed passkey's
     assertion, kept in the entry and verified over the statement. The entry's `signer` proves nothing, since whoever holds the key file
     and can append to the chain writes that word too. An entry from before the assertion was kept holds none, so where a passkey is
@@ -2754,7 +2798,7 @@ def resume(
     approvers, `passkey_signer` is asked for an assertion over the same statement, and `passkey.check_document` holds
     the pair to the scope's `approval_signers`, as it does for an approval: with approvers pinned, the key file alone
     lifts a halt only when the scope says so. The settings in force and the passkey's counter are recorded, then the
-    `resume` entry with its signer (never the assertion, only its digest), checked under the chain's write lock
+    `resume` entry with its signer and the assertion itself, which every start checks again (`_lifts`), checked under the chain's write lock
     against a halt that landed meanwhile. The halt file goes in the same step, under the same lock (`_lift_file`), so a
     resume the chain cannot take leaves the engagement halted, and a halt that lands at any point of it stands: the
     caller asks `halted` once more. A halt the chain does not record is not lifted: halt writes its
@@ -2765,7 +2809,7 @@ def resume(
 
     # A halt whose file was lost, or never written, still stands in the chain, and the commit refuses for it.
     lost = not halted(engagement)
-    if lost and not _unanswered(engagement):
+    if lost and not _unanswered(engagement, public_key, verified_scope):
         raise AuditError(f"engagement {engagement!r} is not halted")
     if verified_scope.get("engagement") != engagement:
         raise AuditError(f"the scope is for {verified_scope.get('engagement')!r}, not {engagement!r}")
@@ -2788,7 +2832,7 @@ def resume(
                          "file first and its chain entry last, so that halt may still be at work, and it is not lifted. Run knight resume "
                          f"again once knight halt has returned; if it returned and the chain took no entry, run knight halt {engagement} "
                          "again, then knight resume lifts it")
-    lifts = _unlifted(chain)
+    lifts = _halt_standing(chain, public_key, verified_scope)
     statement = json.dumps({"engagement": engagement, "resume": True, "operator": operator, "halt_entry": lifts, "time": _now()}, sort_keys=True).encode()
     document, _ = sign_statement("resume", statement, private_key, public_key, chain=chain)
     listed = passkey.approvers(verified_scope)
@@ -2811,7 +2855,7 @@ def resume(
         shut = closed_entry(chain)
         if shut is not None:
             return closed_refusal(engagement, shut)
-        now = _unlifted(chain)
+        now = _halt_standing(chain, public_key, verified_scope)
         if now != lifts:
             if now is None:
                 return "the halt this resume names was lifted while it was signed"
@@ -2823,7 +2867,7 @@ def resume(
         # A halt writes its file before its chain entry, so a new file is a newer halt the chain does not show yet.
         return None if same else "a newer halt landed while this resume was signed: the halt file changed; run knight resume again to lift it"
 
-    entry = append_signed(engagement, "resume", {"operator": operator, "halt_entry": lifts, "statement": statement.decode(), "signature": document, "signer": signer}, operator, private_key, public_key, same_halt,
+    entry = append_signed(engagement, "resume", {"operator": operator, "halt_entry": lifts, "statement": statement.decode(), "signature": document, "signer": signer, **_kept(doc)}, operator, private_key, public_key, same_halt,
                           after=None if halt_file is None else partial(_lift_file, engagement, halt_file))
     return entry
 

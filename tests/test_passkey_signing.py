@@ -10,7 +10,7 @@ import yaml
 from opabin import needs_opa
 
 import pairfix
-from knight import approval, audit, authenticator, batch, campaign, cli, decision, doctor, passkey, records, run, schema, scope, signer
+from knight import approval, audit, authenticator, batch, campaign, cli, commit, decision, doctor, osint, passkey, records, run, schema, scope, signer
 from softauth import SoftAuthenticator
 from test_binding import reclassed
 from test_decision import docker, home, keys  # noqa: F401 - fixtures
@@ -732,8 +732,9 @@ def test_a_resume_signed_by_a_listed_passkey_names_its_signer(tmp_path, home, ke
     signer = data["signer"]
     assert signer["kind"] == "webauthn" and signer["credential_id"] == scope.load(path)["approvers"][0]["credential_id"]
     assert signer["name"] == "laptop" and signer["synced"] is False and len(signer["signature_sha256"]) == 64
-    # The signer is kept, the assertion never is: the chain holds its digest only.
-    assert "passkey" not in data and "authenticator_data" not in json.dumps(data)
+    # The assertion is kept whole, since every start checks it again, and the signer's digest covers it.
+    assert set(data["passkey"]) == set(passkey.ASSERTION_FIELDS)
+    assert signer["signature_sha256"] == passkey.digest_json({"pair": data["signature"], "passkey": data["passkey"]})
     kinds = [e["kind"] for e in audit.read("lab-001")]
     assert "passkey_policy" in kinds[: kinds.index("resume")]
 
@@ -894,7 +895,7 @@ def test_a_scope_that_allows_the_key_file_acknowledges_with_it_and_says_so(tmp_p
 def _by_hand(keys, kind, statement, data):
     """An entry as whoever holds the key file and can append to the chain writes it, with any word for its signer."""
     said = json.dumps({"engagement": "lab-001", "operator": "operator-1", "time": "2026-12-31T00:00:00Z", **statement}, sort_keys=True).encode()
-    purpose = {audit.ACKNOWLEDGED: "acknowledge", audit.HOLD_RELEASED: "release_hold"}[kind]
+    purpose = {audit.ACKNOWLEDGED: "acknowledge", audit.HOLD_RELEASED: "release_hold", "resume": "resume"}[kind]
     document, _ = audit.sign_statement(purpose, said, keys[0], keys[1], chain=audit.entries("lab-001"))
     return audit.append_signed("lab-001", kind, {"operator": "operator-1", "statement": said.decode(), "signature": document, **data}, "operator-1", keys[0], keys[1])
 
@@ -950,6 +951,67 @@ def test_an_old_release_with_no_passkeys_answer_bars_no_key_upgrade(tmp_path, ho
     assert audit.hold_under(chain, pair) is None and audit.legal_hold(chain, keys[1]) == pause
 
 
+def _halt_only_the_chain_shows():
+    """A halt whose file is gone, as whoever can write Knight's folder can take it away: the chain alone says that nothing may start."""
+    audit.halt("lab-001", "the client said stop", "tester")
+    audit.halt_path("lab-001").unlink()
+    halt = [e for e in audit.entries("lab-001") if e["kind"] == "halt"][-1]
+    return {"seq": halt["seq"], "hash": halt["hash"]}
+
+
+def _starts(key, verified):
+    """Why no call starts, as each road asks it: as a call begins in either lane, and under the chain's lock at its commit."""
+    chain = audit.entries("lab-001")
+    begins = run.pause_refusal("lab-001", "r1", key, verified)
+    call = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test"}
+    commits = commit.check(chain, call, nonce=None, ref=None, verified_scope=verified, expect_entry=None, **({"public_key": key} if "public_key" in commit.check.__kwdefaults__ else {})).reason
+    looks = osint._start_refusal("lab-001", chain, None, [], [], *([key, verified] if "public_key" in osint._start_refusal.__annotations__ else []))
+    return [begins and begins[0], commits, looks]
+
+
+@pytest.mark.parametrize("says", SAYS, ids=["key-file", "a-passkeys-word", "a-made-up-answer", "no-answer"])
+def test_a_resume_the_key_file_alone_wrote_into_the_chain_lifts_no_halt(tmp_path, home, keys, owner, says):
+    """knight resume asked for the passkey, and every start took any entry of its kind for the answer: with the key file, the halt file taken away and a
+    line in the chain, calls went on after the client's stop. What `knight resume` writes keeps the passkey's answer, and every start reads it."""
+    verified = scope.verify(enrolled(tmp_path, keys, owner), keys[1])
+    halt = _halt_only_the_chain_shows()
+    _by_hand(keys, "resume", {"resume": True, "halt_entry": halt}, {"halt_entry": halt, **says})
+    for why in _starts(keys[1], verified):
+        assert why is not None and f"audit chain entry {halt['seq']} is a halt no resume has lifted" in why and "does not count" in why, why
+    audit.resume("lab-001", "operator-1", keys[0], keys[1], verified_scope=verified, passkey_signer=owner.signer())
+    assert _starts(keys[1], verified) == [None, None, None]
+    assert set(audit.entries("lab-001")[-1]["data"]["passkey"]) == set(passkey.ASSERTION_FIELDS)
+
+
+@pytest.mark.parametrize("what", ["no-signature", "another-halt", "another-kind", "another-key", "signed"])
+def test_a_resume_lifts_the_halt_it_was_signed_for_and_no_other(tmp_path, home, keys, what):
+    """Where the key file alone may sign, it has to: an entry of the kind with no signature, one signed for an older halt, for another
+    purpose or by another key lifts nothing."""
+    path = tmp_path / "scope.yaml"
+    path.write_text(EXAMPLE.read_text())
+    scope.sign(path, keys[0])
+    verified = scope.verify(path, keys[1])
+    first, halt = _halt_only_the_chain_shows(), _halt_only_the_chain_shows()
+    named = first if what == "another-halt" else halt
+    said = {"resume": True, "halt_entry": named}
+    if what == "no-signature":
+        audit.append("lab-001", "resume", {"operator": "operator-1", "halt_entry": named})
+    elif what == "another-kind":
+        # A true signature of the same key, made for another purpose and moved here.
+        made = _by_hand(keys, audit.ACKNOWLEDGED, said, {"run_id": "r1"})
+        audit.append("lab-001", "resume", {**made["data"], "halt_entry": named})
+    else:
+        _by_hand(keys, "resume", said, {"halt_entry": named, "signer": {"kind": "pair"}})
+    key = keys[1]
+    if what == "another-key":
+        key = tmp_path / "other.pub"
+        scope.generate_key(tmp_path / "other.key", key)
+    if what == "signed":
+        assert _starts(key, verified) == [None, None, None]
+    else:
+        assert all(why is not None and f"entry {halt['seq']} is a halt no resume has lifted" in why for why in _starts(key, verified))
+
+
 def test_an_acknowledgement_lapses_when_its_passkey_leaves_the_scope_and_one_answer_serves_no_other_statement(tmp_path, home, keys, owner):
     path = enrolled(tmp_path, keys, owner)
     verified = scope.verify(path, keys[1])
@@ -982,8 +1044,8 @@ def test_every_reader_of_an_answer_is_handed_the_scope_in_force():
     """A reader that forgets it falls back to the pin, which takes no key file alone where the scope would: too strict, and never unseen."""
     import ast
 
-    src, asks = Path(audit.__file__).parent, {"paused", "legal_hold", "unanswered_crash", "unanswered", "refusals", "counted_refusals", "answered", "pause_refusal", "pause_check"}
-    defined = {"audit": {"paused", "legal_hold"}, "control": {"unanswered_crash"}, "run": {"pause_refusal", "pause_check"},
+    src, asks = Path(audit.__file__).parent, {"paused", "legal_hold", "unanswered_crash", "unanswered", "refusals", "counted_refusals", "answered", "pause_refusal", "pause_check", "standing"}
+    defined = {"audit": {"paused", "legal_hold", "standing"}, "control": {"unanswered_crash"}, "run": {"pause_refusal", "pause_check"},
                "campaign": {"unanswered", "refusals", "counted_refusals", "answered"}}
     bare = []
     for path in sorted(src.glob("*.py")):
@@ -991,7 +1053,7 @@ def test_every_reader_of_an_answer_is_handed_the_scope_in_force():
             name = getattr(node.func, "attr", getattr(node.func, "id", "")) if isinstance(node, ast.Call) else ""
             of = getattr(getattr(node.func, "value", None), "id", path.stem) if isinstance(node, ast.Call) else ""
             if name in asks and (of in ("audit", "control", "campaign", "run") and (isinstance(node.func, ast.Attribute) or name in defined.get(path.stem, ()))) and not any(
-                    k.arg == "verified_scope" for k in node.keywords) and not any(isinstance(a, ast.Name) and a.id == "verified_scope" for a in node.args):
+                    k.arg == "verified_scope" for k in node.keywords) and not any(isinstance(a, ast.Name) and a.id in ("verified_scope", "sc") for a in node.args):
                 bare.append(f"{path.stem} {ast.unparse(node)}")
     # The first asks only whether the entry is a pause of that run id; the second counts no answer at all, with no key.
     assert bare == ["campaign audit.paused([pause], run_id, None)", "datastatus audit.legal_hold(entries, None)"], bare

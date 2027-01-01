@@ -53,7 +53,7 @@ first, then the frame, then the token, the verb and presence (`Tokens.check`). T
   `signature_refused`, naming why. knightd writes no policy record and no counter for it; knight continue does.
   Otherwise the continue is recorded first, `sched` `{"op": "continue", "client", "presence"}`, a signed one with
   `signer`, `signer_name` for a passkey, `crash_seq`, `signature_sha256`, the `statement` as it was signed and the
-  pair's `signature` document (no passkey assertion), and `lanes`, the held lanes it reopens joined by commas, the
+  pair's `signature` document, `passkey`, the passkey's assertion when it carries one, and `lanes`, the held lanes it reopens joined by commas, the
   empty string when it reopens none, then the flag is cleared, the lanes reopened and the hold released,
   so no call starts because of a continue the chain does not hold. An engagement with a held lane and no pause can
   be continued too. A pause that lands while the continue is being recorded keeps the engagement paused, and a lane

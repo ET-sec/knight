@@ -397,15 +397,16 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def ended(engagement: str, sc: dict[str, Any], entries: list[dict[str, Any]]) -> tuple[str, str] | None:
+def ended(engagement: str, sc: dict[str, Any], entries: list[dict[str, Any]], public_key: Path | None = None) -> tuple[str, str] | None:
     """Why no model outside the harness may be asked about this engagement any more, as the word and the reason a plan's advisor record
-    keeps, or None: it is closed, halted, by the halt file or by a halt in `entries` that no resume lifted, or past the window of its scope."""
+    keeps, or None: it is closed, halted, by the halt file or by a halt in `entries` that no resume
+    signed with the key in `public_key` lifted (audit.standing), or past the window of its scope."""
     shut = audit.not_closed(engagement)(entries)
     if shut is not None:
         return "closed", shut
     if audit.halted(engagement):
         return "halted", "the engagement was halted while the plan was made, so nothing was sent to the model"
-    standing = audit.standing(entries)
+    standing = audit.standing(entries, public_key, sc)
     if standing is not None:
         return "halted", standing
     end = credential.window_end(sc)
@@ -451,7 +452,7 @@ def _chain(engagement: str) -> list[dict[str, Any]]:
     return audit.verified_entries(text, engagement) if text else []
 
 
-def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], root: Path | None = None, transport: providers.Send | None = None, environ: dict[str, str] | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], root: Path | None = None, transport: providers.Send | None = None, environ: dict[str, str] | None = None, public_key: Path | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """One advisor round for a plan: the record for its recorded inputs, and the proposals accepted as candidates."""
     record = base_record(config)
     sc = recorded["scope"]
@@ -483,7 +484,7 @@ def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], r
     def reserve(entries: list[dict[str, Any]]) -> str | None:
         # Asked under the chain's lock, so a stop written before the reservation refuses it: the question holds the client's targets and
         # what was found on them. The plan asked at its start, and reading the chain and asking the gate took their time since.
-        over = ended(engagement, sc, entries)
+        over = ended(engagement, sc, entries, public_key)
         if over is not None:
             held["ended"] = over
             return over[1]
@@ -616,6 +617,6 @@ def make_plan(engagement: str, scope_path: Path, pub: Path, weights_path: Path |
     chosen = config
 
     def advise(recorded: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        return consult(engagement, recorded, chosen, transport=transport, environ=environ)
+        return consult(engagement, recorded, chosen, transport=transport, environ=environ, public_key=pub)
 
     return plan.make(engagement, scope_path, pub, weights_path, advise=None if config["provider"] == "off" else advise, expect_scope=expect_scope)

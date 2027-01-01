@@ -2246,7 +2246,7 @@ def pause_check(engagement: str, run_id: str, public_key: Path | None, verified_
     if pause is None:
         # A halt only the chain shows is a stop this call follows, never a refusal of its own, so nothing counts it toward
         # a pause. Where the file stands the gate gives the halt's reason. The commit asks once more, under the lock.
-        unanswered = None if audit.halted(engagement) else audit.standing(chain)
+        unanswered = None if audit.halted(engagement) else audit.standing(chain, public_key, verified_scope)
         return (None if unanswered is None else (unanswered, True, failure.POLICY)), commit.halts(chain)
     return (
         f"run {run_id} is paused: audit chain entry {pause['seq']} ({pause['kind']}) stopped it and no operator has "
@@ -9473,7 +9473,7 @@ def _execute(
             # call meets it as any other; one with no IPv6 path was refused before it, on the lab, or is after the
             # second gate ask, before the claim (ipv6_path_refusal).
             try:
-                early = commit.check(audit.entries(call["engagement"]), call, nonce=None, ref=ref, verified_scope=signed_scope, expect_entry=expect_entry)
+                early = commit.check(audit.entries(call["engagement"]), call, nonce=None, ref=ref, verified_scope=signed_scope, expect_entry=expect_entry, public_key=public_key)
             except (audit.AuditError, UnicodeDecodeError) as exc:
                 # A plan's bookkeeping refused this call, not the policy, so a run credential does not count it; a
                 # chain whose lock stayed held carries the lock's class.
@@ -9636,7 +9636,7 @@ def _execute(
                 verdict = commit.check(
                     entries, call, nonce=spend["nonce"] if spend is not None else None, ref=ref, verified_scope=signed_scope, expect_entry=expect_entry,
                     halted=audit.halted(call["engagement"]), halts_seen=halts_seen, window_now=credential._now(), approval_now=approval._now(),
-                    address=address, per_target=per_target, budget=budget, burst=bursts(prof, values), net_relay=routes_off_lab(ident, network),
+                    address=address, per_target=per_target, budget=budget, burst=bursts(prof, values), net_relay=routes_off_lab(ident, network), public_key=public_key,
                 )
                 if verdict.reason is not None:
                     if verdict.failure_class is not None:

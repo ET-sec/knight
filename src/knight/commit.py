@@ -83,6 +83,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from knight import addresses, approval, audit, credential, decision, failure
@@ -300,12 +301,14 @@ def last_moment(
     halts_seen: int | None,
     window_now: datetime | None,
     approval_now: datetime | None,
+    public_key: Path | None = None,
 ) -> str | None:
     """Why a call that passed its checks while it prepared must not commit now, or None.
 
     `halted` says a halt file stands; `halts_seen` is the count of `halt` entries (`halts`) the call read when it began,
     or None to skip that test; `window_now` and `approval_now` are the clocks the window and the approval are read
-    by (credential._now and approval._now), or None to skip each. A halt no resume answered refuses by the chain alone. Only a window that has ended refuses here: one that
+    by (credential._now and approval._now), or None to skip each. A halt no resume answered refuses by the chain alone, and a resume
+    counts only as the operator's `public_key` and the scope's signer policy bear it out (audit.standing): without the key none does. Only a window that has ended refuses here: one that
     ends while the tool runs cuts the tool's timeout instead (container.capped). A closed engagement refuses on its
     chain's entry alone, so no file reopens it.
     """
@@ -319,7 +322,7 @@ def last_moment(
         if landed:
             return f"a halt landed at audit chain entry {landed[0]['seq']} after this call began, so it does not start; run it again"
     # The halt file refuses above. A halt the chain records and no resume answered stands without it too.
-    unanswered = audit.standing(entries)
+    unanswered = audit.standing(entries, public_key, verified_scope)
     if unanswered is not None:
         return unanswered
     if window_now is not None:
@@ -357,6 +360,7 @@ def check(
     budget: Deadline | None = None,
     burst: bool = False,
     net_relay: bool = False,
+    public_key: Path | None = None,
 ) -> Verdict:
     """Whether a call may commit in this verified chain. Pure: it reads `entries` and what it is given, and writes nothing.
 
@@ -369,10 +373,10 @@ def check(
     starts only while no other call of the engagement is open at its address or at its target name, in any run of this
     Knight home and under any `per_target`. An off-lab knight-net call
     (`net_relay`) asks one more slot, as though per_target were 1, over every open start that names a net relay
-    (`relay_holders`), since the relay has one fixed port. `budget` is the call's
+    (`relay_holders`), since the relay has one fixed port. `public_key` is the operator's, which a resume of a halt is held to. `budget` is the call's
     budget before its commit (`Deadline`), read last; one with nothing left refuses, as `infra_transient`.
     """
-    late = last_moment(entries, call, verified_scope=verified_scope, halted=halted, halts_seen=halts_seen, window_now=window_now, approval_now=approval_now)
+    late = last_moment(entries, call, verified_scope=verified_scope, halted=halted, halts_seen=halts_seen, window_now=window_now, approval_now=approval_now, public_key=public_key)
     if late is not None:
         return Verdict(late)
     if nonce is not None:
