@@ -69,10 +69,10 @@ If an engagement needs two people to agree, arrange that outside Knight, in writ
 | Step | What happens | Evidence |
 |------|--------------|----------|
 | Proposal | A pull request against `policy/`, `catalog/` or any other path. A new tool enters the catalog as `status: proposed`, which the gate refuses until it has a tool profile, a policy test and a lab fixture | [maintenance.md](maintenance.md), "Swapping or adding a tool" |
-| Required checks | Eighteen<!--fact:required_checks--> CI jobs must pass: `policy`, `repo-checks`, `secrets`, `workflow-audit`, `lab`, `lab-2`, `lab-3`, `lab-4`, `lab-5`, `lab-6`, `lab-7`, `lab-8` and the unit test shards `unit-1` to `unit-6` | [.github/workflows/ci.yml](../.github/workflows/ci.yml) |
+| Required checks | Nineteen<!--fact:required_checks--> CI jobs must pass: `policy`, `repo-checks`, `secrets`, `workflow-audit`, `lab`, `lab-2`, `lab-3`, `lab-4`, `lab-5`, `lab-6`, `lab-7`, `lab-8`, `lab-9` and the unit test shards `unit-1` to `unit-6` | [.github/workflows/ci.yml](../.github/workflows/ci.yml) |
 | Coverage | Every gate rule and every refusal reason has a test, and CI fails if any line of the gate is uncovered | `policy` job, `--coverage --threshold 100` |
 | Review | CODEOWNERS names the maintainer on `policy/`, `catalog/`, `.github/`, `sandbox/wrapper/` and the security checklist | [.github/CODEOWNERS](../.github/CODEOWNERS) |
-| Protected `main` | The branch ruleset blocks deletion and force pushes, requires linear history and requires the eighteen<!--fact:required_checks--> checks. It does not require owner review; that review is manual ([security-checklist.md](security-checklist.md), section 8) | Repository ruleset `protect-main` |
+| Protected `main` | The branch ruleset blocks deletion and force pushes, requires linear history and requires the nineteen<!--fact:required_checks--> checks. It does not require owner review; that review is manual ([security-checklist.md](security-checklist.md), section 8) | Repository ruleset `protect-main` |
 | Merge | By rebase, so `main` stays linear | [CONTRIBUTING.md](../.github/CONTRIBUTING.md) |
 
 Locked policy tests are built: `policy/locked.txt` pairs each locked test with the rule it covers, and CI fails a pull request that changes both ([threat model 4.9](threat-model.md#49-ci-and-release)); required reviewers on `policy/` are an owner setting, off today. A user changes policy by commit to their own copy, which every plan records by hash today (built); the run record does not carry the policy hash yet.
@@ -103,7 +103,7 @@ The kill switch is the scope's `halted` field. The gate allows a call only while
 
 ### 2.8 The release gate
 
-A release is what stands on `main` when the eighteen<!--fact:required_checks--> required checks are green. You install Knight from this repository: there is no package on Python Package Index (PyPI) and no image to download, and a release carries no signature. The Python unit tests are among them: the six shards run on each pull request. The [security checklist](security-checklist.md) is gone through by hand, and no check shows that it was.
+A release is what stands on `main` when the nineteen<!--fact:required_checks--> required checks are green. You install Knight from this repository: there is no package on Python Package Index (PyPI) and no image to download, and a release carries no signature. The Python unit tests are among them: the six shards run on each pull request. The [security checklist](security-checklist.md) is gone through by hand, and no check shows that it was.
 
 ## 3. Risk management
 
@@ -254,7 +254,7 @@ Retention, transfer, model provider use, legal hold, destruction and incident ha
    ```
 
    Each control row above names the test that proves it. The unit tests run the gate only on a release binary whose SHA-256 matches the one Knight pins (`src/knight/opa.py`): the one `KNIGHT_TEST_OPA` names, alone, when it is set, and otherwise the first found in `~/.knight/bin` or on your path. A build from source matches none, and the tests that need it skip locally and fail in CI. `KNIGHT_LAB_TESTS=1 python -m pytest -q tests/test_lab.py` also starts the real lab and checks that its network is internal.
-3. **Read CI.** Every pull request shows the eighteen<!--fact:required_checks--> required checks, and the workflow file shows what each job runs.
+3. **Read CI.** Every pull request shows the nineteen<!--fact:required_checks--> required checks, and the workflow file shows what each job runs.
 4. **Read the ruleset and CODEOWNERS.** The `protect-main` ruleset and [.github/CODEOWNERS](../.github/CODEOWNERS) show what protects `main` and who reviews policy changes.
 5. **Check the history.** Decision records change only through superseding records or dated notes, and `main` has linear history.
 
@@ -280,7 +280,7 @@ The [templates index](../templates/README.md) gives their order of use and maps 
 
 | When | What is reviewed | Where |
 |------|------------------|-------|
-| Every pull request | The eighteen<!--fact:required_checks--> required checks | [maintenance.md](maintenance.md), "What runs automatically" |
+| Every pull request | The nineteen<!--fact:required_checks--> required checks | [maintenance.md](maintenance.md), "What runs automatically" |
 | Daily | Tools past their review date and example scopes whose window has ended fail the build | [maintenance.md](maintenance.md) |
 | Weekly | Dependabot proposes dependency updates | [maintenance.md](maintenance.md) |
 | At least every 180<!--fact:review_every_days--> days per tool | Is it maintained, still in use, superseded, or under changed license terms | [maintenance.md](maintenance.md), "Reviewing a tool" |

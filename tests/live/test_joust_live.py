@@ -761,7 +761,7 @@ def test_the_walls_canary_has_a_live_test_of_its_own_that_starts_nothing_and_pri
 
 
 def _lab_steps() -> list[dict[str, Any]]:
-    return yaml.safe_load(CI_YML.read_text(encoding="utf-8"))["jobs"]["lab"]["steps"]
+    return yaml.safe_load(CI_YML.read_text(encoding="utf-8"))["jobs"]["lab-9"]["steps"]
 
 
 def _named(name: str) -> dict[str, Any]:
@@ -782,7 +782,7 @@ def test_the_lab_jobs_live_step_sets_the_joust_switch():
 
 def test_the_lab_job_has_exactly_one_step_with_the_lab_switch_and_no_key_of_its_own():
     doc = yaml.safe_load(CI_YML.read_text(encoding="utf-8"))
-    job = doc["jobs"]["lab"]
+    job = doc["jobs"]["lab-9"]
     assert sum("KNIGHT_LAB_TESTS" in (s.get("env") or {}) for s in job["steps"]) == 1
     assert set(job) == {"runs-on", "timeout-minutes", "steps"}
     assert SWITCH not in (doc.get("env") or {})
@@ -814,8 +814,8 @@ def test_the_lab_job_keeps_falcos_alert_file_when_it_failed():
 def test_the_joust_adds_no_required_check():
     jobs = yaml.safe_load(CI_YML.read_text(encoding="utf-8"))["jobs"]
     needed = set(jobs["policy"].get("needs") or [])
-    # The live Joust runs in the existing lab job: the checks beside the unit test shards stay the twelve.
-    assert sorted(set(jobs) - needed) == ["lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7", "lab-8", "policy", "repo-checks",
+    # The live Joust runs in the existing lab job: the checks beside the unit test shards stay the thirteen.
+    assert sorted(set(jobs) - needed) == ["lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7", "lab-8", "lab-9", "policy", "repo-checks",
                                           "secrets", "workflow-audit"]
 
 

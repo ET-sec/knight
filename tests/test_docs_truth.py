@@ -1163,13 +1163,13 @@ def test_threat_model_says_the_scans_guard_opens_no_second_address_and_no_public
                  "test_no_shipped_planner_rule_proposes_a_metadata_reach_follow_up"):
         assert f"`{name}`" in stop and f"\ndef {name}(" in unit_tests, name
     # The roadmap's M3b row says the callback half is built in the lab alone, that its live test has passed in the CI
-    # lab-3 job (2026-12-03) and that it runs in lab-5 now.
+    # lab-3 job (2026-12-03) and that it runs in lab-9 now.
     row = next(line for line in (ROOT / "docs" / "roadmap.md").read_text().splitlines() if line.startswith("| M3b |"))
     assert "The callback half of the second sentence is built in the lab alone" in row
-    assert "Its live test, `tests/live/test_oast_live.py`, has passed in the CI `lab-3` job (2026-12-03) and runs in `lab-5` now" in row
+    assert "Its live test, `tests/live/test_oast_live.py`, has passed in the CI `lab-3` job (2026-12-03) and runs in `lab-9` now" in row
     assert "has not yet passed in the CI" not in row
-    lab_5 = (ROOT / ".github" / "workflows" / "ci.yml").read_text().split("\n  lab-5:\n", 1)[1].split("\n  lab-6:\n", 1)[0]
-    assert "tests/live/test_oast_live.py" in lab_5
+    lab_9 = (ROOT / ".github" / "workflows" / "ci.yml").read_text().split("\n  lab-9:\n", 1)[1].split("\n  repo-checks:\n", 1)[0]
+    assert "tests/live/test_oast_live.py" in lab_9
     assert "there is no public OAST ingress in this version" in row
 
 

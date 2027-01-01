@@ -608,7 +608,7 @@ def test_no_dependabot_entry_rebases_its_pull_request_by_itself():
 def test_every_pip_install_in_the_real_repository_is_hashed():
     installs = pins.pip_installs(REPO)
     assert [(i.file, i.problem) for i in installs if i.problem] == []
-    # ci.yml's policy, lab, lab-2, lab-3, lab-4, lab-5, lab-6, lab-7 and lab-8 jobs, the Semgrep environment, repo-checks and workflow-audit, and in each of the
+    # ci.yml's policy, lab, lab-2, lab-3, lab-4, lab-5, lab-6, lab-7, lab-8 and lab-9 jobs, the Semgrep environment, repo-checks and workflow-audit, and in each of the
     # six unit test shards the dev requirements and a Semgrep environment; the freshness workflow's two (its scripts and,
     # for the verified fetch a locked folder is staged through, Knight's own); the image architecture workflow's
     # scripts; the workflow guard's; the browser; the crawler; the dev requirements in each of the milestone Windows workflow's
@@ -632,8 +632,9 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
     # thirty-eight with the milestone macOS workflow's two, the dev requirements and the Semgrep environment;
     # thirty-nine with re-identify's one, LIEF alone, and forty-one with the freshness workflow's arm64 check, whose two are the
     # check job's; forty-three with jwt_tool's image's two, and forty-four with the seventh lab job's one, and forty-five with the one of the practice lab's gRPC server,
-    # and forty-six with the eighth lab job's one; forty-eight with the sixth unit shard's two.
-    assert len(installs) == 48
+    # and forty-six with the eighth lab job's one; forty-eight with the sixth unit shard's two,
+    # and forty-nine with the ninth lab job's one.
+    assert len(installs) == 49
 
 
 def apk(root, rel, text):
