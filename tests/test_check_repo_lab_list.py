@@ -899,7 +899,7 @@ def test_lab_3_without_lab_2_is_refused(lab_list):
 
 
 def test_lab_alone_is_refused(lab_list):
-    errors = lab_list.edit(lambda doc: [_fold_into(doc, name, "lab") for name in ("lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7")])
+    errors = lab_list.edit(lambda doc: [_fold_into(doc, name, "lab") for name in ("lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7", "lab-8")])
     assert errors == _names_refused("lab"), errors
 
 

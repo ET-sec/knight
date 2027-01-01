@@ -407,7 +407,7 @@ def test_the_gate_check_runs_with_the_facts_check(repo):
     """check_repo runs facts.run on every pull request, so the gate is held there, without gh."""
     ci = repo / ".github/workflows/ci.yml"
     ci.write_text(GATED)
-    facts.run(fix=True)  # the index now counts two required jobs
+    facts.run(fix=True)  # the index now counts four required jobs
     assert facts.run() == []
     ci.write_text(GATED.replace("    if: always()\n", ""))
     errors = facts.run()
@@ -687,7 +687,7 @@ def test_every_workflow_file_is_read_whatever_its_extension(repo):
 
 def test_other_workflows_with_names_of_their_own_pass(repo):
     _other(repo, "check: {runs-on: ubuntu-latest, steps: [{run: 'true'}]}\nissue: {name: lab issue, steps: []}\n"
-                 "unit-1: {steps: []}\n")
+                 "unit-3: {steps: []}\n")
     assert facts.run() == []
 
 
