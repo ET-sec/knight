@@ -198,7 +198,7 @@ What the folder [config/kb/](../config/kb/README.md) holds is small: five weakne
 | capture | Traffic on a network | tshark and Zeek, on the practice lab only | |
 | emulate | Attacker techniques a defender should notice | invoke-atomic, and the import of a Caldera server's results | three tools for cloud accounts |
 | cicd | Build pipelines | none | zizmor, poutine, gato-x-enum |
-| cloud-audit | Settings of a cloud account | none | github-org, which refuses every call until Knight's vault signer stands; Prowler |
+| cloud-audit | Settings of a cloud account | none | github-org, for an organization of your own; Prowler |
 | cluster-audit | A recorded file of a Kubernetes cluster | kubescape, for a cluster of your own alone | |
 | re | Programs and firmware | none | REA, Ghidra |
 

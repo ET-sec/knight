@@ -224,12 +224,10 @@ def test_the_tools_index_says_which_tools_and_lanes_run_today_as_the_catalog_has
         loaded = [p.data for p in profiles]
         if all(d["class"] == "capture" for d in loaded):
             return "yes, in the bundled practice lab alone ([capture.md](capture.md))"
-        if all(d["lane"] == "cloud-audit" for d in loaded) and not run.CLOUD_SIGNER_STANDS:
-            return "no, until Knight's vault signer stands"
         return held if all(profile.behind_relay(p) for p in profiles) else "yes"
 
     runs = {r["tool"]: says(r) for r in rows}
-    assert runs["nmap"] == runs["zap"] == runs["signin"] == runs["nuclei"] == runs["smugglex"] == runs["playwright"] == "yes" and runs["tshark"].startswith("yes, in the bundled practice lab alone") and runs["kubescape"] == "yes" and runs["github-org"].startswith("no, until") and runs["stealth"] == held
+    assert runs["nmap"] == runs["zap"] == runs["signin"] == runs["nuclei"] == runs["smugglex"] == runs["playwright"] == "yes" and runs["tshark"].startswith("yes, in the bundled practice lab alone") and runs["kubescape"] == runs["github-org"] == "yes" and runs["stealth"] == held
 
     def cells(head):
         assert page.count(head) == 1, head

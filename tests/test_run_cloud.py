@@ -1,11 +1,10 @@
 """The road of a cloud_token to Knight's own reader of a GitHub organization.
 
 A github-org settings call goes through run.execute here, on the fake backend, with api.github.com looked up in a made up
-internet and the reader's answer made up too (tests/githuborg.py), and a repositories call beside it (tests/githubrepos.py). The run loop opens the stand-in token of the account
+internet and the reader's answer made up too (tests/githuborg.py), and a repositories call beside it (tests/githubrepos.py). The run loop opens the token of the account
 the signed scope names for the call's subject, once the gate has allowed the call, and hands it to that profile as one
-frame on its standard input, as it hands caldera-import its key. No cloud call goes out while Knight has no vault signer
-(run.CLOUD_SIGNER_STANDS), so each test of the road itself turns that constant on; the tests that leave it off show the
-refusal every call gets today.
+frame on its standard input, as it hands caldera-import its key. The world below has a stand-in for the gate and for the
+token; one test goes through the real gate, with a scope and an approval signed for it and a token in GitHub's own form.
 
 Each test failed before the join: the settings profile was no row of the account route's table, so the call was refused
 as a tool that takes a key outside the table (run.STDIN_OUTSIDE_TABLE), listed subject or not, and accounts.open_cloud
@@ -29,11 +28,11 @@ from fakedns import World, Zone
 from opabin import needs_opa
 
 import fakebackend
-from knight import accounts, accountsource, audit, cli, credential, dispatch, failure, findings, gate, loot, profile, ranges, records, report, run, scope, toolkey
-from test_accounts_keys import CLOUD_SUBJECT, GH_READER, stand_in, with_subjects
+from knight import accounts, accountsource, approval, audit, cli, dispatch, failure, findings, gate, loot, profile, ranges, records, report, run, scope, toolkey
+from test_accounts_keys import CLOUD_SUBJECT, GH_READER, leaked, long_token, stand_in, with_subjects
 from test_run import _token_places, _tools, _zeroed, home, quiet_host  # noqa: F401 (home and quiet_host are fixtures)
 from test_run_signin import _escaped, _key_buffers_zero, _never, forms, frame
-from test_scope import CUSTOMER, accounts_doc
+from test_scope import CUSTOMER, accounts_doc, cloud_admin  # noqa: F401 (cloud_admin is a fixture)
 
 ENGAGEMENT = "lab-001"
 SUBJECT = CLOUD_SUBJECT["id"]
@@ -70,9 +69,9 @@ def github() -> World:
     return world
 
 
-def cloud_world(tmp_path, monkeypatch, stands: bool) -> SimpleNamespace:
+def cloud_world(tmp_path, monkeypatch) -> SimpleNamespace:
     """The scope with the cloud_token account and its subject, the stand-in token sealed, the gate allowing, and spies on
-    what the harness opens, zeroes and stores. `stands` is the constant that holds every cloud call back. The rows are put
+    what the harness opens, zeroes and stores. The rows are put
     in the verified scope as tests/test_accounts_keys.py puts them, since signing one needs the administrator's file."""
     path = tmp_path / "cloud.yaml"
     path.write_text(yaml.safe_dump(accounts_doc(CUSTOMER, GH_READER)))
@@ -82,8 +81,6 @@ def cloud_world(tmp_path, monkeypatch, stands: bool) -> SimpleNamespace:
     signed = with_subjects(scope.verify(path, public), CLOUD_SUBJECT)
     secret = stand_in()
     key_id = accounts.add(ENGAGEMENT, GH_READER["id"], bytearray(secret), signed, kind=accounts.CLOUD_TOKEN)
-    # No attribute of this name stood before the join, and the call was refused for another reason.
-    monkeypatch.setattr(run, "CLOUD_SIGNER_STANDS", stands, raising=False)
     w = SimpleNamespace(signed=signed, public=public, secret=secret, key_id=key_id, kinds=[], asked=[], opened=[], zeroed=[], stored=[],
                         decision=run.gate.Decision(True, []))
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: w.asked.append(dict(call)) or w.decision)
@@ -115,13 +112,7 @@ def cloud_world(tmp_path, monkeypatch, stands: bool) -> SimpleNamespace:
 
 @pytest.fixture
 def cloud(tmp_path, home, quiet_host, monkeypatch):  # noqa: F811 (the fixtures test_run defines)
-    return cloud_world(tmp_path, monkeypatch, stands=True)
-
-
-@pytest.fixture
-def held(tmp_path, home, quiet_host, monkeypatch):  # noqa: F811
-    """The world as Knight ships: no vault signer stands."""
-    return cloud_world(tmp_path, monkeypatch, stands=getattr(run, "CLOUD_SIGNER_STANDS", False))
+    return cloud_world(tmp_path, monkeypatch)
 
 
 def _kinds() -> list[str]:
@@ -298,55 +289,60 @@ def test_the_organization_on_the_command_line_is_the_signed_rows_own_spelling(cl
     assert tool.argv[-4:-2] == ["--organization", SUBJECT] and SUBJECT.upper() not in tool.argv
 
 
+@needs_opa
 @pytest.mark.parametrize("call", [CALL, REPOS_CALL], ids=["settings", "repositories"])
-@pytest.mark.parametrize("dry_run", [False, True])
-def test_no_cloud_call_goes_out_before_the_vault_signer_stands(held, dry_run, call):
-    # The words are fixed, and a dry run gets them too, so nobody signs a call that cannot go.
-    result = held.run(call, dry_run=dry_run)
-    assert (result.status, result.reasons) == ("refused", [run.CLOUD_NO_SIGNER])
-    assert run.CLOUD_NO_SIGNER == ("no cloud call goes out before Knight's vault signer stands: until then an account's token is a "
-                                   "stand-in, which reads no provider, so nothing is opened and nothing runs")
-    assert held.asked == [] and _nothing_opened(held)
-    # The refusal is Knight's own state and nobody's act, so its class is one no run credential counts.
-    assert (result.failure_class, result.run_wide, result.gate_refused) == (failure.INFRA_FATAL, True, False)
+def test_a_signed_read_of_a_listed_organization_runs_through_the_real_gate_and_an_unsigned_one_opens_no_token(
+        tmp_path, home, quiet_host, cloud_admin, monkeypatch, call):  # noqa: F811 (fixtures of other modules)
+    """Failed before: the run loop refused every cloud call ahead of the gate, and the key store took no token of a provider's own form.
+    The scope is one a person signs for an organization of their own: internal mode, the subject on the administrator's list."""
+    doc = accounts_doc(GH_READER)
+    doc["scope"].update({"authorization": {"mode": "internal", "approver": "ciso", "ticket": "SEC-1"},
+                         "knowledge": {"level": "gray_box", "provided": ["accounts"]}, "cloud_subjects": [CLOUD_SUBJECT]})
+    path, private, public = tmp_path / "own.yaml", tmp_path / "own.key", tmp_path / "own.pub"
+    path.write_text(yaml.safe_dump(doc))
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    signed, secret = scope.verify(path, public), long_token()
+    accounts.add(ENGAGEMENT, GH_READER["id"], bytearray(secret), signed, kind=accounts.CLOUD_TOKEN)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(rootless=True))
+    fake.answers[ANSWERS] = lambda r: githuborg.output(login=SUBJECT)
+    fake.answers["github-org.repositories"] = lambda r: githubrepos.output(githubrepos.repo(1), githubrepos.bare(2), login=SUBJECT)
+    asked = lambda **kw: run.execute(copy.deepcopy(call), signed, public, prover=github().prover(), **kw)  # noqa: E731
+    # Every cloud call wants its own signature: with none the gate refuses it, and no token is opened.
+    with monkeypatch.context() as never:
+        never.setattr(accounts, "open_cloud", _never("accounts.open_cloud"))
+        unsigned = asked()
+        assert unsigned.status == "refused" and unsigned.gate_refused and _tools(fake) == [], unsigned.reasons
+        dry = asked(dry_run=True)
+        assert dry.status == "dry_run", dry.reasons
+    result = asked(approval_doc=approval.sign(dry.call, signed["operator"], private))
+    assert result.status == "done", (result.status, result.reasons, result.detail)
+    (tool,) = _tools(fake)
+    assert tool.key_stdin == frame(secret)
+    assert [e["data"]["status"] for e in audit.read(ENGAGEMENT) if e["kind"] == "call"] == ["refused", "done"]
+    # The token is in no file of the Knight home, sealed store, chain, record and evidence among them, and in nothing the result holds.
+    assert leaked(secret, repr(result)) == []
 
 
-def test_a_held_cloud_call_ends_no_run_and_sets_no_legal_hold(held, monkeypatch):
-    """Failed before: filed as policy, the refusal was counted at the next renewal, which revoked
-    the run credential, refused every call after it and set a legal hold on the engagement."""
-    held.fake.names["juice-shop.lab.test"] = "172.18.0.2"
-    held.fake.answers["nmap.service_scan"] = lambda r: b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/></host></nmaprun>'
-    made, renewed, order = [], [], iter((0, 1))
-
-    class Kept(credential.RunCredential):
-        def __init__(self, *a, **k):
-            super().__init__(*a, **k)
-            made.append(self)
-
-    monkeypatch.setattr(credential, "RunCredential", Kept)
-    good = {"engagement": ENGAGEMENT, "run_id": "g1", "lane": "scout", "tool": "nmap",
-            "target": "juice-shop.lab.test", "inputs": {"port_profile": "top100"}}
-    results = dispatch.execute_many([copy.deepcopy(CALL), good], held.signed, held.public, workers=1, prover=github().prover(),
-                                    pick=lambda: next(order, None), on_result=lambda n, r: renewed.append(made[0].renew()))
-    assert [r.status for r in results] == ["refused", "done"], [r.reasons for r in results]
-    assert results[0].reasons == [run.CLOUD_NO_SIGNER]
-    # The run credential renews after the refusal as after the good call, and the chain holds nothing that sets a hold.
-    assert renewed == [True, True] and made[0].revoked_reason is None
-    entries = audit.read(ENGAGEMENT)
-    (refused,) = [e["data"] for e in entries if e["kind"] == "call" and e["data"]["status"] == "refused"]
-    assert refused["failure_class"] == failure.INFRA_FATAL and not failure.counted(refused)
-    assert [e["kind"] for e in entries if audit._holds(e)] == []
+# The reader ends with one word of its own and prints nothing when GitHub refuses the token or asks it to slow down.
+@pytest.mark.parametrize("call, answers", [(CALL, ANSWERS), (REPOS_CALL, "github-org.repositories")], ids=["settings", "repositories"])
+@pytest.mark.parametrize("word", ["unauthorized", "rate_limited", "cut"])
+def test_a_refused_token_a_limit_or_a_cut_answer_fails_the_whole_call_and_files_nothing(cloud, call, answers, word):
+    good = githuborg.output(login=SUBJECT) if call is CALL else githubrepos.output(githubrepos.repo(1), login=SUBJECT)
+    cloud.fake.answers[answers] = lambda r: (0, good[:len(good) // 2], b"") if word == "cut" else (1, b"", word.encode() + b"\n")
+    result = cloud.run(call)
+    assert result.status == "failed", (result.status, result.reasons)
+    assert result.cloud_settings is None and result.cloud_repositories is None
+    # Nothing tries again by itself: one token opened, one tool started, and every copy of the token zero.
+    assert len(cloud.opened) == len(_tools(cloud.fake)) == 1 and _key_buffers_zero(cloud)
 
 
-def test_held_cloud_calls_never_pause_the_run_and_unlisted_subjects_still_do(held):
-    held.decision = run.gate.Decision(False, ["not in scope"])
-    calls = [copy.deepcopy(CALL) for _ in range(dispatch.PAUSE_AFTER_REFUSALS + 1)]
-    results = dispatch.execute_many(calls, held.signed, held.public, workers=1, prover=github().prover())
-    assert [r.reasons for r in results] == [[run.CLOUD_NO_SIGNER]] * len(calls)
-    assert held.asked == [] and "injection_suspected" not in _kinds()
+def test_calls_for_an_unlisted_subject_pause_the_run(cloud):
+    cloud.decision = run.gate.Decision(False, ["not in scope"])
     unlisted = [dict(copy.deepcopy(CALL), subject="another-org", run_id="g2") for _ in range(dispatch.PAUSE_AFTER_REFUSALS)]
-    results = dispatch.execute_many(unlisted, held.signed, held.public, workers=1, prover=github().prover())
+    results = dispatch.execute_many(unlisted, cloud.signed, cloud.public, workers=1, prover=github().prover())
     assert {r.failure_class for r in results} == {failure.TARGET_CAUSED} and "injection_suspected" in _kinds()
+    assert _nothing_opened(cloud)
 
 
 def test_a_dry_run_opens_no_token_and_starts_nothing(cloud, monkeypatch):
@@ -356,15 +352,15 @@ def test_a_dry_run_opens_no_token_and_starts_nothing(cloud, monkeypatch):
     assert result.argv[-4:-2] == ["--organization", SUBJECT] and _nothing_opened(cloud)
 
 
-# The words that hold every cloud call back must not hide an unlisted subject from the injection pause, which counts the
+# A refusal of the run loop's own must not hide an unlisted subject from the injection pause, which counts the
 # gate's own refusals alone, so such a call goes on to the gate first, whatever else is wrong with it.
 @pytest.mark.parametrize("sent", [{"subject": "another-org"}, {"subject": "another-org", "account": "MARK-2508"}])
-def test_an_unlisted_subject_still_reaches_the_gate_and_opens_nothing(held, sent):
-    held.decision = run.gate.Decision(False, ["not in scope"])
-    result = held.run({**CALL, **sent})
+def test_an_unlisted_subject_still_reaches_the_gate_and_opens_nothing(cloud, sent):
+    cloud.decision = run.gate.Decision(False, ["not in scope"])
+    result = cloud.run({**CALL, **sent})
     assert (result.status, result.reasons, result.gate_refused) == ("refused", ["not in scope"], True)
-    assert [(a["target"], a["subject"]) for a in held.asked] == [(run.CLOUD_UNLISTED, "another-org")]
-    assert _nothing_opened(held)
+    assert [(a["target"], a["subject"]) for a in cloud.asked] == [(run.CLOUD_UNLISTED, "another-org")]
+    assert _nothing_opened(cloud)
     # What the caller wrote as an account is in no line of the chain, which is plaintext.
     assert "MARK-2508" not in audit.chain_path(ENGAGEMENT).read_text()
 

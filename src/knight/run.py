@@ -707,21 +707,6 @@ CLOUD_TOKEN_TAIL_IN_OUTPUT = ("the tool's output was cut and ends in what may be
 # The kinds of credential that are the key alone, with no user name before a colon: each is watched whole, and folded to
 # lower case as a JSON reader would read it back (open_password, watched_hit).
 WHOLE_KEYS = frozenset({accounts.CALDERA_KEY, accounts.CLOUD_TOKEN})
-# Whether Knight's vault signer stands. While it does not, no call with a cloud token goes out (cloud_slots), whatever its
-# account holds: the change that builds the signer is the one that turns this, and a test of the token's road turns it for
-# itself. It is one lock of two: the key store keeps and opens a stand-in alone (accounts.STAND_IN). The two belong
-# together, so the change that loosens that form is the one that turns this, and neither is opened ahead of the other.
-CLOUD_SIGNER_STANDS = False
-CLOUD_NO_SIGNER = ("no cloud call goes out before Knight's vault signer stands: until then an account's token is a stand-in, "
-                   "which reads no provider, so nothing is opened and nothing runs")
-
-
-class NoVaultSigner(profile.ProfileError):
-    """CLOUD_NO_SIGNER: Knight's own state holds the call back, and neither the call nor a target is at fault. So the
-    refusal is infra_fatal, which no run credential counts and no legal hold follows, and run-wide, since every call with
-    a cloud token meets it (unfit_call)."""
-
-
 # A cloud call's account is the one the signed scope names for its subject (cloud_target), so the call names none.
 CLOUD_ROW_NAMES_ACCOUNT = ("a cloud call's test account is the one the signed scope names for its subject, so the call names no "
                            "account in its top-level account field, and nothing runs")
@@ -5492,23 +5477,13 @@ def cloud_slots(call: dict[str, Any], signed_scope: dict[str, Any]) -> dict[str,
     the caller's. A subject with no one row that names a host, which cloud_target sent to CLOUD_UNLISTED,
     gets that name for its subject too and goes on, so the gate refuses it and the injection pause counts the refusal; no
     token opens for it (accounts.open_cloud). For a listed subject raises ProfileError, before the gate and in a dry run
-    too, in CLOUD_ROW_NAMES_ACCOUNT for a call that names an account, and NoVaultSigner while no vault signer stands."""
+    too, in CLOUD_ROW_NAMES_ACCOUNT for a call that names an account."""
     row = accounts.cloud_row(signed_scope, call.get("subject"))
     if row is None or call["target"] == CLOUD_UNLISTED:
         return {"subject": CLOUD_UNLISTED}
     if "account" in call:
         raise profile.ProfileError(CLOUD_ROW_NAMES_ACCOUNT)
-    if not CLOUD_SIGNER_STANDS:
-        raise NoVaultSigner(CLOUD_NO_SIGNER)
     return {"subject": row["id"]}
-
-
-def unfit_call(call: dict[str, Any], exc: Exception) -> Result:
-    """The refusal of a call whose profile, inputs or slots do not hold, in the error's own words: `policy`, which a run
-    credential counts, but for a call held back because Knight has no vault signer (NoVaultSigner)."""
-    if isinstance(exc, NoVaultSigner):
-        return Result("refused", call, reasons=[str(exc)], failure_class=failure.INFRA_FATAL, run_wide=True)
-    return Result("refused", call, reasons=[str(exc)], failure_class=failure.POLICY)
 
 
 def account_route(prof: profile.Profile, call: dict[str, Any]) -> tuple[bool, str | None]:
@@ -8881,7 +8856,7 @@ def _execute(
         if (unfilled := unfilled_slot_reason(template, ai, mcp, api)) is not None:
             raise profile.ProfileError(unfilled)
     except (profile.ProfileError, findings.FindingError) as exc:
-        return recorded(unfit_call(call, exc))
+        return recorded(Result("refused", call, reasons=[str(exc)], failure_class=failure.POLICY))
     # No anchor, no knight run: the call's class is known now, and nothing has been looked up, claimed or spent. A dry
     # run asks too, so a plan batch is never signed for calls this host would refuse. The refusal is raised, not
     # recorded, as a call the harness cannot take at all; dispatch.execute_many asks before any call of a run, and

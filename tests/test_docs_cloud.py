@@ -20,9 +20,9 @@ PAGE = (ROOT / "docs" / "tools" / "cicd-and-cloud.md").read_text(encoding="utf-8
 THREATS = {
     ("Information disclosure", "The token that reads a client's cloud account gets out"): (
         ("one frame on standard input", "zeroes it", "one host pinned for the provider", "follows no redirect", "never handed to somebody else's program"),
-        ("on stand-ins alone", "no call with a cloud token goes out before Knight's vault signer stands"),
+        ("on made up tokens", "no real account has been read", "the key it is sealed under lies beside it"),
         {"tests/test_run_cloud.py": ("test_a_cloud_call_hands_its_rows_token_to_knights_reader_as_one_frame_and_keeps_the_settings",
-                                     "test_no_cloud_call_goes_out_before_the_vault_signer_stands"),
+                                     "test_a_signed_read_of_a_listed_organization_runs_through_the_real_gate_and_an_unsigned_one_opens_no_token"),
          "tests/test_github_repos_client.py": ("test_the_token_and_each_request_and_reply_are_zero_in_time",)}),
     ("Information disclosure", "A client's repositories are named in a report"): (
         ("the parser drops the names", "GitHub's own number", "at a terminal alone"),
@@ -85,12 +85,12 @@ def test_the_page_says_what_a_token_must_be_able_to_read_for_each_question() -> 
         assert words in said, words
 
 
-def test_the_status_line_says_what_runs_and_what_refuses_every_call() -> None:
+def test_the_status_line_says_what_runs_and_on_what() -> None:
     status = next(line for line in PAGE.splitlines() if line.startswith("Status: "))
     catalog = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
     tools = {name: row for name, row in catalog.items() if set(row["lanes"]) & {"cicd", "cloud-audit", "cluster-audit"}}
     assert {name for name, row in tools.items() if row["status"] == "current"} == {"github-org", "kubescape"} and tools["prowler"]["status"] == "proposed"
-    for words in ("kubescape reads a recorded file of a cluster you own", "no lab job has passed", "`github-org` is on too and refuses every call", "written and tested without a real account", "vault signer", "Microsoft 365, which the roadmap names, has no profile"):
+    for words in ("kubescape reads a recorded file of a cluster you own", "no lab job has passed", "`github-org` reads a GitHub organization of your own under a signature for each call", "written and tested without a real account", "Microsoft 365, which the roadmap names, has no profile"):
         assert words in status, words
 
 

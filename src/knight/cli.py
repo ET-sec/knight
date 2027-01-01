@@ -5316,7 +5316,7 @@ def _mcp_key_remove(args: argparse.Namespace) -> int:
 ACCOUNT_KEY_FORMS = {accounts.PASSWORD: "<user name>:<password>",
                      accounts.SSH_KEY: "<user name>:<the Ed25519 private key in base64url, one line>",
                      accounts.CALDERA_KEY: "<the Caldera API key alone>",
-                     accounts.CLOUD_TOKEN: "<a stand-in alone, knight-stand-in- and 16 to 64 of a-z and 0-9>"}
+                     accounts.CLOUD_TOKEN: "<the cloud provider's token alone, best one that can only read>"}
 
 
 # jwt_tool's token slot is bound to a hostname or IPv4 address target the signed scope lists once,
@@ -5723,8 +5723,8 @@ def _account_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
     aadd.add_argument("--kind", choices=accounts.KINDS, default=accounts.PASSWORD,
                       help="the kind of credential the scope's entry names: password (the default); ssh_key, a user "
                       "name and an unencrypted Ed25519 private key in OpenSSH form, base64url on one line; "
-                      "caldera_key, a Caldera server's API key alone; or cloud_token, a stand-in for a cloud "
-                      "provider's token, since Knight keeps no real one")
+                      "caldera_key, a Caldera server's API key alone; or cloud_token, a cloud provider's "
+                      "token alone, best one that can only read and soon runs out")
     aadd.add_argument("--key-fd", type=_descriptor_number, metavar="N",
                       help="with no terminal, read the password from this open file descriptor, which is then closed; one trailing line feed is taken off")
     aadd.add_argument("--lab-emulate", action="store_true", help="store the key the lab's SSH test host lets in, as knight lab up --emulate made it "

@@ -2212,27 +2212,39 @@ def test_decisions_0013_0022_and_0033_note_slice_2_3_pull_request_2() -> None:
         assert "2026-11-04 for slice 2.3 pull request 2" in row, row
 
 
-def test_a_cloud_call_held_for_want_of_a_vault_signer_is_an_uncounted_infra_fatal_cause_on_every_page_that_lists_them():
-    # The refusal is Knight's own state, so no renewal
-    # counts it; the hold is on a call with a cloud token, not on the lane; the activity log names no organization; and
-    # the constant that holds such a call back is not the only lock.
-    from knight import accounts, failure, run
-    _gap, effect, _closed = _row_with(_gap_rows(), "Infrastructure refusals are not counted")
-    assert "a cloud call was held back because Knight has no vault signer" in effect, effect
-    notes = (ROOT / "docs" / "decisions" / "0039-failure-classes.md").read_text().split("## Notes", 1)[1]
-    (note,) = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-25, an `infra_fatal` site joins the run loop") and "NoVaultSigner" in line]
-    for words in ("class `infra_fatal`", "`src/knight/run.py` `NoVaultSigner`", "run-wide", "no legal hold", "is still counted"):
-        assert words in note, words
-    assert "a cloud call held back while Knight has no vault signer (run.NoVaultSigner)" in " ".join((failure.__doc__ or "").split())
+def test_the_pages_say_where_a_real_cloud_key_lies_and_what_to_do_with_it_and_await_nothing(capsys):
+    # Failed before: the pages said that no real key is kept and that every cloud call waits for a part Knight does not have.
+    from knight import accounts, cli, failure, run
+    waits = re.compile(r"(?i)vault signer|signer stands|credential is a stand-in|holds a stand-in|no key of a real (cloud )?account")
+    pages = [ROOT / "docs" / name for name in ("SAFETY.md", "scope.md", "architecture.md", "threat-model.md", "roadmap.md", "maintenance.md", "tools/README.md",
+                                               "tools/cicd-and-cloud.md", "engineering/known-gaps.md")] + [ROOT / "config" / "schemas" / "scope.schema.json"]
+    assert [(page.name, found[0]) for page in pages if (found := waits.search(page.read_text(encoding="utf-8")))] == []
+    # The advice stands in one place, under the credential, and the other pages point to it.
+    (said,) = [line for line in (ROOT / "docs" / "scope.md").read_text(encoding="utf-8").splitlines() if line.startswith("**The credential.** A `cloud_token`")]
+    for words in ("a key that can only read", "the shortest life", "rotate or delete it", "deletes Knight's copy and not the key", "lies beside it on the disk", "point 18",
+                  "No check of Knight's tells whether a key can write", "leave admin mode off"):
+        assert words in said, words
+    # The threat model's point on a copy of the store names the key among what such a copy opens.
+    (copied,) = [line for line in (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8").splitlines() if line.startswith("18. **A copy of the store")]
+    assert "the keys to cloud accounts" in copied and "with no passphrase" in copied
+    # What the pages rest on: no word of the hold is left in the code, and the prompt asks for the provider's own token.
+    assert not any(hasattr(module, name) for module, name in ((run, "CLOUD_SIGNER_STANDS"), (run, "NoVaultSigner"), (accounts, "STAND_IN"), (accounts, "WAITS_FOR_THE_VAULT")))
+    assert "signer" not in (failure.__doc__ or "") and "provider's token" in cli.ACCOUNT_KEY_FORMS[accounts.CLOUD_TOKEN]
+    # The command's own help says the same, and the data map names the provider among those something is sent to.
+    with pytest.raises(SystemExit):
+        cli.main(["account", "key", "add", "--help"])
+    told = " ".join(capsys.readouterr().out.split())
+    assert "cloud_token, a cloud provider's token alone" in told and "stand-in" not in told
+    assert "| The cloud provider your scope names, such as GitHub | The name of the organization being read, and the key" in (
+        ROOT / "docs" / "data-handling.md").read_text(encoding="utf-8")
+    # The two dated decisions each say that the hold has ended.
+    for number, words in (("0039-failure-classes", "`NoVaultSigner` is gone"), ("0043-credential-broker", "`cloud_token`")):
+        notes = (ROOT / "docs" / "decisions" / f"{number}.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
+        assert [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-31") and words in line], number
     _gap, effect, _closed = _row_with(_gap_rows(), "Targets are hosts and networks only")
-    for words in ("no call with a cloud token goes out before the vault signer stands", "a cloud profile that takes no token is not held by it",
-                  "The activity log (CSV) and the entry an injection pause writes name the host and no subject, so a reader of the log "
-                  "sees `api.github.com` and not which organization was read"):
+    for words in ("The activity log (CSV) and the entry an injection pause writes name the host and no subject, so a reader of the log "
+                  "sees `api.github.com` and not which organization was read", "`letter` mode has no proof yet that a client owns a subject"):
         assert words in effect, words
-    # Two locks: the constant, and the one form the key store takes. The comment beside the first names the second.
-    source = (ROOT / "src" / "knight" / "run.py").read_text()
-    beside = " ".join(line.lstrip("# ") for line in source.split("\nCLOUD_SIGNER_STANDS = False", 1)[0].splitlines()[-12:])
-    assert run.CLOUD_SIGNER_STANDS is False and "accounts.STAND_IN" in beside and accounts.STAND_IN.pattern.startswith(b"knight-stand-in-")
 
 
 def test_the_row_on_a_branchs_older_protection_says_what_was_read_and_what_is_not_settled():
@@ -3557,10 +3569,10 @@ def test_limitations_says_a_stdin_tools_output_passes_no_scrub() -> None:
     assert ("The caldera-import `import` profile takes a `caldera_key` account's API key the same way, on the account "
             "route, and its output is searched for the whole key as it was, in another case, and as a JSON reader would read "
             "it back") in effect
-    # The cloud reader's token, watched as the Caldera key is, and held back today.
+    # The cloud reader's token, watched as the Caldera key is.
     assert ("The two github-org profiles, `settings` and `repositories`, take a "
             "`cloud_token` account's token the same way, on the account route, and their output "
-            "is searched as the Caldera key's is; no such call goes out before the vault signer stands") in effect
+            "is searched as the Caldera key's is.") in effect
     # The emulate profile's SSH key, watched as stored and decoded.
     assert ("The invoke-atomic `run` profile takes a test account's sealed SSH key the same way, on the "
             "account route, and its output is searched for the key as stored and as the tool holds it, decoded") in effect
