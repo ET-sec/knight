@@ -119,7 +119,8 @@ SCANNER_STEP = "Install gitleaks (version and checksum pinned)"
 
 
 def _scanner(tree) -> tuple[tuple[int, ...], str] | None:
-    """The release of the secret scanner `tree`'s ci.yml fetches, as its number and its SHA-256, or None when the step does not say both."""
+    """The release of the secret scanner `tree`'s ci.yml fetches, as its number and its SHA-256, or None when it has no such step. The number is
+    empty when the step does not name both: the words a held shape puts in their place, written there themselves, pass the shape."""
     try:
         ci = facts.load_yaml(tree.read(check_repo.CI), check_repo.CI)
         (env,) = [step["env"] for step in ci["jobs"]["secrets"]["steps"] if isinstance(step, dict) and step.get("name") == SCANNER_STEP]
@@ -127,7 +128,7 @@ def _scanner(tree) -> tuple[tuple[int, ...], str] | None:
     except (facts.FactError, OSError, KeyError, TypeError, ValueError):
         return None
     if not check_repo.SHAPE_VERSION.fullmatch(number) or not check_repo.SHAPE_SHA256.fullmatch(digest):
-        return None
+        return (), digest
     return tuple(int(part) for part in number.split(".")), digest
 
 
@@ -135,10 +136,12 @@ def scanner_errors(tree, main=None) -> list[str]:
     """The secrets job of `tree` fetches the secret scanner at no lower release than `main`, by default this checkout, and under main's sum
     where the release is main's. An older release knows fewer kinds of secret, and the job would stay green."""
     base, have = _scanner(main or facts.Tree(check_repo.ROOT)), _scanner(tree)
-    if base is None:
+    if base is None or not base[0]:
         return [f"{check_repo.CI}: this checkout's own step {SCANNER_STEP!r} names no release number and SHA-256, so no other can be held to it"]
     if have is None:
-        return []  # no such step, or one of another shape: check_held_jobs reports it
+        return []  # no such step: check_held_jobs reports it
+    if not have[0]:
+        return [f"{check_repo.CI}: the secrets job's step {SCANNER_STEP!r} names no release number and SHA-256"]
     shown, held = (".".join(str(part) for part in number) for number in (have[0], base[0]))
     if have[0] < base[0]:
         return [f"{check_repo.CI}: the secrets job fetches gitleaks {shown}, and main's fetches {held}; an older release knows fewer kinds of secret"]

@@ -376,7 +376,8 @@ def test_the_test_modules_come_from_the_repo_root_given(pr, root):
 @pytest.mark.parametrize(("env", "says"), [
     ({}, None), ({"VERSION": "8.99.0", "SHA256": "a" * 64}, None),
     ({"VERSION": "8.9.1", "SHA256": "a" * 64}, "fetches gitleaks 8.9.1, and main's fetches "), ({"SHA256": "a" * 64}, "to another SHA-256 than main does"),
-], ids=["as-main", "higher", "lower", "another-sum"])
+    ({"VERSION": "latest"}, "names no release number"), ({"VERSION": "<version>", "SHA256": "<sha256>"}, "names no release number"),
+], ids=["as-main", "higher", "lower", "another-sum", "a-word", "the-shapes-own-words"])
 def test_the_secret_scanner_is_no_older_than_mains(tmp_path, env, says):
     """The held shape of its step leaves the number and the sum out, so that a bump passes, and one back passed as well. 8.9.1 reads higher than 8.30.1 as text."""
     mod = _module()

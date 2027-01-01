@@ -797,8 +797,9 @@ class Control(intake.Intake):
             # says so in fixed words.
             unkept = unkept_continue(chain, crash)
             older = ("" if unkept is None else f"; the signed continue at audit chain entry {unkept[0]} was written before "
-                     f"Knight kept a signed continue's {unkept[1]} in the chain, so it answers nothing, and a new signed "
-                     "continue is needed")
+                     f"Knight kept a signed continue's {unkept[1]} in the chain, so it answers nothing"
+                     f"{'' if unkept[1] == 'statement' else ' where the scope asks for a passkey'}, and a new signed continue is needed"
+                     f"{'' if unkept[1] == 'statement' else ' there'}")
             asked = refusal("passkey_required", f"the restart of {engagement} settled calls the last knightd had taken "
                             f"(sched crash entry {crash['seq']}), so continue needs a statement naming that entry and "
                             f"epoch {self.tokens.epoch}, signed with the operator's key, and with a passkey when the "

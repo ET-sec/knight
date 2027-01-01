@@ -1074,27 +1074,46 @@ def test_every_reader_of_an_answer_is_handed_the_scope_in_force():
                     "modelpipe audit.halt_stands(engagement, entries, None, None)"], bare
 
 
-def test_no_start_can_hand_a_reader_of_an_answer_a_key_and_no_scope():
-    """With no scope the pin says whether the key file alone is enough, and a lost pin says that it is. So what may pass none is named here: the
-    readers themselves, what counts for the campaign's page, and the watch screen, which asks audit.judging_key first. A start that could pass
-    none, by its parameter's type or by the word None, joins the list and fails."""
+def test_every_call_that_may_hand_a_reader_of_an_answer_no_scope_is_named_here():
+    """With no scope the pin says whether the key file alone is enough, and a lost pin says that it is. So each call of a reader whose scope is not a
+    parameter typed as a plain mapping of its own function stands in this list: one typed with None, a local, an attribute, a value written there or none at
+    all. A new one fails until it is read and named. What the list cannot say is why each is right; the words beside them do."""
     import ast
 
-    asks = {"paused", "legal_hold", "unanswered_crash", "unanswered", "refusals", "counted_refusals", "answered", "pause_refusal", "pause_check", "standing",
-            "halt_stands", "touched", "last_moment", "_start_refusal", "ended"}
-    loose = set()
-    for path in sorted(Path(audit.__file__).parent.glob("*.py")):
-        for fn in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if not isinstance(fn, ast.FunctionDef):
-                continue
-            noted = {a.arg: ast.unparse(a.annotation) for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs) if a.annotation is not None}
-            may = {name for name, kind in noted.items() if "dict" in kind and "None" in kind}
-            for call in (n for n in ast.walk(fn) if isinstance(n, ast.Call) and getattr(n.func, "attr", getattr(n.func, "id", "")) in asks):
-                named = [k.value for k in call.keywords if k.arg == "verified_scope"]
-                if any(isinstance(g, ast.Name) and g.id in may for g in (*named, *call.args)) or any(isinstance(g, ast.Constant) for g in named):
-                    loose.add(f"{path.stem}.{fn.name}")
-    assert loose == {"audit.halt_stands", "audit._lifts", "audit._acknowledges", "audit._release_through", "campaign.answered", "campaign.unanswered",
-                     "campaign.refusals", "campaign.counted_refusals", "control._answers", "screen.view"}, loose
+    readers = {"audit": {"paused", "legal_hold", "standing", "halt_stands", "touched"}, "campaign": {"unanswered", "refusals", "counted_refusals", "answered"},
+               "control": {"unanswered_crash"}, "run": {"pause_refusal", "pause_check"}, "commit": {"check", "last_moment"}, "consult": {"ended"}, "osint": {"_start_refusal"}}
+    found = set()
+
+    def walk(node, params, where, module):
+        for child in ast.iter_child_nodes(node):
+            inner, at = params, where
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                args = [*child.args.posonlyargs, *child.args.args, *child.args.kwonlyargs]
+                inner = {**params, **{a.arg: ast.unparse(a.annotation) if a.annotation is not None else "" for a in args}}
+            if not isinstance(child, ast.Lambda) and hasattr(child, "name") and isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                at = f"{where}.{child.name}"
+            if isinstance(child, ast.Call):
+                of = getattr(getattr(child.func, "value", None), "id", "") if isinstance(child.func, ast.Attribute) else module
+                name = getattr(child.func, "attr", getattr(child.func, "id", ""))
+                scopes = [k.value for k in child.keywords if k.arg == "verified_scope"] + [a for a in child.args if isinstance(a, ast.Name) and a.id in ("verified_scope", "sc")]
+                if name in readers.get(of, ()) and not any(isinstance(s, ast.Name) and params.get(s.id) == "dict[str, Any]" for s in scopes):
+                    found.add(f"{at} {name}")
+            walk(child, inner, at, module)
+
+    for path in sorted(Path(audit.__file__).parent.rglob("*.py")):
+        walk(ast.parse(path.read_text(encoding="utf-8")), {}, path.stem, path.stem)
+    assert found == {
+        # The readers themselves, which pass on what they were given.
+        "audit.halt_stands standing", "audit._lifts touched", "audit._acknowledges touched", "audit._release_through touched", "control._answers touched",
+        # What the campaign counts for its page, and the loop, whose scope is the one it verified as it began.
+        "campaign.answered paused", "campaign.unanswered paused", "campaign.refusals counted_refusals", "campaign.counted_refusals answered",
+        "campaign.counted_refusals paused", "campaign.Supervisor.injected unanswered", "campaign.Supervisor.injected refusals", "campaign.Supervisor.owed_pause counted_refusals",
+        # A continue with no scope has no key either, and with no key nothing counts. So it is for the next two, which are given none on purpose.
+        "control.Control.proceed unanswered_crash", "datastatus._state legal_hold", "modelpipe.Pipe.__init__ halt_stands",
+        # The run loop's commit, whose local is its own copy of the scope it was given, which its type says it always is.
+        "run._execute check", "run._execute.commit_call.checked check",
+        # The watch screen, which shows and starts nothing, and which audit.judging_key keeps the key from where nobody can say.
+        "screen.view unanswered"}, found
 
 
 @needs_opa
