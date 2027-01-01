@@ -927,8 +927,8 @@ FIELDS["oidcflow_v1"] = {
 }
 
 # One record for the one request of a confirm call: its op and result word, the reply's status code for the result
-# other alone (None for every other word), and for every result but no_answer and tls_failed the SHA-256 of the reply's body, its
-# length in bytes, at most parse.CONFIRM_BODY_MAX, and whether it was read whole (each None for those two). No key
+# other alone (None for every other word), and for every result but no_answer, tls_failed and not_sent the SHA-256 of the reply's body, its
+# length in bytes, at most parse.CONFIRM_BODY_MAX, and whether it was read whole (each None for those three). No key
 # holds the value the tool sent, a header or a byte of the reply.
 FIELDS["confirm_v1"] = {
     "record": _text(max(len(op) for op in CONFIRM_OPS)),

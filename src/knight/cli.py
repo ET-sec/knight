@@ -1157,7 +1157,8 @@ DRY_NOT_ASKED = "  gate: not asked, since this scope's targets need their owner'
 DRY_OTHER_ENGAGEMENT = "the call does not name the engagement its verified scope is for; no evidence key is read for it"
 
 
-def _dry_result(call: dict[str, Any], verified: dict[str, Any], pub: Path, per_target: int = dispatch.DEFAULT_PER_TARGET) -> run.Result:
+def _dry_result(call: dict[str, Any], verified: dict[str, Any], pub: Path, per_target: int = dispatch.DEFAULT_PER_TARGET,
+                of_plan: bool = False) -> run.Result:
     """The dry run of one call, or the refusal of a call that raises, so one bad call never stops the rest. It runs at
     the run's `per_target` (knight run --calls --dry-run --per-target), which decides a race call's share of the
     scope's rate (run.burst_refusal), so the dry run refuses the burst the run would refuse.
@@ -1166,14 +1167,15 @@ def _dry_result(call: dict[str, Any], verified: dict[str, Any], pub: Path, per_t
     refuses it before any key of that engagement is read (keystore.scope_refusal); run.execute skips that check under
     dry_run. The call gets no reader, as the one-call dry run gets none: a replay call of the scope's own engagement
     opens that engagement's reader when it reads its finding, inside this guard, so a key that cannot be read refuses
-    that call alone and the rest are still shown.
+    that call alone and the rest are still shown. `of_plan` says that the call is a plan's candidate, which names no plan
+    yet (run.dry_of_plan).
 
     A raised refusal is named by its class alone, as knight ci names an unexpected exception: its text can quote a
     value from the calls file, such as a run id or a profile name, and a dry run prints nothing from the file raw."""
     if keystore.scope_refusal(call.get("engagement", ""), verified) is not None:
         return run.Result("refused", dict(call), reasons=[DRY_OTHER_ENGAGEMENT])
     try:
-        return run.execute(dict(call), verified, pub, dry_run=True, per_target=per_target)
+        return run.execute(dict(call), verified, pub, dry_run=True, per_target=per_target, **(run.dry_of_plan(call) if of_plan else {}))
     except Exception as exc:  # noqa: BLE001 - one bad call must not stop the dry run, as it does not stop the batch
         return run.Result("refused", dict(call), reasons=[f"the call does not build ({type(exc).__name__})"])
 
@@ -4833,7 +4835,7 @@ def _dry_candidates(doc: dict[str, Any], verified: dict[str, Any], pub: Path) ->
     allowed = needs = refused = unchecked = 0
     for c, call in zip(doc["candidates"], calls, strict=True):
         print(f"rank {c['rank']}: {_dry_shown(c['key'])}")
-        dry = _dry_result(call, verified, pub)
+        dry = _dry_result(call, verified, pub, of_plan=True)
         if dry.status != "dry_run":
             print("  refused before the gate:")
             for reason in dry.reasons:

@@ -31,7 +31,7 @@ MAX_REPLY bytes. An interim reply, 100 Continue or 103 Early Hints, is passed ov
 final reply after it is the one read; 101 is a final reply, which the tool does not follow. No byte of the body is
 kept: only its SHA-256 and its length in bytes, and whether it was read whole.
 
-The result is one of five closed words, tls_failed from the handshake and the others from the reply's status code alone:
+The result is one of six closed words, not_sent from the tool itself, tls_failed from the handshake and the others from the reply's status code alone:
 
     accepted   a 2xx: the system that answered let the value in
     refused    401 or 403: that system did not take it
@@ -39,15 +39,16 @@ The result is one of five closed words, tls_failed from the handshake and the ot
                have been sent, as when a far end that checks the client's certificate says no after the handshake
     tls_failed the far end answered the handshake and it did not hold, a certificate the bundle does not vouch for or
                one for another name among the reasons; the value was not sent
+    not_sent   the tool could not turn off its dumps or load its trust list, so it read no value and made no connection
     other      any other status, a redirect among them, with its code
 
 None of them says the value is real. Output is one JSON line on stdout: the tool's name, the operation, the result
-word, the status code for other alone, for every result but no_answer and tls_failed the body's SHA-256, its length and whether
+word, the status code for other alone, for every result but no_answer, tls_failed and not_sent the body's SHA-256, its length and whether
 it was read whole, and last the run's nonce, 32 random bytes in lower-case hexadecimal made before anything else, new
 each run, so the chain's hash of the line is no function of the far end's reply alone and cannot be tested against
 guesses of it. Never the value, a header or a byte the far end sent. A refused argument
-list or frame exits 2 in fixed words that quote nothing given; a fault exits 1 and names its type only; every result
-exits 0.
+list or frame exits 2 in fixed words that quote nothing given; a fault of the run itself, or no randomness for
+the nonce, exits 1 and names its type only; every result exits 0.
 
 Standard library only, so nothing is installed in the image.
 """
@@ -110,7 +111,7 @@ MAX_LABEL = 56
 # Which seal the value came from, for the signature alone: the SHA-256 of its audit chain entry, or of-plan. Nothing here reads it further.
 SEAL = re.compile(r"[0-9a-f]{64}|of-plan")
 FORMS = ("jwt", "aws_access_key_id", "github_token", "slack_token")
-RESULTS = ("accepted", "refused", "no_answer", "other", "tls_failed")
+RESULTS = ("accepted", "refused", "no_answer", "other", "tls_failed", "not_sent")
 REFUSED_STATUSES = (401, 403)
 # The run's nonce, the line's last key: NONCE_BYTES random bytes in lower-case hexadecimal (the module docstring).
 NONCE_BYTES = 32
@@ -192,7 +193,7 @@ def arguments(argv: list[str]) -> Target:
 
 def harden() -> None:
     """No core dump, and no dumpable process: the kernel writes no dump of one, piped to a collector or not. Raises when
-    either cannot be set, which ends the run as a fault before the value is read. The image is Linux; elsewhere, where
+    either cannot be set, which ends the run as not_sent before the value is read. The image is Linux; elsewhere, where
     only Knight's own tests run this file, there is no such flag and the core limit alone is set."""
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     if sys.platform != "linux":
@@ -205,7 +206,7 @@ def harden() -> None:
 def tls_context() -> ssl.SSLContext:
     """The context of an https request: BUNDLE alone as its trust list, never the machine's store or a setting, TLS 1.2
     or later, and the certificate and the name checked, as PROTOCOL_TLS_CLIENT sets them and nothing here unsets. An
-    unreadable BUNDLE raises, and the run ends in fault."""
+    unreadable BUNDLE raises, and the run ends as not_sent."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_verify_locations(cafile=BUNDLE)
@@ -413,12 +414,11 @@ def _read(sock: socket.socket, deadline: float) -> Reply:
     return Reply(status, body, whole and (status >= 200))
 
 
-def attempt(target: Target, value: bytearray) -> Reply:
+def attempt(target: Target, value: bytearray, context: ssl.SSLContext | None) -> Reply:
     """The one request, with `value` as its bearer token, on one new connection to the one address and port, and the
-    reply read within the deadline. Under https the handshake comes first, for the target's name and against BUNDLE, and
+    reply read within the deadline. Under https, with `context`, the handshake comes first, for the target's name and against BUNDLE, and
     a far end that answered it and did not pass gives tls_failed before the value is written. The request's buffer is
     zeroed once it is sent or the send fails."""
-    context = tls_context() if target.scheme == "https" else None
     before, after = request_head(target)
     request = _joined([before, value, after])
     deadline = _clock() + DEADLINE_SECONDS
@@ -476,12 +476,15 @@ def result_word(status: int | None) -> str:
     return "refused" if status in REFUSED_STATUSES else "other"
 
 
-def line(target: Target, reply: Reply, nonce: str) -> dict[str, Any]:
+def line(target: Target, reply: Reply | None, nonce: str) -> dict[str, Any]:
     """The one output object: closed words, the status code for other alone, the body's SHA-256, length and wholeness
-    for every result but no_answer and tls_failed, and the run's `nonce` last. No byte the far end sent and no part of
-    the value."""
-    word = "tls_failed" if reply.tls_failed else result_word(reply.status)
-    answered = word not in ("no_answer", "tls_failed")
+    for every result but no_answer, tls_failed and not_sent, and the run's `nonce` last. No byte the far end sent and no part of
+    the value. With no `reply`, a run that made no connection, the word is not_sent."""
+    if reply is None:
+        reply, word = Reply(None, b"", False), "not_sent"
+    else:
+        word = "tls_failed" if reply.tls_failed else result_word(reply.status)
+    answered = word not in ("no_answer", "tls_failed", "not_sent")
     return {"tool": "confirm", "op": target.op, "result": word, "http_status": reply.status if word == "other" else None,
             "body_sha256": hashlib.sha256(reply.body).hexdigest() if answered else None,
             "body_bytes": len(reply.body) if answered else None, "body_whole": reply.whole if answered else None,
@@ -505,10 +508,17 @@ def main(argv: list[str]) -> int:
     except Refused as refused:
         sys.stderr.write(f"{REFUSED}{refused}\n")
         return 2
+    # Before the value is read: no dump of it, and under https the trust list its connection is checked against. A run that
+    # cannot have either reads no value and connects to nothing, and says so as a result, since the label's one try is used up.
+    try:
+        harden()
+        context = tls_context() if target.scheme == "https" else None
+    except Exception:
+        emit(line(target, None, nonce))
+        return 0
     # The frame is read after every argument is checked and before any connection, from the raw file under standard
     # input's buffer: a buffered reader would copy the value into a buffer of its own that is never zeroed.
     try:
-        harden()
         # The buffer's own type does not name its raw file, which a buffered reader always has.
         value = read_value(cast(Any, sys.stdin.buffer).raw)
     except Refused as refused:
@@ -518,7 +528,7 @@ def main(argv: list[str]) -> int:
         sys.stderr.write(FAILED + type(exc).__name__ + "\n")
         return 1
     try:
-        emit(line(target, attempt(target, value), nonce))
+        emit(line(target, attempt(target, value, context), nonce))
     except Exception as exc:
         # A fault prints its type only, never a message a reply could have filled.
         sys.stderr.write(FAILED + type(exc).__name__ + "\n")

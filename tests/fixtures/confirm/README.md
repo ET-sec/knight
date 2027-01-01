@@ -19,5 +19,7 @@ No file holds a value, a header or a byte of a reply.
   and an empty body; no redirect was followed.
 - `tls-failed.json`: a run whose secure connection did not hold, so `tls_failed`,
   with the value not sent and every body key null.
+- `not-sent.json`: a run whose tool could not make itself ready, so `not_sent`,
+  with no connection made and every body key null.
 - `no-answer.json`: a request that got no status line, so `no_answer`, with
   every body key null.

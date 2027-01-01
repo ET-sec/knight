@@ -4026,9 +4026,9 @@ def _sealed_no_outcome(chain: _Chain) -> list[Line]:
 # joust.STATUSES), so the sanitized tier keeps them with the code; it names the system by its handles, and neither tier
 # prints the reply body's SHA-256 or length.
 CONFIRM_RECORD_KEYS = frozenset(("target", *parse.CONFIRM_KEYS))
-# What the line says the call did with the value, for the two words that do not show a far end took it: none was sent, or none
+# What the line says the call did with the value, for the three words that do not show a far end took it: none was sent, or none
 # came back to say whether it arrived. Every other word is a reply to the request that held it.
-CONFIRM_DID = {"tls_failed": "did not send", "no_answer": "tried to send"}
+CONFIRM_DID = {"tls_failed": "did not send", "not_sent": "did not send", "no_answer": "tried to send"}
 CONFIRM_SAYS = {
     "accepted": "The system that answered let the value in, which does not prove the value is the client's real secret: a decoy the defenders "
                 "planted can let a visitor in too",
@@ -4038,6 +4038,8 @@ CONFIRM_SAYS = {
     "other": "A status other than 2xx, 401 or 403 came back, which proves nothing about the value",
     "tls_failed": "The secure connection to that system did not hold, for one because no authority Knight trusts vouches for its certificate, so "
                   "the value was not sent, which proves nothing about it; the one try this label has is used up",
+    "not_sent": "The confirm tool could not make itself ready and connected to nothing, which proves nothing about the value; the one try this "
+                "label has is used up",
 }
 # The fingerprint word is computed here, at report time, from the sealed records the chain vouches for, and the harness
 # writes nothing for it (`_fingerprint`): the address the confirming call reached and the closed words recon recorded

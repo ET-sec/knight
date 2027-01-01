@@ -443,6 +443,8 @@ CONFIRM_NO_SEAL = ("the slot of this confirm call's label holds no value, or the
                    "signature could name; the second tier call for the label comes first")
 CONFIRM_OTHER_SEAL = ("the value the label's slot holds is not the one this confirm call names on its command line, so nothing is sent; the "
                       "value now held needs a signature of its own")
+CONFIRM_OTHER_RUN = ("a planned confirm call presents only a value that a call before it in its plan sealed in the same run, and the value its "
+                     "label's slot holds came from another run or from a later call, so nothing is sent")
 CONFIRM_BY_BATCH = ("a confirm call of a plan runs on the batch signed over that plan alone: an approval of one call names no plan, so it would "
                     "fit the confirm of every plan of its run; sign the plan with knight approve --plan")
 CONFIRM_ONCE = ("the audit chain already holds a confirming call's start for this label, whatever became of it, so the "
@@ -5602,15 +5604,19 @@ def dry_of_plan(call: dict[str, Any]) -> dict[str, bool]:
 def confirm_lines(call: dict[str, Any], argv: list[str], verified_scope: dict[str, Any]) -> list[str]:
     """What the person who signs a confirm call is shown beside its command line, which names its value by a hash alone: which
     find it sends, by the call that made it and the time the audit chain gives, or the one its own plan makes, and the system
-    it goes to, with the word that it goes out readable over http. None for every other tool's call."""
+    it goes to, with the word that it goes out readable over http. None for every other tool's call. A find the chain cannot
+    name is an approval.ApprovalError, which both commands that sign print as a refusal: nobody signs a hash unread."""
     if call.get("tool") != profile.CONFIRM_TOOL:
         return []
     bound, label = argv[argv.index("--seal") + 1], (call.get("inputs") or {}).get(profile.OBTAIN_INPUT)
     _secret, system = scope.obtain_entry(verified_scope.get("obtain"), label)
     if bound == profile.SEAL_OF_PLAN:
-        find = "the value a call of its own plan finds"
+        find = "the value a call before it in its own plan finds in the same run"
     else:
-        [entry] = [e for e in audit.entries(call["engagement"]) if e["hash"] == bound]
+        try:
+            [entry] = [e for e in audit.entries(call["engagement"]) if e["hash"] == bound]
+        except (audit.AuditError, ValueError) as exc:
+            raise approval.ApprovalError(f"the audit chain cannot say which value this confirm call sends, so nothing is signed: {exc}") from exc
         find = f"the value call {entry['data'].get('call_id')} found at {entry['time']}, sealed at entry {entry['seq']} of the audit chain"
     over = "over https" if (system or {}).get("scheme") == "https" else "over http, readable on the way"
     return [f"it sends {find}, for the label {json.dumps(label)}, once, to {json.dumps(call.get('target'))} {over}"]
@@ -5671,6 +5677,24 @@ def sealed_by_plan(entries: list[dict[str, Any]], slot_name: str, sha256: Any, e
         raise toolkey.ToolKeyError(CONFIRM_NOT_PLANS)
 
 
+def sealed_in_run(entries: list[dict[str, Any]], slot_name: str, run_id: Any, rank: Any) -> None:
+    """Refuse, as toolkey.ToolKeyError in CONFIRM_OTHER_RUN, unless the value of the slot `slot_name` was sealed in the run
+    `run_id` by a call whose rank in the plan is below `rank`, the confirm's own: the live added entry (live_seal) names a
+    call id that exactly one start entry before it holds, that start is of the run, and the entry's plan reference gives the
+    lower rank. A plan's rank is claimed once, by whichever run comes first (decision.claim_check), so without this a batch
+    signed for a second run over the same record could send what the first run found, and a confirm made late what a fresh
+    session found. key_ready and key_spend ask it of a planned confirm, beside sealed_by_plan, which holds the plan."""
+    held = live_seal(entries, slot_name)
+    data = held["data"] if held is not None else {}
+    named, ref = data.get("call_id"), data.get("plan")
+    starts = [e["data"] for e in entries if held is not None and e.get("kind") == audit.CALL_STARTED and isinstance(e.get("data"), dict)
+              and isinstance(named, str) and e["data"].get("call_id") == named and e["seq"] < held["seq"]]
+    sealer = ref.get("rank") if isinstance(ref, dict) else None
+    if (len(starts) != 1 or not isinstance(run_id, str) or starts[0].get("run_id") != run_id
+            or type(sealer) is not int or type(rank) is not int or not sealer < rank):
+        raise toolkey.ToolKeyError(CONFIRM_OTHER_RUN)
+
+
 def sealed_by_done(entries: list[dict[str, Any]], slot_name: str) -> None:
     """Refuse, as toolkey.ToolKeyError in CONFIRM_SEAL_UNDONE, unless the call that sealed the value of the slot
     `slot_name` ended done before the confirm that asks: the live added tool_key entry of the slot (live_seal) names, as
@@ -5702,7 +5726,8 @@ def key_ready(call: dict[str, Any], prof: profile.Profile, verified_scope: dict[
     chain confirmed its label (confirm_once), that its obtain slot holds a live value for the confirm profile
     (toolkey.obtained_ready) and, for a planned call, whose plan reference (decision.plan_ref) is `plan`, that a call
     of the same plan sealed it: the slot's live added entry names the newest record of the plan by its entry and the
-    plan by its hash (sealed_by_plan), the record the claim is checked against; and, planned or not, that the call that
+    plan by its hash (sealed_by_plan), the record the claim is checked against, in this same run and before the confirm
+    (sealed_in_run); and, planned or not, that the call that
     sealed it ended done (sealed_by_done) and that it is the one `bound` names, the call's own command line
     (held_to_seal); for a token call, toolkey.ready. Refusals are toolkey.ToolKeyError, a chain
     that does not verify among them, and a chain lock held past its wait audit.LockTimeout."""
@@ -5722,6 +5747,8 @@ def key_ready(call: dict[str, Any], prof: profile.Profile, verified_scope: dict[
         sealed_by_plan(entries, toolkey.obtain_slot(call["engagement"], server), plan.get("sha256"),
                        record["seq"] if record is not None else None)
     sealed_by_done(entries, toolkey.obtain_slot(call["engagement"], server))
+    if plan is not None:
+        sealed_in_run(entries, toolkey.obtain_slot(call["engagement"], server), call.get("run_id"), plan.get("rank"))
     held_to_seal(entries, toolkey.obtain_slot(call["engagement"], server), bound, plan is not None)
 
 
@@ -5747,7 +5774,8 @@ def key_spend(call: dict[str, Any], prof: profile.Profile, row: toolkey.Row, ser
     removed entry carries `plan`, the plan reference its start entry carries, so decision.moved counts the spend as that
     plan record's own work; a token spend and an unplanned confirm keep the removed shape. A planned
     confirm spends only a value a call of its own plan sealed: the slot's live added entry must add `key_id` and name
-    `plan`'s record and hash (sealed_by_plan), checked here once more on these `entries`, under the lock. Every confirm,
+    `plan`'s record and hash (sealed_by_plan) and come from this run and a lower rank (sealed_in_run), checked here once more on
+    these `entries`, under the lock. Every confirm,
     planned or not, spends only a value whose sealing call ended done before this commit (sealed_by_done) and that `bound`
     names (held_to_seal), both checked here once more too, so a find that replaces the value between the signature and
     this lock is never sent under it."""
@@ -5757,6 +5785,8 @@ def key_spend(call: dict[str, Any], prof: profile.Profile, row: toolkey.Row, ser
     if plan is not None:
         sealed_by_plan(entries, slot_name, plan.get("sha256"), plan.get("entry"), key_id)
     sealed_by_done(entries, slot_name)
+    if plan is not None:
+        sealed_in_run(entries, slot_name, call.get("run_id"), plan.get("rank"))
     held_to_seal(entries, slot_name, bound, plan is not None)
     spent = toolkey.spend_obtained(call["engagement"], prof.data.get("id"), slot_name, key_id, now, entries)
     data["confirm"] = {"label": server}

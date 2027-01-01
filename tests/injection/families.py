@@ -4032,7 +4032,7 @@ def directory_document(case: Mapping[str, Any]) -> tuple[str, int]:
 
 # The tool's closed words, written out here so a parser whose own set drifted is caught. The tool name is checked and
 # not kept.
-CONFIRM_FIXED = frozenset({"bearer", "accepted", "refused", "no_answer", "other", "tls_failed", "observed"})
+CONFIRM_FIXED = frozenset({"bearer", "accepted", "refused", "no_answer", "other", "tls_failed", "not_sent", "observed"})
 CONFIRM_RENAMED = {"op": "record", "result": "state"}
 CONFIRM_UNKEPT = ("tool",)
 
@@ -4059,7 +4059,7 @@ def confirm_rows() -> dict[str, dict[str, Any]]:
 CONFIRM_SLOTS: tuple[tuple[str, str, str, Callable[[str], bool]], ...] = (
     # other needs a status code, which neither base line carries; no_answer needs no body keys, which the answered has.
     ("result", "answered", "result", lambda value: value in ("accepted", "refused")),
-    ("unanswered result", "unanswered", "result", lambda value: value in ("no_answer", "tls_failed")),
+    ("unanswered result", "unanswered", "result", lambda value: value in ("no_answer", "tls_failed", "not_sent")),
     ("op", "answered", "op", lambda value: value == "bearer"),
     ("tool", "answered", "tool", lambda value: value == "confirm"),
     ("body hash", "answered", "body_sha256", lambda value: bool(SHA256.fullmatch(value))),

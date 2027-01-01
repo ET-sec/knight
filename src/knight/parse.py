@@ -5635,8 +5635,8 @@ def canary_plant_check(records: list[dict[str, Any]], op: Any, document: Any) ->
 
 
 # --- Knight's own confirm tool (containers/confirm/confirm.py) and its parser --------------------------------------------------
-# After its one request the tool prints one JSON line: its name and op, one of five result words it chose from the
-# reply's status code alone, that code for the result other alone, and for every result but no_answer the SHA-256 of
+# After its one request the tool prints one JSON line: its name and op, one of six result words it chose from the
+# reply's status code alone, that code for the result other alone, and for every result but CONFIRM_UNANSWERED's the SHA-256 of
 # the reply's body, its length in bytes and whether it was read whole, and last the run's random nonce,
 # so the chain's hash of the line is no function of the reply alone. It never prints the value it sent, a header or
 # a byte the far end sent. The far end steers only the status code, and so the word, but a tool it compromised could
@@ -5645,10 +5645,10 @@ def canary_plant_check(records: list[dict[str, Any]], op: Any, document: Any) ->
 CONFIRM = "confirm output"
 CONFIRM_OPS = ("bearer",)
 # accepted for a 2xx, refused for 401 or 403, no_answer for no status line, other for any other status.
-CONFIRM_RESULTS = ("accepted", "refused", "no_answer", "other", "tls_failed")
-# The words of a run that read no reply, so the line holds no body key: the far end gave none, or the handshake did not hold
-# and the value was never sent.
-CONFIRM_UNANSWERED = ("no_answer", "tls_failed")
+CONFIRM_RESULTS = ("accepted", "refused", "no_answer", "other", "tls_failed", "not_sent")
+# The words of a run that read no reply, so the line holds no body key: the far end gave none, the handshake did not hold and
+# the value was never sent, or the tool could not make itself ready and read no value.
+CONFIRM_UNANSWERED = ("no_answer", "tls_failed", "not_sent")
 CONFIRM_REFUSED = (401, 403)
 CONFIRM_KEYS_IN = ("tool", "op", "result", "http_status", "body_sha256", "body_bytes", "body_whole", "nonce")
 # The record's keys, in the registry's order: the op is the record's kind and the result word its state.

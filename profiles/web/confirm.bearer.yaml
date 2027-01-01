@@ -2,7 +2,7 @@
 # attempt with a value a second tier call sealed into its slot, one GET of
 # the path the signed scope's obtain.systems entry names for the value's
 # label, at that system's address and port, with the value as a bearer token
-# in the Authorization header, and reports one of five closed words. Field
+# in the Authorization header, and reports one of six closed words. Field
 # reference: docs/tools/web.md.
 #
 # Built by Knight from containers/confirm/ (confirm.py, standard library only, base
@@ -36,7 +36,8 @@
 #   run an approval is signed from and again at the run, so once another find
 #   replaces the value the approval no longer fits. A call of a plan is signed
 #   before its value is found, so --seal says of-plan there, and the run loop
-#   hands it only a value a call of that same plan sealed. No input reaches it.
+#   hands it only a value a call before it in that same plan sealed in the
+#   same run. No input reaches it.
 #
 # The value never reaches an argument, an environment variable or a file.
 # The tool reads it as one frame on its standard input, copies it once into

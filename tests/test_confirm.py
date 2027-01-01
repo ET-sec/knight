@@ -1,5 +1,5 @@
 """Knight's own confirm tool, containers/confirm/confirm.py: one GET with a value read from standard input as a bearer token,
-five result words, and nothing of the reply kept but its body's SHA-256 and length; its parser, parse.confirm_v1; and
+six result words, and nothing of the reply kept but its body's SHA-256 and length; its parser, parse.confirm_v1; and
 its profile, profiles/web/confirm.bearer.yaml, with its catalog entry.
 
 The tool runs here in process, with this interpreter, against a loopback stand-in server on 127.0.0.1 that keeps the
@@ -267,7 +267,7 @@ def free_port() -> int:
     return port
 
 
-# --- the tool: one request, five words ---------------------------------------------------------------------------
+# --- the tool: one request, six words ---------------------------------------------------------------------------
 
 
 def test_a_302_gives_other_with_its_code_and_no_redirect_is_followed(mod, standin, connects, held, capsys, monkeypatch):
@@ -746,13 +746,21 @@ def test_the_host_header_names_the_port_only_when_it_is_not_the_schemes_own(mod)
 
 # A dump of a crashed process is piped to a collector whatever the core limit says, so the process turns its dumpable
 # flag off before it reads the value, as the sign-in tool does. Failed before: the tool had no harden.
-def test_a_run_that_cannot_turn_off_its_dumps_is_a_fault_with_nothing_read_or_sent(mod, connects, capsys, monkeypatch):
+# The label's one try is used up by then, so it ends with a word that says nothing was sent. Failed before: both ended as a
+# fault, exit 1, and the report said that the value may have reached the system.
+@pytest.mark.parametrize("fault", ["the dumps stay on", "no trust list"])
+def test_a_run_that_cannot_make_itself_ready_reads_no_value_and_is_not_sent(mod, connects, capsys, monkeypatch, tmp_path, fault):
     def fail() -> None:
         raise OSError("prctl failed")
 
-    monkeypatch.setattr(mod, "harden", fail)
-    code, out, err, stdin = run(mod, capsys, monkeypatch, args(8080))
-    assert (code, out, err) == (1, "", f"{mod.FAILED}OSError\n") and stdin.buffer.tell() == 0 and connects == []
+    if fault == "the dumps stay on":
+        monkeypatch.setattr(mod, "harden", fail)
+    else:
+        monkeypatch.setattr(mod, "BUNDLE", str(tmp_path / "none.pem"))
+    code, out, err, stdin = run(mod, capsys, monkeypatch, args(8080, scheme="https"))
+    assert (code, err) == (0, "") and stdin.buffer.tell() == 0 and connects == []
+    assert one_line(out) == {"tool": "confirm", "op": "bearer", "result": "not_sent", "http_status": None, "body_sha256": None, "body_bytes": None,
+                             "body_whole": None}
 
 
 def test_harden_is_the_sign_in_tools(monkeypatch):
@@ -820,8 +828,9 @@ def line(row: Any) -> bytes:
     (UNANSWERED, {"record": "bearer", "state": "no_answer", "http_status": None, "body_sha256": None, "body_bytes": None,
                   "body_whole": None, "nonce": "5e" * 32, "basis": {"record": "observed"}}),
     ({**UNANSWERED, "result": "tls_failed"}, None),
+    ({**UNANSWERED, "result": "not_sent"}, None),
 ])
-def test_the_parser_keeps_the_five_words_with_the_code_for_other_alone(row, record):
+def test_the_parser_keeps_the_six_words_with_the_code_for_other_alone(row, record):
     records = parse.confirm_v1(line(row))
     parsers.check_records("confirm_v1", records)
     assert len(records) == 1 and records[0]["state"] == row["result"] and records[0]["http_status"] == row["http_status"]
@@ -834,6 +843,7 @@ def test_the_parser_keeps_the_five_words_with_the_code_for_other_alone(row, reco
 @pytest.mark.parametrize("row", [
     {**ANSWERED, "result": "Accepted"},
     {**ANSWERED, "result": "tls_failed"},
+    {**ANSWERED, "result": "not_sent"},
     {**UNANSWERED, "result": "tls_failed", "http_status": 200},
     {**ANSWERED, "result": "accepted by the server"},
     {**ANSWERED, "result": "other"},

@@ -26396,17 +26396,18 @@ def _confirm_copy(tmp_path, monkeypatch):
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
 
 
-def _seal_done(signed, value, label="billing-api-key", plan=None, close=None):
+def _seal_done(signed, value, label="billing-api-key", plan=None, close=None, run_id=None):
     """`value` sealed into `label`'s slot by a second tier call whose start comes before the seal and whose call entry,
     after it, ended done, as the run loop writes them, under a call id no other entry names: the key id. A seal names
     its call, and a confirm spends only a seal whose call ended done. `close(call_id, start)`
     writes that call entry in place of a bare one, as a call with a run record for a test that builds the graph; its
     call id then has the shape knight run makes (graph.CALL_ID), which the graph holds a record's call to since the U2b
     fold, where the graph reads PyRIT records."""
+    # A call of a plan is of the run its confirm is of, c1 (CONFIRM_CALL), unless `run_id` names another.
     call_id = f"call-s{len(audit.entries('lab-001'))}"
     if close is not None:
         call_id = hashlib.sha256(call_id.encode()).hexdigest()[:32]
-    fields = {"call_id": call_id, "run_id": call_id, "lane": "ai", "tool": "pyrit", "profile": "red_teaming"}
+    fields = {"call_id": call_id, "run_id": run_id or ("c1" if plan is not None else call_id), "lane": "ai", "tool": "pyrit", "profile": "red_teaming"}
     begun = audit.append("lab-001", audit.CALL_STARTED, dict(fields))
     key_id = toolkey.add_obtained("lab-001", label, bytearray(value.encode()), signed, plan=plan, call_id=call_id)
     if close is None:
@@ -26821,7 +26822,7 @@ def test_a_planned_confirms_spend_names_the_plan_reference_and_a_token_spend_kee
     # ahead and names it (before, this spent confirm_world's unplanned seal under PLAN_REF).
     world = confirm_world
     prof, _, _ = profile.read("web", "confirm", None, "bearer")
-    own = _seal_done(world.signed, OBTAIN_JWT_2, plan=dict(PLAN_REF))
+    own = _seal_done(world.signed, OBTAIN_JWT_2, plan={**PLAN_REF, "rank": 1})
     entries = audit.entries("lab-001")
     now = toolkey.key_added_at(entries, OBTAIN_SLOT, own) + timedelta(seconds=1)
     data: dict = {}
@@ -27045,7 +27046,7 @@ def test_the_signer_of_a_confirm_is_shown_which_find_goes_where_and_when_it_goes
         assert run.confirm_lines(world.call(), dry.argv, signed) == [f'it sends {find}, for the label "billing-api-key", once, to "juice-shop.lab.test" {over}']
     dry = run.execute(world.call(), world.signed, world.public, dry_run=True, of_plan=True)
     [line] = run.confirm_lines(world.call(), dry.argv, world.signed)
-    assert line.startswith("it sends the value a call of its own plan finds, for the label ")
+    assert line.startswith("it sends the value a call before it in its own plan finds in the same run, for the label ")
     assert run.confirm_lines(SCAN, ["nmap"], world.signed) == []
 
 
@@ -27465,6 +27466,67 @@ def test_a_confirm_call_in_the_lab_is_handed_the_labs_bundle_when_its_signed_sys
 
 def _sealed(key_id="k1", **data):
     return {"seq": 5, "kind": toolkey.TOOL_KEY_ENTRY, "data": {"source": OBTAIN_SLOT, "op": "added", "key_id": key_id, **data}}
+
+
+@pytest.mark.parametrize("fault", ["another run", "a later session", "its own rank"])
+def test_a_planned_confirm_is_refused_what_another_run_or_a_later_call_of_its_plan_found(confirm_world, fault):
+    # A plan's rank is claimed once by whichever run comes first, so a run that found the value and ended before its confirm
+    # leaves that rank free, and a batch signed for a second run over the same record claimed it. Failed before: the seal
+    # named the plan and the record alone, both checks passed, and the first run's find went out.
+    world = confirm_world
+    _key, _value, ref = _plan_after("no-plan", world)
+    key_id = _seal_done(world.signed, OBTAIN_JWT_2, plan={**ref, "rank": {"another run": 1, "a later session": 4, "its own rank": 2}[fault]},
+                        run_id="c0" if fault == "another run" else None)
+    prof, _, _ = profile.read("web", "confirm", None, "bearer")
+    entries = audit.entries("lab-001")
+    now = toolkey.key_added_at(entries, OBTAIN_SLOT, key_id) + timedelta(seconds=1)
+    data: dict = {}
+    with pytest.raises(toolkey.ToolKeyError) as early:
+        run.key_ready(world.call(), prof, world.signed, toolkey.CONFIRM, "billing-api-key", now, plan={"sha256": P_SHA, "rank": 2}, bound=_bound(ref))
+    with pytest.raises(toolkey.ToolKeyError) as late:
+        run.key_spend(world.call(), prof, toolkey.CONFIRM, "billing-api-key", OBTAIN_SLOT, key_id, now, entries, data, plan=dict(ref), bound=_bound(ref))
+    assert str(early.value) == str(late.value) == run.CONFIRM_OTHER_RUN and data == {}
+    assert [e for e in _key_entries() if e["op"] == "removed"] == [] and records.open_tool_key("lab-001", OBTAIN_SLOT)[0] == key_id
+
+
+def test_sealed_in_run_refuses_each_fault_alone():
+    def chain(started=None, **seal):
+        begun = {"seq": 3, "kind": audit.CALL_STARTED, "data": {"call_id": "S", "run_id": "r1", **(started or {})}}
+        return [begun, _sealed(**{"call_id": "S", "plan": {"rank": 2}, **seal})]
+
+    good = chain()
+    run.sealed_in_run(good, OBTAIN_SLOT, "r1", 3)
+    faults = [(good, "r2", 3), (good, None, 3), (good, "r1", 2), (good, "r1", 1), (good, "r1", None), (good, "r1", True), ([], "r1", 3), (good[1:], "r1", 3),
+              ([dict(good[0], seq=6), good[1]], "r1", 3), ([good[0], dict(good[0], seq=4), good[1]], "r1", 3), (chain({"run_id": None}), None, 3),
+              (chain(call_id=None), "r1", 3), (chain({"call_id": 7}, call_id=7), "r1", 3), (chain(plan=None), "r1", 3), (chain(plan={"rank": "2"}), "r1", 3),
+              (chain(plan={"rank": True}), "r1", 3)]
+    for entries, run_id, rank in faults:
+        with pytest.raises(toolkey.ToolKeyError) as refused:
+            run.sealed_in_run(entries, OBTAIN_SLOT, run_id, rank)
+        assert str(refused.value) == run.CONFIRM_OTHER_RUN, (entries, run_id, rank)
+
+
+def test_a_plans_dry_run_shows_its_confirm_as_the_planned_call_it_is(verified, home, monkeypatch, capsys):
+    # Failed before: knight plan --dry-run tried the candidate as a call of no plan, so it was shown as refused, or with the
+    # hash of a find the planned call never names.
+    asked = []
+    monkeypatch.setattr(run, "execute", lambda call, *a, **how: asked.append((call["tool"], how)) or run.Result("refused", call, reasons=["a stand-in"]))
+    rows = [{"rank": n, "key": f"{c['lane']}/{c['tool']}", **{k: c[k] for k in ("lane", "tool", "profile", "target", "inputs") if k in c}}
+            for n, c in enumerate((SCAN, CONFIRM_CALL), 1)]
+    assert cli._dry_candidates({"engagement": "lab-001", "candidates": rows}, verified[0], verified[2])[2] == 2
+    assert [(tool, how.get("of_plan")) for tool, how in asked] == [("nmap", None), ("confirm", True)]
+
+
+def test_a_find_the_chain_cannot_name_is_refused_to_the_signer_and_never_a_traceback(confirm_world, monkeypatch):
+    world = confirm_world
+    dry = run.execute(world.call(), world.signed, world.public, dry_run=True)
+    words = "^the audit chain cannot say which value this confirm call sends, so nothing is signed: "
+    with pytest.raises(approval.ApprovalError, match=words):
+        run.confirm_lines(world.call(), [*dry.argv[:-1], "f" * 64], world.signed)
+    for fault in (audit.AuditError("line 2 does not chain"), audit.LockTimeout("the stand-in lock stayed held")):
+        monkeypatch.setattr(audit, "entries", lambda engagement, fault=fault: (_ for _ in ()).throw(fault))
+        with pytest.raises(approval.ApprovalError, match=words):
+            run.confirm_lines(world.call(), dry.argv, world.signed)
 
 
 def test_sealed_by_plan_refuses_each_fault_alone():
