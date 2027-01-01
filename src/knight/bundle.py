@@ -338,7 +338,7 @@ def _halt_shown(engagement: str, entries: list[dict[str, Any]], pub: Path, verif
         halt_file = audit.halt_there(engagement)
     except OSError as exc:
         raise BundleError(f"the halt file of {engagement} cannot be looked at, so no bundle is made: {exc}") from exc
-    if halt_file and audit.standing(entries, pub, verified) is None:
+    if halt_file and audit.standing(entries, pub, verified_scope=verified) is None:
         raise BundleError(f"the halt file of engagement {engagement} stands, but its audit chain records no halt that a resume has not lifted, "
                           f"so a bundle would not show the halt; run knight halt {engagement} again to record it, then export again")
 
