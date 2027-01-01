@@ -31,6 +31,8 @@ the repository's own .github, called here as they are, so they have one source:
   pip install is hashed, and Dependabot watches every build folder (scripts/pins.py);
 - check_workflow_guard: .github/workflows/workflow-guard.yml is check_repo's GUARD_WORKFLOW byte for byte, and no
   other workflow runs on pull_request_target, workflow_run, issue_comment, check_run, check_suite or status;
+- scanner_errors, here alone: the secrets job fetches the secret scanner at no lower release than this checkout's, and under
+  the same SHA-256 where the release is the same;
 - floor_errors, here alone: the floor in scripts/ci-floor.toml is at most 2 percent below this checkout's, so a pull
   request cannot lower the floor of tests far along with the tests (a raise always passes).
 
@@ -87,6 +89,7 @@ def audit_tree(tree: facts.Tree) -> list[str]:
         if isinstance(ci, dict):
             errors += facts.other_workflow_errors(ci, tree)
     errors += [e for e in floor_errors(tree) if e not in errors]  # gate_errors reports a floor it cannot read too
+    errors += scanner_errors(tree)
     return errors
 
 
@@ -108,6 +111,39 @@ def floor_errors(tree, main=None) -> list[str]:
         return [f"{facts.FLOOR_FILE}: collected = {floor} is more than {FLOOR_DROP_PERCENT} percent below {base}, the"
                 f" floor in this checkout's {facts.FLOOR_FILE}; a larger cut lands in steps of at most"
                 f" {FLOOR_DROP_PERCENT} percent (docs/maintenance.md)"]
+    return []
+
+
+# The step of the secrets job that fetches the scanner (check_repo.HELD_JOBS holds its shape, which leaves out the release's number and its sum).
+SCANNER_STEP = "Install gitleaks (version and checksum pinned)"
+
+
+def _scanner(tree) -> tuple[tuple[int, ...], str] | None:
+    """The release of the secret scanner `tree`'s ci.yml fetches, as its number and its SHA-256, or None when the step does not say both."""
+    try:
+        ci = facts.load_yaml(tree.read(check_repo.CI), check_repo.CI)
+        (env,) = [step["env"] for step in ci["jobs"]["secrets"]["steps"] if isinstance(step, dict) and step.get("name") == SCANNER_STEP]
+        number, digest = str(env["VERSION"]), str(env["SHA256"])
+    except (facts.FactError, OSError, KeyError, TypeError, ValueError):
+        return None
+    if not check_repo.SHAPE_VERSION.fullmatch(number) or not check_repo.SHAPE_SHA256.fullmatch(digest):
+        return None
+    return tuple(int(part) for part in number.split(".")), digest
+
+
+def scanner_errors(tree, main=None) -> list[str]:
+    """The secrets job of `tree` fetches the secret scanner at no lower release than `main`, by default this checkout, and under main's sum
+    where the release is main's. An older release knows fewer kinds of secret, and the job would stay green."""
+    base, have = _scanner(main or facts.Tree(check_repo.ROOT)), _scanner(tree)
+    if base is None:
+        return [f"{check_repo.CI}: this checkout's own step {SCANNER_STEP!r} names no release number and SHA-256, so no other can be held to it"]
+    if have is None:
+        return []  # no such step, or one of another shape: check_held_jobs reports it
+    shown, held = (".".join(str(part) for part in number) for number in (have[0], base[0]))
+    if have[0] < base[0]:
+        return [f"{check_repo.CI}: the secrets job fetches gitleaks {shown}, and main's fetches {held}; an older release knows fewer kinds of secret"]
+    if have[0] == base[0] and have[1] != base[1]:
+        return [f"{check_repo.CI}: the secrets job holds gitleaks {shown} to another SHA-256 than main does for the same release"]
     return []
 
 

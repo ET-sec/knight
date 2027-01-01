@@ -373,6 +373,41 @@ def test_the_test_modules_come_from_the_repo_root_given(pr, root):
     assert pr() == []  # without --repo-root the modules are this repository's
 
 
+@pytest.mark.parametrize(("env", "says"), [
+    ({}, None), ({"VERSION": "8.99.0", "SHA256": "a" * 64}, None),
+    ({"VERSION": "8.9.1", "SHA256": "a" * 64}, "fetches gitleaks 8.9.1, and main's fetches "), ({"SHA256": "a" * 64}, "to another SHA-256 than main does"),
+], ids=["as-main", "higher", "lower", "another-sum"])
+def test_the_secret_scanner_is_no_older_than_mains(tmp_path, env, says):
+    """The held shape of its step leaves the number and the sum out, so that a bump passes, and one back passed as well. 8.9.1 reads higher than 8.30.1 as text."""
+    mod = _module()
+    path = tmp_path / ".github/workflows/ci.yml"
+    path.parent.mkdir(parents=True)
+    doc = yaml.safe_load((REPO / CI).read_text(encoding="utf-8"))
+    doc["jobs"] = {"secrets": doc["jobs"]["secrets"]}
+    (step,) = [s for s in doc["jobs"]["secrets"]["steps"] if s.get("name") == mod.SCANNER_STEP]
+    step["env"].update(env)
+    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    found = mod.scanner_errors(mod.facts.Tree(REPO, tmp_path / ".github"))
+    assert found == [] if says is None else len(found) == 1 and says in found[0], found
+
+
+def test_the_audit_main_runs_reports_an_older_secret_scanner(pr):
+    def older(doc):
+        for step in doc["jobs"]["secrets"]["steps"]:
+            if "VERSION" in (step.get("env") or {}):
+                step["env"]["VERSION"] = "8.18.0"
+
+    assert any("the secrets job fetches gitleaks 8.18.0, and main's fetches " in error for error in pr(older))
+
+    def unnamed(doc):
+        for step in doc["jobs"]["secrets"]["steps"]:
+            if "VERSION" in (step.get("env") or {}):
+                step["env"]["VERSION"] = "latest"
+
+    # A step that names no number is of another shape, and is reported for that.
+    assert any("the secrets job differs from the steps held for it" in error for error in pr(unnamed))
+
+
 def test_the_floor_comes_from_the_repo_root_given(pr, root):
     floor = int((root / "scripts/ci-floor.toml").read_text().split("=")[1])
     (root / "scripts/ci-floor.toml").write_text(f"collected = {floor + 1}\n")
