@@ -5733,6 +5733,24 @@ def test_knight_osint_run_prints_a_lookup_that_was_not_refused_with_no_down_line
     assert (code == 0) is (ends == "done")
 
 
+def test_knight_osint_run_asks_nothing_under_a_scope_signed_as_halted_while_it_waited(signed, box, monkeypatch, capsys):
+    # A lone lookup waits for its source's rate limit under the scope it read at its start, and never looked at the file again.
+    path, public = signed
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    execute = osint.execute
+
+    def resolver(host):
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        doc["scope"]["halted"] = True
+        path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+        scope.sign(path, path.parent / "op.key")
+        return PUBLIC
+
+    monkeypatch.setattr(osint, "execute", lambda c, s, **kw: execute(c, s, resolver=resolver, sleep=box.sleeps.append, **kw))
+    code = cli.main(["osint", "run", "--scope", str(path), "--pub", str(public), "--run-id", "r1", "--source", "crtsh", "--kind", "domain", "--subject", "example.com"])
+    assert code == 2 and capsys.readouterr().out.startswith("refused\n") and box.cmds == [] and entries("call_started") == []
+
+
 @pytest.mark.parametrize("ask", ["first", "second"])
 def test_a_lookup_that_is_no_decoy_on_a_down_gate_is_not_counted_against_its_target(signed, box, monkeypatch, ask):
     # D3's osint.py mutation pass at a0a401d3, survivor osint.py:1310 (the return in refuse_gate's failure_class

@@ -1,5 +1,7 @@
 import errno
 import hashlib
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NoReturn
@@ -63,6 +65,33 @@ def test_a_credential_that_only_ran_out_is_renewed_once_before_a_call_starts(hom
     c.may_start()
     c.may_start()
     assert kinds() == ["credential_issue", "credential_renew"]
+
+
+def test_workers_that_find_the_credential_out_together_renew_it_once(home, monkeypatch):
+    # Each renewed it in turn, and every renewal reads the scope, the chain and the owner's proof again.
+    c = cred()
+    later = credential._now() + timedelta(minutes=16)
+    monkeypatch.setattr(credential, "_now", lambda: later)
+    real, asked, wrong = c.renew, [], []
+
+    def slow():
+        asked.append(threading.get_ident())
+        time.sleep(0.5)
+        return real()
+
+    def worker():
+        try:
+            c.may_start()
+        except Exception as exc:  # noqa: BLE001 - a worker that raises fails the test below
+            wrong.append(exc)
+
+    monkeypatch.setattr(c, "renew", slow)
+    workers = [threading.Thread(target=worker) for _ in range(4)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join(30)
+    assert wrong == [] and len(asked) == 1 and kinds() == ["credential_issue", "credential_renew"]
 
 
 def test_a_credential_whose_renewal_gives_nothing_starts_no_call(home, monkeypatch):

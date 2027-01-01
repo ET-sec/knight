@@ -1686,7 +1686,8 @@ def test_one_call_alone_does_not_scan_a_machine_taken_out_while_its_image_was_bu
 @pytest.mark.parametrize("meanwhile, says", [
     (lambda path: path.write_text(path.read_text().replace("juice-shop.lab.test", "other.lab.test")), "signature"),
     (lambda path: path.unlink(), "scope.yaml"),
-], ids=["edited-and-not-signed", "gone"])
+    (lambda path: path.write_bytes(b"\xff\xfe scope"), "utf-8"),
+], ids=["edited-and-not-signed", "gone", "no-text"])
 def test_one_call_alone_whose_scope_no_longer_verifies_does_not_start(home, docker, keys, tmp_path, monkeypatch, meanwhile, says):
     code, entry, started = _alone(tmp_path, keys, monkeypatch, meanwhile)
     assert (code, entry["status"], started) == (2, "refused", [])

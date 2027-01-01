@@ -167,6 +167,8 @@ class RunCredential:
         self._recheck = recheck
         # One reader of the scope file at a time: the renewal and each call read it through the same checks (_read).
         self._reading = threading.Lock()
+        # Held by the one worker that renews a credential a sleep let run out (may_start).
+        self._late = threading.Lock()
         self.scope = scope
         # Held through a renewal, its wait for the chain's lock included.
         self._lock = threading.Lock()
@@ -295,8 +297,12 @@ class RunCredential:
         try:
             self.check()
         except CredentialExpired:
-            self.renew()
-            self.check()
+            # One worker renews and the others find it renewed.
+            with self._late:
+                with contextlib.suppress(CredentialExpired):
+                    return self.check()
+                self.renew()
+                self.check()
 
     def stopped(self) -> str | None:
         """Why no call may start now, or None; for checks that must not raise."""

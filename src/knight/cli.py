@@ -1523,7 +1523,7 @@ def _moved_alone(args: argparse.Namespace, expected: str | None, judged: dict[st
     verified again and must say the same: one that no longer verifies, or cannot be read, starts nothing either."""
     try:
         now = _verify_expected(Path(args.scope), Path(args.pub), expected)
-    except (scope.ScopeError, audit.AuditError, OSError) as exc:
+    except Exception as exc:  # noqa: BLE001 - a scope that cannot be read or does not verify starts nothing, whatever it raised, and the refusal is recorded
         return f"the scope was read again before the call started, and it does not hold: {exc}", True
     return None if scope.canonical_bytes(now) == scope.canonical_bytes(judged) else (credential.SCOPE_MOVED, False)
 
@@ -5090,7 +5090,7 @@ def _plan(args: argparse.Namespace) -> int:
 def _osint_run(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     call = {"engagement": str(verified.get("engagement")), "run_id": args.run_id, "lane": osint.LANE, "tool": args.source, "subject_kind": args.kind, "subject": args.subject, **({} if args.service is None else {"service": args.service})}
-    result = osint.execute(call, verified, public_key=Path(args.pub))
+    result = osint.execute(call, verified, public_key=Path(args.pub), scope_moved=lambda: _moved_alone(args, None, verified))
     print(result.status)
     for reason in result.reasons:
         print(f"  - {t(reason)}")
