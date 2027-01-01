@@ -286,6 +286,8 @@ class Group:
     # Whether the group replays as one call of every send (findings.WEB_ONE_CALL_VERIFY): an exploit class replay of a
     # finding its source found off the lab (_one_call).
     one_call: bool = False
+    # Whether its calls are the wider ones, since three of the first kind did not name its findings (findings.Verifying `wider`).
+    wide: bool = False
 
     @property
     def url(self) -> str:
@@ -362,6 +364,8 @@ class Group:
         out: list[dict[str, Any]] = []
         for n in range(1, part.calls + 1):
             inputs = part.inputs(self.key, self.findings[0], n)
+            if part.together is not None:
+                inputs = inputs | part.together(self.findings, self.wide)
             # A web group whose row reads the reply's body asks for one control send on its first call (controls 1).
             if self.control is not None and n == 1:
                 inputs = inputs | {"controls": web.CONTROLS}
@@ -637,7 +641,8 @@ def plan(engagement: str, only: list[str] | None = None, *,
             if fid not in ids:
                 raise VerifierError(f"finding {fid} is not a candidate the audit chain vouches for in engagement {engagement}")
         candidates = [f for f in candidates if f["id"] in set(only)]
-    groups: dict[tuple[str, Key, tuple[str, str], str | None, int | None, str | None], list[dict[str, Any]]] = {}
+    groups: dict[tuple[str, Key, tuple[str, str], str | None, int | None, str | None, bool], list[dict[str, Any]]] = {}
+    by_seq = _by_seq(engagement)
     skipped: list[tuple[dict[str, Any], str]] = []
     for f in candidates:
         if _by_callback(f) or _by_judged(f):
@@ -668,12 +673,13 @@ def plan(engagement: str, only: list[str] | None = None, *,
         control = web.control_for(f) if f["lane"] == JUDGED else None
         # And by the family its part's calls go over, so that each finding is asked where it was last seen.
         family = part.family(f) if part is not None and part.family is not None else None
-        apart = part.apart(f) if part is not None and part.apart is not None else None
-        key = (f["lane"], request, (by.get("tool"), by.get("profile")), control, family, apart)
+        # A row whose first calls may confirm a finding and never drop it asks again with its wider ones, each pick by itself.
+        wide = part is not None and part.wider is not None and part.wider(f, by_seq.values())
+        apart = part.apart(f) if part is not None and part.apart is not None and (wide or part.wider is None) else None
+        key = (f["lane"], request, (by.get("tool"), by.get("profile")), control, family, apart, wide)
         groups.setdefault(key, []).append(f)
-    by_seq = _by_seq(engagement)
-    ordered = [Group(k, sorted(v, key=lambda f: str(f["id"])), source, control=control, one_call=_one_call(by_seq, sorted(v, key=lambda f: str(f["id"]))[0]))
-               for (_lane, k, source, control, _family, _apart), v in groups.items()]
+    ordered = [Group(k, sorted(v, key=lambda f: str(f["id"])), source, control=control, one_call=_one_call(by_seq, sorted(v, key=lambda f: str(f["id"]))[0]), wide=wide)
+               for (_lane, k, source, control, _family, _apart, wide), v in groups.items()]
     ordered.sort(key=lambda g: str(g.findings[0]["id"]))
     # Off the lab one exploit class request a run (ONE_ROAD): the first in the order below is planned, every
     # other such group is skipped here, before any signing, so --emit-calls writes and a run sends that one alone. An
@@ -915,6 +921,88 @@ def _record_unverifiable(engagement: str, run_id: str, verified_scope: dict[str,
             print(f"record {f['id']} {out.result}, not emitted: {out.reason}")
 
 
+def _shaped(groups: list[Group], skipped: list[tuple[dict[str, Any], str]], engagement: str, run_id: str) -> tuple[list[Group], list[list[dict[str, Any]]]]:
+    """Every group's calls, built once: a record read at _keyed that cannot be read now skips its group in fixed words."""
+    planned: list[list[dict[str, Any]]] = []
+    built = []
+    for g in groups:
+        try:
+            planned.append(g.calls(engagement, run_id))
+        except records.RecordError:
+            skipped += [(f, Why(UNBUILT.format(fid=f["id"]), SKIP_SOURCE_UNREAD)) for f in g.findings]
+            continue
+        built.append(g)
+    return built, planned
+
+
+def _wider(engagement: str, run_id: str, verified_scope: dict[str, Any], public_key: Path, approvals: Path | None,
+           report: Report) -> tuple[list[Group], list[list[dict[str, Any]]]]:
+    """The groups, and their calls, that ask again for the findings this run's first calls did not name and could not drop (findings.Verifying
+    `wider`), as the chain says now: none when the run was halted, held or paused, or when one of its calls was refused, and then the next
+    knight verify asks. The outcome the first calls gave such a finding leaves the report, since the wider calls give it another; both
+    verdicts stand in the chain."""
+    able = {f["id"] for g in report.groups if _shape(findings.lane_row(g.findings[0].get("lane"), f"finding {g.findings[0]['id']}"), g.findings[0]).wider is not None
+            for f in g.findings}
+    left = [o.finding for o in report.outcomes if o.result == "inconclusive" and o.entry is not None and o.finding in able]
+    if not left or report.held or _held(engagement, run_id, public_key, report.results, report.paused, verified_scope) is not None:
+        return [], []
+    try:
+        groups = [g for g in plan(engagement, left, public_key=public_key, verified_scope=verified_scope)[0] if g.wide]
+    except VerifierError:
+        # One of them is no candidate any more: a person closed it meanwhile.
+        return [], []
+    groups = _keyed(_signed(groups, report.skipped, approvals), report.skipped, verified_scope, engagement, run_id)
+    groups, planned = _shaped(groups, report.skipped, engagement, run_id)
+    asked = {f["id"] for g in groups for f in g.findings}
+    report.outcomes = [o for o in report.outcomes if o.finding not in asked]
+    report.groups = [*report.groups, *groups]
+    return groups, planned
+
+
+def _replayed(engagement: str, run_id: str, verified_scope: dict[str, Any], public_key: Path, report: Report, groups: list[Group],
+              planned: list[list[dict[str, Any]]], execute: Callable[[list[dict[str, Any]]], list[Any]], retesting: Retest | None) -> None:
+    """Make the groups' calls and judge each group on its own, into the report."""
+    # Ordinal 1 of every request first. Ordinals 2 and 3 go only for a request whose first call finished, so a request
+    # the gate refuses counts once toward the injection pause, and one that failed or halted sends nothing more. A
+    # group of one call (an MCP server's second inventory) is done after the first pass.
+    firsts = execute([calls[0] for calls in planned])
+    more = [n for n, result in enumerate(firsts) if result.status == "done" and len(planned[n]) > 1]
+    for n in more:
+        # A part whose later calls read the first's result fills them in now (the parse names the fresh recording).
+        g = groups[n]
+        part = _shape(findings.lane_row(g.findings[0].get("lane"), f"finding {g.findings[0]['id']}"), g.findings[0])
+        if part.follow is not None:
+            planned[n] = [planned[n][0], *(part.follow(c, firsts[n]) for c in planned[n][1:])]
+    held = _held(engagement, run_id, public_key, firsts, report.paused, verified_scope) if more else None
+    rest = execute([c for n in more for c in planned[n][1:]]) if more and held is None else []
+    made: list[list[Any]] = [[result, *[None] * (len(planned[n]) - 1)] for n, result in enumerate(firsts)]
+    at = 0
+    for n in more:
+        k = len(planned[n]) - 1
+        made[n][1:] = rest[at:at + k] if held is None else [NotMade(held) for _ in range(k)]
+        at += k
+    report.results += [r for three in made for r in three if r is not None and not isinstance(r, NotMade)]
+    # Every call of the run as the chain holds it, and the records of the ones that ran, read back through the chain.
+    by_record = _calls(engagement, run_id)
+    try:
+        _head, vouched = records.open(engagement).vouched_records(statuses=("done", "failed"), run_id=run_id)
+        bodies = {data["record"]: body for _entry, data, body in vouched}
+    except records.RecordError as exc:
+        # A done or failed call's record that cannot be read: no group can be judged on its calls together, and the
+        # callbacks below read no record of the run, so they are judged still.
+        report.outcomes += [Outcome(f["id"], "unrecorded", FRESH_UNREAD.format(run_id=run_id, fid=f["id"], exc=exc))
+                            for group in groups for f in group.findings]
+    else:
+        for group, three in zip(groups, made, strict=True):
+            if any(isinstance(r, dispatch.HeldBack) for r in three):
+                report.held = True
+                report.outcomes += [Outcome(f["id"], "unrecorded", HELD_NO_VERDICT) for f in group.findings]
+                continue
+            # A retest is passed by name, and only to a retest run: a verify keeps the six arguments it always gave.
+            report.outcomes += (_judge_group(engagement, group, three, by_record, bodies, public_key, retest=retesting, verified_scope=verified_scope) if retesting is not None
+                                else _judge_group(engagement, group, three, by_record, bodies, public_key, verified_scope=verified_scope))
+
+
 # A verdict's entry holds the run id, and one can be written with no call made, so no dispatcher held the id to its form.
 RUN_ID_MALFORMED = "the run id is malformed, so nothing was verified: a run id is 1 to 128 letters, digits, dots, dashes or underscores"
 
@@ -963,17 +1051,7 @@ def verify(
     _judged(groups)
     groups = _signed(groups, skipped, approvals)
     groups = _keyed(groups, skipped, verified_scope, engagement, run_id)
-    # Every group's calls, built once: a record read at _keyed that cannot be read now skips its group in fixed words.
-    planned: list[list[dict[str, Any]]] = []
-    built = []
-    for g in groups:
-        try:
-            planned.append(g.calls(engagement, run_id))
-        except records.RecordError:
-            skipped += [(f, Why(UNBUILT.format(fid=f["id"]), SKIP_SOURCE_UNREAD)) for f in g.findings]
-            continue
-        built.append(g)
-    groups = built
+    groups, planned = _shaped(groups, skipped, engagement, run_id)
     report = Report(groups, skipped, callbacks=callbacks(engagement, only, public_key=public_key, verified_scope=verified_scope) if retesting is None else [],
                     swaps=swaps(engagement, only, public_key=public_key, verified_scope=verified_scope) if retesting is None else [],
                     upgrades=judged(engagement, findings.UPGRADE_KIND, only, public_key=public_key, verified_scope=verified_scope) if retesting is None else [],
@@ -1014,45 +1092,12 @@ def verify(
         # A call no worker took under the hold is one the hold handed back, as a call it stopped later is.
         return [r if n in taken else dispatch.HeldBack("refused", dict(calls[n]), reasons=[dispatch.HELD_BACK]) for n, r in enumerate(results)]
 
-    # Ordinal 1 of every request first. Ordinals 2 and 3 go only for a request whose first call finished, so a request
-    # the gate refuses counts once toward the injection pause, and one that failed or halted sends nothing more. A
-    # group of one call (an MCP server's second inventory) is done after the first pass.
-    firsts = execute([calls[0] for calls in planned])
-    more = [n for n, result in enumerate(firsts) if result.status == "done" and len(planned[n]) > 1]
-    for n in more:
-        # A part whose later calls read the first's result fills them in now (the parse names the fresh recording).
-        g = groups[n]
-        part = _shape(findings.lane_row(g.findings[0].get("lane"), f"finding {g.findings[0]['id']}"), g.findings[0])
-        if part.follow is not None:
-            planned[n] = [planned[n][0], *(part.follow(c, firsts[n]) for c in planned[n][1:])]
-    held = _held(engagement, run_id, public_key, firsts, report.paused, verified_scope) if more else None
-    rest = execute([c for n in more for c in planned[n][1:]]) if more and held is None else []
-    made: list[list[Any]] = [[result, *[None] * (len(planned[n]) - 1)] for n, result in enumerate(firsts)]
-    at = 0
-    for n in more:
-        k = len(planned[n]) - 1
-        made[n][1:] = rest[at:at + k] if held is None else [NotMade(held) for _ in range(k)]
-        at += k
-    report.results = [r for three in made for r in three if r is not None and not isinstance(r, NotMade)]
-    # Every call of the run as the chain holds it, and the records of the ones that ran, read back through the chain.
-    by_record = _calls(engagement, run_id)
-    try:
-        _head, vouched = records.open(engagement).vouched_records(statuses=("done", "failed"), run_id=run_id)
-        bodies = {data["record"]: body for _entry, data, body in vouched}
-    except records.RecordError as exc:
-        # A done or failed call's record that cannot be read: no group can be judged on its calls together, and the
-        # callbacks below read no record of the run, so they are judged still.
-        report.outcomes += [Outcome(f["id"], "unrecorded", FRESH_UNREAD.format(run_id=run_id, fid=f["id"], exc=exc))
-                            for group in groups for f in group.findings]
-    else:
-        for group, three in zip(groups, made, strict=True):
-            if any(isinstance(r, dispatch.HeldBack) for r in three):
-                report.held = True
-                report.outcomes += [Outcome(f["id"], "unrecorded", HELD_NO_VERDICT) for f in group.findings]
-                continue
-            # A retest is passed by name, and only to a retest run: a verify keeps the six arguments it always gave.
-            report.outcomes += (_judge_group(engagement, group, three, by_record, bodies, public_key, retest=retesting, verified_scope=verified_scope) if retesting is not None
-                                else _judge_group(engagement, group, three, by_record, bodies, public_key, verified_scope=verified_scope))
+    _replayed(engagement, run_id, verified_scope, public_key, report, groups, planned, execute, retesting)
+    # A caller that holds the run has set its time and its calls by the dry run's plan, so the wider calls wait for its next verify.
+    if retesting is None and hold is None:
+        wider, planned = _wider(engagement, run_id, verified_scope, public_key, approvals, report)
+        if wider:
+            _replayed(engagement, run_id, verified_scope, public_key, report, wider, planned, execute, retesting)
     # After the replays, so a halt or a pause they met is already in the chain: a halted engagement reads no listener.
     report.outcomes += _judge_callbacks(engagement, run_id, verified_scope, report.callbacks, public_key)
     report.outcomes += _judge_swaps(engagement, run_id, report.swaps, public_key, verified_scope)

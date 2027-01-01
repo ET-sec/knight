@@ -622,27 +622,35 @@ def printed(name: str | None, profile: str = "detect", status: str = "404", chec
     return ("\n".join(lines) + "\n").encode()
 
 
+def checks_of(r: Any) -> str:
+    """Which templates a run asked for, from its command line."""
+    return r.argv[r.argv.index("--checks") + 1]
+
+
 @needs_opa
-@pytest.mark.parametrize(("answer", "said", "status", "code"), [
-    ("detect-ollama", "1 reproduced, 0 not reproduced, 0 inconclusive", "verified", 0), (None, "0 reproduced, 1 not reproduced, 0 inconclusive", "dropped", 0),
-    ("403", "0 reproduced, 0 not reproduced, 1 inconclusive", "candidate", 1)], ids=["there", "gone", "blocked"])
-def test_knight_verify_makes_three_fresh_calls_and_writes_the_verdict(verified: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any, answer: str | None, said: str,
-                                                                      status: str, code: int) -> None:
+@pytest.mark.parametrize(("answer", "said", "status", "code", "asked"), [
+    ("detect-ollama", "1 reproduced, 0 not reproduced, 0 inconclusive", "verified", 0, ["knight-agent-ollama"] * 3),
+    (None, "0 reproduced, 1 not reproduced, 0 inconclusive", "dropped", 0, ["knight-agent-ollama"] * 3 + ["all"] * 3),
+    ("403", "0 reproduced, 0 not reproduced, 1 inconclusive", "candidate", 1, ["knight-agent-ollama"])], ids=["there", "gone", "blocked"])
+def test_knight_verify_asks_for_the_matched_template_and_for_the_whole_list_only_before_a_drop(
+        verified: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any, answer: str | None, said: str, status: str, code: int, asked: list[str]) -> None:
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={TARGET: ADDRESS}))
     ran: list[Any] = []
-    prints = printed("detect-ollama")
-    fake.answers["nuclei.detect"] = lambda r: ran.append(r) or (prints if len(ran) == 1 else printed(None, status="403") if answer == "403" else printed(answer))
+    fake.answers["nuclei.detect"] = lambda r: ran.append(r) or (printed("detect-ollama") if len(ran) == 1 else printed(None, status="403", checks=checks_of(r))
+                                                                if answer == "403" else printed(answer, checks=checks_of(r)))
     call = {"engagement": ENGAGEMENT, "run_id": "n1", "lane": "infra", "tool": "nuclei", "profile": "detect", "target": TARGET, "inputs": {"scheme": "http", "port": 3000}}
     result = run.execute(call, verified[0], verified[2])
     assert result.status == "done", result.reasons
     f = only()
     assert cli.main(["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "v1", "--workers", "1"]) == code
     # A fresh call whose every request was refused fails, and the first that fails ends the three.
-    assert said in capsys.readouterr().out and len(ran) == (2 if answer == "403" else 4)
+    assert said in capsys.readouterr().out and [checks_of(r) for r in ran] == ["all", *asked]
     entries = audit.entries(ENGAGEMENT)
     fresh = [e for e in entries if e["kind"] == "call" and e["data"]["run_id"] == "v1"]
-    (entry,) = [e for e in entries if e["kind"] in findings.VERDICTS]
-    assert entry["data"]["replay_entries"] == [e["seq"] for e in fresh] and {(e["data"]["tool"], e["data"]["profile"]) for e in fresh} == {("nuclei", "detect")}
+    *first, entry = [e for e in entries if e["kind"] in findings.VERDICTS]
+    # Both verdicts stand in the chain when the whole calls followed, the small calls' first.
+    assert [(e["data"]["reason"], e["data"]["replay_entries"]) for e in first] == ([(infra.SMALL, [e["seq"] for e in fresh[:3]])] if answer is None else [])
+    assert entry["data"]["replay_entries"] == [e["seq"] for e in fresh][-3:] and {(e["data"]["tool"], e["data"]["profile"]) for e in fresh} == {("nuclei", "detect")}
     after = by_id(f["id"])
     assert after["status"] == status and findings.problems(after) == []
 
@@ -651,14 +659,52 @@ def test_knight_verify_makes_three_fresh_calls_and_writes_the_verdict(verified: 
 def test_three_calls_of_one_set_judge_every_finding_of_the_set_at_the_origin(verified: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={TARGET: ADDRESS}))
     ran: list[Any] = []
-    both = b"\n".join((FIXTURES / f"{n}.jsonl").read_bytes().strip() for n in ("detect-ollama", "detect-flowise")) + b"\n" + printed(None)
-    fake.answers["nuclei.detect"] = lambda r: ran.append(r) or both
+    both = b"\n".join((FIXTURES / f"{n}.jsonl").read_bytes().strip() for n in ("detect-ollama", "detect-flowise")) + b"\n"
+    fake.answers["nuclei.detect"] = lambda r: ran.append(r) or both + printed(None, checks=checks_of(r))
     call = {"engagement": ENGAGEMENT, "run_id": "n1", "lane": "infra", "tool": "nuclei", "profile": "detect", "target": TARGET, "inputs": {"scheme": "http", "port": 3000}}
     assert run.execute(call, verified[0], verified[2]).status == "done"
     assert len(findings.collect(ENGAGEMENT)) == 2
     assert cli.main(["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "v1", "--workers", "1"]) == 0
-    assert "2 reproduced, 0 not reproduced, 0 inconclusive" in capsys.readouterr().out and len(ran) == 4
+    assert "2 reproduced, 0 not reproduced, 0 inconclusive" in capsys.readouterr().out
+    assert [checks_of(r) for r in ran] == ["all", *["knight-agent-flowise,knight-agent-ollama"] * 3]
     assert {f["status"] for f in findings.collect(ENGAGEMENT)} == {"verified"}
+
+
+@needs_opa
+def test_a_caller_that_holds_the_run_gets_the_whole_calls_at_its_next_verify(verified: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    """The campaign loop sets the time and the calls of its verify step by the dry run, and reads more calls than that as a fault."""
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={TARGET: ADDRESS}))
+    ran: list[Any] = []
+    fake.answers["nuclei.detect"] = lambda r: ran.append(r) or printed("detect-ollama" if len(ran) == 1 else None, checks=checks_of(r))
+    call = {"engagement": ENGAGEMENT, "run_id": "n1", "lane": "infra", "tool": "nuclei", "profile": "detect", "target": TARGET, "inputs": {"scheme": "http", "port": 3000}}
+    assert run.execute(call, verified[0], verified[2]).status == "done"
+    f, argv = only(), ["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--workers", "1"]
+    for run_id, code, checks, status in (("v1", 1, "knight-agent-ollama", "candidate"), ("v2", 0, "all", "dropped")):
+        ran[1:] = []
+        capsys.readouterr()
+        assert cli.main([*argv, "--run-id", f"{run_id}.size", "--dry-run", "--json"]) == 0
+        (group,) = json.loads(capsys.readouterr().out)["groups"]
+        assert cli.main([*argv, "--run-id", run_id, "--heed-pause"]) == code
+        assert [checks_of(r) for r in ran[1:]] == [checks] * 3 and len(ran[1:]) == group["calls"] and by_id(f["id"])["status"] == status
+
+
+@needs_opa
+def test_a_halt_between_the_small_calls_and_the_whole_ones_sends_nothing_more(verified: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={TARGET: ADDRESS}))
+    ran: list[Any] = []
+    fake.answers["nuclei.detect"] = lambda r: ran.append(r) or printed("detect-ollama" if len(ran) == 1 else None, checks=checks_of(r))
+    call = {"engagement": ENGAGEMENT, "run_id": "n1", "lane": "infra", "tool": "nuclei", "profile": "detect", "target": TARGET, "inputs": {"scheme": "http", "port": 3000}}
+    assert run.execute(call, verified[0], verified[2]).status == "done"
+    f, judged = only(), verifier._judge_group
+
+    def then_halted(*args: Any, **kwargs: Any) -> Any:
+        out = judged(*args, **kwargs)
+        monkeypatch.setattr(audit, "halted", lambda engagement: True)
+        return out
+
+    monkeypatch.setattr(verifier, "_judge_group", then_halted)
+    cli.main(["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "v1", "--workers", "1"])
+    assert "1 inconclusive" in capsys.readouterr().out and len(ran) == 4 and by_id(f["id"])["status"] == "candidate"
 
 
 @needs_opa
@@ -675,15 +721,17 @@ def test_a_finding_of_an_exploit_class_set_is_verified_only_on_a_signature_for_e
     assert [p.name for p in files] == [f"{f['id']}-{n}.json" for n in (1, 2, 3)]
     for path in files:
         held = json.loads(path.read_text())
-        assert (held["lane"], held["tool"], held["profile"], held["target"], held["inputs"]) == ("infra", "nuclei", "default-logins", TARGET, {"scheme": "http", "port": 3000, "checks": "high"})
+        assert (held["lane"], held["tool"], held["profile"], held["target"], held["inputs"]) == ("infra", "nuclei", "default-logins", TARGET, {"scheme": "http", "port": 3000, "checks": "grafana-default-login"})
         assert len(held["args_sha256"]) == 64 and "approval" not in held
     # Each of the three equal calls carries a signature of its own, and is run once on it.
     ran: list[Any] = []
-    fake.answers["nuclei.default-logins"] = lambda r: ran.append(r) or printed("default-logins-grafana", "default-logins", checks="high")
+    fake.answers["nuclei.default-logins"] = lambda r: ran.append(r) or printed("default-logins-grafana", "default-logins", checks=checks_of(r))
     signed = tmp_path / "approvals"
     signed.mkdir()
     for path in files:
         assert cli.main(["approve", "--scope", str(verified[3]), "--key", str(verified[1]), "--pub", str(verified[2]), "--call", str(path), "--out", str(signed / path.name)]) == 0
+    # The signer reads which checks the call runs before the signature.
+    assert capsys.readouterr().out.count("  checks grafana-default-login") == 3
     code = cli.main([*argv, "--approvals", str(signed)])
     out = capsys.readouterr().out
     assert (code, len(ran)) == (0, 3) and "1 reproduced, 0 not reproduced, 0 inconclusive" in out, out
@@ -907,17 +955,72 @@ def test_the_same_hole_found_by_two_sets_is_one_finding_and_the_first_set_judges
     assert skipped == [] and {c["profile"] for c in group.calls(ENGAGEMENT, "v1")} == {"kev-verify"}
 
 
-def test_findings_of_two_severities_are_asked_by_two_picks(monkeypatch: pytest.MonkeyPatch) -> None:
-    """One group for both would ask a target every light template of the set three times more for one severe finding."""
+def test_findings_of_two_severities_are_asked_by_their_ids_in_one_group_and_by_two_picks_when_that_named_neither() -> None:
+    """Failed before: the light one alone had the whole list asked three times more. In the whole calls one group for both would ask a target every
+    light template of the set for one severe finding, so there they stay apart."""
     held = nuclei_list.sets()["detect"]
     severe = next(id_ for id_, one in held.items() if one.severity == "critical")
     said = held[severe]
     match = {**recorded("detect-ollama")[0], "template": severe, "severity": said.severity, "cve": list(said.cve), "cwe": list(said.cwe)}
     nuclei("n1", [*recorded("detect-ollama"), match])
+    ((group,), skipped) = verifier.plan(ENGAGEMENT)
+    both = ",".join(sorted(("knight-agent-ollama", severe)))
+    assert skipped == [] and not group.wide and [c["inputs"] for c in group.calls(ENGAGEMENT, "v1")] == [{"scheme": "http", "port": 3000, "checks": both}] * 3
+    small = [nuclei("v1", GONE, checks=both) for _ in range(3)]
+    for f in findings.collect(ENGAGEMENT):
+        assert verdict(f, small)["data"]["reason"] == infra.SMALL
     groups, skipped = verifier.plan(ENGAGEMENT)
-    calls = {g.findings[0]["standards"]["template"]: g.calls(ENGAGEMENT, "v1") for g in groups}
-    assert skipped == [] and {name: [c["inputs"] for c in three] for name, three in calls.items()} == {
+    calls = {g.findings[0]["standards"]["template"]: g.calls(ENGAGEMENT, "v2") for g in groups}
+    assert all(g.wide for g in groups) and skipped == [] and {name: [c["inputs"] for c in three] for name, three in calls.items()} == {
         "knight-agent-ollama": [{"scheme": "http", "port": 3000, "checks": "all"}] * 3, severe: [{"scheme": "http", "port": 3000, "checks": "critical"}] * 3}
+
+
+def test_small_calls_that_miss_a_finding_leave_it_open_and_the_next_plan_asks_the_whole_list() -> None:
+    nuclei("n1", recorded("detect-ollama"))
+    f, name = only(), "knight-agent-ollama"
+
+    def asked() -> tuple[str, bool]:
+        ((group,), _skipped) = verifier.plan(ENGAGEMENT)
+        (checks,) = {c["inputs"]["checks"] for c in group.calls(ENGAGEMENT, "v0")}
+        return checks, group.wide
+
+    assert asked() == (name, False)
+    entry = verdict(f, [nuclei("v1", GONE, checks=name) for _ in range(3)])
+    assert (entry["kind"], entry["data"]["reason"], by_id(f["id"])["status"]) == ("finding_replay_inconclusive", infra.SMALL, "candidate")
+    assert asked() == ("all", True)
+    # One small call among the three is enough.
+    assert verdict(f, [nuclei("v2", GONE), nuclei("v2", GONE), nuclei("v2", GONE, checks=name)])["data"]["reason"] == infra.SMALL
+    # A later match begins it anew.
+    nuclei("n2", recorded("detect-ollama"))
+    assert asked() == (name, False)
+    f = only()
+    verdict(f, [nuclei("v3", GONE, checks=name) for _ in range(3)])
+    # The whole calls may drop it. When they settle nothing, the small ones come first again.
+    verdict(f, [nuclei("v4", GONE), nuclei("v4", GONE), nuclei("v4", [summary("403")])])
+    assert asked() == (name, False)
+    verdict(f, [nuclei("v5", GONE) for _ in range(3)])
+    assert by_id(f["id"])["status"] == "dropped"
+
+
+def test_a_drop_written_on_small_calls_is_refused_when_the_chain_is_read() -> None:
+    nuclei("n1", recorded("detect-ollama"))
+    f = only()
+    verdict(f, [nuclei("v1", GONE, checks="knight-agent-ollama") for _ in range(3)], "finding_dropped", result="not_reproduced", reason=infra.GONE, named=0)
+    with pytest.raises(findings.FindingError, match="does not hold when its fresh calls are judged again"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_three_small_calls_that_name_it_verify_it() -> None:
+    nuclei("n1", recorded("detect-ollama"))
+    f = only()
+    verdict(f, [nuclei("v1", recorded("detect-ollama"), checks="knight-agent-ollama") for _ in range(3)])
+    assert by_id(f["id"])["status"] == "verified" and findings.problems(by_id(f["id"])) == []
+
+
+def test_a_services_finding_is_asked_by_its_ports_own_pick() -> None:
+    """A plan counts any finished call of that set as its port's, so no call of a part of it is made."""
+    found = {"found_by": {"profile": "services"}, "standards": {"template": "ftp-detect"}}
+    assert findings._infra_together([found], False) == {"checks": "all"}
 
 
 def test_a_run_a_filter_answered_with_one_page_never_drops_a_finding(monkeypatch: pytest.MonkeyPatch) -> None:

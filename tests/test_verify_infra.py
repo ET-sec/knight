@@ -229,7 +229,7 @@ def test_no_run_is_taken_for_whole_unless_the_caller_says_so():
 
 
 @pytest.mark.parametrize(("severity", "pick"), [("critical", "critical"), ("high", "high"), ("medium", "medium"), ("low", "low"), ("info", "all"), ("unknown", "all")])
-def test_a_fresh_call_runs_the_template_and_nothing_the_first_call_did_not(severity, pick):
+def test_a_whole_call_runs_the_template_and_nothing_the_first_call_did_not(severity, pick):
     """The call that found a template ran a pick that holds it, so one of its own severity and up is a part of that pick."""
     template = next(id_ for id_, held in nuclei_list.sets()["detect"].items() if held.severity == severity)
     assert infra.pick(finding(template)) == pick and template in nuclei_list.picked("detect", pick)
@@ -242,6 +242,32 @@ def test_a_fresh_call_for_a_service_asks_the_one_pick_its_profile_takes():
     """The checks of a port have no severer pick, and the profile refuses any other word."""
     for template, held in list(nuclei_list.sets()["services"].items())[:40]:
         assert infra.pick({**finding(template), "found_by": {"profile": "services"}}) == "all", held.severity
+
+
+def test_the_first_fresh_calls_ask_for_the_matched_templates_and_no_other():
+    found = [finding(TEMPLATE), finding(GRAFANA), finding(TEMPLATE)]
+    assert infra.matched(found) == ",".join(sorted({TEMPLATE, GRAFANA})) and infra.matched([finding(GRAFANA)]) == GRAFANA
+    for name in (name for name in infra.SETS if name != "services"):
+        held = [{**finding(template), "found_by": {"profile": name}} for template in nuclei_list.sets()[name]]
+        assert set(nuclei_list.picked(name, infra.matched(held))) == set(nuclei_list.sets()[name]), name
+    talk = {**finding(next(iter(nuclei_list.sets()["services"]))), "found_by": {"profile": "services"}}
+    assert infra.matched([talk]) == "all"
+
+
+def test_small_calls_may_confirm_a_finding_and_never_drop_one():
+    """Failed before: three calls that had asked one template, each answered with one plain 200, read as the platform gone. A site that gives every
+    stranger one friendly page answers so."""
+    for counts in ({"200": 1}, {"404": 1}, {"302": 1}, {"403": 1}, None):
+        v = infra.judge(finding(GRAFANA), [[answered(counts)]] * 3, **WHOLE, small=True)
+        assert (v.result, v.named, v.reason) == ("inconclusive", 0, infra.SMALL), counts
+    for given in ({}, {"same_address": True}, {"whole": True}):
+        assert infra.judge(finding(GRAFANA), [[answered({"404": 1})]] * 3, **given, small=True).result == "inconclusive"
+    assert infra.judge(finding(GRAFANA), [[match(GRAFANA)]] * 3, **WHOLE, small=True).result == "reproduced"
+    assert infra.judge(finding(GRAFANA), [[match(GRAFANA)], [match(GRAFANA)], [answered({"404": 1})]], **WHOLE, small=True).reason == infra.SOME
+    # Only a set whole calls could drop: elsewhere they would ask much and settle nothing more.
+    for name in set(infra.SETS) - set(infra.DROPS):
+        assert infra.judge({**finding(GRAFANA), "found_by": {"profile": name}}, [[answered({"404": 1})]] * 3, **WHOLE, small=True).reason == infra.PROOF, name
+    assert len(infra.SMALL) <= 512
 
 
 def test_only_the_sets_that_need_no_signature_may_be_dropped_by_three_plain_answers():
@@ -300,7 +326,7 @@ def test_limitations_says_what_the_infra_judge_cannot_close():
     (row,) = [line for line in lines if line.startswith("| An infra finding is dropped only when the target answered nuclei's own requests |")]
     for phrase in ("`knight verify` makes three fresh nuclei calls for an infra finding", "in all three fresh nuclei calls", "a first request after a restart", "stays a candidate",
                    "no later call brings back a finding a person rejected", "401, 403, 407, 429", "a front page with 200", "is never dropped by itself", "the address the finding was last seen at",
-                   "no lab service has yet answered"):
+                   "no run there has yet dropped a finding", "Those small calls never drop a finding", "three whole calls follow"):
         assert phrase in row, phrase
     assert row.count(" | ") == 2
 
@@ -378,7 +404,8 @@ def judged_cases():
             "not whole": (finding(GRAFANA), [[plain]] * 3, {"same_address": True}),
             "no answer": (finding(GRAFANA), [[]] * 3, WHOLE), "one of three": (finding(), [[match()], [plain], [plain]], WHOLE), "a failed call": (finding(), [[match()], [match()], None], WHOLE),
             "two calls": (finding(), [[match()]] * 2, WHOLE), "no records": (finding(), [["x"]] * 3, WHOLE), "two summaries": (finding(), [[plain, plain]] * 3, WHOLE),
-            "another severity": (finding(), [[match(severity="low")]] * 3, WHOLE), "no template": (finding(severity="low"), [[match()]] * 3, WHOLE)}
+            "another severity": (finding(), [[match(severity="low")]] * 3, WHOLE), "no template": (finding(severity="low"), [[match()]] * 3, WHOLE),
+            "small and gone": (finding(GRAFANA), [[plain]] * 3, {**WHOLE, "small": True}), "small and there": (finding(GRAFANA), [[match(GRAFANA)]] * 3, {**WHOLE, "small": True})}
 
 
 # Number 1 judged by a count for each template and never left Knight's own tests; its answers went with that count.
@@ -387,6 +414,8 @@ ANSWERED = {2: {"three matches": ("reproduced", 3, infra.REPRODUCED), "three els
                 "one of three": ("inconclusive", 1, infra.SOME), "a failed call": ("inconclusive", None, infra.FAILED), "two calls": ("inconclusive", None, infra.COUNT),
                 "no records": ("inconclusive", None, infra.SHAPE), "two summaries": ("inconclusive", None, infra.SUMMARIES),
                 "another severity": ("inconclusive", None, infra.SEVERITY), "no template": ("inconclusive", None, infra.UNJUDGED)}}
+# Number 3 knows calls for the matched templates alone, and answers all else as 2 did.
+ANSWERED[3] = ANSWERED[2] | {"small and gone": ("inconclusive", 0, infra.SMALL), "small and there": ("reproduced", 3, infra.REPRODUCED)}
 
 
 def test_the_judges_answers_are_the_ones_its_number_stands_for():

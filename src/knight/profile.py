@@ -415,6 +415,10 @@ ATOMIC_REF = re.compile(r"T[0-9]{4}(?:\.[0-9]{3})?/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a
 # the one whose event logs the caldera-import client reads, which the client holds to the same form. It takes no
 # default, since the call names the operation.
 INPUT_TYPES |= {"operation_ref"}
+# Which checks of its set a nuclei call runs: one of the picks the set offers, or the ids of some of its checks, joined by commas. Each id is
+# held to the image's own list (nuclei_list.takes), so the call can name no check the set does not hold, and no text of a caller's gets in.
+NUCLEI_CHECKS = "nuclei_checks"
+INPUT_TYPES |= {NUCLEI_CHECKS}
 OPERATION_REF = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # The members a seeded read never writes: one that holds a credential, a login, an address mail goes to
 # or what the user may do, since the canary cannot be taken back and would lock the test account out or change its rights.
@@ -835,6 +839,8 @@ class Profile:
             kind = spec["type"]
             if kind == "enum" and value not in spec["values"]:
                 raise ProfileError(f"{name} {value!r} is not one of {spec['values']}")
+            if kind == NUCLEI_CHECKS and not nuclei_list.takes(self.data["catalog_profile"], value):
+                raise ProfileError(f"the {name} input is one of {spec['values']}, or ids of checks the set holds, each once, joined by commas with no space")
             if kind in ("port", "int"):
                 low, high = (1, 65535) if kind == "port" else (spec["min"], spec["max"])
                 if type(value) is not int or not low <= value <= high:
@@ -2001,6 +2007,8 @@ def _validate_nuclei(data: dict[str, Any], lane: str, tool: str) -> None:
     (family_args, argv_when_set) name the flag never, so no call to a scan class profile reaches an exploit set. A flag
     counts in any spelling of dashes, as the wrapper's own reader would see one."""
     if (lane, tool) != NUCLEI_TOOL:
+        if any(spec["type"] == NUCLEI_CHECKS for spec in data["inputs"].values()):
+            raise ProfileError(f"an input of type {NUCLEI_CHECKS} names checks of nuclei's image, so only a nuclei profile takes one")
         return
     name = data.get("catalog_profile")
     if name not in NUCLEI_SETS:
@@ -2020,8 +2028,9 @@ def _validate_nuclei(data: dict[str, Any], lane: str, tool: str) -> None:
             if argv.count(word) != 1 or argv[argv.index(word) + 1:][:1] != [value]:
                 raise ProfileError(f"every argument template of a nuclei profile names {word} once, followed by {value}")
     offered = list(nuclei_list.offered(name))
-    if (data.get("inputs") or {}).get("checks") != {"type": "enum", "values": offered, "default": "all"}:
-        raise ProfileError(f"the checks input of nuclei's {name} profile is an enum of {offered}, the picks that hold a template of its set, all by default")
+    kind = "enum" if name == nuclei_list.SERVICES else NUCLEI_CHECKS
+    if (data.get("inputs") or {}).get("checks") != {"type": kind, "values": offered, "default": "all"}:
+        raise ProfileError(f"the checks input of nuclei's {name} profile is of type {kind} with {offered}, the picks that hold a template of its set, all by default")
     added = [*(data.get("family_args") or {}).values(), *(data.get("argv_when_set") or {}).values()] if all(
         isinstance(data.get(k) or {}, dict) for k in ("family_args", "argv_when_set")) else []
     if any(at(extra) for extra in added):

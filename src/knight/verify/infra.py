@@ -2,14 +2,16 @@
 
 An infra lane finding comes from a nuclei call whose parse.nuclei_jsonl_v1 records named one template of the image's
 list at the call's target and port. The verifier makes three more nuclei calls of the
-same target, port and set, each of the templates at least as severe as the finding's own (`pick`), and the parser makes each call's match records. `judge(finding, calls)` reads
+same target, port and set, and the parser makes each call's match records. The calls are small ones first: they ask for the templates that matched at
+the origin and no other (`matched`). **Small calls may confirm a finding and never drop one.** When none of the three names a finding of a set of DROPS, three
+whole calls follow, each of the templates at least as severe as the finding's own (`pick`), and they alone can drop it. `judge(finding, calls)` reads
 the records of the finding's template among each call's, as the template's criteria row says, and returns a Verdict:
 
 - `reproduced` when each of the three calls ran, its output was parsed, and it names the finding's template, each of
   its records of the template with the finding's severity. A run is counted once however many records it holds of
   the template: nuclei prints one line for each request of a template that matches, so an unchanged service names one
   template several times in one run (tests/fixtures/nuclei: Ollama twice, Flowise four times);
-- `not_reproduced` when none of the three names it **and in each of the three every request nuclei sent got a plain
+- `not_reproduced` when none of three whole calls names it **and in each of the three every request nuclei sent got a plain
   answer**, from the address the finding was last seen at, which the caller says (`same_address`),
   and the set that found it is one of DROPS. containers/nuclei/scan.py counts the status codes of all the answers of a run together and
   not by template, and the parser keeps them as the run's one summary record. So nobody can say which template a refusal met, and a
@@ -17,7 +19,7 @@ the records of the finding's template among each call's, as the template's crite
   redirect or one refusal among them all leaves the finding open;
 - `inconclusive` otherwise: a call that did not finish or whose output was refused (None), a count of calls other
   than CALLS, records out of shape, two summaries in one run, a severity other than the finding's, one or two of the
-  three naming it, and none of the three naming it while any run was blocked, redirected, cut short or silent anywhere, while a call
+  three naming it, none of three small calls naming it, and none of the three naming it while any run was blocked, redirected, cut short or silent anywhere, while a call
   reached another address, or while the match is its own proof: a default password that opened, a file that was read.
   **Absence is never read from a block or from silence**: such a run cannot tell a fixed service from a filtered one.
 
@@ -88,6 +90,9 @@ PROOF = ("none of the three fresh nuclei calls names the template, but a match o
 ELSEWHERE = ("none of the three fresh nuclei calls names the template, and not each of them is known to have reached the address the "
              "finding was last seen at, so they cannot judge the finding")
 # None of three names it, but a run was blocked, redirected, cut short or silent, so it is never a drop.
+# None of three names it, and the three asked for the matched templates alone.
+SMALL = ("none of the three fresh nuclei calls names the template, and they asked for the matched templates alone, which may confirm a finding "
+         "and never drop it: three calls with the finding's whole list come next, in this knight verify or the next one")
 UNANSWERED = ("none of the three fresh nuclei calls names the template, and their records do not show that the target answered "
               "every request nuclei sent plainly, so they cannot judge the finding")
 SUMMARIES = "a fresh nuclei call's records hold more than one summary, and a run has one"
@@ -98,12 +103,13 @@ SHAPE = "a fresh nuclei call's output is not a list of match records of the pars
 SEVERITY = "a fresh nuclei call names the template with another severity than the finding's"
 UNJUDGED = f"the finding names no {TYPE} of a template the table holds, so no call can judge it"
 # Every reason `judge` gives, under the table's hash.
-REASONS = (REPRODUCED, MOVED, GONE, PROOF, ELSEWHERE, UNANSWERED, SUMMARIES, SOME, FAILED, COUNT, SHAPE, SEVERITY, UNJUDGED)
+REASONS = (REPRODUCED, MOVED, GONE, PROOF, ELSEWHERE, SMALL, UNANSWERED, SUMMARIES, SOME, FAILED, COUNT, SHAPE, SEVERITY, UNJUDGED)
 # The judge's own number: it goes up by one with every change of what `judge`, or the lane's row that hands it the calls, answers.
 # The table's hash covers it, so a verdict of an older judge reads as another table's and never as a forged one.
 # 2: a finding is dropped only when each run was whole and every answer plain, and a call that one and the same reply answered at every address but the front
 # page is handed on without its word that it was answered.
-JUDGE = 2
+# 3: three calls for the matched templates alone may confirm a finding and never drop one (SMALL).
+JUDGE = 3
 
 Calls = Sequence[Sequence[Mapping[str, Any]] | None]
 
@@ -176,9 +182,18 @@ def _key(finding: Mapping[str, Any]) -> tuple[str, str] | None:
     return template, severity
 
 
+def matched(found: Sequence[Mapping[str, Any]]) -> str:
+    """What the first fresh calls of these findings of one set ask: the templates that matched and no other, by their ids. The services set has
+    one pick, the checks of the call's port."""
+    if any((finding.get("found_by") or {}).get("profile") == nuclei_list.SERVICES for finding in found):
+        return nuclei_list.CHECKS[0]
+    return ",".join(sorted({finding["standards"]["template"] for finding in found}))
+
+
 def pick(finding: Mapping[str, Any]) -> str:
-    """Which templates of its set a fresh call of `finding` runs, a word of nuclei_list.CHECKS: those at least as severe as the finding's
-    own. The call that found it ran that template, so it ran every one of these too, and a fresh call sends nothing that one did not."""
+    """What the whole calls of `finding` ask once three small ones did not name it, a word of nuclei_list.CHECKS: the templates of its set at
+    least as severe as its own. A handful of answers does not show that a service is gone: a site may give every stranger one friendly page, and
+    only a long run tells. The call that found it ran that template, so it ran every one of these too, and a fresh call sends nothing that one did not."""
     key = _key(finding)
     # The services set has one pick, the checks of the call's port.
     if (finding.get("found_by") or {}).get("profile") == nuclei_list.SERVICES:
@@ -239,12 +254,13 @@ def not_plain(requests: Any, profile: Any, records: Any = None) -> NotPlain | No
     return NotPlain(refused, sign_in, sum(counts.values()) + unnamed, other)
 
 
-def judge(finding: Mapping[str, Any], calls: Calls, *, same_address: bool = False, whole: bool = False) -> Verdict:
+def judge(finding: Mapping[str, Any], calls: Calls, *, same_address: bool = False, whole: bool = False, small: bool = False) -> Verdict:
     """The verdict three fresh nuclei calls' match records give on an infra finding (the module docstring's rule).
     `same_address` says that each call reached the address the finding was last seen at; unless the caller says so, nothing
     is dropped, since the records name no address, and a verdict of reproduced says that another machine may have answered.
     `whole` says that each call asked for the finding's template, ran every template of its pick and got an answer to every request; the records alone do not
-    show that either, so nothing is dropped unless the caller says it."""
+    show that either, so nothing is dropped unless the caller says it. `small` says that one of them asked for templates by their ids: such
+    calls confirm a finding, and never drop one."""
     criteria = table().sha256
 
     def cannot(reason: str, named: int | None = None) -> Verdict:
@@ -276,6 +292,9 @@ def judge(finding: Mapping[str, Any], calls: Calls, *, same_address: bool = Fals
     if named == CALLS:
         return Verdict("reproduced", named, BASIS, criteria, REPRODUCED if same_address else MOVED)
     if named == 0:
+        # Before all else, and only where the whole calls could drop the finding: for another set they would settle nothing more.
+        if small and (finding.get("found_by") or {}).get("profile") in DROPS:
+            return cannot(SMALL, 0)
         if not whole or answered != CALLS:
             return cannot(UNANSWERED, 0)
         # The set that found it, and not every set that holds its template: one may stand in two.

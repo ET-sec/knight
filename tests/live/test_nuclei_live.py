@@ -47,6 +47,7 @@ FOUND, SHOP, CLOSED, OUTSIDE = ("ollama.lab.test", 8080), ("juice-shop.lab.test"
 RUNS = {FOUND: "nuclei-ollama", SHOP: "nuclei-shop", CLOSED: "nuclei-closed", OUTSIDE: "nuclei-outside"}
 TEMPLATE, SHOP_TEMPLATE = "knight-agent-ollama", "owasp-juice-shop-detect"
 PICKED = len(nuclei_list.picked("detect", "all"))
+IDS_RUN = "nuclei-ids"
 
 
 @dataclass
@@ -70,6 +71,15 @@ def exercise(tmp: Path, eng: str, path: Path, public: Path) -> Exercise:
     for _entry, _data, body in records.open(eng).vouched_records(statuses=("done", "failed"))[1]:
         done.bodies[body["call"]["run_id"]] = body
     return done
+
+
+def by_ids(tmp: Path, eng: str, path: Path, public: Path, done: Exercise) -> None:
+    """One more call at the shop, for two templates by their ids: what a fresh call of knight verify asks."""
+    file = tmp / f"{IDS_RUN}.json"
+    file.write_text(json.dumps({"engagement": eng, "run_id": IDS_RUN, "lane": "infra", "tool": "nuclei", "profile": "detect", "target": SHOP[0],
+                                "inputs": {"scheme": "http", "port": SHOP[1], "checks": f"{SHOP_TEMPLATE},{TEMPLATE}"}}), encoding="utf-8")
+    done.codes[IDS_RUN] = cli.main(["run", "--scope", str(path), "--pub", str(public), "--call", str(file)])
+    done.bodies |= {body["call"]["run_id"]: body for _entry, _data, body in records.open(eng).vouched_records(statuses=("done", "failed"))[1]}
 
 
 # --- what every test reads, judged the same way live and in process -------------------------------------------------
@@ -186,6 +196,7 @@ def agents_run(tmp_path_factory, real_sandbox):
             with livelab.agents_profile(injection=True):
                 since = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
                 done = exercise(tmp, eng, path, public)
+                by_ids(tmp, eng, path, public, done)
                 done.logged, done.hits = logged("ollama", since, "REQUEST "), logged("sink", since, "HIT ")
         except BaseException as exc:
             _LIVE["failed"] = repr(exc)[:300]
@@ -210,6 +221,14 @@ def test_the_server_heard_what_the_record_counts_and_nothing_else(agents_run):
 @live
 def test_the_shops_own_template_finds_the_shop(agents_run):
     check_whole(agents_run, SHOP, SHOP_TEMPLATE)
+
+
+@live
+def test_a_call_for_two_templates_by_their_ids_runs_those_two_and_no_other(agents_run):
+    body = agents_run.bodies[IDS_RUN]
+    said, most = body["nuclei_requests"], nuclei_list.requests(nuclei_list.picked("detect", f"{SHOP_TEMPLATE},{TEMPLATE}"))
+    assert agents_run.codes[IDS_RUN] == 0 and matched(body) == {SHOP_TEMPLATE}, body
+    assert (said["picked"], said["reached"], said["unanswered"], said["over"]) == (2, 2, 0, False) and 0 < said["asked"] <= most, said
 
 
 @live
