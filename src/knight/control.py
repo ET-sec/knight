@@ -141,15 +141,17 @@ def continue_statement(engagement: str, operator: Any, crash_entry: dict[str, An
                        "crash_entry": crash_entry, "epoch": epoch, "time": time})
 
 
-def _answers(entry: dict[str, Any], crash: dict[str, Any], named: dict[str, Any], pair: Any, place: int) -> bool:
+def _answers(entry: dict[str, Any], crash: dict[str, Any], named: dict[str, Any], pair: Any, place: int,
+             verified_scope: dict[str, Any] | None) -> bool:
     """Whether the `sched` entry `entry` is a signed continue that answers `crash`, named `{"seq", "hash"}` in `named`:
     its `crash_seq` is the crash's seq, and its statement verifies as a continue with the operator's `pair` and names
-    the crash's engagement, a continue after a crash and that crash, seq and hash, exactly."""
+    the crash's engagement, a continue after a crash and that crash, seq and hash, exactly. Where the scope asks for a passkey, its
+    assertion over the statement is there and holds too (audit.touched)."""
     data = entry["data"]
     if not (entry["seq"] > crash["seq"] and data.get("op") == "continue" and data.get("presence") == tokens.SIGNED
             and type(data.get("crash_seq")) is int and data["crash_seq"] == crash["seq"]):
         return False
-    if not audit.statement_signed("continue", entry, pair, place):
+    if not audit.statement_signed("continue", entry, pair, place) or not audit.touched(entry, verified_scope):
         return False
     try:
         said = signer.loads(data["statement"])
@@ -159,14 +161,15 @@ def _answers(entry: dict[str, Any], crash: dict[str, Any], named: dict[str, Any]
             and _canonical(said.get("crash_entry")) == _canonical(named))
 
 
-def unanswered_crash(entries: list[dict[str, Any]], public_key: Path | None) -> dict[str, Any] | None:
+def unanswered_crash(entries: list[dict[str, Any]], public_key: Path | None, *, verified_scope: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """The newest `sched` crash entry of a verified chain, as `{"seq", "hash"}`, unless a later `sched` continue
     answered it (`_answers`): one with presence `signed` whose statement and the signer pair's document it keeps
     verify with the operator's pair in `public_key` and name that crash. None when no crash waits for an answer.
 
     Without the key (None, a file that cannot be read, or a chain whose signer_pair entry does not hold) nothing
     answers a crash, as in audit.paused, and neither does a continue entry written before the entry kept its
-    statement, so the next continue after it needs a statement signed anew."""
+    statement, so the next continue after it needs a statement signed anew. Nor does one without the passkey `verified_scope`, the
+    scope in force, asks for (audit.touched), as one written before the entry kept a passkey's assertion is."""
     sched = [e for e in entries if e.get("kind") == commitsvc.SCHED and isinstance(e.get("data"), dict)]
     crashes = [e for e in sched if e["data"].get("op") == CRASH]
     if not crashes:
@@ -180,7 +183,7 @@ def unanswered_crash(entries: list[dict[str, Any]], public_key: Path | None) -> 
         pair = scope.public_pair(public_key)
     except Exception:  # noqa: BLE001 - loading the key, as in audit.paused: without the operator's pair no continue answers
         return named
-    if any(_answers(e, crash, named, pair, place) for e in sched):
+    if any(_answers(e, crash, named, pair, place, verified_scope) for e in sched):
         return None
     return named
 
@@ -756,13 +759,14 @@ class Control(intake.Intake):
         # so a continue after an answered one names them. A pub alone is any pair's, and on a chain with no
         # signer_pair entry nothing else would hold it to the operator.
         key: Path | None
+        verified: dict[str, Any] | None
         try:
-            _, key = operator_scope(request, engagement)
+            verified, key = operator_scope(request, engagement)
         except ControlError:
-            key = None
+            verified, key = None, None
         try:
             chain = audit.entries(engagement)
-            crash = unanswered_crash(chain, key)
+            crash = unanswered_crash(chain, key, verified_scope=verified)
         except (audit.AuditError, ValueError) as exc:
             return refusal("chain_broken", f"the audit chain of {engagement} does not verify ({exc}); mend it with knight "
                            "audit repair, then continue", "continue")
@@ -778,10 +782,12 @@ class Control(intake.Intake):
                 return refusal("signature_refused", f"the signed continue of {engagement} is refused, so it stays "
                                f"paused: {exc}", "continue")
             # The statement and the pair's document, as check_signed verified them, so the chain holds what answers the
-            # crash and a reader verifies it again. A passkey assertion is not kept.
+            # crash and a reader verifies it again, with the passkey's assertion when the continue carries one (audit.touched).
             data.update({"presence": tokens.SIGNED, "signer": signer.get("kind"), "crash_seq": crash["seq"],
                          "signature_sha256": signer.get("signature_sha256"), "statement": request["statement"],
                          "signature": request["signature"]})
+            if request.get("passkey") is not None:
+                data["passkey"] = request["passkey"]
             if isinstance(signer.get("name"), str):
                 data["signer_name"] = signer["name"]
         elif crash is not None:

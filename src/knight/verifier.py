@@ -1025,7 +1025,7 @@ def verify(
         part = _shape(findings.lane_row(g.findings[0].get("lane"), f"finding {g.findings[0]['id']}"), g.findings[0])
         if part.follow is not None:
             planned[n] = [planned[n][0], *(part.follow(c, firsts[n]) for c in planned[n][1:])]
-    held = _held(engagement, run_id, public_key, firsts, report.paused) if more else None
+    held = _held(engagement, run_id, public_key, firsts, report.paused, verified_scope) if more else None
     rest = execute([c for n in more for c in planned[n][1:]]) if more and held is None else []
     made: list[list[Any]] = [[result, *[None] * (len(planned[n]) - 1)] for n, result in enumerate(firsts)]
     at = 0
@@ -1598,7 +1598,7 @@ def _calls(engagement: str, run_id: str) -> dict[str, dict[str, Any]]:
             if e.get("kind") == "call" and isinstance(e.get("data"), dict) and e["data"].get("run_id") == run_id and isinstance(e["data"].get("record"), str)}
 
 
-def _held(engagement: str, run_id: str, public_key: Path, firsts: list[Any], paused: str | None) -> str | None:
+def _held(engagement: str, run_id: str, public_key: Path, firsts: list[Any], paused: str | None, verified_scope: dict[str, Any]) -> str | None:
     """Why the second pass must not start after the first calls, or None.
 
     Read in this order, each with its own reason: the engagement halted; the run id paused in the chain
@@ -1610,7 +1610,7 @@ def _held(engagement: str, run_id: str, public_key: Path, firsts: list[Any], pau
     each first call's chain entry, its marks included, so a first call with no entry counts none."""
     if audit.halted(engagement):
         return f"engagement {engagement!r} was halted before the second pass"
-    pause = run.pause_refusal(engagement, run_id, public_key)
+    pause = run.pause_refusal(engagement, run_id, public_key, verified_scope)
     if pause is not None:
         return f"the first calls left the run paused: {pause[0]}" if pause[1] else pause[0]
     if any(result.stop_lane for result in firsts):

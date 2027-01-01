@@ -70,7 +70,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, TypeVar
 
-from knight import audit, decide, failure, paths, queuestore, schedjournal
+from knight import audit, decide, failure, passkey, paths, queuestore, schedjournal
 from knight.queuestore import QueueStore, Row, Submission
 
 SCHED = "sched"
@@ -225,7 +225,7 @@ def _signature_document(value: Any) -> bool:
 
 def check_sched(data: dict[str, Any]) -> dict[str, Any]:
     """Raise CommitError unless `data` can be a sched entry: a known client, no list or mapping but the client and a
-    signed continue's signature document (`signature`), and small enough that the whole entry stays under 16 KiB. Any
+    signed continue's signature document (`signature`) and passkey assertion (`passkey`), and small enough that the whole entry stays under 16 KiB. Any
     other field is a string, a whole number, true or false, or None."""
     out = dict(data)
     out["client"] = check_client(out.get("client"))
@@ -234,6 +234,9 @@ def check_sched(data: dict[str, Any]) -> dict[str, Any]:
             if not _signature_document(value):
                 raise CommitError("a sched entry's signature is the pair's document: format 2, an ed25519 half and an "
                                   "mldsa65 half, each as text, and nothing more")
+        elif key == "passkey" and isinstance(value, dict):
+            if set(value) != set(passkey.ASSERTION_FIELDS) or not all(isinstance(part, str) for part in value.values()):
+                raise CommitError(f"a sched entry's passkey is one assertion: {', '.join(passkey.ASSERTION_FIELDS)}, each as text, and nothing more")
         elif key != "client" and not (value is None or isinstance(value, str) or type(value) in (int, bool)):
             raise CommitError(f"the sched field {key!r} is a string, a whole number, a boolean or None; an entry holds "
                               "no list")

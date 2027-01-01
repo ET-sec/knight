@@ -2221,17 +2221,18 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
 already_spent = commit.already_spent
 
 
-def pause_refusal(engagement: str, run_id: str, public_key: Path | None) -> tuple[str, bool, str] | None:
+def pause_refusal(engagement: str, run_id: str, public_key: Path | None, verified_scope: dict[str, Any] | None = None) -> tuple[str, bool, str] | None:
     """Why a call of `run_id` is refused because a pause outlived the process that wrote it, or None when nothing holds it.
 
     The second value is True when the refusal only follows a pause, and False when the verified chain could not be
     read; the third is the refusal's class, `policy` unless the chain's lock stayed held (`infra_transient`). Both lanes ask this before anything else reads the chain: run.execute and osint.execute. Without the
-    operator's key no acknowledgement counts, so a paused run id stays refused (audit.paused).
+    operator's key no acknowledgement counts, so a paused run id stays refused (audit.paused), and none counts without the
+    passkey `verified_scope`, the scope in force, asks for (audit.touched).
     """
-    return pause_check(engagement, run_id, public_key)[0]
+    return pause_check(engagement, run_id, public_key, verified_scope)[0]
 
 
-def pause_check(engagement: str, run_id: str, public_key: Path | None) -> tuple[tuple[str, bool, str] | None, int]:
+def pause_check(engagement: str, run_id: str, public_key: Path | None, verified_scope: dict[str, Any] | None = None) -> tuple[tuple[str, bool, str] | None, int]:
     """pause_refusal's answer, and the call's stop generation: the `halt` entries in the chain it read (commit.halts).
 
     run.execute hands the count to its commit, which refuses when a halt landed after it, lifted or not. The count is
@@ -2239,7 +2240,7 @@ def pause_check(engagement: str, run_id: str, public_key: Path | None) -> tuple[
     """
     try:
         chain = audit.entries(engagement)
-        pause = audit.paused(chain, run_id, public_key)
+        pause = audit.paused(chain, run_id, public_key, verified_scope=verified_scope)
     except (audit.AuditError, UnicodeDecodeError) as exc:
         return (f"the audit chain does not verify, so whether run {run_id} is paused cannot be checked: {exc}", False, failure.of_error(exc, failure.POLICY)), 0
     if pause is None:
@@ -9093,7 +9094,7 @@ def _execute(
 
     # A pause outlives the process that wrote it: the run id stays refused until the operator acknowledges it. The same
     # read counts the chain's halts, so the commit can tell a halt that came and went while the call prepared.
-    paused, halts_seen = pause_check(call["engagement"], call["run_id"], public_key)
+    paused, halts_seen = pause_check(call["engagement"], call["run_id"], public_key, verified_scope)
     if paused is not None:
         # A pause was counted once, when it was written; a call refused by it only follows it.
         if paused[1]:

@@ -170,14 +170,14 @@ def _ranks(entries: list[dict[str, Any]], current: campaign.Loop) -> list[dict[s
 
 
 def view(entries: list[dict[str, Any]], *, engagement: str, now: datetime, limits: Mapping[str, int] | None = None, limits_why: str | None = NO_SCOPE,
-         scope_sha256: str | None = None, public_key: Path | None = None, halted: bool = False) -> dict[str, Any]:
+         scope_sha256: str | None = None, public_key: Path | None = None, halted: bool = False, verified_scope: dict[str, Any] | None = None) -> dict[str, Any]:
     """What the chain `entries` says at `now`, as one object of schema SCHEMA.
 
     `limits` is what scope.loop_limits gives for a scope the caller verified and `scope_sha256` that scope's hash
     (decision.scope_sha256); `limits_why` says why there are none. A loop that started under another scope is held to
     that one's limits, so the ones given are then left out (OTHER_SCOPE). `public_key` judges the signed answers to a
     pause, as the loop judges them: with none, every pause that was ever answered still reads as waiting, and
-    `answers_read` says so. An entry the ledger cannot count raises campaign.CampaignError."""
+    `answers_read` says so; and by the passkey `verified_scope` asks for (audit.touched). An entry the ledger cannot count raises campaign.CampaignError."""
     current = campaign.loop(entries)
     if limits is not None and current is not None and _data(current.started).get("scope_sha256") != scope_sha256:
         limits, limits_why = None, OTHER_SCOPE
@@ -199,7 +199,7 @@ def view(entries: list[dict[str, Any]], *, engagement: str, now: datetime, limit
         "limits": {word: limits[name] for word, name in campaign.LIMITS.items()} if limits is not None else None,
         "limits_why": None if limits is not None else limits_why,
         "waiting": _ranks(entries, current) if current is not None else [],
-        "pauses": [{"entry": e["seq"], "kind": e["kind"]} for e in campaign.unanswered(entries, public_key)],
+        "pauses": [{"entry": e["seq"], "kind": e["kind"]} for e in campaign.unanswered(entries, public_key, verified_scope=verified_scope)],
         "answers_read": public_key is not None,
         "calls": listed,
         "calls_total": len(rows),

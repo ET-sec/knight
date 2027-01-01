@@ -230,7 +230,8 @@ def test_a_signed_continue_keeps_the_pairs_signature_document_and_a_statement_at
     document = signer.sign("continue", statement, pair)
     data = {"op": "continue", "client": CLIENT, "presence": "signed", "signer": "webauthn", "signer_name": "n" * 64,
             "crash_seq": 10**9, "signature_sha256": "ab" * 32, "lanes": ",".join(f"{n:02d}" + "l" * 62 for n in range(16)),
-            "statement": statement.decode(), "signature": document}
+            "statement": statement.decode(), "signature": document,
+            "passkey": {"credential_id": "c" * 86, "authenticator_data": "a" * 50, "client_data_json": "j" * 400, "signature": "s" * 344}}
     assert commitsvc.check_sched(data) == data
     entry = service.record(ENGAGEMENT, data)
     assert entry["data"] == data and len(json.dumps(entry).encode()) < 16 * 1024
@@ -245,6 +246,9 @@ def test_a_signed_continue_keeps_the_pairs_signature_document_and_a_statement_at
         "a half that is no text": {**data, "signature": {**document, "ed25519": 7}},
         "a half that is a mapping": {**data, "signature": {**document, "mldsa65": {"a": "b"}}},
         "a list": {**data, "signature": [document]},
+        "an answer with a key too few": {**data, "passkey": {"signature": "s"}},
+        "an answer with a key too many": {**data, "passkey": {**data["passkey"], "also": "x"}},
+        "an answer that is no text": {**data, "passkey": {**data["passkey"], "signature": 7}},
     }.items():
         try:
             commitsvc.check_sched(bad)

@@ -1872,7 +1872,7 @@ def _execute(
     call["subject"] = canonical_subject(kind, call["subject"]) if listed else WITHHELD
     # A pause outlives the process that wrote it. A lookup refused by it only follows it, so it counts neither as
     # withheld nor at renewal.
-    paused = run.pause_refusal(call["engagement"], call["run_id"], public_key)
+    paused = run.pause_refusal(call["engagement"], call["run_id"], public_key, verified_scope)
     if paused is not None:
         return refuse([paused[0]], cls=paused[2], run_stopped=paused[1])
     if not listed:

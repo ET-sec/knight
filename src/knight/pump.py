@@ -915,7 +915,7 @@ class Pump:
             with lock:
                 taking.pop(threading.get_ident(), None)
             if not paused_here and _may_pause(result):
-                why = self._run_paused(sub, calls[n])
+                why = self._run_paused(sub, calls[n], verified)
                 if why is not None:
                     with self._lock:
                         paused_here.append(why)
@@ -1017,12 +1017,12 @@ class Pump:
             return (engagement, sub_id) not in self._pausing and any(
                 e == engagement and s != sub_id for e, s in self._pausing)
 
-    def _run_paused(self, sub: Submission, call: Any) -> str | None:
+    def _run_paused(self, sub: Submission, call: Any, verified: dict[str, Any]) -> str | None:
         """Why the run of `call` is paused, read from the chain, or None when no pause entry the operator has not
         acknowledged names its run id. A chain that cannot be read is taken as a pause."""
         run_id = str(call.get("run_id")) if isinstance(call, dict) else ""
         try:
-            entry = audit.paused(audit.entries(sub.engagement), run_id, Path(sub.pub_path))
+            entry = audit.paused(audit.entries(sub.engagement), run_id, Path(sub.pub_path), verified_scope=verified)
         except Exception as exc:  # noqa: BLE001 - a pause that cannot be read holds the engagement
             return f"whether run {run_id} is paused cannot be read ({exc})"
         if entry is None:

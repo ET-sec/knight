@@ -733,8 +733,15 @@ def test_a_scope_whose_signers_leave_out_the_key_file_refuses_a_key_file_continu
         (entry,) = [d for d in scheds() if d["op"] == "continue"]
         assert (entry["presence"], entry["signer"], entry["signer_name"]) == ("signed", "webauthn", "laptop")
         assert entry["crash_seq"] == crashes()[0]["seq"]
-        # The entry keeps the pair's document and never the passkey's assertion.
-        assert set(entry["signature"]) == {"format", "ed25519", "mldsa65"} and "passkey" not in entry
+        # The entry keeps the pair's document and the passkey's assertion, which a reader checks again.
+        assert set(entry["signature"]) == {"format", "ed25519", "mldsa65"} and set(entry["passkey"]) == set(passkey.ASSERTION_FIELDS)
+    chain, pub = audit.entries(ENG), signed[1]
+    verified = scope.verify(signed[0], pub, read_only=True)
+    bare = [e if e["data"].get("op") != "continue" or e["kind"] != commitsvc.SCHED else {**e, "data": {k: v for k, v in e["data"].items() if k != "passkey"}} for e in chain]
+    for given in ({"verified_scope": verified}, {}):
+        assert control.unanswered_crash(chain, pub, **given) is None
+        # One the key file alone wrote, or one from before the assertion was kept, answers nothing.
+        assert control.unanswered_crash(bare, pub, **given)["seq"] == entry["crash_seq"]
 
 
 def test_a_scope_with_no_approver_continues_after_a_crash_on_the_key_file_signature(monkeypatch, tmp_path):

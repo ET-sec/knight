@@ -2566,6 +2566,35 @@ def signer_holds(entry: dict[str, Any], place: int, verified_scope: dict[str, An
     return False
 
 
+def touched(entry: dict[str, Any], verified_scope: dict[str, Any] | None) -> bool:
+    """Whether a pause's acknowledgement, a hold's release or a continue after a crash, one `statement_signed` passed, holds the second
+    signature its engagement asks for, as its writer asked for it: none where the key file alone may sign, and else a listed passkey's
+    assertion, kept in the entry and verified over the statement. The entry's `signer` proves nothing, since whoever holds the key file
+    and can append to the chain writes that word too. An entry from before the assertion was kept holds none, so where a passkey is
+    asked for it counts for nothing, and what it answered is answered again.
+
+    `verified_scope` is the scope in force, so an answer lapses when its passkey leaves that scope's list. Without one in hand (None) the engagement's
+    pin says it: with approvers pinned a passkey of theirs is asked for, whatever a scope might allow the key file alone."""
+    from knight import passkey
+
+    data = entry["data"]
+    try:
+        if verified_scope is not None:
+            listed, allowed = passkey.approvers(verified_scope), passkey.approval_signers(verified_scope)
+        else:
+            pin = passkey.pinned(str(entry.get("engagement", "")))
+            listed = pin["approvers"] if pin is not None else []
+            allowed = {passkey.WEBAUTHN} if listed else {passkey.PAIR}
+        if passkey.PAIR in allowed:
+            return True
+        if passkey.WEBAUTHN not in allowed:
+            return False
+        passkey.verify_assertion(data.get("passkey"), data["statement"].encode(), listed)
+    except passkey.PasskeyError:
+        return False
+    return True
+
+
 # What says that the signer of a finding's yes or no might sign it (borne_out): the scope in force, Knight's own note of a
 # passkey whose assertion the entry does not hold, or nothing but the chain the entry stands in.
 BY_SCOPE, BY_NOTE, BY_CHAIN = "scope", "note", "chain"
@@ -2817,9 +2846,11 @@ def _paused_ids(entry: dict[str, Any]) -> list[str]:
     return run_id.split(",") if isinstance(run_id, str) else []
 
 
-def _acknowledges(entry: dict[str, Any], engagement: str, run_id: str, pause: dict[str, Any], key: Any, place: int) -> bool:
+def _acknowledges(entry: dict[str, Any], engagement: str, run_id: str, pause: dict[str, Any], key: Any, place: int,
+                  verified_scope: dict[str, Any] | None) -> bool:
     # Counted only when the operator signed a statement naming this engagement, this run id and this pause entry: with
-    # the pair, or with its Ed25519 half before a signer_pair entry that says history true (statement_signed, by place).
+    # the pair, or with its Ed25519 half before a signer_pair entry that says history true (statement_signed, by place),
+    # and with a passkey too where the scope asks for one (touched).
     from knight import signer
 
     if not statement_signed("acknowledge", entry, key, place):
@@ -2838,6 +2869,7 @@ def _acknowledges(entry: dict[str, Any], engagement: str, run_id: str, pause: di
         and said.get("pause_entry") == named
         and data.get("run_id") == run_id
         and data.get("pause_entry") == named
+        and touched(entry, verified_scope)
     )
 
 
@@ -2860,8 +2892,12 @@ def place_for(entries: list[dict[str, Any]], public_key: Path | None) -> int | N
         return None
 
 
-def paused(entries: list[dict[str, Any]], run_id: str, public_key: Path | None, place: int | None = None) -> dict[str, Any] | None:
+def paused(entries: list[dict[str, Any]], run_id: str, public_key: Path | None, place: int | None = None, *,
+           verified_scope: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """The newest pause entry naming `run_id` that no acknowledgement signed with the operator's key answers, or None.
+
+    An acknowledgement also holds the passkey `verified_scope`, the scope in force, asks for (`touched`); a caller with no scope in
+    hand passes none, and the engagement's pinned approvers say it.
 
     `entries` must come from a verified read of the chain. An acknowledgement answers only the pause entry it names, so
     a pause written after it needs one of its own. Without the operator's key (None, or a file that cannot be read)
@@ -2890,9 +2926,14 @@ def paused(entries: list[dict[str, Any]], run_id: str, public_key: Path | None, 
             return newest
     engagement = newest.get("engagement", "")
     for entry in entries:
-        if entry["seq"] > newest["seq"] and entry.get("kind") == ACKNOWLEDGED and _acknowledges(entry, engagement, run_id, newest, key, place):
+        if entry["seq"] > newest["seq"] and entry.get("kind") == ACKNOWLEDGED and _acknowledges(entry, engagement, run_id, newest, key, place, verified_scope):
             return None
     return newest
+
+
+def _kept(doc: dict[str, Any]) -> dict[str, Any]:
+    """The passkey's assertion of a document that carries one, as its entry keeps it."""
+    return {"passkey": doc["passkey"]} if "passkey" in doc else {}
 
 
 def acknowledge(
@@ -2910,15 +2951,15 @@ def acknowledge(
     The operator signs a statement naming the pause entry it answers. As for a resume, when the scope lists passkey
     approvers `passkey_signer` is asked for an assertion over the same statement, and `passkey.check_document` holds
     the pair to the scope's `approval_signers`: with approvers pinned, the key file alone lifts a pause only when the
-    scope says so. The settings in force and the passkey's counter are recorded, then the entry with its signer (never
-    the assertion, only its digest), checked under the chain's write lock against a pause that landed meanwhile.
+    scope says so. The settings in force and the passkey's counter are recorded, then the entry with its signer and the
+    assertion itself, which every reader checks again (`touched`), checked under the chain's write lock against a pause that landed meanwhile.
     """
     from knight import passkey
 
     if verified_scope.get("engagement") != engagement:
         raise AuditError(f"the scope is for {verified_scope.get('engagement')!r}, not {engagement!r}")
     chain = entries(engagement)
-    pause = paused(chain, run_id, public_key)
+    pause = paused(chain, run_id, public_key, verified_scope=verified_scope)
     if pause is None:
         raise AuditError(f"run {run_id} is not paused")
     named = {"seq": pause["seq"], "hash": pause["hash"]}
@@ -2939,12 +2980,12 @@ def acknowledge(
         signer["counter_warning"] = warning
 
     def same_pause(chain: list[dict[str, Any]]) -> str | None:
-        newer = paused(chain, run_id, public_key)
+        newer = paused(chain, run_id, public_key, verified_scope=verified_scope)
         if newer is not None and newer["seq"] != pause["seq"]:
             return f"run {run_id} was paused again at audit chain entry {newer['seq']} while this acknowledgement was signed; acknowledge that one"
         return None
 
-    return append_signed(engagement, ACKNOWLEDGED, {"run_id": run_id, "operator": operator, "pause_entry": named, "statement": statement.decode(), "signature": document, "signer": signer}, operator, private_key, public_key, same_pause)
+    return append_signed(engagement, ACKNOWLEDGED, {"run_id": run_id, "operator": operator, "pause_entry": named, "statement": statement.decode(), "signature": document, "signer": signer, **_kept(doc)}, operator, private_key, public_key, same_pause)
 
 
 # --- the signed repair of a torn tail ----------------------------------
@@ -3110,9 +3151,11 @@ def _named(entry: dict[str, Any]) -> dict[str, Any]:
     return {"seq": entry.get("seq"), "hash": entry.get("hash")}
 
 
-def _release_through(entry: dict[str, Any], standing: list[dict[str, Any]], key: Any, place: int) -> int | None:
+def _release_through(entry: dict[str, Any], standing: list[dict[str, Any]], key: Any, place: int,
+                     verified_scope: dict[str, Any] | None, before_upgrade: bool = False) -> int | None:
     """How many of `standing`, oldest first, a `legal_hold_released` entry lifts: none unless the operator signed it, with
-    the pair or, before a signer_pair entry that says history true, its Ed25519 half (statement_signed, by place).
+    the pair or, before a signer_pair entry that says history true, its Ed25519 half (statement_signed, by place), and with
+    a passkey too where the scope asks for one (touched), which `before_upgrade` leaves out (`hold_under`).
 
     It counts only when its statement names this engagement, the oldest trigger still standing and a trigger after it
     that still stands, and its own fields say the same; it then lifts the triggers from the first through that one.
@@ -3120,7 +3163,7 @@ def _release_through(entry: dict[str, Any], standing: list[dict[str, Any]], key:
     from knight import signer
 
     data: dict[str, Any] = entry["data"] if isinstance(entry.get("data"), dict) else {}
-    if not statement_signed("release_hold", entry, key, place):
+    if not statement_signed("release_hold", entry, key, place) or not (before_upgrade or touched(entry, verified_scope)):
         return None
     try:
         said = signer.loads(data["statement"])
@@ -3138,7 +3181,7 @@ def _release_through(entry: dict[str, Any], standing: list[dict[str, Any]], key:
     return None
 
 
-def _standing(entries: list[dict[str, Any]], public_key: Path | None) -> list[dict[str, Any]]:
+def _standing(entries: list[dict[str, Any]], public_key: Path | None, verified_scope: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Every hold trigger no signed release has lifted, oldest first. Without the operator's pair, or when the chain's
     signer_pair entry does not verify, no release counts."""
     from knight import scope
@@ -3149,10 +3192,11 @@ def _standing(entries: list[dict[str, Any]], public_key: Path | None) -> list[di
             key = scope.public_pair(public_key)
         except Exception:  # noqa: BLE001 - loading the key, not a verify: without the operator's pair no release can count
             key = None
-    return _standing_with(entries, key)
+    return _standing_with(entries, key, verified_scope=verified_scope)
 
 
-def _standing_with(entries: list[dict[str, Any]], key: Any, history_to: int | None = None) -> list[dict[str, Any]]:
+def _standing_with(entries: list[dict[str, Any]], key: Any, history_to: int | None = None,
+                   verified_scope: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """`_standing` for a pair already loaded (or None, so no release counts). `history_to`, when given, is where the
     history ends in place of the chain's own signer_pair entry (`hold_under`). That entry is held to the engagement
     every entry names (`chain_engagement`), as in `paused`."""
@@ -3167,7 +3211,7 @@ def _standing_with(entries: list[dict[str, Any]], key: Any, history_to: int | No
         if _holds(entry):
             standing.append(entry)
         elif entry.get("kind") == HOLD_RELEASED and key is not None:
-            lifted = _release_through(entry, standing, key, place)
+            lifted = _release_through(entry, standing, key, place, verified_scope, before_upgrade=history_to is not None)
             if lifted:
                 standing = standing[lifted:]
     return standing
@@ -3280,22 +3324,24 @@ def _releases(entry: dict[str, Any], seq: Any) -> bool:
     return all(isinstance(n, int) and not isinstance(n, bool) for n in (low, high, seq)) and low <= seq <= high
 
 
-def legal_hold(entries: list[dict[str, Any]], public_key: Path | None) -> dict[str, Any] | None:
+def legal_hold(entries: list[dict[str, Any]], public_key: Path | None, *, verified_scope: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """The entry that set the legal hold standing on the engagement, or None: the oldest trigger no release lifted.
 
     `entries` must come from a verified read of the chain. The chain is the only record of a hold, so no file sets or
     lifts one. A release lifts the triggers it names, from the hold through the newest one standing when it was
     signed, so a trigger written after that sets a new hold. Without the operator's key (None, or a file that cannot
-    be read) no release counts.
+    be read) no release counts, and none counts without the passkey the scope in force asks for (`touched`).
     """
-    standing = _standing(entries, public_key)
+    standing = _standing(entries, public_key, verified_scope)
     return standing[0] if standing else None
 
 
 def hold_under(entries: list[dict[str, Any]], key: Any) -> dict[str, Any] | None:
     """`legal_hold` with the operator's pair already in hand: `knight scope keygen --upgrade` asks it with the pair it
     is about to write, before the key files hold it, of a chain with no signer_pair entry yet. The whole chain is read
-    as history, as the entry the upgrade then writes after it says, so a release the Ed25519 half signed alone counts."""
+    as history, as the entry the upgrade then writes after it says, so a release the Ed25519 half signed alone counts,
+    and without the passkey's answer, which the Knight that signed it never kept: asked for here, it would bar the upgrade for good.
+    Once upgraded, `legal_hold` asks for it, and the hold is released once more."""
     standing = _standing_with(entries, key, history_to=len(entries))
     return standing[0] if standing else None
 
@@ -3348,7 +3394,7 @@ def release_hold(
     if not reason.strip():
         raise AuditError("a hold release needs a reason")
     chain = entries(engagement)
-    standing = _standing(chain, public_key)
+    standing = _standing(chain, public_key, verified_scope)
     if not standing:
         raise AuditError(f"engagement {engagement!r} is under no legal hold")
     hold, through = _named(standing[0]), _named(standing[-1])
@@ -3369,12 +3415,12 @@ def release_hold(
         signer["counter_warning"] = warning
 
     def same_hold(chain: list[dict[str, Any]]) -> str | None:
-        now = _standing(chain, public_key)
+        now = _standing(chain, public_key, verified_scope)
         if not now or _named(now[0]) != hold:
             return "the legal hold this release names was released while it was signed"
         if _named(now[-1]) != through:
             return f"a new legal hold trigger landed at audit chain entry {now[-1]['seq']} while this release was signed; run knight engagement hold release again"
         return None
 
-    data = {"operator": operator, "reason": reason, "hold_entry": hold, "through": through, "held": len(standing), "statement": statement.decode(), "signature": document, "signer": signer}
+    data = {"operator": operator, "reason": reason, "hold_entry": hold, "through": through, "held": len(standing), "statement": statement.decode(), "signature": document, "signer": signer, **_kept(doc)}
     return append_signed(engagement, HOLD_RELEASED, data, operator, private_key, public_key, same_hold)

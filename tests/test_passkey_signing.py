@@ -10,7 +10,7 @@ import yaml
 from opabin import needs_opa
 
 import pairfix
-from knight import approval, audit, authenticator, batch, cli, decision, doctor, passkey, records, run, schema, scope, signer
+from knight import approval, audit, authenticator, batch, campaign, cli, decision, doctor, passkey, records, run, schema, scope, signer
 from softauth import SoftAuthenticator
 from test_binding import reclassed
 from test_decision import docker, home, keys  # noqa: F401 - fixtures
@@ -826,8 +826,9 @@ def test_an_acknowledgement_signed_by_a_listed_passkey_names_its_signer(tmp_path
     signer = data["signer"]
     assert signer["kind"] == "webauthn" and signer["credential_id"] == scope.load(path)["approvers"][0]["credential_id"]
     assert signer["name"] == "laptop" and len(signer["signature_sha256"]) == 64
-    # The signer is kept, the assertion never is: the chain holds its digest only.
-    assert "passkey" not in data and "authenticator_data" not in json.dumps(data)
+    # The assertion is kept whole, since every reader checks it again, and the signer's digest covers it.
+    assert set(data["passkey"]) == set(passkey.ASSERTION_FIELDS)
+    assert signer["signature_sha256"] == passkey.digest_json({"pair": data["signature"], "passkey": data["passkey"]})
     kinds = [e["kind"] for e in audit.read("lab-001")]
     assert "passkey_policy" in kinds[: kinds.index(audit.ACKNOWLEDGED)]
 
@@ -881,9 +882,119 @@ def test_a_scope_that_allows_the_key_file_acknowledges_with_it_and_says_so(tmp_p
     monkeypatch.setattr(authenticator, "signer", no_authenticator)
     assert cli.main(acknowledge_args(path, keys, "--no-passkey")) == 0
     assert "signed with the key file" in capsys.readouterr().out
-    assert audit.paused(audit.entries("lab-001"), "r1", keys[1]) is None
+    chain, verified = audit.entries("lab-001"), scope.verify(path, keys[1])
+    assert audit.paused(chain, "r1", keys[1], verified_scope=verified) is None
+    # A reader with no scope in hand goes by the pinned approvers, and so takes no key file alone.
+    assert audit.paused(chain, "r1", keys[1]) is not None
     (entry,) = acknowledgements()
+    assert "passkey" not in entry["data"]
     assert entry["data"]["signer"]["kind"] == "pair" and len(entry["data"]["signer"]["signature_sha256"]) == 64
+
+
+def _by_hand(keys, kind, statement, data):
+    """An entry as whoever holds the key file and can append to the chain writes it, with any word for its signer."""
+    said = json.dumps({"engagement": "lab-001", "operator": "operator-1", "time": "2026-12-31T00:00:00Z", **statement}, sort_keys=True).encode()
+    purpose = {audit.ACKNOWLEDGED: "acknowledge", audit.HOLD_RELEASED: "release_hold"}[kind]
+    document, _ = audit.sign_statement(purpose, said, keys[0], keys[1], chain=audit.entries("lab-001"))
+    return audit.append_signed("lab-001", kind, {"operator": "operator-1", "statement": said.decode(), "signature": document, **data}, "operator-1", keys[0], keys[1])
+
+
+SAYS = [{"signer": {"kind": "pair"}}, {"signer": {"kind": "webauthn", "name": "laptop", "signature_sha256": "0" * 64}},
+        {"signer": {"kind": "webauthn"}, "passkey": {"credential_id": "x", "authenticator_data": "", "client_data_json": "", "signature": ""}},
+        {"signer": {"kind": "webauthn"}, "passkey": "yes"}]
+
+
+@pytest.mark.parametrize("says", SAYS, ids=["key-file", "a-passkeys-word", "a-made-up-answer", "no-answer"])
+def test_an_acknowledgement_the_key_file_alone_wrote_into_the_chain_lifts_no_pause(tmp_path, home, keys, owner, says):
+    """The commands asked for the passkey, and the readers of the log never did: an entry from before the answer was kept reads so too,
+    and the pause is acknowledged once more."""
+    verified = scope.verify(enrolled(tmp_path, keys, owner), keys[1])
+    pause = pause_r1()
+    named = {"seq": pause["seq"], "hash": pause["hash"]}
+    _by_hand(keys, audit.ACKNOWLEDGED, {"run_id": "r1", "acknowledge": "pause", "pause_entry": named}, {"run_id": "r1", "pause_entry": named, **says})
+    for given in ({"verified_scope": verified}, {}):
+        assert audit.paused(audit.entries("lab-001"), "r1", keys[1], **given) == pause
+        assert campaign.unanswered(audit.entries("lab-001"), keys[1], **given) == [pause]
+    assert run.pause_refusal("lab-001", "r1", keys[1], verified)[1] is True
+    audit.acknowledge("lab-001", "r1", "operator-1", keys[0], keys[1], verified_scope=verified, passkey_signer=owner.signer())
+    for given in ({"verified_scope": verified}, {}):
+        assert audit.paused(audit.entries("lab-001"), "r1", keys[1], **given) is None and campaign.unanswered(audit.entries("lab-001"), keys[1], **given) == []
+    assert run.pause_refusal("lab-001", "r1", keys[1], verified) is None
+
+
+@pytest.mark.parametrize("says", SAYS, ids=["key-file", "a-passkeys-word", "a-made-up-answer", "no-answer"])
+def test_a_release_the_key_file_alone_wrote_into_the_chain_lifts_no_legal_hold(tmp_path, home, keys, owner, says):
+    verified = scope.verify(enrolled(tmp_path, keys, owner), keys[1])
+    pause = pause_r1()
+    named = {"seq": pause["seq"], "hash": pause["hash"]}
+    held = {"hold_entry": named, "through": named}
+    _by_hand(keys, audit.HOLD_RELEASED, {"release": "legal_hold", "reason": "x", **held}, {"reason": "x", "held": 1, **held, **says})
+    for given in ({"verified_scope": verified}, {}):
+        assert audit.legal_hold(audit.entries("lab-001"), keys[1], **given) == pause
+    audit.release_hold("lab-001", "operator-1", keys[0], keys[1], reason="settled", verified_scope=verified, passkey_signer=owner.signer())
+    for given in ({"verified_scope": verified}, {}):
+        assert audit.legal_hold(audit.entries("lab-001"), keys[1], **given) is None
+
+
+def test_an_old_release_with_no_passkeys_answer_bars_no_key_upgrade(tmp_path, home, keys, owner, monkeypatch):
+    """`knight scope keygen --upgrade` reads the chain as the Knight that wrote it did. That one kept no answer, so an upgrade that asked for it could
+    never be made; once the keys are upgraded the hold stands again and is released with the passkey."""
+    scope.verify(enrolled(tmp_path, keys, owner), keys[1])
+    pause = pause_r1()
+    named = {"seq": pause["seq"], "hash": pause["hash"]}
+    held = {"hold_entry": named, "through": named}
+    _by_hand(keys, audit.HOLD_RELEASED, {"release": "legal_hold", "reason": "x", **held}, {"reason": "x", "held": 1, **held, "signer": {"kind": "ed25519"}})
+    chain, pair = audit.entries("lab-001"), scope.public_pair(keys[1])
+    # The signature's own form is not the matter here: the entry is taken as one its time's Knight signed.
+    monkeypatch.setattr(audit, "statement_signed", lambda *args: True)
+    assert audit.hold_under(chain, pair) is None and audit.legal_hold(chain, keys[1]) == pause
+
+
+def test_an_acknowledgement_lapses_when_its_passkey_leaves_the_scope_and_one_answer_serves_no_other_statement(tmp_path, home, keys, owner):
+    path = enrolled(tmp_path, keys, owner)
+    verified = scope.verify(path, keys[1])
+    pause_r1()
+    entry = audit.acknowledge("lab-001", "r1", "operator-1", keys[0], keys[1], verified_scope=verified, passkey_signer=owner.signer())
+    another = {**verified, "approvers": [SoftAuthenticator().approver("desk")]}
+    chain = audit.entries("lab-001")
+    assert audit.paused(chain, "r1", keys[1], verified_scope=verified) is None
+    assert audit.paused(chain, "r1", keys[1], verified_scope=another) is not None
+    # The true answer of the first pause beside a statement for a second one.
+    second = pause_r1()
+    named = {"seq": second["seq"], "hash": second["hash"]}
+    _by_hand(keys, audit.ACKNOWLEDGED, {"run_id": "r1", "acknowledge": "pause", "pause_entry": named},
+             {"run_id": "r1", "pause_entry": named, "signer": entry["data"]["signer"], "passkey": entry["data"]["passkey"]})
+    assert audit.paused(audit.entries("lab-001"), "r1", keys[1], verified_scope=verified) == second
+
+
+def test_where_no_passkey_is_asked_for_an_older_acknowledgement_counts_as_before(tmp_path, home, keys):
+    path = tmp_path / "scope.yaml"
+    path.write_text(EXAMPLE.read_text())
+    scope.sign(path, keys[0])
+    pause = pause_r1()
+    named = {"seq": pause["seq"], "hash": pause["hash"]}
+    _by_hand(keys, audit.ACKNOWLEDGED, {"run_id": "r1", "acknowledge": "pause", "pause_entry": named}, {"run_id": "r1", "pause_entry": named, "signer": {"kind": "pair"}})
+    for given in ({"verified_scope": scope.verify(path, keys[1])}, {}):
+        assert audit.paused(audit.entries("lab-001"), "r1", keys[1], **given) is None
+
+
+def test_every_reader_of_an_answer_is_handed_the_scope_in_force():
+    """A reader that forgets it falls back to the pin, which takes no key file alone where the scope would: too strict, and never unseen."""
+    import ast
+
+    src, asks = Path(audit.__file__).parent, {"paused", "legal_hold", "unanswered_crash", "unanswered", "refusals", "counted_refusals", "answered", "pause_refusal", "pause_check"}
+    defined = {"audit": {"paused", "legal_hold"}, "control": {"unanswered_crash"}, "run": {"pause_refusal", "pause_check"},
+               "campaign": {"unanswered", "refusals", "counted_refusals", "answered"}}
+    bare = []
+    for path in sorted(src.glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            name = getattr(node.func, "attr", getattr(node.func, "id", "")) if isinstance(node, ast.Call) else ""
+            of = getattr(getattr(node.func, "value", None), "id", path.stem) if isinstance(node, ast.Call) else ""
+            if name in asks and (of in ("audit", "control", "campaign", "run") and (isinstance(node.func, ast.Attribute) or name in defined.get(path.stem, ()))) and not any(
+                    k.arg == "verified_scope" for k in node.keywords) and not any(isinstance(a, ast.Name) and a.id == "verified_scope" for a in node.args):
+                bare.append(f"{path.stem} {ast.unparse(node)}")
+    # The first asks only whether the entry is a pause of that run id; the second counts no answer at all, with no key.
+    assert bare == ["campaign audit.paused([pause], run_id, None)", "datastatus audit.legal_hold(entries, None)"], bare
 
 
 @needs_opa

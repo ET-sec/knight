@@ -395,7 +395,7 @@ def _plant_refusal(engagement: str, entries: list[dict[str, Any]], keep: Iterabl
     return None
 
 
-def _refusal(engagement: str, entries: list[dict[str, Any]], public_key: Path, keep: Iterable[str] = ()) -> str | None:
+def _refusal(engagement: str, entries: list[dict[str, Any]], public_key: Path, verified_scope: dict[str, Any], keep: Iterable[str] = ()) -> str | None:
     """Why the engagement may not be closed now, or None. `entries` must come from a verified read; `keep` holds the
     plant call ids the operator's statement keeps planted."""
     halt = _not_halted(engagement)
@@ -423,7 +423,7 @@ def _refusal(engagement: str, entries: list[dict[str, Any]], public_key: Path, k
     if unsettled:
         return (f"the call started at audit chain entry {unsettled[0]['seq']} has no outcome, though a halt closed its start; "
                 f"run knight reconcile {engagement}, which writes its abandoned outcome, then close")
-    hold = audit.legal_hold(entries, public_key)
+    hold = audit.legal_hold(entries, public_key, verified_scope=verified_scope)
     if hold is not None:
         return (f"a legal hold stands on engagement {engagement}, set at audit chain entry {hold.get('seq')} "
                 f"({hold.get('kind')}); close is refused until knight engagement hold release lifts it")
@@ -500,7 +500,7 @@ def close(
         _mark(engagement)
         return _purge(engagement, Outcome(done, again=True))
     kept = sorted({str(k) for k in keep_planted})
-    why = _refusal(engagement, chain, public_key, kept)
+    why = _refusal(engagement, chain, public_key, verified_scope, kept)
     if why:
         raise audit.AuditError(why)
     seen = _head(chain)
@@ -533,7 +533,7 @@ def close(
         shut = audit.closed_entry(locked)
         if shut is not None:
             return f"engagement {engagement} was closed at audit chain entry {shut.get('seq')} while this close was signed"
-        refused = _refusal(engagement, locked, public_key, kept)
+        refused = _refusal(engagement, locked, public_key, verified_scope, kept)
         if refused:
             return refused
         # The signed statement names the head read before signing; an entry that landed since, even one that refuses

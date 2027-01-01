@@ -2777,7 +2777,7 @@ def _campaign_watch(args: argparse.Namespace, sleep: Callable[[float], None] = t
         pub = Path(args.pub) if args.pub is not None else None
         if pub is not None:
             scope.public_pair(pub)  # a key that does not load is refused here; the ledger would read it as no key at all
-        limits, why, sha256 = None, screen.NO_SCOPE, None
+        limits, why, sha256, verified = None, screen.NO_SCOPE, None, None
         if args.scope is not None and pub is not None:
             verified = scope.verify(Path(args.scope), pub, read_only=True)
             if verified.get("engagement") != args.engagement:
@@ -2791,7 +2791,7 @@ def _campaign_watch(args: argparse.Namespace, sleep: Callable[[float], None] = t
             began = time.monotonic()
             entries = audit.entries(args.engagement)
             shown = screen.view(entries, engagement=args.engagement, now=datetime.now(UTC), limits=limits, limits_why=why, scope_sha256=sha256,
-                                public_key=pub, halted=audit.halted(args.engagement))
+                                public_key=pub, halted=audit.halted(args.engagement), verified_scope=verified)
             if args.streamer:
                 shown = screen.streamed(shown, entries, _alias)
             took = time.monotonic() - began

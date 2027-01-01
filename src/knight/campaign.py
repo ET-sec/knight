@@ -538,14 +538,14 @@ def plants_unconfirmed(entries: list[dict[str, Any]]) -> list[tuple[str, Any]]:
     return list(_plants(entries)[1].items())
 
 
-def answered(entries: list[dict[str, Any]], public_key: Path | None) -> dict[int, list[dict[str, Any]]]:
+def answered(entries: list[dict[str, Any]], public_key: Path | None, *, verified_scope: dict[str, Any] | None = None) -> dict[int, list[dict[str, Any]]]:
     """Each pause entry that an acknowledgement signed with the operator's key names, by its entry number, with every
     such acknowledgement, oldest first.
 
     audit.paused judges each one, so an acknowledgement counts here exactly when it would lift the pause for the run
     id it names, and for that run id alone: a pause that names several run ids takes one acknowledgement per run id
     (audit.acknowledge signs for one), and `unanswered` and `refusals` hold it unanswered until each has its own.
-    Without the operator's key none counts.
+    Without the operator's key none counts, nor without the passkey `verified_scope`, the scope in force, asks for.
 
     Each pause and acknowledgement is judged as a pair of entries, by the place of the whole chain `entries`
     (`audit.place_for`), so the chain's signer_pair entry decides what counts as it does for audit.paused; when that
@@ -564,12 +564,12 @@ def answered(entries: list[dict[str, Any]], public_key: Path | None) -> dict[int
         # which would read as answered.
         if pause is None or audit.paused([pause], run_id, None) is not pause:
             continue
-        if audit.paused([pause, ack], run_id, key, place) is None:
+        if audit.paused([pause, ack], run_id, key, place, verified_scope=verified_scope) is None:
             found.setdefault(pause["seq"], []).append(ack)
     return found
 
 
-def unanswered(entries: list[dict[str, Any]], public_key: Path | None) -> list[dict[str, Any]]:
+def unanswered(entries: list[dict[str, Any]], public_key: Path | None, *, verified_scope: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Every pause entry in the engagement that still holds a run id, whatever run id it names: a pause under an old
     run id stops a turn under a new one.
 
@@ -586,18 +586,18 @@ def unanswered(entries: list[dict[str, Any]], public_key: Path | None) -> list[d
         ids = audit._paused_ids(e)
         for run_id in ids:
             if run_id not in held:
-                held[run_id] = audit.paused(entries, run_id, public_key) is not None
+                held[run_id] = audit.paused(entries, run_id, public_key, verified_scope=verified_scope) is not None
         if not ids or any(held[run_id] for run_id in ids):
             found.append(e)
     return found
 
 
-def refusals(entries: list[dict[str, Any]], public_key: Path | None) -> int:
+def refusals(entries: list[dict[str, Any]], public_key: Path | None, *, verified_scope: dict[str, Any] | None = None) -> int:
     """How many refusals counted_refusals finds."""
-    return len(counted_refusals(entries, public_key))
+    return len(counted_refusals(entries, public_key, verified_scope=verified_scope))
 
 
-def counted_refusals(entries: list[dict[str, Any]], public_key: Path | None) -> list[int]:
+def counted_refusals(entries: list[dict[str, Any]], public_key: Path | None, *, verified_scope: dict[str, Any] | None = None) -> list[int]:
     """The entry numbers of the refusals the run credential counts (failure.counted) across every run id of the
     newest loop, since it started or since a pause that names one of its run ids was last answered whole; none when
     no loop exists.
@@ -615,13 +615,13 @@ def counted_refusals(entries: list[dict[str, Any]], public_key: Path | None) -> 
     # Each slice is judged by the place of the whole chain, which a slice may not reach.
     place = audit.place_for(entries, public_key)
     key = public_key if place is not None else None
-    lifts = {ack["seq"]: seq for seq, acks in answered(entries, public_key).items() for ack in acks}
+    lifts = {ack["seq"]: seq for seq, acks in answered(entries, public_key, verified_scope=verified_scope).items() for ack in acks}
     floor = current.started["seq"]
     for at, e in enumerate(entries):
         if e["seq"] not in lifts:
             continue
         named = audit._paused_ids(by_seq[lifts[e["seq"]]])
-        if set(named) & ids and all(audit.paused(entries[: at + 1], run_id, key, place) is None for run_id in named):
+        if set(named) & ids and all(audit.paused(entries[: at + 1], run_id, key, place, verified_scope=verified_scope) is None for run_id in named):
             floor = max(floor, e["seq"])
     return [e["seq"] for e in entries if e["seq"] > floor and e.get("kind") in CALL_KINDS and _under(e, ids) and failure.counted(_data(e))]
 
@@ -1917,14 +1917,14 @@ class Supervisor:
         run child said calls were refused when the chain held no refusal under its run id; and counted refusals across
         its run ids as many as REFUSALS_TO_STOP, counted as counted_refusals counts them (since the loop started, or
         since a pause naming one of its run ids was last answered whole)."""
-        if unanswered(entries, self.pub):
+        if unanswered(entries, self.pub, verified_scope=self.verified):
             return True
         if mine is None:
             return False
         ids = mine.run_ids
         if any(e["seq"] > mine.since and e.get("kind") in CALL_KINDS and _under(e, ids) and _data(e).get("run_stopped") for e in entries):
             return True
-        if refusals(entries, self.pub) >= REFUSALS_TO_STOP:
+        if refusals(entries, self.pub, verified_scope=self.verified) >= REFUSALS_TO_STOP:
             return True
         return any(t.end is not None and t.entry["seq"] > mine.since and _data(t.end).get("refusals_unrecorded") is True for t in mine.turns)
 
@@ -1983,7 +1983,7 @@ class Supervisor:
         them (one the dispatcher wrote for a single run id, or one for another run, is not that); or None. Written by after_turn, by cut_short and, for a loop whose supervisor is gone, in the lead of
         the next start, and never twice for the same refusals."""
         current = loop(entries)
-        counted = counted_refusals(entries, self.pub)
+        counted = counted_refusals(entries, self.pub, verified_scope=self.verified)
         if current is None or len(counted) < REFUSALS_TO_STOP:
             return None
         if any(e.get("kind") == INJECTION and e["seq"] > max(counted) and _data(e).get("loop") == current.id for e in entries):
