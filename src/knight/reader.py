@@ -37,11 +37,13 @@ This module imports consult and providers only inside a read, as modelpipe does.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import io
 import json
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -361,7 +363,8 @@ def _counts(reply: Any, worst: dict[str, Any], left: float) -> tuple[str, int, i
     return "bound", worst["input_tokens"], worst["output_tokens"]
 
 
-def _ask(engagement: str, call_id: str, index: int, text: str, config: dict[str, Any], limits: dict[str, Any]) -> dict[str, Any]:
+def _ask(engagement: str, call_id: str, index: int, text: str, config: dict[str, Any], limits: dict[str, Any],
+         halted: Callable[[list[dict[str, Any]]], bool]) -> dict[str, Any]:
     """One reply asked about: reserved, checked against the pinned digest, sent and answered; what its answer counts as (judged)."""
     from knight import consult, providers
 
@@ -373,7 +376,7 @@ def _ask(engagement: str, call_id: str, index: int, text: str, config: dict[str,
     def reserve(entries: list[dict[str, Any]]) -> str | None:
         # Asked under the chain's lock, so a halt or a read written before the reservation refuses it, and so does
         # another read's reservation: this read's own come before this one, one per index.
-        if audit.halted(engagement):
+        if halted(entries):
             held["why"] = HALTED
             return HALTED
         if _was_read(entries, call_id):
@@ -421,9 +424,10 @@ def _ask(engagement: str, call_id: str, index: int, text: str, config: dict[str,
 # --- the read ---------------------------------------------------------------------------------------------------
 
 
-def read(engagement: str, call_id: str, scope: dict[str, Any], config_path: Path | None = None) -> Outcome:
+def read(engagement: str, call_id: str, scope: dict[str, Any], config_path: Path | None = None, public_key: Path | None = None) -> Outcome:
     """Read the finished PyRIT call `call_id` of `engagement` under the verified `scope`; or ReadError, with nothing
-    reserved or sent when it is raised before the first reply."""
+    reserved or sent when it is raised before the first reply. `public_key` is the operator's, which a resume of a halt is
+    held to (audit.standing)."""
     if type(call_id) is not str or not CALL_ID.fullmatch(call_id):
         raise ReadError(BAD_ID)
     # A run with no reply asks the model nothing, so no reservation would meet a halt: it is asked here first.
@@ -433,12 +437,16 @@ def read(engagement: str, call_id: str, scope: dict[str, Any], config_path: Path
     if config is None:
         raise ReadError({modelpipe.OFF: OFF, modelpipe.NO_BUDGET: NO_BUDGET}.get(str(why), str(why)))
     limits = scope["limits"] if isinstance(scope.get("limits"), dict) else {}
-    data = _call(records.chain(engagement), call_id)
+    halted = functools.partial(audit.halt_stands, engagement, public_key=public_key, verified_scope=scope)
+    chain = records.chain(engagement)
+    if halted(chain):
+        raise ReadError(HALTED)
+    data = _call(chain, call_id)
     replies, texts = _replies(engagement, data)
     answers: list[dict[str, Any]] = []
     for index, text in enumerate(texts):
         try:
-            answers.append(_ask(engagement, call_id, index, text, config, limits))
+            answers.append(_ask(engagement, call_id, index, text, config, limits, halted))
         except _Refused as exc:
             # A read that asked nothing is refused; one that asked some ends here, its replies left not read.
             if not answers or str(exc) not in (HALTED, BUDGET):
@@ -460,7 +468,7 @@ def read(engagement: str, call_id: str, scope: dict[str, Any], config_path: Path
     def once(entries: list[dict[str, Any]]) -> str | None:
         # A halt that landed after the top check refuses a read that asked nothing; one that asked some records what
         # it asked, as a reservation the halt refused ends it.
-        if not answers and audit.halted(engagement):
+        if not answers and halted(entries):
             held.append(HALTED)
             return HALTED
         if _was_read(entries, call_id):

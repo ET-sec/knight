@@ -1550,6 +1550,13 @@ def test_a_halt_file_the_chain_does_not_record_refuses_the_export_until_the_halt
     assert proc.returncode == 0 and "- halts: 1" in bundlefix.lines(proc)
 
 
+def test_a_halt_the_chain_still_holds_is_shown_though_an_entry_says_resume(made, idle_daemons):
+    # Any entry of that kind was taken for the end of the halt, so the export refused and said that the chain records none.
+    audit.halt(ENGAGEMENT, "drill", "tester")
+    audit.append(ENGAGEMENT, "resume", {"operator": "operator-1", "halt_entry": None})
+    assert contents(made)
+
+
 def test_a_co_signature_is_held_to_the_whole_layout_after_its_namespace(tmp_path):
     path = tmp_path / "scope.yaml.cosig"
     path.write_bytes(_sshsig(hash_name=b"sha256"))

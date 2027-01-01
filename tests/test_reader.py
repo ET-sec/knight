@@ -31,7 +31,7 @@ from typing import Any
 import pytest
 
 import sealed
-from knight import audit, cli, consult, evidence, modelpipe, modelshim, parse, providers, records, run, sandbox
+from knight import audit, cli, consult, evidence, modelpipe, modelshim, parse, providers, records, run, sandbox, scope
 from test_advisor_plan import keys, signed  # noqa: F401  (keys is a fixture)
 from test_graph import home  # noqa: F401  (home is a fixture)
 from test_graph_channels import ADDRESS, OBJECTIVE_TEXT, TARGET, cid
@@ -343,6 +343,23 @@ def test_a_halt_refuses_a_read_of_a_run_with_no_reply_and_nothing_is_written(hom
     # No chain entry, no sealed record, no file of any kind written or changed, and nothing sent.
     assert {p: p.read_bytes() for p in home.rglob("*") if p.is_file()} == before
     assert model.sent == [] and not kinds("reader_call") and not kinds("pyrit_read")
+
+
+def test_a_halt_only_the_chain_shows_refuses_a_read_until_a_resume_lifts_it(home, keys, tmp_path, config, model, monkeypatch, capsys):
+    # The read asked for the halt file alone, so with the file lost it put a stopped client's replies to the model.
+    monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [])
+    pyrit_call(1, stream(["one"]))
+    pyrit_call(2, stream([]))
+    scope_path = signed(tmp_path, keys, limits=BUDGET)
+    audit.halt(ENGAGEMENT, "drill", "tester")
+    audit.halt_path(ENGAGEMENT).unlink()
+    for n in (1, 2):
+        assert read(scope_path, keys, cid(n)) == 2
+        assert capsys.readouterr().err == f"refuse: {reader().HALTED}\n"
+    assert model.sent == [] and not kinds("reader_call") and not kinds("pyrit_read")
+    verified = scope.verify(scope_path, keys[1])
+    audit.resume(ENGAGEMENT, verified["operator"], keys[0], keys[1], verified_scope=verified)
+    assert read(scope_path, keys, cid(1)) == 0 and len(model.chats) == 1
 
 
 def test_a_halt_that_lands_before_the_entry_of_a_read_that_asked_nothing_refuses_the_entry(home, keys, tmp_path, config, model, monkeypatch, capsys):
@@ -677,7 +694,7 @@ def test_the_reader_s_annotations_resolve_and_its_outcome_is_frozen():
     # until the hints are resolved.
     r = reader()
     assert typing.get_type_hints(r.read) == {"engagement": str, "call_id": str, "scope": dict[str, Any], "config_path": Path | None,
-                                             "return": r.Outcome}
+                                             "public_key": Path | None, "return": r.Outcome}
     assert typing.get_type_hints(r._checked) == {"found": Any, "return": tuple[int, list[str]]}
     outcome = r.Outcome(cid(1), 2, 2, 2, 1, 1, 0, 0, "record.json", 7)
     with pytest.raises(dataclasses.FrozenInstanceError):

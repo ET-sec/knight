@@ -2304,6 +2304,11 @@ def standing(chain: list[dict[str, Any]], public_key: Path | None = None, verifi
             + (f" (the resume at entry {after[-1]} does not count: it is not signed for that halt as the scope asks)" if after else "") + "; run knight resume to lift it")
 
 
+def halt_stands(engagement: str, chain: list[dict[str, Any]], public_key: Path | None, verified_scope: dict[str, Any] | None) -> bool:
+    """Whether the engagement is halted, by its halt file or by the verified chain (`standing`), which still says it once the file is lost."""
+    return halted(engagement) or standing(chain, public_key, verified_scope) is not None
+
+
 def _halt_standing(chain: list[dict[str, Any]], public_key: Path | None, verified_scope: dict[str, Any] | None) -> dict[str, Any] | None:
     """The newest `halt` entry no resume that counts answered (`_lifts`), as its seq and hash, or None."""
     named: dict[str, Any] | None = None
@@ -2374,18 +2379,6 @@ def uncounted(chain: list[dict[str, Any]], public_key: Path | None, verified_sco
             if pause is None or not _acknowledges(e, str(pause.get("engagement", "")), str(data.get("run_id")), pause, key, place, verified_scope):
                 gone.add(e["seq"])
     return frozenset(gone)
-
-
-def _unlifted(chain: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """The newest `halt` entry no later `resume` follows, as its seq and hash, or None: what the chain shows to whoever reads it, signed
-    or not. It lets nothing start; that is `standing`'s to say."""
-    named = None
-    for e in chain:
-        if e.get("kind") == "halt":
-            named = {"seq": e["seq"], "hash": e["hash"]}
-        elif e.get("kind") == "resume":
-            named = None
-    return named
 
 
 # --- the operator's signer pair in the chain --------------------------------
@@ -3374,6 +3367,10 @@ def after_close_findings(entries: list[dict[str, Any]]) -> list[AfterClose]:
     return found
 
 
+# knight audit verify is given no key and no scope, so it cannot say whether an answer counts.
+UNREAD = ", its signature not read here"
+
+
 def after_close_line(found: AfterClose) -> str:
     """The line `knight audit verify` prints for one finding."""
     if found.what == "kind":
@@ -3381,10 +3378,10 @@ def after_close_line(found: AfterClose) -> str:
         first = f"at entry {found.seq}" if found.count == 1 else f"the first at entry {found.seq}"
         return f"after close: {count}, {first}, {'expected' if found.expected else 'not expected'}"
     if found.what == "pause":
-        said = (f"acknowledged at entry {found.answer}" if not found.open
+        said = (f"an acknowledgement at entry {found.answer} names it{UNREAD}" if not found.open
                 else "not acknowledged since" + (f" for run {', '.join(found.left)}" if found.left else ""))
         return f"after close: a pause opened at entry {found.seq} ({found.kind}), {said}"
-    said = f"released at entry {found.answer}" if not found.open else "no release follows it"
+    said = f"a release at entry {found.answer} names it{UNREAD}" if not found.open else "no release follows it"
     return f"after close: a legal hold opened at entry {found.seq} ({found.kind}), {said}"
 
 

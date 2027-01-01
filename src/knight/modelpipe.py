@@ -354,7 +354,10 @@ class Pipe:
 
     def __init__(self, engagement: str, call_id: str, config: dict[str, Any], limits: dict[str, Any], max_requests: int, cap: int, deadline: datetime,
                  clock: Callable[[], datetime] = lambda: datetime.now(UTC), temperature: int = 0,
-                 take: Callable[[threading.Event], bytes] | None = None) -> None:
+                 take: Callable[[threading.Event], bytes] | None = None,
+                 halted: Callable[[list[dict[str, Any]]], bool] | None = None) -> None:
+        # Whether the engagement is halted, asked with the verified chain before each model call is reserved. Without one no resume counts.
+        self._halted = halted if halted is not None else lambda entries: audit.halt_stands(engagement, entries, None, None)
         self.engagement, self.call_id, self.config, self.limits = engagement, call_id, config, limits
         self.max_requests = max_requests
         # The signed temperature in tenths: 0, every call but one whose profile names one, sends
@@ -570,7 +573,7 @@ class Pipe:
 
         def reserve(entries: list[dict[str, Any]]) -> str | None:
             # Asked under the chain's lock, so a halt written before the reservation refuses it.
-            if audit.halted(self.engagement):
+            if self._halted(entries):
                 held["halted"] = True
                 return REFUSED_HALTED.decode()
             calls = consult.used(entries)

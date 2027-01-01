@@ -3846,7 +3846,7 @@ def _read(args: argparse.Namespace) -> int:
     if verified.get("engagement") != args.engagement:
         raise audit.AuditError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
     try:
-        done = reader.read(args.engagement, args.call, verified)
+        done = reader.read(args.engagement, args.call, verified, public_key=Path(args.pub))
     except reader.ReadError as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return reader.EXITS.get(str(exc), 2)

@@ -6343,7 +6343,7 @@ def pipe_temperature(prof: profile.Profile, values: dict[str, Any]) -> int:
 
 def model_pipe_for(call: dict[str, Any], call_id: str, prof: profile.Profile, values: dict[str, Any], verified_scope: dict[str, Any],
                    pipe_config: dict[str, Any] | None, output_cap: int, hard: datetime, note: NoteTake | None,
-                   kept: contextlib.ExitStack, extra: dict[str, Any]) -> modelpipe.Pipe | None:
+                   kept: contextlib.ExitStack, extra: dict[str, Any], public_key: Path | None) -> modelpipe.Pipe | None:
     """A model pipe call's pipe, made where _execute made it (moved here as it stood, so _execute keeps its recorded
     length), or None for a call with no pipe."""
     if pipe_config is None or prof.model_pipe is None:
@@ -6351,7 +6351,8 @@ def model_pipe_for(call: dict[str, Any], call_id: str, prof: profile.Profile, va
     limits = verified_scope.get("limits") if isinstance(verified_scope.get("limits"), dict) else {}
     # Held to the call's hard deadline, the one box.run holds the tool to, on the clock box.run reads; a notebook call takes its slot's note once its tool starts (note_take), and what it took is read once box.run returns (taken).
     model_pipe = modelpipe.Pipe(call["engagement"], call_id, pipe_config, limits, pipe_requests(prof, values), output_cap, hard, clock=lambda: credential._now(),
-                                temperature=pipe_temperature(prof, values), take=note)
+                                temperature=pipe_temperature(prof, values), take=note,
+                                halted=lambda entries: audit.halt_stands(call["engagement"], entries, public_key, verified_scope))
     kept.callback(model_pipe.close)
     # Each request body is decoded as it arrives (modelpipe.decoded), so every record of the call from here says where, as
     # parser_sandbox, whichever arm ends it: a deadline or a run error, a refusal, the decode's own refusal, the tool's exit or the parse.
@@ -9869,7 +9870,7 @@ def _execute(
         # A model pipe call's pipe: its token in memory alone, zeroed once written and again on every way out; its feed
         # is the tool's standard input and its consumer reads the tool's stdout (modelpipe.Pipe; model_pipe_for).
         note = note_take(call, prof, values, signed_scope) if pipe_config is not None else None
-        model_pipe = model_pipe_for(call, call_id, prof, values, verified_scope, pipe_config, output_cap, hard, note, kept, extra)
+        model_pipe = model_pipe_for(call, call_id, prof, values, verified_scope, pipe_config, output_cap, hard, note, kept, extra, public_key)
         # No tool runs past its hard deadline, which is never past the window end: box.run cuts the profile's timeout to
         # the seconds left before it, measured once the commit is written, and starts no tool once it has passed. The guard's
         # docker commands wait only for what is left of the budget.

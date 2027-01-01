@@ -398,8 +398,8 @@ def test_a_pause_acknowledged_and_a_hold_released_after_a_close_read_as_answered
                {"seq": 2, "kind": audit.ACKNOWLEDGED, "data": {"run_id": "r1", "pause_entry": {"seq": 1, "hash": "h"}}},
                {"seq": 3, "kind": audit.HOLD_RELEASED, "data": {"hold_entry": {"seq": 1, "hash": "h"}, "through": {"seq": 1, "hash": "h"}}}]
     lines = audit.after_close_lines(entries)
-    assert "after close: a pause opened at entry 1 (credential_revoke), acknowledged at entry 2" in lines
-    assert "after close: a legal hold opened at entry 1 (credential_revoke), released at entry 3" in lines
+    assert "after close: a pause opened at entry 1 (credential_revoke), an acknowledgement at entry 2 names it, its signature not read here" in lines
+    assert "after close: a legal hold opened at entry 1 (credential_revoke), a release at entry 3 names it, its signature not read here" in lines
 
 
 def test_the_detection_is_never_part_of_verification():
@@ -510,7 +510,7 @@ def test_a_pause_is_named_acknowledged_only_once_every_run_it_paused_is():
                {"seq": 2, "kind": audit.ACKNOWLEDGED, "data": {"run_id": "a", "pause_entry": {"seq": 1, "hash": "h"}}}]
     assert "after close: a pause opened at entry 1 (credential_revoke), not acknowledged since for run b" in audit.after_close_lines(entries)
     entries.append({"seq": 3, "kind": audit.ACKNOWLEDGED, "data": {"run_id": "b", "pause_entry": {"seq": 1, "hash": "h"}}})
-    assert "after close: a pause opened at entry 1 (credential_revoke), acknowledged at entry 3" in audit.after_close_lines(entries)
+    assert "after close: a pause opened at entry 1 (credential_revoke), an acknowledgement at entry 3 names it, its signature not read here" in audit.after_close_lines(entries)
 
 
 

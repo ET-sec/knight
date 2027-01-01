@@ -322,20 +322,25 @@ def _chain(engagement: str) -> tuple[bytes, list[dict[str, Any]]]:
         raise BundleError(f"the closed marker of {engagement} cannot be looked at, so no bundle is made: {exc}") from exc
     if marked is not None:
         raise BundleError(f"{marked}; {why}")
-    # A halted engagement exports, and the reader sees the halt by its chain entry. audit.halt writes the
-    # halt file first and the entry last, so a chain that did not take the entry leaves the file standing with no halt
-    # the bundle could show: refused until the halt is recorded or lifted. A look that fails reads as a halt.
-    try:
-        halt_file = audit.halt_there(engagement)
-    except OSError as exc:
-        raise BundleError(f"the halt file of {engagement} cannot be looked at, so no bundle is made: {exc}") from exc
-    if halt_file and audit._unlifted(entries) is None:
-        raise BundleError(f"the halt file of engagement {engagement} stands, but its audit chain records no halt that a resume has not lifted, "
-                          f"so a bundle would not show the halt; run knight halt {engagement} again to record it, then export again")
     data = text.encode("utf-8")
     if len(data) > MAX_CHAIN:
         raise BundleError(f"the audit chain of {engagement} is over {_size(MAX_CHAIN)}, which the bundle's checker refuses")
     return data, entries
+
+
+def _halt_shown(engagement: str, entries: list[dict[str, Any]], pub: Path, verified: dict[str, Any]) -> None:
+    """BundleError when the halt file stands and the chain holds no halt that stands with it (audit.standing).
+
+    A halted engagement exports, and the reader sees the halt by its chain entry. audit.halt writes the halt file first
+    and the entry last, so a chain that did not take the entry leaves the file standing with no halt the bundle could
+    show: refused until the halt is recorded or lifted. A look that fails reads as a halt."""
+    try:
+        halt_file = audit.halt_there(engagement)
+    except OSError as exc:
+        raise BundleError(f"the halt file of {engagement} cannot be looked at, so no bundle is made: {exc}") from exc
+    if halt_file and audit.standing(entries, pub, verified) is None:
+        raise BundleError(f"the halt file of engagement {engagement} stands, but its audit chain records no halt that a resume has not lifted, "
+                          f"so a bundle would not show the halt; run knight halt {engagement} again to record it, then export again")
 
 
 def _history_covered(engagement: str, entries: list[dict[str, Any]], key: signer.PublicPair) -> None:
@@ -440,6 +445,7 @@ def contents(engagement: str, *, full: Path, notes: Path, scope_path: Path, pub:
     chain_raw, entries = _chain(engagement)
     key, pem, fingerprint = _operator_key(pub)
     verified, scope_raw, scope_sig, canonical = _scope(engagement, scope_path, pub, key)
+    _halt_shown(engagement, entries, pub, verified)
     _history_covered(engagement, entries, key)
     operator = verified.get("operator")
     if not isinstance(operator, str) or not operator:

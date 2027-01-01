@@ -408,6 +408,31 @@ def test_a_halt_refuses_the_reservation_and_no_model_call_is_made(home, model, m
     sent = consumed(pipe(), request() + report())
     assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.REFUSAL] and sent[1][1] == modelpipe.REFUSED_HALTED
     assert len(model.chats) == 1 and len(kinds(modelpipe.CALL)) == 1
+    # The same with the halt file lost: the pipe asked for the file alone, and the chain still says halted.
+    audit.halt_path(ENGAGEMENT).unlink()
+    sent = consumed(pipe(), request() + report())
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.REFUSAL] and sent[1][1] == modelpipe.REFUSED_HALTED
+    asked = []
+    told = pipe()
+    told._halted = lambda entries: bool(asked.append({e["kind"] for e in entries}))
+    consumed(told, request() + report())
+    assert len(asked) == 1 and "halt" in asked[0] and len(model.chats) == 2
+
+
+def test_a_calls_pipe_reads_a_halt_with_the_operators_key_so_a_true_resume_lets_it_go_on(verified, home, monkeypatch):
+    # Without the key and the scope no resume counts, so one halt would refuse every later pipe call for good.
+    monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [])
+    made = {}
+    monkeypatch.setattr(modelpipe, "Pipe", lambda *args, **given: made.update(given) or types.SimpleNamespace(close=lambda: None))
+    signed_scope, private, public = verified[0], verified[1], verified[2]
+    prof = types.SimpleNamespace(model_pipe={"form": 1}, pipe_requests=lambda values: 1, pipe_temperature=lambda values: 0)
+    with contextlib.ExitStack() as kept:
+        run.model_pipe_for({"engagement": ENGAGEMENT}, "c" * 32, prof, {}, signed_scope, dict(CONFIG), container.MAX_OUTPUT, datetime.now(UTC), None, kept, {}, public)
+    audit.halt(ENGAGEMENT, "drill", "tester")
+    audit.halt_path(ENGAGEMENT).unlink()
+    assert made["halted"](audit.entries(ENGAGEMENT)) is True
+    audit.resume(ENGAGEMENT, signed_scope["operator"], private, public, verified_scope=signed_scope)
+    assert made["halted"](audit.entries(ENGAGEMENT)) is False
 
 
 def test_the_stdin_is_closed_on_every_way_out(home, model):
