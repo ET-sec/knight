@@ -30,7 +30,7 @@ RUN = "python -m pytest -q -n auto --dist worksteal --durations=30"
 # module times seen, until runners 1.15 to 1.67 times as slow cut two of them; five of 60 gives
 # every shard about 24 minutes of room on those runners. All three are accepted while ci.yml moves from one to the next
 # (docs/maintenance.md, the workflow guard).
-SHAPES = {3: 30, 4: 45, 5: 60}
+SHAPES = {3: 30, 4: 45, 5: 60, 6: 60}
 
 
 def _module(root):
@@ -495,7 +495,7 @@ def _differs_at_limit(*names):
             " (scripts/check_repo.py shard_job)" for name in names]
 
 
-def test_the_shapes_are_three_shards_of_30_minutes_four_of_45_and_five_of_60():
+def test_the_shapes_are_three_shards_of_30_minutes_four_of_45_and_five_or_six_of_60():
     assert _module(REPO).SHARD_SHAPES == SHAPES
 
 
@@ -537,10 +537,10 @@ def test_a_limit_that_differs_between_shards_is_reported(shards, count, odd, oth
 
 def _count_error(count):
     return (f"{CI}: the policy job needs {count} unit test shards; there are 3 shards of 30 minutes each or 4 shards of"
-            " 45 minutes each or 5 shards of 60 minutes each (scripts/check_repo.py SHARD_SHAPES)")
+            " 45 minutes each or 5 shards of 60 minutes each or 6 shards of 60 minutes each (scripts/check_repo.py SHARD_SHAPES)")
 
 
-@pytest.mark.parametrize("count", [1, 2, 6, 7])
+@pytest.mark.parametrize("count", [1, 2, 7, 8])
 @pytest.mark.parametrize("minutes", [30, 45, 60, 40, None, DROPPED])
 def test_any_other_number_of_shards_is_reported(shards, count, minutes):
     # The count's one finding stands for the limit, which no shape gives that count.
