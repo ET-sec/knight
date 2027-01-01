@@ -713,12 +713,18 @@ def test_full_capture_at_65535_bytes_keeps_a_full_request():
     assert len(witness.marked(packets_of([at(10, frame)], linktype=276, snaplen=full))) == 1
 
 
-@pytest.mark.parametrize("name", ["test_m3_exit", "test_m3b_exit"])
-def test_a_flush_waits_for_its_sentinel_from_the_end_of_the_first_read(tmp_path, monkeypatch, name):
-    # Failed before: flushed() counted its ten seconds from before the first read, so a capture that took longer than that to
-    # read once failed the test when the sentinel stood in the second read, with nothing wrong. A sentinel that never
-    # comes still ends the wait.
-    module = importlib.import_module(name)
+def quiet(monkeypatch, module, send, stand_in):
+    """`stand_in` in the place of what sends the sentinel in `module`, its own function `send`, with no image asked for. Returns what
+    the module's flushed takes after the capture and the address."""
+    if send == "_docker":
+        monkeypatch.setattr(module.images, "ensure", lambda *args, **options: "nmap-image")
+        monkeypatch.setattr(module.daemons, "lanes", lambda *args, **options: None)
+    monkeypatch.setattr(module, send, stand_in)
+    return [None] if module.__name__ == "test_m3b_exit" else []
+
+
+def hold_the_wait(tmp_path, monkeypatch, module, send):
+    """The flushed of `module` waits its ten seconds from the end of the first read. The M5 exit tests hold theirs with it too."""
     port, address, clock, reads = 20007, "172.20.0.6", [1000.0], []
     seen = witness.Packet(2 * NS, KNIGHT, address, witness.TCP, 40000, port, 1, b"")
 
@@ -731,12 +737,9 @@ def test_a_flush_waits_for_its_sentinel_from_the_end_of_the_first_read(tmp_path,
 
     monkeypatch.setattr(module, "time", types.SimpleNamespace(monotonic=lambda: clock[0], time_ns=lambda: NS, sleep=lambda seconds: None))
     monkeypatch.setattr(module, "secrets", types.SimpleNamespace(randbelow=lambda n: port - 20000))
-    monkeypatch.setattr(module.images, "ensure", lambda *args, **options: "nmap-image")
-    monkeypatch.setattr(module.daemons, "lanes", lambda *args, **options: None)
-    monkeypatch.setattr(module, "_docker", lambda *args, **options: "")
+    lanes = quiet(monkeypatch, module, send, lambda *args, **options: "")
     capture = tmp_path / "lab.pcap"
     capture.write_bytes(b"")
-    lanes = [None] if name == "test_m3b_exit" else []
     monkeypatch.setattr(witness, "read_capture", slow_read(shown=True))
     assert module.flushed(capture, address, *lanes) == [] and reads == [True, True]
     reads.clear()
@@ -746,12 +749,22 @@ def test_a_flush_waits_for_its_sentinel_from_the_end_of_the_first_read(tmp_path,
     assert reads == [True, True]
 
 
-def test_the_m3_flush_takes_its_sentinel_only_from_a_packet_stamped_after_it_was_sent(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["test_m3_exit", "test_m3b_exit"])
+def test_a_flush_waits_for_its_sentinel_from_the_end_of_the_first_read(tmp_path, monkeypatch, name):
+    # Failed before: flushed() counted its ten seconds from before the first read, so a capture that took longer than that to
+    # read once failed the test when the sentinel stood in the second read, with nothing wrong. A sentinel that never
+    # comes still ends the wait.
+    hold_the_wait(tmp_path, monkeypatch, importlib.import_module(name), "_docker")
+
+
+@pytest.mark.parametrize("name", ["test_m3_exit", "test_m3b_exit"])
+def test_a_flush_takes_its_sentinel_only_from_a_packet_stamped_after_it_was_sent(tmp_path, monkeypatch, name):
     # Failed before: flushed() in tests/test_m3_exit.py took the very first packet the capture ever held to its random
     # sentinel port as the sentinel. A port scan 313 s earlier had hit that port, so the window it returned was cut
     # empty and the silent capture check refused it. Only a packet stamped at or after the send is the sentinel, as
-    # the flush in tests/live/test_witness_live.py takes it. Here the old hit, then the test's traffic, then the send.
-    import test_m3_exit as m3
+    # the flush in tests/live/test_witness_live.py takes it. Here the old hit, then the test's traffic, then the send. The M3b
+    # exit test's kept the fault longer.
+    module = importlib.import_module(name)
 
     flip, port = "172.20.0.6", 32194
     capture = tmp_path / "lab.pcap"
@@ -774,9 +787,6 @@ def test_the_m3_flush_takes_its_sentinel_only_from_a_packet_stamped_after_it_was
         return ""
 
     write(early)
-    monkeypatch.setattr(m3.secrets, "randbelow", lambda n: port - 20000)
-    monkeypatch.setattr(m3.images, "ensure", lambda *args, **options: "nmap-image")
-    monkeypatch.setattr(m3.daemons, "lanes", lambda *args, **options: None)
-    monkeypatch.setattr(m3, "_docker", sentinel_sent)
-    got = m3.flushed(capture, flip)
+    monkeypatch.setattr(module.secrets, "randbelow", lambda n: port - 20000)
+    got = module.flushed(capture, flip, *quiet(monkeypatch, module, "_docker", sentinel_sent))
     assert [(p.dst, p.dport) for p in got] == [(flip, port), (flip, 3000), (KNIGHT, 41001), (flip, 3000), (JUICE, port)]

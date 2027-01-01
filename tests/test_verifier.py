@@ -7998,8 +7998,8 @@ class _Wire:
     def packet(self, src, dst, sport, dport):
         import test_witness
 
-        # Each packet a microsecond after the one before it at least, the capture's own unit.
-        at = max(time.time_ns() // 1000, self.records[-1][0] * 10**6 + self.records[-1][1] + 1 if self.records else 0)
+        # Each packet a microsecond after the one before it at least, the capture's own unit, and never before the time it is sent.
+        at = max(-(-time.time_ns() // 1000), self.records[-1][0] * 10**6 + self.records[-1][1] + 1 if self.records else 0)
         self.records.append((at // 10**6, at % 10**6, test_witness.eth(test_witness.ipv4(src, dst, sport, dport))))
         self.write()
 

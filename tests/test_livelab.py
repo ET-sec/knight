@@ -1163,8 +1163,9 @@ def test_the_m3b_exit_witness_asks_no_lanes_daemon_once_the_stand_in_links_its_s
     monkeypatch.setattr(livelab, "docker", docker)
     monkeypatch.setattr(images, "ensure", ensure)
     monkeypatch.setattr(test_m3b_exit.secrets, "randbelow", lambda n: 1)
+    # The second packet is the sentinel's, stamped after any time this test sends it.
     seen = [test_m3b_exit.witness.Packet(1, "172.30.0.9", "172.30.0.5", 6, 40000, 3000, 0),
-            test_m3b_exit.witness.Packet(2, "172.30.0.9", "172.30.0.5", 6, 40001, 20001, 1)]
+            test_m3b_exit.witness.Packet(2**62, "172.30.0.9", "172.30.0.5", 6, 40001, 20001, 1)]
     monkeypatch.setattr(test_m3b_exit.witness, "read_capture", lambda data, live=False: test_m3b_exit.witness.Capture(1, seen, 0, [], False))
     pcap = tmp_path / "lab.pcap"
     pcap.write_bytes(b"")

@@ -54,6 +54,7 @@ import secrets
 import shlex
 import shutil
 import stat
+import sys
 import tempfile
 import time
 import tomllib
@@ -432,15 +433,24 @@ def flushed(pcap: Path, address: str) -> list[witness.Packet]:
     port = 20000 + secrets.randbelow(40000)
     sent_ns = time.time_ns()
     client(address, port)
-    deadline = time.monotonic() + FLUSH_SECONDS
+    # The wait runs from the end of the first read: a capture of a million packets takes as long to read once as the whole wait.
+    deadline = None
     while True:
         capture = witness.read_capture(pcap.read_bytes(), live=True)
+        deadline = deadline or time.monotonic() + FLUSH_SECONDS
         assert capture.malformed == [], f"the capture holds records the reader cannot read: {capture.malformed[:5]}"
         sentinel = [p.ns for p in capture.packets if p.dst == address and p.dport == port and p.ns >= sent_ns]
         if sentinel:
             return [p for p in capture.packets if p.ns < sentinel[0]]
         assert time.monotonic() < deadline, f"the capture never showed the sentinel to {address}:{port} within {FLUSH_SECONDS} s"
         time.sleep(0.2)
+
+
+def test_the_capture_wait_runs_from_the_end_of_the_first_read(tmp_path, monkeypatch):
+    # Failed before: the ten seconds ran from before the first read, as in the M3 exit test (tests/test_witness.py).
+    import test_witness
+
+    test_witness.hold_the_wait(tmp_path, monkeypatch, sys.modules[__name__], "client")
 
 
 def cli_run(tmp: Path, path: Path, public: Path, call: dict[str, Any]) -> int:
