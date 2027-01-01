@@ -66,7 +66,7 @@ def _made(signed, keys, sign: bool = True) -> Made:
     finding = csp_at_root()
     three_verdict("finding_replayed", finding, three(finding, "10038-positive.jsonl"))
     path, pub = signed
-    model = report.build(ENGAGEMENT, scope.verify(path, pub), None, report.load_notes(NOTES))
+    model = report.build(ENGAGEMENT, scope.verify(path, pub), None, report.load_notes(NOTES), public_key=pub)
     kept = {}
     for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
         kept[tier], _entry = report.write(m, tier, report.render(m, tier))
@@ -875,7 +875,7 @@ def test_a_closed_engagement_is_refused_in_its_own_words_whatever_the_scope_says
 
 
 def test_an_export_whose_chain_the_checker_refuses_says_so(made, tmp_path, capsys):
-    # A resume signed by a key that is not the operator's lints (the lint reads no resume) and fails the checker, which
+    # A resume signed by a key that is not the operator's lints (the report says that it does not count) and fails the checker, which
     # holds every signed entry: the export runs Knight's own checker and refuses with what did not hold. It is another
     # pair's document: one of an Ed25519 key alone is refused before the write, with no signer_pair entry saying
     # history true before it.
@@ -895,7 +895,7 @@ def test_an_export_whose_chain_the_checker_refuses_says_so(made, tmp_path, capsy
 def _made_again(made: Made) -> Made:
     """A new pair rendered and signed at the chain's head as it is now, with the same scope and keys."""
     report = importlib.import_module("knight.report")
-    model = report.build(ENGAGEMENT, scope.verify(made.scope, made.pub), None, report.load_notes(NOTES))
+    model = report.build(ENGAGEMENT, scope.verify(made.scope, made.pub), None, report.load_notes(NOTES), public_key=made.pub)
     kept = {}
     for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
         kept[tier], _entry = report.write(m, tier, report.render(m, tier))
@@ -1948,7 +1948,7 @@ def _named_everywhere(start: dict, again: Made, tmp_path, capsys) -> None:
         assert len(said) == 1 and STARTED_WORDS in said[0] and "1 call\\:" in said[0] and "`zap`" in said[0], said
     assert "`juice-shop.lab.test`" in [ln for ln in _section7(again.full.read_text(encoding="utf-8")) if STARTED in ln][0]
     # The line is a call claim on the start entry alone, in both tiers.
-    model = report.build(ENGAGEMENT, scope.verify(again.scope, again.pub), None, report.load_notes(NOTES))
+    model = report.build(ENGAGEMENT, scope.verify(again.scope, again.pub), None, report.load_notes(NOTES), public_key=again.pub)
     for m in (model, report.sanitize(model, ENGAGEMENT)):
         (line,) = [ln for sec in m.sections for ln in sec.lines if ln.parts and str(ln.parts[0]).startswith("Started, no outcome recorded at this head: ")]
         assert line.claim.kind == "call" and line.claim.entries == ((start["seq"], start["hash"]),) and not line.full_only
@@ -2072,7 +2072,7 @@ def test_an_osint_lookup_started_with_no_outcome_is_named_as_a_lookup_of_its_sou
         (looked,) = [ln for ln in said if LOOKUP_WORDS in ln]
         assert "OSINT lookup of source `crtsh`\\, 1 lookup\\:" in looked and "the target" not in looked and "`zap`" not in looked, looked
     report = importlib.import_module("knight.report")
-    model = report.build(ENGAGEMENT, scope.verify(again.scope, again.pub), None, report.load_notes(NOTES))
+    model = report.build(ENGAGEMENT, scope.verify(again.scope, again.pub), None, report.load_notes(NOTES), public_key=again.pub)
     for m in (model, report.sanitize(model, ENGAGEMENT)):
         lines = [ln for sec in m.sections for ln in sec.lines if ln.parts and str(ln.parts[0]).startswith("Started, no outcome recorded at this head: ")]
         assert sorted(ln.claim.entries for ln in lines) == [((start["seq"], start["hash"]),), ((lookup["seq"], lookup["hash"]),)]
@@ -2120,7 +2120,7 @@ def test_two_starts_of_one_tool_on_one_target_are_one_started_line_that_names_no
         assert len(said) == 1, said
         assert "profile" not in said[0] and f", lane `web`\\, tool `zap`\\, 2 calls\\: {STARTED_WORDS}\\; " in said[0], said
     report = importlib.import_module("knight.report")
-    model = report.build(ENGAGEMENT, scope.verify(again.scope, again.pub), None, report.load_notes(NOTES))
+    model = report.build(ENGAGEMENT, scope.verify(again.scope, again.pub), None, report.load_notes(NOTES), public_key=again.pub)
     for m in (model, report.sanitize(model, ENGAGEMENT)):
         (line,) = [ln for sec in m.sections for ln in sec.lines if ln.parts and str(ln.parts[0]).startswith("Started, no outcome recorded at this head: ")]
         assert line.claim.kind == "call" and line.claim.entries == ((first["seq"], first["hash"]), (second["seq"], second["hash"]))

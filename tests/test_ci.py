@@ -147,7 +147,7 @@ def test_knight_ci_writes_a_sarif_file_that_validates(verified, home, docker, mo
     def read():
         # At job end the SARIF file is written; the findings and the model are read before the key is shredded.
         head = json.loads(out.read_text(encoding="utf-8"))["runs"][0]["properties"]["head"]
-        model = report.build(ENGAGEMENT, verified[0], head["seq"], report.load_notes(NOTES))
+        model = report.build(ENGAGEMENT, verified[0], head["seq"], report.load_notes(NOTES), public_key=verified[2])
         return findings.collect(ENGAGEMENT), sarif.document(model, verified[0])
 
     held = at_job_end(monkeypatch, read)
@@ -1477,7 +1477,8 @@ def _zap_high():
         for alert in site["alerts"]:
             if alert["pluginid"] == "10098":
                 alert["riskcode"], alert["riskdesc"] = "3", "High (Medium)"
-    return json.dumps(doc).encode("utf-8")
+    # The recorded report is older than the words an image writes of its own scan (scanning).
+    return json.dumps({**doc, "knightScan": WHOLE_SCAN}).encode("utf-8")
 
 
 @needs_opa
@@ -1798,7 +1799,7 @@ def test_ci_reads_an_engagement_that_holds_a_verified_active_finding(verified, h
     sarif = importlib.import_module("knight.sarif")
     f, _rep, _v = active_verified()
     seq = audit.entries(ENGAGEMENT)[-1]["seq"]
-    model = report.build(ENGAGEMENT, verified[0], seq, report.load_notes(NOTES))
+    model = report.build(ENGAGEMENT, verified[0], seq, report.load_notes(NOTES), public_key=verified[2])
     doc = sarif.document(model, verified[0])
     assert [r["ruleId"] for r in doc["runs"][0]["results"] if r["ruleId"].startswith("knight/web/")] == []
     assert [r["properties"] for r in doc["runs"][0]["results"] if r["ruleId"] == "knight/coverage/other_source"] == [{"findings_left_out": 1}]

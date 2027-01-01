@@ -41,7 +41,7 @@ import knightd_child as child_script
 import knightd_fixtures as kf
 import queue_rows
 from childenv import child_env
-from knight import audit, commitsvc, control, knightd, paths, queuestore, reconcile, run
+from knight import audit, commitsvc, control, knightd, passkey, paths, queuestore, reconcile, run
 from knight.queuestore import Row, SqliteQueue, Submission
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
@@ -994,8 +994,9 @@ def test_continue_after_a_crash_needs_a_passkey(tmp_path):
         (entry,) = answered_by(crash)
         assert {k: entry[k] for k in ("presence", "signer", "signer_name", "crash_seq")} == {
             "presence": "signed", "signer": "webauthn", "signer_name": "laptop", "crash_seq": crash["seq"]}
-        # The entry keeps the statement and the pair's document, and no passkey assertion.
-        assert len(entry["signature_sha256"]) == 64 and isinstance(entry["statement"], str) and "passkey" not in entry
+        # The entry keeps the statement, the pair's document and the passkey's own answer, its four fields and no more, since every
+        # reader checks the answer again under the scope in force (audit.touched).
+        assert len(entry["signature_sha256"]) == 64 and isinstance(entry["statement"], str) and set(entry["passkey"]) == set(passkey.ASSERTION_FIELDS)
         assert set(entry["signature"]) == {"format", "ed25519", "mldsa65"}
         wait_for(lambda: counted("done") == 6, what="the six calls to run after the signed continue")
         assert sorted(lines(done_log)) == sorted(ids)
