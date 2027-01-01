@@ -97,7 +97,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
 
-from knight import anchor, audit, authorize, binding, dispatch, failure, findings, gate, keystore, onekey, paths, profile, records, report, run as runner, sarif, schema, scope, tools, verifier
+from knight import anchor, audit, authorize, binding, dispatch, failure, findings, gate, keystore, onekey, parse, paths, profile, records, report, run as runner, sarif, schema, scope, tools, verifier
 
 # The levels --fail-on takes, highest first, and their rank. ZAP's risk tops out at high, so critical is never reached.
 FAIL_ON = ("critical", "high", "medium", "low", "informational")
@@ -792,6 +792,34 @@ def unfinished(results: list[runner.Result], replays: list[runner.Result]) -> li
     return out
 
 
+# Why a finished crawl did not ask for every page it found, by its record's word (parse.CRAWL_STOPPED). `page_budget` is none of them:
+# that limit is the job's own input, max_pages, and a page past it was never asked for.
+CRAWL_CUT = {"deadline": "the crawl ran out of time", "timeouts": "too many pages in a row gave the crawl no answer",
+             "output_cap": "the crawl's output reached its limit"}
+
+
+def cut_short(engagement: str, run_id: str) -> list[str]:
+    """What makes a run exit 1 though its calls ended done: a crawl that stopped before it had asked for every page, or a ZAP scan that
+    did not look at all it fetched, by what each call's own record says of it (run.note_summary). A slow or a hostile site can bring
+    either about, and exit 0 would read as a clean scan. Only records the audit chain vouches for are read."""
+    found: Counter[str] = Counter()
+    for _entry, _data, body in records.open(engagement).vouched_records(run_id=run_id)[1]:
+        for stop in body.get("crawl_stopped") or []:
+            if stop.get("reason") != "page_budget":
+                found[CRAWL_CUT.get(str(stop.get("reason")), "the crawl stopped early")] += 1
+        note = body.get("zap_scan") or {}
+        if note.get("spider_cut") is True:
+            found["ZAP's spider ran out of time"] += 1
+        if note.get("attack_cut") is True:
+            found["ZAP's attack scan ran out of time"] += 1
+        # An attack scan's report keeps no passive alert, so what its passive scanner left says nothing (report._zap_cut).
+        if note.get("passive_whole") is False and "attack_cut" not in note:
+            found["ZAP's passive scanner left fetched pages unexamined"] += 1
+        if note.get("alerts_left"):
+            found[f"ZAP raised more alerts than the {parse.MAX_ALERTS} Knight reads of one report"] += 1
+    return [f"{_calls(n)} cut short: {why}, so the scan is not whole" for why, n in sorted(found.items())]
+
+
 def _calls(n: int) -> str:
     return "1 call was" if n == 1 else f"{n} calls were"
 
@@ -1078,6 +1106,8 @@ def _job(scope_path: Path, public_key: Path, sarif_path: Path, verified: dict[st
             if unrecorded:
                 trouble.append(f"{unrecorded} finding verdict{'s' if unrecorded != 1 else ''} could not be recorded")
         trouble += unfinished(results, checked.results if checked is not None else [])
+        if any(r.status == "done" for r in results):
+            trouble += cut_short(engagement, run_id)
         if audit.halted(engagement):
             trouble.append(f"engagement {engagement} is halted")
         model = report.build(engagement, verified, None, note, public_key=public_key)

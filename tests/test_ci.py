@@ -1885,3 +1885,47 @@ def test_a_call_that_stopped_halfway_makes_the_job_not_whole_and_its_line_says_p
     assert job.unfinished([whole], []) == []
     assert " partial  web/playwright app.example.test " in job.result_line(1, half, ("app.example.test",))
     assert " done     web/playwright app.example.test " in job.result_line(1, whole, ("app.example.test",))
+
+
+WHOLE_SCAN = {"passive_whole": True, "passive_left": 0, "spider_cut": False}
+
+
+@needs_opa
+@pytest.mark.parametrize("said, why", [
+    (WHOLE_SCAN, None), ({**WHOLE_SCAN, "spider_cut": True}, "ZAP's spider ran out of time"),
+    ({"passive_whole": False, "passive_left": 7, "spider_cut": False}, "ZAP's passive scanner left fetched pages unexamined"),
+], ids=["whole", "spider", "passive"])
+def test_a_zap_scan_that_was_cut_short_exits_1_and_says_why(verified, home, docker, monkeypatch, tmp_path, capsys, said, why):
+    """The call ends done with every alert it read, and the report names it not scanned whole; the job's exit code said clean. The
+    replays still run, since what was found is worth its verdict."""
+    scanning(docker, monkeypatch, one=True)
+    docker.stdout = json.dumps({**json.loads(docker.stdout), "knightScan": said}).encode()
+    answer(docker, monkeypatch, OPEN)
+    code = ci(verified, write_jobs(tmp_path, ZAP), tmp_path / "knight.sarif", "--fail-on", "critical")
+    told = [line for line in capsys.readouterr().err.splitlines() if line.startswith("problem: ")]
+    assert (code, told) == ((0, []) if why is None else (1, [f"problem: 1 call was cut short: {why}, so the scan is not whole"]))
+    assert [c["data"]["status"] for c in calls()][0] == "done" and len(calls()) > 1
+
+
+def test_what_a_runs_records_say_of_a_cut_crawl_or_scan_is_a_problem_of_the_job(home):
+    import sealed
+
+    def finished(run_id, **held):
+        sealed.key(ENGAGEMENT)
+        call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "crawler", "target": TARGET, "inputs": {}}
+        result = run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, b"out"), pages=[])
+        run.write_record(result, {"parser": "scrapling_crawl_v1", **held})
+
+    finished("whole")
+    finished("whole", crawl_stopped=[{"reason": "page_budget"}])
+    assert ci_mode.cut_short(ENGAGEMENT, "whole") == []
+    for reason in ("deadline", "deadline", "timeouts", "output_cap"):
+        finished("cut", crawl_stopped=[{"reason": reason}])
+    finished("cut", zap_scan={"passive_whole": False, "spider_cut": False, "attack_cut": True, "alerts_left": 3})
+    assert ci_mode.cut_short(ENGAGEMENT, "cut") == [
+        f"1 call was cut short: ZAP raised more alerts than the {parse.MAX_ALERTS} Knight reads of one report, so the scan is not whole",
+        "1 call was cut short: ZAP's attack scan ran out of time, so the scan is not whole",
+        "2 calls were cut short: the crawl ran out of time, so the scan is not whole",
+        "1 call was cut short: the crawl's output reached its limit, so the scan is not whole",
+        "1 call was cut short: too many pages in a row gave the crawl no answer, so the scan is not whole"]
+    assert {*ci_mode.CRAWL_CUT, "page_budget"} == set(parse.CRAWL_STOPPED)
