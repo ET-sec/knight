@@ -97,7 +97,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
 
-from knight import anchor, audit, authorize, binding, dispatch, failure, findings, gate, keystore, onekey, parse, paths, profile, records, report, run as runner, sarif, schema, scope, tools, verifier
+from knight import anchor, asked, audit, authorize, binding, dispatch, failure, findings, gate, keystore, onekey, parse, paths, profile, records, report, run as runner, sarif, schema, scope, tools, verifier
 
 # The levels --fail-on takes, highest first, and their rank. ZAP's risk tops out at high, so critical is never reached.
 FAIL_ON = ("critical", "high", "medium", "low", "informational")
@@ -798,23 +798,47 @@ CRAWL_CUT = {"deadline": "the crawl ran out of time", "timeouts": "too many page
              "output_cap": "the crawl's output reached its limit"}
 
 
+# The other tools' own words for a run that left something out, each as section 7 of the report reads it.
+OTHERS_CUT: tuple[tuple[Callable[[dict[str, Any]], bool], str], ...] = (
+    (asked.crawl_short, "the disguised crawl stopped early or had requests refused"),
+    (asked.scan_cut, "the smuggling or cache scanner did not run its checks to the end"),
+    (asked.map_short, "the API map was handed only the first scripts, or left part of one unread"),
+    (asked.sweep_cut, "the port sweep ran out of time"),
+    (asked.tokens_left, "the token check met answers that say nothing of a token"),
+    (lambda body: "cut" in asked.nuclei_left(body), "nuclei did not run every check it picked"),
+    (lambda body: isinstance(body.get("path_guess"), dict) and body["path_guess"].get("cut") != 0, "the path guess left words untested"),
+)
+
+
 def cut_short(engagement: str, run_id: str) -> list[str]:
-    """What makes a run exit 1 though its calls ended done: a crawl that stopped before it had asked for every page, or a ZAP scan that
-    did not look at all it fetched, by what each call's own record says of it (run.note_summary). A slow or a hostile site can bring
-    either about, and exit 0 would read as a clean scan. Only records the audit chain vouches for are read."""
+    """What makes a run exit 1 though its calls ended done: a crawl that stopped before it had asked for every page, a ZAP scan that
+    did not look at all it fetched or does not say so, another tool that stopped or left something out by its own word, and a call nothing
+    answered, by what each call's own record says of it (run.note_summary, knight.asked). A slow or a hostile site can bring
+    each about, and exit 0 would read as a clean scan. Only records the audit chain vouches for are read.
+
+    One request without an answer, or a page that refuses, is no cut: the report counts those, and nearly every site has one."""
     found: Counter[str] = Counter()
     for _entry, _data, body in records.open(engagement).vouched_records(run_id=run_id)[1]:
         for stop in body.get("crawl_stopped") or []:
             if stop.get("reason") != "page_budget":
                 found[CRAWL_CUT.get(str(stop.get("reason")), "the crawl stopped early")] += 1
+        found.update(why for cut, why in OTHERS_CUT if cut(body))
+        # A record with no sound count says nothing of this; the report says that of it.
+        pair = asked.held(body)[1]
+        if pair is not None and pair["unanswered"] >= pair["asked"] > 0:
+            found["nothing it asked got an answer"] += 1
+        # A ZAP report with no word of its own scan leaves no note in the record (run.note_summary), so the parser's name says whose it is.
+        if "zap_scan" not in body and body.get("parser") != "zap_json_v1":
+            continue
         note = body.get("zap_scan") or {}
         if note.get("spider_cut") is True:
             found["ZAP's spider ran out of time"] += 1
         if note.get("attack_cut") is True:
             found["ZAP's attack scan ran out of time"] += 1
         # An attack scan's report keeps no passive alert, so what its passive scanner left says nothing (report._zap_cut).
-        if note.get("passive_whole") is False and "attack_cut" not in note:
-            found["ZAP's passive scanner left fetched pages unexamined"] += 1
+        # A report that says nothing of it is no whole one either.
+        if note.get("passive_whole") is not True and "attack_cut" not in note:
+            found["ZAP's passive scanner left fetched pages unexamined" if note.get("passive_whole") is False else "ZAP did not say whether it examined every page it fetched"] += 1
         if note.get("alerts_left"):
             found[f"ZAP raised more alerts than the {parse.MAX_ALERTS} Knight reads of one report"] += 1
     return [f"{_calls(n)} cut short: {why}, so the scan is not whole" for why, n in sorted(found.items())]

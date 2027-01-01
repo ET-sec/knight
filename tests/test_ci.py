@@ -26,7 +26,7 @@ from opabin import needs_opa
 import anchorfix
 import test_sarif
 from conftest import TEST_PASSPHRASE
-from knight import anchor, audit, binding, ci as ci_mode, cli, findings, gate, keystore, parse, paths, records, report, run, scope, tools
+from knight import anchor, asked, audit, binding, ci as ci_mode, cli, findings, gate, keystore, parse, paths, records, report, run, scope, tools
 from test_report import NOTES
 from test_run import ZAP_JUICE_SHOP, assert_verify_would_write, assert_wrote_nothing, docker, home, tightened_passkey_settings, verified, watch_for_writes  # noqa: F401 - fixtures
 from test_sarif import active_verified, metadata_only, validator
@@ -71,6 +71,9 @@ def run_ci(verified, jobs, out, *extra):
     return cli.main(["ci", "--scope", str(verified[3]), "--pub", str(verified[2]), "--calls", str(jobs), "--run-id", "c1", "--sarif", str(out), *extra])
 
 
+WHOLE_SCAN = {"passive_whole": True, "passive_left": 0, "spider_cut": False}
+
+
 def scanning(docker, monkeypatch, one=False):
     """The fake Docker answers the ZAP run with the Juice Shop baseline report; images resolve to test names.
 
@@ -78,7 +81,9 @@ def scanning(docker, monkeypatch, one=False):
     each through the whole run loop and the real gate. With `one` it is one_finding's, which takes three: for a test whose claim
     does not rest on how many findings there are or of which kinds, since the other 21 only repeat the same road."""
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
-    docker.stdout = one_finding() if one else ZAP_JUICE_SHOP.read_bytes()
+    doc = json.loads(one_finding() if one else ZAP_JUICE_SHOP.read_bytes())
+    # The recorded report is older than the words an image writes of its own scan, and a report without them is no whole one.
+    docker.stdout = json.dumps({**doc, "knightScan": WHOLE_SCAN}).encode()
 
 
 def one_finding():
@@ -1887,19 +1892,17 @@ def test_a_call_that_stopped_halfway_makes_the_job_not_whole_and_its_line_says_p
     assert " done     web/playwright app.example.test " in job.result_line(1, whole, ("app.example.test",))
 
 
-WHOLE_SCAN = {"passive_whole": True, "passive_left": 0, "spider_cut": False}
-
-
 @needs_opa
 @pytest.mark.parametrize("said, why", [
     (WHOLE_SCAN, None), ({**WHOLE_SCAN, "spider_cut": True}, "ZAP's spider ran out of time"),
     ({"passive_whole": False, "passive_left": 7, "spider_cut": False}, "ZAP's passive scanner left fetched pages unexamined"),
-], ids=["whole", "spider", "passive"])
+    (None, "ZAP did not say whether it examined every page it fetched"),
+], ids=["whole", "spider", "passive", "says-nothing"])
 def test_a_zap_scan_that_was_cut_short_exits_1_and_says_why(verified, home, docker, monkeypatch, tmp_path, capsys, said, why):
     """The call ends done with every alert it read, and the report names it not scanned whole; the job's exit code said clean. The
     replays still run, since what was found is worth its verdict."""
     scanning(docker, monkeypatch, one=True)
-    docker.stdout = json.dumps({**json.loads(docker.stdout), "knightScan": said}).encode()
+    docker.stdout = json.dumps({**{k: v for k, v in json.loads(docker.stdout).items() if k != "knightScan"}, **({} if said is None else {"knightScan": said})}).encode()
     answer(docker, monkeypatch, OPEN)
     code = ci(verified, write_jobs(tmp_path, ZAP), tmp_path / "knight.sarif", "--fail-on", "critical")
     told = [line for line in capsys.readouterr().err.splitlines() if line.startswith("problem: ")]
@@ -1929,3 +1932,29 @@ def test_what_a_runs_records_say_of_a_cut_crawl_or_scan_is_a_problem_of_the_job(
         "1 call was cut short: the crawl's output reached its limit, so the scan is not whole",
         "1 call was cut short: too many pages in a row gave the crawl no answer, so the scan is not whole"]
     assert {*ci_mode.CRAWL_CUT, "page_budget"} == set(parse.CRAWL_STOPPED)
+
+
+def _record_of(run_id, tool, **body):
+    import sealed
+
+    sealed.key(ENGAGEMENT)
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": tool, "target": TARGET, "inputs": {}}
+    run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, b"out")), body)
+
+
+def test_another_tool_that_left_something_out_by_its_own_word_is_a_problem_of_the_job_and_one_lost_request_is_not(home):
+    cut = {
+        "the disguised crawl stopped early or had requests refused": {"stealth": {"stopped": True, "reason": "request_cap", "requests": {"asked": 5, "unanswered": 1}}},
+        "the smuggling or cache scanner did not run its checks to the end": {asked.SCAN_NOTE: {"stopped": "te.cl"}},
+        "the API map was handed only the first scripts, or left part of one unread": {"api_map": {"cut": True}},
+        "the port sweep ran out of time": {"requests": {"asked": 9, "unanswered": 3, "stopped": True}},
+        "nuclei did not run every check it picked": {"nuclei_requests": {"asked": 9, "unanswered": 0, "stopped": "time", "reached": 4, "picked": 9}},
+        "the path guess left words untested": {"path_guess": {"cut": 7, "why": "changed"}},
+        "nothing it asked got an answer": {"requests": {"asked": 9, "unanswered": 9}},
+    }
+    for n, (why, body) in enumerate(cut.items()):
+        _record_of(f"cut{n}", "made-up", **body)
+        assert ci_mode.cut_short(ENGAGEMENT, f"cut{n}") == [f"1 call was cut short: {why}, so the scan is not whole"], why
+    _record_of("open", "made-up", requests={"asked": 9, "unanswered": 1}, path_guess={"cut": 0})
+    assert ci_mode.cut_short(ENGAGEMENT, "open") == []
+    assert {why for _cut, why in ci_mode.OTHERS_CUT} - set(cut) == {"the token check met answers that say nothing of a token"}
